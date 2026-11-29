@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .consolidation_plan import read_owned, rendered_launchers
 from .migration_custody import migration_lock
+from .script_copy_refresh import refresh_script_copies, script_payload
 
 WRAPPER = b'#!/bin/sh\nset -eu\nrunner_dir=$(CDPATH= cd "$(dirname "$0")" && pwd)\nexec "$runner_dir/brainlayer-env-run.sh" "$@"\n'
 
@@ -60,7 +61,8 @@ def _install(*, home, templates, env_file, python, keg, domain, run=command):
     # Rendering validates the installed interpreter, plist identity and schedule.
     prepared = rendered_launchers(templates, home, python, env_file)
     helpers = {
-        name: read_owned(templates / name) for name in ("brainlayer-env-run.sh", "backup-daily.sh", "jsonl-backup.sh")
+        name: script_payload(templates / name)
+        for name in ("brainlayer-env-run.sh", "backup-daily.sh", "jsonl-backup.sh")
     }
     helpers.update({"BrainLayer Daemon": WRAPPER, "BrainLayer Maintenance": WRAPPER})
     for raw in helpers.values():
@@ -69,19 +71,25 @@ def _install(*, home, templates, env_file, python, keg, domain, run=command):
         for raw in prepared.values():
             subprocess.run(["/usr/bin/plutil", "-lint", "--", "-"], input=raw, capture_output=True, check=True)
     lib = home / ".local/lib/brainlayer"
-    with migration_lock(home):
+
+    def validate_lib():
         if lib.resolve() != lib.absolute():
             raise ValueError("helper directory must not traverse symlinks")
         lib.mkdir(mode=0o700, parents=True, exist_ok=True)
         info = lib.stat()
         if info.st_uid != os.getuid() or info.st_mode & 0o022:
             raise ValueError("helper directory must be owned and not writable by others")
-        # Check every shared helper before creating any. Never replace live legacy code.
+
+    with migration_lock(home):
+        validate_lib()
+        # Calendar helpers and the shared runner keep their pre-existing strict
+        # byte identity and executable-mode contract, including on replay.
         missing = []
         for name, raw in helpers.items():
             path = lib / name
             if os.path.lexists(path):
-                if read_owned(path) != raw or stat.S_IMODE(path.stat().st_mode) != 0o755:
+                existing = read_owned(path)
+                if existing != raw or stat.S_IMODE(path.stat().st_mode) != 0o755:
                     raise RuntimeError(f"helper differs; explicit operator reconciliation required: {path}")
             else:
                 missing.append((path, raw))
@@ -98,7 +106,30 @@ def _install(*, home, templates, env_file, python, keg, domain, run=command):
                 os.unlink(staging)
         (home / "Library/LaunchAgents").mkdir(parents=True, exist_ok=True)
         (home / "Library/Logs/brainlayer").mkdir(parents=True, exist_ok=True)
-    return migrate(home=home, templates=templates, env_file=env_file, python=python, keg=keg, domain=domain, run=run)
+    outcome = migrate(home=home, templates=templates, env_file=env_file, python=python, keg=keg, domain=domain, run=run)
+    script_copies = {}
+    if outcome["phase"] == "migrated" and not outcome.get("restart_fallback"):
+        # The migration owns its complete restart window. Refresh exactly once
+        # after its final result, including successful recovery and same-keg reruns.
+        try:
+            with migration_lock(home):
+                validate_lib()
+                script_copies = refresh_script_copies(lib, templates)
+        except Exception as exc:
+            script_copies = {"_error": {"status": "failed", "reason": str(exc)}}
+            print(f"failed script-copy refresh: {exc}; receipt: {lib / 'script-copy-refresh.json'}", flush=True)
+        from . import job_alerts
+
+        failures = {name: row for name, row in script_copies.items() if row["status"] in {"refused", "failed"}}
+        try:
+            job_alerts.report(
+                "script-copy-refresh",
+                str(failures) if failures else None,
+                path=home / ".local/share/brainlayer/job-alerts.json",
+            )
+        except Exception as exc:
+            print(f"failed script-copy refresh alert: {exc}; receipt: {lib / 'script-copy-refresh.json'}", flush=True)
+    return {**outcome, "script_copies": script_copies}
 
 
 def main(argv=None):

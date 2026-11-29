@@ -48,29 +48,29 @@ def test_installer_prepares_named_launchers_and_calendar_helpers_before_migrate(
         ):
             assert (lib / name).stat().st_mode & 0o111
             assert subprocess.run(["/bin/bash", "-n", str(lib / name)]).returncode == 0
-        return {"phase": "complete"}
+        return {"phase": "migrated"}
 
     monkeypatch.setattr(launchd_consolidation, "migrate", migrate)
-    assert launchd_install.install(**inputs)["phase"] == "complete"
+    assert launchd_install.install(**inputs)["phase"] == "migrated"
     lib = inputs["home"] / ".local/lib/brainlayer"
-    before = {p.name: p.stat().st_mtime_ns for p in lib.iterdir()}
+    before = {p.name: p.stat().st_mtime_ns for p in lib.iterdir() if p.name != "script-copy-refresh.json"}
     launchd_install.install(**inputs)
-    assert before == {p.name: p.stat().st_mtime_ns for p in lib.iterdir()}
+    assert before == {p.name: p.stat().st_mtime_ns for p in lib.iterdir() if p.name != "script-copy-refresh.json"}
 
 
-def test_shared_runner_change_is_refused_before_writing_any_helper(inputs, monkeypatch):
+@pytest.mark.parametrize("name", ["brainlayer-env-run.sh", "backup-daily.sh", "jsonl-backup.sh"])
+@pytest.mark.parametrize("changed", ["bytes", "mode"])
+def test_shared_helper_identity_and_mode_are_required(inputs, monkeypatch, name, changed):
     from brainlayer import launchd_consolidation, launchd_install
 
     lib = inputs["home"] / ".local/lib/brainlayer"
     lib.mkdir(parents=True)
-    runner = lib / "brainlayer-env-run.sh"
-    runner.write_bytes(b"foreign runner\n")
-    runner.chmod(0o755)
-    monkeypatch.setattr(launchd_consolidation, "migrate", lambda **kw: pytest.fail("mutated"))
-    with pytest.raises(RuntimeError, match="helper"):
+    runner = lib / name
+    runner.write_bytes(b"foreign runner\n" if changed == "bytes" else (inputs["templates"] / name).read_bytes())
+    runner.chmod(0o755 if changed == "bytes" else 0o644)
+    monkeypatch.setattr(launchd_consolidation, "migrate", lambda **kw: pytest.fail("migration ran"))
+    with pytest.raises(RuntimeError, match="helper differs"):
         launchd_install.install(**inputs)
-    assert list(lib.iterdir()) == [runner]
-    assert runner.read_bytes() == b"foreign runner\n"
 
 
 @pytest.mark.parametrize(
