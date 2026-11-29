@@ -143,6 +143,34 @@ def test_doctor_reports_copy_drift_without_refreshing(inputs):
     assert copy.read_bytes() == b"stale\n"
 
 
+def test_doctor_symlink_loop_is_a_check_failure_not_a_crash(inputs, monkeypatch):
+    # Before Python 3.13, Path.resolve() raises RuntimeError on a symlink loop.
+    # Emulate that on every version so the case is pinned on the 3.13 keg too.
+    import pathlib
+
+    from brainlayer.doctor import DoctorResult, _check_script_copy_drift
+
+    lib = inputs["home"] / ".local/lib/brainlayer"
+    lib.mkdir(parents=True)
+    loop = lib / "backup-daily.sh"
+    loop.symlink_to(loop)
+    (lib / "fleet-watchdog.sh").write_bytes(b"stale\n")
+    real_resolve = pathlib.Path.resolve
+
+    def resolve(self, strict=False):
+        if self == loop:
+            raise RuntimeError(f"Symlink loop from {str(self)!r}")
+        return real_resolve(self, strict)
+
+    monkeypatch.setattr(pathlib.Path, "resolve", resolve)
+    result = DoctorResult(checked_at="test", ok=True, exit_code=0)
+    _check_script_copy_drift(result, home=inputs["home"], templates=inputs["templates"])
+    assert [(issue.code, issue.details.get("name")) for issue in result.issues] == [
+        ("script_copy_check_failed", "backup-daily.sh"),
+        ("script_copy_drift", "fleet-watchdog.sh"),
+    ]
+
+
 @pytest.mark.parametrize("failure", [RuntimeError, KeyboardInterrupt])
 def test_failed_forward_consolidate_never_refreshes(inputs, monkeypatch, capsys, failure):
     from brainlayer import launchd_consolidation, launchd_install

@@ -737,7 +737,7 @@ def _check_script_copy_drift(result: DoctorResult, *, home: Path, templates: Pat
                         {"name": name},
                     )
                 )
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RuntimeError) as exc:  # Before 3.13, resolve() raises RuntimeError on a loop.
             result.issues.append(DoctorIssue("script_copy_check_failed", "warning", str(exc), {"name": name}))
 
 
