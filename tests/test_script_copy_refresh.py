@@ -171,7 +171,7 @@ def test_replayed_consolidation_never_refreshes(inputs, monkeypatch, capsys, pha
     copy = lib / "fleet-watchdog.sh"
     copy.write_bytes(b"legacy watchdog\n")
     receipt = inputs["home"] / ".local/share/brainlayer/supervisor/migration.json"
-    receipt.parent.mkdir(parents=True, exist_ok=True)
+    receipt.parent.mkdir(mode=0o700, parents=True, exist_ok=True)  # migration custody requires an owner-only control dir
     receipt.write_text(json.dumps({"phase": phase, "keg": inputs["keg"]}))
     monkeypatch.setattr(launchd_consolidation, "migrate", lambda **kw: {"phase": "migrated"})
     assert launchd_install.install(**inputs)["script_copies"] == {}
