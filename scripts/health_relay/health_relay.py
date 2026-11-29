@@ -80,7 +80,6 @@ class RelayError(Exception):
 
 
 def _read_sources(paths, max_bytes):
-    import ctypes
     import os
     import stat
     import sys
@@ -89,6 +88,7 @@ def _read_sources(paths, max_bytes):
     woke = None
     if sys.platform == "darwin":
         try:
+            import ctypes
 
             class Timeval(ctypes.Structure):
                 _fields_ = [("tv_sec", ctypes.c_long), ("tv_usec", ctypes.c_int)]
@@ -343,7 +343,7 @@ def evaluate(snap: dict, cfg: dict, seen: list, in_grace: bool):
         if when > now + CLOCK_SKEW_SECONDS:
             raise ValueError("future timestamp")
         woke = snap.get("woke")
-        return now - max(when, woke if woke is not None else when) <= max_age
+        return now - max(when, min(woke, now) if woke is not None else when) <= max_age
 
     def absent(name: str, label: str) -> None:
         if not (in_grace or off(label)):

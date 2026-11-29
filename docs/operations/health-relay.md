@@ -28,12 +28,15 @@ closes after three healthy measured readings, so one crash loop does not send du
 A relay gap over 900 seconds (three intervals),
 or a backward clock jump, resets confirmation and unreachable counts before reading again.
 Readings spaced over 900 seconds never confirm. Watcher and measured-badge freshness use each
-reading host's `kern.waketime`: `now - max(source_timestamp, woke) <= max_age`. Each wake gives
+reading host's `kern.waketime`: `now - max(source_timestamp, min(woke, now)) <= max_age`. Each wake gives
 the watcher 600 seconds and the badge 1200 seconds (the configurable defaults) to report again.
 Staleness therefore requires a full `max_age` since the last wake, then two faulty readings at
-most 900 seconds apart; no minimum interval between readings is enforced. Non-macOS hosts,
-failed wake reads and a zero wake time retain wall-clock freshness. `pending_first_run` deadlines
-and job alerts are unchanged. Remote wake values must be null or finite floats no later than
+most 900 seconds apart; no minimum interval between readings is enforced.
+While a Mac only DarkWakes (lid closed overnight), a stalled watcher is not reported until a full
+wake lasts `watcher_max_age_seconds` plus the confirmation interval; no session is written while
+it sleeps, so nothing goes unindexed.
+Non-macOS hosts, failed wake reads and a zero wake time retain wall-clock freshness.
+`pending_first_run` deadlines and job alerts are unchanged. Remote wake values must be null or finite floats no later than
 the host's `now + 300` seconds; invalid snapshots count as unreachable. The last successful
 reading's `woke` is recorded per host in `state.json` for inspection.
 M1 faults are not reported while the M4 repeatedly sleeps and wakes with gaps over 900 seconds.

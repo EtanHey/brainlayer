@@ -1,12 +1,16 @@
 """Real relay runs against disposable files: warning, confirmation, and wake recovery."""
 
+import builtins
+import ctypes
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -24,12 +28,34 @@ def env(base_env):
 
 
 @pytest.fixture
-def relay():
+def relay(monkeypatch):
     script = Path(os.environ.get("BRAINLAYER_RELAY_TEST_SCRIPT", SCRIPT))
     spec = importlib.util.spec_from_file_location("relay_wake", script)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    snapshot = module._snapshot
+
+    def without_wake(*args):
+        snap = snapshot(*args)
+        if snap is not None:
+            snap["woke"] = None
+        return snap
+
+    # Confirmation cases choose wall-clock freshness; timeline cases override this.
+    monkeypatch.setattr(module, "_snapshot", without_wake)
     return module
+
+
+@pytest.fixture
+def recent_kernel_wake(relay, monkeypatch):
+    reader = relay._read_sources
+
+    def just_woke(*args):
+        snap = reader(*args)
+        snap["woke"] = snap["now"] - 5
+        return snap
+
+    monkeypatch.setattr(relay, "_read_sources", just_woke)
 
 
 @pytest.mark.parametrize("source,issue", [("watcher", "watcher-stale"), ("badge", "health-stale")])
@@ -89,9 +115,92 @@ def test_remote_wake_snapshot_validation(relay, monkeypatch, woke):
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="kern.waketime is a macOS sysctl")
 def test_reader_reports_real_mac_wake(relay):
+    kernel = subprocess.run(["/usr/sbin/sysctl", "kern.waketime"], capture_output=True, text=True, check=True)
+    match = re.search(r"sec = (\d+), usec = (\d+)", kernel.stdout)
+    assert match is not None, kernel.stdout
+    if int(match[1]) == 0 and int(match[2]) == 0:
+        pytest.skip("kern.waketime is zero: no wake recorded since boot")
     snap = relay._read_sources({}, relay.MAX_SOURCE_BYTES)
     assert type(snap["woke"]) is float
     assert 0 < snap["woke"] <= snap["now"]
+
+
+@pytest.mark.parametrize(
+    "seconds,micros,result,size_delta,expected",
+    [(123, 500000, 0, 0, 123.5), (0, 0, 0, 0, None), (123, 0, -1, 0, None), (123, 0, 0, -1, None)],
+)
+def test_reader_controlled_kernel_values(relay, monkeypatch, seconds, micros, result, size_delta, expected):
+    def sysctlbyname(name, value, size, new, new_size):
+        assert name == b"kern.waketime"
+        assert new is None and new_size == 0
+        value._obj.tv_sec = seconds
+        value._obj.tv_usec = micros
+        size._obj.value += size_delta
+        return result
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: SimpleNamespace(sysctlbyname=sysctlbyname))
+    assert relay._read_sources({}, relay.MAX_SOURCE_BYTES)["woke"] == expected
+
+
+def test_reader_without_ctypes_still_reads_sources(relay, env, monkeypatch):
+    original_import = builtins.__import__
+
+    def without_ctypes(name, *args, **kwargs):
+        if name == "ctypes":
+            raise ImportError("_ctypes unavailable")
+        return original_import(name, *args, **kwargs)
+
+    path = env["data"] / "watcher-health.json"
+    path.write_text('{"updated_at": "2000-01-01T00:00:00+00:00"}')
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(builtins, "__import__", without_ctypes)
+    snap = relay._read_sources({"watcher": str(path)}, relay.MAX_SOURCE_BYTES)
+    assert snap["woke"] is None
+    assert snap["sources"]["watcher"] == {"s": "ok", "text": path.read_text()}
+
+
+@pytest.mark.parametrize("source,issue,max_age", [("watcher", "watcher-stale", 600), ("badge", "health-stale", 1200)])
+def test_backward_clock_step_bounds_freshness_age_at_zero(relay, env, source, issue, max_age):
+    now = 1_800_000_000.0
+    stamp = datetime.fromtimestamp(now - 3600, timezone.utc).isoformat()
+    doc = (
+        {"updated_at": stamp}
+        if source == "watcher"
+        else {
+            "schema_version": 1,
+            "generated_at": stamp,
+            "alerts": {"state": "measured", "active": [], "suppressed": []},
+        }
+    )
+    snap = {"now": now, "woke": now + 200, "sources": {name: {"s": "absent"} for name in relay.SOURCES}}
+    snap["sources"][source] = {"s": "ok", "text": json.dumps(doc)}
+    ages = []
+
+    class AgeLimit:
+        def __ge__(self, age):
+            ages.append(age)
+            return age <= max_age
+
+    cfg = relay.load_config(env["config"])
+    cfg["watcher_max_age_seconds"] = cfg["badge_max_age_seconds"] = AgeLimit()
+    issues, _, _ = relay.evaluate(snap, cfg, [], True)
+    assert issue not in issues
+    # A valid nonnegative limit calls either value fresh; also pin the bounded age itself.
+    assert ages == [0.0]
+
+
+def test_darkwake_sequence_never_confirms_staleness(relay, env, monkeypatch):
+    start = 1_800_000_000.0
+    stamp = datetime.fromtimestamp(start - 3600, timezone.utc).isoformat()
+    snap = {"now": start, "woke": start - 1, "sources": {name: {"s": "absent"} for name in relay.SOURCES}}
+    snap["sources"]["watcher"] = {"s": "ok", "text": json.dumps({"updated_at": stamp})}
+    monkeypatch.setattr(relay, "_snapshot", lambda *args: snap)
+    for offset in (0, 46):
+        snap.update(now=start + offset, woke=start + offset - 1)
+        assert relay.run(env["config"], clock=lambda: start + offset) == 0
+        assert _blocked(env) == []
+        assert "watcher-stale" not in _status(env)["warnings"].get("m4-max", [])
 
 
 def _fault(env, issue, active=True):
@@ -103,7 +212,7 @@ def _fault(env, issue, active=True):
 
 
 @pytest.mark.parametrize("issue", ["job-alert:mcp-transport", "watcher-stale"])
-def test_single_transient_warns_then_recovers(relay, env, issue):
+def test_single_transient_warns_then_recovers(relay, env, issue, recent_kernel_wake):
     _fault(env, issue)
     assert relay.run(env["config"], clock=lambda: 1000) == 0
     assert _blocked(env) == []
@@ -115,7 +224,7 @@ def test_single_transient_warns_then_recovers(relay, env, issue):
 
 
 @pytest.mark.parametrize("issue", ["job-alert:mcp-transport", "watcher-stale"])
-def test_persistent_fault_blocks_on_next_reading(relay, env, issue):
+def test_persistent_fault_blocks_on_next_reading(relay, env, issue, recent_kernel_wake):
     _fault(env, issue)
     assert relay.run(env["config"], clock=lambda: 1000) == 0
     assert _blocked(env) == []
@@ -125,7 +234,7 @@ def test_persistent_fault_blocks_on_next_reading(relay, env, issue):
 
 
 @pytest.mark.parametrize("issue", ["job-alert:mcp-transport", "watcher-stale"])
-def test_sleep_gap_requires_new_confirmation(relay, env, issue):
+def test_sleep_gap_requires_new_confirmation(relay, env, issue, recent_kernel_wake):
     _fault(env, issue)
     assert relay.run(env["config"], clock=lambda: 1000) == 0
     assert relay.run(env["config"], clock=lambda: 10000) == 0
@@ -160,7 +269,7 @@ def test_real_cli_reconfirms_after_a_sleep_gap(env):
     assert len(_blocked(env)) == 1
 
 
-def test_persistent_remote_fault_survives_alternating_unreachable_reads(relay, env, monkeypatch):
+def test_persistent_remote_fault_survives_alternating_unreachable_reads(relay, env, monkeypatch, recent_kernel_wake):
     _fault(env, "watcher-stale")
     snapshot = relay._snapshot
     readings = iter([True, False, True, False, True, False, True])
