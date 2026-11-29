@@ -81,4 +81,57 @@ import XCTest
         XCTAssertNil(host.item.menu)
         XCTAssertEqual(host.removals, 1)
     }
+
+    func testUnchangedAppearanceNotificationsDoNotReplaceStatusImage() throws {
+        let (controller, _, host) = try fixture()
+        defer { controller.stop() }
+        pump()
+        let button = try XCTUnwrap(host.item.button)
+        let image = try XCTUnwrap(button.image)
+        // AppKit may invalidate effectiveAppearance during status-item layout without
+        // changing its resolved light/dark colour. Force that exact notification.
+        for _ in 0..<10 {
+            button.willChangeValue(forKey: "effectiveAppearance")
+            button.didChangeValue(forKey: "effectiveAppearance")
+        }
+        pump()
+        XCTAssertTrue(button.image === image,
+                      "An unchanged appearance must not assign a new image and invalidate status-item layout again")
+    }
+
+    func testStatusImageChangesForAppearanceAndFaultState() throws {
+        let (controller, store, host) = try fixture()
+        defer { controller.stop() }
+        let button = try XCTUnwrap(host.item.button)
+        button.appearance = NSAppearance(named: .aqua)
+        pump()
+        let light = try XCTUnwrap(button.image)
+        button.appearance = NSAppearance(named: .darkAqua)
+        pump()
+        XCTAssertFalse(button.image === light)
+        let dark = try XCTUnwrap(button.image)
+        store.setInputsForTesting(BrainBarDesignFixture.inputs(.twoFaults))
+        controller.renderStatusIconForTesting(stats: BrainBarDashboardFixture.stats, state: .idle)
+        pump()
+        XCTAssertFalse(button.image === dark)
+        XCTAssertEqual(button.toolTip, store.r1.headline)
+    }
+
+    func testDifferentAmberHeadlineUpdatesTooltipWithoutReplacingGlyph() throws {
+        let (controller, store, host) = try fixture()
+        defer { controller.stop() }
+        let button = try XCTUnwrap(host.item.button)
+        store.setInputsForTesting(BrainBarDesignFixture.inputs(.backupLate))
+        controller.renderStatusIconForTesting(stats: BrainBarDashboardFixture.stats, state: .idle)
+        pump()
+        let amber = try XCTUnwrap(button.image)
+        let previousHeadline = button.toolTip
+        store.setInputsForTesting(BrainBarDesignFixture.inputs(.lagBehind))
+        controller.renderStatusIconForTesting(stats: BrainBarDashboardFixture.stats, state: .idle)
+        pump()
+        XCTAssertTrue(button.image === amber)
+        XCTAssertNotEqual(button.toolTip, previousHeadline)
+        XCTAssertEqual(button.toolTip, store.r1.headline)
+        XCTAssertEqual(button.accessibilityLabel(), "BrainBar — " + store.r1.headline)
+    }
 }
