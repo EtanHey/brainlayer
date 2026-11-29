@@ -40,6 +40,15 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.15] - 2026-11-29
+
+### BrainBar's Activity chart draws equal counts at equal heights, with a labelled scale for each half; the running-agents count holds up under large tool output, other users' processes and odd files; Codex's running count is blue and a running Antigravity shows its real logo colours; and the watchdog's update-custody check now actually reaches the running watchdog
+
+- BrainBar Activity chart: equal counts draw equal heights, and each half's scale is labelled (#1901)
+- fix(brainbar): bound and verify running-agent samples (#1904)
+- BrainBar: Codex is blue, and a running Antigravity wears its real logo colours (#1905)
+- fix(install): consolidate refreshes the supervisor-run script copies (the #1891 deploy gap) (#1906)
+
 ## [1.6.14] - 2026-11-28
 
 ### BrainBar's tabs now follow your fingers on the trackpad and settle on one spring; the Pipeline's line captions sit on their lines and the Drive and Local copy panels fit their content; the Pipeline shows how many agents are running per harness; the Activity range switch uses the same glass selector; BrainBar's watchdog and health check no longer restart it during an update
