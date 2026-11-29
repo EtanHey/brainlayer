@@ -295,56 +295,34 @@ def test_unrendered_payload_never_installed(inputs, monkeypatch, tmp_path, name)
     assert copy.read_bytes() == b"existing\n"
 
 
-@pytest.mark.parametrize("failed", [False, True, "fallback"])
-def test_refresh_precedes_real_daemon_bootstrap_and_rolls_back(inputs, monkeypatch, failed):
+def test_refresh_runs_once_after_migration_returns(inputs, monkeypatch):
     from brainlayer import launchd_consolidation, launchd_install
-    from tests.test_launchd_consolidation import Launchctl
 
-    migrate = launchd_consolidation.migrate
-    monkeypatch.setattr(
-        launchd_consolidation,
-        "migrate",
-        lambda **kw: migrate(**kw, alive=lambda pid: False, verify=lambda: None),
-    )
     lib = inputs["home"] / ".local/lib/brainlayer"
     lib.mkdir(parents=True)
     copy = lib / "fleet-watchdog.sh"
     old = b"old watchdog\n"
     copy.write_bytes(old)
     source = (inputs["templates"] / copy.name).read_bytes()
-    runner = Launchctl(fail="com.brainlayer.maintenance" if failed is True else "")
-    bootstraps = []
+    calls = []
+    refresh = launchd_install.refresh_script_copies
 
-    def run(argv):
-        if argv[1] == "bootstrap" and str(argv[-1]).endswith("com.brainlayer.daemon.plist"):
-            bootstraps.append(copy.read_bytes())
-            assert copy.read_bytes() == source
-        return runner(argv)
-
-    inputs["run"] = run
-    if failed is True:
-        with pytest.raises(RuntimeError):
-            launchd_install.install(**inputs)
+    def migrate(**kw):
         assert copy.read_bytes() == old
-        assert not (lib / "script-copy-refresh.json").exists()
-    else:
-        launchd_install.install(**inputs)
-        assert copy.read_bytes() == source
-    assert bootstraps
-    if failed == "fallback":
-        # Force the refresh hook and its undo across a returned recovery fallback.
-        copy.write_bytes(old)
+        assert "before_daemon_start" not in kw
+        calls.append("migration returned")
+        return {"phase": "migrated"}
 
-        def fallback(**kw):
-            kw["before_daemon_start"](True)
-            assert copy.read_bytes() == source
-            kw["before_daemon_start"](False)
-            assert copy.read_bytes() == old
-            return {"phase": "migrated", "restart_fallback": {"restored_keg": "old"}}
+    def after_migration(*args):
+        assert calls == ["migration returned"]
+        calls.append("refresh")
+        return refresh(*args)
 
-        monkeypatch.setattr(launchd_consolidation, "migrate", fallback)
-        assert launchd_install.install(**inputs)["script_copies"] == {}
-        assert copy.read_bytes() == old
+    monkeypatch.setattr(launchd_consolidation, "migrate", migrate)
+    monkeypatch.setattr(launchd_install, "refresh_script_copies", after_migration)
+    launchd_install.install(**inputs)
+    assert copy.read_bytes() == source
+    assert calls == ["migration returned", "refresh"]
 
 
 @pytest.mark.parametrize("reentry", ["same", "upgrade", "reverted", "interrupted"])
@@ -400,25 +378,27 @@ def test_real_migration_reentry_refreshes(inputs, monkeypatch, reentry):
     assert result["script_copies"][copy.name]["status"] == "refreshed"
 
 
-def test_receipt_read_access_time_does_not_refuse_rollback(inputs, monkeypatch):
+def test_receipt_read_access_time_does_not_refuse_refresh(inputs, monkeypatch):
     from brainlayer import script_copy_refresh
 
     lib = inputs["home"] / ".local/lib/brainlayer"
     lib.mkdir(parents=True)
     original = script_copy_refresh._snapshot
-    accessed = False
+    receipt = lib / "script-copy-refresh.json"
+    receipt.write_text("{}")
+    reads = 0
 
     def snapshot(directory, name):
+        nonlocal reads
         info, raw = original(directory, name)
         if name == "script-copy-refresh.json":
             values = list(info)
-            values[7] += 10 if accessed else 0  # Reading may change atime, not identity or content.
+            reads += 1
+            values[7] += reads * 10  # Reading may change atime, not identity or content.
             info = os.stat_result(values)
         return info, raw
 
     monkeypatch.setattr(script_copy_refresh, "_snapshot", snapshot)
-    undo = []
-    script_copy_refresh.refresh_script_copies(lib, inputs["templates"], undo=undo)
-    accessed = True
-    script_copy_refresh.restore_script_copies(lib, undo)
-    assert not (lib / "script-copy-refresh.json").exists()
+    result = script_copy_refresh.refresh_script_copies(lib, inputs["templates"])
+    assert json.loads(receipt.read_text()) == result
+    assert reads == 2

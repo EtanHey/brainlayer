@@ -37,9 +37,10 @@ old/new SHA-256 prefixes for refreshed copies and custody refusals. Unchanged an
 missing copies are silent; all results are saved in `script-copy-refresh.json`
 in that directory. Refresh errors are reported under the `script-copy-refresh`
 job alert without changing the migration's result, and the next consolidate retries.
-Before a daemon bootstrap, copies are refreshed under migration custody; failed
-transactions and restart fallbacks restore this attempt's changes. Explicit rollback
-never refreshes. The shared environment runner and calendar helpers retain their
+Refresh runs once after migration returns its final successful outcome, outside
+the daemon restart window. That restart may use the old `brainlayer-env-run.sh`
+once; refreshed copies apply from the next job start. Failed migrations, restart
+fallbacks and explicit rollback never refresh. The shared environment runner and calendar helpers retain their
 strict byte-identity and 0755 preflight checks. Unrendered payloads are refused.
 The refresh does not create absent scripts. Consolidation still creates its
 required environment, calendar and launcher helpers on first installation.

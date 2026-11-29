@@ -83,7 +83,7 @@ def _replace(lib, directory, name, raw, previous, mode):
             pass  # os.replace consumed the staging name.
 
 
-def refresh_script_copies(lib, templates, *, undo=None):
+def refresh_script_copies(lib, templates):
     """Caller holds installer/migration locks and validates lib's parent custody."""
     results = {}
     directory = os.open(lib, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -110,8 +110,6 @@ def refresh_script_copies(lib, templates, *, undo=None):
                 status = "same" if previous[1] == raw else "refreshed"
                 if status == "refreshed":
                     _replace(lib, directory, name, raw, previous, stat.S_IMODE(previous[0].st_mode))
-                    if undo is not None:
-                        undo.append((name, previous, _snapshot(directory, name)))
                 results[name] = {"status": status, "old": old, "new": new}
                 if status == "refreshed":
                     print(f"refreshed {name} {old} -> {new}", flush=True)
@@ -121,26 +119,6 @@ def refresh_script_copies(lib, templates, *, undo=None):
         raw_receipt = json.dumps(results, indent=2).encode()
         if previous_receipt is None or previous_receipt[1] != raw_receipt:
             _replace(lib, directory, receipt, raw_receipt, previous_receipt, 0o600)
-            if undo is not None:
-                undo.append((receipt, previous_receipt, _snapshot(directory, receipt)))
     finally:
         os.close(directory)
     return results
-
-
-def restore_script_copies(lib, undo):
-    """Undo only entries still identical to this attempt's atomic publications."""
-    directory = os.open(lib, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        for name, previous, published in reversed(undo):
-            if previous is None:
-                current = _snapshot(directory, name)
-                if _identity(current[0]) != _identity(published[0]) or current[1] != published[1]:
-                    raise ValueError("refresh receipt changed before rollback")
-                os.unlink(name, dir_fd=directory)
-                os.fsync(directory)
-            else:
-                _replace(lib, directory, name, previous[1], published, stat.S_IMODE(previous[0].st_mode))
-        undo.clear()
-    finally:
-        os.close(directory)

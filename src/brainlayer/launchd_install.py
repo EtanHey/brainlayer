@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .consolidation_plan import read_owned, rendered_launchers
 from .migration_custody import migration_lock
-from .script_copy_refresh import refresh_script_copies, restore_script_copies, script_payload
+from .script_copy_refresh import refresh_script_copies, script_payload
 
 WRAPPER = b'#!/bin/sh\nset -eu\nrunner_dir=$(CDPATH= cd "$(dirname "$0")" && pwd)\nexec "$runner_dir/brainlayer-env-run.sh" "$@"\n'
 
@@ -106,53 +106,18 @@ def _install(*, home, templates, env_file, python, keg, domain, run=command):
                 os.unlink(staging)
         (home / "Library/LaunchAgents").mkdir(parents=True, exist_ok=True)
         (home / "Library/Logs/brainlayer").mkdir(parents=True, exist_ok=True)
+    outcome = migrate(home=home, templates=templates, env_file=env_file, python=python, keg=keg, domain=domain, run=run)
     script_copies = {}
-    undo = []
-    attempted = False
-
-    def refresh():
-        nonlocal script_copies, attempted
-        attempted = True
+    if outcome["phase"] == "migrated" and not outcome.get("restart_fallback"):
+        # The migration owns its complete restart window. Refresh exactly once
+        # after its final result, including successful recovery and same-keg reruns.
         try:
-            validate_lib()
-            script_copies = refresh_script_copies(lib, templates, undo=undo)
+            with migration_lock(home):
+                validate_lib()
+                script_copies = refresh_script_copies(lib, templates)
         except Exception as exc:
             script_copies = {"_error": {"status": "failed", "reason": str(exc)}}
             print(f"failed script-copy refresh: {exc}; receipt: {lib / 'script-copy-refresh.json'}", flush=True)
-
-    def before_daemon_start(forward):
-        # migrate already owns migration_lock. Undo before bootstrapping an old
-        # daemon on recovery/fallback; no refreshed payload belongs to that keg.
-        if forward:
-            if not attempted:
-                refresh()
-        elif undo:
-            restore_script_copies(lib, undo)
-
-    try:
-        outcome = migrate(
-            home=home,
-            templates=templates,
-            env_file=env_file,
-            python=python,
-            keg=keg,
-            domain=domain,
-            run=run,
-            before_daemon_start=before_daemon_start,
-        )
-    except BaseException:
-        if undo:
-            with migration_lock(home):
-                restore_script_copies(lib, undo)
-        raise
-    if outcome["phase"] == "migrated" and not outcome.get("restart_fallback"):
-        if not attempted:
-            try:
-                with migration_lock(home):
-                    refresh()
-            except Exception as exc:
-                script_copies = {"_error": {"status": "failed", "reason": str(exc)}}
-                print(f"failed script-copy refresh: {exc}; receipt: {lib / 'script-copy-refresh.json'}", flush=True)
         from . import job_alerts
 
         failures = {name: row for name, row in script_copies.items() if row["status"] in {"refused", "failed"}}
@@ -164,11 +129,6 @@ def _install(*, home, templates, env_file, python, keg, domain, run=command):
             )
         except Exception as exc:
             print(f"failed script-copy refresh alert: {exc}; receipt: {lib / 'script-copy-refresh.json'}", flush=True)
-    else:
-        if undo:
-            with migration_lock(home):
-                restore_script_copies(lib, undo)
-        script_copies = {}
     return {**outcome, "script_copies": script_copies}
 
 
