@@ -138,7 +138,19 @@ def revert(home, journal, domain, run, **options):
 
 
 def _migrate(
-    *, home, templates, env_file, python, keg, domain, run, alive=pid_alive, verify=None, clock=time, retry=None
+    *,
+    home,
+    templates,
+    env_file,
+    python,
+    keg,
+    domain,
+    run,
+    alive=pid_alive,
+    verify=None,
+    clock=time,
+    retry=None,
+    before_daemon_start=None,
 ):
     supervisor_ready_grace()
     agents, control = home / "Library/LaunchAgents", home / ".local/share/brainlayer/supervisor"
@@ -220,13 +232,15 @@ def _migrate(
         if current["pid"] is not None:
             runtime.observed_pids.setdefault(label, set()).add(current["pid"])
 
-    def bootstrap(label, path):
+    def bootstrap(label, path, *, forward=True):
         if label not in disabled:
             if label in NEW and runtime.observe(label)["loaded"]:
                 raise RuntimeError(f"unowned replacement appeared: {label}")
             if label in NEW:
                 wait_custody(control if label == NEW[0] else control / "calendar", clock=clock)
             expected_definition = read_owned(path) if label in NEW else None
+            if label == NEW[0] and before_daemon_start is not None:
+                before_daemon_start(forward)
             try:
                 runtime._checked("bootstrap", domain, path)
             except BaseException as failure:
@@ -587,8 +601,10 @@ def _migrate(
                 replace_known(manifest, allowed_manifests, old_manifest, write_file)
                 for marker in marker_paths:
                     replace_known(marker, {old_marker, new_marker}, old_marker, write_launch_agent)
+                if before_daemon_start is not None:
+                    before_daemon_start(False)
                 if not kept:
-                    bootstrap(NEW[0], daemon_path)
+                    bootstrap(NEW[0], daemon_path, forward=False)
                 verify_daemon()
                 restored = completed(previous["keg"], fallback_daemon, fallback=recovering)
             except BaseException as rollback:
@@ -642,6 +658,7 @@ def _migrate(
                 verify=verify,
                 clock=clock,
                 retry=previous_bytes,
+                before_daemon_start=before_daemon_start,
             )
         if pending:
             try:

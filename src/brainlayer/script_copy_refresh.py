@@ -10,6 +10,13 @@ import tempfile
 from .consolidation_plan import read_owned
 
 
+def script_payload(source):
+    raw = read_owned(source)
+    if re.search(rb"__[A-Z_]+__", raw):
+        raise ValueError(f"unrendered install placeholder in {source.name}")
+    return raw
+
+
 def script_sources(templates):
     # install.sh is shipped beside the payloads. Its literal lib destinations are
     # the mapping; variable display-name wrappers are generated, not script copies.
@@ -54,6 +61,8 @@ def _replace(lib, directory, name, raw, previous, mode):
 
             if identity(info) != identity(previous[0]) or old != previous[1]:
                 raise ValueError("destination changed during refresh")
+            # Accepted same-user identity-to-replace window: replace swaps the
+            # entry, never writes through a link. Installer/migration locks serialize us.
             os.replace(staging, name, dst_dir_fd=directory)
         os.fsync(directory)
     finally:
@@ -63,7 +72,7 @@ def _replace(lib, directory, name, raw, previous, mode):
             pass  # os.replace consumed the staging name.
 
 
-def refresh_script_copies(lib, templates):
+def refresh_script_copies(lib, templates, *, undo=None):
     """Caller holds installer/migration locks and validates lib's parent custody."""
     results = {}
     directory = os.open(lib, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -84,12 +93,14 @@ def refresh_script_copies(lib, templates):
                 print(f"refused {name}: {exc}", flush=True)
                 continue
             try:
-                raw = read_owned(source)
+                raw = script_payload(source)
                 old = hashlib.sha256(previous[1]).hexdigest()[:8]
                 new = hashlib.sha256(raw).hexdigest()[:8]
                 status = "same" if previous[1] == raw else "refreshed"
                 if status == "refreshed":
                     _replace(lib, directory, name, raw, previous, stat.S_IMODE(previous[0].st_mode))
+                    if undo is not None:
+                        undo.append((name, previous, _snapshot(directory, name)))
                 results[name] = {"status": status, "old": old, "new": new}
                 if status == "refreshed":
                     print(f"refreshed {name} {old} -> {new}", flush=True)
@@ -99,6 +110,26 @@ def refresh_script_copies(lib, templates):
         raw_receipt = json.dumps(results, indent=2).encode()
         if previous_receipt is None or previous_receipt[1] != raw_receipt:
             _replace(lib, directory, receipt, raw_receipt, previous_receipt, 0o600)
+            if undo is not None:
+                undo.append((receipt, previous_receipt, _snapshot(directory, receipt)))
     finally:
         os.close(directory)
     return results
+
+
+def restore_script_copies(lib, undo):
+    """Undo only entries still identical to this attempt's atomic publications."""
+    directory = os.open(lib, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for name, previous, published in reversed(undo):
+            if previous is None:
+                current = _snapshot(directory, name)
+                if current != published:
+                    raise ValueError("refresh receipt changed before rollback")
+                os.unlink(name, dir_fd=directory)
+                os.fsync(directory)
+            else:
+                _replace(lib, directory, name, previous[1], published, stat.S_IMODE(previous[0].st_mode))
+        undo.clear()
+    finally:
+        os.close(directory)

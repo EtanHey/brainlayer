@@ -30,12 +30,17 @@ exec their service command. API keys stay out of rendered LaunchAgent plists.
 
 Control defaults to `~/.local/share/brainlayer/supervisor/control.sock`; the environment override is resolved identically by supervisor and adapters. Read-only health never connects to control. Healing with unavailable or malformed control returns a critical `supervisor_control_unavailable` result, preserves badge/canary checks, and records failed heals. Mutations wait for the advertised component exit grace plus five seconds.
 The staged supervisor uses a 15-second shutdown cap; its future plist must allow at least 25 seconds.
-After a successful forward migration or keg upgrade, `install.sh consolidate`
+On every successful migrated result, including recovery and same-keg reruns, `install.sh consolidate`
 refreshes existing supervisor script copies in
 `~/.local/lib/brainlayer` from the package, preserving each copy's mode. It reports
 old/new SHA-256 prefixes for refreshed copies and custody refusals. Unchanged and
 missing copies are silent; all results are saved in `script-copy-refresh.json`
-in that directory. Rollback, failed transactions and replay paths never refresh.
+in that directory. Refresh errors are reported under the `script-copy-refresh`
+job alert without changing the migration's result, and the next consolidate retries.
+Before a daemon bootstrap, copies are refreshed under migration custody; failed
+transactions and restart fallbacks restore this attempt's changes. Explicit rollback
+never refreshes. The shared environment runner and calendar helpers retain their
+strict byte-identity and 0755 preflight checks. Unrendered payloads are refused.
 The refresh does not create absent scripts. Consolidation still creates its
 required environment, calendar and launcher helpers on first installation.
 Symlinks, hard links, non-regular files and files owned by another user are refused.

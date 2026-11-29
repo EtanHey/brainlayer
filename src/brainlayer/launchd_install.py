@@ -2,7 +2,6 @@
 
 import argparse
 import fcntl
-import json
 import os
 import stat
 import subprocess
@@ -13,7 +12,7 @@ from pathlib import Path
 
 from .consolidation_plan import read_owned, rendered_launchers
 from .migration_custody import migration_lock
-from .script_copy_refresh import refresh_script_copies, script_sources
+from .script_copy_refresh import refresh_script_copies, restore_script_copies, script_payload
 
 WRAPPER = b'#!/bin/sh\nset -eu\nrunner_dir=$(CDPATH= cd "$(dirname "$0")" && pwd)\nexec "$runner_dir/brainlayer-env-run.sh" "$@"\n'
 
@@ -62,7 +61,8 @@ def _install(*, home, templates, env_file, python, keg, domain, run=command):
     # Rendering validates the installed interpreter, plist identity and schedule.
     prepared = rendered_launchers(templates, home, python, env_file)
     helpers = {
-        name: read_owned(templates / name) for name in ("brainlayer-env-run.sh", "backup-daily.sh", "jsonl-backup.sh")
+        name: script_payload(templates / name)
+        for name in ("brainlayer-env-run.sh", "backup-daily.sh", "jsonl-backup.sh")
     }
     helpers.update({"BrainLayer Daemon": WRAPPER, "BrainLayer Maintenance": WRAPPER})
     for raw in helpers.values():
@@ -82,18 +82,14 @@ def _install(*, home, templates, env_file, python, keg, domain, run=command):
 
     with migration_lock(home):
         validate_lib()
-        receipt = home / ".local/share/brainlayer/supervisor/migration.json"
-        previous = json.loads(read_owned(receipt)) if os.path.lexists(receipt) else None
-        forward = previous is None or previous.get("phase") == "migrated" and previous.get("keg") != keg
-        packaged = script_sources(templates)
-        # Check custody now, but defer packaged byte changes until the forward
-        # transaction succeeds. Generated launchers retain strict identity.
+        # Calendar helpers and the shared runner keep their pre-existing strict
+        # byte identity and executable-mode contract, including on replay.
         missing = []
         for name, raw in helpers.items():
             path = lib / name
             if os.path.lexists(path):
                 existing = read_owned(path)
-                if name not in packaged and (existing != raw or stat.S_IMODE(path.stat().st_mode) != 0o755):
+                if existing != raw or stat.S_IMODE(path.stat().st_mode) != 0o755:
                     raise RuntimeError(f"helper differs; explicit operator reconciliation required: {path}")
             else:
                 missing.append((path, raw))
@@ -110,12 +106,69 @@ def _install(*, home, templates, env_file, python, keg, domain, run=command):
                 os.unlink(staging)
         (home / "Library/LaunchAgents").mkdir(parents=True, exist_ok=True)
         (home / "Library/Logs/brainlayer").mkdir(parents=True, exist_ok=True)
-    outcome = migrate(home=home, templates=templates, env_file=env_file, python=python, keg=keg, domain=domain, run=run)
     script_copies = {}
-    if forward and outcome["phase"] == "migrated" and not outcome.get("restart_fallback"):
-        with migration_lock(home):
+    undo = []
+    attempted = False
+
+    def refresh():
+        nonlocal script_copies, attempted
+        attempted = True
+        try:
             validate_lib()
-            script_copies = refresh_script_copies(lib, templates)
+            script_copies = refresh_script_copies(lib, templates, undo=undo)
+        except Exception as exc:
+            script_copies = {"_error": {"status": "failed", "reason": str(exc)}}
+            print(f"failed script-copy refresh: {exc}; receipt: {lib / 'script-copy-refresh.json'}", flush=True)
+
+    def before_daemon_start(forward):
+        # migrate already owns migration_lock. Undo before bootstrapping an old
+        # daemon on recovery/fallback; no refreshed payload belongs to that keg.
+        if forward:
+            if not attempted:
+                refresh()
+        elif undo:
+            restore_script_copies(lib, undo)
+
+    try:
+        outcome = migrate(
+            home=home,
+            templates=templates,
+            env_file=env_file,
+            python=python,
+            keg=keg,
+            domain=domain,
+            run=run,
+            before_daemon_start=before_daemon_start,
+        )
+    except BaseException:
+        if undo:
+            with migration_lock(home):
+                restore_script_copies(lib, undo)
+        raise
+    if outcome["phase"] == "migrated" and not outcome.get("restart_fallback"):
+        if not attempted:
+            try:
+                with migration_lock(home):
+                    refresh()
+            except Exception as exc:
+                script_copies = {"_error": {"status": "failed", "reason": str(exc)}}
+                print(f"failed script-copy refresh: {exc}; receipt: {lib / 'script-copy-refresh.json'}", flush=True)
+        from . import job_alerts
+
+        failures = {name: row for name, row in script_copies.items() if row["status"] in {"refused", "failed"}}
+        try:
+            job_alerts.report(
+                "script-copy-refresh",
+                str(failures) if failures else None,
+                path=home / ".local/share/brainlayer/job-alerts.json",
+            )
+        except Exception as exc:
+            print(f"failed script-copy refresh alert: {exc}; receipt: {lib / 'script-copy-refresh.json'}", flush=True)
+    else:
+        if undo:
+            with migration_lock(home):
+                restore_script_copies(lib, undo)
+        script_copies = {}
     return {**outcome, "script_copies": script_copies}
 
 
