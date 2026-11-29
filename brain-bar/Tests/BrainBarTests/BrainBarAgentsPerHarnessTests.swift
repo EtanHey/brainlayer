@@ -231,3 +231,49 @@ import XCTest
         }
     }
 }
+
+/// The owner's call (29 Nov): a running Antigravity shows its real logo colours, Google's yellow, red, green and blue
+/// across the arch, not one flat tint. Idle, unmeasured and faulted icons keep their single colour.
+@MainActor final class BrainBarAntigravityRealColoursTests: XCTestCase {
+    /// Pixels inside the Antigravity icon, bucketed by hue family.
+    private func hueFamilies(running: Int?, appearance: NSAppearance.Name) throws -> Set<String> {
+        let inputs = BrainBarAgentsPerHarnessRenderTests.inputs(.calm, [.claude: 0, .codex: 0, .cursor: 0, .gemini: running])
+        let store = NDStore(fixture: inputs, page: .overview)
+        let chart = NDPipelineChart(state: store.r1.pipeline, memories: nil, items: store.r1.stationItems, interactive: false)
+        let rep = try NDRenderHarness.host(chart, size: NDPipelineLayout.size, appearance: appearance)
+        let scale = CGFloat(rep.pixelsWide) / NDPipelineLayout.size.width
+        let c = NDPipelineLayout.iconCentre(.gemini), half = NDPipelineLayout.iconSize / 2
+        var families: Set<String> = []
+        var y = c.y - half
+        while y < c.y + half {
+            var x = c.x - half
+            while x < c.x + half {
+                if let color = rep.colorAt(x: Int(x * scale), y: Int(y * scale))?.usingColorSpace(.sRGB),
+                   color.saturationComponent > 0.45, color.brightnessComponent > 0.45 {
+                    let h = color.hueComponent * 360
+                    switch h {
+                    case 30..<70: families.insert("yellow")
+                    case 90..<170: families.insert("green")
+                    case 200..<250: families.insert("blue")
+                    case 340..., ..<20: families.insert("red")
+                    default: break
+                    }
+                }
+                x += 0.5
+            }
+            y += 0.5
+        }
+        return families
+    }
+
+    func testARunningAntigravityShowsItsRealColours() throws {
+        for appearance in [NSAppearance.Name.darkAqua, .aqua] {
+            let seen = try hueFamilies(running: 1, appearance: appearance)
+            XCTAssertEqual(seen, ["yellow", "red", "green", "blue"], "Antigravity's arch in \(appearance.rawValue)")
+        }
+    }
+
+    func testAnIdleAntigravityStaysOneNeutralColour() throws {
+        XCTAssertTrue(try hueFamilies(running: 0, appearance: .darkAqua).isEmpty, "idle stays neutral grey")
+    }
+}

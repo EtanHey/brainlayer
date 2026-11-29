@@ -377,6 +377,27 @@ struct NDPipelineChart: View {
         }
     }
 
+    /// The owner's call (29 Nov): a running Antigravity wears its real logo, not a flat tint. The logo
+    /// (T3 Code harnesses/antigravity.svg) is blurred Google-colour lobes inside the arch: blue across the lower half,
+    /// green down the left leg, red down the right, yellow-orange at the peak. Drawn here as a blue base under three
+    /// soft radial lobes at those places (24-unit viewBox coordinates), clipped to the arch. Idle, unmeasured and
+    /// faulted states keep their single colour.
+    static func drawAntigravityColours(_ ctx: GraphicsContext, shape: Path, in rect: CGRect) {
+        let unit = rect.width / 24
+        func at(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: rect.minX + x * unit, y: rect.minY + y * unit) }
+        func hex(_ v: UInt32) -> Color {
+            Color(.sRGB, red: Double((v >> 16) & 255) / 255, green: Double((v >> 8) & 255) / 255, blue: Double(v & 255) / 255)
+        }
+        var c = ctx
+        c.clip(to: shape)
+        c.fill(Path(rect), with: .linearGradient(Gradient(colors: [hex(0x5A9BFF), hex(0x3186FF)]),
+                                                  startPoint: at(12, 8), endPoint: at(12, 23)))
+        for (colour, x, y, r) in [(hex(0x00B95C), 3.5, 11.0, 8.5), (hex(0xFC413D), 20.5, 9.0, 8.5), (hex(0xFBBC04), 11.0, 1.5, 7.5)] {
+            c.fill(Path(rect), with: .radialGradient(Gradient(colors: [colour, colour.opacity(0)]),
+                                                      center: at(x, y), startRadius: 0, endRadius: r * unit))
+        }
+    }
+
     /// w307: the count drawn beside an icon: only for a measured harness with running agents.
     static func agentCount(_ family: AgentFamily, state: NDPipelineState) -> Int? {
         guard let n = state.agentsRunning[family], n > 0 else { return nil }
@@ -418,7 +439,12 @@ struct NDPipelineChart: View {
             let color = agentIconColor(family, state: state)
             let icon = NDProvider.icon(family)
             let rect = CGRect(x: c.x - L.iconSize / 2, y: c.y - L.iconSize / 2, width: L.iconSize, height: L.iconSize)
-            ctx.fill(NDSVGPath.path(icon.path, viewBox: icon.viewBox, in: rect), with: .color(color), style: FillStyle(eoFill: icon.evenOdd))
+            let shape = NDSVGPath.path(icon.path, viewBox: icon.viewBox, in: rect)
+            if family == .gemini, agentTone(family, state: state) == .harness {
+                drawAntigravityColours(ctx, shape: shape, in: rect)
+            } else {
+                ctx.fill(shape, with: .color(color), style: FillStyle(eoFill: icon.evenOdd))
+            }
             if let count = agentCount(family, state: state) { drawCount(ctx, count, family: family, faulted: sev != nil) }
             if let sev {
                 let ring = sev == .red ? ND.red : ND.orange
