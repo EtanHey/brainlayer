@@ -40,6 +40,12 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.16] - 2026-11-29
+
+### BrainBar no longer idles at a full CPU core: the menu-bar icon stops redrawing itself when its appearance has not changed
+
+- fix(brainbar): stop idle CPU caused by status icon redraw feedback (#1909)
+
 ## [1.6.15] - 2026-11-29
 
 ### BrainBar's Activity chart draws equal counts at equal heights, with a labelled scale for each half; the running-agents count holds up under large tool output, other users' processes and odd files; Codex's running count is blue and a running Antigravity shows its real logo colours; and the watchdog's update-custody check now actually reaches the running watchdog
