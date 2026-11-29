@@ -398,3 +398,27 @@ def test_real_migration_reentry_refreshes(inputs, monkeypatch, reentry):
     assert result["keg"] == inputs["keg"]
     assert copy.read_bytes() == (inputs["templates"] / copy.name).read_bytes()
     assert result["script_copies"][copy.name]["status"] == "refreshed"
+
+
+def test_receipt_read_access_time_does_not_refuse_rollback(inputs, monkeypatch):
+    from brainlayer import script_copy_refresh
+
+    lib = inputs["home"] / ".local/lib/brainlayer"
+    lib.mkdir(parents=True)
+    original = script_copy_refresh._snapshot
+    accessed = False
+
+    def snapshot(directory, name):
+        info, raw = original(directory, name)
+        if name == "script-copy-refresh.json":
+            values = list(info)
+            values[7] += 10 if accessed else 0  # Reading may change atime, not identity or content.
+            info = os.stat_result(values)
+        return info, raw
+
+    monkeypatch.setattr(script_copy_refresh, "_snapshot", snapshot)
+    undo = []
+    script_copy_refresh.refresh_script_copies(lib, inputs["templates"], undo=undo)
+    accessed = True
+    script_copy_refresh.restore_script_copies(lib, undo)
+    assert not (lib / "script-copy-refresh.json").exists()

@@ -43,6 +43,20 @@ def _snapshot(directory, name):
         return info, stream.read()
 
 
+def _identity(info):
+    # A read can advance atime; it does not change the entry's publication identity.
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_uid,
+        info.st_nlink,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
 def _replace(lib, directory, name, raw, previous, mode):
     fd, staging = tempfile.mkstemp(prefix=".refresh-", dir=lib)
     try:
@@ -56,10 +70,7 @@ def _replace(lib, directory, name, raw, previous, mode):
         else:
             info, old = _snapshot(directory, name)
 
-            def identity(s):
-                return (s.st_dev, s.st_ino, s.st_mode, s.st_uid, s.st_nlink, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
-
-            if identity(info) != identity(previous[0]) or old != previous[1]:
+            if _identity(info) != _identity(previous[0]) or old != previous[1]:
                 raise ValueError("destination changed during refresh")
             # Accepted same-user identity-to-replace window: replace swaps the
             # entry, never writes through a link. Installer/migration locks serialize us.
@@ -124,7 +135,7 @@ def restore_script_copies(lib, undo):
         for name, previous, published in reversed(undo):
             if previous is None:
                 current = _snapshot(directory, name)
-                if current != published:
+                if _identity(current[0]) != _identity(published[0]) or current[1] != published[1]:
                     raise ValueError("refresh receipt changed before rollback")
                 os.unlink(name, dir_fd=directory)
                 os.fsync(directory)
