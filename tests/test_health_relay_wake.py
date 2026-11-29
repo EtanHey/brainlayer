@@ -61,7 +61,13 @@ def recent_kernel_wake(relay, monkeypatch):
 @pytest.mark.parametrize("source,issue", [("watcher", "watcher-stale"), ("badge", "health-stale")])
 @pytest.mark.parametrize(
     "wake_age,stamp_age,stale",
-    [(1, 43 * 60, False), (2 * 60 * 60, 20 * 60 + 1, True), (25 * 60, 60 * 60, True), (None, 43 * 60, True)],
+    [
+        (1, 43 * 60, False),
+        (2 * 60 * 60, 20 * 60 + 1, True),
+        (25 * 60, 60 * 60, True),
+        (None, 43 * 60, True),
+        (-200, 43 * 60, True),  # A future wake after a backward clock step gives no grace.
+    ],
 )
 def test_awake_freshness_across_two_readings(relay, env, monkeypatch, source, issue, wake_age, stamp_age, stale):
     start = 1_800_000_000.0
@@ -158,36 +164,6 @@ def test_reader_without_ctypes_still_reads_sources(relay, env, monkeypatch):
     snap = relay._read_sources({"watcher": str(path)}, relay.MAX_SOURCE_BYTES)
     assert snap["woke"] is None
     assert snap["sources"]["watcher"] == {"s": "ok", "text": path.read_text()}
-
-
-@pytest.mark.parametrize("source,issue,max_age", [("watcher", "watcher-stale", 600), ("badge", "health-stale", 1200)])
-def test_backward_clock_step_bounds_freshness_age_at_zero(relay, env, source, issue, max_age):
-    now = 1_800_000_000.0
-    stamp = datetime.fromtimestamp(now - 3600, timezone.utc).isoformat()
-    doc = (
-        {"updated_at": stamp}
-        if source == "watcher"
-        else {
-            "schema_version": 1,
-            "generated_at": stamp,
-            "alerts": {"state": "measured", "active": [], "suppressed": []},
-        }
-    )
-    snap = {"now": now, "woke": now + 200, "sources": {name: {"s": "absent"} for name in relay.SOURCES}}
-    snap["sources"][source] = {"s": "ok", "text": json.dumps(doc)}
-    ages = []
-
-    class AgeLimit:
-        def __ge__(self, age):
-            ages.append(age)
-            return age <= max_age
-
-    cfg = relay.load_config(env["config"])
-    cfg["watcher_max_age_seconds"] = cfg["badge_max_age_seconds"] = AgeLimit()
-    issues, _, _ = relay.evaluate(snap, cfg, [], True)
-    assert issue not in issues
-    # A valid nonnegative limit calls either value fresh; also pin the bounded age itself.
-    assert ages == [0.0]
 
 
 def test_darkwake_sequence_never_confirms_staleness(relay, env, monkeypatch):

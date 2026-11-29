@@ -343,7 +343,7 @@ def evaluate(snap: dict, cfg: dict, seen: list, in_grace: bool):
         if when > now + CLOCK_SKEW_SECONDS:
             raise ValueError("future timestamp")
         woke = snap.get("woke")
-        return now - max(when, min(woke, now) if woke is not None else when) <= max_age
+        return now - max(when, woke if woke is not None and woke <= now else when) <= max_age
 
     def absent(name: str, label: str) -> None:
         if not (in_grace or off(label)):
