@@ -31,6 +31,17 @@ def relay(monkeypatch):
         return issues
 
     monkeypatch.setattr(module, "_confirmed", confirmed)
+    snapshot = module._snapshot
+
+    def without_wake(*args):
+        snap = snapshot(*args)
+        if snap is not None:
+            snap["woke"] = None
+        return snap
+
+    # Classification cases choose wall-clock freshness independently of this Mac's last wake.
+    # Dedicated wake cases cover both real kern.waketime and synthetic wake timelines.
+    monkeypatch.setattr(module, "_snapshot", without_wake)
     return module
 
 
