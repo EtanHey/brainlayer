@@ -184,6 +184,17 @@ import XCTest
         return (max(x, y) + 0.05) / (min(x, y) + 0.05)
     }
 
+    /// The owner's call (29 Nov): Codex is blue, not OpenAI green. Its hue sits in the blue band in both appearances,
+    /// at least 10° from the focus/accent blue, so a running Codex count never reads as a control.
+    func testCodexIsBlue() {
+        for appearance in [NSAppearance.Name.darkAqua, .aqua] {
+            NSAppearance(named: appearance)!.performAsCurrentDrawingAppearance {
+                let hue = NDColor.harness(.codex).usingColorSpace(.sRGB)!.hueComponent * 360
+                XCTAssertTrue((225...255).contains(hue), "Codex hue \(hue)° in \(appearance.rawValue) is not blue")
+            }
+        }
+    }
+
     func testHarnessColoursHoldTheirContrast() {
         for appearance in [NSAppearance.Name.darkAqua, .aqua] {
             var seen: Set<String> = []
