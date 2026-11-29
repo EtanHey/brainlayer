@@ -48,6 +48,7 @@
 - fix(brainbar): bound and verify running-agent samples (#1904)
 - BrainBar: Codex is blue, and a running Antigravity wears its real logo colours (#1905)
 - fix(install): consolidate refreshes the supervisor-run script copies (the #1891 deploy gap) (#1906)
+- fix(relay): a sleeping Mac's watcher is not stale (#1907)
 
 ## [1.6.14] - 2026-11-28
 
