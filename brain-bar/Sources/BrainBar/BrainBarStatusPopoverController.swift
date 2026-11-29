@@ -56,6 +56,11 @@ final class BrainBarStatusPopoverController: NSObject, NSMenuDelegate {
     private var diagnosticsOpener: (() -> Void)?
     private var newDesignCancellables: Set<AnyCancellable> = []
     private var hasNewDesignStore = false
+    private struct NewIconRenderState: Equatable {
+        let state: NDIcon.State
+        let appearance: NSAppearance.Name?
+    }
+    private var lastNewIconRenderState: NewIconRenderState?
     private lazy var newDesignStore: NDStore = {
         hasNewDesignStore = true
         let store = dashboardPanelController?.newDesignStore ?? NDStore.shared(for: runtime, workspace: workspace)
@@ -99,10 +104,20 @@ final class BrainBarStatusPopoverController: NSObject, NSMenuDelegate {
         guard !isMenuTracking, let button = statusItemForTesting.button else { return }
         let model = newDesignStore.model
         let r1 = newDesignStore.r1
-        button.image = NDIcon.image(for: model, r1, appearance: button.effectiveAppearance)
-        button.alphaValue = 1  // R1.2: the dimmed, badged and dotted states are drawn in the image itself
-        button.setAccessibilityLabel("BrainBar — " + r1.headline)
-        button.toolTip = r1.headline
+        let appearance = button.effectiveAppearance
+        let rendered = NewIconRenderState(state: NDIcon.state(model, r1),
+                                         appearance: appearance.bestMatch(from: Self.iconAppearances))
+        // AppKit can notify effectiveAppearance again when setImage invalidates layout.
+        // Replacing an identical icon here feeds that notification back indefinitely.
+        if rendered != lastNewIconRenderState || button.image == nil {
+            lastNewIconRenderState = rendered
+            button.image = NDIcon.image(for: model, r1, appearance: appearance)
+        }
+        if button.alphaValue != 1 { button.alphaValue = 1 }
+        let label = "BrainBar — " + r1.headline
+        if button.image?.accessibilityDescription != label { button.image?.accessibilityDescription = label }
+        if button.accessibilityLabel() != label { button.setAccessibilityLabel(label) }
+        if button.toolTip != r1.headline { button.toolTip = r1.headline }
     }
 
 #endif
