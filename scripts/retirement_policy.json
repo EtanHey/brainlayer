@@ -160,6 +160,16 @@
         "target": "import ssl"
       }
     },
+    "08e7607b73202951dee19442b280b93aaac8a44d7a8d2880d751fb47569e3572": {
+      "non_cloud_purpose": "Health relay sizes the local macOS kern.waketime timeval buffer with ctypes.sizeof; no network, model or sender.",
+      "site": {
+        "call_sha256": "2e76babdc4deb7760b91a4c5e28a71d1c455738d5ed9283fb8d6a3b69b8b0dba",
+        "kind": "transport_call",
+        "owner": "<module>._read_sources",
+        "path": "scripts/health_relay/health_relay.py",
+        "target": "ctypes.sizeof"
+      }
+    },
     "0aa9c0a1ef873504b2828ebecd0b9949f33eeca1399c78bdfb5804eae68de048": {
       "non_cloud_purpose": "Resolve a stable local macOS LocalHostName via pinned /usr/sbin/scutil, with portable CI fallback; no network or model endpoint.",
       "site": {
@@ -1656,6 +1666,16 @@
         "target": "import subprocess"
       }
     },
+    "3db4b980af152e35cc74df1f0f9d8046ffa4676fd204831bc5a8bd0f5e03b630": {
+      "non_cloud_purpose": "Health relay declares the local macOS kern.waketime timeval microseconds field with ctypes.c_int; no network, model or sender.",
+      "site": {
+        "call_sha256": "d693cc601e1c8cea5d852e5a74ef971b84626342f528b60bc7484c130f5132fc",
+        "kind": "callable_reference",
+        "owner": "<module>._read_sources.Timeval",
+        "path": "scripts/health_relay/health_relay.py",
+        "target": "ctypes.c_int"
+      }
+    },
     "3e093841fd15a11ce9817bab5ea795efbf8ec22041a47fd5b35f40f9b4002835": {
       "non_cloud_purpose": "Inspect only macOS generic-password item metadata for the existing agy OS-keyring service gemini/account antigravity. security is invoked without -w; no credential value, unlock, auth flow or cloud request.",
       "site": {
@@ -2314,6 +2334,16 @@
         "owner": "<module>._default_command_runner",
         "path": "src/brainlayer/health_check.py",
         "target": "subprocess.CompletedProcess"
+      }
+    },
+    "5605789bf05ab6d1253bb3bcb7fb6b3f06764861ba9ae713eff62dfab6f066de": {
+      "non_cloud_purpose": "Health relay passes the local stack timeval or its buffer size by reference to sysctlbyname for kern.waketime; no network, model or sender.",
+      "site": {
+        "call_sha256": "cdbcf403131a1aeebe22fdab99de61ec86e927cdb74acd398bc35d8babf5eeab",
+        "kind": "transport_call",
+        "owner": "<module>._read_sources",
+        "path": "scripts/health_relay/health_relay.py",
+        "target": "ctypes.byref"
       }
     },
     "5630892589a1470c03d492afad92f5386c3b60e4b48496eaa700dcd6808be4bb": {
@@ -3986,6 +4016,16 @@
         "target": "subprocess.TimeoutExpired"
       }
     },
+    "9182ef9018b6185752a69f20e3b1039fd50686107db308a7ed0856c7b6c93184": {
+      "non_cloud_purpose": "Health relay imports stdlib ctypes solely to read local macOS kern.waketime through sysctlbyname; no network, model or sender.",
+      "site": {
+        "call_sha256": "669c8db7bfb9b4e64a7aa5f9239cbd229a5c460f228936e83d225f5ab2176b82",
+        "kind": "import_binding",
+        "owner": "<module>._read_sources",
+        "path": "scripts/health_relay/health_relay.py",
+        "target": "import ctypes"
+      }
+    },
     "927a85f3b3d2368b5579918e4e1d51caa3da82ceedb1f3d40c5f73423e0cba5e": {
       "non_cloud_purpose": "Catch local sysctl probe failures and defer backup admission; exception type metadata only, no model sender.",
       "site": {
@@ -4144,6 +4184,16 @@
         "owner": "<module>._detect_git_sha",
         "path": "src/brainlayer/timestamp_iso.py",
         "target": "subprocess.CalledProcessError"
+      }
+    },
+    "9761901f524a5efcae5e5f2e52ba6d1218a1973dd78772ed72bf47d0175ec11f": {
+      "non_cloud_purpose": "Health relay declares the local macOS kern.waketime timeval seconds field with ctypes.c_long; no network, model or sender.",
+      "site": {
+        "call_sha256": "2fe4ac2205b03d05a1d562b72766ba1e4da43c65858439b2600bbe39ed63deee",
+        "kind": "callable_reference",
+        "owner": "<module>._read_sources.Timeval",
+        "path": "scripts/health_relay/health_relay.py",
+        "target": "ctypes.c_long"
       }
     },
     "9772a05e5860760c38504fd0291620c4fa99775dbb96fd1344694b46d9b3f388": {
@@ -5942,6 +5992,16 @@
         "target": "subprocess.run"
       }
     },
+    "d2580e6629000a4ec997b9b4bb140c4f25c4c828015080d040b566b32ee087dd": {
+      "non_cloud_purpose": "Health relay resolves local sysctlbyname from CDLL(None) to read macOS kern.waketime into a stack timeval; no library path, network, model or sender.",
+      "site": {
+        "call_sha256": "fd2e5768445f456ee386121be506cc6f812ec53016700424fc3cbf65351ee7d7",
+        "kind": "dynamic_code_or_import",
+        "owner": "<module>._read_sources",
+        "path": "scripts/health_relay/health_relay.py",
+        "target": "ctypes.CDLL"
+      }
+    },
     "d259921d97f37cf003492e91801fcdab2cf0d5c7f22e09cdf40e5c2c20b33491": {
       "non_cloud_purpose": "Explicit operator-selected local SQLite database for reversible historical T3 thinking reclassification: read-only census by default, existing-file read/write only for --apply or --undo; canonical database requires lead-only --live. No network or cloud/model sender.",
       "site": {
@@ -6000,6 +6060,16 @@
         "owner": "<module>.run",
         "path": "scripts/release_worktree.py",
         "target": "subprocess.Popen"
+      }
+    },
+    "d6435888e3240d48fa85b616a5363d7110e9017efa160b3bcffb4143ab5a9413": {
+      "non_cloud_purpose": "Health relay passes the local stack timeval or its buffer size by reference to sysctlbyname for kern.waketime; no network, model or sender.",
+      "site": {
+        "call_sha256": "13418ddafde927a24428049561c20ff0d455d5b2776aacb1a31ecdbf740e8464",
+        "kind": "transport_call",
+        "owner": "<module>._read_sources",
+        "path": "scripts/health_relay/health_relay.py",
+        "target": "ctypes.byref"
       }
     },
     "d6ec4c00a9d215c79c42f4e061cbf680e7a2ee7b0505b4cc72d2aec689e35886": {
@@ -6222,6 +6292,16 @@
         "target": "ssl.SSLEOFError"
       }
     },
+    "e0968b43d42fe7f9a9958c30d3d9c7282e47f3a289849596b7f732bcd3b01266": {
+      "non_cloud_purpose": "Health relay stores the local kern.waketime timeval buffer size in ctypes.c_size_t for sysctlbyname; no network, model or sender.",
+      "site": {
+        "call_sha256": "b497602ccfc8587f2af5f47440b0691deb31b45b2098de4aabd9468dd5f83197",
+        "kind": "transport_call",
+        "owner": "<module>._read_sources",
+        "path": "scripts/health_relay/health_relay.py",
+        "target": "ctypes.c_size_t"
+      }
+    },
     "e0b7367bb1d7de93817cc9b74c38f1bcd2860fcad7532fdea300a0c64e1fddb4": {
       "non_cloud_purpose": "Existing Google Drive resumable backup upload session or transport error metadata; not a model API. Site: src/brainlayer/backup_daily.py <module>.upload_file_to_drive_raw requests.Session().",
       "site": {
@@ -6390,6 +6470,16 @@
         "owner": "<module>",
         "path": "src/brainlayer/scoping.py",
         "target": "import subprocess"
+      }
+    },
+    "e6d0481575995655cd1571d0f9aefe8bbdbe42eae0060d51599f47dc7e8112bd": {
+      "non_cloud_purpose": "Health relay declares a ctypes.Structure matching the local macOS kern.waketime timeval; no network, model or sender.",
+      "site": {
+        "call_sha256": "7b4269664b0158d828627e79dcab158abdfb41a3ce43714343ac2d26cf80c764",
+        "kind": "callable_reference",
+        "owner": "<module>._read_sources.Timeval",
+        "path": "scripts/health_relay/health_relay.py",
+        "target": "ctypes.Structure"
       }
     },
     "e78c21d92b37be23eba1a89c3a97b1a18771a3b6d1b0c48bc37ded6d11bb27a4": {
