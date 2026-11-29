@@ -27,8 +27,15 @@ neither confirm nor clear source faults. A confirmed episode stays open through 
 closes after three healthy measured readings, so one crash loop does not send duplicate alerts.
 A relay gap over 900 seconds (three intervals),
 or a backward clock jump, resets confirmation and unreachable counts before reading again.
-Readings spaced over 900 seconds never confirm. The M4 must stay awake for a full scheduled
-interval (normally at most 300 seconds) after its first reading to confirm a persistent fault.
+Readings spaced over 900 seconds never confirm. Watcher and measured-badge freshness use each
+reading host's `kern.waketime`: `now - max(source_timestamp, woke) <= max_age`. Each wake gives
+the watcher 600 seconds and the badge 1200 seconds (the configurable defaults) to report again.
+Staleness therefore requires a full `max_age` since the last wake, then two faulty readings at
+most 900 seconds apart; no minimum interval between readings is enforced. Non-macOS hosts,
+failed wake reads and a zero wake time retain wall-clock freshness. `pending_first_run` deadlines
+and job alerts are unchanged. Remote wake values must be null or finite floats no later than
+the host's `now + 300` seconds; invalid snapshots count as unreachable. The last successful
+reading's `woke` is recorded per host in `state.json` for inspection.
 M1 faults are not reported while the M4 repeatedly sleeps and wakes with gaps over 900 seconds.
 Existing confirmed episodes retain their delivery identity; warnings defer new escalation.
 A future timestamp counts as corrupt. `host-unreachable` opens after `unreachable_after` (3)
@@ -287,6 +294,9 @@ delete state to force a rollback.
    `BRAINLAYER_JOB_ALERT_PATH` or `BRAINLAYER_BADGE_STATE_PATH` are set in that host's effective
    service environment, copy them into `sources`.
 3. Dry run against a disposable inbox file. Then read `status.json` and the disposable inbox.
+   For every relay update, pin the merged script bytes again (step 1), run the dry run, and verify
+   `sha256(installed) == sha256(git show <merge-sha>:scripts/health_relay/health_relay.py)`.
+   A merged relay change is not live until those bytes are pinned and `status.json` `ts` advances.
 4. Render the template: replace `__PYTHON__` with `/usr/bin/python3`, `__SCRIPT__`, `__CONFIG__`
    and `__LOG_DIR__`. Lint it with `plutil -lint`, then `launchctl bootstrap gui/$(id -u)` it.
    Prove that `status.json` `ts` advances on schedule, and that SSH works from launchd's

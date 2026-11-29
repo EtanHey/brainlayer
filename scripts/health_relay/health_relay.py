@@ -80,9 +80,28 @@ class RelayError(Exception):
 
 
 def _read_sources(paths, max_bytes):
+    import ctypes
     import os
     import stat
+    import sys
     import time
+
+    woke = None
+    if sys.platform == "darwin":
+        try:
+
+            class Timeval(ctypes.Structure):
+                _fields_ = [("tv_sec", ctypes.c_long), ("tv_usec", ctypes.c_int)]
+
+            value = Timeval()
+            size = ctypes.c_size_t(ctypes.sizeof(value))
+            libc = ctypes.CDLL(None, use_errno=True)
+            if libc.sysctlbyname(b"kern.waketime", ctypes.byref(value), ctypes.byref(size), None, 0) == 0:
+                stamp = value.tv_sec + value.tv_usec / 1_000_000
+                if size.value == ctypes.sizeof(value) and stamp > 0:
+                    woke = float(stamp)
+        except Exception:
+            woke = None
 
     out = {}
     for name, path in paths.items():
@@ -105,7 +124,7 @@ def _read_sources(paths, max_bytes):
             out[name] = {"s": "corrupt"}
         except OSError:
             out[name] = {"s": "unreadable"}
-    return {"now": time.time(), "sources": out}
+    return {"now": time.time(), "woke": woke, "sources": out}
 
 
 def _abs(value) -> str:
@@ -251,7 +270,11 @@ def _snapshot(host: dict, cfg: dict):
         argv = [host["ssh_bin"], "-T", *options, "--", host["ssh_alias"], *remote_argv]
         snap = json.loads(_ssh_output(argv, program.encode(), cfg["ssh_timeout_seconds"]))
         sources = snap["sources"]
-        valid = isinstance(snap["now"], float) and set(sources) == set(SOURCES)
+        valid = isinstance(snap["now"], float) and math.isfinite(snap["now"]) and set(sources) == set(SOURCES)
+        woke = snap["woke"]
+        valid = valid and (
+            woke is None or (type(woke) is float and math.isfinite(woke) and woke <= snap["now"] + CLOCK_SKEW_SECONDS)
+        )
         valid = valid and all(
             r.get("s") in READ_STATES and (r["s"] != "ok" or isinstance(r.get("text"), str)) for r in sources.values()
         )
@@ -319,7 +342,8 @@ def evaluate(snap: dict, cfg: dict, seen: list, in_grace: bool):
         when = _when(stamp)
         if when > now + CLOCK_SKEW_SECONDS:
             raise ValueError("future timestamp")
-        return now - when <= max_age
+        woke = snap.get("woke")
+        return now - max(when, woke if woke is not None else when) <= max_age
 
     def absent(name: str, label: str) -> None:
         if not (in_grace or off(label)):
@@ -434,6 +458,7 @@ def _observe(host: dict, cfg: dict, hstate: dict, clock: float, epoch: str) -> l
     reached = snap is not None
     if reached:
         hstate["unreach"] = 0
+        hstate["woke"] = snap.get("woke")
         # A future first_seen (a clock that ran ahead) grants no grace rather than endless grace.
         in_grace = 0 <= clock - hstate["first_seen"] < cfg["first_run_grace_seconds"]
         issues, measured, held = evaluate(snap, cfg, hstate.setdefault("seen", []), in_grace)
