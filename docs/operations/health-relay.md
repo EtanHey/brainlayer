@@ -28,7 +28,8 @@ closes after three healthy measured readings, so one crash loop does not send du
 A relay gap over 900 seconds (three intervals),
 or a backward clock jump, resets confirmation and unreachable counts before reading again.
 Readings spaced over 900 seconds never confirm. Watcher and measured-badge freshness use each
-reading host's `kern.waketime`: `now - max(source_timestamp, min(woke, now)) <= max_age`. Each wake gives
+reading host's `kern.waketime`: `now - max(source_timestamp, woke) <= max_age`, where a `woke` later than
+`now` (a backward clock step) is ignored and the source timestamp alone decides. Each wake gives
 the watcher 600 seconds and the badge 1200 seconds (the configurable defaults) to report again.
 Staleness therefore requires a full `max_age` since the last wake, then two faulty readings at
 most 900 seconds apart; no minimum interval between readings is enforced.
