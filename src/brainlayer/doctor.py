@@ -678,6 +678,7 @@ def _check_deploy_drift(
     provenance_dir: Path,
     command_runner: CommandRunner,
 ) -> None:
+    _check_script_copy_drift(result, home=Path.home(), templates=Path(__file__).parent / "launchd")
     for label in labels:
         try:
             loaded = is_launchd_label_loaded(label, command_runner=command_runner)
@@ -707,6 +708,37 @@ def _check_deploy_drift(
                 context,
             )
         )
+
+
+def _check_script_copy_drift(result: DoctorResult, *, home: Path, templates: Path) -> None:
+    from .consolidation_plan import read_owned
+    from .script_copy_refresh import script_sources
+
+    if not (templates / "install.sh").is_file():
+        return  # Source checkout; there is no installed keg payload to compare.
+    try:
+        sources = script_sources(templates)
+    except (OSError, ValueError) as exc:
+        result.issues.append(DoctorIssue("script_copy_check_failed", "warning", str(exc), {}))
+        return
+    for name, source in sources.items():
+        try:
+            destination = home / ".local/lib/brainlayer" / name
+            if not os.path.lexists(destination):
+                continue
+            if destination.resolve() != destination.absolute():
+                raise ValueError(f"linked supervisor-run copy refused: {name}")
+            if read_owned(destination) != read_owned(source):
+                result.issues.append(
+                    DoctorIssue(
+                        "script_copy_drift",
+                        "warning",
+                        f"supervisor-run copy differs from the keg: {name}",
+                        {"name": name},
+                    )
+                )
+        except (OSError, ValueError) as exc:
+            result.issues.append(DoctorIssue("script_copy_check_failed", "warning", str(exc), {"name": name}))
 
 
 def _check_brainbar_version_consistency(

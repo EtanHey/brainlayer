@@ -2,6 +2,7 @@
 
 import argparse
 import fcntl
+import json
 import os
 import stat
 import subprocess
@@ -12,6 +13,7 @@ from pathlib import Path
 
 from .consolidation_plan import read_owned, rendered_launchers
 from .migration_custody import migration_lock
+from .script_copy_refresh import refresh_script_copies, script_sources
 
 WRAPPER = b'#!/bin/sh\nset -eu\nrunner_dir=$(CDPATH= cd "$(dirname "$0")" && pwd)\nexec "$runner_dir/brainlayer-env-run.sh" "$@"\n'
 
@@ -69,19 +71,29 @@ def _install(*, home, templates, env_file, python, keg, domain, run=command):
         for raw in prepared.values():
             subprocess.run(["/usr/bin/plutil", "-lint", "--", "-"], input=raw, capture_output=True, check=True)
     lib = home / ".local/lib/brainlayer"
-    with migration_lock(home):
+
+    def validate_lib():
         if lib.resolve() != lib.absolute():
             raise ValueError("helper directory must not traverse symlinks")
         lib.mkdir(mode=0o700, parents=True, exist_ok=True)
         info = lib.stat()
         if info.st_uid != os.getuid() or info.st_mode & 0o022:
             raise ValueError("helper directory must be owned and not writable by others")
-        # Check every shared helper before creating any. Never replace live legacy code.
+
+    with migration_lock(home):
+        validate_lib()
+        receipt = home / ".local/share/brainlayer/supervisor/migration.json"
+        previous = json.loads(read_owned(receipt)) if os.path.lexists(receipt) else None
+        forward = previous is None or previous.get("phase") == "migrated" and previous.get("keg") != keg
+        packaged = script_sources(templates)
+        # Check custody now, but defer packaged byte changes until the forward
+        # transaction succeeds. Generated launchers retain strict identity.
         missing = []
         for name, raw in helpers.items():
             path = lib / name
             if os.path.lexists(path):
-                if read_owned(path) != raw or stat.S_IMODE(path.stat().st_mode) != 0o755:
+                existing = read_owned(path)
+                if name not in packaged and (existing != raw or stat.S_IMODE(path.stat().st_mode) != 0o755):
                     raise RuntimeError(f"helper differs; explicit operator reconciliation required: {path}")
             else:
                 missing.append((path, raw))
@@ -98,7 +110,13 @@ def _install(*, home, templates, env_file, python, keg, domain, run=command):
                 os.unlink(staging)
         (home / "Library/LaunchAgents").mkdir(parents=True, exist_ok=True)
         (home / "Library/Logs/brainlayer").mkdir(parents=True, exist_ok=True)
-    return migrate(home=home, templates=templates, env_file=env_file, python=python, keg=keg, domain=domain, run=run)
+    outcome = migrate(home=home, templates=templates, env_file=env_file, python=python, keg=keg, domain=domain, run=run)
+    script_copies = {}
+    if forward and outcome["phase"] == "migrated" and not outcome.get("restart_fallback"):
+        with migration_lock(home):
+            validate_lib()
+            script_copies = refresh_script_copies(lib, templates)
+    return {**outcome, "script_copies": script_copies}
 
 
 def main(argv=None):
