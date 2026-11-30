@@ -1284,11 +1284,38 @@ def _entry_matches(parent_fd: int, name: str, row: Mapping[str, Any]) -> bool | 
         st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
     except FileNotFoundError:
         return None
-    if _kind(st) != row.get("kind") or st.st_dev != row.get("dev") or _stat_identity(st) != _row_identity(row):
+    actual, expected = _stat_identity(st), _row_identity(row)
+    if row.get("hard_link_group"):  # moving another name of this inode changed its ctime; the bytes are re-hashed
+        del actual["ctime_ns"], expected["ctime_ns"]
+    if _kind(st) != row.get("kind") or st.st_dev != row.get("dev") or actual != expected:
         return False
     if row["kind"] == "l":
         return os.readlink(name, dir_fd=parent_fd) == row.get("linkname")
     return True
+
+
+def _with_hard_link_groups(entries: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """Mark manifest files that share one inode (hard links), and give each one the group's sha256.
+
+    tar stores every name of an inode after the first as a link entry with no data, so pack hashed only
+    the first name; and moving any one name into quarantine (a rename) changes the shared inode's ctime.
+    Without this, every later name looked "changed after pack" and was kept. A group member is
+    stat-checked without ctime and inherits the one sha256 its group recorded; its bytes are still
+    re-hashed from its own descriptor before it is unlinked. Same length and order as ``entries``.
+    """
+    groups: dict[tuple[Any, Any], list[int]] = {}
+    for idx, row in enumerate(entries):
+        if row.get("kind") == "f":
+            groups.setdefault((row.get("dev"), row.get("ino")), []).append(idx)
+    marked = list(entries)
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        hashes = {entries[i].get("sha256") for i in members} - {None}
+        group_sha = hashes.pop() if len(hashes) == 1 else None  # none, or conflicting: no member can verify
+        for i in members:
+            marked[i] = {**entries[i], "hard_link_group": True, "sha256": entries[i].get("sha256") or group_sha}
+    return marked
 
 
 def _quarantine_index(name: str) -> int | None:
@@ -1395,6 +1422,7 @@ def _clean_entries(
     Directories are removed only when empty. Entries not in the manifest are never touched.
     """
     result = _Cleanup()
+    entries = _with_hard_link_groups(entries)
     dir_fds: dict[str, int | None] = {"": root_fd}
     changed = result.changed
 

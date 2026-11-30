@@ -1217,3 +1217,44 @@ def test_cr_r7_lock_paths_create_their_directories_durably(tmp_path, monkeypatch
         pass
     assert tmp_path in synced  # the new state/ entry
     assert tmp_path / "state" in synced  # the new drive-archive/ entry
+
+
+# ---------------------------------------------------------------- hard links (found on the first real pass-2 folder)
+
+
+@pytest.fixture
+def linked(home, zstd_available):
+    root = home / "Gits/demo-repo/docs.local/with-links"
+    (root / "receipts").mkdir(parents=True)
+    (root / "receipts/2026-10-30-run.json").write_text('{"run": 1}\n')
+    os.link(root / "receipts/2026-10-30-run.json", root / "receipts/latest.json")  # one inode, two names
+    (root / "solo.md").write_text("solo\n")
+    _age(root)
+    return root
+
+
+def test_hard_linked_names_are_all_removed_after_a_verified_archive(linked, state, home):
+    # tar stores the second name as a link entry with no data, and moving the first name into quarantine
+    # changes the shared inode's ctime: before the fix the second name was kept as "changed after pack".
+    row, archive, drive = _uploaded(linked, state)
+    result = _finalize(linked, archive, state, drive, home)
+    assert result["status"] == "ok", result.get("still_here")
+    assert not (linked / "receipts/latest.json").exists()
+    assert not (linked / "receipts/2026-10-30-run.json").exists()
+    assert not (linked / "solo.md").exists() and not archive.exists()
+
+
+def test_a_changed_hard_linked_inode_is_kept_under_every_name(linked, state, home):
+    row, archive, drive = _uploaded(linked, state)
+    target = linked / "receipts/2026-10-30-run.json"
+    before = target.stat()
+    fd = os.open(target, os.O_WRONLY)
+    os.write(fd, b'{"run": 9}\n')  # same size, new bytes, mtime put back: only the re-hash can see it
+    os.close(fd)
+    os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+    result = _finalize(linked, archive, state, drive, home)
+    assert result["status"] == "partial"
+    assert (linked / "receipts/latest.json").read_bytes() == b'{"run": 9}\n'
+    assert target.read_bytes() == b'{"run": 9}\n'
+    assert {"receipts/latest.json", "receipts/2026-10-30-run.json"} <= set(result["still_here"])
+    assert archive.exists()
