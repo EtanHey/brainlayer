@@ -327,6 +327,9 @@ extension NDPipelineState {
                     if name == "backup_offsite", sev == .red, s.backupWaitingSentence != nil, s.status[.drive] == nil {
                         s.status[.drive] = Status(text: "Copy unconfirmed", severity: .red)
                     }
+                    if name == "transcripts", sev == .red, s.backupWaitingOnLateCopy {
+                        s.status[.drive] = Status(text: "Sessions unconfirmed", severity: .red)
+                    }
                     if let text = s.status[.drive]?.text { s.status[.drive] = Status(text: text, severity: s.faults.contains(.drive) ? .red : sev) }
                 }
             }

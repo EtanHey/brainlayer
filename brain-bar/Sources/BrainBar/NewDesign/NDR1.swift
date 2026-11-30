@@ -283,6 +283,16 @@ struct NDR1: Equatable, Sendable {
             items.append(Item(id: "p." + f.title, severity: red ? .red : .orange, title: title, detail: f.shownFacts.joined(separator: " "),
                               action: action, strip: nil, concerns: f.concerns, station: station))
         }
+        // The presenter can collapse two red copy checks into one. If the database copy
+        // is now an amber waiting notice, still give the independent transcript fault a row.
+        if pipeline.backupWaitingOnLateCopy, let transcripts = check("transcripts"), transcripts.state == .red,
+           !items.contains(where: { $0.severity == .red && $0.concerns.contains("transcripts") }) {
+            let newest = verdict.flatMap { BrainBarMenuPresenter.copyAge(transcripts.ageS, c, $0) }
+            items.append(Item(id: "transcripts.backup-waiting", severity: .red,
+                              title: BrainBarMenuPresenter.Say.conversationsLate.text,
+                              detail: newest.map { BrainBarMenuPresenter.Say.newestIs($0) },
+                              action: copyReport, strip: nil, concerns: ["transcripts"], station: .drive))
+        }
         // Search by meaning behind (orange, late) or stalled (red): no button, there is nothing to do.
         if !pipeline.allUnconfirmed, let embedding = check("embedding"), let s = sev(embedding) {
             let age = embedding.ageS.flatMap { $0.isFinite && $0 >= 0 ? NDFormat.ageText($0) : nil }
