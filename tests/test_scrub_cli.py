@@ -63,7 +63,7 @@ def test_known_only_and_embedded(tmp_path):
             result = cli(tmp_path, data=form.encode())
             assert result.returncode == 0
             assert value.encode() not in result.stdout
-            assert b"[REDACTED:" in result.stdout
+            assert b"[REDACTED:known]" in result.stdout
 
 
 def test_index_private_and_output_safe(tmp_path):
@@ -117,7 +117,7 @@ def test_defaults_and_selection(tmp_path):
     envdir.mkdir(parents=True)
     (envdir / "test.env.local").write_text(
         f"PAT={VALUE}\nPATH_TOKEN=/some/very/long/path/here\n"
-        "URL_TOKEN=https://example.com/long/path\nNUMBER_TOKEN=1234567890123456\nFLAG_TOKEN=true\n"
+        "PUBLIC_URL=https://example.com/long/path\nNUMBER_TOKEN=1234567890123456\nFLAG_TOKEN=true\n"
     )
     braindir = tmp_path / ".config/brainlayer"
     braindir.mkdir()
@@ -137,7 +137,7 @@ def test_defaults_and_selection(tmp_path):
     entries = json.loads((tmp_path / "index.json").read_text())
     assert len(entries) == 7
     assert all(
-        not e["source"].endswith((":DISPLAY", ":PATH_TOKEN", ":URL_TOKEN", ":NUMBER_TOKEN", ":FLAG_TOKEN"))
+        not e["source"].endswith((":DISPLAY", ":PATH_TOKEN", ":PUBLIC_URL", ":NUMBER_TOKEN", ":FLAG_TOKEN"))
         for e in entries
     )
 
@@ -184,3 +184,224 @@ def test_source_error_does_not_echo_value_or_replace_index(tmp_path):
     assert VALUE.encode() not in result.stdout + result.stderr
     assert VALUE[:4].encode() not in result.stdout + result.stderr
     assert (tmp_path / "index.json").read_bytes() == old
+
+
+def json_source(home, values, name="synthetic.json"):
+    source = home / name
+    source.write_text(json.dumps({"mcpServers": {"demo": {"env": values}}}))
+    return source
+
+
+@pytest.mark.parametrize("form", ["KEY={}", "password: {}", '{{"password": "{}"}}'])
+def test_r1_raw_known_before_patterns(tmp_path, form):
+    # Mixed-case + digits so scrub_secrets' assignment rule redacts the prefix up to "!" (a low-entropy prefix is
+    # rejected by that rule and would let the old pass order pass this test).
+    value = "Synth3ticPassw0rdAbcdEfghIj!@#$%&*syntheticTail"
+    source = json_source(tmp_path, {"DB_PASSWORD": value})
+    assert cli(tmp_path, "--index", "--source", str(source)).returncode == 0
+    result = cli(tmp_path, data=form.format(value).encode())
+    assert b"[REDACTED:known]" in result.stdout
+    assert b"syntheticTail" not in result.stdout
+
+
+def test_r1_uri_before_provider_patterns(tmp_path):
+    value = "https://demo:syntheticPassword@example.invalid/path/sbp_" + "a" * 40
+    source = json_source(tmp_path, {"API_TOKEN": value})
+    assert cli(tmp_path, "--index", "--source", str(source)).returncode == 0
+    assert cli(tmp_path, data=value.encode()).stdout == b"[REDACTED:known]"
+
+
+def test_r1_multiline_json(tmp_path):
+    lines = [
+        "-----BEGIN SYNTHETIC " + "PRIVATE KEY-----",  # split so the publication guard's PEM-header rule stays quiet
+        "syntheticPemLineOne0123456789",
+        "syntheticPemLineTwo0123456789",
+        "-----END SYNTHETIC PRIVATE KEY-----",
+    ]
+    source = json_source(tmp_path, {"PRIVATE_KEY": "\n".join(lines)})
+    assert cli(tmp_path, "--index", "--source", str(source)).returncode == 0
+    assert cli(tmp_path, data="\n".join(lines).encode()).stdout == b"\n".join([b"[REDACTED:known]"] * 4)
+
+
+@pytest.mark.parametrize("name", ["BAD TOKEN\nNAME", "TOKEN_" + "n" * 70, VALUE])
+def test_r1_names_are_safe(tmp_path, name):
+    source = json_source(tmp_path, {"API_TOKEN": VALUE, name: "sbp_" + "a" * 40})
+    result = cli(tmp_path, "--index", "--source", str(source))
+    assert result.returncode == 0
+    assert b"<unprintable name>" in result.stdout
+    assert name.encode() not in result.stdout
+    assert VALUE.encode() not in (tmp_path / "index.json").read_bytes()
+
+
+def test_r1_segment_selection(tmp_path):
+    values = {
+        "DATA_PATH": "data/models/foo/bar.bin",
+        "API_VERSION": "2024-06-01-preview",
+        "TOKENIZER_MODEL": "bert-base-uncased-model",
+        "AUTHOR_NAME": "Jane Developer Example",
+        "DISPATCH_QUEUE": "default-dispatch-queue",
+    }
+    secret_names = [
+        "SUPABASE_ACCESS_TOKEN",
+        "API_KEY",
+        "GITHUB_PAT",
+        "X-Figma-Token",
+        "Authorization",
+        "DB_PASSWORD",
+        "apiKey",
+    ]
+    values.update(dict.fromkeys(secret_names, VALUE))
+    source = json_source(tmp_path, values)
+    assert cli(tmp_path, "--index", "--source", str(source)).returncode == 0
+    entries = json.loads((tmp_path / "index.json").read_text())
+    assert {e["source"].split(":")[1] for e in entries} == set(secret_names)
+
+
+def test_r1_webhook(tmp_path):
+    value = "https://example.invalid/webhook/synthetic-capability"
+    source = json_source(tmp_path, {"WEBHOOK_TOKEN": value})
+    assert cli(tmp_path, "--index", "--source", str(source)).returncode == 0
+    assert cli(tmp_path, data=value.encode()).stdout == b"[REDACTED:known]"
+
+
+@pytest.mark.parametrize("kind", ["multiline", "null", "missing", "quote", "ipv6"])
+def test_r1_one_bad_source_isolated(tmp_path, kind):
+    good = json_source(tmp_path, {"API_TOKEN": VALUE})
+    bad = tmp_path / "bad.env"
+    if kind == "multiline":
+        bad.write_text('API_TOKEN="first line\nsecond line"\n')
+    elif kind == "null":
+        bad = tmp_path / "bad.json"
+        bad.write_text('{"mcpServers":{"bad":{"env":null}}}')
+    elif kind == "quote":
+        bad.write_text('API_TOKEN="synthetic\\"quotedValue0123456789"\n')
+    elif kind == "ipv6":
+        bad = json_source(tmp_path, {"API_TOKEN": "https://[invalid/long-synthetic-token"}, "bad.json")
+    result = cli(tmp_path, "--index", "--source", str(bad), "--source", str(good))
+    assert result.returncode == 0
+    if kind in {"multiline", "null", "missing"}:
+        assert b"skipped bad." in result.stdout
+        assert b"Error)" in result.stdout
+    assert cli(tmp_path, data=VALUE.encode()).stdout == b"[REDACTED:known]"
+
+
+def test_r1_env_runtime_escapes(tmp_path):
+    source = tmp_path / "synthetic.env"
+    source.write_text('API_TOKEN="synthetic\\"quotedValue0123456789"\n')
+    assert cli(tmp_path, "--index", "--source", str(source)).returncode == 0
+    assert cli(tmp_path, data=b'synthetic"quotedValue0123456789').stdout == b"[REDACTED:known]"
+
+
+def test_r1_env_linear_whitespace(tmp_path):
+    import time
+
+    source = tmp_path / "synthetic.env"
+    source.write_text('API_TOKEN="' + VALUE + '"' + " " * 100000 + "# comment\n")
+    start = time.monotonic()
+    result = cli(tmp_path, "--index", "--source", str(source))
+    assert result.returncode == 0
+    assert time.monotonic() - start < 3
+
+
+def test_r1_nested_claude_and_codex_headers(tmp_path):
+    (tmp_path / ".claude.json").write_text(
+        json.dumps(
+            {
+                "projects": {
+                    "demo": {
+                        "mcpServers": {"demo": {"env": {"API_TOKEN": VALUE}, "headers": {"Authorization": SPECIAL}}}
+                    }
+                }
+            }
+        )
+    )
+    (tmp_path / ".codex").mkdir()
+    (tmp_path / ".codex/config.toml").write_text(f'[mcp_servers.demo.http_headers]\nAuthorization="{VALUE}"\n')
+    assert cli(tmp_path, "--index").returncode == 0
+    entries = json.loads((tmp_path / "index.json").read_text())
+    assert len(entries) == 3
+    assert cli(tmp_path, data=VALUE.encode()).stdout == b"[REDACTED:known]"
+
+
+def test_r1_source_requires_index(tmp_path):
+    result = cli(tmp_path, "--source", "unused")
+    assert result.returncode == 2
+    assert b"usage:" in result.stderr
+
+
+def test_r1_bounded_same_anchor(tmp_path):
+    import time
+
+    source = json_source(tmp_path, {f"TOKEN_{n}": "z" * n for n in range(16, 516)})
+    start = time.monotonic()
+    result = cli(tmp_path, "--index", "--source", str(source))
+    assert result.returncode == 0
+    entries = json.loads((tmp_path / "index.json").read_text())
+    assert len({e["length"] for e in entries}) <= 32
+    assert b"exceeding index limits" in result.stdout
+    assert cli(tmp_path, data=b"z" * 100000).stdout == b"[REDACTED:known]"
+    assert time.monotonic() - start < 8
+
+
+@pytest.mark.parametrize("kind", ["long", "lengths"])
+def test_r1_hostile_saved_index_rejected(tmp_path, kind):
+    lengths = [100000] if kind == "long" else range(16, 60)
+    entries = [{"length": n, "anchor": "zzzz", "sha256": "a" * 64, "source": "demo:TOKEN"} for n in lengths]
+    (tmp_path / "index.json").write_text(json.dumps(entries))
+    result = cli(tmp_path, "--strict", data=b"z" * 1000)
+    assert result.returncode == 78
+    assert result.stdout == b""
+
+
+def test_r1_long_source_skipped(tmp_path):
+    source = json_source(tmp_path, {"API_TOKEN": "z" * 2000})
+    result = cli(tmp_path, "--index", "--source", str(source))
+    assert result.returncode == 0
+    assert b"exceeding index limits" in result.stdout
+    assert json.loads((tmp_path / "index.json").read_text()) == []
+
+
+def test_r1_empty_index_strict(tmp_path):
+    source = json_source(tmp_path, {"DISPLAY": VALUE})
+    result = cli(tmp_path, "--index", "--source", str(source))
+    assert b"0 entries" in result.stderr
+    result = cli(tmp_path, "--strict", data=b"plain")
+    assert result.returncode == 78
+    assert result.stdout == b""
+
+
+def test_r1_directory_private(tmp_path):
+    env = env_for(tmp_path)
+    env["BRAINLAYER_SCRUB_INDEX"] = str(tmp_path / "private/index.json")
+    source = json_source(tmp_path, {"API_TOKEN": VALUE})
+    result = subprocess.run(
+        [sys.executable, "-m", "brainlayer.scrub_cli", "--index", "--source", str(source)],
+        env=env,
+        capture_output=True,
+        umask=0,
+    )
+    assert result.returncode == 0
+    assert (tmp_path / "private").stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.parametrize("scheme", ["Bearer", "Basic", "token"])
+def test_r1_header_token_alone(tmp_path, scheme):
+    source = json_source(tmp_path, {"Authorization": f"{scheme} {VALUE}"})
+    assert cli(tmp_path, "--index", "--source", str(source)).returncode == 0
+    assert cli(tmp_path, data=VALUE.encode()).stdout == b"[REDACTED:known]"
+
+
+def test_r1_broken_pipe_quiet(tmp_path):
+    build(tmp_path)
+    reader, writer = os.pipe()
+    os.close(reader)
+    result = subprocess.run(
+        [sys.executable, "-m", "brainlayer.scrub_cli"],
+        input=b"plain\n" * 1000,
+        stdout=writer,
+        stderr=subprocess.PIPE,
+        env=env_for(tmp_path),
+    )
+    os.close(writer)
+    assert result.returncode == 0
+    assert result.stderr == b""

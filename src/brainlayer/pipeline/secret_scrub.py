@@ -395,13 +395,23 @@ def scrub_nested(value: object) -> tuple[object, dict]:
     return scrubbed, found
 
 
+MAX_KNOWN_VALUE_LENGTH = 1024
+MAX_KNOWN_LENGTHS_PER_ANCHOR = 32
+
+
 class KnownValueIndex:
     """Prepared anchor lookup; contains digests and metadata, never credential values."""
 
     def __init__(self, entries: list[dict]) -> None:
         self.by_anchor: dict[str, dict[int, set[str]]] = {}
         for entry in entries:
-            self.by_anchor.setdefault(entry["anchor"], {}).setdefault(entry["length"], set()).add(entry["sha256"])
+            length = entry["length"]
+            if not 16 <= length <= MAX_KNOWN_VALUE_LENGTH:
+                raise ValueError("indexed value length exceeds limit")
+            bucket = self.by_anchor.setdefault(entry["anchor"], {})
+            if length not in bucket and len(bucket) >= MAX_KNOWN_LENGTHS_PER_ANCHOR:
+                raise ValueError("indexed anchor length count exceeds limit")
+            bucket.setdefault(length, set()).add(entry["sha256"])
         self.pattern = re.compile("|".join(re.escape(anchor) for anchor in self.by_anchor)) if entries else None
 
 
@@ -416,7 +426,8 @@ def redact_known_values(text: str, index: KnownValueIndex | list[dict]) -> tuple
     prepared = index if isinstance(index, KnownValueIndex) else KnownValueIndex(index)
     if prepared.pattern is None:
         return text, 0
-    spans: list[tuple[int, int]] = []
+    merged: list[tuple[int, int]] = []
+    hits = 0
     pos = 0
     while (match := prepared.pattern.search(text, pos)) is not None:
         start = match.start()
@@ -424,20 +435,19 @@ def redact_known_values(text: str, index: KnownValueIndex | list[dict]) -> tuple
             if start + length <= len(text):
                 candidate = text[start : start + length].encode("utf-8", "surrogateescape")
                 if hashlib.sha256(candidate).hexdigest() in digests:
-                    spans.append((start, start + length))
+                    hits += 1
+                    end = start + length
+                    if merged and start < merged[-1][1]:
+                        merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+                    else:
+                        merged.append((start, end))
         pos = start + 1  # anchors can overlap
-    if not spans:
+    if not merged:
         return text, 0
-    merged: list[tuple[int, int]] = []
-    for start, end in sorted(spans):
-        if merged and start < merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
-        else:
-            merged.append((start, end))
     parts: list[str] = []
     cursor = 0
     for start, end in merged:
         parts.extend((text[cursor:start], "[REDACTED:known]"))
         cursor = end
     parts.append(text[cursor:])
-    return "".join(parts), len(spans)
+    return "".join(parts), hits

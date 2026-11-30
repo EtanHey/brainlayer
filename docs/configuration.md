@@ -579,16 +579,25 @@ Failures retain value-free causal error categories and cleanup notes.
 ### Filter command output before sharing
 
 Pipe output through `brainlayer-scrub` to apply the existing provider and labelled-secret
-patterns, then exact matches from a local known-value index. It streams and flushes each
+patterns after exact matches from a local known-value index. Exact matching runs first
+to preserve credentials that contain punctuation. It streams and flushes each
 line; non-UTF-8 bytes round-trip unchanged.
 
 Run `brainlayer-scrub --index` to build the index from local env files
 (`~/.config/golems/*.env`, `*.env.*`, and `~/.config/brainlayer/*.env`), Claude MCP env/headers,
-project `*/.mcp.json` files under `~/Gits`, and Codex MCP env in `~/.codex/config.toml`.
-Repeated `--source PATH` arguments replace those defaults. Output lists source ordinals,
+project `*/.mcp.json` files under `~/Gits`, including per-project Claude servers, and Codex MCP env/http_headers in `~/.codex/config.toml`.
+Repeated `--source PATH` arguments replace those defaults and require `--index`. Output lists source ordinals,
 counts and variable/header names, never values or anchors. Values must have at least 16
 characters and a secret label (including credential or pat), or match a provider pattern.
-Paths, ordinary URLs, numbers and booleans are skipped.
+Labels match whole segments split at `_`, `-`, `.`, and camelCase boundaries:
+key, token, secret, password, api, auth, access, credential, pat, authorization.
+Paths (including relative paths), version dates and numbers are skipped. Secret-labelled
+capability/webhook URLs are indexed. Multiline values contribute each line of at least
+16 characters; authorization headers also contribute the token after Bearer, Basic or token.
+Each value is limited to 1024 characters and each anchor to 32 distinct lengths; skipped
+values are counted. Unreadable or malformed sources are reported by safe filename and
+exception class and skipped; the build fails if no source is readable. Names outside
+`[A-Za-z0-9_.-]{1,64}` or containing known values become `<unprintable name>`.
 
 The index at `~/.config/brainlayer/known-secret-hashes.json` holds SHA256 hashes and
 matching metadata only: character lengths, four-character prefix anchors and source labels.
@@ -598,8 +607,7 @@ atomically with mode 0600. `BRAINLAYER_SCRUB_INDEX` overrides its path;
 Rebuild after rotating credentials. Known matches become `[REDACTED:known]`.
 
 A missing or corrupt index warns once on stderr with the rebuild command and still applies
-pattern filtering. `--strict` instead emits no stdout and exits 78. An empty, valid index
-is usable but adds no known-value coverage. This filter does not change the storage pipeline
+pattern filtering. `--strict` instead emits no stdout and exits 78. An empty index also warns, and is unusable under `--strict`. This filter does not change the storage pipeline
 and cannot guarantee removal of unknown credential formats.
 
 ### Google Drive authorization lifetime

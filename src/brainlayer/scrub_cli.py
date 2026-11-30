@@ -7,22 +7,29 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import sys
 import tempfile
 import tomllib
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from brainlayer.pipeline.secret_scrub import (
-    _LABEL_KEYWORD,
+    MAX_KNOWN_LENGTHS_PER_ANCHOR,
+    MAX_KNOWN_VALUE_LENGTH,
     KnownValueIndex,
     _provider_redactions,
     redact_known_values,
     scrub_secrets,
 )
 
-_NAME = re.compile(rf"{_LABEL_KEYWORD}|credential|pat", re.IGNORECASE)
-_ENV = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$")
+_SECRET_SEGMENTS = {"key", "token", "secret", "password", "api", "auth", "access", "credential", "pat", "authorization"}
+_SAFE_NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}\Z")
+
+
+def _secret_name(name: str) -> bool:
+    name = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", name)
+    name = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
+    return bool(_SECRET_SEGMENTS.intersection(re.split(r"[_ .-]+", name.lower())))
 
 
 def index_path() -> Path:
@@ -48,68 +55,124 @@ def _source_values(path: Path):
             data = tomllib.loads(stream.read()) if path.suffix == ".toml" else json.load(stream)
             if not isinstance(data, dict):
                 raise ValueError("invalid source")
-            servers = data.get("mcp_servers" if path.suffix == ".toml" else "mcpServers", {})
-            if not isinstance(servers, dict):
-                raise ValueError("invalid source")
-            for server in servers.values():
-                if not isinstance(server, dict):
+            groups = [data]
+            if path.suffix == ".json":
+                projects = data.get("projects", {})
+                if not isinstance(projects, dict):
                     raise ValueError("invalid source")
-                for section in ("env",) if path.suffix == ".toml" else ("env", "headers"):
-                    values = server.get(section, {})
-                    if not isinstance(values, dict):
+                groups.extend(projects.values())
+            for group in groups:
+                if not isinstance(group, dict):
+                    raise ValueError("invalid source")
+                servers = group.get("mcp_servers" if path.suffix == ".toml" else "mcpServers", {})
+                if not isinstance(servers, dict):
+                    raise ValueError("invalid source")
+                for server in servers.values():
+                    if not isinstance(server, dict):
                         raise ValueError("invalid source")
-                    for name, value in values.items():
-                        if isinstance(value, str):
-                            yield name, value
+                    sections = ("env", "http_headers") if path.suffix == ".toml" else ("env", "headers")
+                    for section in sections:
+                        values = server.get(section, {})
+                        if not isinstance(values, dict):
+                            raise ValueError("invalid source")
+                        for name, value in values.items():
+                            if isinstance(value, str):
+                                yield name, value
         else:
             for line in stream:
-                if match := _ENV.match(line):
-                    name, value = match.groups()
-                    if value.startswith(('"', "'")):
-                        quote = value[0]
-                        end = value.find(quote, 1)
-                        if end == -1 or (value[end + 1 :].strip() and not value[end + 1 :].lstrip().startswith("#")):
-                            raise ValueError("invalid source")
-                        value = value[1:end]
-                    else:
-                        value = re.split(r"\s+#", value, maxsplit=1)[0].rstrip()
-                    yield name, value
+                line = line.strip()
+                if line.startswith("export "):
+                    line = line[7:].lstrip()
+                name, sep, raw = line.partition("=")
+                name = name.strip()
+                if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+                    continue
+                # Match config.py's shlex decoding without executing substitutions.
+                parsed = shlex.split(raw.strip(), comments=False, posix=True)
+                yield name, parsed[0] if parsed else ""
 
 
 def _eligible(name: str, value: str) -> bool:
-    if len(value) < 16 or value.lower() in {"true", "false"} or re.fullmatch(r"[+-]?\d+(?:\.\d+)?", value):
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:[-.][\w.-]+)?", value):
+        return False
+    if len(value) < 16 or re.fullmatch(r"[+-]?\d+(?:\.\d+)?", value):
         return False
     if value.startswith(("/", "~/", "./", "../", "\\")) or re.match(r"^[A-Za-z]:[\\/]", value):
         return False
-    if "://" in value:
-        url = urlsplit(value)
-        if not (url.username or url.password):
-            return False
-    return bool(_NAME.search(name) or _provider_redactions(value))
+    if "://" not in value and re.fullmatch(r"[\w.-]+(?:/[\w.-]+)+", value):
+        return False
+    return bool(_secret_name(name) or _provider_redactions(value))
+
+
+def _safe_name(name: str, index: KnownValueIndex) -> str:
+    if not _SAFE_NAME.fullmatch(name) or redact_known_values(name, index)[1]:
+        return "<unprintable name>"
+    return name
 
 
 def build_index(sources: list[Path]) -> list[dict]:
     entries: list[dict] = []
+    summaries = []
+    lengths: dict[str, set[int]] = {}
+    readable = 0
     for ordinal, path in enumerate(sources, 1):
         names: list[str] = []
-        for name, value in _source_values(path):
-            if _eligible(name, value):
+        skipped = 0
+        try:
+            values = list(_source_values(path))
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
+            summaries.append((ordinal, path.name, type(exc).__name__, [], 0))
+            continue
+        readable += 1
+        for name, value in values:
+            if not _eligible(name, value):
+                continue
+            candidates = value.splitlines()
+            if value.lower().startswith(("bearer ", "basic ", "token ")):
+                candidates.append(value.partition(" ")[2])
+            for candidate in dict.fromkeys(candidates):
+                if len(candidate) < 16:
+                    continue
+                bucket = lengths.setdefault(candidate[:4], set())
+                if len(candidate) > MAX_KNOWN_VALUE_LENGTH or (
+                    len(candidate) not in bucket and len(bucket) >= MAX_KNOWN_LENGTHS_PER_ANCHOR
+                ):
+                    skipped += 1
+                    continue
+                bucket.add(len(candidate))
                 entries.append(
                     {
-                        "sha256": hashlib.sha256(value.encode("utf-8", "surrogateescape")).hexdigest(),
-                        "length": len(value),
-                        "anchor": value[:4],
-                        "source": f"{path.name}:{name}",
+                        "sha256": hashlib.sha256(candidate.encode("utf-8", "surrogateescape")).hexdigest(),
+                        "length": len(candidate),
+                        "anchor": candidate[:4],
+                        "source": (path.name, name),
                     }
                 )
                 names.append(name)
-        # Only names and counts. Never echo a path supplied by the caller or source contents.
-        print(f"Source {ordinal}: {len(names)} indexed: " + ", ".join(sorted(set(names))))
+        summaries.append((ordinal, path.name, None, names, skipped))
+    prepared = KnownValueIndex(entries)
+    for entry in entries:
+        filename, name = entry["source"]
+        entry["source"] = f"{_safe_name(filename, prepared)}:{_safe_name(name, prepared)}"
+    for ordinal, filename, error, names, skipped in summaries:
+        if error:
+            print(f"Source {ordinal}: skipped {_safe_name(filename, prepared)} ({error})")
+        else:
+            print(
+                f"Source {ordinal}: {len(names)} indexed: "
+                + ", ".join(sorted({_safe_name(n, prepared) for n in names}))
+            )
+            if skipped:
+                print(f"Source {ordinal}: skipped {skipped} values exceeding index limits")
+    if not readable:
+        raise ValueError("no readable sources")
+    if not entries:
+        print("Warning: index contains 0 entries", file=sys.stderr)
     return entries
 
 
 def write_index(path: Path, entries: list[dict]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".scrub-index-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
@@ -136,7 +199,7 @@ def load_index(path: Path) -> KnownValueIndex:
             or not isinstance(entry["sha256"], str)
             or not re.fullmatch("[0-9a-f]{64}", entry["sha256"])
             or type(entry["length"]) is not int
-            or entry["length"] < 16
+            or not 16 <= entry["length"] <= MAX_KNOWN_VALUE_LENGTH
             or not isinstance(entry["anchor"], str)
             or len(entry["anchor"]) != 4
             or not isinstance(entry["source"], str)
@@ -151,12 +214,16 @@ def main() -> int:
     parser.add_argument("--source", action="append", type=Path, help="replace default sources; repeat for each file")
     parser.add_argument("--strict", action="store_true", help="exit 78 without output if the index is unusable")
     args = parser.parse_args()
+    if args.source and not args.index:
+        parser.error("--source requires --index")
     try:
         if args.index:
             write_index(index_path(), build_index(args.source if args.source is not None else default_sources()))
             return 0
         try:
             index = load_index(index_path())
+            if not index.by_anchor:
+                raise ValueError("empty index")
         except (OSError, ValueError, TypeError, RecursionError):
             print("Warning: index unavailable; run brainlayer-scrub --index", file=sys.stderr)
             if args.strict:
@@ -164,11 +231,15 @@ def main() -> int:
             index = KnownValueIndex([])
         for line in sys.stdin.buffer:
             text = line.decode("utf-8", "surrogateescape")
-            text, _ = redact_known_values(scrub_secrets(text).text, index)
+            text, _ = redact_known_values(text, index)
+            text = scrub_secrets(text).text
             sys.stdout.buffer.write(text.encode("utf-8", "surrogateescape"))
             sys.stdout.buffer.flush()
         return 0
     except BrokenPipeError:
+        fd = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(fd, sys.stdout.fileno())
+        os.close(fd)
         return 0
     except (OSError, ValueError, TypeError, RecursionError):
         # Exception messages can contain credentials from malformed source files.
