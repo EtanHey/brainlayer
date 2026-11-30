@@ -3581,7 +3581,22 @@ def _recent_verified_backup_for_reuse(
     return None
 
 
-def _local_snapshot_intact(receipt: Mapping[str, Any]) -> bool:
+def _file_proof_identity(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@functools.lru_cache(maxsize=128)
+def _rotation_upload_identity(path: Path, identity: tuple[int, ...]) -> dict[str, Any]:
+    """Memoize only unchanged bytes across this process's admission retries."""
+    if _file_proof_identity(path.lstat()) != identity:
+        raise OSError("Local snapshot changed before hash")
+    artifact = _upload_identity(path)
+    if _file_proof_identity(path.lstat()) != identity:
+        raise OSError("Local snapshot changed during hash")
+    return artifact
+
+
+def _local_snapshot_intact(receipt: Mapping[str, Any], *, cache_identity: bool = False) -> bool:
     """The durable #1387 proof is bound to these exact bytes, not a dated filename."""
     try:
         path = Path(receipt["snapshot"])
@@ -3594,7 +3609,12 @@ def _local_snapshot_intact(receipt: Mapping[str, Any]) -> bool:
             # Cheap disproof first: a missing record or a size change can never equal the hash (#1385).
             and isinstance(artifact, dict)
             and artifact.get("size") == path.stat().st_size
-            and artifact == _upload_identity(path)
+            and artifact
+            == (
+                _rotation_upload_identity(path, _file_proof_identity(path.lstat()))
+                if cache_identity
+                else _upload_identity(path)
+            )
         )
     except (OSError, KeyError, TypeError, ValueError):
         return False
@@ -3697,6 +3717,103 @@ def _local_retention_deferred(context: Mapping[str, Any], error: Exception) -> N
             context["retention_alert_error"] = _redact_upload_secrets(str(exc))
 
 
+def _early_rotation_local_candidate(receipt: Mapping[str, Any], context: Mapping[str, Any], staging: Path) -> bool:
+    """Cheap necessary conditions; the sweep still proves the current bytes."""
+    path = Path(receipt["snapshot"])
+    artifact = receipt.get("local_artifact")
+    return (
+        all(receipt.get(k) == context.get(k) for k in ("db", "machine_id", "drive_folder", "backup_log_provenance"))
+        and path.parent.resolve() == staging.resolve()
+        and _parse_snapshot_date(path.name) is not None
+        and path.name == f"{path.name[:10]}{_snapshot_suffix(path.name)}"
+        and receipt.get("local_integrity") == "ok"
+        and receipt.get("local_integrity_pragma") == "integrity_check"
+        and not receipt.get("verification_error")
+        and receipt.get("drive_md5_match") is not False
+        and receipt.get("local_removed") is not True
+        and receipt.get("upload_state") not in {"abandoned", "superseded"}
+        and not (receipt.get("uploaded") is True and receipt.get("verified") is not True)
+        and receipt.get("local_verified") is True
+        and not path.is_symlink()
+        and path.is_file()
+        and path.stat().st_nlink == 1
+        and isinstance(artifact, dict)
+        and artifact.get("size") == path.stat().st_size
+    )
+
+
+def _archive_rotation_reclaimable(staging: Path) -> int:
+    """Receipt-only upper bound: no listing or payload hash when rotation cannot admit.
+
+    A fresh listing and current hashes remain mandatory before any deletion. This
+    optimistic bound can overestimate reclaim (APFS sharing or missing live proof),
+    so admission must always remeasure after the sweep.
+    """
+    from .backup_retention import local_keep_names
+
+    if not staging.is_dir() or staging.is_symlink():
+        return 0
+    log = _backup_log_path(None, db_path=get_db_path())
+    if not log.exists():
+        return 0
+    protected, pin_reason = _weekly_pin_protection(staging)
+    if pin_reason == "pin_unreadable":
+        return 0
+    try:
+        machine = resolve_machine_id()
+    except InvalidMachineIdError:
+        return 0  # An unidentifiable machine cannot authorize reclaim; report the real disk shortfall.
+    context = dict(
+        db=str(get_db_path()),
+        machine_id=machine,
+        drive_folder="/".join(default_drive_folder_parts(machine)),
+        backup_log_provenance=_backup_log_provenance(),
+    )
+    try:
+        receipts = _read_backup_receipts(log, strict=True)
+    except ValueError:
+        return 0  # An unreadable retention journal cannot authorize reclaim.
+    latest = {
+        r["snapshot"]: r for r in receipts if r.get("event") != "local_sweep" and isinstance(r.get("snapshot"), str)
+    }
+    verified = {}
+    cohort = set()
+    for receipt in latest.values():
+        path = Path(receipt["snapshot"])
+        if _early_rotation_local_candidate(receipt, context, staging):
+            cohort.add(path.name)
+        drive = receipt.get("drive_file")
+        if (
+            receipt.get("db") == context["db"]
+            and path.parent.resolve() == staging.resolve()
+            and not path.is_symlink()
+            and path.is_file()
+            and receipt.get("uploaded") is True
+            and receipt.get("verified") is True
+            and _archive_drive_md5_matches(receipt)
+            and isinstance(drive, dict)
+            and isinstance(drive.get("id"), str)
+            and drive.get("name") == path.name
+            and str(drive.get("size")) == str(path.stat().st_size)
+        ):
+            verified[path.name] = path
+            cohort.add(path.name)
+    keep = local_keep_names(cohort, cohort, keep_latest=_local_retention_keep())
+    reclaimable = 0
+    for name, path in verified.items():
+        day = _parse_snapshot_date(name)
+        if (
+            name not in keep
+            and name not in protected
+            and day is not None
+            and day < local_backup_date()
+            and name == f"{day.isoformat()}{_snapshot_suffix(name)}"
+            and path.resolve() != Path(context["db"]).resolve()
+        ):
+            reclaimable += path.lstat().st_blocks * 512
+    return reclaimable
+
+
 def _sweep_verified_local_archives(
     log_path: Path,
     staging_dir: Path,
@@ -3705,6 +3822,9 @@ def _sweep_verified_local_archives(
     remove_local: bool,
     live_files: list[Mapping[str, Any]] | None = None,
     folder_id: str | None = None,
+    before_upload: bool = False,
+    minimum_reclaim_bytes: int = 0,
+    failed_proofs: set[tuple] | None = None,
 ) -> list[str]:
     """Local-only cleanup requires this same snapshot live in a fresh Drive listing."""
     if live_files is None or folder_id is None or not isinstance(context.get("machine_id"), str):
@@ -3752,11 +3872,21 @@ def _sweep_verified_local_archives(
             and r["drive_file"].get("name") == Path(r["snapshot"]).name
             and str(r["drive_file"].get("size")) == str(Path(r["snapshot"]).stat().st_size)
         }
-        keep = local_keep_names(verified_names, verified_names, keep_latest=_local_retention_keep())
+        cohort = set(verified_names)
+        if before_upload:
+            # Only intact, integrity-checked local bytes can replace a retained slot.
+            # They never authorize deletion of an archive without its own live Drive proof.
+            for receipt in latest.values():
+                path = Path(receipt["snapshot"])
+                if _early_rotation_local_candidate(receipt, context, staging_dir) and _local_snapshot_intact(
+                    receipt, cache_identity=True
+                ):
+                    cohort.add(path.name)
+        keep = local_keep_names(cohort, cohort, keep_latest=_local_retention_keep())
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         _local_retention_deferred(context, exc)
         return []
-    removed = []
+    planned: list[tuple[Path, str | None, os.stat_result | None]] = []
     for receipt in latest.values():
         path = Path(receipt["snapshot"])
         day = _parse_snapshot_date(path.name)
@@ -3794,27 +3924,49 @@ def _sweep_verified_local_archives(
             if path.name in keep
             else None
         )
+        before_hash = None
         if reason is None:
             try:
                 before_hash = path.stat(follow_symlinks=False)
-                if _md5_file(path) != drive["md5Checksum"]:
+                proof_key = ("archive_rotation", str(path), *_file_proof_identity(before_hash))
+                if failed_proofs is not None and proof_key in failed_proofs:
+                    reason = "proof_previously_failed"
+                elif _md5_file(path) != drive["md5Checksum"]:
                     reason = "md5_current_mismatch"
                 else:
                     after_hash = path.stat(follow_symlinks=False)
 
-                    def identity(st):
-                        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
-
-                    if identity(before_hash) != identity(after_hash):
+                    if _file_proof_identity(before_hash) != _file_proof_identity(after_hash):
                         reason = "local_identity_changed"
-                    else:
-                        path.unlink()
+                if reason is not None and failed_proofs is not None:
+                    failed_proofs.add(proof_key)
             except OSError as exc:
                 print(f"Cannot delete local archive {path}: {exc}", flush=True)
                 reason = "delete_failed"
-            else:
-                if reason is None:
+        planned.append((path, reason, before_hash))
+    # The cheap admission estimate is optimistic. A missing live proof, changed
+    # hash or narrower keep cohort must not cause a partial, futile rotation.
+    reclaimable = sum(info.st_blocks * 512 for _, reason, info in planned if reason is None and info is not None)
+    if reclaimable < minimum_reclaim_bytes:
+        if failed_proofs is not None:
+            failed_proofs.update(
+                ("archive_rotation", str(path), *_file_proof_identity(info))
+                for path, reason, info in planned
+                if reason is None and info is not None
+            )
+        return []
+    removed = []
+    for path, reason, info in planned:
+        if reason is None:
+            try:
+                if info is None or _file_proof_identity(path.lstat()) != _file_proof_identity(info):
+                    reason = "local_identity_changed"
+                else:
+                    path.unlink()
                     removed.append(path.name)
+            except OSError as exc:
+                print(f"Cannot delete local archive {path}: {exc}", flush=True)
+                reason = "delete_failed"
         # Local housekeeping cannot grant/revoke Drive verification or refresh last-backup status.
         update = {
             "event": "local_sweep",
@@ -3826,6 +3978,70 @@ def _sweep_verified_local_archives(
         if reason is None or last_sweep.get(str(path), {}).get("local_removed_skip_reason") != reason:
             _append_json_log(log_path, update)
     return removed
+
+
+def _rotate_verified_archives_before_upload(
+    staging_dir: Path,
+    *,
+    minimum_reclaim_bytes: int = 0,
+    deadline: float | None = None,
+    failed_proofs: set[tuple] | None = None,
+) -> list[str]:
+    """Resolve only the current machine's existing Drive folder under staging custody."""
+    from .backup_heavy_gate import BackupGateDeferred
+
+    def check_deadline():
+        if deadline is not None and time.monotonic() >= deadline:
+            raise BackupGateDeferred("backup deferred: admission deadline elapsed during Drive rotation")
+
+    if not staging_dir.is_dir() or staging_dir.is_symlink():
+        return []
+    fd = os.open(staging_dir / ".backup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    context: dict[str, Any] = {"db": str(get_db_path())}
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return []
+        machine = resolve_machine_id()
+        parts = default_drive_folder_parts(machine)
+        context.update(machine_id=machine, drive_folder="/".join(parts), backup_log_provenance=_backup_log_provenance())
+        log = _backup_log_path(None, db_path=get_db_path())
+        if not log.exists():
+            return []
+        # Validate local policy and the journal before any network request.
+        _local_retention_keep()
+        _read_backup_receipts(log, strict=True)
+        if _weekly_pin_protection(staging_dir)[1] == "pin_unreadable":
+            raise ValueError("Cannot read weekly pin; retaining all local archives")
+        check_deadline()
+        service = build_drive_service()
+        check_deadline()
+        folders = _find_drive_folder_ids(service, parts)
+        check_deadline()
+        if len(folders) != 1:
+            raise ValueError("Cannot establish one existing machine backup folder")
+        live = _list_drive_backup_files(service, folders[0])
+        check_deadline()
+        _assert_backup_owners(live, folder_id=folders[0], machine_id=machine)
+        return _sweep_verified_local_archives(
+            log,
+            staging_dir,
+            context,
+            remove_local=True,
+            live_files=live,
+            folder_id=folders[0],
+            before_upload=True,
+            minimum_reclaim_bytes=minimum_reclaim_bytes,
+            failed_proofs=failed_proofs,
+        )
+    except (BackupStoppedError, BackupTimeoutError, BackupGateDeferred):
+        raise
+    except Exception as exc:
+        _local_retention_deferred(context, exc)
+        return []
+    finally:
+        os.close(fd)
 
 
 def _reclaim_superseded_local(log_path: Path, result: dict[str, Any], staging_dir: Path) -> None:
@@ -3946,6 +4162,10 @@ def _serialized_backup_run(func: Callable[..., dict[str, Any]]) -> Callable[...,
                         time.sleep(min(0.05, remaining))
             except BlockingIOError as exc:
                 error = f"backup already running in {staging_dir}"
+                if bound.arguments.get("phase", "all") == "upload":
+                    from .backup_heavy_gate import BackupGateDeferred
+
+                    raise BackupGateDeferred(f"backup upload deferred: staging busy in {staging_dir}") from exc
                 resolved_db_path = bound.arguments.get("db_path") or get_db_path()
                 _append_json_log(
                     _backup_log_path(bound.arguments.get("log_path"), db_path=resolved_db_path),
@@ -5221,7 +5441,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:
         report(key, "Database backup failed; check the backup log")
         raise
-    if code != BACKUP_DEFERRED_EXIT_CODE or deadline is None:  # a child's deadline deferral is not a failure
+    if code != BACKUP_DEFERRED_EXIT_CODE:  # A child's admission deferral is not a failure.
         report(key, None if code == 0 else "Database backup failed; check the backup log")
     return code
 
