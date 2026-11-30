@@ -18,8 +18,16 @@ import SwiftUI
             rangeTabs.follow(NDRange.allCases.firstIndex(of: range) ?? 0)
             guard range != oldValue else { return }
             refreshWaves(force: true, applyWhileHeld: true)
+            settleChartRange()
         }
     }
+    /// w357: the range the Activity chart draws: its plot, totals, scale, axis and readout all come from this one range.
+    /// It follows `range` as soon as that range's wave is in hand. Until then the chart keeps the previous range's wave
+    /// and totals, marked waiting (`chartWaiting`), instead of drawing "—" over the old plot (after-weave item 15: on
+    /// 1.6.15 the 24 h pill sat over the fading 1 h plot, then the totals read "—" until the 24 h read came back).
+    @Published private(set) var chartRange: NDRange = .hour
+    /// w357: the switch shows a range whose wave is still being read; the chart shows `chartRange`, dimmed.
+    var chartWaiting: Bool { chartRange != range }
     /// The Activity range switch's pill (`GlassTabPager`, the page tabs' model). A range picked there (click, keyboard,
     /// VoiceOver, a released pill) reaches `range` as the pill ARRIVES (within `rangeCommitDistance` of its slot: 0.24 s
     /// after a click on the next range, 0.28 s two ranges over), never on the frame the spring starts or while it travels: `range` publishes the store, and
@@ -135,6 +143,7 @@ import SwiftUI
         }
         updateLifecycle()
         if active { refresh(); refreshWaves(force: true); refreshBackupHistory(force: true) }
+        settleChartRange()
     }
 
     func setDiagnosticsActive(_ active: Bool) {
@@ -227,6 +236,16 @@ import SwiftUI
         tabs.onMove = { [weak self] in self?.tabsWillMove?() }
         rangeTabs.jump(to: NDRange.allCases.firstIndex(of: range) ?? 0)
         rangeTabs.onSelect = { [weak self] index in self?.range = NDRange.allCases[index] }
+        chartRange = range
+    }
+
+    /// w357: the chart takes the switch's range once its wave is here, or at once when this store reads no waves (a
+    /// fixture): a wait with nothing coming would dim the chart for good. A closed window keeps waiting, since opening it
+    /// reads the range. An unreadable wave counts as here: "—" is then the true answer for that range, not a wait.
+    private func settleChartRange() {
+        guard chartRange != range else { return }
+        let readWillCome = fetchWaveBuckets != nil || (!isFixture && runtime?.collector != nil)
+        if inputs.heroWaves[range] != nil || !readWillCome { chartRange = range }
     }
 
     /// F03: the report says what the surfaces show, runtime warnings included, through the existing scrubber.
@@ -438,6 +457,11 @@ import SwiftUI
         waveGeneration += 1
         waveTask?.cancel()
         let generation = waveGeneration, range = range
+        // w357 cr1: a read started while the chart waits for a picked range carries that range's wave, so it passes the
+        // hover hold like the pick's own read. A window reopen or icon refresh supersedes the pick's read, and before this
+        // a pointer resting on the plot parked the wave and kept the chart dimmed on the old range until it left.
+        // Ordinary reads (chart not waiting) still wait for the pointer.
+        let applyWhileHeld = applyWhileHeld || chartWaiting
         let wantsHero = windowActive
         let receiptsURL = agentReadReceiptsURL ?? runtime.map { BrainBarOperationReceipts.fileURL(dbPath: $0.databasePath ?? BrainBarServer.defaultDBPath()) }
         waveTask = Task { [weak self] in
@@ -502,6 +526,7 @@ import SwiftUI
         heldHeroWaves = [:]
         inputs = next
         model = NDModel.make(next)
+        settleChartRange()
     }
 
     /// The one way a wave sample reaches the surfaces, real or invented. Each wave is linked to the one on screen, so a
@@ -523,6 +548,7 @@ import SwiftUI
         }
         inputs = next
         model = NDModel.make(next)
+        settleChartRange()
     }
 
     static func wave(_ b: BrainDatabase.PipelineWindowBuckets, end: Date) -> NDWave {

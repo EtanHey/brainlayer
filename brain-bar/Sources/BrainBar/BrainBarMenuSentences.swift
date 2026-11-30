@@ -955,6 +955,8 @@ extension BrainBarMenuPresenter {
 
         // Round 2 decisions (R2-DECISIONS "Taken", approved copy).
         static func noDataSince(_ time: String) -> String { "no data since \(time)" }
+        /// w357: VoiceOver, while the Activity chart still shows the previous range and the picked one is read.
+        static func rangeLoading(_ range: String) -> String { "Loading \(range); showing the previous range." }
         // Revision 1.10 (L48 to L51), approved in CHANGES-R1.10 § D. R1.12 (§ C) retires the rows' own short words: each
         // row says its fault's one sentence.
         static let oneThingNeedsYou = "1 thing needs you"
