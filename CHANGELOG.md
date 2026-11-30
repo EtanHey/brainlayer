@@ -40,6 +40,20 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.17] - 2026-11-30
+
+### BrainBar shows running agents on both Macs through T3 Code, uses Apple's native tab controls, and says why a backup is waiting
+
+- Fix Codex counts when a descriptor is revoked (#1911)
+- Fail the BrainBar release unless exactly one BrainBar app is installed (#1916)
+- BrainBar: the Activity chart keeps one range while the picked range loads (#1914)
+- fix(backup): count reclaimable disk, an unslotted upload, no two-snapshot deadlock (#1918)
+- Explain why BrainBar backups are waiting (#1913)
+- Count running T3 agents on both Macs in BrainBar (#1912)
+- Put BrainBar's page tabs on the system segmented control (#1920)
+- Put BrainBar's 1 h / 3 h / 24 h range switch on Apple's segmented control (#1921)
+- BrainBar's agents panel shows both Macs (#1915)
+
 ## [1.6.16] - 2026-11-29
 
 ### BrainBar no longer idles at a full CPU core: the menu-bar icon stops redrawing itself when its appearance has not changed
