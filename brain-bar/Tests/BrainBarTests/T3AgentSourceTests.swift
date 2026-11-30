@@ -30,34 +30,92 @@ final class T3AgentSourceTests: XCTestCase {
         XCTAssertEqual(snapshot.macs.first(where: { $0.id == "other" })?.running?[.gemini], 1)
     }
 
-    func testUnauthorizedReissuesOnceAndReusesTheNewSession() async {
+    func testUnauthorizedReissuesOnceAndReusesTheNewSession() async throws {
         let server = StubServer(rejectOriginal: true)
         let source = server.source()
         let first = await source.snapshot()
+        guard case .processesOnly = first.source else { return XCTFail("Expected fallback while issuing") }
+        try await server.waitForIssuedCredential()
+
         let second = await source.snapshot()
+        let third = await source.snapshot()
         let issues = await server.issues
         let initializations = await server.initializations
 
-        XCTAssertEqual(first.source, .t3)
-        XCTAssertEqual(second.macs, first.macs)
-        XCTAssertEqual(issues, [false, true])
+        XCTAssertEqual(second.source, .t3)
+        XCTAssertEqual(second.macs, third.macs)
+        XCTAssertEqual(issues, 1)
         XCTAssertEqual(initializations, 2)
     }
 
-    func testSecond401FallsBackWithoutIssuingAgain() async {
+    func testPersistent401IssuesOnceAcrossTwoAndManySnapshots() async throws {
         let server = StubServer(rejectOriginal: true, rejectReplacement: true)
-        let snapshot = await server.source().snapshot()
-        let issues = await server.issues
+        let source = server.source()
+        let first = await source.snapshot()
+        try await server.waitForIssuedCredential()
+        let second = await source.snapshot()
+        let issuesAfterTwo = await server.issues
+        XCTAssertEqual(issuesAfterTwo, 1)
 
-        guard case .processesOnly = snapshot.source else { return XCTFail("Expected process fallback") }
-        XCTAssertEqual(snapshot.macs.map(\.running), [nil])
-        XCTAssertEqual(issues, [false, true])
+        for _ in 0..<24 {
+            let snapshot = await source.snapshot()
+            guard case .processesOnly = snapshot.source else { return XCTFail("Expected process fallback") }
+        }
+
+        guard case .processesOnly = first.source, case .processesOnly = second.source else {
+            return XCTFail("Expected process fallback")
+        }
+        XCTAssertEqual(second.macs.map(\.running), [nil])
+        let totalIssues = await server.issues
+        let initializations = await server.initializations
+        XCTAssertEqual(totalIssues, 1)
+        XCTAssertEqual(initializations, 2)
+    }
+
+    func testSlowIssuanceSurvivesSampleDeadline() async throws {
+        let server = StubServer(initialToken: nil, issueDelay: .seconds(1))
+        let source = server.source(budget: .milliseconds(250))
+        let start = ContinuousClock.now
+        let first = await source.snapshot()
+        let elapsed = start.duration(to: .now)
+        guard case .processesOnly = first.source else { return XCTFail("Expected fallback while issuing") }
+        XCTAssertLessThan(elapsed, .milliseconds(500))
+        _ = await source.snapshot()
+        try await server.waitForIssuedCredential()
+        let snapshot = await source.snapshot()
+        let issues = await server.issues
+        XCTAssertEqual(snapshot.source, .t3)
+        XCTAssertEqual(issues, 1)
+    }
+
+    func testFailedLinkDiscoveryRetainsKnownMacAndPeer401DoesNotReissue() async throws {
+        let server = StubServer()
+        let source = server.source()
+        let first = await source.snapshot()
+        XCTAssertEqual(first.macs.count, 2)
+        let local = try XCTUnwrap(first.macs.first)
+
+        await server.setLinksFailure(true)
+        let missingLinks = await source.snapshot()
+        await server.setLinksFailure(false)
+        await server.rejectPeer()
+        let rejectedPeer = await source.snapshot()
+        for snapshot in [missingLinks, rejectedPeer] {
+            XCTAssertEqual(snapshot.source, .t3)
+            XCTAssertEqual(snapshot.macs, [
+                local, MacAgents(id: "m1", name: "M1", isThisMac: false, running: nil),
+            ])
+        }
+        let issues = await server.issues
+        XCTAssertEqual(issues, 0)
     }
 
     func testMissingT3RuntimeFallsBackBeforeIssuingOrConnecting() async {
-        let source = LiveT3AgentSource(port: { nil }, credential: { _ in
+        let source = LiveT3AgentSource(port: { nil }, loadCredential: {
             XCTFail("Unexpected credential lookup")
             throw URLError(.cancelled)
+        }, issueCredential: {
+            XCTFail("Unexpected credential issuance")
         }, send: { _ in
             XCTFail("Unexpected connection")
             throw URLError(.cancelled)
@@ -68,7 +126,7 @@ final class T3AgentSourceTests: XCTestCase {
         XCTAssertTrue(snapshot.macs.isEmpty)
     }
 
-    func testStoredCredentialRequiresOwnerOnlyPermissions() async throws {
+    func testStoredCredentialRequiresOwnerOnlyPermissions() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -77,12 +135,12 @@ final class T3AgentSourceTests: XCTestCase {
         let credential = T3AgentCredential(t3Home: directory, file: file)
         try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
         do {
-            _ = try await credential.token(reissue: false)
+            _ = try credential.read()
             XCTFail("A world-readable credential must be refused")
         } catch {
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
         }
-        let token = try await credential.token(reissue: false)
+        let token = try credential.read()
         XCTAssertEqual(token, "fixture-token")
     }
 
@@ -114,24 +172,44 @@ final class T3AgentSourceTests: XCTestCase {
         let slowPeer: Bool
         let rejectOriginal: Bool
         let rejectReplacement: Bool
-        private(set) var issues: [Bool] = []
+        let issueDelay: Duration
+        private var token: String?
+        private var linksFail = false
+        private var peerRejects = false
+        private(set) var issues = 0
         private(set) var initializations = 0
 
-        init(slowPeer: Bool = false, rejectOriginal: Bool = false, rejectReplacement: Bool = false) {
+        init(slowPeer: Bool = false, rejectOriginal: Bool = false, rejectReplacement: Bool = false,
+             initialToken: String? = "old", issueDelay: Duration = .zero) {
             self.slowPeer = slowPeer
             self.rejectOriginal = rejectOriginal
             self.rejectReplacement = rejectReplacement
+            self.token = initialToken
+            self.issueDelay = issueDelay
         }
 
         nonisolated func source(budget: Duration = .seconds(2)) -> LiveT3AgentSource {
-            LiveT3AgentSource(port: { 3773 }, credential: { await self.credential($0) },
+            LiveT3AgentSource(port: { 3773 }, loadCredential: { await self.token },
+                              issueCredential: { try await self.issue() },
                               send: { try await self.send($0) }, budget: budget)
         }
 
-        private func credential(_ reissue: Bool) -> String {
-            issues.append(reissue)
-            return reissue ? "new" : "old"
+        private func issue() async throws {
+            issues += 1
+            if issueDelay > .zero { try await Task.sleep(for: issueDelay) }
+            token = "new"
         }
+
+        func waitForIssuedCredential() async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while token != "new" && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertEqual(token, "new")
+        }
+
+        func setLinksFailure(_ failing: Bool) { linksFail = failing }
+        func rejectPeer() { peerRejects = true }
 
         private func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
             let url = try XCTUnwrap(request.url)
@@ -165,6 +243,7 @@ final class T3AgentSourceTests: XCTestCase {
             let id = try XCTUnwrap(body["id"] as? String)
             let output: [String: Any]
             if params["name"] as? String == "t3_environment_links" {
+                if linksFail { return try reply([:], url: url, status: 503) }
                 var links = [["environmentId": "m1", "label": "M1"]]
                 if slowPeer { links.append(["environmentId": "other", "label": "Other Mac"]) }
                 output = ["environmentId": "local", "links": links]
@@ -177,6 +256,7 @@ final class T3AgentSourceTests: XCTestCase {
                 let threads: [[String: String]]
                 let next: Any
                 if let peer = args["environmentId"] as? String {
+                    if peerRejects { return try reply([:], url: url, status: 401) }
                     if peer == "m1", slowPeer { try await Task.sleep(for: .seconds(10)) }
                     threads = [thread("a", "antigravity", "queued"), thread("b", "kiro", "running")]
                     next = NSNull()

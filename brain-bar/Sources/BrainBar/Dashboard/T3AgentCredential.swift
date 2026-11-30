@@ -1,25 +1,21 @@
 import Darwin
 import Foundation
-import os
 
 /// Reads and writes only BrainBar's own read-only bearer credential.
 struct T3AgentCredential: Sendable {
     let t3Home: URL
     let file: URL
 
-    func token(reissue: Bool) async throws -> String {
-        if !reissue, let existing = try read() { return existing }
+    func issue() async throws {
         guard let executable = ["/opt/homebrew/bin/t3", "/usr/local/bin/t3"]
             .first(where: FileManager.default.isExecutableFile(atPath:)) else {
             throw Failure.unavailable
         }
         let issued = try await Self.issue(executable: executable, base: t3Home.path)
-        try Task.checkCancellation()
         try save(issued)
-        return issued
     }
 
-    private func read() throws -> String? {
+    func read() throws -> String? {
         let fd = open(file.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
         if fd < 0, errno == ENOENT { return nil }
         guard fd >= 0 else { throw Failure.unavailable }
@@ -61,33 +57,21 @@ struct T3AgentCredential: Sendable {
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
         process.standardInput = FileHandle.nullDevice
-        // Order cancellation against launch so a timeout cannot leave the issuer running.
-        let start = OSAllocatedUnfairLock(initialState: false)
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                process.terminationHandler = { process in
-                    do {
-                        guard process.terminationStatus == 0 else { throw Failure.unavailable }
-                        let data = try output.fileHandleForReading.read(upToCount: 4096) ?? Data()
-                        continuation.resume(returning: try parse(data))
-                    } catch {
-                        continuation.resume(throwing: Failure.unavailable)
-                    }
-                }
+        return try await withCheckedThrowingContinuation { continuation in
+            process.terminationHandler = { process in
                 do {
-                    try start.withLock { running in
-                        try Task.checkCancellation()
-                        try process.run()
-                        running = true
-                    }
+                    guard process.terminationStatus == 0 else { throw Failure.unavailable }
+                    let data = try output.fileHandleForReading.read(upToCount: 4096) ?? Data()
+                    continuation.resume(returning: try parse(data))
                 } catch {
-                    process.terminationHandler = nil
                     continuation.resume(throwing: Failure.unavailable)
                 }
             }
-        } onCancel: {
-            start.withLock { running in
-                if running, process.isRunning { _ = kill(process.processIdentifier, SIGKILL) }
+            do {
+                try process.run()
+            } catch {
+                process.terminationHandler = nil
+                continuation.resume(throwing: Failure.unavailable)
             }
         }
     }

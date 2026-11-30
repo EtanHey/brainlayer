@@ -5,19 +5,28 @@ actor LiveT3AgentSource: T3AgentSource {
 
     private static let liveStatuses = ["running", "starting", "preparing", "queued", "waiting"]
     private let port: @Sendable () -> Int?
-    private let credential: @Sendable (Bool) async throws -> String
+    private let loadCredential: @Sendable () async throws -> String?
+    private let issueCredential: @Sendable () async throws -> Void
     private let send: Transport
     private let budget: Duration
     private var session: Session?
+    private var rejectedToken: String?
+    private var replacementAttemptedFor: String?
+    private var nextIssueAt: ContinuousClock.Instant?
+    private var issuingCredential = false
+    private var knownLocal: Environment?
+    private var knownPeers: [Environment] = []
 
     init(
         port: @escaping @Sendable () -> Int?,
-        credential: @escaping @Sendable (Bool) async throws -> String,
+        loadCredential: @escaping @Sendable () async throws -> String?,
+        issueCredential: @escaping @Sendable () async throws -> Void,
         send: @escaping Transport,
         budget: Duration = .seconds(2)
     ) {
         self.port = port
-        self.credential = credential
+        self.loadCredential = loadCredential
+        self.issueCredential = issueCredential
         self.send = send
         self.budget = budget
     }
@@ -39,7 +48,8 @@ actor LiveT3AgentSource: T3AgentSource {
                 guard let data = try? Data(contentsOf: runtime) else { return nil }
                 return (try? JSONDecoder().decode(RuntimePort.self, from: data))?.port
             },
-            credential: { try await credentials.token(reissue: $0) },
+            loadCredential: { try credentials.read() },
+            issueCredential: { try await credentials.issue() },
             send: { request in
                 let (data, response) = try await http.data(for: request)
                 guard let response = response as? HTTPURLResponse else { throw Failure.unreadable }
@@ -64,22 +74,29 @@ actor LiveT3AgentSource: T3AgentSource {
             return fallback("T3 server unavailable", at: takenAt)
         }
 
+        if knownLocal?.environmentId != identity.environmentId { knownPeers = [] }
+        knownLocal = identity
+
+        let stored: String?
+        do {
+            stored = try await Self.before(deadline, loadCredential)
+        } catch {
+            return fallback("T3 credential unavailable", at: takenAt)
+        }
+        guard let token = stored, token != rejectedToken else {
+            beginCredentialIssue(replacing: stored)
+            return fallback(authorizationStatus, at: takenAt)
+        }
+
         let endpoint = origin.appendingPathComponent("mcp")
-        var token: String?
-        var reissued = false
         var reopened = false
         while !Task.isCancelled && ContinuousClock.now < deadline {
             do {
                 let active: Session
-                if let session, session.endpoint == endpoint, session.environmentID == identity.environmentId {
+                if let session, session.endpoint == endpoint, session.environmentID == identity.environmentId,
+                   session.token == token {
                     active = session
                 } else {
-                    if token == nil {
-                        token = try await Self.before(deadline) { [credential, reissued] in
-                            try await credential(reissued)
-                        }
-                    }
-                    guard let token else { throw Failure.unreadable }
                     active = try await openSession(endpoint: endpoint, environmentID: identity.environmentId,
                                                    token: token, by: deadline)
                     session = active
@@ -89,34 +106,66 @@ actor LiveT3AgentSource: T3AgentSource {
                 async let peers = Self.peerCounts(session: active, by: deadline, send: send)
                 let localCounts = await local
                 let linked = await peers
+                if let environments = linked.environments { knownPeers = environments }
                 if localCounts == .unauthorized || linked.failure == .unauthorized {
                     throw Failure.unauthorized
                 }
                 if localCounts == .sessionGone || linked.failure == .sessionGone {
                     throw Failure.sessionGone
                 }
+                let peerMacs = linked.macs ?? unknownPeers
                 let macs = [MacAgents(id: identity.environmentId, name: identity.label,
-                                      isThisMac: true, running: localCounts.running)] + linked.macs
-                if localCounts.running == nil && linked.macs.allSatisfy({ $0.running == nil }) {
+                                      isThisMac: true, running: localCounts.running)] + peerMacs
+                if localCounts.running == nil && peerMacs.allSatisfy({ $0.running == nil }) {
                     return fallback("T3 counts unavailable", at: takenAt, macs: macs)
                 }
                 return T3AgentSnapshot(macs: macs, source: .t3, takenAt: takenAt)
-            } catch Failure.unauthorized where !reissued {
+            } catch Failure.unauthorized {
                 session = nil
-                token = nil
-                reissued = true
+                rejectedToken = token
+                beginCredentialIssue(replacing: token)
+                return fallback(authorizationStatus, at: takenAt)
             } catch Failure.sessionGone where !reopened {
                 session = nil
                 reopened = true
             } catch {
-                return fallback("T3 MCP unavailable", at: takenAt, macs: [identity.unknownLocal])
+                return fallback("T3 MCP unavailable", at: takenAt)
             }
         }
-        return fallback("T3 sample deadline exceeded", at: takenAt, macs: [identity.unknownLocal])
+        return fallback("T3 sample deadline exceeded", at: takenAt)
     }
 
-    private func fallback(_ reason: String, at date: Date, macs: [MacAgents] = []) -> T3AgentSnapshot {
-        T3AgentSnapshot(macs: macs, source: .processesOnly(reason: reason), takenAt: date)
+    private var authorizationStatus: String {
+        issuingCredential ? "T3 authorization in progress" : "T3 authorization unavailable; retry delayed"
+    }
+
+    private func beginCredentialIssue(replacing token: String?) {
+        let now = ContinuousClock.now
+        guard !issuingCredential, nextIssueAt.map({ now >= $0 }) ?? true else { return }
+        if let token {
+            guard replacementAttemptedFor != token else { return }
+            replacementAttemptedFor = token
+        }
+        issuingCredential = true
+        nextIssueAt = now.advanced(by: .seconds(30 * 60))
+        // Let the CLI finish writing its session even when the current sample ends.
+        Task.detached(priority: .utility) { [weak self, issueCredential] in
+            try? await issueCredential()
+            await self?.finishCredentialIssue()
+        }
+    }
+
+    private func finishCredentialIssue() {
+        issuingCredential = false
+    }
+
+    private var unknownPeers: [MacAgents] {
+        knownPeers.map { MacAgents(id: $0.environmentId, name: $0.label, isThisMac: false, running: nil) }
+    }
+
+    private func fallback(_ reason: String, at date: Date, macs: [MacAgents]? = nil) -> T3AgentSnapshot {
+        let unknownMacs = knownLocal.map { [$0.unknownLocal] + unknownPeers } ?? []
+        return T3AgentSnapshot(macs: macs ?? unknownMacs, source: .processesOnly(reason: reason), takenAt: date)
     }
 
     private func openSession(endpoint: URL, environmentID: String, token: String, by deadline: ContinuousClock.Instant)
@@ -169,7 +218,7 @@ actor LiveT3AgentSource: T3AgentSource {
     }
 
     private static func peerCounts(session: Session, by deadline: ContinuousClock.Instant, send: @escaping Transport)
-        async -> (macs: [MacAgents], failure: Counts?)
+        async -> (environments: [Environment]?, macs: [MacAgents]?, failure: Counts?)
     {
         let linked: LinkedEnvironments
         do {
@@ -177,25 +226,24 @@ actor LiveT3AgentSource: T3AgentSource {
                                     by: deadline, send: send)
             guard linked.environmentId == session.environmentID else { throw Failure.unreadable }
         } catch Failure.unauthorized {
-            return ([], .unauthorized)
+            return (nil, nil, .unauthorized)
         } catch Failure.sessionGone {
-            return ([], .sessionGone)
+            return (nil, nil, .sessionGone)
         } catch {
-            return ([], nil)
+            return (nil, nil, nil)
         }
-        return await withTaskGroup(of: (Int, MacAgents, Counts).self) { group in
+        return await withTaskGroup(of: (Int, MacAgents).self) { group in
             for (index, peer) in linked.links.enumerated() {
                 group.addTask {
                     let counts = await counts(session: session, environmentID: peer.environmentId,
                                               by: deadline, send: send)
                     return (index, MacAgents(id: peer.environmentId, name: peer.label,
-                                            isThisMac: false, running: counts.running), counts)
+                                            isThisMac: false, running: counts.running))
                 }
             }
-            var results: [(Int, MacAgents, Counts)] = []
+            var results: [(Int, MacAgents)] = []
             for await result in group { results.append(result) }
-            let failure = results.map { $0.2 }.first { $0 == .unauthorized || $0 == .sessionGone }
-            return (results.sorted { $0.0 < $1.0 }.map { $0.1 }, failure)
+            return (linked.links, results.sorted { $0.0 < $1.0 }.map { $0.1 }, nil)
         }
     }
 
