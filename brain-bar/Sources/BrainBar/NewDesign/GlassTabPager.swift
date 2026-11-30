@@ -2,8 +2,15 @@ import AppKit
 import QuartzCore
 import SwiftUI
 
-// A tab bar whose glass selection and pages follow the fingers (tab-swipe spec, agreed by BrainBar and VoiceBar,
-// 27 Nov 2026). Self-contained on purpose: no app types, so this one file can be handed to VoiceBar as it is.
+// A tab bar whose pages follow the fingers (tab-swipe spec, agreed by BrainBar and VoiceBar, 27 Nov 2026).
+// Self-contained on purpose: no app types, so this one file can be handed to VoiceBar as it is.
+//
+// Two bars draw the same pager:
+// - `GlassTabSegments`, the window's page tabs: the system's own segmented control (Etan, 30 Nov: "Why are BrainBar
+//   and VoiceBar not using Apple's NATIVE glass controls?"). In a toolbar AppKit draws it as one glass capsule with a
+//   concentric selection, its segments sized to their labels; press, focus and keyboard are the system's. It cannot
+//   draw a selection between two tabs, so it moves at the halfway point of a swipe while the pages follow the fingers.
+// - `GlassTabBar`, a hand-drawn pill that follows the fingers too (the range switch, until it moves to the system's).
 //
 // 1. Live tracking: the pill and the content follow the fingers 1:1; the pill's frame (x, width) interpolates between
 //    neighbouring slots by `progress`.
@@ -111,6 +118,14 @@ struct GlassTabSpring: Equatable {
 
     var lastIndex: Int { count - 1 }
     var needsFrames: Bool { phase == .settling }
+
+    /// The tab a control that cannot draw between tabs shows (the system's segmented control, `GlassTabSegments`):
+    /// while the fingers hold the pages, the nearest one, so it moves at the halfway point; otherwise the selection,
+    /// which a release, click or key already picked (so it lands there at once while the pages still settle).
+    var shownSelection: Int {
+        guard phase == .tracking else { return selection }
+        return min(max(Int(progress.rounded()), 0), lastIndex)
+    }
 
     // MARK: Tracking (two fingers, or a dragged pill)
 
@@ -639,6 +654,96 @@ private struct PillCutout: View {
                 context.fill(path, with: .color(.black), style: FillStyle(eoFill: true))
             } else {
                 context.fill(path, with: .color(.black))
+            }
+        }
+    }
+}
+
+// MARK: - The system's tab bar
+
+/// The pager's tabs on the system's segmented control. AppKit draws everything a selection shows: in a toolbar, one
+/// glass capsule with the selection concentric inside it at an even inset; elsewhere, the control's own look. The
+/// segments size to their labels (`.fit`), so the room before the first label is the room after the last, and the
+/// control's width never changes with the selection.
+///
+/// The control cannot draw a selection between two tabs (no fractional position in AppKit or SwiftUI). So the pages
+/// keep following the fingers 1:1, and the control shows `GlassTabPager.shownSelection`: the nearest tab while the
+/// fingers hold the pages (it moves at the halfway point), else the tab the release, click or key picked. A click on a
+/// segment goes through `select`, like a click on the hand-drawn bar. Press, focus and keyboard are the control's;
+/// VoiceOver reads each tab's spoken label ("Backups, 2 things need you") through a picker of the same selection.
+struct GlassTabSegments: View {
+    @ObservedObject var pager: GlassTabPager
+    let tabs: [GlassTab]
+    var accessibilityLabel: String
+    /// Time source for clicks (tests replace it).
+    var now: () -> Double = CACurrentMediaTime
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// A segment's label: the title, then the count when there is one ("Backups 2").
+    static func label(_ tab: GlassTab) -> String { tab.count > 0 ? "\(tab.title) \(tab.count)" : tab.title }
+
+    var body: some View {
+        Segments(labels: tabs.map(Self.label), selected: pager.shownSelection, accessibilityLabel: accessibilityLabel,
+                 pick: { pager.select($0, at: now()) })
+            .fixedSize()
+            .onAppear { pager.reduceMotion = reduceMotion }
+            .onChange(of: reduceMotion) { _, value in pager.reduceMotion = value }
+            .accessibilityRepresentation {
+                Picker(accessibilityLabel, selection: accessibilitySelection) {
+                    ForEach(tabs.indices, id: \.self) { i in Text(tabs[i].spokenLabel).tag(i) }
+                }
+                .pickerStyle(.segmented)
+            }
+    }
+
+    /// What VoiceOver's picker reads and sets: the pager's selection; a pick goes through `select`, like a click.
+    var accessibilitySelection: Binding<Int> {
+        Binding(get: { pager.selection }, set: { pager.select($0, at: now()) })
+    }
+
+    /// The `NSSegmentedControl` itself: written only when a label or the shown tab changes, so a swipe's frames cost a
+    /// comparison each.
+    struct Segments: NSViewRepresentable {
+        let labels: [String]
+        let selected: Int
+        let accessibilityLabel: String
+        let pick: (Int) -> Void
+
+        func makeCoordinator() -> Coordinator { Coordinator(pick: pick) }
+
+        func makeNSView(context: Context) -> NSSegmentedControl {
+            let control = NSSegmentedControl(labels: labels, trackingMode: .selectOne, target: context.coordinator,
+                                             action: #selector(Coordinator.picked(_:)))
+            control.segmentStyle = .automatic
+            control.segmentDistribution = .fit
+            control.setContentHuggingPriority(.required, for: .horizontal)
+            control.setContentCompressionResistancePriority(.required, for: .horizontal)
+            update(control)
+            return control
+        }
+
+        func updateNSView(_ control: NSSegmentedControl, context: Context) {
+            context.coordinator.pick = pick
+            update(control)
+        }
+
+        private func update(_ control: NSSegmentedControl) {
+            if control.segmentCount != labels.count { control.segmentCount = labels.count }
+            for (i, label) in labels.enumerated() where control.label(forSegment: i) != label {
+                control.setLabel(label, forSegment: i)
+            }
+            if control.accessibilityLabel() != accessibilityLabel { control.setAccessibilityLabel(accessibilityLabel) }
+            let shown = min(max(selected, 0), labels.count - 1)
+            if control.selectedSegment != shown { control.selectedSegment = shown }
+        }
+
+        final class Coordinator: NSObject {
+            var pick: (Int) -> Void
+            init(pick: @escaping (Int) -> Void) { self.pick = pick }
+            @MainActor @objc func picked(_ control: NSSegmentedControl) {
+                guard control.selectedSegment >= 0 else { return }
+                pick(control.selectedSegment)
             }
         }
     }

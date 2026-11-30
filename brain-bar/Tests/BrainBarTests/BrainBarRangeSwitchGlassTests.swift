@@ -36,12 +36,12 @@ final class BrainBarRangeSwitchGlassTests: XCTestCase {
         XCTAssertEqual(bar.tabs.map(\.title), ["1 h", "3 h", "24 h"])
         XCTAssertTrue(bar.tabs.allSatisfy { $0.count == 0 }, "no counts on a range")
         XCTAssertEqual(bar.metrics, NDRangeControl.metrics)
-        // The page tabs' tokens: one track, one pill, one rim.
-        XCTAssertEqual(bar.colors.pill, NDPageTabs.colors.pill)
-        XCTAssertEqual(bar.colors.track, NDPageTabs.colors.track)
-        XCTAssertEqual(bar.colors.pillRim, NDPageTabs.colors.pillRim)
-        XCTAssertEqual(bar.colors.selectedText, NDPageTabs.colors.selectedText)
-        XCTAssertEqual(bar.colors.text, NDPageTabs.colors.text)
+        // Its tokens: the window's control track, the clear pill and its rim.
+        XCTAssertEqual(bar.colors.pill, Color(nsColor: NDRangeControl.pillFill))
+        XCTAssertEqual(bar.colors.track, Color(nsColor: NDColor.control))
+        XCTAssertEqual(bar.colors.pillRim, Color(nsColor: NDRangeControl.pillRim))
+        XCTAssertEqual(bar.colors.selectedText, ND.t1)
+        XCTAssertEqual(bar.colors.text, ND.t2)
         // The heading's row: the bar is exactly as tall as the 22 pt heading, 11 pt labels as before.
         XCTAssertEqual(NDRangeControl.metrics.height, 22)
         XCTAssertEqual(NDRangeControl.metrics.fontSize, 11)

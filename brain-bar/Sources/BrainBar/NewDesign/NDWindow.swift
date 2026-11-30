@@ -132,31 +132,17 @@ struct NDTitleBar: View {
     }
 }
 
-/// The window's page tabs: Overview, Backups, Jobs, each with its count of problems, on the glass pill that follows the
-/// pages (`GlassTabBar`). Slots are fixed at the selected weight, so nothing but the pill moves when the selection does.
+/// The window's page tabs: Overview, Backups, Jobs, each with its count of problems, on the system's segmented control
+/// (`GlassTabSegments`): in the toolbar AppKit draws it as one glass capsule with a concentric selection, sized to its
+/// labels. The pages follow the fingers; the selection moves at the halfway point (Etan, 30 Nov 2026). R1.12 (§ D): a
+/// count is plain text in the label ("Backups 2"), never a red mark; it still says where the problem lives.
 struct NDPageTabs: View {
     @ObservedObject var store: NDStore
     var body: some View { bar }
 
-    var bar: GlassTabBar {
-        GlassTabBar(pager: store.tabs, tabs: Self.tabs(store.r1), accessibilityLabel: "Pages", metrics: Self.metrics,
-                    colors: Self.colors)
+    var bar: GlassTabSegments {
+        GlassTabSegments(pager: store.tabs, tabs: Self.tabs(store.r1), accessibilityLabel: "Pages")
     }
-
-    static let metrics = GlassTabMetrics()
-    /// The selected pill: a clear fill in both appearances (white 26 % on the dark track, white on the light one) and a
-    /// hairline rim; on macOS 26 the fill tints the glass (M1 recording r1: the untinted glass read at about 1.2:1
-    /// against the dark track).
-    static let colors = GlassTabColors(text: ND.t2, selectedText: ND.t1, track: Color(nsColor: NDColor.control),
-                                       pill: Color(nsColor: pillFill), pillRim: Color(nsColor: pillRim),
-                                       countFill: Color(nsColor: badgeFill), countText: Color(nsColor: badgeText))
-    static let pillFill = NDColor.dynamic("tabs.pill", dark: NSColor(white: 1, alpha: 0.26), light: NSColor(white: 1, alpha: 1))
-    static let pillRim = NDColor.dynamic("tabs.rim", dark: NSColor(white: 1, alpha: 0.22), light: NSColor(white: 0, alpha: 0.10))
-
-    /// R1.12 (§ D): the badge is a neutral count, not a red mark: two problems draw 4 red marks, not 7. It still says
-    /// where the problem lives.
-    static let badgeFill = NDColor.badge
-    static let badgeText = NDColor.t1
 
     static func tabs(_ r1: NDR1) -> [GlassTab] {
         NDPage.allCases.map { page in
@@ -829,15 +815,15 @@ struct NDReadoutPlacement: Layout {
     }
 }
 
-/// The range switch (1 h, 3 h, 24 h): the page tabs' glass pill (`GlassTabBar`) at the heading's size, so the window has
-/// one selection style. Same track, pill and rim tokens and the same spring as the tabs; fixed slots, so the pill is the
-/// only thing that moves. A picker to VoiceOver ("Range"), arrows on the keyboard. A pick reaches `store.range` when the
+/// The range switch (1 h, 3 h, 24 h): a glass pill (`GlassTabBar`) at the heading's size, on the page tabs' spring;
+/// fixed slots, so the pill is the only thing that moves. (The page tabs moved to the system's segmented control on
+/// 30 Nov; this switch is still the hand-drawn pill.) A picker to VoiceOver ("Range"), arrows on the keyboard. A pick reaches `store.range` when the
 /// pill comes to rest (`NDStore.rangeTabs`).
 struct NDRangeControl: View {
     let store: NDStore
     var bar: GlassTabBar {
         GlassTabBar(pager: store.rangeTabs, tabs: Self.tabs, accessibilityLabel: "Range", metrics: Self.metrics,
-                    colors: NDPageTabs.colors)
+                    colors: Self.colors)
     }
 
     var body: some View {
@@ -849,6 +835,13 @@ struct NDRangeControl: View {
 
     /// The heading's 22 pt row: 11 pt labels, 10 pt sides (the small control it replaces).
     static let metrics = GlassTabMetrics(fontSize: 11, padding: 10, height: 22)
+    /// The selected pill: a clear fill in both appearances (white 26 % on the dark track, white on the light one) and a
+    /// hairline rim; on macOS 26 the fill tints the glass (M1 recording r1: the untinted glass read at about 1.2:1
+    /// against the dark track).
+    static let colors = GlassTabColors(text: ND.t2, selectedText: ND.t1, track: Color(nsColor: NDColor.control),
+                                       pill: Color(nsColor: pillFill), pillRim: Color(nsColor: pillRim))
+    static let pillFill = NDColor.dynamic("tabs.pill", dark: NSColor(white: 1, alpha: 0.26), light: NSColor(white: 1, alpha: 1))
+    static let pillRim = NDColor.dynamic("tabs.rim", dark: NSColor(white: 1, alpha: 0.22), light: NSColor(white: 0, alpha: 0.10))
     static let tabs = NDRange.allCases.map { GlassTab(title: $0.label, spokenLabel: $0.label) }
 }
 
