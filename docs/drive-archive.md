@@ -50,15 +50,29 @@ untouched for 14 days is not the same as an unused one.
   - If `node` or the planner is missing, or the run fails, both steps refuse.
 - **Live references.** Before finalize removes anything, it searches for the folder's path in
   `~/.golems`, `~/.config`, `~/Library/LaunchAgents`, `~/.claude` and `~/.codex`, and in the
-  tracked files of every `~/Gits` checkout and linked worktree (`git worktree list`). It reads
-  whole files at any size, and skips only transcripts, logs and caches.
+  tracked files of every `~/Gits` checkout and linked worktree (`git worktree list -z`).
+  - **What it reads:** text files, whole, at any size. It skips transcript folders, append-only
+    logs (`.jsonl`, `.ndjson`, `.log`), and binary files (a NUL byte in the first 8 KiB, which is
+    drive-offload's own inspector rule: SQLite history and state, images, caches).
+  - **How long it takes:** measured on the M4 home (426 checkouts, about 620k files), one scan
+    took about 8.5 minutes.
   - **Spellings that count:** any spelling containing the path relative to `~/Gits` (absolute,
     `~/`, `$HOME/`, or bare `repo/docs.local/...`), and in the owning repo's own checkouts also
-    `docs.local/...`. On a case-insensitive volume (the APFS default), any letter case counts. A
-    symlink there that points into the folder counts too.
-  - **Which entry it names:** a path may hold spaces and commas, so the text after the folder runs
-    to a quote, a newline or an angle bracket. It resolves to the longest manifest entry it starts
-    with, also trying JSON-escaped and URL-encoded forms.
+    `docs.local/...`. Each is searched raw, JSON-unescaped (surrogate pairs included), %-decoded
+    and with shell line continuations joined, in NFC. On a case-insensitive volume (the APFS
+    default), any letter case counts, with full Unicode case folding. A symlink there that points
+    into the folder counts too.
+  - **The pre-filter:** a file is decoded only if it holds the folder name and `docs.local` in some
+    spelling the decoder handles (literal, `%HH`, `\u00HH`, any case, split by a line
+    continuation). Identical content across checkouts is searched once.
+  - **Which entry it names:** a path may hold spaces, commas, quotes or even newlines, so the text
+    after the folder runs to a NUL. It names every manifest entry it can be read as, not just the
+    longest. A directory the text only passes through on the way to a deeper entry is not named
+    itself.
+  - **Known limits, with the backstop:** a binary store (a SQLite-backed app setting) is not
+    parsed; and in a tracked file, a line continuation that splits the folder name itself is not
+    pre-selected (git grep is line-based). A local file is only ever removed after its Drive copy
+    is verified, so a missed reference means a restore from Drive, not a loss.
   - **A named file stays in place** and is listed in the stub. It is still in the archive. A named
     directory keeps everything under it, empty directories included.
   - **A reference to the folder itself refuses** before any change.

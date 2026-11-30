@@ -1560,14 +1560,20 @@ _REFERENCE_SKIP = (
     ".codex/archived_sessions",
     ".codex/log",
 )
+_LOG_SUFFIXES = (".jsonl", ".ndjson", ".log")  # append-only logs under the config roots mention, never depend
 _REFERENCE_DELIMS = r"\"'`\s,;()\[\]{}<>|\\"  # what may follow the folder's own name
 _REFERENCE_TAIL = 1024  # characters of path text read after the folder name
-# Where a named path may end inside the text after it. A path's own text runs to a newline or NUL: quotes,
-# apostrophes, spaces and commas can all be part of a file name, so the longest manifest entry wins.
-_REFERENCE_CUTS = frozenset(" \t,;:()[]{}|=&#?!./\"'`<>")
+# Where a named path may end inside the text after it. A path's own text runs to a NUL only: quotes, apostrophes,
+# spaces, commas and even newlines can be part of a file name, so EVERY manifest entry the text can name is kept.
+_REFERENCE_CUTS = frozenset(" \t\r\n,;:()[]{}|=&#?!./\"'`<>")
 _SCAN_CHUNK = 64 << 20  # bigger files are memory-mapped and read in chunks (with overlap); nothing is skipped
 _SCAN_OVERLAP = 8 << 10
-_JSON_ESCAPE = re.compile(r'\\(["\\/bfnrt]|u[0-9a-fA-F]{4})')
+# Text of any size is read whole; a file with a NUL byte in its first 8 KiB is binary (SQLite history and state,
+# images, caches) and is not parsed. On the real M4 home that was most of 68 GiB, and every false "the folder itself
+# is named" came from Codex's SQLite history.
+_BINARY_SNIFF = 8 << 10
+_JSON_ESCAPE = re.compile(r'\\(["\\/bfnrt]|u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|u[0-9a-fA-F]{4})')
+_CONTINUATION = re.compile(r"\\\r?\n")  # a shell line continuation: the path goes on on the next line
 
 
 def _case_insensitive(directory: Path) -> bool:
@@ -1592,6 +1598,9 @@ def _folder(insensitive: bool) -> Callable[[str], str]:
 def _json_unescaped(text: str) -> str:
     def one(match: re.Match[str]) -> str:
         code = match.group(1)
+        if code[0] in "uU" and len(code) == 11:  # a UTF-16 surrogate pair, as json.dumps writes an emoji
+            high, low = int(code[1:5], 16), int(code[7:11], 16)
+            return chr(0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00))
         if code[0] == "u":
             return chr(int(code[1:], 16))
         return {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}.get(code, code)
@@ -1606,25 +1615,53 @@ def _percent_decoded(text: str) -> str:
 
 
 def _text_variants(data: bytes, fold: Callable[[str], str]) -> set[str]:
-    """Every spelling a path can hide in: raw, JSON-unescaped, %-decoded, and both; each normalized and folded."""
-    text = data.decode("utf-8", "surrogateescape")
-    unescaped = _json_unescaped(text)
-    return {fold(variant) for variant in (text, unescaped, _percent_decoded(text), _percent_decoded(unescaped))}
+    """Every spelling a path can hide in, each normalized and folded.
+
+    Raw, line continuations joined, JSON-unescaped, %-decoded, and their combinations. A decoding that cannot
+    apply to this text (a lone escaped surrogate, say) drops only that one spelling; it never fails the scan.
+    """
+    spellings = {data.decode("utf-8", "surrogateescape")}
+    for decode in (lambda t: _CONTINUATION.sub("", t), _json_unescaped, _percent_decoded):
+        for text in list(spellings):
+            try:
+                spellings.add(decode(text))
+            except (UnicodeError, ValueError):
+                continue
+    variants = set()
+    for text in spellings:
+        try:
+            variants.add(fold(text))
+        except (UnicodeError, ValueError):
+            continue
+    return variants
 
 
 def _anchors(directory: Path) -> list[bytes]:
-    """Lower-case ASCII text every spelling of a path into this folder contains (cheap pre-filter, AND-ed)."""
+    """ASCII text every spelling of a path into this folder contains, once decoded (the pre-filter, AND-ed)."""
     runs = re.findall(r"[A-Za-z0-9_-]{3,}", directory.name)
     anchors = [max(runs, key=len).lower().encode()] if runs else []
     return anchors + ([b"docs.local"] if "docs.local" in directory.parts else [])
 
 
+def _anchor_spelling(anchor: bytes, *, ere: bool) -> str:
+    """A pattern for ``anchor`` in every spelling the decoder handles, so the pre-filter never drops a reference.
+
+    Each character may be literal, ``%HH`` or ``\\u00HH`` (matched case-insensitively), as a JSON string or a file:
+    URL writes it. The Python form also allows a shell line continuation between characters; ``ere`` is the
+    extended-regex form for line-based ``git grep`` (no continuation, plain groups).
+    """
+    group = "(" if ere else "(?:"
+    joiner = "" if ere else r"(?:\\\r?\n)?"
+    parts = [f"{group}{re.escape(chr(c)) if chr(c) == '.' else chr(c)}|%{c:02x}|\\\\u{c:04x})" for c in anchor]
+    return joiner.join(parts)
+
+
 def _reference_pattern(forms: list[str]) -> re.Pattern[str]:
     """Any of ``forms`` (already normalized and folded), not preceded by a file-name character, then path text.
 
-    The form for a folder under ~/Gits is its path relative to ~/Gits (``orchestrator/docs.local/huddle``), so the
+    The form for a folder under ~/Gits is its path relative to ~/Gits (``repo/docs.local/notes``), so the
     absolute, ``~/`` and ``$HOME/`` spellings all contain it, and so does the relative spelling a skill used.
-    The lookbehind stops ``xorchestrator/...`` matching; the lookahead stops ``huddle-2`` matching ``huddle``.
+    The lookbehind stops ``xrepo/...`` matching; the lookahead stops ``notes-2`` matching ``notes``.
     """
     alternatives = "|".join(re.escape(form) for form in forms)
     tail = str(_REFERENCE_TAIL)
@@ -1633,9 +1670,10 @@ def _reference_pattern(forms: list[str]) -> re.Pattern[str]:
         + alternatives
         + r")(?=$|[/"
         + _REFERENCE_DELIMS
-        + r"])((?:/[^\r\n\x00]{0,"
+        + r"])((?:/[^\x00]{0,"
         + tail
-        + r"})?)"
+        + r"})?)",
+        re.DOTALL,
     )
 
 
@@ -1646,13 +1684,20 @@ def _candidate(suffix: str) -> str:
 
 
 def _scan_file(path: str, size: int, anchors: list[bytes], sink: Callable[[bytes], None]) -> None:
-    """Read the whole file (big ones memory-mapped, in overlapping chunks); ``sink`` gets what passes the anchors."""
+    """Read the whole file (big ones memory-mapped, in overlapping chunks); ``sink`` gets what passes the anchors.
+
+    Every anchor must appear, in any spelling the decoder handles (literal, %HH, \\u00HH, split by a line
+    continuation); a file with none of them cannot name the folder, decoded or not.
+    """
+    spellings = [re.compile(_anchor_spelling(anchor, ere=False).encode(), re.IGNORECASE) for anchor in anchors]
 
     def passes(data: bytes) -> bool:
-        lowered = data.lower()
-        return all(anchor in lowered for anchor in anchors)
+        return all(spelling.search(data) for spelling in spellings)
 
     with open(path, "rb") as handle:
+        if b"\0" in handle.read(_BINARY_SNIFF):
+            return  # a binary file (SQLite, image, cache) is not configuration text, as drive-offload's inspector rules
+        handle.seek(0)
         if size <= _SCAN_CHUNK:
             data = handle.read()
             if passes(data):
@@ -1713,11 +1758,20 @@ def live_references(directory: Path, home: Path) -> dict[str, list[str]]:
     folder = fold(os.path.normpath(str(directory)))
     found: dict[str, set[str]] = {}
 
+    searched: dict[tuple[bytes, bool], set[str]] = {}  # content digest -> candidates: 416 checkouts share content
+
     def sink_for(source: str, own: bool) -> Callable[[bytes], None]:
         def sink(data: bytes) -> None:
-            for text in _text_variants(bytes(data), fold):
-                for match in patterns[own].finditer(text):
-                    found.setdefault(_candidate(match.group(1)), set()).add(source)
+            data = bytes(data)
+            key = (hashlib.sha256(data).digest(), own)
+            if key not in searched:
+                searched[key] = {
+                    _candidate(match.group(1))
+                    for text in _text_variants(data, fold)
+                    for match in patterns[own].finditer(text)
+                }
+            for candidate in searched[key]:
+                found.setdefault(candidate, set()).add(source)
 
         return sink
 
@@ -1740,7 +1794,7 @@ def live_references(directory: Path, home: Path) -> dict[str, list[str]]:
                     target = fold(os.path.normpath(os.path.join(current, os.readlink(path))))
                     if target == folder or target.startswith(folder + "/"):
                         found.setdefault(target[len(folder) + 1 :], set()).add(f"{path} (symlink)")
-                elif stat.S_ISREG(st.st_mode) and st.st_size:
+                elif stat.S_ISREG(st.st_mode) and st.st_size and not name.endswith(_LOG_SUFFIXES):
                     try:
                         _scan_file(path, st.st_size, anchors, sink_for(path, False))
                     except FileNotFoundError:
@@ -1751,10 +1805,14 @@ def live_references(directory: Path, home: Path) -> dict[str, list[str]]:
     git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     gits = home / "Gits"
     owner = os.path.realpath(owning_repo) if owning_repo else None
-    needle = anchors[0].decode() if anchors else ""
+    # Tracked files: every anchor, in any spelling the decoder handles, somewhere in the file (--all-match); the full
+    # decode-and-match runs on every file this lists. (A line continuation splitting an anchor inside a tracked
+    # file is the one spelling git grep, being line-based, cannot pre-select.)
+    needles = [_anchor_spelling(anchor, ere=True) for anchor in anchors] or ["."]
     for checkout, repo in _checkouts(gits, git_env) if gits.is_dir() else []:
         own = owner is not None and os.path.realpath(repo) == owner
-        proc = _git(checkout, "grep", "-I", "-l", "-z", "-F", "-i", "-e", needle, env=git_env)
+        flags = ["-I", "-l", "-z", "-E", "-i", "--all-match"]
+        proc = _git(checkout, "grep", *flags, *[a for n in needles for a in ("-e", n)], env=git_env)
         if proc.returncode not in (0, 1):
             raise DriveArchiveRefused(f"live-reference scan: git grep failed in {checkout} (exit {proc.returncode})")
         for rel_file in filter(None, proc.stdout.split(b"\0")):
@@ -1777,14 +1835,17 @@ def _reference_forms(directory: Path, home: Path) -> tuple[list[str], Path | Non
     return [str(under_gits)], repo, [str(directory.relative_to(repo))]  # + the bare ``docs.local/<folder>``
 
 
-def _resolve_candidate(candidate: str, keys: Mapping[str, str]) -> str | None:
-    """The longest manifest path (``keys`` is normalized and folded, like ``candidate``) the text starts with."""
+def _resolve_candidate(candidate: str, keys: Mapping[str, str]) -> list[str]:
+    """EVERY manifest path (``keys`` normalized and folded, like ``candidate``) the text could be naming.
+
+    Not just the longest: a file literally named ``a.md", "other": "x`` must not hide the ``a.md`` a JSON string
+    names. Keeping one entry too many is safe; deleting the one named is not.
+    """
     ends = [len(candidate), *(i for i in range(len(candidate) - 1, 0, -1) if candidate[i] in _REFERENCE_CUTS)]
-    for end in ends:
-        rel = keys.get(candidate[:end].rstrip("/"))
-        if rel is not None:
-            return rel
-    return None
+    found = {key: rel for end in ends if (rel := keys.get(key := candidate[:end].rstrip("/"))) is not None}
+    # A directory the text only passes through on the way to a deeper match is not named itself (``sub/b.json``
+    # names b.json, not all of ``sub``); a directory the text ends at is (and keeps everything under it).
+    return [rel for key, rel in found.items() if not any(other.startswith(key + "/") for other in found)]
 
 
 def _referenced_entries(
@@ -1800,15 +1861,13 @@ def _referenced_entries(
         kept[rel] = sorted({*kept.get(rel, ()), *sources})
 
     for candidate, sources in references.items():
-        rel = _resolve_candidate(candidate, keys) if candidate else None
-        if rel is None:
-            continue
-        add(rel, sources)
-        if kinds.get(rel) == "d":
-            prefix = fold(rel) + "/"
-            for row in entries:
-                if fold(row["rel"]).startswith(prefix):
-                    add(row["rel"], sources)
+        for rel in _resolve_candidate(candidate, keys) if candidate else []:
+            add(rel, sources)
+            if kinds.get(rel) == "d":
+                prefix = fold(rel) + "/"
+                for row in entries:
+                    if fold(row["rel"]).startswith(prefix):
+                        add(row["rel"], sources)
     return kept
 
 

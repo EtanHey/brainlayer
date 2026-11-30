@@ -1764,3 +1764,99 @@ def test_a_linked_worktree_whose_path_holds_a_newline_is_scanned(evidence, state
     row, archive, drive = _uploaded(evidence, state)
     result = _finalize(evidence, archive, state, drive, home)
     assert (evidence / "a.md").exists() and "a.md" in result["kept_referenced"]
+
+
+# ---------------------------------------------------------------- Codex re-check 2 of d5396a32: four more
+
+
+@pytest.mark.parametrize(
+    "encode",
+    [
+        lambda text: text.replace("weave", "%77eave"),
+        lambda text: text.replace("weave", "\\u0077eave"),
+        lambda text: text.replace("docs.local", "docs%2Elocal"),
+        lambda text: text.replace("docs.local", "docs\\u002elocal"),
+    ],
+    ids=["percent-folder", "json-folder", "percent-dot", "json-dot"],
+)
+def test_an_escaped_folder_name_or_dot_still_names_the_file(evidence, state, home, encode):
+    row, archive, drive = _uploaded(evidence, state)
+    _live_config(home, encode(json.dumps({"path": str(evidence / "a.md")})))
+    result = _finalize(evidence, archive, state, drive, home)
+    assert (evidence / "a.md").exists() and "a.md" in result["kept_referenced"]
+
+
+def test_a_fully_percent_encoded_file_url_names_the_file(evidence, state, home):
+    row, archive, drive = _uploaded(evidence, state)
+    encoded = "".join(f"%{byte:02X}" for byte in str(evidence / "a.md").lstrip("/").encode())
+    _live_config(home, json.dumps({"url": f"file:///{encoded}"}))
+    result = _finalize(evidence, archive, state, drive, home)
+    assert (evidence / "a.md").exists() and "a.md" in result["kept_referenced"]
+
+
+@pytest.mark.parametrize("where", ["folder", "file"])
+def test_a_shell_line_continuation_inside_the_path_still_names_the_file(evidence, state, home, where):
+    path = str(evidence / "a.md")
+    split = path.replace("weave-2026-", "weave-2026-\\\n") if where == "folder" else path.replace("a.md", "a.\\\nmd")
+    assert subprocess.run(["/bin/sh", "-c", f"cat {split}\n"], capture_output=True, check=True).stdout == b"alpha\n"
+    row, archive, drive = _uploaded(evidence, state)
+    _live_config(home, f"cat {split}\n")
+    result = _finalize(evidence, archive, state, drive, home)
+    assert (evidence / "a.md").exists() and "a.md" in result["kept_referenced"]
+
+
+def test_a_file_name_holding_a_newline_is_kept(evidence, state, home):
+    target = evidence / "line\nbreak.txt"
+    target.write_text("dependency\n")
+    _age(evidence)
+    row, archive, drive = _uploaded(evidence, state)
+    _live_config(home, json.dumps({"path": str(target)}))
+    result = _finalize(evidence, archive, state, drive, home)
+    assert target.exists() and "line\nbreak.txt" in result["kept_referenced"]
+
+
+def test_a_longer_manifest_name_does_not_hide_the_one_a_json_string_names(evidence, state, home):
+    (evidence / 'a.md", "other": "x').write_text("a different file\n")
+    _age(evidence)
+    row, archive, drive = _uploaded(evidence, state)
+    _live_config(home, json.dumps({"path": str(evidence / "a.md"), "other": "x"}))
+    result = _finalize(evidence, archive, state, drive, home)
+    assert (evidence / "a.md").exists() and "a.md" in result["kept_referenced"]
+
+
+@pytest.mark.parametrize("where", ["filename", "unrelated-value"])
+def test_a_json_escaped_emoji_neither_crashes_nor_hides_the_file(evidence, state, home, where):
+    target = evidence / ("face-\U0001f600.txt" if where == "filename" else "a.md")
+    if where == "filename":
+        target.write_text("dependency\n")
+        _age(evidence)
+    row, archive, drive = _uploaded(evidence, state)
+    _live_config(home, json.dumps({"path": str(target), "label": "\U0001f600"}))  # a surrogate pair in JSON
+    result = _finalize(evidence, archive, state, drive, home)
+    assert target.exists() and target.name in result["kept_referenced"]
+
+
+# ---------------------------------------------------------------- what is not configuration text (measured on the M4)
+
+
+def test_binary_stores_and_append_only_logs_are_not_references(evidence, state, home):
+    # Codex's SQLite history named every folder ever discussed: counted as references, it refused almost every archive.
+    db = home / ".codex/thread_history_1.sqlite"
+    db.parent.mkdir(parents=True)
+    db.write_bytes(b"SQLite format 3\x00" + json.dumps({"cwd": str(evidence)}).encode())  # NUL in the first 8 KiB
+    log = home / ".claude/hooks/stop-advisories.jsonl"
+    log.parent.mkdir(parents=True)
+    log.write_text(json.dumps({"message": f"looked at {evidence}/a.md"}) + "\n")
+    row, archive, drive = _uploaded(evidence, state)
+    result = _finalize(evidence, archive, state, drive, home)
+    assert result["status"] == "ok" and result["kept_referenced"] == {}
+    assert not (evidence / "a.md").exists()
+
+
+def test_a_hook_script_beside_a_log_still_counts(evidence, state, home):
+    hook = home / ".claude/hooks/check.sh"
+    hook.parent.mkdir(parents=True)
+    hook.write_text(f"cat {evidence}/a.md\n")
+    row, archive, drive = _uploaded(evidence, state)
+    result = _finalize(evidence, archive, state, drive, home)
+    assert (evidence / "a.md").exists() and "a.md" in result["kept_referenced"]
