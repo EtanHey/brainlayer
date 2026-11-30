@@ -4,7 +4,7 @@ import XCTest
 @testable import BrainBar
 
 /// w357 (after-weave item 15): a range picked on the Activity switch whose wave is not read yet. On 1.6.15 (M1, 29 Nov)
-/// the 24 h pill sat over the fading 1 h plot, then the totals read "—" until the 24 h read came back. The chart now
+/// the 24 h selection sat over the fading 1 h plot, then the totals read "—" until the 24 h read came back. The chart now
 /// keeps one range for its plot, totals, scale and axis (`NDStore.chartRange`), keeps the previous range's wave until the
 /// new one is here, and is marked waiting meanwhile. Offscreen only; waves come from an injected read the test releases.
 @MainActor
@@ -65,56 +65,61 @@ final class BrainBarRangeSwitchWaitTests: XCTestCase {
         return wave.savesTotal
     }
 
-    /// The defect's sequence, frame by frame at 120 Hz: a click on 24 h from 1 h. The totals never read "—" (on main they
-    /// did from the frame the pill arrived until the read came back), the chart draws ONE range throughout, and the pill's
-    /// range equals the chart's range at rest unless the chart is marked waiting; once the 24 h wave is here, the chart
-    /// draws 24 h. Back to 1 h, the wave already in hand is drawn on the pill's arrival with no wait.
-    func testTotalsNeverBlankAndThePlotFollowsThePillOnceItsWaveIsHere() async {
+    /// The defect's sequence: a click on 24 h from 1 h, through the switch's own control. The totals never read "—" (on
+    /// 1.6.15 they did from the pick until the read came back), the chart draws ONE range throughout, and the switch's
+    /// range equals the chart's range unless the chart is marked waiting; once the 24 h wave is here, the chart draws
+    /// 24 h. Back to 1 h, the wave already in hand is drawn at once with no wait.
+    func testTotalsNeverBlankAndThePlotFollowsTheSwitchOnceItsWaveIsHere() async throws {
         let gate = Gate()
         let s = await store(gate: gate)
         defer { s.setWindowActive(false) }
-        s.rangeTabs.isLive = { true }
-        var time = 100.0
-        s.rangeTabs.select(2, at: time)
-        var committedFrame: Int?
-        var frame = 0
-        while s.rangeTabs.phase != .resting, frame < 240 {
-            frame += 1
-            time += 1.0 / 120
-            s.rangeTabs.tick(at: time)
-            if committedFrame == nil, s.range == .day { committedFrame = frame }
-            XCTAssertNotNil(totals(s), "frame \(frame) (range \(s.range.label), chart \(s.chartRange.label)): totals never \"—\"")
-            XCTAssertEqual(totals(s), 60, "frame \(frame): the totals are the 1 h wave's until the 24 h wave is here")
-            XCTAssertEqual(s.chartRange, .hour, "frame \(frame): the plot stays the 1 h plot while 24 h is read")
-            if s.range != s.chartRange {
-                XCTAssertTrue(s.chartWaiting, "frame \(frame): pill over another range's plot only while marked waiting")
-            }
+        let host = NSHostingView(rootView: NDRangeControl(store: s))
+        host.layoutSubtreeIfNeeded()
+        let control = try XCTUnwrap(Self.segmentedControl(in: host), "the switch is the system's segmented control")
+        func click(_ index: Int) {
+            control.selectedSegment = index
+            _ = control.sendAction(control.action, to: control.target)
         }
-        XCTAssertNotNil(committedFrame, "the pick reached the store")
-        XCTAssertEqual(s.rangeTabs.selection, 2, "pill at rest on 24 h")
-        XCTAssertEqual(s.range, .day)
-        XCTAssertTrue(s.chartWaiting, "at rest, before the read: the chart is marked waiting")
-        for _ in 0..<5 { await Task.yield() }
-        XCTAssertEqual(totals(s), 60, "still the 1 h totals while the read is held")
+
+        click(2)
+        XCTAssertEqual(s.range, .day, "the pick lands at once")
+        XCTAssertTrue(s.chartWaiting, "before the read: the chart is marked waiting")
+        XCTAssertEqual(totals(s), 60, "the totals are the 1 h wave's until the 24 h wave is here, never \"—\"")
+        XCTAssertEqual(s.chartRange, .hour, "the plot stays the 1 h plot while 24 h is read")
+        for _ in 0..<5 {
+            await Task.yield()
+            XCTAssertEqual(totals(s), 60, "still the 1 h totals while the read is held")
+            XCTAssertEqual(s.chartRange, .hour)
+        }
+        Self.pump(host)
+        XCTAssertEqual(control.selectedSegment, 2, "the switch keeps showing the pick while the chart waits")
 
         gate.open()
         await s.waitForWaveFetchForTesting()
         XCTAssertEqual(s.chartRange, .day, "the 24 h wave is here: the chart draws 24 h")
         XCTAssertFalse(s.chartWaiting)
         XCTAssertEqual(totals(s), 24 * 60, "the 24 h totals")
-        XCTAssertEqual(NDRange.allCases.firstIndex(of: s.chartRange), s.rangeTabs.selection, "plot range = pill range at rest")
+        XCTAssertEqual(NDRange.allCases.firstIndex(of: s.chartRange), control.selectedSegment, "plot range = switch range")
 
-        // Back to 1 h: its wave is in hand, so the chart answers on the pill's arrival.
-        s.rangeTabs.select(0, at: time)
-        while s.rangeTabs.phase != .resting {
-            time += 1.0 / 120
-            s.rangeTabs.tick(at: time)
-            XCTAssertNotNil(totals(s))
-            if s.range == .hour { XCTAssertEqual(s.chartRange, .hour, "a range already read is drawn at once") }
-        }
+        // Back to 1 h: its wave is in hand, so the chart answers on the click.
+        click(0)
+        XCTAssertEqual(s.chartRange, .hour, "a range already read is drawn at once")
         XCTAssertFalse(s.chartWaiting)
+        XCTAssertNotNil(totals(s))
         await s.waitForWaveFetchForTesting()
         XCTAssertEqual(s.chartRange, .hour)
+    }
+
+    /// SwiftUI applies a store change to a hosted control on its next update pass.
+    static func pump(_ host: NSView) {
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+        host.layoutSubtreeIfNeeded()
+    }
+
+    static func segmentedControl(in view: NSView) -> NSSegmentedControl? {
+        if let control = view as? NSSegmentedControl { return control }
+        for sub in view.subviews { if let found = segmentedControl(in: sub) { return found } }
+        return nil
     }
 
     /// A read that comes back with nothing settles too: "—" is then that range's true answer, not a wait that never ends.
@@ -176,8 +181,8 @@ final class BrainBarRangeSwitchWaitTests: XCTestCase {
 
     // MARK: Frames (offscreen)
 
-    /// The defect's three moments as Activity renders, dark and light: 1 h at rest, the pill arrived on 24 h with the
-    /// read still held, the 24 h wave here. `BRAINBAR_W357_FRAMES_DIR` writes the PNGs and a table of what each frame
+    /// The defect's three moments as Activity renders, dark and light: 1 h at rest, the switch on 24 h with the read
+    /// still held, the 24 h wave here. `BRAINBAR_W357_FRAMES_DIR` writes the PNGs and a table of what each frame
     /// shows (store state, plus the plot's measured ink: pixels off the card colour inside the plot); the prefix
     /// (`BRAINBAR_W357_FRAMES_PREFIX`, before / after) names the side.
     func testRangeSwitchFrames() async throws {
@@ -186,7 +191,7 @@ final class BrainBarRangeSwitchWaitTests: XCTestCase {
         let url = URL(fileURLWithPath: dir, isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         NSApplication.shared.setActivationPolicy(.prohibited)
-        var table = ["| frame | appearance | pill | chart range | waiting | header totals (saved) | plot ink px | plot mean alpha |",
+        var table = ["| frame | appearance | switch | chart range | waiting | header totals (saved) | plot ink px | plot mean alpha |",
                      "|---|---|---|---|---|---|---|---|"]
         for (suffix, appearance) in NDRenderHarness.appearances {
             let gate = Gate()
@@ -195,15 +200,12 @@ final class BrainBarRangeSwitchWaitTests: XCTestCase {
                 let file = "\(prefix)-\(name)-\(suffix)"
                 _ = try NDRenderHarness.activity(s, hover: nil, name: file, appearance: appearance, in: url)
                 let ink = try Self.plotInk(url.appendingPathComponent(file + ".png"))
-                table.append("| \(file) | \(suffix) | \(NDRange.allCases[s.rangeTabs.selection].label) | \(s.chartRange.label) | "
+                table.append("| \(file) | \(suffix) | \(s.range.label) | \(s.chartRange.label) | "
                     + "\(s.chartWaiting) | \(totals(s).map(String.init) ?? "—") | \(ink.count) | \(String(format: "%.3f", ink.alpha)) |")
             }
             try shoot("f0-1h-rest")
-            s.rangeTabs.isLive = { true }
-            var time = 200.0
-            s.rangeTabs.select(2, at: time)
-            while s.rangeTabs.phase != .resting { time += 1.0 / 120; s.rangeTabs.tick(at: time) }
-            try shoot("f1-pill-24h-read-held")
+            s.range = .day
+            try shoot("f1-switch-24h-read-held")
             gate.open()
             await s.waitForWaveFetchForTesting()
             try shoot("f2-24h-wave-here")
