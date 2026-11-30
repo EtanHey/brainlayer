@@ -242,7 +242,8 @@ import SwiftUI
     }
 
     private func segmentedControl(in view: NSView) -> NSSegmentedControl? {
-        if let control = view as? NSSegmentedControl { return control }
+        // More than one segment: the page tabs' system selection beside them is a one-segment control.
+        if let control = view as? NSSegmentedControl, control.segmentCount > 1 { return control }
         for sub in view.subviews { if let found = segmentedControl(in: sub) { return found } }
         return nil
     }
@@ -282,7 +283,9 @@ import SwiftUI
             XCTAssertEqual(store.page, page)
             XCTAssertEqual(store.drawnPageForTesting, page, "the window root drew the page the tab names")
             XCTAssertEqual(store.tabs.selection, index, "the selected tab names the same page")
-            XCTAssertEqual(control.selectedSegment, index, "the system control shows the same tab")
+            // w391: the control keeps no selection; the one selection beside it draws the pager's position (checked
+            // against the segments in `BrainBarTabsFollowSwipeTests`; this item is never in a window).
+            XCTAssertEqual(control.selectedSegment, -1, "the system control draws no selection of its own")
             XCTAssertEqual(store.tabs.progress, Double(index), "a window never shown lands at once")
             // L25: the window's fitted height (`NDWindowSizing`: the tallest page's, or the page's own under L17), capped
             // the way the controller caps it (the runner's screen is small: 644 pt).

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import QuartzCore
 import SwiftUI
 
@@ -7,9 +8,9 @@ import SwiftUI
 //
 // Two bars draw the same pager:
 // - `GlassTabSegments`, the window's page tabs: the system's own segmented control (Etan, 30 Nov: "Why are BrainBar
-//   and VoiceBar not using Apple's NATIVE glass controls?"). In a toolbar AppKit draws it as one glass capsule with a
-//   concentric selection, its segments sized to their labels; press, focus and keyboard are the system's. It cannot
-//   draw a selection between two tabs, so it moves at the halfway point of a swipe while the pages follow the fingers.
+//   and VoiceBar not using Apple's NATIVE glass controls?"). In a toolbar AppKit draws it as one glass capsule, its
+//   segments sized to their labels; focus and keyboard are the system's. It cannot draw a selection between two tabs,
+//   so it draws none, and one indicator of the system's glass under its labels follows `progress` with the pages.
 // - `GlassTabBar`, a hand-drawn pill that follows the fingers too (the range switch, until it moves to the system's).
 //
 // 1. Live tracking: the pill and the content follow the fingers 1:1; the pill's frame (x, width) interpolates between
@@ -124,12 +125,12 @@ struct GlassTabSpring: Equatable {
     /// forward at 0.5, back at 0.4, so a swipe that wobbles at the halfway point does not flicker the selection.
     static let returnHysteresis = 0.1
 
-    /// The tab a control that cannot draw between tabs shows (the system's segmented control, `GlassTabSegments`):
+    /// The one tab that is live now (BrainBar: the page that takes clicks and is read by VoiceOver, `NDPageStrip`):
     /// while the fingers hold the pages, the nearest one, so it moves at the halfway point (with `returnHysteresis`
     /// on the way back); otherwise the selection, which a release, click or key already picked, so it lands there at
     /// once while the pages still settle. Published, and recomputed on every change of position or phase: a release
-    /// whose settle changes neither the selection nor the position (it only starts the spring) still reaches the
-    /// control at once (w381).
+    /// whose settle changes neither the selection nor the position (it only starts the spring) still reaches it at
+    /// once (w381). The tabs themselves draw `progress`, never this.
     @Published private(set) var shownSelection: Int
 
     // MARK: Tracking (two fingers, or a dragged pill)
@@ -684,16 +685,31 @@ private struct PillCutout: View {
 
 // MARK: - The system's tab bar
 
-/// The pager's tabs on the system's segmented control. AppKit draws everything a selection shows: in a toolbar, one
-/// glass capsule with the selection concentric inside it at an even inset; elsewhere, the control's own look. The
-/// segments size to their labels (`.fit`), so the room before the first label is the room after the last, and the
-/// control's width never changes with the selection.
+/// The pager's tabs on the system's segmented control, with one selection that follows the fingers (Etan, 30 Nov 2026,
+/// on 1.6.17: "BrainBar tabs do not update until the next page locks in"). In the toolbar, AppKit draws the glass capsule
+/// around the tabs and the labels in the system font, with keyboard focus. The segments size to their labels (`.fit`),
+/// so the space before the first label equals the space after the last, and the control's width never changes.
 ///
-/// The control cannot draw a selection between two tabs (no fractional position in AppKit or SwiftUI). So the pages
-/// keep following the fingers 1:1, and the control shows `GlassTabPager.shownSelection`: the nearest tab while the
-/// fingers hold the pages (it moves at the halfway point), else the tab the release, click or key picked. A click on a
-/// segment goes through `select`, like a click on the hand-drawn bar. Press, focus and keyboard are the control's;
-/// VoiceOver reads each tab's spoken label ("Backups, 2 things need you") through a picker of the same selection.
+/// The control cannot draw a selection between two tabs: AppKit and SwiftUI have no fractional selection. So it draws
+/// no selection of its own (`selectedSegment` stays -1, and its separators are not drawn). One indicator sits under its
+/// labels instead:
+/// - Frame: interpolated between the control's own segment rects by
+///   `GlassTabPager.progress`, every frame. It has no animation of its own: the pager's spring moves it, the same spring
+///   that moves the pages.
+/// - Material: inside the toolbar's glass capsule (macOS 26 and later), the system's glass (`NSGlassEffectView`, in its
+///   own container so it stays a crisp capsule there), behind the labels. Anywhere else (macOS 14 and 15, an app linked
+///   before macOS 26, a bar outside a toolbar) the system's own selected segment (a one-segment control) at the moving
+///   frame, behind the control.
+/// - Inset: the system's (`GlassTabSegmentGeometry.inset`), equal on every side, so its corners are concentric with the
+///   capsule.
+/// - Labels: drawn by AppKit, in one ink whatever the selection, so nothing changes at the halfway point. The segment
+///   rects come from the control's own accessibility elements, and the cell overrides only `drawInterior`, so the
+///   control keeps the system's metrics in every look.
+///
+/// Pointer: a click on a segment goes through `select`. Press and drag anywhere on the tabs and the indicator and the
+/// pages follow the pointer 1:1, from the first point it moves. The release settles like a trackpad release, and may
+/// land on any tab. Keyboard focus and Space are the control's. VoiceOver reads a picker over `selection`, which changes
+/// when the user commits to a tab, never on each frame.
 struct GlassTabSegments: View {
     @ObservedObject var pager: GlassTabPager
     let tabs: [GlassTab]
@@ -707,8 +723,7 @@ struct GlassTabSegments: View {
     static func label(_ tab: GlassTab) -> String { tab.count > 0 ? "\(tab.title) \(tab.count)" : tab.title }
 
     var body: some View {
-        Segments(labels: tabs.map(Self.label), selected: pager.shownSelection, accessibilityLabel: accessibilityLabel,
-                 pick: { pager.select($0, at: now()) })
+        Segments(labels: tabs.map(Self.label), pager: pager, accessibilityLabel: accessibilityLabel, now: now)
             .fixedSize()
             .onAppear { pager.reduceMotion = reduceMotion }
             .onChange(of: reduceMotion) { _, value in pager.reduceMotion = value }
@@ -720,56 +735,460 @@ struct GlassTabSegments: View {
             }
     }
 
-    /// What VoiceOver's picker reads and sets: the tab the control shows (during a swipe, the one the highlight and
-    /// the visible page are on); a pick goes through `select`, like a click.
+    /// What VoiceOver's picker reads and sets: the selected tab, which changes when a release, click or key commits to
+    /// it (never at each frame of a swipe). A pick goes through `select`, like a click.
     var accessibilitySelection: Binding<Int> {
-        Binding(get: { pager.shownSelection }, set: { pager.select($0, at: now()) })
+        Binding(get: { pager.selection }, set: { pager.select($0, at: now()) })
     }
 
-    /// The `NSSegmentedControl` itself: written only when a label or the shown tab changes, so a swipe's frames cost a
-    /// comparison each.
+    /// The control and its indicator. The indicator follows the pager directly (not through SwiftUI updates), so a frame
+    /// of the pager is a frame of the indicator, during a pointer drag too.
     struct Segments: NSViewRepresentable {
         let labels: [String]
-        let selected: Int
+        let pager: GlassTabPager
         let accessibilityLabel: String
-        let pick: (Int) -> Void
+        let now: () -> Double
 
-        func makeCoordinator() -> Coordinator { Coordinator(pick: pick) }
-
-        func makeNSView(context: Context) -> NSSegmentedControl {
-            let control = NSSegmentedControl(labels: labels, trackingMode: .selectOne, target: context.coordinator,
-                                             action: #selector(Coordinator.picked(_:)))
-            control.segmentStyle = .automatic
-            control.segmentDistribution = .fit
-            control.setContentHuggingPriority(.required, for: .horizontal)
-            control.setContentCompressionResistancePriority(.required, for: .horizontal)
-            update(control)
-            return control
+        func makeNSView(context: Context) -> GlassTabSegmentsView {
+            let view = GlassTabSegmentsView()
+            update(view, context: context)
+            return view
         }
 
-        func updateNSView(_ control: NSSegmentedControl, context: Context) {
-            context.coordinator.pick = pick
-            update(control)
+        func updateNSView(_ view: GlassTabSegmentsView, context: Context) { update(view, context: context) }
+
+        private func update(_ view: GlassTabSegmentsView, context: Context) {
+            // In a toolbar the system asks for its large size (macOS 26: a 36 pt capsule). SwiftUI hands that size to a
+            // control it hosts directly, but not to one inside a container, so it is passed on here.
+            view.configure(labels: labels, accessibilityLabel: accessibilityLabel, controlSize: Self.controlSize(context.environment.controlSize))
+            view.attach(pager, now: now)
         }
 
-        private func update(_ control: NSSegmentedControl) {
-            if control.segmentCount != labels.count { control.segmentCount = labels.count }
-            for (i, label) in labels.enumerated() where control.label(forSegment: i) != label {
-                control.setLabel(label, forSegment: i)
-            }
-            if control.accessibilityLabel() != accessibilityLabel { control.setAccessibilityLabel(accessibilityLabel) }
-            let shown = min(max(selected, 0), labels.count - 1)
-            if control.selectedSegment != shown { control.selectedSegment = shown }
-        }
-
-        final class Coordinator: NSObject {
-            var pick: (Int) -> Void
-            init(pick: @escaping (Int) -> Void) { self.pick = pick }
-            @MainActor @objc func picked(_ control: NSSegmentedControl) {
-                guard control.selectedSegment >= 0 else { return }
-                pick(control.selectedSegment)
+        static func controlSize(_ size: ControlSize) -> NSControl.ControlSize {
+            switch size {
+            case .mini: return .mini
+            case .small: return .small
+            case .large: return .large
+            case .extraLarge:
+                if #available(macOS 26.0, *) { return .extraLarge }
+                return .large
+            default: return .regular
             }
         }
+    }
+}
+
+/// Where the indicator sits, from the control's own segment rects. Pure, so tests check it without a window.
+struct GlassTabSegmentGeometry: Equatable {
+    /// Each segment's rect in the control (from its cell), in order.
+    var segments: [CGRect]
+
+    /// The indicator's inset from its segment, equal on every side. AppKit draws its own selected segment
+    /// one-eighth of the control's height inside the capsule (4.5 pt in macOS 26's 36 pt toolbar capsule, measured on
+    /// macOS 27), so the indicator rests where the system's selection rested and stays concentric with the capsule.
+    var inset: CGFloat { (segments.first?.height ?? 0) / 8 }
+
+    /// The segment frame at `progress`: x and width interpolate between neighbouring segments; past an end it stays on
+    /// that end (the pager's rubber band moves the pages, not the indicator).
+    func segmentFrame(progress: Double) -> CGRect {
+        guard let first = segments.first else { return .zero }
+        let p = min(max(progress.isFinite ? progress : 0, 0), Double(segments.count - 1))
+        let lower = Int(p.rounded(.down))
+        let upper = min(lower + 1, segments.count - 1)
+        let t = CGFloat(p - Double(lower))
+        let a = segments[lower], b = segments[upper]
+        return CGRect(x: a.minX + (b.minX - a.minX) * t, y: first.minY, width: a.width + (b.width - a.width) * t,
+                      height: first.height)
+    }
+
+    /// The indicator at `progress`: the segment frame, inset on every side.
+    func indicatorFrame(progress: Double) -> CGRect {
+        let frame = segmentFrame(progress: progress)
+        return frame.isEmpty ? frame : frame.insetBy(dx: inset, dy: inset)
+    }
+
+    /// The position (in tabs) whose indicator centre is at `x`: piecewise linear between segment centres, and past an
+    /// end by that end's width, so a drag maps 1:1 onto the pager (whose rubber band takes over past an end).
+    func progress(forCentre x: CGFloat) -> Double {
+        let centres = segments.map(\.midX)
+        guard let first = centres.first, let last = centres.last else { return 0 }
+        if x <= first { return Double((x - first) / max(segments[0].width, 1)) }
+        if x >= last { return Double(centres.count - 1) + Double((x - last) / max(segments[segments.count - 1].width, 1)) }
+        for i in 0..<(centres.count - 1) where x <= centres[i + 1] {
+            return Double(i) + Double((x - centres[i]) / max(centres[i + 1] - centres[i], 1))
+        }
+        return Double(centres.count - 1)
+    }
+
+    /// The segment under `x`, if any.
+    func segment(at x: CGFloat) -> Int? { segments.firstIndex { x >= $0.minX && x < $0.maxX } }
+}
+
+/// What a pointer press on the system's tabs does to the pager (drawing aside), so tests drive it without a window.
+/// Press and move: the indicator, and the pages with it, follow the pointer from the first point it moves (no dead zone,
+/// and no jump: the drag starts from where the indicator is drawn). A press that moves less than `clickSlop` and lets go
+/// on a segment is a click on that segment, even if the pages moved by that much.
+struct GlassTabSegmentPress: Equatable {
+    static let clickSlop: CGFloat = 3
+    static let pressedLabelAlpha: CGFloat = 0.6
+
+    /// The segment under the press (its label dims until release).
+    var segment: Int?
+    /// The indicator's centre when the press began, and the pointer's x then.
+    var startCentre: CGFloat
+    var startX: CGFloat
+    /// The farthest the pointer has moved from `startX`.
+    var travelled: CGFloat = 0
+
+    @MainActor static func begin(at x: CGFloat, geometry: GlassTabSegmentGeometry, pager: GlassTabPager,
+                                 time: Double) -> GlassTabSegmentPress {
+        // A press during a settle holds the indicator and the pages where they are drawn (as a touch stops a scroll),
+        // so a drag moves from there with no jump, and a click retargets from there.
+        if pager.phase == .settling { pager.grab(at: time) }
+        let indicator = geometry.indicatorFrame(progress: pager.progress)
+        return GlassTabSegmentPress(segment: geometry.segment(at: x), startCentre: indicator.midX, startX: x)
+    }
+
+    @MainActor mutating func move(to x: CGFloat, geometry: GlassTabSegmentGeometry, pager: GlassTabPager, time: Double) {
+        let dx = x - startX
+        travelled = max(travelled, abs(dx))
+        guard dx != 0 || pager.phase == .tracking else { return }
+        pager.drag(to: geometry.progress(forCentre: startCentre + dx), at: time)
+    }
+
+    @MainActor func end(at point: CGPoint, bounds: CGRect, geometry: GlassTabSegmentGeometry, pager: GlassTabPager,
+                        time: Double) {
+        let onBar = point.y >= bounds.minY - 8 && point.y <= bounds.maxY + 8
+        if travelled < Self.clickSlop, onBar, let index = geometry.segment(at: point.x) {
+            pager.select(index, at: time)
+        } else if pager.phase == .tracking {
+            pager.release(at: time, oneStep: false)
+        }
+    }
+}
+
+/// The segmented control the tabs draw with: no selection of its own (`selectedSegment` stays -1). The pointer is the
+/// host's (`GlassTabSegmentsView`); keyboard focus and Space are AppKit's.
+final class GlassTabSegmentedControl: NSSegmentedControl {
+    override class var cellClass: AnyClass? {
+        get { GlassTabSegmentedCell.self }
+        set {}
+    }
+
+    var segmentCell: GlassTabSegmentedCell? { cell as? GlassTabSegmentedCell }
+
+    var onMouse: ((NSEvent) -> Void)?
+
+    override func mouseDown(with event: NSEvent) {
+        guard let onMouse else { return super.mouseDown(with: event) }
+        onMouse(event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let onMouse else { return super.mouseDragged(with: event) }
+        onMouse(event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard let onMouse else { return super.mouseUp(with: event) }
+        onMouse(event)
+    }
+}
+
+/// The tabs' cell. It overrides only `drawInterior`, so AppKit keeps the control's own metrics in every look (a cell
+/// that overrides `draw(withFrame:in:)` or `drawSegment(_:inFrame:with:)` is laid out with legacy metrics before macOS
+/// 26: 219 × 40 pt and no alignment insets, against the system's 183 × 30 pt with 5 pt insets, measured).
+final class GlassTabSegmentedCell: NSSegmentedCell {
+    /// The pressed segment: its label dims until release.
+    var pressedSegment: Int?
+    /// Whether the selection is the system's glass behind the control (`GlassTabSegmentsView`, inside the toolbar's
+    /// glass capsule): then the separators between segments are left out.
+    var glass = false
+    /// The segments' rects, which the interior is drawn around (glass: the separators between them are left out).
+    var segmentRects: [CGRect] = []
+    /// Called after each draw, when the segments' rects can be read (`GlassTabSegmentsView.refreshSegments`).
+    var didDraw: (() -> Void)?
+
+    override func drawInterior(withFrame frame: NSRect, in controlView: NSView) {
+        // The labels, as the system draws them. On glass the separators between segments are left out: they would cut
+        // across the moving selection. A pressed segment's label dims.
+        let pressed = pressedSegment.flatMap { segmentRects.indices.contains($0) ? segmentRects[$0] : nil }
+        drawLabels(frame, in: controlView, excluding: pressed)
+        if let pressed, let context = NSGraphicsContext.current?.cgContext {
+            context.saveGState()
+            context.setAlpha(GlassTabSegmentPress.pressedLabelAlpha)
+            context.clip(to: pressed)
+            drawLabels(frame, in: controlView, excluding: nil)
+            context.restoreGState()
+        }
+        didDraw?()
+    }
+
+    private func drawLabels(_ frame: NSRect, in controlView: NSView, excluding hole: CGRect?) {
+        NSGraphicsContext.saveGraphicsState()
+        let clip = NSBezierPath(rect: frame)
+        if glass {
+            for (a, b) in zip(segmentRects, segmentRects.dropFirst()) {
+                let x = (a.maxX + b.minX) / 2
+                clip.append(NSBezierPath(rect: CGRect(x: x - 1.5, y: frame.minY, width: 3, height: frame.height)))
+            }
+        }
+        if let hole { clip.append(NSBezierPath(rect: hole)) }
+        clip.windingRule = .evenOdd
+        clip.addClip()
+        super.drawInterior(withFrame: frame, in: controlView)
+        NSGraphicsContext.restoreGraphicsState()
+    }
+}
+
+/// The control with its selection behind it. Follows the pager directly: each change of `progress` moves the
+/// selection, with no SwiftUI pass in between. Inside the system's glass capsule (a toolbar, macOS 26 and later) the
+/// selection is the system's glass; anywhere else it is the system's own selected segment (a one-segment control).
+final class GlassTabSegmentsView: NSView {
+    let control = GlassTabSegmentedControl(labels: [], trackingMode: .selectOne, target: nil, action: nil)
+    /// The glass selection (macOS 26 and later), shown only inside the system's glass.
+    let glassIndicator: NSView?
+    /// The system's selected segment, shown anywhere else: one selected segment, sized to the selection's frame.
+    let systemIndicator: NSSegmentedControl = {
+        let control = NSSegmentedControl(labels: [""], trackingMode: .selectOne, target: nil, action: nil)
+        control.segmentStyle = .automatic
+        control.selectedSegment = 0
+        control.refusesFirstResponder = true
+        control.setAccessibilityElement(false)
+        return control
+    }()
+    private weak var pager: GlassTabPager?
+    private var now: () -> Double = CACurrentMediaTime
+    private var watch: AnyCancellable?
+    private var press: GlassTabSegmentPress?
+    /// The layout the selection is drawn from: the control's segment rects.
+    private(set) var geometry = GlassTabSegmentGeometry(segments: [])
+    /// The selection's frame in the control, as drawn now.
+    private(set) var indicatorFrame: CGRect = .zero
+    /// The segments' rects need reading again (a layout or a change of labels or size since they were read).
+    private var segmentsStale = true
+    private var refreshing = false
+
+    override init(frame: NSRect) {
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView()
+            glass.tintColor = GlassTabSegmentsView.glassTint
+            // Its own container: inside the toolbar's glass, a lone glass view melts into it (soft, no edge).
+            let container = NSGlassEffectContainerView()
+            container.spacing = 0
+            container.contentView = glass
+            container.isHidden = true
+            container.setAccessibilityElement(false)
+            glassIndicator = container
+        } else {
+            glassIndicator = nil
+        }
+        super.init(frame: frame)
+        addSubview(systemIndicator)
+        if let glassIndicator { addSubview(glassIndicator) }
+        control.segmentStyle = .automatic
+        control.segmentDistribution = .fit
+        control.selectedSegment = -1
+        control.target = self
+        control.action = #selector(picked(_:))
+        control.setContentHuggingPriority(.required, for: .horizontal)
+        control.setContentCompressionResistancePriority(.required, for: .horizontal)
+        control.onMouse = { [weak self] event in self?.handle(event) }
+        control.segmentCell?.didDraw = { [weak self] in
+            guard let self, self.segmentsStale else { return }
+            self.refreshSegments()
+        }
+        addSubview(control)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    /// The glass's tint: enough for the selection to read in both appearances, not only as refraction.
+    static let glassTint = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor.white.withAlphaComponent(0.14)
+            : NSColor.black.withAlphaComponent(0.07)
+    }
+
+    override var intrinsicContentSize: NSSize { control.intrinsicContentSize }
+    override var alignmentRectInsets: NSEdgeInsets { control.alignmentRectInsets }
+
+    /// Whether the selection is glass: on macOS 26 and later, inside the system's own glass (the toolbar's capsule,
+    /// an `NSGlassEffectView` around this view). Elsewhere (an app linked before macOS 26 draws no capsule; a bar
+    /// outside a toolbar) the system's own selected segment matches the control the system draws there.
+    var drawsGlass: Bool {
+        guard #available(macOS 26.0, *), glassIndicator != nil else { return false }
+        return sequence(first: superview, next: { $0?.superview }).contains { $0 is NSGlassEffectView }
+    }
+
+    func configure(labels: [String], accessibilityLabel: String, controlSize: NSControl.ControlSize) {
+        var changed = false
+        if control.controlSize != controlSize {
+            control.controlSize = controlSize
+            systemIndicator.controlSize = controlSize
+            changed = true
+        }
+        if control.segmentCount != labels.count {
+            control.segmentCount = labels.count
+            changed = true
+        }
+        for (i, label) in labels.enumerated() where control.label(forSegment: i) != label {
+            control.setLabel(label, forSegment: i)
+            changed = true
+        }
+        if control.accessibilityLabel() != accessibilityLabel { control.setAccessibilityLabel(accessibilityLabel) }
+        if control.selectedSegment != -1 { control.selectedSegment = -1 }
+        if changed {
+            segmentsStale = true
+            invalidateIntrinsicContentSize()
+            needsLayout = true
+        }
+    }
+
+    func attach(_ pager: GlassTabPager, now: @escaping () -> Double) {
+        self.now = now
+        guard self.pager !== pager else { return }
+        self.pager = pager
+        // `$progress` delivers each new value as it is set (before the property stores it), so it is used, not read back.
+        watch = pager.$progress.sink { [weak self] value in
+            MainActor.assumeIsolated { self?.place(progress: value) }
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        control.frame = bounds
+        let glass = drawsGlass
+        if control.segmentCell?.glass != glass {
+            control.segmentCell?.glass = glass
+            control.needsDisplay = true
+        }
+        glassIndicator?.isHidden = !glass
+        systemIndicator.isHidden = glass
+        segmentsStale = true
+        refreshSegments()
+    }
+
+    /// Reads the segments' rects from the control's own accessibility elements (each segment's frame, as the system
+    /// lays it out; before macOS 26 they are known once the control has drawn), and moves the selection onto them.
+    func refreshSegments() {
+        guard !refreshing else { return }
+        refreshing = true
+        defer { refreshing = false }
+        func valid(_ rects: [CGRect]) -> Bool { rects.count == control.segmentCount && rects.allSatisfy { !$0.isEmpty } }
+        var rects = Self.segmentRects(of: control)
+        if !valid(rects), control.window != nil {
+            // Before macOS 26 the elements know their frames once the control has drawn.
+            control.display()
+            rects = Self.segmentRects(of: control)
+        }
+        guard valid(rects) else { return }
+        segmentsStale = false
+        guard rects != geometry.segments else { return }
+        geometry = GlassTabSegmentGeometry(segments: rects)
+        control.segmentCell?.segmentRects = rects
+        place(progress: pager?.progress ?? 0)
+    }
+
+    /// Each segment's rect in `control`: where the system puts the boundaries between segments (its accessibility
+    /// elements' frames, converted through the window), across the control's visible bezel (its alignment rect). The
+    /// elements' frames are hit areas, not ink: on macOS 27 they sit 1 pt off the drawing, and before macOS 26 the end
+    /// ones reach into the control's alignment inset. So only the inner boundaries are taken from them.
+    static func segmentRects(of control: NSSegmentedControl) -> [CGRect] {
+        guard let window = control.window else { return [] }
+        func rects(_ element: Any) -> [CGRect] {
+            let object = element as AnyObject
+            if object.accessibilityRole?() == .radioButton, let screen = object.accessibilityFrame?() {
+                return [control.convert(window.convertFromScreen(screen), from: nil)]
+            }
+            return (object.accessibilityChildren?() ?? []).flatMap { rects($0) }
+        }
+        let hits = (control.accessibilityChildren() ?? []).flatMap { rects($0) }.sorted { $0.minX < $1.minX }
+        guard let first = hits.first, let last = hits.last, last.maxX > first.minX else { return [] }
+        let insets = control.alignmentRectInsets
+        let bezel = CGRect(x: control.bounds.minX + insets.left,
+                           y: control.bounds.minY + (control.isFlipped ? insets.top : insets.bottom),
+                           width: control.bounds.width - insets.left - insets.right,
+                           height: control.bounds.height - insets.top - insets.bottom)
+        let scale = bezel.width / (last.maxX - first.minX)
+        func x(_ hit: CGFloat) -> CGFloat { bezel.minX + (hit - first.minX) * scale }
+        return hits.map { CGRect(x: x($0.minX), y: bezel.minY, width: x($0.maxX) - x($0.minX), height: bezel.height) }
+    }
+
+    /// Moves the selection to `progress`.
+    func place(progress: Double) {
+        guard !geometry.segments.isEmpty, let cell = control.segmentCell else { return }
+        let frame = geometry.indicatorFrame(progress: progress)
+        indicatorFrame = frame
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if let glassIndicator, cell.glass {
+            glassIndicator.frame = convert(frame, from: control)
+            if #available(macOS 26.0, *), let container = glassIndicator as? NSGlassEffectContainerView {
+                container.contentView?.frame = container.bounds
+                (container.contentView as? NSGlassEffectView)?.cornerRadius = frame.height / 2
+            }
+        } else {
+            // The system draws its selected segment inside the segment's own frame: the one segment is as wide as the
+            // frame less the control's own ends (measured at a known width).
+            let segment = geometry.segmentFrame(progress: progress)
+            if systemIndicator.width(forSegment: 0) == 0 { systemIndicator.setWidth(10, forSegment: 0) }
+            let ends = systemIndicator.intrinsicContentSize.width - systemIndicator.width(forSegment: 0)
+            systemIndicator.setWidth(max(segment.width - ends, 1), forSegment: 0)
+            systemIndicator.frame = systemIndicator.frame(forAlignmentRect: convert(segment, from: control))
+        }
+        CATransaction.commit()
+    }
+
+    /// `indicatorFrame` for a caller that cannot name this type (tests that also run against builds without it).
+    @objc var indicatorFrameValue: NSValue { NSValue(rect: indicatorFrame) }
+
+    // MARK: Pointer and keyboard
+
+    private func handle(_ event: NSEvent) {
+        guard let pager, !geometry.segments.isEmpty else { return }
+        let point = control.convert(event.locationInWindow, from: nil)
+        let time = event.timestamp > 0 ? event.timestamp : now()
+        switch event.type {
+        case .leftMouseDown:
+            press = GlassTabSegmentPress.begin(at: point.x, geometry: geometry, pager: pager, time: time)
+            setPressed(press?.segment)
+        case .leftMouseDragged:
+            press?.move(to: point.x, geometry: geometry, pager: pager, time: time)
+            // A drag is not a press on one tab: its label stops dimming.
+            if let press, press.travelled >= GlassTabSegmentPress.clickSlop { setPressed(nil) }
+        case .leftMouseUp:
+            press?.end(at: point, bounds: control.bounds, geometry: geometry, pager: pager, time: time)
+            press = nil
+            setPressed(nil)
+        default:
+            break
+        }
+    }
+
+    private func setPressed(_ segment: Int?) {
+        guard control.segmentCell?.pressedSegment != segment else { return }
+        control.segmentCell?.pressedSegment = segment
+        control.needsDisplay = true
+    }
+
+    /// Keyboard (Space on the focused segment) and accessibility actions: the control's pick, handed to the pager's
+    /// spring; the control keeps no selection.
+    @objc private func picked(_ sender: NSSegmentedControl) {
+        let index = sender.selectedSegment
+        sender.selectedSegment = -1
+        guard index >= 0 else { return }
+        pager?.select(index, at: now())
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        return bounds.contains(local) ? control : nil
     }
 }
 

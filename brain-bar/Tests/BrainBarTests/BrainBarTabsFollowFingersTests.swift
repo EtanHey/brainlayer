@@ -200,7 +200,7 @@ final class BrainBarTabsFollowFingersTests: XCTestCase {
                            "after \(travel) pt the pages are \(travel) pt along")
             XCTAssertEqual(store.page, .overview, "nothing is selected until the release")
         }
-        XCTAssertEqual(store.tabs.shownSelection, 0, "the system's selection holds Overview until the halfway point")
+        XCTAssertEqual(store.tabs.shownSelection, 0, "the live page stays Overview until the halfway point")
         XCTAssertEqual(store.tabs.phase, .tracking)
         _ = probe.route(try scroll(phase: .ended), in: window, at: at)
         XCTAssertNotEqual(store.tabs.phase, .tracking, "released")

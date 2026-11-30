@@ -133,9 +133,9 @@ struct NDTitleBar: View {
 }
 
 /// The window's page tabs: Overview, Backups, Jobs, each with its count of problems, on the system's segmented control
-/// (`GlassTabSegments`): in the toolbar AppKit draws it as one glass capsule with a concentric selection, sized to its
-/// labels. The pages follow the fingers; the selection moves at the halfway point (Etan, 30 Nov 2026). R1.12 (§ D): a
-/// count is plain text in the label ("Backups 2"), never a red mark; it still says where the problem lives.
+/// (`GlassTabSegments`): in the toolbar AppKit draws it as one glass capsule sized to its labels, and one glass
+/// selection under the labels follows the pages, frame by frame (Etan, 30 Nov 2026). R1.12 (§ D): a count is plain text
+/// in the label ("Backups 2"), never a red mark; it still says where the problem lives.
 struct NDPageTabs: View {
     @ObservedObject var store: NDStore
     var body: some View { bar }
@@ -177,9 +177,9 @@ struct NDPageStrip: View {
         GeometryReader { geometry in
             let width = geometry.size.width
             let progress = pager.progress
-            // The page that takes clicks and is read by VoiceOver: the tab the control shows (`shownSelection`), while
-            // tracking and while settling. A release or click shows its pick at once, so the page it leaves stops
-            // taking clicks at once too, and exactly one page is live even at the halfway point (w383).
+            // The page that takes clicks and is read by VoiceOver: `shownSelection`, the nearest page while the fingers
+            // hold the pages and the pick once a release or click is made. So the page a release leaves stops taking
+            // clicks at once, and exactly one page is live even at the halfway point (w383).
             ZStack(alignment: .topLeading) {
                 ForEach(NDPage.allCases, id: \.self) { page in
                     let index = NDPage.allCases.firstIndex(of: page) ?? 0
@@ -208,8 +208,8 @@ struct NDPageStrip: View {
         }
     }
 
-    /// The one rule for both: the page at `index` takes clicks and is read by VoiceOver only when it is the tab the
-    /// control shows. Never by position alone (before w383, `abs(distance) < 0.5`: a page the release had already left
+    /// The one rule for both: the page at `index` takes clicks and is read by VoiceOver only when it is the pager's
+    /// `shownSelection`. Never by position alone (before w383, `abs(distance) < 0.5`: a page the release had already left
     /// stayed live while it settled away, and at exactly halfway no page was).
     static func isLive(_ index: Int, shown: Int) -> Bool { index == shown }
 
