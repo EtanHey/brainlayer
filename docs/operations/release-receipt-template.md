@@ -11,6 +11,7 @@ Status: BLOCKED until every required gate has evidence.
 - M1 harness probe exit code, start time, worktree commit, private artifact paths:
 - Paste each host's complete `table.md` here:
 - Cask result (only after gates pass):
+- BrainBar discovery on each install host (`bash scripts/brainbar-one-app-check.sh` → PASS):
 - Limits / unresolved failures:
 
 ## Harness acceptance

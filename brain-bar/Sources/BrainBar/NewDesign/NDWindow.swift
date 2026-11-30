@@ -464,15 +464,28 @@ struct NDActivitySection: View {
     static let headerHeight: CGFloat = 22
 
     var body: some View {
-        let wave = store.inputs.heroWaves[store.range]
-        let cut = Self.noDataFraction(store, wave: wave)
+        // w357: one range for everything the chart draws (plot, totals, scale, axis, readout): the store's `chartRange`,
+        // which waits for the picked range's wave. The switch alone shows the pick.
+        let range = store.chartRange
+        let wave = store.inputs.heroWaves[range]
+        let cut = Self.noDataFraction(store, wave: wave, minutes: range.minutes)
         // R1.6 item 6: not confirmed, the totals say "—".
         let known = wave?.readable == true && cut == nil
+        let waiting = store.chartWaiting
         VStack(alignment: .leading, spacing: 0) {
             NDBlockHeading(title: Say.activity) { NDRangeControl(store: store) }
-            NDCard { chart(wave: wave, known: known, cut: cut) }
+            NDCard {
+                chart(range: range, wave: wave, known: known, cut: cut, waiting: waiting)
+                    // w357: while the picked range is read, the previous range's chart stays, dimmed, so the switch never
+                    // sits over another range's chart unmarked. A read that answers within the grace never dims.
+                    .opacity(waiting ? Self.waitingOpacity : 1)
+                    .animation(waiting ? NDMotion.chartWaits : NDMotion.rangeOut, value: waiting)
+            }
         }
     }
+
+    /// w357: the waiting chart's opacity: still legible, plainly not current.
+    static let waitingOpacity: Double = 0.4
 
     /// R1.6 item 6: where the last confirmed check falls on the range, 0 to 1 from the left; nil while the state is
     /// confirmed.
@@ -493,8 +506,8 @@ struct NDActivitySection: View {
     /// The hero canvas the waveform draws on (the plot and the 8 pt under it for the now tick).
     static let canvas = CGSize(width: plotWidth, height: plotHeight + 8)
 
-    @ViewBuilder private func chart(wave: NDWave?, known: Bool, cut: CGFloat?) -> some View {
-        let scales = wave.map { Self.scaleLabels($0, minutes: store.range.minutes) }
+    @ViewBuilder private func chart(range: NDRange, wave: NDWave?, known: Bool, cut: CGFloat?, waiting: Bool) -> some View {
+        let scales = wave.map { Self.scaleLabels($0, minutes: range.minutes) }
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 legend(color: ND.saved, value: known ? wave.map { NDFormat.integer($0.savesTotal) } : nil,
@@ -502,7 +515,7 @@ struct NDActivitySection: View {
                 legend(color: ND.read, value: known ? wave.map { NDFormat.integer($0.readsTotal) } : nil,
                        words: Say.readFromConversations, scale: known ? scales?.reads : nil)
                 legend(color: ND.agentRead, value: known ? wave?.agentReads.map { NDFormat.integer($0.reduce(0, +)) } : nil,
-                       words: Say.readsByAgents, scale: known ? Self.agentReadScale(wave, minutes: store.range.minutes) : nil)
+                       words: Say.readsByAgents, scale: known ? Self.agentReadScale(wave, minutes: range.minutes) : nil)
             }
             .lineLimit(1)
             .frame(height: Self.headerHeight)
@@ -525,7 +538,7 @@ struct NDActivitySection: View {
                 .transaction { $0.animation = nil }
                 // Council r2a finding 3: the hover reads the pointer in the plot's own coordinates, the same origin the
                 // rule is drawn from (before, an offset moved the drawing but not the hit area, 52 pt apart).
-                NDWaveform(wave: wave, size: .hero, nowTick: true, hover: shown(wave, cut: cut), noDataFrom: cut)
+                NDWaveform(wave: wave, size: .hero, nowTick: true, hover: shown(wave, cut: cut, waiting: waiting), noDataFrom: cut)
                     .frame(width: Self.plotWidth, height: Self.plotHeight + 8)
                     // w315 R1 (N5): the reads-by-agents line sits under the bars, so a save bar is never crossed by it.
                     .background {
@@ -551,8 +564,10 @@ struct NDActivitySection: View {
                         Color.clear.onAppear { reportPlotFrame?(g.frame(in: .named("activity"))) }
                     })
                     .onDisappear { store.holdChart(false) }
+                    // w357: keyed by the chart's range, so the swap runs when the new range's wave is here, not when
+                    // the pill arrives.
                     .padding(.leading, Self.gutter)
-                    .id(store.range)
+                    .id(range)
                     .transition(reduceMotion ? .identity : .asymmetric(insertion: .opacity.animation(NDMotion.rangeIn),
                                                                         removal: .opacity.animation(NDMotion.rangeOut)))
             }
@@ -574,12 +589,12 @@ struct NDActivitySection: View {
             // D8.1: the readout is an overlay: it takes no layout space, so the plot never moves when it appears.
             // R1.6 item 9: placed by a layout that measures it (no alignment guides), beside its column.
             .overlay(alignment: .topLeading) {
-                if let index = shown(wave, cut: cut), let wave {
+                if let index = shown(wave, cut: cut, waiting: waiting), let wave {
                     let c = Self.center(index, count: wave.count)
                     NDReadoutPlacement(column: Self.gutter + c,
                                        barTop: NDWaveform.columnTop(wave, index: index, canvas: Self.canvas, nowTick: true, size: .hero),
                                        flips: Self.readoutFlips(index, count: wave.count)) {
-                        NDActivityReadout(wave: wave, index: index, minutes: store.range.minutes, now: store.inputs.capture.now,
+                        NDActivityReadout(wave: wave, index: index, minutes: range.minutes, now: store.inputs.capture.now,
                                           zone: store.inputs.capture.timeZone)
                             .fixedSize()
                             .background(GeometryReader { g in
@@ -591,10 +606,11 @@ struct NDActivitySection: View {
             }
             .padding(.top, 14)
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(NDModel.waveAccessibility(wave, minutes: store.range.minutes) + " "
+            .accessibilityLabel((waiting ? Say.rangeLoading(store.range.label) + " " : "")
+                + NDModel.waveAccessibility(wave, minutes: range.minutes) + " "
                 + Say.agentReadsAccessibility(wave?.agentReads.map { $0.reduce(0, +) })
                 + Self.scaleAccessibility(wave, known: known))
-            let axis = store.range.axis
+            let axis = range.axis
             ZStack {
                 HStack {
                     Text(axis.0)
@@ -615,9 +631,10 @@ struct NDActivitySection: View {
         .coordinateSpace(name: "activity")
     }
 
-    /// The hovered column, when it is readable and before any unconfirmed stretch (the harness can preset one).
-    private func shown(_ wave: NDWave?, cut: CGFloat?) -> Int? {
-        guard let index = hover ?? previewHover, let wave, wave.readable, index >= 0, index < wave.count,
+    /// The hovered column, when it is readable and before any unconfirmed stretch (the harness can preset one). None while
+    /// the chart waits for the picked range (w357): its columns are about to be replaced.
+    private func shown(_ wave: NDWave?, cut: CGFloat?, waiting: Bool = false) -> Int? {
+        guard !waiting, let index = hover ?? previewHover, let wave, wave.readable, index >= 0, index < wave.count,
               Self.hoverable(index, count: wave.count, cut: cut) else { return nil }
         return index
     }

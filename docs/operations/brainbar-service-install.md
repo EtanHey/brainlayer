@@ -78,6 +78,7 @@ In deploy-local-prod, immediately after the cask installation/upgrade returns, i
 ```sh
 brainlayer brainbar activate --verify
 brainlayer brainbar verify-running --app /Applications/BrainBar.app
+bash scripts/brainbar-one-app-check.sh
 brainlayer setup --no-migrate-mcp --verify-mcp
 ```
 

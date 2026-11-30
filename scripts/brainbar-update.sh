@@ -320,6 +320,10 @@ state "$STEP"
 [ "$("$PLIST" -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")" = "$V" ]
 # activate --verify above performs the real MCP handshake, not a socket-presence test.
 state success
+# LaunchServices can discover the moved bundle even under Backups.noindex.
+# Keep the rollback bundle and remove only its registration after success.
+LSREGISTER=${BRAINBAR_LSREGISTER:-/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister}
+"$LSREGISTER" -u "$BACKUP" || echo "Could not unregister $BACKUP from LaunchServices" >&2
 # Prune only a backup explicitly recorded by a previous successful invocation.
 if [ -f "$ROOT/last-backup" ]; then
   previous_backup=$(cat "$ROOT/last-backup")

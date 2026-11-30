@@ -63,8 +63,8 @@ What it does:
      and signing-identity checks; preserve quarantine provenance, never strip it.
   4. Refuse BEFORE touching anything if any path we would remove is root-owned.
   5. Verify at the end: app version, cask version, formula, canonical CLI,
-     PATH resolution, process, launchd services, socket. Exit non-zero and say
-     why if any of it is red.
+     PATH resolution, process, launchd services, socket, and exactly one BrainBar
+     in Spotlight and LaunchServices. Exit non-zero if any check fails.
 
 recovery-no-sudo:
   If brew ever fails mid-uninstall on root-owned leftovers, do not rebuild locally.
@@ -579,6 +579,9 @@ print(version)
 
     [[ -S "$SOCKET_PATH" ]] && ok=1 || ok=0
     check "socket" "$ok" "$SOCKET_PATH $([[ "$ok" = 1 ]] && printf present || printf missing)"
+
+    if /bin/bash "$(dirname "${BASH_SOURCE[0]}")/brainbar-one-app-check.sh"; then ok=1; else ok=0; fi
+    check "BrainBar discovery" "$ok" "Spotlight and LaunchServices"
 
     if [[ "$VERIFY_FAILED" -eq 1 ]]; then
         err "BrainBar is NOT green. See the [FAIL] lines above."
