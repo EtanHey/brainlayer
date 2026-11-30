@@ -114,18 +114,23 @@ struct GlassTabSpring: Equatable {
         committed = index
         motionOrigin = index
         progress = Double(index)
+        shownSelection = index
     }
 
     var lastIndex: Int { count - 1 }
     var needsFrames: Bool { phase == .settling }
 
+    /// How far past halfway the fingers must come back before the shown tab returns towards where the swipe started:
+    /// forward at 0.5, back at 0.4, so a swipe that wobbles at the halfway point does not flicker the selection.
+    static let returnHysteresis = 0.1
+
     /// The tab a control that cannot draw between tabs shows (the system's segmented control, `GlassTabSegments`):
-    /// while the fingers hold the pages, the nearest one, so it moves at the halfway point; otherwise the selection,
-    /// which a release, click or key already picked (so it lands there at once while the pages still settle).
-    var shownSelection: Int {
-        guard phase == .tracking else { return selection }
-        return min(max(Int(progress.rounded()), 0), lastIndex)
-    }
+    /// while the fingers hold the pages, the nearest one, so it moves at the halfway point (with `returnHysteresis`
+    /// on the way back); otherwise the selection, which a release, click or key already picked, so it lands there at
+    /// once while the pages still settle. Published, and recomputed on every change of position or phase: a release
+    /// whose settle changes neither the selection nor the position (it only starts the spring) still reaches the
+    /// control at once (w381).
+    @Published private(set) var shownSelection: Int
 
     // MARK: Tracking (two fingers, or a dragged pill)
 
@@ -260,6 +265,7 @@ struct GlassTabSpring: Equatable {
     private func record(_ time: Double) {
         let shown = rubber(raw)
         if shown != progress { progress = shown }
+        updateShownSelection()
         // Two inputs at one instant (a take-hold and its first step) are one sample: the later position.
         if let last = samples.last, last.time == time { samples.removeLast() }
         samples.append((time, raw))
@@ -286,6 +292,7 @@ struct GlassTabSpring: Equatable {
         let rests = next == .resting && phase != .resting
         let moves = next != .resting && phase == .resting
         phase = next
+        updateShownSelection()
         if needsFrames != before { onNeedsFrames?(needsFrames) }
         if moves { onMove?() }
         if next == .resting, selection != committed {
@@ -293,6 +300,22 @@ struct GlassTabSpring: Equatable {
             onSelect?(selection)
         }
         if rests { onRest?() }
+    }
+
+    /// `shownSelection` for the present position and phase. While tracking, the nearest tab, reached at the halfway
+    /// point going away from where the swipe started and `returnHysteresis` further on the way back.
+    private func updateShownSelection() {
+        var shown = selection
+        if phase == .tracking {
+            shown = shownSelection
+            let nearest = min(max(Int(progress.rounded()), 0), lastIndex)
+            if nearest != shown {
+                let back = abs(nearest - origin) < abs(shown - origin)
+                let needed = 0.5 + (back ? Self.returnHysteresis : 0)
+                if abs(progress - Double(shown)) >= needed - 1e-9 { shown = nearest }
+            }
+        }
+        if shown != shownSelection { shownSelection = shown }
     }
 
     /// Past an end the presented position moves less the further the fingers go.
@@ -697,9 +720,10 @@ struct GlassTabSegments: View {
             }
     }
 
-    /// What VoiceOver's picker reads and sets: the pager's selection; a pick goes through `select`, like a click.
+    /// What VoiceOver's picker reads and sets: the tab the control shows (during a swipe, the one the highlight and
+    /// the visible page are on); a pick goes through `select`, like a click.
     var accessibilitySelection: Binding<Int> {
-        Binding(get: { pager.selection }, set: { pager.select($0, at: now()) })
+        Binding(get: { pager.shownSelection }, set: { pager.select($0, at: now()) })
     }
 
     /// The `NSSegmentedControl` itself: written only when a label or the shown tab changes, so a swipe's frames cost a
