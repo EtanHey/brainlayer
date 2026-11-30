@@ -2139,7 +2139,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
         let source = try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent("Sources/BrainBar/NewDesign/NDWindow.swift"), encoding: .utf8)
         let hover = try XCTUnwrap(source.range(of: ".onContinuousHover(coordinateSpace: .local)"))
-        let place = try XCTUnwrap(source.range(of: ".padding(.leading, Self.gutter)\n                    .id(store.range)"))
+        let place = try XCTUnwrap(source.range(of: ".padding(.leading, Self.gutter)\n                    .id(range)"))
         XCTAssertLessThan(hover.lowerBound, place.lowerBound, "the hover sits on the plot, before it is placed beside the gutter")
         XCTAssertFalse(source.contains(".offset(x: Self.gutter)"), "no offset that moves the drawing but not the hit area")
     }
