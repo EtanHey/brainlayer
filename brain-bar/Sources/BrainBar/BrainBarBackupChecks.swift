@@ -33,6 +33,7 @@ struct BrainBarBackupChecks: Equatable, Sendable {
 
     var verdictTone: ObservabilityStatusTone {
         if alertTone == .red || checks.contains(where: { $0.tone == .red }) { return .red }
+        if alertTone == .amber { return .amber }
         return statusNotice != nil || scheduleUnknown || checks.contains(where: { $0.tone == .neutral }) ? .neutral : .green
     }
 
@@ -89,7 +90,8 @@ struct BrainBarBackupChecks: Equatable, Sendable {
             checks.insert(.init(id: "snapshot-upload", title: "Local database snapshot", value: annotation.text, tone: annotation.tone), at: 2)
         }
         let failing = checks.filter { $0.tone == .red }.count
-        let summary: String = if failing == 0 && lines.error?.tone == .red { "Backup alert needs attention" }
+        let summary: String = if failing == 0 && lines.error?.tone == .amber { "Backup waiting" }
+            else if failing == 0 && lines.error?.tone == .red { "Backup alert needs attention" }
             else if failing == 0 && statusNotice != nil { "Backup status needs a fresh check" }
             else if failing == 0 && lines.uploadUnconfirmed { "Upload activity unknown" }
             else if failing == 0 && lines.uploadInProgress { lines.uploadQueued ? "Upload queued" : "Upload in progress" }
