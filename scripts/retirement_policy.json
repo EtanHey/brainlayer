@@ -1348,6 +1348,16 @@
         "target": "subprocess.check_output"
       }
     },
+    "34094af73df5d278cd8bbe9fb940403896e01b5af669735e3e2382614b261e89": {
+      "non_cloud_purpose": "Local lsof child for drive-archive finalize's exclusive-access check (lsof -w -t +D <folder>, bounded timeout, fails closed); no network, not a model endpoint. Site: src/brainlayer/drive_archive.py <module>._exclusive_access subprocess.run.",
+      "site": {
+        "call_sha256": "d4fbcbc83b266f46a808e9c331c1717a3b02f77253e52c1141d9249aecd9aee9",
+        "kind": "child_process",
+        "owner": "<module>._exclusive_access",
+        "path": "src/brainlayer/drive_archive.py",
+        "target": "subprocess.run"
+      }
+    },
     "3422b3fef4419bbb6b9b2791a0052e0f5962039faa61ab3b8e855f3c8d65d556": {
       "non_cloud_purpose": "Local Git merge-base resolves the immutable dependency baseline; no shell, network, or model send.",
       "site": {
@@ -2722,6 +2732,16 @@
         "owner": "<module>.upload_file_to_drive_raw",
         "path": "src/brainlayer/backup_daily.py",
         "target": "requests.Session"
+      }
+    },
+    "6629abe0889c39ed2277bb609e9d44f0dd2c13bc8eef91a50e48b12d67cac15f": {
+      "non_cloud_purpose": "Timeout exception of the local lsof child in drive-archive finalize's exclusive-access check; a timeout preserves every file. Not a model endpoint. Site: src/brainlayer/drive_archive.py <module>._exclusive_access subprocess.TimeoutExpired.",
+      "site": {
+        "call_sha256": "1b7cb65a24712b797899490ddf718930caed0e6c3b88de8205b76493ee49027d",
+        "kind": "callable_reference",
+        "owner": "<module>._exclusive_access",
+        "path": "src/brainlayer/drive_archive.py",
+        "target": "subprocess.TimeoutExpired"
       }
     },
     "663f8e3260afd2782569d1dca82aa43a95e1a92ebadafb16538db00596a63f42": {
@@ -4175,7 +4195,7 @@
       }
     },
     "96ca843bb258ef27bec013f201a33768029284014be80d23a3a494e470d8b1c8": {
-      "non_cloud_purpose": "subprocess import used only to run the local zstd compressor for drive-archive pack; not a model endpoint. Site: src/brainlayer/drive_archive.py <module> import subprocess.",
+      "non_cloud_purpose": "subprocess import used only to run local children for drive-archive: the zstd compressor in pack and lsof for finalize's exclusive-access check; not a model endpoint. Site: src/brainlayer/drive_archive.py <module> import subprocess.",
       "site": {
         "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
         "kind": "import_binding",

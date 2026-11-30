@@ -18,7 +18,10 @@ import fnmatch
 import hashlib
 import json
 import os
+import re
+import secrets
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -27,7 +30,7 @@ import tempfile
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -107,7 +110,7 @@ def append_ledger(state_dir: Path, row: Mapping[str, Any]) -> dict[str, Any]:
         "removed_at": None,
         **row,
     }
-    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _ensure_dir_durable(state_dir)
     line = json.dumps(record, sort_keys=True) + "\n"
     fd = os.open(state_dir / "ledger.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
     try:
@@ -148,9 +151,21 @@ def _fsync_dir(directory: Path) -> None:
         os.close(fd)
 
 
+def _ensure_dir_durable(directory: Path) -> None:
+    """Create ``directory`` and missing ancestors, fsyncing each new directory's parent so its entry survives a crash."""
+    missing: list[Path] = []
+    current = directory
+    while not os.path.lexists(current) and current != current.parent:
+        missing.append(current)
+        current = current.parent
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for created in reversed(missing):  # top-down: each new entry is durable before the one below it
+        _fsync_dir(created.parent)
+
+
 def _atomic_write_json(path: Path, data: Mapping[str, Any]) -> None:
     """Unique staging file per writer, fsynced, renamed, then the directory entry fsynced."""
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _ensure_dir_durable(path.parent)
     fd, partial = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".partial", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -176,9 +191,38 @@ def _file_lock(path: Path) -> Iterator[None]:
         os.close(fd)
 
 
+# Allowlist for words of an exception message: plain words and small numbers, with light punctuation.
+# Anything else (paths, URLs, key=value pairs, dotted or mixed tokens) becomes "[redacted]".
+_SAFE_ERROR_WORD = re.compile(r"[(\"']?(?:[A-Za-z][a-z]{0,23}|[A-Z]{1,6}|\d{1,6})[)\"']?[.,:;!?]?")
+_CREDENTIAL_LEAD_WORDS = frozenset(
+    {"bearer", "basic", "token", "authorization", "password", "secret", "key", "apikey", "credential", "credentials"}
+)
+SAFE_ERROR_MAX_CHARS = 300
+
+
 def _safe_error(exc: BaseException) -> str:
-    """A diagnostic for the ledger with resumable session URLs and upload ids redacted."""
-    return backup_daily._redact_upload_secrets(f"{type(exc).__name__}: {exc}")
+    """A diagnostic safe for the ledger and the terminal: the exception type plus allowlisted words only.
+
+    An OSError with an errno reports its errno name and the OS's own text for it. Any other message
+    keeps only plain words and small numbers; every other token (and the word after a credential
+    lead word such as ``Bearer`` or ``token``) is redacted, so a bearer token, an ``access_token=...``
+    pair or a session URL never reaches the ledger or stdout/stderr.
+    """
+    name = type(exc).__name__
+    if isinstance(exc, OSError) and isinstance(exc.errno, int):
+        code = errno.errorcode.get(exc.errno, str(exc.errno))
+        return f"{name}: [{code}] {os.strerror(exc.errno)}"
+    kept: list[str] = []
+    redact_next = False
+    for word in str(exc).split():
+        bare = word.strip("()\"'.,:;!?").lower()
+        if redact_next or not _SAFE_ERROR_WORD.fullmatch(word):
+            word = "[redacted]"
+        redact_next = bare in _CREDENTIAL_LEAD_WORDS
+        if not (word == "[redacted]" and kept and kept[-1] == "[redacted]"):
+            kept.append(word)
+    message = " ".join(kept)[:SAFE_ERROR_MAX_CHARS]
+    return f"{name}: {message}" if message else name
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
@@ -392,7 +436,7 @@ def pack(
     archive = Path(out).expanduser().absolute() if out else directory.with_name(directory.name + ".tar.zst")
     base = {"step": "pack", "local_path": str(directory), "archive": str(archive)}
     paths = ArchivePaths(archive)
-    created: list[Path] = []  # outputs THIS attempt published; only these are rolled back
+    created: list[_Published] = []  # outputs THIS attempt published (with their inode); only these are rolled back
     try:
         if directory.is_symlink() or not directory.is_dir():
             raise DriveArchiveRefused(f"{directory} is not a real directory (symlinks are refused)")
@@ -454,31 +498,64 @@ def pack(
             },
         )
     except BaseException as exc:
-        for output in reversed(created):  # never leave half a pack: no ok row means no outputs
-            output.unlink(missing_ok=True)
+        # Never leave half a pack: no ok row means no outputs. A rollback problem is recorded beside
+        # the original error and never replaces it; the original exception is what propagates.
+        rollback = _rollback_outputs(created)
         if isinstance(exc, DriveArchiveRefused):
-            append_ledger(state_dir, {**base, "status": "refused", "error": str(exc)})
+            append_ledger(state_dir, {**base, "status": "refused", "error": str(exc), **rollback})
         elif isinstance(exc, Exception):
-            append_ledger(state_dir, {**base, "status": "failed", "error": _safe_error(exc)})
+            append_ledger(state_dir, {**base, "status": "failed", "error": _safe_error(exc), **rollback})
         raise
 
 
-def _publish_no_clobber(partial: Path, final: Path, created: list[Path]) -> None:
+@dataclass(frozen=True)
+class _Published:
+    path: Path
+    dev: int
+    ino: int
+
+
+def _rollback_outputs(created: list[_Published]) -> dict[str, list[str]]:
+    """Unlink only outputs that are still the inode this attempt published; report, never raise."""
+    errors: list[str] = []
+    kept: list[str] = []
+    for output in reversed(created):
+        try:
+            st = os.lstat(output.path)
+            if (st.st_dev, st.st_ino) != (output.dev, output.ino):
+                kept.append(str(output.path))  # another process replaced it: not ours to delete
+                continue
+            os.unlink(output.path)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            errors.append(f"{output.path}: {_safe_error(exc)}")
+    result: dict[str, list[str]] = {}
+    if errors:
+        result["rollback_errors"] = errors
+    if kept:
+        result["rollback_kept_replaced"] = kept
+    return result
+
+
+def _publish_no_clobber(partial: Path, final: Path, created: list[_Published]) -> None:
     """Move a finished staging file to its final name, failing (never replacing) if the name is taken."""
+    st = os.lstat(partial)  # a hard link shares this inode: it is the identity rollback checks
     try:
         os.link(partial, final)
     except FileExistsError:
         raise DriveArchiveRefused(f"{final} appeared during the pack; refusing to overwrite") from None
-    created.append(final)
+    created.append(_Published(final, st.st_dev, st.st_ino))
     partial.unlink()
 
 
-def _create_text_exclusive(path: Path, text: str, created: list[Path]) -> None:
+def _create_text_exclusive(path: Path, text: str, created: list[_Published]) -> None:
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
     except FileExistsError:
         raise DriveArchiveRefused(f"{path} appeared during the pack; refusing to overwrite") from None
-    created.append(path)
+    st = os.fstat(fd)
+    created.append(_Published(path, st.st_dev, st.st_ino))
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(text)
         handle.flush()
@@ -495,7 +572,7 @@ def _resolve_zstd() -> str:
 
 
 def _write_tar_zst(
-    directory: Path, scan: TreeScan, paths: ArchivePaths, zstd_binary: str, created: list[Path]
+    directory: Path, scan: TreeScan, paths: ArchivePaths, zstd_binary: str, created: list[_Published]
 ) -> list[dict[str, Any]]:
     """Stream a deterministic PAX tar into zstd; the archive appears only once complete.
 
@@ -928,6 +1005,9 @@ def _stub_text(
     excluded: list[str],
     skipped: list[str] = (),  # type: ignore[assignment]
     remaining: list[str] = (),  # type: ignore[assignment]
+    listing_name: str = STUB_LISTING_NAME,
+    note: str | None = None,
+    in_progress: bool = False,
 ) -> str:
     quoted = shlex.quote(archive.name)
     lines = [
@@ -936,6 +1016,14 @@ def _stub_text(
         "This folder was archived to Brain Drive and removed locally by `brainlayer drive-archive finalize`.",
         "",
     ]
+    if in_progress:
+        lines += [
+            "**IN PROGRESS:** finalize is removing the archived entries now. If this line is still here, the",
+            "run stopped part-way: run the same `finalize` command again to resume (it re-verifies Drive first).",
+            "",
+        ]
+    if note:
+        lines += [f"**Entries were kept because exclusive access was not established:** {note}.", ""]
     if remaining:
         lines += [
             "**PARTIAL:** some entries were NOT removed because they changed after pack or were never",
@@ -951,7 +1039,7 @@ def _stub_text(
         f"- md5: `{verified.get('md5')}`",
         f"- Verified on Drive: {verified.get('verified_at')}",
         f"- Removed locally: {_now()}",
-        f"- File listing: `{STUB_LISTING_NAME}` beside this file",
+        f"- File listing: `{listing_name}` beside this file",
         "",
         "## Restore",
         "",
@@ -985,6 +1073,9 @@ def _stub_text(
 
 
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_IDENTITY_KEYS = ("ino", "size", "mtime_ns", "ctime_ns")
+QUARANTINE_PREFIX = ".drive-archive-quarantine-"
+LSOF_TIMEOUT_SECONDS = 120.0
 
 
 def _open_root(directory: Path) -> int:
@@ -1008,65 +1099,290 @@ def _assert_same_root(directory: Path, home: Path, root_fd: int) -> None:
         raise DriveArchiveRefused(f"{directory} was replaced after it was checked; nothing removed")
 
 
-def _write_stub_at(root_fd: int, text: str) -> None:
-    staging = f".{STUB_NAME}.{os.getpid()}.partial"
-    fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=root_fd)
+# ---------------------------------------------------------------- finalize: stubs, never replacing a file
+
+
+@dataclass(frozen=True)
+class _Owned:
+    """A file THIS finalize attempt created in the folder, proven by its inode."""
+
+    name: str
+    dev: int
+    ino: int
+
+
+_READ_BLOCK = 8 * 1024 * 1024
+
+
+def _write_all_at(fd: int, data: bytes, offset: int = 0) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        written += os.pwrite(fd, view[written:], offset + written)
+
+
+def _is_owned(root_fd: int, owned: _Owned) -> bool:
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(staging, STUB_NAME, src_dir_fd=root_fd, dst_dir_fd=root_fd)
-    except BaseException:
-        try:
-            os.unlink(staging, dir_fd=root_fd)
-        except FileNotFoundError:
-            pass
-        raise
-    os.fsync(root_fd)
-
-
-def _sha256_fd(fd: int) -> str:
-    digest = hashlib.sha256()
-    while block := os.read(fd, 8 * 1024 * 1024):
-        digest.update(block)
-    return digest.hexdigest()
-
-
-def _entry_matches(parent_fd: int, name: str, row: Mapping[str, Any]) -> bool | None:
-    """True if the entry is exactly what pack archived, False if it changed, None if it is gone."""
-    try:
-        st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        st = os.stat(owned.name, dir_fd=root_fd, follow_symlinks=False)
     except FileNotFoundError:
-        return None
-    if _kind(st) != row.get("kind") or st.st_dev != row.get("dev"):
         return False
-    identity = {k: row.get(k) for k in ("ino", "size", "mtime_ns", "ctime_ns")}
-    if _stat_identity(st) != identity:
-        return False
-    if row["kind"] == "l":
-        return os.readlink(name, dir_fd=parent_fd) == row.get("linkname")
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    return stat.S_ISREG(st.st_mode) and (st.st_dev, st.st_ino) == (owned.dev, owned.ino)
+
+
+def _create_exclusive_at(root_fd: int, name: str, data: bytes) -> _Owned:
+    """O_CREAT|O_EXCL|O_NOFOLLOW relative to the pinned folder: an existing name raises, it is never replaced."""
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=root_fd)
+    st = os.fstat(fd)
+    owned = _Owned(name, st.st_dev, st.st_ino)
     try:
-        if _stat_identity(os.fstat(fd)) != identity:
-            return False
-        digest = _sha256_fd(fd)
-        return digest == row.get("sha256") and _stat_identity(os.fstat(fd)) == identity
+        _write_all_at(fd, data)
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        if _is_owned(root_fd, owned):
+            os.unlink(name, dir_fd=root_fd)
+        raise
+    os.close(fd)
+    os.fsync(root_fd)
+    return owned
+
+
+def _rewrite_owned(root_fd: int, owned: _Owned, data: bytes) -> bool:
+    """Overwrite a stub only through a descriptor proven to be the inode this attempt created."""
+    try:
+        fd = os.open(owned.name, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root_fd)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != (owned.dev, owned.ino):
+            return False  # replaced by another file: that file is left exactly as it is
+        os.ftruncate(fd, 0)
+        _write_all_at(fd, data)
+        os.fsync(fd)
+        return True
     finally:
         os.close(fd)
 
 
-def _remove_manifest_entries(root_fd: int, entries: list[Mapping[str, Any]]) -> tuple[int, list[str]]:
+def _fallback_name(preferred: str) -> str:
+    stem, _, rest = preferred.partition(".")
+    return f"{stem}.{secrets.token_hex(4)}.{rest}"
+
+
+def _publish_owned(root_fd: int, preferred: str, data: bytes, previous: _Owned | None) -> tuple[_Owned, bool]:
+    """Publish ``data`` at ``preferred`` without ever replacing a file this attempt cannot prove it wrote.
+
+    ``previous`` (this attempt's own stub) is rewritten in place while it is still that inode.
+    Otherwise ``preferred`` is created with O_EXCL; if the name is taken, the existing file stays
+    untouched and the stub goes to a unique fallback name. Returns (owned, rewrote_previous).
+    """
+    if previous is not None and _rewrite_owned(root_fd, previous, data):
+        return previous, True
+    for name in [preferred] + [_fallback_name(preferred) for _ in range(8)]:
+        try:
+            return _create_exclusive_at(root_fd, name, data), False
+        except FileExistsError:
+            continue
+    raise DriveArchiveRefused(f"cannot publish {preferred} without replacing an existing file")
+
+
+def _read_regular_nofollow(path: Path) -> bytes:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise DriveArchiveRefused(f"{path} is not a regular file")
+        chunks, offset = [], 0
+        while block := os.pread(fd, _READ_BLOCK, offset):
+            chunks.append(block)
+            offset += len(block)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+# ---------------------------------------------------------------- finalize: exclusive access
+
+
+def _lsof_binary() -> str | None:
+    return shutil.which("lsof") or next((p for p in ("/usr/sbin/lsof", "/usr/bin/lsof") if os.path.exists(p)), None)
+
+
+def _exclusive_access(directory: Path) -> str | None:
+    """None when no other process holds anything under ``directory`` open or as its cwd; otherwise why not.
+
+    Runs ``lsof -w -t +D`` with a bounded timeout. It fails closed: a missing lsof, a timeout, any
+    diagnostic on stderr, or output that is not a pid list all return a reason, and finalize then
+    preserves everything. This process's own descriptors (the pinned folder) are ignored.
+    """
+    binary = _lsof_binary()
+    if binary is None:
+        return "lsof is unavailable, so exclusive access could not be checked"
+    try:
+        proc = subprocess.run(
+            [binary, "-w", "-t", "+D", str(directory)],
+            capture_output=True,
+            text=True,
+            timeout=LSOF_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return f"the exclusive-access check (lsof) did not finish within {LSOF_TIMEOUT_SECONDS:.0f}s"
+    except OSError as exc:
+        return f"the exclusive-access check (lsof) could not run ({_safe_error(exc)})"
+    pids = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if proc.returncode not in (0, 1) or proc.stderr.strip() or not all(pid.isdigit() for pid in pids):
+        return f"the exclusive-access check (lsof) failed (exit {proc.returncode})"
+    others = sorted({int(pid) for pid in pids} - {os.getpid()})
+    if others:
+        return "held open (or used as a working directory) by pid " + ", ".join(str(pid) for pid in others)
+    return None
+
+
+# ---------------------------------------------------------------- finalize: quarantine, verify, unlink
+
+
+def _sha256_fd(fd: int) -> str:
+    """sha256 of the whole file behind ``fd``, read from offset 0 (independent of the fd's position)."""
+    digest = hashlib.sha256()
+    offset = 0
+    while block := os.pread(fd, _READ_BLOCK, offset):
+        digest.update(block)
+        offset += len(block)
+    return digest.hexdigest()
+
+
+def _row_identity(row: Mapping[str, Any]) -> dict[str, Any]:
+    return {k: row.get(k) for k in _IDENTITY_KEYS}
+
+
+def _entry_matches(parent_fd: int, name: str, row: Mapping[str, Any]) -> bool | None:
+    """Stat-level gate before an entry is moved: True if it is what pack recorded, False if changed, None if gone.
+
+    The content (sha256) is re-checked later, from a descriptor on the quarantined inode.
+    """
+    try:
+        st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if _kind(st) != row.get("kind") or st.st_dev != row.get("dev") or _stat_identity(st) != _row_identity(row):
+        return False
+    if row["kind"] == "l":
+        return os.readlink(name, dir_fd=parent_fd) == row.get("linkname")
+    return True
+
+
+def _quarantine_index(name: str) -> int | None:
+    return int(name) if len(name) == 8 and name.isdigit() else None
+
+
+def _restore(q_fd: int, qname: str, parent_fd: int | None, name: str) -> bool:
+    """Move a quarantined entry back to its original name, only if that name is still free (link never replaces)."""
+    if parent_fd is None:
+        return False
+    try:
+        os.link(qname, name, src_dir_fd=q_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
+    except OSError:
+        return False  # the name is taken again (or cannot be linked): the entry stays in quarantine
+    os.unlink(qname, dir_fd=q_fd)
+    return True
+
+
+def _recover_bytes(fd: int, parent_fd: int | None, name: str, q_fd: int, qname: str) -> None:
+    """The inode changed during its unlink: write its current bytes back, to the original name if free."""
+    targets = ([(parent_fd, name)] if parent_fd is not None else []) + [(q_fd, f"{qname}.recovered")]
+    for dir_fd, target in targets:
+        try:
+            out = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+        except FileExistsError:
+            continue
+        try:
+            offset = 0
+            while block := os.pread(fd, _READ_BLOCK, offset):
+                _write_all_at(out, block, offset)
+                offset += len(block)
+            os.fsync(out)
+        finally:
+            os.close(out)
+        return
+    raise RuntimeError(f"could not write back the changed bytes of quarantined entry {qname}")
+
+
+def _verify_and_unlink(q_fd: int, qname: str, row: Mapping[str, Any], parent_fd: int | None, name: str) -> str:
+    """Re-verify a quarantined entry from its own descriptor, then unlink it.
+
+    Returns ``removed``, ``gone``, ``mismatch`` (left untouched in quarantine), or ``recovered`` (the
+    inode changed during the unlink; its bytes were written back). ``rename`` updates an inode's
+    ctime on APFS, so ctime is compared with the manifest before the move (``_entry_matches``) and
+    with the descriptor's own fstat across the hash here.
+    """
+    try:
+        st = os.stat(qname, dir_fd=q_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return "gone"
+    packed = (row.get("dev"), row.get("ino"), row.get("size"), row.get("mtime_ns"))
+    if _kind(st) != row.get("kind") or (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != packed:
+        return "mismatch"
+    if row["kind"] == "l":
+        if os.readlink(qname, dir_fd=q_fd) != row.get("linkname"):
+            return "mismatch"
+        os.unlink(qname, dir_fd=q_fd)
+        return "removed"
+    if not stat.S_ISREG(st.st_mode):
+        return "mismatch"
+    fd = os.open(qname, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=q_fd)
+    try:
+        before = os.fstat(fd)
+        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != packed:
+            return "mismatch"
+        if _sha256_fd(fd) != row.get("sha256"):
+            return "mismatch"
+        checked = os.fstat(fd)
+        if _stat_identity(checked) != _stat_identity(before):
+            return "mismatch"  # written to while it was being hashed
+        named = os.stat(qname, dir_fd=q_fd, follow_symlinks=False)
+        if (named.st_dev, named.st_ino) != (before.st_dev, before.st_ino):
+            return "mismatch"
+        os.unlink(qname, dir_fd=q_fd)
+        after = os.fstat(fd)  # the descriptor keeps the inode readable after its last name is gone
+        if (after.st_size, after.st_mtime_ns) != (checked.st_size, checked.st_mtime_ns) or _sha256_fd(fd) != row.get(
+            "sha256"
+        ):
+            _recover_bytes(fd, parent_fd, name, q_fd, qname)
+            return "recovered"
+        return "removed"
+    finally:
+        os.close(fd)
+
+
+@dataclass
+class _Cleanup:
+    removed: int = 0
+    changed: list[str] = field(default_factory=list)
+    note: str | None = None  # why exclusive access was not established, when it was not
+
+
+def _clean_entries(
+    root_fd: int, entries: list[Mapping[str, Any]], q_fd: int, recheck: Callable[[], str | None]
+) -> _Cleanup:
     """Remove ONLY manifest entries that still match, relative to the pinned root fd, never following links.
 
-    Directories are opened component by component with O_NOFOLLOW and must keep their packed inode;
-    a file or link must keep its identity and (for files) its sha256. Anything else stays and is
-    returned as changed. Directories are removed only when empty. Entries not in the manifest are
-    never looked at, so they always stay.
+    Directories are opened component by component with O_NOFOLLOW and must keep their packed inode.
+    Each file or link whose stat identity still matches is MOVED (renameat between dir fds) into the
+    private quarantine; entries an earlier attempt already quarantined are picked up again. After
+    the moves, exclusive access is checked again; then each quarantined entry is re-opened
+    O_NOFOLLOW, fstat-checked and re-hashed from that descriptor, and only then unlinked. Any
+    mismatch moves it back to its original name if that name is free, else it stays in quarantine.
+    Directories are removed only when empty. Entries not in the manifest are never touched.
     """
+    result = _Cleanup()
     dir_fds: dict[str, int | None] = {"": root_fd}
-    changed: list[str] = []
-    removed = 0
+    changed = result.changed
+
+    def parent_of(row: Mapping[str, Any]) -> tuple[int | None, str]:
+        parent, _, name = row["rel"].rpartition("/")
+        return dir_fds.get(parent), name
+
     try:
         for row in entries:  # pre-order: a directory row precedes its contents
             if row.get("kind") != "d":
@@ -1090,54 +1406,77 @@ def _remove_manifest_entries(root_fd: int, entries: list[Mapping[str, Any]]) -> 
                 changed.append(rel)
                 continue
             dir_fds[rel] = fd
-        for row in reversed(entries):  # contents before their directory
-            rel = row["rel"]
-            parent, _, name = rel.rpartition("/")
-            parent_fd = dir_fds.get(parent)
+
+        moved: list[tuple[int, str]] = []  # (manifest index, quarantine name)
+        for qname in sorted(os.listdir(q_fd)):  # an earlier attempt's quarantine: resume it
+            idx = _quarantine_index(qname)
+            if idx is not None and idx < len(entries) and entries[idx].get("kind") != "d":
+                moved.append((idx, qname))
+        resumed = {idx for idx, _ in moved}
+        for idx, row in enumerate(entries):
+            if row.get("kind") == "d" or idx in resumed:
+                continue
+            parent_fd, name = parent_of(row)
             if parent_fd is None:
                 continue  # its directory was replaced or is gone; whatever is there stays
-            if row.get("kind") == "d":
-                fd = dir_fds.get(rel)
-                if fd is None:
-                    continue
-                try:
-                    st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-                    if (st.st_dev, st.st_ino) != (row.get("dev"), row.get("ino")):
-                        continue
-                    os.rmdir(name, dir_fd=parent_fd)
-                    removed += 1
-                except OSError:
-                    pass  # not empty (something kept inside) or gone
-                continue
             matched = _entry_matches(parent_fd, name, row)
             if matched is None:
-                continue
+                continue  # already removed (or never there)
             if not matched:
-                changed.append(rel)
+                changed.append(row["rel"])
                 continue
-            st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-            if _stat_identity(st) != {k: row.get(k) for k in ("ino", "size", "mtime_ns", "ctime_ns")}:
-                changed.append(rel)
+            qname = f"{idx:08d}"
+            os.rename(name, qname, src_dir_fd=parent_fd, dst_dir_fd=q_fd)  # renameat: moves the link, never follows
+            moved.append((idx, qname))
+        os.fsync(q_fd)
+
+        # Nothing is reachable by its old name now; anyone still holding one of these files keeps them all.
+        result.note = recheck() if moved else None
+        for idx, qname in moved:
+            row = entries[idx]
+            parent_fd, name = parent_of(row)
+            outcome = "mismatch" if result.note else _verify_and_unlink(q_fd, qname, row, parent_fd, name)
+            if outcome == "removed":
+                result.removed += 1
+            elif outcome == "mismatch":
+                _restore(q_fd, qname, parent_fd, name)
+                changed.append(row["rel"])
+            elif outcome == "recovered":
+                changed.append(row["rel"])
+
+        for row in reversed(entries):  # deepest directories first
+            if row.get("kind") != "d" or dir_fds.get(row["rel"]) is None:
                 continue
-            os.unlink(name, dir_fd=parent_fd)
-            removed += 1
+            parent_fd, name = parent_of(row)
+            if parent_fd is None:
+                continue
+            try:
+                st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                if (st.st_dev, st.st_ino) != (row.get("dev"), row.get("ino")):
+                    continue
+                os.rmdir(name, dir_fd=parent_fd)
+                result.removed += 1
+            except OSError:
+                pass  # not empty (something kept inside) or gone
     finally:
         for rel, fd in dir_fds.items():
             if rel and fd is not None:
                 os.close(fd)
-    return removed, sorted(set(changed))
+    result.changed = sorted(set(changed))
+    return result
 
 
-def _remaining_leaves(root_fd: int) -> list[str]:
-    """Every leaf left under the root (files, links, specials, empty dirs), except the stub files."""
+def _remaining_leaves(root_fd: int, owned: list[_Owned]) -> list[str]:
+    """Every leaf left under the root (files, links, specials, empty dirs), except stubs this attempt owns."""
     leaves: list[str] = []
+    owned_names = {item.name: item for item in owned}
 
     def walk(fd: int, prefix: str) -> None:
         with os.scandir(fd) as it:
             items = sorted(it, key=lambda e: e.name)
         for item in items:
             rel = f"{prefix}{item.name}"
-            if not prefix and item.name in {STUB_NAME, STUB_LISTING_NAME}:
+            if not prefix and item.name in owned_names and _is_owned(fd, owned_names[item.name]):
                 continue
             if item.is_dir(follow_symlinks=False):
                 try:
@@ -1159,6 +1498,74 @@ def _remaining_leaves(root_fd: int) -> list[str]:
     return leaves
 
 
+# ---------------------------------------------------------------- finalize: resumable cleanup intent
+
+
+def _cleanup_intent_path(state_dir: Path, directory: Path, archive: Path) -> Path:
+    key = hashlib.sha256(f"{directory}\0{archive}".encode("utf-8", "surrogateescape")).hexdigest()[:24]
+    return state_dir / "cleanups" / f"{key}.json"
+
+
+def _load_intent(
+    path: Path, *, directory: Path, archive: Path, packed: Mapping[str, Any], pinned: os.stat_result
+) -> dict[str, Any] | None:
+    """The cleanup intent an earlier finalize persisted, only if it is for this exact pack and folder."""
+    intent = _read_json(path)
+    if intent is None:
+        return None
+    expected = {
+        "local_path": str(directory),
+        "archive": str(archive),
+        "manifest_sha256": packed.get("manifest_sha256"),
+        "archive_sha256": packed.get("sha256"),
+        "root": {"dev": pinned.st_dev, "ino": pinned.st_ino},
+    }
+    if any(intent.get(key) != value for key, value in expected.items()):
+        return None
+    quarantine = intent.get("quarantine")
+    if not isinstance(intent.get("stubs"), dict) or not isinstance(quarantine, dict):
+        return None
+    name = quarantine.get("name")
+    if not isinstance(name, str) or "/" in name or not name.startswith(QUARANTINE_PREFIX):
+        return None
+    return intent
+
+
+def _owned_from(value: Any) -> _Owned | None:
+    if not isinstance(value, dict):
+        return None
+    name, dev, ino = value.get("name"), value.get("dev"), value.get("ino")
+    if not isinstance(name, str) or "/" in name or name in {"", ".", ".."}:
+        return None
+    if not isinstance(dev, int) or not isinstance(ino, int):
+        return None
+    return _Owned(name, dev, ino)
+
+
+def _open_quarantine(root_fd: int, quarantine: dict[str, Any]) -> int:
+    """Create (or re-open, on a resume) the private quarantine directory inside the pinned folder."""
+    name = quarantine["name"]
+    created = False
+    try:
+        os.mkdir(name, 0o700, dir_fd=root_fd)
+        created = True
+    except FileExistsError:
+        pass
+    try:
+        fd = os.open(name, _DIR_FLAGS, dir_fd=root_fd)
+    except OSError:
+        raise DriveArchiveRefused(f"{name} is not a directory this cleanup created; resolve it by hand") from None
+    st = os.fstat(fd)
+    recorded = (quarantine.get("dev"), quarantine.get("ino"))
+    if not created and recorded != (st.st_dev, st.st_ino) and (quarantine.get("ino") is not None or os.listdir(fd)):
+        os.close(fd)
+        raise DriveArchiveRefused(f"{name} is not the quarantine this cleanup created; resolve it by hand")
+    if created:
+        os.fsync(root_fd)
+    quarantine.update(dev=st.st_dev, ino=st.st_ino)
+    return fd
+
+
 def finalize(
     directory: Path,
     *,
@@ -1173,6 +1580,7 @@ def finalize(
     home = home or Path.home()
     base = {"step": "finalize", "local_path": str(directory), "archive": str(archive)}
     root_fd: int | None = None
+    q_fd: int | None = None
     try:
         _check_allowed_root(directory, home)
         root_fd = _open_root(directory)  # every later write and removal is relative to THIS directory
@@ -1191,7 +1599,12 @@ def finalize(
             raise DriveArchiveRefused(f"{directory} already holds {STUB_NAME}; resolve it by hand")
         excluded = list(manifest.get("excluded") or [])
         skipped = list(manifest.get("skipped_special") or [])
-        if scan_tree(directory).fingerprint() != packed.get("tree_fingerprint"):
+        intent_path = _cleanup_intent_path(state_dir, directory, archive)
+        intent = _load_intent(intent_path, directory=directory, archive=archive, packed=packed, pinned=pinned)
+        resumed = intent is not None
+        # A resumed cleanup changed the tree itself (stubs written, entries removed or quarantined);
+        # every entry is still re-checked one by one below, and anything unexpected stays.
+        if not resumed and scan_tree(directory).fingerprint() != packed.get("tree_fingerprint"):
             raise DriveArchiveRefused(f"{directory} changed after pack; re-pack before finalizing")
         paths = ArchivePaths(archive)
         if paths.listing.is_symlink() or not paths.listing.is_file():
@@ -1203,22 +1616,83 @@ def finalize(
         if verified.get("sha256") != packed.get("sha256"):
             raise DriveArchiveRefused(f"{archive} changed during verification (sha256 differs from pack)")
         _assert_same_root(directory, home, root_fd)  # the live request may be slow: check again after it
-        stub_args = {"directory": directory, "archive": archive, "verified": verified, "excluded": excluded}
-        _write_stub_at(root_fd, _stub_text(**stub_args, skipped=skipped))
-        os.replace(paths.listing, STUB_LISTING_NAME, dst_dir_fd=root_fd)
-        removed, changed = _remove_manifest_entries(root_fd, entries)
+        listing_bytes = _read_regular_nofollow(paths.listing)
+        if intent is None:
+            token = secrets.token_hex(8)
+            intent = {
+                "version": 1,
+                "local_path": str(directory),
+                "archive": str(archive),
+                "listing": str(paths.listing),
+                "manifest": packed.get("manifest"),
+                "manifest_sha256": packed.get("manifest_sha256"),
+                "archive_sha256": packed.get("sha256"),
+                "drive_id": verified.get("drive_id"),
+                "root": {"dev": pinned.st_dev, "ino": pinned.st_ino},
+                "quarantine": {"name": f"{QUARANTINE_PREFIX}{token}"},
+                "stubs": {},
+                "started_at": _now(),
+            }
+            _atomic_write_json(intent_path, intent)  # before the first change in the folder: a retry resumes
+        listing, _ = _publish_owned(
+            root_fd, STUB_LISTING_NAME, listing_bytes, _owned_from(intent["stubs"].get("listing"))
+        )
+        intent["stubs"]["listing"] = asdict(listing)
+        _atomic_write_json(intent_path, intent)
+        stub_args = {
+            "directory": directory,
+            "archive": archive,
+            "verified": verified,
+            "excluded": excluded,
+            "skipped": skipped,
+            "listing_name": listing.name,
+        }
+        stub, _ = _publish_owned(
+            root_fd,
+            STUB_NAME,
+            _stub_text(**stub_args, in_progress=True).encode("utf-8"),
+            _owned_from(intent["stubs"].get("stub")),
+        )
+        intent["stubs"]["stub"] = asdict(stub)
+        _atomic_write_json(intent_path, intent)
+
+        cleanup = _Cleanup(note=_exclusive_access(directory))
+        if cleanup.note is None:
+            q_fd = _open_quarantine(root_fd, intent["quarantine"])
+            _atomic_write_json(intent_path, intent)
+            cleanup = _clean_entries(root_fd, entries, q_fd, lambda: _exclusive_access(directory))
+            os.close(q_fd)
+            q_fd = None
+            try:
+                os.rmdir(intent["quarantine"]["name"], dir_fd=root_fd)
+            except OSError:
+                pass  # not empty: whatever it still holds is listed under Still here
         expected = [*excluded, *skipped]
-        remaining = [
-            leaf
-            for leaf in _remaining_leaves(root_fd)
-            if not any(leaf.rstrip("/") == keep or leaf.startswith(keep + "/") for keep in expected)
-        ]
-        still_here = sorted({*changed, *remaining})
-        if still_here:
-            _write_stub_at(root_fd, _stub_text(**stub_args, skipped=skipped, remaining=still_here))
-        else:
+
+        def still_present(owned: list[_Owned]) -> list[str]:
+            remaining = [
+                leaf
+                for leaf in _remaining_leaves(root_fd, owned)
+                if not any(leaf.rstrip("/") == keep or leaf.startswith(keep + "/") for keep in expected)
+            ]
+            return sorted({*cleanup.changed, *remaining})
+
+        still_here = still_present([listing, stub])
+        final_args = {**stub_args, "note": cleanup.note}
+        stub, rewrote = _publish_owned(
+            root_fd, STUB_NAME, _stub_text(**final_args, remaining=still_here).encode("utf-8"), stub
+        )
+        if not rewrote:  # our stub was replaced by a file nobody archived: it stays, and it is listed
+            still_here = still_present([listing, stub])
+            stub, _ = _publish_owned(
+                root_fd, STUB_NAME, _stub_text(**final_args, remaining=still_here).encode("utf-8"), stub
+            )
+        partial = bool(still_here or cleanup.note or not rewrote)
+        if not partial:
             archive.unlink()
             paths.sha256.unlink(missing_ok=True)
+            paths.listing.unlink(missing_ok=True)  # its copy is the folder's listing stub now
+            intent_path.unlink(missing_ok=True)
     except DriveArchiveRefused as exc:
         append_ledger(state_dir, {**base, "status": "refused", "error": str(exc)})
         raise
@@ -1226,15 +1700,20 @@ def finalize(
         append_ledger(state_dir, {**base, "status": "failed", "error": _safe_error(exc)})
         raise
     finally:
+        if q_fd is not None:
+            os.close(q_fd)
         if root_fd is not None:
             os.close(root_fd)
     return append_ledger(
         state_dir,
         {
             **base,
-            "status": "partial" if still_here else "ok",
+            "status": "partial" if partial else "ok",
             "still_here": still_here,
-            "archive_kept": bool(still_here),
+            "archive_kept": partial,
+            "preserved_reason": cleanup.note,
+            "resumed": resumed,
+            "removed_entries": cleanup.removed,
             "bytes": verified.get("bytes"),
             "sha256": verified.get("sha256"),
             "md5": verified.get("md5"),
@@ -1244,8 +1723,8 @@ def finalize(
             "uploaded_at": verified.get("uploaded_at"),
             "verified_at": verified.get("verified_at"),
             "removed_at": _now(),
-            "removed_entries": removed,
             "kept_in_place": [*excluded, *skipped],
-            "stub": str(directory / STUB_NAME),
+            "stub": str(directory / stub.name),
+            "listing_stub": str(directory / listing.name),
         },
     )

@@ -25,7 +25,7 @@ def _emit(result: dict[str, Any], json_output: bool, human: str) -> None:
 
 def _run(step: str, json_output: bool, action: Callable[[], dict[str, Any]], human: Callable[[dict], str]) -> None:
     """stdout carries exactly one result line; every progress, retry and diagnostic print goes to stderr."""
-    from .drive_archive import DriveArchiveRefused
+    from .drive_archive import DriveArchiveRefused, _safe_error
 
     try:
         with contextlib.redirect_stdout(sys.stderr):  # includes the reused backup uploader's prints
@@ -33,6 +33,10 @@ def _run(step: str, json_output: bool, action: Callable[[], dict[str, Any]], hum
     except DriveArchiveRefused as exc:
         _emit({"step": step, "status": "refused", "error": str(exc)}, json_output, f"{step}: REFUSED: {exc}")
         raise typer.Exit(2) from None
+    except Exception as exc:  # an operational error: one safe object, never a traceback carrying credentials
+        error = _safe_error(exc)
+        _emit({"step": step, "status": "failed", "error": error}, json_output, f"{step}: FAILED: {error}")
+        raise typer.Exit(1) from None
     if result.get("status") == "partial":
         still = ", ".join(result.get("still_here") or [])
         _emit(

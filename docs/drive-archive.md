@@ -15,11 +15,22 @@ brainlayer drive-archive finalize ~/Gits/<repo>/docs.local/<folder> \
 Every subcommand takes `--json`: stdout then carries exactly one result object, and every
 progress, retry and diagnostic line (including the backup uploader's) goes to stderr.
 
-Exit codes: 0 = ok; 2 = refused (a safety rule stopped this step before its destructive part; a
-`refused` ledger row is written, and work an earlier step already finished, such as an upload
-checkpoint, stays as it was: a refusal never rolls anything back); 1 = `finalize` PARTIAL (see
-below), or an operational error (a `failed` ledger row is written, with upload session URLs
-redacted).
+Exit codes: 0 = ok; 2 = refused (a safety rule stopped this step before its destructive part);
+1 = `finalize` PARTIAL (see below), or an operational error (stdout still carries one
+`{"status": "failed", ...}` object under `--json`; no traceback is printed).
+
+On a refusal, `pack`, `upload` and `finalize` write a `refused` ledger row; `verify` writes a
+`failed` row (a verification that does not match is a failed check). Work an earlier step already
+finished, such as an upload checkpoint, stays as it was. The one rollback is `pack`'s own: when
+pack refuses or fails part-way, it removes the outputs this attempt published, and only while each
+is still the file it published (an output another process replaced is left alone and recorded as
+`rollback_kept_replaced`). A rollback problem is recorded as `rollback_errors` beside the original
+error, which is the error that is raised.
+
+Error text in the ledger and on the terminal is allowlisted: the exception type, then for an
+`OSError` its errno name and the OS's text, otherwise only plain words and small numbers. Paths,
+URLs, `key=value` pairs, dotted tokens and the word after `Bearer`/`token`/`Authorization` are
+replaced by `[redacted]`, so credentials and upload session URLs never reach either.
 
 ## What each step guarantees
 
@@ -54,15 +65,44 @@ redacted).
   (`O_DIRECTORY|O_NOFOLLOW`) and does every stub write and removal relative to that handle. It
   then runs verify live in the same process and requires the verified archive sha256 to equal
   the pack record. Before and after the live request, the path must still be that same
-  directory, not a symlink. It writes `<folder>/ARCHIVED.md` (Drive folder and file id, size,
-  sha256, md5, dates, restore steps) and `ARCHIVED.listing.txt`, then removes **only the
-  manifest's entries**, each re-checked first (inode, size, mtime, ctime, and sha256 for files;
-  link target for links). A directory is removed only when empty. Anything not in the manifest
-  stays: excluded secret-like files, sockets/FIFOs pack skipped, and files created after pack.
-- **PARTIAL:** if an archived entry changed after pack, or an entry that was never archived
-  appeared, those entries stay, `ARCHIVED.md` lists them under *Still here*, the local archive
-  and `.sha256` are kept, the ledger row has `status: partial` and `still_here`, and the CLI
-  exits 1. Nothing is ever deleted silently.
+  directory, not a symlink.
+  - **Stubs never replace a file.** It creates `<folder>/ARCHIVED.md` (Drive folder and file id,
+    size, sha256, md5, dates, restore steps) and `ARCHIVED.listing.txt` (a copy of the pack
+    listing) with `O_CREAT|O_EXCL|O_NOFOLLOW` relative to the pinned folder. If either name is
+    already taken (a file that arrived during the live check), that file is left byte for byte,
+    the stub goes to a unique `ARCHIVED.<hex>.md` / `ARCHIVED.<hex>.listing.txt`, and the run ends
+    PARTIAL. A stub is rewritten later only through a descriptor proven to be the inode this
+    attempt created.
+  - **Exclusive access first.** Before anything is removed, `lsof -w -t +D <folder>` must show no
+    other process holding a file under the folder open or using it as its working directory. A
+    holder, a missing `lsof`, a timeout or any lsof diagnostic preserves everything (PARTIAL, with
+    `preserved_reason`).
+  - **Quarantine, re-verify, then unlink.** Each manifest file or link whose identity still matches
+    (inode, size, mtime, ctime; link target for links) is moved (`renameat` between directory
+    descriptors) into a private `.drive-archive-quarantine-<hex>` directory inside the folder.
+    Exclusive access is checked again; then each quarantined entry is re-opened `O_NOFOLLOW`,
+    fstat-checked against the manifest (inode, size, mtime; `rename` changes ctime on APFS, so
+    ctime is compared before the move and across the hash) and re-hashed from that descriptor, and
+    only then unlinked. Bytes that change during the unlink itself are written back from the still
+    open descriptor. On any mismatch the entry goes back to its original name if that name is free
+    (a hard link, which never replaces), otherwise it stays in quarantine; either way PARTIAL.
+  - A directory is removed only when empty. Anything not in the manifest stays: excluded
+    secret-like files, sockets/FIFOs pack skipped, and files created after pack.
+  - **Resumable.** Before its first change in the folder, finalize writes a cleanup intent
+    (`~/.local/share/brainlayer/drive-archive/cleanups/`: manifest and its sha256, archive and its
+    sha256, listing path, Drive id, folder inode, stub and quarantine identities). While a run is
+    under way the stub says **IN PROGRESS**. If a run stops part-way (an unlink fails, the process
+    dies), running the same `finalize` again re-verifies Drive live and resumes: entries already
+    removed or already quarantined are accepted, every remaining entry is re-checked one by one,
+    and anything unexpected stays. The intent is removed when a run ends ok.
+  - What stays outside these guarantees: a process that opens a file only after the second
+    exclusive-access check, by finding the private quarantine path, and writes through that
+    descriptor after the unlink. Nothing else can reach a quarantined entry.
+- **PARTIAL:** if an archived entry changed after pack, an entry that was never archived
+  appeared, or exclusive access was not established, those entries stay, the stub lists them under
+  *Still here*, the local archive, `.sha256` and listing are kept, the ledger row has
+  `status: partial`, `still_here` and `preserved_reason`, and the CLI exits 1. Nothing is ever
+  deleted silently.
 
 Nothing here trashes, moves, renames or updates a Drive file.
 
@@ -71,4 +111,6 @@ Nothing here trashes, moves, renames or updates a Drive file.
 Each step, including refusals, appends one row to
 `~/.local/share/brainlayer/drive-archive/ledger.jsonl` with `step`, `status`, `local_path`,
 `archive`, `bytes`, `sha256`, `md5`, `drive_folder`, `drive_folder_id`, `drive_id`,
-`uploaded_at`, `verified_at` and `removed_at`. Session URLs are never written to the ledger.
+`uploaded_at`, `verified_at` and `removed_at`. Session URLs and credentials are never written to
+the ledger. New state directories (`uploads/`, `manifests/`, `cleanups/`, and the state directory
+itself) are fsynced into their parents when they are created.

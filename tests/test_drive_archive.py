@@ -910,3 +910,272 @@ def test_cli_finalize_partial_exits_1_with_one_json_object(evidence, state, home
     assert result.exit_code == 1, result.output
     payload = json.loads(result.stdout)
     assert payload["status"] == "partial" and payload["still_here"] == ["a.md"]
+
+
+# ---------------------------------------------------------------- final fix round (Codex r2 R2-1/R2-2, CR-R1..R7)
+
+LATE = b"unique never archived evidence\n"
+REAL_UNLINK, REAL_RENAME = os.unlink, os.rename
+
+
+def _quarantine_name(row, rel):
+    """The quarantine name finalize gives a manifest entry: its manifest index, zero-padded."""
+    entries = json.loads(Path(row["manifest"]).read_text())["entries"]
+    return f"{[e['rel'] for e in entries].index(rel):08d}"
+
+
+def _tree(root):
+    return sorted(str(p.relative_to(root)) for p in root.rglob("*"))
+
+
+@pytest.mark.parametrize("name", ["ARCHIVED.md", "ARCHIVED.listing.txt"])
+def test_r2_1_a_late_file_at_a_stub_name_survives_byte_for_byte(evidence, state, home, name):
+    row, archive, drive = _uploaded(evidence, state)
+    late = evidence / name
+    drive.before_get.append(lambda: late.write_bytes(LATE))  # arrives during the live files.get
+    result = _finalize(evidence, archive, state, drive, home)
+    assert late.read_bytes() == LATE
+    assert result["status"] == "partial" and name in result["still_here"] and result["archive_kept"]
+    assert archive.exists()
+    stub = Path(result["stub"])
+    assert stub.exists() and "unique never archived" not in stub.read_text()
+    assert name in stub.read_text()  # the stub lists the late file under Still here
+    if name == "ARCHIVED.md":
+        assert stub.name != "ARCHIVED.md" and re.fullmatch(r"ARCHIVED\.[0-9a-f]{8}\.md", stub.name)
+    else:
+        assert re.fullmatch(r"ARCHIVED\.[0-9a-f]{8}\.listing\.txt", Path(result["listing_stub"]).name)
+
+
+def test_r2_2_write_by_name_immediately_before_the_real_unlink_survives(evidence, state, home, monkeypatch):
+    """Codex r2's probe: a wrapper writes fresh bytes to a.md, then forwards that exact real unlink call."""
+    row, archive, drive = _uploaded(evidence, state)
+    targets = {"a.md", _quarantine_name(row, "a.md")}
+
+    def unlink(path, *args, **kwargs):
+        if kwargs.get("dir_fd") is not None and path in targets:
+            targets.clear()
+            (evidence / "a.md").write_text("fresh bytes written at the unlink boundary\n")
+        return REAL_UNLINK(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", unlink)
+    result = _finalize(evidence, archive, state, drive, home)
+    assert not targets, "the probe must have fired"
+    assert (evidence / "a.md").read_text() == "fresh bytes written at the unlink boundary\n"
+    assert result["status"] == "partial" and "a.md" in result["still_here"] and archive.exists()
+
+
+def test_r2_2_write_into_the_inode_being_unlinked_is_written_back(evidence, state, home, monkeypatch):
+    """Harsher than r2: the write goes through the very name being unlinked, just before the real unlink."""
+    row, archive, drive = _uploaded(evidence, state)
+    targets = {"a.md", _quarantine_name(row, "a.md")}
+
+    def unlink(path, *args, **kwargs):
+        if kwargs.get("dir_fd") is not None and path in targets:
+            targets.clear()
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND, dir_fd=kwargs["dir_fd"])
+            os.write(fd, b"appended at the unlink boundary\n")
+            os.close(fd)
+        return REAL_UNLINK(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", unlink)
+    result = _finalize(evidence, archive, state, drive, home)
+    assert not targets, "the probe must have fired"
+    assert (evidence / "a.md").read_text() == "alpha\nappended at the unlink boundary\n"
+    assert result["status"] == "partial" and "a.md" in result["still_here"] and archive.exists()
+
+
+def test_r2_2_name_replaced_between_the_check_and_the_move_survives(evidence, state, home, monkeypatch):
+    row, archive, drive = _uploaded(evidence, state)
+    fired = []
+
+    def replace_then(real):
+        def call(src, *args, **kwargs):
+            if src == "a.md" and not fired and (kwargs.get("dir_fd") or kwargs.get("src_dir_fd")) is not None:
+                fired.append(True)
+                swap = evidence / ".swap"
+                swap.write_text("replacement written by another process\n")
+                REAL_RENAME(swap, evidence / "a.md")  # an atomic save: a new inode under the old name
+            return real(src, *args, **kwargs)
+
+        return call
+
+    monkeypatch.setattr(os, "unlink", replace_then(REAL_UNLINK))
+    monkeypatch.setattr(os, "rename", replace_then(REAL_RENAME))
+    result = _finalize(evidence, archive, state, drive, home)
+    assert fired
+    assert (evidence / "a.md").read_text() == "replacement written by another process\n"
+    assert result["status"] == "partial" and "a.md" in result["still_here"] and archive.exists()
+    assert not [p for p in evidence.iterdir() if p.name.startswith(".drive-archive-quarantine-")]
+
+
+def test_r2_2_a_file_held_open_by_another_process_means_nothing_is_deleted(evidence, state, home):
+    """Real lsof, real second process: it holds sub/b.json open while finalize runs."""
+    import sys
+
+    row, archive, drive = _uploaded(evidence, state)
+    before = _tree(evidence)
+    holder = subprocess.Popen(
+        [sys.executable, "-c", "import sys,time; f=open(sys.argv[1]); print('ready', flush=True); time.sleep(60)",
+         str(evidence / "sub/b.json")],
+        stdout=subprocess.PIPE, text=True,
+    )  # fmt: skip
+    try:
+        assert holder.stdout.readline().strip() == "ready"
+        result = _finalize(evidence, archive, state, drive, home)
+    finally:
+        holder.kill()
+        holder.wait()
+    assert result["status"] == "partial" and result["archive_kept"] and archive.exists()
+    assert str(holder.pid) in result["preserved_reason"]
+    assert set(before) <= set(_tree(evidence))  # every original entry is still there
+    assert (evidence / "a.md").read_text() == "alpha\n" and (evidence / "sub/link").is_symlink()
+
+
+def test_r2_2_when_exclusive_access_cannot_be_checked_nothing_is_deleted(evidence, state, home, monkeypatch):
+    row, archive, drive = _uploaded(evidence, state)
+    before = _tree(evidence)
+    monkeypatch.setattr(drive_archive, "_lsof_binary", lambda: None)
+    result = _finalize(evidence, archive, state, drive, home)
+    assert result["status"] == "partial" and "lsof is unavailable" in result["preserved_reason"]
+    assert set(before) <= set(_tree(evidence)) and archive.exists()
+    assert "exclusive access was not established" in Path(result["stub"]).read_text()
+
+
+def test_r2_2_a_holder_appearing_after_the_moves_puts_everything_back(evidence, state, home, monkeypatch):
+    row, archive, drive = _uploaded(evidence, state)
+    before = _tree(evidence)
+    answers = iter([None, "held open (or used as a working directory) by pid 4242"])
+    monkeypatch.setattr(drive_archive, "_exclusive_access", lambda _d: next(answers))
+    result = _finalize(evidence, archive, state, drive, home)
+    assert result["status"] == "partial" and "4242" in result["preserved_reason"]
+    assert set(before) <= set(_tree(evidence)) and archive.exists()
+    assert (evidence / "a.md").read_text() == "alpha\n" and os.readlink(evidence / "sub/link") == "../a.md"
+    assert not [p for p in evidence.iterdir() if p.name.startswith(".drive-archive-quarantine-")]
+
+
+def test_cr_r5_a_failed_unlink_then_a_retry_finishes_the_cleanup(evidence, state, home, monkeypatch):
+    row, archive, drive = _uploaded(evidence, state)
+    calls = []
+
+    def unlink(path, *args, **kwargs):
+        if kwargs.get("dir_fd") is not None:
+            calls.append(path)
+            if len(calls) == 2:
+                raise OSError(5, "Input/output error")
+        return REAL_UNLINK(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", unlink)
+    with pytest.raises(OSError):
+        _finalize(evidence, archive, state, drive, home)
+    assert _ledger(state)[-1]["status"] == "failed" and archive.exists()
+    stub_after_failure = (evidence / "ARCHIVED.md").read_text()
+    monkeypatch.setattr(os, "unlink", REAL_UNLINK)
+
+    result = _finalize(evidence, archive, state, drive, home)  # re-verifies Drive live, then resumes
+    assert result["status"] == "ok" and result["resumed"] is True, result
+    assert len(drive.gets) == 2
+    assert not archive.exists() and not archive.with_name(archive.name + ".sha256").exists()
+    assert _tree(evidence) == [
+        "ARCHIVED.listing.txt",
+        "ARCHIVED.md",
+        "api_key.txt",
+        "prod.env",
+        "sub",
+        "sub/2026-11-30-PAGE-ANSWERS-x.md",
+        "tokens",
+        "tokens/inner.txt",
+    ]
+    assert "IN PROGRESS" in stub_after_failure  # an interrupted run says so, and says how to resume
+    assert "IN PROGRESS" not in (evidence / "ARCHIVED.md").read_text()
+    assert not list((state / "cleanups").glob("*.json"))
+
+
+CREDENTIAL_ERROR = (
+    "401 Unauthorized: request had Authorization: Bearer x.y.z and access_token=ya29.SYNTHETICVALUE "
+    "refresh_token=1//synthetic-refresh client_secret=GOCSPX-synthetic"
+)
+CREDENTIAL_PIECES = ("x.y.z", "ya29", "SYNTHETICVALUE", "synthetic-refresh", "GOCSPX", "access_token=")
+
+
+def test_cr_r1_credentials_in_an_exception_never_reach_the_ledger_or_the_terminal(evidence, state, monkeypatch):
+    from brainlayer.cli import app
+
+    row = _pack(evidence, state)
+
+    def leaky(*_a, **_k):
+        raise RuntimeError(CREDENTIAL_ERROR)
+
+    monkeypatch.setattr(drive_archive, "default_state_dir", lambda *a: state)
+    monkeypatch.setattr(backup_daily, "build_drive_service", lambda: FakeDrive())
+    monkeypatch.setattr(backup_daily, "get_drive_credentials", _creds)
+    monkeypatch.setattr(backup_daily, "resolve_machine_id", lambda: "test-mac")
+    monkeypatch.setattr(backup_daily, "upload_file_to_drive_raw", leaky)
+    result = CliRunner().invoke(app, ["drive-archive", "upload", row["archive"], "--folder", FOLDER, "--json"])
+    ledger_text = (state / "ledger.jsonl").read_text()
+    for piece in CREDENTIAL_PIECES:
+        assert piece not in ledger_text and piece not in result.stdout and piece not in result.stderr
+    assert _ledger(state)[-1]["status"] == "failed"
+    assert result.exit_code == 1
+    payload = json.loads(result.stdout)  # exactly one JSON object, even for an operational error
+    assert payload["status"] == "failed" and payload["error"].startswith("RuntimeError: 401 Unauthorized")
+
+
+def test_cr_r1_safe_error_keeps_only_allowlisted_words():
+    text = drive_archive._safe_error(ValueError(CREDENTIAL_ERROR))
+    assert not any(piece in text for piece in CREDENTIAL_PIECES)
+    assert text.startswith("ValueError: 401 Unauthorized: request had Authorization: [redacted]")
+    assert "Bearer" not in text  # the word after a credential lead word is redacted too
+    assert drive_archive._safe_error(OSError(28, "custom text with token=abc")) == (
+        "OSError: [ENOSPC] No space left on device"
+    )
+
+
+def test_cr_r2_a_rollback_failure_keeps_the_original_error_and_the_ledger_row(evidence, state, monkeypatch):
+    archive = evidence.with_name("weave-2026-10.tar.zst")
+    listing = archive.with_name(archive.name + ".listing.txt")
+
+    def broken(*_a, **_k):
+        raise OSError("disk went away")
+
+    def unlink(path, *args, **kwargs):
+        if Path(path) == listing:
+            raise PermissionError(13, "Permission denied")
+        return REAL_UNLINK(path, *args, **kwargs)
+
+    monkeypatch.setattr(drive_archive, "local_hashes", broken)
+    monkeypatch.setattr(os, "unlink", unlink)
+    with pytest.raises(OSError, match="disk went away"):
+        _pack(evidence, state)
+    last = _ledger(state)[-1]
+    assert last["step"] == "pack" and last["status"] == "failed" and "disk went away" in last["error"]
+    assert len(last["rollback_errors"]) == 1 and "EACCES" in last["rollback_errors"][0]
+    assert not archive.exists()  # the outputs that could be rolled back were
+
+
+def test_cr_r3_pack_rollback_never_deletes_an_output_another_process_replaced(evidence, state, monkeypatch):
+    archive = evidence.with_name("weave-2026-10.tar.zst")
+    listing = archive.with_name(archive.name + ".listing.txt")
+
+    def replace_listing_then_fail(*_a, **_k):
+        other = listing.with_name("other.tmp")
+        other.write_text("another process's listing\n")
+        REAL_RENAME(other, listing)
+        raise OSError("disk went away")
+
+    monkeypatch.setattr(drive_archive, "local_hashes", replace_listing_then_fail)
+    with pytest.raises(OSError, match="disk went away"):
+        _pack(evidence, state)
+    assert listing.read_text() == "another process's listing\n"
+    assert not archive.exists()
+    assert _ledger(state)[-1]["rollback_kept_replaced"] == [str(listing)]
+
+
+def test_cr_r7_new_state_directories_are_fsynced_into_their_parents(tmp_path, monkeypatch):
+    synced = []
+    real = drive_archive._fsync_dir
+    monkeypatch.setattr(drive_archive, "_fsync_dir", lambda d: (synced.append(Path(d)), real(d)))
+    target = tmp_path / "state" / "uploads" / "key.json"
+    drive_archive._atomic_write_json(target, {"ok": True})
+    assert tmp_path in synced  # the new state_dir's entry
+    assert tmp_path / "state" in synced  # the new uploads/ entry
+    assert tmp_path / "state" / "uploads" in synced  # the file's own entry
