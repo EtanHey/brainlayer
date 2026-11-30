@@ -1288,6 +1288,16 @@
         "target": "sqlite3.connect"
       }
     },
+    "32f9cffe207574aebcb79b61475c5485087475ebc67ab7888bebdb3f7146c02c": {
+      "non_cloud_purpose": "Local zstd compressor child for drive-archive pack (tar stream on stdin, archive file out); no network, not a model endpoint. Site: src/brainlayer/drive_archive.py <module>._write_tar_zst subprocess.Popen.",
+      "site": {
+        "call_sha256": "b43ea41d24fde06951333f7e1f74cea3814aa9cf8a7ccf6cfec91d20513c8b7c",
+        "kind": "child_process",
+        "owner": "<module>._write_tar_zst",
+        "path": "src/brainlayer/drive_archive.py",
+        "target": "subprocess.Popen"
+      }
+    },
     "3335ddbaf4ffeecc23b3889c245b789c6aef1b36266a15bbb14865640abaa14e": {
       "non_cloud_purpose": "Stdlib-only gated local child resource policy: inspect errno or call the current process libSystem setiopolicy_np for Darwin disk I/O priority; no dynamic library path, model, cloud or network sender.",
       "site": {
@@ -4162,6 +4172,16 @@
         "owner": "<module>._load_apply_decisions",
         "path": "src/brainlayer/kg_session_harvest.py",
         "target": "importlib.util.spec_from_file_location"
+      }
+    },
+    "96ca843bb258ef27bec013f201a33768029284014be80d23a3a494e470d8b1c8": {
+      "non_cloud_purpose": "subprocess import used only to run the local zstd compressor for drive-archive pack; not a model endpoint. Site: src/brainlayer/drive_archive.py <module> import subprocess.",
+      "site": {
+        "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/drive_archive.py",
+        "target": "import subprocess"
       }
     },
     "96fc029fb9849f69bdac59d6787159030ac33dbf5fa5abd3051ff85b272c48c3": {
