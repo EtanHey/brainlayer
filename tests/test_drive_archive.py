@@ -148,12 +148,16 @@ REAL_PLANNER = REAL_HOME / "Gits/orchestrator/scripts/drive-offload/planner.mjs"
 
 
 @pytest.fixture(autouse=True)
-def _drive_offload_planner(tmp_path_factory, monkeypatch):
+def _drive_offload_planner(tmp_path_factory):
+    # Its own MonkeyPatch: a test's `monkeypatch.undo()` must not drop the planner and fall back to a real checkout
+    # (CI failed exactly that way: the retry after undo() looked for a real orchestrator checkout on the runner).
     folder = tmp_path_factory.mktemp("drive-offload")
     (folder / "planner.mjs").write_text(FAKE_PLANNER)
     (folder / "protect.txt").write_text("")
-    monkeypatch.setenv(PLANNER_ENV, str(folder / "planner.mjs"))
-    monkeypatch.setenv(PROTECT_ENV, str(folder / "protect.txt"))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv(PLANNER_ENV, str(folder / "planner.mjs"))
+        patch.setenv(PROTECT_ENV, str(folder / "protect.txt"))
+        yield
 
 
 def _age(root: Path) -> None:
@@ -1694,3 +1698,69 @@ def test_a_linked_worktree_naming_a_file_keeps_it(evidence, state, home):
 def test_a_name_that_is_not_utf8_is_held_without_asking_node(home):
     name = Path(os.fsdecode(b"/nonexistent/bad-\xff.txt"))
     assert drive_archive.drive_offload_holds([name], home) == {name: "error: name is not UTF-8"}
+
+
+# ---------------------------------------------------------------- Codex re-check of 3822b827: four more spellings
+
+
+@pytest.mark.parametrize("name", ['quote"name.txt', "single'name.txt", "back\\slash.txt", "café.txt"])
+def test_a_json_escaped_name_is_kept(evidence, state, home, name):
+    target = evidence / name
+    target.write_text("dependency\n")
+    _age(evidence)
+    row, archive, drive = _uploaded(evidence, state)
+    _live_config(home, json.dumps({"path": str(target)}))  # json.dumps escapes quotes, backslashes and é
+    result = _finalize(evidence, archive, state, drive, home)
+    assert target.read_text() == "dependency\n" and name in result["kept_referenced"]
+
+
+def test_a_path_with_every_slash_json_escaped_is_kept(evidence, state, home):
+    row, archive, drive = _uploaded(evidence, state)
+    _live_config(home, json.dumps({"path": str(evidence / "a.md")}).replace("/", "\\/"))
+    result = _finalize(evidence, archive, state, drive, home)
+    assert (evidence / "a.md").exists() and "a.md" in result["kept_referenced"]
+
+
+def test_a_url_keeps_both_names_it_could_mean(evidence, state, home):
+    needed = evidence / "file name.txt"
+    needed.write_text("needed URL target\n")
+    (evidence / "file%20name.txt").write_text("a different file\n")
+    _age(evidence)
+    row, archive, drive = _uploaded(evidence, state)
+    _live_config(home, json.dumps({"url": needed.as_uri()}))  # file:///.../file%20name.txt
+    result = _finalize(evidence, archive, state, drive, home)
+    assert needed.exists() and {"file name.txt", "file%20name.txt"} <= set(result["kept_referenced"])
+
+
+def test_a_unicode_case_alias_names_the_same_folder(home, state, zstd_available):
+    root = home / "Gits/demo-repo/docs.local/café"
+    root.mkdir(parents=True)
+    (root / "a.md").write_text("alpha\n")
+    if not (root.with_name("CAFÉ") / "a.md").exists():
+        pytest.skip("case-sensitive volume: CAFÉ is a different folder here")
+    _age(root)
+    row, archive, drive = _uploaded(root, state)
+    _live_config(home, json.dumps({"path": str(root.with_name("CAFÉ") / "a.md")}, ensure_ascii=False))
+    result = _finalize(root, archive, state, drive, home)
+    assert (root / "a.md").exists() and "a.md" in result["kept_referenced"]
+
+
+def test_a_linked_worktree_whose_path_holds_a_newline_is_scanned(evidence, state, home):
+    main = home / "Gits/main-repo"
+    main.mkdir(parents=True)
+    (main / "run.sh").write_text("echo initial\n")
+    for args in (
+        ["init", "-q"],
+        ["add", "."],
+        ["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "x"],
+    ):
+        subprocess.run(["git", "-C", str(main), *args], check=True, env=_clean_git_env())
+    linked = home / "elsewhere/linked\nworktree"
+    linked.parent.mkdir()
+    subprocess.run(
+        ["git", "-C", str(main), "worktree", "add", "-q", "--detach", str(linked)], check=True, env=_clean_git_env()
+    )
+    (linked / "run.sh").write_text(f"cat {evidence}/a.md\n")
+    row, archive, drive = _uploaded(evidence, state)
+    result = _finalize(evidence, archive, state, drive, home)
+    assert (evidence / "a.md").exists() and "a.md" in result["kept_referenced"]

@@ -29,6 +29,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import unicodedata
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
@@ -1559,11 +1560,14 @@ _REFERENCE_SKIP = (
     ".codex/archived_sessions",
     ".codex/log",
 )
-_REFERENCE_DELIMS = rb"\"'`\s,;()\[\]{}<>|"  # what may follow the folder's own name
-_REFERENCE_STOPS = rb"\"'`\r\n\x00<>"  # what ends a named path: spaces and commas can be part of a file name
-_REFERENCE_TAIL = 1024  # characters of path read after the folder name
-_REFERENCE_CUTS = frozenset(" \t,;:()[]{}|=&#?!./")  # where a named path may end inside the text that follows it
-_SCAN_CHUNK = 64 << 20  # files are scanned whole (no size cap); bigger ones are memory-mapped and pre-checked in chunks
+_REFERENCE_DELIMS = r"\"'`\s,;()\[\]{}<>|\\"  # what may follow the folder's own name
+_REFERENCE_TAIL = 1024  # characters of path text read after the folder name
+# Where a named path may end inside the text after it. A path's own text runs to a newline or NUL: quotes,
+# apostrophes, spaces and commas can all be part of a file name, so the longest manifest entry wins.
+_REFERENCE_CUTS = frozenset(" \t,;:()[]{}|=&#?!./\"'`<>")
+_SCAN_CHUNK = 64 << 20  # bigger files are memory-mapped and read in chunks (with overlap); nothing is skipped
+_SCAN_OVERLAP = 8 << 10
+_JSON_ESCAPE = re.compile(r'\\(["\\/bfnrt]|u[0-9a-fA-F]{4})')
 
 
 def _case_insensitive(directory: Path) -> bool:
@@ -1578,59 +1582,87 @@ def _case_insensitive(directory: Path) -> bool:
     return False
 
 
-def _reference_pattern(forms: list[str], insensitive: bool) -> re.Pattern[bytes]:
-    """Any of ``forms``, not preceded by a file-name character, then the text of a path that may follow it.
+def _folder(insensitive: bool) -> Callable[[str], str]:
+    """How names compare: Unicode NFC always (APFS is normalization-insensitive), plus full case folding."""
+    if insensitive:
+        return lambda text: unicodedata.normalize("NFC", text).casefold()
+    return lambda text: unicodedata.normalize("NFC", text)
+
+
+def _json_unescaped(text: str) -> str:
+    def one(match: re.Match[str]) -> str:
+        code = match.group(1)
+        if code[0] == "u":
+            return chr(int(code[1:], 16))
+        return {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}.get(code, code)
+
+    return _JSON_ESCAPE.sub(one, text)
+
+
+def _percent_decoded(text: str) -> str:
+    """``%20``-style escapes decoded (a file: URL names a path that way); invalid UTF-8 is kept as escapes."""
+    raw = re.sub(rb"%([0-9A-Fa-f]{2})", lambda m: bytes([int(m.group(1), 16)]), text.encode("utf-8", "surrogateescape"))
+    return raw.decode("utf-8", "surrogateescape")
+
+
+def _text_variants(data: bytes, fold: Callable[[str], str]) -> set[str]:
+    """Every spelling a path can hide in: raw, JSON-unescaped, %-decoded, and both; each normalized and folded."""
+    text = data.decode("utf-8", "surrogateescape")
+    unescaped = _json_unescaped(text)
+    return {fold(variant) for variant in (text, unescaped, _percent_decoded(text), _percent_decoded(unescaped))}
+
+
+def _anchors(directory: Path) -> list[bytes]:
+    """Lower-case ASCII text every spelling of a path into this folder contains (cheap pre-filter, AND-ed)."""
+    runs = re.findall(r"[A-Za-z0-9_-]{3,}", directory.name)
+    anchors = [max(runs, key=len).lower().encode()] if runs else []
+    return anchors + ([b"docs.local"] if "docs.local" in directory.parts else [])
+
+
+def _reference_pattern(forms: list[str]) -> re.Pattern[str]:
+    """Any of ``forms`` (already normalized and folded), not preceded by a file-name character, then path text.
 
     The form for a folder under ~/Gits is its path relative to ~/Gits (``orchestrator/docs.local/huddle``), so the
     absolute, ``~/`` and ``$HOME/`` spellings all contain it, and so does the relative spelling a skill used.
     The lookbehind stops ``xorchestrator/...`` matching; the lookahead stops ``huddle-2`` matching ``huddle``.
-    The path text runs to a quote, newline, NUL or angle bracket only, because a file name may hold spaces and
-    commas; which manifest entry it names is decided later, against the manifest (longest match).
     """
-    alternatives = b"|".join(re.escape(form.encode()) for form in forms)
-    tail = str(_REFERENCE_TAIL).encode()
+    alternatives = "|".join(re.escape(form) for form in forms)
+    tail = str(_REFERENCE_TAIL)
     return re.compile(
-        rb"(?<![A-Za-z0-9._-])(?:"
+        r"(?<![A-Za-z0-9._-])(?:"
         + alternatives
-        + rb")(?=$|[/"
+        + r")(?=$|[/"
         + _REFERENCE_DELIMS
-        + rb"])((?:/[^"
-        + _REFERENCE_STOPS
-        + rb"]{0,"
+        + r"])((?:/[^\r\n\x00]{0,"
         + tail
-        + rb"})?)",
-        re.IGNORECASE if insensitive else 0,
+        + r"})?)"
     )
 
 
-def _candidate(suffix: bytes) -> str:
+def _candidate(suffix: str) -> str:
     """The text after the folder name: ``""`` names the folder itself, anything else is resolved later."""
-    text = suffix.decode("utf-8", "surrogateescape")[1:]  # drop the "/" (an empty suffix stays empty)
+    text = suffix[1:]  # drop the "/" (an empty suffix stays empty)
     return "" if not text or text[0] in _REFERENCE_CUTS - {"."} else text
 
 
-def _has_needle(data: bytes, needles: list[bytes], insensitive: bool) -> bool:
-    if insensitive:
-        data = data.lower()
-        return any(needle.lower() in data for needle in needles)
-    return any(needle in data for needle in needles)
+def _scan_file(path: str, size: int, anchors: list[bytes], sink: Callable[[bytes], None]) -> None:
+    """Read the whole file (big ones memory-mapped, in overlapping chunks); ``sink`` gets what passes the anchors."""
 
+    def passes(data: bytes) -> bool:
+        lowered = data.lower()
+        return all(anchor in lowered for anchor in anchors)
 
-def _scan_file(path: str, size: int, needles: list[bytes], insensitive: bool, sink: Callable[[Any], None]) -> None:
-    """Read the whole file (memory-mapped when big); hand it to ``sink`` only when a needle is in it."""
     with open(path, "rb") as handle:
         if size <= _SCAN_CHUNK:
             data = handle.read()
-            if _has_needle(data, needles, insensitive):
+            if passes(data):
                 sink(data)
             return
         with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
-            overlap = max(len(needle) for needle in needles)
-            if any(
-                _has_needle(mapped[start : start + _SCAN_CHUNK + overlap], needles, insensitive)
-                for start in range(0, size, _SCAN_CHUNK)
-            ):
-                sink(mapped)
+            for start in range(0, size, _SCAN_CHUNK):
+                chunk = mapped[start : start + _SCAN_CHUNK + _SCAN_OVERLAP]
+                if passes(chunk):
+                    sink(chunk)
 
 
 def _git(repo: Path, *args: str, env: Mapping[str, str]) -> Any:
@@ -1645,14 +1677,14 @@ def _checkouts(gits: Path, env: Mapping[str, str]) -> list[tuple[Path, Path]]:
         found.setdefault(os.path.realpath(repo), (repo, repo))
         if not marker.is_dir():
             continue  # a linked worktree itself: scanned above, its main repo lists it too
-        proc = _git(repo, "worktree", "list", "--porcelain", env=env)
+        proc = _git(repo, "worktree", "list", "--porcelain", "-z", env=env)  # NUL-separated: any path survives
         if proc.returncode != 0:
             raise DriveArchiveRefused(
                 f"live-reference scan: git worktree list failed in {repo} (exit {proc.returncode})"
             )
-        for line in proc.stdout.decode("utf-8", "surrogateescape").splitlines():
-            if line.startswith("worktree ") and Path(line[9:]).is_dir():
-                found.setdefault(os.path.realpath(line[9:]), (Path(line[9:]), repo))
+        for record in proc.stdout.decode("utf-8", "surrogateescape").split("\0"):
+            if record.startswith("worktree ") and Path(record[9:]).is_dir():
+                found.setdefault(os.path.realpath(record[9:]), (Path(record[9:]), repo))
     return list(found.values())
 
 
@@ -1665,25 +1697,27 @@ def live_references(directory: Path, home: Path) -> dict[str, list[str]]:
     (transcripts, logs and caches skipped), symlinks there that point into the folder, and the tracked files of
     every ~/Gits checkout and linked worktree. A path counts in any spelling that contains its path relative to
     ~/Gits (absolute, ``~/``, ``$HOME/`` or bare ``repo/docs.local/...``), in the owning repo's own checkouts also
-    as ``docs.local/...``, and in any letter case on a case-insensitive volume. A directory that cannot be read,
-    or a git command that fails, refuses: the scan is all or nothing. Processes holding files open are the
-    exclusive-access check's job.
+    as ``docs.local/...``; raw, JSON-escaped or %-encoded; in NFC; and in any letter case on a case-insensitive
+    volume. Every spelling's match is kept (an ambiguous text keeps every entry it can name). A directory that
+    cannot be read, or a git command that fails, refuses: the scan is all or nothing. Processes holding files
+    open are the exclusive-access check's job.
     """
     insensitive = _case_insensitive(directory)
+    fold = _folder(insensitive)
     forms, owning_repo, own_forms = _reference_forms(directory, home)
     patterns = {
-        False: _reference_pattern(forms, insensitive),
-        True: _reference_pattern([*forms, *own_forms], insensitive),
+        False: _reference_pattern([fold(f) for f in forms]),
+        True: _reference_pattern([fold(f) for f in [*forms, *own_forms]]),
     }
-    needles = {False: [f.encode() for f in forms], True: [f.encode() for f in [*forms, *own_forms]]}
-    folder = os.path.normcase(str(directory))
-    fold = str.casefold if insensitive else str
+    anchors = _anchors(directory)
+    folder = fold(os.path.normpath(str(directory)))
     found: dict[str, set[str]] = {}
 
-    def sink_for(source: str, own: bool) -> Callable[[Any], None]:
-        def sink(data: Any) -> None:
-            for match in patterns[own].finditer(data):
-                found.setdefault(_candidate(match.group(1)), set()).add(source)
+    def sink_for(source: str, own: bool) -> Callable[[bytes], None]:
+        def sink(data: bytes) -> None:
+            for text in _text_variants(bytes(data), fold):
+                for match in patterns[own].finditer(text):
+                    found.setdefault(_candidate(match.group(1)), set()).add(source)
 
         return sink
 
@@ -1703,12 +1737,12 @@ def live_references(directory: Path, home: Path) -> dict[str, list[str]]:
                 except FileNotFoundError:
                     continue
                 if stat.S_ISLNK(st.st_mode):
-                    target = os.path.normpath(os.path.join(current, os.readlink(path)))
-                    if fold(target) == fold(folder) or fold(target).startswith(fold(folder) + "/"):
+                    target = fold(os.path.normpath(os.path.join(current, os.readlink(path))))
+                    if target == folder or target.startswith(folder + "/"):
                         found.setdefault(target[len(folder) + 1 :], set()).add(f"{path} (symlink)")
                 elif stat.S_ISREG(st.st_mode) and st.st_size:
                     try:
-                        _scan_file(path, st.st_size, needles[False], insensitive, sink_for(path, False))
+                        _scan_file(path, st.st_size, anchors, sink_for(path, False))
                     except FileNotFoundError:
                         continue
                     except OSError as exc:
@@ -1717,17 +1751,17 @@ def live_references(directory: Path, home: Path) -> dict[str, list[str]]:
     git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     gits = home / "Gits"
     owner = os.path.realpath(owning_repo) if owning_repo else None
+    needle = anchors[0].decode() if anchors else ""
     for checkout, repo in _checkouts(gits, git_env) if gits.is_dir() else []:
         own = owner is not None and os.path.realpath(repo) == owner
-        flags = ["-I", "-l", "-z", "-F", *(["-i"] if insensitive else [])]
-        proc = _git(checkout, "grep", *flags, *[arg for n in needles[own] for arg in ("-e", n.decode())], env=git_env)
+        proc = _git(checkout, "grep", "-I", "-l", "-z", "-F", "-i", "-e", needle, env=git_env)
         if proc.returncode not in (0, 1):
             raise DriveArchiveRefused(f"live-reference scan: git grep failed in {checkout} (exit {proc.returncode})")
         for rel_file in filter(None, proc.stdout.split(b"\0")):
             path = checkout / rel_file.decode("utf-8", "surrogateescape")
             source = f"{checkout.name}:{rel_file.decode('utf-8', 'replace')}"
             try:
-                _scan_file(str(path), path.stat().st_size, needles[own], insensitive, sink_for(source, own))
+                _scan_file(str(path), path.stat().st_size, anchors, sink_for(source, own))
             except OSError as exc:
                 unreadable(exc)
     return {candidate: sorted(sources) for candidate, sources in found.items()}
@@ -1743,20 +1777,13 @@ def _reference_forms(directory: Path, home: Path) -> tuple[list[str], Path | Non
     return [str(under_gits)], repo, [str(directory.relative_to(repo))]  # + the bare ``docs.local/<folder>``
 
 
-def _percent_decoded(text: str) -> str:
-    """``%20``-style escapes decoded (a file: URL names a path that way); invalid UTF-8 is kept as escapes."""
-    raw = re.sub(rb"%([0-9A-Fa-f]{2})", lambda m: bytes([int(m.group(1), 16)]), text.encode("utf-8", "surrogateescape"))
-    return raw.decode("utf-8", "surrogateescape")
-
-
-def _resolve_candidate(candidate: str, keys: Mapping[str, str], fold: Callable[[str], str]) -> str | None:
-    """The longest manifest path the candidate text starts with (the text may run on past the path)."""
-    for text in dict.fromkeys((candidate, candidate.replace("\\/", "/"), _percent_decoded(candidate))):
-        ends = [len(text), *(i for i in range(len(text) - 1, 0, -1) if text[i] in _REFERENCE_CUTS)]
-        for end in ends:
-            rel = keys.get(fold(text[:end].rstrip("/")))
-            if rel is not None:
-                return rel
+def _resolve_candidate(candidate: str, keys: Mapping[str, str]) -> str | None:
+    """The longest manifest path (``keys`` is normalized and folded, like ``candidate``) the text starts with."""
+    ends = [len(candidate), *(i for i in range(len(candidate) - 1, 0, -1) if candidate[i] in _REFERENCE_CUTS)]
+    for end in ends:
+        rel = keys.get(candidate[:end].rstrip("/"))
+        if rel is not None:
+            return rel
     return None
 
 
@@ -1764,7 +1791,7 @@ def _referenced_entries(
     entries: list[Mapping[str, Any]], references: Mapping[str, list[str]], insensitive: bool = False
 ) -> dict[str, list[str]]:
     """Manifest entries a reference names: a file or link, or a directory with everything under it (empty too)."""
-    fold: Callable[[str], str] = str.casefold if insensitive else str
+    fold = _folder(insensitive)
     keys = {fold(row["rel"]): row["rel"] for row in entries}
     kinds = {row["rel"]: row.get("kind") for row in entries}
     kept: dict[str, list[str]] = {}
@@ -1773,7 +1800,7 @@ def _referenced_entries(
         kept[rel] = sorted({*kept.get(rel, ()), *sources})
 
     for candidate, sources in references.items():
-        rel = _resolve_candidate(candidate, keys, fold) if candidate else None
+        rel = _resolve_candidate(candidate, keys) if candidate else None
         if rel is None:
             continue
         add(rel, sources)
