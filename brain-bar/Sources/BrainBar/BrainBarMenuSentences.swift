@@ -919,6 +919,21 @@ extension BrainBarMenuPresenter {
             guard let n else { return "not known" }
             return n == 0 ? "none running" : "\(n) running"
         }
+        // w356: the panel with T3 as the source shows each Mac T3 knows. Without T3 it reads this Mac's own processes, and
+        // its first line is shortened so the line about the other Mac still fits the room under Save queue.
+        static let thisMac = "this Mac"
+        static let notReachable = "not reachable"
+        static let agentsPanelThisMacLine = "BrainBar reads the session files on this Mac."
+        static let agentsOtherMacNeedsT3 = "Other Mac: needs T3 Code."
+        static let otherMacName = "Other Mac"
+        static let thisMacName = "This Mac"
+        /// "MacBook Pro, this Mac: Claude 2 running, Codex none running, Cursor none running, Antigravity none running."
+        static func agentsRunning(mac: String, isThisMac: Bool, _ running: [AgentFamily: Int]?) -> String {
+            let who = isThisMac ? "\(mac), \(thisMac)" : mac
+            guard let running else { return "\(who): \(notReachable)." }
+            let parts = AgentFamily.allCases.map { "\(NDProvider.name($0)) \(runningCount(max(0, running[$0] ?? 0)))" }
+            return "\(who): " + parts.joined(separator: ", ") + "."
+        }
         static func agentsRunning(_ provider: String, _ n: Int?) -> String {
             guard let n else { return "\(provider), running agents not known" }
             switch n {
