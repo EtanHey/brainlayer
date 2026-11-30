@@ -344,6 +344,9 @@ import SwiftUI
         i.agents = agents(collector?.agentActivity, model?.dashboardObservabilityResult)
         if let model {
             i.jobs = jobs(model)
+            if case let .readable(document) = model.dashboardObservabilityResult, document.backups.state == "measured" {
+                i.backupWaiting = BrainBarBackupWaiting(document.backups.errorType)
+            }
             i.backupProgress = model.backupProgress
             i.driveRetention = BrainBarDriveRetention.from(model.dashboardObservabilityResult)
             i.nightlyLastRun = run(model, .maintenanceNightly)
