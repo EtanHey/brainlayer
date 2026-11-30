@@ -54,13 +54,15 @@ enum BrainBarAppSupport {
     ) -> StatsCollector {
         // The monitor identifies the daemon on every sample, never once at launch:
         // the daemon restarts (wake, crash, upgrade) while this UI keeps running (#972).
-        makeStatsCollector(
+        let collector = makeStatsCollector(
             dbPath: dbPath,
             daemonMonitor: daemonMonitor,
             agentActivityMonitor: agentActivityMonitor,
             brainBusEvents: brainBusEvents,
             databaseOpenConfiguration: BrainDatabase.OpenConfiguration(readOnly: true)
         )
+        collector.t3AgentSource = LiveT3AgentSource()
+        return collector
     }
 
     // AIDEV-NOTE: Wires the UI runtime's database after PR #312
