@@ -45,7 +45,7 @@
 ### BrainBar shows running agents on both Macs through T3 Code, uses Apple's native tab controls, and says why a backup is waiting
 
 - Fix Codex counts when a descriptor is revoked (#1911)
-- Fail the BrainBar release unless exactly one BrainBar app is installed (#1916)
+- Check after each install that exactly one BrainBar app is visible to Spotlight and LaunchServices, at /Applications/BrainBar.app (#1916)
 - BrainBar: the Activity chart keeps one range while the picked range loads (#1914)
 - fix(backup): count reclaimable disk, an unslotted upload, no two-snapshot deadlock (#1918)
 - Explain why BrainBar backups are waiting (#1913)
