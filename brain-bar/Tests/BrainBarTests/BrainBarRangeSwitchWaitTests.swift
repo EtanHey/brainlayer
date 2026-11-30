@@ -132,6 +132,38 @@ final class BrainBarRangeSwitchWaitTests: XCTestCase {
         XCTAssertNil(totals(s), "unreadable: \"—\", honestly")
     }
 
+    /// CodeRabbit on #1914 (cr1): the pick's own read passes the hover hold, but closing the window cancels it and the
+    /// reopen starts a new read. With the pointer resting on the plot when that read lands, the wave was parked in the
+    /// hold and the chart stayed dimmed on 1 h until the pointer left. A read started while the chart waits now passes the
+    /// hold too; an ordinary read afterwards still waits for the pointer.
+    func testAReopenWhileHoveredStillSettlesTheWaitingChart() async {
+        let gate = Gate()
+        let s = await store(gate: gate)
+        defer { s.setWindowActive(false) }
+        s.range = .day
+        XCTAssertTrue(s.chartWaiting, "picked 24 h, its read held at the gate")
+        s.setWindowActive(false)
+        s.setWindowActive(true)
+        s.holdChart(true)
+        gate.open()
+        await s.waitForWaveFetchForTesting()
+        XCTAssertEqual(s.chartRange, .day, "the reopen's read reached the chart through the hover hold")
+        XCTAssertFalse(s.chartWaiting, "the dim is cleared")
+        XCTAssertEqual(totals(s), 24 * 60)
+
+        // Not waiting any more: an ordinary read under the pointer is held, as before.
+        s.fetchWaveBuckets = { minutes, count in
+            .init(activityWindowMinutes: minutes, bucketCount: count, allWriteBuckets: [],
+                  agentWriteBuckets: Array(repeating: 0, count: count), watcherWriteBuckets: Array(repeating: 0, count: count),
+                  enrichmentBuckets: [], watcherFlowReadability: .readable)
+        }
+        s.refreshWaves(force: true)
+        await s.waitForWaveFetchForTesting()
+        XCTAssertEqual(totals(s), 24 * 60, "held under the pointer")
+        s.holdChart(false)
+        XCTAssertEqual(totals(s), 0, "lands when the pointer leaves")
+    }
+
     /// A store that reads no waves (fixtures, the render harness) never waits: the chart takes the range at once.
     func testAStoreThatReadsNothingNeverWaits() {
         var inputs = BrainBarDesignFixture.inputs(.calm)

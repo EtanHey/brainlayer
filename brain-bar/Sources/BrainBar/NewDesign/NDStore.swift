@@ -452,6 +452,11 @@ import SwiftUI
         waveGeneration += 1
         waveTask?.cancel()
         let generation = waveGeneration, range = range
+        // w357 cr1: a read started while the chart waits for a picked range carries that range's wave, so it passes the
+        // hover hold like the pick's own read. A window reopen or icon refresh supersedes the pick's read, and before this
+        // a pointer resting on the plot parked the wave and kept the chart dimmed on the old range until it left.
+        // Ordinary reads (chart not waiting) still wait for the pointer.
+        let applyWhileHeld = applyWhileHeld || chartWaiting
         let wantsHero = windowActive
         let receiptsURL = agentReadReceiptsURL ?? runtime.map { BrainBarOperationReceipts.fileURL(dbPath: $0.databasePath ?? BrainBarServer.defaultDBPath()) }
         waveTask = Task { [weak self] in
