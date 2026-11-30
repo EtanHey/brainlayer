@@ -141,8 +141,10 @@ final class BrainBarRangeSwitchGlassTests: XCTestCase {
 
     /// The control as the Activity heading draws it, measured from pixels: AppKit's own capsule, the room before "1 h"
     /// equal to the room after "24 h" (±1 px at 2×), and the switch the only thing drawn there. The selection sits on
-    /// the middle range, so both outer labels are plain ink.
+    /// the middle range, so both outer labels are plain ink. macOS 26+: before 26 there is no capsule `borderShape`, and
+    /// the plain pre-glass control is not this test's subject (CI's macos-15 runner measured 12 vs 14 px there).
     func testTheSwitchDrawsEvenEndsOnTheSystemCapsule() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("the capsule borderShape exists on macOS 26 and later") }
         for (suffix, appearance) in NDRenderHarness.appearances {
             let s = store(.threeHours)
             let (hosted, _) = try hostedControl(s)
