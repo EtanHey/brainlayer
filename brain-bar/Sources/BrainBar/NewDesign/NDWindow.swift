@@ -132,29 +132,17 @@ struct NDTitleBar: View {
     }
 }
 
-/// The window's page tabs: Overview, Backups, Jobs, each with its count of problems, on the glass pill that follows the
-/// pages (`GlassTabBar`). Slots are fixed at the selected weight, so nothing but the pill moves when the selection does.
+/// The window's page tabs: Overview, Backups, Jobs, each with its count of problems, on the system's segmented control
+/// (`GlassTabSegments`): in the toolbar AppKit draws it as one glass capsule with a concentric selection, sized to its
+/// labels. The pages follow the fingers; the selection moves at the halfway point (Etan, 30 Nov 2026). R1.12 (§ D): a
+/// count is plain text in the label ("Backups 2"), never a red mark; it still says where the problem lives.
 struct NDPageTabs: View {
     @ObservedObject var store: NDStore
-    var body: some View {
-        GlassTabBar(pager: store.tabs, tabs: Self.tabs(store.r1), accessibilityLabel: "Pages", metrics: Self.metrics,
-                    colors: Self.colors)
+    var body: some View { bar }
+
+    var bar: GlassTabSegments {
+        GlassTabSegments(pager: store.tabs, tabs: Self.tabs(store.r1), accessibilityLabel: "Pages")
     }
-
-    static let metrics = GlassTabMetrics()
-    /// The selected pill: a clear fill in both appearances (white 26 % on the dark track, white on the light one) and a
-    /// hairline rim; on macOS 26 the fill tints the glass (M1 recording r1: the untinted glass read at about 1.2:1
-    /// against the dark track).
-    static let colors = GlassTabColors(text: ND.t2, selectedText: ND.t1, track: Color(nsColor: NDColor.control),
-                                       pill: Color(nsColor: pillFill), pillRim: Color(nsColor: pillRim),
-                                       countFill: Color(nsColor: badgeFill), countText: Color(nsColor: badgeText))
-    static let pillFill = NDColor.dynamic("tabs.pill", dark: NSColor(white: 1, alpha: 0.26), light: NSColor(white: 1, alpha: 1))
-    static let pillRim = NDColor.dynamic("tabs.rim", dark: NSColor(white: 1, alpha: 0.22), light: NSColor(white: 0, alpha: 0.10))
-
-    /// R1.12 (§ D): the badge is a neutral count, not a red mark: two problems draw 4 red marks, not 7. It still says
-    /// where the problem lives.
-    static let badgeFill = NDColor.badge
-    static let badgeText = NDColor.t1
 
     static func tabs(_ r1: NDR1) -> [GlassTab] {
         NDPage.allCases.map { page in
@@ -174,8 +162,8 @@ struct NDPageTabs: View {
 /// The pages side by side, each in its own vertical scroll, offset by the pager's progress and clipped to the window: a
 /// swipe or a settle moves them exactly as far as the pill moves between its slots. All three pages stay built and laid
 /// out at all times (M1 recording r1: building a page when a swipe reached it, or when a click committed, held the main
-/// thread for 45-120 ms, so the first frames of the motion were never drawn); off-screen pages take no hits and are
-/// hidden from VoiceOver, and each keeps its scroll position. Reduce Motion: they stay in place and cross-fade by the
+/// thread for 45-120 ms, so the first frames of the motion were never drawn); only the page of the tab the control
+/// shows takes hits and is read by VoiceOver, and each keeps its scroll position. Reduce Motion: they stay in place and cross-fade by the
 /// same progress.
 struct NDPageStrip: View {
     let store: NDStore
@@ -189,15 +177,22 @@ struct NDPageStrip: View {
         GeometryReader { geometry in
             let width = geometry.size.width
             let progress = pager.progress
+            // The page that takes clicks and is read by VoiceOver: the tab the control shows (`shownSelection`), while
+            // tracking and while settling. A release or click shows its pick at once, so the page it leaves stops
+            // taking clicks at once too, and exactly one page is live even at the halfway point (w383).
             ZStack(alignment: .topLeading) {
                 ForEach(NDPage.allCases, id: \.self) { page in
-                    let distance = Double(NDPage.allCases.firstIndex(of: page) ?? 0) - progress
+                    let index = NDPage.allCases.firstIndex(of: page) ?? 0
+                    let distance = Double(index) - progress
                     pageScroll(page)
                         .frame(width: width, height: geometry.size.height)
                         .offset(x: reduceMotion ? 0 : CGFloat(distance) * width)
-                        .opacity(reduceMotion ? max(0, 1 - abs(distance)) : 1)
-                        .allowsHitTesting(abs(distance) < 0.5)
-                        .accessibilityHidden(abs(distance) >= 0.5)
+                        // A page a whole width or more away draws nothing: with "Show scroll bars: Always" its legacy
+                        // scroller knob otherwise showed a 5.5 pt sliver at the window's edge at rest (w380). It stays
+                        // built and laid out (only its opacity changes), so a swipe never builds a page.
+                        .opacity(reduceMotion ? max(0, 1 - abs(distance)) : (abs(distance) < 1 ? 1 : 0))
+                        .allowsHitTesting(Self.isLive(index, shown: pager.shownSelection))
+                        .accessibilityHidden(!Self.isLive(index, shown: pager.shownSelection))
                 }
             }
         }
@@ -212,6 +207,11 @@ struct NDPageStrip: View {
             MainActor.assumeIsolated { NDLaidOutPagesProbe.swap?(shown, animated) }
         }
     }
+
+    /// The one rule for both: the page at `index` takes clicks and is read by VoiceOver only when it is the tab the
+    /// control shows. Never by position alone (before w383, `abs(distance) < 0.5`: a page the release had already left
+    /// stayed live while it settled away, and at exactly halfway no page was).
+    static func isLive(_ index: Int, shown: Int) -> Bool { index == shown }
 
     private func pageScroll(_ page: NDPage) -> some View {
         ScrollView(.vertical) {
@@ -259,10 +259,18 @@ struct NDOverviewPage: View {
             NDBlockHeading(title: Say.pipeline).padding(.top, NDGrid.activityToPipeline)
             NDCard(padding: EdgeInsets(top: NDPipelineLayout.verticalPadding, leading: 16,
                                       bottom: NDPipelineLayout.verticalPadding, trailing: 16)) {
-                NDPipelineChart(state: r1.pipeline, memories: store.model.memories, items: r1.stationItems,
-                                waiting: NDDriveWaiting.shows(store.inputs, for: nil), perform: { store.perform($0) },
-                                popover: { station in AnyView(NDStationPopover(store: store, station: station)) },
-                                backupProgress: store.inputs.backupProgress)
+                VStack(alignment: .trailing, spacing: 4) {
+                    NDPipelineChart(state: r1.pipeline, memories: store.model.memories, items: r1.stationItems,
+                                    waiting: NDDriveWaiting.shows(store.inputs, for: nil), perform: { store.perform($0) },
+                                    popover: { station in AnyView(NDStationPopover(store: store, station: station)) },
+                                    backupProgress: store.inputs.backupProgress)
+                    if let sentence = r1.pipeline.backupWaitingSentence {
+                        Text(sentence).font(NDType.body).foregroundStyle(ND.orangeText)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.bottom, 4)
+                            .accessibilityHidden(true) // The Google Drive station speaks this sentence.
+                    }
+                }
             }
             .animation(reduceMotion ? nil : NDMotion.breakAppears, value: r1.pipeline)
         }
@@ -473,15 +481,28 @@ struct NDActivitySection: View {
     static let headerHeight: CGFloat = 22
 
     var body: some View {
-        let wave = store.inputs.heroWaves[store.range]
-        let cut = Self.noDataFraction(store, wave: wave)
+        // w357: one range for everything the chart draws (plot, totals, scale, axis, readout): the store's `chartRange`,
+        // which waits for the picked range's wave. The switch alone shows the pick.
+        let range = store.chartRange
+        let wave = store.inputs.heroWaves[range]
+        let cut = Self.noDataFraction(store, wave: wave, minutes: range.minutes)
         // R1.6 item 6: not confirmed, the totals say "—".
         let known = wave?.readable == true && cut == nil
+        let waiting = store.chartWaiting
         VStack(alignment: .leading, spacing: 0) {
             NDBlockHeading(title: Say.activity) { NDRangeControl(store: store) }
-            NDCard { chart(wave: wave, known: known, cut: cut) }
+            NDCard {
+                chart(range: range, wave: wave, known: known, cut: cut, waiting: waiting)
+                    // w357: while the picked range is read, the previous range's chart stays, dimmed, so the switch never
+                    // sits over another range's chart unmarked. A read that answers within the grace never dims.
+                    .opacity(waiting ? Self.waitingOpacity : 1)
+                    .animation(waiting ? NDMotion.chartWaits : NDMotion.rangeOut, value: waiting)
+            }
         }
     }
+
+    /// w357: the waiting chart's opacity: still legible, plainly not current.
+    static let waitingOpacity: Double = 0.4
 
     /// R1.6 item 6: where the last confirmed check falls on the range, 0 to 1 from the left; nil while the state is
     /// confirmed.
@@ -502,8 +523,8 @@ struct NDActivitySection: View {
     /// The hero canvas the waveform draws on (the plot and the 8 pt under it for the now tick).
     static let canvas = CGSize(width: plotWidth, height: plotHeight + 8)
 
-    @ViewBuilder private func chart(wave: NDWave?, known: Bool, cut: CGFloat?) -> some View {
-        let scales = wave.map { Self.scaleLabels($0, minutes: store.range.minutes) }
+    @ViewBuilder private func chart(range: NDRange, wave: NDWave?, known: Bool, cut: CGFloat?, waiting: Bool) -> some View {
+        let scales = wave.map { Self.scaleLabels($0, minutes: range.minutes) }
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 legend(color: ND.saved, value: known ? wave.map { NDFormat.integer($0.savesTotal) } : nil,
@@ -511,7 +532,7 @@ struct NDActivitySection: View {
                 legend(color: ND.read, value: known ? wave.map { NDFormat.integer($0.readsTotal) } : nil,
                        words: Say.readFromConversations, scale: known ? scales?.reads : nil)
                 legend(color: ND.agentRead, value: known ? wave?.agentReads.map { NDFormat.integer($0.reduce(0, +)) } : nil,
-                       words: Say.readsByAgents, scale: known ? Self.agentReadScale(wave, minutes: store.range.minutes) : nil)
+                       words: Say.readsByAgents, scale: known ? Self.agentReadScale(wave, minutes: range.minutes) : nil)
             }
             .lineLimit(1)
             .frame(height: Self.headerHeight)
@@ -534,7 +555,7 @@ struct NDActivitySection: View {
                 .transaction { $0.animation = nil }
                 // Council r2a finding 3: the hover reads the pointer in the plot's own coordinates, the same origin the
                 // rule is drawn from (before, an offset moved the drawing but not the hit area, 52 pt apart).
-                NDWaveform(wave: wave, size: .hero, nowTick: true, hover: shown(wave, cut: cut), noDataFrom: cut)
+                NDWaveform(wave: wave, size: .hero, nowTick: true, hover: shown(wave, cut: cut, waiting: waiting), noDataFrom: cut)
                     .frame(width: Self.plotWidth, height: Self.plotHeight + 8)
                     // w315 R1 (N5): the reads-by-agents line sits under the bars, so a save bar is never crossed by it.
                     .background {
@@ -560,8 +581,10 @@ struct NDActivitySection: View {
                         Color.clear.onAppear { reportPlotFrame?(g.frame(in: .named("activity"))) }
                     })
                     .onDisappear { store.holdChart(false) }
+                    // w357: keyed by the chart's range, so the swap runs when the new range's wave is here, not when
+                    // the pill arrives.
                     .padding(.leading, Self.gutter)
-                    .id(store.range)
+                    .id(range)
                     .transition(reduceMotion ? .identity : .asymmetric(insertion: .opacity.animation(NDMotion.rangeIn),
                                                                         removal: .opacity.animation(NDMotion.rangeOut)))
             }
@@ -583,12 +606,12 @@ struct NDActivitySection: View {
             // D8.1: the readout is an overlay: it takes no layout space, so the plot never moves when it appears.
             // R1.6 item 9: placed by a layout that measures it (no alignment guides), beside its column.
             .overlay(alignment: .topLeading) {
-                if let index = shown(wave, cut: cut), let wave {
+                if let index = shown(wave, cut: cut, waiting: waiting), let wave {
                     let c = Self.center(index, count: wave.count)
                     NDReadoutPlacement(column: Self.gutter + c,
                                        barTop: NDWaveform.columnTop(wave, index: index, canvas: Self.canvas, nowTick: true, size: .hero),
                                        flips: Self.readoutFlips(index, count: wave.count)) {
-                        NDActivityReadout(wave: wave, index: index, minutes: store.range.minutes, now: store.inputs.capture.now,
+                        NDActivityReadout(wave: wave, index: index, minutes: range.minutes, now: store.inputs.capture.now,
                                           zone: store.inputs.capture.timeZone)
                             .fixedSize()
                             .background(GeometryReader { g in
@@ -600,10 +623,11 @@ struct NDActivitySection: View {
             }
             .padding(.top, 14)
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(NDModel.waveAccessibility(wave, minutes: store.range.minutes) + " "
+            .accessibilityLabel((waiting ? Say.rangeLoading(store.range.label) + " " : "")
+                + NDModel.waveAccessibility(wave, minutes: range.minutes) + " "
                 + Say.agentReadsAccessibility(wave?.agentReads.map { $0.reduce(0, +) })
                 + Self.scaleAccessibility(wave, known: known))
-            let axis = store.range.axis
+            let axis = range.axis
             ZStack {
                 HStack {
                     Text(axis.0)
@@ -624,9 +648,10 @@ struct NDActivitySection: View {
         .coordinateSpace(name: "activity")
     }
 
-    /// The hovered column, when it is readable and before any unconfirmed stretch (the harness can preset one).
-    private func shown(_ wave: NDWave?, cut: CGFloat?) -> Int? {
-        guard let index = hover ?? previewHover, let wave, wave.readable, index >= 0, index < wave.count,
+    /// The hovered column, when it is readable and before any unconfirmed stretch (the harness can preset one). None while
+    /// the chart waits for the picked range (w357): its columns are about to be replaced.
+    private func shown(_ wave: NDWave?, cut: CGFloat?, waiting: Bool = false) -> Int? {
+        guard !waiting, let index = hover ?? previewHover, let wave, wave.readable, index >= 0, index < wave.count,
               Self.hoverable(index, count: wave.count, cut: cut) else { return nil }
         return index
     }
@@ -827,15 +852,15 @@ struct NDReadoutPlacement: Layout {
     }
 }
 
-/// The range switch (1 h, 3 h, 24 h): the page tabs' glass pill (`GlassTabBar`) at the heading's size, so the window has
-/// one selection style. Same track, pill and rim tokens and the same spring as the tabs; fixed slots, so the pill is the
-/// only thing that moves. A picker to VoiceOver ("Range"), arrows on the keyboard. A pick reaches `store.range` when the
+/// The range switch (1 h, 3 h, 24 h): a glass pill (`GlassTabBar`) at the heading's size, on the page tabs' spring;
+/// fixed slots, so the pill is the only thing that moves. (The page tabs moved to the system's segmented control on
+/// 30 Nov; this switch is still the hand-drawn pill.) A picker to VoiceOver ("Range"), arrows on the keyboard. A pick reaches `store.range` when the
 /// pill comes to rest (`NDStore.rangeTabs`).
 struct NDRangeControl: View {
     let store: NDStore
     var bar: GlassTabBar {
         GlassTabBar(pager: store.rangeTabs, tabs: Self.tabs, accessibilityLabel: "Range", metrics: Self.metrics,
-                    colors: NDPageTabs.colors)
+                    colors: Self.colors)
     }
 
     var body: some View {
@@ -847,6 +872,13 @@ struct NDRangeControl: View {
 
     /// The heading's 22 pt row: 11 pt labels, 10 pt sides (the small control it replaces).
     static let metrics = GlassTabMetrics(fontSize: 11, padding: 10, height: 22)
+    /// The selected pill: a clear fill in both appearances (white 26 % on the dark track, white on the light one) and a
+    /// hairline rim; on macOS 26 the fill tints the glass (M1 recording r1: the untinted glass read at about 1.2:1
+    /// against the dark track).
+    static let colors = GlassTabColors(text: ND.t2, selectedText: ND.t1, track: Color(nsColor: NDColor.control),
+                                       pill: Color(nsColor: pillFill), pillRim: Color(nsColor: pillRim))
+    static let pillFill = NDColor.dynamic("tabs.pill", dark: NSColor(white: 1, alpha: 0.26), light: NSColor(white: 1, alpha: 1))
+    static let pillRim = NDColor.dynamic("tabs.rim", dark: NSColor(white: 1, alpha: 0.22), light: NSColor(white: 0, alpha: 0.10))
     static let tabs = NDRange.allCases.map { GlassTab(title: $0.label, spokenLabel: $0.label) }
 }
 

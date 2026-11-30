@@ -2,8 +2,15 @@ import AppKit
 import QuartzCore
 import SwiftUI
 
-// A tab bar whose glass selection and pages follow the fingers (tab-swipe spec, agreed by BrainBar and VoiceBar,
-// 27 Nov 2026). Self-contained on purpose: no app types, so this one file can be handed to VoiceBar as it is.
+// A tab bar whose pages follow the fingers (tab-swipe spec, agreed by BrainBar and VoiceBar, 27 Nov 2026).
+// Self-contained on purpose: no app types, so this one file can be handed to VoiceBar as it is.
+//
+// Two bars draw the same pager:
+// - `GlassTabSegments`, the window's page tabs: the system's own segmented control (Etan, 30 Nov: "Why are BrainBar
+//   and VoiceBar not using Apple's NATIVE glass controls?"). In a toolbar AppKit draws it as one glass capsule with a
+//   concentric selection, its segments sized to their labels; press, focus and keyboard are the system's. It cannot
+//   draw a selection between two tabs, so it moves at the halfway point of a swipe while the pages follow the fingers.
+// - `GlassTabBar`, a hand-drawn pill that follows the fingers too (the range switch, until it moves to the system's).
 //
 // 1. Live tracking: the pill and the content follow the fingers 1:1; the pill's frame (x, width) interpolates between
 //    neighbouring slots by `progress`.
@@ -107,10 +114,23 @@ struct GlassTabSpring: Equatable {
         committed = index
         motionOrigin = index
         progress = Double(index)
+        shownSelection = index
     }
 
     var lastIndex: Int { count - 1 }
     var needsFrames: Bool { phase == .settling }
+
+    /// How far past halfway the fingers must come back before the shown tab returns towards where the swipe started:
+    /// forward at 0.5, back at 0.4, so a swipe that wobbles at the halfway point does not flicker the selection.
+    static let returnHysteresis = 0.1
+
+    /// The tab a control that cannot draw between tabs shows (the system's segmented control, `GlassTabSegments`):
+    /// while the fingers hold the pages, the nearest one, so it moves at the halfway point (with `returnHysteresis`
+    /// on the way back); otherwise the selection, which a release, click or key already picked, so it lands there at
+    /// once while the pages still settle. Published, and recomputed on every change of position or phase: a release
+    /// whose settle changes neither the selection nor the position (it only starts the spring) still reaches the
+    /// control at once (w381).
+    @Published private(set) var shownSelection: Int
 
     // MARK: Tracking (two fingers, or a dragged pill)
 
@@ -245,6 +265,7 @@ struct GlassTabSpring: Equatable {
     private func record(_ time: Double) {
         let shown = rubber(raw)
         if shown != progress { progress = shown }
+        updateShownSelection()
         // Two inputs at one instant (a take-hold and its first step) are one sample: the later position.
         if let last = samples.last, last.time == time { samples.removeLast() }
         samples.append((time, raw))
@@ -271,6 +292,7 @@ struct GlassTabSpring: Equatable {
         let rests = next == .resting && phase != .resting
         let moves = next != .resting && phase == .resting
         phase = next
+        updateShownSelection()
         if needsFrames != before { onNeedsFrames?(needsFrames) }
         if moves { onMove?() }
         if next == .resting, selection != committed {
@@ -278,6 +300,22 @@ struct GlassTabSpring: Equatable {
             onSelect?(selection)
         }
         if rests { onRest?() }
+    }
+
+    /// `shownSelection` for the present position and phase. While tracking, the nearest tab, reached at the halfway
+    /// point going away from where the swipe started and `returnHysteresis` further on the way back.
+    private func updateShownSelection() {
+        var shown = selection
+        if phase == .tracking {
+            shown = shownSelection
+            let nearest = min(max(Int(progress.rounded()), 0), lastIndex)
+            if nearest != shown {
+                let back = abs(nearest - origin) < abs(shown - origin)
+                let needed = 0.5 + (back ? Self.returnHysteresis : 0)
+                if abs(progress - Double(shown)) >= needed - 1e-9 { shown = nearest }
+            }
+        }
+        if shown != shownSelection { shownSelection = shown }
     }
 
     /// Past an end the presented position moves less the further the fingers go.
@@ -333,11 +371,13 @@ struct GlassTabMetrics: Equatable {
         return max(16, ceil(numeral) + 8)
     }
 
-    /// The label's width, count included.
-    func labelWidth(_ tab: GlassTab) -> CGFloat {
+    /// The label's natural width, count included, before rounding its slot up to a whole point.
+    func intrinsicLabelWidth(_ tab: GlassTab) -> CGFloat {
         let title = NSAttributedString(string: tab.title, attributes: [.font: titleFont]).size().width
-        return ceil(title + (tab.count > 0 ? countGap + countWidth(tab.count) : 0))
+        return title + (tab.count > 0 ? countGap + countWidth(tab.count) : 0)
     }
+
+    func labelWidth(_ tab: GlassTab) -> CGFloat { ceil(intrinsicLabelWidth(tab)) }
 
     func slotWidths(_ tabs: [GlassTab]) -> [CGFloat] { tabs.map { labelWidth($0) + 2 * padding } }
 
@@ -401,6 +441,19 @@ struct GlassTabColors {
 /// weight or place. Click, press-and-drag of the pill, keyboard arrows and VoiceOver all go through the pager.
 /// Press feedback: the pressed pill swells to 1.03 and settles back on the same spring; a pressed tab's label dims.
 struct GlassTabBar: View {
+    struct Layout {
+        let slots: [CGRect]
+        let container: CGRect
+        let selection: CGRect
+
+        // The full track is painted first. The selected surface is painted above it.
+        var backgroundFrames: [CGRect] { [container, selection] }
+
+        static func capsuleRadius(_ frame: CGRect) -> CGFloat {
+            min(frame.width, frame.height) / 2
+        }
+    }
+
     @ObservedObject var pager: GlassTabPager
     let tabs: [GlassTab]
     var accessibilityLabel: String
@@ -419,10 +472,17 @@ struct GlassTabBar: View {
     /// The press drawn: the pointer's, or a render's stand-in.
     private var press: GlassTabPress? { livePress ?? previewPress }
 
+    var layout: Layout {
+        let slots = metrics.slotFrames(tabs)
+        return Layout(slots: slots,
+                      container: CGRect(x: 0, y: 0, width: slots.last?.maxX ?? 0, height: metrics.height),
+                      selection: metrics.pillFrame(tabs, progress: pager.progress))
+    }
+
     var body: some View {
-        let frames = metrics.slotFrames(tabs)
-        let width = frames.last?.maxX ?? 0
-        let pill = metrics.pillFrame(tabs, progress: pager.progress)
+        let geometry = layout
+        let frames = geometry.slots
+        let pill = geometry.selection
         ZStack(alignment: .topLeading) {
             Capsule().fill(colors.track)
             glassPill(pill)
@@ -433,7 +493,7 @@ struct GlassTabBar: View {
                 .compositingGroup()
                 .mask { PillCutout(pill: pill, inverted: false) }
         }
-        .frame(width: width, height: metrics.height)
+        .frame(width: geometry.container.width, height: geometry.container.height)
         .contentShape(Capsule())
         .gesture(pressGesture(frames: frames))
         .onChange(of: gestureActive) { _, active in
@@ -617,6 +677,97 @@ private struct PillCutout: View {
                 context.fill(path, with: .color(.black), style: FillStyle(eoFill: true))
             } else {
                 context.fill(path, with: .color(.black))
+            }
+        }
+    }
+}
+
+// MARK: - The system's tab bar
+
+/// The pager's tabs on the system's segmented control. AppKit draws everything a selection shows: in a toolbar, one
+/// glass capsule with the selection concentric inside it at an even inset; elsewhere, the control's own look. The
+/// segments size to their labels (`.fit`), so the room before the first label is the room after the last, and the
+/// control's width never changes with the selection.
+///
+/// The control cannot draw a selection between two tabs (no fractional position in AppKit or SwiftUI). So the pages
+/// keep following the fingers 1:1, and the control shows `GlassTabPager.shownSelection`: the nearest tab while the
+/// fingers hold the pages (it moves at the halfway point), else the tab the release, click or key picked. A click on a
+/// segment goes through `select`, like a click on the hand-drawn bar. Press, focus and keyboard are the control's;
+/// VoiceOver reads each tab's spoken label ("Backups, 2 things need you") through a picker of the same selection.
+struct GlassTabSegments: View {
+    @ObservedObject var pager: GlassTabPager
+    let tabs: [GlassTab]
+    var accessibilityLabel: String
+    /// Time source for clicks (tests replace it).
+    var now: () -> Double = CACurrentMediaTime
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// A segment's label: the title, then the count when there is one ("Backups 2").
+    static func label(_ tab: GlassTab) -> String { tab.count > 0 ? "\(tab.title) \(tab.count)" : tab.title }
+
+    var body: some View {
+        Segments(labels: tabs.map(Self.label), selected: pager.shownSelection, accessibilityLabel: accessibilityLabel,
+                 pick: { pager.select($0, at: now()) })
+            .fixedSize()
+            .onAppear { pager.reduceMotion = reduceMotion }
+            .onChange(of: reduceMotion) { _, value in pager.reduceMotion = value }
+            .accessibilityRepresentation {
+                Picker(accessibilityLabel, selection: accessibilitySelection) {
+                    ForEach(tabs.indices, id: \.self) { i in Text(tabs[i].spokenLabel).tag(i) }
+                }
+                .pickerStyle(.segmented)
+            }
+    }
+
+    /// What VoiceOver's picker reads and sets: the tab the control shows (during a swipe, the one the highlight and
+    /// the visible page are on); a pick goes through `select`, like a click.
+    var accessibilitySelection: Binding<Int> {
+        Binding(get: { pager.shownSelection }, set: { pager.select($0, at: now()) })
+    }
+
+    /// The `NSSegmentedControl` itself: written only when a label or the shown tab changes, so a swipe's frames cost a
+    /// comparison each.
+    struct Segments: NSViewRepresentable {
+        let labels: [String]
+        let selected: Int
+        let accessibilityLabel: String
+        let pick: (Int) -> Void
+
+        func makeCoordinator() -> Coordinator { Coordinator(pick: pick) }
+
+        func makeNSView(context: Context) -> NSSegmentedControl {
+            let control = NSSegmentedControl(labels: labels, trackingMode: .selectOne, target: context.coordinator,
+                                             action: #selector(Coordinator.picked(_:)))
+            control.segmentStyle = .automatic
+            control.segmentDistribution = .fit
+            control.setContentHuggingPriority(.required, for: .horizontal)
+            control.setContentCompressionResistancePriority(.required, for: .horizontal)
+            update(control)
+            return control
+        }
+
+        func updateNSView(_ control: NSSegmentedControl, context: Context) {
+            context.coordinator.pick = pick
+            update(control)
+        }
+
+        private func update(_ control: NSSegmentedControl) {
+            if control.segmentCount != labels.count { control.segmentCount = labels.count }
+            for (i, label) in labels.enumerated() where control.label(forSegment: i) != label {
+                control.setLabel(label, forSegment: i)
+            }
+            if control.accessibilityLabel() != accessibilityLabel { control.setAccessibilityLabel(accessibilityLabel) }
+            let shown = min(max(selected, 0), labels.count - 1)
+            if control.selectedSegment != shown { control.selectedSegment = shown }
+        }
+
+        final class Coordinator: NSObject {
+            var pick: (Int) -> Void
+            init(pick: @escaping (Int) -> Void) { self.pick = pick }
+            @MainActor @objc func picked(_ control: NSSegmentedControl) {
+                guard control.selectedSegment >= 0 else { return }
+                pick(control.selectedSegment)
             }
         }
     }

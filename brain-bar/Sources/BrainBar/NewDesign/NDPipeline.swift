@@ -122,13 +122,16 @@ struct NDPipelineState: Equatable, Sendable {
     var arrivalBreaks: Set<NDStation> = []
     /// An agent whose sessions are not read: its row in the group is the station (badge left of the name).
     var agentFaults: [AgentFamily: NDSeverity] = [:]
-    /// w307: running agents per harness, from BrainBar's own agent monitor (`AgentActivitySnapshot.running`: live sessions
-    /// only, through `NDInputs.agents[].running`). A harness missing here has unknown liveness. The count is not the verdict's, so a stale verdict
-    /// does not hide it.
+    /// This Mac's live count, from T3 when available and the process monitor otherwise.
+    /// A missing harness is unknown. Counts remain visible when the pipeline verdict is stale.
     var agentsRunning: [AgentFamily: Int] = [:]
+    var macs: [MacAgents] = []
+    var agentsSource: T3AgentSnapshot.Source?
     /// Not confirmed for one check (its pipes dashed).
     var unconfirmed: Set<NDPipe> = []
     var status: [NDStation: Status] = [:]
+    var backupWaitingSentence: String?
+    var backupWaitingOnLateCopy = false
     /// The observer is stale: every pipe and ring dashed, one caption (change 11).
     var allUnconfirmed = false
     var unconfirmedSince: Date?
@@ -191,6 +194,9 @@ extension NDPipelineState {
         let c = i.capture
         var s = NDPipelineState()
         s.status = statusLines(i)
+        s.macs = i.t3Agents?.macs ?? []
+        s.agentsSource = i.t3Agents?.source
+        s.backupWaitingSentence = i.backupWaitingSentence
         for agent in i.agents.agents {
             if let running = agent.running { s.agentsRunning[agent.family] = max(0, running) }
         }
@@ -309,10 +315,24 @@ extension NDPipelineState {
             s.faults.insert(.mac)
             if let text = s.status[.mac]?.text { s.status[.mac] = Status(text: text, severity: .red) }
         }
+        // The verdict gives a finite age only when it has a clock for a verified copy.
+        // A red age must also exceed the red threshold: a retained red can have a younger clock.
+        if s.backupWaitingSentence != nil, let offsite = check("backup_offsite"),
+           let age = offsite.ageS, age.isFinite, age > 0,
+           let limit = offsite.thresholdS, limit.isFinite, limit > 0 {
+            s.backupWaitingOnLateCopy = offsite.state == .amber || (offsite.state == .red && age > limit)
+        }
         if !driveRefuses {
             for name in ["backup_offsite", "transcripts"] {
-                if let k = check(name), let sev = severity(k) {
+                if let k = check(name), let actualSeverity = severity(k) {
+                    let sev = name == "backup_offsite" && s.backupWaitingOnLateCopy ? .orange : actualSeverity
                     mark(.drive, sev)
+                    if name == "backup_offsite", sev == .red, s.backupWaitingSentence != nil, s.status[.drive] == nil {
+                        s.status[.drive] = Status(text: "Copy unconfirmed", severity: .red)
+                    }
+                    if name == "transcripts", sev == .red, s.backupWaitingOnLateCopy {
+                        s.status[.drive] = Status(text: "Sessions unconfirmed", severity: .red)
+                    }
                     if let text = s.status[.drive]?.text { s.status[.drive] = Status(text: text, severity: s.faults.contains(.drive) ? .red : sev) }
                 }
             }

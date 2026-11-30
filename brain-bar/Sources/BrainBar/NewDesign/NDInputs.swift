@@ -23,6 +23,7 @@ struct NDInputs: Sendable {
     var heroWaves: [NDRange: NDWave] = [:]
     /// Live sessions per agent and memories attributed to it in the last 24 h (field `saves`); nil members are unknown.
     var agents: NDAgents = .unknown
+    var t3Agents: T3AgentSnapshot? = nil
     /// The background jobs as launchd and their logs report them; nil when not sampled yet.
     var jobs: [NDJobInput]? = nil
     /// A week of backup attempts from the backup logs (L2).
@@ -38,6 +39,8 @@ struct NDInputs: Sendable {
     var localCopiesKept: Int? = nil
     var canRevealLocalCopy = false
     var backupProgress: BrainBarBackupProgress? = nil
+    var backupWaiting: BrainBarBackupWaiting? = nil
+    var backupWaitingSentence: String? { backupWaiting?.sentence(in: capture.timeZone) }
     var driveRetention: BrainBarDriveRetention? = nil
     /// A copy of the report failed: the copy row says so until it goes (R12).
     var copyReportFailed = false
