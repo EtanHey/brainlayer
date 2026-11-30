@@ -17,6 +17,7 @@ import fcntl
 import fnmatch
 import hashlib
 import json
+import mmap
 import os
 import re
 import secrets
@@ -323,16 +324,22 @@ const protect = protectFile ? fs.readFileSync(protectFile, 'utf8').split('\n').m
   .filter(s => s && !s.startsWith('#')).map(s => resolve(s)) : [];
 const check = holds(protect);
 const out = [];
-fs.readFileSync(0).toString('utf8').split('\0').forEach((path, index) => {
-  let reason = null;
-  try {
-    const st = fs.lstatSync(path);
-    reason = st.isSymbolicLink() ? 'symlink' : check(path, st, st.isFile());
-  } catch (error) {
-    reason = error.code === 'ENOENT' ? 'absent' : 'error: ' + error.message;
+// Pairs: the path whose rules apply (its name, directory, protect prefixes), then the path holding the bytes now
+// (the same path, or the entry's copy in finalize's quarantine on a resumed run).
+const parts = fs.readFileSync(0).toString('utf8').split('\0');
+for (let i = 0; i + 1 < parts.length; i += 2) {
+  const [policy, content] = [parts[i], parts[i + 1]];
+  let st = null, reason = null;
+  try { st = fs.lstatSync(content); } catch (error) { reason = error.code === 'ENOENT' ? 'absent' : 'error: ' + error.message; }
+  if (st) {
+    try {
+      reason = st.isSymbolicLink() ? 'symlink' : check(policy, st, false) || (st.isFile() ? check(content, st, true) : null);
+    } catch (error) {
+      reason = 'error: ' + error.message;  // e.g. the policy path's directory is gone: held, never 'absent'
+    }
   }
-  out.push(JSON.stringify([index, reason]));
-});
+  out.push(JSON.stringify([i / 2, reason]));
+}
 process.stdout.write(out.join('\n') + '\n');
 """
 
@@ -355,18 +362,31 @@ def _holds_config(home: Path) -> tuple[str, Path, Path | None]:
     return node, planner, protect
 
 
-def drive_offload_holds(paths: list[Path], home: Path) -> dict[Path, str]:
+def drive_offload_holds(paths: list[Path] | list[tuple[Path, Path]], home: Path) -> dict[Path, str]:
     """``{path: reason}`` for each path orchestrator drive-offload's ``holds()`` holds (one node call for all).
 
-    A path that is gone answers ``absent`` and is not held; any other error holds it (fail closed). node or the
-    planner missing, a failed run, or an answer that does not cover every path refuses.
+    Each item is a path, or ``(path whose rules apply, path holding its bytes now)``. Bytes that are gone answer
+    ``absent`` and are not held; any other error holds the path (fail closed), and so does a name that is not
+    UTF-8 (node would read a different name). node or the planner missing, a failed run, or an answer that does
+    not cover every path refuses.
     """
-    if not paths:
+    pairs = [item if isinstance(item, tuple) else (item, item) for item in paths]
+    if not pairs:
         return {}
+    held: dict[Path, str] = {}
+    sendable: list[int] = []
+    for index, pair in enumerate(pairs):
+        try:
+            [os.fsencode(part).decode("utf-8") for part in pair]
+            sendable.append(index)
+        except UnicodeDecodeError:
+            held[pair[0]] = "error: name is not UTF-8"
+    if not sendable:
+        return held
     node, planner, protect = _holds_config(home)
     proc = subprocess.run(
         [node, "--input-type=module", "-e", _HOLDS_JS, str(planner), str(protect or "")],
-        input=b"\0".join(os.fsencode(path) for path in paths),
+        input=b"\0".join(os.fsencode(part) for index in sendable for part in pairs[index]),
         capture_output=True,
         timeout=3600,
     )
@@ -374,14 +394,23 @@ def drive_offload_holds(paths: list[Path], home: Path) -> dict[Path, str]:
         detail = _safe_error(RuntimeError(proc.stderr.decode("utf-8", "replace")[-300:]))
         raise DriveArchiveRefused(f"drive-offload's hold rules failed (exit {proc.returncode}): {detail}")
     answers = [json.loads(line) for line in proc.stdout.decode("utf-8").splitlines() if line.strip()]
-    if sorted(index for index, _ in answers) != list(range(len(paths))):
-        raise DriveArchiveRefused(f"drive-offload's hold rules answered {len(answers)} of {len(paths)} paths")
-    return {paths[index]: reason for index, reason in answers if reason and reason != "absent"}
+    if sorted(index for index, _ in answers) != list(range(len(sendable))):
+        raise DriveArchiveRefused(f"drive-offload's hold rules answered {len(answers)} of {len(sendable)} paths")
+    held.update({pairs[sendable[i]][0]: reason for i, reason in answers if reason and reason != "absent"})
+    return held
 
 
-def _held_entries(directory: Path, rels: list[str], home: Path) -> dict[str, str]:
-    """``{rel: reason}`` for entries drive-offload holds; refuses when it holds the folder itself (``huddle``)."""
-    held = drive_offload_holds([directory, *(directory / rel for rel in rels)], home)
+def _held_entries(
+    directory: Path, rels: list[str], home: Path, content_paths: Mapping[str, Path] | None = None
+) -> dict[str, str]:
+    """``{rel: reason}`` for entries drive-offload holds; refuses when it holds the folder itself (``huddle``).
+
+    ``content_paths`` names where an entry's bytes are now when that is not its own path (finalize's quarantine
+    on a resumed run): the entry's original path still decides the name and directory rules.
+    """
+    content_paths = content_paths or {}
+    pairs = [(directory, directory), *((directory / rel, content_paths.get(rel, directory / rel)) for rel in rels)]
+    held = drive_offload_holds(pairs, home)
     if directory in held:
         raise DriveArchiveRefused(f"{directory} is held by drive-offload's rules ({held[directory]}); nothing done")
     return {str(path.relative_to(directory)): reason for path, reason in held.items()}
@@ -1516,8 +1545,7 @@ def _verify_and_unlink(q_fd: int, qname: str, row: Mapping[str, Any], parent_fd:
         os.close(fd)
 
 
-REFERENCE_SIZE_CAP = 2 * 1024 * 1024  # config files are small; bigger files are data, logs and caches
-# Where something live can name a path: per-user config and agent settings, launchd jobs (and every repo's
+# Where something live can name a path: per-user config and agent settings, launchd jobs (and every checkout's
 # tracked files, below). Transcripts, logs and caches mention paths without depending on them, so they are skipped.
 _REFERENCE_ROOTS = (".golems", ".config", "Library/LaunchAgents", ".claude", ".codex")
 _REFERENCE_SKIP = (
@@ -1531,63 +1559,133 @@ _REFERENCE_SKIP = (
     ".codex/archived_sessions",
     ".codex/log",
 )
-_REFERENCE_DELIMS = rb"\"'`\s,;()\[\]{}<>|"
+_REFERENCE_DELIMS = rb"\"'`\s,;()\[\]{}<>|"  # what may follow the folder's own name
+_REFERENCE_STOPS = rb"\"'`\r\n\x00<>"  # what ends a named path: spaces and commas can be part of a file name
+_REFERENCE_TAIL = 1024  # characters of path read after the folder name
+_REFERENCE_CUTS = frozenset(" \t,;:()[]{}|=&#?!./")  # where a named path may end inside the text that follows it
+_SCAN_CHUNK = 64 << 20  # files are scanned whole (no size cap); bigger ones are memory-mapped and pre-checked in chunks
 
 
-def _reference_pattern(forms: list[str]) -> re.Pattern[bytes]:
-    """Any of ``forms``, not preceded by a file-name character, followed by an optional sub-path.
+def _case_insensitive(directory: Path) -> bool:
+    """True when this volume treats ``A.MD`` and ``a.md`` as one name (the APFS default)."""
+    for probe in (directory, *directory.parents):
+        twin = probe.name.swapcase()
+        if probe.name and twin != probe.name:
+            try:
+                return os.path.samefile(probe, probe.with_name(twin))
+            except OSError:
+                return False
+    return False
+
+
+def _reference_pattern(forms: list[str], insensitive: bool) -> re.Pattern[bytes]:
+    """Any of ``forms``, not preceded by a file-name character, then the text of a path that may follow it.
 
     The form for a folder under ~/Gits is its path relative to ~/Gits (``orchestrator/docs.local/huddle``), so the
     absolute, ``~/`` and ``$HOME/`` spellings all contain it, and so does the relative spelling a skill used.
     The lookbehind stops ``xorchestrator/...`` matching; the lookahead stops ``huddle-2`` matching ``huddle``.
+    The path text runs to a quote, newline, NUL or angle bracket only, because a file name may hold spaces and
+    commas; which manifest entry it names is decided later, against the manifest (longest match).
     """
     alternatives = b"|".join(re.escape(form.encode()) for form in forms)
+    tail = str(_REFERENCE_TAIL).encode()
     return re.compile(
         rb"(?<![A-Za-z0-9._-])(?:"
         + alternatives
         + rb")(?=$|[/"
         + _REFERENCE_DELIMS
         + rb"])((?:/[^"
-        + _REFERENCE_DELIMS
-        + rb"]*)?)"
+        + _REFERENCE_STOPS
+        + rb"]{0,"
+        + tail
+        + rb"})?)",
+        re.IGNORECASE if insensitive else 0,
     )
 
 
-def _referenced_rel(suffix: bytes) -> str | None:
-    """``/sub/path`` after the folder -> ``sub/path``; ``""`` is the folder itself; None escapes the folder."""
-    rel = (
-        os.path.normpath(suffix.decode("utf-8", "surrogateescape").strip("/").rstrip(".:"))
-        if suffix.strip(b"/")
-        else ""
-    )
-    if rel in ("", "."):
-        return ""
-    return None if rel == ".." or rel.startswith("../") else rel
+def _candidate(suffix: bytes) -> str:
+    """The text after the folder name: ``""`` names the folder itself, anything else is resolved later."""
+    text = suffix.decode("utf-8", "surrogateescape")[1:]  # drop the "/" (an empty suffix stays empty)
+    return "" if not text or text[0] in _REFERENCE_CUTS - {"."} else text
+
+
+def _has_needle(data: bytes, needles: list[bytes], insensitive: bool) -> bool:
+    if insensitive:
+        data = data.lower()
+        return any(needle.lower() in data for needle in needles)
+    return any(needle in data for needle in needles)
+
+
+def _scan_file(path: str, size: int, needles: list[bytes], insensitive: bool, sink: Callable[[Any], None]) -> None:
+    """Read the whole file (memory-mapped when big); hand it to ``sink`` only when a needle is in it."""
+    with open(path, "rb") as handle:
+        if size <= _SCAN_CHUNK:
+            data = handle.read()
+            if _has_needle(data, needles, insensitive):
+                sink(data)
+            return
+        with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+            overlap = max(len(needle) for needle in needles)
+            if any(
+                _has_needle(mapped[start : start + _SCAN_CHUNK + overlap], needles, insensitive)
+                for start in range(0, size, _SCAN_CHUNK)
+            ):
+                sink(mapped)
+
+
+def _git(repo: Path, *args: str, env: Mapping[str, str]) -> Any:
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, env=dict(env), timeout=300)
+
+
+def _checkouts(gits: Path, env: Mapping[str, str]) -> list[tuple[Path, Path]]:
+    """``(checkout, its main repo)`` for every ~/Gits checkout and every linked worktree git knows (deduplicated)."""
+    found: dict[str, tuple[Path, Path]] = {}
+    for marker in sorted(gits.glob("*/.git")):
+        repo = marker.parent
+        found.setdefault(os.path.realpath(repo), (repo, repo))
+        if not marker.is_dir():
+            continue  # a linked worktree itself: scanned above, its main repo lists it too
+        proc = _git(repo, "worktree", "list", "--porcelain", env=env)
+        if proc.returncode != 0:
+            raise DriveArchiveRefused(
+                f"live-reference scan: git worktree list failed in {repo} (exit {proc.returncode})"
+            )
+        for line in proc.stdout.decode("utf-8", "surrogateescape").splitlines():
+            if line.startswith("worktree ") and Path(line[9:]).is_dir():
+                found.setdefault(os.path.realpath(line[9:]), (Path(line[9:]), repo))
+    return list(found.values())
 
 
 def live_references(directory: Path, home: Path) -> dict[str, list[str]]:
-    """Paths inside ``directory`` that something live names, mapped to who names them (``""`` = the folder).
+    """Text that names a path inside ``directory``, mapped to who names it (``""`` = the folder itself).
 
     "Untouched for 14 days" is not "unused": a real archive removed a requirements file that
     ``~/.golems/ratchet/installed-skills.json`` named, and every guarded receipt on the machine then refused.
-    Searched: files up to REFERENCE_SIZE_CAP under ~/.golems, ~/.config, ~/Library/LaunchAgents, ~/.claude
-    and ~/.codex (transcripts, logs and caches skipped), symlinks there that point into the folder, and every
-    ~/Gits repo's tracked files. A path counts in any spelling that contains its path relative to ~/Gits
-    (absolute, ``~/``, ``$HOME/`` or bare ``repo/docs.local/...``), and in the owning repo's own tracked files
-    also as ``docs.local/...``. A directory that cannot be read, or a ``git grep`` that fails, refuses: the
-    scan is all or nothing. Processes holding files open are the exclusive-access check's job.
+    Searched, whole files at any size: ~/.golems, ~/.config, ~/Library/LaunchAgents, ~/.claude and ~/.codex
+    (transcripts, logs and caches skipped), symlinks there that point into the folder, and the tracked files of
+    every ~/Gits checkout and linked worktree. A path counts in any spelling that contains its path relative to
+    ~/Gits (absolute, ``~/``, ``$HOME/`` or bare ``repo/docs.local/...``), in the owning repo's own checkouts also
+    as ``docs.local/...``, and in any letter case on a case-insensitive volume. A directory that cannot be read,
+    or a git command that fails, refuses: the scan is all or nothing. Processes holding files open are the
+    exclusive-access check's job.
     """
+    insensitive = _case_insensitive(directory)
     forms, owning_repo, own_forms = _reference_forms(directory, home)
-    pattern = _reference_pattern(forms)
-    own_pattern = _reference_pattern([*forms, *own_forms])
-    folder = str(directory)
+    patterns = {
+        False: _reference_pattern(forms, insensitive),
+        True: _reference_pattern([*forms, *own_forms], insensitive),
+    }
+    needles = {False: [f.encode() for f in forms], True: [f.encode() for f in [*forms, *own_forms]]}
+    folder = os.path.normcase(str(directory))
+    fold = str.casefold if insensitive else str
     found: dict[str, set[str]] = {}
 
-    def scan(data: bytes, source: str, with_pattern: re.Pattern[bytes] = pattern) -> None:
-        for match in with_pattern.finditer(data):
-            rel = _referenced_rel(match.group(1))
-            if rel is not None:
-                found.setdefault(rel, set()).add(source)
+    def sink_for(source: str, own: bool) -> Callable[[Any], None]:
+        def sink(data: Any) -> None:
+            for match in patterns[own].finditer(data):
+                found.setdefault(_candidate(match.group(1)), set()).add(source)
+
+        return sink
 
     def unreadable(exc: OSError) -> None:
         raise DriveArchiveRefused(f"live-reference scan could not read {exc.filename}: {exc.strerror}")
@@ -1606,40 +1704,33 @@ def live_references(directory: Path, home: Path) -> dict[str, list[str]]:
                     continue
                 if stat.S_ISLNK(st.st_mode):
                     target = os.path.normpath(os.path.join(current, os.readlink(path)))
-                    if target == folder or target.startswith(folder + "/"):
+                    if fold(target) == fold(folder) or fold(target).startswith(fold(folder) + "/"):
                         found.setdefault(target[len(folder) + 1 :], set()).add(f"{path} (symlink)")
-                elif stat.S_ISREG(st.st_mode) and st.st_size <= REFERENCE_SIZE_CAP:
+                elif stat.S_ISREG(st.st_mode) and st.st_size:
                     try:
-                        with open(path, "rb") as handle:
-                            data = handle.read()
+                        _scan_file(path, st.st_size, needles[False], insensitive, sink_for(path, False))
                     except FileNotFoundError:
                         continue
                     except OSError as exc:
                         unreadable(exc)
-                    scan(data, path)
 
     git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     gits = home / "Gits"
-    for repo in sorted(p.parent for p in gits.glob("*/.git") if p.is_dir()) if gits.is_dir() else []:
-        own = repo == owning_repo
-        needles = [arg for form in (forms + own_forms if own else forms) for arg in ("-e", form)]
-        proc = subprocess.run(
-            ["git", "-C", str(repo), "grep", "-I", "-l", "-z", "-F", *needles],
-            capture_output=True,
-            env=git_env,
-            timeout=300,
-        )
+    owner = os.path.realpath(owning_repo) if owning_repo else None
+    for checkout, repo in _checkouts(gits, git_env) if gits.is_dir() else []:
+        own = owner is not None and os.path.realpath(repo) == owner
+        flags = ["-I", "-l", "-z", "-F", *(["-i"] if insensitive else [])]
+        proc = _git(checkout, "grep", *flags, *[arg for n in needles[own] for arg in ("-e", n.decode())], env=git_env)
         if proc.returncode not in (0, 1):
-            raise DriveArchiveRefused(f"live-reference scan: git grep failed in {repo} (exit {proc.returncode})")
+            raise DriveArchiveRefused(f"live-reference scan: git grep failed in {checkout} (exit {proc.returncode})")
         for rel_file in filter(None, proc.stdout.split(b"\0")):
-            path = repo / rel_file.decode("utf-8", "surrogateescape")
+            path = checkout / rel_file.decode("utf-8", "surrogateescape")
+            source = f"{checkout.name}:{rel_file.decode('utf-8', 'replace')}"
             try:
-                with open(path, "rb") as handle:
-                    data = handle.read(REFERENCE_SIZE_CAP + 1)
+                _scan_file(str(path), path.stat().st_size, needles[own], insensitive, sink_for(source, own))
             except OSError as exc:
                 unreadable(exc)
-            scan(data, f"{repo.name}:{rel_file.decode('utf-8', 'replace')}", own_pattern if own else pattern)
-    return {rel: sorted(sources) for rel, sources in found.items()}
+    return {candidate: sorted(sources) for candidate, sources in found.items()}
 
 
 def _reference_forms(directory: Path, home: Path) -> tuple[list[str], Path | None, list[str]]:
@@ -1652,17 +1743,45 @@ def _reference_forms(directory: Path, home: Path) -> tuple[list[str], Path | Non
     return [str(under_gits)], repo, [str(directory.relative_to(repo))]  # + the bare ``docs.local/<folder>``
 
 
-def _referenced_entries(entries: list[Mapping[str, Any]], references: Mapping[str, list[str]]) -> dict[str, list[str]]:
-    """Manifest files and links that a reference names, directly or through a directory above them."""
+def _percent_decoded(text: str) -> str:
+    """``%20``-style escapes decoded (a file: URL names a path that way); invalid UTF-8 is kept as escapes."""
+    raw = re.sub(rb"%([0-9A-Fa-f]{2})", lambda m: bytes([int(m.group(1), 16)]), text.encode("utf-8", "surrogateescape"))
+    return raw.decode("utf-8", "surrogateescape")
+
+
+def _resolve_candidate(candidate: str, keys: Mapping[str, str], fold: Callable[[str], str]) -> str | None:
+    """The longest manifest path the candidate text starts with (the text may run on past the path)."""
+    for text in dict.fromkeys((candidate, candidate.replace("\\/", "/"), _percent_decoded(candidate))):
+        ends = [len(text), *(i for i in range(len(text) - 1, 0, -1) if text[i] in _REFERENCE_CUTS)]
+        for end in ends:
+            rel = keys.get(fold(text[:end].rstrip("/")))
+            if rel is not None:
+                return rel
+    return None
+
+
+def _referenced_entries(
+    entries: list[Mapping[str, Any]], references: Mapping[str, list[str]], insensitive: bool = False
+) -> dict[str, list[str]]:
+    """Manifest entries a reference names: a file or link, or a directory with everything under it (empty too)."""
+    fold: Callable[[str], str] = str.casefold if insensitive else str
+    keys = {fold(row["rel"]): row["rel"] for row in entries}
+    kinds = {row["rel"]: row.get("kind") for row in entries}
     kept: dict[str, list[str]] = {}
-    for ref, sources in references.items():
-        if not ref:
+
+    def add(rel: str, sources: list[str]) -> None:
+        kept[rel] = sorted({*kept.get(rel, ()), *sources})
+
+    for candidate, sources in references.items():
+        rel = _resolve_candidate(candidate, keys, fold) if candidate else None
+        if rel is None:
             continue
-        for row in entries:
-            rel = row["rel"]
-            if row.get("kind") != "d" and (rel == ref or rel.startswith(ref + "/") or ref.startswith(rel + "/")):
-                kept.setdefault(rel, [])
-                kept[rel] = sorted({*kept[rel], *sources})
+        add(rel, sources)
+        if kinds.get(rel) == "d":
+            prefix = fold(rel) + "/"
+            for row in entries:
+                if fold(row["rel"]).startswith(prefix):
+                    add(row["rel"], sources)
     return kept
 
 
@@ -1810,7 +1929,7 @@ def _clean_entries(
                 changed.append(row["rel"])
 
         for row in reversed(entries):  # deepest directories first
-            if row.get("kind") != "d" or row["rel"] in dirs.unusable:
+            if row.get("kind") != "d" or row["rel"] in dirs.unusable or row["rel"] in keep:
                 continue
             parent_fd, name = parent_of(row)
             if parent_fd is None:
@@ -1983,9 +2102,18 @@ def finalize(
         if "" in references:
             named_by = ", ".join(references[""][:3])
             raise DriveArchiveRefused(f"{directory} itself is named by {named_by}; nothing removed")
-        referenced = _referenced_entries(entries, references)
+        referenced = _referenced_entries(entries, references, _case_insensitive(directory))
         held_at_pack = dict(manifest.get("held") or {})  # never packed: still in the folder, never touched
-        held = {**held_at_pack, **_held_entries(directory, [row["rel"] for row in entries], home)}  # rules today
+        in_quarantine: dict[str, Path] = {}  # a resumed run: the rules today must see these bytes too
+        quarantine_name = str(((intent or {}).get("quarantine") or {}).get("name") or "")
+        quarantine_dir = directory / quarantine_name if quarantine_name.startswith(QUARANTINE_PREFIX) else None
+        if quarantine_dir is not None and quarantine_dir.is_dir() and not quarantine_dir.is_symlink():
+            for qname in os.listdir(quarantine_dir):
+                idx = _quarantine_index(qname)
+                if idx is not None and idx < len(entries) and entries[idx].get("kind") != "d":
+                    in_quarantine[entries[idx]["rel"]] = quarantine_dir / qname
+        rels = [row["rel"] for row in entries]
+        held = {**held_at_pack, **_held_entries(directory, rels, home, in_quarantine)}  # the rules today
         listing_bytes = _read_regular_nofollow(paths.listing)
         if intent is None:
             token = secrets.token_hex(8)

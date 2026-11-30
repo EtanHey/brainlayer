@@ -49,15 +49,24 @@ untouched for 14 days is not the same as an unused one.
   - finalize asks again, because the rules may have changed since pack.
   - If `node` or the planner is missing, or the run fails, both steps refuse.
 - **Live references.** Before finalize removes anything, it searches for the folder's path in
-  `~/.golems`, `~/.config`, `~/Library/LaunchAgents`, `~/.claude` and `~/.codex`, and in every
-  `~/Gits` repo's tracked files. It skips transcripts, logs, caches and files over 2 MiB.
+  `~/.golems`, `~/.config`, `~/Library/LaunchAgents`, `~/.claude` and `~/.codex`, and in the
+  tracked files of every `~/Gits` checkout and linked worktree (`git worktree list`). It reads
+  whole files at any size, and skips only transcripts, logs and caches.
   - **Spellings that count:** any spelling containing the path relative to `~/Gits` (absolute,
-    `~/`, `$HOME/`, or bare `repo/docs.local/...`), and in the owning repo's own files also
-    `docs.local/...`. A symlink there that points into the folder counts too.
-  - **A named file stays in place** and is listed in the stub. It is still in the archive.
+    `~/`, `$HOME/`, or bare `repo/docs.local/...`), and in the owning repo's own checkouts also
+    `docs.local/...`. On a case-insensitive volume (the APFS default), any letter case counts. A
+    symlink there that points into the folder counts too.
+  - **Which entry it names:** a path may hold spaces and commas, so the text after the folder runs
+    to a quote, a newline or an angle bracket. It resolves to the longest manifest entry it starts
+    with, also trying JSON-escaped and URL-encoded forms.
+  - **A named file stays in place** and is listed in the stub. It is still in the archive. A named
+    directory keeps everything under it, empty directories included.
   - **A reference to the folder itself refuses** before any change.
-  - **The scan is all or nothing:** an unreadable directory or a failed `git grep` refuses.
+  - **The scan is all or nothing:** an unreadable directory or a failed git command refuses.
   - **Processes with files open:** that is the exclusive-access check's job.
+  - **A resumed finalize** asks drive-offload about entries already in its quarantine too: the
+    original path decides the name rules, the quarantined bytes the content rule. A held entry is
+    moved back, never deleted.
 - drive-archive's own secret-name patterns (below) still apply as an extra, stricter filter, until
   the fleet picks one of the two tools.
 

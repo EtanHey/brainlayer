@@ -1606,3 +1606,91 @@ def test_the_hold_rule_settings_keep_their_names():
         PROTECT_ENV,
         NODE_ENV,
     )
+
+
+# ---------------------------------------------------------------- Codex review of 1749071b: six blocking findings
+
+
+def _live_config(home, text):
+    config = home / ".config/tool/settings.json"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(text)
+    return config
+
+
+def test_a_resumed_finalize_applies_a_new_hold_to_bytes_already_in_quarantine(
+    evidence, state, home, monkeypatch, tmp_path
+):
+    row, archive, drive = _uploaded(evidence, state)
+    real_verify = drive_archive._verify_and_unlink
+    monkeypatch.setattr(drive_archive, "_verify_and_unlink", lambda *a: (_ for _ in ()).throw(OSError("interrupted")))
+    with pytest.raises(OSError):
+        _finalize(evidence, archive, state, drive, home)
+    assert not (evidence / "a.md").exists()  # moved into quarantine, not yet deleted
+    stricter = tmp_path / "stricter.mjs"
+    stricter.write_text("export function holds() { return (p) => p.endsWith('/a.md') ? 'protected' : null; }\n")
+    monkeypatch.setenv(PLANNER_ENV, str(stricter))
+    monkeypatch.setattr(drive_archive, "_verify_and_unlink", real_verify)
+    result = _finalize(evidence, archive, state, drive, home)
+    assert (evidence / "a.md").read_text() == "alpha\n" and result["kept_held"].get("a.md") == "protected"
+
+
+@pytest.mark.parametrize("name", ["file with spaces.txt", "file,part.txt", "notes (final).md"])
+def test_a_named_file_with_spaces_or_commas_is_kept(evidence, state, home, name):
+    target = evidence / name
+    target.write_text("needed\n")
+    _age(evidence)
+    row, archive, drive = _uploaded(evidence, state)
+    _live_config(home, json.dumps({"path": str(target)}))
+    result = _finalize(evidence, archive, state, drive, home)
+    assert target.read_text() == "needed\n" and name in result["kept_referenced"]
+
+
+def test_a_different_letter_case_names_the_same_file_on_this_volume(evidence, state, home):
+    if not (evidence / "A.MD").exists():
+        pytest.skip("case-sensitive volume: A.MD is a different name here")
+    row, archive, drive = _uploaded(evidence, state)
+    _live_config(home, json.dumps({"path": str(evidence / "A.MD")}))
+    result = _finalize(evidence, archive, state, drive, home)
+    assert (evidence / "a.md").exists() and "a.md" in result["kept_referenced"]
+
+
+def test_a_named_empty_directory_is_kept(evidence, state, home):
+    (evidence / "working-dir").mkdir()
+    _age(evidence)
+    row, archive, drive = _uploaded(evidence, state)
+    _live_config(home, json.dumps({"cwd": str(evidence / "working-dir")}))
+    result = _finalize(evidence, archive, state, drive, home)
+    assert (evidence / "working-dir").is_dir() and "working-dir" in result["kept_referenced"]
+
+
+def test_a_big_config_is_read_whole(evidence, state, home):
+    row, archive, drive = _uploaded(evidence, state)
+    _live_config(home, json.dumps({"padding": "x" * (3 << 20), "path": str(evidence / "a.md")}))  # name past 3 MiB
+    result = _finalize(evidence, archive, state, drive, home)
+    assert (evidence / "a.md").exists() and "a.md" in result["kept_referenced"]
+
+
+def test_a_linked_worktree_naming_a_file_keeps_it(evidence, state, home):
+    main = home / "Gits/main-repo"
+    main.mkdir(parents=True)
+    (main / "run.sh").write_text("echo initial\n")
+    for args in (
+        ["init", "-q"],
+        ["add", "."],
+        ["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "x"],
+    ):
+        subprocess.run(["git", "-C", str(main), *args], check=True, env=_clean_git_env())
+    linked = main / ".worktrees/lane"  # nested, the fleet's layout
+    subprocess.run(
+        ["git", "-C", str(main), "worktree", "add", "-q", "--detach", str(linked)], check=True, env=_clean_git_env()
+    )
+    (linked / "run.sh").write_text(f"cat {evidence}/a.md\n")  # only the worktree's tracked file names it
+    row, archive, drive = _uploaded(evidence, state)
+    result = _finalize(evidence, archive, state, drive, home)
+    assert (evidence / "a.md").exists() and result["kept_referenced"]["a.md"] == ["lane:run.sh"]
+
+
+def test_a_name_that_is_not_utf8_is_held_without_asking_node(home):
+    name = Path(os.fsdecode(b"/nonexistent/bad-\xff.txt"))
+    assert drive_archive.drive_offload_holds([name], home) == {name: "error: name is not UTF-8"}

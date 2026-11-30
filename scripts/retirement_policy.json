@@ -1336,6 +1336,16 @@
         "target": "urllib.parse.urlsplit"
       }
     },
+    "33bf828b591b0c0a85e99054570cce34e0a79a9d448266586a3afa360367a3ee": {
+      "non_cloud_purpose": "Local git child (git -C <checkout> grep / worktree list over ~/Gits checkouts and linked worktrees, GIT_* scrubbed, bounded timeout) for drive-archive finalize's live-reference check; no network, not a model endpoint. Site: src/brainlayer/drive_archive.py <module>._git subprocess.run.",
+      "site": {
+        "call_sha256": "26745b1e5e80dc59adc19972cf25fbe65eda470fc233092868807dd0f4eaa79c",
+        "kind": "child_process",
+        "owner": "<module>._git",
+        "path": "src/brainlayer/drive_archive.py",
+        "target": "subprocess.run"
+      }
+    },
     "3403b97ffe1d6cb21815a23d45af4ad3832d0760438138e1e138617f8a35d22f": {
       "non_cloud_purpose": "Owned local process-group shutdown and Popen type metadata; no subprocess is launched here.",
       "site": {
@@ -2470,16 +2480,6 @@
         "owner": "<module>",
         "path": "scripts/health_relay/health_relay.py",
         "target": "import subprocess"
-      }
-    },
-    "5cacbf9fa6c222eb2343392f3af4afbd51bb093724863cc1f3fee0b044a6f0ba": {
-      "non_cloud_purpose": "Local node child that calls orchestrator scripts/drive-offload planner.mjs holds() for drive-archive's hold rules (paths on stdin, one JSON reason per path out, bounded timeout, fails closed); no network, not a model endpoint. Site: src/brainlayer/drive_archive.py <module>.drive_offload_holds subprocess.run.",
-      "site": {
-        "call_sha256": "bb3cdb6901c72ba22443841e3a72c5b67f34232b49a7ec019b78ff984bc640ff",
-        "kind": "child_process",
-        "owner": "<module>.drive_offload_holds",
-        "path": "src/brainlayer/drive_archive.py",
-        "target": "subprocess.run"
       }
     },
     "5ccacf801317d0248eeee6af7f82ef4b4eae917c5659248c222e0b3f38b12774": {
@@ -4810,6 +4810,16 @@
         "target": "self.sock.connect"
       }
     },
+    "ac45894c91ec7bc4405a36f32f870f11125a372b0fa83ce6c86b4da08b3b8823": {
+      "non_cloud_purpose": "Local node child that calls orchestrator scripts/drive-offload planner.mjs holds() for drive-archive's hold rules (rule-path and content-path pairs on stdin, one JSON reason per pair out, bounded timeout, fails closed); no network, not a model endpoint. Site: src/brainlayer/drive_archive.py <module>.drive_offload_holds subprocess.run.",
+      "site": {
+        "call_sha256": "d3ddd715e36fc6c7a9f36431ab0a7ab7839bc92df6b5dfe0a7f9533bbf427cef",
+        "kind": "child_process",
+        "owner": "<module>.drive_offload_holds",
+        "path": "src/brainlayer/drive_archive.py",
+        "target": "subprocess.run"
+      }
+    },
     "ad6522adc4bc39857a4d36d679d90aa650e061e10c9246d5289d36ffce90ccd9": {
       "non_cloud_purpose": "Private retirement build/probe/validation harness; positive controls are blocked before sending",
       "site": {
@@ -5948,16 +5958,6 @@
         "owner": "<module>.run_bridge",
         "path": "src/brainlayer/mcp_stdio_bridge.py",
         "target": "socket.socket()"
-      }
-    },
-    "cde8c4a4e95f3a5b3bb880177bbb42ca8a8855172b697b13bceb1df2b6e3cbc5": {
-      "non_cloud_purpose": "Local git grep child (tracked files of each ~/Gits repo, GIT_* scrubbed, bounded timeout) for drive-archive finalize's live-reference check; no network, not a model endpoint. Site: src/brainlayer/drive_archive.py <module>.live_references subprocess.run.",
-      "site": {
-        "call_sha256": "080c750ff03fef990bd13328fc6098d536a396f4c3aedc1d22b3c24f8e14a9d2",
-        "kind": "child_process",
-        "owner": "<module>.live_references",
-        "path": "src/brainlayer/drive_archive.py",
-        "target": "subprocess.run"
       }
     },
     "ce128182c578e41cd630d63cac6ded17755ff6af4a5f473871fe39b9ebf73080": {
