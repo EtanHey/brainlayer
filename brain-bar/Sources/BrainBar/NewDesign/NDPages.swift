@@ -108,11 +108,16 @@ struct NDBackupsPage: View {
         pageBody
     }
 
+    static func headerItem(_ items: [NDR1.Item]) -> NDR1.Item? {
+        let checks = items.filter { !$0.concerns.isDisjoint(with: pageChecks) }
+        return checks.first { $0.severity == .red } ?? checks.first
+    }
+
     @ViewBuilder private var pageBody: some View {
         let m = store.model
         let r1 = store.r1
         let lanes = lanes(m)
-        let fault = r1.items.first { !$0.concerns.isDisjoint(with: Self.pageChecks) }
+        let fault = Self.headerItem(r1.items)
         let legend = Self.legend(lanes)
         let failed = legend.contains(Say.failed)
         let stalled = legend.contains(Say.notUploadingSince)
@@ -158,11 +163,20 @@ struct NDBackupsPage: View {
                         ForEach(lanes) { lane in
                             VStack(alignment: .leading, spacing: 0) {
                                 if let lane = Self.displayedLane(lane, progress: store.inputs.backupProgress) {
-                                    NDBackupLaneView(lane: lane)
+                                    NDBackupLaneView(lane: lane, waiting: lane.id == "backup_offsite" && store.inputs.backupWaiting != nil)
                                 }
-                                if lane.id == "backup_offsite", let progress = store.inputs.backupProgress {
-                                    BrainBarBackupProgressView(progress: progress)
-                                        .padding(.leading, Self.symbolColumn + Self.nameColumn).padding(.vertical, 4)
+                                if lane.id == "backup_offsite" {
+                                    if let sentence = store.inputs.backupWaitingSentence {
+                                        Text(sentence).font(NDType.body).foregroundStyle(ND.orangeText)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .padding(.leading, Self.symbolColumn + Self.nameColumn).padding(.vertical, 4)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .background(ND.card)
+                                            .accessibilityHidden(true)
+                                    } else if let progress = store.inputs.backupProgress {
+                                        BrainBarBackupProgressView(progress: progress)
+                                            .padding(.leading, Self.symbolColumn + Self.nameColumn).padding(.vertical, 4)
+                                    }
                                 }
                             }
                         }
@@ -263,6 +277,7 @@ struct NDBackupsPage: View {
         let jobs = store.inputs.jobs ?? []
         let databaseNext = jobs.first { $0.job == .backupDaily }?.nextRun ?? store.inputs.capture.backupDailyNextRunAt
         let conversationsNext = jobs.first { $0.job == .jsonlBackup }?.nextRun
+        let waitingOnLateCopy = store.r1.pipeline.backupWaitingOnLateCopy
         let driveDown = m.faults.contains { $0.concerns.contains("drive_auth") }
         func lane(_ id: String, _ name: String, _ attempts: [NDAttempt]?, next: Date?, stalls: Bool) -> Lane {
             let row = rows.first { $0.id == id }
@@ -287,7 +302,10 @@ struct NDBackupsPage: View {
                 }
             }
             events = events.filter { $0.hours >= -Self.past }
-            let stalled = stalls && (driveDown || (id == "backup_offsite" && row?.strong == true && store.inputs.backupProgress?.isStalled == true))
+            let waiting = id == "backup_offsite" && store.inputs.backupWaiting != nil
+            let waitingLate = waiting && waitingOnLateCopy
+            let strong = row?.strong == true && !waitingLate
+            let stalled = stalls && (driveDown || (id == "backup_offsite" && strong && store.inputs.backupProgress?.isStalled == true))
             if let next, !stalled {
                 events.append(.init(hours: next.timeIntervalSince(now) / 3600, kind: .next,
                                     help: Say.nextRunAt(NDR1.hhmm(next, store.inputs.capture))))
@@ -299,7 +317,8 @@ struct NDBackupsPage: View {
             let spoken = attempts == nil ? "\(name): the record could not be read"
                 : "\(name): \(count) \(count == 1 ? "attempt" : "attempts") this week, \(failed) failed" + errors
             let newest = row.map { ", newest " + ($0.number.value == "—" ? "not known" : $0.number.text) } ?? ""
-            let number = (row?.strong ?? false) ? faultNumber(row?.number) : row?.number ?? .unknown
+            var number = strong ? faultNumber(row?.number) : row?.number ?? .unknown
+            if waitingLate, number.value != NDModel.Number.unknown.value { number.tone = .warn }
             // Review N1: when the newest cell is unknown, the attempts keep their places (the log is the app's own read,
             // L2) but none of them is drawn as a confirmed copy, and the line from the first one to now is dashed.
             let unconfirmed = number.value == NDModel.Number.unknown.value
@@ -308,10 +327,12 @@ struct NDBackupsPage: View {
                 events = events.map { $0.kind == .next ? $0 : NDRail.Event(hours: $0.hours, kind: .unconfirmed) }
                 unconfirmedFrom = events.filter { $0.kind != .next }.map(\.hours).min()
             }
+            let waitingDetail = waiting ? store.inputs.backupWaitingSentence : nil
+            let accessibility = [spoken + newest, waitingDetail].compactMap { $0 }.joined(separator: ". ")
             return Lane(id: id, name: name, events: events, unknown: attempts == nil,
                         stalledFrom: stalled ? (lastRunHours ?? -Self.past) : nil, unconfirmedFrom: unconfirmedFrom,
                         help: retryHelp.isEmpty ? nil : retryHelp.joined(separator: " "),
-                        number: number, strong: row?.strong ?? false, accessibility: spoken + newest)
+                        number: number, strong: strong, accessibility: accessibility)
         }
         // R1.12 (§ C, E1): one name per thing, from the deck: the Drive copies by what they hold, and the check by what it
         // checks (the local copy, not memory itself: its help tag says which is which).
@@ -347,6 +368,7 @@ struct NDBackupsPage: View {
 /// One copy at 24 pt: `24 symbol | 196 name | rail | 84 Newest | 84 Next`.
 struct NDBackupLaneView: View {
     let lane: NDBackupsPage.Lane
+    var waiting = false
 
     var body: some View {
         let next = lane.events.first { $0.kind == .next }
@@ -362,7 +384,7 @@ struct NDBackupLaneView: View {
             NDRail(past: NDBackupsPage.past, ahead: NDBackupsPage.ahead, events: lane.events, unknown: lane.unknown,
                    stalledFrom: lane.stalledFrom, unconfirmedFrom: lane.unconfirmedFrom)
             Text(newest).font(lane.strong ? NDType.numberStrong : NDType.number)
-                .foregroundStyle(lane.strong ? ND.redText : ND.t2)
+                .foregroundStyle(lane.strong ? ND.redText : waiting && lane.number.tone == .warn ? ND.orangeText : ND.t2)
                 .frame(width: NDBackupsPage.valueColumn, alignment: .trailing)
             Text(next.map { Say.inAge(NDFormat.ageText($0.hours * 3600)) } ?? NDModel.Number.unknown.value).font(NDType.number)
                 .foregroundStyle(ND.t2)

@@ -230,6 +230,12 @@ struct NDR1: Equatable, Sendable {
                 covered.formUnion(["maintenanceWeekly", "weekly"])
             }
         }
+        if pipeline.backupWaitingOnLateCopy, let sentence = pipeline.backupWaitingSentence {
+            items.append(Item(id: "notice.drive.backup-waiting", severity: .orange,
+                              title: BrainBarMenuPresenter.Say.driveLate.text, detail: sentence,
+                              action: nil, strip: nil, concerns: ["backup_offsite"], station: .drive))
+            covered.insert("backup_offsite")
+        }
         // Amber notices the pipeline draws on a station with no item yet, in the station's own words (R2A 9), decided
         // from the verdict itself, never from the presenter's classification: main's R31 presenter makes an amber check a
         // notice rather than a fault, and the window must say the same thing on either side of that change.
@@ -276,6 +282,16 @@ struct NDR1: Equatable, Sendable {
             let title = uploadingAge.map(Say.driveCopyUploading) ?? f.title
             items.append(Item(id: "p." + f.title, severity: red ? .red : .orange, title: title, detail: f.shownFacts.joined(separator: " "),
                               action: action, strip: nil, concerns: f.concerns, station: station))
+        }
+        // The presenter can collapse two red copy checks into one. If the database copy
+        // is now an amber waiting notice, still give the independent transcript fault a row.
+        if pipeline.backupWaitingOnLateCopy, let transcripts = check("transcripts"), transcripts.state == .red,
+           !items.contains(where: { $0.severity == .red && $0.concerns.contains("transcripts") }) {
+            let newest = verdict.flatMap { BrainBarMenuPresenter.copyAge(transcripts.ageS, c, $0) }
+            items.append(Item(id: "transcripts.backup-waiting", severity: .red,
+                              title: BrainBarMenuPresenter.Say.conversationsLate.text,
+                              detail: newest.map { BrainBarMenuPresenter.Say.newestIs($0) },
+                              action: copyReport, strip: nil, concerns: ["transcripts"], station: .drive))
         }
         // Search by meaning behind (orange, late) or stalled (red): no button, there is nothing to do.
         if !pipeline.allUnconfirmed, let embedding = check("embedding"), let s = sev(embedding) {

@@ -38,6 +38,8 @@ struct NDInputs: Sendable {
     var localCopiesKept: Int? = nil
     var canRevealLocalCopy = false
     var backupProgress: BrainBarBackupProgress? = nil
+    var backupWaiting: BrainBarBackupWaiting? = nil
+    var backupWaitingSentence: String? { backupWaiting?.sentence(in: capture.timeZone) }
     var driveRetention: BrainBarDriveRetention? = nil
     /// A copy of the report failed: the copy row says so until it goes (R12).
     var copyReportFailed = false
