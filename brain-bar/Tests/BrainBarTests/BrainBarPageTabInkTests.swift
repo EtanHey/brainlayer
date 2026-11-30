@@ -181,6 +181,41 @@ final class BrainBarPageTabInkTests: XCTestCase {
         XCTAssertEqual(store.tabs.shownSelection, 0)
     }
 
+    /// w383: the live page (it takes clicks and VoiceOver reads it; `NDPageStrip` keys both `allowsHitTesting` and
+    /// `accessibilityHidden` to `NDPageStrip.isLive`) is the tab the control shows. Checked at w381's states on the real
+    /// pager. In-process, SwiftUI exposes neither its accessibility labels nor its hit regions to AppKit (both read empty,
+    /// even in a window), so the rule is checked where both modifiers read it, and the rule b8a8609e used is evaluated
+    /// beside it to show it fails these states.
+    func testOnlyThePageOfTheShownTabIsLive() {
+        let pager = GlassTabPager(count: 3)
+        pager.isLive = { true }
+        func live() -> [Int] { (0..<3).filter { NDPageStrip.isLive($0, shown: pager.shownSelection) } }
+        /// b8a8609e: live while within half a page of the presented position.
+        func liveByPosition() -> [Int] { (0..<3).filter { abs(Double($0) - pager.progress) < 0.5 } }
+        XCTAssertEqual(live(), [0], "at rest: the shown page")
+        // Exactly halfway, tracking: the control shows Backups.
+        pager.grab(at: 0)
+        pager.drag(to: 0.5, at: 0.01)
+        XCTAssertEqual(pager.shownSelection, 1)
+        XCTAssertEqual(live(), [1], "halfway: exactly one page, the shown one")
+        XCTAssertEqual(liveByPosition(), [], "b8a8609e: no page was live at exactly halfway")
+        // w381's release back to Overview: pages still at 0.55, control already on Overview.
+        pager.drag(to: 0.70, at: 0.20)
+        pager.drag(to: 0.55, at: 0.23)
+        pager.release(at: 0.23)
+        XCTAssertEqual(pager.phase, .settling)
+        XCTAssertEqual(pager.progress, 0.55)
+        XCTAssertEqual(pager.shownSelection, 0)
+        XCTAssertEqual(live(), [0], "the release's pick is live at once; the page it left is not")
+        XCTAssertEqual(liveByPosition(), [1], "b8a8609e: Backups stayed live while the control showed Overview")
+        // Clicking Jobs from rest: live moves with the control at once, while the pages travel.
+        pager.jump(to: 0)
+        pager.select(2, at: 1)
+        XCTAssertEqual(pager.progress, 0)
+        XCTAssertEqual(live(), [2])
+        XCTAssertEqual(liveByPosition(), [0], "b8a8609e: Overview stayed live until the pages passed halfway")
+    }
+
     static func segmentedControl(in view: NSView) -> NSSegmentedControl? {
         if let control = view as? NSSegmentedControl { return control }
         for sub in view.subviews { if let found = segmentedControl(in: sub) { return found } }

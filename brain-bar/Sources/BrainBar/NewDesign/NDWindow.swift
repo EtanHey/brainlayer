@@ -162,8 +162,8 @@ struct NDPageTabs: View {
 /// The pages side by side, each in its own vertical scroll, offset by the pager's progress and clipped to the window: a
 /// swipe or a settle moves them exactly as far as the pill moves between its slots. All three pages stay built and laid
 /// out at all times (M1 recording r1: building a page when a swipe reached it, or when a click committed, held the main
-/// thread for 45-120 ms, so the first frames of the motion were never drawn); off-screen pages take no hits and are
-/// hidden from VoiceOver, and each keeps its scroll position. Reduce Motion: they stay in place and cross-fade by the
+/// thread for 45-120 ms, so the first frames of the motion were never drawn); only the page of the tab the control
+/// shows takes hits and is read by VoiceOver, and each keeps its scroll position. Reduce Motion: they stay in place and cross-fade by the
 /// same progress.
 struct NDPageStrip: View {
     let store: NDStore
@@ -177,9 +177,13 @@ struct NDPageStrip: View {
         GeometryReader { geometry in
             let width = geometry.size.width
             let progress = pager.progress
+            // The page that takes clicks and is read by VoiceOver: the tab the control shows (`shownSelection`), while
+            // tracking and while settling. A release or click shows its pick at once, so the page it leaves stops
+            // taking clicks at once too, and exactly one page is live even at the halfway point (w383).
             ZStack(alignment: .topLeading) {
                 ForEach(NDPage.allCases, id: \.self) { page in
-                    let distance = Double(NDPage.allCases.firstIndex(of: page) ?? 0) - progress
+                    let index = NDPage.allCases.firstIndex(of: page) ?? 0
+                    let distance = Double(index) - progress
                     pageScroll(page)
                         .frame(width: width, height: geometry.size.height)
                         .offset(x: reduceMotion ? 0 : CGFloat(distance) * width)
@@ -187,8 +191,8 @@ struct NDPageStrip: View {
                         // scroller knob otherwise showed a 5.5 pt sliver at the window's edge at rest (w380). It stays
                         // built and laid out (only its opacity changes), so a swipe never builds a page.
                         .opacity(reduceMotion ? max(0, 1 - abs(distance)) : (abs(distance) < 1 ? 1 : 0))
-                        .allowsHitTesting(abs(distance) < 0.5)
-                        .accessibilityHidden(abs(distance) >= 0.5)
+                        .allowsHitTesting(Self.isLive(index, shown: pager.shownSelection))
+                        .accessibilityHidden(!Self.isLive(index, shown: pager.shownSelection))
                 }
             }
         }
@@ -203,6 +207,11 @@ struct NDPageStrip: View {
             MainActor.assumeIsolated { NDLaidOutPagesProbe.swap?(shown, animated) }
         }
     }
+
+    /// The one rule for both: the page at `index` takes clicks and is read by VoiceOver only when it is the tab the
+    /// control shows. Never by position alone (before w383, `abs(distance) < 0.5`: a page the release had already left
+    /// stayed live while it settled away, and at exactly halfway no page was).
+    static func isLive(_ index: Int, shown: Int) -> Bool { index == shown }
 
     private func pageScroll(_ page: NDPage) -> some View {
         ScrollView(.vertical) {
