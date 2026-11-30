@@ -182,7 +182,7 @@ def _atomic_write_json(path: Path, data: Mapping[str, Any]) -> None:
 @contextmanager
 def _file_lock(path: Path) -> Iterator[None]:
     """A blocking advisory lock for short read-modify-write updates of a shared state file."""
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _ensure_dir_durable(path.parent)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -194,9 +194,24 @@ def _file_lock(path: Path) -> Iterator[None]:
 # Allowlist for words of an exception message: plain words and small numbers, with light punctuation.
 # Anything else (paths, URLs, key=value pairs, dotted or mixed tokens) becomes "[redacted]".
 _SAFE_ERROR_WORD = re.compile(r"[(\"']?(?:[A-Za-z][a-z]{0,23}|[A-Z]{1,6}|\d{1,6})[)\"']?[.,:;!?]?")
-_CREDENTIAL_LEAD_WORDS = frozenset(
-    {"bearer", "basic", "token", "authorization", "password", "secret", "key", "apikey", "credential", "credentials"}
+# A word that names a credential (``Bearer``, ``access_token:``, ``password``, ``Set-Cookie``...) redacts EVERY word after
+# it, whatever separator or spacing follows ("access_token : abc"), so a multi-word value is covered too.
+_CREDENTIAL_MARKERS = (
+    "token",
+    "secret",
+    "passw",
+    "passphrase",
+    "auth",
+    "bearer",
+    "basic",
+    "credential",
+    "cookie",
+    "session",
+    "signature",
+    "key",
 )
+# HTTP status names that contain a marker but label no value; they keep "401 Unauthorized: ..." readable.
+_CREDENTIAL_MARKER_EXEMPT = frozenset({"unauthorized", "unauthenticated"})
 SAFE_ERROR_MAX_CHARS = 300
 
 
@@ -204,21 +219,25 @@ def _safe_error(exc: BaseException) -> str:
     """A diagnostic safe for the ledger and the terminal: the exception type plus allowlisted words only.
 
     An OSError with an errno reports its errno name and the OS's own text for it. Any other message
-    keeps only plain words and small numbers; every other token (and the word after a credential
-    lead word such as ``Bearer`` or ``token``) is redacted, so a bearer token, an ``access_token=...``
-    pair or a session URL never reaches the ledger or stdout/stderr.
+    keeps only plain words and small numbers; every other token is redacted, and so is every word after
+    one that names a credential (``Bearer``, ``access_token:``, ``password``...), so a bearer token, an
+    ``access_token: value`` pair, a multi-word passphrase or a session URL never reaches the ledger or
+    stdout/stderr.
     """
     name = type(exc).__name__
     if isinstance(exc, OSError) and isinstance(exc.errno, int):
         code = errno.errorcode.get(exc.errno, str(exc.errno))
         return f"{name}: [{code}] {os.strerror(exc.errno)}"
     kept: list[str] = []
-    redact_next = False
+    redact_rest = False
     for word in str(exc).split():
-        bare = word.strip("()\"'.,:;!?").lower()
-        if redact_next or not _SAFE_ERROR_WORD.fullmatch(word):
+        lowered = word.lower()
+        names_credential = lowered.strip("()\"'.,:;!?") not in _CREDENTIAL_MARKER_EXEMPT and any(
+            marker in lowered for marker in _CREDENTIAL_MARKERS
+        )
+        if redact_rest or not _SAFE_ERROR_WORD.fullmatch(word):
             word = "[redacted]"
-        redact_next = bare in _CREDENTIAL_LEAD_WORDS
+        redact_rest = redact_rest or names_credential
         if not (word == "[redacted]" and kept and kept[-1] == "[redacted]"):
             kept.append(word)
     message = " ".join(kept)[:SAFE_ERROR_MAX_CHARS]
@@ -720,7 +739,7 @@ class _RefreshingCredentials:
 
 @contextmanager
 def _upload_lock(state_dir: Path) -> Iterator[None]:
-    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _ensure_dir_durable(state_dir)
     fd = os.open(state_dir / "upload.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
         try:

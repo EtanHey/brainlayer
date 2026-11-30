@@ -1130,6 +1130,27 @@ def test_cr_r1_safe_error_keeps_only_allowlisted_words():
     )
 
 
+@pytest.mark.parametrize(
+    "message, secret_words",
+    [
+        ("access_token: abcdef", ("abcdef",)),  # a label glued to its colon, then a plain-word value
+        ("access_token : abcdef", ("abcdef",)),  # the separator alone between label and value
+        ("refresh token = abcdef", ("abcdef",)),
+        ("password is correct horse battery staple", ("correct", "horse", "battery", "staple")),  # multi-word value
+        ("cookie\nabcdef", ("abcdef",)),
+    ],
+)
+def test_cr_r1_no_word_after_a_credential_label_survives(message, secret_words):
+    text = drive_archive._safe_error(RuntimeError(message))
+    assert not any(word in text for word in secret_words), text
+    assert text.endswith("[redacted]")
+
+
+def test_cr_r1_http_status_names_keep_the_diagnostic_readable():
+    text = drive_archive._safe_error(RuntimeError("401 Unauthorized: request had invalid scope"))
+    assert text == "RuntimeError: 401 Unauthorized: request had invalid scope"
+
+
 def test_cr_r2_a_rollback_failure_keeps_the_original_error_and_the_ledger_row(evidence, state, monkeypatch):
     archive = evidence.with_name("weave-2026-10.tar.zst")
     listing = archive.with_name(archive.name + ".listing.txt")
@@ -1179,3 +1200,20 @@ def test_cr_r7_new_state_directories_are_fsynced_into_their_parents(tmp_path, mo
     assert tmp_path in synced  # the new state_dir's entry
     assert tmp_path / "state" in synced  # the new uploads/ entry
     assert tmp_path / "state" / "uploads" in synced  # the file's own entry
+
+
+@pytest.mark.parametrize("which", ["upload_lock", "file_lock"])
+def test_cr_r7_lock_paths_create_their_directories_durably(tmp_path, monkeypatch, which):
+    synced = []
+    real = drive_archive._fsync_dir
+    monkeypatch.setattr(drive_archive, "_fsync_dir", lambda d: (synced.append(Path(d)), real(d)))
+    state_dir = tmp_path / "state" / "drive-archive"
+    lock = (
+        drive_archive._upload_lock(state_dir)
+        if which == "upload_lock"
+        else drive_archive._file_lock(state_dir / "x.lock")
+    )
+    with lock:
+        pass
+    assert tmp_path in synced  # the new state/ entry
+    assert tmp_path / "state" in synced  # the new drive-archive/ entry
