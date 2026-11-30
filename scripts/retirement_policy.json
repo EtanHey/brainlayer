@@ -1746,6 +1746,14 @@
         "target": "socket.socket"
       }
     },
+    "4124769bdb835528277263a1652bf588b903afb3cfe39beeaa37b87ee2bd9d46": {
+      "non_cloud_purpose": "Homebrew release updater: inherited local file-lock custody through supervisor/installer lifetime and the exec handoff to the new keg helper; stops BrainBar locally (launchctl bootout, SIGTERM/SIGKILL by bundle path) before pinned install, local codesign/Gatekeeper checks and recovery; no model transport. Shared auto-activation contention publishes an operation-owned local waiting receipt under shared custody and a serialized writer lock; no network or model transport added. After terminal success, unregister the retained rollback bundle from the local LaunchServices registry.",
+      "site": {
+        "body_sha256": "a9d4a6898c901ba968cf8a70755aa199a2742689c5ea266d6cb855db3e357ff8",
+        "kind": "non_python_source",
+        "path": "scripts/brainbar-update.sh"
+      }
+    },
     "417efb5945b5fc6d37f5ee82bdc4f3eea5f76caa6883cd6eb48e898fcef4aa6d": {
       "non_cloud_purpose": "Offline local updater verification harness: subprocess runs only targeted pytest cases with injected fake brew, app, process sampler and keg against isolated deliberately broken script copies. No real brew, network, production data or model call.",
       "site": {
@@ -5562,14 +5570,6 @@
         "owner": "<module>",
         "path": "scripts/retirement_guard.py",
         "target": "import importlib.util"
-      }
-    },
-    "c2ebc79273fff8791e1cf33f2ced0bbbd982cc2b138e655383e4fe7a624a48d7": {
-      "non_cloud_purpose": "Homebrew release updater: inherited local file-lock custody through supervisor/installer lifetime and the exec handoff to the new keg helper; stops BrainBar locally (launchctl bootout, SIGTERM/SIGKILL by bundle path) before pinned install, local codesign/Gatekeeper checks and recovery; no model transport. Shared auto-activation contention publishes an operation-owned local waiting receipt under shared custody and a serialized writer lock; no network or model transport added.",
-      "site": {
-        "body_sha256": "6dafe3a4e58917f84f6fefe16d203e9b8c711ca4e5fc33ba7cbb80dd0c98da99",
-        "kind": "non_python_source",
-        "path": "scripts/brainbar-update.sh"
       }
     },
     "c31de91e6059990d189c7d48d35d4d3162747cdb88977cdc06605b3db5784ff2": {
