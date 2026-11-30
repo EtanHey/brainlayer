@@ -31,6 +31,7 @@ def admission(monkeypatch):
         monkeypatch.setenv("HOME", str(path))
         monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m4")
         monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_LOCK_PATH", str(path / "lock"))
+        monkeypatch.setenv("BRAINLAYER_BACKUP_UPLOAD_LOCK_PATH", str(path / "lock"))
         monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_LOG_PATH", str(path / "heavy.log"))
         monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_WINDOW_SECONDS", "20")
         monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_RETRY_SECONDS", "10")
@@ -39,6 +40,7 @@ def admission(monkeypatch):
         monkeypatch.delenv("BRAINLAYER_BACKUP_PHASE", raising=False)
         monkeypatch.delenv("BRAINLAYER_BACKUP_UPLOAD_SNAPSHOT", raising=False)
         monkeypatch.setenv("BRAINLAYER_BACKUP_LOG_PATH", str(path / "journal.log"))
+        monkeypatch.setenv("BRAINLAYER_BACKUP_STAGING_DIR", str(path))
         clock = [0.0]
         # Keep simulated lane time out of stdlib time: background uploader/library
         # threads may sleep while this fixture is active (including Linux CI).
@@ -49,7 +51,7 @@ def admission(monkeypatch):
         monkeypatch.setattr(gate, "time", lane_time)
         monkeypatch.setattr(backup, "time", lane_time)
         monkeypatch.setattr(gate, "_pressure_reason", lambda *args: None)
-        monkeypatch.setattr(gate, "_disk_reason", lambda host, failed_proofs=None: None)
+        monkeypatch.setattr(gate, "_disk_reason", lambda host, failed_proofs=None, **kwargs: None)
         monkeypatch.setattr(gate, "expected_phase_seconds", lambda: 60)
         monkeypatch.setattr(backup, "_configured_backup_timeout_seconds", lambda: 3600)
         yield path, clock
@@ -65,12 +67,13 @@ def disk_admission(admission, monkeypatch):
     monkeypatch.setattr(backup, "_database_logical_size_bytes", lambda db: 16 * 1024**3)
     monkeypatch.setattr(backup, "_estimated_gzip_bytes", lambda staging, size: 8 * 1024**3)
     monkeypatch.setattr(backup, "_should_run_full_verify", lambda date: False)
+    monkeypatch.setattr(backup, "_rotate_verified_archives_before_upload", lambda _, **kw: [])
 
     def space(volume, *, include_available):
         assert volume == path
-        assert include_available is False  # Purgeable capacity cannot satisfy the reserve.
+        assert include_available is (sys.platform == "darwin")
         free = int(free_gib[0] * 1024**3)
-        return backup.disk_space.DiskSpace(200 * 1024**3, free, 200 * 1024**3 - free, "fake", "fake")
+        return backup.disk_space.DiskSpace(free, free, 0, "fake", "fake")
 
     monkeypatch.setattr(backup.disk_space, "measure_disk_space", space)
     monkeypatch.setattr(gate, "_disk_reason", REAL_DISK_REASON)
@@ -576,7 +579,7 @@ def test_sigkill_mid_wait_leaves_durable_alert(admission):
 import os, signal
 from brainlayer import backup_daily as backup, backup_heavy_gate as gate
 gate._pressure_reason = lambda *args: 'swap too high'
-gate._disk_reason = lambda host, failed_proofs=None: None
+gate._disk_reason = lambda host, failed_proofs=None, **kwargs: None
 def wait(seconds):
     os.write(int(os.environ['BACKUP_TEST_READY_FD']), b'w')
     signal.pause()
@@ -773,7 +776,7 @@ def test_m1_resource_deferral_withdraws_reservation(admission, monkeypatch, prob
     monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m1")
     lock, next_slot = path / "lock", path / ".m1-heavy.next"
     lock.mkdir()
-    monkeypatch.setattr(gate, f"_{probe}_reason", lambda *args: "resource unavailable" if clock[0] else None)
+    monkeypatch.setattr(gate, f"_{probe}_reason", lambda *args, **kwargs: "resource unavailable" if clock[0] else None)
 
     def sleep(seconds):
         if clock[0] == 0:

@@ -39,6 +39,21 @@ Cleanup hashes the local archive again immediately before unlinking it. Unknown 
 do not displace the verified cohort, so they can leave more files than the target count.
 Host detection comes from `backup_heavy_gate`.
 
+When upload admission is short of space, a newer locally verified compressed snapshot
+may fill a local retention slot before its upload completes. Its latest receipt must
+record a successful `integrity_check`, and its current bytes must match the recorded
+artifact identity. Only older archives with their own exact, live-verified Drive copy
+may then rotate. Pins, unknown files and unverified archives remain protected. The
+staging lock covers proof, the fresh listing and cleanup. A receipt-only estimate of
+allocated blocks from eligible, non-kept, non-pinned archives must first cover both
+capacity gaps; otherwise admission defers without listing Drive or hashing payloads.
+After the fresh listing and hash proofs, the sweep rechecks that the proven deletion
+candidates still cover the gap before unlinking any archive.
+Unchanged newer-file hash proofs are cached by device, inode, size, mtime and ctime
+for the gate process; receipt eligibility is checked again on each retry. Space is
+measured again after cleanup. This avoids keeping two snapshots solely while waiting
+to upload one.
+
 The file named by `.weekly-backup-pin.json` stays protected until its owner replaces or
 removes the pin. A malformed pin refuses cleanup. One-off `*-pre-*.db` migration copies
 are never automatically deleted. A newer verified snapshot reports older copies by path,
@@ -145,6 +160,48 @@ Direct Google Drive API upload is used because the post-repair machine no longer
 That mount is not present after repair, and `/Applications/Google Drive.app` is also absent. The API path avoids depending on that local mount.
 
 ## Implementation
+
+### Admission and one-run overrides
+
+On macOS the disk gate compares available-for-important-usage capacity (including
+reclaimable space) with the phase peak, retained clone reserves and host floor.
+Free-now must independently cover the phase peak, clone reserves and a 2 GiB raw
+floor; purgeable capacity cannot satisfy that check. Other platforms continue to
+use free-now for admission. A refusal names both available and free-now capacity.
+
+Snapshot and `all` phases take the shared heavy slot and check load/swap. Upload
+takes only a private upload lock, so one upload can run while builds hold the heavy
+slots; it still passes disk admission using the upload verification peak. The
+staging lock continues to serialize filesystem changes across all phases. Upload
+admission probes it non-blocking and defers with `staging busy` while another phase
+holds it. Upload custody logs default beside the private upload lock, separate from
+the fleet heavy-slot log (`BRAINLAYER_BACKUP_UPLOAD_LOG_PATH` overrides this path).
+
+| Environment variable | Default / meaning |
+| --- | --- |
+| `BRAINLAYER_BACKUP_HEAVY_HOST_FREE_GIB` | 40 on M4, 0 on M1; nonnegative host reserve |
+| `BRAINLAYER_BACKUP_HEAVY_HOST` | Detected host; optional `m1` or `m4` |
+| `BRAINLAYER_BACKUP_HEAVY_LOAD` | 12; load must be below this for heavy phases |
+| `BRAINLAYER_BACKUP_HEAVY_SWAP_GIB` | 9; swap usage must be below this for heavy phases |
+| `BRAINLAYER_BACKUP_HEAVY_WINDOW_SECONDS` | 21600; after this, heavy phases waive load/swap, never disk or locks |
+| `BRAINLAYER_BACKUP_HEAVY_RETRY_SECONDS` | 600; admission retry interval |
+| `BRAINLAYER_BACKUP_HEAVY_EXPECTED_SNAPSHOT_SECONDS` | 2400; reserved phase runtime |
+| `BRAINLAYER_BACKUP_HEAVY_EXPECTED_UPLOAD_SECONDS` | 1800; reserved phase runtime |
+| `BRAINLAYER_BACKUP_HEAVY_EXPECTED_ALL_SECONDS` | 4200; reserved phase runtime |
+| `BRAINLAYER_BACKUP_HEAVY_LOCK_PATH` | `~/.<host>-heavy.lock`; heavy phases only |
+| `BRAINLAYER_BACKUP_UPLOAD_LOCK_PATH` | `~/.brainlayer-backup-upload.lock`; upload only |
+| `BRAINLAYER_BACKUP_HEAVY_LOG_PATH` | `~/.<host>-heavy.log`; heavy-phase admission log |
+| `BRAINLAYER_BACKUP_UPLOAD_LOG_PATH` | Private upload lock path with `.log` suffix; upload admission log |
+
+Apply a floor override to one invocation, without changing installed defaults:
+
+```bash
+BRAINLAYER_BACKUP_HEAVY_HOST_FREE_GIB=20 /opt/homebrew/opt/brainlayer/libexec/venv/bin/python -m brainlayer.backup_daily
+```
+
+The override ends with that process. The raw floor, verification and pin rules
+remain in force. Numeric settings other than the host floor must be finite and
+positive; invalid settings refuse admission.
 
 Repo files:
 
