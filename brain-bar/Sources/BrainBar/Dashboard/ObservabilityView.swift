@@ -819,6 +819,9 @@ enum ObservabilityPresentation {
                 return .init(text: "Google Drive credentials restored — next backup pending", tone: .neutral)
             }
             // A job alert (#1031) carries a sentence written for Etan: show it as written.
+            if let waiting = BrainBarBackupWaiting(value) {
+                return .init(text: waiting.sentence(in: calendar.timeZone), tone: .amber)
+            }
             if value.hasPrefix(jobAlertPrefix) {
                 let reason = DriveAuthJSON.sanitized(String(value.dropFirst(jobAlertPrefix.count)))
                 return .init(text: reason ?? "Backup alert with no reason given", tone: .red)
