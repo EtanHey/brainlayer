@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import os
 import XCTest
@@ -108,6 +109,64 @@ final class T3AgentSourceTests: XCTestCase {
             XCTAssertEqual(issues, window)
             clock.withLock { $0 = $0.advanced(by: .seconds(1)) }
         }
+    }
+
+    func testHungIssuerTimesOutAndRetriesOncePerBackoffWindow() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let issuer = directory.appendingPathComponent("t3")
+        let pidFile = directory.appendingPathComponent("t3.pids")
+        let file = directory.appendingPathComponent("t3-session")
+        let credential = T3AgentCredential(t3Home: directory, file: file)
+        let script = """
+        #!/bin/sh
+        trap '' TERM
+        printf '%s\\n' "$$" >> "$0.pids"
+        exec /bin/sleep 30
+        """
+
+        func issuerPIDs() -> [pid_t] {
+            (try? String(contentsOf: pidFile, encoding: .utf8))?
+                .split(whereSeparator: \.isNewline).compactMap { pid_t($0) } ?? []
+        }
+
+        defer {
+            for pid in issuerPIDs() where kill(pid, 0) == 0 { _ = kill(pid, SIGKILL) }
+            try? FileManager.default.removeItem(at: directory)
+        }
+        try Data(script.utf8).write(to: issuer)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: issuer.path)
+
+        let server = StubServer(rejectOriginal: true)
+        let clock = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
+        let source = server.source(issuanceNow: { clock.withLock { $0 } }, issueCredential: {
+            try await credential.issue(executable: issuer.path, timeout: 0.5)
+        })
+
+        for window in 1...2 {
+            let started = await source.snapshot()
+            XCTAssertEqual(started.source, .processesOnly(reason: "T3 authorization in progress"))
+            try await waitForRetryDelay(source)
+            let timedOut = await source.snapshot()
+            guard timedOut.source == .processesOnly(reason: "T3 authorization unavailable; retry delayed") else {
+                return XCTFail("Hung issuer stayed in progress after the deadline")
+            }
+            clock.withLock { $0 = $0.advanced(by: .seconds(30 * 60 - 1)) }
+            for _ in 0..<8 {
+                let snapshot = await source.snapshot()
+                XCTAssertEqual(snapshot.source, .processesOnly(reason: "T3 authorization unavailable; retry delayed"))
+            }
+            let pids = issuerPIDs()
+            XCTAssertEqual(pids.count, window)
+            let pid = try XCTUnwrap(pids.last)
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while kill(pid, 0) == 0 && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(kill(pid, 0), -1, "The hung issuer must exit after the timeout")
+            clock.withLock { $0 = $0.advanced(by: .seconds(1)) }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
     }
 
     private func waitForRetryDelay(_ source: LiveT3AgentSource) async throws {
@@ -240,10 +299,11 @@ final class T3AgentSourceTests: XCTestCase {
 
         nonisolated func source(
             budget: Duration = .seconds(2),
-            issuanceNow: @escaping @Sendable () -> ContinuousClock.Instant = { .now }
+            issuanceNow: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
+            issueCredential: (@Sendable () async throws -> Void)? = nil
         ) -> LiveT3AgentSource {
             LiveT3AgentSource(port: { 3773 }, loadCredential: { await self.token },
-                              issueCredential: { try await self.issue() },
+                              issueCredential: issueCredential ?? { try await self.issue() },
                               send: { try await self.send($0) }, budget: budget, issuanceNow: issuanceNow)
         }
 

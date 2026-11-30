@@ -1,17 +1,18 @@
 import Darwin
 import Foundation
+import os
 
 /// Reads and writes only BrainBar's own read-only bearer credential.
 struct T3AgentCredential: Sendable {
     let t3Home: URL
     let file: URL
 
-    func issue() async throws {
-        guard let executable = ["/opt/homebrew/bin/t3", "/usr/local/bin/t3"]
+    func issue(executable: String? = nil, timeout: TimeInterval = 60) async throws {
+        guard let executable = executable ?? ["/opt/homebrew/bin/t3", "/usr/local/bin/t3"]
             .first(where: FileManager.default.isExecutableFile(atPath:)) else {
             throw Failure.unavailable
         }
-        let issued = try await Self.issue(executable: executable, base: t3Home.path)
+        let issued = try await Self.issue(executable: executable, base: t3Home.path, timeout: timeout)
         try save(issued)
     }
 
@@ -46,7 +47,7 @@ struct T3AgentCredential: Sendable {
         guard rename(temp.path, file.path) == 0 else { throw Failure.unavailable }
     }
 
-    private static func issue(executable: String, base: String) async throws -> String {
+    private static func issue(executable: String, base: String, timeout: TimeInterval) async throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = [
@@ -58,20 +59,40 @@ struct T3AgentCredential: Sendable {
         process.standardError = FileHandle.nullDevice
         process.standardInput = FileHandle.nullDevice
         return try await withCheckedThrowingContinuation { continuation in
+            let pending = OSAllocatedUnfairLock(initialState: Optional(continuation))
+            @Sendable func takeContinuation() -> CheckedContinuation<String, any Error>? {
+                pending.withLock { continuation in
+                    defer { continuation = nil }
+                    return continuation
+                }
+            }
+
             process.terminationHandler = { process in
-                do {
+                let result = Result {
                     guard process.terminationStatus == 0 else { throw Failure.unavailable }
                     let data = try output.fileHandleForReading.read(upToCount: 4096) ?? Data()
-                    continuation.resume(returning: try parse(data))
-                } catch {
-                    continuation.resume(throwing: Failure.unavailable)
+                    return try parse(data)
                 }
+                takeContinuation()?.resume(with: result)
             }
             do {
                 try process.run()
             } catch {
                 process.terminationHandler = nil
-                continuation.resume(throwing: Failure.unavailable)
+                takeContinuation()?.resume(throwing: Failure.unavailable)
+                return
+            }
+
+            let queue = DispatchQueue.global(qos: .utility)
+            queue.asyncAfter(deadline: .now() + timeout) {
+                guard let continuation = takeContinuation() else { return }
+                if process.isRunning {
+                    process.terminate()
+                    queue.asyncAfter(deadline: .now() + .seconds(1)) {
+                        if process.isRunning { _ = kill(process.processIdentifier, SIGKILL) }
+                    }
+                }
+                continuation.resume(throwing: Failure.timedOut)
             }
         }
     }
@@ -87,5 +108,5 @@ struct T3AgentCredential: Sendable {
         return token
     }
 
-    private enum Failure: Error { case unavailable }
+    private enum Failure: Error { case unavailable, timedOut }
 }
