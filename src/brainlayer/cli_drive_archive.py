@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -22,13 +24,21 @@ def _emit(result: dict[str, Any], json_output: bool, human: str) -> None:
 
 
 def _run(step: str, json_output: bool, action: Callable[[], dict[str, Any]], human: Callable[[dict], str]) -> None:
+    """stdout carries exactly one result line; every progress, retry and diagnostic print goes to stderr."""
     from .drive_archive import DriveArchiveRefused
 
     try:
-        result = action()
+        with contextlib.redirect_stdout(sys.stderr):  # includes the reused backup uploader's prints
+            result = action()
     except DriveArchiveRefused as exc:
         _emit({"step": step, "status": "refused", "error": str(exc)}, json_output, f"{step}: REFUSED: {exc}")
         raise typer.Exit(2) from None
+    if result.get("status") == "partial":
+        still = ", ".join(result.get("still_here") or [])
+        _emit(
+            result, json_output, f"{step}: PARTIAL: kept {result['local_path']} entries: {still}; stub {result['stub']}"
+        )
+        raise typer.Exit(1)
     _emit(result, json_output, human(result))
 
 

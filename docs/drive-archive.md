@@ -12,7 +12,14 @@ brainlayer drive-archive finalize ~/Gits/<repo>/docs.local/<folder> \
   --archive ~/Gits/<repo>/docs.local/<folder>.tar.zst
 ```
 
-Every subcommand takes `--json` (one result object). A refusal exits 2 and changes nothing.
+Every subcommand takes `--json`: stdout then carries exactly one result object, and every
+progress, retry and diagnostic line (including the backup uploader's) goes to stderr.
+
+Exit codes: 0 = ok; 2 = refused (a safety rule stopped this step before its destructive part; a
+`refused` ledger row is written, and work an earlier step already finished, such as an upload
+checkpoint, stays as it was: a refusal never rolls anything back); 1 = `finalize` PARTIAL (see
+below), or an operational error (a `failed` ledger row is written, with upload session URLs
+redacted).
 
 ## What each step guarantees
 
@@ -21,9 +28,17 @@ Every subcommand takes `--json` (one result object). A refusal exits 2 and chang
   like `*.env`, `*key*`, `*token*`, `*secret*`, `config.local.json` and `*PAGE-ANSWERS*` are
   excluded (with their subtree) and recorded. It refuses unless free-now space is at least the
   folder size + 25 GiB, and refuses if anything changed in the last 14 days unless
-  `--allow-recent` is given.
+  `--allow-recent` is given. It never overwrites an existing archive, listing or `.sha256`; if
+  any step fails, the outputs this attempt published are removed again. Pack also writes a
+  **source manifest** (`~/.local/share/brainlayer/drive-archive/manifests/`, its sha256 in the
+  pack ledger row): for every archived entry its path, kind, size, mtime, ctime, inode, link
+  target, and for files the sha256 of exactly the bytes that went into the tar. A file that
+  changes while it is being read fails the pack.
 - **upload** needs the root segment (`Brain Drive`) to exist exactly once and creates missing
-  deeper folders under it. It refuses a same-name file already in the folder. One upload runs
+  deeper folders under it. It refuses a same-name file already in the folder (reading every
+  result page), checked again before any round that starts a fresh session, including after
+  an expired one. If the archive changes during a round, success is not recorded; the returned
+  Drive id is kept in the state file for reconciliation. One upload runs
   at a time (`~/.local/share/brainlayer/drive-archive/upload.lock`, not the fleet heavy lock).
   The resumable session URL and progress are saved after each chunk in a `0600` state file, so a
   re-run of the same, unchanged file resumes. Network cuts are retried inside the uploader
@@ -34,10 +49,20 @@ Every subcommand takes `--json` (one result object). A refusal exits 2 and chang
 - **finalize** refuses unless the folder is a real (not symlinked) directory under
   `~/Gits/*/docs.local/`, is not a protected name (`handoffs`, `collab`, `plans`, `briefs`,
   `reports`, `scratch`, `grokbot`, `shadow-orc-2`, `from-worktrees`), has pack and upload ledger
-  rows, and is unchanged since pack. It then runs verify live in the same process, writes
-  `<folder>/ARCHIVED.md` (Drive folder and file id, size, sha256, md5, dates, restore steps) and
-  `ARCHIVED.listing.txt`, and only then removes the folder's archived contents, the local
-  archive and its `.sha256`. Excluded secret-like files stay in place beside the stub.
+  rows and a source manifest whose sha256 matches, is the same directory (inode) that was packed,
+  is unchanged since pack, and still has its `.listing.txt`. It opens the folder once
+  (`O_DIRECTORY|O_NOFOLLOW`) and does every stub write and removal relative to that handle. It
+  then runs verify live in the same process and requires the verified archive sha256 to equal
+  the pack record. Before and after the live request, the path must still be that same
+  directory, not a symlink. It writes `<folder>/ARCHIVED.md` (Drive folder and file id, size,
+  sha256, md5, dates, restore steps) and `ARCHIVED.listing.txt`, then removes **only the
+  manifest's entries**, each re-checked first (inode, size, mtime, ctime, and sha256 for files;
+  link target for links). A directory is removed only when empty. Anything not in the manifest
+  stays: excluded secret-like files, sockets/FIFOs pack skipped, and files created after pack.
+- **PARTIAL:** if an archived entry changed after pack, or an entry that was never archived
+  appeared, those entries stay, `ARCHIVED.md` lists them under *Still here*, the local archive
+  and `.sha256` are kept, the ledger row has `status: partial` and `still_here`, and the CLI
+  exits 1. Nothing is ever deleted silently.
 
 Nothing here trashes, moves, renames or updates a Drive file.
 

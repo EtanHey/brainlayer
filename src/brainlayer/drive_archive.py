@@ -18,8 +18,10 @@ import fnmatch
 import hashlib
 import json
 import os
+import shlex
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -138,15 +140,45 @@ def _last_ok_row(state_dir: Path, step: str, **match: Any) -> dict[str, Any] | N
     return None
 
 
+def _fsync_dir(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _atomic_write_json(path: Path, data: Mapping[str, Any]) -> None:
+    """Unique staging file per writer, fsynced, renamed, then the directory entry fsynced."""
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    partial = path.with_name(path.name + ".partial")
-    fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        json.dump(data, handle, sort_keys=True)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(partial, path)
+    fd, partial = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".partial", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(partial, path)
+    except BaseException:
+        Path(partial).unlink(missing_ok=True)
+        raise
+    _fsync_dir(path.parent)
+
+
+@contextmanager
+def _file_lock(path: Path) -> Iterator[None]:
+    """A blocking advisory lock for short read-modify-write updates of a shared state file."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _safe_error(exc: BaseException) -> str:
+    """A diagnostic for the ledger with resumable session URLs and upload ids redacted."""
+    return backup_daily._redact_upload_secrets(f"{type(exc).__name__}: {exc}")
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
@@ -182,8 +214,7 @@ def local_hashes(path: Path, state_dir: Path) -> dict[str, str]:
     identity = file_identity(path)
     key = json.dumps(identity, sort_keys=True)
     cache_path = state_dir / "hash-cache.json"
-    cache = _read_json(cache_path) or {}
-    cached = cache.get(key)
+    cached = (_read_json(cache_path) or {}).get(key)
     if isinstance(cached, dict) and isinstance(cached.get("sha256"), str) and isinstance(cached.get("md5"), str):
         return {"sha256": cached["sha256"], "md5": cached["md5"]}
     sha = hashlib.sha256()
@@ -195,9 +226,11 @@ def local_hashes(path: Path, state_dir: Path) -> dict[str, str]:
     result = {"sha256": sha.hexdigest(), "md5": md5.hexdigest()}
     if file_identity(path) != identity:
         raise DriveArchiveRefused(f"{path} changed while it was being hashed")
-    cache = {k: v for k, v in cache.items() if json.loads(k).get("path") != identity["path"]}
-    cache[key] = result
-    _atomic_write_json(cache_path, cache)
+    with _file_lock(state_dir / "hash-cache.lock"):  # merge under a lock: concurrent updates both survive
+        cache = _read_json(cache_path) or {}
+        cache = {k: v for k, v in cache.items() if json.loads(k).get("path") != identity["path"]}
+        cache[key] = result
+        _atomic_write_json(cache_path, cache)
     return result
 
 
@@ -262,6 +295,50 @@ def scan_tree(root: Path, *, ignore: frozenset[str] = frozenset()) -> TreeScan:
     return TreeScan(entries, excluded, skipped, total, newest)
 
 
+def _kind(st: os.stat_result) -> str:
+    return "l" if stat.S_ISLNK(st.st_mode) else "d" if stat.S_ISDIR(st.st_mode) else "f"
+
+
+def _stat_identity(st: os.stat_result) -> dict[str, int]:
+    """What finalize re-checks before it unlinks a file: same inode, same bytes, same times."""
+    return {"ino": st.st_ino, "size": st.st_size, "mtime_ns": st.st_mtime_ns, "ctime_ns": st.st_ctime_ns}
+
+
+class _HashingReader:
+    """Feeds every byte ``tarfile`` reads through sha256, so pack hashes the bytes it archived."""
+
+    def __init__(self, handle: Any):
+        self._handle = handle
+        self.sha = hashlib.sha256()
+
+    def read(self, size: int = -1) -> bytes:
+        block = self._handle.read(size)
+        self.sha.update(block)
+        return block
+
+
+def _manifest_path(state_dir: Path, archive: Path, archive_sha256: str) -> Path:
+    key = hashlib.sha256(str(archive).encode("utf-8")).hexdigest()[:24]
+    return state_dir / "manifests" / f"{key}-{archive_sha256[:16]}.json"
+
+
+def _load_manifest(packed: Mapping[str, Any]) -> dict[str, Any]:
+    """The pack manifest, checked against the sha256 the pack ledger row recorded for it."""
+    path = packed.get("manifest")
+    if not isinstance(path, str) or not packed.get("manifest_sha256"):
+        raise DriveArchiveRefused("the pack ledger row has no source manifest; re-pack before finalizing")
+    try:
+        raw = Path(path).read_bytes()
+    except OSError as exc:
+        raise DriveArchiveRefused(f"cannot read the pack manifest {path}: {exc}") from None
+    if hashlib.sha256(raw).hexdigest() != packed["manifest_sha256"]:
+        raise DriveArchiveRefused(f"the pack manifest {path} differs from its ledger sha256")
+    manifest = json.loads(raw)
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("entries"), list):
+        raise DriveArchiveRefused(f"the pack manifest {path} is malformed")
+    return manifest
+
+
 def _recent_paths(root: Path, days: int, *, limit: int = 5) -> list[str]:
     cutoff = time.time() - days * 86400
     found: list[str] = []
@@ -314,11 +391,14 @@ def pack(
     state_dir = state_dir or default_state_dir()
     archive = Path(out).expanduser().absolute() if out else directory.with_name(directory.name + ".tar.zst")
     base = {"step": "pack", "local_path": str(directory), "archive": str(archive)}
+    paths = ArchivePaths(archive)
+    created: list[Path] = []  # outputs THIS attempt published; only these are rolled back
     try:
         if directory.is_symlink() or not directory.is_dir():
             raise DriveArchiveRefused(f"{directory} is not a real directory (symlinks are refused)")
-        if archive.exists() or archive.is_symlink():
-            raise DriveArchiveRefused(f"{archive} already exists; refusing to overwrite")
+        for output in (paths.archive, paths.listing, paths.sha256):
+            if output.exists() or output.is_symlink():
+                raise DriveArchiveRefused(f"{output} already exists; refusing to overwrite")
         if _under_system_temp(archive):
             raise DriveArchiveRefused(f"{archive} is in the system temp; write the archive beside the directory")
         if archive.resolve().is_relative_to(directory.resolve()):
@@ -336,32 +416,73 @@ def pack(
                 f"free now {free_now / GIB:.1f} GiB < directory {size / GIB:.1f} GiB + 25 GiB margin"
             )
         binary = zstd_binary or _resolve_zstd()
+        root_st = directory.lstat()
         scan = scan_tree(directory)
-        paths = ArchivePaths(archive)
-        _write_tar_zst(directory, scan, paths, binary)
+        entries = _write_tar_zst(directory, scan, paths, binary, created)
         hashes = local_hashes(archive, state_dir)
-        _write_text_atomic(paths.sha256, f"{hashes['sha256']}  {archive.name}\n")
-    except DriveArchiveRefused as exc:
-        append_ledger(state_dir, {**base, "status": "refused", "error": str(exc)})
-        raise
-    row = append_ledger(
-        state_dir,
-        {
-            **base,
-            "status": "ok",
-            "bytes": archive.stat().st_size,
-            "source_bytes": scan.total_bytes,
-            "sha256": hashes["sha256"],
-            "md5": hashes["md5"],
-            "entries": len(scan.entries),
+        _create_text_exclusive(paths.sha256, f"{hashes['sha256']}  {archive.name}\n", created)
+        manifest = {
+            "version": 1,
+            "local_path": str(directory),
+            "archive": str(archive),
+            "archive_sha256": hashes["sha256"],
+            "root": {"dev": root_st.st_dev, "ino": root_st.st_ino},
+            "entries": entries,
             "excluded": scan.excluded,
             "skipped_special": scan.skipped_special,
-            "tree_fingerprint": scan.fingerprint(),
-            "listing": str(paths.listing),
-            "packed_at": _now(),
-        },
-    )
-    return row
+        }
+        manifest_path = _manifest_path(state_dir, archive, hashes["sha256"])
+        _atomic_write_json(manifest_path, manifest)
+        manifest_sha256 = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+        return append_ledger(
+            state_dir,
+            {
+                **base,
+                "status": "ok",
+                "bytes": archive.stat().st_size,
+                "source_bytes": scan.total_bytes,
+                "sha256": hashes["sha256"],
+                "md5": hashes["md5"],
+                "entries": len(scan.entries),
+                "excluded": scan.excluded,
+                "skipped_special": scan.skipped_special,
+                "tree_fingerprint": scan.fingerprint(),
+                "manifest": str(manifest_path),
+                "manifest_sha256": manifest_sha256,
+                "listing": str(paths.listing),
+                "packed_at": _now(),
+            },
+        )
+    except BaseException as exc:
+        for output in reversed(created):  # never leave half a pack: no ok row means no outputs
+            output.unlink(missing_ok=True)
+        if isinstance(exc, DriveArchiveRefused):
+            append_ledger(state_dir, {**base, "status": "refused", "error": str(exc)})
+        elif isinstance(exc, Exception):
+            append_ledger(state_dir, {**base, "status": "failed", "error": _safe_error(exc)})
+        raise
+
+
+def _publish_no_clobber(partial: Path, final: Path, created: list[Path]) -> None:
+    """Move a finished staging file to its final name, failing (never replacing) if the name is taken."""
+    try:
+        os.link(partial, final)
+    except FileExistsError:
+        raise DriveArchiveRefused(f"{final} appeared during the pack; refusing to overwrite") from None
+    created.append(final)
+    partial.unlink()
+
+
+def _create_text_exclusive(path: Path, text: str, created: list[Path]) -> None:
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    except FileExistsError:
+        raise DriveArchiveRefused(f"{path} appeared during the pack; refusing to overwrite") from None
+    created.append(path)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
 
 
 def _resolve_zstd() -> str:
@@ -373,17 +494,16 @@ def _resolve_zstd() -> str:
     return binary
 
 
-def _write_text_atomic(path: Path, text: str) -> None:
-    partial = path.with_name(path.name + ".partial")
-    with partial.open("w", encoding="utf-8") as handle:
-        handle.write(text)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(partial, path)
+def _write_tar_zst(
+    directory: Path, scan: TreeScan, paths: ArchivePaths, zstd_binary: str, created: list[Path]
+) -> list[dict[str, Any]]:
+    """Stream a deterministic PAX tar into zstd; the archive appears only once complete.
 
-
-def _write_tar_zst(directory: Path, scan: TreeScan, paths: ArchivePaths, zstd_binary: str) -> None:
-    """Stream a deterministic PAX tar into zstd; the archive appears only once complete."""
+    Returns the source manifest: one row per archived entry with its identity, and for files the
+    sha256 of exactly the bytes that went into the tar. A file that changes while it is being read
+    (or between the scan and the read) fails the pack.
+    """
+    manifest: list[dict[str, Any]] = []
     partial = paths.archive.with_name(paths.archive.name + ".partial")
     listing_partial = paths.listing.with_name(paths.listing.name + ".partial")
     for leftover in (partial, listing_partial):
@@ -399,18 +519,36 @@ def _write_tar_zst(directory: Path, scan: TreeScan, paths: ArchivePaths, zstd_bi
     try:
         with listing_partial.open("w", encoding="utf-8", errors="surrogateescape") as listing:
             with tarfile.open(fileobj=proc.stdin, mode="w|", format=tarfile.PAX_FORMAT) as tar:
-                for arcname, path in [(prefix, directory)] + [
-                    (f"{prefix}/{rel}", directory / rel) for rel, _st in scan.entries
+                for rel, scanned, arcname, path in [(None, None, prefix, directory)] + [
+                    (rel, st, f"{prefix}/{rel}", directory / rel) for rel, st in scan.entries
                 ]:
                     info = tar.gettarinfo(str(path), arcname=arcname)  # lstat: links stay links
                     info.uid = info.gid = 0
                     info.uname = info.gname = ""
                     info.mtime = int(info.mtime)
+                    row: dict[str, Any] = {}
+                    if scanned is not None:
+                        row = {"rel": rel, "kind": _kind(scanned), "dev": scanned.st_dev, **_stat_identity(scanned)}
                     if info.isreg():
-                        with path.open("rb") as handle:
-                            tar.addfile(info, handle)
+                        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+                        with os.fdopen(fd, "rb") as handle:
+                            before = os.fstat(handle.fileno())
+                            if scanned is None or _stat_identity(before) != _stat_identity(scanned):
+                                raise DriveArchiveRefused(f"{path} changed between the scan and the pack")
+                            if info.size != before.st_size:
+                                raise DriveArchiveRefused(f"{path} changed while it was being packed")
+                            reader = _HashingReader(handle)
+                            tar.addfile(info, reader)
+                        after = os.lstat(path)
+                        if not stat.S_ISREG(after.st_mode) or _stat_identity(after) != _stat_identity(before):
+                            raise DriveArchiveRefused(f"{path} changed while it was being packed")
+                        row["sha256"] = reader.sha.hexdigest()
                     else:
                         tar.addfile(info)
+                        if info.issym():
+                            row["linkname"] = info.linkname
+                    if row:
+                        manifest.append(row)
                     suffix = "/" if info.isdir() else ""
                     listing.write(f"{arcname}{suffix}" + (f" -> {info.linkname}" if info.issym() else "") + "\n")
             listing.flush()
@@ -419,6 +557,9 @@ def _write_tar_zst(directory: Path, scan: TreeScan, paths: ArchivePaths, zstd_bi
         stderr = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
         if proc.wait() != 0:
             raise RuntimeError(f"zstd failed ({proc.returncode}): {stderr.strip()}")
+        # Publish without clobbering; pack() unlinks whatever this attempt published if anything later fails.
+        _publish_no_clobber(listing_partial, paths.listing, created)
+        _publish_no_clobber(partial, paths.archive, created)
     except BaseException:
         if proc.poll() is None:
             proc.kill()
@@ -426,8 +567,7 @@ def _write_tar_zst(directory: Path, scan: TreeScan, paths: ArchivePaths, zstd_bi
         for leftover in (partial, listing_partial):
             leftover.unlink(missing_ok=True)
         raise
-    os.replace(partial, paths.archive)
-    os.replace(listing_partial, paths.listing)
+    return manifest
 
 
 # ---------------------------------------------------------------- Drive folder resolution
@@ -462,11 +602,23 @@ def _drive_files_named(service: Any, folder_id: str, name: str) -> list[dict[str
         f"name = '{backup_daily._escape_drive_query_value(name)}' and "
         f"'{backup_daily._escape_drive_query_value(folder_id)}' in parents and trashed = false"
     )
-    result = backup_daily._execute_drive_read(
-        service.files().list(q=query, spaces="drive", fields="files(id,name,size)", supportsAllDrives=True),
-        what="Drive duplicate check",
-    )
-    return list(result.get("files", []))
+    found: list[dict[str, Any]] = []
+    page_token: str | None = None
+    while True:  # Drive may return an empty page before the end; only a missing token ends the results
+        kwargs: dict[str, Any] = {
+            "q": query,
+            "spaces": "drive",
+            "fields": "nextPageToken,files(id,name,size)",
+            "supportsAllDrives": True,
+            "includeItemsFromAllDrives": True,
+        }
+        if page_token:
+            kwargs["pageToken"] = page_token
+        result = backup_daily._execute_drive_read(service.files().list(**kwargs), what="Drive duplicate check")
+        found.extend(result.get("files", []))
+        page_token = result.get("nextPageToken")
+        if not page_token:
+            return found
 
 
 class _RefreshingCredentials:
@@ -541,6 +693,9 @@ def upload(
     except DriveArchiveRefused as exc:
         append_ledger(state_dir, {**base, "status": "refused", "error": str(exc)})
         raise
+    except Exception as exc:
+        append_ledger(state_dir, {**base, "status": "failed", "error": _safe_error(exc)})
+        raise
 
 
 def _upload_locked(
@@ -566,7 +721,11 @@ def _upload_locked(
     state_path = _upload_state_path(state_dir, file_path)
     state = _read_json(state_path)
     if state is not None and (state.get("identity") != identity or state.get("drive_folder") != folder):
-        print("drive-archive: saved upload state is for a different file identity or folder; starting fresh")
+        print(
+            "drive-archive: saved upload state is for a different file identity or folder; starting fresh",
+            file=sys.stderr,
+            flush=True,
+        )
         state = None
     if state is not None and isinstance(state.get("drive_file"), dict) and state["drive_file"].get("id"):
         drive_file = state["drive_file"]
@@ -590,13 +749,6 @@ def _upload_locked(
         state.get("drive_folder_id") != folder_id or not backup_daily._safe_upload_url(resume_url)
     ):
         resume_url = None
-    if resume_url is None:
-        existing = _drive_files_named(service, folder_id, file_path.name)
-        if existing:
-            raise DriveArchiveRefused(
-                f"{file_path.name!r} already exists in the Drive folder ({existing[0].get('id')}); "
-                "refusing a duplicate upload"
-            )
     state = {
         "identity": identity,
         **hashes,
@@ -618,6 +770,14 @@ def _upload_locked(
     rounds = 0
     while True:
         rounds += 1
+        if not state["session_url"]:
+            # Every round that will CREATE a file checks first, including a restart after an expired session.
+            existing = _drive_files_named(service, folder_id, file_path.name)
+            if existing:
+                raise DriveArchiveRefused(
+                    f"{file_path.name!r} already exists in the Drive folder ({existing[0].get('id')}); "
+                    "refusing a duplicate upload"
+                )
         try:
             uploaded = run_upload(
                 file_path,
@@ -642,6 +802,7 @@ def _upload_locked(
             print(
                 f"drive-archive: upload stalled (round {rounds}/{max_rounds}, "
                 f"confirmed {exc.bytes_confirmed} bytes); pausing {round_pause_seconds:.0f}s before resuming",
+                file=sys.stderr,
                 flush=True,
             )
             sleep(round_pause_seconds)
@@ -650,6 +811,11 @@ def _upload_locked(
     file_id = uploaded.get("id") if isinstance(uploaded, dict) else None
     if not file_id:
         raise RuntimeError(f"Drive upload response missing file id: {uploaded!r}")
+    if file_identity(file_path) != identity:
+        # Keep the Drive id for reconciliation, but never record success for bytes that changed mid-upload.
+        state.update({"session_url": None, "changed_upload": uploaded, "updated_at": _now()})
+        _atomic_write_json(state_path, state)
+        raise DriveArchiveRefused(f"{file_path} changed during upload; Drive file {file_id} needs reconciliation")
     uploaded_at = _now()
     state.update({"drive_file": uploaded, "uploaded_at": uploaded_at, "session_url": None})
     _atomic_write_json(state_path, state)
@@ -728,6 +894,9 @@ def verify(
     except DriveArchiveRefused as exc:
         append_ledger(state_dir, {**base, "status": "failed", "error": str(exc)})
         raise
+    except Exception as exc:
+        append_ledger(state_dir, {**base, "status": "failed", "error": _safe_error(exc)})
+        raise
     return append_ledger(state_dir, {**base, "status": "ok", "verified_at": _now()})
 
 
@@ -757,12 +926,24 @@ def _stub_text(
     archive: Path,
     verified: Mapping[str, Any],
     excluded: list[str],
+    skipped: list[str] = (),  # type: ignore[assignment]
+    remaining: list[str] = (),  # type: ignore[assignment]
 ) -> str:
+    quoted = shlex.quote(archive.name)
     lines = [
         f"# ARCHIVED: {directory.name}",
         "",
         "This folder was archived to Brain Drive and removed locally by `brainlayer drive-archive finalize`.",
         "",
+    ]
+    if remaining:
+        lines += [
+            "**PARTIAL:** some entries were NOT removed because they changed after pack or were never",
+            "archived (listed under *Still here* below). The local archive was kept too. Check those entries",
+            "by hand before removing anything.",
+            "",
+        ]
+    lines += [
         f"- Drive folder: {verified.get('drive_folder')} (id `{verified.get('drive_folder_id')}`)",
         f"- Drive file: `{archive.name}` (id `{verified.get('drive_id')}`)",
         f"- Size: {verified.get('bytes')} bytes",
@@ -774,9 +955,9 @@ def _stub_text(
         "",
         "## Restore",
         "",
-        "1. Download the Drive file by id into the parent of this folder.",
-        f"2. Check it: `shasum -a 256 {archive.name}` must print the sha256 above.",
-        f"3. Extract: `zstd -d -c {archive.name} | tar -x -f - -C <parent of this folder>`.",
+        "1. Download the Drive file by id into the parent folder of this folder, and `cd` there.",
+        f"2. Check it: `shasum -a 256 {quoted}` must print the sha256 above.",
+        f"3. Extract: `zstd -d -c {quoted} | tar -x -f -`.",
         "",
     ]
     if excluded:
@@ -786,35 +967,196 @@ def _stub_text(
             *[f"- `{rel}`" for rel in excluded],
             "",
         ]
+    if skipped:
+        lines += [
+            "## Kept in place (sockets, FIFOs and devices pack skipped)",
+            "",
+            *[f"- `{rel}`" for rel in skipped],
+            "",
+        ]
+    if remaining:
+        lines += [
+            "## Still here (changed after pack, or never archived)",
+            "",
+            *[f"- `{rel}`" for rel in remaining],
+            "",
+        ]
     return "\n".join(lines)
 
 
-def _remove_tree_keeping(directory: Path, keep: set[str]) -> int:
-    """Bottom-up removal that never follows links and leaves every kept path (and its ancestors)."""
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
-    def kept(rel: str) -> bool:
-        return any(rel == k or rel.startswith(k + "/") or k.startswith(rel + "/") for k in keep)
 
+def _open_root(directory: Path) -> int:
+    try:
+        return os.open(directory, _DIR_FLAGS)
+    except OSError as exc:
+        if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
+            raise DriveArchiveRefused(f"{directory} is a symlink or not a directory") from None
+        raise DriveArchiveRefused(f"cannot open {directory}: {exc.strerror}") from None
+
+
+def _assert_same_root(directory: Path, home: Path, root_fd: int) -> None:
+    """The path must still name the directory we opened: same (dev, ino), never a symlink, still allowed."""
+    _check_allowed_root(directory, home)
+    try:
+        st = os.lstat(directory)
+    except FileNotFoundError:
+        raise DriveArchiveRefused(f"{directory} disappeared; nothing removed") from None
+    pinned = os.fstat(root_fd)
+    if stat.S_ISLNK(st.st_mode) or (st.st_dev, st.st_ino) != (pinned.st_dev, pinned.st_ino):
+        raise DriveArchiveRefused(f"{directory} was replaced after it was checked; nothing removed")
+
+
+def _write_stub_at(root_fd: int, text: str) -> None:
+    staging = f".{STUB_NAME}.{os.getpid()}.partial"
+    fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=root_fd)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(staging, STUB_NAME, src_dir_fd=root_fd, dst_dir_fd=root_fd)
+    except BaseException:
+        try:
+            os.unlink(staging, dir_fd=root_fd)
+        except FileNotFoundError:
+            pass
+        raise
+    os.fsync(root_fd)
+
+
+def _sha256_fd(fd: int) -> str:
+    digest = hashlib.sha256()
+    while block := os.read(fd, 8 * 1024 * 1024):
+        digest.update(block)
+    return digest.hexdigest()
+
+
+def _entry_matches(parent_fd: int, name: str, row: Mapping[str, Any]) -> bool | None:
+    """True if the entry is exactly what pack archived, False if it changed, None if it is gone."""
+    try:
+        st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if _kind(st) != row.get("kind") or st.st_dev != row.get("dev"):
+        return False
+    identity = {k: row.get(k) for k in ("ino", "size", "mtime_ns", "ctime_ns")}
+    if _stat_identity(st) != identity:
+        return False
+    if row["kind"] == "l":
+        return os.readlink(name, dir_fd=parent_fd) == row.get("linkname")
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    try:
+        if _stat_identity(os.fstat(fd)) != identity:
+            return False
+        digest = _sha256_fd(fd)
+        return digest == row.get("sha256") and _stat_identity(os.fstat(fd)) == identity
+    finally:
+        os.close(fd)
+
+
+def _remove_manifest_entries(root_fd: int, entries: list[Mapping[str, Any]]) -> tuple[int, list[str]]:
+    """Remove ONLY manifest entries that still match, relative to the pinned root fd, never following links.
+
+    Directories are opened component by component with O_NOFOLLOW and must keep their packed inode;
+    a file or link must keep its identity and (for files) its sha256. Anything else stays and is
+    returned as changed. Directories are removed only when empty. Entries not in the manifest are
+    never looked at, so they always stay.
+    """
+    dir_fds: dict[str, int | None] = {"": root_fd}
+    changed: list[str] = []
     removed = 0
-    for current, dirs, files in os.walk(directory, topdown=False, followlinks=False):
-        current_path = Path(current)
-        for name in files + [d for d in dirs if (current_path / d).is_symlink()]:
-            path = current_path / name
-            rel = path.relative_to(directory).as_posix()
-            if kept(rel):
+    try:
+        for row in entries:  # pre-order: a directory row precedes its contents
+            if row.get("kind") != "d":
                 continue
-            path.unlink()
+            rel = row["rel"]
+            parent, _, name = rel.rpartition("/")
+            parent_fd = dir_fds.get(parent)
+            dir_fds[rel] = None
+            if parent_fd is None:
+                continue
+            try:
+                fd = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                changed.append(rel)  # replaced by a symlink or a file
+                continue
+            st = os.fstat(fd)
+            if (st.st_dev, st.st_ino) != (row.get("dev"), row.get("ino")):
+                os.close(fd)
+                changed.append(rel)
+                continue
+            dir_fds[rel] = fd
+        for row in reversed(entries):  # contents before their directory
+            rel = row["rel"]
+            parent, _, name = rel.rpartition("/")
+            parent_fd = dir_fds.get(parent)
+            if parent_fd is None:
+                continue  # its directory was replaced or is gone; whatever is there stays
+            if row.get("kind") == "d":
+                fd = dir_fds.get(rel)
+                if fd is None:
+                    continue
+                try:
+                    st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                    if (st.st_dev, st.st_ino) != (row.get("dev"), row.get("ino")):
+                        continue
+                    os.rmdir(name, dir_fd=parent_fd)
+                    removed += 1
+                except OSError:
+                    pass  # not empty (something kept inside) or gone
+                continue
+            matched = _entry_matches(parent_fd, name, row)
+            if matched is None:
+                continue
+            if not matched:
+                changed.append(rel)
+                continue
+            st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            if _stat_identity(st) != {k: row.get(k) for k in ("ino", "size", "mtime_ns", "ctime_ns")}:
+                changed.append(rel)
+                continue
+            os.unlink(name, dir_fd=parent_fd)
             removed += 1
-        for name in dirs:
-            path = current_path / name
-            if path.is_symlink():
+    finally:
+        for rel, fd in dir_fds.items():
+            if rel and fd is not None:
+                os.close(fd)
+    return removed, sorted(set(changed))
+
+
+def _remaining_leaves(root_fd: int) -> list[str]:
+    """Every leaf left under the root (files, links, specials, empty dirs), except the stub files."""
+    leaves: list[str] = []
+
+    def walk(fd: int, prefix: str) -> None:
+        with os.scandir(fd) as it:
+            items = sorted(it, key=lambda e: e.name)
+        for item in items:
+            rel = f"{prefix}{item.name}"
+            if not prefix and item.name in {STUB_NAME, STUB_LISTING_NAME}:
                 continue
-            rel = path.relative_to(directory).as_posix()
-            if kept(rel):
-                continue
-            path.rmdir()
-            removed += 1
-    return removed
+            if item.is_dir(follow_symlinks=False):
+                try:
+                    sub = os.open(item.name, _DIR_FLAGS, dir_fd=fd)
+                except OSError:
+                    leaves.append(rel)
+                    continue
+                try:
+                    before = len(leaves)
+                    walk(sub, rel + "/")
+                    if len(leaves) == before and not os.listdir(sub):
+                        leaves.append(rel + "/")
+                finally:
+                    os.close(sub)
+            else:
+                leaves.append(rel)
+
+    walk(root_fd, "")
+    return leaves
 
 
 def finalize(
@@ -830,41 +1172,69 @@ def finalize(
     state_dir = state_dir or default_state_dir(home)
     home = home or Path.home()
     base = {"step": "finalize", "local_path": str(directory), "archive": str(archive)}
+    root_fd: int | None = None
     try:
         _check_allowed_root(directory, home)
-        if not directory.is_dir():
-            raise DriveArchiveRefused(f"{directory} is not a directory")
+        root_fd = _open_root(directory)  # every later write and removal is relative to THIS directory
+        _assert_same_root(directory, home, root_fd)
         packed = _last_ok_row(state_dir, "pack", local_path=str(directory), archive=str(archive))
         if packed is None:
             raise DriveArchiveRefused(f"no pack ledger row for {directory} -> {archive}")
         if _last_ok_row(state_dir, "upload", archive=str(archive)) is None:
             raise DriveArchiveRefused(f"no upload ledger row for {archive}")
-        scan = scan_tree(directory)
-        if scan.fingerprint() != packed.get("tree_fingerprint"):
+        manifest = _load_manifest(packed)
+        pinned = os.fstat(root_fd)
+        if manifest.get("root") != {"dev": pinned.st_dev, "ino": pinned.st_ino}:
+            raise DriveArchiveRefused(f"{directory} is not the directory that was packed (inode changed)")
+        entries = manifest["entries"]
+        if any(row.get("rel") in {STUB_NAME, STUB_LISTING_NAME} for row in entries):
+            raise DriveArchiveRefused(f"{directory} already holds {STUB_NAME}; resolve it by hand")
+        excluded = list(manifest.get("excluded") or [])
+        skipped = list(manifest.get("skipped_special") or [])
+        if scan_tree(directory).fingerprint() != packed.get("tree_fingerprint"):
             raise DriveArchiveRefused(f"{directory} changed after pack; re-pack before finalizing")
+        paths = ArchivePaths(archive)
+        if paths.listing.is_symlink() or not paths.listing.is_file():
+            raise DriveArchiveRefused(f"{paths.listing} is missing; the stub's restore listing must exist")
         hashes = local_hashes(archive, state_dir)
         if hashes["sha256"] != packed.get("sha256"):
             raise DriveArchiveRefused(f"{archive} sha256 differs from the pack ledger row")
         verified = verify(archive, state_dir=state_dir, service=service)  # LIVE, in this process
-        paths = ArchivePaths(archive)
-        _write_text_atomic(
-            directory / STUB_NAME,
-            _stub_text(directory=directory, archive=archive, verified=verified, excluded=list(scan.excluded)),
-        )
-        if paths.listing.is_file():
-            os.replace(paths.listing, directory / STUB_LISTING_NAME)
-        keep = {STUB_NAME, STUB_LISTING_NAME, *scan.excluded}
-        removed = _remove_tree_keeping(directory, keep)
-        archive.unlink()
-        paths.sha256.unlink(missing_ok=True)
+        if verified.get("sha256") != packed.get("sha256"):
+            raise DriveArchiveRefused(f"{archive} changed during verification (sha256 differs from pack)")
+        _assert_same_root(directory, home, root_fd)  # the live request may be slow: check again after it
+        stub_args = {"directory": directory, "archive": archive, "verified": verified, "excluded": excluded}
+        _write_stub_at(root_fd, _stub_text(**stub_args, skipped=skipped))
+        os.replace(paths.listing, STUB_LISTING_NAME, dst_dir_fd=root_fd)
+        removed, changed = _remove_manifest_entries(root_fd, entries)
+        expected = [*excluded, *skipped]
+        remaining = [
+            leaf
+            for leaf in _remaining_leaves(root_fd)
+            if not any(leaf.rstrip("/") == keep or leaf.startswith(keep + "/") for keep in expected)
+        ]
+        still_here = sorted({*changed, *remaining})
+        if still_here:
+            _write_stub_at(root_fd, _stub_text(**stub_args, skipped=skipped, remaining=still_here))
+        else:
+            archive.unlink()
+            paths.sha256.unlink(missing_ok=True)
     except DriveArchiveRefused as exc:
         append_ledger(state_dir, {**base, "status": "refused", "error": str(exc)})
         raise
+    except Exception as exc:
+        append_ledger(state_dir, {**base, "status": "failed", "error": _safe_error(exc)})
+        raise
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)
     return append_ledger(
         state_dir,
         {
             **base,
-            "status": "ok",
+            "status": "partial" if still_here else "ok",
+            "still_here": still_here,
+            "archive_kept": bool(still_here),
             "bytes": verified.get("bytes"),
             "sha256": verified.get("sha256"),
             "md5": verified.get("md5"),
@@ -875,7 +1245,7 @@ def finalize(
             "verified_at": verified.get("verified_at"),
             "removed_at": _now(),
             "removed_entries": removed,
-            "kept_in_place": list(scan.excluded),
+            "kept_in_place": [*excluded, *skipped],
             "stub": str(directory / STUB_NAME),
         },
     )

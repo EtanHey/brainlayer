@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
 import tarfile
 import time
@@ -18,9 +17,15 @@ from typer.testing import CliRunner
 from brainlayer import backup_daily, drive_archive
 from brainlayer.drive_archive import DriveArchiveRefused
 
-pytestmark = pytest.mark.skipif(
-    shutil.which("zstd") is None and not Path("/opt/homebrew/bin/zstd").exists(), reason="zstd"
-)
+
+@pytest.fixture
+def zstd_available():
+    """Skip only the tests that run the compressor, using the production resolver (honours the env override)."""
+    try:
+        return drive_archive._resolve_zstd()
+    except (DriveArchiveRefused, ValueError) as exc:
+        pytest.skip(f"zstd unavailable: {exc}")
+
 
 GIB = 1024**3
 OLD = time.time() - 30 * 86400
@@ -47,8 +52,10 @@ class FakeFiles:
     def __init__(self, drive):
         self.d = drive
 
-    def list(self, q, **_kwargs):
+    def list(self, q, pageToken=None, **_kwargs):
         def run():
+            if self.d.empty_first_page and pageToken is None:
+                return {"files": [], "nextPageToken": "page-2"}  # Drive may page before the end
             name = re.search(r"name = '((?:[^'\\]|\\.)*)'", q).group(1).replace("\\'", "'")
             parent = re.search(r"'([^']+)' in parents", q)
             parent = parent.group(1) if parent else None
@@ -67,7 +74,13 @@ class FakeFiles:
 
     def get(self, fileId, fields, **_kwargs):
         self.d.gets.append((fileId, fields))
-        return _Req(lambda: dict(self.d.items[fileId]))
+
+        def run():
+            for callback in self.d.before_get:
+                callback()
+            return dict(self.d.items[fileId])
+
+        return _Req(run)
 
     def create(self, body, **_kwargs):
         def run():
@@ -93,6 +106,8 @@ class FakeDrive:
         self.items: dict[str, dict] = {}
         self.gets: list = []
         self.created: list[str] = []
+        self.empty_first_page = False
+        self.before_get: list = []  # callbacks run inside the live files.get request
         for i in range(roots):
             self.items[f"root-{i}"] = {"name": "Brain Drive", "folder": True, "parents": ["my-drive"]}
 
@@ -134,7 +149,7 @@ def state(home):
 
 
 @pytest.fixture
-def evidence(home):
+def evidence(home, zstd_available):
     root = home / "Gits/demo-repo/docs.local/weave-2026-10"
     (root / "sub").mkdir(parents=True)
     (root / "a.md").write_text("alpha\n")
@@ -561,3 +576,337 @@ def test_cli_is_registered_and_prints_one_json_object(evidence, monkeypatch, hom
     plain = runner.invoke(app, ["drive-archive", "verify", str(evidence) + ".tar.zst"])
     assert plain.exit_code == 2 and plain.output.startswith("verify: REFUSED: no upload ledger row")
     assert (home / ".local/share/brainlayer/drive-archive/ledger.jsonl").exists()
+
+
+# ---------------------------------------------------------------- fix round (Codex r1 R1-R3, CodeRabbit r1)
+
+
+def _finalize(evidence, archive, state, drive, home):
+    return drive_archive.finalize(evidence, archive=archive, state_dir=state, service=drive, home=home)
+
+
+def test_r1_excluded_name_file_created_during_live_get_survives(evidence, state, home):
+    row, archive, drive = _uploaded(evidence, state)
+    late = evidence / "late.secret"
+    drive.before_get.append(lambda: late.write_text("synthetic secret only\n"))
+    result = _finalize(evidence, archive, state, drive, home)
+    assert late.read_text() == "synthetic secret only\n"
+    assert result["status"] == "partial" and "late.secret" in result["still_here"]
+    assert "late.secret" in (evidence / "ARCHIVED.md").read_text()
+    assert archive.exists()  # a PARTIAL keeps the local archive
+
+
+def test_r1_root_replaced_by_symlink_during_live_get_deletes_nothing(evidence, state, home):
+    row, archive, drive = _uploaded(evidence, state)
+    outside = home / "outside-allowed-roots"
+    outside.mkdir()
+    victim = outside / "private.md"
+    victim.write_text("never packed\n")
+    original = evidence.with_name("original-evidence")
+
+    def swap_root():
+        evidence.rename(original)
+        evidence.symlink_to(outside, target_is_directory=True)
+
+    drive.before_get.append(swap_root)
+    with pytest.raises(DriveArchiveRefused):
+        _finalize(evidence, archive, state, drive, home)
+    assert victim.read_text() == "never packed\n"
+    assert sorted(p.name for p in outside.iterdir()) == ["private.md"]  # no stub outside the roots
+    assert (original / "a.md").exists() and archive.exists()
+    assert _ledger(state)[-1]["step"] == "finalize" and _ledger(state)[-1]["status"] == "refused"
+
+
+def test_r1_file_added_after_pack_survives(evidence, state, home):
+    row, archive, drive = _uploaded(evidence, state)
+    late = evidence / "sub/late.md"
+    drive.before_get.append(lambda: late.write_text("written during verify\n"))
+    result = _finalize(evidence, archive, state, drive, home)
+    assert late.read_text() == "written during verify\n"
+    assert result["status"] == "partial" and result["still_here"] == ["sub/late.md"]
+    assert not (evidence / "a.md").exists()  # archived, unchanged entries are still removed
+
+
+def test_r2_same_size_edit_with_restored_mtime_is_not_deleted(evidence, state, home):
+    row, archive, drive = _uploaded(evidence, state)
+    target = evidence / "a.md"
+    before = target.stat()
+    target.write_text("omega\n")  # same length as "alpha\n"
+    os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert drive_archive.scan_tree(evidence).fingerprint() == row["tree_fingerprint"]
+    result = _finalize(evidence, archive, state, drive, home)
+    assert target.read_text() == "omega\n"
+    assert result["status"] == "partial" and result["still_here"] == ["a.md"]
+    assert archive.exists()
+    assert not (evidence / "sub/b.json").exists()
+
+
+def test_r2_same_size_edit_during_live_get_is_not_deleted(evidence, state, home):
+    row, archive, drive = _uploaded(evidence, state)
+    target = evidence / "sub/b.json"
+
+    def edit():
+        before = target.stat()
+        target.write_text('{"b": 2}\n')
+        os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+    drive.before_get.append(edit)
+    result = _finalize(evidence, archive, state, drive, home)
+    assert target.read_text() == '{"b": 2}\n' and result["status"] == "partial"
+
+
+def test_r2_pack_fails_when_a_file_changes_while_it_is_read(evidence, state, monkeypatch):
+    original_addfile = tarfile.TarFile.addfile
+
+    def addfile(self, tarinfo, fileobj=None, **kwargs):
+        result = original_addfile(self, tarinfo, fileobj, **kwargs)
+        if tarinfo.name.endswith("/a.md"):
+            path = evidence / "a.md"
+            before = path.stat()
+            path.write_text("omega\n")
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        return result
+
+    monkeypatch.setattr(tarfile.TarFile, "addfile", addfile)
+    with pytest.raises(DriveArchiveRefused, match="changed while it was being packed"):
+        _pack(evidence, state)
+    archive = evidence.with_name("weave-2026-10.tar.zst")
+    assert not archive.exists() and not archive.with_name(archive.name + ".listing.txt").exists()
+
+
+def test_pack_records_a_sha256_manifest_of_the_archived_bytes(evidence, state):
+    row = _pack(evidence, state)
+    manifest = json.loads(Path(row["manifest"]).read_text())
+    by_rel = {entry["rel"]: entry for entry in manifest["entries"]}
+    import hashlib
+
+    assert by_rel["a.md"]["sha256"] == hashlib.sha256(b"alpha\n").hexdigest()
+    assert by_rel["sub/link"]["kind"] == "l" and by_rel["sub/link"]["linkname"] == "../a.md"
+    assert {"ino", "size", "mtime_ns", "ctime_ns"} <= set(by_rel["a.md"])
+    assert "prod.env" not in by_rel and "prod.env" in manifest["excluded"]
+
+
+def test_r3_cli_upload_json_stdout_is_one_object_through_a_network_cut(evidence, state, monkeypatch, home):
+    """The real Typer CLI and the real raw uploader with fake HTTP: progress and retry lines go to stderr."""
+    from brainlayer.cli import app
+
+    row = _pack(evidence, state)
+    archive = Path(row["archive"])
+    drive = FakeDrive()
+    puts = []
+
+    class Resp:
+        def __init__(self, status, headers=None, body=None):
+            self.status_code, self.headers, self._body = status, headers or {}, body
+
+        def json(self):
+            return self._body
+
+        def raise_for_status(self):
+            assert self.status_code < 400
+
+    def put(session, url, *, headers, data, deadline, **kwargs):
+        puts.append(headers["Content-Range"])
+        if len(puts) == 1:
+            raise ConnectionError("synthetic network cut")
+        if headers["Content-Range"].startswith("bytes */"):
+            return Resp(308)
+        return Resp(200, body={"id": "file-1", "name": archive.name})
+
+    monkeypatch.setattr(drive_archive, "default_state_dir", lambda *a: state)
+    monkeypatch.setattr(backup_daily, "build_drive_service", lambda: drive)
+    monkeypatch.setattr(backup_daily, "get_drive_credentials", _creds)
+    monkeypatch.setattr(backup_daily, "resolve_machine_id", lambda: "test-mac")
+    monkeypatch.setattr(backup_daily.requests, "post", lambda *a, **k: Resp(200, {"Location": SESSION}))
+    monkeypatch.setattr(backup_daily, "_drive_put_with_deadline", put)
+    monkeypatch.setattr(backup_daily, "_sleep", lambda _s: None)
+    result = CliRunner().invoke(app, ["drive-archive", "upload", str(archive), "--folder", FOLDER, "--json"])
+    assert result.exit_code == 0, result.output
+    assert len(result.stdout.strip().splitlines()) == 1
+    payload = json.loads(result.stdout)
+    assert payload["status"] == "ok" and payload["drive_id"] == "file-1"
+    assert "stalled" in result.stderr  # the uploader's retry line still reached the operator
+
+
+def test_atomic_json_writers_never_share_a_staging_file(tmp_path, monkeypatch):
+    target = tmp_path / "hash-cache.json"
+    real_fsync, nested = os.fsync, []
+
+    def fsync(fd):
+        real_fsync(fd)
+        if not nested:  # a second writer lands while the first is staged
+            nested.append(True)
+            drive_archive._atomic_write_json(target, {"writer": "b"})
+
+    monkeypatch.setattr(drive_archive.os, "fsync", fsync)
+    drive_archive._atomic_write_json(target, {"writer": "a"})
+    assert json.loads(target.read_text()) in ({"writer": "a"}, {"writer": "b"})
+    assert not list(tmp_path.glob("*.partial"))
+
+
+@pytest.mark.parametrize("sidecar", [".listing.txt", ".sha256"])
+def test_pack_never_overwrites_an_existing_sidecar(evidence, state, sidecar):
+    existing = evidence.with_name("weave-2026-10.tar.zst" + sidecar)
+    existing.write_text("keep me\n")
+    with pytest.raises(DriveArchiveRefused, match="already exists"):
+        _pack(evidence, state)
+    assert existing.read_text() == "keep me\n"
+    assert not evidence.with_name("weave-2026-10.tar.zst").exists()
+
+
+def test_pack_rolls_back_published_outputs_and_records_the_failure(evidence, state, monkeypatch):
+    def broken(*_a, **_k):
+        raise OSError("disk went away")
+
+    monkeypatch.setattr(drive_archive, "local_hashes", broken)
+    with pytest.raises(OSError):
+        _pack(evidence, state)
+    archive = evidence.with_name("weave-2026-10.tar.zst")
+    for path in (
+        archive,
+        archive.with_name(archive.name + ".listing.txt"),
+        archive.with_name(archive.name + ".sha256"),
+    ):
+        assert not path.exists()
+    last = _ledger(state)[-1]
+    assert last["step"] == "pack" and last["status"] == "failed" and "disk went away" in last["error"]
+    monkeypatch.undo()
+    assert _pack(evidence, state)["status"] == "ok"  # a retry is not blocked by half a pack
+
+
+def test_upload_transport_failure_is_recorded_without_the_session_url(evidence, state):
+    row = _pack(evidence, state)
+
+    def cut(file_path, folder_id, credentials, *, progress_callback, **kwargs):
+        progress_callback(SESSION, 64)
+        raise ConnectionError(f"reset while talking to {SESSION}")
+
+    with pytest.raises(ConnectionError):
+        drive_archive.upload(
+            Path(row["archive"]), folder=FOLDER, state_dir=state, service=FakeDrive(),
+            credentials_loader=_creds, uploader=cut, machine_id="test-mac",
+        )  # fmt: skip
+    last = _ledger(state)[-1]
+    assert last["step"] == "upload" and last["status"] == "failed"
+    assert "abc123" not in last["error"] and "ConnectionError" in last["error"]
+
+
+def test_upload_reads_every_drive_page_before_calling_a_name_unused(evidence, state):
+    row = _pack(evidence, state)
+    archive = Path(row["archive"])
+    drive = FakeDrive()
+    drive.empty_first_page = True
+    drive.add_uploaded("old", archive, "root-0", row["md5"])
+    with pytest.raises(DriveArchiveRefused, match="duplicate"):
+        drive_archive.upload(
+            archive, folder="Brain Drive", state_dir=state, service=drive, credentials_loader=_creds,
+            uploader=lambda *a, **k: pytest.fail("must not upload"), machine_id="test-mac",
+        )  # fmt: skip
+
+
+def test_upload_does_not_record_success_when_the_archive_changed_during_the_round(evidence, state):
+    row = _pack(evidence, state)
+    archive = Path(row["archive"])
+    drive = FakeDrive()
+
+    def changing(file_path, folder_id, credentials, **kwargs):
+        with file_path.open("ab") as handle:
+            handle.write(b"x")
+        drive.add_uploaded("file-1", file_path, folder_id, "md5")
+        return {"id": "file-1", "name": file_path.name}
+
+    with pytest.raises(DriveArchiveRefused, match="changed during upload"):
+        drive_archive.upload(
+            archive, folder=FOLDER, state_dir=state, service=drive, credentials_loader=_creds,
+            uploader=changing, machine_id="test-mac",
+        )  # fmt: skip
+    assert not [r for r in _ledger(state) if r["step"] == "upload" and r["status"] == "ok"]
+    saved = json.loads(next((state / "uploads").glob("*.json")).read_text())
+    assert saved["changed_upload"]["id"] == "file-1"  # kept for reconciliation
+
+
+def test_upload_checks_for_a_duplicate_before_restarting_an_expired_session(evidence, state):
+    row = _pack(evidence, state)
+    archive = Path(row["archive"])
+    drive, calls = FakeDrive(), []
+
+    def expires(file_path, folder_id, credentials, **kwargs):
+        calls.append(kwargs["resume_session_url"])
+        drive.add_uploaded("sneaky", file_path, folder_id, row["md5"])  # the create landed after all
+        raise backup_daily.DriveSessionExpiredError("gone")
+
+    with pytest.raises(DriveArchiveRefused, match="duplicate"):
+        drive_archive.upload(
+            archive, folder=FOLDER, state_dir=state, service=drive, credentials_loader=_creds,
+            uploader=expires, machine_id="test-mac",
+        )  # fmt: skip
+    assert len(calls) == 1
+
+
+def test_stub_restore_commands_quote_names_with_spaces():
+    text = drive_archive._stub_text(
+        directory=Path("/x/Quarterly Notes"), archive=Path("/x/Quarterly Notes.tar.zst"), verified={}, excluded=[]
+    )
+    assert "shasum -a 256 'Quarterly Notes.tar.zst'" in text
+    assert "zstd -d -c 'Quarterly Notes.tar.zst' | tar -x -f -" in text
+    assert "<parent of this folder>" not in text
+
+
+def test_finalize_refuses_when_the_archive_changes_during_verification(evidence, state, home, monkeypatch):
+    """The archive is swapped after finalize hashed it and before verify does; Drive matches the new bytes."""
+    import hashlib
+
+    row, archive, drive = _uploaded(evidence, state)
+    real_hashes, calls = drive_archive.local_hashes, []
+
+    def hashes_then_swap(path, state_dir):
+        result = real_hashes(path, state_dir)
+        calls.append(path)
+        if len(calls) == 1:
+            archive.write_bytes(b"different bytes\n")
+            drive.items["file-1"].update(
+                md5Checksum=hashlib.md5(b"different bytes\n").hexdigest(),  # noqa: S324
+                size=str(len(b"different bytes\n")),
+            )
+        return result
+
+    monkeypatch.setattr(drive_archive, "local_hashes", hashes_then_swap)
+    with pytest.raises(DriveArchiveRefused, match="sha256"):
+        _finalize(evidence, archive, state, drive, home)
+    assert (evidence / "a.md").exists() and archive.exists() and not (evidence / "ARCHIVED.md").exists()
+
+
+def test_finalize_requires_the_restore_listing(evidence, state, home):
+    row, archive, drive = _uploaded(evidence, state)
+    Path(row["listing"]).unlink()
+    with pytest.raises(DriveArchiveRefused, match="listing"):
+        _finalize(evidence, archive, state, drive, home)
+    assert (evidence / "a.md").exists() and archive.exists() and not drive.gets
+
+
+def test_finalize_keeps_entries_pack_skipped(home, state, zstd_available):
+    root = home / "Gits/demo-repo/docs.local/with-fifo"
+    root.mkdir(parents=True)
+    (root / "a.md").write_text("alpha\n")
+    os.mkfifo(root / "pipe")
+    _age(root)
+    row, archive, drive = _uploaded(root, state)
+    assert row["skipped_special"] == ["pipe"]
+    result = _finalize(root, archive, state, drive, home)
+    assert result["status"] == "ok" and "pipe" in result["kept_in_place"]
+    assert (root / "pipe").exists() and not (root / "a.md").exists() and not archive.exists()
+
+
+def test_cli_finalize_partial_exits_1_with_one_json_object(evidence, state, home, monkeypatch):
+    from brainlayer.cli import app
+
+    row, archive, drive = _uploaded(evidence, state)
+    before = (evidence / "a.md").stat()
+    (evidence / "a.md").write_text("omega\n")
+    os.utime(evidence / "a.md", ns=(before.st_atime_ns, before.st_mtime_ns))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(backup_daily, "build_drive_service", lambda: drive)
+    result = CliRunner().invoke(app, ["drive-archive", "finalize", str(evidence), "--archive", str(archive), "--json"])
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.stdout)
+    assert payload["status"] == "partial" and payload["still_here"] == ["a.md"]
