@@ -1246,6 +1246,16 @@
         "target": "subprocess.TimeoutExpired"
       }
     },
+    "30d98f1d5059561fdc79e6402774cb603b65208ec69a49540a5daec9e97d0d93": {
+      "non_cloud_purpose": "PEP 562 lazy re-export of local brainlayer.pipeline submodules from a fixed name table; no network, socket or model sender.",
+      "site": {
+        "call_sha256": "cd3245cee1a23e73848f27fb0b87ab0dd22598d7df3ae6ecb0388171459e3c6f",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/pipeline/__init__.py",
+        "target": "from importlib import import_module"
+      }
+    },
     "3102e78888e06465923ce9a171deb9808a1a25a4afb9c14ffaa5b9b44eb28fe2": {
       "non_cloud_purpose": "Existing local command/type metadata: Git, process inspection, launchctl, backup supervision or installed helper; no cloud model subprocess. Site: src/brainlayer/observability_backup.py <module>.build_backups_section subprocess.TimeoutExpired.",
       "site": {
@@ -4310,6 +4320,16 @@
         "owner": "<module>",
         "path": "scripts/check_tracked_privacy_exports.py",
         "target": "import subprocess"
+      }
+    },
+    "98d9313adaf0cc9583a7f4f7cb6b3c2d7fc08bb95e4ac8d77d48d88ea0a218dd": {
+      "non_cloud_purpose": "PEP 562 lazy re-export of local brainlayer.pipeline submodules from a fixed name table; no network, socket or model sender.",
+      "site": {
+        "call_sha256": "55d5d2e1f583e8124532bc21d0f3dd6cbf6ab8093b6576089c2ee7ce246e8652",
+        "kind": "dynamic_code_or_import",
+        "owner": "<module>.__getattr__",
+        "path": "src/brainlayer/pipeline/__init__.py",
+        "target": "importlib.import_module"
       }
     },
     "9972e282f5c6760919d7a3239334ddaed6e1848dbbae17d5c5240c267a9fa1f6": {

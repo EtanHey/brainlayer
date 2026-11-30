@@ -23,13 +23,19 @@ from brainlayer.pipeline.secret_scrub import (
 )
 
 _SECRET_SEGMENTS = {"key", "token", "secret", "password", "api", "auth", "access", "credential", "pat", "authorization"}
+_LONG_SECRET_WORDS = ("token", "secret", "password", "passwd", "credential")
 _SAFE_NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}\Z")
 
 
 def _secret_name(name: str) -> bool:
     name = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", name)
     name = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
-    return bool(_SECRET_SEGMENTS.intersection(re.split(r"[_ .-]+", name.lower())))
+    segments = set(re.split(r"[_ .-]+", name.lower()))
+    return bool(
+        _SECRET_SEGMENTS.intersection(segments)
+        or "apikey" in segments
+        or any(word in segment for segment in segments - {"tokenizer"} for word in _LONG_SECRET_WORDS)
+    )
 
 
 def index_path() -> Path:
@@ -49,7 +55,7 @@ def default_sources() -> list[Path]:
     return sorted(path for path in paths if path.is_file())
 
 
-def _source_values(path: Path):
+def _source_values(path: Path, skipped_lines: list[int]):
     with path.open(encoding="utf-8", errors="surrogateescape") as stream:
         if path.suffix in {".json", ".toml"}:
             data = tomllib.loads(stream.read()) if path.suffix == ".toml" else json.load(stream)
@@ -79,7 +85,7 @@ def _source_values(path: Path):
                             if isinstance(value, str):
                                 yield name, value
         else:
-            for line in stream:
+            for number, line in enumerate(stream, 1):
                 line = line.strip()
                 if line.startswith("export "):
                     line = line[7:].lstrip()
@@ -87,9 +93,23 @@ def _source_values(path: Path):
                 name = name.strip()
                 if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
                     continue
-                # Match config.py's shlex decoding without executing substitutions.
-                parsed = shlex.split(raw.strip(), comments=False, posix=True)
+                # Keep the consumer's first-word form and the full decoded credential.
+                # Comments are parsed before quotes, so apostrophes inside them are inert.
+                try:
+                    try:
+                        parsed = shlex.split(raw.strip(), comments=False, posix=True)
+                    except ValueError:
+                        parsed = shlex.split(raw.strip(), comments=True, posix=True)
+                    full = shlex.shlex(raw.strip(), posix=True)
+                    full.whitespace = ""
+                    full.whitespace_split = True
+                    decoded = "".join(full).rstrip()
+                except ValueError:
+                    skipped_lines.append(number)
+                    continue
                 yield name, parsed[0] if parsed else ""
+                if decoded and (not parsed or decoded != parsed[0]):
+                    yield name, decoded
 
 
 def _eligible(name: str, value: str) -> bool:
@@ -98,8 +118,6 @@ def _eligible(name: str, value: str) -> bool:
     if len(value) < 16 or re.fullmatch(r"[+-]?\d+(?:\.\d+)?", value):
         return False
     if value.startswith(("/", "~/", "./", "../", "\\")) or re.match(r"^[A-Za-z]:[\\/]", value):
-        return False
-    if "://" not in value and re.fullmatch(r"[\w.-]+(?:/[\w.-]+)+", value):
         return False
     return bool(_secret_name(name) or _provider_redactions(value))
 
@@ -118,10 +136,11 @@ def build_index(sources: list[Path]) -> list[dict]:
     for ordinal, path in enumerate(sources, 1):
         names: list[str] = []
         skipped = 0
+        skipped_lines: list[int] = []
         try:
-            values = list(_source_values(path))
+            values = list(_source_values(path, skipped_lines))
         except (OSError, ValueError, TypeError, RecursionError) as exc:
-            summaries.append((ordinal, path.name, type(exc).__name__, [], 0))
+            summaries.append((ordinal, path.name, type(exc).__name__, [], 0, 0))
             continue
         readable += 1
         for name, value in values:
@@ -149,12 +168,12 @@ def build_index(sources: list[Path]) -> list[dict]:
                     }
                 )
                 names.append(name)
-        summaries.append((ordinal, path.name, None, names, skipped))
+        summaries.append((ordinal, path.name, None, names, skipped, len(skipped_lines)))
     prepared = KnownValueIndex(entries)
     for entry in entries:
         filename, name = entry["source"]
         entry["source"] = f"{_safe_name(filename, prepared)}:{_safe_name(name, prepared)}"
-    for ordinal, filename, error, names, skipped in summaries:
+    for ordinal, filename, error, names, skipped, skipped_line_count in summaries:
         if error:
             print(f"Source {ordinal}: skipped {_safe_name(filename, prepared)} ({error})")
         else:
@@ -162,6 +181,8 @@ def build_index(sources: list[Path]) -> list[dict]:
                 f"Source {ordinal}: {len(names)} indexed: "
                 + ", ".join(sorted({_safe_name(n, prepared) for n in names}))
             )
+            if skipped_line_count:
+                print(f"Source {ordinal}: skipped {skipped_line_count} malformed env lines (ValueError)")
             if skipped:
                 print(f"Source {ordinal}: skipped {skipped} values exceeding index limits")
     if not readable:

@@ -279,7 +279,7 @@ def test_r1_one_bad_source_isolated(tmp_path, kind):
         bad = json_source(tmp_path, {"API_TOKEN": "https://[invalid/long-synthetic-token"}, "bad.json")
     result = cli(tmp_path, "--index", "--source", str(bad), "--source", str(good))
     assert result.returncode == 0
-    if kind in {"multiline", "null", "missing"}:
+    if kind in {"null", "missing"}:
         assert b"skipped bad." in result.stdout
         assert b"Error)" in result.stdout
     assert cli(tmp_path, data=VALUE.encode()).stdout == b"[REDACTED:known]"
@@ -405,3 +405,37 @@ def test_r1_broken_pipe_quiet(tmp_path):
     os.close(writer)
     assert result.returncode == 0
     assert result.stderr == b""
+
+
+@pytest.mark.parametrize("name", ["NGROK_AUTHTOKEN", "apikey", "ACCESSTOKEN", "SECRETKEY", "servicepasswd"])
+def test_r2_compound_secret_names(tmp_path, name):
+    source = json_source(tmp_path, {name: VALUE})
+    assert cli(tmp_path, "--index", "--source", str(source)).returncode == 0
+    result = cli(tmp_path, data=("tool --value " + VALUE).encode())
+    assert result.stdout == b"tool --value [REDACTED:known]"
+
+
+def test_r2_slash_base64_secret(tmp_path):
+    value = "SyntheticSlashCredential/AbCdEf0123456789"
+    source = json_source(tmp_path, {"AWS_SECRET_ACCESS_KEY": value})
+    assert cli(tmp_path, "--index", "--source", str(source)).returncode == 0
+    assert cli(tmp_path, data=value.encode()).stdout == b"[REDACTED:known]"
+
+
+def test_r2_apostrophe_comment_and_bad_line(tmp_path):
+    source = tmp_path / "synthetic.env"
+    source.write_text(
+        f"API_KEY={VALUE}\nOTHER_TOKEN={SPECIAL} # don't share\nHASH_TOKEN={SPECIAL}#suffix\nBAD_TOKEN=\"unfinished\n"
+    )
+    result = cli(tmp_path, "--index", "--source", str(source))
+    assert result.returncode == 0
+    assert b"skipped 1 malformed env lines" in result.stdout
+    assert cli(tmp_path, data=f"{VALUE}\n{SPECIAL}\n".encode()).stdout == b"[REDACTED:known]\n[REDACTED:known]\n"
+
+
+@pytest.mark.parametrize("value", ["correct horse battery staple x", "synthetic   spaced   credential"])
+def test_r2_unquoted_full_secret_with_spaces(tmp_path, value):
+    source = tmp_path / "synthetic.env"
+    source.write_text(f"API_SECRET={value}\n")
+    assert cli(tmp_path, "--index", "--source", str(source)).returncode == 0
+    assert cli(tmp_path, data=value.encode()).stdout == b"[REDACTED:known]"

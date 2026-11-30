@@ -591,7 +591,13 @@ counts and variable/header names, never values or anchors. Values must have at l
 characters and a secret label (including credential or pat), or match a provider pattern.
 Labels match whole segments split at `_`, `-`, `.`, and camelCase boundaries:
 key, token, secret, password, api, auth, access, credential, pat, authorization.
-Paths (including relative paths), version dates and numbers are skipped. Secret-labelled
+The long words token, secret, password, passwd and credential also match within
+segments, except the non-secret word tokenizer. The apikey header is an explicit alias.
+Env values contribute both their first decoded word (the runtime consumer form) and
+full decoded text, preserving spaces. Inline comments are excluded; malformed quoted
+assignments are skipped individually and counted.
+Absolute paths, version dates and numbers are skipped. Relative slash-bearing values
+remain eligible under secret labels, since base64 credentials can contain slashes. Secret-labelled
 capability/webhook URLs are indexed. Multiline values contribute each line of at least
 16 characters; authorization headers also contribute the token after Bearer, Basic or token.
 Each value is limited to 1024 characters and each anchor to 32 distinct lengths; skipped

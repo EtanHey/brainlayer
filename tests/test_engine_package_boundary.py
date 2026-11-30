@@ -17,6 +17,7 @@ def test_pyproject_declares_pure_engine_package_boundary() -> None:
     assert payload["project"]["scripts"] == {
         "brainlayer": "brainlayer.cli:app",
         "brainlayer-mcp-stdio-bridge": "brainlayer.mcp_stdio_bridge:main",
+        "brainlayer-scrub": "brainlayer.scrub_cli:main",
     }
     assert wheel_config["packages"] == ["src/brainlayer"]
     assert "src/brainlayer/cli" not in wheel_config.get("exclude", [])
