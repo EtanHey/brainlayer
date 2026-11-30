@@ -844,27 +844,85 @@ struct NDReadoutPlacement: Layout {
     }
 }
 
-/// The range switch (1 h, 3 h, 24 h): the page tabs' glass pill (`GlassTabBar`) at the heading's size, so the window has
-/// one selection style. Same track, pill and rim tokens and the same spring as the tabs; fixed slots, so the pill is the
-/// only thing that moves. A picker to VoiceOver ("Range"), arrows on the keyboard. A pick reaches `store.range` when the
-/// pill comes to rest (`NDStore.rangeTabs`).
+/// The range switch (1 h, 3 h, 24 h): the system's segmented control at its small size (Etan, 30 Nov: BrainBar uses
+/// Apple's native glass controls, not hand-drawn pills). AppKit draws the capsule, the selection, the press, the focus
+/// ring and the arrow keys, and VoiceOver reads a radio group named "Range". The segments size to their labels (`.fit`),
+/// so the room before "1 h" is the room after "24 h", and the control's width never changes with the selection.
+/// A pick sets `store.range` as it lands in the control; the chart keeps the previous range, dimmed, until the picked
+/// range's wave is here (`NDStore.chartRange`). Anything else that sets `store.range` moves the selection.
+///
+/// Its look matches the page tabs' (the same control in the toolbar): in window content AppKit's default is an accent
+/// selection flush with a rounded track, a second selection style beside the tabs' neutral one (w382 spike, macOS 27).
+/// So: a capsule (`borderShape`, macOS 26), and the tabs role, which draws the neutral selection concentric inside it
+/// (macOS 27). Before 27 the selected segment takes the neutral selection colour instead, flush with the capsule.
 struct NDRangeControl: View {
-    let store: NDStore
-    var bar: GlassTabBar {
-        GlassTabBar(pager: store.rangeTabs, tabs: Self.tabs, accessibilityLabel: "Range", metrics: Self.metrics,
-                    colors: NDPageTabs.colors)
-    }
+    @ObservedObject var store: NDStore
 
     var body: some View {
-        bar
-            .fixedSize()
-            // The settle's frames, from the display, only while the pill moves.
-            .background(GlassTabPagerClock(pager: store.rangeTabs))
+        Segments(selected: NDRange.allCases.firstIndex(of: store.range) ?? 0) { index in
+            let range = NDRange.allCases[index]
+            if store.range != range { store.range = range }
+        }
+        // SwiftUI hands its own control size to a hosted AppKit control, over the one set in `makeNSView`.
+        .controlSize(.small)
+        .fixedSize()
     }
 
-    /// The heading's 22 pt row: 11 pt labels, 10 pt sides (the small control it replaces).
-    static let metrics = GlassTabMetrics(fontSize: 11, padding: 10, height: 22)
-    static let tabs = NDRange.allCases.map { GlassTab(title: $0.label, spokenLabel: $0.label) }
+    static let labels = NDRange.allCases.map(\.label)
+    static let accessibilityLabel = "Range"
+    /// Small: 11 pt labels inside the heading's 22 pt row, the size of the switch it replaces.
+    static let controlSize = NSControl.ControlSize.small
+
+    /// `NSSegmentedControl.Role.tabs`. The release build's SDK (Xcode 26) has no `role`, so it is set by name where the
+    /// running AppKit has it; with a macOS 27 SDK this becomes `if #available(macOS 27, *) { control.role = .tabs }`.
+    static let tabsRole = 1
+
+    /// The page tabs' look in window content: see the type's comment.
+    @MainActor static func matchThePageTabs(_ control: NSSegmentedControl) {
+        if #available(macOS 26.0, *) { control.borderShape = .capsule }
+        if control.responds(to: NSSelectorFromString("setRole:")) {
+            control.setValue(tabsRole, forKey: "role")
+        } else {
+            control.selectedSegmentBezelColor = .unemphasizedSelectedContentBackgroundColor
+        }
+    }
+
+    /// The `NSSegmentedControl` itself; written only when the shown range changes.
+    struct Segments: NSViewRepresentable {
+        let selected: Int
+        let pick: (Int) -> Void
+
+        func makeCoordinator() -> Coordinator { Coordinator(pick: pick) }
+
+        func makeNSView(context: Context) -> NSSegmentedControl {
+            let control = NSSegmentedControl(labels: NDRangeControl.labels, trackingMode: .selectOne,
+                                             target: context.coordinator, action: #selector(Coordinator.picked(_:)))
+            control.segmentStyle = .automatic
+            control.segmentDistribution = .fit
+            control.controlSize = NDRangeControl.controlSize
+            control.font = .systemFont(ofSize: NSFont.systemFontSize(for: NDRangeControl.controlSize))
+            control.setAccessibilityLabel(NDRangeControl.accessibilityLabel)
+            control.setContentHuggingPriority(.required, for: .horizontal)
+            control.setContentCompressionResistancePriority(.required, for: .horizontal)
+            NDRangeControl.matchThePageTabs(control)
+            control.selectedSegment = selected
+            return control
+        }
+
+        func updateNSView(_ control: NSSegmentedControl, context: Context) {
+            context.coordinator.pick = pick
+            if control.selectedSegment != selected { control.selectedSegment = selected }
+        }
+
+        final class Coordinator: NSObject {
+            var pick: (Int) -> Void
+            init(pick: @escaping (Int) -> Void) { self.pick = pick }
+            @MainActor @objc func picked(_ control: NSSegmentedControl) {
+                guard control.selectedSegment >= 0 else { return }
+                pick(control.selectedSegment)
+            }
+        }
+    }
 }
 
 // MARK: - Buttons (§ 3.3)

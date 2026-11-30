@@ -34,7 +34,7 @@ final class BrainBarTabsFollowFingersTests: XCTestCase {
             let medium = NSAttributedString(string: tab.title, attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .medium)])
             XCTAssertGreaterThanOrEqual(frame.width, medium.size().width + 2 * metrics.padding, tab.title)
         }
-        // The range switch is a GlassTabBar now too: BrainBarRangeSwitchGlassTests pins its slots.
+        // The range switch is the system segmented control: BrainBarRangeSwitchGlassTests pins it.
     }
 
     /// Spec 1 and 2: between slots the pill's frame interpolates; at rest it is the slot's frame exactly.
