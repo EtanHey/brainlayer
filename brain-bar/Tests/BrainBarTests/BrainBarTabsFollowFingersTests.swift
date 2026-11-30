@@ -10,7 +10,8 @@ import XCTest
 final class BrainBarTabsFollowFingersTests: XCTestCase {
     private let frame = 1.0 / 120
     private var tabs: [GlassTab] { NDPageTabs.tabs(NDStore(fixture: BrainBarDesignFixture.inputs(.twoFaults)).r1) }
-    private let metrics = NDPageTabs.metrics
+    /// The hand-drawn bar's model (the range switch draws it; the page tabs are the system's control now).
+    private let metrics = GlassTabMetrics()
 
     // MARK: (a) Fixed slots
 
@@ -199,9 +200,7 @@ final class BrainBarTabsFollowFingersTests: XCTestCase {
                            "after \(travel) pt the pages are \(travel) pt along")
             XCTAssertEqual(store.page, .overview, "nothing is selected until the release")
         }
-        let pill = metrics.pillFrame(NDPageTabs.tabs(store.r1), progress: store.tabs.progress)
-        let slots = metrics.slotFrames(NDPageTabs.tabs(store.r1))
-        XCTAssertGreaterThan(pill.minX, slots[0].minX + metrics.inset, "the pill has left Overview's slot with the fingers")
+        XCTAssertEqual(store.tabs.shownSelection, 0, "the system's selection holds Overview until the halfway point")
         XCTAssertEqual(store.tabs.phase, .tracking)
         _ = probe.route(try scroll(phase: .ended), in: window, at: at)
         XCTAssertNotEqual(store.tabs.phase, .tracking, "released")

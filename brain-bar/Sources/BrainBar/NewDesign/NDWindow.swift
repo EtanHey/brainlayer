@@ -132,29 +132,17 @@ struct NDTitleBar: View {
     }
 }
 
-/// The window's page tabs: Overview, Backups, Jobs, each with its count of problems, on the glass pill that follows the
-/// pages (`GlassTabBar`). Slots are fixed at the selected weight, so nothing but the pill moves when the selection does.
+/// The window's page tabs: Overview, Backups, Jobs, each with its count of problems, on the system's segmented control
+/// (`GlassTabSegments`): in the toolbar AppKit draws it as one glass capsule with a concentric selection, sized to its
+/// labels. The pages follow the fingers; the selection moves at the halfway point (Etan, 30 Nov 2026). R1.12 (§ D): a
+/// count is plain text in the label ("Backups 2"), never a red mark; it still says where the problem lives.
 struct NDPageTabs: View {
     @ObservedObject var store: NDStore
-    var body: some View {
-        GlassTabBar(pager: store.tabs, tabs: Self.tabs(store.r1), accessibilityLabel: "Pages", metrics: Self.metrics,
-                    colors: Self.colors)
+    var body: some View { bar }
+
+    var bar: GlassTabSegments {
+        GlassTabSegments(pager: store.tabs, tabs: Self.tabs(store.r1), accessibilityLabel: "Pages")
     }
-
-    static let metrics = GlassTabMetrics()
-    /// The selected pill: a clear fill in both appearances (white 26 % on the dark track, white on the light one) and a
-    /// hairline rim; on macOS 26 the fill tints the glass (M1 recording r1: the untinted glass read at about 1.2:1
-    /// against the dark track).
-    static let colors = GlassTabColors(text: ND.t2, selectedText: ND.t1, track: Color(nsColor: NDColor.control),
-                                       pill: Color(nsColor: pillFill), pillRim: Color(nsColor: pillRim),
-                                       countFill: Color(nsColor: badgeFill), countText: Color(nsColor: badgeText))
-    static let pillFill = NDColor.dynamic("tabs.pill", dark: NSColor(white: 1, alpha: 0.26), light: NSColor(white: 1, alpha: 1))
-    static let pillRim = NDColor.dynamic("tabs.rim", dark: NSColor(white: 1, alpha: 0.22), light: NSColor(white: 0, alpha: 0.10))
-
-    /// R1.12 (§ D): the badge is a neutral count, not a red mark: two problems draw 4 red marks, not 7. It still says
-    /// where the problem lives.
-    static let badgeFill = NDColor.badge
-    static let badgeText = NDColor.t1
 
     static func tabs(_ r1: NDR1) -> [GlassTab] {
         NDPage.allCases.map { page in
@@ -174,8 +162,8 @@ struct NDPageTabs: View {
 /// The pages side by side, each in its own vertical scroll, offset by the pager's progress and clipped to the window: a
 /// swipe or a settle moves them exactly as far as the pill moves between its slots. All three pages stay built and laid
 /// out at all times (M1 recording r1: building a page when a swipe reached it, or when a click committed, held the main
-/// thread for 45-120 ms, so the first frames of the motion were never drawn); off-screen pages take no hits and are
-/// hidden from VoiceOver, and each keeps its scroll position. Reduce Motion: they stay in place and cross-fade by the
+/// thread for 45-120 ms, so the first frames of the motion were never drawn); only the page of the tab the control
+/// shows takes hits and is read by VoiceOver, and each keeps its scroll position. Reduce Motion: they stay in place and cross-fade by the
 /// same progress.
 struct NDPageStrip: View {
     let store: NDStore
@@ -189,15 +177,22 @@ struct NDPageStrip: View {
         GeometryReader { geometry in
             let width = geometry.size.width
             let progress = pager.progress
+            // The page that takes clicks and is read by VoiceOver: the tab the control shows (`shownSelection`), while
+            // tracking and while settling. A release or click shows its pick at once, so the page it leaves stops
+            // taking clicks at once too, and exactly one page is live even at the halfway point (w383).
             ZStack(alignment: .topLeading) {
                 ForEach(NDPage.allCases, id: \.self) { page in
-                    let distance = Double(NDPage.allCases.firstIndex(of: page) ?? 0) - progress
+                    let index = NDPage.allCases.firstIndex(of: page) ?? 0
+                    let distance = Double(index) - progress
                     pageScroll(page)
                         .frame(width: width, height: geometry.size.height)
                         .offset(x: reduceMotion ? 0 : CGFloat(distance) * width)
-                        .opacity(reduceMotion ? max(0, 1 - abs(distance)) : 1)
-                        .allowsHitTesting(abs(distance) < 0.5)
-                        .accessibilityHidden(abs(distance) >= 0.5)
+                        // A page a whole width or more away draws nothing: with "Show scroll bars: Always" its legacy
+                        // scroller knob otherwise showed a 5.5 pt sliver at the window's edge at rest (w380). It stays
+                        // built and laid out (only its opacity changes), so a swipe never builds a page.
+                        .opacity(reduceMotion ? max(0, 1 - abs(distance)) : (abs(distance) < 1 ? 1 : 0))
+                        .allowsHitTesting(Self.isLive(index, shown: pager.shownSelection))
+                        .accessibilityHidden(!Self.isLive(index, shown: pager.shownSelection))
                 }
             }
         }
@@ -212,6 +207,11 @@ struct NDPageStrip: View {
             MainActor.assumeIsolated { NDLaidOutPagesProbe.swap?(shown, animated) }
         }
     }
+
+    /// The one rule for both: the page at `index` takes clicks and is read by VoiceOver only when it is the tab the
+    /// control shows. Never by position alone (before w383, `abs(distance) < 0.5`: a page the release had already left
+    /// stayed live while it settled away, and at exactly halfway no page was).
+    static func isLive(_ index: Int, shown: Int) -> Bool { index == shown }
 
     private func pageScroll(_ page: NDPage) -> some View {
         ScrollView(.vertical) {
