@@ -310,6 +310,10 @@ enum NDMotion {
     static let rangeOutDuration: Double = 0.1
     static let rangeOut = Animation.easeOut(duration: rangeOutDuration)
     static let rangeIn = Animation.timingCurve(0.23, 1, 0.32, 1, duration: 0.15).delay(rangeOutDuration)
+    /// w357: the chart dims while a picked range is read: after a 120 ms grace (a quick read never flickers), over 200 ms
+    /// on the strong ease-out. An opacity change only, so Reduce Motion keeps it. It lifts with `rangeOut`, under the swap.
+    static let chartWaitsGrace: Double = 0.12
+    static let chartWaits = Animation.timingCurve(0.23, 1, 0.32, 1, duration: 0.2).delay(chartWaitsGrace)
     /// R2A item 7, R2 item 3: the window's height change on a page switch: 200 ms ease-out, top edge fixed; none under
     /// Reduce Motion.
     static let pageResizeDuration: Double = 0.2

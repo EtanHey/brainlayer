@@ -24,6 +24,13 @@ UPDATE_SCRIPT = REPO_ROOT / "scripts" / "brainlayer-update-brainbar.sh"
 DEDUPE_SCRIPT = REPO_ROOT / "scripts" / "brainlayer-dedupe-brainbar.sh"
 
 CASK_REF = "etanhey/layers/brainbar"
+CANONICAL_APP = "/Applications/BrainBar.app"
+EXTRA_APP = "/fake-home/Applications/BrainBar directions/BrainBar.app"
+BACKUP_APP = "/fake-home/Library/Application Support/BrainBar/Backups.noindex/BrainBar.backup-1.0.0-op.app"
+
+
+def _ls_bundle(path: str, identifier: str = "com.brainlayer.brainbar") -> str:
+    return f"bundle id: BrainBar.app (0x42)\npath: {path} (0xa1d0)\nidentifier: {identifier}\n---\n"
 
 
 def _write_exec(path: Path, body: str) -> Path:
@@ -149,6 +156,17 @@ exit 1
             self.bin_dir / "spctl",
             '#!/usr/bin/env bash\nprintf "%s: accepted\\nsource=Notarized Developer ID\\n" "${@: -1}"\n',
         )
+        _write_exec(
+            self.bin_dir / "mdfind",
+            """#!/bin/bash
+[ "$1" = "kMDItemCFBundleIdentifier == 'com.brainlayer.brainbar'" ] || exit 1
+printf '%s\\n' "${TEST_SPOTLIGHT_PATHS-/Applications/BrainBar.app}"
+""",
+        )
+        _write_exec(
+            self.bin_dir / "lsregister",
+            f'#!/bin/bash\n[ "$1" = -dump ] || exit 1\nprintf "%s\\n" "${{TEST_LS_DUMP-{_ls_bundle(CANONICAL_APP)}}}"\n',
+        )
 
     def env(self, **extra: str) -> dict[str, str]:
         env = {
@@ -167,6 +185,8 @@ exit 1
             "BRAINLAYER_UPDATE_QUARANTINE_DIR": str(self.quarantine),
             "BRAINLAYER_UPDATE_SOCKET_PATH": str(self.tmp_path / "brainbar.sock"),
             "BRAINLAYER_UPDATE_SKIP_VERIFY": "1",
+            "BRAINBAR_MDFIND": str(self.bin_dir / "mdfind"),
+            "BRAINBAR_LSREGISTER": str(self.bin_dir / "lsregister"),
         }
         env.update(extra)
         return env
@@ -550,7 +570,20 @@ def test_verify_reports_formula_absence_and_continues_remaining_checks(tmp_path:
     assert "[FAIL] socket:" in result.stdout, "verification stopped at the first failed probe"
 
 
-def test_verify_uses_linked_keg_with_unordered_installed_versions(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("spotlight_extra", "ls_extra", "expected_extras"),
+    [
+        ("", "", ()),
+        (EXTRA_APP, "", (EXTRA_APP,)),
+        ("{home}/.Trash/BrainBar.app", "", ()),
+        ("", _ls_bundle(BACKUP_APP), (BACKUP_APP,)),
+        (EXTRA_APP, _ls_bundle(BACKUP_APP), (EXTRA_APP, BACKUP_APP)),
+    ],
+    ids=["one-app", "spotlight-extra", "trash", "ls-backup", "both-indexes"],
+)
+def test_verify_uses_linked_keg_and_checks_app_discovery(
+    tmp_path: Path, spotlight_extra: str, ls_extra: str, expected_extras: tuple[str, ...]
+) -> None:
     h = _Harness(tmp_path)
     h.install_stubs(
         offered="1.5.79",
@@ -568,8 +601,13 @@ def test_verify_uses_linked_keg_with_unordered_installed_versions(tmp_path: Path
                 "--verify-only",
                 BRAINLAYER_UPDATE_SKIP_VERIFY="0",
                 BRAINLAYER_UPDATE_SOCKET_PATH=str(socket_path),
+                TEST_SPOTLIGHT_PATHS=f"{CANONICAL_APP}\n{spotlight_extra.format(home=h.home)}",
+                TEST_LS_DUMP=_ls_bundle(CANONICAL_APP) + _ls_bundle(EXTRA_APP, "com.example.brainbar") + ls_extra,
             )
-    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.returncode == bool(expected_extras), result.stdout + result.stderr
+    for path in expected_extras:
+        assert path in result.stderr
+    assert ("PASS: exactly one BrainBar" in result.stdout) == (not expected_extras)
     assert "(expected 1.5.79)" in result.stdout
 
 
@@ -664,6 +702,7 @@ def test_verify_checks_every_contracted_signal() -> None:
         '"BrainBar process"',
         '"launchd $label"',
         '"socket"',
+        '"BrainBar discovery"',
     ):
         assert signal in script, f"verification does not cover {signal}"
 

@@ -319,7 +319,7 @@ jobs:
       - name: Verify packaged BrainBar.zip
         run: |
           set -euo pipefail
-          verify_dir="$RUNNER_TEMP/brainbar-zip-verify"
+          verify_dir="$RUNNER_TEMP/brainbar-zip-verify.noindex"
           rm -rf "$verify_dir"
           mkdir -p "$verify_dir"
           ditto -x -k dist/BrainBar.zip "$verify_dir"
