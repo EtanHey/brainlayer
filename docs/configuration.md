@@ -312,7 +312,7 @@ BrainLayer includes launchd plist templates for automated operation:
 | `com.brainlayer.maintenance-weekly` | Weekly | Full maintenance |
 
 Backup admission settings, including all `BRAINLAYER_BACKUP_HEAVY_*` knobs and the
-private `BRAINLAYER_BACKUP_UPLOAD_LOCK_PATH`, are documented in
+private `BRAINLAYER_BACKUP_UPLOAD_LOCK_PATH` and `BRAINLAYER_BACKUP_UPLOAD_LOG_PATH`, are documented in
 [Backup Strategy](backup-strategy.md#admission-and-one-run-overrides).
 The M4 host reserve defaults to 40 GiB. A one-run override is
 `BRAINLAYER_BACKUP_HEAVY_HOST_FREE_GIB=20 /opt/homebrew/opt/brainlayer/libexec/venv/bin/python -m brainlayer.backup_daily`;

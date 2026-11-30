@@ -40,6 +40,7 @@ def admission(monkeypatch):
         monkeypatch.delenv("BRAINLAYER_BACKUP_PHASE", raising=False)
         monkeypatch.delenv("BRAINLAYER_BACKUP_UPLOAD_SNAPSHOT", raising=False)
         monkeypatch.setenv("BRAINLAYER_BACKUP_LOG_PATH", str(path / "journal.log"))
+        monkeypatch.setenv("BRAINLAYER_BACKUP_STAGING_DIR", str(path))
         clock = [0.0]
         # Keep simulated lane time out of stdlib time: background uploader/library
         # threads may sleep while this fixture is active (including Linux CI).
@@ -66,7 +67,7 @@ def disk_admission(admission, monkeypatch):
     monkeypatch.setattr(backup, "_database_logical_size_bytes", lambda db: 16 * 1024**3)
     monkeypatch.setattr(backup, "_estimated_gzip_bytes", lambda staging, size: 8 * 1024**3)
     monkeypatch.setattr(backup, "_should_run_full_verify", lambda date: False)
-    monkeypatch.setattr(backup, "_rotate_verified_archives_before_upload", lambda _: [])
+    monkeypatch.setattr(backup, "_rotate_verified_archives_before_upload", lambda _, **kw: [])
 
     def space(volume, *, include_available):
         assert volume == path

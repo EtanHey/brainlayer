@@ -44,8 +44,15 @@ may fill a local retention slot before its upload completes. Its latest receipt 
 record a successful `integrity_check`, and its current bytes must match the recorded
 artifact identity. Only older archives with their own exact, live-verified Drive copy
 may then rotate. Pins, unknown files and unverified archives remain protected. The
-staging lock covers proof, the fresh listing and cleanup; space is measured again
-after cleanup. This avoids keeping two snapshots solely while waiting to upload one.
+staging lock covers proof, the fresh listing and cleanup. A receipt-only estimate of
+allocated blocks from eligible, non-kept, non-pinned archives must first cover both
+capacity gaps; otherwise admission defers without listing Drive or hashing payloads.
+After the fresh listing and hash proofs, the sweep rechecks that the proven deletion
+candidates still cover the gap before unlinking any archive.
+Unchanged newer-file hash proofs are cached by device, inode, size, mtime and ctime
+for the gate process; receipt eligibility is checked again on each retry. Space is
+measured again after cleanup. This avoids keeping two snapshots solely while waiting
+to upload one.
 
 The file named by `.weekly-backup-pin.json` stays protected until its owner replaces or
 removes the pin. A malformed pin refuses cleanup. One-off `*-pre-*.db` migration copies
@@ -165,7 +172,10 @@ use free-now for admission. A refusal names both available and free-now capacity
 Snapshot and `all` phases take the shared heavy slot and check load/swap. Upload
 takes only a private upload lock, so one upload can run while builds hold the heavy
 slots; it still passes disk admission using the upload verification peak. The
-staging lock continues to serialize filesystem changes across all phases.
+staging lock continues to serialize filesystem changes across all phases. Upload
+admission probes it non-blocking and defers with `staging busy` while another phase
+holds it. Upload custody logs default beside the private upload lock, separate from
+the fleet heavy-slot log (`BRAINLAYER_BACKUP_UPLOAD_LOG_PATH` overrides this path).
 
 | Environment variable | Default / meaning |
 | --- | --- |
@@ -180,7 +190,8 @@ staging lock continues to serialize filesystem changes across all phases.
 | `BRAINLAYER_BACKUP_HEAVY_EXPECTED_ALL_SECONDS` | 4200; reserved phase runtime |
 | `BRAINLAYER_BACKUP_HEAVY_LOCK_PATH` | `~/.<host>-heavy.lock`; heavy phases only |
 | `BRAINLAYER_BACKUP_UPLOAD_LOCK_PATH` | `~/.brainlayer-backup-upload.lock`; upload only |
-| `BRAINLAYER_BACKUP_HEAVY_LOG_PATH` | `~/.<host>-heavy.log`; admission log |
+| `BRAINLAYER_BACKUP_HEAVY_LOG_PATH` | `~/.<host>-heavy.log`; heavy-phase admission log |
+| `BRAINLAYER_BACKUP_UPLOAD_LOG_PATH` | Private upload lock path with `.log` suffix; upload admission log |
 
 Apply a floor override to one invocation, without changing installed defaults:
 

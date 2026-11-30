@@ -99,7 +99,9 @@ reserve which also accepts zero):
 | --- | --- |
 | `BRAINLAYER_BACKUP_HEAVY_HOST` | CPU detection; override `m1` or `m4` |
 | `BRAINLAYER_BACKUP_HEAVY_LOCK_PATH` | `~/.<host>-heavy.lock` |
-| `BRAINLAYER_BACKUP_HEAVY_LOG_PATH` | `~/.<host>-heavy.log` |
+| `BRAINLAYER_BACKUP_HEAVY_LOG_PATH` | `~/.<host>-heavy.log`; snapshot/all only |
+| `BRAINLAYER_BACKUP_UPLOAD_LOCK_PATH` | `~/.brainlayer-backup-upload.lock`; upload-only private custody |
+| `BRAINLAYER_BACKUP_UPLOAD_LOG_PATH` | Upload lock path with `.log` suffix; never defaults to the fleet heavy log |
 | `BRAINLAYER_BACKUP_HEAVY_WINDOW_SECONDS` | 21600 |
 | `BRAINLAYER_BACKUP_HEAVY_RETRY_SECONDS` | 600 |
 | `BRAINLAYER_BACKUP_HEAVY_SWAP_GIB` | 9 |

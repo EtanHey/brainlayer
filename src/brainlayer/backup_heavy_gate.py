@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import math
 import os
 import re
@@ -126,7 +127,14 @@ def _disk_reason(host: str, failed_proofs: set[tuple] | None = None) -> str | No
             ):
                 reserves, required, raw_required, free, available = measure()
         if phase == "upload" and (available < required or free < raw_required):
-            if backup._rotate_verified_archives_before_upload(staging):
+            reclaimable = backup._archive_rotation_reclaimable(staging)
+            if (
+                available + reclaimable >= required
+                and free + reclaimable >= raw_required
+                and backup._rotate_verified_archives_before_upload(
+                    staging, minimum_reclaim_bytes=max(required - available, raw_required - free)
+                )
+            ):
                 reserves, required, raw_required, free, available = measure()
     except (OSError, RuntimeError, ValueError) as exc:
         return f"disk space measurement unavailable: {type(exc).__name__}"
@@ -173,6 +181,26 @@ def _upload_peak_bytes(staging: Path, *, full: bool) -> int:
         else:
             extra.append(backup._database_logical_size_bytes(db) + (path.stat().st_size if full else 0))
     return max(extra, default=0) + backup.MIN_RAW_FREE_BYTES + backup.COPY_CHUNK_BYTES
+
+
+def _upload_staging_reason() -> str | None:
+    """Probe staging custody without launching a child that would fail and alert."""
+    from . import backup_daily as backup
+
+    staging = Path(os.environ.get("BRAINLAYER_BACKUP_STAGING_DIR", str(backup.DEFAULT_STAGING_DIR))).expanduser()
+    try:
+        if not staging.exists():
+            return None
+        fd = os.open(staging / ".backup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+    except BlockingIOError:
+        return "staging busy"
+    except OSError as exc:
+        return f"staging lock unavailable: {type(exc).__name__}"
+    return None
 
 
 def expected_phase_seconds() -> float:
@@ -288,7 +316,11 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
         if upload
         else Path(os.environ.get("BRAINLAYER_BACKUP_HEAVY_LOCK_PATH", str(Path.home() / f".{host}-heavy.lock")))
     )
-    log = Path(os.environ.get("BRAINLAYER_BACKUP_HEAVY_LOG_PATH", str(Path.home() / f".{host}-heavy.log")))
+    log = (
+        Path(os.environ.get("BRAINLAYER_BACKUP_UPLOAD_LOG_PATH", str(lock.with_suffix(".log"))))
+        if upload
+        else Path(os.environ.get("BRAINLAYER_BACKUP_HEAVY_LOG_PATH", str(Path.home() / f".{host}-heavy.log")))
+    )
     window = _number("WINDOW_SECONDS", 6 * 3600)
     retry = _number("RETRY_SECONDS", 600)
     swap_limit = _number("SWAP_GIB", 9) if not upload else 0
@@ -323,6 +355,7 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
             reason = reservation.check() if reservation is not None else None
             reason = (
                 reason
+                or (_upload_staging_reason() if upload else None)
                 or (None if upload or past_window else _pressure_reason(swap_limit, load_limit))
                 or _disk_reason(host, failed_proofs)
             )
@@ -342,6 +375,7 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                     reason = reservation.check() if reservation is not None else None
                     reason = (
                         reason
+                        or (_upload_staging_reason() if upload else None)
                         or (None if upload or past_window else _pressure_reason(swap_limit, load_limit))
                         or _disk_reason(host, failed_proofs)
                     )

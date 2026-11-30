@@ -6,6 +6,7 @@
   "backup_host_floor_note": "2026-11-22 lead/orc floor ruling: gate checks the existing non-reclaiming peak plus host reserve against raw free_now_bytes before/under custody, including past the soft pressure window. Disk refusal maps to existing Run failed. job_alerts.report gains opt-in replace_reason: an already-present alert stays present with refreshed text and no repeated notification; the model tracks alert membership, so this is a stutter, not recovery. Default set/clear and success-only recovery unchanged. Both gate and job-alert source pins refer to committed implementation 40f6e6da; report line range re-read at that source. No model transition change; floor refusal/override/recovery tests use actual gate/alert code with synthetic metadata only.",
   "backup_gate_r2_note": "2026-11-22 final R2: phase-aware peak (snapshot, all, and metadata-selected upload verification), current-cause reason refresh, and phase-specific expected-time admission. No allocation/verification/receipt writer changed. Time/disk refusal, including an initially exhausted snapshot deadline, maps to existing Run failed; cause refresh preserves alert membership. Admission timing changes when work starts, never snapshot or verified facts. Source pins reference committed R2 implementation 9fd83723; lead verifies this final fix without a third review round. TLC remains CI proof.",
   "backup_gate_main_merge_note": "2026-11-22 post-M4-BACK: merge approved #1851 797ad572 with main 24e569a3 containing #1856 sleep and #1849. AST comparison proves main() is identical to approved gate main(), every other backup_daily function/class is identical to upstream main, backup_heavy_gate.py is byte-identical to approved gate, and backup_sleep.py is byte-identical to upstream. All covered source hashes match the resolved tree. Retain both covered modules. Sleep observations, callback wiring and best-effort final reading add no verified/uploaded/removal facts; gate admission remains below mapped receipt logic. No model/config/property change; rerun current-backup/current-vacuum with require-sync and the focused coupled suites.",
+  "backup_disk_gate_fix_round_note": "2026-11-30 #1918 R1: receipt-only allocated blocks must cover both capacity gaps before rotation; unchanged newer-file hash proofs cache by device/inode/size/mtime/ctime. Fresh receipt eligibility and deletion MD5 checks remain. Uploaded-but-unverified snapshots cannot fill the newer cohort. Private upload custody logs and a staging-busy deferral change no verification facts or RemoveAfterUpload OffOK condition. Re-pin backup_daily and backup_heavy_gate; no model transition changes.",
   "sources": {
     "src/brainlayer/health_verdict.py": {
       "sha": "#1827 watcher-catchup round 1",
@@ -13,11 +14,11 @@
     },
     "src/brainlayer/backup_daily.py": {
       "sha": "2026-11-30 backup-disk-gate: re-read TakeSnapshot, Upload and RemoveAfterUpload. Pre-upload rotation uses the existing sweep with current exact Drive proof for every deleted artifact, plus a newer intact integrity-checked local retention slot under staging custody. RemoveAfterUpload already requires only the removed snapshot's OffOK, not the newer snapshot's upload. local_sweep remains housekeeping and grants no verified fact. No model change. Existing historical line references retain line_refs_at provenance.",
-      "sha256": "d15f6ca2ac7fefd917612ea848e932d9096576179bd6010b6d01542e0e17f28f"
+      "sha256": "1930ab69116bca00af0a222927a18e41321a4a3517b6cf84bbe4b41e15aad0ac"
     },
     "src/brainlayer/backup_heavy_gate.py": {
       "sha": "2026-11-30 backup-disk-gate: macOS available capacity plus independent raw allocation floor, upload private custody without pressure/shared-slot admission. Snapshot/all M1 reservation protocol retained. Admission still yields the existing deferred/admitted/alert outcomes, never verification facts; pre-upload rotation retains OffOK for the removed snapshot. Fairness and disk estimates remain below the verdict abstraction. No model change; deterministic tests exercise real gate and sweep with fake capacity and Drive listings.",
-      "sha256": "18b5cec7ee9b213313c9aeda4a47a800fb1502ba32df8d1e3da54505de30d920"
+      "sha256": "681cdbef850dc24554c17bb5c9535ad109043cfd5164e6e02de94fd9236b1325"
     },
     "src/brainlayer/maintenance.py": {
       "sha": "5882de81",

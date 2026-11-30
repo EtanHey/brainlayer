@@ -3581,7 +3581,22 @@ def _recent_verified_backup_for_reuse(
     return None
 
 
-def _local_snapshot_intact(receipt: Mapping[str, Any]) -> bool:
+def _file_proof_identity(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@functools.lru_cache(maxsize=128)
+def _rotation_upload_identity(path: Path, identity: tuple[int, ...]) -> dict[str, Any]:
+    """Memoize only unchanged bytes across this process's admission retries."""
+    if _file_proof_identity(path.lstat()) != identity:
+        raise OSError("Local snapshot changed before hash")
+    artifact = _upload_identity(path)
+    if _file_proof_identity(path.lstat()) != identity:
+        raise OSError("Local snapshot changed during hash")
+    return artifact
+
+
+def _local_snapshot_intact(receipt: Mapping[str, Any], *, cache_identity: bool = False) -> bool:
     """The durable #1387 proof is bound to these exact bytes, not a dated filename."""
     try:
         path = Path(receipt["snapshot"])
@@ -3594,7 +3609,12 @@ def _local_snapshot_intact(receipt: Mapping[str, Any]) -> bool:
             # Cheap disproof first: a missing record or a size change can never equal the hash (#1385).
             and isinstance(artifact, dict)
             and artifact.get("size") == path.stat().st_size
-            and artifact == _upload_identity(path)
+            and artifact
+            == (
+                _rotation_upload_identity(path, _file_proof_identity(path.lstat()))
+                if cache_identity
+                else _upload_identity(path)
+            )
         )
     except (OSError, KeyError, TypeError, ValueError):
         return False
@@ -3697,6 +3717,98 @@ def _local_retention_deferred(context: Mapping[str, Any], error: Exception) -> N
             context["retention_alert_error"] = _redact_upload_secrets(str(exc))
 
 
+def _early_rotation_local_candidate(receipt: Mapping[str, Any], context: Mapping[str, Any], staging: Path) -> bool:
+    """Cheap necessary conditions; the sweep still proves the current bytes."""
+    path = Path(receipt["snapshot"])
+    artifact = receipt.get("local_artifact")
+    return (
+        all(receipt.get(k) == context.get(k) for k in ("db", "machine_id", "drive_folder", "backup_log_provenance"))
+        and path.parent.resolve() == staging.resolve()
+        and _parse_snapshot_date(path.name) is not None
+        and path.name == f"{path.name[:10]}{_snapshot_suffix(path.name)}"
+        and receipt.get("local_integrity") == "ok"
+        and receipt.get("local_integrity_pragma") == "integrity_check"
+        and not receipt.get("verification_error")
+        and receipt.get("drive_md5_match") is not False
+        and receipt.get("local_removed") is not True
+        and receipt.get("upload_state") not in {"abandoned", "superseded"}
+        and not (receipt.get("uploaded") is True and receipt.get("verified") is not True)
+        and receipt.get("local_verified") is True
+        and not path.is_symlink()
+        and path.is_file()
+        and path.stat().st_nlink == 1
+        and isinstance(artifact, dict)
+        and artifact.get("size") == path.stat().st_size
+    )
+
+
+def _archive_rotation_reclaimable(staging: Path) -> int:
+    """Receipt-only upper bound: no listing or payload hash when rotation cannot admit.
+
+    A fresh listing and current hashes remain mandatory before any deletion. This
+    optimistic bound can overestimate reclaim (APFS sharing or missing live proof),
+    so admission must always remeasure after the sweep.
+    """
+    from .backup_retention import local_keep_names
+
+    if not staging.is_dir() or staging.is_symlink():
+        return 0
+    log = _backup_log_path(None, db_path=get_db_path())
+    if not log.exists():
+        return 0
+    protected, pin_reason = _weekly_pin_protection(staging)
+    if pin_reason == "pin_unreadable":
+        return 0
+    machine = resolve_machine_id()
+    context = dict(
+        db=str(get_db_path()),
+        machine_id=machine,
+        drive_folder="/".join(default_drive_folder_parts(machine)),
+        backup_log_provenance=_backup_log_provenance(),
+    )
+    latest = {
+        r["snapshot"]: r
+        for r in _read_backup_receipts(log, strict=True)
+        if r.get("event") != "local_sweep" and isinstance(r.get("snapshot"), str)
+    }
+    verified = {}
+    cohort = set()
+    for receipt in latest.values():
+        path = Path(receipt["snapshot"])
+        if _early_rotation_local_candidate(receipt, context, staging):
+            cohort.add(path.name)
+        drive = receipt.get("drive_file")
+        if (
+            receipt.get("db") == context["db"]
+            and path.parent.resolve() == staging.resolve()
+            and not path.is_symlink()
+            and path.is_file()
+            and receipt.get("uploaded") is True
+            and receipt.get("verified") is True
+            and _archive_drive_md5_matches(receipt)
+            and isinstance(drive, dict)
+            and isinstance(drive.get("id"), str)
+            and drive.get("name") == path.name
+            and str(drive.get("size")) == str(path.stat().st_size)
+        ):
+            verified[path.name] = path
+            cohort.add(path.name)
+    keep = local_keep_names(cohort, cohort, keep_latest=_local_retention_keep())
+    reclaimable = 0
+    for name, path in verified.items():
+        day = _parse_snapshot_date(name)
+        if (
+            name not in keep
+            and name not in protected
+            and day is not None
+            and day < local_backup_date()
+            and name == f"{day.isoformat()}{_snapshot_suffix(name)}"
+            and path.resolve() != Path(context["db"]).resolve()
+        ):
+            reclaimable += path.lstat().st_blocks * 512
+    return reclaimable
+
+
 def _sweep_verified_local_archives(
     log_path: Path,
     staging_dir: Path,
@@ -3706,6 +3818,7 @@ def _sweep_verified_local_archives(
     live_files: list[Mapping[str, Any]] | None = None,
     folder_id: str | None = None,
     before_upload: bool = False,
+    minimum_reclaim_bytes: int = 0,
 ) -> list[str]:
     """Local-only cleanup requires this same snapshot live in a fresh Drive listing."""
     if live_files is None or folder_id is None or not isinstance(context.get("machine_id"), str):
@@ -3759,28 +3872,15 @@ def _sweep_verified_local_archives(
             # They never authorize deletion of an archive without its own live Drive proof.
             for receipt in latest.values():
                 path = Path(receipt["snapshot"])
-                if (
-                    all(
-                        receipt.get(k) == context.get(k)
-                        for k in ("db", "machine_id", "drive_folder", "backup_log_provenance")
-                    )
-                    and path.parent.resolve() == staging_dir.resolve()
-                    and _parse_snapshot_date(path.name) is not None
-                    and path.name == f"{path.name[:10]}{_snapshot_suffix(path.name)}"
-                    and receipt.get("local_integrity") == "ok"
-                    and receipt.get("local_integrity_pragma") == "integrity_check"
-                    and not receipt.get("verification_error")
-                    and receipt.get("drive_md5_match") is not False
-                    and receipt.get("local_removed") is not True
-                    and receipt.get("upload_state") not in {"abandoned", "superseded"}
-                    and _local_snapshot_intact(receipt)
+                if _early_rotation_local_candidate(receipt, context, staging_dir) and _local_snapshot_intact(
+                    receipt, cache_identity=True
                 ):
                     cohort.add(path.name)
         keep = local_keep_names(cohort, cohort, keep_latest=_local_retention_keep())
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         _local_retention_deferred(context, exc)
         return []
-    removed = []
+    planned: list[tuple[Path, str | None, os.stat_result | None]] = []
     for receipt in latest.values():
         path = Path(receipt["snapshot"])
         day = _parse_snapshot_date(path.name)
@@ -3818,6 +3918,7 @@ def _sweep_verified_local_archives(
             if path.name in keep
             else None
         )
+        before_hash = None
         if reason is None:
             try:
                 before_hash = path.stat(follow_symlinks=False)
@@ -3826,19 +3927,29 @@ def _sweep_verified_local_archives(
                 else:
                     after_hash = path.stat(follow_symlinks=False)
 
-                    def identity(st):
-                        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
-
-                    if identity(before_hash) != identity(after_hash):
+                    if _file_proof_identity(before_hash) != _file_proof_identity(after_hash):
                         reason = "local_identity_changed"
-                    else:
-                        path.unlink()
             except OSError as exc:
                 print(f"Cannot delete local archive {path}: {exc}", flush=True)
                 reason = "delete_failed"
-            else:
-                if reason is None:
+        planned.append((path, reason, before_hash))
+    # The cheap admission estimate is optimistic. A missing live proof, changed
+    # hash or narrower keep cohort must not cause a partial, futile rotation.
+    reclaimable = sum(info.st_blocks * 512 for _, reason, info in planned if reason is None and info is not None)
+    if reclaimable < minimum_reclaim_bytes:
+        return []
+    removed = []
+    for path, reason, info in planned:
+        if reason is None:
+            try:
+                if info is None or _file_proof_identity(path.lstat()) != _file_proof_identity(info):
+                    reason = "local_identity_changed"
+                else:
+                    path.unlink()
                     removed.append(path.name)
+            except OSError as exc:
+                print(f"Cannot delete local archive {path}: {exc}", flush=True)
+                reason = "delete_failed"
         # Local housekeeping cannot grant/revoke Drive verification or refresh last-backup status.
         update = {
             "event": "local_sweep",
@@ -3852,7 +3963,7 @@ def _sweep_verified_local_archives(
     return removed
 
 
-def _rotate_verified_archives_before_upload(staging_dir: Path) -> list[str]:
+def _rotate_verified_archives_before_upload(staging_dir: Path, *, minimum_reclaim_bytes: int = 0) -> list[str]:
     """Resolve only the current machine's existing Drive folder under staging custody."""
     if not staging_dir.is_dir() or staging_dir.is_symlink():
         return []
@@ -3888,6 +3999,7 @@ def _rotate_verified_archives_before_upload(staging_dir: Path) -> list[str]:
             live_files=live,
             folder_id=folders[0],
             before_upload=True,
+            minimum_reclaim_bytes=minimum_reclaim_bytes,
         )
     except (BackupStoppedError, BackupTimeoutError):
         raise

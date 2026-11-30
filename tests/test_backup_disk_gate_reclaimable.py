@@ -188,7 +188,7 @@ def test_two_snapshot_admission_rotates_only_with_both_proofs(capacity, monkeypa
     (root / "receipts.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
 
     def measure(path, *, include_available):
-        free = (31 if old.exists() else 45) * GIB
+        free = 42 * GIB - (old.stat().st_blocks * 512 if old.exists() else 0)
         return backup.disk_space.DiskSpace(free, free, 0, "fake", "fake")
 
     monkeypatch.setattr(backup.disk_space, "measure_disk_space", measure)
@@ -221,3 +221,122 @@ def test_upload_private_lock_serializes_uploads_and_never_reserves_m1(capacity, 
     assert private.is_dir()
     assert not (root / ".m1-heavy.next").exists()
     assert not (root / ".m1-heavy.lock").exists()
+
+
+def save_rotation_rows(root, rows):
+    (root / "receipts.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+
+def test_rotation_cannot_close_gap_skips_listing_and_hash(capacity, monkeypatch):
+    root, space = capacity
+    monkeypatch.setenv("BRAINLAYER_BACKUP_PHASE", "upload")
+    rows, _ = rotation_artifacts(root, monkeypatch)
+    save_rotation_rows(root, rows)
+    listing = Mock(side_effect=AssertionError("listing cannot help admission"))
+    hashing = Mock(side_effect=AssertionError("hash cannot help admission"))
+    monkeypatch.setattr(backup, "_list_drive_backup_files", listing)
+    monkeypatch.setattr(backup, "_upload_identity", hashing)
+    space.free = space.available = 6
+    assert gate._disk_reason("m4") is not None
+    assert gate._disk_reason("m4") is not None
+    assert Path(rows[0]["snapshot"]).exists()
+    listing.assert_not_called()
+    hashing.assert_not_called()
+
+
+def test_rotation_retry_reuses_hash_until_file_identity_changes(capacity, monkeypatch):
+    import os
+
+    root, space = capacity
+    monkeypatch.setenv("BRAINLAYER_BACKUP_PHASE", "upload")
+    rows, _ = rotation_artifacts(root, monkeypatch)
+    save_rotation_rows(root, rows)
+    old, new = (Path(row["snapshot"]) for row in rows)
+    space.free = space.available = (42 * GIB - old.stat().st_blocks * 512) / GIB
+    monkeypatch.setattr(backup, "_list_drive_backup_files", lambda *a: [])
+    hashing = Mock(wraps=backup._upload_identity)
+    monkeypatch.setattr(backup, "_upload_identity", hashing)
+    for _ in range(3):
+        assert gate._disk_reason("m4") is not None
+    assert sum(call.args[0] == new for call in hashing.call_args_list) == 1
+    before = new.stat()
+    new.write_bytes(b"synthetic-XX")  # Same size and restored mtime; ctime still invalidates the proof.
+    os.utime(new, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert gate._disk_reason("m4") is not None
+    assert sum(call.args[0] == new for call in hashing.call_args_list) == 2
+    assert old.exists()
+
+
+def test_upload_default_log_is_private_beside_private_lock(capacity, monkeypatch):
+    root, _ = capacity
+    monkeypatch.setenv("BRAINLAYER_BACKUP_PHASE", "upload")
+    monkeypatch.delenv("BRAINLAYER_BACKUP_HEAVY_LOG_PATH")
+    private = root / "custom-upload.lock"
+    monkeypatch.setenv("BRAINLAYER_BACKUP_UPLOAD_LOCK_PATH", str(private))
+    with gate.backup_heavy_gate(deadline=1):
+        assert private.is_dir()
+    assert not (root / ".m4-heavy.log").exists()
+    assert "released" in private.with_suffix(".log").read_text()
+
+
+def test_upload_staging_busy_defers_before_disk_or_child(capacity, monkeypatch):
+    import fcntl
+
+    root, _ = capacity
+    monkeypatch.setenv("BRAINLAYER_BACKUP_PHASE", "upload")
+    disk = Mock(wraps=gate._disk_reason)
+    monkeypatch.setattr(gate, "_disk_reason", disk)
+    with (root / ".backup.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(gate.BackupGateDeferred, match="staging busy"):
+            with gate.backup_heavy_gate(deadline=2):
+                pytest.fail("upload child admitted while snapshot owns staging")
+    disk.assert_not_called()
+    assert not (root / ".brainlayer-backup-upload.lock").exists()
+
+
+@pytest.mark.parametrize("new_state", ["absent", "uploaded_unverified"])
+def test_old_archive_kept_without_newer_verified_local_copy(capacity, monkeypatch, new_state):
+    root, space = capacity
+    monkeypatch.setenv("BRAINLAYER_BACKUP_PHASE", "upload")
+    rows, _ = rotation_artifacts(root, monkeypatch)
+    old = Path(rows[0]["snapshot"])
+    if new_state == "absent":
+        Path(rows.pop()["snapshot"]).unlink()
+    else:
+        rows[1].update(uploaded=True, verified=False)
+    save_rotation_rows(root, rows)
+    space.free = space.available = (42 * GIB - old.stat().st_blocks * 512) / GIB
+    assert gate._disk_reason("m4") is not None
+    assert old.exists()
+
+
+def test_live_proofs_must_still_cover_gap_before_any_deletion(capacity, monkeypatch):
+    root, space = capacity
+    monkeypatch.setenv("BRAINLAYER_BACKUP_PHASE", "upload")
+    rows, _ = rotation_artifacts(root, monkeypatch)
+    oldest = root / "2026-11-27.db.zst"
+    oldest.write_bytes(b"synthetic-27")
+    extra = {
+        **rows[0],
+        "snapshot": str(oldest),
+        "local_artifact": backup._upload_identity(oldest),
+        "local_md5": backup._md5_file(oldest),
+    }
+    extra["drive_file"] = {
+        **rows[0]["drive_file"],
+        "id": "oldest-id",
+        "name": oldest.name,
+        "md5Checksum": extra["local_md5"],
+        "size": str(oldest.stat().st_size),
+    }
+    rows.append(extra)
+    save_rotation_rows(root, rows)
+    # Both look reclaimable in receipts, but the live listing proves only one.
+    space.free = space.available = (
+        42 * GIB - oldest.stat().st_blocks * 512 - Path(rows[0]["snapshot"]).stat().st_blocks * 512
+    ) / GIB
+    monkeypatch.setattr(backup, "_list_drive_backup_files", lambda *a: [extra["drive_file"]])
+    assert gate._disk_reason("m4") is not None
+    assert oldest.exists()
+    assert Path(rows[0]["snapshot"]).exists()
