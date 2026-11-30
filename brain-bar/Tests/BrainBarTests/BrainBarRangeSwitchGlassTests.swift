@@ -3,7 +3,9 @@ import SwiftUI
 import XCTest
 @testable import BrainBar
 
-/// w316: the Activity range switch (1 h, 3 h, 24 h) on the same glass pill as the page tabs. Offscreen hosting views only.
+/// The Activity range switch (1 h, 3 h, 24 h) on the system's segmented control (w382; Etan, 30 Nov: Apple's native
+/// glass controls, not hand-drawn pills). w316 had drawn it as the page tabs' glass pill (`GlassTabBar`), so once the
+/// page tabs moved to the system control (#1920) Overview showed two selection styles. Offscreen hosting views only.
 @MainActor
 final class BrainBarRangeSwitchGlassTests: XCTestCase {
     private func store(_ range: NDRange = .hour) -> NDStore {
@@ -23,132 +25,101 @@ final class BrainBarRangeSwitchGlassTests: XCTestCase {
         (view as? NSSegmentedControl).map { [$0] } ?? view.subviews.flatMap(segmentedControls(in:))
     }
 
-    // MARK: The switch is the glass tab bar
-
-    /// One selection style in the window: the range switch draws the page tabs' glass pill, never the system's blue
-    /// segmented control. On main the hosted switch held an NSSegmentedControl.
-    func testTheRangeSwitchIsTheGlassTabBar() {
-        let s = store(.threeHours)
-        let hosted = host(NDRangeControl(store: s).environment(\.glassTabSolidPill, true))
-        XCTAssertTrue(segmentedControls(in: hosted).isEmpty, "no system segmented control in the range switch")
-        let bar = NDRangeControl(store: s).bar
-        XCTAssertTrue(bar.pager === s.rangeTabs, "the bar draws the store's range pager")
-        XCTAssertEqual(bar.tabs.map(\.title), ["1 h", "3 h", "24 h"])
-        XCTAssertTrue(bar.tabs.allSatisfy { $0.count == 0 }, "no counts on a range")
-        XCTAssertEqual(bar.metrics, NDRangeControl.metrics)
-        // Its tokens: the window's control track, the clear pill and its rim.
-        XCTAssertEqual(bar.colors.pill, Color(nsColor: NDRangeControl.pillFill))
-        XCTAssertEqual(bar.colors.track, Color(nsColor: NDColor.control))
-        XCTAssertEqual(bar.colors.pillRim, Color(nsColor: NDRangeControl.pillRim))
-        XCTAssertEqual(bar.colors.selectedText, ND.t1)
-        XCTAssertEqual(bar.colors.text, ND.t2)
-        // The heading's row: the bar is exactly as tall as the 22 pt heading, 11 pt labels as before.
-        XCTAssertEqual(NDRangeControl.metrics.height, 22)
-        XCTAssertEqual(NDRangeControl.metrics.fontSize, 11)
-        XCTAssertEqual(hosted.fittingSize.height, 22)
+    /// The one control a hosted switch holds.
+    private func hostedControl(_ s: NDStore) throws -> (NSHostingView<NDRangeControl>, NSSegmentedControl) {
+        let hosted = host(NDRangeControl(store: s))
+        let controls = segmentedControls(in: hosted)
+        XCTAssertEqual(controls.count, 1, "the range switch is one system segmented control")
+        return (hosted, try XCTUnwrap(controls.first, "no NSSegmentedControl in the range switch"))
     }
 
-    /// Fixed slots: every selection lays out every range in the same slot, and the switch never changes size, so the
-    /// pill is the only thing that moves.
-    func testSlotWidthsAreConstantAcrossSelections() {
-        let metrics = NDRangeControl.metrics
-        let tabs = NDRangeControl.tabs
+    /// SwiftUI applies a store change to the hosted control on its next update pass.
+    private func settle(_ hosted: NSView) {
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+        hosted.layoutSubtreeIfNeeded()
+    }
+
+    // MARK: The switch is the system's control
+
+    /// Plain labels on AppKit's own control: no drawn images, no custom widths, small size, segments sized to their
+    /// labels, one selection. Red on 13c3a251 (main): the hosted switch was the hand-drawn `GlassTabBar`, with no
+    /// NSSegmentedControl in it.
+    func testTheRangeSwitchIsTheSystemSegmentedControl() throws {
+        let s = store(.threeHours)
+        let (hosted, control) = try hostedControl(s)
+        XCTAssertEqual(control.segmentCount, 3)
+        XCTAssertEqual((0..<3).map { control.label(forSegment: $0) }, ["1 h", "3 h", "24 h"])
+        XCTAssertTrue((0..<3).allSatisfy { control.image(forSegment: $0) == nil }, "AppKit draws the labels, no images")
+        XCTAssertTrue((0..<3).allSatisfy { control.width(forSegment: $0) == 0 }, "no fixed widths: AppKit sizes segments")
+        XCTAssertEqual(control.trackingMode, .selectOne)
+        XCTAssertEqual(control.segmentStyle, .automatic, "the system's style: glass on macOS 26, the standard look before")
+        XCTAssertEqual(control.segmentDistribution, .fit, "segments sized to their labels")
+        XCTAssertEqual(control.controlSize, .small)
+        XCTAssertEqual(control.font?.pointSize, 11, "11 pt labels, as before")
+        XCTAssertEqual(control.selectedSegment, 1, "3 h selected")
+        XCTAssertEqual(control.accessibilityLabel(), "Range", "VoiceOver: a radio group named Range")
+        XCTAssertLessThanOrEqual(hosted.fittingSize.height, 22, "fits the heading's 22 pt row")
+        // The page tabs' look: a capsule, and the tabs role's neutral concentric selection where AppKit has it (27),
+        // else the neutral selection colour (never the accent's).
+        if #available(macOS 26.0, *) { XCTAssertEqual(control.borderShape, .capsule) }
+        if control.responds(to: NSSelectorFromString("role")) {
+            XCTAssertEqual(control.value(forKey: "role") as? Int, NDRangeControl.tabsRole, "the tabs role")
+        } else {
+            XCTAssertEqual(control.selectedSegmentBezelColor, .unemphasizedSelectedContentBackgroundColor)
+        }
+    }
+
+    /// The switch never changes size with the selection, so nothing beside it moves.
+    func testTheSwitchKeepsItsSizeAcrossSelections() throws {
         var sizes: [CGSize] = []
         for range in NDRange.allCases {
-            let s = store(range)
-            XCTAssertEqual(s.rangeTabs.selection, NDRange.allCases.firstIndex(of: range))
-            sizes.append(host(NDRangeControl(store: s).environment(\.glassTabSolidPill, true)).fittingSize)
-            XCTAssertEqual(metrics.pillFrame(tabs, progress: s.rangeTabs.progress),
-                           metrics.slotFrames(tabs)[NDRange.allCases.firstIndex(of: range)!].insetBy(dx: 2, dy: 2),
-                           "\(range.label): the pill rests on its slot")
+            let (hosted, control) = try hostedControl(store(range))
+            XCTAssertEqual(control.selectedSegment, NDRange.allCases.firstIndex(of: range))
+            sizes.append(hosted.fittingSize)
         }
         for size in sizes { XCTAssertEqual(size, sizes[0], "the switch never changes size with the selection") }
-        XCTAssertEqual(sizes[0].width, metrics.slotFrames(tabs).last!.maxX)
-        for (tab, frame) in zip(tabs, metrics.slotFrames(tabs)) {
-            let medium = NSAttributedString(string: tab.title, attributes: [.font: NSFont.systemFont(ofSize: 11, weight: .medium)])
-            XCTAssertGreaterThanOrEqual(frame.width, medium.size().width + 2 * metrics.padding, tab.title)
-        }
     }
 
     // MARK: Selecting a range
 
-    /// A plain click changes the chart's range as the pill arrives (within `rangeCommitDistance` of its slot, < 0.30 s
-    /// at 120 Hz, for the next range and two over), never on the click's frame or while the pill travels; the pill then
-    /// still settles to true rest. Review r1 B2: on 41b899bc the range waited for true rest, ~0.44 s, about 0.2 s after
-    /// the pill looked done.
-    func testAPlainClickChangesTheChartRangeAsThePillArrives() {
-        for (from, to) in [(NDRange.hour, NDRange.threeHours), (.hour, .day), (.day, .hour)] {
-            let s = store(from)
-            let target = Double(NDRange.allCases.firstIndex(of: to)!)
-            s.rangeTabs.isLive = { true }
-            let start = 10.0
-            var time = start
-            s.rangeTabs.select(Int(target), at: time)
-            XCTAssertEqual(s.range, from, "\(to.label): not committed on the click's frame")
-            var committedAt: Double?
-            var previous = abs(s.rangeTabs.progress - target)
-            while s.rangeTabs.phase != .resting, time - start < 1 {
-                time += 1.0 / 120
-                s.rangeTabs.tick(at: time)
-                let distance = abs(s.rangeTabs.progress - target)
-                XCTAssertLessThanOrEqual(distance, previous + 1e-12, "\(to.label): one settle toward the pick")
-                previous = distance
-                guard committedAt == nil else { continue }
-                if s.range == to {
-                    committedAt = time - start
-                    XCTAssertLessThan(distance, NDStore.rangeCommitDistance, "\(to.label): committed only once arrived")
-                    XCTAssertEqual(s.rangeTabs.phase, .settling, "\(to.label): before the spring's tail reaches rest")
-                } else {
-                    XCTAssertGreaterThanOrEqual(distance, NDStore.rangeCommitDistance, "\(to.label): travelling, not committed")
-                }
-            }
-            XCTAssertNotNil(committedAt, "\(to.label): the chart's range changed")
-            XCTAssertLessThan(committedAt ?? 1, 0.30, "\(from.label) -> \(to.label): the chart answers within 0.30 s")
-            XCTAssertLessThan(time - start, 0.5, "the pill still rests within half a second")
-            XCTAssertEqual(s.rangeTabs.progress, target)
-            XCTAssertEqual(s.range, to)
-            print(String(format: "[w316] range click %@ -> %@: chart at %.3f s, pill at rest %.3f s", from.label, to.label,
-                         committedAt ?? -1, time - start))
-        }
-
-        // Two picks in a row: only the one the pill arrives at reaches the chart.
+    /// A click commits at once: the control's own selection is the store's range on the same turn (no pill travels
+    /// any more, so nothing to wait for). The chart's own wait for the picked range's wave is
+    /// `BrainBarRangeSwitchWaitTests`.
+    func testAClickSetsTheRangeAtOnce() throws {
         let s = store(.hour)
-        s.rangeTabs.isLive = { true }
-        var time = 30.0
-        s.rangeTabs.select(2, at: time)
-        time += 1.0 / 120
-        s.rangeTabs.tick(at: time)
-        s.rangeTabs.select(1, at: time)
-        while s.rangeTabs.phase != .resting { time += 1.0 / 120; s.rangeTabs.tick(at: time) }
-        XCTAssertEqual(s.range, .threeHours)
-
-        // Not drawn (a closed window): the pick lands at once.
-        let closed = store(.hour)
-        closed.rangeTabs.select(1, at: 0)
-        XCTAssertEqual(closed.range, .threeHours)
-        XCTAssertEqual(closed.rangeTabs.progress, 1)
+        let (hosted, control) = try hostedControl(s)
+        for (index, range) in [(2, NDRange.day), (1, .threeHours), (0, .hour)] {
+            control.selectedSegment = index
+            _ = control.sendAction(control.action, to: control.target)
+            XCTAssertEqual(s.range, range, "the click's own turn")
+            settle(hosted)
+            XCTAssertEqual(control.selectedSegment, index, "the control keeps the pick")
+        }
     }
 
-    /// The guard #1896 learned on the M1: the store publishes nothing before the range pill arrives (a publication on
-    /// the click's frame re-evaluates every observer of the store as the motion starts), and does publish once it has.
-    func testTheStorePublishesNothingBeforeTheRangePillArrives() {
-        let s = store(.hour)
-        s.rangeTabs.isLive = { true }
+    /// A click on the range already shown publishes nothing: no observer of the store re-evaluates for it.
+    func testAClickOnTheShownRangePublishesNothing() throws {
+        let s = store(.threeHours)
+        let (_, control) = try hostedControl(s)
         var publications = 0
         let sink = s.objectWillChange.sink { publications += 1 }
         defer { sink.cancel() }
-        var time = 3.0
-        s.rangeTabs.select(2, at: time)
-        XCTAssertEqual(publications, 0, "the click's frame publishes nothing")
-        while s.rangeTabs.phase != .resting {
-            time += 1.0 / 120
-            s.rangeTabs.tick(at: time)
-            if abs(s.rangeTabs.progress - 2) >= NDStore.rangeCommitDistance {
-                XCTAssertEqual(publications, 0, "nothing published before the pill arrives")
-            }
-        }
-        XCTAssertGreaterThan(publications, 0, "the range publishes once the pill has arrived")
-        XCTAssertEqual(s.range, .day)
+        control.selectedSegment = 1
+        _ = control.sendAction(control.action, to: control.target)
+        XCTAssertEqual(publications, 0)
+        XCTAssertEqual(s.range, .threeHours)
+    }
+
+    /// A range set anywhere else (the capture driver, a test, a menu) moves the selection.
+    func testARangeSetElsewhereMovesTheSelection() throws {
+        let s = store(.hour)
+        let (hosted, control) = try hostedControl(s)
+        s.range = .day
+        settle(hosted)
+        XCTAssertEqual(control.selectedSegment, 2)
+        s.range = .hour
+        settle(hosted)
+        XCTAssertEqual(control.selectedSegment, 0)
     }
 
     /// The page tabs keep their contract: no commit distance, the page reaches the store only at true rest.
@@ -166,85 +137,34 @@ final class BrainBarRangeSwitchGlassTests: XCTestCase {
         XCTAssertEqual(s.page, .jobs)
     }
 
-    /// Review r1 B1: an outside assignment equal to the chart's current range, made while a different pick is still
-    /// settling, wins. On 41b899bc the didSet's equality guard skipped `follow`, so the pending 24 h landed over it.
-    func testAnOutsideRangeEqualToTheCurrentOneWinsOverAPendingPick() {
-        let s = store(.hour)
-        s.rangeTabs.isLive = { true }
-        // The media clock: an outside `range` reaches the pager through `follow`, which stamps its settle with it.
-        var time = CACurrentMediaTime()
-        s.rangeTabs.select(2, at: time)
-        for _ in 0..<6 { time += 1.0 / 120; s.rangeTabs.tick(at: time) }
-        XCTAssertEqual(s.range, .hour, "the 24 h pick is still travelling")
-        s.range = .hour
-        XCTAssertEqual(s.rangeTabs.selection, 0, "the pill turns back to 1 h")
-        while s.rangeTabs.phase != .resting { time += 1.0 / 120; s.rangeTabs.tick(at: time) }
-        XCTAssertEqual(s.range, .hour, "store: the outside request stands")
-        XCTAssertEqual(s.rangeTabs.selection, 0, "pill selection: 1 h")
-        XCTAssertEqual(s.rangeTabs.progress, 0, "pill position: 1 h")
-        XCTAssertEqual(s.range.axis.0, "60 min ago", "chart: the Activity chart draws store.range, the 1 h axis")
-        XCTAssertEqual(NDRangeControl(store: s).bar.accessibilitySelection.wrappedValue, 0, "VoiceOver: 1 h")
-    }
+    // MARK: Ink (offscreen, 2×)
 
-    /// The pill dragged and let go over a slot picks that range, like the page tabs.
-    func testADraggedPillPicksTheRangeItIsLetGoOn() {
-        let s = store(.hour)
-        let metrics = NDRangeControl.metrics, tabs = NDRangeControl.tabs
-        let pill = metrics.pillFrame(tabs, progress: 0)
-        var press = GlassTabPress.begin(at: CGPoint(x: pill.midX, y: 11), pager: s.rangeTabs, tabs: tabs, metrics: metrics, time: 1)
-        XCTAssertTrue(press.onPill)
-        let target = metrics.slotFrames(tabs)[2].midX - pill.midX
-        press.move(translation: target, pager: s.rangeTabs, tabs: tabs, metrics: metrics, time: 1.2)
-        press.end(at: CGPoint(x: pill.midX + target, y: 11), pager: s.rangeTabs, tabs: tabs, metrics: metrics, time: 1.4)
-        XCTAssertEqual(s.range, .day)
-    }
-
-    /// A range set anywhere else (the capture driver) moves the pill without echoing back.
-    func testARangeSetElsewhereMovesThePill() {
-        let s = store(.hour)
-        s.range = .threeHours
-        XCTAssertEqual(s.rangeTabs.selection, 1)
-        XCTAssertEqual(s.rangeTabs.progress, 1, "not drawn: lands at once")
-        XCTAssertEqual(s.range, .threeHours)
-    }
-
-    // MARK: VoiceOver and Reduce Motion
-
-    /// VoiceOver reads a picker named "Range" with the three ranges, its selected value the store's range; a pick there
-    /// changes the range like a click.
-    func testVoiceOverReadsAPickerWithTheSelectedRange() {
-        let s = store(.threeHours)
-        let bar = NDRangeControl(store: s).bar
-        XCTAssertEqual(bar.accessibilityLabel, "Range")
-        XCTAssertEqual(bar.tabs.map(\.spokenLabel), ["1 h", "3 h", "24 h"], "the labels VoiceOver read before")
-        XCTAssertEqual(bar.accessibilitySelection.wrappedValue, 1, "the selected value is the store's range")
-        bar.accessibilitySelection.wrappedValue = 2
-        XCTAssertEqual(s.range, .day, "a VoiceOver pick changes the range")
-        XCTAssertEqual(bar.accessibilitySelection.wrappedValue, 2)
-        s.range = .hour
-        XCTAssertEqual(bar.accessibilitySelection.wrappedValue, 0, "a range set elsewhere is what VoiceOver reads")
-    }
-
-    /// Reduce Motion: the pill moves without overshoot, even when a click retargets it mid-flight.
-    func testReduceMotionNeverOvershoots() {
-        let s = store(.hour)
-        s.rangeTabs.isLive = { true }
-        s.rangeTabs.reduceMotion = true
-        var time = 5.0
-        s.rangeTabs.select(2, at: time)
-        for _ in 0..<12 { time += 1.0 / 120; s.rangeTabs.tick(at: time) }
-        s.rangeTabs.select(1, at: time)
-        XCTAssertEqual(s.range, .hour, "the interrupted pick never reached the chart")
-        let start = s.rangeTabs.progress
-        XCTAssertGreaterThan(start, 1, "mid-flight past the new target")
-        while s.rangeTabs.phase != .resting {
-            time += 1.0 / 120
-            s.rangeTabs.tick(at: time)
-            XCTAssertGreaterThanOrEqual(s.rangeTabs.progress, 1 - 1e-12, "never past 1 h's neighbour, 3 h")
-            XCTAssertLessThanOrEqual(s.rangeTabs.progress, start + 1e-12, "never back toward 24 h")
+    /// The control as the Activity heading draws it, measured from pixels: AppKit's own capsule, the room before "1 h"
+    /// equal to the room after "24 h" (±1 px at 2×), and the switch the only thing drawn there. The selection sits on
+    /// the middle range, so both outer labels are plain ink. macOS 26+: before 26 there is no capsule `borderShape`, and
+    /// the plain pre-glass control is not this test's subject (CI's macos-15 runner measured 12 vs 14 px there).
+    func testTheSwitchDrawsEvenEndsOnTheSystemCapsule() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("the capsule borderShape exists on macOS 26 and later") }
+        for (suffix, appearance) in NDRenderHarness.appearances {
+            let s = store(.threeHours)
+            let (hosted, _) = try hostedControl(s)
+            let size = hosted.fittingSize
+            let pad: CGFloat = 8
+            let canvas = NSSize(width: size.width + 2 * pad, height: size.height + 2 * pad)
+            let rep = try NDRenderHarness.host(NDRangeControl(store: s).padding(pad).frame(width: canvas.width,
+                                                                                            height: canvas.height)
+                                                   .background(ND.bg), size: canvas, appearance: appearance)
+            let ink = try XCTUnwrap(RangeInk(rep), "\(suffix): nothing drawn")
+            let leading = ink.labels.lowerBound - ink.capsule.lowerBound
+            let trailing = ink.capsule.upperBound - ink.labels.upperBound
+            print("[w382-range-ink] \(suffix): capsule x \(ink.capsule) labels x \(ink.labels) ends \(leading)/\(trailing) px")
+            XCTAssertGreaterThan(leading, 4, "\(suffix): the capsule holds room before the first label")
+            XCTAssertLessThanOrEqual(abs(leading - trailing), 1, "\(suffix): even ends (\(leading) vs \(trailing) px)")
+            // Everything drawn lies within the control's own frame plus AppKit's rim and shadow (measured 4-5 px a side
+            // at 2×): no wider drawn track around it.
+            XCTAssertLessThanOrEqual(ink.capsule.count, Int(size.width * 2) + 12,
+                                     "\(suffix): drawn \(ink.capsule.count) px inside a \(size.width * 2) px control")
         }
-        XCTAssertEqual(s.rangeTabs.progress, 1)
-        XCTAssertEqual(s.range, .threeHours)
     }
 
     // MARK: Renders (offscreen)
@@ -262,16 +182,46 @@ final class BrainBarRangeSwitchGlassTests: XCTestCase {
                 let s = store(range)
                 _ = try NDRenderHarness.activity(s, hover: nil, name: "\(prefix)-activity-\(range.rawValue)-\(suffix)",
                                                  appearance: appearance, in: url)
-                let size = NSSize(width: 200, height: 40)
-                let view = NDRangeControl(store: s).environment(\.glassTabSolidPill, true)
-                    .padding(9).frame(width: size.width, height: size.height).background(ND.bg)
-                try NDRenderHarness.write(try NDRenderHarness.host(view, size: size, appearance: appearance),
-                                          name: "\(prefix)-switch-\(range.rawValue)-\(suffix)", in: url)
-                let fitted = host(NDRangeControl(store: s).environment(\.glassTabSolidPill, true)).fittingSize
+                let fitted = host(NDRangeControl(store: s)).fittingSize
                 table.append("| \(prefix) | \(suffix) | \(range.label) | \(fitted.width) × \(fitted.height) |")
             }
         }
         try table.joined(separator: "\n").write(to: url.appendingPathComponent("\(prefix)-state-table.md"), atomically: true,
                                                  encoding: .utf8)
+    }
+}
+
+/// Columns of a 2× render of the switch on the window background: where anything differs from the background (the
+/// capsule), and where the label ink is (strong contrast against the background, within the capsule's middle rows).
+struct RangeInk {
+    let capsule: ClosedRange<Int>
+    let labels: ClosedRange<Int>
+
+    init?(_ rep: NSBitmapImageRep) {
+        func rgb(_ x: Int, _ y: Int) -> (Double, Double, Double) {
+            guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { return (0, 0, 0) }
+            return (c.redComponent, c.greenComponent, c.blueComponent)
+        }
+        let bg = rgb(1, 1)
+        func diff(_ x: Int, _ y: Int) -> Double {
+            let c = rgb(x, y)
+            return max(abs(c.0 - bg.0), abs(c.1 - bg.1), abs(c.2 - bg.2))
+        }
+        let w = rep.pixelsWide, h = rep.pixelsHigh
+        var any: [Int] = []
+        var rows: [Int] = []
+        for x in 0..<w {
+            var hit = false
+            for y in 0..<h where diff(x, y) > 3.0 / 255 { hit = true; rows.append(y) }
+            if hit { any.append(x) }
+        }
+        guard let x0 = any.first, let x1 = any.last, let y0 = rows.min(), let y1 = rows.max() else { return nil }
+        // Labels: the middle half of the capsule's height, pixels at least 40 % off the background.
+        let band = (y0 + (y1 - y0) / 4)...(y1 - (y1 - y0) / 4)
+        var ink: [Int] = []
+        for x in x0...x1 where band.contains(where: { diff(x, $0) > 0.4 }) { ink.append(x) }
+        guard let i0 = ink.first, let i1 = ink.last else { return nil }
+        capsule = x0...x1
+        labels = i0...i1
     }
 }

@@ -66,6 +66,9 @@ struct NDStationPanelBody: View {
                 Text(keepingUnits(line)).font(NDType.panelBody).foregroundStyle(ND.t2)
                     .fixedSize(horizontal: false, vertical: true).padding(.top, index == 0 ? 0 : 2)
             }
+            if !model.macs.isEmpty {
+                macBlocks.padding(.top, model.lines.isEmpty ? 0 : 8)
+            }
             if !model.rows.isEmpty {
                 readoutRows
                 .padding(.top, compactRows ? 2 : 8)
@@ -97,6 +100,48 @@ struct NDStationPanelBody: View {
             }
         }
     }
+
+    /// w356: each Mac T3 knows, this Mac first: its name (with "this Mac" after it, quiet), then the four harnesses two to a
+    /// row, each with its running count beside it ("Claude 2", "Cursor 0"); one quiet "not reachable" line when T3 could not
+    /// reach it. The two-by-two grid is what makes two busy Macs fit the room under Save queue (about 200 by 180 pt) with no
+    /// scroll; a stack of four rows per Mac was 50 pt too tall. VoiceOver reads one sentence per Mac.
+    private var macBlocks: some View {
+        VStack(alignment: .leading, spacing: Self.macGap) {
+            ForEach(model.macs) { mac in
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(mac.name).font(NDType.panelValue).foregroundStyle(ND.t1).lineLimit(1).truncationMode(.middle)
+                        if mac.isThisMac { Text(Say.thisMac).font(NDType.panelBody).foregroundStyle(ND.t2).fixedSize() }
+                    }
+                    .frame(minHeight: Self.rowHeight, alignment: .leading)
+                    if let counts = mac.counts {
+                        ForEach(Array(stride(from: 0, to: counts.count, by: 2)), id: \.self) { start in
+                            HStack(spacing: Self.macColumnGap) {
+                                ForEach(counts[start..<min(start + 2, counts.count)]) { count in
+                                    HStack(spacing: 0) {
+                                        Text(count.label).font(NDType.panelBody).foregroundStyle(ND.t2).lineLimit(1)
+                                        Spacer(minLength: 6)
+                                        Text("\(count.running)").font(count.running > 0 ? NDType.panelValue : NDType.panelBody.monospacedDigit())
+                                            .foregroundStyle(count.running > 0 ? ND.t1 : ND.t2)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                }
+                            }
+                            .frame(minHeight: Self.rowHeight)
+                        }
+                    } else {
+                        Text(Say.notReachable).font(NDType.panelBody).foregroundStyle(ND.t2).frame(minHeight: Self.rowHeight)
+                    }
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(mac.spoken)
+            }
+        }
+    }
+
+    /// w356: between one Mac and the next, and between a row's two harnesses.
+    static let macGap: CGFloat = 8
+    static let macColumnGap: CGFloat = 16
 
     /// w303 review: a label set on two lines, broken at the space that makes the longer line shortest (13 pt Medium), so
     /// "Copy a report for your agent" reads "Copy a report / for your agent" rather than leaving "your agent" alone.
