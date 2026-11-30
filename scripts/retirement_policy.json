@@ -1060,6 +1060,14 @@
         "target": "ctypes.CDLL"
       }
     },
+    "2b4ea4c5df93a8a92ca3e7e84c93f1ba1dc504de6133ae2ffc9e939b2b666fbd": {
+      "non_cloud_purpose": "BrainBar issues its own read-only T3 session (orchestration:read) to count running agents on both Macs. This source sends requests to the local T3 MCP endpoint on numeric loopback and uses T3's existing linked environments for the other Mac. Credential issuance has a 60 s timeout and at least 30 min between attempts.",
+      "site": {
+        "body_sha256": "4173c47f2f419de31dcbd66d3122b0743d0105612c8741217c130cc5d3512118",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBar/Dashboard/LiveT3AgentSource.swift"
+      }
+    },
     "2bb09499f9acf2a30a25502cdedea8038706202945be453be98b730e04a7b3c4": {
       "non_cloud_purpose": "Local handling of gunzip -t integrity-check failures during raw/gzip backup cleanup; preserves the raw snapshot on failure and invokes no cloud or model transport.",
       "site": {

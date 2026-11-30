@@ -60,8 +60,9 @@ struct T3AgentCredential: Sendable {
         process.standardInput = FileHandle.nullDevice
         return try await withCheckedThrowingContinuation { continuation in
             let pending = OSAllocatedUnfairLock(initialState: Optional(continuation))
-            @Sendable func takeContinuation() -> CheckedContinuation<String, any Error>? {
+            @Sendable func takeContinuation(ifRunning process: Process? = nil) -> CheckedContinuation<String, any Error>? {
                 pending.withLock { continuation in
+                    guard process?.isRunning != false else { return nil }
                     defer { continuation = nil }
                     return continuation
                 }
@@ -85,7 +86,7 @@ struct T3AgentCredential: Sendable {
 
             let queue = DispatchQueue.global(qos: .utility)
             queue.asyncAfter(deadline: .now() + timeout) {
-                guard let continuation = takeContinuation() else { return }
+                guard let continuation = takeContinuation(ifRunning: process) else { return }
                 if process.isRunning {
                     process.terminate()
                     queue.asyncAfter(deadline: .now() + .seconds(1)) {
