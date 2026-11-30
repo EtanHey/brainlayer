@@ -136,7 +136,9 @@ struct NDTitleBar: View {
 /// pages (`GlassTabBar`). Slots are fixed at the selected weight, so nothing but the pill moves when the selection does.
 struct NDPageTabs: View {
     @ObservedObject var store: NDStore
-    var body: some View {
+    var body: some View { bar }
+
+    var bar: GlassTabBar {
         GlassTabBar(pager: store.tabs, tabs: Self.tabs(store.r1), accessibilityLabel: "Pages", metrics: Self.metrics,
                     colors: Self.colors)
     }

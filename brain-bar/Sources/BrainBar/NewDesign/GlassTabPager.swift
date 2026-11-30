@@ -333,11 +333,13 @@ struct GlassTabMetrics: Equatable {
         return max(16, ceil(numeral) + 8)
     }
 
-    /// The label's width, count included.
-    func labelWidth(_ tab: GlassTab) -> CGFloat {
+    /// The label's natural width, count included, before rounding its slot up to a whole point.
+    func intrinsicLabelWidth(_ tab: GlassTab) -> CGFloat {
         let title = NSAttributedString(string: tab.title, attributes: [.font: titleFont]).size().width
-        return ceil(title + (tab.count > 0 ? countGap + countWidth(tab.count) : 0))
+        return title + (tab.count > 0 ? countGap + countWidth(tab.count) : 0)
     }
+
+    func labelWidth(_ tab: GlassTab) -> CGFloat { ceil(intrinsicLabelWidth(tab)) }
 
     func slotWidths(_ tabs: [GlassTab]) -> [CGFloat] { tabs.map { labelWidth($0) + 2 * padding } }
 
@@ -401,6 +403,19 @@ struct GlassTabColors {
 /// weight or place. Click, press-and-drag of the pill, keyboard arrows and VoiceOver all go through the pager.
 /// Press feedback: the pressed pill swells to 1.03 and settles back on the same spring; a pressed tab's label dims.
 struct GlassTabBar: View {
+    struct Layout {
+        let slots: [CGRect]
+        let container: CGRect
+        let selection: CGRect
+
+        // The full track is painted first. The selected surface is painted above it.
+        var backgroundFrames: [CGRect] { [container, selection] }
+
+        static func capsuleRadius(_ frame: CGRect) -> CGFloat {
+            min(frame.width, frame.height) / 2
+        }
+    }
+
     @ObservedObject var pager: GlassTabPager
     let tabs: [GlassTab]
     var accessibilityLabel: String
@@ -419,10 +434,17 @@ struct GlassTabBar: View {
     /// The press drawn: the pointer's, or a render's stand-in.
     private var press: GlassTabPress? { livePress ?? previewPress }
 
+    var layout: Layout {
+        let slots = metrics.slotFrames(tabs)
+        return Layout(slots: slots,
+                      container: CGRect(x: 0, y: 0, width: slots.last?.maxX ?? 0, height: metrics.height),
+                      selection: metrics.pillFrame(tabs, progress: pager.progress))
+    }
+
     var body: some View {
-        let frames = metrics.slotFrames(tabs)
-        let width = frames.last?.maxX ?? 0
-        let pill = metrics.pillFrame(tabs, progress: pager.progress)
+        let geometry = layout
+        let frames = geometry.slots
+        let pill = geometry.selection
         ZStack(alignment: .topLeading) {
             Capsule().fill(colors.track)
             glassPill(pill)
@@ -433,7 +455,7 @@ struct GlassTabBar: View {
                 .compositingGroup()
                 .mask { PillCutout(pill: pill, inverted: false) }
         }
-        .frame(width: width, height: metrics.height)
+        .frame(width: geometry.container.width, height: geometry.container.height)
         .contentShape(Capsule())
         .gesture(pressGesture(frames: frames))
         .onChange(of: gestureActive) { _, active in
