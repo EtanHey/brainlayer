@@ -99,9 +99,10 @@ final class BrainBarNewDesignR112Tests: XCTestCase {
         XCTAssertEqual(stationMarks, 2, "each station's one fault treatment (L29)")
         XCTAssertEqual(r1.problemRows.count + stationMarks, 4)
         XCTAssertEqual(r1.backupsBadge + r1.jobsBadge, 2, "the tabs still say where each problem lives")
-        XCTAssertEqual(NDPageTabs.badgeFill, NDColor.badge, "a neutral pill, not red")
-        XCTAssertNotEqual(NDPageTabs.badgeFill, NDColor.red)
-        XCTAssertEqual(NDPageTabs.badgeText, NDColor.t1)
+        // A neutral count: plain text in the system control's label, never a red mark.
+        XCTAssertEqual(NDPageTabs.tabs(r1).map(GlassTabSegments.label),
+                       ["Overview", r1.backupsBadge > 0 ? "Backups \(r1.backupsBadge)" : "Backups",
+                        r1.jobsBadge > 0 ? "Jobs \(r1.jobsBadge)" : "Jobs"])
         // The row's glyph is its station's: a drawn moon for the nightly check-up, the cloud for Google Drive.
         XCTAssertEqual(NDPipelineLayout.symbols[.drive], "icloud")
     }

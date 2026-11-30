@@ -261,8 +261,11 @@ import SwiftUI
         let host = try XCTUnwrap(item.view)
         host.frame = NSRect(origin: .zero, size: host.fittingSize)
         host.layoutSubtreeIfNeeded()
-        XCTAssertGreaterThan(host.fittingSize.width, 200, "the toolbar item hosts the page tabs")
-        XCTAssertNil(segmentedControl(in: host), "the page tabs are the glass tab bar")
+        // The page tabs are the system's segmented control (w360), its three segments sized to their labels.
+        let control = try XCTUnwrap(segmentedControl(in: host), "the toolbar item hosts the system's segmented control")
+        XCTAssertEqual(control.segmentCount, 3)
+        XCTAssertEqual(control.segmentDistribution, .fit)
+        XCTAssertGreaterThan(host.fittingSize.width, 120, "the toolbar item hosts all three tabs")
         let store = controller.newDesignStore
         func settle() {
             for _ in 0..<3 {
@@ -279,6 +282,7 @@ import SwiftUI
             XCTAssertEqual(store.page, page)
             XCTAssertEqual(store.drawnPageForTesting, page, "the window root drew the page the tab names")
             XCTAssertEqual(store.tabs.selection, index, "the selected tab names the same page")
+            XCTAssertEqual(control.selectedSegment, index, "the system control shows the same tab")
             XCTAssertEqual(store.tabs.progress, Double(index), "a window never shown lands at once")
             // L25: the window's fitted height (`NDWindowSizing`: the tallest page's, or the page's own under L17), capped
             // the way the controller caps it (the runner's screen is small: 644 pt).
