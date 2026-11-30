@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -40,9 +41,10 @@ def raw_admission(tmp_path, monkeypatch):
 
     def space(path, *, include_available):
         assert path == tmp_path
-        assert include_available is False
+        assert include_available is (sys.platform == "darwin")
         # Between old (peak + raw + floor) and new (peak + floor) requirements.
-        return SimpleNamespace(free_now_bytes=42 * 1024**3 + len(payload) // 2)
+        free = 42 * 1024**3 + len(payload) // 2
+        return SimpleNamespace(free_now_bytes=free, available_bytes=free)
 
     monkeypatch.setattr(backup.disk_space, "measure_disk_space", space)
     return raw, archive, payload
@@ -92,7 +94,9 @@ def test_failed_proof_runs_once_until_raw_or_archive_changes(raw_admission, monk
 def test_no_proof_when_reclaiming_cannot_change_admission(raw_admission, monkeypatch, free_gib):
     raw, _, _ = raw_admission
     monkeypatch.setattr(
-        backup.disk_space, "measure_disk_space", lambda *a, **kw: SimpleNamespace(free_now_bytes=free_gib * 1024**3)
+        backup.disk_space,
+        "measure_disk_space",
+        lambda *a, **kw: SimpleNamespace(free_now_bytes=free_gib * 1024**3, available_bytes=free_gib * 1024**3),
     )
     cleaned = _spy(monkeypatch, "_cleanup_raw_snapshots")
     reason = gate._disk_reason("m4")

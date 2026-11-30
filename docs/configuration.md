@@ -311,6 +311,15 @@ BrainLayer includes launchd plist templates for automated operation:
 | `com.brainlayer.maintenance-nightly` | Nightly | Light maintenance |
 | `com.brainlayer.maintenance-weekly` | Weekly | Full maintenance |
 
+Backup admission settings, including all `BRAINLAYER_BACKUP_HEAVY_*` knobs and the
+private `BRAINLAYER_BACKUP_UPLOAD_LOCK_PATH` and `BRAINLAYER_BACKUP_UPLOAD_LOG_PATH`, are documented in
+[Backup Strategy](backup-strategy.md#admission-and-one-run-overrides).
+The M4 host reserve defaults to 40 GiB. A one-run override is
+`BRAINLAYER_BACKUP_HEAVY_HOST_FREE_GIB=20 /opt/homebrew/opt/brainlayer/libexec/venv/bin/python -m brainlayer.backup_daily`;
+it does not edit the installed default. macOS admission counts reclaimable capacity
+while retaining a separate free-now peak plus 2 GiB check. Upload-only admission
+uses its private lock and disk check without the shared heavy slot or load/swap check.
+
 Weekly calendar runs use index → `backup-snapshot` → full maintenance → JSONL backup,
 counters, checkpoint, decay and FTS checks → `backup-daily` in upload-only mode. Snapshot and upload use the existing
 calendar process-group supervisor sequentially; the upload keeps the existing job/history/log name; no detached worker is created. Nightly runs retain
