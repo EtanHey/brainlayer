@@ -2,8 +2,6 @@
 
 import contextlib
 import fcntl
-import os
-import subprocess
 import time
 from pathlib import Path
 from unittest.mock import Mock
@@ -17,17 +15,6 @@ from tests.test_backup_disk_gate_reclaimable import GIB, rotation_artifacts, sav
 from tests.test_backup_disk_gate_reclaimable import capacity as _capacity
 
 capacity = _capacity
-
-
-@pytest.fixture(scope="module", autouse=True)
-def replay_base():
-    """Optional exact-source replay, without changing the worktree on disk."""
-    if os.environ.get("BACKUP_FINAL_REPLAY_BASE"):
-        for module in (backup, gate):
-            source = subprocess.check_output(
-                ["git", "show", f"9c0ded5b:src/brainlayer/{module.__name__.split('.')[-1]}.py"], text=True
-            )
-            exec(compile(source, module.__file__, "exec"), module.__dict__)
 
 
 @pytest.mark.parametrize("phase", ["snapshot", "upload"])
