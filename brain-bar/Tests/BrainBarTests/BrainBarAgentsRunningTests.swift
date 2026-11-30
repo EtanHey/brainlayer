@@ -277,6 +277,38 @@ import XCTest
         XCTAssertEqual(sizes[1], sizes[0] * 2, "read again into a buffer twice the size")
     }
 
+    func testARevokedVnodeDoesNotHideAReadableRollout() {
+        let rolloutPath = "/fixture/rollout-test.jsonl"
+        let listFDs: AgentTranscriptActivity.ListFDs = { _, buffer, _ in
+            let fds = [10, 11].map { number -> proc_fdinfo in
+                proc_fdinfo(proc_fd: Int32(number), proc_fdtype: UInt32(PROX_FDTYPE_VNODE))
+            }
+            return fds.withUnsafeBytes { raw in
+                buffer?.copyMemory(from: raw.baseAddress!, byteCount: raw.count)
+                return Int32(raw.count)
+            }
+        }
+
+        func readVnodeInfo(failingWith error: Int32) -> AgentTranscriptActivity.ReadVnodeInfo {
+            { _, fd, info in
+                if fd == 10 { return error }
+                withUnsafeMutableBytes(of: &info.pvip.vip_path) { path in
+                    path.copyBytes(from: rolloutPath.utf8CString.map { UInt8(bitPattern: $0) })
+                }
+                info.pvip.vip_vi.vi_stat.vst_dev = 1
+                info.pvip.vip_vi.vi_stat.vst_ino = 2
+                return nil
+            }
+        }
+
+        XCTAssertEqual(
+            AgentTranscriptActivity.openFilePaths(getpid(), listFDs: listFDs, readVnodeInfo: readVnodeInfo(failingWith: ENOENT)),
+            [.init(path: rolloutPath, device: 1, inode: 2)]
+        )
+        let denied = readVnodeInfo(failingWith: EPERM)
+        XCTAssertNil(AgentTranscriptActivity.openFilePaths(getpid(), listFDs: listFDs, readVnodeInfo: denied))
+    }
+
     /// K2: a new file is read within the sample's budget and resumed on the next; until it is caught up, unknown.
     func testALargeNewRolloutIsUnknownUntilCaughtUp() throws {
         let filler = #"{"type":"response_item","payload":{"type":"message","text":"\#(String(repeating: "z", count: 4000))"}}"#

@@ -386,11 +386,22 @@ enum AgentTranscriptActivity {
     }
     static let listRetries = 4
 
+    /// Returns the errno of a failed read, or nil on success.
+    typealias ReadVnodeInfo = (_ pid: Int32, _ fd: Int32, _ info: inout vnode_fdinfowithpath) -> Int32?
+    static func kernelReadVnodeInfo(_ pid: Int32, _ fd: Int32, _ info: inout vnode_fdinfowithpath) -> Int32? {
+        let size = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
+        return proc_pidfdinfo(pid, fd, PROC_PIDFDVNODEPATHINFO, &info, size) == size ? nil : errno
+    }
+
     /// The paths and descriptor identities of files a live process holds open, from the kernel (`proc_pidinfo` / `proc_pidfdinfo`); nil when the
     /// list cannot be read whole. K1: a list that fills its buffer may be cut short, so it is read again into a buffer
-    /// twice the size, at most `listRetries` times, then nil. An fd closed between the list and its read is skipped; any
-    /// other failure is nil.
-    static func openFilePaths(_ pid: Int32, listFDs: ListFDs = kernelListFDs) -> [HeldFile]? {
+    /// twice the size, at most `listRetries` times, then nil.
+    /// Closed descriptors and revoked vnodes are skipped. Any other failure is nil.
+    static func openFilePaths(
+        _ pid: Int32,
+        listFDs: ListFDs = kernelListFDs,
+        readVnodeInfo: ReadVnodeInfo = kernelReadVnodeInfo
+    ) -> [HeldFile]? {
         let needed = listFDs(pid, nil, 0)
         guard needed > 0 else { return nil }
         let stride = MemoryLayout<proc_fdinfo>.stride
@@ -407,10 +418,8 @@ enum AgentTranscriptActivity {
             var paths: [HeldFile] = []
             for fd in fds.prefix(Int(used) / stride) where fd.proc_fdtype == UInt32(PROX_FDTYPE_VNODE) {
                 var info = vnode_fdinfowithpath()
-                let size = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
-                let got = proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDVNODEPATHINFO, &info, size)
-                if got != size {
-                    if errno == EBADF { continue }
+                if let error = readVnodeInfo(pid, fd.proc_fd, &info) {
+                    if error == EBADF || error == ENOENT { continue }
                     return nil
                 }
                 let path = withUnsafeBytes(of: &info.pvip.vip_path) { raw in
