@@ -198,6 +198,11 @@ final class StatsCollector: ObservableObject {
     /// Last brain-bus frame from the daemon over its socket; drives "Last seen".
     @Published private(set) var lastDaemonAnswerAt: Date?
     @Published private(set) var agentActivity: AgentActivitySnapshot
+    #if BRAINBAR_UI
+    private(set) var t3AgentSnapshot: T3AgentSnapshot?
+    var t3AgentSource: (any T3AgentSource)?
+    private var lastT3AgentSampleAt: ContinuousClock.Instant?
+    #endif
     @Published private(set) var state: PipelineState
     @Published private(set) var isRefreshing = false
     @Published private(set) var isManualRefreshInProgress = false
@@ -944,11 +949,38 @@ final class StatsCollector: ObservableObject {
         lastAgentActivitySampleAt = now
         let monitor = agentActivityMonitor
         let generation = agentActivityGeneration
+        #if BRAINBAR_UI
+        let instant = ContinuousClock.now
+        let source: (any T3AgentSource)?
+        if let t3AgentSource,
+           lastT3AgentSampleAt.map({ $0.duration(to: instant) >= .seconds(agentActivitySampleInterval) }) ?? true {
+            lastT3AgentSampleAt = instant
+            source = t3AgentSource
+        } else {
+            source = nil
+        }
+        #endif
         agentActivityTask = Task.detached(priority: .utility) { [weak self] in
+            #if BRAINBAR_UI
+            async let t3 = source?.snapshot()
+            let activity = monitor.sample()
+            let snapshot = await t3
+            await self?.finishAppAgentActivitySample(activity, t3: snapshot, generation: generation)
+            #else
             let activity = monitor.sample()
             await self?.finishAgentActivitySample(activity, generation: generation)
+            #endif
         }
     }
+
+    #if BRAINBAR_UI
+    private func finishAppAgentActivitySample(_ activity: AgentActivitySnapshot, t3: T3AgentSnapshot?, generation: Int) {
+        if generation == agentActivityGeneration, !isStopped, let t3 {
+            t3AgentSnapshot = t3
+        }
+        finishAgentActivitySample(activity, generation: generation)
+    }
+    #endif
 
     private func finishAgentActivitySample(_ activity: AgentActivitySnapshot, generation: Int) {
         guard generation == agentActivityGeneration else { return }
