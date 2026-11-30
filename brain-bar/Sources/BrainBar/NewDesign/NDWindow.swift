@@ -183,7 +183,10 @@ struct NDPageStrip: View {
                     pageScroll(page)
                         .frame(width: width, height: geometry.size.height)
                         .offset(x: reduceMotion ? 0 : CGFloat(distance) * width)
-                        .opacity(reduceMotion ? max(0, 1 - abs(distance)) : 1)
+                        // A page a whole width or more away draws nothing: with "Show scroll bars: Always" its legacy
+                        // scroller knob otherwise showed a 5.5 pt sliver at the window's edge at rest (w380). It stays
+                        // built and laid out (only its opacity changes), so a swipe never builds a page.
+                        .opacity(reduceMotion ? max(0, 1 - abs(distance)) : (abs(distance) < 1 ? 1 : 0))
                         .allowsHitTesting(abs(distance) < 0.5)
                         .accessibilityHidden(abs(distance) >= 0.5)
                 }

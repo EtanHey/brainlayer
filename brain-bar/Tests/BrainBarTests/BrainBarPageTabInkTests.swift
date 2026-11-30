@@ -78,7 +78,23 @@ final class BrainBarPageTabInkTests: XCTestCase {
             print("[tab-swipe] \(suffix) released p=\(store.tabs.progress) shown=\(store.tabs.shownSelection) phase=\(store.tabs.phase)")
             XCTAssertEqual(store.tabs.phase, .resting, "the release settles within 3 s")
             XCTAssertEqual(store.tabs.progress, 1, "at rest exactly on Backups")
-            try Self.capture(window, to: url.appendingPathComponent("swipe-\(suffix)-released.png"))
+            let released = url.appendingPathComponent("swipe-\(suffix)-released.png")
+            try Self.capture(window, to: released)
+            // At rest on Backups nothing of Overview shows: its scroller knob (scroll bars "Always") sat in the window's
+            // left 6 pt below the title bar, a sliver of the old page on the new one (w380).
+            let edge = try XCTUnwrap(NSImageRep(contentsOf: released) as? NSBitmapImageRep)
+            let scale = Double(edge.pixelsWide) / Double(edge.size.width)
+            let top = Int((Double(NDGrid.titleBar) + 40) * scale), bottom = edge.pixelsHigh - Int(60 * scale)
+            let background = edge.colorAt(x: Int(20 * scale), y: top)?.usingColorSpace(.sRGB)
+            var sliver = 0
+            for x in 0..<Int(5 * scale) {
+                for y in stride(from: top, to: bottom, by: 4) {
+                    guard let c = edge.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), let b = background else { continue }
+                    if abs(c.redComponent - b.redComponent) > 0.2 || abs(c.greenComponent - b.greenComponent) > 0.2 { sliver += 1 }
+                }
+            }
+            print("[tab-swipe] \(suffix) released: pixels of the old page in the left 5 pt=\(sliver)")
+            XCTAssertEqual(sliver, 0, "\(suffix): the outgoing page shows at the window's left edge at rest")
         }
     }
 
