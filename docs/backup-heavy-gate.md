@@ -2,23 +2,30 @@
 
 The daily LaunchAgent (`scripts/launchd/com.brainlayer.backup-daily.plist`, 03:17)
 and the maintenance calendar invoke `brainlayer.backup_daily`. Its parent waits
-for fleet admission before spawning the supervised backup child. The lock covers
-snapshot, verification, compression and upload, including upload-only recovery.
-The child does not acquire a second lock.
+for admission before spawning the supervised backup child. Parent custody covers
+the entire phase; the child also serializes staging work with `.backup.lock`.
 
-Admission uses atomic `mkdir ~/.m4-heavy.lock` or `~/.m1-heavy.lock`. CPU-brand
+Snapshot/all admission uses atomic `mkdir ~/.m4-heavy.lock` or `~/.m1-heavy.lock`. CPU-brand
 detection selects M1 for Apple M1, otherwise M4. Each acquisition/release writes
 `brainlayer backup_daily took HH:MM` / `released HH:MM` to the host's heavy log.
-Swap must be **under 9 GiB**, one-minute load **under 12** on both hosts. The
-gate also requires raw free space for the backup's peak allocation plus a host
-reserve: **40 GiB on M4, zero extra on M1**. It calls the existing
+Swap must be **under 9 GiB**, one-minute load **under 12** on both hosts for
+snapshot/all. Upload-only skips load/swap checks and fleet reservations, taking
+the private `~/.brainlayer-backup-upload.lock` and its own log instead.
+All phases require capacity for the phase peak plus a host
+reserve: **40 GiB on M4, zero extra on M1**. macOS counts available capacity
+for important usage, including reclaimable space, toward that requirement;
+other platforms count free-now only. The gate calls the existing
 `_peak_backup_required_bytes` with the current DB size, estimated compressed
 size and full-verify schedule. On confirmed APFS source/staging volumes it uses
 the [planned clone peak](backup-apfs-clone.md); otherwise it uses the conservative
 non-reclaiming VACUUM peak. A failed clone rechecks the larger fallback budget.
-That helper already includes the backup's 2 GiB raw floor. Raw
-`free_now_bytes` is measured on the staging volume before and under the lock;
-purgeable capacity, future pruning and streaming reclamation do not count.
+That helper already includes the backup's 2 GiB raw floor, counted exactly once.
+On macOS, a separate free-now check must cover that floor-inclusive peak and
+retained clone growth reserves. Capacity is measured before and under parent
+custody. Reclamation counts only after verified local cleanup and remeasurement.
+For upload, the nonblocking staging probe follows each disk check. A snapshot
+that wins staging custody after admission also defers the child with exit 75,
+including between drain iterations; it writes no failure receipt or failure alert.
 Peak allocation is phase-aware. Snapshot-only reserves the clone or VACUUM
 snapshot/compression peak, with no Drive download/restore. Upload-only creates neither file: the
 existing archive is already counted in measured free space. Pending receipt
@@ -33,7 +40,7 @@ then rechecked under it; only admitted work logs took/released. A held lock is
 never removed, including a stale one.
 Only orc may clear another lane's stale lock after its age/process checks.
 
-On M1 only, the gate participates in the binding `~/.m1-heavy.next`
+For snapshot/all on M1 only, the gate participates in the binding `~/.m1-heavy.next`
 reservation protocol (orc, 26 November 2026). It publishes
 `brainlayer-backup <job_key> <pid> <ISO time>` when the slot is absent or empty,
 only after resource probes pass and a held lock blocks admission. A failed
@@ -59,7 +66,7 @@ window after that check; it does not provide atomic compare-and-delete.
 SIGKILL/power loss can leave a reservation for the stale-slot rule to handle.
 M4 neither reads nor writes `.next`.
 
-The parent retries every ten minutes within a six-hour pressure window, logging
+For snapshot/all, the parent retries every ten minutes within a six-hour pressure window, logging
 each reason. At the end of that window it runs despite swap/load pressure, but
 still waits for and takes the host lock. It logs that it is running past the
 window and the last deferral reason. This prevents pressure alone from causing
@@ -74,7 +81,8 @@ cause without clearing it or sending repeat notices. When the gate admits the
 run, including past the pressure window, it clears the alert only if this
 invocation raised a wait, so a running upload is never reported as waiting; the
 heavy log keeps the last reason. The backup's end then clears it on success or
-records "Database backup failed". An alert this invocation did not raise (for
+records "Database backup failed". A child deferral (exit 75) preserves the current
+alert, including without a calendar deadline. An alert this invocation did not raise (for
 example, the previous night's failure when this run never waited) stays until
 that end.
 A calendar admission deadline

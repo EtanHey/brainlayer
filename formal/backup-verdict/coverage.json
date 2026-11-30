@@ -14,11 +14,11 @@
     },
     "src/brainlayer/backup_daily.py": {
       "sha": "2026-11-30 backup-disk-gate: re-read TakeSnapshot, Upload and RemoveAfterUpload. Pre-upload rotation uses the existing sweep with current exact Drive proof for every deleted artifact, plus a newer intact integrity-checked local retention slot under staging custody. RemoveAfterUpload already requires only the removed snapshot's OffOK, not the newer snapshot's upload. local_sweep remains housekeeping and grants no verified fact. No model change. Existing historical line references retain line_refs_at provenance.",
-      "sha256": "1930ab69116bca00af0a222927a18e41321a4a3517b6cf84bbe4b41e15aad0ac"
+      "sha256": "41ff45dc0419e6f651464993cb9641106c80f76883d01069cb39839c19d2560c"
     },
     "src/brainlayer/backup_heavy_gate.py": {
       "sha": "2026-11-30 backup-disk-gate: macOS available capacity plus independent raw allocation floor, upload private custody without pressure/shared-slot admission. Snapshot/all M1 reservation protocol retained. Admission still yields the existing deferred/admitted/alert outcomes, never verification facts; pre-upload rotation retains OffOK for the removed snapshot. Fairness and disk estimates remain below the verdict abstraction. No model change; deterministic tests exercise real gate and sweep with fake capacity and Drive listings.",
-      "sha256": "681cdbef850dc24554c17bb5c9535ad109043cfd5164e6e02de94fd9236b1325"
+      "sha256": "f41737e7d091251091ca700c46055181f72a295bec8732995e7cafe661315b78"
     },
     "src/brainlayer/maintenance.py": {
       "sha": "5882de81",
@@ -170,6 +170,7 @@
   "sleep_r1_note": "2026-11-22: 887b6fd4 keeps observer metadata additive. A whole-run clock pair covers inter-phase hashes/auth and retains current-attempt pauses; a shared phase observer preserves upload-wall origin over session replacement. New bounds tags, note-only 20-minute joining, checked clock capabilities, and optional observability-v2 fields do not change receipt facts, original active-time counters, verified times, retry/deadline or gate decisions. The default clock-route mutation fails Darwin/Linux sleep tests; gap and producer regressions fail on f0dc6b5a. BackupVerdict/DotTable models unchanged; re-run the two current cases against these pins.",
   "sleep_final_note": "2026-11-22: 85c94f6e makes the final optional clock sample best-effort so a RuntimeError records sleep_observation_error without preventing the existing terminal receipt or masking the original backup error. Fresh snapshots clear earlier-invocation interval history; current-invocation observations remain. No receipt verdict fact, reader, verification timestamp, retry/deadline or admission changes. Dropping the final observation turns two behavioral tests red; the original source also fails three fresh-history cases and the raising-clock receipt case. Model unchanged; current cases rechecked with updated pin.",
   "sleep_final_exception_note": "2026-11-22: 1f620a52 widens only the optional final observer guard to Exception and records TypeName plus redacted message, preserving receipt bookkeeping and the original backup outcome. RuntimeError and KeyError tracker regressions fail before the widening and pass after it. No verdict facts, original counters, verification timestamps, reader or gate semantics change; model unchanged.",
+  "backup_admission_final_note": "2026-11-30 PR #1918 final delta: phase peaks already include the raw floor, so Darwin admission counts it once. Upload staging contention and expired Drive admission become existing deferrals without a failed receipt; a child's exit 75 preserves its alert with or without a calendar deadline. Failed rotation identities remain retained across retries; malformed journal estimates authorize no reclaim. No new verification/upload fact or removal transition is granted. RemoveAfterUpload still requires the removed snapshot's own OffOK proof. Re-pin daily/gate sources and run current-backup/current-vacuum with require-sync; fail-first production tests cover admission arithmetic, staging races, deadline propagation and hashing behavior outside the model.",
   "bounds": {
     "BackupVerdict": {
       "snapshots": 2,

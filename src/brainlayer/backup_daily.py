@@ -3766,10 +3766,12 @@ def _archive_rotation_reclaimable(staging: Path) -> int:
         drive_folder="/".join(default_drive_folder_parts(machine)),
         backup_log_provenance=_backup_log_provenance(),
     )
+    try:
+        receipts = _read_backup_receipts(log, strict=True)
+    except ValueError:
+        return 0  # An unreadable retention journal cannot authorize reclaim.
     latest = {
-        r["snapshot"]: r
-        for r in _read_backup_receipts(log, strict=True)
-        if r.get("event") != "local_sweep" and isinstance(r.get("snapshot"), str)
+        r["snapshot"]: r for r in receipts if r.get("event") != "local_sweep" and isinstance(r.get("snapshot"), str)
     }
     verified = {}
     cohort = set()
@@ -3819,6 +3821,7 @@ def _sweep_verified_local_archives(
     folder_id: str | None = None,
     before_upload: bool = False,
     minimum_reclaim_bytes: int = 0,
+    failed_proofs: set[tuple] | None = None,
 ) -> list[str]:
     """Local-only cleanup requires this same snapshot live in a fresh Drive listing."""
     if live_files is None or folder_id is None or not isinstance(context.get("machine_id"), str):
@@ -3922,13 +3925,18 @@ def _sweep_verified_local_archives(
         if reason is None:
             try:
                 before_hash = path.stat(follow_symlinks=False)
-                if _md5_file(path) != drive["md5Checksum"]:
+                proof_key = ("archive_rotation", str(path), *_file_proof_identity(before_hash))
+                if failed_proofs is not None and proof_key in failed_proofs:
+                    reason = "proof_previously_failed"
+                elif _md5_file(path) != drive["md5Checksum"]:
                     reason = "md5_current_mismatch"
                 else:
                     after_hash = path.stat(follow_symlinks=False)
 
                     if _file_proof_identity(before_hash) != _file_proof_identity(after_hash):
                         reason = "local_identity_changed"
+                if reason is not None and failed_proofs is not None:
+                    failed_proofs.add(proof_key)
             except OSError as exc:
                 print(f"Cannot delete local archive {path}: {exc}", flush=True)
                 reason = "delete_failed"
@@ -3937,6 +3945,12 @@ def _sweep_verified_local_archives(
     # hash or narrower keep cohort must not cause a partial, futile rotation.
     reclaimable = sum(info.st_blocks * 512 for _, reason, info in planned if reason is None and info is not None)
     if reclaimable < minimum_reclaim_bytes:
+        if failed_proofs is not None:
+            failed_proofs.update(
+                ("archive_rotation", str(path), *_file_proof_identity(info))
+                for path, reason, info in planned
+                if reason is None and info is not None
+            )
         return []
     removed = []
     for path, reason, info in planned:
@@ -3963,8 +3977,20 @@ def _sweep_verified_local_archives(
     return removed
 
 
-def _rotate_verified_archives_before_upload(staging_dir: Path, *, minimum_reclaim_bytes: int = 0) -> list[str]:
+def _rotate_verified_archives_before_upload(
+    staging_dir: Path,
+    *,
+    minimum_reclaim_bytes: int = 0,
+    deadline: float | None = None,
+    failed_proofs: set[tuple] | None = None,
+) -> list[str]:
     """Resolve only the current machine's existing Drive folder under staging custody."""
+    from .backup_heavy_gate import BackupGateDeferred
+
+    def check_deadline():
+        if deadline is not None and time.monotonic() >= deadline:
+            raise BackupGateDeferred("backup deferred: admission deadline elapsed during Drive rotation")
+
     if not staging_dir.is_dir() or staging_dir.is_symlink():
         return []
     fd = os.open(staging_dir / ".backup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -3985,11 +4011,15 @@ def _rotate_verified_archives_before_upload(staging_dir: Path, *, minimum_reclai
         _read_backup_receipts(log, strict=True)
         if _weekly_pin_protection(staging_dir)[1] == "pin_unreadable":
             raise ValueError("Cannot read weekly pin; retaining all local archives")
+        check_deadline()
         service = build_drive_service()
+        check_deadline()
         folders = _find_drive_folder_ids(service, parts)
+        check_deadline()
         if len(folders) != 1:
             raise ValueError("Cannot establish one existing machine backup folder")
         live = _list_drive_backup_files(service, folders[0])
+        check_deadline()
         _assert_backup_owners(live, folder_id=folders[0], machine_id=machine)
         return _sweep_verified_local_archives(
             log,
@@ -4000,8 +4030,9 @@ def _rotate_verified_archives_before_upload(staging_dir: Path, *, minimum_reclai
             folder_id=folders[0],
             before_upload=True,
             minimum_reclaim_bytes=minimum_reclaim_bytes,
+            failed_proofs=failed_proofs,
         )
-    except (BackupStoppedError, BackupTimeoutError):
+    except (BackupStoppedError, BackupTimeoutError, BackupGateDeferred):
         raise
     except Exception as exc:
         _local_retention_deferred(context, exc)
@@ -4128,6 +4159,10 @@ def _serialized_backup_run(func: Callable[..., dict[str, Any]]) -> Callable[...,
                         time.sleep(min(0.05, remaining))
             except BlockingIOError as exc:
                 error = f"backup already running in {staging_dir}"
+                if bound.arguments.get("phase", "all") == "upload":
+                    from .backup_heavy_gate import BackupGateDeferred
+
+                    raise BackupGateDeferred(f"backup upload deferred: staging busy in {staging_dir}") from exc
                 resolved_db_path = bound.arguments.get("db_path") or get_db_path()
                 _append_json_log(
                     _backup_log_path(bound.arguments.get("log_path"), db_path=resolved_db_path),
@@ -5403,7 +5438,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:
         report(key, "Database backup failed; check the backup log")
         raise
-    if code != BACKUP_DEFERRED_EXIT_CODE or deadline is None:  # a child's deadline deferral is not a failure
+    if code != BACKUP_DEFERRED_EXIT_CODE:  # A child's admission deferral is not a failure.
         report(key, None if code == 0 else "Database backup failed; check the backup log")
     return code
 

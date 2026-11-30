@@ -51,7 +51,7 @@ def admission(monkeypatch):
         monkeypatch.setattr(gate, "time", lane_time)
         monkeypatch.setattr(backup, "time", lane_time)
         monkeypatch.setattr(gate, "_pressure_reason", lambda *args: None)
-        monkeypatch.setattr(gate, "_disk_reason", lambda host, failed_proofs=None: None)
+        monkeypatch.setattr(gate, "_disk_reason", lambda host, failed_proofs=None, **kwargs: None)
         monkeypatch.setattr(gate, "expected_phase_seconds", lambda: 60)
         monkeypatch.setattr(backup, "_configured_backup_timeout_seconds", lambda: 3600)
         yield path, clock
@@ -579,7 +579,7 @@ def test_sigkill_mid_wait_leaves_durable_alert(admission):
 import os, signal
 from brainlayer import backup_daily as backup, backup_heavy_gate as gate
 gate._pressure_reason = lambda *args: 'swap too high'
-gate._disk_reason = lambda host, failed_proofs=None: None
+gate._disk_reason = lambda host, failed_proofs=None, **kwargs: None
 def wait(seconds):
     os.write(int(os.environ['BACKUP_TEST_READY_FD']), b'w')
     signal.pause()
@@ -776,7 +776,7 @@ def test_m1_resource_deferral_withdraws_reservation(admission, monkeypatch, prob
     monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m1")
     lock, next_slot = path / "lock", path / ".m1-heavy.next"
     lock.mkdir()
-    monkeypatch.setattr(gate, f"_{probe}_reason", lambda *args: "resource unavailable" if clock[0] else None)
+    monkeypatch.setattr(gate, f"_{probe}_reason", lambda *args, **kwargs: "resource unavailable" if clock[0] else None)
 
     def sleep(seconds):
         if clock[0] == 0:

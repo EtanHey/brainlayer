@@ -71,7 +71,7 @@ def _pressure_reason(swap_limit: float, load_limit: float) -> str | None:
     return None
 
 
-def _disk_reason(host: str, failed_proofs: set[tuple] | None = None) -> str | None:
+def _disk_reason(host: str, failed_proofs: set[tuple] | None = None, *, deadline: float | None = None) -> str | None:
     """Measure first; prove and reclaim dated raws only when that could admit, then measure again.
 
     `failed_proofs` is the gate's per-process memo of raw/archive identities whose proof failed,
@@ -112,7 +112,7 @@ def _disk_reason(host: str, failed_proofs: set[tuple] | None = None) -> str | No
             space = backup.disk_space.measure_disk_space(volume_path, include_available=sys.platform == "darwin")
             free = space.free_now_bytes
             available = space.available_bytes if sys.platform == "darwin" else free
-            raw_required = allocation + backup.MIN_RAW_FREE_BYTES if sys.platform == "darwin" else 0
+            raw_required = allocation if sys.platform == "darwin" else 0
             return reserves, required, raw_required, free, available
 
         reserves, required, raw_required, free, available = measure()
@@ -132,10 +132,15 @@ def _disk_reason(host: str, failed_proofs: set[tuple] | None = None) -> str | No
                 available + reclaimable >= required
                 and free + reclaimable >= raw_required
                 and backup._rotate_verified_archives_before_upload(
-                    staging, minimum_reclaim_bytes=max(required - available, raw_required - free)
+                    staging,
+                    minimum_reclaim_bytes=max(required - available, raw_required - free),
+                    deadline=deadline,
+                    failed_proofs=failed_proofs,
                 )
             ):
                 reserves, required, raw_required, free, available = measure()
+    except (BackupGateDeferred, backup.BackupTimeoutError):
+        raise
     except (OSError, RuntimeError, ValueError) as exc:
         return f"disk space measurement unavailable: {type(exc).__name__}"
     if available < required or free < raw_required:
@@ -355,9 +360,9 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
             reason = reservation.check() if reservation is not None else None
             reason = (
                 reason
-                or (_upload_staging_reason() if upload else None)
                 or (None if upload or past_window else _pressure_reason(swap_limit, load_limit))
-                or _disk_reason(host, failed_proofs)
+                or _disk_reason(host, failed_proofs, deadline=deadline)
+                or (_upload_staging_reason() if upload else None)
             )
             if reason is not None and reservation is not None:
                 reservation.release()
@@ -375,9 +380,9 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                     reason = reservation.check() if reservation is not None else None
                     reason = (
                         reason
-                        or (_upload_staging_reason() if upload else None)
                         or (None if upload or past_window else _pressure_reason(swap_limit, load_limit))
-                        or _disk_reason(host, failed_proofs)
+                        or _disk_reason(host, failed_proofs, deadline=deadline)
+                        or (_upload_staging_reason() if upload else None)
                     )
                     if reason is None and time.monotonic() < expires:
                         if reservation is not None:

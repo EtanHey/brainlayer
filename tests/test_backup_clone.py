@@ -785,7 +785,7 @@ def test_surviving_clone_growth_is_in_gate_admission(artifact_lane, monkeypatch)
     monkeypatch.setenv("BRAINLAYER_BACKUP_STAGING_DIR", str(output))
     monkeypatch.setattr(backup, "get_db_path", lambda: source)
     monkeypatch.setattr(backup, "_database_logical_size_bytes", lambda path: 1000)
-    monkeypatch.setattr(backup, "_peak_backup_required_bytes", lambda *a, **k: 200)
+    monkeypatch.setattr(backup, "_peak_backup_required_bytes", lambda *a, **k: backup.MIN_RAW_FREE_BYTES + 200)
     monkeypatch.setattr(gate.sys, "platform", "darwin")
     free = backup.MIN_RAW_FREE_BYTES + 500
     monkeypatch.setattr(

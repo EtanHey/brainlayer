@@ -62,9 +62,9 @@ def test_reclaimable_space_satisfies_host_floor(capacity):
 
 def test_purgeable_never_waives_peak_plus_raw_floor(capacity):
     _, space = capacity
-    space.free = 20
+    space.free = 18
     reason = gate._disk_reason("m4")
-    assert "free-now 20.000 GiB" in reason
+    assert "free-now 18.000 GiB" in reason
     assert "124.000 GiB available" in reason
     assert "raw" in reason
 
@@ -279,7 +279,7 @@ def test_upload_default_log_is_private_beside_private_lock(capacity, monkeypatch
     assert "released" in private.with_suffix(".log").read_text()
 
 
-def test_upload_staging_busy_defers_before_disk_or_child(capacity, monkeypatch):
+def test_upload_staging_busy_defers_after_disk_before_child(capacity, monkeypatch):
     import fcntl
 
     root, _ = capacity
@@ -291,7 +291,7 @@ def test_upload_staging_busy_defers_before_disk_or_child(capacity, monkeypatch):
         with pytest.raises(gate.BackupGateDeferred, match="staging busy"):
             with gate.backup_heavy_gate(deadline=2):
                 pytest.fail("upload child admitted while snapshot owns staging")
-    disk.assert_not_called()
+    assert disk.called
     assert not (root / ".brainlayer-backup-upload.lock").exists()
 
 
