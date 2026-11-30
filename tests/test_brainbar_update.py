@@ -213,6 +213,12 @@ fi
     )
     command(keg / "install.sh", 'echo consolidate >> "$TEST_LOG"; [ "$FAIL_STEP" != consolidate ]\n')
     command(
+        commands / "lsregister",
+        r"""[ "$1" = -u ] && [ -d "$2" ] || exit 1
+printf 'unregister %s %s\n' "$(sed -n '2p' "$BRAINBAR_UPDATE_ROOT/update-state")" "$2" >> "$TEST_LOG"
+""",
+    )
+    command(
         commands / "brainlayer",
         """
 echo activate >> "$TEST_LOG"
@@ -234,6 +240,7 @@ fi
         BRAINBAR_UPDATE_PLIST=str(commands / "plist"),
         BRAINBAR_UPDATE_AGENTS=str(agents),
         BRAINBAR_UPDATE_STOP_TIMEOUT="2",
+        BRAINBAR_LSREGISTER=str(commands / "lsregister"),
         TEST_PYTHON=os.path.realpath(sys.executable),
         TEST_LOG=str(log),
         TEST_PREFIX=str(tmp_path),
@@ -269,6 +276,7 @@ def test_swap_failure_restores_and_verifies_old_app(install, step):
     assert (app / "identity").read_text() == "old"
     assert "activate" in log
     assert "failed" in (root / "update-state").read_text()
+    assert "unregister " not in log
 
 
 def test_success_order(install):
@@ -283,6 +291,9 @@ def test_success_order(install):
     )
     assert "success" in (root / "update-state").read_text()
     assert (app / "identity").read_text().strip() == "new"
+    backup = root / "Backups.noindex/BrainBar.backup-1.0.0-test-operation.app"
+    assert f"unregister success {backup}\n" in log
+    assert (backup / "identity").read_text() == "old"
 
 
 def test_busy_never_mutates(install):
@@ -537,6 +548,7 @@ def test_custody_survives_supervisor_death_until_installer_exits(install):
         BRAINBAR_UPDATE_PLIST=str(commands / "plist"),
         BRAINBAR_UPDATE_AGENTS=str(app.parents[1] / "LaunchAgents"),
         BRAINBAR_UPDATE_STOP_TIMEOUT="2",
+        BRAINBAR_LSREGISTER=str(commands / "lsregister"),
         TEST_PYTHON=os.path.realpath(sys.executable),
         TEST_LOG=str(app.parents[1] / "commands"),
         TEST_PREFIX=str(app.parents[1]),
