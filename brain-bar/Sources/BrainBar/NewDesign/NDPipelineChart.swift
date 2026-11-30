@@ -366,7 +366,7 @@ struct NDPipelineChart: View {
 
     static func agentTone(_ family: AgentFamily, state: NDPipelineState) -> AgentTone {
         if !state.allUnconfirmed, let sev = state.agentFaults[family] { return .fault(sev) }
-        return (state.agentsRunning[family] ?? 0) > 0 ? .harness : .neutral
+        return (state.columnRunning[family] ?? 0) > 0 ? .harness : .neutral
     }
 
     static func agentIconColor(_ family: AgentFamily, state: NDPipelineState) -> Color {
@@ -400,13 +400,13 @@ struct NDPipelineChart: View {
 
     /// w307: the count drawn beside an icon: only for a measured harness with running agents.
     static func agentCount(_ family: AgentFamily, state: NDPipelineState) -> Int? {
-        guard let n = state.agentsRunning[family], n > 0 else { return nil }
+        guard let n = state.columnRunning[family], n > 0 else { return nil }
         return n
     }
 
     /// w307: what VoiceOver reads for a provider ("Claude, 7 agents running").
     static func providerLabel(_ family: AgentFamily, state: NDPipelineState) -> String {
-        Say.agentsRunning(NDProvider.name(family), state.agentsRunning[family])
+        Say.agentsRunning(NDProvider.name(family), state.columnRunning[family])
     }
 
     /// The figures beside an icon, on their plate, their ink in `rect` (baseline on its bottom edge).
@@ -919,6 +919,31 @@ struct NDHoverRegion: View {
     }
 }
 
+// MARK: - Agents on every Mac (w356)
+
+extension NDPipelineState {
+    /// w356: what the agents column shows: with T3 Code as the source, the running agents summed over every Mac T3 could
+    /// count, so a busy M1 lights Codex on the M4's chart; otherwise (or with no Mac counted) this Mac's `agentsRunning`.
+    var columnRunning: [AgentFamily: Int] {
+        guard agentsSource == .t3, let sums = Self.runningSums(macs) else { return agentsRunning }
+        return sums
+    }
+
+    /// w356: this Mac first, then the others in T3's order.
+    static func orderedMacs(_ macs: [MacAgents]) -> [MacAgents] {
+        macs.filter(\.isThisMac) + macs.filter { !$0.isThisMac }
+    }
+
+    /// w356: running agents per harness summed over the Macs T3 could count; nil when it could count none.
+    static func runningSums(_ macs: [MacAgents]) -> [AgentFamily: Int]? {
+        let counted = macs.compactMap(\.running)
+        guard !counted.isEmpty else { return nil }
+        return Dictionary(uniqueKeysWithValues: AgentFamily.allCases.map { family in
+            (family, counted.reduce(0) { $0 + max(0, $1[family] ?? 0) })
+        })
+    }
+}
+
 // MARK: - The station popover (§ F explanations; change 17 faults; L33 conditions)
 
 struct NDStationPopover: View {
@@ -945,6 +970,37 @@ struct NDStationPopover: View {
         var firstLineStrong: Bool
         var rows: [Line]
         var action: BrainBarMenuPresentation.Action?
+        /// w356: the agents panel's Macs, when T3 Code is the source (empty otherwise).
+        var macs: [Mac] = []
+    }
+
+    /// w356: one Mac in the agents panel: its T3 name, "this Mac" on this one, then the four harnesses with their running
+    /// counts, or nil when T3 could not reach it ("not reachable", one quiet line).
+    struct Mac: Identifiable, Equatable {
+        struct Count: Identifiable, Equatable {
+            var id: String { label }
+            var label: String
+            var running: Int
+        }
+        var id: String
+        var name: String
+        var isThisMac: Bool
+        var counts: [Count]?
+        var spoken: String
+    }
+
+    /// w356: the panel's Macs, in the column's harness order; empty unless T3 is the source.
+    static func macs(_ station: NDStation, _ p: NDPipelineState) -> [Mac] {
+        guard station == .agents, p.agentsSource == .t3 else { return [] }
+        return NDPipelineState.orderedMacs(p.macs).map { mac in
+            let fallback = mac.isThisMac ? Say.thisMacName : Say.otherMacName
+            let name = mac.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? fallback : mac.name
+            let counts = mac.running.map { running in
+                NDPipelineLayout.agentRows.map { family, _ in Mac.Count(label: NDProvider.name(family), running: max(0, running[family] ?? 0)) }
+            }
+            return Mac(id: mac.id, name: name, isThisMac: mac.isThisMac, counts: counts,
+                       spoken: Say.agentsRunning(mac: name, isThisMac: mac.isThisMac, mac.running))
+        }
     }
 
     var body: some View {
@@ -958,10 +1014,12 @@ struct NDStationPopover: View {
 
     static func model(_ station: NDStation, item: NDR1.Item?, _ i: NDInputs, _ m: NDModel, _ p: NDPipelineState) -> Model {
         let symbol = station == .memory ? "brain" : (NDPipelineLayout.symbols[station] ?? "circle")
+        let ownMacs = macs(station, p)
         let ownLines = lines(station, i, p)
-        let ownRows = rows(station, i, m)
+        let ownRows = ownMacs.isEmpty ? rows(station, i, m) : []
         guard let item else {
-            return Model(mark: .symbol(symbol), title: title(station), lines: ownLines, firstLineStrong: false, rows: ownRows, action: nil)
+            return Model(mark: .symbol(symbol), title: title(station), lines: ownLines, firstLineStrong: false, rows: ownRows, action: nil,
+                         macs: ownMacs)
         }
         let fault = faultLines(station, item: item, i, p)
         // A notice the station says in its own words (backup-late): its title, then what the station is and does.
@@ -969,7 +1027,7 @@ struct NDStationPopover: View {
         let showOwn = fault.isEmpty && !(station == .drive && item.id == "drive")
         return Model(mark: item.severity == .red ? .fault : .notice, title: faultTitle(station, item, i),
                      lines: showOwn ? ownLines : fault, firstLineStrong: !showOwn,
-                     rows: showOwn || station == .drive ? ownRows : [], action: item.action)
+                     rows: showOwn || station == .drive ? ownRows : [], action: item.action, macs: showOwn ? ownMacs : [])
     }
 
     /// R2 item 11: the jobs fault panel's title, short (the station is named above it). R1.10 keeps it short: comp 59's
@@ -986,7 +1044,14 @@ struct NDStationPopover: View {
         let checks = i.capture.verdict?.checks ?? []
         switch station {
         // w307: the four providers are the panel's rows now, each with its running count, under one line.
-        case .agents: return [Say.agentsPanelLine]
+        // w356: with T3 as the source the Macs say it all (two busy Macs need the whole room under Save queue); without T3,
+        // this Mac's own processes and one quiet line about the other Mac.
+        case .agents:
+            switch p.agentsSource {
+            case .t3 where !p.macs.isEmpty: return []
+            case .processesOnly: return [Say.agentsPanelThisMacLine, Say.agentsOtherMacNeedsT3]
+            default: return [Say.agentsPanelLine]
+            }
         // R1.12 (I 12): shorter, the same facts as L45.
         case .mac: return [Say.localCopyPanel(Say.countWord(NDBackupFacts.keepNewest))]
         // R1.12 (E3, I 11): with the local copy late, nothing new was made to upload.
