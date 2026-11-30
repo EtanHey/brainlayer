@@ -130,6 +130,7 @@ struct NDPipelineState: Equatable, Sendable {
     var unconfirmed: Set<NDPipe> = []
     var status: [NDStation: Status] = [:]
     var backupWaitingSentence: String?
+    var backupWaitingOnLateCopy = false
     /// The observer is stale: every pipe and ring dashed, one caption (change 11).
     var allUnconfirmed = false
     var unconfirmedSince: Date?
@@ -311,11 +312,21 @@ extension NDPipelineState {
             s.faults.insert(.mac)
             if let text = s.status[.mac]?.text { s.status[.mac] = Status(text: text, severity: .red) }
         }
+        // The verdict gives a finite age only when it has a clock for a verified copy.
+        // A red age must also exceed the red threshold: a retained red can have a younger clock.
+        if s.backupWaitingSentence != nil, let offsite = check("backup_offsite"),
+           let age = offsite.ageS, age.isFinite, age > 0,
+           let limit = offsite.thresholdS, limit.isFinite, limit > 0 {
+            s.backupWaitingOnLateCopy = offsite.state == .amber || (offsite.state == .red && age > limit)
+        }
         if !driveRefuses {
             for name in ["backup_offsite", "transcripts"] {
                 if let k = check(name), let actualSeverity = severity(k) {
-                    let sev = name == "backup_offsite" && s.backupWaitingSentence != nil ? .orange : actualSeverity
+                    let sev = name == "backup_offsite" && s.backupWaitingOnLateCopy ? .orange : actualSeverity
                     mark(.drive, sev)
+                    if name == "backup_offsite", sev == .red, s.backupWaitingSentence != nil, s.status[.drive] == nil {
+                        s.status[.drive] = Status(text: "Copy unconfirmed", severity: .red)
+                    }
                     if let text = s.status[.drive]?.text { s.status[.drive] = Status(text: text, severity: s.faults.contains(.drive) ? .red : sev) }
                 }
             }

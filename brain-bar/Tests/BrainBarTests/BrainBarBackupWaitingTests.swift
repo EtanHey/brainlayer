@@ -103,6 +103,57 @@ import XCTest
         XCTAssertFalse(lane.strong)
     }
 
+    func testDriveSpokenLabelKeepsSignedOutFaultBeforeWaitingReason() throws {
+        var inputs = BrainBarDesignFixture.inputs(.uploadDriveSignedOut)
+        inputs.capture.timeZone = Self.zone
+        inputs.backupWaiting = try XCTUnwrap(BrainBarBackupWaiting(Self.disk))
+        let store = NDStore(fixture: inputs, page: .backups)
+        let pipeline = store.r1.pipeline
+        XCTAssertEqual(pipeline.status[.drive]?.severity, .red)
+        let label = NDPipelineChart.stationSpokenLabel(.drive, state: pipeline)
+        XCTAssertEqual(label, "Google Drive. signed out. " + Self.diskSentence)
+
+        let lane = try XCTUnwrap(NDBackupsPage(store: store).lanes(store.model).first { $0.id == "backup_offsite" })
+        XCTAssertTrue(lane.accessibility.hasSuffix(Self.diskSentence))
+
+        let calm = NDPipelineState.make(BrainBarDesignFixture.inputs(.calm))
+        XCTAssertEqual(NDPipelineChart.stationSpokenLabel(.drive, state: calm), "Google Drive")
+    }
+
+    func testUnverifiedDriveCopyStaysRedWhileBackupWaits() throws {
+        typealias Fixture = BrainBarDesignFixture
+        let cases: [(String, Double?)] = [("no verified copy on record", nil), ("red holds until positive evidence", 3600)]
+        for (note, age) in cases {
+            let unverified = BrainBarHealthVerdict.Check(name: "backup_offsite", state: .red,
+                                                        ageS: age, thresholdS: 78 * 3600, note: note)
+            var inputs = Fixture.inputs(.calm)
+            inputs.capture = Fixture.capture(Fixture.replacing(Fixture.calmChecks(), unverified), dot: .red)
+            inputs.capture.driveAuthModel = .valid
+            inputs.backupWaiting = try XCTUnwrap(BrainBarBackupWaiting(Self.disk))
+            let store = NDStore(fixture: inputs, page: .backups)
+            let presentation = store.r1
+            XCTAssertEqual(presentation.pipeline.treatment(.drive), .fault, note)
+            XCTAssertEqual(NDBackupsPage.headerItem(presentation.items)?.severity, .red, note)
+        }
+    }
+
+    func testBackupsHeaderPrefersRedTranscriptsOverAmberBackupWait() throws {
+        typealias Fixture = BrainBarDesignFixture
+        let offsite = Fixture.check("backup_offsite", .red, age: 80 * 3600, limit: 78 * 3600)
+        let transcripts = Fixture.check("transcripts", .red, age: 90 * 3600, limit: 78 * 3600)
+        let checks = Fixture.replacing(Fixture.replacing(Fixture.calmChecks(), offsite), transcripts)
+        var inputs = Fixture.inputs(.calm)
+        inputs.capture = Fixture.capture(checks, dot: .red)
+        inputs.capture.driveAuthModel = .valid
+        inputs.backupWaiting = try XCTUnwrap(BrainBarBackupWaiting(Self.disk))
+        let store = NDStore(fixture: inputs, page: .backups)
+        let items = store.r1.items
+        XCTAssertTrue(items.contains { $0.concerns == ["backup_offsite"] && $0.severity == .orange })
+        let header = try XCTUnwrap(NDBackupsPage.headerItem(items))
+        XCTAssertEqual(header.severity, .red)
+        XCTAssertTrue(header.concerns.contains("transcripts"))
+    }
+
     func testRenderRequestedBackupWait() throws {
         guard let output = ProcessInfo.processInfo.environment["BACKUP_WAIT_RENDER_DIR"] else { return }
         let directory = URL(fileURLWithPath: output, isDirectory: true)

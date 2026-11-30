@@ -219,12 +219,20 @@ struct NDPipelineChart: View {
                                         label: hit.label?.offsetBy(dx: -frame.minX, dy: -frame.minY), rectangular: s == .agents))
     }
 
+    static func stationSpokenLabel(_ station: NDStation, state: NDPipelineState) -> String {
+        let name = NDPipelineLayout.name(station)
+        guard station == .drive else { return name }
+        let status = state.status[.drive]
+        let fault = status?.severity == .red ? status?.text : nil
+        return [name, fault, state.backupWaitingSentence].compactMap { $0 }.joined(separator: ". ")
+    }
+
     @ViewBuilder private func station(_ s: NDStation) -> some View {
         let target = Self.stationTarget(s, state: state)
         let frame = target.frame
         NDStationButton(station: s, interactive: interactive, hovered: $hovered, presenter: panels,
                         shape: target.shape,
-                        spoken: s == .drive ? state.backupWaitingSentence.map { NDPipelineLayout.name(s) + ". " + $0 } : nil,
+                        spoken: Self.stationSpokenLabel(s, state: state),
                         content: { popover(s) }, layout: { content in panel(s, content: content) })
             .frame(width: frame.width, height: frame.height)
             .position(x: frame.midX, y: frame.midY)

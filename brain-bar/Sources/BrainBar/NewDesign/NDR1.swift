@@ -230,8 +230,7 @@ struct NDR1: Equatable, Sendable {
                 covered.formUnion(["maintenanceWeekly", "weekly"])
             }
         }
-        if !pipeline.allUnconfirmed, let sentence = pipeline.backupWaitingSentence,
-           let offsite = check("backup_offsite"), sev(offsite) != nil {
+        if pipeline.backupWaitingOnLateCopy, let sentence = pipeline.backupWaitingSentence {
             items.append(Item(id: "notice.drive.backup-waiting", severity: .orange,
                               title: BrainBarMenuPresenter.Say.driveLate.text, detail: sentence,
                               action: nil, strip: nil, concerns: ["backup_offsite"], station: .drive))
