@@ -109,9 +109,12 @@ final class BrainBarPageTabInkTests: XCTestCase {
         let control = try XCTUnwrap(Self.segmentedControl(in: host), "the page tabs are an NSSegmentedControl")
         XCTAssertEqual(control.segmentDistribution, .fit, "segments sized to their labels")
         XCTAssertEqual((0..<control.segmentCount).map { control.label(forSegment: $0) }, ["Overview", "Backups", "Jobs"])
+        /// The control after SwiftUI applies the pager's change: on macOS 27 that happens inside the layout pass, on macOS
+        /// 14/15 on the next turn of the run loop, so both are given. The model's own answer must agree.
         func shown(after step: () -> Void) -> Int {
             step()
-            host.layoutSubtreeIfNeeded()
+            Self.applyUpdates(host)
+            XCTAssertEqual(control.selectedSegment, store.tabs.shownSelection, "the control shows the pager's shown tab")
             return control.selectedSegment
         }
         store.tabs.grab(at: 0)
@@ -163,10 +166,12 @@ final class BrainBarPageTabInkTests: XCTestCase {
         let control = try XCTUnwrap(Self.segmentedControl(in: host))
         store.tabs.grab(at: 0)
         store.tabs.drag(to: 0.70, at: 0.20)
-        host.layoutSubtreeIfNeeded()
+        Self.applyUpdates(host)
+        XCTAssertEqual(store.tabs.shownSelection, 1)
         XCTAssertEqual(control.selectedSegment, 1, "past halfway: Backups")
         store.tabs.drag(to: 0.55, at: 0.23)
-        host.layoutSubtreeIfNeeded()
+        Self.applyUpdates(host)
+        XCTAssertEqual(store.tabs.shownSelection, 1)
         XCTAssertEqual(control.selectedSegment, 1, "still past the return point")
         var published = 0
         let watch = store.tabs.objectWillChange.sink { published += 1 }
@@ -176,7 +181,7 @@ final class BrainBarPageTabInkTests: XCTestCase {
         XCTAssertEqual(store.tabs.progress, 0.55, "no frame has run: the pages have not moved")
         XCTAssertEqual(store.tabs.phase, .settling)
         XCTAssertGreaterThan(published, 0, "the release itself publishes a change")
-        host.layoutSubtreeIfNeeded()
+        Self.applyUpdates(host)
         XCTAssertEqual(control.selectedSegment, 0, "the control shows the release's pick before the first frame")
         XCTAssertEqual(store.tabs.shownSelection, 0)
     }
@@ -214,6 +219,14 @@ final class BrainBarPageTabInkTests: XCTestCase {
         XCTAssertEqual(pager.progress, 0)
         XCTAssertEqual(live(), [2])
         XCTAssertEqual(liveByPosition(), [0], "b8a8609e: Overview stayed live until the pages passed halfway")
+    }
+
+    /// Lets SwiftUI apply pending model changes to a windowless hosting view: a layout pass, a short turn of the run loop
+    /// (where macOS 14/15 commit the representable's update), and a layout pass again. No pager frames run here.
+    static func applyUpdates(_ host: NSView) {
+        host.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.03))
+        host.layoutSubtreeIfNeeded()
     }
 
     static func segmentedControl(in view: NSView) -> NSSegmentedControl? {
