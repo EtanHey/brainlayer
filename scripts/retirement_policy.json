@@ -1296,6 +1296,16 @@
         "target": "sqlite3.connect"
       }
     },
+    "32f9cffe207574aebcb79b61475c5485087475ebc67ab7888bebdb3f7146c02c": {
+      "non_cloud_purpose": "Local zstd compressor child for drive-archive pack (tar stream on stdin, archive file out); no network, not a model endpoint. Site: src/brainlayer/drive_archive.py <module>._write_tar_zst subprocess.Popen.",
+      "site": {
+        "call_sha256": "b43ea41d24fde06951333f7e1f74cea3814aa9cf8a7ccf6cfec91d20513c8b7c",
+        "kind": "child_process",
+        "owner": "<module>._write_tar_zst",
+        "path": "src/brainlayer/drive_archive.py",
+        "target": "subprocess.Popen"
+      }
+    },
     "3335ddbaf4ffeecc23b3889c245b789c6aef1b36266a15bbb14865640abaa14e": {
       "non_cloud_purpose": "Stdlib-only gated local child resource policy: inspect errno or call the current process libSystem setiopolicy_np for Darwin disk I/O priority; no dynamic library path, model, cloud or network sender.",
       "site": {
@@ -1326,6 +1336,16 @@
         "target": "urllib.parse.urlsplit"
       }
     },
+    "33bf828b591b0c0a85e99054570cce34e0a79a9d448266586a3afa360367a3ee": {
+      "non_cloud_purpose": "Local git child (git -C <checkout> grep / worktree list over ~/Gits checkouts and linked worktrees, GIT_* scrubbed, bounded timeout) for drive-archive finalize's live-reference check; no network, not a model endpoint. Site: src/brainlayer/drive_archive.py <module>._git subprocess.run.",
+      "site": {
+        "call_sha256": "26745b1e5e80dc59adc19972cf25fbe65eda470fc233092868807dd0f4eaa79c",
+        "kind": "child_process",
+        "owner": "<module>._git",
+        "path": "src/brainlayer/drive_archive.py",
+        "target": "subprocess.run"
+      }
+    },
     "3403b97ffe1d6cb21815a23d45af4ad3832d0760438138e1e138617f8a35d22f": {
       "non_cloud_purpose": "Owned local process-group shutdown and Popen type metadata; no subprocess is launched here.",
       "site": {
@@ -1344,6 +1364,16 @@
         "owner": "<module>.main",
         "path": "scripts/ci/crash_sweep_gate.py",
         "target": "subprocess.check_output"
+      }
+    },
+    "34094af73df5d278cd8bbe9fb940403896e01b5af669735e3e2382614b261e89": {
+      "non_cloud_purpose": "Local lsof child for drive-archive finalize's exclusive-access check (lsof -w -t +D <folder>, bounded timeout, fails closed); no network, not a model endpoint. Site: src/brainlayer/drive_archive.py <module>._exclusive_access subprocess.run.",
+      "site": {
+        "call_sha256": "d4fbcbc83b266f46a808e9c331c1717a3b02f77253e52c1141d9249aecd9aee9",
+        "kind": "child_process",
+        "owner": "<module>._exclusive_access",
+        "path": "src/brainlayer/drive_archive.py",
+        "target": "subprocess.run"
       }
     },
     "3422b3fef4419bbb6b9b2791a0052e0f5962039faa61ab3b8e855f3c8d65d556": {
@@ -2720,6 +2750,16 @@
         "owner": "<module>.upload_file_to_drive_raw",
         "path": "src/brainlayer/backup_daily.py",
         "target": "requests.Session"
+      }
+    },
+    "6629abe0889c39ed2277bb609e9d44f0dd2c13bc8eef91a50e48b12d67cac15f": {
+      "non_cloud_purpose": "Timeout exception of the local lsof child in drive-archive finalize's exclusive-access check; a timeout preserves every file. Not a model endpoint. Site: src/brainlayer/drive_archive.py <module>._exclusive_access subprocess.TimeoutExpired.",
+      "site": {
+        "call_sha256": "1b7cb65a24712b797899490ddf718930caed0e6c3b88de8205b76493ee49027d",
+        "kind": "callable_reference",
+        "owner": "<module>._exclusive_access",
+        "path": "src/brainlayer/drive_archive.py",
+        "target": "subprocess.TimeoutExpired"
       }
     },
     "663f8e3260afd2782569d1dca82aa43a95e1a92ebadafb16538db00596a63f42": {
@@ -4172,6 +4212,16 @@
         "target": "importlib.util.spec_from_file_location"
       }
     },
+    "96ca843bb258ef27bec013f201a33768029284014be80d23a3a494e470d8b1c8": {
+      "non_cloud_purpose": "subprocess import used only to run local children for drive-archive: the zstd compressor in pack and lsof for finalize's exclusive-access check; not a model endpoint. Site: src/brainlayer/drive_archive.py <module> import subprocess.",
+      "site": {
+        "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/drive_archive.py",
+        "target": "import subprocess"
+      }
+    },
     "96fc029fb9849f69bdac59d6787159030ac33dbf5fa5abd3051ff85b272c48c3": {
       "non_cloud_purpose": "Private retirement build/probe/validation harness; blocked transport controls and actual installed local fixtures",
       "site": {
@@ -4758,6 +4808,16 @@
         "owner": "<module>.MCPClient.__init__",
         "path": "scripts/sprint_gate.py",
         "target": "self.sock.connect"
+      }
+    },
+    "ac45894c91ec7bc4405a36f32f870f11125a372b0fa83ce6c86b4da08b3b8823": {
+      "non_cloud_purpose": "Local node child that calls orchestrator scripts/drive-offload planner.mjs holds() for drive-archive's hold rules (rule-path and content-path pairs on stdin, one JSON reason per pair out, bounded timeout, fails closed); no network, not a model endpoint. Site: src/brainlayer/drive_archive.py <module>.drive_offload_holds subprocess.run.",
+      "site": {
+        "call_sha256": "d3ddd715e36fc6c7a9f36431ab0a7ab7839bc92df6b5dfe0a7f9533bbf427cef",
+        "kind": "child_process",
+        "owner": "<module>.drive_offload_holds",
+        "path": "src/brainlayer/drive_archive.py",
+        "target": "subprocess.run"
       }
     },
     "ad6522adc4bc39857a4d36d679d90aa650e061e10c9246d5289d36ffce90ccd9": {

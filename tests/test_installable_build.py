@@ -1058,7 +1058,8 @@ def test_setup_command_can_migrate_and_verify_mcp_transport(tmp_path: Path, monk
     assert result.exit_code == 0, result.stdout
     assert calls == ["migrate", "verify"]
     assert "Migrated MCP config:" in result.stdout
-    assert ".claude.json" in result.stdout
+    # Rich wraps long paths at the terminal width; a long worktree path splits the file name.
+    assert ".claude.json" in result.stdout.replace("\n", "")
     assert "MCP transport verified: 17 tools" in result.stdout
 
 

@@ -273,6 +273,13 @@ map_changed_files_to_pytests() {
           done
         fi
         ;;
+      src/brainlayer/cli_drive_archive.py)
+        # The drive-archive CLI (exit codes, one JSON object, safe errors) is driven by its module's suite.
+        if [ -f "$TEST_ROOT/test_drive_archive.py" ]; then
+          append_unique "$TEST_ROOT/test_drive_archive.py"
+          mapped=1
+        fi
+        ;;
       src/brainlayer/agy_attribution.py)
         # The Antigravity (agy) attribution gate: exercised end to end through the watcher and
         # bridge, by provenance classification, and by the retirement inventory (its read-only

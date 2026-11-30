@@ -58,6 +58,10 @@ from ..cli_jobs import register as register_jobs_commands
 
 register_jobs_commands(app, jobs_app)
 
+from ..cli_drive_archive import register as register_drive_archive_commands
+
+register_drive_archive_commands(app)
+
 
 @app.command("disk")
 def disk_command(
