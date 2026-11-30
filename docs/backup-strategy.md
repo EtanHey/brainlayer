@@ -185,7 +185,7 @@ staging lock continues to serialize filesystem changes across all phases.
 Apply a floor override to one invocation, without changing installed defaults:
 
 ```bash
-BRAINLAYER_BACKUP_HEAVY_HOST_FREE_GIB=20 python3 -m brainlayer.backup_daily
+BRAINLAYER_BACKUP_HEAVY_HOST_FREE_GIB=20 /opt/homebrew/opt/brainlayer/libexec/venv/bin/python -m brainlayer.backup_daily
 ```
 
 The override ends with that process. The raw floor, verification and pin rules

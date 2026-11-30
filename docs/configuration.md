@@ -315,7 +315,7 @@ Backup admission settings, including all `BRAINLAYER_BACKUP_HEAVY_*` knobs and t
 private `BRAINLAYER_BACKUP_UPLOAD_LOCK_PATH`, are documented in
 [Backup Strategy](backup-strategy.md#admission-and-one-run-overrides).
 The M4 host reserve defaults to 40 GiB. A one-run override is
-`BRAINLAYER_BACKUP_HEAVY_HOST_FREE_GIB=20 python3 -m brainlayer.backup_daily`;
+`BRAINLAYER_BACKUP_HEAVY_HOST_FREE_GIB=20 /opt/homebrew/opt/brainlayer/libexec/venv/bin/python -m brainlayer.backup_daily`;
 it does not edit the installed default. macOS admission counts reclaimable capacity
 while retaining a separate free-now peak plus 2 GiB check. Upload-only admission
 uses its private lock and disk check without the shared heavy slot or load/swap check.
