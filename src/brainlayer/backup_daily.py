@@ -3705,6 +3705,7 @@ def _sweep_verified_local_archives(
     remove_local: bool,
     live_files: list[Mapping[str, Any]] | None = None,
     folder_id: str | None = None,
+    before_upload: bool = False,
 ) -> list[str]:
     """Local-only cleanup requires this same snapshot live in a fresh Drive listing."""
     if live_files is None or folder_id is None or not isinstance(context.get("machine_id"), str):
@@ -3752,7 +3753,30 @@ def _sweep_verified_local_archives(
             and r["drive_file"].get("name") == Path(r["snapshot"]).name
             and str(r["drive_file"].get("size")) == str(Path(r["snapshot"]).stat().st_size)
         }
-        keep = local_keep_names(verified_names, verified_names, keep_latest=_local_retention_keep())
+        cohort = set(verified_names)
+        if before_upload:
+            # Only intact, integrity-checked local bytes can replace a retained slot.
+            # They never authorize deletion of an archive without its own live Drive proof.
+            for receipt in latest.values():
+                path = Path(receipt["snapshot"])
+                if (
+                    all(
+                        receipt.get(k) == context.get(k)
+                        for k in ("db", "machine_id", "drive_folder", "backup_log_provenance")
+                    )
+                    and path.parent.resolve() == staging_dir.resolve()
+                    and _parse_snapshot_date(path.name) is not None
+                    and path.name == f"{path.name[:10]}{_snapshot_suffix(path.name)}"
+                    and receipt.get("local_integrity") == "ok"
+                    and receipt.get("local_integrity_pragma") == "integrity_check"
+                    and not receipt.get("verification_error")
+                    and receipt.get("drive_md5_match") is not False
+                    and receipt.get("local_removed") is not True
+                    and receipt.get("upload_state") not in {"abandoned", "superseded"}
+                    and _local_snapshot_intact(receipt)
+                ):
+                    cohort.add(path.name)
+        keep = local_keep_names(cohort, cohort, keep_latest=_local_retention_keep())
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         _local_retention_deferred(context, exc)
         return []
@@ -3826,6 +3850,52 @@ def _sweep_verified_local_archives(
         if reason is None or last_sweep.get(str(path), {}).get("local_removed_skip_reason") != reason:
             _append_json_log(log_path, update)
     return removed
+
+
+def _rotate_verified_archives_before_upload(staging_dir: Path) -> list[str]:
+    """Resolve only the current machine's existing Drive folder under staging custody."""
+    if not staging_dir.is_dir() or staging_dir.is_symlink():
+        return []
+    fd = os.open(staging_dir / ".backup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    context: dict[str, Any] = {"db": str(get_db_path())}
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return []
+        machine = resolve_machine_id()
+        parts = default_drive_folder_parts(machine)
+        context.update(machine_id=machine, drive_folder="/".join(parts), backup_log_provenance=_backup_log_provenance())
+        log = _backup_log_path(None, db_path=get_db_path())
+        if not log.exists():
+            return []
+        # Validate local policy and the journal before any network request.
+        _local_retention_keep()
+        _read_backup_receipts(log, strict=True)
+        if _weekly_pin_protection(staging_dir)[1] == "pin_unreadable":
+            raise ValueError("Cannot read weekly pin; retaining all local archives")
+        service = build_drive_service()
+        folders = _find_drive_folder_ids(service, parts)
+        if len(folders) != 1:
+            raise ValueError("Cannot establish one existing machine backup folder")
+        live = _list_drive_backup_files(service, folders[0])
+        _assert_backup_owners(live, folder_id=folders[0], machine_id=machine)
+        return _sweep_verified_local_archives(
+            log,
+            staging_dir,
+            context,
+            remove_local=True,
+            live_files=live,
+            folder_id=folders[0],
+            before_upload=True,
+        )
+    except (BackupStoppedError, BackupTimeoutError):
+        raise
+    except Exception as exc:
+        _local_retention_deferred(context, exc)
+        return []
+    finally:
+        os.close(fd)
 
 
 def _reclaim_superseded_local(log_path: Path, result: dict[str, Any], staging_dir: Path) -> None:

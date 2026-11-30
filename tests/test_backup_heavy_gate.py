@@ -31,6 +31,7 @@ def admission(monkeypatch):
         monkeypatch.setenv("HOME", str(path))
         monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m4")
         monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_LOCK_PATH", str(path / "lock"))
+        monkeypatch.setenv("BRAINLAYER_BACKUP_UPLOAD_LOCK_PATH", str(path / "lock"))
         monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_LOG_PATH", str(path / "heavy.log"))
         monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_WINDOW_SECONDS", "20")
         monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_RETRY_SECONDS", "10")
@@ -65,12 +66,13 @@ def disk_admission(admission, monkeypatch):
     monkeypatch.setattr(backup, "_database_logical_size_bytes", lambda db: 16 * 1024**3)
     monkeypatch.setattr(backup, "_estimated_gzip_bytes", lambda staging, size: 8 * 1024**3)
     monkeypatch.setattr(backup, "_should_run_full_verify", lambda date: False)
+    monkeypatch.setattr(backup, "_rotate_verified_archives_before_upload", lambda _: [])
 
     def space(volume, *, include_available):
         assert volume == path
-        assert include_available is False  # Purgeable capacity cannot satisfy the reserve.
+        assert include_available is (sys.platform == "darwin")
         free = int(free_gib[0] * 1024**3)
-        return backup.disk_space.DiskSpace(200 * 1024**3, free, 200 * 1024**3 - free, "fake", "fake")
+        return backup.disk_space.DiskSpace(free, free, 0, "fake", "fake")
 
     monkeypatch.setattr(backup.disk_space, "measure_disk_space", space)
     monkeypatch.setattr(gate, "_disk_reason", REAL_DISK_REASON)

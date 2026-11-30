@@ -104,28 +104,38 @@ def _disk_reason(host: str, failed_proofs: set[tuple] | None = None) -> str | No
         while not volume_path.exists():
             volume_path = volume_path.parent
 
-        def measure() -> tuple[list[tuple[Path, int]], int, int]:
+        def measure() -> tuple[list[tuple[Path, int]], int, int, int, int]:
             reserves = backup._clone_growth_reserves(staging, 0)
-            required = peak + sum(size for _, size in reserves) + math.ceil(floor_gib * 1024**3)
-            free = backup.disk_space.measure_disk_space(volume_path, include_available=False).free_now_bytes
-            return reserves, required, free
+            allocation = peak + sum(size for _, size in reserves)
+            required = allocation + math.ceil(floor_gib * 1024**3)
+            space = backup.disk_space.measure_disk_space(volume_path, include_available=sys.platform == "darwin")
+            free = space.free_now_bytes
+            available = space.available_bytes if sys.platform == "darwin" else free
+            raw_required = allocation + backup.MIN_RAW_FREE_BYTES if sys.platform == "darwin" else 0
+            return reserves, required, raw_required, free, available
 
-        reserves, required, free = measure()
-        if free < required:
+        reserves, required, raw_required, free, available = measure()
+        if available < required or free < raw_required:
             # Upper bound of what reclaiming the dated raws can return: each raw's COW reserve plus
             # its allocated blocks (a byte copy frees them; a clone shares them and frees less).
             reclaimable = sum(size + path.lstat().st_blocks * 512 for path, size in reserves if path.parent == staging)
-            if free + reclaimable >= required and backup._reclaim_verified_raws_before_admission(
-                staging, failed_proofs
+            if (
+                available + reclaimable >= required
+                and free + reclaimable >= raw_required
+                and backup._reclaim_verified_raws_before_admission(staging, failed_proofs)
             ):
-                reserves, required, free = measure()
+                reserves, required, raw_required, free, available = measure()
+        if phase == "upload" and (available < required or free < raw_required):
+            if backup._rotate_verified_archives_before_upload(staging):
+                reserves, required, raw_required, free, available = measure()
     except (OSError, RuntimeError, ValueError) as exc:
         return f"disk space measurement unavailable: {type(exc).__name__}"
-    if free < required:
+    if available < required or free < raw_required:
         reserved = ", ".join(f"{path.relative_to(staging)}={size / 1024**3:.3f} GiB" for path, size in reserves)
         return (
-            f"disk space needs {required / 1024**3:.3f} GiB, has {free / 1024**3:.3f} GiB "
-            f"(peak plus {floor_gib:g} GiB host floor)" + (f"; retained COW reserves: {reserved}" if reserved else "")
+            f"disk space needs {required / 1024**3:.3f} GiB, has {available / 1024**3:.3f} GiB available; "
+            f"free-now {free / 1024**3:.3f} GiB (raw needs {raw_required / 1024**3:.3f} GiB); "
+            f"peak plus {floor_gib:g} GiB host floor" + (f"; retained COW reserves: {reserved}" if reserved else "")
         )
     return None
 
@@ -272,12 +282,17 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
         host = _host()
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         raise BackupGateDeferred(f"backup heavy-work gate host detection failed: {type(exc).__name__}") from exc
-    lock = Path(os.environ.get("BRAINLAYER_BACKUP_HEAVY_LOCK_PATH", str(Path.home() / f".{host}-heavy.lock")))
+    upload = os.environ.get("BRAINLAYER_BACKUP_PHASE", "all") == "upload"
+    lock = (
+        Path(os.environ.get("BRAINLAYER_BACKUP_UPLOAD_LOCK_PATH", str(Path.home() / ".brainlayer-backup-upload.lock")))
+        if upload
+        else Path(os.environ.get("BRAINLAYER_BACKUP_HEAVY_LOCK_PATH", str(Path.home() / f".{host}-heavy.lock")))
+    )
     log = Path(os.environ.get("BRAINLAYER_BACKUP_HEAVY_LOG_PATH", str(Path.home() / f".{host}-heavy.log")))
     window = _number("WINDOW_SECONDS", 6 * 3600)
     retry = _number("RETRY_SECONDS", 600)
-    swap_limit = _number("SWAP_GIB", 9)
-    load_limit = _number("LOAD", 12)
+    swap_limit = _number("SWAP_GIB", 9) if not upload else 0
+    load_limit = _number("LOAD", 12) if not upload else 0
     started = time.monotonic()
     since = datetime.now().astimezone().isoformat(timespec="seconds")
     pressure_window_end = started + window
@@ -288,7 +303,7 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
     waited = False
     previous = {}
     failed_proofs: set[tuple] = set()  # Raw/archive identities whose reclaim proof failed this gate run.
-    reservation = _M1Reservation(lock, job_key) if host == "m1" else None
+    reservation = _M1Reservation(lock, job_key) if host == "m1" and not upload else None
 
     def stopped(signum, _frame):
         raise SystemExit(128 + signum)
@@ -308,7 +323,7 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
             reason = reservation.check() if reservation is not None else None
             reason = (
                 reason
-                or (None if past_window else _pressure_reason(swap_limit, load_limit))
+                or (None if upload or past_window else _pressure_reason(swap_limit, load_limit))
                 or _disk_reason(host, failed_proofs)
             )
             if reason is not None and reservation is not None:
@@ -319,7 +334,7 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                 try:
                     lock.mkdir()
                 except FileExistsError:
-                    reason = "heavy lock held by another lane (never cleared by backup)"
+                    reason = f"{'upload' if upload else 'heavy'} lock held by another lane (never cleared by backup)"
                     if reservation is not None:
                         reason = reservation.check(publish=True) or reason
                 else:
@@ -327,7 +342,7 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                     reason = reservation.check() if reservation is not None else None
                     reason = (
                         reason
-                        or (None if past_window else _pressure_reason(swap_limit, load_limit))
+                        or (None if upload or past_window else _pressure_reason(swap_limit, load_limit))
                         or _disk_reason(host, failed_proofs)
                     )
                     if reason is None and time.monotonic() < expires:

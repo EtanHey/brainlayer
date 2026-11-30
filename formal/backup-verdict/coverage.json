@@ -12,12 +12,12 @@
       "sha256": "a10214bfcb11b57aa01041f22408ccabd56fa7ef89e1e233ffc9d4b595b872a6"
     },
     "src/brainlayer/backup_daily.py": {
-      "sha": "Merge of main (Track 6 clone alert #1879, Track 3 nightly progress #1878) into Track 5 #1880 (gate-only raw reclaim + failed-proof memo), lead pin-only resolution 2026-11-26; backup_daily.py auto-merged; sha256 = merged bytes",
-      "sha256": "df7a391626d3d8a7c2075771e8fc0383b891e739754016e096281b23b29e709c"
+      "sha": "2026-11-30 backup-disk-gate: re-read TakeSnapshot, Upload and RemoveAfterUpload. Pre-upload rotation uses the existing sweep with current exact Drive proof for every deleted artifact, plus a newer intact integrity-checked local retention slot under staging custody. RemoveAfterUpload already requires only the removed snapshot's OffOK, not the newer snapshot's upload. local_sweep remains housekeeping and grants no verified fact. No model change. Existing historical line references retain line_refs_at provenance.",
+      "sha256": "d15f6ca2ac7fefd917612ea848e932d9096576179bd6010b6d01542e0e17f28f"
     },
     "src/brainlayer/backup_heavy_gate.py": {
-      "sha": "2026-11-27 backup-gate-m1-next R2: stale timer binds content/device/inode/mtime_ns; exclusive hard-link publication; reserve only behind a held lock after resource admission; retain owned slot through post-lock bounce, withdraw on the next failed resource sample. M4 unchanged. Fairness remains outside BackupVerdict/DotTable; deferred/admitted/alert transitions and receipt facts unchanged. No line anchor names this gate; line_refs_at and mapped modules unchanged. Fail-first production-code races prove the protocol, not sync_report. No model change.",
-      "sha256": "c3be8df82fb1657d26725de0320511367798a657df339ef89a126bb5074f4a8a"
+      "sha": "2026-11-30 backup-disk-gate: macOS available capacity plus independent raw allocation floor, upload private custody without pressure/shared-slot admission. Snapshot/all M1 reservation protocol retained. Admission still yields the existing deferred/admitted/alert outcomes, never verification facts; pre-upload rotation retains OffOK for the removed snapshot. Fairness and disk estimates remain below the verdict abstraction. No model change; deterministic tests exercise real gate and sweep with fake capacity and Drive listings.",
+      "sha256": "18b5cec7ee9b213313c9aeda4a47a800fb1502ba32df8d1e3da54505de30d920"
     },
     "src/brainlayer/maintenance.py": {
       "sha": "5882de81",
