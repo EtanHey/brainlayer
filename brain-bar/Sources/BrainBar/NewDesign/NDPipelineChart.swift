@@ -172,7 +172,7 @@ struct NDPipelineChart: View {
     }
 
     static func showsProgress(_ state: NDPipelineState, progress: BrainBarBackupProgress?) -> Bool {
-        progress != nil
+        state.backupWaitingSentence == nil && progress != nil
     }
 
     /// The bar: 96 × 3, 3 pt under Google Drive's status line box (y 93…96, whole points) and 5.5 pt clear of the
@@ -189,7 +189,9 @@ struct NDPipelineChart: View {
     /// a fault keeps its own words.
     static func drawingState(_ state: NDPipelineState, progress: BrainBarBackupProgress?) -> NDPipelineState {
         var drawn = state
-        if let progress, state.status[.drive]?.severity == nil {
+        if state.backupWaitingSentence != nil, state.status[.drive]?.severity != .red {
+            drawn.status[.drive] = .init(text: "Backup waiting", severity: .orange)
+        } else if showsProgress(state, progress: progress), let progress, state.status[.drive]?.severity == nil {
             drawn.status[.drive] = .init(text: progress.stationLine())
         }
         return drawn
@@ -222,6 +224,7 @@ struct NDPipelineChart: View {
         let frame = target.frame
         NDStationButton(station: s, interactive: interactive, hovered: $hovered, presenter: panels,
                         shape: target.shape,
+                        spoken: s == .drive ? state.backupWaitingSentence.map { NDPipelineLayout.name(s) + ". " + $0 } : nil,
                         content: { popover(s) }, layout: { content in panel(s, content: content) })
             .frame(width: frame.width, height: frame.height)
             .position(x: frame.midX, y: frame.midY)

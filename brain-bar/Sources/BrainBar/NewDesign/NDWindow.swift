@@ -259,10 +259,18 @@ struct NDOverviewPage: View {
             NDBlockHeading(title: Say.pipeline).padding(.top, NDGrid.activityToPipeline)
             NDCard(padding: EdgeInsets(top: NDPipelineLayout.verticalPadding, leading: 16,
                                       bottom: NDPipelineLayout.verticalPadding, trailing: 16)) {
-                NDPipelineChart(state: r1.pipeline, memories: store.model.memories, items: r1.stationItems,
-                                waiting: NDDriveWaiting.shows(store.inputs, for: nil), perform: { store.perform($0) },
-                                popover: { station in AnyView(NDStationPopover(store: store, station: station)) },
-                                backupProgress: store.inputs.backupProgress)
+                VStack(alignment: .trailing, spacing: 4) {
+                    NDPipelineChart(state: r1.pipeline, memories: store.model.memories, items: r1.stationItems,
+                                    waiting: NDDriveWaiting.shows(store.inputs, for: nil), perform: { store.perform($0) },
+                                    popover: { station in AnyView(NDStationPopover(store: store, station: station)) },
+                                    backupProgress: store.inputs.backupProgress)
+                    if let sentence = r1.pipeline.backupWaitingSentence {
+                        Text(sentence).font(NDType.body).foregroundStyle(ND.orangeText)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.bottom, 4)
+                            .accessibilityHidden(true) // The Google Drive station speaks this sentence.
+                    }
+                }
             }
             .animation(reduceMotion ? nil : NDMotion.breakAppears, value: r1.pipeline)
         }

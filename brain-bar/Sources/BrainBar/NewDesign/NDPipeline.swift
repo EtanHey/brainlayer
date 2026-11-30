@@ -129,6 +129,7 @@ struct NDPipelineState: Equatable, Sendable {
     /// Not confirmed for one check (its pipes dashed).
     var unconfirmed: Set<NDPipe> = []
     var status: [NDStation: Status] = [:]
+    var backupWaitingSentence: String?
     /// The observer is stale: every pipe and ring dashed, one caption (change 11).
     var allUnconfirmed = false
     var unconfirmedSince: Date?
@@ -191,6 +192,7 @@ extension NDPipelineState {
         let c = i.capture
         var s = NDPipelineState()
         s.status = statusLines(i)
+        s.backupWaitingSentence = i.backupWaitingSentence
         for agent in i.agents.agents {
             if let running = agent.running { s.agentsRunning[agent.family] = max(0, running) }
         }
@@ -311,6 +313,7 @@ extension NDPipelineState {
         }
         if !driveRefuses {
             for name in ["backup_offsite", "transcripts"] {
+                if name == "backup_offsite", s.backupWaitingSentence != nil { continue }
                 if let k = check(name), let sev = severity(k) {
                     mark(.drive, sev)
                     if let text = s.status[.drive]?.text { s.status[.drive] = Status(text: text, severity: s.faults.contains(.drive) ? .red : sev) }

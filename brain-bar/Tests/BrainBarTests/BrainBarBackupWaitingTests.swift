@@ -1,0 +1,98 @@
+import AppKit
+import XCTest
+@testable import BrainBar
+
+@MainActor final class BrainBarBackupWaitingTests: XCTestCase {
+    private static let prefix = "job_alert:backup waiting behind the heavy-work gate since "
+    private static let timestamp = "2026-11-30T03:44:36+02:00"
+    private static let disk = prefix + timestamp + ": disk space needs 59.120 GiB, has 45.892 GiB (peak plus 40 GiB host floor)"
+    private static let diskSentence = "Backup waiting: needs 59 GiB free, has 46, since 03:44"
+    private static let zone = TimeZone(identifier: "Asia/Jerusalem")!
+
+    private func checks(_ error: String?) throws -> BrainBarBackupChecks {
+        let data = try JSONSerialization.data(withJSONObject: [
+            "state": "measured", "reason": "", "inputs": [],
+            "error_type": error as Any? ?? NSNull(),
+        ])
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let backups = try decoder.decode(ObservabilityDocument.Backups.self, from: data)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = Self.zone
+        return .derive(backups, now: BrainBarDesignFixture.now, calendar: calendar)
+    }
+
+    func testDiskWaitReadsFreeSpaceAndTimeInAmber() throws {
+        let result = try checks(Self.disk)
+        XCTAssertEqual(result.alert, Self.diskSentence)
+        XCTAssertEqual(result.alertTone, .amber)
+    }
+
+    func testOtherGateReasonsReadInPlainWords() throws {
+        let cases = [
+            ("heavy lock held by another lane (never cleared by backup)", "another heavy job is running"),
+            ("swap 2.50 GiB (under 2), load 12.50 (under 12)", "this Mac is busy"),
+            ("calendar admission deadline elapsed during resource probe", "the backup window closed"),
+            ("storage pool says: retry after inspection", "storage pool says: retry after inspection"),
+        ]
+        for (cause, words) in cases {
+            let result = try checks(Self.prefix + Self.timestamp + ": " + cause)
+            XCTAssertEqual(result.alert, "Backup waiting: \(words), since 03:44")
+            XCTAssertEqual(result.alertTone, .amber)
+        }
+    }
+
+    func testMalformedWaitKeepsRawTextAndUnrelatedAlertsKeepTheirBehavior() throws {
+        let raw = Self.prefix + "an unknown time: producer details"
+        XCTAssertEqual(try checks(raw).alert, raw)
+        XCTAssertEqual(try checks(raw).alertTone, .amber)
+        XCTAssertNil(try checks(nil).alert)
+        XCTAssertNil(try checks(nil).alertTone)
+        let failure = try checks("job_alert:Database backup failed; check the backup log")
+        XCTAssertEqual(failure.alert, "Database backup failed; check the backup log")
+        XCTAssertEqual(failure.alertTone, .red)
+    }
+
+    func testWaitReplacesDriveStatusAndSuppressesStaleProgressUntilCleared() throws {
+        var inputs = BrainBarDesignFixture.inputs(.uploadSnapshotRed)
+        let progress = try XCTUnwrap(inputs.backupProgress)
+        inputs.capture.timeZone = Self.zone
+        let before = NDPipelineState.make(inputs)
+        XCTAssertTrue(NDPipelineChart.showsProgress(before, progress: progress))
+        XCTAssertEqual(before.status[.drive]?.severity, .red)
+
+        inputs.backupWaiting = BrainBarBackupWaiting(Self.disk)
+        let waiting = NDPipelineState.make(inputs)
+        XCTAssertEqual(waiting.backupWaitingSentence, Self.diskSentence)
+        XCTAssertFalse(waiting.faults.contains(.drive))
+        XCTAssertFalse(NDPipelineChart.showsProgress(waiting, progress: progress))
+        let visible = NDPipelineChart.drawingState(waiting, progress: progress)
+        XCTAssertEqual(visible.status[.drive], .init(text: "Backup waiting", severity: .orange))
+
+        let store = NDStore(fixture: inputs, page: .backups)
+        let lane = try XCTUnwrap(NDBackupsPage(store: store).lanes(store.model).first { $0.id == "backup_offsite" })
+        XCTAssertFalse(lane.strong)
+        XCTAssertNil(lane.stalledFrom)
+
+        inputs.backupWaiting = nil
+        XCTAssertEqual(NDPipelineState.make(inputs), before)
+    }
+
+    func testRenderRequestedBackupWait() throws {
+        guard let output = ProcessInfo.processInfo.environment["BACKUP_WAIT_RENDER_DIR"] else { return }
+        let directory = URL(fileURLWithPath: output, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var inputs = BrainBarDesignFixture.inputs(.uploadSnapshotRed)
+        inputs.capture.upload = nil
+        inputs.backupProgress = nil
+        inputs.capture.timeZone = Self.zone
+        inputs.backupWaiting = BrainBarBackupWaiting(Self.disk)
+        for (suffix, appearance) in NDRenderHarness.appearances {
+            for page in [NDPage.backups, .overview] {
+                _ = try NDRenderHarness.window(NDStore(fixture: inputs, page: page),
+                                               name: "\(page.rawValue)-\(suffix)",
+                                               appearance: appearance, in: directory)
+            }
+        }
+    }
+}

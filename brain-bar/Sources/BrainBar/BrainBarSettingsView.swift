@@ -369,6 +369,7 @@ final class BrainBarSettingsViewModel: ObservableObject {
     /// text (a deferred weekly VACUUM) is not shown there as a red backup alert.
     private func displayedBackups(_ document: ObservabilityDocument) -> ObservabilityDocument.Backups {
         guard let reason = BrainBarJobAlerts.rawReason(document),
+              BrainBarBackupWaiting(document.backups.errorType) == nil,
               publishedStatus.isNoticeAlert(reason: reason) else { return document.backups }
         return document.replacingBackupsErrorType(nil).backups
     }
@@ -725,7 +726,8 @@ final class BrainBarSettingsViewModel: ObservableObject {
     }
 
     var backupProgress: BrainBarBackupProgress? {
-        guard backupTruth.statusNotice == nil, case let .readable(document) = observabilityResult else { return nil }
+        guard backupTruth.statusNotice == nil, case let .readable(document) = observabilityResult,
+              BrainBarBackupWaiting(document.backups.errorType) == nil else { return nil }
         return BrainBarBackupProgress.read(document.backups, now: now())
     }
 

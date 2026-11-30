@@ -255,6 +255,7 @@ struct NDR1: Equatable, Sendable {
         }
         // Search by meaning behind is drawn below as its own (orange or red) item.
         if !pipeline.allUnconfirmed, check("embedding").flatMap(sev) != nil { covered.insert("embedding") }
+        if pipeline.backupWaitingSentence != nil { covered.insert("backup_offsite") }
         // Every presenter fault the pipeline did not explain, in the presenter's own words.
         for f in m.faults {
             let explained = (!f.concerns.isEmpty && f.concerns.isSubset(of: covered))
