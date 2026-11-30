@@ -169,6 +169,21 @@ def test_malformed_rotation_log_keeps_disk_shortfall_reason(capacity, monkeypatc
     assert "measurement unavailable" not in reason
 
 
+def test_unidentifiable_machine_keeps_disk_shortfall_reason(capacity, monkeypatch):
+    # CI's Linux runner has no Mac machine id; that must mean "no reclaim", not a measurement failure.
+    root, space = capacity
+    monkeypatch.setenv("BRAINLAYER_BACKUP_PHASE", "upload")
+    rows, _ = rotation_artifacts(root, monkeypatch)
+    save_rotation_rows(root, rows)
+    old = Path(rows[0]["snapshot"])
+    monkeypatch.setattr(backup, "resolve_machine_id", Mock(side_effect=backup.InvalidMachineIdError("no machine id")))
+    space.free = space.available = 1
+    reason = gate._disk_reason("m4")
+    assert "disk space needs" in reason
+    assert "measurement unavailable" not in reason
+    assert old.exists()
+
+
 def test_rotation_timeout_is_not_a_measurement_failure(capacity, monkeypatch):
     root, space = capacity
     monkeypatch.setenv("BRAINLAYER_BACKUP_PHASE", "upload")

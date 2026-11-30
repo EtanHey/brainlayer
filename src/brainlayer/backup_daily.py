@@ -3759,7 +3759,10 @@ def _archive_rotation_reclaimable(staging: Path) -> int:
     protected, pin_reason = _weekly_pin_protection(staging)
     if pin_reason == "pin_unreadable":
         return 0
-    machine = resolve_machine_id()
+    try:
+        machine = resolve_machine_id()
+    except InvalidMachineIdError:
+        return 0  # An unidentifiable machine cannot authorize reclaim; report the real disk shortfall.
     context = dict(
         db=str(get_db_path()),
         machine_id=machine,
