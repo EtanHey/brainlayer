@@ -1401,6 +1401,63 @@ def _verify_and_unlink(q_fd: int, qname: str, row: Mapping[str, Any], parent_fd:
         os.close(fd)
 
 
+class _DirChain:
+    """Descriptors for the directories of ONE path at a time, so cleanup needs about its depth in descriptors.
+
+    Holding one descriptor per directory hit EMFILE on a real 300k-directory folder (the per-process cap
+    is ``kern.maxfilesperproc``). Every directory is opened component by component from the pinned root,
+    O_NOFOLLOW, and must still be the inode pack recorded, each time it is re-opened. A directory that is
+    gone or replaced is remembered (a replaced one is reported as changed once), and nothing under it is
+    touched. Every operation still goes through a descriptor whose identity was checked when it was opened.
+    """
+
+    def __init__(self, root_fd: int, entries: list[Mapping[str, Any]], changed: list[str]) -> None:
+        self.root_fd = root_fd
+        self.rows = {row["rel"]: row for row in entries if row.get("kind") == "d"}
+        self.stack: list[tuple[str, int]] = []  # (rel, fd), outermost first; the pinned root is not on it
+        self.unusable: set[str] = set()
+        self.changed = changed
+
+    def fd(self, rel: str) -> int | None:
+        if not rel:
+            return self.root_fd
+        parts = rel.split("/")
+        prefixes = ["/".join(parts[: i + 1]) for i in range(len(parts))]
+        if any(prefix in self.unusable for prefix in prefixes):
+            return None
+        while self.stack and (len(self.stack) > len(prefixes) or self.stack[-1][0] != prefixes[len(self.stack) - 1]):
+            os.close(self.stack.pop()[1])
+        for prefix in prefixes[len(self.stack) :]:
+            parent_fd = self.stack[-1][1] if self.stack else self.root_fd
+            row = self.rows.get(prefix)
+            if row is None:  # not a directory pack recorded
+                self.unusable.add(prefix)
+                return None
+            try:
+                fd = os.open(prefix.rpartition("/")[2], _DIR_FLAGS, dir_fd=parent_fd)
+            except FileNotFoundError:
+                self.unusable.add(prefix)
+                return None
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTDIR, errno.ELOOP):
+                    raise  # EMFILE, EACCES, EIO...: a real error, never mistaken for a replaced directory
+                self.unusable.add(prefix)
+                self.changed.append(prefix)  # replaced by a symlink or a file
+                return None
+            st = os.fstat(fd)
+            if (st.st_dev, st.st_ino) != (row.get("dev"), row.get("ino")):
+                os.close(fd)
+                self.unusable.add(prefix)
+                self.changed.append(prefix)
+                return None
+            self.stack.append((prefix, fd))
+        return self.stack[-1][1]
+
+    def close(self) -> None:
+        while self.stack:
+            os.close(self.stack.pop()[1])
+
+
 @dataclass
 class _Cleanup:
     removed: int = 0
@@ -1423,36 +1480,17 @@ def _clean_entries(
     """
     result = _Cleanup()
     entries = _with_hard_link_groups(entries)
-    dir_fds: dict[str, int | None] = {"": root_fd}
     changed = result.changed
+    dirs = _DirChain(root_fd, entries, changed)
 
     def parent_of(row: Mapping[str, Any]) -> tuple[int | None, str]:
         parent, _, name = row["rel"].rpartition("/")
-        return dir_fds.get(parent), name
+        return dirs.fd(parent), name
 
     try:
-        for row in entries:  # pre-order: a directory row precedes its contents
-            if row.get("kind") != "d":
-                continue
-            rel = row["rel"]
-            parent, _, name = rel.rpartition("/")
-            parent_fd = dir_fds.get(parent)
-            dir_fds[rel] = None
-            if parent_fd is None:
-                continue
-            try:
-                fd = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
-            except FileNotFoundError:
-                continue
-            except OSError:
-                changed.append(rel)  # replaced by a symlink or a file
-                continue
-            st = os.fstat(fd)
-            if (st.st_dev, st.st_ino) != (row.get("dev"), row.get("ino")):
-                os.close(fd)
-                changed.append(rel)
-                continue
-            dir_fds[rel] = fd
+        for row in entries:  # pre-order: check every directory once; only the current path stays open
+            if row.get("kind") == "d":
+                dirs.fd(row["rel"])
 
         moved: list[tuple[int, str]] = []  # (manifest index, quarantine name)
         for qname in sorted(os.listdir(q_fd)):  # an earlier attempt's quarantine: resume it
@@ -1492,7 +1530,7 @@ def _clean_entries(
                 changed.append(row["rel"])
 
         for row in reversed(entries):  # deepest directories first
-            if row.get("kind") != "d" or dir_fds.get(row["rel"]) is None:
+            if row.get("kind") != "d" or row["rel"] in dirs.unusable:
                 continue
             parent_fd, name = parent_of(row)
             if parent_fd is None:
@@ -1506,9 +1544,7 @@ def _clean_entries(
             except OSError:
                 pass  # not empty (something kept inside) or gone
     finally:
-        for rel, fd in dir_fds.items():
-            if rel and fd is not None:
-                os.close(fd)
+        dirs.close()
     result.changed = sorted(set(changed))
     return result
 

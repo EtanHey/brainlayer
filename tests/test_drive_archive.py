@@ -1258,3 +1258,74 @@ def test_a_changed_hard_linked_inode_is_kept_under_every_name(linked, state, hom
     assert target.read_bytes() == b'{"run": 9}\n'
     assert {"receipts/latest.json", "receipts/2026-10-30-run.json"} <= set(result["still_here"])
     assert archive.exists()
+
+
+# ---------------------------------------------------------------- descriptors (found on a real 300k-directory folder)
+
+
+def test_finalize_holds_descriptors_for_one_path_not_for_every_directory(home, state, zstd_available, monkeypatch):
+    import resource
+
+    root = home / "Gits/demo-repo/docs.local/many-dirs"
+    for i in range(160):
+        (root / f"d{i:03d}" / "inner").mkdir(parents=True)
+        (root / f"d{i:03d}" / "inner" / "f.txt").write_text(f"{i}\n")
+    _age(root)
+    row, archive, drive = _uploaded(root, state)
+    monkeypatch.setattr(drive_archive, "_exclusive_access", lambda _d: None)  # no lsof child under the low cap
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    open_now = len(os.listdir("/dev/fd"))
+    resource.setrlimit(resource.RLIMIT_NOFILE, (open_now + 64, hard))  # far fewer than 320 directories
+    try:
+        result = _finalize(root, archive, state, drive, home)
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    assert result["status"] == "ok", result
+    assert sorted(p.name for p in root.iterdir()) == ["ARCHIVED.listing.txt", "ARCHIVED.md"]
+    assert not archive.exists()
+
+
+def test_a_directory_replaced_after_the_check_is_still_left_alone(home, state, zstd_available):
+    root = home / "Gits/demo-repo/docs.local/swap-dir"
+    (root / "a" / "deep").mkdir(parents=True)
+    (root / "a" / "deep" / "f.txt").write_text("archived\n")
+    (root / "b").mkdir()
+    (root / "b" / "g.txt").write_text("archived too\n")
+    _age(root)
+    row, archive, drive = _uploaded(root, state)
+
+    def swap():  # during the live get: a/ becomes a different directory holding unarchived bytes
+        os.rename(root / "a", root / "a.old")
+        (root / "a" / "deep").mkdir(parents=True)
+        (root / "a" / "deep" / "f.txt").write_text("NEW, never archived\n")
+
+    drive.before_get.append(swap)
+    result = _finalize(root, archive, state, drive, home)
+    assert result["status"] == "partial"
+    assert (root / "a" / "deep" / "f.txt").read_text() == "NEW, never archived\n"
+    assert "a" in result["still_here"] or any(s.startswith("a/") for s in result["still_here"])
+    assert not (root / "b" / "g.txt").exists()  # the untouched sibling is still cleaned
+
+
+def test_a_subdirectory_replaced_by_a_symlink_is_reported_and_its_target_untouched(
+    home, state, zstd_available, tmp_path
+):
+    root = home / "Gits/demo-repo/docs.local/swap-link"
+    (root / "b").mkdir(parents=True)
+    (root / "b" / "g.txt").write_text("archived\n")
+    (root / "c.txt").write_text("archived\n")
+    _age(root)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "g.txt").write_text("outside, never archived\n")
+    row, archive, drive = _uploaded(root, state)
+
+    def swap():  # during the live get: b/ becomes a symlink to a folder outside the roots
+        os.rename(root / "b", root / "b.old")
+        (root / "b").symlink_to(outside, target_is_directory=True)
+
+    drive.before_get.append(swap)
+    result = _finalize(root, archive, state, drive, home)  # O_NOFOLLOW gives ELOOP: reported, never raised
+    assert result["status"] == "partial" and "b" in result["still_here"]
+    assert (outside / "g.txt").read_text() == "outside, never archived\n"
+    assert not (root / "c.txt").exists()
