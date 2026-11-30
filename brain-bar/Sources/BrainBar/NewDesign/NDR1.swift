@@ -230,6 +230,13 @@ struct NDR1: Equatable, Sendable {
                 covered.formUnion(["maintenanceWeekly", "weekly"])
             }
         }
+        if !pipeline.allUnconfirmed, let sentence = pipeline.backupWaitingSentence,
+           let offsite = check("backup_offsite"), sev(offsite) != nil {
+            items.append(Item(id: "notice.drive.backup-waiting", severity: .orange,
+                              title: BrainBarMenuPresenter.Say.driveLate.text, detail: sentence,
+                              action: nil, strip: nil, concerns: ["backup_offsite"], station: .drive))
+            covered.insert("backup_offsite")
+        }
         // Amber notices the pipeline draws on a station with no item yet, in the station's own words (R2A 9), decided
         // from the verdict itself, never from the presenter's classification: main's R31 presenter makes an amber check a
         // notice rather than a fault, and the window must say the same thing on either side of that change.
@@ -255,7 +262,6 @@ struct NDR1: Equatable, Sendable {
         }
         // Search by meaning behind is drawn below as its own (orange or red) item.
         if !pipeline.allUnconfirmed, check("embedding").flatMap(sev) != nil { covered.insert("embedding") }
-        if pipeline.backupWaitingSentence != nil { covered.insert("backup_offsite") }
         // Every presenter fault the pipeline did not explain, in the presenter's own words.
         for f in m.faults {
             let explained = (!f.concerns.isEmpty && f.concerns.isSubset(of: covered))

@@ -33,7 +33,8 @@ enum BrainBarBackupWaiting: Equatable, Sendable {
             clock.dateFormat = "HH:mm"
             return "Backup waiting: \(reason), since \(clock.string(from: since))"
         case let .unparsed(raw):
-            return DriveAuthJSON.sanitized(raw) ?? raw
+            let message = String(raw.dropFirst(BrainBarJobAlerts.observabilityPrefix.count))
+            return DriveAuthJSON.sanitized(message) ?? message
         }
     }
 

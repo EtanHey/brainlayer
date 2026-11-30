@@ -158,7 +158,7 @@ struct NDBackupsPage: View {
                         ForEach(lanes) { lane in
                             VStack(alignment: .leading, spacing: 0) {
                                 if let lane = Self.displayedLane(lane, progress: store.inputs.backupProgress) {
-                                    NDBackupLaneView(lane: lane)
+                                    NDBackupLaneView(lane: lane, waiting: lane.id == "backup_offsite" && store.inputs.backupWaiting != nil)
                                 }
                                 if lane.id == "backup_offsite" {
                                     if let sentence = store.inputs.backupWaitingSentence {
@@ -309,7 +309,11 @@ struct NDBackupsPage: View {
             let spoken = attempts == nil ? "\(name): the record could not be read"
                 : "\(name): \(count) \(count == 1 ? "attempt" : "attempts") this week, \(failed) failed" + errors
             let newest = row.map { ", newest " + ($0.number.value == "—" ? "not known" : $0.number.text) } ?? ""
-            let number = strong ? faultNumber(row?.number) : row?.number ?? .unknown
+            var number = strong ? faultNumber(row?.number) : row?.number ?? .unknown
+            if waiting, number.value != NDModel.Number.unknown.value {
+                let ageState = store.inputs.capture.verdict?.checks.first { $0.name == id }?.state
+                if ageState == .red || ageState == .amber { number.tone = .warn }
+            }
             // Review N1: when the newest cell is unknown, the attempts keep their places (the log is the app's own read,
             // L2) but none of them is drawn as a confirmed copy, and the line from the first one to now is dashed.
             let unconfirmed = number.value == NDModel.Number.unknown.value
@@ -357,6 +361,7 @@ struct NDBackupsPage: View {
 /// One copy at 24 pt: `24 symbol | 196 name | rail | 84 Newest | 84 Next`.
 struct NDBackupLaneView: View {
     let lane: NDBackupsPage.Lane
+    var waiting = false
 
     var body: some View {
         let next = lane.events.first { $0.kind == .next }
@@ -372,7 +377,7 @@ struct NDBackupLaneView: View {
             NDRail(past: NDBackupsPage.past, ahead: NDBackupsPage.ahead, events: lane.events, unknown: lane.unknown,
                    stalledFrom: lane.stalledFrom, unconfirmedFrom: lane.unconfirmedFrom)
             Text(newest).font(lane.strong ? NDType.numberStrong : NDType.number)
-                .foregroundStyle(lane.strong ? ND.redText : ND.t2)
+                .foregroundStyle(lane.strong ? ND.redText : waiting && lane.number.tone == .warn ? ND.orangeText : ND.t2)
                 .frame(width: NDBackupsPage.valueColumn, alignment: .trailing)
             Text(next.map { Say.inAge(NDFormat.ageText($0.hours * 3600)) } ?? NDModel.Number.unknown.value).font(NDType.number)
                 .foregroundStyle(ND.t2)

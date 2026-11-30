@@ -313,8 +313,8 @@ extension NDPipelineState {
         }
         if !driveRefuses {
             for name in ["backup_offsite", "transcripts"] {
-                if name == "backup_offsite", s.backupWaitingSentence != nil { continue }
-                if let k = check(name), let sev = severity(k) {
+                if let k = check(name), let actualSeverity = severity(k) {
+                    let sev = name == "backup_offsite" && s.backupWaitingSentence != nil ? .orange : actualSeverity
                     mark(.drive, sev)
                     if let text = s.status[.drive]?.text { s.status[.drive] = Status(text: text, severity: s.faults.contains(.drive) ? .red : sev) }
                 }

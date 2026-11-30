@@ -44,7 +44,7 @@ import XCTest
 
     func testMalformedWaitKeepsRawTextAndUnrelatedAlertsKeepTheirBehavior() throws {
         let raw = Self.prefix + "an unknown time: producer details"
-        XCTAssertEqual(try checks(raw).alert, raw)
+        XCTAssertEqual(try checks(raw).alert, String(raw.dropFirst("job_alert:".count)))
         XCTAssertEqual(try checks(raw).alertTone, .amber)
         XCTAssertNil(try checks(nil).alert)
         XCTAssertNil(try checks(nil).alertTone)
@@ -76,6 +76,31 @@ import XCTest
 
         inputs.backupWaiting = nil
         XCTAssertEqual(NDPipelineState.make(inputs), before)
+    }
+
+    func testLateDriveCopyRemainsAnAmberNoticeWhileBackupWaits() throws {
+        var inputs = BrainBarDesignFixture.inputs(.uploadSnapshotRed)
+        inputs.capture.timeZone = Self.zone
+        inputs.capture.upload = nil
+        inputs.backupProgress = nil
+        inputs.backupWaiting = try XCTUnwrap(BrainBarBackupWaiting(Self.disk))
+        let store = NDStore(fixture: inputs, page: .backups)
+        let presentation = store.r1
+
+        XCTAssertEqual(presentation.headline, "The Google Drive copy is late")
+        XCTAssertEqual(presentation.headlineTone, .warn)
+        XCTAssertEqual(presentation.headlineDetail, Self.diskSentence)
+        XCTAssertEqual(presentation.redCount, 0)
+        XCTAssertEqual(presentation.pipeline.treatment(.drive), .notice)
+
+        let item = try XCTUnwrap(presentation.items.first { $0.concerns.contains("backup_offsite") })
+        XCTAssertEqual(item.severity, .orange)
+        XCTAssertEqual(item.detail, Self.diskSentence)
+        XCTAssertNil(item.action)
+
+        let lane = try XCTUnwrap(NDBackupsPage(store: store).lanes(store.model).first { $0.id == "backup_offsite" })
+        XCTAssertEqual(lane.number.tone, .warn)
+        XCTAssertFalse(lane.strong)
     }
 
     func testRenderRequestedBackupWait() throws {
