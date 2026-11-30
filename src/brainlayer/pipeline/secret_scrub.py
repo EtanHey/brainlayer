@@ -393,3 +393,51 @@ def scrub_nested(value: object) -> tuple[object, dict]:
     if quarantine:
         found["secret_scrub_quarantine_count"] = quarantine
     return scrubbed, found
+
+
+class KnownValueIndex:
+    """Prepared anchor lookup; contains digests and metadata, never credential values."""
+
+    def __init__(self, entries: list[dict]) -> None:
+        self.by_anchor: dict[str, dict[int, set[str]]] = {}
+        for entry in entries:
+            self.by_anchor.setdefault(entry["anchor"], {}).setdefault(entry["length"], set()).add(entry["sha256"])
+        self.pattern = re.compile("|".join(re.escape(anchor) for anchor in self.by_anchor)) if entries else None
+
+
+def redact_known_values(text: str, index: KnownValueIndex | list[dict]) -> tuple[str, int]:
+    """Redact exact SHA256 matches, hashing only candidates at indexed anchors.
+
+    Overlapping exact matches are replaced as a union so that neither leaks a suffix.
+    The hit count counts matched spans before overlapping spans are merged.
+    """
+    import hashlib
+
+    prepared = index if isinstance(index, KnownValueIndex) else KnownValueIndex(index)
+    if prepared.pattern is None:
+        return text, 0
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    while (match := prepared.pattern.search(text, pos)) is not None:
+        start = match.start()
+        for length, digests in prepared.by_anchor[match.group()].items():
+            if start + length <= len(text):
+                candidate = text[start : start + length].encode("utf-8", "surrogateescape")
+                if hashlib.sha256(candidate).hexdigest() in digests:
+                    spans.append((start, start + length))
+        pos = start + 1  # anchors can overlap
+    if not spans:
+        return text, 0
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if merged and start < merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    parts: list[str] = []
+    cursor = 0
+    for start, end in merged:
+        parts.extend((text[cursor:start], "[REDACTED:known]"))
+        cursor = end
+    parts.append(text[cursor:])
+    return "".join(parts), len(spans)

@@ -576,6 +576,32 @@ During the entire command, SQLite diagnostics log only error codes/classes, incl
 file handlers; the process's normal SQLite callback is restored after stores close.
 Failures retain value-free causal error categories and cleanup notes.
 
+### Filter command output before sharing
+
+Pipe output through `brainlayer-scrub` to apply the existing provider and labelled-secret
+patterns, then exact matches from a local known-value index. It streams and flushes each
+line; non-UTF-8 bytes round-trip unchanged.
+
+Run `brainlayer-scrub --index` to build the index from local env files
+(`~/.config/golems/*.env`, `*.env.*`, and `~/.config/brainlayer/*.env`), Claude MCP env/headers,
+project `*/.mcp.json` files under `~/Gits`, and Codex MCP env in `~/.codex/config.toml`.
+Repeated `--source PATH` arguments replace those defaults. Output lists source ordinals,
+counts and variable/header names, never values or anchors. Values must have at least 16
+characters and a secret label (including credential or pat), or match a provider pattern.
+Paths, ordinary URLs, numbers and booleans are skipped.
+
+The index at `~/.config/brainlayer/known-secret-hashes.json` holds SHA256 hashes and
+matching metadata only: character lengths, four-character prefix anchors and source labels.
+It never holds full values; anchors and labels are still sensitive metadata. It is written
+atomically with mode 0600. `BRAINLAYER_SCRUB_INDEX` overrides its path;
+`BRAINLAYER_SCRUB_PROJECT_ROOTS` overrides project roots (separated by `os.pathsep`).
+Rebuild after rotating credentials. Known matches become `[REDACTED:known]`.
+
+A missing or corrupt index warns once on stderr with the rebuild command and still applies
+pattern filtering. `--strict` instead emits no stdout and exits 78. An empty, valid index
+is usable but adds no known-value coverage. This filter does not change the storage pipeline
+and cannot guarantee removal of unknown credential formats.
+
 ### Google Drive authorization lifetime
 
 Google's token response determines the grant lifetime. Authorization and successful

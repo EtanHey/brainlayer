@@ -1,26 +1,6 @@
 """Pipeline stages for processing Claude Code conversations."""
 
-from .chunk import chunk_content
-from .classify import classify_content
-from .extract import extract_system_prompts
-from .extract_markdown import (
-    classify_by_path,
-    extract_markdown_content,
-    find_markdown_files,
-    parse_markdown,
-)
-from .sanitize import (
-    Replacement,
-    SanitizeConfig,
-    Sanitizer,
-    SanitizeResult,
-)
-from .semantic_style import (
-    SemanticStyleAnalysis,
-    SemanticStyleAnalyzer,
-    TopicCluster,
-    analyze_semantic_style,
-)
+from importlib import import_module
 
 __all__ = [
     "extract_system_prompts",
@@ -46,10 +26,25 @@ __all__ = [
 ]
 
 
-def __getattr__(name: str):
-    """Resolve the legacy prompt builder only when explicitly requested."""
-    if name == "build_external_prompt":
-        from .enrichment_prompts import build_external_prompt
+_EXPORT_MODULES = {
+    "chunk_content": "chunk",
+    "classify_content": "classify",
+    "extract_system_prompts": "extract",
+    **dict.fromkeys(
+        ("classify_by_path", "extract_markdown_content", "find_markdown_files", "parse_markdown"), "extract_markdown"
+    ),
+    **dict.fromkeys(("Replacement", "SanitizeConfig", "Sanitizer", "SanitizeResult"), "sanitize"),
+    **dict.fromkeys(
+        ("SemanticStyleAnalysis", "SemanticStyleAnalyzer", "TopicCluster", "analyze_semantic_style"), "semantic_style"
+    ),
+    "build_external_prompt": "enrichment_prompts",
+}
 
-        return build_external_prompt
+
+def __getattr__(name: str):
+    """Keep public exports without loading unrelated pipeline stages."""
+    if name in _EXPORT_MODULES:
+        value = getattr(import_module(f".{_EXPORT_MODULES[name]}", __name__), name)
+        globals()[name] = value
+        return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
