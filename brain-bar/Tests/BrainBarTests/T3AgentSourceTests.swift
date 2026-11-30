@@ -1,0 +1,214 @@
+import Foundation
+import XCTest
+@testable import BrainBar
+
+final class T3AgentSourceTests: XCTestCase {
+    func testBothMacsAndOnlyLiveSupportedProviders() async {
+        let server = StubServer()
+        let snapshot = await server.source().snapshot()
+
+        XCTAssertEqual(snapshot.source, .t3)
+        XCTAssertEqual(snapshot.macs, [
+            MacAgents(id: "local", name: "MacBook Pro", isThisMac: true,
+                      running: [.claude: 1, .codex: 2, .cursor: 1, .gemini: 0]),
+            MacAgents(id: "m1", name: "M1", isThisMac: false,
+                      running: [.claude: 0, .codex: 0, .cursor: 0, .gemini: 1]),
+        ])
+    }
+
+    func testSlowPeerKeepsItsPositionWithUnknownCounts() async {
+        let server = StubServer(slowPeer: true)
+        let source = server.source(budget: .milliseconds(500))
+        let start = ContinuousClock.now
+        let snapshot = await source.snapshot()
+
+        XCTAssertLessThan(start.duration(to: .now), .seconds(2))
+        XCTAssertEqual(snapshot.source, .t3)
+        XCTAssertEqual(snapshot.macs.map(\.id), ["local", "m1", "other"])
+        XCTAssertEqual(snapshot.macs.first(where: { $0.id == "local" })?.running?[.codex], 2)
+        XCTAssertNil(snapshot.macs.first(where: { $0.id == "m1" })?.running)
+        XCTAssertEqual(snapshot.macs.first(where: { $0.id == "other" })?.running?[.gemini], 1)
+    }
+
+    func testUnauthorizedReissuesOnceAndReusesTheNewSession() async {
+        let server = StubServer(rejectOriginal: true)
+        let source = server.source()
+        let first = await source.snapshot()
+        let second = await source.snapshot()
+        let issues = await server.issues
+        let initializations = await server.initializations
+
+        XCTAssertEqual(first.source, .t3)
+        XCTAssertEqual(second.macs, first.macs)
+        XCTAssertEqual(issues, [false, true])
+        XCTAssertEqual(initializations, 2)
+    }
+
+    func testSecond401FallsBackWithoutIssuingAgain() async {
+        let server = StubServer(rejectOriginal: true, rejectReplacement: true)
+        let snapshot = await server.source().snapshot()
+        let issues = await server.issues
+
+        guard case .processesOnly = snapshot.source else { return XCTFail("Expected process fallback") }
+        XCTAssertEqual(snapshot.macs.map(\.running), [nil])
+        XCTAssertEqual(issues, [false, true])
+    }
+
+    func testMissingT3RuntimeFallsBackBeforeIssuingOrConnecting() async {
+        let source = LiveT3AgentSource(port: { nil }, credential: { _ in
+            XCTFail("Unexpected credential lookup")
+            throw URLError(.cancelled)
+        }, send: { _ in
+            XCTFail("Unexpected connection")
+            throw URLError(.cancelled)
+        })
+
+        let snapshot = await source.snapshot()
+        guard case .processesOnly = snapshot.source else { return XCTFail("Expected process fallback") }
+        XCTAssertTrue(snapshot.macs.isEmpty)
+    }
+
+    func testStoredCredentialRequiresOwnerOnlyPermissions() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("t3-session")
+        try Data("fixture-token".utf8).write(to: file)
+        let credential = T3AgentCredential(t3Home: directory, file: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+        do {
+            _ = try await credential.token(reissue: false)
+            XCTFail("A world-readable credential must be refused")
+        } catch {
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        }
+        let token = try await credential.token(reissue: false)
+        XCTAssertEqual(token, "fixture-token")
+    }
+
+    @MainActor
+    func testPipelineUsesT3ZeroAndPreservesProcessFallback() {
+        let monitor = AgentActivityMonitor(snapshotProvider: { "2918 1 2.1.114 claude --resume x\n" },
+                                           executablePathResolver: { _ in nil })
+        let activity = monitor.sample()
+        let local = MacAgents(id: "local", name: "MacBook Pro", isThisMac: true,
+                              running: [.claude: 0, .codex: 2, .cursor: 0, .gemini: 0])
+        let peer = MacAgents(id: "m1", name: "M1", isThisMac: false, running: nil)
+        let t3 = T3AgentSnapshot(macs: [local, peer], source: .t3, takenAt: Date())
+        var inputs = BrainBarDesignFixture.inputs(.calm)
+        inputs.t3Agents = t3
+        inputs.agents = NDStore.agents(activity, nil, t3: t3)
+
+        let state = NDPipelineState.make(inputs)
+        XCTAssertEqual(state.agentsRunning, local.running)
+        XCTAssertEqual(state.macs, [local, peer])
+        XCTAssertEqual(state.agentsSource, .t3)
+
+        let fallback = T3AgentSnapshot(macs: [], source: .processesOnly(reason: "T3 unavailable"), takenAt: Date())
+        inputs.t3Agents = fallback
+        inputs.agents = NDStore.agents(activity, nil, t3: fallback)
+        XCTAssertEqual(NDPipelineState.make(inputs).agentsRunning[.claude], 1)
+    }
+
+    private actor StubServer {
+        let slowPeer: Bool
+        let rejectOriginal: Bool
+        let rejectReplacement: Bool
+        private(set) var issues: [Bool] = []
+        private(set) var initializations = 0
+
+        init(slowPeer: Bool = false, rejectOriginal: Bool = false, rejectReplacement: Bool = false) {
+            self.slowPeer = slowPeer
+            self.rejectOriginal = rejectOriginal
+            self.rejectReplacement = rejectReplacement
+        }
+
+        nonisolated func source(budget: Duration = .seconds(2)) -> LiveT3AgentSource {
+            LiveT3AgentSource(port: { 3773 }, credential: { await self.credential($0) },
+                              send: { try await self.send($0) }, budget: budget)
+        }
+
+        private func credential(_ reissue: Bool) -> String {
+            issues.append(reissue)
+            return reissue ? "new" : "old"
+        }
+
+        private func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(url.host, "127.0.0.1")
+            if url.path == "/.well-known/t3/environment" {
+                XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+                return try reply(["environmentId": "local", "label": "MacBook Pro"], url: url)
+            }
+            XCTAssertEqual(url.path, "/mcp")
+            XCTAssertEqual(request.httpMethod, "POST")
+            let bodyData = try XCTUnwrap(request.httpBody)
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+            if body["method"] as? String == "initialize" {
+                initializations += 1
+                return try reply(["id": 0, "result": ["protocolVersion": "2025-06-18"]], url: url,
+                                 headers: ["mcp-session-id": "session"])
+            }
+            XCTAssertEqual(request.value(forHTTPHeaderField: "mcp-session-id"), "session")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "mcp-protocol-version"), "2025-06-18")
+            if body["method"] as? String == "notifications/initialized" {
+                XCTAssertNil(body["id"])
+                return try reply([:], url: url, status: 202)
+            }
+            let authorization = request.value(forHTTPHeaderField: "Authorization")
+            if (rejectOriginal && authorization == "Bearer old")
+                || (rejectReplacement && authorization == "Bearer new") {
+                return try reply([:], url: url, status: 401)
+            }
+            XCTAssertEqual(body["method"] as? String, "tools/call")
+            let params = try XCTUnwrap(body["params"] as? [String: Any])
+            let id = try XCTUnwrap(body["id"] as? String)
+            let output: [String: Any]
+            if params["name"] as? String == "t3_environment_links" {
+                var links = [["environmentId": "m1", "label": "M1"]]
+                if slowPeer { links.append(["environmentId": "other", "label": "Other Mac"]) }
+                output = ["environmentId": "local", "links": links]
+            } else {
+                XCTAssertEqual(params["name"] as? String, "t3_thread_list")
+                let args = try XCTUnwrap(params["arguments"] as? [String: Any])
+                XCTAssertEqual(args["allProjects"] as? Bool, true)
+                XCTAssertEqual(args["includeSubagents"] as? Bool, true)
+                XCTAssertEqual(Set(args["statuses"] as? [String] ?? []), ["running", "starting", "preparing", "queued", "waiting"])
+                let threads: [[String: String]]
+                let next: Any
+                if let peer = args["environmentId"] as? String {
+                    if peer == "m1", slowPeer { try await Task.sleep(for: .seconds(10)) }
+                    threads = [thread("a", "antigravity", "queued"), thread("b", "kiro", "running")]
+                    next = NSNull()
+                } else if args["cursor"] == nil {
+                    threads = [thread("a", "claudeAgent", "waiting"), thread("b", "codex-worker", "running"),
+                               thread("c", "cursor", "starting"), thread("d", "grok", "running")]
+                    next = 4
+                } else {
+                    XCTAssertEqual(args["cursor"] as? Int, 4)
+                    threads = [thread("b", "codex-worker", "running"), thread("e", "codex", "preparing"),
+                               thread("f", "cursor", "completed")]
+                    next = NSNull()
+                }
+                output = ["threads": threads, "nextCursor": next]
+            }
+            return try reply(["id": id, "result": ["structuredContent": output]], url: url, sse: true)
+        }
+
+        private func thread(_ id: String, _ provider: String, _ status: String) -> [String: String] {
+            ["threadId": id, "providerInstanceId": provider, "status": status]
+        }
+
+        private func reply(_ result: [String: Any], url: URL, status: Int = 200,
+                           headers: [String: String] = [:], sse: Bool = false) throws -> (Data, HTTPURLResponse) {
+            let json = try JSONSerialization.data(withJSONObject: result)
+            var fields = headers
+            fields["Content-Type"] = sse ? "text/event-stream" : "application/json"
+            let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: fields))
+            if !sse { return (json, response) }
+            let text = "data: {\"method\":\"notifications/tools/list_changed\"}\r\n\r\ndata: "
+                + String(decoding: json, as: UTF8.self) + "\r\n\r\n"
+            return (Data(text.utf8), response)
+        }
+    }
+}

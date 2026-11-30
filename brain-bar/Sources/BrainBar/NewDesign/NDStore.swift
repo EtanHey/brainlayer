@@ -322,7 +322,9 @@ import SwiftUI
         if let model, case let .readable(file)? = model.watcherHealth {
             i.watcherHeartbeatAgeS = now.timeIntervalSince(file.updatedAt)
         }
-        i.agents = agents(collector?.agentActivity, model?.dashboardObservabilityResult)
+        let t3 = collector?.t3AgentSnapshot
+        i.agents = agents(collector?.agentActivity, model?.dashboardObservabilityResult, t3: t3)
+        i.t3Agents = t3
         if let model {
             i.jobs = jobs(model)
             i.backupProgress = model.backupProgress
@@ -348,7 +350,10 @@ import SwiftUI
 
     /// Live sessions from the agent monitor; memories in 24 h per family from the observability emitters (every chunk the
     /// producer attributes to the family by source, sender or source file; the only per-agent count).
-    static func agents(_ activity: AgentActivitySnapshot?, _ observability: ObservabilityReadResult?) -> NDAgents {
+    static func agents(
+        _ activity: AgentActivitySnapshot?, _ observability: ObservabilityReadResult?, t3: T3AgentSnapshot? = nil
+    ) -> NDAgents {
+        let localT3Counts = t3?.macs.first(where: \.isThisMac)?.running
         var counts: [AgentFamily: Int]? = nil
         if case let .readable(document)? = observability, document.emitters.state == "measured", let rows = document.emitters.byEmitter {
             var c: [AgentFamily: Int] = [:]
@@ -362,7 +367,7 @@ import SwiftUI
             NDAgents.Agent(family: family,
                            sessions: measured ? activity?.presences.first { $0.family == family }?.count ?? 0 : nil,
                            saves: counts?[family],
-                           running: activity?.running.count(runningHarness(family)))
+                           running: localT3Counts?[family] ?? activity?.running.count(runningHarness(family)))
         })
     }
 

@@ -31,6 +31,7 @@ enum BrainBarAppSupport {
         dbPath: String,
         daemonMonitor: DaemonHealthMonitor,
         agentActivityMonitor: AgentActivityMonitor,
+        t3AgentSource: (any T3AgentSource)? = nil,
         brainBusEvents: BrainBusEventSource? = BrainBusClient(),
         watcherProcessProbe: any WatcherProcessProbing = LaunchctlWatcherProcessProbe(),
         databaseOpenConfiguration: BrainDatabase.OpenConfiguration = BrainDatabase.OpenConfiguration()
@@ -40,6 +41,7 @@ enum BrainBarAppSupport {
             daemonMonitor: daemonMonitor,
             watcherProcessProbe: watcherProcessProbe,
             agentActivityMonitor: agentActivityMonitor,
+            t3AgentSource: t3AgentSource,
             brainBusEvents: brainBusEvents,
             databaseOpenConfiguration: databaseOpenConfiguration
         )
@@ -58,6 +60,7 @@ enum BrainBarAppSupport {
             dbPath: dbPath,
             daemonMonitor: daemonMonitor,
             agentActivityMonitor: agentActivityMonitor,
+            t3AgentSource: LiveT3AgentSource(),
             brainBusEvents: brainBusEvents,
             databaseOpenConfiguration: BrainDatabase.OpenConfiguration(readOnly: true)
         )

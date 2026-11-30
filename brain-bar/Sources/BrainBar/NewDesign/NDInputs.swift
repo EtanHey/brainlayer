@@ -23,6 +23,7 @@ struct NDInputs: Sendable {
     var heroWaves: [NDRange: NDWave] = [:]
     /// Live sessions per agent and memories attributed to it in the last 24 h (field `saves`); nil members are unknown.
     var agents: NDAgents = .unknown
+    var t3Agents: T3AgentSnapshot? = nil
     /// The background jobs as launchd and their logs report them; nil when not sampled yet.
     var jobs: [NDJobInput]? = nil
     /// A week of backup attempts from the backup logs (L2).

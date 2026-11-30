@@ -198,6 +198,7 @@ final class StatsCollector: ObservableObject {
     /// Last brain-bus frame from the daemon over its socket; drives "Last seen".
     @Published private(set) var lastDaemonAnswerAt: Date?
     @Published private(set) var agentActivity: AgentActivitySnapshot
+    private(set) var t3AgentSnapshot: T3AgentSnapshot?
     @Published private(set) var state: PipelineState
     @Published private(set) var isRefreshing = false
     @Published private(set) var isManualRefreshInProgress = false
@@ -254,6 +255,8 @@ final class StatsCollector: ObservableObject {
     private let signalCoverageRefreshInterval: TimeInterval
     private let windowedBucketsProvider: WindowedBucketsProvider
     private let agentActivityMonitor: AgentActivityMonitor
+    private let t3AgentSource: (any T3AgentSource)?
+    private var lastT3AgentSampleAt: ContinuousClock.Instant?
     private let agentActivitySampleInterval: TimeInterval
     private let statsRefreshCoalesceInterval: TimeInterval
     private let liveStatsRefreshDelay: TimeInterval
@@ -295,6 +298,7 @@ final class StatsCollector: ObservableObject {
             result: .failure("watcher process probe not configured")
         ),
         agentActivityMonitor: AgentActivityMonitor,
+        t3AgentSource: (any T3AgentSource)? = nil,
         agentActivitySampleInterval: TimeInterval = 5,
         statsRefreshCoalesceInterval: TimeInterval = 5,
         liveStatsRefreshDelay: TimeInterval = 0.2,
@@ -350,6 +354,7 @@ final class StatsCollector: ObservableObject {
             )
         }
         self.agentActivityMonitor = agentActivityMonitor
+        self.t3AgentSource = t3AgentSource
         self.agentActivitySampleInterval = agentActivitySampleInterval
         self.statsRefreshCoalesceInterval = statsRefreshCoalesceInterval
         self.liveStatsRefreshDelay = liveStatsRefreshDelay
@@ -944,16 +949,28 @@ final class StatsCollector: ObservableObject {
         lastAgentActivitySampleAt = now
         let monitor = agentActivityMonitor
         let generation = agentActivityGeneration
+        let instant = ContinuousClock.now
+        let source: (any T3AgentSource)?
+        if let t3AgentSource,
+           lastT3AgentSampleAt.map({ $0.duration(to: instant) >= .seconds(agentActivitySampleInterval) }) ?? true {
+            lastT3AgentSampleAt = instant
+            source = t3AgentSource
+        } else {
+            source = nil
+        }
         agentActivityTask = Task.detached(priority: .utility) { [weak self] in
+            async let t3 = source?.snapshot()
             let activity = monitor.sample()
-            await self?.finishAgentActivitySample(activity, generation: generation)
+            let snapshot = await t3
+            await self?.finishAgentActivitySample(activity, t3: snapshot, generation: generation)
         }
     }
 
-    private func finishAgentActivitySample(_ activity: AgentActivitySnapshot, generation: Int) {
+    private func finishAgentActivitySample(_ activity: AgentActivitySnapshot, t3: T3AgentSnapshot?, generation: Int) {
         guard generation == agentActivityGeneration else { return }
         agentActivityTask = nil
         guard !isStopped else { return }
+        if let t3 { t3AgentSnapshot = t3 }
         agentActivity = activity
     }
 

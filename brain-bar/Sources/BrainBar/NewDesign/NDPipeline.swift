@@ -122,10 +122,11 @@ struct NDPipelineState: Equatable, Sendable {
     var arrivalBreaks: Set<NDStation> = []
     /// An agent whose sessions are not read: its row in the group is the station (badge left of the name).
     var agentFaults: [AgentFamily: NDSeverity] = [:]
-    /// w307: running agents per harness, from BrainBar's own agent monitor (`AgentActivitySnapshot.running`: live sessions
-    /// only, through `NDInputs.agents[].running`). A harness missing here has unknown liveness. The count is not the verdict's, so a stale verdict
-    /// does not hide it.
+    /// This Mac's live count, from T3 when available and the process monitor otherwise.
+    /// A missing harness is unknown. Counts remain visible when the pipeline verdict is stale.
     var agentsRunning: [AgentFamily: Int] = [:]
+    var macs: [MacAgents] = []
+    var agentsSource: T3AgentSnapshot.Source?
     /// Not confirmed for one check (its pipes dashed).
     var unconfirmed: Set<NDPipe> = []
     var status: [NDStation: Status] = [:]
@@ -191,6 +192,8 @@ extension NDPipelineState {
         let c = i.capture
         var s = NDPipelineState()
         s.status = statusLines(i)
+        s.macs = i.t3Agents?.macs ?? []
+        s.agentsSource = i.t3Agents?.source
         for agent in i.agents.agents {
             if let running = agent.running { s.agentsRunning[agent.family] = max(0, running) }
         }
