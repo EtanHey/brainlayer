@@ -55,6 +55,8 @@ jobs:
               - 'brain-bar/Sources/BrainBar/BrainBarDriveAuth.swift'
               - 'brain-bar/Sources/BrainBar/Dashboard/WatcherHealthStatus.swift'
               - 'brain-bar/Sources/BrainBar/Dashboard/ObservabilityView.swift'
+              - 'brain-bar/Sources/BrainBar/Dashboard/AgentActivityMonitor.swift'
+              - 'brain-bar/Sources/BrainBar/NewDesign/NDProviderIcons.swift'
               - 'brain-bar/Tests/BrainBarTests/BrainBarMenu*.swift'
               - 'brain-bar/Tests/BrainBarTests/Fixtures/**'
               - 'brain-bar/Package.swift'
