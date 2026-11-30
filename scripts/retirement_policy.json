@@ -2472,6 +2472,16 @@
         "target": "import subprocess"
       }
     },
+    "5cacbf9fa6c222eb2343392f3af4afbd51bb093724863cc1f3fee0b044a6f0ba": {
+      "non_cloud_purpose": "Local node child that calls orchestrator scripts/drive-offload planner.mjs holds() for drive-archive's hold rules (paths on stdin, one JSON reason per path out, bounded timeout, fails closed); no network, not a model endpoint. Site: src/brainlayer/drive_archive.py <module>.drive_offload_holds subprocess.run.",
+      "site": {
+        "call_sha256": "bb3cdb6901c72ba22443841e3a72c5b67f34232b49a7ec019b78ff984bc640ff",
+        "kind": "child_process",
+        "owner": "<module>.drive_offload_holds",
+        "path": "src/brainlayer/drive_archive.py",
+        "target": "subprocess.run"
+      }
+    },
     "5ccacf801317d0248eeee6af7f82ef4b4eae917c5659248c222e0b3f38b12774": {
       "non_cloud_purpose": "Existing local Python import/resource metadata or on-disk session-harvest application; no model SDK factory. Site: src/brainlayer/import_sweep.py <module>._installed_package_root importlib.util.find_spec.",
       "site": {
@@ -5938,6 +5948,16 @@
         "owner": "<module>.run_bridge",
         "path": "src/brainlayer/mcp_stdio_bridge.py",
         "target": "socket.socket()"
+      }
+    },
+    "cde8c4a4e95f3a5b3bb880177bbb42ca8a8855172b697b13bceb1df2b6e3cbc5": {
+      "non_cloud_purpose": "Local git grep child (tracked files of each ~/Gits repo, GIT_* scrubbed, bounded timeout) for drive-archive finalize's live-reference check; no network, not a model endpoint. Site: src/brainlayer/drive_archive.py <module>.live_references subprocess.run.",
+      "site": {
+        "call_sha256": "080c750ff03fef990bd13328fc6098d536a396f4c3aedc1d22b3c24f8e14a9d2",
+        "kind": "child_process",
+        "owner": "<module>.live_references",
+        "path": "src/brainlayer/drive_archive.py",
+        "target": "subprocess.run"
       }
     },
     "ce128182c578e41cd630d63cac6ded17755ff6af4a5f473871fe39b9ebf73080": {

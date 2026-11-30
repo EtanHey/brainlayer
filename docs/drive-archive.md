@@ -32,10 +32,39 @@ Error text in the ledger and on the terminal is allowlisted: the exception type,
 URLs, `key=value` pairs, dotted tokens and the word after `Bearer`/`token`/`Authorization` are
 replaced by `[redacted]`, so credentials and upload session URLs never reach either.
 
+## What is never archived or removed
+
+Added 30 Nov 2026 after M4 archive pass 2 removed two kinds of files that were still needed. A folder
+untouched for 14 days is not the same as an unused one.
+
+- **orchestrator drive-offload's hold rules, called and never copied.** `pack` and `finalize` run
+  `holds()` from the orchestrator checkout's `scripts/drive-offload/planner.mjs` through `node`
+  (`BRAINLAYER_DRIVE_ARCHIVE_HOLDS_PLANNER` names the planner and `BRAINLAYER_DRIVE_ARCHIVE_NODE`
+  names node). Set `BRAINLAYER_DRIVE_ARCHIVE_HOLDS_PROTECT` to the protect-prefix file the offload
+  runs use; it has no built-in default. That one list holds `docs.local/huddle`, `~/.t3`, the protect
+  prefixes, credential names and directories, credential-shaped content, and symlinks.
+  - If the folder itself is held, both steps refuse.
+  - A held entry is never packed, uploaded or removed. It stays in place, and the manifest and the
+    stub list it with its reason.
+  - finalize asks again, because the rules may have changed since pack.
+  - If `node` or the planner is missing, or the run fails, both steps refuse.
+- **Live references.** Before finalize removes anything, it searches for the folder's path in
+  `~/.golems`, `~/.config`, `~/Library/LaunchAgents`, `~/.claude` and `~/.codex`, and in every
+  `~/Gits` repo's tracked files. It skips transcripts, logs, caches and files over 2 MiB.
+  - **Spellings that count:** any spelling containing the path relative to `~/Gits` (absolute,
+    `~/`, `$HOME/`, or bare `repo/docs.local/...`), and in the owning repo's own files also
+    `docs.local/...`. A symlink there that points into the folder counts too.
+  - **A named file stays in place** and is listed in the stub. It is still in the archive.
+  - **A reference to the folder itself refuses** before any change.
+  - **The scan is all or nothing:** an unreadable directory or a failed `git grep` refuses.
+  - **Processes with files open:** that is the exclusive-access check's job.
+- drive-archive's own secret-name patterns (below) still apply as an extra, stricter filter, until
+  the fleet picks one of the two tools.
+
 ## What each step guarantees
 
-- **pack** writes a deterministic `tar.zst` (sorted entries, uid/gid zeroed, symlinks kept as
-  links), a `.listing.txt` and a `.sha256` beside the folder, never in the system temp. Names
+- **pack** writes a deterministic `tar.zst` (sorted entries, uid/gid zeroed; symlinks are held
+  by drive-offload's rules, so they stay in place and are not packed), a `.listing.txt` and a `.sha256` beside the folder, never in the system temp. Names
   like `*.env`, `*key*`, `*token*`, `*secret*`, `config.local.json` and `*PAGE-ANSWERS*` are
   excluded (with their subtree) and recorded. It refuses unless free-now space is at least the
   folder size + 25 GiB, and refuses if anything changed in the last 14 days unless

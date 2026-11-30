@@ -305,6 +305,93 @@ def is_secret_like(name: str) -> bool:
     return any(fnmatch.fnmatchcase(lowered, pattern) for pattern in SECRET_NAME_PATTERNS)
 
 
+# ---------------------------------------------------------------- drive-offload hold rules (called, never copied)
+
+# orchestrator `scripts/drive-offload` owns the fleet's hold list: `docs.local/huddle`, `~/.t3`, the protect-prefix
+# file, credential names and directories, credential-shaped content, and symlinks (never offloaded). drive-archive
+# CALLS its `holds()` through node so there is one list; a held path is never packed, uploaded or removed.
+HOLDS_PLANNER_ENV = "BRAINLAYER_DRIVE_ARCHIVE_HOLDS_PLANNER"
+HOLDS_PROTECT_ENV = "BRAINLAYER_DRIVE_ARCHIVE_HOLDS_PROTECT"
+HOLDS_NODE_ENV = "BRAINLAYER_DRIVE_ARCHIVE_NODE"
+_HOLDS_JS = r"""
+import * as fs from 'node:fs';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+const [planner, protectFile] = process.argv.slice(1);
+const { holds } = await import(pathToFileURL(planner).href);
+const protect = protectFile ? fs.readFileSync(protectFile, 'utf8').split('\n').map(s => s.trim())
+  .filter(s => s && !s.startsWith('#')).map(s => resolve(s)) : [];
+const check = holds(protect);
+const out = [];
+fs.readFileSync(0).toString('utf8').split('\0').forEach((path, index) => {
+  let reason = null;
+  try {
+    const st = fs.lstatSync(path);
+    reason = st.isSymbolicLink() ? 'symlink' : check(path, st, st.isFile());
+  } catch (error) {
+    reason = error.code === 'ENOENT' ? 'absent' : 'error: ' + error.message;
+  }
+  out.push(JSON.stringify([index, reason]));
+});
+process.stdout.write(out.join('\n') + '\n');
+"""
+
+
+def _holds_config(home: Path) -> tuple[str, Path, Path | None]:
+    node = os.environ.get(HOLDS_NODE_ENV) or shutil.which("node")
+    if not node:
+        raise DriveArchiveRefused(
+            "node not found, so drive-offload's hold rules cannot run; nothing archived or removed"
+        )
+    planner = Path(os.environ.get(HOLDS_PLANNER_ENV) or home / "Gits/orchestrator/scripts/drive-offload/planner.mjs")
+    if not planner.is_file():
+        raise DriveArchiveRefused(f"drive-offload's hold rules are not at {planner} (set {HOLDS_PLANNER_ENV})")
+    protect_env = os.environ.get(HOLDS_PROTECT_ENV)  # the offload protect-prefix file; no built-in default
+    if not protect_env:
+        return node, planner, None
+    protect = Path(protect_env)
+    if not protect.is_file():
+        raise DriveArchiveRefused(f"{HOLDS_PROTECT_ENV} names {protect}, which is not a file")
+    return node, planner, protect
+
+
+def drive_offload_holds(paths: list[Path], home: Path) -> dict[Path, str]:
+    """``{path: reason}`` for each path orchestrator drive-offload's ``holds()`` holds (one node call for all).
+
+    A path that is gone answers ``absent`` and is not held; any other error holds it (fail closed). node or the
+    planner missing, a failed run, or an answer that does not cover every path refuses.
+    """
+    if not paths:
+        return {}
+    node, planner, protect = _holds_config(home)
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", _HOLDS_JS, str(planner), str(protect or "")],
+        input=b"\0".join(os.fsencode(path) for path in paths),
+        capture_output=True,
+        timeout=3600,
+    )
+    if proc.returncode != 0:
+        detail = _safe_error(RuntimeError(proc.stderr.decode("utf-8", "replace")[-300:]))
+        raise DriveArchiveRefused(f"drive-offload's hold rules failed (exit {proc.returncode}): {detail}")
+    answers = [json.loads(line) for line in proc.stdout.decode("utf-8").splitlines() if line.strip()]
+    if sorted(index for index, _ in answers) != list(range(len(paths))):
+        raise DriveArchiveRefused(f"drive-offload's hold rules answered {len(answers)} of {len(paths)} paths")
+    return {paths[index]: reason for index, reason in answers if reason and reason != "absent"}
+
+
+def _held_entries(directory: Path, rels: list[str], home: Path) -> dict[str, str]:
+    """``{rel: reason}`` for entries drive-offload holds; refuses when it holds the folder itself (``huddle``)."""
+    held = drive_offload_holds([directory, *(directory / rel for rel in rels)], home)
+    if directory in held:
+        raise DriveArchiveRefused(f"{directory} is held by drive-offload's rules ({held[directory]}); nothing done")
+    return {str(path.relative_to(directory)): reason for path, reason in held.items()}
+
+
+def _under_any(rel: str, rels: Mapping[str, Any]) -> bool:
+    parts = rel.split("/")
+    return any("/".join(parts[: i + 1]) in rels for i in range(len(parts)))
+
+
 @dataclass
 class TreeScan:
     entries: list[tuple[str, os.stat_result]]  # (relative posix path, lstat) in archive order
@@ -449,9 +536,11 @@ def pack(
     state_dir: Path | None = None,
     disk_free_now: Callable[[Path], int] | None = None,
     zstd_binary: str | None = None,
+    home: Path | None = None,
 ) -> dict[str, Any]:
     directory = Path(directory).expanduser().absolute()
     state_dir = state_dir or default_state_dir()
+    home = home or Path.home()
     archive = Path(out).expanduser().absolute() if out else directory.with_name(directory.name + ".tar.zst")
     base = {"step": "pack", "local_path": str(directory), "archive": str(archive)}
     paths = ArchivePaths(archive)
@@ -481,7 +570,15 @@ def pack(
         binary = zstd_binary or _resolve_zstd()
         root_st = directory.lstat()
         scan = scan_tree(directory)
-        entries = _write_tar_zst(directory, scan, paths, binary, created)
+        held = _held_entries(directory, [rel for rel, _ in scan.entries], home)  # never packed, never removed
+        packed = TreeScan(
+            [(rel, st) for rel, st in scan.entries if not _under_any(rel, held)],
+            scan.excluded,
+            scan.skipped_special,
+            scan.total_bytes,
+            scan.newest_mtime,
+        )
+        entries = _write_tar_zst(directory, packed, paths, binary, created)
         hashes = local_hashes(archive, state_dir)
         _create_text_exclusive(paths.sha256, f"{hashes['sha256']}  {archive.name}\n", created)
         manifest = {
@@ -493,6 +590,7 @@ def pack(
             "entries": entries,
             "excluded": scan.excluded,
             "skipped_special": scan.skipped_special,
+            "held": held,
         }
         manifest_path = _manifest_path(state_dir, archive, hashes["sha256"])
         _atomic_write_json(manifest_path, manifest)
@@ -509,6 +607,7 @@ def pack(
                 "entries": len(scan.entries),
                 "excluded": scan.excluded,
                 "skipped_special": scan.skipped_special,
+                "held": held,
                 "tree_fingerprint": scan.fingerprint(),
                 "manifest": str(manifest_path),
                 "manifest_sha256": manifest_sha256,
@@ -1023,6 +1122,8 @@ def _stub_text(
     verified: Mapping[str, Any],
     excluded: list[str],
     skipped: list[str] = (),  # type: ignore[assignment]
+    referenced: Mapping[str, list[str]] | None = None,
+    held: Mapping[str, str] | None = None,
     remaining: list[str] = (),  # type: ignore[assignment]
     listing_name: str = STUB_LISTING_NAME,
     note: str | None = None,
@@ -1079,6 +1180,20 @@ def _stub_text(
             "## Kept in place (sockets, FIFOs and devices pack skipped)",
             "",
             *[f"- `{rel}`" for rel in skipped],
+            "",
+        ]
+    if held:
+        lines += [
+            "## Kept in place (held by orchestrator drive-offload's rules; never uploaded)",
+            "",
+            *[f"- `{rel}` ({reason})" for rel, reason in held.items()],
+            "",
+        ]
+    if referenced:
+        lines += [
+            "## Kept in place (named by a live reference; archived too)",
+            "",
+            *[f"- `{rel}`, named by {', '.join(f'`{s}`' for s in sources)}" for rel, sources in referenced.items()],
             "",
         ]
     if remaining:
@@ -1401,6 +1516,156 @@ def _verify_and_unlink(q_fd: int, qname: str, row: Mapping[str, Any], parent_fd:
         os.close(fd)
 
 
+REFERENCE_SIZE_CAP = 2 * 1024 * 1024  # config files are small; bigger files are data, logs and caches
+# Where something live can name a path: per-user config and agent settings, launchd jobs (and every repo's
+# tracked files, below). Transcripts, logs and caches mention paths without depending on them, so they are skipped.
+_REFERENCE_ROOTS = (".golems", ".config", "Library/LaunchAgents", ".claude", ".codex")
+_REFERENCE_SKIP = (
+    ".claude/projects",
+    ".claude/file-history",
+    ".claude/shell-snapshots",
+    ".claude/logs",
+    ".claude/paste-cache",
+    ".claude/todos",
+    ".codex/sessions",
+    ".codex/archived_sessions",
+    ".codex/log",
+)
+_REFERENCE_DELIMS = rb"\"'`\s,;()\[\]{}<>|"
+
+
+def _reference_pattern(forms: list[str]) -> re.Pattern[bytes]:
+    """Any of ``forms``, not preceded by a file-name character, followed by an optional sub-path.
+
+    The form for a folder under ~/Gits is its path relative to ~/Gits (``orchestrator/docs.local/huddle``), so the
+    absolute, ``~/`` and ``$HOME/`` spellings all contain it, and so does the relative spelling a skill used.
+    The lookbehind stops ``xorchestrator/...`` matching; the lookahead stops ``huddle-2`` matching ``huddle``.
+    """
+    alternatives = b"|".join(re.escape(form.encode()) for form in forms)
+    return re.compile(
+        rb"(?<![A-Za-z0-9._-])(?:"
+        + alternatives
+        + rb")(?=$|[/"
+        + _REFERENCE_DELIMS
+        + rb"])((?:/[^"
+        + _REFERENCE_DELIMS
+        + rb"]*)?)"
+    )
+
+
+def _referenced_rel(suffix: bytes) -> str | None:
+    """``/sub/path`` after the folder -> ``sub/path``; ``""`` is the folder itself; None escapes the folder."""
+    rel = (
+        os.path.normpath(suffix.decode("utf-8", "surrogateescape").strip("/").rstrip(".:"))
+        if suffix.strip(b"/")
+        else ""
+    )
+    if rel in ("", "."):
+        return ""
+    return None if rel == ".." or rel.startswith("../") else rel
+
+
+def live_references(directory: Path, home: Path) -> dict[str, list[str]]:
+    """Paths inside ``directory`` that something live names, mapped to who names them (``""`` = the folder).
+
+    "Untouched for 14 days" is not "unused": a real archive removed a requirements file that
+    ``~/.golems/ratchet/installed-skills.json`` named, and every guarded receipt on the machine then refused.
+    Searched: files up to REFERENCE_SIZE_CAP under ~/.golems, ~/.config, ~/Library/LaunchAgents, ~/.claude
+    and ~/.codex (transcripts, logs and caches skipped), symlinks there that point into the folder, and every
+    ~/Gits repo's tracked files. A path counts in any spelling that contains its path relative to ~/Gits
+    (absolute, ``~/``, ``$HOME/`` or bare ``repo/docs.local/...``), and in the owning repo's own tracked files
+    also as ``docs.local/...``. A directory that cannot be read, or a ``git grep`` that fails, refuses: the
+    scan is all or nothing. Processes holding files open are the exclusive-access check's job.
+    """
+    forms, owning_repo, own_forms = _reference_forms(directory, home)
+    pattern = _reference_pattern(forms)
+    own_pattern = _reference_pattern([*forms, *own_forms])
+    folder = str(directory)
+    found: dict[str, set[str]] = {}
+
+    def scan(data: bytes, source: str, with_pattern: re.Pattern[bytes] = pattern) -> None:
+        for match in with_pattern.finditer(data):
+            rel = _referenced_rel(match.group(1))
+            if rel is not None:
+                found.setdefault(rel, set()).add(source)
+
+    def unreadable(exc: OSError) -> None:
+        raise DriveArchiveRefused(f"live-reference scan could not read {exc.filename}: {exc.strerror}")
+
+    skip = {str(home / rel) for rel in _REFERENCE_SKIP}
+    for root in (home / rel for rel in _REFERENCE_ROOTS):
+        if not root.is_dir():
+            continue
+        for current, dirs, files in os.walk(root, onerror=unreadable):
+            dirs[:] = [name for name in dirs if os.path.join(current, name) not in skip]
+            for name in [*dirs, *files]:
+                path = os.path.join(current, name)
+                try:
+                    st = os.lstat(path)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    target = os.path.normpath(os.path.join(current, os.readlink(path)))
+                    if target == folder or target.startswith(folder + "/"):
+                        found.setdefault(target[len(folder) + 1 :], set()).add(f"{path} (symlink)")
+                elif stat.S_ISREG(st.st_mode) and st.st_size <= REFERENCE_SIZE_CAP:
+                    try:
+                        with open(path, "rb") as handle:
+                            data = handle.read()
+                    except FileNotFoundError:
+                        continue
+                    except OSError as exc:
+                        unreadable(exc)
+                    scan(data, path)
+
+    git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    gits = home / "Gits"
+    for repo in sorted(p.parent for p in gits.glob("*/.git") if p.is_dir()) if gits.is_dir() else []:
+        own = repo == owning_repo
+        needles = [arg for form in (forms + own_forms if own else forms) for arg in ("-e", form)]
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "grep", "-I", "-l", "-z", "-F", *needles],
+            capture_output=True,
+            env=git_env,
+            timeout=300,
+        )
+        if proc.returncode not in (0, 1):
+            raise DriveArchiveRefused(f"live-reference scan: git grep failed in {repo} (exit {proc.returncode})")
+        for rel_file in filter(None, proc.stdout.split(b"\0")):
+            path = repo / rel_file.decode("utf-8", "surrogateescape")
+            try:
+                with open(path, "rb") as handle:
+                    data = handle.read(REFERENCE_SIZE_CAP + 1)
+            except OSError as exc:
+                unreadable(exc)
+            scan(data, f"{repo.name}:{rel_file.decode('utf-8', 'replace')}", own_pattern if own else pattern)
+    return {rel: sorted(sources) for rel, sources in found.items()}
+
+
+def _reference_forms(directory: Path, home: Path) -> tuple[list[str], Path | None, list[str]]:
+    """(forms for every source, the owning repo, extra forms for that repo's own tracked files)."""
+    try:
+        under_gits = directory.relative_to(home / "Gits")
+    except ValueError:
+        return [str(directory)], None, []
+    repo = home / "Gits" / under_gits.parts[0]
+    return [str(under_gits)], repo, [str(directory.relative_to(repo))]  # + the bare ``docs.local/<folder>``
+
+
+def _referenced_entries(entries: list[Mapping[str, Any]], references: Mapping[str, list[str]]) -> dict[str, list[str]]:
+    """Manifest files and links that a reference names, directly or through a directory above them."""
+    kept: dict[str, list[str]] = {}
+    for ref, sources in references.items():
+        if not ref:
+            continue
+        for row in entries:
+            rel = row["rel"]
+            if row.get("kind") != "d" and (rel == ref or rel.startswith(ref + "/") or ref.startswith(rel + "/")):
+                kept.setdefault(rel, [])
+                kept[rel] = sorted({*kept[rel], *sources})
+    return kept
+
+
 class _DirChain:
     """Descriptors for the directories of ONE path at a time, so cleanup needs about its depth in descriptors.
 
@@ -1466,7 +1731,11 @@ class _Cleanup:
 
 
 def _clean_entries(
-    root_fd: int, entries: list[Mapping[str, Any]], q_fd: int, recheck: Callable[[], str | None]
+    root_fd: int,
+    entries: list[Mapping[str, Any]],
+    q_fd: int,
+    recheck: Callable[[], str | None],
+    keep: frozenset[str] = frozenset(),
 ) -> _Cleanup:
     """Remove ONLY manifest entries that still match, relative to the pinned root fd, never following links.
 
@@ -1496,10 +1765,15 @@ def _clean_entries(
         for qname in sorted(os.listdir(q_fd)):  # an earlier attempt's quarantine: resume it
             idx = _quarantine_index(qname)
             if idx is not None and idx < len(entries) and entries[idx].get("kind") != "d":
+                if entries[idx]["rel"] in keep:  # named by a live reference since: put it back, never delete it
+                    parent_fd, name = parent_of(entries[idx])
+                    if not _restore(q_fd, qname, parent_fd, name):
+                        changed.append(entries[idx]["rel"])
+                    continue
                 moved.append((idx, qname))
         resumed = {idx for idx, _ in moved}
         for idx, row in enumerate(entries):
-            if row.get("kind") == "d" or idx in resumed:
+            if row.get("kind") == "d" or idx in resumed or row["rel"] in keep:
                 continue
             parent_fd, name = parent_of(row)
             if parent_fd is None:
@@ -1705,6 +1979,13 @@ def finalize(
         if verified.get("sha256") != packed.get("sha256"):
             raise DriveArchiveRefused(f"{archive} changed during verification (sha256 differs from pack)")
         _assert_same_root(directory, home, root_fd)  # the live request may be slow: check again after it
+        references = live_references(directory, home)  # before any change: a reference to the folder refuses
+        if "" in references:
+            named_by = ", ".join(references[""][:3])
+            raise DriveArchiveRefused(f"{directory} itself is named by {named_by}; nothing removed")
+        referenced = _referenced_entries(entries, references)
+        held_at_pack = dict(manifest.get("held") or {})  # never packed: still in the folder, never touched
+        held = {**held_at_pack, **_held_entries(directory, [row["rel"] for row in entries], home)}  # rules today
         listing_bytes = _read_regular_nofollow(paths.listing)
         if intent is None:
             token = secrets.token_hex(8)
@@ -1734,6 +2015,8 @@ def finalize(
             "verified": verified,
             "excluded": excluded,
             "skipped": skipped,
+            "referenced": referenced,
+            "held": held,
             "listing_name": listing.name,
         }
         stub, _ = _publish_owned(
@@ -1749,14 +2032,16 @@ def finalize(
         if cleanup.note is None:
             q_fd = _open_quarantine(root_fd, intent["quarantine"])
             _atomic_write_json(intent_path, intent)
-            cleanup = _clean_entries(root_fd, entries, q_fd, lambda: _exclusive_access(directory))
+            cleanup = _clean_entries(
+                root_fd, entries, q_fd, lambda: _exclusive_access(directory), keep=frozenset({*referenced, *held})
+            )
             os.close(q_fd)
             q_fd = None
             try:
                 os.rmdir(intent["quarantine"]["name"], dir_fd=root_fd)
             except OSError:
                 pass  # not empty: whatever it still holds is listed under Still here
-        expected = [*excluded, *skipped]
+        expected = [*excluded, *skipped, *referenced, *held]
 
         def still_present(owned: list[_Owned]) -> list[str]:
             remaining = [
@@ -1812,7 +2097,9 @@ def finalize(
             "uploaded_at": verified.get("uploaded_at"),
             "verified_at": verified.get("verified_at"),
             "removed_at": _now(),
-            "kept_in_place": [*excluded, *skipped],
+            "kept_in_place": [*excluded, *skipped, *referenced, *held],
+            "kept_referenced": referenced,
+            "kept_held": held,
             "stub": str(directory / stub.name),
             "listing_stub": str(directory / listing.name),
         },

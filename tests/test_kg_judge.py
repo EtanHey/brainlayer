@@ -366,6 +366,7 @@ def test_git_shellout_tests_scrub_inherited_git_env():
         "test_ci_ratchet_table.py",
         "test_crash_sweep_gate.py",  # Registered with _clean_git_env; validated below.
         "test_doctor.py",
+        "test_drive_archive.py",  # live-reference test: a repo with tracked files; scrubs GIT_*
         "test_git_env_containment.py",
         "test_git_learning.py",
         "test_golems_approve_release.py",  # Registered with _clean_git_env; validated below.

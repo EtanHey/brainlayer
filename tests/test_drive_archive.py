@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import pwd
 import re
+import shutil
 import subprocess
 import tarfile
 import time
@@ -127,6 +129,33 @@ class FakeDrive:
         }
 
 
+# drive-archive calls orchestrator drive-offload's holds() through node. The suite uses this stand-in planner so
+# it runs anywhere (CI has no orchestrator checkout); the real-planner tests below run orchestrator's own holds().
+FAKE_PLANNER = r"""
+export function holds(protect = []) {
+  return (path, stat, content) => {
+    if (/(^|\/)docs\.local\/protected-folder(\/|$)/.test(path)) return 'protected';
+    if (path.split('/').pop() === 'held-by-rules.txt') return 'credential';
+    return null;
+  };
+}
+"""
+PLANNER_ENV = "BRAINLAYER_DRIVE_ARCHIVE_HOLDS_PLANNER"  # spelled out: pinned to the module below
+PROTECT_ENV = "BRAINLAYER_DRIVE_ARCHIVE_HOLDS_PROTECT"
+NODE_ENV = "BRAINLAYER_DRIVE_ARCHIVE_NODE"
+REAL_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)  # the account's home, whatever the suite set HOME to
+REAL_PLANNER = REAL_HOME / "Gits/orchestrator/scripts/drive-offload/planner.mjs"
+
+
+@pytest.fixture(autouse=True)
+def _drive_offload_planner(tmp_path_factory, monkeypatch):
+    folder = tmp_path_factory.mktemp("drive-offload")
+    (folder / "planner.mjs").write_text(FAKE_PLANNER)
+    (folder / "protect.txt").write_text("")
+    monkeypatch.setenv(PLANNER_ENV, str(folder / "planner.mjs"))
+    monkeypatch.setenv(PROTECT_ENV, str(folder / "protect.txt"))
+
+
 def _age(root: Path) -> None:
     for current, dirs, files in os.walk(root, topdown=False):
         for name in dirs + files:
@@ -196,16 +225,16 @@ def test_pack_excludes_secret_like_names_and_lists_them(evidence, state):
     assert sorted(row["excluded"]) == ["api_key.txt", "prod.env", "sub/2026-11-30-PAGE-ANSWERS-x.md", "tokens"]
     listing = Path(row["listing"]).read_text().splitlines()
     assert "weave-2026-10/a.md" in listing
-    assert "weave-2026-10/sub/link -> ../a.md" in listing
+    assert not any("sub/link" in line for line in listing)  # drive-offload holds symlinks: never packed
+    assert row["held"] == {"sub/link": "symlink"}
     assert not any("env" in line or "key" in line or "token" in line or "ANSWERS" in line for line in listing)
     sha_line = archive.with_name(archive.name + ".sha256").read_text()
     assert sha_line == f"{row['sha256']}  {archive.name}\n"
-    # The archive really holds the link as a link, not the target's bytes.
+    # The held symlink is not in the archive at all (drive-offload never offloads a symlink).
     tar_path = archive.with_name("check.tar")
     subprocess.run([drive_archive._resolve_zstd(), "-q", "-d", "-o", str(tar_path), str(archive)], check=True)
     with tarfile.open(tar_path) as tar:
-        link = tar.getmember("weave-2026-10/sub/link")
-        assert link.issym() and link.linkname == "../a.md"
+        assert "weave-2026-10/sub/link" not in tar.getnames()
         assert sorted(m.name for m in tar.getmembers() if m.isfile()) == [
             "weave-2026-10/a.md",
             "weave-2026-10/sub/b.json",
@@ -489,6 +518,7 @@ def test_finalize_removes_dir_and_archive_keeps_secrets_and_writes_stub(evidence
         "prod.env",
         "sub",
         "sub/2026-11-30-PAGE-ANSWERS-x.md",
+        "sub/link",  # held by drive-offload's rules: symlinks stay local
         "tokens",
         "tokens/inner.txt",
     ]
@@ -681,7 +711,7 @@ def test_pack_records_a_sha256_manifest_of_the_archived_bytes(evidence, state):
     import hashlib
 
     assert by_rel["a.md"]["sha256"] == hashlib.sha256(b"alpha\n").hexdigest()
-    assert by_rel["sub/link"]["kind"] == "l" and by_rel["sub/link"]["linkname"] == "../a.md"
+    assert "sub/link" not in by_rel and manifest["held"] == {"sub/link": "symlink"}
     assert {"ino", "size", "mtime_ns", "ctime_ns"} <= set(by_rel["a.md"])
     assert "prod.env" not in by_rel and "prod.env" in manifest["excluded"]
 
@@ -1082,6 +1112,7 @@ def test_cr_r5_a_failed_unlink_then_a_retry_finishes_the_cleanup(evidence, state
         "prod.env",
         "sub",
         "sub/2026-11-30-PAGE-ANSWERS-x.md",
+        "sub/link",  # held by drive-offload's rules: symlinks stay local
         "tokens",
         "tokens/inner.txt",
     ]
@@ -1374,3 +1405,204 @@ def test_an_immutable_file_stays_and_the_rest_is_cleaned(home, state, zstd_avail
     assert result["status"] == "partial" and "anchor/allowed_signers" in result["still_here"]
     assert (root / "anchor" / "allowed_signers").read_text() == "locked\n"
     assert not (root / "free.txt").exists()
+
+
+# ---------------------------------------------------------------- live references (a real archive removed a file a
+# live config named: ~/.golems/ratchet/installed-skills.json -> .../requirements-v2.json; every receipt then refused)
+
+
+def _clean_git_env():
+    return {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+
+
+def test_a_file_named_by_a_live_config_is_kept_in_place(evidence, state, home):
+    row, archive, drive = _uploaded(evidence, state)
+    config = home / ".golems/ratchet/installed-skills.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(json.dumps({"requirements": str(evidence / "a.md")}))
+    result = _finalize(evidence, archive, state, drive, home)
+    assert result["status"] == "ok", result
+    assert (evidence / "a.md").read_text() == "alpha\n"  # kept: something live names it
+    assert result["kept_referenced"] == {"a.md": [str(config)]}
+    assert not (evidence / "sub/b.json").exists()  # everything nobody names is still cleaned
+    assert "named by a live reference" in (evidence / "ARCHIVED.md").read_text()
+
+
+def test_a_tilde_reference_to_a_subdirectory_keeps_its_files(evidence, state, home):
+    row, archive, drive = _uploaded(evidence, state)
+    agent = home / "Library/LaunchAgents/com.example.job.plist"
+    agent.parent.mkdir(parents=True)
+    agent.write_text("<string>~/Gits/demo-repo/docs.local/weave-2026-10/sub</string>\n")
+    result = _finalize(evidence, archive, state, drive, home)
+    assert result["status"] == "ok", result
+    assert (evidence / "sub/b.json").exists() and (evidence / "sub/link").is_symlink()
+    assert not (evidence / "a.md").exists()
+
+
+def test_a_symlink_into_the_folder_keeps_its_target(evidence, state, home):
+    row, archive, drive = _uploaded(evidence, state)
+    link = home / ".config/tool/current.json"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(evidence / "sub/b.json")
+    result = _finalize(evidence, archive, state, drive, home)
+    assert result["status"] == "ok" and (evidence / "sub/b.json").exists()
+    assert result["kept_referenced"] == {"sub/b.json": [f"{link} (symlink)"]}
+
+
+def test_a_tracked_file_in_a_repo_naming_a_path_keeps_it(evidence, state, home):
+    repo = home / "Gits/other-repo"
+    (repo / "runbooks").mkdir(parents=True)
+    (repo / "runbooks/deploy.md").write_text(f"Follow `{evidence}/sub/b.json`.\n")
+    for args in (
+        ["init", "-q"],
+        ["add", "."],
+        ["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "x"],
+    ):
+        subprocess.run(["git", "-C", str(repo), *args], check=True, env=_clean_git_env())
+    row, archive, drive = _uploaded(evidence, state)
+    result = _finalize(evidence, archive, state, drive, home)
+    assert result["status"] == "ok" and (evidence / "sub/b.json").exists()
+    assert result["kept_referenced"] == {"sub/b.json": ["other-repo:runbooks/deploy.md"]}
+
+
+def test_a_reference_to_the_folder_itself_refuses_before_any_change(evidence, state, home):
+    row, archive, drive = _uploaded(evidence, state)
+    config = home / ".config/tool/config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text(f'data_dir = "{evidence}"\n')
+    with pytest.raises(DriveArchiveRefused, match="itself is named by"):
+        _finalize(evidence, archive, state, drive, home)
+    assert (evidence / "a.md").exists() and not (evidence / "ARCHIVED.md").exists() and archive.exists()
+    assert _ledger(state)[-1]["status"] == "refused"
+
+
+def test_transcripts_and_longer_sibling_names_are_not_references(evidence, state, home):
+    row, archive, drive = _uploaded(evidence, state)
+    transcript = home / ".claude/projects/x/session.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text(json.dumps({"text": f"I read {evidence}/a.md"}) + "\n")  # a mention, not a dependency
+    sibling = home / ".config/tool/other.json"
+    sibling.parent.mkdir(parents=True)
+    sibling.write_text(json.dumps({"path": f"{evidence}-other/a.md"}))  # weave-2026-10-other is another folder
+    result = _finalize(evidence, archive, state, drive, home)
+    assert result["status"] == "ok" and result["kept_referenced"] == {}
+    assert not (evidence / "a.md").exists()
+
+
+def test_paths_written_relative_to_gits_or_to_the_owning_repo_count(evidence, state, home):
+    # A real skill named `orchestrator/docs.local/huddle/.../m1-skills-sync-PROCEDURE.r5f.md`: no ~/Gits prefix.
+    other = home / "Gits/other-repo"
+    (other / ".claude/skills/verify").mkdir(parents=True)
+    (other / ".claude/skills/verify/SKILL.md").write_text("Diff against `demo-repo/docs.local/weave-2026-10/a.md`.\n")
+    owner = home / "Gits/demo-repo"  # the folder's own repo: docs.local is ignored, its scripts are tracked
+    (owner / "scripts").mkdir(parents=True)
+    (owner / ".gitignore").write_text("docs.local/\n")
+    (owner / "scripts/run.sh").write_text("cat docs.local/weave-2026-10/sub/b.json\n")
+    for repo in (other, owner):
+        for args in (
+            ["init", "-q"],
+            ["add", "."],
+            ["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "x"],
+        ):
+            subprocess.run(["git", "-C", str(repo), *args], check=True, env=_clean_git_env())
+    row, archive, drive = _uploaded(evidence, state)
+    result = _finalize(evidence, archive, state, drive, home)
+    assert result["status"] == "ok", result
+    assert result["kept_referenced"] == {
+        "a.md": ["other-repo:.claude/skills/verify/SKILL.md"],
+        "sub/b.json": ["demo-repo:scripts/run.sh"],
+    }
+    assert (evidence / "a.md").exists() and (evidence / "sub/b.json").exists()
+
+
+# ---------------------------------------------------------------- drive-offload hold rules, called (orc 30 Nov 17:35)
+
+needs_real_planner = pytest.mark.skipif(not REAL_PLANNER.is_file(), reason="orchestrator drive-offload not checked out")
+
+
+@pytest.fixture
+def real_planner(monkeypatch, tmp_path):
+    # The real planner imports drive-filing's rollup from node's homedir(), and the suite isolates HOME: give only
+    # the node child the account's real home (Path.home() in this process is untouched).
+    wrapper = tmp_path / "node-with-real-home"
+    wrapper.write_text(f'#!/bin/sh\nHOME="{REAL_HOME}" exec "{shutil.which("node")}" "$@"\n')
+    wrapper.chmod(0o755)
+    monkeypatch.setenv(NODE_ENV, str(wrapper))
+    monkeypatch.setenv(PLANNER_ENV, str(REAL_PLANNER))
+    monkeypatch.delenv(PROTECT_ENV, raising=False)
+
+
+@needs_real_planner
+def test_real_holds_refuse_a_huddle_folder(home, state, zstd_available, real_planner):
+    root = home / "Gits/demo-repo/docs.local/huddle"  # orchestrator drive-offload: docs.local/huddle is protected
+    (root / "2026-10-26").mkdir(parents=True)
+    (root / "2026-10-26/notes.md").write_text("held\n")
+    _age(root)
+    with pytest.raises(DriveArchiveRefused, match="held by drive-offload"):
+        _pack(root, state, home=home)
+    assert not root.with_name("huddle.tar.zst").exists()
+
+
+@needs_real_planner
+def test_real_holds_keep_a_credential_named_file_out_of_the_archive_and_in_place(evidence, state, home, real_planner):
+    (evidence / ".netrc").write_text("machine example.com\n")  # not secret-like to drive-archive's own patterns
+    _age(evidence)
+    row, archive, drive = _uploaded(evidence, state)
+    assert row["held"].get(".netrc") == "credential"
+    assert not any(".netrc" in line for line in Path(row["listing"]).read_text().splitlines())
+    result = _finalize(evidence, archive, state, drive, home)
+    assert result["status"] == "ok" and (evidence / ".netrc").read_text() == "machine example.com\n"
+    assert ".netrc" in result["kept_held"]
+
+
+@needs_real_planner
+def test_real_holds_keep_a_file_with_credential_shaped_content(evidence, state, home, real_planner):
+    header = "-" * 5 + "BEGIN OPENSSH PRIVATE KEY" + "-" * 5  # built at runtime: no key-shaped literal in source
+    (evidence / "sub/notes.txt").write_text(f"{header}\nsynthetic\n")
+    _age(evidence)
+    row, archive, drive = _uploaded(evidence, state)
+    assert row["held"].get("sub/notes.txt") == "credential-content"
+    result = _finalize(evidence, archive, state, drive, home)
+    assert result["status"] == "ok" and (evidence / "sub/notes.txt").exists()
+
+
+def test_a_held_file_is_never_packed_or_removed(evidence, state, home):
+    (evidence / "sub/held-by-rules.txt").write_text("held\n")
+    _age(evidence)
+    row, archive, drive = _uploaded(evidence, state)
+    assert row["held"]["sub/held-by-rules.txt"] == "credential"
+    assert not any("held-by-rules" in line for line in Path(row["listing"]).read_text().splitlines())
+    result = _finalize(evidence, archive, state, drive, home)
+    assert result["status"] == "ok" and (evidence / "sub/held-by-rules.txt").read_text() == "held\n"
+    assert "held by orchestrator drive-offload" in (evidence / "ARCHIVED.md").read_text()
+
+
+def test_a_folder_held_after_pack_is_refused_at_finalize(home, state, zstd_available, monkeypatch, tmp_path):
+    root = home / "Gits/demo-repo/docs.local/later"
+    root.mkdir(parents=True)
+    (root / "a.md").write_text("alpha\n")
+    _age(root)
+    row, archive, drive = _uploaded(root, state)
+    stricter = tmp_path / "stricter.mjs"  # the rules changed after pack: now this folder is protected
+    stricter.write_text(
+        "export function holds() { return (path) => path.endsWith('/docs.local/later') ? 'protected' : null; }\n"
+    )
+    monkeypatch.setenv(PLANNER_ENV, str(stricter))
+    with pytest.raises(DriveArchiveRefused, match="held by drive-offload"):
+        _finalize(root, archive, state, drive, home)
+    assert (root / "a.md").exists() and not (root / "ARCHIVED.md").exists()
+
+
+def test_missing_hold_rules_refuse_before_anything_is_packed(evidence, state, monkeypatch, tmp_path):
+    monkeypatch.setenv(PLANNER_ENV, str(tmp_path / "absent/planner.mjs"))
+    with pytest.raises(DriveArchiveRefused, match="hold rules are not at"):
+        _pack(evidence, state)
+    assert not evidence.with_name("weave-2026-10.tar.zst").exists()
+
+
+def test_the_hold_rule_settings_keep_their_names():
+    assert (drive_archive.HOLDS_PLANNER_ENV, drive_archive.HOLDS_PROTECT_ENV, drive_archive.HOLDS_NODE_ENV) == (
+        PLANNER_ENV,
+        PROTECT_ENV,
+        NODE_ENV,
+    )
