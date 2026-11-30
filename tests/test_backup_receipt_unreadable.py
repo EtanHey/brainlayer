@@ -55,6 +55,11 @@ def test_production_shaped_journal_skips_and_counts_plain_lines(tmp_path):
 
 
 def test_upload_phase_resumes_through_legacy_plain_lines(local_lane, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(
+        backup.disk_space,
+        "measure_disk_space",
+        lambda *a, **kw: backup.disk_space.DiskSpace(128 * 1024**3, 128 * 1024**3, 0, "fake", "fake"),
+    )
     receipt = backup.run_backup(**local_lane, phase="snapshot")
     log_path = local_lane["log_path"]
     log_path.write_bytes(_legacy_progress(40) + log_path.read_bytes())

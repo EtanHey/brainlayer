@@ -7,19 +7,16 @@ struct T3AgentCredential: Sendable {
     let t3Home: URL
     let file: URL
 
-    func token(reissue: Bool) async throws -> String {
-        if !reissue, let existing = try read() { return existing }
-        guard let executable = ["/opt/homebrew/bin/t3", "/usr/local/bin/t3"]
+    func issue(executable: String? = nil, timeout: TimeInterval = 60) async throws {
+        guard let executable = executable ?? ["/opt/homebrew/bin/t3", "/usr/local/bin/t3"]
             .first(where: FileManager.default.isExecutableFile(atPath:)) else {
             throw Failure.unavailable
         }
-        let issued = try await Self.issue(executable: executable, base: t3Home.path)
-        try Task.checkCancellation()
+        let issued = try await Self.issue(executable: executable, base: t3Home.path, timeout: timeout)
         try save(issued)
-        return issued
     }
 
-    private func read() throws -> String? {
+    func read() throws -> String? {
         let fd = open(file.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
         if fd < 0, errno == ENOENT { return nil }
         guard fd >= 0 else { throw Failure.unavailable }
@@ -50,7 +47,7 @@ struct T3AgentCredential: Sendable {
         guard rename(temp.path, file.path) == 0 else { throw Failure.unavailable }
     }
 
-    private static func issue(executable: String, base: String) async throws -> String {
+    private static func issue(executable: String, base: String, timeout: TimeInterval) async throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = [
@@ -61,33 +58,42 @@ struct T3AgentCredential: Sendable {
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
         process.standardInput = FileHandle.nullDevice
-        // Order cancellation against launch so a timeout cannot leave the issuer running.
-        let start = OSAllocatedUnfairLock(initialState: false)
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                process.terminationHandler = { process in
-                    do {
-                        guard process.terminationStatus == 0 else { throw Failure.unavailable }
-                        let data = try output.fileHandleForReading.read(upToCount: 4096) ?? Data()
-                        continuation.resume(returning: try parse(data))
-                    } catch {
-                        continuation.resume(throwing: Failure.unavailable)
-                    }
-                }
-                do {
-                    try start.withLock { running in
-                        try Task.checkCancellation()
-                        try process.run()
-                        running = true
-                    }
-                } catch {
-                    process.terminationHandler = nil
-                    continuation.resume(throwing: Failure.unavailable)
+        return try await withCheckedThrowingContinuation { continuation in
+            let pending = OSAllocatedUnfairLock(initialState: Optional(continuation))
+            @Sendable func takeContinuation(ifRunning process: Process? = nil) -> CheckedContinuation<String, any Error>? {
+                pending.withLock { continuation in
+                    guard process?.isRunning != false else { return nil }
+                    defer { continuation = nil }
+                    return continuation
                 }
             }
-        } onCancel: {
-            start.withLock { running in
-                if running, process.isRunning { _ = kill(process.processIdentifier, SIGKILL) }
+
+            process.terminationHandler = { process in
+                let result = Result {
+                    guard process.terminationStatus == 0 else { throw Failure.unavailable }
+                    let data = try output.fileHandleForReading.read(upToCount: 4096) ?? Data()
+                    return try parse(data)
+                }
+                takeContinuation()?.resume(with: result)
+            }
+            do {
+                try process.run()
+            } catch {
+                process.terminationHandler = nil
+                takeContinuation()?.resume(throwing: Failure.unavailable)
+                return
+            }
+
+            let queue = DispatchQueue.global(qos: .utility)
+            queue.asyncAfter(deadline: .now() + timeout) {
+                guard let continuation = takeContinuation(ifRunning: process) else { return }
+                if process.isRunning {
+                    process.terminate()
+                    queue.asyncAfter(deadline: .now() + .seconds(1)) {
+                        if process.isRunning { _ = kill(process.processIdentifier, SIGKILL) }
+                    }
+                }
+                continuation.resume(throwing: Failure.timedOut)
             }
         }
     }
@@ -103,5 +109,5 @@ struct T3AgentCredential: Sendable {
         return token
     }
 
-    private enum Failure: Error { case unavailable }
+    private enum Failure: Error { case unavailable, timedOut }
 }
