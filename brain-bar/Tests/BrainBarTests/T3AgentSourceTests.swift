@@ -1,4 +1,5 @@
 import Foundation
+import os
 import XCTest
 @testable import BrainBar
 
@@ -70,6 +71,53 @@ final class T3AgentSourceTests: XCTestCase {
         let initializations = await server.initializations
         XCTAssertEqual(totalIssues, 1)
         XCTAssertEqual(initializations, 2)
+    }
+
+    func testFailedReplacementRetriesAfterBackoffAndRecovers() async throws {
+        let server = StubServer(rejectOriginal: true, issueFailures: 1)
+        let clock = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
+        let source = server.source(issuanceNow: { clock.withLock { $0 } })
+
+        _ = await source.snapshot()
+        try await waitForRetryDelay(source)
+        clock.withLock { $0 = $0.advanced(by: .seconds(30 * 60)) }
+        _ = await source.snapshot()
+        try await server.waitForIssuedCredential()
+        let recovered = await source.snapshot()
+        let issues = await server.issues
+
+        XCTAssertEqual(issues, 2)
+        XCTAssertEqual(recovered.source, .t3)
+        XCTAssertEqual(recovered.macs.first?.running?[.codex], 2)
+    }
+
+    func testRepeatedFailedReplacementsAreLimitedToOnePerBackoffWindow() async throws {
+        let server = StubServer(rejectOriginal: true, issueFailures: 3)
+        let clock = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
+        let source = server.source(issuanceNow: { clock.withLock { $0 } })
+
+        for window in 1...3 {
+            _ = await source.snapshot()
+            try await waitForRetryDelay(source)
+            clock.withLock { $0 = $0.advanced(by: .seconds(30 * 60 - 1)) }
+            for _ in 0..<8 {
+                let snapshot = await source.snapshot()
+                XCTAssertEqual(snapshot.source, .processesOnly(reason: "T3 authorization unavailable; retry delayed"))
+            }
+            let issues = await server.issues
+            XCTAssertEqual(issues, window)
+            clock.withLock { $0 = $0.advanced(by: .seconds(1)) }
+        }
+    }
+
+    private func waitForRetryDelay(_ source: LiveT3AgentSource) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        repeat {
+            let snapshot = await source.snapshot()
+            if snapshot.source == .processesOnly(reason: "T3 authorization unavailable; retry delayed") { return }
+            try await Task.sleep(for: .milliseconds(10))
+        } while ContinuousClock.now < deadline
+        XCTFail("Expected authorization fallback with a retry delay")
     }
 
     func testSlowIssuanceSurvivesSampleDeadline() async throws {
@@ -173,6 +221,7 @@ final class T3AgentSourceTests: XCTestCase {
         let rejectOriginal: Bool
         let rejectReplacement: Bool
         let issueDelay: Duration
+        let issueFailures: Int
         private var token: String?
         private var linksFail = false
         private var peerRejects = false
@@ -180,23 +229,28 @@ final class T3AgentSourceTests: XCTestCase {
         private(set) var initializations = 0
 
         init(slowPeer: Bool = false, rejectOriginal: Bool = false, rejectReplacement: Bool = false,
-             initialToken: String? = "old", issueDelay: Duration = .zero) {
+             initialToken: String? = "old", issueDelay: Duration = .zero, issueFailures: Int = 0) {
             self.slowPeer = slowPeer
             self.rejectOriginal = rejectOriginal
             self.rejectReplacement = rejectReplacement
             self.token = initialToken
             self.issueDelay = issueDelay
+            self.issueFailures = issueFailures
         }
 
-        nonisolated func source(budget: Duration = .seconds(2)) -> LiveT3AgentSource {
+        nonisolated func source(
+            budget: Duration = .seconds(2),
+            issuanceNow: @escaping @Sendable () -> ContinuousClock.Instant = { .now }
+        ) -> LiveT3AgentSource {
             LiveT3AgentSource(port: { 3773 }, loadCredential: { await self.token },
                               issueCredential: { try await self.issue() },
-                              send: { try await self.send($0) }, budget: budget)
+                              send: { try await self.send($0) }, budget: budget, issuanceNow: issuanceNow)
         }
 
         private func issue() async throws {
             issues += 1
             if issueDelay > .zero { try await Task.sleep(for: issueDelay) }
+            if issues <= issueFailures { throw URLError(.resourceUnavailable) }
             token = "new"
         }
 

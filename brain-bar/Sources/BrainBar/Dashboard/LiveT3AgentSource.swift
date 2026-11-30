@@ -9,6 +9,7 @@ actor LiveT3AgentSource: T3AgentSource {
     private let issueCredential: @Sendable () async throws -> Void
     private let send: Transport
     private let budget: Duration
+    private let issuanceNow: @Sendable () -> ContinuousClock.Instant
     private var session: Session?
     private var rejectedToken: String?
     private var replacementAttemptedFor: String?
@@ -22,13 +23,15 @@ actor LiveT3AgentSource: T3AgentSource {
         loadCredential: @escaping @Sendable () async throws -> String?,
         issueCredential: @escaping @Sendable () async throws -> Void,
         send: @escaping Transport,
-        budget: Duration = .seconds(2)
+        budget: Duration = .seconds(2),
+        issuanceNow: @escaping @Sendable () -> ContinuousClock.Instant = { .now }
     ) {
         self.port = port
         self.loadCredential = loadCredential
         self.issueCredential = issueCredential
         self.send = send
         self.budget = budget
+        self.issuanceNow = issuanceNow
     }
 
     init(credentialFile: URL? = nil) {
@@ -140,7 +143,7 @@ actor LiveT3AgentSource: T3AgentSource {
     }
 
     private func beginCredentialIssue(replacing token: String?) {
-        let now = ContinuousClock.now
+        let now = issuanceNow()
         guard !issuingCredential, nextIssueAt.map({ now >= $0 }) ?? true else { return }
         if let token {
             guard replacementAttemptedFor != token else { return }
@@ -150,12 +153,17 @@ actor LiveT3AgentSource: T3AgentSource {
         nextIssueAt = now.advanced(by: .seconds(30 * 60))
         // Let the CLI finish writing its session even when the current sample ends.
         Task.detached(priority: .utility) { [weak self, issueCredential] in
-            try? await issueCredential()
-            await self?.finishCredentialIssue()
+            do {
+                try await issueCredential()
+                await self?.finishCredentialIssue(succeeded: true)
+            } catch {
+                await self?.finishCredentialIssue(succeeded: false)
+            }
         }
     }
 
-    private func finishCredentialIssue() {
+    private func finishCredentialIssue(succeeded: Bool) {
+        if !succeeded { replacementAttemptedFor = nil }
         issuingCredential = false
     }
 
