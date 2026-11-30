@@ -1511,7 +1511,13 @@ def _clean_entries(
                 changed.append(row["rel"])
                 continue
             qname = f"{idx:08d}"
-            os.rename(name, qname, src_dir_fd=parent_fd, dst_dir_fd=q_fd)  # renameat: moves the link, never follows
+            try:
+                os.rename(name, qname, src_dir_fd=parent_fd, dst_dir_fd=q_fd)  # renameat: moves the link, never follows
+            except FileNotFoundError:
+                continue  # gone since the stat: nothing to remove
+            except PermissionError:  # EPERM/EACCES: an immutable flag or a read-only directory; it stays, reported
+                changed.append(row["rel"])
+                continue
             moved.append((idx, qname))
         os.fsync(q_fd)
 

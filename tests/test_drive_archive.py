@@ -1329,3 +1329,48 @@ def test_a_subdirectory_replaced_by_a_symlink_is_reported_and_its_target_untouch
     assert result["status"] == "partial" and "b" in result["still_here"]
     assert (outside / "g.txt").read_text() == "outside, never archived\n"
     assert not (root / "c.txt").exists()
+
+
+# ---------------------------------------------------------------- unmovable entries (found on a real folder with an immutable fixture)
+
+
+def test_an_entry_in_a_read_only_directory_stays_and_the_rest_is_cleaned(home, state, zstd_available):
+    if os.geteuid() == 0:
+        pytest.skip("root ignores directory write permission")
+    root = home / "Gits/demo-repo/docs.local/read-only-dir"
+    (root / "locked").mkdir(parents=True)
+    (root / "locked" / "kept.txt").write_text("cannot be moved\n")
+    (root / "free.txt").write_text("archived\n")
+    _age(root)
+    row, archive, drive = _uploaded(root, state)
+    os.chmod(root / "locked", 0o555)  # renaming out of it is EACCES
+    try:
+        result = _finalize(root, archive, state, drive, home)
+    finally:
+        os.chmod(root / "locked", 0o755)
+    assert result["status"] == "partial" and "locked/kept.txt" in result["still_here"]
+    assert (root / "locked" / "kept.txt").read_text() == "cannot be moved\n"
+    assert not (root / "free.txt").exists() and archive.exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "chflags"), reason="BSD file flags")
+def test_an_immutable_file_stays_and_the_rest_is_cleaned(home, state, zstd_available):
+    import stat as stat_module
+
+    root = home / "Gits/demo-repo/docs.local/immutable"
+    (root / "anchor").mkdir(parents=True)
+    (root / "anchor" / "allowed_signers").write_text("locked\n")
+    (root / "free.txt").write_text("archived\n")
+    _age(root)
+    row, archive, drive = _uploaded(root, state)
+    # The flag goes on the DIRECTORY, as on the real folder: a flagged file's own ctime would change and it
+    # would be kept as "changed" before any move; a directory is checked by inode only, so this reaches
+    # the rename out of it, which is EPERM.
+    os.chflags(root / "anchor", stat_module.UF_IMMUTABLE)
+    try:
+        result = _finalize(root, archive, state, drive, home)
+    finally:
+        os.chflags(root / "anchor", 0)
+    assert result["status"] == "partial" and "anchor/allowed_signers" in result["still_here"]
+    assert (root / "anchor" / "allowed_signers").read_text() == "locked\n"
+    assert not (root / "free.txt").exists()
