@@ -460,6 +460,16 @@ def test_bots_literal_hash_in_spaced_value(tmp_path, suffix):
     assert result.stdout == b"[REDACTED:known]"
 
 
+def test_bots_escaped_space_before_hash(tmp_path):
+    # In a shell, "correct\ #battery..." is one word: the escaped space does not start a comment.
+    source = tmp_path / "synthetic.env"
+    source.write_text("API_SECRET=correct\\ #batteryStaple7\n")
+    assert cli(tmp_path, "--index", "--source", str(source)).returncode == 0
+    result = cli(tmp_path, "--strict", data=b"correct #batteryStaple7")
+    assert result.returncode == 0
+    assert result.stdout == b"[REDACTED:known]"
+
+
 def test_bots_slash_prefixed_value(tmp_path):
     value = "/" + "AbCdEf0123456789" * 2 + "GhIjKlMnO"
     source = tmp_path / "synthetic.env"

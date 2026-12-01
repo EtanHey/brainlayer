@@ -83,6 +83,7 @@ def _toml_values(stream):
 def _without_shell_comment(raw):
     quote = None
     escaped = False
+    word_start = True  # at the value's start, or right after unescaped whitespace outside quotes
     for i, char in enumerate(raw):
         if escaped:
             escaped = False
@@ -93,8 +94,12 @@ def _without_shell_comment(raw):
         elif quote is None:
             if char in ("'", '"'):
                 quote = char
-            elif char == "#" and (i == 0 or raw[i - 1].isspace()):
+            elif char == "#" and word_start:
                 return raw[:i]
+            elif char.isspace():
+                word_start = True
+                continue
+        word_start = False
     return raw
 
 
