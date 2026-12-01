@@ -148,11 +148,16 @@ def _scan_windows(text: str) -> list[tuple[int, int]]:
     return windows
 
 
-def _provider_redactions(text: str, *, offset: int = 0) -> list[SecretRedaction]:
+def _provider_redactions(text: str, *, offset: int = 0, embedded: bool = False) -> list[SecretRedaction]:
     redactions: list[SecretRedaction] = []
     for provider_pattern in _PROVIDER_PATTERNS:
         placeholder = f"[REDACTED:{provider_pattern.provider}]"
-        for match in provider_pattern.regex.finditer(text):
+        # Metadata can join a token to word characters (for example underscores).
+        # Reuse provider shapes but conservatively ignore word boundaries there.
+        pattern = provider_pattern.regex
+        if embedded:
+            pattern = re.compile(pattern.pattern.replace(r"\b", ""), pattern.flags)
+        for match in pattern.finditer(text):
             group = "value" if provider_pattern.provider == "exa_labeled" else 0
             redactions.append(
                 SecretRedaction(
@@ -393,3 +398,75 @@ def scrub_nested(value: object) -> tuple[object, dict]:
     if quarantine:
         found["secret_scrub_quarantine_count"] = quarantine
     return scrubbed, found
+
+
+MAX_KNOWN_VALUE_LENGTH = 1024
+MAX_KNOWN_LENGTHS_PER_ANCHOR = 32
+
+
+class KnownValueIndex:
+    """Prepared anchor lookup; contains digests and metadata, never credential values."""
+
+    def __init__(self, entries: list[dict]) -> None:
+        self.by_anchor: dict[str, dict[int, set[str]]] = {}
+        for entry in entries:
+            length = entry["length"]
+            if not 16 <= length <= MAX_KNOWN_VALUE_LENGTH:
+                raise ValueError("indexed value length exceeds limit")
+            bucket = self.by_anchor.setdefault(entry["anchor"], {})
+            if length not in bucket and len(bucket) >= MAX_KNOWN_LENGTHS_PER_ANCHOR:
+                raise ValueError("indexed anchor length count exceeds limit")
+            bucket.setdefault(length, set()).add(entry["sha256"])
+        self.pattern = re.compile("|".join(re.escape(anchor) for anchor in self.by_anchor)) if entries else None
+
+
+def _known_value_spans(text: str, index: KnownValueIndex | list[dict]) -> tuple[list[tuple[int, int]], int]:
+    """Redact exact SHA256 matches, hashing only candidates at indexed anchors.
+
+    Overlapping exact matches are replaced as a union so that neither leaks a suffix.
+    The hit count counts matched spans before overlapping spans are merged.
+    """
+    import hashlib
+
+    prepared = index if isinstance(index, KnownValueIndex) else KnownValueIndex(index)
+    if prepared.pattern is None:
+        return [], 0
+    merged: list[tuple[int, int]] = []
+    hits = 0
+    pos = 0
+    while (match := prepared.pattern.search(text, pos)) is not None:
+        start = match.start()
+        for length, digests in prepared.by_anchor[match.group()].items():
+            if start + length <= len(text):
+                candidate = text[start : start + length].encode("utf-8", "surrogateescape")
+                if hashlib.sha256(candidate).hexdigest() in digests:
+                    hits += 1
+                    end = start + length
+                    if merged and start < merged[-1][1]:
+                        merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+                    else:
+                        merged.append((start, end))
+        pos = start + 1  # anchors can overlap
+    return merged, hits
+
+
+def redact_known_values(text: str, index: KnownValueIndex | list[dict]) -> tuple[str, int]:
+    """Redact the union of exact known-value matches on original text."""
+    spans, hits = _known_value_spans(text, index)
+    return _apply_redactions(text, [SecretRedaction("known", "", "[REDACTED:known]", a, b) for a, b in spans]), hits
+
+
+def redact_with_known_values(text: str, index: KnownValueIndex) -> str:
+    """Union raw-text pattern and known spans before replacing either kind."""
+    known, _ = _known_value_spans(text, index)
+    spans = [(r.start, r.end, r.placeholder) for r in scrub_secrets(text).redactions]
+    spans.extend((a, b, "[REDACTED:known]") for a, b in known)
+    merged = []
+    for start, end, placeholder in sorted(spans):
+        if merged and start < merged[-1][1]:
+            a, b, previous = merged[-1]
+            marker = "[REDACTED:known]" if "[REDACTED:known]" in (previous, placeholder) else previous
+            merged[-1] = (a, max(b, end), marker)
+        else:
+            merged.append((start, end, placeholder))
+    return _apply_redactions(text, [SecretRedaction("", "", marker, a, b) for a, b, marker in merged])

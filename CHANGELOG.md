@@ -40,6 +40,11 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.18] - 2026-12-01
+
+- Add resumable Drive archiving with verified copies, protected-file rules and live-reference checks (#1919).
+- Add `brainlayer-scrub` to filter stdin using secret patterns and a local SHA256 index (#1923).
+
 ## [1.6.17] - 2026-11-30
 
 ### BrainBar shows running agents on both Macs through T3 Code, uses Apple's native tab controls, and says why a backup is waiting
