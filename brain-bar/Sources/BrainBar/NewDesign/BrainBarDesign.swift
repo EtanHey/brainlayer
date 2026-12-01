@@ -115,13 +115,17 @@ enum NDColor {
     /// w307: a harness with running agents is drawn in its own colour, its icon and its count, in the Pipeline's agents
     /// column. Claude keeps its brand coral and Codex is blue, the owner's call; it is an indigo-leaning blue (hue ~233°)
     /// so it stays 14° clear of the focus/accent blue (~219°) and is never read as "clickable", and well clear of
-    /// Antigravity's cyan (~194°). Cursor and Antigravity have no colour of their own, so each gets a distinct tint
-    /// (orchid, cyan) clear of the fault red, the notice amber and the focus blue. Every
-    /// value holds 4.5 : 1 or more on the card in its appearance, so one colour serves the icon (3 : 1 needed) and the
-    /// number (4.5 : 1); `testHarnessColoursHoldTheirContrast` measures them.
+    /// Antigravity's cyan (~194°). w395 (the owner's call, 1 Dec): Cursor is silver, like its grey-white mark: a light
+    /// silver on dark, a graphite on light, with no hue at all (saturation ≤ 0.08). Idle icons are grey too (`t2`), so a
+    /// running Cursor differs from idle by brightness and its count alone: about 2 : 1 in luminance from `t2` in both
+    /// appearances (brighter on dark, darker on light). Antigravity has no flat colour of its own, so it gets a cyan clear
+    /// of the fault red, the notice amber and the focus blue (running, it wears its real logo colours). Every value holds
+    /// 4.5 : 1 or more on the card in its appearance, so one colour serves the icon (3 : 1 needed) and the number
+    /// (4.5 : 1); `testHarnessColoursHoldTheirContrast` and `testCursorIsSilverAndReadsBrighterThanIdleByLuminanceAlone`
+    /// measure them.
     static let harnessClaude = dynamic("harness.claude", dark: rgb(0xE8876A), light: rgb(0xB4532F))
     static let harnessCodex = dynamic("harness.codex", dark: rgb(0x7C8DFF), light: rgb(0x4352D6))
-    static let harnessCursor = dynamic("harness.cursor", dark: rgb(0xD58AE6), light: rgb(0x9A3FB0))
+    static let harnessCursor = dynamic("harness.cursor", dark: rgb(0xE3E4E8), light: rgb(0x28282B))
     static let harnessAntigravity = dynamic("harness.antigravity", dark: rgb(0x4FC3E8), light: rgb(0x0A6E8C))
 
     static func harness(_ family: AgentFamily) -> NSColor {
