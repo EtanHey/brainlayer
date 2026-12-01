@@ -7,9 +7,13 @@ import numpy as np
 
 mov, out = sys.argv[1], sys.argv[2]
 fps = float(sys.argv[3]) if len(sys.argv) > 3 else 30
-W, H = 1800, 1040
+probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
+                        "-of", "csv=p=0", mov], capture_output=True, text=True, check=True).stdout.strip().split(",")
+W, H = int(probe[0]), int(probe[1])  # the recording's own size (record-tabs.swift captures the window at 2x)
 cmd = ["ffmpeg", "-v", "error", "-i", mov, "-vf", f"fps={fps}", "-f", "rawvideo", "-pix_fmt", "gray", "-"]
 raw = subprocess.run(cmd, capture_output=True, check=True).stdout
+if len(raw) % (W * H):
+    sys.exit(f"decoded {len(raw)} bytes, not a whole number of {W}x{H} frames")
 n = len(raw) // (W * H)
 frames = np.frombuffer(raw[: n * W * H], dtype=np.uint8).reshape(n, H, W).astype(np.float32)
 

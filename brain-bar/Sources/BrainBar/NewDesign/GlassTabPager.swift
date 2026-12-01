@@ -130,6 +130,9 @@ struct GlassTabSpring: Equatable {
     private(set) var provisionalTarget: Double?
     /// Where the spring is heading.
     var springTarget: Double { provisionalTarget ?? Double(selection) }
+    /// Where the tabs draw the selection: `progress`, or under Reduce Motion during a settle its target (the pages
+    /// cross-fade; the selection does not slide). Presses are hit-tested against it.
+    var displayedPosition: Double { reduceMotion && phase == .settling ? springTarget : progress }
     var needsFrames: Bool { phase == .settling }
 
     /// How far past halfway the fingers must come back before the shown tab returns towards where the swipe started:
@@ -276,7 +279,9 @@ struct GlassTabSpring: Equatable {
     /// With a `commitDistance`: the settling pill has arrived (within it of the target), so the app gets the selection
     /// now; the rest in `setPhase` then finds it already committed.
     private func commitOnArrival() {
-        guard let commitDistance, selection != committed, abs(progress - Double(selection)) < commitDistance else { return }
+        // Not while the spring pursues a press's provisional target: that press has committed nothing yet.
+        guard let commitDistance, provisionalTarget == nil, selection != committed,
+              abs(progress - Double(selection)) < commitDistance else { return }
         committed = selection
         onSelect?(selection)
     }
@@ -942,7 +947,8 @@ struct GlassTabSegmentPress: Equatable {
     @MainActor static func begin(at x: CGFloat, geometry: GlassTabSegmentGeometry, pager: GlassTabPager,
                                  time: Double) -> GlassTabSegmentPress {
         let segment = geometry.segment(at: x)
-        let indicator = geometry.indicatorFrame(progress: pager.progress)
+        // Hit-tested where the selection is drawn (under Reduce Motion a settle draws its target at once).
+        let indicator = geometry.indicatorFrame(progress: pager.displayedPosition)
         let onSelection = x >= indicator.minX - geometry.inset && x <= indicator.maxX + geometry.inset
         var press = GlassTabSegmentPress(segment: segment, chasedTab: nil, anchorPosition: nil, anchorX: x,
                                          anchorGeometry: geometry, lastX: x, startX: x)
@@ -968,7 +974,10 @@ struct GlassTabSegmentPress: Equatable {
         if let target = chasedPosition(at: x, geometry: geometry) {
             // Only a drag (horizontal travel past `clickSlop`) takes hold: moving straight off the bar is still a press
             // that the release may undo.
-            guard travelled >= Self.clickSlop, abs(pager.progress - target) <= Self.catchUp else {
+            // Caught up with where the spring can go (the bar's ends clamp it); then the pointer's own place, past an
+            // end too, is where the drag takes hold, so the pager's rubber band and release rule take over.
+            let reachable = min(max(target, 0), Double(pager.lastIndex))
+            guard travelled >= Self.clickSlop, abs(pager.progress - reachable) <= Self.catchUp else {
                 pager.preview(position: target, at: time)
                 return
             }
@@ -1064,7 +1073,8 @@ final class GlassTabSegmentedControl: NSSegmentedControl {
         updateTrackingAreas()
     }
 
-    var onMouse: ((NSEvent) -> Void)?
+    /// The host's pointer handling; false: not handled (no layout yet), so the system control takes the event.
+    var onMouse: ((NSEvent) -> Bool)?
     /// Holds AppKit's segment hover back (true: a press is held or the pages move) or lets it run again (false, at rest):
     /// the cell's rollover gate answers AppKit's tracking rebuild. A no-op where the gate is not installed.
     func setHoverSuppressed(_ suppressed: Bool) {
@@ -1076,27 +1086,18 @@ final class GlassTabSegmentedControl: NSSegmentedControl {
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard let onMouse else {
-            super.mouseDown(with: event)
-            return
-        }
-        onMouse(event)
+        if onMouse?(event) == true { return }
+        super.mouseDown(with: event)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let onMouse else {
-            super.mouseDragged(with: event)
-            return
-        }
-        onMouse(event)
+        if onMouse?(event) == true { return }
+        super.mouseDragged(with: event)
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard let onMouse else {
-            super.mouseUp(with: event)
-            return
-        }
-        onMouse(event)
+        if onMouse?(event) == true { return }
+        super.mouseUp(with: event)
     }
 }
 
@@ -1243,7 +1244,7 @@ final class GlassTabSegmentsView: NSView {
         control.action = #selector(picked(_:))
         control.setContentHuggingPriority(.required, for: .horizontal)
         control.setContentCompressionResistancePriority(.required, for: .horizontal)
-        control.onMouse = { [weak self] event in self?.handle(event) }
+        control.onMouse = { [weak self] event in self?.handle(event) ?? false }
         addSubview(control)
     }
 
@@ -1384,8 +1385,11 @@ final class GlassTabSegmentsView: NSView {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.inkPending = false
-                guard self.control.segmentCell?.glass == true, self.geometry.segments == rects,
-                      let ink = self.labelInk(segments: rects) else { return }
+                // The segments as they are now: a layout while this pass was pending replaced them, and it scheduled
+                // nothing itself.
+                let current = self.geometry.segments
+                guard self.control.segmentCell?.glass == true, !current.isEmpty,
+                      let ink = self.labelInk(segments: current) else { return }
                 var measured = self.geometry
                 measured.rests = measured.restFrames(labelInk: ink, in: Self.bezel(of: self.control))
                 guard measured != self.geometry else { return }
@@ -1463,7 +1467,7 @@ final class GlassTabSegmentsView: NSView {
         lastProgress = progress
         guard !geometry.segments.isEmpty, let cell = control.segmentCell else { return }
         var shown = progress
-        if let pager, pager.reduceMotion, pager.phase == .settling { shown = pager.springTarget }
+        if let pager, pager.reduceMotion, pager.phase == .settling { shown = pager.displayedPosition }
         let outset = isPressed ? GlassTabSegmentPress.pressedOutset : 0
         let frame = geometry.indicatorFrame(progress: shown).insetBy(dx: -outset, dy: -outset)
         indicatorFrame = frame
@@ -1492,8 +1496,16 @@ final class GlassTabSegmentsView: NSView {
 
     // MARK: Pointer and keyboard
 
-    private func handle(_ event: NSEvent) {
-        guard let pager, !geometry.segments.isEmpty else { return }
+    /// Returns whether the event was handled. A press before the segments are known (before macOS 26 their rects can
+    /// still be missing after the first layout) retries the read first; if they are still unknown, the system control
+    /// handles the click itself, and its action reaches the pager through `picked`.
+    private func handle(_ event: NSEvent) -> Bool {
+        guard let pager else { return false }
+        if geometry.segments.isEmpty, event.type == .leftMouseDown {
+            segmentsStale = true
+            refreshSegments()
+        }
+        guard !geometry.segments.isEmpty, event.type == .leftMouseDown || press != nil else { return false }
         let point = control.convert(event.locationInWindow, from: nil)
         let time = event.timestamp > 0 ? event.timestamp : now()
         switch event.type {
@@ -1509,7 +1521,16 @@ final class GlassTabSegmentsView: NSView {
         default:
             break
         }
+        return true
     }
+
+    #if DEBUG
+    /// Tests only: forget the segments' layout, as before macOS 26 when their rects are not known yet after a layout.
+    func forgetSegmentsForTesting() {
+        geometry = GlassTabSegmentGeometry(segments: [])
+        segmentsStale = true
+    }
+    #endif
 
     /// The press state: the selection swells (the glass answers the press) and the pressed tab's label dims, until
     /// release. The swell rides the pager's own frames; at rest it is applied at once.

@@ -56,7 +56,7 @@ final class BrainBarTabsFollowSwipeTests: XCTestCase {
         // The press starts on Overview's label centre; half a segment is half the way to Backups' centre. On main there
         // is no indicator to measure, so the segments' centres come from the control's own width split.
         let centres: (CGFloat, CGFloat)
-        if let overview = try? Self.indicator(beside: control, in: host) {
+        if let overview = Self.indicatorIfDrawn(beside: control, in: host) {
             store.tabs.jump(to: 1)
             let backups = try Self.indicator(beside: control, in: host)
             store.tabs.jump(to: 0)
@@ -133,6 +133,18 @@ final class BrainBarTabsFollowSwipeTests: XCTestCase {
         window.contentView = host
         host.layoutSubtreeIfNeeded()
         return (window, host)
+    }
+
+    /// The selection's frame when something beside the control draws one, else nil, recording no failure (a probe for
+    /// builds whose control can show only whole tabs).
+    static func indicatorIfDrawn(beside control: NSSegmentedControl, in host: NSView) -> CGRect? {
+        BrainBarPageTabInkTests.applyUpdates(host)
+        guard let container = control.superview else { return nil }
+        let selector = NSSelectorFromString("indicatorFrameValue")
+        guard container.responds(to: selector),
+              let value = container.perform(selector)?.takeUnretainedValue() as? NSValue, !value.rectValue.isEmpty
+        else { return nil }
+        return value.rectValue
     }
 
     /// The selection's frame in the control's coordinates, as the tabs draw it now (`indicatorFrameValue`: the glass

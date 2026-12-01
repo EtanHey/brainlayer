@@ -214,6 +214,8 @@ struct NDPageStrip: View {
     static func reduceMotionOpacity(_ index: Int, progress: Double, phase: GlassTabPager.Phase, origin: Int,
                                     target: Double) -> Double {
         guard phase == .settling, Double(origin) != target else { return max(0, 1 - abs(Double(index) - progress)) }
+        // A target that resolves to the page the settle started on is that one page, not two fade ends.
+        if Int(target.rounded()) == origin { return index == origin ? 1 : 0 }
         let f = min(max((progress - Double(origin)) / (target - Double(origin)), 0), 1)
         if Double(index) == target.rounded() { return f }
         if index == origin { return 1 - f }

@@ -193,6 +193,85 @@ final class BrainBarTabsPressCommitTests: XCTestCase {
                        accuracy: 1e-9, "while the fingers hold the pages, neighbours cross-fade by distance")
     }
 
+    /// CodeRabbit (#1924, GlassTabPager.swift:260): with a `commitDistance`, a settle toward Backups that a press on
+    /// Jobs takes over must not hand Backups to the app as the spring passes it on its way to the press's target.
+    func testNoArrivalCommitWhileAPressPreviewIsPending() {
+        let pager = GlassTabPager(count: 3, commitDistance: 0.25)
+        pager.isLive = { true }
+        var committed: [Int] = []
+        pager.onSelect = { committed.append($0) }
+        pager.select(1, at: 0)
+        var t = 0.0
+        while pager.progress < 0.6, t < 1 { t += 1.0 / 120; pager.tick(at: t) }
+        pager.preview(position: 2, at: t)  // what a press on Jobs does
+        for _ in 0..<60 { t += 1.0 / 120; pager.tick(at: t) }
+        XCTAssertGreaterThan(pager.progress, 1.25, "the spring went past Backups toward Jobs")
+        XCTAssertEqual(committed, [], "nothing is handed to the app while the press is pending")
+    }
+
+    /// CodeRabbit (GlassTabPager.swift:945): under Reduce Motion a settle draws the selection on its target at once; a
+    /// press on that drawn selection takes hold of it instead of starting a preview.
+    func testUnderReduceMotionAPressOnTheShownSelectionTakesHold() {
+        let pager = GlassTabPager(count: 3)
+        pager.isLive = { true }
+        pager.reduceMotion = true
+        pager.select(2, at: 0)
+        XCTAssertLessThan(pager.progress, 1, "the pages are still cross-fading from Overview")
+        _ = GlassTabSegmentPress.begin(at: geometry.segments[2].midX, geometry: geometry, pager: pager, time: 0.01)
+        XCTAssertNil(pager.provisionalTarget, "a press on the drawn selection is not a press on another tab")
+        XCTAssertEqual(pager.phase, .tracking, "it takes hold")
+    }
+
+    /// CodeRabbit (GlassTabPager.swift:972): press Jobs from Overview, let the spring arrive, drag 12 pt past Jobs'
+    /// centre: the clamped spring has caught up, so the drag takes hold (and the rubber band and release rule apply).
+    func testADragPastTheLastTabCatchesUpAndTracks() {
+        let pager = GlassTabPager(count: 3)
+        pager.isLive = { true }
+        let jobs = geometry.segments[2].midX
+        var press = GlassTabSegmentPress.begin(at: jobs, geometry: geometry, pager: pager, time: 0)
+        var t = 0.0
+        while t < 1 { t += 1.0 / 120; pager.tick(at: t) }
+        XCTAssertEqual(pager.progress, 2, accuracy: 0.001)
+        press.move(to: jobs + 12, geometry: geometry, pager: pager, time: t + 0.01)
+        XCTAssertEqual(pager.phase, .tracking, "caught up at the end: the drag holds the pages")
+        XCTAssertGreaterThan(pager.progress, 2, "past the end, under the rubber band")
+    }
+
+    /// CodeRabbit (GlassTabPager.swift:1496, MAJOR): a press before the segments' rects are known (before macOS 26 they
+    /// can be missing after the first layout) re-reads them and still selects the pressed tab. Through the control's
+    /// real mouse handlers, events built in-process.
+    func testAPressBeforeTheSegmentsAreKnownStillSelects() throws {
+        let pager = GlassTabPager(count: 3)
+        pager.isLive = { false }
+        let tabs = ["Overview", "Backups", "Jobs"].map { GlassTab(title: $0, spokenLabel: $0) }
+        let (window, host) = BrainBarTabsFollowSwipeTests.windowed(GlassTabSegments(pager: pager, tabs: tabs, accessibilityLabel: "Pages").fixedSize())
+        defer { window.close() }
+        BrainBarPageTabInkTests.applyUpdates(host)
+        let view = try XCTUnwrap(BrainBarTabsGlassRenderTests.find(GlassTabSegmentsView.self, in: host))
+        let backups = try XCTUnwrap(view.geometry.segments.indices.contains(1) ? view.geometry.segments[1] : nil)
+        view.forgetSegmentsForTesting()
+        XCTAssertTrue(view.geometry.segments.isEmpty)
+        let point = view.control.convert(NSPoint(x: backups.midX, y: backups.midY), to: nil)
+        func event(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: CACurrentMediaTime(),
+                                             windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
+                                             pressure: type == .leftMouseUp ? 0 : 1))
+        }
+        view.control.mouseDown(with: try event(.leftMouseDown))
+        view.control.mouseUp(with: try event(.leftMouseUp))
+        XCTAssertEqual(pager.selection, 1, "the click on Backups is not lost")
+    }
+
+    /// CodeRabbit (NDWindow.swift:219): under Reduce Motion, a press preview whose target still rounds to the page the
+    /// settle started on keeps that page shown (it is one page, not two fade ends).
+    func testUnderReduceMotionAPreviewThatRoundsToItsOriginKeepsThePage() {
+        XCTAssertEqual(NDPageStrip.reduceMotionOpacity(0, progress: 0.02, phase: .settling, origin: 0, target: 0.25), 1)
+        XCTAssertEqual(NDPageStrip.reduceMotionOpacity(1, progress: 0.02, phase: .settling, origin: 0, target: 0.25), 0)
+        XCTAssertEqual(NDPageStrip.reduceMotionOpacity(2, progress: 0.02, phase: .settling, origin: 0, target: 0.25), 0)
+        XCTAssertEqual(NDPageStrip.reduceMotionOpacity(2, progress: 1.0, phase: .settling, origin: 0, target: 2), 0.5,
+                       accuracy: 1e-9, "a distinct target still dissolves")
+    }
+
     /// w398 (2): a press on another tab let go off the bar with no drag leaves no committed page: the spring goes back.
     func testAPressLetGoOffTheBarCommitsNothing() {
         let pager = GlassTabPager(count: 3)
