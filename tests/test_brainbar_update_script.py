@@ -778,7 +778,10 @@ def test_update_brainbar_help_renders_recovery_templates_and_stops_on_missing_pr
     recovery = result.stdout.split("recovery-no-sudo:", 1)[1]
     assert 'test -x "$venv/bin/python" && test -x "$venv/bin/brainlayer" || exit' in recovery
     assert 'test -f "$app/Contents/Resources/install-services.py" || exit' in recovery
-    command = next(line.strip() for line in recovery.splitlines() if line.strip().startswith('"$venv/bin/python" -I '))
+    command = next(
+        (line.strip() for line in recovery.splitlines() if line.strip().startswith('"$venv/bin/python" -I ')), None
+    )
+    assert command is not None, "Recovery output is missing the isolated Python installer command"
     assert shlex.split(command) == [
         "$venv/bin/python",
         "-I",
@@ -1095,7 +1098,8 @@ def test_corrupt_registration_falls_back_to_adoption(tmp_path: Path, damage: str
     if damage == "link":
         (h.caskroom / "1.5.78/BrainBar.app").unlink()
     else:
-        receipt = next(h.caskroom.glob(".metadata/*/*/Casks/*.json"))
+        receipt = next(h.caskroom.glob(".metadata/*/*/Casks/*.json"), None)
+        assert receipt is not None, "Fixture is missing its Homebrew cask receipt"
         receipt.write_text(
             "not json"
             if damage == "receipt"
@@ -1119,7 +1123,8 @@ def test_corrupt_registration_falls_back_to_adoption(tmp_path: Path, damage: str
 
 def test_current_homebrew_minimal_receipt_uses_upgrade(tmp_path: Path) -> None:
     h = _approval_harness(tmp_path, intact=True)
-    receipt = next(h.caskroom.glob(".metadata/*/*/Casks/*.json"))
+    receipt = next(h.caskroom.glob(".metadata/*/*/Casks/*.json"), None)
+    assert receipt is not None, "Fixture is missing its Homebrew cask receipt"
     receipt.write_text(json.dumps({"url_specs": {"only_path": "brainbar.zip"}}))
     (h.caskroom / ".metadata/INSTALL_RECEIPT.json").write_text(
         json.dumps(
