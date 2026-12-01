@@ -647,7 +647,15 @@ def test_index_failure_preserves_all_independent_nightly_steps(request, monkeypa
         )
         == 1
     )
-    assert executed == ["index", "maintenance-nightly", "jsonl-backup", "p0-counter", "wal-checkpoint", "backup-daily"]
+    assert executed == [
+        "index",
+        "backup-snapshot",
+        "maintenance-nightly",
+        "jsonl-backup",
+        "p0-counter",
+        "wal-checkpoint",
+        "backup-daily",
+    ]
     rows = [json.loads(line) for line in (path / "calendar" / "runs.jsonl").read_text().splitlines()]
     assert rows[-1]["event"] == "summary" and rows[-1]["failed"] == 1
 
@@ -659,7 +667,7 @@ def test_plan_keeps_weekly_receipt_dependency_and_nightly_upload_last(tmp_path, 
     weekly = last_weekly is None
     assert names == [
         "index",
-        *(["backup-snapshot"] if weekly else []),
+        "backup-snapshot",
         "maintenance-weekly" if weekly else "maintenance-nightly",
         "jsonl-backup",
         "p0-counter",
@@ -763,10 +771,15 @@ def test_sunday_full_waits_runs_real_vacuum_or_alerts_overrun(request, monkeypat
     assert ("maintenance-weekly" in seen) == (finish[0] < 6)
     assert (db.stat().st_size < before) == (finish[0] < 6 and not rejected)
     assert backups == []
-    assert seen[-1] == "backup-daily"
+    uploaded = finish[0] < 6 and receipt != "unverified"
+    assert seen[-1] == ("backup-daily" if uploaded else "wal-checkpoint")
+    assert ("backup-daily" in seen) == uploaded
     assert ("maintenance-full" in job_alerts.active_alerts()) == (finish[0] >= 6)
     events = [json.loads(l) for l in (path / "calendar" / "runs.jsonl").read_text().splitlines()]
     assert any(e["event"] == "wait-start" for e in events) == (finish[0] < 4)
+    if not uploaded:
+        result = next(e for e in events if e["event"] == "finished" and e["step"] == "backup-daily")
+        assert result["status"] == "deferred" and result["reason"] == "snapshot-incomplete"
     if finish[0] < 6 and not rejected:
         assert json.loads((path / "calendar" / "state.json").read_text())["last_weekly"] == "2026-10-11"
 

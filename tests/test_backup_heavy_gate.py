@@ -822,7 +822,7 @@ def test_m1_exclusive_publication_preserves_concurrent_foreign_slot(admission, m
     assert next_slot.read_text() == "concurrent-lane"
 
 
-def test_m1_post_lock_bounce_keeps_waiting_slot(admission, monkeypatch):
+def test_m1_post_lock_bounce_releases_waiting_slot(admission, monkeypatch):
     path, clock = admission
     monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m1")
     lock, next_slot = path / "lock", path / ".m1-heavy.next"
@@ -832,11 +832,12 @@ def test_m1_post_lock_bounce_keeps_waiting_slot(admission, monkeypatch):
         return "transient pressure" if clock[0] == 10 and lock.exists() else None
 
     def sleep(seconds):
-        assert next_slot.read_text().startswith("brainlayer-backup ")
         if clock[0] == 0:
+            assert next_slot.read_text().startswith("brainlayer-backup ")
             lock.rmdir()
         else:
             assert not lock.exists()  # Failed post-lock probe released custody.
+            assert not next_slot.exists()  # Pressure deferral must not reserve the next slot.
         clock[0] += seconds
 
     monkeypatch.setattr(gate, "_pressure_reason", pressure)

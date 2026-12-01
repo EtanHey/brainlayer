@@ -18,6 +18,9 @@ NOW = dt.datetime(2026, 10, 23, 3, 15, tzinfo=dt.UTC)
 
 @pytest.fixture
 def priority_runner(runner, monkeypatch):
+    # The full nightly plan now includes a snapshot; allow a positive work budget
+    # beside its receipt reserve instead of completion.runner's 60-second budget.
+    (runner.directory.parent / "fixture.env").write_text("BRAINLAYER_BACKUP_SNAPSHOT_TIMEOUT_SECONDS=600\n")
     monkeypatch.setenv("BRAINLAYER_JSONL_BACKUP_LOG_PATH", str(runner.directory.parent / "missing.log"))
     monkeypatch.setattr(calendar, "report", lambda *_a: None)
 

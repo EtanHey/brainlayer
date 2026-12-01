@@ -1,0 +1,146 @@
+"""Real gate custody at deterministic snapshot/upload and reservation boundaries."""
+
+import asyncio
+import datetime as dt
+import os
+import signal
+from contextlib import asynccontextmanager
+
+import pytest
+
+from brainlayer import backup_daily as backup
+from brainlayer import backup_heavy_gate as gate
+from brainlayer import maintenance_calendar as calendar
+from tests.test_backup_heavy_gate import admission  # noqa: F401
+from tests.test_maintenance_calendar_completion import runner  # noqa: F401
+
+
+@pytest.mark.parametrize("ending", ["normal", "exception", signal.SIGTERM, signal.SIGINT])
+def test_heavy_owner_is_published_and_removed_on_unwind(admission, ending):  # noqa: F811
+    path, _ = admission
+    lock = path / "lock"
+
+    def exercise():
+        with gate.backup_heavy_gate(job_key="backup-snapshot"):
+            fields = dict(field.split("=", 1) for field in (lock / "owner").read_text().split())
+            assert fields.keys() == {"lane", "job", "pid", "start"}
+            assert fields["lane"] == "brainlayer-backup"
+            assert fields["job"] == "backup-snapshot"
+            assert fields["pid"] == str(os.getpid())
+            assert dt.datetime.fromisoformat(fields["start"]).utcoffset() is not None
+            assert list(lock.iterdir()) == [lock / "owner"]  # No incomplete publication file.
+            if ending == "exception":
+                raise RuntimeError("child failed")
+            if isinstance(ending, signal.Signals):
+                signal.raise_signal(ending)
+
+    if ending == "exception":
+        with pytest.raises(RuntimeError, match="child failed"):
+            exercise()
+    elif isinstance(ending, signal.Signals):
+        with pytest.raises(SystemExit) as stopped:
+            exercise()
+        assert stopped.value.code == 128 + ending
+    else:
+        exercise()
+    assert not lock.exists()
+
+
+@pytest.mark.parametrize("probe", ["pressure", "disk"])
+def test_m1_post_lock_resource_deferral_frees_next_before_retry(admission, monkeypatch, probe):  # noqa: F811
+    path, clock = admission
+    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m1")
+    lock, next_slot = path / "lock", path / ".m1-heavy.next"
+    lock.mkdir()
+
+    def resource(*args, **kwargs):
+        return "resource unavailable" if clock[0] == 10 and lock.exists() else None
+
+    def retry(seconds):
+        if clock[0] == 0:
+            assert next_slot.read_text().startswith("brainlayer-backup ")
+            lock.rmdir()  # Foreign owner releases between admission attempts.
+        else:
+            assert not lock.exists()
+            assert not next_slot.exists()  # Check while deferred, before the next sample.
+            lock.mkdir()  # A cooperative competing lane can proceed immediately.
+            lock.rmdir()
+        clock[0] += seconds
+
+    monkeypatch.setattr(gate, f"_{probe}_reason", resource)
+    monkeypatch.setattr(gate.time, "sleep", retry)
+    with gate.backup_heavy_gate(deadline=40):
+        assert clock[0] == 20
+        assert not next_slot.exists()
+
+
+@pytest.mark.parametrize("weekly", [False, True])
+@pytest.mark.parametrize("snapshot_code", [0, 1, 75])
+def test_calendar_releases_heavy_custody_before_upload(
+    admission,  # noqa: F811
+    runner,  # noqa: F811
+    monkeypatch,
+    tmp_path,
+    weekly,
+    snapshot_code,
+):
+    path, _ = admission
+    (tmp_path / "fixture.env").write_text("BRAINLAYER_BACKUP_SNAPSHOT_TIMEOUT_SECONDS=600\n")
+    heavy, upload = path / "lock", path / "upload-lock"
+    monkeypatch.setenv("BRAINLAYER_BACKUP_UPLOAD_LOCK_PATH", str(upload))
+    monkeypatch.setattr(gate, "expected_phase_seconds", lambda: 1)
+    phases, events = [], []
+    now = dt.datetime(2026, 12, 1, 4, 45)
+    plan = calendar.calendar_steps("/fixture/python", "/fixture/cli", tmp_path, now.date())
+    selected = plan.select(None if weekly else dt.date(2026, 11, 29))
+    steps = [step for step in selected if step.name in {"backup-snapshot", "backup-daily"}]
+
+    def snapshot_finished():
+        assert heavy.is_dir()
+        events.append("snapshot-finished")
+
+    def upload_started():
+        # Injected phase callback forces the precise handover: upload has begun,
+        # and snapshot's supervisor returned, before another lane takes custody.
+        assert events == ["snapshot-finished"]
+        assert not heavy.exists(), "snapshot still holds the fleet slot during upload"
+        assert upload.is_dir()
+        heavy.mkdir()
+        try:
+            events.append("competitor-took-slot-during-upload")
+        finally:
+            heavy.rmdir()
+
+    def supervised_child(*args, **kwargs):
+        phase = os.environ["BRAINLAYER_BACKUP_PHASE"]
+        phases.append(phase)
+        if phase in {"snapshot", "all"}:
+            snapshot_finished()
+            if snapshot_code:
+                return snapshot_code
+        if phase in {"upload", "all"}:
+            upload_started()
+        return 0
+
+    @asynccontextmanager
+    async def hold(_client, _guard, env, _step, _now):
+        yield env
+
+    async def execute(step, env, **kwargs):
+        with monkeypatch.context() as child:
+            for key, value in env.items():
+                child.setenv(key, value)
+            return backup.main()
+
+    monkeypatch.setattr(calendar, "step_hold", hold)
+    monkeypatch.setattr(calendar, "_execute_step", execute)
+    monkeypatch.setattr(backup, "_supervise_backup_process", supervised_child)
+    assert asyncio.run(calendar.run_calendar(steps, runner.directory, runner.logs, now_fn=lambda: now)) == int(
+        snapshot_code == 1
+    )
+    assert phases == (["snapshot", "upload"] if snapshot_code == 0 else ["snapshot"])
+    assert events == (
+        ["snapshot-finished", "competitor-took-slot-during-upload"] if snapshot_code == 0 else ["snapshot-finished"]
+    )
+    assert not heavy.exists()
+    assert not upload.exists()

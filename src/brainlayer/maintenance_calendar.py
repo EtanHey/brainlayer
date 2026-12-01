@@ -202,16 +202,16 @@ class CalendarPlan:
         sunday = self.scheduled_date - dt.timedelta(days=(self.scheduled_date.weekday() + 1) % 7)
         weekly = last_weekly is None or last_weekly < sunday
         # Weekly full follows the local proof; both nightly and weekly put upload last.
-        names = ["index", "maintenance-nightly", "jsonl-backup", "p0-counter"]
+        names = ["index", "backup-snapshot", "maintenance-nightly", "jsonl-backup", "p0-counter"]
         if weekly:
-            names[1] = "maintenance-weekly"
-            names.insert(1, "backup-snapshot")
+            names[2] = "maintenance-weekly"
+            # Both schedules take their snapshot before maintenance and upload last.
             names += ["decay", "repair-fts"]
         names += ["wal-checkpoint", "backup-daily"]
         by_name = {s.name: s for s in self.candidates}
         selected = [by_name[n] for n in names]
-        if weekly:
-            selected[-1] = replace(selected[-1], env=selected[-1].env | {"BRAINLAYER_BACKUP_PHASE": "upload"})
+        # Snapshot and upload always have separate gate custody.
+        selected[-1] = replace(selected[-1], env=selected[-1].env | {"BRAINLAYER_BACKUP_PHASE": "upload"})
         return selected
 
 
@@ -1246,8 +1246,8 @@ async def run_calendar(
                     bounded = await _blocking(_bounded_index_step, step, now_fn(), shutdown_timeout)
                 elif step.name == "backup-snapshot":
                     bounded = await _blocking(_bounded_snapshot_step, step, now_fn(), shutdown_timeout)
-                if client is None:
-                    code, reason = 75, "supervisor-status-unavailable"
+                if client is None or _snapshot_upload_dependency(step, steps, results):
+                    code, reason = 75, "supervisor-status-unavailable" if client is None else "snapshot-incomplete"
                 elif bounded is None:
                     code, reason = 75, "maintenance-window"
                 else:
@@ -1490,3 +1490,19 @@ def _progress_record(directory, **event):
 # How long after the calendar's configured start retries stay paused: 03:15 + 2h45m was the old fixed 06:00 (#1928).
 # Kept at EOF so no line anchored in formal/backup-verdict/coverage.json moves.
 CALENDAR_RESERVATION = dt.timedelta(hours=2, minutes=45)
+
+
+def _snapshot_upload_dependency(step, steps, results):
+    """An upload in a split run requires that run's successful snapshot.
+
+    Upload-only recovery has its own receipt admission and no snapshot step.
+    Kept at EOF so the formal coverage line anchors stay in place.
+    """
+    if (
+        step.name == "backup-daily"
+        and step.env.get("BRAINLAYER_BACKUP_PHASE") == "upload"
+        and any(candidate.name == "backup-snapshot" for candidate in steps)
+        and results.get("backup-snapshot") != "ok"
+    ):
+        return "snapshot-incomplete"
+    return None
