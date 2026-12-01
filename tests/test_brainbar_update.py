@@ -14,15 +14,15 @@ SCRIPT = Path(os.environ.get("BRAINBAR_UPDATE_SCRIPT", Path(__file__).parents[1]
 
 
 # Shared by the fakes. A BrainBar process is one whose argv[0] is an executable inside the bundle,
-# as launchd starts it. Use a symlink to Python: unlike a renamed coreutils multi-call
-# binary, it runs under the bundle name and finds its stdlib through the symlink target.
+# as launchd starts it. Use a symlink to sleep so argv[0] stays under the fake bundle.
+# A framework Python launcher can re-exec with argv[0] outside the bundle.
 # Ignore SIGTERM like an app that Homebrew's AppleScript quit cannot stop.
 APP_ALIVE = """
 app_alive() {
   /bin/ps -axo command= | P="$BRAINBAR_UPDATE_APP/Contents/MacOS/" /usr/bin/awk 'index($0, ENVIRON["P"]) == 1 {f = 1} END {exit !f}'
 }
 start_app() {
-  nohup /bin/bash -c 'trap "" TERM; exec "$0" -c "import time; time.sleep(300)"' "$1/Contents/MacOS/BrainBar" >/dev/null 2>&1 &
+  nohup /bin/bash -c 'trap "" TERM; exec "$0" 300' "$1/Contents/MacOS/BrainBar" >/dev/null 2>&1 &
   echo $!
 }
 """
@@ -61,7 +61,7 @@ def _start_stubborn_app(app: Path) -> subprocess.Popen:
     exe = str(app / "Contents/MacOS/BrainBar")
     # Its own session, so cleanup can reap the whole process group.
     return subprocess.Popen(
-        [exe, "-c", "import time; time.sleep(300)"],
+        [exe, "300"],
         start_new_session=True,
         preexec_fn=lambda: signal.signal(signal.SIGTERM, signal.SIG_IGN),
     )
@@ -94,7 +94,7 @@ def install(tmp_path):
     app.mkdir(parents=True)
     executable = app / "Contents/MacOS/BrainBar"
     executable.parent.mkdir(parents=True)
-    executable.symlink_to(os.path.realpath(sys.executable))
+    executable.symlink_to("/bin/sleep")
     (app / "identity").write_text("old")
     root = tmp_path / "state"
     keg = tmp_path / "Cellar/brainlayer/2.0.0/lib/brainlayer/launchd"
@@ -132,7 +132,7 @@ elif [ "$2" = --cask ]; then
   if app_alive; then echo ALIVE_AT_CASK >> "$TEST_LOG"; echo "Application did not quit" >&2; fi
   rm -f "${BRAINBAR_UPDATE_AGENTS:?}"/com.brainlayer.brainbar*.plist
   mkdir -p "$BRAINBAR_UPDATE_APP/Contents/MacOS"
-  /bin/ln -s "$TEST_PYTHON" "$BRAINBAR_UPDATE_APP/Contents/MacOS/BrainBar"
+  /bin/ln -s /bin/sleep "$BRAINBAR_UPDATE_APP/Contents/MacOS/BrainBar"
   echo new > "$BRAINBAR_UPDATE_APP/identity"
   [ "$FAIL_STEP" != cask ]
   if [ "$FAIL_STEP" != no-plists ] && [ "$FAIL_STEP" != restore-copy ]; then
@@ -214,10 +214,27 @@ fi
     command(keg / "install.sh", 'echo consolidate >> "$TEST_LOG"; [ "$FAIL_STEP" != consolidate ]\n')
     command(
         commands / "lsregister",
-        r"""[ "$1" = -u ] && [ -d "$2" ] || exit 1
+        r"""[ "$1" = -u ] || exit 1
 printf 'unregister %s %s\n' "$(sed -n '2p' "$BRAINBAR_UPDATE_ROOT/update-state")" "$2" >> "$TEST_LOG"
 """,
     )
+    if sys.platform == "darwin":
+        command(commands / "ditto", '[ "$FAIL_STEP" != archive ] || exit 1\nexec /usr/bin/ditto "$@"\n')
+    else:
+        command(
+            commands / "ditto",
+            """[ "$FAIL_STEP" != archive ] || exit 1
+exec "$TEST_PYTHON" -c '
+import sys, zipfile
+from pathlib import Path
+source, archive = map(Path, sys.argv[1:])
+with zipfile.ZipFile(archive, "w") as output:
+    for item in source.rglob("*"):
+        if item.is_file() and not item.is_symlink():
+            output.write(item, item.relative_to(source))
+' "${@: -2}"
+""",
+        )
     command(
         commands / "brainlayer",
         """
@@ -276,7 +293,24 @@ def test_swap_failure_restores_and_verifies_old_app(install, step):
     assert (app / "identity").read_text() == "old"
     assert "activate" in log
     assert "failed" in (root / "update-state").read_text()
-    assert "unregister " not in log
+    assert f"unregister stop {root}/Backups.noindex/.BrainBar.backup-1.0.0-test-operation.pending/bundle\n" in log
+    assert f"{root}/Backups.noindex/.BrainBar.failed-test-operation.pending/bundle" in log
+    assert not list((root / "Backups.noindex").glob("*.app"))
+    with zipfile.ZipFile(root / "Backups.noindex/BrainBar.failed-test-operation.zip") as failed:
+        assert failed.read("bundle/identity").strip() == b"new"
+
+
+def test_archive_failure_restores_old_app_and_retains_failed_bundle_outside_indexes(install):
+    result, _, root, app = install("archive")
+    assert result.returncode != 0
+    assert (app / "identity").read_text() == "old"
+    backup_dir = root / "Backups.noindex"
+    retained = backup_dir / ".BrainBar.failed-test-operation.pending"
+    assert (retained / "bundle/identity").read_text().strip() == "new"
+    assert (root / "last-failed").read_text().strip() == str(retained)
+    assert "retained the staged copy" in result.stderr
+    assert not list(backup_dir.glob("*.app"))
+    assert not list(backup_dir.glob(".zip-*"))
 
 
 def test_success_order(install):
@@ -291,9 +325,30 @@ def test_success_order(install):
     )
     assert "success" in (root / "update-state").read_text()
     assert (app / "identity").read_text().strip() == "new"
-    backup = root / "Backups.noindex/BrainBar.backup-1.0.0-test-operation.app"
-    assert f"unregister success {backup}\n" in log
-    assert (backup / "identity").read_text() == "old"
+    backup_dir = root / "Backups.noindex"
+    pending = backup_dir / ".BrainBar.backup-1.0.0-test-operation.pending"
+    assert log.index(f"unregister stop {pending}/bundle") < log.index("reinstall --cask")
+    archive = backup_dir / "BrainBar.backup-1.0.0-test-operation.zip"
+    assert (root / "last-backup").read_text().strip() == str(archive)
+    with zipfile.ZipFile(archive) as backup:
+        assert backup.read("bundle/identity") == b"old"
+    assert not list(backup_dir.glob("*.app"))
+    assert not pending.exists()
+
+
+@pytest.mark.parametrize("on_disk", [True, False], ids=["bundle", "stale-registration"])
+def test_prunes_and_unregisters_legacy_backup(install, on_disk):
+    _, _, root, _ = install("busy")
+    previous = root / "Backups.noindex/BrainBar.backup-0.9.0-previous.app"
+    if on_disk:
+        previous.mkdir()
+    (root / "last-backup").write_text(str(previous))
+
+    result, log, _, _ = install()
+
+    assert result.returncode == 0, result.stderr
+    assert f"{previous}\n" in log
+    assert not previous.exists()
 
 
 def test_busy_never_mutates(install):
@@ -639,7 +694,7 @@ def test_process_that_only_names_the_bundle_is_left_alone(install, tmp_path):
     """Only a process whose executable is in the bundle is BrainBar; `tail <bundle file>` is not."""
     exe = tmp_path / "Applications/BrainBar.app/Contents/MacOS/BrainBar"
     exe.parent.mkdir(parents=True, exist_ok=True)
-    exe.unlink()  # Replace the fixture symlink without writing through to the real interpreter.
+    exe.unlink()  # Replace the fixture symlink without writing through to the system executable.
     exe.write_text("")
     proc = subprocess.Popen(["/usr/bin/tail", "-f", str(exe)], start_new_session=True)
     try:

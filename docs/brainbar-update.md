@@ -134,7 +134,23 @@ belongs to the release mission.
 
 The shared script must remain executable in git, the wheel and the installed
 package. The app resolves and checks it off the main thread before showing Update.
-Backups and one retained failed replacement live under `Backups.noindex`.
+The last rollback and failed replacement are retained as ZIPs under
+`Backups.noindex`. During a swap, the updater moves the old app to a hidden
+`.pending` directory so it can rename it back if the update fails. It attempts
+LaunchServices unregistration when it stages a copy and before pruning a legacy
+bundle. A failed replacement stays staged if it cannot be archived.
+
+For manual recovery from a retained ZIP, use an empty scratch directory on the
+Applications volume. The archive carries resource forks and extended attributes.
+With the services stopped and the resident bundle moved aside, verify the
+extracted bundle and move it into place.
+
+```sh
+ditto -x -k --rsrc --extattr --qtn "$backup_zip" "$scratch"
+codesign --verify --deep --strict "$scratch/bundle"
+mv "$scratch/bundle" /Applications/BrainBar.app
+/opt/homebrew/bin/brainlayer brainbar activate --verify --timeout 90
+```
 
 A pid-less lock or unknown contents in `update.lock` require operator inspection;
 neither is assumed stale. A failed reap releases the reaper lock. Interrupted

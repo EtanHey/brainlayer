@@ -61,7 +61,9 @@ APP=${BRAINBAR_UPDATE_APP:-/Applications/BrainBar.app}
 PLIST=${BRAINBAR_UPDATE_PLIST:-/usr/libexec/PlistBuddy}
 AGENTS=${BRAINBAR_UPDATE_AGENTS:-"$HOME/Library/LaunchAgents"}
 LABELS="com.brainlayer.brainbar com.brainlayer.brainbar-daemon"
-mkdir -p "$ROOT/Backups.noindex"
+BACKUPS="$ROOT/Backups.noindex"
+LSREGISTER=${BRAINBAR_LSREGISTER:-/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister}
+mkdir -p "$BACKUPS"
 LOCK="$ROOT/update.lock"
 if [ "$HANDOFF" = 1 ]; then
   # Custody is proven only by our own pid in the lock, written by the helper this exec replaced.
@@ -104,6 +106,55 @@ UNKNOWN=0
 FAILURE=""
 state() { printf '%s\n%s\n%s\n' "$OP" "$1" "${2:-}" > "$ROOT/update-state.new"; mv "$ROOT/update-state.new" "$ROOT/update-state"; }
 cleanup() { rm -f "$LOCK/pid" "$LOCK/operation" "$LOCK/formula.json" "$LOCK/cask.json"; rmdir "$LOCK"; }
+unregister_copy() {
+  "$LSREGISTER" -u "$1" || echo "Could not unregister $1 from LaunchServices (it may already be absent)" >&2
+}
+stage_copy() {
+  local destination=$1 directory=${1%/*}
+  mkdir "$directory" || return 1
+  if ! mv "$APP" "$destination"; then
+    rmdir "$directory"
+    return 1
+  fi
+}
+archive_copy() {
+  local source=$1 archive=$2 temp
+  [ ! -d "$archive" ] || return 1
+  temp=$(mktemp "$BACKUPS/.zip-XXXXXX") || return 1
+  # Include the bundle directory as an entry so ditto preserves its root xattrs.
+  if ditto -c -k --rsrc --extattr --qtn --sequesterRsrc "${source%/*}" "$temp" &&
+     [ -s "$temp" ] && mv -f "$temp" "$archive"; then
+    return 0
+  fi
+  rm -f "$temp"
+  return 1
+}
+remove_bundle_copy() {
+  ruby -rfileutils -e 'FileUtils.remove_entry_secure(ARGV[0]) if File.directory?(ARGV[0]) && !File.symlink?(ARGV[0])' "$1" ||
+    echo "Could not prune $1" >&2
+}
+# Record the new copy before pruning the one explicitly recorded by an earlier attempt.
+retain_copy() {
+  local record=$1 kind=$2 keep=$3 previous="" name
+  if [ -f "$record" ]; then previous=$(cat "$record") || return 1; fi
+  printf '%s\n' "$keep" > "$record.new" && mv -f "$record.new" "$record" || return 1
+  [ "$previous" != "$keep" ] && [ "${previous%/*}" = "$BACKUPS" ] || return 0
+  name=${previous##*/}
+  case "$name" in
+    BrainBar."$kind"-*.app)
+      # Also attempt stale registrations whose bundles have already gone.
+      unregister_copy "$previous"
+      remove_bundle_copy "$previous"
+      ;;
+    .BrainBar."$kind"-*.pending)
+      unregister_copy "$previous/bundle"
+      remove_bundle_copy "$previous"
+      ;;
+    BrainBar."$kind"-*.zip)
+      rm -f "$previous" || echo "Could not prune $previous" >&2
+      ;;
+  esac
+}
 # A BrainBar process is one whose executable (argv[0], as launchd starts it) is inside the bundle;
 # a process that only names a bundle path in a later argument (tail, codesign, grep) is not.
 app_pids() {
@@ -181,7 +232,7 @@ approve() {
     echo 'Could not write the approval flag; the first launch will ask the user.' >&2
 }
 finish() {
-  rc=$?
+  local rc=$? failed="" retained="" archive
   trap - EXIT
   if [ "$rc" -ne 0 ]; then
     if [ "$UNKNOWN" = 1 ]; then
@@ -193,24 +244,31 @@ finish() {
       stop_brainbar || { state recovery-required "BrainBar did not stop or its state is unknown. Restore $BACKUP to $APP"; exit 1; }
       # Preserve the failed replacement rather than delete a bundle we did not create.
       if [ -e "$APP" ]; then
-        failed="$ROOT/Backups.noindex/BrainBar.failed-$OP.app"
-        mv "$APP" "$failed" || { state recovery-required "Restore $BACKUP to $APP"; exit 1; }
+        failed="$BACKUPS/.BrainBar.failed-$OP.pending/bundle"
+        if ! stage_copy "$failed"; then
+          state recovery-required "Restore $BACKUP to $APP"
+          exit 1
+        fi
+        unregister_copy "$failed"
       fi
       mv "$BACKUP" "$APP" || { state recovery-required "$BACKUP"; exit 1; }
+      rmdir "${BACKUP%/*}" || echo "Could not prune ${BACKUP%/*}" >&2
       restore_or_recover
       if ! "$CLI" brainbar activate --verify --timeout 90; then
         state recovery-required "Run: $CLI brainbar activate --verify --timeout 90"
         exit 1
       fi
       # Restoration and its real activation check take priority over retention cleanup.
-      if [ -n "${failed:-}" ]; then
-        if [ -f "$ROOT/last-failed" ]; then
-          previous_failed=$(cat "$ROOT/last-failed")
-          case "$previous_failed" in "$ROOT/Backups.noindex/BrainBar.failed-"*.app)
-            ruby -rfileutils -e 'FileUtils.remove_entry_secure(ARGV[0]) if File.directory?(ARGV[0])' "$previous_failed" || echo "Could not prune $previous_failed" >&2 ;;
-          esac
+      if [ -n "$failed" ]; then
+        archive="$BACKUPS/BrainBar.failed-$OP.zip"
+        if archive_copy "$failed" "$archive"; then
+          retained="$archive"
+          remove_bundle_copy "${failed%/*}"
+        else
+          retained="${failed%/*}"
+          echo "Could not archive $failed; retained the staged copy" >&2
         fi
-        printf '%s\n' "$failed" > "$ROOT/last-failed"
+        retain_copy "$ROOT/last-failed" failed "$retained" || echo "Could not record $retained" >&2
       fi
     elif [ "$STOPPED" = 1 ]; then
       # Stopped but never moved: bring the untouched app back.
@@ -294,15 +352,18 @@ STEP=backup
 state "$STEP"
 OLD=$("$PLIST" -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")
 [[ "$OLD" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-BACKUP="$ROOT/Backups.noindex/BrainBar.backup-$OLD-$OP.app"
-SAVED="$ROOT/Backups.noindex/LaunchAgents-$OP"
+STAGED="$BACKUPS/.BrainBar.backup-$OLD-$OP.pending/bundle"
+ARCHIVE="$BACKUPS/BrainBar.backup-$OLD-$OP.zip"
+SAVED="$BACKUPS/LaunchAgents-$OP"
 mkdir -p "$SAVED"
 for label in $LABELS; do cp -p "$AGENTS/$label.plist" "$SAVED/$label.plist"; done
 STEP=stop
 state "$STEP"
 stop_brainbar
 # Never move a running bundle: the move happens only after every BrainBar process has exited.
-mv "$APP" "$BACKUP"
+stage_copy "$STAGED"
+BACKUP="$STAGED"
+unregister_copy "$BACKUP"
 STEP=cask
 state "$STEP"
 brew reinstall --cask etanhey/layers/brainbar </dev/null
@@ -318,20 +379,10 @@ state "$STEP"
 STEP=health
 state "$STEP"
 [ "$("$PLIST" -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")" = "$V" ]
+archive_copy "$BACKUP" "$ARCHIVE" || { STEP=archive; echo "Could not archive $BACKUP" >&2; exit 1; }
 # activate --verify above performs the real MCP handshake, not a socket-presence test.
 state success
-# LaunchServices can discover the moved bundle even under Backups.noindex.
-# Keep the rollback bundle and remove only its registration after success.
-LSREGISTER=${BRAINBAR_LSREGISTER:-/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister}
-"$LSREGISTER" -u "$BACKUP" || echo "Could not unregister $BACKUP from LaunchServices" >&2
-# Prune only a backup explicitly recorded by a previous successful invocation.
-if [ -f "$ROOT/last-backup" ]; then
-  previous_backup=$(cat "$ROOT/last-backup")
-  case "$previous_backup" in "$ROOT/Backups.noindex/BrainBar.backup-"*.app)
-    if [ "$previous_backup" != "$BACKUP" ]; then
-      ruby -rfileutils -e 'FileUtils.remove_entry_secure(ARGV[0]) if File.directory?(ARGV[0])' "$previous_backup" || echo "Could not prune $previous_backup" >&2
-    fi ;;
-  esac
-fi
-printf '%s\n' "$BACKUP" > "$ROOT/last-backup"
+BACKUP=""
+retain_copy "$ROOT/last-backup" backup "$ARCHIVE" || echo "Could not record $ARCHIVE" >&2
+remove_bundle_copy "${STAGED%/*}"
 rm -f "$SAVED"/*.plist && rmdir "$SAVED" || echo "Could not prune $SAVED" >&2
