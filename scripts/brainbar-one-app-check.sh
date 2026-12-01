@@ -8,6 +8,11 @@ expected=/Applications/BrainBar.app
 mdfind=${BRAINBAR_MDFIND:-/usr/bin/mdfind}
 lsregister=${BRAINBAR_LSREGISTER:-/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister}
 
+without_trash() {
+    awk -F / 'NF && index($0, ENVIRON["HOME"] "/.Trash/") != 1 &&
+        !($1 == "" && $2 == "Volumes" && $4 == ".Trashes")' | sort -u
+}
+
 status=0
 check_paths() {
     local index=$1 paths=$2
@@ -18,13 +23,20 @@ check_paths() {
     fi
 }
 
-if spotlight=$("$mdfind" "kMDItemCFBundleIdentifier == '$identifier'" |
-    awk 'NF && index($0, ENVIRON["HOME"] "/.Trash/") != 1' | sort -u); then
-    check_paths Spotlight "$spotlight"
-else
-    echo "Spotlight: mdfind failed" >&2
-    status=1
-fi
+# The bundle swap can finish before Spotlight indexes the resident path.
+for attempt in 1 2 3 4 5; do
+    if ! spotlight=$("$mdfind" "kMDItemCFBundleIdentifier == '$identifier'" | without_trash); then
+        echo "Spotlight: mdfind failed" >&2
+        status=1
+        break
+    fi
+    if grep -Fxq "$expected" <<<"$spotlight" || [ "$attempt" -eq 5 ]; then
+        check_paths Spotlight "$spotlight"
+        break
+    fi
+    printf 'Spotlight: resident BrainBar is not indexed yet (attempt %s/5). Retrying in 1s.\n' "$attempt" >&2
+    sleep 1
+done
 
 # A dump includes URL claims and Info.plist entries for the same identifier.
 # Read paths and exact identifiers only from bundle records.
@@ -45,7 +57,7 @@ if registered=$("$lsregister" -dump | awk -v identifier="$identifier" '
     }
     bundle && /^identifier:[[:space:]]/ && $2 == identifier { matches = 1 }
     END { finish_bundle() }
-' | sort -u); then
+' | without_trash); then
     check_paths LaunchServices "$registered"
 else
     echo "LaunchServices: lsregister -dump failed" >&2

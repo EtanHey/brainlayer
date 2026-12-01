@@ -14,15 +14,15 @@ SCRIPT = Path(os.environ.get("BRAINBAR_UPDATE_SCRIPT", Path(__file__).parents[1]
 
 
 # Shared by the fakes. A BrainBar process is one whose argv[0] is an executable inside the bundle,
-# as launchd starts it. Use a symlink to Python: unlike a renamed coreutils multi-call
-# binary, it runs under the bundle name and finds its stdlib through the symlink target.
+# as launchd starts it. Use a symlink to sleep so argv[0] stays under the fake bundle.
+# A framework Python launcher can re-exec with argv[0] outside the bundle.
 # Ignore SIGTERM like an app that Homebrew's AppleScript quit cannot stop.
 APP_ALIVE = """
 app_alive() {
   /bin/ps -axo command= | P="$BRAINBAR_UPDATE_APP/Contents/MacOS/" /usr/bin/awk 'index($0, ENVIRON["P"]) == 1 {f = 1} END {exit !f}'
 }
 start_app() {
-  nohup /bin/bash -c 'trap "" TERM; exec "$0" -c "import time; time.sleep(300)"' "$1/Contents/MacOS/BrainBar" >/dev/null 2>&1 &
+  nohup /bin/bash -c 'trap "" TERM; exec "$0" 300' "$1/Contents/MacOS/BrainBar" >/dev/null 2>&1 &
   echo $!
 }
 """
@@ -61,9 +61,8 @@ def _start_stubborn_app(app: Path) -> subprocess.Popen:
     exe = str(app / "Contents/MacOS/BrainBar")
     # Its own session, so cleanup can reap the whole process group.
     return subprocess.Popen(
-        [exe, "-c", "import time; time.sleep(300)"],
+        ["/bin/bash", "-c", 'trap "" TERM; exec "$0" 300', exe],
         start_new_session=True,
-        preexec_fn=lambda: signal.signal(signal.SIGTERM, signal.SIG_IGN),
     )
 
 
@@ -94,7 +93,7 @@ def install(tmp_path):
     app.mkdir(parents=True)
     executable = app / "Contents/MacOS/BrainBar"
     executable.parent.mkdir(parents=True)
-    executable.symlink_to(os.path.realpath(sys.executable))
+    executable.symlink_to("/bin/sleep")
     (app / "identity").write_text("old")
     root = tmp_path / "state"
     keg = tmp_path / "Cellar/brainlayer/2.0.0/lib/brainlayer/launchd"
@@ -132,7 +131,7 @@ elif [ "$2" = --cask ]; then
   if app_alive; then echo ALIVE_AT_CASK >> "$TEST_LOG"; echo "Application did not quit" >&2; fi
   rm -f "${BRAINBAR_UPDATE_AGENTS:?}"/com.brainlayer.brainbar*.plist
   mkdir -p "$BRAINBAR_UPDATE_APP/Contents/MacOS"
-  /bin/ln -s "$TEST_PYTHON" "$BRAINBAR_UPDATE_APP/Contents/MacOS/BrainBar"
+  /bin/ln -s /bin/sleep "$BRAINBAR_UPDATE_APP/Contents/MacOS/BrainBar"
   echo new > "$BRAINBAR_UPDATE_APP/identity"
   [ "$FAIL_STEP" != cask ]
   if [ "$FAIL_STEP" != no-plists ] && [ "$FAIL_STEP" != restore-copy ]; then
@@ -163,7 +162,13 @@ esac
     )
     command(
         commands / "mv",
-        'if [ "$1" = "$BRAINBAR_UPDATE_APP" ] && app_alive; then echo MOVED_RUNNING >> "$TEST_LOG"; fi\nexec /bin/mv "$@"\n',
+        r"""
+if [ "$1" = "$BRAINBAR_UPDATE_APP" ] && app_alive; then echo MOVED_RUNNING >> "$TEST_LOG"; fi
+if [ "${TEST_RECORD_UPDATE_STATES:-0}" = 1 ] && [ "$1" = "$BRAINBAR_UPDATE_ROOT/update-state.new" ]; then
+  printf 'state %s %s\n' "$(sed -n '2p' "$1")" "$(sed -n '3p' "$1")" >> "$TEST_LOG"
+fi
+exec /bin/mv "$@"
+""",
     )
     command(
         commands / "ps",
@@ -214,10 +219,47 @@ fi
     command(keg / "install.sh", 'echo consolidate >> "$TEST_LOG"; [ "$FAIL_STEP" != consolidate ]\n')
     command(
         commands / "lsregister",
-        r"""[ "$1" = -u ] && [ -d "$2" ] || exit 1
-printf 'unregister %s %s\n' "$(sed -n '2p' "$BRAINBAR_UPDATE_ROOT/update-state")" "$2" >> "$TEST_LOG"
+        r"""
+case "$1" in
+  -u)
+    if [ "$2" = "${TEST_INTERRUPT_UNREGISTER_PATH:-}" ]; then
+      printf 'interrupt before unregister %s\n' "$2" >> "$TEST_LOG"
+      kill -KILL "$PPID"
+      exit 1
+    fi
+    if [ "$2" = "${TEST_FAIL_UNREGISTER_PATH:-}" ]; then
+      printf 'failed unregister %s\n' "$2" >> "$TEST_LOG"
+      exit 1
+    fi
+    printf 'unregister %s %s\n' "$(sed -n '2p' "$BRAINBAR_UPDATE_ROOT/update-state")" "$2" >> "$TEST_LOG"
+    if [ ! -e "$2" ]; then printf 'unregister absent %s\n' "$2" >> "$TEST_LOG"; fi
+    ;;
+  -f)
+    [ "$2" = "$BRAINBAR_UPDATE_APP" ] && [ "$(cat "$2/identity")" = old ] || exit 1
+    printf 'register restored %s\n' "$2" >> "$TEST_LOG"
+    ;;
+  *) exit 1 ;;
+esac
 """,
     )
+    archive_guard = '[ "${TEST_FAIL_ARCHIVE:-0}" != 1 ] || exit 1\n'
+    if sys.platform == "darwin":
+        command(commands / "ditto", archive_guard + 'exec /usr/bin/ditto "$@"\n')
+    else:
+        command(
+            commands / "ditto",
+            archive_guard
+            + """exec "$TEST_PYTHON" -c '
+import sys, zipfile
+from pathlib import Path
+source, archive = map(Path, sys.argv[1:])
+with zipfile.ZipFile(archive, "w") as output:
+    for item in source.rglob("*"):
+        if item.is_file() and not item.is_symlink():
+            output.write(item, item.relative_to(source))
+' "${@: -2}"
+""",
+        )
     command(
         commands / "brainlayer",
         """
@@ -253,7 +295,9 @@ fi
         env.update(extra)
         if jobs is not None:
             env["BRAINBAR_UPDATE_JOBS"] = str(jobs)
-        result = subprocess.run(["bash", str(SCRIPT), "2.0.0", operation], env=env, capture_output=True, text=True)
+        result = subprocess.run(
+            ["bash", str(SCRIPT), "2.0.0", operation], env=env, capture_output=True, text=True, check=False
+        )
         return result, log.read_text() if log.exists() else "", root, app
 
     return run
@@ -276,7 +320,51 @@ def test_swap_failure_restores_and_verifies_old_app(install, step):
     assert (app / "identity").read_text() == "old"
     assert "activate" in log
     assert "failed" in (root / "update-state").read_text()
-    assert "unregister " not in log
+    assert f"unregister stop {root}/Backups.noindex/.BrainBar.backup-1.0.0-test-operation.pending/bundle\n" in log
+    assert f"{root}/Backups.noindex/.BrainBar.failed-test-operation.pending/bundle" in log
+    assert log.index(f"register restored {app}\n") < log.rindex("\nactivate\n") + 1
+    assert not list((root / "Backups.noindex").glob("*.app"))
+    with zipfile.ZipFile(root / "Backups.noindex/BrainBar.failed-test-operation.zip") as failed:
+        assert failed.read("bundle/identity").strip() == b"new"
+
+
+def test_backup_archive_failure_keeps_healthy_update_and_staged_rollback(install):
+    result, log, root, app = install(TEST_FAIL_ARCHIVE="1")
+    assert result.returncode == 0, result.stderr
+    assert (root / "update-state").read_text().splitlines()[1] == "success"
+    assert (app / "identity").read_text().strip() == "new"
+    assert log.splitlines().count("activate") == 1
+    for label in ("brainbar", "brainbar-daemon"):
+        assert (app.parents[1] / f"loaded-com.brainlayer.{label}").is_file()
+    backup_dir = root / "Backups.noindex"
+    retained = backup_dir / ".BrainBar.backup-1.0.0-test-operation.pending"
+    assert (retained / "bundle/identity").read_text() == "old"
+    assert (root / "last-backup").read_text().strip() == str(retained)
+    assert "retained the staged copy" in result.stderr and str(retained / "bundle") in result.stderr
+    assert not list(backup_dir.glob(".zip-*"))
+
+
+def test_failed_replacement_stays_staged_if_its_archive_fails(install):
+    result, _, root, app = install("activate", TEST_FAIL_ARCHIVE="1")
+    assert result.returncode != 0
+    assert (app / "identity").read_text() == "old"
+    backup_dir = root / "Backups.noindex"
+    retained = backup_dir / ".BrainBar.failed-test-operation.pending"
+    assert (retained / "bundle/identity").read_text().strip() == "new"
+    assert (root / "last-failed").read_text().strip() == str(retained)
+    assert "retained the staged copy" in result.stderr
+    assert not list(backup_dir.glob("*.app"))
+    assert not list(backup_dir.glob(".zip-*"))
+
+
+def test_interrupted_swap_state_names_staged_rollback(install):
+    result, log, root, _ = install(TEST_RECORD_UPDATE_STATES="1")
+    assert result.returncode == 0, result.stderr
+    staged = root / "Backups.noindex/.BrainBar.backup-1.0.0-test-operation.pending/bundle"
+    for phase in ("stop", "cask", "approval", "activate", "health"):
+        assert f"state {phase} Rollback copy: {staged}\n" in log
+    assert log.index(f"state stop Rollback copy: {staged}") < log.index(f"unregister stop {staged}")
+    assert f"Rollback copy: {staged}" in result.stderr
 
 
 def test_success_order(install):
@@ -291,13 +379,147 @@ def test_success_order(install):
     )
     assert "success" in (root / "update-state").read_text()
     assert (app / "identity").read_text().strip() == "new"
-    backup = root / "Backups.noindex/BrainBar.backup-1.0.0-test-operation.app"
-    assert f"unregister success {backup}\n" in log
-    assert (backup / "identity").read_text() == "old"
+    backup_dir = root / "Backups.noindex"
+    pending = backup_dir / ".BrainBar.backup-1.0.0-test-operation.pending"
+    assert log.index(f"unregister stop {pending}/bundle") < log.index("reinstall --cask")
+    archive = backup_dir / "BrainBar.backup-1.0.0-test-operation.zip"
+    assert (root / "last-backup").read_text().strip() == str(archive)
+    with zipfile.ZipFile(archive) as backup:
+        assert backup.read("bundle/identity") == b"old"
+    assert not list(backup_dir.glob("*.app"))
+    assert not pending.exists()
+    assert f"unregister absent {pending}/bundle\n" in log
+    assert not (backup_dir / "LaunchAgents-test-operation").exists()
+
+
+@pytest.mark.parametrize("on_disk", [True, False], ids=["bundle", "stale-registration"])
+def test_prunes_and_unregisters_legacy_backup(install, on_disk):
+    _, _, root, _ = install("busy")
+    previous = root / "Backups.noindex/BrainBar.backup-0.9.0-previous.app"
+    if on_disk:
+        previous.mkdir()
+    (root / "last-backup").write_text(str(previous))
+
+    result, log, _, _ = install()
+
+    assert result.returncode == 0, result.stderr
+    assert f"unregister absent {previous}\n" in log
+    assert not previous.exists()
+
+
+def test_interrupted_unregister_preserves_both_backup_records(install):
+    _, _, root, _ = install("busy")
+    backup_dir = root / "Backups.noindex"
+    previous = backup_dir / "BrainBar.backup-0.9.0-previous.app"
+    previous.mkdir()
+    record = root / "last-backup"
+    record.write_text(str(previous))
+
+    result, log, _, _ = install(TEST_INTERRUPT_UNREGISTER_PATH=str(previous))
+
+    assert result.returncode != 0
+    assert f"interrupt before unregister {previous}\n" in log
+    assert record.read_text().strip() == str(previous)
+    pending = backup_dir / "BrainBar.backup-1.0.0-test-operation.zip"
+    assert pending.is_file()
+    assert (root / "last-backup.new").read_text().strip() == str(pending)
+
+    result, log, _, _ = install(operation="retry", TEST_INTERRUPT_UNREGISTER_PATH="")
+
+    assert result.returncode == 0, result.stderr
+    assert f"unregister absent {previous}\n" in log
+    assert not pending.exists()
+    assert record.read_text().strip() == str(backup_dir / "BrainBar.backup-2.0.0-retry.zip")
+    assert not (root / "last-backup.new").exists()
+
+
+@pytest.mark.parametrize("failure", ["delete", "unregister"])
+def test_failed_retention_cleanup_preserves_both_records_for_retry(install, failure):
+    _, _, root, app = install("busy")
+    backup_dir = root / "Backups.noindex"
+    previous = backup_dir / "BrainBar.backup-0.9.0-previous.app"
+    previous.mkdir()
+    record = root / "last-backup"
+    record.write_text(str(previous))
+    ruby = app.parents[1] / "bin/ruby"
+    ruby.write_text(
+        '#!/bin/bash\nif [ "$1" = -rfileutils ] && [ "${@: -1}" = "${TEST_FAIL_PRUNE_PATH:-}" ]; then exit 1; fi\n'
+        'exec /usr/bin/ruby "$@"\n'
+    )
+    ruby.chmod(0o700)
+
+    result, log, _, _ = install(
+        TEST_FAIL_PRUNE_PATH=str(previous) if failure == "delete" else "",
+        TEST_FAIL_UNREGISTER_PATH=str(previous) if failure == "unregister" else "",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert (app / "identity").read_text().strip() == "new"
+    assert (root / "update-state").read_text().splitlines()[1] == "success"
+    assert record.read_text().strip() == str(previous)
+    pending = backup_dir / "BrainBar.backup-1.0.0-test-operation.zip"
+    assert pending.is_file()
+    assert (root / "last-backup.new").read_text().strip() == str(pending)
+    assert previous.exists() == (failure == "delete")
+    assert f"unregister absent {previous}\n" not in log
+
+    result, log, _, _ = install(operation="retry", TEST_FAIL_PRUNE_PATH="", TEST_FAIL_UNREGISTER_PATH="")
+
+    assert result.returncode == 0, result.stderr
+    assert f"unregister absent {previous}\n" in log
+    assert not previous.exists()
+    assert not pending.exists()
+    assert record.read_text().strip() == str(backup_dir / "BrainBar.backup-2.0.0-retry.zip")
+    assert not (root / "last-backup.new").exists()
+
+
+def test_repeated_cleanup_failures_keep_every_backup_tracked(install):
+    _, _, root, _ = install("busy")
+    backup_dir = root / "Backups.noindex"
+    previous = backup_dir / "BrainBar.backup-0.9.0-previous.app"
+    previous.mkdir()
+    record = root / "last-backup"
+    record.write_text(str(previous))
+    queue = root / "last-backup.new"
+
+    for operation in ("first", "second"):
+        result, _, _, _ = install(operation=operation, TEST_FAIL_UNREGISTER_PATH=str(previous))
+        assert result.returncode == 0, result.stderr
+        assert f"Could not unregister {previous}" in result.stderr
+
+    first = backup_dir / "BrainBar.backup-1.0.0-first.zip"
+    second = backup_dir / "BrainBar.backup-2.0.0-second.zip"
+    assert first.is_file() and second.is_file()
+    assert record.read_text().strip() == str(previous)
+    assert queue.read_text().splitlines() == [str(first), str(second)]
+
+    result, log, _, _ = install(operation="third", TEST_FAIL_UNREGISTER_PATH="")
+
+    assert result.returncode == 0, result.stderr
+    assert f"unregister absent {previous}\n" in log
+    assert not first.exists() and not second.exists()
+    latest = backup_dir / "BrainBar.backup-2.0.0-third.zip"
+    assert latest.is_file()
+    assert record.read_text().strip() == str(latest)
+    assert not queue.exists()
+
+
+def test_prunes_and_unregisters_previous_staged_backup(install):
+    _, _, root, _ = install("busy")
+    previous = root / "Backups.noindex/.BrainBar.backup-0.9.0-previous.pending"
+    bundle = previous / "bundle"
+    bundle.mkdir(parents=True)
+    (root / "last-backup").write_text(str(previous))
+
+    result, log, _, _ = install()
+
+    assert result.returncode == 0, result.stderr
+    assert f"unregister absent {bundle}\n" in log
+    assert not previous.exists()
 
 
 def test_busy_never_mutates(install):
-    result, log, root, app = install("busy")
+    result, log, root, _ = install("busy")
     assert result.returncode == 0
     assert "upgrade" not in log
     assert "waiting" in (root / "update-state").read_text()
@@ -435,6 +657,7 @@ def test_update_script_packaged_mode(tmp_path):
         capture_output=True,
         text=True,
         timeout=120,
+        check=False,
     )
     assert result.returncode == 0, result.stderr
     assert os.access(package / "brainlayer/launchd/brainbar-update.sh", os.X_OK)
@@ -443,7 +666,6 @@ def test_update_script_packaged_mode(tmp_path):
 @pytest.mark.parametrize("status", ["idle", "busy", "stale", "missing"])
 def test_job_snapshot_preflight(install, tmp_path, status):
     import json
-    import time
 
     jobs = tmp_path / "jobs.json"
     if status != "missing":
@@ -491,8 +713,6 @@ def test_prune_failure_does_not_prevent_restore(install):
 
 
 def test_reaper_blocks_new_acquisition_during_owner_read(install):
-    import time
-
     _, _, root, app = install("busy")
     lock = root / "update.lock"
     lock.mkdir()
@@ -526,9 +746,6 @@ def test_reaper_blocks_new_acquisition_during_owner_read(install):
 
 
 def test_custody_survives_supervisor_death_until_installer_exits(install):
-    import signal
-    import time
-
     _, _, root, app = install("busy")
     commands = app.parents[1] / "bin"
     brew = commands / "brew"
@@ -621,7 +838,7 @@ def test_running_app_that_ignores_quit_is_stopped_before_bundle_moves(install, t
     proc = _start_stubborn_app(app_path)
     try:
         _wait_for_command(proc, str(app_path / "Contents/MacOS/BrainBar"))
-        result, log, root, app = install()
+        result, log, root, _ = install()
         assert "MOVED_RUNNING" not in log, "the running bundle was moved"
         assert "ALIVE_AT_CASK" not in log, "BrainBar was still running when Homebrew reinstalled the cask"
         assert proc.poll() is not None, "the old BrainBar process survived the update"
@@ -639,12 +856,12 @@ def test_process_that_only_names_the_bundle_is_left_alone(install, tmp_path):
     """Only a process whose executable is in the bundle is BrainBar; `tail <bundle file>` is not."""
     exe = tmp_path / "Applications/BrainBar.app/Contents/MacOS/BrainBar"
     exe.parent.mkdir(parents=True, exist_ok=True)
-    exe.unlink()  # Replace the fixture symlink without writing through to the real interpreter.
+    exe.unlink()  # Replace the fixture symlink without writing through to the system executable.
     exe.write_text("")
     proc = subprocess.Popen(["/usr/bin/tail", "-f", str(exe)], start_new_session=True)
     try:
         _wait_for_command(proc, "/usr/bin/tail")
-        result, log, root, app = install()
+        result, _, root, _ = install()
         assert proc.poll() is None, "a process that merely names a bundle path was killed"
         assert result.returncode == 0, result.stderr
         assert "success" in (root / "update-state").read_text()
@@ -686,7 +903,7 @@ def test_failed_plist_restore_is_recovery_required_with_exact_commands(install):
 
 
 def test_services_boot_out_before_cask_and_activation_runs_once(install, tmp_path):
-    result, log, root, app = install()
+    result, log, _, _ = install()
     assert result.returncode == 0, result.stderr
     uid = os.getuid()
     assert (
@@ -708,7 +925,7 @@ def test_failed_bootout_leaves_bundle_and_restarts_old_app(install):
 
 
 def test_trashed_plists_are_restored_before_activation(install):
-    result, log, root, app = install("no-plists")
+    result, _, root, app = install("no-plists")
     assert result.returncode == 0, result.stderr
     agents = app.parents[1] / "LaunchAgents"
     assert (agents / "com.brainlayer.brainbar.plist").read_text() == "old"
@@ -717,7 +934,7 @@ def test_trashed_plists_are_restored_before_activation(install):
 
 
 def test_approval_is_carried_after_security_checks(install):
-    result, log, root, app = install()
+    result, log, _, _ = install()
     assert result.returncode == 0, result.stderr
     # Old app 0x03c1 is user-approved (0x40); the new quarantine 0x0381 gains the flag, provenance kept.
     assert "xattr -w com.apple.quarantine 03c1;6b05b29d;;new" in log
@@ -725,7 +942,7 @@ def test_approval_is_carried_after_security_checks(install):
 
 
 def test_gatekeeper_rejection_rolls_back(install):
-    result, log, root, app = install("gatekeeper")
+    result, _, root, app = install("gatekeeper")
     assert result.returncode != 0
     assert (app / "identity").read_text() == "old"
     assert "failed" in (root / "update-state").read_text()
@@ -741,7 +958,9 @@ def test_rollback_stops_the_new_app_before_moving_it(install, tmp_path):
     try:
         assert result.returncode != 0
         assert "MOVED_RUNNING" not in log, "rollback moved the running new bundle"
-        alive = subprocess.run(["ps", "-o", "stat=", "-p", str(new_pid)], capture_output=True, text=True).stdout.strip()
+        alive = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(new_pid)], capture_output=True, text=True, check=False
+        ).stdout.strip()
         assert not alive or alive.startswith("Z"), "the new BrainBar process survived rollback"
         assert (app / "identity").read_text() == "old"
         rollback = log[log.index("activate") :]
@@ -756,7 +975,7 @@ def test_hands_over_to_the_new_kegs_script_with_custody(install, tmp_path):
     newer = keg / "brainbar-update.sh"
     newer.write_text(SCRIPT.read_text().replace("\nshift\n", '\nshift\necho "new-script $*" >> "$TEST_LOG"\n', 1))
     newer.chmod(0o755)
-    result, log, root, app = install()
+    result, log, root, _ = install()
     assert result.returncode == 0, result.stderr
     assert "new-script --handoff 2.0.0 test-operation" in log
     formula_pid = log.split("formula-ppid ")[1].split()[0]
@@ -774,6 +993,7 @@ def test_handoff_refuses_without_live_custody(install, tmp_path):
         env=dict(os.environ, BRAINBAR_UPDATE_ROOT=str(root), BRAINBAR_UPDATE_PATH="/usr/bin:/bin"),
         capture_output=True,
         text=True,
+        check=False,
     )
     assert result.returncode == 75
     assert "waiting" in (root / "update-state").read_text()
