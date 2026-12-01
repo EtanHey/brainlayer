@@ -2382,6 +2382,16 @@
         "target": "subprocess.run"
       }
     },
+    "5579767a6bf36df033a63518e836835a5b9cccd6171d09bcbc10f92ce2c37d14": {
+      "non_cloud_purpose": "Standard-library subprocess binding for the optional local Golems job-app installer adapter; no cloud SDK or model transport.",
+      "site": {
+        "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/job_app_program.py",
+        "target": "import subprocess"
+      }
+    },
     "55bcce35b5141d0ec66d61a4663aa78cc29bb46859705258822fa2c46a5e348d": {
       "non_cloud_purpose": "Existing local command/type metadata: Git, process inspection, launchctl, backup supervision or installed helper; no cloud model subprocess. Site: src/brainlayer/health_check.py <module>._default_command_runner subprocess.CompletedProcess.",
       "site": {
@@ -4021,6 +4031,16 @@
         "kind": "callable_reference",
         "owner": "<module>._activate",
         "path": "src/brainlayer/brainbar_activation.py",
+        "target": "subprocess.SubprocessError"
+      }
+    },
+    "8e95f324541e59e8498e89edcf656526e6b596009a70237fa1afe7616d1e4a1a": {
+      "non_cloud_purpose": "Exception-class reference used to retain the original plist and warn when the optional local installer subprocess fails; this reference performs no I/O.",
+      "site": {
+        "call_sha256": "cc683a58fabd9cf77fdd68bfe74e2a582706ccd4edb71e3d47fa4b6254b91911",
+        "kind": "callable_reference",
+        "owner": "<module>.job_app_program",
+        "path": "src/brainlayer/job_app_program.py",
         "target": "subprocess.SubprocessError"
       }
     },
@@ -6718,6 +6738,16 @@
         "owner": "<module>",
         "path": "scripts/retirement_probe.py",
         "target": "import importlib"
+      }
+    },
+    "ed06b0fdd77c73399e8838c3b10e3249bffe2ed7c46aa4931386820000f2b7b8": {
+      "non_cloud_purpose": "Bounded local Node invocation of the configured Golems launchd/job-app-program.mjs with --owner brainlayer on a private plist candidate. Intended to build/register a signed local launcher and patch argv[0] plus its bundle association; this adapter implements no cloud model request or launchctl activation. Owner pair review is required before merge.",
+      "site": {
+        "call_sha256": "524be453e23f1be3144f47218e2a339fdf3c5ec7b7d195fa4bd243cc122a5098",
+        "kind": "child_process",
+        "owner": "<module>.job_app_program",
+        "path": "src/brainlayer/job_app_program.py",
+        "target": "subprocess.run"
       }
     },
     "ed46e56639d4698ff9d9d990c378de6f57eb809422d3f58a54024f053851e041": {
