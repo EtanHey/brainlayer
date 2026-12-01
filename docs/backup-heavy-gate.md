@@ -8,6 +8,9 @@ the entire phase; the child also serializes staging work with `.backup.lock`.
 Snapshot/all admission uses atomic `mkdir ~/.m4-heavy.lock` or `~/.m1-heavy.lock`. CPU-brand
 detection selects M1 for Apple M1, otherwise M4. Each acquisition/release writes
 `brainlayer backup_daily took HH:MM` / `released HH:MM` to the host's heavy log.
+Each owned lock contains an atomically published `owner` file in the fleet format:
+`lane=brainlayer-backup job=<job_key> pid=<pid> start=<ISO8601>`. Release removes
+that file before removing the directory, including SIGTERM/SIGINT unwinding.
 Swap must be **under 9 GiB**, one-minute load **under 12** on both hosts for
 snapshot/all. Upload-only skips load/swap checks and fleet reservations, taking
 the private `~/.brainlayer-backup-upload.lock` and its own log instead.
@@ -56,9 +59,10 @@ link, so a foreign reservation published concurrently cannot be overwritten.
 Empty slots are removed with the same identity check before exclusive publication.
 Symlinks and non-regular reservation files
 defer admission and are never followed. Real admission, after the post-lock probes,
-removes the backup's own reservation. A post-lock probe bounce retains an existing
-reservation through release and retry sleep; the next resource sample withdraws it
-if resources still defer admission. Deadline, signal and exception unwinding also remove it if its
+removes the backup's own reservation. A post-lock pressure or disk bounce removes the owned
+reservation before releasing custody and sleeping, so another lane can take the next
+slot immediately. Reservations are held only while resources permit admission and
+a foreign heavy lock is blocking it. Deadline, signal and exception unwinding also remove it if its
 content still matches. A replacement belonging to another lane is retained.
 Cleanup checks content and file identity, then checks identity again with lstat
 immediately before unlink. POSIX path-based unlink still has a final scheduling
@@ -72,7 +76,12 @@ still waits for and takes the host lock. It logs that it is running past the
 window and the last deferral reason. This prevents pressure alone from causing
 a missed nightly backup. **The disk reserve is never waived**: a disk shortage
 continues to defer past the pressure window and alerts with "needs N GiB, has
-M GiB". The lock remains held through upload.
+M GiB". The maintenance calendar takes a snapshot on every night before maintenance,
+then runs upload last as a separate phase. Snapshot/compression releases the fleet
+heavy lock before upload acquires its private upload lock. A failed or deferred
+snapshot defers that run's upload with `snapshot-incomplete`; upload-only recovery
+continues to use its existing receipt admission. Direct `phase=all` invocations
+retain their whole-phase custody.
 The first deferral raises a durable `backup-daily` (or `backup-snapshot`) job
 alert naming its reason and start time. It survives a stop, SIGKILL or power
 loss while the backup waits. Every deferral atomically

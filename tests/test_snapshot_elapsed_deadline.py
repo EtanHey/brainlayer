@@ -80,6 +80,7 @@ def harness(tmp_path, monkeypatch):
         handle.truncate(21 * GB)  # sparse; sizes the snapshot budget at 4200 s
     monkeypatch.setenv("BRAINLAYER_DB", str(db))
     monkeypatch.setenv("BRAINLAYER_ENV_FILE", str(tmp_path / "missing.env"))
+    monkeypatch.setattr(calendar, "_configured_calendar_start", lambda *_: dt.time(3, 15))
     for key in (
         "BRAINLAYER_BACKUP_SNAPSHOT_TIMEOUT_SECONDS",
         "BRAINLAYER_BACKUP_TIMEOUT_SECONDS",
