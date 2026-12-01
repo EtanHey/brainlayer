@@ -1,0 +1,19 @@
+worst |page - selection| = 0.021 tabs at t=8.450 (page 1.299, selection 1.320)
+selection steps > 0.2 tab in one frame: []
+page halfway crossings: [(2.867, 0.5), (5.467, 1.5), (8.05, 1.5), (10.633, 0.5)]
+Maximum adjacent step 0.103333 tab at 11.350s
+Worst gap 0.020772 tab at 8.467s
+Missing selection positions 0/691
+Ordered halfway crossings: [(2.867, 0.5, 'forward'), (5.467, 1.5, 'forward'), (8.05, 1.5, 'back'), (10.633, 0.5, 'back')]
+
+Round 3 M1 fixture result: FAIL (off-bar release and flat hover pill).
+Immediate drag right: Overview → Backups → Jobs preview, settles on Jobs.
+Immediate drag left: settles on Overview, no measured excursion past its leading edge.
+Hold: Jobs glass swells. AX selection stays Overview during hold and becomes Jobs after release.
+Off-bar: 55 pt down, 0 pt horizontal. AX selection stays Overview while down and becomes Jobs after release.
+Light fill/track delta: Overview 29, Backups 29, Jobs 29, mid-drag 30.
+Reduce Motion: Jobs glass snaps into place, with a transient Backups page before the Jobs cross-fade.
+Maximum 10-pixel centre-track median deviations (8-bit levels):
+  Right 21.0 (59/59 frames measured), left 20.5 (68/68), off-bar 20.0 (74/74),
+  light 11.0 (70/70), standard 20.0 (599/599). Threshold 3.
+  Worst: right take at 1.592 s, x=986–995, y=52, flat hover luma 75 vs rest track 54.
