@@ -1,3 +1,4 @@
+import Darwin
 import XCTest
 import SwiftUI
 @testable import BrainBar
@@ -5,7 +6,9 @@ import SwiftUI
 @MainActor final class BrainBarUpdatesTests: XCTestCase {
     private static let recoveryMessage = "Restore ~/Library/Application Support/BrainBar/Backups.noindex/BrainBar.backup-1.6.11-00000000-0000-4000-8000-000000000000.app to /Applications/BrainBar.app"
 
-    func preferences() -> UserDefaults { UserDefaults(suiteName: "update-test-" + UUID().uuidString)! }
+    func preferences() throws -> UserDefaults {
+        try XCTUnwrap(UserDefaults(suiteName: "update-test-" + UUID().uuidString))
+    }
 
     func testSuspendedCheckCannotOverwriteInstallOrCancel() async throws {
         for outcome in ["2.1.0", "error", "tap"] {
@@ -13,15 +16,16 @@ import SwiftUI
             var launches = 0
             let state = FileManager.default.currentDirectoryPath + "/.build.noindex/w257/race-" + UUID().uuidString
             let model = BrainBarUpdates(installerPath: "/fixture/update.sh", installed: "1.0.0", stateRoot: state,
-                defaults: preferences(), feed: { try await withCheckedThrowingContinuation { continuation = $0 } },
+                defaults: try preferences(), feed: { try await withCheckedThrowingContinuation { continuation = $0 } },
                 launch: { _, _, _, _ in launches += 1 })
             model.offer = "2.0.0"; model.busy = { nil }
             let check = Task { await model.check() }
             while continuation == nil { await Task.yield() }
             model.install(); model.cancel()
-            if outcome == "error" { continuation!.resume(throwing: URLError(.timedOut)) }
-            else if outcome == "tap" { continuation!.resume(throwing: BrainBarReleaseFeed.FeedError.tapPending) }
-            else { continuation!.resume(returning: outcome) }
+            let pending = try XCTUnwrap(continuation)
+            if outcome == "error" { pending.resume(throwing: URLError(.timedOut)) }
+            else if outcome == "tap" { pending.resume(throwing: BrainBarReleaseFeed.FeedError.tapPending) }
+            else { pending.resume(returning: outcome) }
             await check.value
             XCTAssertEqual(model.phase, .installing)
             XCTAssertEqual(model.detail, "Cancelling…")
@@ -111,17 +115,17 @@ import SwiftUI
         }
     }
 
-    func testFailedAutomaticCheckUsesSlowTimer() async {
+    func testFailedAutomaticCheckUsesSlowTimer() async throws {
         var calls = 0
-        let model = BrainBarUpdates(installerPath: "/fixture/update.sh", installed: "1.0.0", defaults: preferences(), feed: { calls += 1; throw URLError(.timedOut) })
+        let model = BrainBarUpdates(installerPath: "/fixture/update.sh", installed: "1.0.0", defaults: try preferences(), feed: { calls += 1; throw URLError(.timedOut) })
         await model.check()
         await model.tick()
         await model.tick()
         XCTAssertEqual(calls, 1)
     }
 
-    func testOfferPersistsAndNeverDowngradesOnFeedFailure() async {
-        let defaults = preferences()
+    func testOfferPersistsAndNeverDowngradesOnFeedFailure() async throws {
+        let defaults = try preferences()
         let model = BrainBarUpdates(installerPath: "/fixture/update.sh", installed: "1.0.0", defaults: defaults, feed: { "2.0.0" })
         await model.check()
         XCTAssertEqual(model.offer, "2.0.0")
@@ -134,10 +138,10 @@ import SwiftUI
         XCTAssertNil(installed.offer)
     }
 
-    func testCoalescingAndSuccessfulCache() async {
+    func testCoalescingAndSuccessfulCache() async throws {
         var calls = 0
         var clock = Date(timeIntervalSince1970: 1000)
-        let model = BrainBarUpdates(installerPath: "/fixture/update.sh", installed: "1.0.0", defaults: preferences(), now: { clock }, feed: {
+        let model = BrainBarUpdates(installerPath: "/fixture/update.sh", installed: "1.0.0", defaults: try preferences(), now: { clock }, feed: {
             calls += 1
             await Task.yield()
             return "1.0.0"
@@ -153,9 +157,9 @@ import SwiftUI
         XCTAssertNil(model.offer)
     }
 
-    func testBusyWaitAndCancellationDoNotLaunch() async {
+    func testBusyWaitAndCancellationDoNotLaunch() async throws {
         var launches = 0
-        let model = BrainBarUpdates(installerPath: "/fixture/update.sh", installed: "1.0.0", defaults: preferences(), feed: { "2.0.0" }, launch: { _, _, _, _ in launches += 1 })
+        let model = BrainBarUpdates(installerPath: "/fixture/update.sh", installed: "1.0.0", defaults: try preferences(), feed: { "2.0.0" }, launch: { _, _, _, _ in launches += 1 })
         model.busy = { "backup" }
         await model.check()
         model.install()
@@ -168,7 +172,7 @@ import SwiftUI
     func testConcurrentClicksLaunchOneHelper() async throws {
         var launches = 0
         let state = FileManager.default.currentDirectoryPath + "/.build.noindex/brainbar-ui-lead-w245/clicks-" + UUID().uuidString
-        let model = BrainBarUpdates(installerPath: "/fixture/update.sh", installed: "1.0.0", stateRoot: state, defaults: preferences(), feed: { "2.0.0" }, launch: { _, _, _, _ in launches += 1 })
+        let model = BrainBarUpdates(installerPath: "/fixture/update.sh", installed: "1.0.0", stateRoot: state, defaults: try preferences(), feed: { "2.0.0" }, launch: { _, _, _, _ in launches += 1 })
         model.busy = { nil }
         await model.check()
         model.install(); model.install()
@@ -181,7 +185,7 @@ import SwiftUI
         var ids: [String] = []
         let state = FileManager.default.currentDirectoryPath + "/.build.noindex/brainbar-ui-lead-w245/wait-" + UUID().uuidString
         let model = BrainBarUpdates(installerPath: "/fixture/update.sh", installed: "1.0.0", stateRoot: state,
-                                    defaults: preferences(), now: { clock }, feed: { "2.0.0" }, launch: { _, id, _, _ in
+                                    defaults: try preferences(), now: { clock }, feed: { "2.0.0" }, launch: { _, id, _, _ in
             ids.append(id)
             try "\(id)\nwaiting\nWill update when background jobs finish\n".write(toFile: state + "/update-state", atomically: true, encoding: .utf8)
         })
@@ -198,9 +202,9 @@ import SwiftUI
         XCTAssertEqual(ids[0], ids[1])
     }
 
-    func testMissingInstallerRefusesUpdate() async {
+    func testMissingInstallerRefusesUpdate() async throws {
         var launches = 0
-        let model = BrainBarUpdates(installed: "1.0.0", defaults: preferences(), feed: { "2.0.0" }, launch: { _, _, _, _ in launches += 1 })
+        let model = BrainBarUpdates(installed: "1.0.0", defaults: try preferences(), feed: { "2.0.0" }, launch: { _, _, _, _ in launches += 1 })
         await model.check()
         model.install()
         XCTAssertFalse(model.installerAvailable)
@@ -223,10 +227,10 @@ import SwiftUI
         }
     }
 
-    func testNewReleaseSupersedesFailureOnAutomaticCheck() async {
+    func testNewReleaseSupersedesFailureOnAutomaticCheck() async throws {
         var clock = Date(timeIntervalSince1970: 1000)
         var version = "2.0.0"
-        let model = BrainBarUpdates(installerPath: "/fixture/update.sh", installed: "1.0.0", defaults: preferences(), now: { clock }, feed: { version })
+        let model = BrainBarUpdates(installerPath: "/fixture/update.sh", installed: "1.0.0", defaults: try preferences(), now: { clock }, feed: { version })
         await model.check()
         model.phase = .failed; model.detail = "Could not start update"
         clock.addTimeInterval(6 * 3600); version = "2.1.0"
@@ -235,17 +239,17 @@ import SwiftUI
         XCTAssertEqual(model.phase, .idle)
     }
 
-    func testTapLagMakesNoNewOffer() async {
-        let model = BrainBarUpdates(installerPath: "/fixture/update.sh", installed: "1.0.0", defaults: preferences(), feed: { throw BrainBarReleaseFeed.FeedError.tapPending })
+    func testTapLagMakesNoNewOffer() async throws {
+        let model = BrainBarUpdates(installerPath: "/fixture/update.sh", installed: "1.0.0", defaults: try preferences(), feed: { throw BrainBarReleaseFeed.FeedError.tapPending })
         await model.check()
         XCTAssertNil(model.offer)
         XCTAssertEqual(model.detail, "Release is reaching Homebrew")
         XCTAssertEqual(model.phase, .idle)
     }
 
-    func testManualResultReturnsToOneLineAtRest() async {
+    func testManualResultReturnsToOneLineAtRest() async throws {
         var clock = Date(timeIntervalSince1970: 1000)
-        let model = BrainBarUpdates(installerPath: "/fixture/update.sh", installed: "1.0.0", defaults: preferences(), now: { clock }, feed: { "1.0.0" })
+        let model = BrainBarUpdates(installerPath: "/fixture/update.sh", installed: "1.0.0", defaults: try preferences(), now: { clock }, feed: { "1.0.0" })
         await model.check(force: true)
         XCTAssertEqual(model.detail, "Up to date")
         clock.addTimeInterval(6)
@@ -271,7 +275,7 @@ import SwiftUI
         for name in states {
             let model = BrainBarUpdates(installerPath: name == "installer-unavailable" ? nil : "/fixture/update.sh",
                 installed: "1.6.11", stateRoot: directory.appendingPathComponent(name).path,
-                defaults: preferences(), feed: { "2.0.0" }, launch: { _, _, _, _ in })
+                defaults: try preferences(), feed: { "2.0.0" }, launch: { _, _, _, _ in })
             model.busy = { nil }
             model.offer = ["rest", "up-to-date"].contains(name) ? nil : "2.0.0"
             switch name {
@@ -286,6 +290,10 @@ import SwiftUI
                 try FileManager.default.createDirectory(at: lock, withIntermediateDirectories: true)
                 try "mutation\nformula\n\n".write(to: root.appendingPathComponent("update-state"), atomically: true, encoding: .utf8)
                 try "\(getpid())".write(to: lock.appendingPathComponent("pid"), atomically: true, encoding: .utf8)
+                let custody = open(root.appendingPathComponent("update-custody.lock").path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+                XCTAssertGreaterThanOrEqual(custody, 0)
+                defer { close(custody) }
+                XCTAssertEqual(flock(custody, LOCK_EX | LOCK_NB), 0)
                 model.resumeAttempt()
                 XCTAssertEqual(model.phase, .installing)
                 XCTAssertFalse(model.canCancel)

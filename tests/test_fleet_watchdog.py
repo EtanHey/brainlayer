@@ -206,6 +206,8 @@ def test_brainbar_revival_admits_stale_receipt_after_owner_exits(tmp_path, monke
     root.mkdir()
     monkeypatch.setenv("BRAINBAR_UPDATE_ROOT", str(root))
     labels = ("com.brainlayer.brainbar", "com.brainlayer.brainbar-daemon", "com.brainlayer.watch")
+    (root / "update.lock").mkdir()
+    (root / "update.lock/pid").write_text(str(os.getpid()))
     state = root / "update-state"
     state.write_text("op\nrecovery-required\nSignatures failed\n", encoding="utf-8")
     failed = _run_drill(tmp_path, agent_labels=labels)
@@ -656,7 +658,8 @@ def test_ubuntu_matrix_still_collects_this_file() -> None:
     steps = document["jobs"]["test"]["steps"]
 
     assert str(document["jobs"]["test"]["runs-on"]).startswith("ubuntu")
-    unit = next(step for step in steps if step.get("name") == "Unit tests")
+    unit = next((step for step in steps if step.get("name") == "Unit tests"), None)
+    assert unit is not None
     # `pytest tests/` collects this file; only the sentinel drills opt out, and they do it by
     # tool probe rather than by being excluded here.
     assert "tests/" in unit["run"]

@@ -70,13 +70,13 @@ def test_ineligible_state_never_attempts_or_consumes_identity(monitor, monkeypat
 def test_brew_started_during_preflight_defers_without_consuming_attempt(monitor, monkeypatch):
     worker, _, calls, _ = monitor
     states = iter([[], ["42 1 brew brew upgrade"]])
-    monkeypatch.setattr(auto, "brew_processes", lambda: next(states))
+    monkeypatch.setattr(auto, "brew_processes", lambda: next(states, []))
     worker.tick()
     assert not calls and not worker.state.exists()
 
 
 def test_success_clears_visible_alert(monitor, monkeypatch):
-    worker, _, calls, alerts = monitor
+    worker, _, _, alerts = monitor
     monkeypatch.setattr(
         auto.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0, stdout='{"ok":true}', stderr="")
     )
@@ -89,7 +89,7 @@ def test_process_scan_catches_brew_ruby_and_orphan_child(monkeypatch):
         "42 1 ruby /opt/homebrew/Library/Homebrew/brew.rb upgrade\n43 42 curl curl download",
         "43 1 ruby /opt/homebrew/Library/Homebrew/vendor/portable-ruby/bin/ruby",
     ]:
-        monkeypatch.setattr(auto, "process_table", lambda: output)
+        monkeypatch.setattr(auto, "process_table", lambda output=output: output)
         assert auto.brew_active()
     monkeypatch.setattr(auto, "process_table", lambda: "3 1 python python monitor.py")
     assert not auto.brew_active()
@@ -128,7 +128,7 @@ def test_supervisor_formula_wires_bounded_monitor(monkeypatch, tmp_path):
 
 
 def test_brew_deferral_is_not_a_failed_build_attempt(monitor, monkeypatch):
-    worker, _, calls, alerts = monitor
+    worker, _, _, alerts = monitor
 
     def deferred(*a, **k):
         return SimpleNamespace(returncode=1, stdout='{"ok":false,"stage":"deferred"}', stderr="")
@@ -224,7 +224,7 @@ def test_same_build_reinstall_rearms_once(monitor, stage):
 
 
 def test_loaded_current_bundle_records_ready_and_respects_later_bootout(monitor, monkeypatch):
-    worker, _, calls, alerts = monitor
+    worker, _, calls, _ = monitor
     monkeypatch.setattr(auto, "loaded", lambda *a: SimpleNamespace(returncode=0))
     monkeypatch.setattr(auto, "running_bundle_matches", lambda *a: True)
     worker.tick()
@@ -745,9 +745,6 @@ def test_resident_supervisor_defers_keg_children_before_spawn(tmp_path, monkeypa
     pid_file = update_root / "update.lock/pid"
     pid_file.parent.mkdir()
     pid_file.write_text(str(os.getpid()), encoding="ascii")
-    supervisor._start(child)
-    assert not calls
-    pid_file.unlink()
     with pytest.raises(RuntimeError, match="would start keg Python"):
         supervisor._start(child)
     assert len(calls) == 1
@@ -756,13 +753,14 @@ def test_resident_supervisor_defers_keg_children_before_spawn(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("phase", ["waiting", "recovery-required", "quiesce", "formula", ""])
-def test_activation_admits_stale_receipt(monitor, phase):
+@pytest.mark.parametrize("pid", ["2147483647", str(os.getpid())], ids=["dead", "reused"])
+def test_activation_admits_stale_receipt(monitor, phase, pid):
     worker, _, _, _ = monitor
     root = worker.update_root
     root.mkdir(parents=True)
     (root / "update-state").write_text(f"op\n{phase}\n")
     (root / "update.lock").mkdir()
-    (root / "update.lock/pid").write_text("2147483647")
+    (root / "update.lock/pid").write_text(pid)
     with worker.update_custody():
         pass
 
@@ -790,11 +788,15 @@ def test_update_drain_refuses_live_interval_then_stops_only_continuous_jobs(tmp_
     async def drain():
         with pytest.raises(ValueError, match="live update owner"):
             await supervisor._drain_for_update("1")
-        with pytest.raises(RuntimeError, match="interval work still running"):
+        with pytest.raises(ValueError, match="live update owner"):
             await supervisor._drain_for_update(str(os.getpid()))
-        stop_child.assert_not_awaited()
-        recovery.process = None
-        await supervisor._drain_for_update(str(os.getpid()))
+        with (root / "update-custody.lock").open("a") as custody:
+            fcntl.flock(custody, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with pytest.raises(RuntimeError, match="interval work still running"):
+                await supervisor._drain_for_update(str(os.getpid()))
+            stop_child.assert_not_awaited()
+            recovery.process = None
+            await supervisor._drain_for_update(str(os.getpid()))
 
     asyncio.run(drain())
     assert {id(call.args[0]) for call in stop_child.await_args_list} == {id(watch), id(disabled)}

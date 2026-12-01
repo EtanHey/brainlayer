@@ -21,13 +21,18 @@ public enum BrainBarKegLaunch {
     }
 
     public static func whileIdle<T>(root: String = root, _ launch: () throws -> T) throws -> T {
-        try withLock(root: root, mode: LOCK_SH) {
-            if try liveUpdatePID(root: root) != nil { throw Blocked.updating }
-            return try launch()
-        }
+        try withLock(root: root, mode: LOCK_SH, launch)
     }
 
     public static func liveUpdatePID(root: String = root) throws -> Int32? {
+        do {
+            return try whileIdle(root: root) { nil }
+        } catch Blocked.updating {
+            return try readOwnerPID(root: root)
+        }
+    }
+
+    private static func readOwnerPID(root: String) throws -> Int32? {
         guard let text = try read(root + "/update.lock/pid", encoding: .ascii)?.trimmingCharacters(in: .whitespacesAndNewlines),
               text.utf8.count <= 10, text.utf8.allSatisfy({ (48...57).contains($0) }),
               let pid = Int32(text), pid > 1 else { return nil }

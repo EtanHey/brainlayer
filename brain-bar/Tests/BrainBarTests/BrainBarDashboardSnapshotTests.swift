@@ -650,11 +650,11 @@ final class BrainBarDashboardSnapshotTests: XCTestCase {
             let collector = StatsCollector.fixture(
                 stats: base.stats,
                 daemon: state.daemon,
-                daemonUnavailability: state.reason,
-                lastDaemonAnswerAt: state.answer,
                 agentActivity: base.agentActivity,
                 state: PipelineState.derive(daemon: state.daemon, stats: base.stats),
-                lastDataFetchedAt: base.lastDataFetchedAt
+                lastDataFetchedAt: base.lastDataFetchedAt,
+                daemonUnavailability: state.reason,
+                lastDaemonAnswerAt: state.answer
             )
             for width: CGFloat in [760, 960, 1_280] {
                 let panelState = BrainBarDashboardPanelState()

@@ -21,14 +21,16 @@ from .pipeline.secret_scrub import scrub_secrets
 class ProcessScanUnavailable(Exception):
     """Detection is unknown; only the safe exception class name may escape."""
 
+    def __init__(self, message: str, *, inspection_timeout: bool = False):
+        super().__init__(message)
+        self.inspection_timeout = inspection_timeout
+
 
 def inspect_processes(function, *args):
     try:
         return function(*args)
     except (subprocess.TimeoutExpired, TimeoutError) as exc:
-        error = ProcessScanUnavailable(type(exc).__name__)
-        error.inspection_timeout = True
-        raise error from None
+        raise ProcessScanUnavailable(type(exc).__name__, inspection_timeout=True) from None
 
 
 def process_table():

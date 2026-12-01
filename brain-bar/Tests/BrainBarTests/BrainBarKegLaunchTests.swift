@@ -17,7 +17,7 @@ final class BrainBarKegLaunchTests: XCTestCase {
         try Data(text.utf8).write(to: url, options: .atomic)
     }
 
-    func testAllKegLaunchersRefuseLivePIDNonterminalStateAndExclusiveFlock() throws {
+    func testAllKegLaunchersRefuseExclusiveFlock() throws {
         let root = try fixture()
         let executable = root.appendingPathComponent("brainlayer")
         let marker = root.appendingPathComponent("started")
@@ -54,15 +54,14 @@ final class BrainBarKegLaunchTests: XCTestCase {
 
         try write("op\nsuccess\n", to: state)
         try write("\(getpid())\n", to: pid)
-        assertLaunchesDeferred()
-        try FileManager.default.removeItem(at: lock)
-
-
-        try write("op\ncancelled\n", to: state)
-        let custody = open(root.appendingPathComponent("update-custody.lock").path, O_RDWR | O_CLOEXEC)
+        XCTAssertNil(try BrainBarKegLaunch.liveUpdatePID(root: root.path))
+        let custody = open(root.appendingPathComponent("update-custody.lock").path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
         XCTAssertGreaterThanOrEqual(custody, 0)
         defer { close(custody) }
         XCTAssertEqual(flock(custody, LOCK_EX | LOCK_NB), 0)
+        XCTAssertEqual(try BrainBarKegLaunch.liveUpdatePID(root: root.path), getpid())
+        assertLaunchesDeferred()
+        try FileManager.default.removeItem(at: lock)
         assertLaunchesDeferred()
         XCTAssertEqual(flock(custody, LOCK_UN), 0)
 
@@ -80,6 +79,9 @@ final class BrainBarKegLaunchTests: XCTestCase {
             try write("op\n\(phase)\n", to: state)
             XCTAssertNoThrow(try BrainBarKegLaunch.whileIdle(root: root.path) {})
         }
+        try write("\(getpid())\n", to: lock.appendingPathComponent("pid"))
+        XCTAssertNil(try BrainBarKegLaunch.liveUpdatePID(root: root.path))
+        XCTAssertNoThrow(try BrainBarKegLaunch.whileIdle(root: root.path) {})
         try FileManager.default.removeItem(at: lock)
         try write("old-op\n", to: state)
         XCTAssertNoThrow(try BrainBarKegLaunch.whileIdle(root: root.path) {})
@@ -102,6 +104,10 @@ final class BrainBarKegLaunchTests: XCTestCase {
         let updateLock = root.appendingPathComponent("update.lock")
         try FileManager.default.createDirectory(at: updateLock, withIntermediateDirectories: false)
         try write("\(getpid())\n", to: updateLock.appendingPathComponent("pid"))
+        let custody = open(root.appendingPathComponent("update-custody.lock").path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        XCTAssertGreaterThanOrEqual(custody, 0)
+        defer { close(custody) }
+        XCTAssertEqual(flock(custody, LOCK_EX | LOCK_NB), 0)
         let dbPath = root.appendingPathComponent("brain.db").path
         let db = BrainDatabase(path: dbPath)
         defer { db.close() }

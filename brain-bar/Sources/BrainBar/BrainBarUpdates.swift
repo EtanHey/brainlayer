@@ -40,7 +40,8 @@ enum BrainBarReleaseFeed {
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
         func fetch(_ url: String) async throws -> Data {
-            let (data, response) = try await session.data(from: URL(string: url)!)
+            guard let endpoint = URL(string: url) else { throw URLError(.badURL) }
+            let (data, response) = try await session.data(from: endpoint)
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
             return data
         }
@@ -124,7 +125,7 @@ enum BrainBarReleaseFeed {
             guard generation == lifecycleGeneration else { return }
             guard BrainBarReleaseFeed.components(latest) != nil else { throw URLError(.cannotParseResponse) }
             lastCheck = now()
-            let superseded = offer == nil || BrainBarReleaseFeed.newer(latest, than: offer!)
+            let superseded = offer.map { BrainBarReleaseFeed.newer(latest, than: $0) } ?? true
             if BrainBarReleaseFeed.newer(latest, than: installed), superseded {
                 offer = latest; defaults.set(latest, forKey: "update.offer"); snoozed = false
             }
@@ -211,7 +212,7 @@ enum BrainBarReleaseFeed {
                 waitingRetryAt = now().addingTimeInterval(60)
                 if busy() == nil { lastCheck = nil; await check() }
             }
-        } else if lastAttempt == nil || now().timeIntervalSince(lastAttempt!) >= 6 * 3600 { await check() }
+        } else if lastAttempt.map({ now().timeIntervalSince($0) >= 6 * 3600 }) ?? true { await check() }
     }
 
     func resumeAttempt() {
@@ -278,7 +279,7 @@ enum BrainBarReleaseFeed {
 struct BrainBarUpdateRow: View {
     @ObservedObject var updates: BrainBarUpdates
     var header = false
-    var showDetails: (() -> Void)? = nil
+    var showDetails: (() -> Void)?
     var body: some View {
         if !header || (updates.offer != nil && !updates.snoozed) {
             HStack(spacing: 10) {

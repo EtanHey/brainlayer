@@ -198,7 +198,8 @@ class Supervisor:
             child.startup = asyncio.create_task(self._start_pending(child))
         return child.startup
 
-    async def _wait_start(self, child):
+    @staticmethod
+    async def _wait_start(child):
         if child.startup is not None:
             startup = child.startup
             await asyncio.shield(startup)
@@ -245,7 +246,9 @@ class Supervisor:
         if child.delay_reason == reason and now - child.delay_reported_at < 60:
             return
         child.delay_reason, child.delay_reported_at = reason, now
-        name = next(name for name, component in self.components.items() if component is child)
+        name = next((name for name, component in self.components.items() if component is child), None)
+        if name is None:
+            return
         delay = max(0, -child.retry_delay()) if child.retry_at else 0
         emit(
             self.diagnostics,
@@ -438,19 +441,54 @@ class Supervisor:
     async def _drain_for_update(self, owner: str):
         gated = [child for child in self.components.values() if child.update_root is not None]
         roots = {child.update_root for child in gated}
-        if not owner.isdecimal() or len(roots) != 1 or str(live_update_pid(roots.pop())) != owner:
+        live_owner = live_update_pid(roots.pop()) if len(roots) == 1 else None
+        if live_owner is None or str(live_owner) != owner:
             raise ValueError("drain requires the live update owner")
         async with self.lock:
             if self.stop.is_set():
                 raise RuntimeError("supervisor stopping")
             await asyncio.gather(*(self._wait_start(child) for child in gated))
-            if any(child.interval and child.process and child.process.poll() is None for child in gated):
+            if any(child.process and child.process.poll() is None for child in gated if child.interval):
                 raise RuntimeError("interval work still running")
             # No persistent pause to recover. The installer holds the exclusive flock
             # and all scheduler paths still check it when attempting to restart.
-            await asyncio.gather(*(self._stop_child(child) for child in gated if not child.interval))
-            if any(child.process is not None for child in gated if not child.interval):
+            continuous = [child for child in gated if not child.interval]
+            await asyncio.gather(*(self._stop_child(child) for child in continuous))
+            if any(child.process is not None for child in continuous):
                 raise RuntimeError("continuous jobs did not drain")
+
+    def _control_selection(self, action, name, owner):
+        selected = list(self.components.values()) if name == "*" else [self.components[name]]
+        if action in {"resume", "restart"}:
+            if name != "*" and (not selected[0].enabled or (action == "restart" and selected[0].paused)):
+                raise ValueError("component is configured OFF or paused")
+            selected = [c for c in selected if c.enabled and (action == "resume" or not c.paused)]
+        if action == "pause" and owner:
+            selected = [c for c in selected if c.enabled and not c.paused]
+        if action == "resume":
+            selected = [c for c in selected if c.paused]
+            if any(c.pause_owner != owner for c in selected):
+                raise ValueError("pause belongs to another owner")
+        return selected
+
+    async def _apply_control(self, action, name, owner):
+        async with self.lock:
+            if self.stop.is_set():
+                raise RuntimeError("supervisor stopping")
+            selected = self._control_selection(action, name, owner)
+            for child in selected:
+                child.paused = True
+                child.pause_owner = owner
+            results = await asyncio.gather(*(self._stop_child(c) for c in selected), return_exceptions=True)
+            if any(isinstance(r, BaseException) for r in results):
+                raise RuntimeError("control could not quiesce every selected group")
+            if action != "pause" and not self.stop.is_set():
+                for child in selected:
+                    child.paused, child.retry_at, child.pause_owner = False, 0, ""
+                    self._schedule_start(child)
+                    await self._wait_start(child)
+                if action == "restart" and any(c.process is None for c in selected):
+                    raise RuntimeError("restart did not start every component: " + "; ".join(c.error for c in selected))
 
     async def _control(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         try:
@@ -468,35 +506,7 @@ class Supervisor:
             if action == "drain-for-update":
                 await self._drain_for_update(owner)
             elif action != "status":
-                async with self.lock:
-                    if self.stop.is_set():
-                        raise RuntimeError("supervisor stopping")
-                    selected = list(self.components.values()) if name == "*" else [self.components[name]]
-                    if action in {"resume", "restart"}:
-                        if name != "*" and (not selected[0].enabled or (action == "restart" and selected[0].paused)):
-                            raise ValueError("component is configured OFF or paused")
-                        selected = [c for c in selected if c.enabled and (action == "resume" or not c.paused)]
-                    if action == "pause" and owner:
-                        selected = [c for c in selected if c.enabled and not c.paused]
-                    if action == "resume":
-                        selected = [c for c in selected if c.paused]
-                        if any(c.pause_owner != owner for c in selected):
-                            raise ValueError("pause belongs to another owner")
-                    for child in selected:
-                        child.paused = True
-                        child.pause_owner = owner
-                    results = await asyncio.gather(*(self._stop_child(c) for c in selected), return_exceptions=True)
-                    if any(isinstance(r, BaseException) for r in results):
-                        raise RuntimeError("control could not quiesce every selected group")
-                    if action != "pause" and not self.stop.is_set():
-                        for child in selected:
-                            child.paused, child.retry_at, child.pause_owner = False, 0, ""
-                            self._schedule_start(child)
-                            await self._wait_start(child)
-                        if action == "restart" and any(c.process is None for c in selected):
-                            raise RuntimeError(
-                                "restart did not start every component: " + "; ".join(c.error for c in selected)
-                            )
+                await self._apply_control(action, name, owner)
             response = self.status()
         except Exception as exc:
             response = {"error": str(exc)}

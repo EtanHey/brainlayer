@@ -140,14 +140,6 @@
         "target": "httpx.AsyncClient().send"
       }
     },
-    "06d5e20cd10ded2668e31fe8def43e37d43fd132b92ab16d7aaef6a4541d12df": {
-      "non_cloud_purpose": "Release-feed checks, filesystem-only installer discovery, and local launchd install custody. Retries parked updates when jobs clear. No model transport.",
-      "site": {
-        "body_sha256": "e58b3318602ac775dabcd3e3cbe0da1abf25b67808591bf5312eb7cd1d3edeaf",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBar/BrainBarUpdates.swift"
-      }
-    },
     "06edcd5351504300ed1b8212f1a232ec0f7bdc9974cdeff9224f974d1fbb9247": {
       "non_cloud_purpose": "Owner-only local Unix supervisor status and token-owned pause/resume for an inherited maintenance writer lease; subprocess only reads operator launchctl disabled state. No model sender.",
       "site": {
@@ -1244,14 +1236,6 @@
         "target": "subprocess.check_output"
       }
     },
-    "2ffc52b43b05956c8ee00afff14673eda20cd97131dcf8ae6c1df28d5571f465": {
-      "non_cloud_purpose": "Private launchd configuration and local calendar admission before keg Python exec. Shared custody preserves running backups. The calendar records its bounded wait and uses the existing local job alert on timeout.",
-      "site": {
-        "body_sha256": "774de46591bba4ce9319bf9d010f1aea93fde945e2b72a0a279fa63efd7af89e",
-        "kind": "non_python_source",
-        "path": "scripts/launchd/brainlayer-env-run.sh"
-      }
-    },
     "30ac96d42bb27eb338d14a8cd3dd08306576ac820ff4e5928159708f1c961e3a": {
       "non_cloud_purpose": "Existing local command/type metadata: Git, process inspection, launchctl, backup supervision or installed helper; no cloud model subprocess. Site: src/brainlayer/jsonl_backup.py <module>.copy_archive_to_icloud subprocess.TimeoutExpired.",
       "site": {
@@ -1970,6 +1954,16 @@
         "target": "subprocess.check_output"
       }
     },
+    "470b9c8c60e2a94138c8e639617b9982c4807c26e1af169d15678dc8efb9ee45": {
+      "non_cloud_purpose": "Offline local updater verification harness: subprocess runs only targeted pytest cases with injected fake brew, app, process sampler and keg against isolated deliberately broken script copies. No real brew, network, production data or model call.",
+      "site": {
+        "call_sha256": "6169748fb59abd80fba3320477a5c53fb15d1d371b6118e8fa192ed5c2399cf7",
+        "kind": "child_process",
+        "owner": "<module>.main",
+        "path": "scripts/check_brainbar_update_mutations.py",
+        "target": "subprocess.run"
+      }
+    },
     "47244bdf50632f30d06315d5b8a1226e35b8bb127fe8f0d4e77a8f495390735e": {
       "non_cloud_purpose": "Private retirement guard/probe: capture original callables or blocked controls, local package metadata, and synthetic SQLite only; no candidate send admitted. Site: scripts/retirement_probe.py <module>.inspect_sdk importlib.util.find_spec.",
       "site": {
@@ -2560,14 +2554,6 @@
         "target": "subprocess.check_output"
       }
     },
-    "5e724f0cc45f02e86ae2f6d3cc7ad1031b68757a0c0bdf11e9a81a802b2c8c08": {
-      "non_cloud_purpose": "Local Python search helper on a Unix socket with a fixed command, admitted under shared updater custody. No external model or network endpoint.",
-      "site": {
-        "body_sha256": "a148137b1e60697b79ddb5c2344d0d86d4a011d4f14bae792bff686248ece434",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBarDaemon/HybridSearchHelperClient.swift"
-      }
-    },
     "5efbc0753a92f2f18e4025347c2c15928aa84bf1954f547141ff6d1787dc3de6": {
       "non_cloud_purpose": "Existing local hostname metadata or AF_UNIX BrainBar/MCP helper transport; not an Internet model endpoint. Site: src/brainlayer/brainbar_hybrid_helper.py <module>.HybridSearchHelper.serve_forever socket.socket().settimeout.",
       "site": {
@@ -2998,6 +2984,14 @@
         "target": "conn.sendall"
       }
     },
+    "6c7e7d2ba670e70cac8720903a718f9d9b2bf34b44e95102132965e76f4d0539": {
+      "non_cloud_purpose": "Local Python search helper on a Unix socket with a fixed command, admitted under shared updater custody. No external model or network endpoint.",
+      "site": {
+        "body_sha256": "22df82f034c19acb29f7cd2dcc28925a0e676da73ad8f35ff47e09f983564419",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBarDaemon/HybridSearchHelperClient.swift"
+      }
+    },
     "6ceb49a82a237e293bc1a3559fc6fae4ac19058408107d7693150962e2c8e420": {
       "non_cloud_purpose": "Standard-library subprocess binding for local launchctl custody and fixed bash/plutil syntax preflight; no cloud/model client or network sender.",
       "site": {
@@ -3406,6 +3400,14 @@
         "target": "ctypes.CDLL"
       }
     },
+    "78bd68546611a8999f5a55c032525b9ce39acaa18910154116061a0e9c00450d": {
+      "non_cloud_purpose": "Private launchd configuration and local calendar admission before keg Python exec. Shared custody preserves running backups. The calendar records its bounded wait and uses the existing local job alert on timeout.",
+      "site": {
+        "body_sha256": "b95abf602c9f33ba1cc1bbaebf0c994a34172e4c8ec933ad8378f3bd2105f3a3",
+        "kind": "non_python_source",
+        "path": "scripts/launchd/brainlayer-env-run.sh"
+      }
+    },
     "79343417b0e866f661f3af1d34d5a944d56b914d837f420253db5afe270724b4": {
       "non_cloud_purpose": "Stdlib local process custody and Unix peer credentials; imports do not activate commands or connect to cloud endpoints.",
       "site": {
@@ -3522,16 +3524,6 @@
         "owner": "<module>.load_whatsapp_messages",
         "path": "src/brainlayer/pipeline/unified_timeline.py",
         "target": "sqlite3.connect"
-      }
-    },
-    "7e7a7d02dad0ceb76b01801c3a8db952a68ab45a23ab55fdf3ee5413f03e715f": {
-      "non_cloud_purpose": "Offline local updater verification harness: subprocess runs only targeted pytest cases with injected fake brew, app, process sampler and keg against isolated deliberately broken script copies. No real brew, network, production data or model call.",
-      "site": {
-        "call_sha256": "bafb4781a34419c28271059706bf2912b46a50c97d586020217f622f2c8ec1f3",
-        "kind": "child_process",
-        "owner": "<module>.main",
-        "path": "scripts/check_brainbar_update_mutations.py",
-        "target": "subprocess.run"
       }
     },
     "7f473b9df716b6697971d1b0573a23c86bcd4cde3438f886459a3fc4d9f0819f": {
@@ -3914,6 +3906,14 @@
         "target": "import subprocess"
       }
     },
+    "8b2d154374599c05f599c17a1f6384b5b907f5556fc2074cc2459aae60a5e912": {
+      "non_cloud_purpose": "Local Python search helper on a Unix socket with a fixed command, admitted under shared updater custody. No external model or network endpoint.",
+      "site": {
+        "body_sha256": "22df82f034c19acb29f7cd2dcc28925a0e676da73ad8f35ff47e09f983564419",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBar/HybridSearchHelperClient.swift"
+      }
+    },
     "8b747a5fbcc43e532d8cadb9fae8e97b1ac35871f74250a0f2c5cd7b41f7f2b8": {
       "non_cloud_purpose": "Private retirement guard/probe: capture original callables or blocked controls, local package metadata, and synthetic SQLite only; no candidate send admitted. Site: scripts/retirement_probe.py <module>.inspect_sdk importlib.metadata.distribution.",
       "site": {
@@ -4182,14 +4182,6 @@
         "owner": "<module>.repair_index_completeness",
         "path": "src/brainlayer/index_completeness.py",
         "target": "sqlite3.connect"
-      }
-    },
-    "9594b2420206a8b63fe136e65f83711bc8f9e0dfe6006c6a0dd882b8775b4d7c": {
-      "non_cloud_purpose": "Homebrew release updater. Owner-only local supervisor drain, inherited custody through the installer and handoff, signature-gated recovery of the unchanged keg, and a verified replacement receipt for consolidation. Stops BrainBar jobs and their descendants before formula, checks local health and unregisters retained rollback after success.",
-      "site": {
-        "body_sha256": "6068b0c352e9e6a80d061e2a76819b616900f5e59f556d46e1e644394eff5067",
-        "kind": "non_python_source",
-        "path": "scripts/brainbar-update.sh"
       }
     },
     "95b955595b829d88e3519e3db0ab202d48a8a35b3ae03e01b97ea0710dbfbab0": {
@@ -4838,6 +4830,14 @@
         "owner": "<module>.drive_offload_holds",
         "path": "src/brainlayer/drive_archive.py",
         "target": "subprocess.run"
+      }
+    },
+    "ac5228fea18affd5bd076f4567fab3e22ece906d5ae1ab1dd444e140a1df24c1": {
+      "non_cloud_purpose": "Release-feed checks, filesystem-only installer discovery, and local launchd install custody. Retries parked updates when jobs clear. No model transport.",
+      "site": {
+        "body_sha256": "424711ed12941930c1ba606e9d03ffac8626d7cc3e50aea7511fb25321db11e4",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBar/BrainBarUpdates.swift"
       }
     },
     "ad6522adc4bc39857a4d36d679d90aa650e061e10c9246d5289d36ffce90ccd9": {
@@ -5658,14 +5658,6 @@
         "owner": "<module>",
         "path": "scripts/retirement_guard.py",
         "target": "import importlib.util"
-      }
-    },
-    "c2ad7157c0887dff923f9ab2f42d481ed672388a2c809b36db97e735fb27fc4f": {
-      "non_cloud_purpose": "Local Python search helper on a Unix socket with a fixed command, admitted under shared updater custody. No external model or network endpoint.",
-      "site": {
-        "body_sha256": "a148137b1e60697b79ddb5c2344d0d86d4a011d4f14bae792bff686248ece434",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBar/HybridSearchHelperClient.swift"
       }
     },
     "c31de91e6059990d189c7d48d35d4d3162747cdb88977cdc06605b3db5784ff2": {
@@ -6656,6 +6648,14 @@
         "owner": "<module>.native_id",
         "path": "scripts/harness_probe_t3.py",
         "target": "sqlite3.connect"
+      }
+    },
+    "ea55d91fea0a177047389cc412fad2260e96a2b51e514c7d6b200b9cd5edb08a": {
+      "non_cloud_purpose": "Homebrew release updater. Owner-only local supervisor drain, inherited custody through the installer and handoff, signature-gated recovery of the unchanged keg, and a verified replacement receipt for consolidation. Stops BrainBar jobs and their descendants before formula, checks local health and unregisters retained rollback after success.",
+      "site": {
+        "body_sha256": "9b4823c3eb1235176225364499d9959d6ab73149450e0699443738e2375e54a6",
+        "kind": "non_python_source",
+        "path": "scripts/brainbar-update.sh"
       }
     },
     "ea840c08afedc3200fe4da9589754b6775e48a559481aaf32932ce03737e36fb": {

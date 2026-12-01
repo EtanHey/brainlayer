@@ -88,7 +88,7 @@ load_simple_env_file() {
             continue
         fi
         case "$value" in
-            *'$('*|*'`'*)
+            *\$\(*|*\`*)
                 continue
                 ;;
         esac
@@ -214,19 +214,8 @@ if [ "${BRAINLAYER_LAUNCHD_SERVICE:-}" = maintenance ] && [ "${BRAINLAYER_CALEND
       loop do
         File.open(File.join(root, "update-custody.lock"), "a") do |lease|
           if lease.flock(File::LOCK_SH | File::LOCK_NB)
-            live = begin
-              raw = File.read(File.join(root, "update.lock", "pid")).strip
-              pid = raw.match?(/\A[0-9]{1,10}\z/) ? raw.to_i : 0
-              pid.between?(2, 2147483647) && Process.kill(0, pid) > 0
-            rescue Errno::ENOENT, Errno::ESRCH, ArgumentError
-              false
-            rescue Errno::EPERM
-              true
-            end
-            unless live
-              lease.close_on_exec = false
-              exec(*ARGV)
-            end
+            lease.close_on_exec = false
+            exec(*ARGV)
           end
         end
         unless recorded

@@ -15,7 +15,11 @@ def update_root() -> Path:
 
 
 def live_update_pid(root: Path) -> int | None:
-    # The persisted receipt is for recovery and display. Only the PID is an owner.
+    try:
+        with update_custody(root):
+            return None
+    except UpdateInProgress:
+        pass
     try:
         text = (root / "update.lock/pid").read_text(encoding="ascii").strip()
     except (FileNotFoundError, UnicodeError):
@@ -44,8 +48,6 @@ def update_custody(root: Path):
             fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
             raise UpdateInProgress from None
-        if live_update_pid(root) is not None:
-            raise UpdateInProgress
         yield fd
     finally:
         os.close(fd)

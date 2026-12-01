@@ -51,6 +51,15 @@ def resource_policy(plist):
     return policy
 
 
+def _location(plist, key, label):
+    value = plist.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str) or not Path(value).is_absolute():
+        raise ValueError(f"{key} must be absolute: {label}")
+    return Path(value)
+
+
 def load_components(path: Path, socket_path: Path) -> dict[str, Component]:
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "r") as stream:
         info = os.fstat(stream.fileno())
@@ -106,22 +115,14 @@ def load_components(path: Path, socket_path: Path) -> dict[str, Component]:
         if type(throttle) not in {int, float} or not math.isfinite(throttle) or throttle <= 0:
             raise ValueError(f"invalid ThrottleInterval: {label}")
 
-        def location(key):
-            value = plist.get(key)
-            if value is None:
-                return None
-            if not isinstance(value, str) or not Path(value).is_absolute():
-                raise ValueError(f"{key} must be absolute: {label}")
-            return Path(value)
-
         child = Component(
             tuple(argv),
             env | {"BRAINLAYER_SUPERVISOR_SOCKET": str(socket_path)},
-            location("StandardOutPath"),
-            location("StandardErrorPath"),
+            _location(plist, "StandardOutPath", label),
+            _location(plist, "StandardErrorPath", label),
             enabled=record["enabled"],
             exit_timeout=grace,
-            cwd=location("WorkingDirectory"),
+            cwd=_location(plist, "WorkingDirectory", label),
             interval=interval,
             run_timeout=timeout,
             policy=resource_policy(plist),

@@ -94,6 +94,13 @@ enum BrainLayerLaunchdJob: String, CaseIterable, Identifiable, Sendable {
 
     var id: String { rawValue }
 
+    var isContinuous: Bool {
+        switch self {
+        case .watch, .drain, .hotlane: true
+        default: false
+        }
+    }
+
     var title: String {
         switch self {
         case .hotlane: "Hotlane"
@@ -946,15 +953,6 @@ struct BrainLayerLaunchdStatusProvider: BrainLayerLaunchdStatusSampling {
         return BrainLayerLaunchdCommandResult(updateBlock: result.updateBlock, terminationStatus: result.terminationStatus, output: result.output)
     }
 
-}
-
-private extension BrainLayerLaunchdJob {
-    var isContinuous: Bool {
-        switch self {
-        case .watch, .drain, .hotlane: true
-        default: false
-        }
-    }
 }
 
 struct StaticBrainLayerLaunchdStatusProvider: BrainLayerLaunchdStatusSampling {

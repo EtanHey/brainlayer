@@ -117,6 +117,7 @@ def main():
             env=dict(os.environ, BRAINBAR_UPDATE_SCRIPT=str(script)),
             capture_output=True,
             text=True,
+            check=False,
         )
         output = result.stdout + result.stderr
         (directory / "red.log").write_text(output)

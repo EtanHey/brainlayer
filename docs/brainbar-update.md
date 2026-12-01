@@ -79,11 +79,11 @@ admission again before restarting. After signatures pass, an owner-bound receipt
 allows the verified replacement supervisor to start its continuous jobs for
 consolidation readiness. The existing activation lock is unchanged.
 
-The Swift launchers, Python job admission, and fleet watchdog use the same
-owner rule. A valid PID in `update.lock/pid` owns the update while the process
-exists. The kernel flock also excludes launches during setup and any remaining
-child work. An `update-state` receipt is history. A parked, interrupted, or
-malformed receipt cannot keep admission closed after custody ends.
+The Swift launchers, Python job admission, calendar, and fleet watchdog check
+the same kernel flock. When the shared lock is available, launch can proceed
+even if an old receipt names a PID now used by another process. The supervisor
+requires both exclusive custody and a live PID for owner-bound operations.
+An `update-state` receipt records progress and recovery information.
 
 Drive auth, maintenance retry, and job probes report an in-progress update
 when a launch is deferred. Hybrid search reports the deferral and returns local
@@ -114,7 +114,9 @@ quiescence and supervisor admission fixes for an in-app update to exercise both.
 A helper that only takes over after the formula step cannot protect that step.
 The live gate is the M1 in-app update from 1.6.19 to 1.6.20. Compare the
 Python crash report inventory before and after and require zero new reports.
-The 1.6.18 to 1.6.19 hop still starts with the older supervisor.
+The 1.6.18 to 1.6.19 hop starts with the older supervisor and uses its installed
+helper. Release workers must use that helper for this hop. The 1.6.19 helper
+requires the new supervisor's drain command.
 
 Cancellation is accepted before the helper stops BrainBar. Once the stop starts,
 the helper continues to completion or recovery. The state file contains operation

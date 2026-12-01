@@ -61,9 +61,8 @@ def _start_stubborn_app(app: Path) -> subprocess.Popen:
     exe = str(app / "Contents/MacOS/BrainBar")
     # Its own session, so cleanup can reap the whole process group.
     return subprocess.Popen(
-        [exe, "-c", "import time; time.sleep(300)"],
+        ["/bin/bash", "-c", 'trap "" TERM; exec "$0" -c "import time; time.sleep(300)"', exe],
         start_new_session=True,
-        preexec_fn=lambda: signal.signal(signal.SIGTERM, signal.SIG_IGN),
     )
 
 
@@ -271,7 +270,9 @@ fi
         env.update(extra)
         if jobs is not None:
             env["BRAINBAR_UPDATE_JOBS"] = str(jobs)
-        result = subprocess.run(["bash", str(SCRIPT), "2.0.0", operation], env=env, capture_output=True, text=True)
+        result = subprocess.run(
+            ["bash", str(SCRIPT), "2.0.0", operation], env=env, capture_output=True, text=True, check=False
+        )
         return result, log.read_text() if log.exists() else "", root, app
 
     return run
@@ -291,6 +292,7 @@ def test_failure_before_cask_preserves_old_app(install, step):
     assert result.returncode != 0, result.stderr
     assert "--cask etanhey/layers/brainbar\n" not in log.replace("--json=v2 --cask", "metadata")
     assert "activate" not in log
+    assert (root / "update-state").read_text().splitlines()[1] == "recovery-required"
     assert (app / "identity").read_text() == "old"
     assert not (root / "update.lock").exists()
 
@@ -324,7 +326,7 @@ def test_success_order(install):
 
 
 def test_busy_never_mutates(install):
-    result, log, root, app = install("busy")
+    result, log, root, _ = install("busy")
     assert result.returncode == 0
     assert "upgrade" not in log
     assert "waiting" in (root / "update-state").read_text()
@@ -462,6 +464,7 @@ def test_update_script_packaged_mode(tmp_path):
         capture_output=True,
         text=True,
         timeout=120,
+        check=False,
     )
     assert result.returncode == 0, result.stderr
     assert os.access(package / "brainlayer/launchd/brainbar-update.sh", os.X_OK)
@@ -470,7 +473,6 @@ def test_update_script_packaged_mode(tmp_path):
 @pytest.mark.parametrize("status", ["idle", "busy", "stale", "missing"])
 def test_job_snapshot_preflight(install, tmp_path, status):
     import json
-    import time
 
     jobs = tmp_path / "jobs.json"
     if status != "missing":
@@ -518,7 +520,6 @@ def test_prune_failure_does_not_prevent_restore(install):
 
 
 def test_reaper_blocks_new_acquisition_during_owner_read(install):
-    import time
 
     _, _, root, app = install("busy")
     lock = root / "update.lock"
@@ -553,8 +554,6 @@ def test_reaper_blocks_new_acquisition_during_owner_read(install):
 
 
 def test_custody_survives_supervisor_death_until_installer_exits(install):
-    import signal
-    import time
 
     _, _, root, app = install("busy")
     commands = app.parents[1] / "bin"
@@ -648,7 +647,7 @@ def test_running_app_that_ignores_quit_is_stopped_before_bundle_moves(install, t
     proc = _start_stubborn_app(app_path)
     try:
         _wait_for_command(proc, str(app_path / "Contents/MacOS/BrainBar"))
-        result, log, root, app = install()
+        result, log, root, _ = install()
         assert "ALIVE_AT_FORMULA" not in log, "BrainBar was still running at the formula swap"
         assert "MOVED_RUNNING" not in log, "the running bundle was moved"
         assert "ALIVE_AT_CASK" not in log, "BrainBar was still running when Homebrew reinstalled the cask"
@@ -672,7 +671,7 @@ def test_process_that_only_names_the_bundle_is_left_alone(install, tmp_path):
     proc = subprocess.Popen(["/usr/bin/tail", "-f", str(exe)], start_new_session=True)
     try:
         _wait_for_command(proc, "/usr/bin/tail")
-        result, log, root, app = install()
+        result, _, root, _ = install()
         assert proc.poll() is None, "a process that merely names a bundle path was killed"
         assert result.returncode == 0, result.stderr
         assert "success" in (root / "update-state").read_text()
@@ -714,7 +713,7 @@ def test_failed_plist_restore_is_recovery_required_with_exact_commands(install):
 
 
 def test_services_boot_out_before_cask_and_activation_runs_once(install, tmp_path):
-    result, log, root, app = install()
+    result, log, _, _ = install()
     assert result.returncode == 0, result.stderr
     uid = os.getuid()
     assert (
@@ -736,7 +735,7 @@ def test_failed_bootout_leaves_bundle_and_restarts_old_app(install):
 
 
 def test_trashed_plists_are_restored_before_activation(install):
-    result, log, root, app = install("no-plists")
+    result, _, root, app = install("no-plists")
     assert result.returncode == 0, result.stderr
     agents = app.parents[1] / "LaunchAgents"
     assert (agents / "com.brainlayer.brainbar.plist").read_text() == "old"
@@ -745,7 +744,7 @@ def test_trashed_plists_are_restored_before_activation(install):
 
 
 def test_approval_is_carried_after_security_checks(install):
-    result, log, root, app = install()
+    result, log, _, _ = install()
     assert result.returncode == 0, result.stderr
     # Old app 0x03c1 is user-approved (0x40); the new quarantine 0x0381 gains the flag, provenance kept.
     assert "xattr -w com.apple.quarantine 03c1;6b05b29d;;new" in log
@@ -753,7 +752,7 @@ def test_approval_is_carried_after_security_checks(install):
 
 
 def test_gatekeeper_rejection_rolls_back(install):
-    result, log, root, app = install("gatekeeper")
+    result, _, root, app = install("gatekeeper")
     assert result.returncode != 0
     assert (app / "identity").read_text() == "old"
     assert "failed" in (root / "update-state").read_text()
@@ -769,7 +768,8 @@ def test_rollback_stops_the_new_app_before_moving_it(install, tmp_path):
     try:
         assert result.returncode != 0
         assert "MOVED_RUNNING" not in log, "rollback moved the running new bundle"
-        alive = subprocess.run(["ps", "-o", "stat=", "-p", str(new_pid)], capture_output=True, text=True).stdout.strip()
+        status = subprocess.run(["ps", "-o", "stat=", "-p", str(new_pid)], capture_output=True, text=True, check=False)
+        alive = status.stdout.strip()
         assert not alive or alive.startswith("Z"), "the new BrainBar process survived rollback"
         assert (app / "identity").read_text() == "old"
         rollback = log[log.index("activate") :]
@@ -784,7 +784,7 @@ def test_hands_over_to_the_new_kegs_script_with_custody(install, tmp_path):
     newer = keg / "brainbar-update.sh"
     newer.write_text(SCRIPT.read_text().replace("\nshift\n", '\nshift\necho "new-script $*" >> "$TEST_LOG"\n', 1))
     newer.chmod(0o755)
-    result, log, root, app = install()
+    result, log, root, _ = install()
     assert result.returncode == 0, result.stderr
     assert "new-script --handoff 2.0.0 test-operation" in log
     formula_pid = log.split("formula-ppid ")[1].split()[0]
@@ -802,6 +802,7 @@ def test_handoff_refuses_without_live_custody(install, tmp_path):
         env=dict(os.environ, BRAINBAR_UPDATE_ROOT=str(root), BRAINBAR_UPDATE_PATH="/usr/bin:/bin"),
         capture_output=True,
         text=True,
+        check=False,
     )
     assert result.returncode == 75
     assert "waiting" in (root / "update-state").read_text()
@@ -903,6 +904,7 @@ touch "$CALENDAR_MARKER"
             capture_output=True,
             text=True,
             timeout=15,
+            check=False,
         )
 
     with (root / "update-custody.lock").open("a") as lease:
@@ -912,14 +914,15 @@ touch "$CALENDAR_MARKER"
         assert not marker.exists()
 
     pid_file.write_text(str(os.getpid()))
-    assert run().returncode == 75
-    assert not marker.exists()
+    assert run().returncode == 0
+    assert marker.exists()
+    marker.unlink()
 
     def journal():
         return [json.loads(line) for line in (state / "runs.jsonl").read_text().splitlines()]
 
-    assert [row["event"] for row in journal()] == ["update-lock-wait", "calendar-admission-deferred"] * 2
-    assert [row.get("status") for row in journal()] == [None, "deferred"] * 2
+    assert [row["event"] for row in journal()] == ["update-lock-wait", "calendar-admission-deferred"]
+    assert [row.get("status") for row in journal()] == [None, "deferred"]
     assert json.loads(alerts.read_text()) == {
         "existing": "keep",
         "backup-daily": journal()[-1]["reason"],
@@ -931,21 +934,21 @@ touch "$CALENDAR_MARKER"
     admitted = run()
     assert admitted.returncode == 0, admitted.stderr
     assert marker.exists()
-    assert len(journal()) == 4
+    assert len(journal()) == 2
 
     marker.unlink()
     with (root / "update-custody.lock").open("a") as lease, ThreadPoolExecutor(max_workers=1) as pool:
         fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
         waiting = pool.submit(run, "8")
         deadline = time.monotonic() + 5
-        while len(journal()) < 5 and time.monotonic() < deadline:
+        while len(journal()) < 3 and time.monotonic() < deadline:
             time.sleep(0.02)
         assert journal()[-1]["event"] == "update-lock-wait"
         assert not marker.exists()
         fcntl.flock(lease, fcntl.LOCK_UN)
         admitted = waiting.result(timeout=10)
     assert admitted.returncode == 0, admitted.stderr
-    assert marker.exists() and len(journal()) == 5
+    assert marker.exists() and len(journal()) == 3
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="updater contacts the macOS launchd supervisor")

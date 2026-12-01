@@ -69,17 +69,6 @@ begin
   FileUtils.mkdir_p(root, mode: 0700)
   File.open(File.join(root, "update-custody.lock"), "a") do |custody|
     exit 75 unless custody.flock(File::LOCK_SH | File::LOCK_NB)
-    begin
-      raw = File.read(File.join(root, "update.lock", "pid")).strip
-      pid = raw.match?(/\A[0-9]{1,10}\z/) ? raw.to_i : 0
-      if pid.between?(2, 2147483647)
-        Process.kill(0, pid)
-        exit 75
-      end
-    rescue Errno::ENOENT, Errno::ESRCH, ArgumentError
-    rescue Errno::EPERM
-      exit 75
-    end
     uid, label, plist = ARGV
     system("launchctl", "enable", "gui/#{uid}/#{label}", err: File::NULL)
     exit(system("launchctl", "bootstrap", "gui/#{uid}", plist, err: File::NULL) ? 0 : 1)

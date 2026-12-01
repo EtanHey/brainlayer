@@ -443,9 +443,7 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
             let pathBytes = try Self.validateSocketPath(socketPath)
             withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
                 ptr.withMemoryRebound(to: CChar.self, capacity: pathBytes.count) { dest in
-                    pathBytes.withUnsafeBufferPointer { src in
-                        _ = memcpy(dest, src.baseAddress!, src.count)
-                    }
+                    for (index, byte) in pathBytes.enumerated() { dest[index] = byte }
                 }
             }
 
@@ -520,14 +518,15 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
             var written = 0
             while written < data.count {
                 let count = write(fd, base.advanced(by: written), data.count - written)
-                if count < 0 {
+                switch count {
+                case ..<0:
                     if errno == EINTR { continue }
                     throw HybridSearchHelperError.write(errno)
-                }
-                if count == 0 {
+                case 0:
                     throw HybridSearchHelperError.write(EPIPE)
+                default:
+                    written += count
                 }
-                written += count
             }
         }
     }
@@ -540,12 +539,10 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
             let count = buffer.withUnsafeMutableBytes { rawBuffer in
                 read(fd, rawBuffer.baseAddress, bufferSize)
             }
-            if count < 0 {
+            if count <= Int.zero {
+                if count == Int.zero { break }
                 if errno == EINTR { continue }
                 throw HybridSearchHelperError.read(errno)
-            }
-            if count == 0 {
-                break
             }
 
             let chunk = buffer[..<count]
@@ -614,8 +611,8 @@ enum HybridSearchHelperError: LocalizedError {
     static func helperErrorClass(fromResponse raw: Any?) -> String {
         guard let raw = raw as? String else { return "<missing>" }
         let scalars = Array(raw.unicodeScalars)
-        let isASCIIAlnum: (Unicode.Scalar) -> Bool = {
-            ("a"..."z").contains($0) || ("A"..."Z").contains($0) || ("0"..."9").contains($0)
+        let isASCIIAlnum: (Unicode.Scalar) -> Bool = { scalar in
+            ("a"..."z").contains(scalar) || ("A"..."Z").contains(scalar) || ("0"..."9").contains(scalar)
         }
         guard (1...64).contains(scalars.count),
               let first = scalars.first, ("A"..."Z").contains(first),
