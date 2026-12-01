@@ -1,6 +1,8 @@
 import fcntl
 import json
+import os
 import plistlib
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -68,13 +70,13 @@ def test_ineligible_state_never_attempts_or_consumes_identity(monitor, monkeypat
 def test_brew_started_during_preflight_defers_without_consuming_attempt(monitor, monkeypatch):
     worker, _, calls, _ = monitor
     states = iter([[], ["42 1 brew brew upgrade"]])
-    monkeypatch.setattr(auto, "brew_processes", lambda: next(states))
+    monkeypatch.setattr(auto, "brew_processes", lambda: next(states, []))
     worker.tick()
     assert not calls and not worker.state.exists()
 
 
 def test_success_clears_visible_alert(monitor, monkeypatch):
-    worker, _, calls, alerts = monitor
+    worker, _, _, alerts = monitor
     monkeypatch.setattr(
         auto.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0, stdout='{"ok":true}', stderr="")
     )
@@ -87,7 +89,7 @@ def test_process_scan_catches_brew_ruby_and_orphan_child(monkeypatch):
         "42 1 ruby /opt/homebrew/Library/Homebrew/brew.rb upgrade\n43 42 curl curl download",
         "43 1 ruby /opt/homebrew/Library/Homebrew/vendor/portable-ruby/bin/ruby",
     ]:
-        monkeypatch.setattr(auto, "process_table", lambda: output)
+        monkeypatch.setattr(auto, "process_table", lambda output=output: output)
         assert auto.brew_active()
     monkeypatch.setattr(auto, "process_table", lambda: "3 1 python python monitor.py")
     assert not auto.brew_active()
@@ -126,7 +128,7 @@ def test_supervisor_formula_wires_bounded_monitor(monkeypatch, tmp_path):
 
 
 def test_brew_deferral_is_not_a_failed_build_attempt(monitor, monkeypatch):
-    worker, _, calls, alerts = monitor
+    worker, _, _, alerts = monitor
 
     def deferred(*a, **k):
         return SimpleNamespace(returncode=1, stdout='{"ok":false,"stage":"deferred"}', stderr="")
@@ -222,7 +224,7 @@ def test_same_build_reinstall_rearms_once(monitor, stage):
 
 
 def test_loaded_current_bundle_records_ready_and_respects_later_bootout(monitor, monkeypatch):
-    worker, _, calls, alerts = monitor
+    worker, _, calls, _ = monitor
     monkeypatch.setattr(auto, "loaded", lambda *a: SimpleNamespace(returncode=0))
     monkeypatch.setattr(auto, "running_bundle_matches", lambda *a: True)
     worker.tick()
@@ -689,3 +691,214 @@ def test_update_deferral_alerts_after_fifteen_minutes_and_recovers(monitor, monk
     worker.tick()
     assert ("brainbar-activation-update", None) in alerts
     assert len(calls) == 1
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="BrainBar is supervised on macOS")
+@pytest.mark.parametrize(
+    "name, interval",
+    [
+        ("brainbar-activation", 5),
+        ("throughput-watchdog", 60),
+        ("health-check", 300),
+        ("log-cap", 300),
+        ("observability", 300),
+        ("t3-ingest", 300),
+        ("wal-checkpoint-fallback", 900),
+        ("transcript-backup-recovery", 3600),
+        ("database-upload-recovery", 3600),
+        ("watch", 0),
+        ("drain", 0),
+        ("hotlane", 0),
+    ],
+)
+def test_resident_supervisor_defers_keg_children_before_spawn(tmp_path, monkeypatch, name, interval):
+    from brainlayer import service_supervisor
+    from brainlayer.supervisor_jobs import with_brainbar_monitor
+
+    update_root = tmp_path / "update"
+    update_root.mkdir()
+    monkeypatch.setenv("BRAINBAR_UPDATE_ROOT", str(update_root))
+    path = tmp_path / "control.sock"
+    components = with_brainbar_monitor({name: service_supervisor.Component(("/fake/keg",), interval=interval)}, path)
+    supervisor = service_supervisor.Supervisor(components, path)
+    child = components[name]
+    calls = []
+
+    def spy(*args, **kwargs):
+        calls.append(kwargs)
+        raise RuntimeError("would start keg Python")
+
+    monkeypatch.setattr(service_supervisor, "gated_spawn", spy)
+    with (update_root / "update-custody.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        supervisor._start(child)
+        assert not calls
+        assert child.error == "BrainBar is updating"
+
+    (update_root / "update-state").write_text("op\nformula\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="would start keg Python"):
+        supervisor._start(child)
+    assert len(calls) == 1
+    calls.clear()
+
+    (update_root / "update-state").write_text("op\nsuccess\n", encoding="utf-8")
+    pid_file = update_root / "update.lock/pid"
+    pid_file.parent.mkdir()
+    pid_file.write_text(str(os.getpid()), encoding="ascii")
+    with pytest.raises(RuntimeError, match="would start keg Python"):
+        supervisor._start(child)
+    assert len(calls) == 1
+    assert bool(calls[0].get("extra_fds")) == bool(interval)
+    assert child.failures == 0
+
+
+@pytest.mark.parametrize("phase", ["waiting", "recovery-required", "quiesce", "formula", ""])
+@pytest.mark.parametrize("pid", ["2147483647", str(os.getpid())], ids=["dead", "reused"])
+def test_activation_admits_stale_receipt(monitor, phase, pid):
+    worker, _, _, _ = monitor
+    root = worker.update_root
+    root.mkdir(parents=True)
+    (root / "update-state").write_text(f"op\n{phase}\n")
+    (root / "update.lock").mkdir()
+    (root / "update.lock/pid").write_text(pid)
+    with worker.update_custody():
+        pass
+
+
+def test_update_drain_refuses_live_interval_then_stops_only_continuous_jobs(tmp_path, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from brainlayer.service_supervisor import Component, Supervisor
+
+    root = tmp_path / "update"
+    lock = root / "update.lock"
+    lock.mkdir(parents=True)
+    (lock / "pid").write_text(str(os.getpid()))
+    watch = Component(("watch",), update_root=root)
+    recovery = Component(("database-upload-recovery",), interval=3600, update_root=root)
+    disabled = Component(("disabled",), update_root=root)
+    disabled.paused = True
+    disabled.pause_owner = "operator"
+    recovery.process = SimpleNamespace(poll=lambda: None)
+    supervisor = Supervisor({"watch": watch, "recovery": recovery, "disabled": disabled}, tmp_path / "control.sock")
+    stop_child = AsyncMock()
+    monkeypatch.setattr(supervisor, "_stop_child", stop_child)
+
+    async def drain():
+        with pytest.raises(ValueError, match="live update owner"):
+            await supervisor._drain_for_update("1")
+        with pytest.raises(ValueError, match="live update owner"):
+            await supervisor._drain_for_update(str(os.getpid()))
+        with (root / "update-custody.lock").open("a") as custody:
+            fcntl.flock(custody, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with pytest.raises(RuntimeError, match="interval work still running"):
+                await supervisor._drain_for_update(str(os.getpid()))
+            stop_child.assert_not_awaited()
+            recovery.process = None
+            await supervisor._drain_for_update(str(os.getpid()))
+
+    asyncio.run(drain())
+    assert {id(call.args[0]) for call in stop_child.await_args_list} == {id(watch), id(disabled)}
+    assert disabled.paused and disabled.pause_owner == "operator"
+    assert not watch.paused
+
+
+def test_drain_rechecks_owner_after_pending_startup(tmp_path, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from brainlayer.service_supervisor import Component, Supervisor
+
+    root = tmp_path / "update"
+    lock = root / "update.lock"
+    lock.mkdir(parents=True)
+    (lock / "pid").write_text(str(os.getpid()))
+    supervisor = Supervisor({"watch": Component(("watch",), update_root=root)}, tmp_path / "control.sock")
+    stop = AsyncMock()
+    monkeypatch.setattr(supervisor, "_stop_child", stop)
+    with (root / "update-custody.lock").open("a") as custody:
+        fcntl.flock(custody, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        async def finish_start(_child):
+            fcntl.flock(custody, fcntl.LOCK_UN)
+
+        monkeypatch.setattr(supervisor, "_wait_start", finish_start)
+        with pytest.raises(ValueError, match="live update owner"):
+            asyncio.run(supervisor._drain_for_update(str(os.getpid())))
+    stop.assert_not_awaited()
+
+
+def test_drain_waits_for_all_stops_before_reporting_error(tmp_path, monkeypatch):
+    import asyncio
+
+    from brainlayer.service_supervisor import Component, Supervisor
+
+    root = tmp_path / "update"
+    lock = root / "update.lock"
+    lock.mkdir(parents=True)
+    (lock / "pid").write_text(str(os.getpid()))
+    watch = Component(("watch",), update_root=root)
+    hotlane = Component(("hotlane",), update_root=root)
+    supervisor = Supervisor({"watch": watch, "hotlane": hotlane}, tmp_path / "control.sock")
+
+    async def run():
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def stop(child):
+            if child is watch:
+                raise RuntimeError("watch cleanup failed")
+            started.set()
+            await finish.wait()
+
+        monkeypatch.setattr(supervisor, "_stop_child", stop)
+        drain = asyncio.create_task(supervisor._drain_for_update(str(os.getpid())))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            done, pending = await asyncio.wait({drain}, timeout=0.05)
+            assert not done and drain in pending
+        finally:
+            finish.set()
+            with pytest.raises(RuntimeError, match="watch cleanup failed"):
+                await drain
+
+    with (root / "update-custody.lock").open("a") as custody:
+        fcntl.flock(custody, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        asyncio.run(run())
+
+
+def test_only_verified_replacement_continuous_jobs_start_during_consolidation(tmp_path, monkeypatch):
+    from brainlayer import service_supervisor
+
+    root = tmp_path / "update"
+    lock = root / "update.lock"
+    lock.mkdir(parents=True)
+    (lock / "pid").write_text(str(os.getpid()))
+    (lock / "operation").write_text("op")
+    verified = tmp_path / "new-keg"
+    verified.mkdir()
+    verified_stat = verified.stat()
+    receipt = lock / "verified-keg"
+    receipt.write_text(f"{os.getpid()}\nother-operation\n{verified}\n{verified_stat.st_dev}\n{verified_stat.st_ino}\n")
+    watch = service_supervisor.Component(("watch",), update_root=root)
+    interval = service_supervisor.Component(("backup",), update_root=root, interval=60)
+    supervisor = service_supervisor.Supervisor({"watch": watch, "backup": interval}, tmp_path / "control.sock")
+    supervisor.keg_path = verified
+
+    def spy(*args, **kwargs):
+        raise RuntimeError("starts verified continuous job")
+
+    monkeypatch.setattr(service_supervisor, "gated_spawn", spy)
+    with (root / "update-custody.lock").open("a") as custody:
+        fcntl.flock(custody, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        supervisor._start(watch)
+        assert watch.error == "BrainBar is updating"
+        receipt.write_text(f"{os.getpid()}\nop\n{verified}\n{verified_stat.st_dev}\n{verified_stat.st_ino}\n")
+        supervisor._start(interval)
+        assert interval.error == "BrainBar is updating"
+        supervisor.keg_path = tmp_path / "old-keg"
+        supervisor._start(watch)
+        assert watch.error == "BrainBar is updating"
+        supervisor.keg_path = verified
+        with pytest.raises(RuntimeError, match="starts verified continuous job"):
+            supervisor._start(watch)

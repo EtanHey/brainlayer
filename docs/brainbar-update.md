@@ -18,26 +18,29 @@ The helper refreshes Homebrew metadata and rechecks both tap versions immediatel
 before the formula upgrade. It never pulls a source checkout or takes release
 receipts. Homebrew runs noninteractively, with stdin closed and askpass disabled.
 
-The UI refuses while the consolidated maintenance calendar or its backup,
-upload, nightly or weekly job observations show
-work running. The helper rechecks the fresh UI snapshot and the release installer's
-maintenance/backup process sample before mutation. Busy work is allowed to finish;
-the offer retries at the next scheduled six-hour check, using the same operation
-and copied helper. The watcher flush is not fenced.
+The UI waits while maintenance or backup work is running. The helper also
+checks the job snapshot and process list. The app retries a waiting update
+after 60 seconds once the busy check clears. It uses the same operation
+and copied helper.
 
-This is a preflight sample, not an admission lease. Work can start after the
-last sample and encounter the same supervisor restart as a release installation.
-A separate BrainLayer protected-operation admission follow-up is required to
-close that race; see the UI overhaul phase-14 lead decision 2.
+Once the installer has exclusive custody, it asks the resident supervisor to
+drain its continuous jobs. It refuses to proceed while an interval job is
+still active. The helper then stops BrainBar and drains its children before
+the formula upgrade.
+The helper saves the current LaunchAgent plists before the formula upgrade.
+After signature verification and consolidation, it saves the current plists
+again for the cask reinstall and backs up the old app. After the cask reinstall, it checks
+the plists, verifies the bundle signature and Gatekeeper assessment, and carries
+the old approval. The final activation verifies a real MCP handshake. The helper
+then checks the installed bundle version.
 
-Order: formula upgrade, handoff to the new keg's helper, installed-keg signature
-verification, service consolidation, LaunchAgent plist copy, stop BrainBar, old-app
-backup, cask reinstall, plist check, signature and Gatekeeper check with approval
-carried, one activation with a real MCP handshake, installed bundle version check.
-A signature failure leaves the cask and services untouched.
+If the formula upgrade fails, the helper compares the resolved Homebrew keg
+path and inode with its pre-upgrade snapshot. It reactivates the old app and
+records `failed` if the same keg passes signature verification. A moved keg,
+failed signature verification, or failed consolidation requires recovery.
 
-**Stop first.** The helper stops BrainBar itself before it touches the bundle. It
-boots out `com.brainlayer.brainbar` and `com.brainlayer.brainbar-daemon`, sends
+**Stop first.** The helper records existing BrainBar descendants by PID and start
+time while it holds update custody. It boots out `com.brainlayer.brainbar` and `com.brainlayer.brainbar-daemon`, sends
 SIGTERM to every process whose executable (argv[0], as launchd starts it) is inside
 `BrainBar.app` (a process that only names a bundle path, such as `tail`, is left
 alone), waits up to
@@ -45,45 +48,40 @@ alone), waits up to
 that. It never relies on Homebrew's quit: that is an AppleScript request that needs
 Automation access, which a launchd job never has (on 24 Nov 2026 it failed with
 "did not quit", the running bundle was moved, and the M1's socket stayed down).
-The backup move happens only after every BrainBar process has exited. If the stop
-fails, the untouched app is activated again and the attempt ends `failed`. Every
+The helper waits for the recorded descendants to exit before it starts Homebrew.
+If a child stays alive past the deadline, the helper leaves the formula in place,
+activates the old app, and reports that the child is still running. Before moving
+the bundle, the helper checks both job labels and app processes again. Every
 process scan's exit status counts: if `ps` or `launchctl print` fails, the process
 state is unknown, nothing more is moved, nothing is activated, and the attempt ends
 `recovery-required` with the activation command.
 
 **Plists.** The cask uninstall trashes both LaunchAgent plists and its postflight
 writes new ones. The helper copies both plists into
-`Backups.noindex/LaunchAgents-<operation>` before the stop and puts back any plist
+`Backups.noindex/LaunchAgents-<operation>` before the cask step and puts back any plist
 the cask did not write, so the single `brainlayer brainbar activate --verify` call
 always finds both. The copy is removed after a successful update. If putting a plist
 back fails, activation cannot recreate it: the attempt ends `recovery-required`
 with the saved plist paths and the exact `cp -p … ~/Library/LaunchAgents/` and
 activation commands.
 
-**One activator.** `brainlayer brainbar activate` already serializes callers on
-`~/Library/LaunchAgents/.brainbar-activation.lock`: a manual caller waits and then
-finds the bundle running, and an automatic caller defers. That lock covers only the
-activation itself; between the cask step and that call the helper restores plists
-and carries approval. The formula supervisor's 5-second auto-activation tick
-therefore also takes a SHARED non-blocking flock on
-`~/Library/Application Support/BrainBar/update-custody.lock` and holds it from its
-first check until the activation child exits. While an update holds its EXCLUSIVE
-custody, the tick defers. While a tick holds the shared lock, an update cannot take
-custody: it takes a shared lock long enough to atomically record `waiting` for
-this operation, then exits successfully before mutation. The app retries at its
-next scheduled check without another click, using the same operation and helper.
-A separate `update-wait.lock` serializes shared-lock contenders. A different
-operation's non-terminal state (including `waiting` and `recovery-required`) is
-never overwritten. If another updater holds exclusive custody, the helper exits
-75 without touching its state. The shared lock excludes installer state writes
-throughout the waiting receipt's read and rename. A flock dies with its holder,
-so a SIGKILLed or panicked updater never blocks activation. A deferral longer than
-15 minutes raises the `brainbar-activation-update` job alert, cleared when the
-deferral ends. The fence
-ships in the formula: each tick is a fresh
-`/opt/homebrew/opt/brainlayer/libexec/venv/bin/python -m brainlayer.brainbar_auto_activation`
-process, and the opt link points at the new keg once the helper has upgraded the
-formula, so the fence is live before the cask step.
+**Launch admission.** The supervisor takes a shared, nonblocking
+`update-custody.lock` before each keg Python bootstrap. Interval jobs inherit
+the lock until exit. Continuous jobs release their copy after registration and
+the installer drains these jobs before the swap. Their scheduler checks
+admission again before restarting. After signatures pass, an owner-bound receipt
+allows the verified replacement supervisor to start its continuous jobs for
+consolidation readiness. The existing activation lock is unchanged.
+
+The Swift launchers, Python job admission, and fleet watchdog check
+the same kernel flock. When the shared lock is available, launch can proceed
+even if an old receipt names a PID now used by another process. The supervisor
+requires both exclusive custody and a live PID for owner-bound operations.
+An `update-state` receipt records progress and recovery information.
+
+Drive auth, maintenance retry, and job probes report an in-progress update
+when a launch is deferred. Hybrid search reports the deferral and returns local
+database results. A waiting update can also be cancelled in BrainBar.
 
 **Approval.** After the cask step the helper runs the same gates as the release
 installer (`brainlayer-update-brainbar.sh`): `codesign --verify --deep --strict` and
@@ -92,11 +90,18 @@ failure rolls back. When the old app carried the user's approval flag (0x40) and
 signing identity is unchanged, the flag is written onto the new quarantine value;
 quarantine provenance is kept, never stripped. Otherwise the first launch asks.
 
-**Rollback** uses the same order: stop whatever runs from the replacement, move it
-aside, restore the saved bundle and any missing plist, then activate and verify
-again before pruning older failed bundles. Retention failures are non-fatal. A
-failed restore leaves custody and its recovery instruction in `update-state`; it
-never silently retries an unsettled attempt.
+**Rollback** stops the replacement, stages it, and moves the saved bundle back
+into place. The helper re-registers the restored app with LaunchServices,
+restores any missing plists, and verifies activation before archiving the failed
+replacement. Custody releases when the installer exits. If restoration fails,
+the recovery instruction in `update-state` prevents an automatic retry.
+
+**Retention.** The old app is staged in a hidden `.pending` directory under
+`Backups.noindex`. The helper attempts LaunchServices unregistration when it
+stages a copy and after deleting one. It retains the previous app after success
+and failed replacements after rollback, normally as ZIPs. If archiving fails,
+the retained copy stays staged and the verified app keeps running. If pruning
+fails, the pending record keeps each new copy queued for a later cleanup attempt.
 
 **Handoff to the new release.** The app copies the helper from the INSTALLED keg,
 so the copy is always the old release's script. After `brew upgrade --formula`,
@@ -105,53 +110,39 @@ the helper execs the new keg's `brainlayer/launchd/brainbar-update.sh` with
 the `# brainbar-update-handoff: 1` marker. `exec` keeps the pid, so the inherited
 custody flock, `update.lock/pid` and the state file carry over; the new script
 refuses unless the lock names its own pid and operation, and resumes at the
-signature step. An install older than this change has no handoff, so it runs its own
-old steps to the end. **The first update to the release that carries this fix must
-be done by the release install, `brainlayer-update-brainbar.sh`, not the in-app
-Update button.**
+signature step. The installed version must already contain the pre-formula
+quiescence and supervisor admission fixes for an in-app update to exercise both.
+A helper that only takes over after the formula step cannot protect that step.
+The live gate is the M1 in-app update from 1.6.19 to 1.6.20. Compare the
+Python crash report inventory before and after and require zero new reports.
+The 1.6.18 to 1.6.19 hop starts with the older supervisor and uses its installed
+helper. Release workers must use that helper for this hop. The 1.6.19 helper
+requires the new supervisor's drain command.
 
-Cancellation is accepted before formula mutation. After mutation, the operation
-finishes or restores; Cancel does not kill it. The state file contains operation
+Cancellation is accepted before the helper stops BrainBar. Once the stop starts,
+the helper continues to completion or recovery. The state file contains operation
 identity, last step and outcome. `update.log` contains command output. Dead lock
 owners can be reaped, but their unsettled state still refuses a new install.
-After an interrupted swap, inspect the recorded step and saved bundle before
-manually settling state. The activation recovery command is:
 
-```sh
-/opt/homebrew/bin/brainlayer brainbar activate --verify --timeout 90
-```
+**Interrupted update recovery.** Inspect the recorded step and confirm the
+installer has exited before intervening. The supervisor drain is tied to the
+installer's exclusive custody and has no separate resume command. If the
+attempt reached the formula step and stopped before consolidation finished,
+verify the installed keg's signatures and finish consolidation before trying
+activation. Keep any existing LaunchAgent plists. Restore missing ones with
+`cp -p` from `Backups.noindex/LaunchAgents-<operation>` for a cask interruption
+or `Backups.noindex/LaunchAgents-before-formula-<operation>` for an earlier
+interruption.
 
-Formula rollback is outside v1. A restored app runs with the upgraded formula.
-The previous keg is retained by `HOMEBREW_NO_INSTALL_CLEANUP=1`; its rollback and
-compatibility remain a release operator responsibility. A restoration failure
-is reported, not represented as a healthy old daemon.
-
-Tests inject feed, clock, launcher, brew, process sampling, app root and keg.
-They never install software, restart services or connect to production data.
-The opt-in `BRAINBAR_UPDATE_NETWORK_PROBE=1` test checks only the public feed.
-Offscreen renders use invented versions and no windows. Installed update proof
-belongs to the release mission.
-
-The shared script must remain executable in git, the wheel and the installed
-package. The app resolves and checks it off the main thread before showing Update.
-The updater moves the old app to a hidden `.pending` directory under
-`Backups.noindex` so it can rename it back if the update fails. It attempts
-LaunchServices unregistration when it stages a copy and after deleting one.
-It normally retains the rollback and failed replacement as ZIPs. If archiving
-fails, the copy stays staged and a healthy replacement stays active.
-
-Before activating BrainBar in either recovery procedure below, copy any missing
-LaunchAgent plists from `Backups.noindex/LaunchAgents-<operation>` to
-`~/Library/LaunchAgents/` with `cp -p`. Keep the plists that already exist.
-
-After an interrupted update, first check the installed BrainBar version. If it
-is the new version and `brainlayer brainbar activate --verify` passes, keep the
-installed app. Otherwise, check the `Rollback copy:` path in `update-state` or
-`update.log`. For a completed update that kept its staged backup, append
-`/bundle` to the directory recorded in `last-backup`. If backup cleanup is
-pending, use the last line of `last-backup.new` to find the newest copy. If the
-staged bundle exists, stop both BrainBar services and move any resident bundle aside. Set
-`staged_bundle` to that bundle path, then restore and verify activation.
+Check the installed BrainBar version. If it is the new version and activation
+with `brainlayer brainbar activate --verify --timeout 90` succeeds, keep the
+installed app. If recovery needs the old app, check the `Rollback copy:` path in
+`update-state` or `update.log`. For a completed update that kept a staged
+backup, append `/bundle` to the directory recorded in `last-backup`. If backup
+cleanup is pending, the last line of `last-backup.new` identifies the newest copy.
+If the staged bundle exists, stop both BrainBar services and move any resident
+bundle aside. Set `staged_bundle` to the saved bundle path, then restore and
+verify activation.
 
 ```sh
 mv "$staged_bundle" /Applications/BrainBar.app
@@ -175,6 +166,20 @@ neither is assumed stale. A failed reap releases the reaper lock. Interrupted
 mutation remains refused until the release operator verifies bundle, cask ledger
 and daemon identity and settles the attempt. An automated `--settle` mode is
 deferred from v1. Never clear custody merely because the PID is gone.
+
+Formula rollback is outside v1. After a successful formula upgrade, a restored
+app runs with the upgraded formula. `HOMEBREW_NO_INSTALL_CLEANUP=1` retains the
+previous keg. Keg rollback and compatibility remain the release operator's
+responsibility.
+
+Tests inject feed, clock, launcher, brew, process sampling, app root and keg.
+They never install software, restart services or connect to production data.
+The opt-in `BRAINBAR_UPDATE_NETWORK_PROBE=1` test checks only the public feed.
+Offscreen renders use invented versions and no windows. Installed update proof
+belongs to the release mission.
+
+The shared script must remain executable in git, the wheel and the installed
+package. The app resolves and checks it off the main thread before showing Update.
 
 Release acceptance must prove the detached helper survives bootout of the running
 app LaunchAgent and completes activation end to end. Unit tests do not establish

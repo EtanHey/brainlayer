@@ -1,3 +1,4 @@
+import BrainBarLifecycle
 import Combine
 import CoreFoundation
 import Darwin
@@ -38,6 +39,7 @@ struct LaunchctlWatcherProcessProbe: WatcherProcessProbing {
     struct CommandResult: Sendable, Equatable {
         let terminationStatus: Int32
         let output: String
+        var updateBlock: BrainBarKegLaunch.Blocked?
     }
 
     typealias CommandRunner = @Sendable ([String]) -> CommandResult
@@ -66,6 +68,7 @@ struct LaunchctlWatcherProcessProbe: WatcherProcessProbing {
             let component = label == "com.brainlayer.hotlane-brainbar" ? "hotlane"
                 : label.replacingOccurrences(of: "com.brainlayer.", with: "")
             let result = commandRunner([BrainBarSupervisorRuntime.cli, "jobs", "component", component, "status"])
+            if let blocked = result.updateBlock { return .ownerUnknown(blocked.localizedDescription) }
             guard result.terminationStatus == 0, let runtime = try? BrainBarSupervisorRuntime.decode(result.output)
             else { return .ownerUnknown("Supervisor \(component) status is unavailable") }
             if runtime.paused || !runtime.configured { return .absent }
@@ -103,7 +106,10 @@ struct LaunchctlWatcherProcessProbe: WatcherProcessProbing {
         return nil
     }
 
-    static func run(_ command: [String], timeout: TimeInterval = 1.0) -> CommandResult {
+    static func run(
+        _ command: [String], timeout: TimeInterval = 1.0, updateRoot: String = BrainBarKegLaunch.root,
+        supervisorCLI: String = BrainBarSupervisorRuntime.cli
+    ) -> CommandResult {
         guard let executable = command.first else {
             return CommandResult(terminationStatus: 1, output: "missing launchctl executable")
         }
@@ -115,7 +121,14 @@ struct LaunchctlWatcherProcessProbe: WatcherProcessProbing {
         process.standardError = pipe
 
         do {
-            try process.run()
+            let launch = { try process.run() }
+            if executable == supervisorCLI {
+                try BrainBarKegLaunch.whileIdle(root: updateRoot, launch)
+            } else {
+                try launch()
+            }
+        } catch let blocked as BrainBarKegLaunch.Blocked {
+            return CommandResult(terminationStatus: 75, output: "", updateBlock: blocked)
         } catch {
             return CommandResult(terminationStatus: 1, output: String(describing: error))
         }
@@ -159,20 +172,6 @@ struct LaunchctlWatcherProcessProbe: WatcherProcessProbing {
             terminationStatus: process.terminationStatus,
             output: outputBuffer.text()
         )
-    }
-}
-
-private func statsCollectorDarwinNotificationCallback(
-    center: CFNotificationCenter?,
-    observer: UnsafeMutableRawPointer?,
-    name: CFNotificationName?,
-    object: UnsafeRawPointer?,
-    userInfo: CFDictionary?
-) {
-    guard let observer else { return }
-    let collector = Unmanaged<StatsCollector>.fromOpaque(observer).takeUnretainedValue()
-    Task { @MainActor in
-        collector.handleDatabaseMutationNotification()
     }
 }
 
@@ -296,10 +295,10 @@ final class StatsCollector: ObservableObject {
     init(
         dbPath: String,
         daemonMonitor: DaemonHealthMonitor,
+        agentActivityMonitor: AgentActivityMonitor,
         watcherProcessProbe: any WatcherProcessProbing = StaticWatcherProcessProbe(
             result: .failure("watcher process probe not configured")
         ),
-        agentActivityMonitor: AgentActivityMonitor,
         agentActivitySampleInterval: TimeInterval = 5,
         statsRefreshCoalesceInterval: TimeInterval = 5,
         liveStatsRefreshDelay: TimeInterval = 0.2,
@@ -318,7 +317,7 @@ final class StatsCollector: ObservableObject {
         self.dbPath = dbPath
         let stateURL = URL(fileURLWithPath: dbPath).deletingLastPathComponent().appendingPathComponent("vector-backlog-state.json")
         if let data = try? Data(contentsOf: stateURL),
-           let measurement = try? JSONDecoder().decode(BacklogMeasurement.self, from: data), measurement.count >= 0 {
+           let measurement = try? JSONDecoder().decode(BacklogMeasurement.self, from: data), measurement.count >= Int.zero {
             self.savedBacklog = measurement
         }
         self.observeDatabaseChanges = observeDatabaseChanges
@@ -744,7 +743,7 @@ final class StatsCollector: ObservableObject {
         )
     }
 
-    func refresh(force: Bool = false, trigger: DashboardRefreshTrigger) {
+    func refresh(trigger: DashboardRefreshTrigger, force: Bool = false) {
         requestRefresh(force: force, trigger: trigger)
     }
 
@@ -994,7 +993,7 @@ final class StatsCollector: ObservableObject {
         lastNonForcedStatsRefreshAt = nil
     }
 
-    fileprivate func handleDatabaseMutationNotification() {
+    private func handleDatabaseMutationNotification() {
         recordHeartbeat(
             event: nil,
             trigger: "darwin_db_notification",
@@ -1075,7 +1074,13 @@ final class StatsCollector: ObservableObject {
         CFNotificationCenterAddObserver(
             center,
             Unmanaged.passUnretained(self).toOpaque(),
-            statsCollectorDarwinNotificationCallback,
+            { _, observer, _, _, _ in
+                guard let observer else { return }
+                let collector = Unmanaged<StatsCollector>.fromOpaque(observer).takeUnretainedValue()
+                Task { @MainActor in
+                    collector.handleDatabaseMutationNotification()
+                }
+            },
             BrainDatabase.dashboardDidChangeNotification as CFString,
             nil,
             .deliverImmediately
@@ -1091,34 +1096,22 @@ final class StatsCollector: ObservableObject {
             nil
         )
     }
-}
-
-enum DashboardRefreshTrigger: String {
-    case auto
-    case manual
-    case tabSwitch = "tab_switch"
-}
 
 #if DEBUG
-extension StatsCollector {
     /// Builds a `StatsCollector` pre-loaded with fixed snapshot state and NO live
     /// wiring — `start()` is never called, so no database is opened, no Darwin
     /// observer is installed, and no refresh timers run. Used by the deterministic
     /// dashboard render seam (`BrainBarDashboardPreview` + the snapshot tests) so
     /// any agent can render the real dashboard to a PNG without live collectors.
-    ///
-    /// This lives in the same file as `StatsCollector` because the published
-    /// properties are `private(set)`; only same-file code may assign them.
-    @MainActor
     static func fixture(
         stats: DashboardStats,
         daemon: DaemonHealthSnapshot?,
-        daemonUnavailability: DaemonUnavailability? = nil,
-        lastDaemonAnswerAt: Date? = nil,
         agentActivity: AgentActivitySnapshot,
         state: PipelineState,
-        heartbeat: DashboardHeartbeat = .empty,
         lastDataFetchedAt: Date?,
+        daemonUnavailability: DaemonUnavailability? = nil,
+        lastDaemonAnswerAt: Date? = nil,
+        heartbeat: DashboardHeartbeat = .empty,
         lastFetchError: String? = nil,
         snapshotFreshnessState: SnapshotFreshnessState = .live(ageSeconds: 0),
         collector isolatedCollector: StatsCollector? = nil
@@ -1153,5 +1146,11 @@ extension StatsCollector {
         await daemonSampleTask?.value
         await agentActivityTask?.value
     }
-}
 #endif
+}
+
+enum DashboardRefreshTrigger: String {
+    case auto
+    case manual
+    case tabSwitch = "tab_switch"
+}

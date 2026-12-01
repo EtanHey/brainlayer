@@ -1,4 +1,5 @@
 import Foundation
+import BrainBarLifecycle
 
 enum BrainLayerGoogleAPIKey: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
     enum Kind: Equatable {
@@ -92,6 +93,13 @@ enum BrainLayerLaunchdJob: String, CaseIterable, Identifiable, Sendable {
     case walCheckpoint
 
     var id: String { rawValue }
+
+    var isContinuous: Bool {
+        switch self {
+        case .watch, .drain, .hotlane: true
+        default: false
+        }
+    }
 
     var title: String {
         switch self {
@@ -492,6 +500,7 @@ struct BrainLayerConfigStore {
 }
 
 struct BrainLayerLaunchdCommandResult: Sendable, Equatable {
+    var updateBlock: BrainBarKegLaunch.Blocked?
     let terminationStatus: Int32
     let output: String
 }
@@ -717,6 +726,7 @@ struct BrainLayerLaunchdStatusProvider: BrainLayerLaunchdStatusSampling {
     private func component(_ job: BrainLayerLaunchdJob) -> BrainLayerLaunchdJobObservation {
         let name = job.rawValue
         let result = commandRunner([BrainBarSupervisorRuntime.cli, "jobs", "component", name, "status"])
+        if let blocked = result.updateBlock { return .stateOnly(.ownerUnknown(blocked.localizedDescription)) }
         guard result.terminationStatus == 0, let runtime = try? BrainBarSupervisorRuntime.decode(result.output) else {
             return .stateOnly(.probeError("Supervisor status unavailable for \(name)"))
         }
@@ -767,6 +777,34 @@ struct BrainLayerLaunchdStatusProvider: BrainLayerLaunchdStatusSampling {
 
     private func calendarStepObservation(_ job: BrainLayerLaunchdJob, run: BrainBarCalendarHistory.Run?,
                                          history: BrainBarCalendarHistory, next: Date?) -> BrainLayerLaunchdJobObservation {
+        if let covered = calendarWeeklyCoverage(job, run: run, history: history, next: next) {
+            return covered
+        }
+        let state = calendarStepLoadState(job, run: run)
+        var observation = BrainLayerLaunchdJobObservation(
+            loadState: state, runs: run == nil ? 0 : nil, lastExitCode: run?.status == "abandoned" ? nil : run?.code,
+            lastRunAt: run?.at, nextRunAt: next, isContinuous: false
+        )
+        observation.calendarRunStatus = run?.status
+        observation.calendarStartedAt = run?.startedAt
+        if let run, state == .loaded, run.code == 75 {
+            recordCalendarDeferral(job, run: run, observation: &observation)
+        }
+        observation.ownerNote = "com.brainlayer.maintenance · " + (run.map { "last result: \($0.status)" }
+            ?? "Scheduled, not yet run under the supervisor")
+        // A weekly that ran ok in the nightly's place keeps its own "last result: ok"; the nightly
+        // row says it was covered. A weekly that did not finish ok still says the nightly was skipped.
+        if job == .maintenanceWeekly, let run, run.replaces == "maintenance-nightly",
+           !(run.code == 0 && run.status == "ok" && run.startedAt != nil),
+           history.runs["maintenance-nightly"].map({ $0.at < run.at }) ?? true {
+            observation.ownerNote = "Nightly skipped: weekly scheduled instead"
+        }
+        if case .failed = state { observation.ownerNoteTone = .warning }
+        return observation
+    }
+
+    private func calendarWeeklyCoverage(_ job: BrainLayerLaunchdJob, run: BrainBarCalendarHistory.Run?,
+                                        history: BrainBarCalendarHistory, next: Date?) -> BrainLayerLaunchdJobObservation? {
         // Coverage belongs to the replacing runner's scheduled night. A later runner without a
         // nightly result must fall back to the nightly's own history, even if the weekly was ok.
         // Only journal order proves replacement; missing order must preserve the real result.
@@ -782,54 +820,43 @@ struct BrainLayerLaunchdStatusProvider: BrainLayerLaunchdStatusSampling {
             covered.ownerNote = "Nightly covered by weekly"
             return covered
         }
-        let state: BrainLayerLaunchdLoadState
+        return nil
+    }
+
+    private func calendarStepLoadState(_ job: BrainLayerLaunchdJob, run: BrainBarCalendarHistory.Run?) -> BrainLayerLaunchdLoadState {
         if let run, run.status == "failed" || run.status == "stopped" || run.status == "abandoned" || (run.code != 0 && run.code != 75) {
             if job == .backupDaily {
                 let time = run.at.formatted(date: .abbreviated, time: .shortened)
-                state = .failed(run.status == "abandoned" ? "Scheduled database backup did not finish at \(time)"
+                return .failed(run.status == "abandoned" ? "Scheduled database backup did not finish at \(time)"
                     : "Scheduled database backup failed at \(time) (exit \(run.code))")
             } else {
-                state = .failed(run.status == "abandoned" ? "\(job.title): calendar run abandoned"
+                return .failed(run.status == "abandoned" ? "\(job.title): calendar run abandoned"
                     : "\(job.title): calendar result \(run.status), exit \(run.code)")
             }
-        } else { state = .loaded }
-        var observation = BrainLayerLaunchdJobObservation(
-            loadState: state, runs: run == nil ? 0 : nil, lastExitCode: run?.status == "abandoned" ? nil : run?.code,
-            lastRunAt: run?.at, nextRunAt: next, isContinuous: false
-        )
-        observation.calendarRunStatus = run?.status
-        observation.calendarStartedAt = run?.startedAt
-        if let run, state == .loaded, run.code == 75 {
-            observation.calendarDisabled = run.startedAt == nil && (run.reason == "disabled" || (run.reason == nil && calendarIsDisabled(job)))
-            if job == .index {
-                observation.calendarIndexDeferralReason = ["resident-writer-busy": "resident writer busy",
-                    "maintenance-window": "maintenance window"][run.reason ?? ""]
-            }
-            observation.calendarDeferralRecord = observation.calendarIndexDeferralReason == nil ? calendarAbort(job, run: run) : nil
-            if job == .index, observation.calendarIndexDeferralReason == nil,
-               let reason = BrainLayerMaintenanceExit.thisRunsReason(observation.calendarDeferralRecord, lastRunAt: run.startedAt) {
-                observation.calendarIndexDeferralReason = ["resident-writer-busy": "resident writer busy",
-                    "maintenance-window": "maintenance window"][reason]
-            }
-            if run.startedAt == nil, job == .maintenanceNightly || job == .maintenanceWeekly {
-                switch run.reason {
-                case "index-overran-window": observation.calendarMissedWindowReason = "Indexing ran past the 04:00–06:00 window"
-                case "quiet-window-missed": observation.calendarMissedWindowReason = "The 04:00–06:00 maintenance window was missed"
-                default: break // Old/unproven exit 75 must keep its reason-unavailable verdict.
-                }
+        }
+        return .loaded
+    }
+
+    private func recordCalendarDeferral(_ job: BrainLayerLaunchdJob, run: BrainBarCalendarHistory.Run,
+                                        observation: inout BrainLayerLaunchdJobObservation) {
+        observation.calendarDisabled = run.startedAt == nil && (run.reason == "disabled" || (run.reason == nil && calendarIsDisabled(job)))
+        if job == .index {
+            observation.calendarIndexDeferralReason = ["resident-writer-busy": "resident writer busy",
+                "maintenance-window": "maintenance window"][run.reason ?? ""]
+        }
+        observation.calendarDeferralRecord = observation.calendarIndexDeferralReason == nil ? calendarAbort(job, run: run) : nil
+        if job == .index, observation.calendarIndexDeferralReason == nil,
+           let reason = BrainLayerMaintenanceExit.thisRunsReason(observation.calendarDeferralRecord, lastRunAt: run.startedAt) {
+            observation.calendarIndexDeferralReason = ["resident-writer-busy": "resident writer busy",
+                "maintenance-window": "maintenance window"][reason]
+        }
+        if run.startedAt == nil, job == .maintenanceNightly || job == .maintenanceWeekly {
+            switch run.reason {
+            case "index-overran-window": observation.calendarMissedWindowReason = "Indexing ran past the 04:00–06:00 window"
+            case "quiet-window-missed": observation.calendarMissedWindowReason = "The 04:00–06:00 maintenance window was missed"
+            default: break // Old/unproven exit 75 must keep its reason-unavailable verdict.
             }
         }
-        observation.ownerNote = "com.brainlayer.maintenance · " + (run.map { "last result: \($0.status)" }
-            ?? "Scheduled, not yet run under the supervisor")
-        // A weekly that ran ok in the nightly's place keeps its own "last result: ok"; the nightly
-        // row says it was covered. A weekly that did not finish ok still says the nightly was skipped.
-        if job == .maintenanceWeekly, let run, run.replaces == "maintenance-nightly",
-           !(run.code == 0 && run.status == "ok" && run.startedAt != nil),
-           history.runs["maintenance-nightly"].map({ $0.at < run.at }) ?? true {
-            observation.ownerNote = "Nightly skipped: weekly scheduled instead"
-        }
-        if case .failed = state { observation.ownerNoteTone = .warning }
-        return observation
     }
 
     private func calendarAbort(_ job: BrainLayerLaunchdJob, run: BrainBarCalendarHistory.Run) -> BrainLayerMaintenanceEvidence.RunRecord? {
@@ -940,18 +967,9 @@ struct BrainLayerLaunchdStatusProvider: BrainLayerLaunchdStatusSampling {
     private static func run(_ command: [String]) -> BrainLayerLaunchdCommandResult {
         let result = LaunchctlWatcherProcessProbe.run(command,
             timeout: command.first == BrainBarSupervisorRuntime.cli ? 5 : 1)
-        return BrainLayerLaunchdCommandResult(terminationStatus: result.terminationStatus, output: result.output)
+        return BrainLayerLaunchdCommandResult(updateBlock: result.updateBlock, terminationStatus: result.terminationStatus, output: result.output)
     }
 
-}
-
-private extension BrainLayerLaunchdJob {
-    var isContinuous: Bool {
-        switch self {
-        case .watch, .drain, .hotlane: true
-        default: false
-        }
-    }
 }
 
 struct StaticBrainLayerLaunchdStatusProvider: BrainLayerLaunchdStatusSampling {

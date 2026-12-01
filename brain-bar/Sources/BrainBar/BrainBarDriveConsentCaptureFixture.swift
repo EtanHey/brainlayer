@@ -47,8 +47,8 @@ struct BrainBarDriveConsentCaptureFixture {
         let isolated = StatsCollector(
             dbPath: directory.appendingPathComponent("unused.db").path,
             daemonMonitor: DaemonHealthMonitor(targetPID: 0),
-            watcherProcessProbe: StaticWatcherProcessProbe(result: stats.watcherProcessProbeResult ?? .absent),
             agentActivityMonitor: AgentActivityMonitor(snapshotProvider: { didRead("agents"); return nil }, executablePathResolver: { _ in nil }),
+            watcherProcessProbe: StaticWatcherProcessProbe(result: stats.watcherProcessProbeResult ?? .absent),
             nowProvider: { now }, observeDatabaseChanges: false,
             dashboardStatsProvider: { didRead("stats"); return stats },
             signalCoverageProvider: {
