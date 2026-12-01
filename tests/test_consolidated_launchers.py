@@ -24,7 +24,7 @@ def test_consolidated_launcher_template(name, command, tmp_path):
         assert argv[5:] == ["--manifest", "__HOME__/.local/share/brainlayer/supervisor/jobs.json"]
         assert "StartCalendarInterval" not in plist
     else:
-        assert plist["StartCalendarInterval"] == {"Hour": 3, "Minute": 15}
+        assert plist["StartCalendarInterval"] == {"Hour": 14, "Minute": 0}
         assert not plist.get("KeepAlive") and not plist.get("RunAtLoad")
         assert "StartInterval" not in plist
         assert argv[argv.index("--state-dir") + 1].endswith("/supervisor/calendar")

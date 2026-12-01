@@ -125,7 +125,7 @@ def rendered_launchers(templates, home, python, env_file):
             valid = plist.get("KeepAlive") is True and plist.get("RunAtLoad") is True
             valid = valid and "StartCalendarInterval" not in plist and "StartInterval" not in plist
         else:
-            valid = plist.get("StartCalendarInterval") == {"Hour": 3, "Minute": 15}
+            valid = plist.get("StartCalendarInterval") == {"Hour": 14, "Minute": 0}
             valid = valid and not plist.get("KeepAlive") and not plist.get("RunAtLoad")
             valid = valid and "StartInterval" not in plist
         if not valid:

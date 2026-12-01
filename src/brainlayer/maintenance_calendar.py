@@ -243,7 +243,7 @@ def _retry_window(plan, steps, now, guard_timeout, shutdown_timeout):
         day = now + dt.timedelta(days=offset)
         nightly = day.replace(hour=start.hour, minute=start.minute, second=0, microsecond=0)
         pause_start = nightly - dt.timedelta(seconds=duration)
-        pause_end = nightly.replace(hour=6, minute=0)
+        pause_end = nightly + CALENDAR_RESERVATION
         if now < pause_end:
             break
     blocked = pause_start <= now < pause_end
@@ -1485,3 +1485,8 @@ def _progress_record(directory, **event):
         record(directory, **event)
     except OSError as exc:
         LOG.warning("calendar progress write failed: %s", type(exc).__name__)
+
+
+# How long after the calendar's configured start retries stay paused: 03:15 + 2h45m was the old fixed 06:00 (#1928).
+# Kept at EOF so no line anchored in formal/backup-verdict/coverage.json moves.
+CALENDAR_RESERVATION = dt.timedelta(hours=2, minutes=45)

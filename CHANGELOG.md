@@ -44,6 +44,7 @@
 
 - Add resumable Drive archiving with verified copies, protected-file rules and live-reference checks (#1919).
 - Add `brainlayer-scrub` to filter stdin using secret patterns and a local SHA256 index (#1923).
+- Run the maintenance calendar, which carries the nightly database backup, at 14:00 instead of 03:15 (#1928).
 
 ## [1.6.17] - 2026-11-30
 
