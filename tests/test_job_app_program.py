@@ -10,7 +10,7 @@ from tests.test_launchd_install import inputs as inputs
 
 
 @pytest.mark.parametrize("label", ["com.brainlayer.daemon", "com.brainlayer.maintenance"])
-@pytest.mark.parametrize("mode", ["present", "absent", "failure", "invalid", "wrong-type"])
+@pytest.mark.parametrize("mode", ["present", "absent", "failure", "invalid", "wrong-type", "truncated-xml"])
 def test_consolidated_job_app_render(inputs, monkeypatch, capsys, label, mode):
     from brainlayer.consolidation_plan import rendered_launchers
 
@@ -39,6 +39,7 @@ fs.writeFileSync(file, text);
 """
             + ("process.exit(1);" if mode == "failure" else "")
             + ("fs.writeFileSync(file, 'not a plist');" if mode == "invalid" else "")
+            + ("fs.writeFileSync(file, '<plist><dict>');" if mode == "truncated-xml" else "")
             + (
                 "fs.writeFileSync(file, text.replace('<string>/synthetic/Named Job.app/Contents/MacOS/JobLauncher</string>', '<integer>42</integer>'));"
                 if mode == "wrong-type"

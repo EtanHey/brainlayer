@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from xml.parsers.expat import ExpatError
 
 
 def job_app_program(raw: bytes, home: Path) -> bytes:
@@ -39,6 +40,6 @@ def job_app_program(raw: bytes, home: Path) -> bytes:
             if result != expected:
                 raise ValueError("unexpected Golems plist patch")
             return patched
-    except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError):
+    except (OSError, ValueError, KeyError, IndexError, TypeError, ExpatError, subprocess.SubprocessError):
         print(f"WARNING: {label}: job app unavailable; keeping original plist", file=sys.stderr)
         return raw
