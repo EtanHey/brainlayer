@@ -35,11 +35,7 @@ PLIST_KEYS = set(
 
 def resource_policy(plist):
     policy = {k: plist[k] for k in RESOURCE_POLICY_KEYS if k in plist}
-    limits = policy.get("SoftResourceLimits", {})
-    if not isinstance(limits, dict) or set(limits) - {"NumberOfFiles"}:
-        raise ValueError(f"unsupported SoftResourceLimits: {limits}")
-    if "NumberOfFiles" in limits and (type(limits["NumberOfFiles"]) is not int or limits["NumberOfFiles"] < 1):
-        raise ValueError("invalid SoftResourceLimits.NumberOfFiles")
+    _validate_soft_limits(policy.get("SoftResourceLimits", {}))
     if "Nice" in policy and (type(policy["Nice"]) is not int or not -20 <= policy["Nice"] <= 20):
         raise ValueError("invalid Nice")
     if "LowPriorityIO" in policy and type(policy["LowPriorityIO"]) is not bool:
@@ -51,6 +47,13 @@ def resource_policy(plist):
     return policy
 
 
+def _validate_soft_limits(limits):
+    if not isinstance(limits, dict) or set(limits) - {"NumberOfFiles"}:
+        raise ValueError(f"unsupported SoftResourceLimits: {limits}")
+    if "NumberOfFiles" in limits and (type(limits["NumberOfFiles"]) is not int or limits["NumberOfFiles"] < 1):
+        raise ValueError("invalid SoftResourceLimits.NumberOfFiles")
+
+
 def _location(plist, key, label):
     value = plist.get(key)
     if value is None:
@@ -60,7 +63,7 @@ def _location(plist, key, label):
     return Path(value)
 
 
-def load_components(path: Path, socket_path: Path) -> dict[str, Component]:
+def _read_manifest(path: Path):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "r") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
@@ -68,71 +71,103 @@ def load_components(path: Path, socket_path: Path) -> dict[str, Component]:
         document = json.load(stream)
     if not isinstance(document, dict) or not document:
         raise ValueError("job manifest must be a nonempty object")
-    components = {}
-    for label, record in document.items():
-        if label not in ALIASES or not isinstance(record, dict) or type(record.get("enabled")) is not bool:
-            raise ValueError(f"unknown job or configured state: {label}")
-        plist = record.get("plist")
-        if not isinstance(plist, dict) or plist.get("Label") != label or "StartCalendarInterval" in plist:
-            raise ValueError(f"invalid resident/interval plist: {label}")
-        if unknown := set(plist) - PLIST_KEYS:
-            raise ValueError(f"unsupported plist keys: {sorted(unknown)}")
-        if "AssociatedBundleIdentifiers" in plist and plist["AssociatedBundleIdentifiers"] != [
-            "com.brainlayer.brainbar"
-        ]:
-            raise ValueError("unsupported AssociatedBundleIdentifiers; consolidated launcher owns BrainBar association")
-        argv, env = plist.get("ProgramArguments"), plist.get("EnvironmentVariables", {})
-        if (
-            not isinstance(argv, list)
-            or not argv
-            or not all(isinstance(a, str) and a for a in argv)
-            or not isinstance(env, dict)
-            or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items())
-        ):
-            raise ValueError(f"invalid argv/env: {label}")
-        interval = plist.get("StartInterval", 0)
-        run_at_load = plist.get("RunAtLoad", False)
-        if type(run_at_load) is not bool:
-            raise ValueError(f"invalid RunAtLoad: {label}")
-        if not interval and plist.get("KeepAlive") is not True:
-            raise ValueError(f"resident requires KeepAlive=true: {label}")
-        if "KeepAlive" in plist and type(plist["KeepAlive"]) is not bool:
-            raise ValueError(f"unsupported KeepAlive: {label}")
-        if (
-            type(interval) not in {int, float}
-            or not math.isfinite(interval)
-            or interval < 0
-            or ("StartInterval" in plist and interval == 0)
-        ):
-            raise ValueError(f"invalid interval: {label}")
-        grace = plist.get("ExitTimeOut", 60)
-        if type(grace) not in {int, float} or not math.isfinite(grace) or grace < 0:
-            raise ValueError(f"invalid exit timeout: {label}")
-        timeout = record.get("run_timeout", max(300, grace))
-        if type(timeout) not in {int, float} or not math.isfinite(timeout) or timeout <= 0:
-            raise ValueError(f"invalid run timeout: {label}")
-        throttle = plist.get("ThrottleInterval", 10)
-        if type(throttle) not in {int, float} or not math.isfinite(throttle) or throttle <= 0:
-            raise ValueError(f"invalid ThrottleInterval: {label}")
+    return document
 
-        child = Component(
-            tuple(argv),
-            env | {"BRAINLAYER_SUPERVISOR_SOCKET": str(socket_path)},
-            _location(plist, "StandardOutPath", label),
-            _location(plist, "StandardErrorPath", label),
-            enabled=record["enabled"],
-            exit_timeout=grace,
-            cwd=_location(plist, "WorkingDirectory", label),
-            interval=interval,
-            run_timeout=timeout,
-            policy=resource_policy(plist),
-            backoff=throttle,
-        )
-        if interval and not run_at_load:
-            child.schedule_after(interval)
+
+def _resident_plist(label, record):
+    if label not in ALIASES or not isinstance(record, dict) or type(record.get("enabled")) is not bool:
+        raise ValueError(f"unknown job or configured state: {label}")
+    plist = record.get("plist")
+    if not isinstance(plist, dict) or plist.get("Label") != label or "StartCalendarInterval" in plist:
+        raise ValueError(f"invalid resident/interval plist: {label}")
+    if unknown := set(plist) - PLIST_KEYS:
+        raise ValueError(f"unsupported plist keys: {sorted(unknown)}")
+    if "AssociatedBundleIdentifiers" in plist and plist["AssociatedBundleIdentifiers"] != ["com.brainlayer.brainbar"]:
+        raise ValueError("unsupported AssociatedBundleIdentifiers; consolidated launcher owns BrainBar association")
+    return plist
+
+
+def _command_environment(plist, label):
+    argv, env = plist.get("ProgramArguments"), plist.get("EnvironmentVariables", {})
+    if (
+        not isinstance(argv, list)
+        or not argv
+        or not all(isinstance(a, str) and a for a in argv)
+        or not isinstance(env, dict)
+        or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items())
+    ):
+        raise ValueError(f"invalid argv/env: {label}")
+    return argv, env
+
+
+def _run_schedule(plist, label):
+    interval = plist.get("StartInterval", 0)
+    run_at_load = plist.get("RunAtLoad", False)
+    if type(run_at_load) is not bool:
+        raise ValueError(f"invalid RunAtLoad: {label}")
+    if not interval and plist.get("KeepAlive") is not True:
+        raise ValueError(f"resident requires KeepAlive=true: {label}")
+    if "KeepAlive" in plist and type(plist["KeepAlive"]) is not bool:
+        raise ValueError(f"unsupported KeepAlive: {label}")
+    if (
+        type(interval) not in {int, float}
+        or not math.isfinite(interval)
+        or interval < 0
+        or ("StartInterval" in plist and interval == 0)
+    ):
+        raise ValueError(f"invalid interval: {label}")
+    return interval, run_at_load
+
+
+def _valid_timing(value, *, minimum=None):
+    if type(value) not in {int, float} or not math.isfinite(value):
+        return False
+    return value > 0 if minimum is None else value >= minimum
+
+
+def _run_timeouts(plist, label, record):
+    grace = plist.get("ExitTimeOut", 60)
+    if not _valid_timing(grace, minimum=0):
+        raise ValueError(f"invalid exit timeout: {label}")
+    timeout = record.get("run_timeout", max(300, grace))
+    if not _valid_timing(timeout):
+        raise ValueError(f"invalid run timeout: {label}")
+    throttle = plist.get("ThrottleInterval", 10)
+    if not _valid_timing(throttle):
+        raise ValueError(f"invalid ThrottleInterval: {label}")
+    return grace, timeout, throttle
+
+
+def _build_component(label, record, socket_path):
+    plist = _resident_plist(label, record)
+    argv, env = _command_environment(plist, label)
+    interval, run_at_load = _run_schedule(plist, label)
+    grace, timeout, throttle = _run_timeouts(plist, label, record)
+    child = Component(
+        tuple(argv),
+        env | {"BRAINLAYER_SUPERVISOR_SOCKET": str(socket_path)},
+        _location(plist, "StandardOutPath", label),
+        _location(plist, "StandardErrorPath", label),
+        enabled=record["enabled"],
+        exit_timeout=grace,
+        cwd=_location(plist, "WorkingDirectory", label),
+        interval=interval,
+        run_timeout=timeout,
+        policy=resource_policy(plist),
+        backoff=throttle,
+    )
+    if interval and not run_at_load:
+        child.schedule_after(interval)
+    return child
+
+
+def load_components(path: Path, socket_path: Path) -> dict[str, Component]:
+    components = {}
+    for label, record in _read_manifest(path).items():
+        child = _build_component(label, record, socket_path)
         components[ALIASES[label]] = child
     # Supervisor-only registration: legacy installs ship no second checkpoint schedule.
-    source = components.get("observability", next(iter(components.values())))
+    source = components["observability"] if "observability" in components else list(components.values())[0]
     components.setdefault(
         "wal-checkpoint-fallback",
         Component(
@@ -189,60 +224,64 @@ def with_brainbar_monitor(components, path):
             stderr=path.with_name("brainbar-activation.err.log"),
             policy=_BACKGROUND_JOB_POLICY.copy(),
         )
-        source = components.get("observability")
-        if source is not None and source.env.get("BRAINLAYER_ENV_FILE"):
-            logs = source.stderr.parent if source.stderr else Path.home() / "Library/Logs/brainlayer"
-            components["transcript-backup-recovery"] = Component(
-                (
-                    sys.executable,
-                    "-m",
-                    "brainlayer",
-                    "maintenance-calendar",
-                    "--recover-transcripts",
-                    "--state-dir",
-                    str(path.parent / "calendar"),
-                    "--logs-dir",
-                    str(logs),
-                    "--lib-dir",
-                    str(Path(__file__).parent / "launchd"),
-                ),
-                env={
-                    key: value
-                    for key, value in source.env.items()
-                    if key
-                    in {
-                        "BRAINLAYER_ENV_FILE",
-                        "BRAINLAYER_DB",
-                        "BRAINLAYER_JOB_ALERT_PATH",
-                        "BRAINLAYER_JSONL_BACKUP_LOG_PATH",
-                        "BRAINLAYER_FORBID_BRAINBAR_SOCKET",
-                    }
-                }
-                | {"BRAINLAYER_SUPERVISOR_SOCKET": str(path)},
-                interval=3600,
-                run_timeout=TRANSCRIPT_RECOVERY_RUN_TIMEOUT,
-                exit_timeout=TRANSCRIPT_RECOVERY_EXIT_TIMEOUT,
-                stdout=logs / "transcript-backup-recovery.out.log",
-                stderr=logs / "transcript-backup-recovery.err.log",
-                policy=source.policy.copy(),
-            )
-            from dataclasses import replace
-
-            recovery = components["transcript-backup-recovery"]
-            components["database-upload-recovery"] = replace(
-                recovery,
-                argv=tuple("--recover-upload" if arg == "--recover-transcripts" else arg for arg in recovery.argv),
-                env=recovery.env
-                | {key: value for key, value in source.env.items() if key.startswith("BRAINLAYER_BACKUP_")},
-                run_timeout=UPLOAD_RECOVERY_TIMEOUT + 120,
-                stdout=logs / "database-upload-recovery.out.log",
-                stderr=logs / "database-upload-recovery.err.log",
-            )
+        _add_backup_recovery(components, path)
         root = update_root()
         for child in components.values():
             # All resident launches start the keg's Python bootstrap, including shell commands.
             child.update_root = root
     return components
+
+
+def _add_backup_recovery(components, path):
+    source = components.get("observability")
+    if source is None or not source.env.get("BRAINLAYER_ENV_FILE"):
+        return
+    logs = source.stderr.parent if source.stderr else Path.home() / "Library/Logs/brainlayer"
+    components["transcript-backup-recovery"] = Component(
+        (
+            sys.executable,
+            "-m",
+            "brainlayer",
+            "maintenance-calendar",
+            "--recover-transcripts",
+            "--state-dir",
+            str(path.parent / "calendar"),
+            "--logs-dir",
+            str(logs),
+            "--lib-dir",
+            str(Path(__file__).parent / "launchd"),
+        ),
+        env={
+            key: value
+            for key, value in source.env.items()
+            if key
+            in {
+                "BRAINLAYER_ENV_FILE",
+                "BRAINLAYER_DB",
+                "BRAINLAYER_JOB_ALERT_PATH",
+                "BRAINLAYER_JSONL_BACKUP_LOG_PATH",
+                "BRAINLAYER_FORBID_BRAINBAR_SOCKET",
+            }
+        }
+        | {"BRAINLAYER_SUPERVISOR_SOCKET": str(path)},
+        interval=3600,
+        run_timeout=TRANSCRIPT_RECOVERY_RUN_TIMEOUT,
+        exit_timeout=TRANSCRIPT_RECOVERY_EXIT_TIMEOUT,
+        stdout=logs / "transcript-backup-recovery.out.log",
+        stderr=logs / "transcript-backup-recovery.err.log",
+        policy=source.policy.copy(),
+    )
+    from dataclasses import replace
+
+    recovery = components["transcript-backup-recovery"]
+    components["database-upload-recovery"] = replace(
+        recovery,
+        argv=tuple("--recover-upload" if arg == "--recover-transcripts" else arg for arg in recovery.argv),
+        env=recovery.env | {key: value for key, value in source.env.items() if key.startswith("BRAINLAYER_BACKUP_")},
+        run_timeout=UPLOAD_RECOVERY_TIMEOUT + 120,
+        stdout=logs / "database-upload-recovery.out.log",
+        stderr=logs / "database-upload-recovery.err.log",
+    )
 
 
 def run_daemon(manifest: Path, socket: Path | None = None):

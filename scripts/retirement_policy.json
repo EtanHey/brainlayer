@@ -120,16 +120,6 @@
         "path": "brain-bar/Sources/BrainBarDaemon/BrainBarServer.swift"
       }
     },
-    "05657fea4de73eb9e1a3b8b80ae04133f531ed4a1a94d7d6c80047f559330393": {
-      "non_cloud_purpose": "Local cask recovery and identity verification only: bounded launchctl, ps/lsof vnode inspection, or supervised installed activation CLI; no cloud/enrichment sender. src/brainlayer/brainbar_auto_activation.py subprocess.run",
-      "site": {
-        "call_sha256": "c7fd474aa226faf574ca49abd297cb1ae78f34a4db04c7e75af827623e8d4996",
-        "kind": "child_process",
-        "owner": "<module>.AutoActivator._tick_with_custody",
-        "path": "src/brainlayer/brainbar_auto_activation.py",
-        "target": "subprocess.run"
-      }
-    },
     "062e096a44e8f63c1d329c9ec3500133905d9747ed03d5afac4e26d632cc13c4": {
       "non_cloud_purpose": "Private retirement build/probe/validation harness; positive controls are blocked before sending",
       "site": {
@@ -508,16 +498,6 @@
         "target": "requests.ConnectionError"
       }
     },
-    "1685e19bff63a12f672c1c39e260030fba54e29dba2fd240bd23f7eed95a77ad": {
-      "non_cloud_purpose": "Local cask recovery and identity verification only: bounded launchctl, ps/lsof vnode inspection, or supervised installed activation CLI; no cloud/enrichment sender. src/brainlayer/brainbar_auto_activation.py subprocess.SubprocessError",
-      "site": {
-        "call_sha256": "cc683a58fabd9cf77fdd68bfe74e2a582706ccd4edb71e3d47fa4b6254b91911",
-        "kind": "callable_reference",
-        "owner": "<module>.AutoActivator._tick_with_custody",
-        "path": "src/brainlayer/brainbar_auto_activation.py",
-        "target": "subprocess.SubprocessError"
-      }
-    },
     "1699bc9f7f227cf52e3b895480f6355658fbdb645e6f5519473c5a18e7b539dc": {
       "non_cloud_purpose": "Private retirement build/probe/validation harness; blocked transport controls and actual installed local fixtures",
       "site": {
@@ -776,6 +756,16 @@
         "owner": "<module>",
         "path": "src/brainlayer/pipeline/semantic_style.py",
         "target": "importlib.util.find_spec"
+      }
+    },
+    "204d14b64e620fd182822383abae1f9f461531a10ccf61322586ece0df91170f": {
+      "non_cloud_purpose": "Local cask recovery and identity verification only: bounded launchctl, ps/lsof vnode inspection, or supervised installed activation CLI; no cloud/enrichment sender. src/brainlayer/brainbar_auto_activation.py subprocess.run",
+      "site": {
+        "call_sha256": "c7fd474aa226faf574ca49abd297cb1ae78f34a4db04c7e75af827623e8d4996",
+        "kind": "child_process",
+        "owner": "<module>.AutoActivator._activate",
+        "path": "src/brainlayer/brainbar_auto_activation.py",
+        "target": "subprocess.run"
       }
     },
     "20797ab7cdc02149f2c24b2428930d8b1baf000a12218480d524d52d0ff20197": {
@@ -2714,6 +2704,16 @@
         "target": "self.request"
       }
     },
+    "6475737a65937a177a674d6855f5f75575bfda17558c7a2e4d74f67ebbc2ba91": {
+      "non_cloud_purpose": "Local cask recovery and identity verification only: bounded launchctl, ps/lsof vnode inspection, or supervised installed activation CLI; no cloud/enrichment sender. src/brainlayer/brainbar_auto_activation.py subprocess.SubprocessError",
+      "site": {
+        "call_sha256": "cc683a58fabd9cf77fdd68bfe74e2a582706ccd4edb71e3d47fa4b6254b91911",
+        "kind": "callable_reference",
+        "owner": "<module>.AutoActivator._activate",
+        "path": "src/brainlayer/brainbar_auto_activation.py",
+        "target": "subprocess.SubprocessError"
+      }
+    },
     "64e385b7c16a15500e8da69f55a524fd0ba589fd6a21509c08f1a71f681df1d2": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: scripts/check_observability_golden_inputs.py <module>._metadata",
       "site": {
@@ -2862,6 +2862,16 @@
         "owner": "<module>.api",
         "path": "scripts/ci/ratchet_gate.py",
         "target": "subprocess.run"
+      }
+    },
+    "68427ac3b729d89381c318e240ef5d90248c56ae154ad016981891aae488b599": {
+      "non_cloud_purpose": "Inactive owner-only AF_UNIX supervisor control or owned local process type metadata; no TCP/MCP/model sender or production command.",
+      "site": {
+        "call_sha256": "7a31d80d280ced7fa4b94f1ba00a3d1706c280e19be6ad3f43f0fb5ab5d50cc0",
+        "kind": "transport_call",
+        "owner": "<module>.Supervisor._shutdown",
+        "path": "src/brainlayer/service_supervisor.py",
+        "target": "socket.socket().close"
       }
     },
     "687f8f47f3150084c6ca1964ec8c253ee8b3ceae827e9d9b3b5b3b9d1766b4c2": {
@@ -4492,16 +4502,6 @@
         "owner": "<module>._upload_requests_md5",
         "path": "src/brainlayer/backup_retention_invariant.py",
         "target": "urllib.parse.urlsplit"
-      }
-    },
-    "a02083298b55c254bc88c4c230959dc45451aeed36acd99bdaf8778f6915911d": {
-      "non_cloud_purpose": "Inactive owner-only AF_UNIX supervisor control or owned local process type metadata; no TCP/MCP/model sender or production command.",
-      "site": {
-        "call_sha256": "7a31d80d280ced7fa4b94f1ba00a3d1706c280e19be6ad3f43f0fb5ab5d50cc0",
-        "kind": "transport_call",
-        "owner": "<module>.Supervisor.run",
-        "path": "src/brainlayer/service_supervisor.py",
-        "target": "socket.socket().close"
       }
     },
     "a02ded347dbbdc50a0bbaed42dab767dc2a8e2074acee991df693ac64fc73242": {

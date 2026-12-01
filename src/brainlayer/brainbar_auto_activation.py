@@ -109,6 +109,18 @@ class AutoActivator:
         except ValueError:
             # Counted and alerted only after 12 ticks, never an immediate refusal.
             raise ProcessScanUnavailable("unreadable process table") from None
+        self._clear_process_scan_alert()
+        absent = bool(processes) and all(inspect_processes(loaded, label).returncode == 113 for label, _ in JOBS)
+        if not absent:
+            if prior:
+                path.unlink()
+                if prior.get("alerted"):
+                    report("brainbar-activation-brew", None)
+        else:
+            self._record_brew_deferral(path, prior, processes)
+        return bool(processes)
+
+    def _clear_process_scan_alert(self):
         # Recover before activation can report a new failure on the same alert key.
         self.state.with_suffix(".scan.json").unlink(missing_ok=True)
         reason = active_alerts().get("brainbar-activation", "")
@@ -128,29 +140,24 @@ class AutoActivator:
             )
         ):
             report("brainbar-activation", None)
-        absent = bool(processes) and all(inspect_processes(loaded, label).returncode == 113 for label, _ in JOBS)
-        if not absent:
-            if prior:
-                path.unlink()
-                if prior.get("alerted"):
-                    report("brainbar-activation-brew", None)
-        else:
-            now = time.time()
-            since = prior.get("since", now)
-            if since > now:
-                since, prior = now, {}
-            alerted = prior.get("alerted", False)
-            if now - since > 600 and not alerted:
-                names = processes[:5]
-                if len(processes) > 5:
-                    names.append(f"+{len(processes) - 5} more")
-                report(
-                    "brainbar-activation-brew",
-                    "BrainBar activation deferred by Homebrew for >10 minutes: " + "; ".join(names),
-                )
-                alerted = True
-            _atomic_write_json(path, {"since": since, "alerted": alerted})
-        return bool(processes)
+
+    @staticmethod
+    def _record_brew_deferral(path, prior, processes):
+        now = time.time()
+        since = prior.get("since", now)
+        if since > now:
+            since, prior = now, {}
+        alerted = prior.get("alerted", False)
+        if now - since > 600 and not alerted:
+            names = processes[:5]
+            if len(processes) > 5:
+                names.append(f"+{len(processes) - 5} more")
+            report(
+                "brainbar-activation-brew",
+                "BrainBar activation deferred by Homebrew for >10 minutes: " + "; ".join(names),
+            )
+            alerted = True
+        _atomic_write_json(path, {"since": since, "alerted": alerted})
 
     def note_update_deferral(self, deferred, *, alerts_path: Path | None = None):
         alert_target = {"path": alerts_path} if alerts_path is not None else {}
@@ -191,18 +198,8 @@ class AutoActivator:
     def _tick_with_custody(self):
         if self._defer_for_brew():
             return
-        apps = set()
-        for label, _ in JOBS:
-            path = self.agents / f"{label}.plist"
-            if not path.is_file():
-                return
-            with path.open("rb") as stream:
-                plist = plistlib.load(stream)
-            apps.add(Path(plist["ProgramArguments"][0]).parents[2])
-        if len(apps) != 1:
-            raise ValueError("cask plists use different bundles")
-        app = apps.pop()
-        if not (app / "Contents/Info.plist").is_file():
+        app = self._activation_app()
+        if app is None:
             return
         identity = {"app": str(app), **app_identity(app)}
         prior = json.loads(self.state.read_text()) if self.state.exists() else {}
@@ -221,6 +218,25 @@ class AutoActivator:
             return
         if any(code == 0 for code in states) or self._defer_for_brew():
             return
+        self._activate(identity)
+
+    def _activation_app(self):
+        apps = set()
+        for label, _ in JOBS:
+            path = self.agents / f"{label}.plist"
+            if not path.is_file():
+                return None
+            with path.open("rb") as stream:
+                plist = plistlib.load(stream)
+            apps.add(Path(plist["ProgramArguments"][0]).parents[2])
+        if len(apps) != 1:
+            raise ValueError("cask plists use different bundles")
+        app = apps.pop()
+        if not (app / "Contents/Info.plist").is_file():
+            return None
+        return app
+
+    def _activate(self, identity):
         # Write before launching: crash/restart is never permission to repeat.
         _atomic_write_json(self.state, {"identity": identity, "stage": "attempted"})
         try:

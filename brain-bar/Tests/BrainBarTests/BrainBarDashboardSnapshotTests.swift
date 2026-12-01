@@ -129,15 +129,14 @@ final class BrainBarDashboardSnapshotTests: XCTestCase {
             stats: BrainBarDashboardFixture.stats,
             now: BrainBarDashboardFixture.fetchedAt
         )
-        let seriesValues = [PipelineSeries.allCommits, .agentStores, .jsonlWatcher].map {
-            summary.lane(for: $0).values
-        }
-        let maxima = [PipelineSeries.allCommits, .agentStores, .jsonlWatcher].map {
+        let lanes = [PipelineSeries.allCommits, .agentStores, .jsonlWatcher].map { summary.lane(for: $0) }
+        let seriesValues = lanes.map(\.values)
+        let maxima = lanes.map { lane in
             SparklineChartPresentation(
-                label: summary.lane(for: $0).sparklineLabel,
-                values: summary.lane(for: $0).values,
-                activityWindowMinutes: summary.lane(for: $0).activityWindowMinutes,
-                latestBucketName: summary.lane(for: $0).latestBucketName,
+                label: lane.sparklineLabel,
+                values: lane.values,
+                activityWindowMinutes: lane.activityWindowMinutes,
+                latestBucketName: lane.latestBucketName,
                 fetchedAt: BrainBarDashboardFixture.fetchedAt
             ).maxValue
         }
@@ -213,7 +212,8 @@ final class BrainBarDashboardSnapshotTests: XCTestCase {
         let indexedInLiveWindow = BrainBarDashboardFixture.stats.recentActivityBuckets.reduce(0, +)
         let observability = try BrainBarOnePageTestFixture.dashboardResult(indexedToday: indexedInLiveWindow)
         guard case let .readable(document) = observability else {
-            return XCTFail("dashboard observability fixture must be readable")
+            XCTFail("dashboard observability fixture must be readable")
+            return
         }
         XCTAssertGreaterThanOrEqual(
             document.stores.inWindow?.byHour?.reduce(0) { $0 + $1.count } ?? -1,
