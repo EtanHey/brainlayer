@@ -112,7 +112,7 @@ def test_renderer_preserves_xml_special_paths_and_named_launcher_args(setup, mon
     assert daemon["EnvironmentVariables"]["BRAINLAYER_REPO_ROOT"] == str(site)
     calendar = plistlib.loads(rendered["com.brainlayer.maintenance"])
     assert calendar["ProgramArguments"][0].endswith("/BrainLayer Maintenance")
-    assert calendar["StartCalendarInterval"] == {"Hour": 3, "Minute": 15}
+    assert calendar["StartCalendarInterval"] == {"Hour": 14, "Minute": 0}
 
 
 @pytest.mark.parametrize("suffix", [".plist", ".plist.loaded-keg", ".loaded-keg"])
