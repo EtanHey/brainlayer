@@ -57,8 +57,8 @@ final class BrainBarPageTabInkTests: XCTestCase {
                 try Self.capture(window, to: file)
                 return try TabInk(png: file)
             }
-            // A two-finger swipe Overview → Backups, frame by frame: the pages follow the fingers 1:1, the selection
-            // moves at the halfway point, and the release settles on Backups.
+            // A two-finger swipe Overview → Backups, frame by frame: the pages and the selection follow the fingers
+            // 1:1 (w391), and the release settles on Backups.
             store.tabs.jump(to: 0)
             pump(0.6)
             var time = CACurrentMediaTime()
@@ -98,10 +98,11 @@ final class BrainBarPageTabInkTests: XCTestCase {
         }
     }
 
-    /// The page tabs are the system's segmented control, sized to its labels, and it follows the pager: during a swipe
-    /// it moves at the halfway point (the pages follow the fingers all the way); a release or click shows its pick at
-    /// once, while the pages settle; a click on a segment goes through the pager.
-    func testTheSystemControlCommitsAtTheHalfwayPointAndOnTheReleasePick() throws {
+    /// The page tabs are the system's segmented control, sized to its labels. It keeps no selection of its own (w391: a
+    /// control that can show only whole tabs jumped at the halfway point); the indicator beside it follows the pager
+    /// (`BrainBarTabsFollowSwipeTests`). The live page still changes at halfway with hysteresis (`shownSelection`), and
+    /// a click on a segment goes through the pager.
+    func testTheSystemControlKeepsNoSelectionAndAClickGoesThroughThePager() throws {
         let store = NDStore(fixture: BrainBarDesignFixture.inputs(.calm), page: .overview)
         store.tabs.isLive = { true }
         let host = NSHostingView(rootView: NDPageTabs(store: store).fixedSize())
@@ -109,35 +110,35 @@ final class BrainBarPageTabInkTests: XCTestCase {
         let control = try XCTUnwrap(Self.segmentedControl(in: host), "the page tabs are an NSSegmentedControl")
         XCTAssertEqual(control.segmentDistribution, .fit, "segments sized to their labels")
         XCTAssertEqual((0..<control.segmentCount).map { control.label(forSegment: $0) }, ["Overview", "Backups", "Jobs"])
-        /// The control after SwiftUI applies the pager's change: on macOS 27 that happens inside the layout pass, on macOS
-        /// 14/15 on the next turn of the run loop, so both are given. The model's own answer must agree.
+        /// The live page after SwiftUI applies the pager's change; the control never shows a selection of its own.
         func shown(after step: () -> Void) -> Int {
             step()
             Self.applyUpdates(host)
-            XCTAssertEqual(control.selectedSegment, store.tabs.shownSelection, "the control shows the pager's shown tab")
-            return control.selectedSegment
+            XCTAssertEqual(control.selectedSegment, -1, "the control draws no selection: the indicator is the one selection")
+            return store.tabs.shownSelection
         }
         store.tabs.grab(at: 0)
         XCTAssertEqual(shown { store.tabs.drag(to: 0.3, at: 0.01) }, 0)
         XCTAssertEqual(shown { store.tabs.drag(to: 0.49, at: 0.02) }, 0, "not yet halfway")
         XCTAssertEqual(store.tabs.progress, 0.49, "the pages are with the fingers")
-        XCTAssertEqual(shown { store.tabs.drag(to: 0.5, at: 0.03) }, 1, "halfway: the selection moves to Backups")
+        XCTAssertEqual(shown { store.tabs.drag(to: 0.5, at: 0.03) }, 1, "halfway: the live page is Backups")
         // Hysteresis: back towards Overview only at 0.4, so a swipe wobbling at halfway does not flicker.
         XCTAssertEqual(shown { store.tabs.drag(to: 0.45, at: 0.5) }, 1, "a wobble just under halfway keeps Backups")
         XCTAssertEqual(shown { store.tabs.drag(to: 0.52, at: 0.51) }, 1)
         XCTAssertEqual(shown { store.tabs.drag(to: 0.41, at: 0.52) }, 1)
         XCTAssertEqual(shown { store.tabs.drag(to: 0.4, at: 0.53) }, 0, "back at 0.4, with the fingers")
         XCTAssertEqual(shown { store.tabs.drag(to: 0.49, at: 0.54) }, 0, "and forward again only at halfway")
-        // A slow release short of halfway settles back on Overview; the control already shows it.
+        // A slow release short of halfway settles back on Overview.
         XCTAssertEqual(shown { store.tabs.release(at: 0.7) }, 0)
-        // A flick from 0.3 (projected past halfway) picks Backups: shown at once, while the pages still travel.
+        // A flick from 0.3 (projected past halfway) picks Backups at once, while the pages still travel.
         store.tabs.jump(to: 0)
         store.tabs.grab(at: 1)
         for (i, p) in [0.1, 0.2, 0.3].enumerated() { store.tabs.drag(to: p, at: 1 + Double(i + 1) * 0.008) }
         XCTAssertEqual(shown { store.tabs.release(at: 1.025) }, 1)
         XCTAssertLessThan(store.tabs.progress, 0.5, "the pages are still on their way")
         XCTAssertEqual(store.tabs.phase, .settling)
-        // A click on Jobs: the control's own selection, handed to the pager's spring.
+        // A click on Jobs (keyboard Space and accessibility press take the same action): handed to the pager's spring,
+        // and the control lets go of it again.
         store.tabs.jump(to: 0)
         host.layoutSubtreeIfNeeded()
         control.selectedSegment = 2
@@ -154,25 +155,23 @@ final class BrainBarPageTabInkTests: XCTestCase {
         XCTAssertEqual(Set(widths).count, 1, "\(widths)")
     }
 
-    /// w381: a release whose pick is the tab the swipe started on, made while the control shows the other tab past
-    /// halfway. The settle keeps the selection (0) and the position (0.55) and only starts the spring; the control must
-    /// show Overview at once, not when the spring's first frame writes a position. On b8d758a0 the shown tab was
-    /// derived from the unpublished phase, so the toolbar kept Backups.
+    /// w381: a release whose pick is the tab the swipe started on, made while the live page is the other tab past
+    /// halfway. The settle keeps the selection (0) and the position (0.55) and only starts the spring; the live page
+    /// must be Overview at once, while the indicator stays where the pages are (w391: it never jumps to the pick).
     func testAReleaseBackToTheStartingTabShowsItAtOnce() throws {
         let store = NDStore(fixture: BrainBarDesignFixture.inputs(.calm), page: .overview)
         store.tabs.isLive = { true }
-        let host = NSHostingView(rootView: NDPageTabs(store: store).fixedSize())
-        host.layoutSubtreeIfNeeded()
+        let (window, host) = BrainBarTabsFollowSwipeTests.windowed(NDPageTabs(store: store).fixedSize())
+        defer { window.close() }
         let control = try XCTUnwrap(Self.segmentedControl(in: host))
+        let atOverview = try BrainBarTabsFollowSwipeTests.indicator(beside: control, in: host)
         store.tabs.grab(at: 0)
         store.tabs.drag(to: 0.70, at: 0.20)
         Self.applyUpdates(host)
         XCTAssertEqual(store.tabs.shownSelection, 1)
-        XCTAssertEqual(control.selectedSegment, 1, "past halfway: Backups")
         store.tabs.drag(to: 0.55, at: 0.23)
-        Self.applyUpdates(host)
+        let before = try BrainBarTabsFollowSwipeTests.indicator(beside: control, in: host)
         XCTAssertEqual(store.tabs.shownSelection, 1)
-        XCTAssertEqual(control.selectedSegment, 1, "still past the return point")
         var published = 0
         let watch = store.tabs.objectWillChange.sink { published += 1 }
         defer { watch.cancel() }
@@ -181,9 +180,11 @@ final class BrainBarPageTabInkTests: XCTestCase {
         XCTAssertEqual(store.tabs.progress, 0.55, "no frame has run: the pages have not moved")
         XCTAssertEqual(store.tabs.phase, .settling)
         XCTAssertGreaterThan(published, 0, "the release itself publishes a change")
-        Self.applyUpdates(host)
-        XCTAssertEqual(control.selectedSegment, 0, "the control shows the release's pick before the first frame")
-        XCTAssertEqual(store.tabs.shownSelection, 0)
+        let after = try BrainBarTabsFollowSwipeTests.indicator(beside: control, in: host)
+        XCTAssertEqual(store.tabs.shownSelection, 0, "the release's pick is live before the first frame")
+        XCTAssertEqual(after, before, "the indicator stays with the pages until the spring moves them")
+        XCTAssertGreaterThan(after.minX, atOverview.minX, "and that is between the tabs, not on the pick")
+        XCTAssertEqual(control.selectedSegment, -1)
     }
 
     /// w383: the live page (it takes clicks and VoiceOver reads it; `NDPageStrip` keys both `allowsHitTesting` and
@@ -230,7 +231,8 @@ final class BrainBarPageTabInkTests: XCTestCase {
     }
 
     static func segmentedControl(in view: NSView) -> NSSegmentedControl? {
-        if let control = view as? NSSegmentedControl { return control }
+        // More than one segment: the page tabs' system selection beside them is a one-segment control.
+        if let control = view as? NSSegmentedControl, control.segmentCount > 1 { return control }
         for sub in view.subviews { if let found = segmentedControl(in: sub) { return found } }
         return nil
     }
