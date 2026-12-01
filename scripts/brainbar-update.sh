@@ -100,6 +100,7 @@ MUTATED=0
 BACKUP=""
 SAVED=""
 STOPPED=0
+CONSOLIDATED=0
 UNKNOWN=0
 FAILURE=""
 state() { printf '%s\n%s\n%s\n' "$OP" "$1" "${2:-}" > "$ROOT/update-state.new"; mv "$ROOT/update-state.new" "$ROOT/update-state"; }
@@ -141,6 +142,56 @@ stop_brainbar() {
   [ -n "$pids" ] || return 0
   echo 'BrainBar did not exit' >&2
   return 1
+}
+# Capture descendants before launchd can reparent them. After stopping both
+# launchers, wait out the same PID/start-time pairs and any separate groups.
+quiesce_keg_launchers() {
+  local children still_running deadline
+  children=$(LC_ALL=C ps -axww -o pid=,ppid=,pgid=,lstart=,command= | BRAINBAR_EXE_PREFIX="$APP/Contents/MacOS/" awk '
+    {
+      parent[$1] = $2
+      group[$1] = $3
+      started[$1] = $4 " " $5 " " $6 " " $7 " " $8
+      command = $0
+      for (field = 1; field <= 8; field++) sub(/^[[:space:]]*[^[:space:]]+/, "", command)
+      sub(/^[[:space:]]+/, "", command)
+      if (index(command, ENVIRON["BRAINBAR_EXE_PREFIX"]) == 1) app[$1] = 1
+    }
+    END {
+      for (pid in parent) {
+        if (pid in app) continue
+        for (ancestor = parent[pid]; ancestor > 1 && ancestor in parent; ancestor = parent[ancestor]) {
+          if (ancestor in app) {
+            print pid, started[pid], (group[pid] == group[ancestor] ? 0 : group[pid])
+            break
+          }
+        }
+      }
+    }') || { UNKNOWN=1; return 1; }
+  stop_brainbar || return 1
+  [ -n "$children" ] || return 0
+  deadline=$((SECONDS + ${BRAINBAR_UPDATE_STOP_TIMEOUT:-30}))
+  while :; do
+    still_running=$(LC_ALL=C ps -axww -o pid=,stat=,pgid=,lstart= | BRAINBAR_CHILDREN="$children" awk '
+      BEGIN {
+        count = split(ENVIRON["BRAINBAR_CHILDREN"], rows, "\n")
+        for (i = 1; i <= count; i++) {
+          split(rows[i], fields, " ")
+          if (fields[7] > 1) groups[fields[7]] = 1
+          sub(/ [0-9]+$/, "", rows[i])
+          children[rows[i]] = 1
+        }
+      }
+      $2 !~ /^Z/ && ($3 in groups || ($1 " " $4 " " $5 " " $6 " " $7 " " $8) in children) { print $1 }
+    ') || { UNKNOWN=1; return 1; }
+    [ -n "$still_running" ] || return 0
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      FAILURE="BrainBar child is still running. Wait for it to finish, then retry."
+      echo "$FAILURE" >&2
+      return 1
+    fi
+    sleep 0.2
+  done
 }
 # A failed plist restore cannot be fixed by re-activation; say exactly how to put them back.
 restore_or_recover() {
@@ -213,6 +264,11 @@ finish() {
         printf '%s\n' "$failed" > "$ROOT/last-failed"
       fi
     elif [ "$STOPPED" = 1 ]; then
+      if [ "$MUTATED" = 1 ] && [ "$CONSOLIDATED" = 0 ]; then
+        state recovery-required "Step $STEP failed after stopping BrainBar. Verify the installed keg and finish service consolidation before running: $CLI brainbar activate --verify --timeout 90"
+        cleanup
+        exit "$rc"
+      fi
       # Stopped but never moved: bring the untouched app back.
       restore_or_recover
       if ! "$CLI" brainbar activate --verify --timeout 90; then
@@ -230,7 +286,7 @@ finish() {
   exit "$rc"
 }
 trap finish EXIT
-trap 'if [ "$MUTATED" = 0 ]; then state cancelled; exit 0; fi' TERM INT
+trap 'if [ "$MUTATED" = 0 ] && [ "$STOPPED" = 0 ]; then state cancelled; exit 0; fi' TERM INT
 if [ "$HANDOFF" = 0 ]; then
   if [ -f "$ROOT/update-state" ]; then
     previous=$(sed -n '2p' "$ROOT/update-state")
@@ -269,11 +325,16 @@ if [ "$HANDOFF" = 0 ]; then
   [ -w "$(dirname "$APP")" ] || { FAILURE="Homebrew needs permission. Run: brew upgrade --formula etanhey/layers/brainlayer; brew reinstall --cask etanhey/layers/brainbar"; echo "$FAILURE" >&2; exit 1; }
   pin
   preflight
+  STEP=quiesce
+  state "$STEP"
+  quiesce_keg_launchers
+  export BRAINBAR_UPDATE_QUIESCED=1
   STEP=formula
   state "$STEP"
   MUTATED=1
   brew upgrade --formula etanhey/layers/brainlayer </dev/null
 else
+  STOPPED=${BRAINBAR_UPDATE_QUIESCED:-0}
   STEP=formula
   MUTATED=1
 fi
@@ -290,6 +351,7 @@ bash "$(dirname "$INSTALL")/release-verify-signatures.sh" "$K"
 STEP=consolidate
 state "$STEP"
 bash "$INSTALL" consolidate
+CONSOLIDATED=1
 STEP=backup
 state "$STEP"
 OLD=$("$PLIST" -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")

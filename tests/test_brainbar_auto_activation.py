@@ -1,6 +1,8 @@
 import fcntl
 import json
+import os
 import plistlib
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -689,3 +691,44 @@ def test_update_deferral_alerts_after_fifteen_minutes_and_recovers(monitor, monk
     worker.tick()
     assert ("brainbar-activation-update", None) in alerts
     assert len(calls) == 1
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="BrainBar is supervised on macOS")
+def test_resident_supervisor_defers_activation_before_spawning_keg_python(tmp_path, monkeypatch):
+    from brainlayer import service_supervisor
+    from brainlayer.supervisor_jobs import with_brainbar_monitor
+
+    update_root = tmp_path / "update"
+    update_root.mkdir()
+    monkeypatch.setenv("BRAINBAR_UPDATE_ROOT", str(update_root))
+    path = tmp_path / "control.sock"
+    components = with_brainbar_monitor({}, path)
+    supervisor = service_supervisor.Supervisor(components, path)
+    child = components["brainbar-activation"]
+    calls = []
+
+    def spy(*args, **kwargs):
+        calls.append(kwargs)
+        raise RuntimeError("would start keg Python")
+
+    monkeypatch.setattr(service_supervisor, "gated_spawn", spy)
+    with (update_root / "update-custody.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        supervisor._start(child)
+        assert not calls
+        assert child.error == "BrainBar is updating"
+
+    (update_root / "update-state").write_text("op\nformula\n", encoding="utf-8")
+    supervisor._start(child)
+    assert not calls
+
+    (update_root / "update-state").write_text("op\nsuccess\n", encoding="utf-8")
+    pid_file = update_root / "update.lock/pid"
+    pid_file.parent.mkdir()
+    pid_file.write_text(str(os.getpid()), encoding="ascii")
+    supervisor._start(child)
+    assert not calls
+    pid_file.unlink()
+    with pytest.raises(RuntimeError, match="would start keg Python"):
+        supervisor._start(child)
+    assert len(calls) == 1 and calls[0]["extra_fds"]

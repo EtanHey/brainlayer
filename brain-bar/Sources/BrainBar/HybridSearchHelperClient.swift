@@ -1,4 +1,5 @@
 import Foundation
+import BrainBarLifecycle
 
 struct HybridSearchResponse {
     let text: String
@@ -30,6 +31,7 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
     private let dbPath: String
     private let pythonExecutable: String
     private let environment: [String: String]
+    private let updateRoot: String
     private let socketIOTimeout: TimeInterval
     private let readinessTimeout: TimeInterval
     private let readinessProbeInterval: TimeInterval
@@ -49,12 +51,14 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
         socketIOTimeout: TimeInterval = defaultSocketIOTimeout,
         readinessTimeout: TimeInterval = defaultReadinessTimeout,
         readinessProbeInterval: TimeInterval = defaultReadinessProbeInterval,
-        readinessProbeTimeout: TimeInterval = defaultReadinessProbeTimeout
+        readinessProbeTimeout: TimeInterval = defaultReadinessProbeTimeout,
+        updateRoot: String = BrainBarKegLaunch.root
     ) {
         self.socketPath = socketPath ?? Self.defaultSocketPath()
         self.dbPath = dbPath
         self.pythonExecutable = pythonExecutable ?? Self.resolvePythonExecutable(environment: environment)
         self.environment = environment
+        self.updateRoot = updateRoot
         self.socketIOTimeout = socketIOTimeout
         self.readinessTimeout = max(0.001, readinessTimeout)
         self.readinessProbeInterval = max(0.001, readinessProbeInterval)
@@ -173,6 +177,10 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
         return ready
     }
 
+    func checkLaunchCustody() throws {
+        try BrainBarKegLaunch.whileIdle(root: updateRoot) {}
+    }
+
     func start() throws {
         try queue.sync {
             try startLocked()
@@ -187,6 +195,8 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
                 try self.startLocked()
                 try self.waitUntilReadyLocked(timeout: self.readinessTimeout)
                 NSLog("[BrainBar] Hybrid search helper ready socket=%@", self.socketPath)
+            } catch let blocked as BrainBarKegLaunch.Blocked {
+                NSLog("[BrainBar] Hybrid search warmup deferred: %@", blocked.localizedDescription)
             } catch {
                 NSLog("[BrainBar] Hybrid search helper warmup failed: %@", HybridSearchHelperError.loggable(error))
                 self.stopLocked()
@@ -278,7 +288,6 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
 
         setReady(false)
         try Self.validateSocketPath(socketPath)
-        unlink(socketPath)
 
         let proc = Process()
         if pythonExecutable == "/usr/bin/env" {
@@ -317,9 +326,14 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
         proc.standardError = FileHandle.standardError
 
         do {
-            try proc.run()
+            try BrainBarKegLaunch.whileIdle(root: updateRoot) {
+                unlink(socketPath)
+                try proc.run()
+            }
             process = proc
             NSLog("[BrainBar] Hybrid search helper started pid=%d socket=%@", proc.processIdentifier, socketPath)
+        } catch let blocked as BrainBarKegLaunch.Blocked {
+            throw blocked
         } catch {
             NSLog("[BrainBar] Failed to start hybrid search helper: %@", HybridSearchHelperError.loggable(error))
             process = nil

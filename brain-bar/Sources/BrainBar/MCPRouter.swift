@@ -993,6 +993,11 @@ final class MCPRouter: @unchecked Sendable {
                     metadata = fallback.metadata
                     kgSection = localKGSection()
                 }
+            } catch let blocked as BrainBarKegLaunch.Blocked {
+                let fallback = try searchViaBrainBarDatabase(reason: "helper_updating")
+                textSection = fallback.text + "\nSearch mode: BrainBar database fallback (\(blocked.localizedDescription))"
+                metadata = fallback.metadata
+                kgSection = localKGSection()
             } catch let failure as HybridBudgetFailure {
                 let reason = failure == .busy ? "hybrid helper busy past budget" : "hybrid helper exceeded budget"
                 NSLog("[BrainBar] Search mode: BrainBar database fallback (%@)", reason)
@@ -1041,6 +1046,9 @@ final class MCPRouter: @unchecked Sendable {
         guard let hybridSearchClient else { return nil }
         if let readinessProvider = hybridSearchClient as? HybridSearchReadinessProviding,
            !readinessProvider.isReady {
+            if let helper = hybridSearchClient as? HybridSearchHelperClient {
+                try helper.checkLaunchCustody()
+            }
             readinessProvider.startWarming()
             return nil
         }

@@ -168,8 +168,9 @@ def with_brainbar_monitor(components, path):
             for key in ("BRAINLAYER_DB", "BRAINLAYER_JOB_ALERT_PATH")
             if key in observability_env
         }
-        if "BRAINLAYER_FORBID_BRAINBAR_SOCKET" in os.environ:
-            monitor_env["BRAINLAYER_FORBID_BRAINBAR_SOCKET"] = os.environ["BRAINLAYER_FORBID_BRAINBAR_SOCKET"]
+        for key in ("BRAINLAYER_FORBID_BRAINBAR_SOCKET", "BRAINBAR_UPDATE_ROOT"):
+            if key in os.environ:
+                monitor_env[key] = os.environ[key]
         components["brainbar-activation"] = Component(
             (
                 sys.executable,

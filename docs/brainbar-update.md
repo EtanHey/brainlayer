@@ -30,14 +30,19 @@ last sample and encounter the same supervisor restart as a release installation.
 A separate BrainLayer protected-operation admission follow-up is required to
 close that race; see the UI overhaul phase-14 lead decision 2.
 
-Order: formula upgrade, handoff to the new keg's helper, installed-keg signature
-verification, service consolidation, LaunchAgent plist copy, stop BrainBar, old-app
-backup, cask reinstall, plist check, signature and Gatekeeper check with approval
-carried, one activation with a real MCP handshake, installed bundle version check.
-A signature failure leaves the cask and services untouched.
+The helper stops BrainBar and drains its children before the formula upgrade.
+It verifies the installed keg and consolidates services before saving the
+LaunchAgent plists and backing up the old app. After the cask reinstall, it checks
+the plists, verifies the bundle signature and Gatekeeper assessment, and carries
+the old approval. The final activation verifies a real MCP handshake. The helper
+then checks the installed bundle version.
 
-**Stop first.** The helper stops BrainBar itself before it touches the bundle. It
-boots out `com.brainlayer.brainbar` and `com.brainlayer.brainbar-daemon`, sends
+A formula, signature, or consolidation failure leaves the old app bundle in
+place. If the helper stopped BrainBar before that failure, the receipt requires
+recovery. Verify the installed keg and finish consolidation before activation.
+
+**Stop first.** The helper records existing BrainBar descendants by PID and start
+time while it holds update custody. It boots out `com.brainlayer.brainbar` and `com.brainlayer.brainbar-daemon`, sends
 SIGTERM to every process whose executable (argv[0], as launchd starts it) is inside
 `BrainBar.app` (a process that only names a bundle path, such as `tail`, is left
 alone), waits up to
@@ -45,15 +50,17 @@ alone), waits up to
 that. It never relies on Homebrew's quit: that is an AppleScript request that needs
 Automation access, which a launchd job never has (on 24 Nov 2026 it failed with
 "did not quit", the running bundle was moved, and the M1's socket stayed down).
-The backup move happens only after every BrainBar process has exited. If the stop
-fails, the untouched app is activated again and the attempt ends `failed`. Every
+The helper waits for the recorded descendants to exit before it starts Homebrew.
+If a child stays alive past the deadline, the helper leaves the formula in place,
+activates the old app, and reports that the child is still running. Before moving
+the bundle, the helper checks both job labels and app processes again. Every
 process scan's exit status counts: if `ps` or `launchctl print` fails, the process
 state is unknown, nothing more is moved, nothing is activated, and the attempt ends
 `recovery-required` with the activation command.
 
 **Plists.** The cask uninstall trashes both LaunchAgent plists and its postflight
 writes new ones. The helper copies both plists into
-`Backups.noindex/LaunchAgents-<operation>` before the stop and puts back any plist
+`Backups.noindex/LaunchAgents-<operation>` before the cask step and puts back any plist
 the cask did not write, so the single `brainlayer brainbar activate --verify` call
 always finds both. The copy is removed after a successful update. If putting a plist
 back fails, activation cannot recreate it: the attempt ends `recovery-required`
@@ -80,10 +87,13 @@ throughout the waiting receipt's read and rename. A flock dies with its holder,
 so a SIGKILLed or panicked updater never blocks activation. A deferral longer than
 15 minutes raises the `brainbar-activation-update` job alert, cleared when the
 deferral ends. The fence
-ships in the formula: each tick is a fresh
-`/opt/homebrew/opt/brainlayer/libexec/venv/bin/python -m brainlayer.brainbar_auto_activation`
-process, and the opt link points at the new keg once the helper has upgraded the
-formula, so the fence is live before the cask step.
+starts in the resident supervisor before the Python bootstrap. The activation
+child inherits the shared lock through bootstrap and exit. The UI and daemon
+also use the lock to admit keg subprocesses and defer when the update receipt
+is unsettled. Drive auth, maintenance retry, job probes, and hybrid search
+report the deferral. BrainBar uses its local database for search while hybrid
+startup is deferred. The activation and fleet watchdogs defer recovery from
+an unsettled mutation. A waiting receipt can be cancelled from BrainBar.
 
 **Approval.** After the cask step the helper runs the same gates as the release
 installer (`brainlayer-update-brainbar.sh`): `codesign --verify --deep --strict` and
@@ -105,13 +115,14 @@ the helper execs the new keg's `brainlayer/launchd/brainbar-update.sh` with
 the `# brainbar-update-handoff: 1` marker. `exec` keeps the pid, so the inherited
 custody flock, `update.lock/pid` and the state file carry over; the new script
 refuses unless the lock names its own pid and operation, and resumes at the
-signature step. An install older than this change has no handoff, so it runs its own
-old steps to the end. **The first update to the release that carries this fix must
-be done by the release install, `brainlayer-update-brainbar.sh`, not the in-app
-Update button.**
+signature step. The installed version must already contain the pre-formula
+quiescence and supervisor admission fixes for an in-app update to exercise both.
+A helper that only takes over after the formula step cannot protect that step.
+The live gate is an M1 update from an installation with those fixes. Compare the
+Python crash report inventory across the update and require zero new reports.
 
-Cancellation is accepted before formula mutation. After mutation, the operation
-finishes or restores; Cancel does not kill it. The state file contains operation
+Cancellation is accepted before the helper stops BrainBar. Once the stop starts,
+the helper continues to completion or recovery. The state file contains operation
 identity, last step and outcome. `update.log` contains command output. Dead lock
 owners can be reaped, but their unsettled state still refuses a new install.
 After an interrupted swap, inspect the recorded step and saved bundle before

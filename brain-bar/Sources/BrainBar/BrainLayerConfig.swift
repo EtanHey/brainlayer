@@ -1,4 +1,5 @@
 import Foundation
+import BrainBarLifecycle
 
 enum BrainLayerGoogleAPIKey: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
     enum Kind: Equatable {
@@ -492,6 +493,7 @@ struct BrainLayerConfigStore {
 }
 
 struct BrainLayerLaunchdCommandResult: Sendable, Equatable {
+    var updateBlock: BrainBarKegLaunch.Blocked? = nil
     let terminationStatus: Int32
     let output: String
 }
@@ -717,6 +719,7 @@ struct BrainLayerLaunchdStatusProvider: BrainLayerLaunchdStatusSampling {
     private func component(_ job: BrainLayerLaunchdJob) -> BrainLayerLaunchdJobObservation {
         let name = job.rawValue
         let result = commandRunner([BrainBarSupervisorRuntime.cli, "jobs", "component", name, "status"])
+        if let blocked = result.updateBlock { return .stateOnly(.ownerUnknown(blocked.localizedDescription)) }
         guard result.terminationStatus == 0, let runtime = try? BrainBarSupervisorRuntime.decode(result.output) else {
             return .stateOnly(.probeError("Supervisor status unavailable for \(name)"))
         }
@@ -940,7 +943,7 @@ struct BrainLayerLaunchdStatusProvider: BrainLayerLaunchdStatusSampling {
     private static func run(_ command: [String]) -> BrainLayerLaunchdCommandResult {
         let result = LaunchctlWatcherProcessProbe.run(command,
             timeout: command.first == BrainBarSupervisorRuntime.cli ? 5 : 1)
-        return BrainLayerLaunchdCommandResult(terminationStatus: result.terminationStatus, output: result.output)
+        return BrainLayerLaunchdCommandResult(updateBlock: result.updateBlock, terminationStatus: result.terminationStatus, output: result.output)
     }
 
 }

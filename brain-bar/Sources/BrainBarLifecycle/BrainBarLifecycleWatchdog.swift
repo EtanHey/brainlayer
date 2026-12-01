@@ -608,14 +608,19 @@ public final class BrainBarLifecycleWatchdog: @unchecked Sendable {
             .map { pid_t($0) }
     }
 
-    private static func run(command: RelaunchCommand) -> Bool {
+    static func run(command: RelaunchCommand, updateRoot: String = BrainBarKegLaunch.root) -> Bool {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: command.executablePath)
         process.arguments = command.arguments
         do {
-            try process.run()
-            process.waitUntilExit()
-            return process.terminationStatus == 0
+            return try BrainBarKegLaunch.whileIdle(root: updateRoot) {
+                try process.run()
+                process.waitUntilExit()
+                return process.terminationStatus == 0
+            }
+        } catch let blocked as BrainBarKegLaunch.Blocked {
+            logger.notice("BrainBar relaunch deferred: \(blocked.localizedDescription, privacy: .public)")
+            return false
         } catch {
             logger.error(
                 "Failed to run \(command.executablePath, privacy: .public) \(command.arguments.joined(separator: " "), privacy: .public): \(String(describing: error), privacy: .private)"

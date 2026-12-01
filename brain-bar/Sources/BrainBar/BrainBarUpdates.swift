@@ -2,6 +2,7 @@ import Foundation
 import Combine
 import SwiftUI
 import Darwin
+import BrainBarLifecycle
 
 enum BrainBarReleaseFeed {
     enum FeedError: Error { case tapPending }
@@ -79,7 +80,7 @@ enum BrainBarReleaseFeed {
     private var checking = false
     private var launchedAt: Date?
     private var transientResultUntil: Date?
-    nonisolated static let root = NSHomeDirectory() + "/Library/Application Support/BrainBar"
+    nonisolated static let root = BrainBarKegLaunch.root
     var busy: () -> String? = { "Job status unavailable" }
 
     init(installerPath: String? = nil, installed: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown",
@@ -94,17 +95,15 @@ enum BrainBarReleaseFeed {
         if let saved = defaults.string(forKey: "update.offer"), BrainBarReleaseFeed.newer(saved, than: installed) { offer = saved }
     }
 
-    func prepareInstaller() async {
+    func prepareInstaller(venvLib: String = "/opt/homebrew/opt/brainlayer/libexec/venv/lib") async {
         guard installerPath == nil else { return }
         let path = await Task.detached {
-            let p = Process(); let pipe = Pipe()
-            p.executableURL = URL(fileURLWithPath: "/opt/homebrew/opt/brainlayer/libexec/venv/bin/python")
-            p.arguments = ["-c", "import importlib.resources; print(importlib.resources.files(\"brainlayer\") / \"launchd/brainbar-update.sh\")"]
-            p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
-            do { try p.run() } catch { return Optional<String>.none }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
-            let path = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            return p.terminationStatus == 0 && FileManager.default.isExecutableFile(atPath: path) ? path : nil
+            let files = FileManager.default
+            let versions = (try? files.contentsOfDirectory(atPath: venvLib)) ?? []
+            let candidates = versions.filter { $0.hasPrefix("python3.") }
+                .map { venvLib + "/" + $0 + "/site-packages/brainlayer/launchd/brainbar-update.sh" }
+                .filter(files.isExecutableFile(atPath:))
+            return candidates.count == 1 ? candidates.first : nil
         }.value
         installerPath = path; installerAvailable = path != nil
         if path == nil { detail = "Update unavailable — reinstall brainlayer" }
@@ -128,11 +127,16 @@ enum BrainBarReleaseFeed {
             if BrainBarReleaseFeed.newer(latest, than: installed), superseded {
                 offer = latest; defaults.set(latest, forKey: "update.offer"); snoozed = false
             }
+            if previousPhase == .waiting, operation != nil {
+                phase = .waiting
+                detail = previousDetail
+                install()
+                return
+            }
             phase = previousPhase == .failed && !superseded ? .failed : .idle
             detail = phase == .failed ? previousDetail : (force && offer == nil ? "Up to date" : "")
             transientResultUntil = detail == "Up to date" ? now().addingTimeInterval(5) : nil
             if !installerAvailable { detail = "Update unavailable — reinstall brainlayer" }
-            if previousPhase == .waiting, operation != nil { install() }
         } catch BrainBarReleaseFeed.FeedError.tapPending {
             guard generation == lifecycleGeneration else { return }
             phase = previousPhase; detail = "Release is reaching Homebrew"
@@ -157,7 +161,15 @@ enum BrainBarReleaseFeed {
     func cancel() {
         guard let operation else { return }
         lifecycleGeneration += 1
-        if phase == .waiting { self.operation = nil; phase = .idle; detail = ""; return }
+        if phase == .waiting {
+            do {
+                try BrainBarKegLaunch.cancelWaiting(root: stateRoot, operation: operation)
+                self.operation = nil; phase = .idle; detail = ""
+            } catch {
+                detail = "Could not cancel while update custody is held. Try again."
+            }
+            return
+        }
         // The helper checks this only before formula mutation. It is never killed mid-swap.
         canCancel = false; detail = "Cancelling…"
         _ = FileManager.default.createFile(atPath: stateRoot + "/cancel-" + operation, contents: Data())
@@ -196,7 +208,9 @@ enum BrainBarReleaseFeed {
         let lines = text.components(separatedBy: "\n")
         guard lines.count >= 3 else { phase = .failed; detail = "Unreadable update state"; return }
         switch lines[1] {
-        case "success", "cancelled", "waiting": break
+        case "success", "cancelled": break
+        case "waiting":
+            operation = lines[0]; phase = .waiting; detail = lines[2]
         case "failed", "recovery-required": operation = nil; phase = .failed; detail = lines[2]
         default:
             operation = lines[0]

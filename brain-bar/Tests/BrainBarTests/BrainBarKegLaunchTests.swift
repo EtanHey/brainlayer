@@ -1,0 +1,149 @@
+@testable import BrainBarLifecycle
+import Darwin
+import Foundation
+import XCTest
+@testable import BrainBar
+
+final class BrainBarKegLaunchTests: XCTestCase {
+    private func fixture() throws -> URL {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("keg-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        return root
+    }
+
+    private func write(_ text: String, to url: URL) throws {
+        try Data(text.utf8).write(to: url, options: .atomic)
+    }
+
+    func testAllKegLaunchersRefuseLivePIDNonterminalStateAndExclusiveFlock() throws {
+        let root = try fixture()
+        let executable = root.appendingPathComponent("brainlayer")
+        let marker = root.appendingPathComponent("started")
+        try write("#!/bin/sh\n: > \"\(marker.path)\"\n", to: executable)
+        XCTAssertEqual(chmod(executable.path, 0o700), 0)
+
+        let runner = ProcessBrainLayerCLIRunner(environment: ["BRAINLAYER_CLI": executable.path], updateRoot: root.path)
+        let helper = HybridSearchHelperClient(
+            socketPath: root.appendingPathComponent("helper.sock").path, dbPath: ":memory:",
+            pythonExecutable: executable.path, updateRoot: root.path
+        )
+        let state = root.appendingPathComponent("update-state")
+        let lock = root.appendingPathComponent("update.lock")
+        try FileManager.default.createDirectory(at: lock, withIntermediateDirectories: false)
+        let pid = lock.appendingPathComponent("pid")
+
+        func assertLaunchesDeferred(file: StaticString = #filePath, line: UInt = #line) {
+            let probe = LaunchctlWatcherProcessProbe.run([executable.path], updateRoot: root.path, supervisorCLI: executable.path)
+            XCTAssertEqual(probe.updateBlock, .updating, file: file, line: line)
+            let restart = BrainBarLifecycleWatchdog.RelaunchCommand(executablePath: executable.path, arguments: [])
+            XCTAssertFalse(BrainBarLifecycleWatchdog.run(command: restart, updateRoot: root.path), file: file, line: line)
+            let status = runner.run(["backup", "auth", "--status"], timeout: 1)
+            XCTAssertEqual(DriveAuthStatus.parse(status).reason, BrainBarKegLaunch.message, file: file, line: line)
+            let action = runner.run(["backup", "auth"], timeout: 1)
+            XCTAssertEqual(DriveAuthOutcome.parse(action), .updateDeferred(BrainBarKegLaunch.message), file: file, line: line)
+            let retry = runner.run(["maintenance-calendar", "--recover-failed"], timeout: 1)
+            XCTAssertEqual(retry?.updateBlock, .updating, file: file, line: line)
+            XCTAssertThrowsError(try helper.start(), file: file, line: line) { error in
+                XCTAssertEqual(error as? BrainBarKegLaunch.Blocked, .updating, file: file, line: line)
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path), file: file, line: line)
+        }
+
+        try write("op\nsuccess\n", to: state)
+        try write("\(getpid())\n", to: pid)
+        assertLaunchesDeferred()
+        try FileManager.default.removeItem(at: lock)
+
+        for phase in ["waiting", "preflight", "formula", "recovery-required"] {
+            try write("op\n\(phase)\n", to: state)
+            assertLaunchesDeferred()
+        }
+
+        try write("op\ncancelled\n", to: state)
+        let custody = open(root.appendingPathComponent("update-custody.lock").path, O_RDWR | O_CLOEXEC)
+        XCTAssertGreaterThanOrEqual(custody, 0)
+        defer { close(custody) }
+        XCTAssertEqual(flock(custody, LOCK_EX | LOCK_NB), 0)
+        assertLaunchesDeferred()
+        XCTAssertEqual(flock(custody, LOCK_UN), 0)
+
+        XCTAssertEqual(runner.run(["backup", "auth", "--status"], timeout: 1)?.terminationStatus, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
+    }
+
+    func testUpdaterCannotAcquireExclusiveFlockDuringLaunch() throws {
+        let root = try fixture()
+        try BrainBarKegLaunch.whileIdle(root: root.path) {
+            let contender = open(root.appendingPathComponent("update-custody.lock").path, O_RDWR | O_CLOEXEC)
+            XCTAssertGreaterThanOrEqual(contender, 0)
+            defer { close(contender) }
+            XCTAssertEqual(flock(contender, LOCK_EX | LOCK_NB), -1)
+            XCTAssertEqual(errno, EWOULDBLOCK)
+        }
+    }
+
+    func testSearchReportsUpdatingAndReturnsFreshLocalResults() throws {
+        let root = try fixture()
+        try write("op\nformula\n", to: root.appendingPathComponent("update-state"))
+        let dbPath = root.appendingPathComponent("brain.db").path
+        let db = BrainDatabase(path: dbPath)
+        defer { db.close() }
+        try db.insertChunk(id: "updating-search", content: "Local search while the keg is updating",
+                           sessionId: "s1", project: "brainlayer", contentType: "assistant_text", importance: 7)
+        let helper = HybridSearchHelperClient(
+            socketPath: root.appendingPathComponent("helper.sock").path, dbPath: dbPath,
+            pythonExecutable: "/usr/bin/false", updateRoot: root.path
+        )
+        let router = MCPRouter(hybridSearchClient: helper)
+        router.setDatabase(db)
+        let response = try XCTUnwrap(router.handle([
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": ["name": "brain_search", "arguments": ["query": "local search", "limit": 5]]
+        ]))
+        let result = try XCTUnwrap(response["result"] as? [String: Any])
+        let content = try XCTUnwrap(result["content"] as? [[String: Any]])
+        let reply = try XCTUnwrap(content.first?["text"] as? String)
+        XCTAssertTrue(reply.contains(BrainBarKegLaunch.message), reply)
+        XCTAssertTrue(reply.contains("Local search while the keg is updating"), reply)
+        XCTAssertFalse(helper.isRunning)
+    }
+
+    func testCancelOnlySettlesOwnedWaitingReceipt() throws {
+        let root = try fixture()
+        let state = root.appendingPathComponent("update-state")
+        try write("other\nwaiting\nWaiting\n", to: state)
+        try BrainBarKegLaunch.cancelWaiting(root: root.path, operation: "op")
+        XCTAssertThrowsError(try BrainBarKegLaunch.whileIdle(root: root.path) {})
+        try BrainBarKegLaunch.cancelWaiting(root: root.path, operation: "other")
+        XCTAssertNoThrow(try BrainBarKegLaunch.whileIdle(root: root.path) {})
+    }
+
+    @MainActor func testResumedWaitingCanBeCancelledWithoutAnUpdateOffer() async throws {
+        let root = try fixture()
+        let state = root.appendingPathComponent("update-state")
+        try write("op\nwaiting\nWaiting for a job\n", to: state)
+        let model = BrainBarUpdates(installed: "2.0.0", stateRoot: root.path,
+                                    defaults: UserDefaults(suiteName: UUID().uuidString)!,
+                                    feed: { "2.0.0" })
+        model.resumeAttempt()
+        await model.check()
+        XCTAssertEqual(model.phase, .waiting)
+        model.cancel()
+        XCTAssertEqual(model.phase, .idle)
+        XCTAssertNoThrow(try BrainBarKegLaunch.whileIdle(root: root.path) {})
+    }
+
+    @MainActor func testInstallerLookupReadsPackagedScriptDuringCustodyWithoutPython() async throws {
+        let root = try fixture()
+        let state = root.appendingPathComponent("update-state")
+        try write("op\nformula\n", to: state)
+        let helper = root.appendingPathComponent("python3.13/site-packages/brainlayer/launchd/brainbar-update.sh")
+        try FileManager.default.createDirectory(at: helper.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try write("#!/bin/sh\nexit 0\n", to: helper)
+        XCTAssertEqual(chmod(helper.path, 0o700), 0)
+        let model = BrainBarUpdates(stateRoot: root.path)
+        await model.prepareInstaller(venvLib: root.path)
+        XCTAssertTrue(model.installerAvailable)
+    }
+}

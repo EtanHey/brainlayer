@@ -69,6 +69,13 @@ begin
   FileUtils.mkdir_p(root, mode: 0700)
   File.open(File.join(root, "update-custody.lock"), "a") do |custody|
     exit 75 unless custody.flock(File::LOCK_SH | File::LOCK_NB)
+    # A failed signature gate can leave the app stopped after the holder exits.
+    # A parked update has not mutated the keg and can still be cancelled in the UI.
+    begin
+      state = File.readlines(File.join(root, "update-state"), chomp: true)
+      exit 75 unless %w[waiting success failed cancelled].include?(state[1])
+    rescue Errno::ENOENT
+    end
     uid, label, plist = ARGV
     system("launchctl", "enable", "gui/#{uid}/#{label}", err: File::NULL)
     exit(system("launchctl", "bootstrap", "gui/#{uid}", plist, err: File::NULL) ? 0 : 1)

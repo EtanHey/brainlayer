@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from brainlayer import supervisor_guard
+from brainlayer.brainbar_auto_activation import AutoActivator, UpdateInProgress
 from brainlayer.paths import supervisor_socket_path
 from brainlayer.supervisor_diagnostics import DiagnosticSink, emit
 from brainlayer.supervisor_guard import Custody, gated_spawn, launch_guard, peer_uid, start_time, stop_group
@@ -260,10 +261,33 @@ class Supervisor:
                 files.enter_context(
                     supervisor_guard.component_gate(self.path.parent, operation="supervisor:" + " ".join(child.argv))
                 )
+                spawn_options = {}
+                if child is self.components.get("brainbar-activation"):
+                    activation = AutoActivator(
+                        Path.home() / "Library/LaunchAgents", self.path.with_name("brainbar-activation.json")
+                    )
+                    try:
+                        update_lease = files.enter_context(activation.update_custody())
+                    except UpdateInProgress:
+                        alerts = child.env.get("BRAINLAYER_JOB_ALERT_PATH")
+                        activation.note_update_deferral(True, alerts_path=Path(alerts) if alerts else None)
+                        child.error = "BrainBar is updating"
+                        self._report_interval_delay(child, "brainbar-update")
+                        child.schedule_after(child.interval)
+                        return
+                    # Keep shared custody across the bootstrap exec and the
+                    # Python imports that happen before AutoActivator._tick.
+                    spawn_options["extra_fds"] = (update_lease.fileno(),)
                 stdout = files.enter_context(child.stdout.open("ab")) if child.stdout else None
                 stderr = files.enter_context(child.stderr.open("ab")) if child.stderr else None
                 child.process, gate = gated_spawn(
-                    child.argv, child_environment(child.env), stdout, stderr, cwd=child.cwd, policy=child.policy
+                    child.argv,
+                    child_environment(child.env),
+                    stdout,
+                    stderr,
+                    cwd=child.cwd,
+                    policy=child.policy,
+                    **spawn_options,
                 )
             birth = start_time(child.process.pid)
             if birth is None:

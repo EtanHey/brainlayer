@@ -115,7 +115,10 @@ def install(tmp_path):
         commands / "brew",
         """
 echo "brew $*" >> "$TEST_LOG"
-[ "$*" != "upgrade --formula etanhey/layers/brainlayer" ] || echo "formula-ppid $PPID" >> "$TEST_LOG"
+if [ "$*" = "upgrade --formula etanhey/layers/brainlayer" ]; then
+  echo "formula-ppid $PPID" >> "$TEST_LOG"
+  if app_alive; then echo ALIVE_AT_FORMULA >> "$TEST_LOG"; fi
+fi
 if [ "$1" = info ]; then
   if [ "$3" = --formula ]; then echo '{"formulae":[{"versions":{"stable":"2.0.0"}}]}'
   elif [ "$FAIL_STEP" = mismatch ]; then echo '{"casks":[{"version":"1.9.9"}]}'
@@ -283,7 +286,8 @@ def test_success_order(install):
     result, log, root, app = install()
     assert result.returncode == 0, result.stderr
     assert (
-        log.index("upgrade --formula")
+        log.index("launchctl bootout")
+        < log.index("upgrade --formula")
         < log.index("signatures")
         < log.index("consolidate")
         < log.index("reinstall --cask")
@@ -622,6 +626,7 @@ def test_running_app_that_ignores_quit_is_stopped_before_bundle_moves(install, t
     try:
         _wait_for_command(proc, str(app_path / "Contents/MacOS/BrainBar"))
         result, log, root, app = install()
+        assert "ALIVE_AT_FORMULA" not in log, "BrainBar was still running at the formula swap"
         assert "MOVED_RUNNING" not in log, "the running bundle was moved"
         assert "ALIVE_AT_CASK" not in log, "BrainBar was still running when Homebrew reinstalled the cask"
         assert proc.poll() is not None, "the old BrainBar process survived the update"
@@ -777,3 +782,41 @@ def test_handoff_refuses_without_live_custody(install, tmp_path):
     )
     assert result.returncode == 75
     assert "waiting" in (root / "update-state").read_text()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the updater runs only on macOS")
+def test_formula_waits_for_reparented_brainbar_child(install, tmp_path):
+    """A child in a separate process group can outlive the stopped launcher."""
+    _, _, _, app = install("busy", BRAINBAR_UPDATE_STOP_TIMEOUT="1")
+    (tmp_path / "busy").unlink(missing_ok=True)
+    executable = str(app / "Contents/MacOS/BrainBar")
+    child_pid_path = tmp_path / "worker-pid"
+    launcher = (
+        "import os, pathlib, subprocess, sys, time;"
+        "child = subprocess.Popen([os.path.realpath(sys.executable), '-c', 'import time; time.sleep(60)'],"
+        " start_new_session=True);"
+        "pathlib.Path(sys.argv[1]).write_text(str(child.pid));"
+        "time.sleep(60)"
+    )
+    proc = subprocess.Popen([executable, "-c", launcher, str(child_pid_path)], start_new_session=True)
+    child_pid = None
+    try:
+        deadline = time.monotonic() + 5
+        while child_pid is None:
+            if child_pid_path.exists() and (value := child_pid_path.read_text()):
+                child_pid = int(value)
+                break
+            assert proc.poll() is None and time.monotonic() < deadline
+            time.sleep(0.02)
+        _wait_for_command(proc, executable)
+        result, log, root, _ = install()
+        assert "upgrade --formula" not in log, "Homebrew started while BrainBar's child still ran"
+        assert result.returncode != 0
+        assert "BrainBar child is still running" in (root / "update-state").read_text()
+        assert (app / "identity").read_text() == "old"
+        os.kill(child_pid, 0)
+    finally:
+        if child_pid is not None:
+            _kill(child_pid)
+        if proc.poll() is None:
+            _reap(proc)

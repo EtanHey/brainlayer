@@ -1,3 +1,4 @@
+import BrainBarLifecycle
 import Combine
 import CoreFoundation
 import Darwin
@@ -38,6 +39,7 @@ struct LaunchctlWatcherProcessProbe: WatcherProcessProbing {
     struct CommandResult: Sendable, Equatable {
         let terminationStatus: Int32
         let output: String
+        var updateBlock: BrainBarKegLaunch.Blocked? = nil
     }
 
     typealias CommandRunner = @Sendable ([String]) -> CommandResult
@@ -66,6 +68,7 @@ struct LaunchctlWatcherProcessProbe: WatcherProcessProbing {
             let component = label == "com.brainlayer.hotlane-brainbar" ? "hotlane"
                 : label.replacingOccurrences(of: "com.brainlayer.", with: "")
             let result = commandRunner([BrainBarSupervisorRuntime.cli, "jobs", "component", component, "status"])
+            if let blocked = result.updateBlock { return .ownerUnknown(blocked.localizedDescription) }
             guard result.terminationStatus == 0, let runtime = try? BrainBarSupervisorRuntime.decode(result.output)
             else { return .ownerUnknown("Supervisor \(component) status is unavailable") }
             if runtime.paused || !runtime.configured { return .absent }
@@ -103,7 +106,10 @@ struct LaunchctlWatcherProcessProbe: WatcherProcessProbing {
         return nil
     }
 
-    static func run(_ command: [String], timeout: TimeInterval = 1.0) -> CommandResult {
+    static func run(
+        _ command: [String], timeout: TimeInterval = 1.0, updateRoot: String = BrainBarKegLaunch.root,
+        supervisorCLI: String = BrainBarSupervisorRuntime.cli
+    ) -> CommandResult {
         guard let executable = command.first else {
             return CommandResult(terminationStatus: 1, output: "missing launchctl executable")
         }
@@ -115,7 +121,14 @@ struct LaunchctlWatcherProcessProbe: WatcherProcessProbing {
         process.standardError = pipe
 
         do {
-            try process.run()
+            let launch = { try process.run() }
+            if executable == supervisorCLI {
+                try BrainBarKegLaunch.whileIdle(root: updateRoot, launch)
+            } else {
+                try launch()
+            }
+        } catch let blocked as BrainBarKegLaunch.Blocked {
+            return CommandResult(terminationStatus: 75, output: "", updateBlock: blocked)
         } catch {
             return CommandResult(terminationStatus: 1, output: String(describing: error))
         }

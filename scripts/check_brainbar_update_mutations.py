@@ -24,7 +24,7 @@ def main():
     mutations = [
         (
             "second-preflight",
-            source.replace("  pin\n  preflight\n  STEP=formula", "  pin\n  STEP=formula"),
+            source.replace("  pin\n  preflight\n  STEP=quiesce", "  pin\n  STEP=quiesce"),
             "test_second_preflight_catches_work_started_during_update",
         ),
         (
@@ -50,8 +50,13 @@ def main():
         ),
         (
             "no-stop",
-            source.replace('state "$STEP"\nstop_brainbar\n', 'state "$STEP"\n'),
+            source.replace("  quiesce_keg_launchers\n", ""),
             "test_running_app_that_ignores_quit_is_stopped_before_bundle_moves",
+        ),
+        (
+            "no-child-drain",
+            source.replace('  [ -n "$children" ] || return 0\n', "  return 0\n"),
+            "test_formula_waits_for_reparented_brainbar_child",
         ),
         (
             "rollback-no-stop",

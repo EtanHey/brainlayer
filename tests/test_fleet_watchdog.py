@@ -201,6 +201,22 @@ def test_update_custody_defers_only_brainbar_then_revives_after_release(tmp_path
     assert released.bootstrapped() == set(labels)
 
 
+def test_brainbar_revival_waits_for_unsettled_formula_after_owner_exits(tmp_path, monkeypatch):
+    root = tmp_path / "update-root"
+    root.mkdir()
+    monkeypatch.setenv("BRAINBAR_UPDATE_ROOT", str(root))
+    labels = ("com.brainlayer.brainbar", "com.brainlayer.brainbar-daemon", "com.brainlayer.watch")
+    state = root / "update-state"
+    state.write_text("op\nrecovery-required\nSignatures failed\n", encoding="utf-8")
+    failed = _run_drill(tmp_path, agent_labels=labels)
+    assert failed.bootstrapped() == {"com.brainlayer.watch"}
+    assert "update custody held" in failed.log
+
+    state.write_text("op\nfailed\nOperator verified recovery\n", encoding="utf-8")
+    settled = _run_drill(tmp_path, agent_labels=labels)
+    assert settled.bootstrapped() == set(labels)
+
+
 def test_brainbar_revival_holds_custody_during_both_launchctl_children(tmp_path, monkeypatch):
     root = tmp_path / "update-root"
     root.mkdir()

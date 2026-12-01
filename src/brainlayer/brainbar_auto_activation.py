@@ -8,12 +8,17 @@ import plistlib
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from .brainbar_identity import JOBS, app_identity, loaded, running_bundle_matches
 from .deploy_drift import _atomic_write_json
 from .job_alerts import active_alerts, report
 from .pipeline.secret_scrub import scrub_secrets
+
+
+class UpdateInProgress(Exception):
+    """The activation job cannot start while an updater owns the keg."""
 
 
 class ProcessScanUnavailable(Exception):
@@ -149,14 +154,15 @@ class AutoActivator:
             _atomic_write_json(path, {"since": since, "alerted": alerted})
         return bool(processes)
 
-    def _note_update_deferral(self, deferred):
+    def note_update_deferral(self, deferred, *, alerts_path: Path | None = None):
+        alert_target = {"path": alerts_path} if alerts_path is not None else {}
         path = self.state.with_suffix(".update.json")
         prior = json.loads(path.read_text()) if path.exists() else {}
         if not deferred:
             if prior:
                 path.unlink()
                 if prior.get("alerted"):
-                    report("brainbar-activation-update", None)
+                    report("brainbar-activation-update", None, **alert_target)
             return
         now = time.time()
         since = min(prior.get("since", now), now)
@@ -166,25 +172,49 @@ class AutoActivator:
                 "brainbar-activation-update",
                 "BrainBar activation deferred by an in-app update for >15 minutes; "
                 "inspect update-state and update.log in ~/Library/Application Support/BrainBar",
+                **alert_target,
             )
             alerted = True
         _atomic_write_json(path, {"since": since, "alerted": alerted})
 
-    def _tick(self):
-        # The in-app updater holds update-custody.lock EXCLUSIVELY for its whole attempt, and it
-        # restores plists and carries approval outside the activation lock. A SHARED hold from
-        # this check until the activation child exits fences the two both ways: an update in
-        # progress defers this tick, and an update started meanwhile fails to take custody
-        # (exit 75) and retries at its next check. The lock dies with its holder.
+    @contextmanager
+    def update_custody(self):
         self.update_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         with (self.update_root / "update-custody.lock").open("a") as custody:
             try:
                 fcntl.flock(custody, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
-                self._note_update_deferral(True)
-                return
-            self._note_update_deferral(False)
-            self._tick_with_custody()
+                raise UpdateInProgress from None
+            try:
+                pid = int((self.update_root / "update.lock/pid").read_text(encoding="ascii"))
+                if pid <= 1:
+                    raise UpdateInProgress
+                os.kill(pid, 0)
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+            except (PermissionError, ValueError, OverflowError):
+                raise UpdateInProgress from None
+            else:
+                raise UpdateInProgress
+            try:
+                phase = (self.update_root / "update-state").read_text(encoding="utf-8").splitlines()[1:2]
+            except FileNotFoundError:
+                phase = None
+            except UnicodeError:
+                raise UpdateInProgress from None
+            if phase is not None and phase not in (["success"], ["failed"], ["cancelled"]):
+                raise UpdateInProgress
+            yield custody
+
+    def _tick(self):
+        # Standalone callers and pre-admission supervisors still fence the
+        # actual activation. Current supervisors also take this lock before spawn.
+        try:
+            with self.update_custody():
+                self.note_update_deferral(False)
+                self._tick_with_custody()
+        except UpdateInProgress:
+            self.note_update_deferral(True)
 
     def _tick_with_custody(self):
         if self._defer_for_brew():

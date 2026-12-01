@@ -190,6 +190,14 @@
         "target": "socket.socket()"
       }
     },
+    "0ae51c89bbd382c0c1c19836519e02dc2a31221f7fd85a19a01a645f4d72b9df": {
+      "non_cloud_purpose": "Local heartbeat watchdog relaunch using launchctl or open. Hold shared updater custody through the native command so recovery cannot race the keg swap.",
+      "site": {
+        "body_sha256": "87788c808758fc8f11f45eb43cbefc39f0cbedcf5672e21acd3db8bd5dff05b2",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBarLifecycle/BrainBarLifecycleWatchdog.swift"
+      }
+    },
     "0af5bb04d385b08cb9d5ffb822a96672fdab26422baad91b1c59bfcbf2228422": {
       "non_cloud_purpose": "Private retirement guard/probe: capture original callables or blocked controls, local package metadata, and synthetic SQLite only; no candidate send admitted. Site: scripts/retirement_source.py <module>.python_findings importlib.util.resolve_name.",
       "site": {
@@ -358,6 +366,14 @@
         "owner": "<module>.arm",
         "path": "scripts/retirement_guard.py",
         "target": "importlib.import_module"
+      }
+    },
+    "1069c1cb24894994a5d697f28205af3424b98d00eb4ec4dc4822a37e59150a25": {
+      "non_cloud_purpose": "Release-feed checks, filesystem-only installer discovery, and local launchd install custody. No model transport.",
+      "site": {
+        "body_sha256": "964ca4362a4071b9ef6258004736f5dfcf534f267f2d883760ff189cd6a67398",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBar/BrainBarUpdates.swift"
       }
     },
     "1145d01dadd4a02262ac80b6f95bdeb2808dfeeb2662f7580ee1dc317bc0fe4c": {
@@ -1138,14 +1154,6 @@
         "target": "saved_session.get"
       }
     },
-    "2dc5354a3507b2623d23adb5868127f56a86ccf507e3e8b55ff429fbac2c6e6b": {
-      "non_cloud_purpose": "Native BrainBar lifecycle watchdog (re-reviewed for #1681): restart fencing by generation plus backoff via DispatchQueue asyncAfter. The diff adds no URL, socket, Process or exec site and no network or model sender.",
-      "site": {
-        "body_sha256": "070effe466af9f17e2565ad5dc5ad4ac5a466a9f7b61a4209e3f46eb8821efae",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBarLifecycle/BrainBarLifecycleWatchdog.swift"
-      }
-    },
     "2df98a842c0139a5733568c0f508b667e391b0f97e36df9c708ab23a6a01bdbb": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: scripts/mine_frustrations.py <module>.main",
       "site": {
@@ -1792,14 +1800,6 @@
         "owner": "<module>.MCPClient.__init__",
         "path": "scripts/sprint_gate.py",
         "target": "socket.socket"
-      }
-    },
-    "4124769bdb835528277263a1652bf588b903afb3cfe39beeaa37b87ee2bd9d46": {
-      "non_cloud_purpose": "Homebrew release updater: inherited local file-lock custody through supervisor/installer lifetime and the exec handoff to the new keg helper; stops BrainBar locally (launchctl bootout, SIGTERM/SIGKILL by bundle path) before pinned install, local codesign/Gatekeeper checks and recovery; no model transport. Shared auto-activation contention publishes an operation-owned local waiting receipt under shared custody and a serialized writer lock; no network or model transport added. After terminal success, unregister the retained rollback bundle from the local LaunchServices registry.",
-      "site": {
-        "body_sha256": "a9d4a6898c901ba968cf8a70755aa199a2742689c5ea266d6cb855db3e357ff8",
-        "kind": "non_python_source",
-        "path": "scripts/brainbar-update.sh"
       }
     },
     "417efb5945b5fc6d37f5ee82bdc4f3eea5f76caa6883cd6eb48e898fcef4aa6d": {
@@ -2552,6 +2552,14 @@
         "target": "subprocess.check_output"
       }
     },
+    "5e724f0cc45f02e86ae2f6d3cc7ad1031b68757a0c0bdf11e9a81a802b2c8c08": {
+      "non_cloud_purpose": "Local Python search helper on a Unix socket with a fixed command, admitted under shared updater custody. No external model or network endpoint.",
+      "site": {
+        "body_sha256": "a148137b1e60697b79ddb5c2344d0d86d4a011d4f14bae792bff686248ece434",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBarDaemon/HybridSearchHelperClient.swift"
+      }
+    },
     "5efbc0753a92f2f18e4025347c2c15928aa84bf1954f547141ff6d1787dc3de6": {
       "non_cloud_purpose": "Existing local hostname metadata or AF_UNIX BrainBar/MCP helper transport; not an Internet model endpoint. Site: src/brainlayer/brainbar_hybrid_helper.py <module>.HybridSearchHelper.serve_forever socket.socket().settimeout.",
       "site": {
@@ -2982,14 +2990,6 @@
         "target": "conn.sendall"
       }
     },
-    "6c220dcbe70071b1e21545aae39fc3fb8ba72bd9a2c43871eccaff0dbecf0c9e": {
-      "non_cloud_purpose": "Exact native/shell/dashboard source binding from R7 baseline; changed bytes require classification and review",
-      "site": {
-        "body_sha256": "3f0f023889865000cfd6009c5b84f2eaeb7c36c8c8eb9f8dbcc401a57e0e0d91",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBarDaemon/HybridSearchHelperClient.swift"
-      }
-    },
     "6ceb49a82a237e293bc1a3559fc6fae4ac19058408107d7693150962e2c8e420": {
       "non_cloud_purpose": "Standard-library subprocess binding for local launchctl custody and fixed bash/plutil syntax preflight; no cloud/model client or network sender.",
       "site": {
@@ -3176,6 +3176,14 @@
         "owner": "<module>.upload_file_to_drive_raw",
         "path": "src/brainlayer/backup_daily.py",
         "target": "requests.Timeout"
+      }
+    },
+    "6ff30a06b9cfc2f29583a717ee911e215970b971b73b9cc5c1fc562e93582552": {
+      "non_cloud_purpose": "Homebrew release updater with inherited local lock custody through the installer and handoff. Stop both BrainBar jobs and drain their descendants before the formula swap. Verify signatures and run local recovery and activation checks. No model transport.",
+      "site": {
+        "body_sha256": "3ae5f3d91fa1ccd80c14d786c7a1a7f4c42a0c28807b7f93d2e74a9e939f665c",
+        "kind": "non_python_source",
+        "path": "scripts/brainbar-update.sh"
       }
     },
     "7000b1aac5396c337df05ca3ffdf0a27e49df836f2693add674f75bbf49a09bf": {
@@ -3636,14 +3644,6 @@
         "target": "subprocess.TimeoutExpired"
       }
     },
-    "82b6be11c5c4e30d71a57f47ee573b92008cda2ece78fabf4b3e955a5f6008a6": {
-      "non_cloud_purpose": "Homebrew release updater: release-feed checks and local launchd install custody; no model transport.",
-      "site": {
-        "body_sha256": "e921ce78852c58618a9e2e1d8acf91474b901b1d83443fd1df7f12202a37e20c",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBar/BrainBarUpdates.swift"
-      }
-    },
     "837ee23c48881860478e8eba3c32f0d355e453611a742f9b559903f3d3eefa58": {
       "non_cloud_purpose": "Stdlib-only best-effort Darwin current-process thread scheduling observation: resolve symbols from the current process with ctypes.CDLL(None), read QoS, thread ID and curpri via libSystem APIs, and build ctypes structs and pointers; no library path, model, cloud or network sender.",
       "site": {
@@ -3922,14 +3922,6 @@
         "owner": "<module>.inspect_sdk",
         "path": "scripts/retirement_probe.py",
         "target": "importlib.metadata.distribution"
-      }
-    },
-    "8bdd8bc99bfbae604ca6c7e873da8f799e87da6d3477735b38bd2050baa80724": {
-      "non_cloud_purpose": "Exact native/shell/dashboard source binding from R7 baseline; changed bytes require classification and review",
-      "site": {
-        "body_sha256": "3f0f023889865000cfd6009c5b84f2eaeb7c36c8c8eb9f8dbcc401a57e0e0d91",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBar/HybridSearchHelperClient.swift"
       }
     },
     "8bfedeb0b056cd4ab70abfd26790af72f6629f11ebc5662a31205a7b9b55e994": {
@@ -5658,6 +5650,14 @@
         "owner": "<module>",
         "path": "scripts/retirement_guard.py",
         "target": "import importlib.util"
+      }
+    },
+    "c2ad7157c0887dff923f9ab2f42d481ed672388a2c809b36db97e735fb27fc4f": {
+      "non_cloud_purpose": "Local Python search helper on a Unix socket with a fixed command, admitted under shared updater custody. No external model or network endpoint.",
+      "site": {
+        "body_sha256": "a148137b1e60697b79ddb5c2344d0d86d4a011d4f14bae792bff686248ece434",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBar/HybridSearchHelperClient.swift"
       }
     },
     "c31de91e6059990d189c7d48d35d4d3162747cdb88977cdc06605b3db5784ff2": {
