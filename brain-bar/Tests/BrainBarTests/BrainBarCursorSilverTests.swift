@@ -6,14 +6,15 @@ import XCTest
 /// w395, the owner's call (1 Dec): Cursor's mark is grey-white or black-and-white, so a running Cursor is silver, not
 /// an invented pink. Running and idle differ by brightness and the count, never by hue.
 @MainActor final class BrainBarCursorSilverTests: XCTestCase {
-    private func srgb(_ color: NSColor, _ appearance: NSAppearance.Name) -> NSColor {
-        var out = NSColor.black
-        NSAppearance(named: appearance)!.performAsCurrentDrawingAppearance { out = color.usingColorSpace(.sRGB)! }
-        return out
+    private func srgb(_ color: NSColor, _ appearance: NSAppearance.Name) throws -> NSColor {
+        let look = try XCTUnwrap(NSAppearance(named: appearance))
+        var out: NSColor?
+        look.performAsCurrentDrawingAppearance { out = color.usingColorSpace(.sRGB) }
+        return try XCTUnwrap(out, "\(color) has no sRGB form in \(appearance.rawValue)")
     }
 
-    private func luminance(_ color: NSColor, _ appearance: NSAppearance.Name) -> CGFloat {
-        let c = srgb(color, appearance)
+    private func luminance(_ color: NSColor, _ appearance: NSAppearance.Name) throws -> CGFloat {
+        let c = try srgb(color, appearance)
         func lin(_ v: CGFloat) -> CGFloat { v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
         return 0.2126 * lin(c.redComponent) + 0.7152 * lin(c.greenComponent) + 0.0722 * lin(c.blueComponent)
     }
@@ -21,13 +22,13 @@ import XCTest
     private func contrast(_ a: CGFloat, _ b: CGFloat) -> CGFloat { (max(a, b) + 0.05) / (min(a, b) + 0.05) }
 
     /// Fails on main (orchid: saturation 0.40 dark / 0.64 light, and only 1.05 : 1 from idle on dark).
-    func testCursorIsSilverAndReadsBrighterThanIdleByLuminanceAlone() {
+    func testCursorIsSilverAndReadsBrighterThanIdleByLuminanceAlone() throws {
         let cursor = NDColor.harness(.cursor)
         for appearance in [NSAppearance.Name.darkAqua, .aqua] {
-            XCTAssertLessThanOrEqual(srgb(cursor, appearance).saturationComponent, 0.08,
+            XCTAssertLessThanOrEqual(try srgb(cursor, appearance).saturationComponent, 0.08,
                                      "Cursor is achromatic in \(appearance.rawValue)")
             // Idle is drawn in the label colour (`agentIconColor` → `.neutral` → t2).
-            let run = luminance(cursor, appearance), idle = luminance(NDColor.t2, appearance)
+            let run = try luminance(cursor, appearance), idle = try luminance(NDColor.t2, appearance)
             if appearance == .darkAqua {
                 XCTAssertGreaterThan(run, idle, "running Cursor is brighter than idle on dark")
             } else {
@@ -38,11 +39,11 @@ import XCTest
     }
 
     /// The numbers the PR quotes, printed by the test run.
-    func testPrintTheCursorNumbers() {
+    func testPrintTheCursorNumbers() throws {
         for appearance in [NSAppearance.Name.darkAqua, .aqua] {
-            let run = luminance(NDColor.harness(.cursor), appearance), idle = luminance(NDColor.t2, appearance)
-            let card = luminance(NDColor.card, appearance)
-            let c = srgb(NDColor.harness(.cursor), appearance)
+            let run = try luminance(NDColor.harness(.cursor), appearance), idle = try luminance(NDColor.t2, appearance)
+            let card = try luminance(NDColor.card, appearance)
+            let c = try srgb(NDColor.harness(.cursor), appearance)
             print(String(format: "W395 %@ cursor sat %.3f running/idle %.2f running/card %.2f idle/card %.2f",
                          appearance.rawValue, c.saturationComponent, contrast(run, idle), contrast(run, card), contrast(idle, card)))
         }
@@ -71,14 +72,14 @@ import XCTest
                 try NDRenderHarness.write(out, name: "agents-\(name)-\(suffix)", in: dir)
                 // The icon's ink as drawn: the pixel farthest from the card inside the Cursor icon.
                 let c = NDPipelineLayout.iconCentre(.cursor), half = NDPipelineLayout.iconSize / 2
-                let cardL = luminance(NDColor.card, appearance)
+                let cardL = try luminance(NDColor.card, appearance)
                 var best: (CGFloat, String) = (1, "")
                 var y = c.y - half
                 while y < c.y + half {
                     var x = c.x - half
                     while x < c.x + half {
                         if let p = rep.colorAt(x: Int(x * scale), y: Int(y * scale))?.usingColorSpace(.sRGB) {
-                            let l = luminance(p, appearance), k = contrast(l, cardL)
+                            let l = try luminance(p, appearance), k = contrast(l, cardL)
                             if k > best.0 {
                                 best = (k, String(format: "#%02X%02X%02X", Int(p.redComponent * 255 + 0.5),
                                                   Int(p.greenComponent * 255 + 0.5), Int(p.blueComponent * 255 + 0.5)))
