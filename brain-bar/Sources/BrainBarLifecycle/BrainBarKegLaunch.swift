@@ -15,7 +15,7 @@ public enum BrainBarKegLaunch {
         public var errorDescription: String? {
             switch self {
             case .updating: BrainBarKegLaunch.message
-            case .custodyUnavailable: "BrainBar update custody is unavailable"
+            case .custodyUnavailable: "BrainBar couldn't check whether an update is running"
             }
         }
     }

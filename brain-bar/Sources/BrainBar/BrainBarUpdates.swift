@@ -171,7 +171,7 @@ enum BrainBarReleaseFeed {
                     self.operation = nil; phase = .idle; detail = ""
                 }
             } catch {
-                detail = "Could not cancel while update custody is held. Try again."
+                detail = "Couldn't cancel just now. Try again in a moment."
             }
             return
         }

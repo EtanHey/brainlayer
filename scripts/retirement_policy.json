@@ -218,14 +218,6 @@
         "target": "import subprocess"
       }
     },
-    "0c81add8e3aa9555e8beb25a3f322a059df0e5a6a5d9553032e0e7878430d25f": {
-      "non_cloud_purpose": "Release-feed checks, filesystem-only installer discovery, and local launchd install custody. Retries parked updates when jobs clear. No model transport.",
-      "site": {
-        "body_sha256": "6c858b5579f40023f9a8c8eecbf5279313f46d5a0184fb541fc82527c458f1ca",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBar/BrainBarUpdates.swift"
-      }
-    },
     "0cae249235c5c27570d18a939c4b5eb04463c75502e59d934725923d49a188ac": {
       "non_cloud_purpose": "Local APFS volume detection and separate-process cp-c snapshot copying, including subprocess exception/import metadata; no network or model sender.",
       "site": {
@@ -404,6 +396,14 @@
         "owner": "<module>.run",
         "path": "scripts/harness_probe_aqua.py",
         "target": "subprocess.run"
+      }
+    },
+    "1369b298af6a67e105056ccfaa15f4c6f08f076b994336af9e6feb899c550f4d": {
+      "non_cloud_purpose": "Release-feed checks, filesystem-only installer discovery, and local launchd install custody. Retries parked updates when jobs clear. No model transport.",
+      "site": {
+        "body_sha256": "f563dcdcf98d63f0d07e8cddb55035ab68ff1ba7a8961ef7630175d7597316d5",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBar/BrainBarUpdates.swift"
       }
     },
     "138ec0749fa72422762f258a4e33be98f929e54ae53340a274c70909ba04618d": {
