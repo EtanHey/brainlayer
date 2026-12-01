@@ -32,6 +32,7 @@ def db_of_size(tmp_path, monkeypatch):
     monkeypatch.setattr("brainlayer.backup_heavy_gate.expected_phase_seconds", lambda: 1)
     monkeypatch.delenv("BRAINLAYER_BACKUP_SNAPSHOT_TIMEOUT_SECONDS", raising=False)
     monkeypatch.setenv("BRAINLAYER_ENV_FILE", str(tmp_path / "missing.env"))
+    monkeypatch.setattr(calendar, "_configured_calendar_start", lambda *_: dt.time(3, 15))
 
     def make(size_bytes):
         db = tmp_path / "brainlayer.db"
@@ -170,3 +171,42 @@ def test_tiny_window_keeps_the_full_reserve_and_defers_when_work_cannot_fit(db_o
     assert calendar._bounded_snapshot_step(step, dt.datetime(2026, 10, 18, 5, 59, 56), 2) is None
     bounded = calendar._bounded_snapshot_step(step, dt.datetime(2026, 10, 18, 5, 58, 56), 2)
     assert bounded.timeout == 61 and int(bounded.env["BRAINLAYER_BACKUP_TIMEOUT_SECONDS"]) == 1
+
+
+@pytest.mark.parametrize(
+    "start,at,expected",
+    [
+        (dt.time(14), dt.time(14), 9869),
+        (dt.time(14), dt.time(17, 30), 28800),
+        (dt.time(14), dt.time(16, 45), 28800),
+        (dt.time(23), dt.time(23, 30), 8069),
+        (dt.time(23), dt.time(0, 30), 4469),
+    ],
+)
+def test_snapshot_budget_follows_configured_start(tmp_path, monkeypatch, start, at, expected):
+    monkeypatch.setenv("BRAINLAYER_ENV_FILE", str(tmp_path / "missing.env"))
+    monkeypatch.setenv("BRAINLAYER_BACKUP_SNAPSHOT_TIMEOUT_SECONDS", "28800")
+    monkeypatch.setattr(calendar, "_configured_calendar_start", lambda *_: start)
+    now = dt.datetime.combine(dt.date(2026, 12, 2), at)
+    bounded = calendar._bounded_snapshot_step(snapshot_step(tmp_path), now, 30)
+    assert bounded is not None
+    assert bounded.timeout == expected
+    end = dt.datetime.combine(now.date(), start) + calendar.CALENDAR_RESERVATION
+    if end - dt.timedelta(days=1) > now:
+        end -= dt.timedelta(days=1)
+    if end <= now:
+        end += dt.timedelta(days=1)
+    assert now + dt.timedelta(seconds=bounded.timeout + 30) < end
+
+
+def test_snapshot_defers_loudly_when_configured_start_is_unavailable(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("BRAINLAYER_ENV_FILE", str(tmp_path / "missing.env"))
+    monkeypatch.setenv("BRAINLAYER_BACKUP_SNAPSHOT_TIMEOUT_SECONDS", "600")
+    step = calendar.Step("backup-snapshot", ("unused",), 600)
+
+    def unavailable(*_):
+        raise ValueError("Nightly calendar start is unreadable")
+
+    monkeypatch.setattr(calendar, "_configured_calendar_start", unavailable)
+    assert calendar._bounded_snapshot_step(step, dt.datetime(2026, 12, 2, 14), 30) is None
+    assert "Snapshot deferred: configured calendar start is unavailable" in caplog.text

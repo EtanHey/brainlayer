@@ -377,6 +377,7 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                         reason = reservation.check(publish=True) or reason
                 else:
                     owned = True
+                    _publish_backup_owner(lock, job_key)
                     reason = reservation.check() if reservation is not None else None
                     reason = (
                         reason
@@ -398,7 +399,7 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                         return
                     if reason is None:
                         reason = "calendar admission deadline elapsed during resource probe"
-                    lock.rmdir()
+                    _release_backup_lock(lock, reservation)
                     owned = False
             report(
                 job_key,
@@ -418,7 +419,7 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                     if admitted:
                         _log(log, "released")
                 finally:
-                    lock.rmdir()
+                    _release_backup_lock(lock, reservation)
         finally:
             try:
                 if reservation is not None:
@@ -426,3 +427,26 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
             finally:
                 for signum, handler in previous.items():
                     signal.signal(signum, handler)
+
+
+def _publish_backup_owner(lock: Path, job_key: str) -> None:
+    """Publish the fleet-readable owner only after mkdir grants us custody."""
+    content = (
+        f"lane=brainlayer-backup job={job_key} pid={os.getpid()} start={datetime.now().astimezone().isoformat()}\n"
+    )
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=lock, prefix=".owner-", delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(content)
+            stream.flush()
+            os.replace(temporary, lock / "owner")
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _release_backup_lock(lock: Path, reservation: _M1Reservation | None) -> None:
+    # A resource bounce is no longer waiting on a foreign heavy lock.
+    if reservation is not None:
+        reservation.release()
+    (lock / "owner").unlink(missing_ok=True)
+    lock.rmdir()

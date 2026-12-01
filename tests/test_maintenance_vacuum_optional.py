@@ -255,7 +255,9 @@ def test_consecutive_nights_retry_weekly_then_select_light_and_keep_upload_input
             assert state["deferrals"]["maintenance-full"]["count"] == 1
         elif day == 12:
             assert "maintenance-full" not in state["deferrals"]
-    assert len(uploads) == 2 and all(p.is_file() for p in uploads)
+    # Every night snapshots then uploads, the light night included (#1934); each upload is its own night's archive.
+    assert [p.name for p in uploads] == ["2026-10-10.db.zst", "2026-10-12.db.zst", "2026-10-13.db.zst"]
+    assert all(p.is_file() for p in uploads)
     receipts = [json.loads(line) for line in config.log_path.read_text().splitlines()]
     assert any(r.get("status") == "deferred" for r in receipts)
     assert any(r.get("vacuum") == "not_needed" and r["status"] == "completed" for r in receipts)
