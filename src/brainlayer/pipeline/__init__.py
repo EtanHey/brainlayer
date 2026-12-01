@@ -1,6 +1,16 @@
 """Pipeline stages for processing Claude Code conversations."""
 
 from importlib import import_module
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .chunk import chunk_content
+    from .classify import classify_content
+    from .extract import extract_system_prompts
+    from .extract_markdown import classify_by_path, extract_markdown_content, find_markdown_files, parse_markdown
+    from .sanitize import Replacement, SanitizeConfig, Sanitizer, SanitizeResult
+    from .semantic_style import SemanticStyleAnalysis, SemanticStyleAnalyzer, TopicCluster, analyze_semantic_style
+
 
 __all__ = [
     "extract_system_prompts",

@@ -32,6 +32,7 @@ def cli(home, *args, data=b""):
         capture_output=True,
         env=env_for(home),
         timeout=15,
+        check=False,
     )
 
 
@@ -135,11 +136,8 @@ def test_defaults_and_selection(tmp_path):
     result = cli(tmp_path, "--index")
     assert result.returncode == 0, result.stderr
     entries = json.loads((tmp_path / "index.json").read_text())
-    assert len(entries) == 7
-    assert all(
-        not e["source"].endswith((":DISPLAY", ":PATH_TOKEN", ":PUBLIC_URL", ":NUMBER_TOKEN", ":FLAG_TOKEN"))
-        for e in entries
-    )
+    assert len(entries) == 8
+    assert all(not e["source"].endswith((":DISPLAY", ":PUBLIC_URL", ":NUMBER_TOKEN", ":FLAG_TOKEN")) for e in entries)
 
 
 def test_cli_import_is_light(tmp_path):
@@ -149,7 +147,7 @@ def test_cli_import_is_light(tmp_path):
         'assert "sentence_transformers" not in sys.modules; '
         'assert "brainlayer.embeddings" not in sys.modules'
     )
-    result = subprocess.run([sys.executable, "-c", script], env=env_for(tmp_path), capture_output=True)
+    result = subprocess.run([sys.executable, "-c", script], env=env_for(tmp_path), capture_output=True, check=False)
     assert result.returncode == 0, result.stderr
 
 
@@ -379,6 +377,7 @@ def test_r1_directory_private(tmp_path):
         env=env,
         capture_output=True,
         umask=0,
+        check=False,
     )
     assert result.returncode == 0
     assert (tmp_path / "private").stat().st_mode & 0o777 == 0o700
@@ -401,6 +400,7 @@ def test_r1_broken_pipe_quiet(tmp_path):
         stdout=writer,
         stderr=subprocess.PIPE,
         env=env_for(tmp_path),
+        check=False,
     )
     os.close(writer)
     assert result.returncode == 0
@@ -439,3 +439,58 @@ def test_r2_unquoted_full_secret_with_spaces(tmp_path, value):
     source.write_text(f"API_SECRET={value}\n")
     assert cli(tmp_path, "--index", "--source", str(source)).returncode == 0
     assert cli(tmp_path, data=value.encode()).stdout == b"[REDACTED:known]"
+
+
+def test_bots_known_prefix_of_provider_token(tmp_path):
+    prefix = "sbp_" + "a" * 16
+    build(tmp_path, prefix)
+    result = cli(tmp_path, "--strict", data=(prefix + "a" * 24).encode())
+    assert result.returncode == 0
+    assert result.stdout == b"[REDACTED:known]"
+
+
+@pytest.mark.parametrize("suffix", ["", " # don't share"])
+def test_bots_literal_hash_in_spaced_value(tmp_path, suffix):
+    value = "correct horse#battery staple x"
+    source = tmp_path / "synthetic.env"
+    source.write_text("API_SECRET=" + value + suffix + "\n")
+    assert cli(tmp_path, "--index", "--source", str(source)).returncode == 0
+    result = cli(tmp_path, "--strict", data=value.encode())
+    assert result.returncode == 0
+    assert result.stdout == b"[REDACTED:known]"
+
+
+def test_bots_slash_prefixed_value(tmp_path):
+    value = "/" + "AbCdEf0123456789" * 2 + "GhIjKlMnO"
+    source = tmp_path / "synthetic.env"
+    source.write_text("AWS_SECRET_ACCESS_KEY=" + value + "\nDATA_PATH=" + value + "\n")
+    assert cli(tmp_path, "--index", "--source", str(source)).returncode == 0
+    entries = json.loads((tmp_path / "index.json").read_text())
+    assert len(entries) == 1
+    assert entries[0]["source"].endswith(":AWS_SECRET_ACCESS_KEY")
+    assert cli(tmp_path, "--strict", data=value.encode()).stdout == b"[REDACTED:known]"
+
+
+@pytest.mark.parametrize("separator", ["  ", "\t"])
+def test_bots_authorization_whitespace(tmp_path, separator):
+    source = tmp_path / "synthetic.json"
+    source.write_text(
+        json.dumps({"mcpServers": {"demo": {"headers": {"Authorization": "Bearer" + separator + VALUE}}}})
+    )
+    assert cli(tmp_path, "--index", "--source", str(source)).returncode == 0
+    assert cli(tmp_path, "--strict", data=VALUE.encode()).stdout == b"[REDACTED:known]"
+
+
+@pytest.mark.parametrize("location", ["filename", "field"])
+def test_bots_provider_shaped_names(tmp_path, location):
+    token = "sbp_" + "a" * 40
+    name = "API_TOKEN_" + token + "_VALUE" if location == "field" else "API_TOKEN"
+    source = tmp_path / ((token if location == "filename" else "synthetic") + ".json")
+    source.write_text(json.dumps({"mcpServers": {"demo": {"env": {name: VALUE}}}}))
+    result = cli(tmp_path, "--index", "--source", str(source))
+    assert result.returncode == 0
+    assert token.encode() not in result.stdout + result.stderr
+    entries = json.loads((tmp_path / "index.json").read_text())
+    assert len(entries) == 1
+    assert token not in entries[0]["source"]
+    assert "<unprintable name>" in entries[0]["source"]

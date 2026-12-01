@@ -579,8 +579,9 @@ Failures retain value-free causal error categories and cleanup notes.
 ### Filter command output before sharing
 
 Pipe output through `brainlayer-scrub` to apply the existing provider and labelled-secret
-patterns after exact matches from a local known-value index. Exact matching runs first
-to preserve credentials that contain punctuation. It streams and flushes each
+patterns and exact matches from a local known-value index. Both match the raw text;
+overlapping matches are redacted as a union, preserving full coverage of punctuation-bearing
+credentials and longer provider tokens. It streams and flushes each
 line; non-UTF-8 bytes round-trip unchanged.
 
 Run `brainlayer-scrub --index` to build the index from local env files
@@ -594,16 +595,18 @@ key, token, secret, password, api, auth, access, credential, pat, authorization.
 The long words token, secret, password, passwd and credential also match within
 segments, except the non-secret word tokenizer. The apikey header is an explicit alias.
 Env values contribute both their first decoded word (the runtime consumer form) and
-full decoded text, preserving spaces. Inline comments are excluded; malformed quoted
+full decoded text, preserving spaces. An unquoted hash starts a comment only at the
+start of the value or after whitespace; mid-word hashes remain literal. Malformed quoted
 assignments are skipped individually and counted.
-Absolute paths, version dates and numbers are skipped. Relative slash-bearing values
-remain eligible under secret labels, since base64 credentials can contain slashes. Secret-labelled
+Version dates and numbers are skipped. Slash-prefixed and other path-like values
+remain eligible under secret labels, since credentials can contain slashes. Secret-labelled
 capability/webhook URLs are indexed. Multiline values contribute each line of at least
 16 characters; authorization headers also contribute the token after Bearer, Basic or token.
 Each value is limited to 1024 characters and each anchor to 32 distinct lengths; skipped
 values are counted. Unreadable or malformed sources are reported by safe filename and
 exception class and skipped; the build fails if no source is readable. Names outside
-`[A-Za-z0-9_.-]{1,64}` or containing known values become `<unprintable name>`.
+`[A-Za-z0-9_.-]{1,64}` or containing known values or provider-shaped tokens become
+`<unprintable name>` in summaries and stored source labels.
 
 The index at `~/.config/brainlayer/known-secret-hashes.json` holds SHA256 hashes and
 matching metadata only: character lengths, four-character prefix anchors and source labels.

@@ -19,7 +19,7 @@ from brainlayer.pipeline.secret_scrub import (
     KnownValueIndex,
     _provider_redactions,
     redact_known_values,
-    scrub_secrets,
+    redact_with_known_values,
 )
 
 _SECRET_SEGMENTS = {"key", "token", "secret", "password", "api", "auth", "access", "credential", "pat", "authorization"}
@@ -55,61 +55,82 @@ def default_sources() -> list[Path]:
     return sorted(path for path in paths if path.is_file())
 
 
+def _mapping(value):
+    if not isinstance(value, dict):
+        raise ValueError("invalid source")
+    return value
+
+
+def _server_values(group, server_key, sections):
+    for server in _mapping(_mapping(group).get(server_key, {})).values():
+        for section in sections:
+            for name, value in _mapping(_mapping(server).get(section, {})).items():
+                if isinstance(value, str):
+                    yield name, value
+
+
+def _json_values(stream):
+    data = _mapping(json.load(stream))
+    yield from _server_values(data, "mcpServers", ("env", "headers"))
+    for group in _mapping(data.get("projects", {})).values():
+        yield from _server_values(group, "mcpServers", ("env", "headers"))
+
+
+def _toml_values(stream):
+    yield from _server_values(tomllib.loads(stream.read()), "mcp_servers", ("env", "http_headers"))
+
+
+def _without_shell_comment(raw):
+    quote = None
+    escaped = False
+    for i, char in enumerate(raw):
+        if escaped:
+            escaped = False
+        elif char == chr(92) and quote != "'":
+            escaped = True
+        elif char == quote:
+            quote = None
+        elif quote is None:
+            if char in ("'", '"'):
+                quote = char
+            elif char == "#" and (i == 0 or raw[i - 1].isspace()):
+                return raw[:i]
+    return raw
+
+
+def _env_values(stream, skipped_lines):
+    for number, line in enumerate(stream, 1):
+        line = line.strip()
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        name, sep, raw = line.partition("=")
+        name = name.strip()
+        if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            continue
+        try:
+            raw = _without_shell_comment(raw.strip())
+            parsed = shlex.split(raw, comments=False, posix=True)
+            full = shlex.shlex(raw, posix=True)
+            full.commenters = ""
+            full.whitespace = ""
+            full.whitespace_split = True
+            decoded = "".join(full).rstrip()
+        except ValueError:
+            skipped_lines.append(number)
+            continue
+        yield name, parsed[0] if parsed else ""
+        if decoded and (not parsed or decoded != parsed[0]):
+            yield name, decoded
+
+
 def _source_values(path: Path, skipped_lines: list[int]):
     with path.open(encoding="utf-8", errors="surrogateescape") as stream:
-        if path.suffix in {".json", ".toml"}:
-            data = tomllib.loads(stream.read()) if path.suffix == ".toml" else json.load(stream)
-            if not isinstance(data, dict):
-                raise ValueError("invalid source")
-            groups = [data]
-            if path.suffix == ".json":
-                projects = data.get("projects", {})
-                if not isinstance(projects, dict):
-                    raise ValueError("invalid source")
-                groups.extend(projects.values())
-            for group in groups:
-                if not isinstance(group, dict):
-                    raise ValueError("invalid source")
-                servers = group.get("mcp_servers" if path.suffix == ".toml" else "mcpServers", {})
-                if not isinstance(servers, dict):
-                    raise ValueError("invalid source")
-                for server in servers.values():
-                    if not isinstance(server, dict):
-                        raise ValueError("invalid source")
-                    sections = ("env", "http_headers") if path.suffix == ".toml" else ("env", "headers")
-                    for section in sections:
-                        values = server.get(section, {})
-                        if not isinstance(values, dict):
-                            raise ValueError("invalid source")
-                        for name, value in values.items():
-                            if isinstance(value, str):
-                                yield name, value
+        if path.suffix == ".json":
+            yield from _json_values(stream)
+        elif path.suffix == ".toml":
+            yield from _toml_values(stream)
         else:
-            for number, line in enumerate(stream, 1):
-                line = line.strip()
-                if line.startswith("export "):
-                    line = line[7:].lstrip()
-                name, sep, raw = line.partition("=")
-                name = name.strip()
-                if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-                    continue
-                # Keep the consumer's first-word form and the full decoded credential.
-                # Comments are parsed before quotes, so apostrophes inside them are inert.
-                try:
-                    try:
-                        parsed = shlex.split(raw.strip(), comments=False, posix=True)
-                    except ValueError:
-                        parsed = shlex.split(raw.strip(), comments=True, posix=True)
-                    full = shlex.shlex(raw.strip(), posix=True)
-                    full.whitespace = ""
-                    full.whitespace_split = True
-                    decoded = "".join(full).rstrip()
-                except ValueError:
-                    skipped_lines.append(number)
-                    continue
-                yield name, parsed[0] if parsed else ""
-                if decoded and (not parsed or decoded != parsed[0]):
-                    yield name, decoded
+            yield from _env_values(stream, skipped_lines)
 
 
 def _eligible(name: str, value: str) -> bool:
@@ -117,15 +138,54 @@ def _eligible(name: str, value: str) -> bool:
         return False
     if len(value) < 16 or re.fullmatch(r"[+-]?\d+(?:\.\d+)?", value):
         return False
-    if value.startswith(("/", "~/", "./", "../", "\\")) or re.match(r"^[A-Za-z]:[\\/]", value):
-        return False
     return bool(_secret_name(name) or _provider_redactions(value))
 
 
 def _safe_name(name: str, index: KnownValueIndex) -> str:
-    if not _SAFE_NAME.fullmatch(name) or redact_known_values(name, index)[1]:
+    if (
+        not _SAFE_NAME.fullmatch(name)
+        or _provider_redactions(name, embedded=True)
+        or redact_known_values(name, index)[1]
+    ):
         return "<unprintable name>"
     return name
+
+
+def _value_candidates(value):
+    candidates = value.splitlines()
+    parts = value.split(None, 1)
+    if len(parts) == 2 and parts[0].lower() in {"bearer", "basic", "token"}:
+        candidates.append(parts[1].strip())
+    return candidates
+
+
+def _index_values(values, filename, lengths):
+    entries, names = [], []
+    skipped = 0
+    for name, value in values:
+        if not _eligible(name, value):
+            continue
+        candidates = _value_candidates(value)
+        for candidate in dict.fromkeys(candidates):
+            if len(candidate) < 16:
+                continue
+            bucket = lengths.setdefault(candidate[:4], set())
+            if len(candidate) > MAX_KNOWN_VALUE_LENGTH or (
+                len(candidate) not in bucket and len(bucket) >= MAX_KNOWN_LENGTHS_PER_ANCHOR
+            ):
+                skipped += 1
+                continue
+            bucket.add(len(candidate))
+            entries.append(
+                {
+                    "sha256": hashlib.sha256(candidate.encode("utf-8", "surrogateescape")).hexdigest(),
+                    "length": len(candidate),
+                    "anchor": candidate[:4],
+                    "source": (filename, name),
+                }
+            )
+            names.append(name)
+    return entries, names, skipped
 
 
 def build_index(sources: list[Path]) -> list[dict]:
@@ -134,8 +194,6 @@ def build_index(sources: list[Path]) -> list[dict]:
     lengths: dict[str, set[int]] = {}
     readable = 0
     for ordinal, path in enumerate(sources, 1):
-        names: list[str] = []
-        skipped = 0
         skipped_lines: list[int] = []
         try:
             values = list(_source_values(path, skipped_lines))
@@ -143,31 +201,8 @@ def build_index(sources: list[Path]) -> list[dict]:
             summaries.append((ordinal, path.name, type(exc).__name__, [], 0, 0))
             continue
         readable += 1
-        for name, value in values:
-            if not _eligible(name, value):
-                continue
-            candidates = value.splitlines()
-            if value.lower().startswith(("bearer ", "basic ", "token ")):
-                candidates.append(value.partition(" ")[2])
-            for candidate in dict.fromkeys(candidates):
-                if len(candidate) < 16:
-                    continue
-                bucket = lengths.setdefault(candidate[:4], set())
-                if len(candidate) > MAX_KNOWN_VALUE_LENGTH or (
-                    len(candidate) not in bucket and len(bucket) >= MAX_KNOWN_LENGTHS_PER_ANCHOR
-                ):
-                    skipped += 1
-                    continue
-                bucket.add(len(candidate))
-                entries.append(
-                    {
-                        "sha256": hashlib.sha256(candidate.encode("utf-8", "surrogateescape")).hexdigest(),
-                        "length": len(candidate),
-                        "anchor": candidate[:4],
-                        "source": (path.name, name),
-                    }
-                )
-                names.append(name)
+        new_entries, names, skipped = _index_values(values, path.name, lengths)
+        entries.extend(new_entries)
         summaries.append((ordinal, path.name, None, names, skipped, len(skipped_lines)))
     prepared = KnownValueIndex(entries)
     for entry in entries:
@@ -252,8 +287,7 @@ def main() -> int:
             index = KnownValueIndex([])
         for line in sys.stdin.buffer:
             text = line.decode("utf-8", "surrogateescape")
-            text, _ = redact_known_values(text, index)
-            text = scrub_secrets(text).text
+            text = redact_with_known_values(text, index)
             sys.stdout.buffer.write(text.encode("utf-8", "surrogateescape"))
             sys.stdout.buffer.flush()
         return 0

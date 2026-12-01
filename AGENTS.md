@@ -294,7 +294,7 @@ brainlayer search "how did I implement authentication"
   pattern broader than it. Deployment-scoped patterns naming one project or repo are not reported as
   overreach. Etan rules on that env file; agents do not edit it.
 - Go-forward secret scrubbing runs in `src/brainlayer/pipeline/secret_scrub.py` from `src/brainlayer/watcher_bridge.py` before chunk persistence. Provider-prefixed and labeled high-entropy secrets are redacted; unlabeled high-entropy tokens are recorded in quarantine metadata.
-- `brainlayer-scrub` filters stdin with the same patterns and an optional local hash index (`brainlayer-scrub --index`); `--strict` requires a usable index.
+- `brainlayer-scrub --index` builds the local hash index and exits. Filter mode reads stdin with the same patterns and automatically uses the index when present; `--strict` requires a usable index.
 - **LLM enrichment producers are retired.** Existing parsed metadata, local replay, and output
   scrubbing remain compatibility contracts. Keep fail-closed credential/output scrubbing and
   the public local PII `Sanitizer`; do not add a model sender or route around retirement.

@@ -148,11 +148,16 @@ def _scan_windows(text: str) -> list[tuple[int, int]]:
     return windows
 
 
-def _provider_redactions(text: str, *, offset: int = 0) -> list[SecretRedaction]:
+def _provider_redactions(text: str, *, offset: int = 0, embedded: bool = False) -> list[SecretRedaction]:
     redactions: list[SecretRedaction] = []
     for provider_pattern in _PROVIDER_PATTERNS:
         placeholder = f"[REDACTED:{provider_pattern.provider}]"
-        for match in provider_pattern.regex.finditer(text):
+        # Metadata can join a token to word characters (for example underscores).
+        # Reuse provider shapes but conservatively ignore word boundaries there.
+        pattern = provider_pattern.regex
+        if embedded:
+            pattern = re.compile(pattern.pattern.replace(r"\b", ""), pattern.flags)
+        for match in pattern.finditer(text):
             group = "value" if provider_pattern.provider == "exa_labeled" else 0
             redactions.append(
                 SecretRedaction(
@@ -415,7 +420,7 @@ class KnownValueIndex:
         self.pattern = re.compile("|".join(re.escape(anchor) for anchor in self.by_anchor)) if entries else None
 
 
-def redact_known_values(text: str, index: KnownValueIndex | list[dict]) -> tuple[str, int]:
+def _known_value_spans(text: str, index: KnownValueIndex | list[dict]) -> tuple[list[tuple[int, int]], int]:
     """Redact exact SHA256 matches, hashing only candidates at indexed anchors.
 
     Overlapping exact matches are replaced as a union so that neither leaks a suffix.
@@ -425,7 +430,7 @@ def redact_known_values(text: str, index: KnownValueIndex | list[dict]) -> tuple
 
     prepared = index if isinstance(index, KnownValueIndex) else KnownValueIndex(index)
     if prepared.pattern is None:
-        return text, 0
+        return [], 0
     merged: list[tuple[int, int]] = []
     hits = 0
     pos = 0
@@ -442,12 +447,26 @@ def redact_known_values(text: str, index: KnownValueIndex | list[dict]) -> tuple
                     else:
                         merged.append((start, end))
         pos = start + 1  # anchors can overlap
-    if not merged:
-        return text, 0
-    parts: list[str] = []
-    cursor = 0
-    for start, end in merged:
-        parts.extend((text[cursor:start], "[REDACTED:known]"))
-        cursor = end
-    parts.append(text[cursor:])
-    return "".join(parts), hits
+    return merged, hits
+
+
+def redact_known_values(text: str, index: KnownValueIndex | list[dict]) -> tuple[str, int]:
+    """Redact the union of exact known-value matches on original text."""
+    spans, hits = _known_value_spans(text, index)
+    return _apply_redactions(text, [SecretRedaction("known", "", "[REDACTED:known]", a, b) for a, b in spans]), hits
+
+
+def redact_with_known_values(text: str, index: KnownValueIndex) -> str:
+    """Union raw-text pattern and known spans before replacing either kind."""
+    known, _ = _known_value_spans(text, index)
+    spans = [(r.start, r.end, r.placeholder) for r in scrub_secrets(text).redactions]
+    spans.extend((a, b, "[REDACTED:known]") for a, b in known)
+    merged = []
+    for start, end, placeholder in sorted(spans):
+        if merged and start < merged[-1][1]:
+            a, b, previous = merged[-1]
+            marker = "[REDACTED:known]" if "[REDACTED:known]" in (previous, placeholder) else previous
+            merged[-1] = (a, max(b, end), marker)
+        else:
+            merged.append((start, end, placeholder))
+    return _apply_redactions(text, [SecretRedaction("", "", marker, a, b) for a, b, marker in merged])
