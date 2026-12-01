@@ -2,15 +2,24 @@
 page  = how far the page strip has moved, in pages (cross-correlation of a content band between frames)
 sel   = where the tab selection's centre is, in tabs (brightest run in the capsule, above the labels)
 Usage: track.py <mov> <out.csv> [fps]"""
-import subprocess, sys, csv
+import csv, shutil, subprocess, sys
 import numpy as np
 
 mov, out = sys.argv[1], sys.argv[2]
+
+
+def tool(name):
+    """The tool's absolute path, so no process starts from a bare name."""
+    path = shutil.which(name)
+    if not path:
+        sys.exit(f"{name} not found on PATH")
+    return path
+
 fps = float(sys.argv[3]) if len(sys.argv) > 3 else 30
-probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
+probe = subprocess.run([tool("ffprobe"), "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
                         "-of", "csv=p=0", mov], capture_output=True, text=True, check=True).stdout.strip().split(",")
 W, H = int(probe[0]), int(probe[1])  # the recording's own size (record-tabs.swift captures the window at 2x)
-cmd = ["ffmpeg", "-v", "error", "-i", mov, "-vf", f"fps={fps}", "-f", "rawvideo", "-pix_fmt", "gray", "-"]
+cmd = [tool("ffmpeg"), "-v", "error", "-i", mov, "-vf", f"fps={fps}", "-f", "rawvideo", "-pix_fmt", "gray", "-"]
 raw = subprocess.run(cmd, capture_output=True, check=True).stdout
 if len(raw) % (W * H):
     sys.exit(f"decoded {len(raw)} bytes, not a whole number of {W}x{H} frames")
