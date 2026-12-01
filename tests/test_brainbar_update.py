@@ -61,9 +61,8 @@ def _start_stubborn_app(app: Path) -> subprocess.Popen:
     exe = str(app / "Contents/MacOS/BrainBar")
     # Its own session, so cleanup can reap the whole process group.
     return subprocess.Popen(
-        [exe, "300"],
+        ["/bin/bash", "-c", 'trap "" TERM; exec "$0" 300', exe],
         start_new_session=True,
-        preexec_fn=lambda: signal.signal(signal.SIGTERM, signal.SIG_IGN),
     )
 
 

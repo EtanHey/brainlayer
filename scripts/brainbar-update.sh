@@ -170,6 +170,7 @@ scan() { pids=$(app_pids) || { UNKNOWN=1; echo 'Could not list processes; BrainB
 # Stop BrainBar ourselves: Homebrew's AppleScript quit needs Automation access a launchd job never has.
 stop_brainbar() {
   local label rc deadline
+  local -a targets
   STOPPED=1
   for label in $LABELS; do
     rc=0
@@ -182,14 +183,16 @@ stop_brainbar() {
   done
   scan || return 1
   [ -n "$pids" ] || return 0
-  kill -TERM $pids 2>/dev/null || true
+  IFS=' ' read -r -a targets <<< "${pids//$'\n'/ }"
+  kill -TERM "${targets[@]}" 2>/dev/null || true
   deadline=$((SECONDS + ${BRAINBAR_UPDATE_STOP_TIMEOUT:-30}))
   while [ "$SECONDS" -lt "$deadline" ]; do
     sleep 0.2
     scan || return 1
     [ -n "$pids" ] || return 0
   done
-  kill -KILL $pids 2>/dev/null || true
+  IFS=' ' read -r -a targets <<< "${pids//$'\n'/ }"
+  kill -KILL "${targets[@]}" 2>/dev/null || true
   sleep 1
   scan || return 1
   [ -n "$pids" ] || return 0

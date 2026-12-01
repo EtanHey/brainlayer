@@ -309,7 +309,8 @@ if stage == "notary":
 def _run_fake_release(tmp_path: Path, fail_stage: str = "") -> tuple[int, list[str], str, str]:
     job = _release_job(_load_workflow())
     steps = job["steps"]
-    start = next(i for i, step in enumerate(steps) if step.get("name") == "Sign BrainBar.app")
+    start = next((i for i, step in enumerate(steps) if step.get("name") == "Sign BrainBar.app"), None)
+    assert start is not None, "BrainBar release workflow must sign the app"
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     for command in ("xcrun", "sudo", "pfctl", "ditto", "codesign", "spctl", "ls", "stat", "lsregister"):
