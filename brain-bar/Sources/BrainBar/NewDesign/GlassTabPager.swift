@@ -1052,17 +1052,26 @@ final class GlassTabSegmentedControl: NSSegmentedControl {
     var onMouse: ((NSEvent) -> Void)?
 
     override func mouseDown(with event: NSEvent) {
-        guard let onMouse else { return super.mouseDown(with: event) }
+        guard let onMouse else {
+            super.mouseDown(with: event)
+            return
+        }
         onMouse(event)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let onMouse else { return super.mouseDragged(with: event) }
+        guard let onMouse else {
+            super.mouseDragged(with: event)
+            return
+        }
         onMouse(event)
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard let onMouse else { return super.mouseUp(with: event) }
+        guard let onMouse else {
+            super.mouseUp(with: event)
+            return
+        }
         onMouse(event)
     }
 }
@@ -1082,7 +1091,10 @@ class GlassTabSegmentedCell: NSSegmentedCell {
     override func drawInterior(withFrame frame: NSRect, in controlView: NSView) {
         guard let pressed = pressedSegment.flatMap({ segmentRects.indices.contains($0) ? segmentRects[$0] : nil }),
               let context = NSGraphicsContext.current?.cgContext
-        else { return super.drawInterior(withFrame: frame, in: controlView) }
+        else {
+            super.drawInterior(withFrame: frame, in: controlView)
+            return
+        }
         context.saveGState()
         context.addRect(frame)
         context.addRect(pressed)
@@ -1188,6 +1200,7 @@ final class GlassTabSegmentsView: NSView {
         addSubview(control)
     }
 
+    @available(*, unavailable, message: "built in code only")
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
     /// The glass's tint: enough for the selection to read in both appearances, not only as refraction.

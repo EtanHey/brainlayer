@@ -112,6 +112,36 @@ final class BrainBarTabsPressCommitTests: XCTestCase {
         XCTAssertEqual(pager.selection, 1, "the small move still selects the clicked tab")
     }
 
+    /// The M1 round-2 recording (w397, at 18f145ae): at rest on Overview, press Backups and drag straight on to Jobs
+    /// with no hold, then let go. It settled on Backups (only after a 0.45 s hold did it reach Jobs). The release now
+    /// lands where the pointer put the selection, and the pages chase the pointer the whole way, never backwards.
+    func testAnImmediatePressDragFromBackupsToJobsLandsOnJobs() {
+        let pager = GlassTabPager(count: 3)
+        pager.isLive = { true }
+        var committed: [Int] = []
+        pager.onSelect = { committed.append($0) }
+        let backups = geometry.segments[1].midX, jobs = geometry.segments[2].midX
+        var press = GlassTabSegmentPress.begin(at: backups, geometry: geometry, pager: pager, time: 0)
+        var seen: [Double] = []
+        // 0.4 s from Backups' centre to Jobs' centre, one pointer event per 120 Hz frame, no hold.
+        for step in 1...48 {
+            let t = Double(step) / 120
+            pager.tick(at: t)
+            press.move(to: backups + (jobs - backups) * CGFloat(step) / 48, geometry: geometry, pager: pager, time: t)
+            seen.append(pager.progress)
+        }
+        XCTAssertEqual(committed, [], "nothing is selected while the button is down")
+        press.end(at: CGPoint(x: jobs, y: 18), bounds: CGRect(x: 0, y: 0, width: 215.5, height: 36), geometry: geometry,
+                  pager: pager, time: 0.41)
+        var t = 0.41
+        while pager.phase != .resting, t < 3 { t += 1.0 / 120; pager.tick(at: t) }
+        XCTAssertEqual(pager.selection, 2, "the drag lands on Jobs")
+        XCTAssertEqual(pager.progress, 2)
+        XCTAssertEqual(committed, [2])
+        XCTAssertEqual(seen, seen.sorted(), "the pages chase the pointer one way")
+        XCTAssertGreaterThan(seen.last ?? 0, 1, "and are past Backups by the time the pointer reaches Jobs")
+    }
+
     /// w398 (2): a press on another tab let go off the bar with no drag leaves no committed page: the spring goes back.
     func testAPressLetGoOffTheBarCommitsNothing() {
         let pager = GlassTabPager(count: 3)

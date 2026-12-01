@@ -24,12 +24,12 @@ def selection_centre(f):
     r = f[sel_y, cap0 + 6 : cap1 - 6]
     base = np.median(r)
     on = r > base + 6
-    best, start, run = (0, 0), None, 0
-    for i, v in enumerate(on):
-        if v and start is None:
+    best, start = (0, 0), None
+    for i, lit in enumerate(on):
+        if lit and start is None:
             start = i
-        if (not v or i == len(on) - 1) and start is not None:
-            end = i if not v else i + 1
+        if (not lit or i == len(on) - 1) and start is not None:
+            end = i if not lit else i + 1
             if end - start > best[1] - best[0]:
                 best = (start, end)
             start = None
@@ -38,9 +38,9 @@ def selection_centre(f):
     return cap0 + 6 + (best[0] + best[1]) / 2
 
 band = slice(130, 1000)
-def profile(f):
-    p = f[band].mean(axis=0)
-    return p - p.mean()
+def profile(frame):
+    means = frame[band].mean(axis=0)
+    return means - means.mean()
 
 shift_total = 0.0
 prev = profile(frames[0])

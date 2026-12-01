@@ -7,20 +7,28 @@ import AppKit
 import ApplicationServices
 
 let args = CommandLine.arguments
-let pid = pid_t(args[1])!
+guard args.count > 2, let pid = pid_t(args[1]) else {
+    print("usage: record-tabs <BrainBar pid> <out.mov> [probe]")
+    exit(64)
+}
 let out = args[2]
 let probeOnly = args.count > 3 && args[3] == "probe"
+
+func bounds(_ info: [String: Any]) -> CGRect? {
+    guard let dictionary = info[kCGWindowBounds as String] as? NSDictionary else { return nil }
+    return CGRect(dictionaryRepresentation: dictionary as CFDictionary)
+}
 
 func windowInfo() -> (id: CGWindowID, bounds: CGRect)? {
     let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
     let mine = list.filter { ($0[kCGWindowOwnerPID as String] as? Int32) == pid && ($0[kCGWindowLayer as String] as? Int) == 0 }
     let best = mine.max { a, b in
-        let ra = CGRect(dictionaryRepresentation: a[kCGWindowBounds as String] as! CFDictionary) ?? .zero
-        let rb = CGRect(dictionaryRepresentation: b[kCGWindowBounds as String] as! CFDictionary) ?? .zero
+        let ra = bounds(a) ?? .zero
+        let rb = bounds(b) ?? .zero
         return ra.width * ra.height < rb.width * rb.height
     }
     guard let w = best, let id = w[kCGWindowNumber as String] as? Int,
-          let r = CGRect(dictionaryRepresentation: w[kCGWindowBounds as String] as! CFDictionary) else { return nil }
+          let r = bounds(w) else { return nil }
     return (CGWindowID(id), r)
 }
 

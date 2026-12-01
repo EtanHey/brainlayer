@@ -1,5 +1,6 @@
 import csv, sys
-rows = [r for r in csv.DictReader(open(sys.argv[1]))]
+with open(sys.argv[1], newline='') as fh:
+    rows = list(csv.DictReader(fh))
 c = [float(x) for x in sys.argv[2].split(',')]  # tab centres px at rest
 t0, t1 = float(sys.argv[3]), float(sys.argv[4])
 def tabs(x):
@@ -19,6 +20,9 @@ for r in rows:
         for h in (0.5, 1.5):
             if (prev[2] - h) * (page - h) < 0: cross.append((round(t, 3), h))
     prev = (t, s, page)
-print('worst |page - selection| = %.3f tabs at t=%.3f (page %.3f, selection %.3f)' % worst)
+if worst[1] is None:
+    print('worst |page - selection|: no frame with a measured selection in the window')
+else:
+    print('worst |page - selection| = %.3f tabs at t=%.3f (page %.3f, selection %.3f)' % worst)
 print('selection steps > 0.2 tab in one frame:', jumps)
 print('page halfway crossings:', cross)
