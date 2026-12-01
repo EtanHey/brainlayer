@@ -46,9 +46,9 @@
 	<key>StartCalendarInterval</key>
 	<dict>
 		<key>Hour</key>
-		<integer>3</integer>
+		<integer>14</integer>
 		<key>Minute</key>
-		<integer>15</integer>
+		<integer>0</integer>
 	</dict>
 	<key>Nice</key>
 	<integer>10</integer>
