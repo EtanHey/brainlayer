@@ -140,7 +140,9 @@ LaunchServices unregistration when it stages a copy and after deleting one.
 It normally retains the rollback and failed replacement as ZIPs. If archiving
 fails, the copy stays staged and a healthy replacement stays active.
 
-For an interrupted swap, check the `Rollback copy:` path in `update-state` or
+After an interrupted update, first check the installed BrainBar version. If it
+is the new version and `brainlayer brainbar activate --verify` passes, keep the
+installed app. Otherwise, check the `Rollback copy:` path in `update-state` or
 `update.log`. For a completed update that kept its staged backup, append
 `/bundle` to the directory recorded in `last-backup`. If the staged bundle
 exists, stop both BrainBar services and move any resident bundle aside. Set
