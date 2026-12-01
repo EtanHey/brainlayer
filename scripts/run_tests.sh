@@ -250,6 +250,13 @@ map_changed_files_to_pytests() {
           mapped=1
         fi
         ;;
+      src/brainlayer/brainbar_update_custody.py)
+        test_path="$TEST_ROOT/test_brainbar_auto_activation.py"
+        if [ -f "$test_path" ]; then
+          append_unique "$test_path"
+          mapped=1
+        fi
+        ;;
       scripts/launchd/install.sh)
         test_path="$TEST_ROOT/test_launchd_hygiene.py"
         if [ -f "$test_path" ]; then
