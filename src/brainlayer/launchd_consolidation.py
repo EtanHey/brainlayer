@@ -162,7 +162,7 @@ def _migrate(
     if pending:
         prepared = {label: bytes.fromhex(previous["published_files"][f"{label}.plist"]) for label in NEW}
     else:
-        prepared = rendered_launchers(templates, home, python, env_file)
+        prepared = rendered_launchers(templates, home, python, env_file, job_apps=True)
         launcher_env = plistlib.loads(prepared[NEW[0]])["EnvironmentVariables"]
         if not _legacy_configured(launcher_env, env_file, contents=read_owned(env_file).decode()):
             raise RuntimeError("new daemon is configured OFF; refusing handoff")

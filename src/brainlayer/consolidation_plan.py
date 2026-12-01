@@ -89,7 +89,7 @@ def interpreter_site(python):
     return site
 
 
-def rendered_launchers(templates, home, python, env_file):
+def rendered_launchers(templates, home, python, env_file, *, job_apps=False):
     root = str(interpreter_site(python))
     values = {
         "__HOME__": str(home),
@@ -130,7 +130,12 @@ def rendered_launchers(templates, home, python, env_file):
             valid = valid and "StartInterval" not in plist
         if not valid:
             raise ValueError(f"invalid consolidated launch behavior: {label}")
-        result[label] = plistlib.dumps(plist, sort_keys=False)
+        raw = plistlib.dumps(plist, sort_keys=False)
+        if job_apps:
+            from .job_app_program import job_app_program
+
+            raw = job_app_program(raw, home)
+        result[label] = raw
     return result
 
 

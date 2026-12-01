@@ -3,6 +3,8 @@
 #
 # Usage:
 #   ./scripts/launchd/install.sh consolidate # Explicit migration to named launchers
+# Consolidation optionally calls $GOLEMS_ROOT/launchd/job-app-program.mjs (default ~/Gits/golems)
+# through brainlayer.job_app_program; missing/failing Golems keeps the original plist.
 #   ./scripts/launchd/install.sh consolidation-rollback # Restore journaled legacy jobs
 #   ./scripts/launchd/install.sh              # Install all legacy jobs
 #   ./scripts/launchd/install.sh index        # Install indexing only
