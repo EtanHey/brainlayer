@@ -323,8 +323,8 @@ jobs:
           set -euo pipefail
           # The working tree contains the release tag. Read the verifier from the workflow commit.
           echo "Using scripts/verify-brainbar-zip.sh from workflow commit $WORKFLOW_SHA"
-          git show "${WORKFLOW_SHA}:scripts/verify-brainbar-zip.sh" |
-            bash -s -- dist/BrainBar.zip "$RUNNER_TEMP"
+          git show "$WORKFLOW_SHA:scripts/verify-brainbar-zip.sh" > "$RUNNER_TEMP/verify-brainbar-zip.sh"
+          bash "$RUNNER_TEMP/verify-brainbar-zip.sh" dist/BrainBar.zip "$RUNNER_TEMP"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65

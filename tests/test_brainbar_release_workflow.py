@@ -163,7 +163,8 @@ def _assert_gatekeeper_ready_release_contract(job: dict) -> None:
     assert "spctl --assess --type execute --verbose=4 dist/BrainBar.app" in runs, (
         "BrainBar release workflow must require Gatekeeper acceptance before packaging"
     )
-    verify_step = next(step for step in job["steps"] if step.get("name") == "Verify packaged BrainBar.zip")
+    verify_step = next((step for step in job["steps"] if step.get("name") == "Verify packaged BrainBar.zip"), None)
+    assert verify_step is not None, "BrainBar release workflow must verify the packaged ZIP"
     assert verify_step["env"]["WORKFLOW_SHA"] == "${{ github.workflow_sha }}", (
         "BrainBar release workflow must source its ZIP verifier from the workflow commit"
     )
@@ -433,6 +434,7 @@ def test_release_verifies_zip_when_tag_tree_lacks_verifier(tmp_path: Path) -> No
     assert returncode == 0, output
     assert events == _RELEASE_EVENTS
     assert "Using scripts/verify-brainbar-zip.sh from workflow commit " in output
+    assert (tmp_path / "runner-temp" / ZIP_VERIFIER.name).read_bytes() == ZIP_VERIFIER.read_bytes()
 
 
 @pytest.mark.parametrize("fail_stage", _RELEASE_EVENTS[:-2])
