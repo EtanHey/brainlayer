@@ -163,8 +163,10 @@ def _assert_gatekeeper_ready_release_contract(job: dict) -> None:
     assert "spctl --assess --type execute --verbose=4 dist/BrainBar.app" in runs, (
         "BrainBar release workflow must require Gatekeeper acceptance before packaging"
     )
-    assert 'bash scripts/verify-brainbar-zip.sh dist/BrainBar.zip "$RUNNER_TEMP"' in runs, (
-        "BrainBar release workflow must verify the packaged app and clean up before publishing"
+    verify_step = next((step for step in job["steps"] if step.get("name") == "Verify packaged BrainBar.zip"), None)
+    assert verify_step is not None, "BrainBar release workflow must verify the packaged ZIP"
+    assert verify_step["env"]["WORKFLOW_SHA"] == "${{ github.workflow_sha }}", (
+        "BrainBar release workflow must source its ZIP verifier from the workflow commit"
     )
 
 
@@ -306,7 +308,9 @@ if stage == "notary":
 """
 
 
-def _run_fake_release(tmp_path: Path, fail_stage: str = "") -> tuple[int, list[str], str, str]:
+def _run_fake_release(
+    tmp_path: Path, fail_stage: str = "", *, tag_has_verifier: bool = True
+) -> tuple[int, list[str], str, str]:
     job = _release_job(_load_workflow())
     steps = job["steps"]
     start = next((i for i, step in enumerate(steps) if step.get("name") == "Sign BrainBar.app"), None)
@@ -317,14 +321,32 @@ def _run_fake_release(tmp_path: Path, fail_stage: str = "") -> tuple[int, list[s
         path = fake_bin / command
         path.write_text(f"#!{sys.executable}\n" + _FAKE_RELEASE_COMMAND, encoding="utf-8")
         path.chmod(0o700)
-    for command in ("bash", "mkdir", "mktemp", "rm", "ruby"):
+    for command in ("bash", "git", "mkdir", "mktemp", "rm", "ruby"):
         executable = shutil.which(command)
         if executable is None:
             pytest.skip(f"Fake BrainBar release requires {command} on PATH")
         (fake_bin / command).symlink_to(executable)
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            [str(fake_bin / "git"), "-c", "user.name=Release Test", "-c", "user.email=test@example.invalid", *args],
+            cwd=tmp_path,
+            env={"PATH": str(fake_bin), "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"},
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
+    git("init", "--quiet", "--template=")
+    git("commit", "--quiet", "--allow-empty", "-m", "Old tag")
     scripts = tmp_path / "scripts"
     scripts.mkdir()
-    (scripts / ZIP_VERIFIER.name).symlink_to(ZIP_VERIFIER)
+    shutil.copyfile(ZIP_VERIFIER, scripts / ZIP_VERIFIER.name)
+    git("add", "scripts")
+    git("commit", "--quiet", "-m", "Add workflow verifier")
+    workflow_sha = git("rev-parse", "HEAD")
+    if not tag_has_verifier:
+        git("switch", "--quiet", "--detach", "HEAD^")
     (tmp_path / "dist" / "BrainBar.app").mkdir(parents=True)
     runner_temp = tmp_path / "runner-temp"
     runner_temp.mkdir()
@@ -335,6 +357,7 @@ def _run_fake_release(tmp_path: Path, fail_stage: str = "") -> tuple[int, list[s
         "FAKE_ROOT": str(tmp_path),
         "FAIL_STAGE": fail_stage,
         "RUNNER_TEMP": str(runner_temp),
+        "WORKFLOW_SHA": workflow_sha,
         "BRAINBAR_LSREGISTER": str(fake_bin / "lsregister"),
         "GITHUB_ENV": str(github_env),
         "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
@@ -403,6 +426,15 @@ def test_ticket_transport_fallback_before_stapling(tmp_path: Path) -> None:
     assert returncode == 0, output
     assert events == _RELEASE_EVENTS
     assert github_env == "BRAINBAR_NOTARIZATION_STATUS=notarized and stapled\n"
+
+
+def test_release_verifies_zip_when_tag_tree_lacks_verifier(tmp_path: Path) -> None:
+    returncode, events, _, output = _run_fake_release(tmp_path, tag_has_verifier=False)
+
+    assert returncode == 0, output
+    assert events == _RELEASE_EVENTS
+    assert "Using scripts/verify-brainbar-zip.sh from workflow commit " in output
+    assert (tmp_path / "runner-temp" / ZIP_VERIFIER.name).read_bytes() == ZIP_VERIFIER.read_bytes()
 
 
 @pytest.mark.parametrize("fail_stage", _RELEASE_EVENTS[:-2])
