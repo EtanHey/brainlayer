@@ -156,4 +156,94 @@ if [ "${BRAINLAYER_REQUIRE_GOOGLE_API_KEY:-0}" = "1" ] \
     exit 78
 fi
 
+# Gate the scheduled entry before Python loads from the keg. A running calendar
+# keeps the shared descriptor through exec, so the updater can only defer.
+if [ "${BRAINLAYER_LAUNCHD_SERVICE:-}" = maintenance ] && [ "${BRAINLAYER_CALENDAR_STEP:-0}" != 1 ] &&
+    [ "${2:-}" = -m ] && [ "${3:-}" = brainlayer ] && [ "${4:-}" = maintenance-calendar ]; then
+    exec /usr/bin/ruby -rfileutils -rjson -rtempfile -rtime -e '
+      root = ENV["BRAINBAR_UPDATE_ROOT"]
+      root = File.join(Dir.home, "Library/Application Support/BrainBar") if root.nil? || root.empty?
+      FileUtils.mkdir_p(root, mode: 0700)
+      def calendar_record(directory, event, fields = {})
+        FileUtils.mkdir_p(directory, mode: 0700)
+        File.open(File.join(directory, "runs.lock"), "a") do |lock|
+          lock.flock(File::LOCK_EX)
+          File.open(File.join(directory, "runs.jsonl"), "a+") do |journal|
+            if journal.size > 0
+              journal.seek(-1, IO::SEEK_END)
+              journal.write("\n") unless journal.read(1) == "\n"
+            end
+            journal.puts(JSON.generate(fields.merge(ts: Time.now.to_f, event: event)))
+            journal.fsync
+          end
+        end
+      end
+
+      # Match the existing job-alert map and sibling timestamp file. The keg
+      # interpreter is unavailable on this path because the swap is still live.
+      def report_backup_miss(reason)
+        db = ENV["BRAINLAYER_DB"]
+        db = File.join(Dir.home, ".local/share/brainlayer/brainlayer.db") if db.nil? || db.empty?
+        path = ENV["BRAINLAYER_JOB_ALERT_PATH"]
+        path = File.join(File.dirname(db), "job-alerts.json") if path.nil? || path.empty?
+        path = File.expand_path(path)
+        directory = File.dirname(path)
+        stem = File.basename(path, File.extname(path))
+        FileUtils.mkdir_p(directory, mode: 0700)
+        File.open(File.join(directory, stem + ".lock"), "a", 0600) do |lock|
+          lock.flock(File::LOCK_EX)
+          files = { File.join(directory, stem + ".times.json") => Time.now.utc.iso8601(6), path => reason }
+          files.each do |destination, value|
+            rows = File.exist?(destination) ? JSON.parse(File.read(destination)) : {}
+            rows["backup-daily"] = value
+            Tempfile.create("calendar-alert", directory) do |temp|
+              temp.write(JSON.generate(rows) + "\n")
+              temp.fsync
+              temp.close
+              File.rename(temp.path, destination)
+            end
+          end
+        end
+      end
+
+      idx = ARGV.index("--state-dir")
+      directory = (idx && ARGV[idx + 1]) || File.join(Dir.home, ".local/share/brainlayer/supervisor/calendar")
+      wait = Integer(ENV.fetch("BRAINBAR_CALENDAR_UPDATE_WAIT_SECONDS", "1800")).clamp(0, 1800)
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + wait
+      recorded = false
+      loop do
+        File.open(File.join(root, "update-custody.lock"), "a") do |lease|
+          if lease.flock(File::LOCK_SH | File::LOCK_NB)
+            live = begin
+              raw = File.read(File.join(root, "update.lock", "pid")).strip
+              pid = raw.match?(/\A[0-9]{1,10}\z/) ? raw.to_i : 0
+              pid.between?(2, 2147483647) && Process.kill(0, pid) > 0
+            rescue Errno::ENOENT, Errno::ESRCH, ArgumentError
+              false
+            rescue Errno::EPERM
+              true
+            end
+            unless live
+              lease.close_on_exec = false
+              exec(*ARGV)
+            end
+          end
+        end
+        unless recorded
+          calendar_record(directory, "update-lock-wait", reason: "BrainBar updating")
+          recorded = true
+        end
+        remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        if remaining <= 0
+          reason = "Database backup deferred because the BrainBar update lock did not clear before the calendar deadline"
+          calendar_record(directory, "calendar-admission-deferred", status: "deferred", reason: reason)
+          warn reason
+          report_backup_miss(reason)
+          exit 75
+        end
+        sleep [2, remaining].min
+      end
+    ' -- "$@"
+fi
+
 exec "$@"

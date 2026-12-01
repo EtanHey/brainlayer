@@ -15,6 +15,7 @@ import stat
 import sys
 from pathlib import Path
 
+from .brainbar_update_custody import update_root
 from .paths import supervisor_socket_path
 from .service_supervisor import Component, Supervisor
 from .supervisor_adapters import ALIASES
@@ -236,6 +237,10 @@ def with_brainbar_monitor(components, path):
                 stdout=logs / "database-upload-recovery.out.log",
                 stderr=logs / "database-upload-recovery.err.log",
             )
+        root = update_root()
+        for child in components.values():
+            # All resident launches start the keg's Python bootstrap, including shell commands.
+            child.update_root = root
     return components
 
 

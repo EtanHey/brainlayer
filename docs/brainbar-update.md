@@ -18,28 +18,32 @@ The helper refreshes Homebrew metadata and rechecks both tap versions immediatel
 before the formula upgrade. It never pulls a source checkout or takes release
 receipts. Homebrew runs noninteractively, with stdin closed and askpass disabled.
 
-The UI refuses while the consolidated maintenance calendar or its backup,
-upload, nightly or weekly job observations show
-work running. The helper rechecks the fresh UI snapshot and the release installer's
-maintenance/backup process sample before mutation. Busy work is allowed to finish;
-the offer retries at the next scheduled six-hour check, using the same operation
-and copied helper. The watcher flush is not fenced.
+The UI waits while maintenance or backup work is running. The helper also
+checks the job snapshot and process list. The app retries a waiting update
+after 60 seconds once the busy check clears. It uses the same operation
+and copied helper.
 
-This is a preflight sample, not an admission lease. Work can start after the
-last sample and encounter the same supervisor restart as a release installation.
-A separate BrainLayer protected-operation admission follow-up is required to
-close that race; see the UI overhaul phase-14 lead decision 2.
+The scheduled calendar launcher takes a shared, nonblocking lock before it
+execs keg Python. It holds the lease for the run. If an update owns custody,
+the launcher journals `update-lock-wait` and waits up to 30 minutes. If the
+lock clears it completes the scheduled run. At the deadline it journals
+`deferred` and raises the existing database backup alert. The updater waits
+for a backup that already holds custody.
 
-The helper stops BrainBar and drains its children before the formula upgrade.
+Once the installer has exclusive custody, it asks the resident supervisor to
+drain its continuous jobs. It refuses to proceed while an interval job is
+still active. The helper then stops BrainBar and drains its children before
+the formula upgrade.
 It verifies the installed keg and consolidates services before saving the
 LaunchAgent plists and backing up the old app. After the cask reinstall, it checks
 the plists, verifies the bundle signature and Gatekeeper assessment, and carries
 the old approval. The final activation verifies a real MCP handshake. The helper
 then checks the installed bundle version.
 
-A formula, signature, or consolidation failure leaves the old app bundle in
-place. If the helper stopped BrainBar before that failure, the receipt requires
-recovery. Verify the installed keg and finish consolidation before activation.
+If the formula upgrade fails, the helper compares the resolved Homebrew keg
+path and inode with its pre-upgrade snapshot. It reactivates the old app and
+records `failed` if the same keg passes signature verification. A moved keg,
+failed signature verification, or failed consolidation requires recovery.
 
 **Stop first.** The helper records existing BrainBar descendants by PID and start
 time while it holds update custody. It boots out `com.brainlayer.brainbar` and `com.brainlayer.brainbar-daemon`, sends
@@ -67,33 +71,23 @@ back fails, activation cannot recreate it: the attempt ends `recovery-required`
 with the saved plist paths and the exact `cp -p … ~/Library/LaunchAgents/` and
 activation commands.
 
-**One activator.** `brainlayer brainbar activate` already serializes callers on
-`~/Library/LaunchAgents/.brainbar-activation.lock`: a manual caller waits and then
-finds the bundle running, and an automatic caller defers. That lock covers only the
-activation itself; between the cask step and that call the helper restores plists
-and carries approval. The formula supervisor's 5-second auto-activation tick
-therefore also takes a SHARED non-blocking flock on
-`~/Library/Application Support/BrainBar/update-custody.lock` and holds it from its
-first check until the activation child exits. While an update holds its EXCLUSIVE
-custody, the tick defers. While a tick holds the shared lock, an update cannot take
-custody: it takes a shared lock long enough to atomically record `waiting` for
-this operation, then exits successfully before mutation. The app retries at its
-next scheduled check without another click, using the same operation and helper.
-A separate `update-wait.lock` serializes shared-lock contenders. A different
-operation's non-terminal state (including `waiting` and `recovery-required`) is
-never overwritten. If another updater holds exclusive custody, the helper exits
-75 without touching its state. The shared lock excludes installer state writes
-throughout the waiting receipt's read and rename. A flock dies with its holder,
-so a SIGKILLed or panicked updater never blocks activation. A deferral longer than
-15 minutes raises the `brainbar-activation-update` job alert, cleared when the
-deferral ends. The fence
-starts in the resident supervisor before the Python bootstrap. The activation
-child inherits the shared lock through bootstrap and exit. The UI and daemon
-also use the lock to admit keg subprocesses and defer when the update receipt
-is unsettled. Drive auth, maintenance retry, job probes, and hybrid search
-report the deferral. BrainBar uses its local database for search while hybrid
-startup is deferred. The activation and fleet watchdogs defer recovery from
-an unsettled mutation. A waiting receipt can be cancelled from BrainBar.
+**Launch admission.** The supervisor takes a shared, nonblocking
+`update-custody.lock` before each keg Python bootstrap. Interval jobs inherit
+the lock until exit. Continuous jobs release their copy after registration and
+the installer drains these jobs before the swap. Their scheduler checks
+admission again before restarting. After signatures pass, an owner-bound receipt
+allows the verified replacement supervisor to start its continuous jobs for
+consolidation readiness. The existing activation lock is unchanged.
+
+The Swift launchers, Python job admission, and fleet watchdog use the same
+owner rule. A valid PID in `update.lock/pid` owns the update while the process
+exists. The kernel flock also excludes launches during setup and any remaining
+child work. An `update-state` receipt is history. A parked, interrupted, or
+malformed receipt cannot keep admission closed after custody ends.
+
+Drive auth, maintenance retry, and job probes report an in-progress update
+when a launch is deferred. Hybrid search reports the deferral and returns local
+database results. A waiting update can also be cancelled in BrainBar.
 
 **Approval.** After the cask step the helper runs the same gates as the release
 installer (`brainlayer-update-brainbar.sh`): `codesign --verify --deep --strict` and
@@ -118,8 +112,9 @@ refuses unless the lock names its own pid and operation, and resumes at the
 signature step. The installed version must already contain the pre-formula
 quiescence and supervisor admission fixes for an in-app update to exercise both.
 A helper that only takes over after the formula step cannot protect that step.
-The live gate is an M1 update from an installation with those fixes. Compare the
-Python crash report inventory across the update and require zero new reports.
+The live gate is the M1 in-app update from 1.6.19 to 1.6.20. Compare the
+Python crash report inventory before and after and require zero new reports.
+The 1.6.18 to 1.6.19 hop still starts with the older supervisor.
 
 Cancellation is accepted before the helper stops BrainBar. Once the stop starts,
 the helper continues to completion or recovery. The state file contains operation

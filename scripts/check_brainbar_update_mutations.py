@@ -24,8 +24,13 @@ def main():
     mutations = [
         (
             "second-preflight",
-            source.replace("  pin\n  preflight\n  STEP=quiesce", "  pin\n  STEP=quiesce"),
+            source.replace("  pin\n  preflight\n  OLD_KEG_ID", "  pin\n  OLD_KEG_ID"),
             "test_second_preflight_catches_work_started_during_update",
+        ),
+        (
+            "no-unchanged-keg-recovery",
+            source.replace(" && ! verify_unchanged_keg; then", "; then"),
+            "test_unchanged_verified_keg_reactivates_after_brew_failure",
         ),
         (
             "late-signature",

@@ -493,7 +493,7 @@ struct BrainLayerConfigStore {
 }
 
 struct BrainLayerLaunchdCommandResult: Sendable, Equatable {
-    var updateBlock: BrainBarKegLaunch.Blocked? = nil
+    var updateBlock: BrainBarKegLaunch.Blocked?
     let terminationStatus: Int32
     let output: String
 }

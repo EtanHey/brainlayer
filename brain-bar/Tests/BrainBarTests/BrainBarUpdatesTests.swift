@@ -176,7 +176,7 @@ import SwiftUI
         XCTAssertEqual(model.phase, .installing)
     }
 
-    func testHelperWaitingRetriesOnlyAtNextScheduledCheck() async throws {
+    func testHelperWaitingRetriesAfterSixtySeconds() async throws {
         var clock = Date(timeIntervalSince1970: 1000)
         var ids: [String] = []
         let state = FileManager.default.currentDirectoryPath + "/.build.noindex/brainbar-ui-lead-w245/wait-" + UUID().uuidString
@@ -190,9 +190,9 @@ import SwiftUI
         model.install()
         await model.tick()
         XCTAssertEqual(model.phase, .waiting)
-        for _ in 0..<30 { clock.addTimeInterval(2); await model.tick() }
+        for _ in 0..<29 { clock.addTimeInterval(2); await model.tick() }
         XCTAssertEqual(ids.count, 1)
-        clock.addTimeInterval(6 * 3600)
+        clock.addTimeInterval(2)
         await model.tick()
         XCTAssertEqual(ids.count, 2)
         XCTAssertEqual(ids[0], ids[1])

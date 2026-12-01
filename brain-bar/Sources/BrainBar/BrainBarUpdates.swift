@@ -79,6 +79,7 @@ enum BrainBarReleaseFeed {
     private var lifecycleGeneration = 0
     private var checking = false
     private var launchedAt: Date?
+    private var waitingRetryAt: Date?
     private var transientResultUntil: Date?
     nonisolated static let root = BrainBarKegLaunch.root
     var busy: () -> String? = { "Job status unavailable" }
@@ -149,7 +150,7 @@ enum BrainBarReleaseFeed {
     func install() {
         guard phase != .installing, let offer, let installerPath else { return }
         lifecycleGeneration += 1
-        if let job = busy() { phase = .waiting; detail = job == "Job status unavailable" ? "Will update when job status is available" : "Will update when \(job) finishes"; operation = operation ?? UUID().uuidString; return }
+        if let job = busy() { waitingRetryAt = now().addingTimeInterval(60); phase = .waiting; detail = job == "Job status unavailable" ? "Will update when job status is available" : "Will update when \(job) finishes"; operation = operation ?? UUID().uuidString; return }
         let id = operation ?? UUID().uuidString
         do {
             try publishJobs()
@@ -189,9 +190,14 @@ enum BrainBarReleaseFeed {
                     switch lines[1] {
                     case "success": operation = nil; phase = .idle; detail = "Updated — relaunching"
                     case "failed", "recovery-required": operation = nil; phase = .failed; detail = lines[2]
-                    case "waiting": phase = .waiting; lastAttempt = now(); lastCheck = nil; detail = lines[2]
+                    case "waiting": phase = .waiting; waitingRetryAt = now().addingTimeInterval(60); detail = lines[2]
                     case "cancelled": phase = .idle; operation = nil; detail = "Cancelled"
-                    default: if detail != "Cancelling…" { detail = "Updating…" }
+                    default:
+                        if (try? BrainBarKegLaunch.liveUpdatePID(root: stateRoot)) == nil {
+                            canCancel = false
+                            phase = .failed
+                            detail = "Interrupted update requires recovery. See update-state and update.log."
+                        } else if detail != "Cancelling…" { detail = "Updating…" }
                     }
                 } else if let launchedAt, now().timeIntervalSince(launchedAt) > 15 {
                     phase = .failed; detail = "Update did not acquire custody. See update.log."
@@ -200,7 +206,12 @@ enum BrainBarReleaseFeed {
                 phase = .failed; detail = "Update helper did not start. See update.log."
             }
         }
-        if lastAttempt == nil || now().timeIntervalSince(lastAttempt!) >= 6 * 3600 { await check() }
+        if phase == .waiting {
+            if now() >= (waitingRetryAt ?? .distantPast) {
+                waitingRetryAt = now().addingTimeInterval(60)
+                if busy() == nil { lastCheck = nil; await check() }
+            }
+        } else if lastAttempt == nil || now().timeIntervalSince(lastAttempt!) >= 6 * 3600 { await check() }
     }
 
     func resumeAttempt() {
@@ -211,11 +222,11 @@ enum BrainBarReleaseFeed {
         case "success", "cancelled": break
         case "waiting":
             operation = lines[0]; phase = .waiting; detail = lines[2]
+            waitingRetryAt = now().addingTimeInterval(60)
         case "failed", "recovery-required": operation = nil; phase = .failed; detail = lines[2]
         default:
             operation = lines[0]
-            if let text = try? String(contentsOfFile: stateRoot + "/update.lock/pid", encoding: .utf8),
-               let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)), kill(pid, 0) == 0 {
+            if (try? BrainBarKegLaunch.liveUpdatePID(root: stateRoot)) != nil {
                 phase = .installing; detail = "Update in progress — see update.log"
             } else {
                 phase = .failed; detail = "Interrupted update requires recovery. See update-state and update.log."

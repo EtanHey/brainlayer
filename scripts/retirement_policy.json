@@ -140,6 +140,14 @@
         "target": "httpx.AsyncClient().send"
       }
     },
+    "06d5e20cd10ded2668e31fe8def43e37d43fd132b92ab16d7aaef6a4541d12df": {
+      "non_cloud_purpose": "Release-feed checks, filesystem-only installer discovery, and local launchd install custody. Retries parked updates when jobs clear. No model transport.",
+      "site": {
+        "body_sha256": "e58b3318602ac775dabcd3e3cbe0da1abf25b67808591bf5312eb7cd1d3edeaf",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBar/BrainBarUpdates.swift"
+      }
+    },
     "06edcd5351504300ed1b8212f1a232ec0f7bdc9974cdeff9224f974d1fbb9247": {
       "non_cloud_purpose": "Owner-only local Unix supervisor status and token-owned pause/resume for an inherited maintenance writer lease; subprocess only reads operator launchctl disabled state. No model sender.",
       "site": {
@@ -366,14 +374,6 @@
         "owner": "<module>.arm",
         "path": "scripts/retirement_guard.py",
         "target": "importlib.import_module"
-      }
-    },
-    "1069c1cb24894994a5d697f28205af3424b98d00eb4ec4dc4822a37e59150a25": {
-      "non_cloud_purpose": "Release-feed checks, filesystem-only installer discovery, and local launchd install custody. No model transport.",
-      "site": {
-        "body_sha256": "964ca4362a4071b9ef6258004736f5dfcf534f267f2d883760ff189cd6a67398",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBar/BrainBarUpdates.swift"
       }
     },
     "1145d01dadd4a02262ac80b6f95bdeb2808dfeeb2662f7580ee1dc317bc0fe4c": {
@@ -1242,6 +1242,14 @@
         "owner": "<module>.parent_has_active_session",
         "path": "scripts/cleanup_stale_mcp.py",
         "target": "subprocess.check_output"
+      }
+    },
+    "2ffc52b43b05956c8ee00afff14673eda20cd97131dcf8ae6c1df28d5571f465": {
+      "non_cloud_purpose": "Private launchd configuration and local calendar admission before keg Python exec. Shared custody preserves running backups. The calendar records its bounded wait and uses the existing local job alert on timeout.",
+      "site": {
+        "body_sha256": "774de46591bba4ce9319bf9d010f1aea93fde945e2b72a0a279fa63efd7af89e",
+        "kind": "non_python_source",
+        "path": "scripts/launchd/brainlayer-env-run.sh"
       }
     },
     "30ac96d42bb27eb338d14a8cd3dd08306576ac820ff4e5928159708f1c961e3a": {
@@ -3178,14 +3186,6 @@
         "target": "requests.Timeout"
       }
     },
-    "6ff30a06b9cfc2f29583a717ee911e215970b971b73b9cc5c1fc562e93582552": {
-      "non_cloud_purpose": "Homebrew release updater with inherited local lock custody through the installer and handoff. Stop both BrainBar jobs and drain their descendants before the formula swap. Verify signatures and run local recovery and activation checks. No model transport.",
-      "site": {
-        "body_sha256": "3ae5f3d91fa1ccd80c14d786c7a1a7f4c42a0c28807b7f93d2e74a9e939f665c",
-        "kind": "non_python_source",
-        "path": "scripts/brainbar-update.sh"
-      }
-    },
     "7000b1aac5396c337df05ca3ffdf0a27e49df836f2693add674f75bbf49a09bf": {
       "non_cloud_purpose": "Operator-only live Codex App MCP probe over the existing daemon AF_UNIX WebSocket control socket. Uses local thread/start, turn/start, thread/read and own-turn interrupt; does not create a listener or connect an Internet model endpoint. The installed agent retains its own provider configuration and may invoke its model provider; no BrainLayer production model backend is restored. Site: <module>.AppSocket.__init__ self.send.",
       "site": {
@@ -4182,6 +4182,14 @@
         "owner": "<module>.repair_index_completeness",
         "path": "src/brainlayer/index_completeness.py",
         "target": "sqlite3.connect"
+      }
+    },
+    "9594b2420206a8b63fe136e65f83711bc8f9e0dfe6006c6a0dd882b8775b4d7c": {
+      "non_cloud_purpose": "Homebrew release updater. Owner-only local supervisor drain, inherited custody through the installer and handoff, signature-gated recovery of the unchanged keg, and a verified replacement receipt for consolidation. Stops BrainBar jobs and their descendants before formula, checks local health and unregisters retained rollback after success.",
+      "site": {
+        "body_sha256": "6068b0c352e9e6a80d061e2a76819b616900f5e59f556d46e1e644394eff5067",
+        "kind": "non_python_source",
+        "path": "scripts/brainbar-update.sh"
       }
     },
     "95b955595b829d88e3519e3db0ab202d48a8a35b3ae03e01b97ea0710dbfbab0": {

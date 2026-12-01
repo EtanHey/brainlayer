@@ -13,7 +13,7 @@ struct BrainLayerCLIResult: Equatable, Sendable {
     let stdout: String
     /// The runner stopped the CLI at its timeout; it did not finish on its own.
     var timedOut = false
-    var updateBlock: BrainBarKegLaunch.Blocked? = nil
+    var updateBlock: BrainBarKegLaunch.Blocked?
 }
 
 /// Runs `brainlayer <arguments>`. Nil when the CLI cannot be found or launched. Injected in tests.

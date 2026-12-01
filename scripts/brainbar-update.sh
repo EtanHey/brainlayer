@@ -35,7 +35,7 @@ if [ "${1:-}" != --custody-held ]; then
             warn "Another unsettled operation owns update-state"; exit 75
           end
           Tempfile.create("update-wait", root) do |state|
-            state.write("#{operation}\nwaiting\nWill update when BrainBar activation finishes\n")
+            state.write("#{operation}\nwaiting\nWill update when background jobs finish\n")
             state.close
             File.rename(state.path, path)
           end
@@ -77,7 +77,7 @@ elif ! mkdir "$LOCK" 2>/dev/null; then
     owner=$(cat "$LOCK/pid")
     if [[ "$owner" =~ ^[0-9]+$ ]] && ! kill -0 "$owner" 2>/dev/null; then
       # Reap only our known lock files. Durable unsettled state below still blocks retries.
-      rm -f "$LOCK/pid" "$LOCK/operation" "$LOCK/formula.json" "$LOCK/cask.json"
+      rm -f "$LOCK/pid" "$LOCK/operation" "$LOCK/formula.json" "$LOCK/cask.json" "$LOCK/verified-keg" "$LOCK/verified-keg.new"
       if ! rmdir "$LOCK"; then
         rmdir "$ROOT/update-reaper.lock"
         echo 'Unknown lock contents; inspect update.lock before recovery.' >&2
@@ -104,7 +104,7 @@ CONSOLIDATED=0
 UNKNOWN=0
 FAILURE=""
 state() { printf '%s\n%s\n%s\n' "$OP" "$1" "${2:-}" > "$ROOT/update-state.new"; mv "$ROOT/update-state.new" "$ROOT/update-state"; }
-cleanup() { rm -f "$LOCK/pid" "$LOCK/operation" "$LOCK/formula.json" "$LOCK/cask.json"; rmdir "$LOCK"; }
+cleanup() { rm -f "$LOCK/pid" "$LOCK/operation" "$LOCK/formula.json" "$LOCK/cask.json" "$LOCK/verified-keg" "$LOCK/verified-keg.new"; rmdir "$LOCK"; }
 # A BrainBar process is one whose executable (argv[0], as launchd starts it) is inside the bundle;
 # a process that only names a bundle path in a later argument (tail, codesign, grep) is not.
 app_pids() {
@@ -193,6 +193,43 @@ quiesce_keg_launchers() {
     sleep 0.2
   done
 }
+# The resident supervisor owns these process groups. Its launch admission stays
+# closed until this installer exits, so draining needs no durable pause/resume.
+drain_supervisor() {
+  local rc=0
+  launchctl print "gui/$(id -u)/com.brainlayer.daemon" >/dev/null 2>&1 || rc=$?
+  case "$rc" in
+    113) return 0 ;;
+    0) ;;
+    *) return 1 ;;
+  esac
+  /usr/bin/ruby -rsocket -rjson -rtimeout -e '
+    path, pid = ARGV
+    directory = File.lstat(File.dirname(path))
+    endpoint = File.lstat(path)
+    abort "Supervisor socket is not private" unless
+      directory.directory? && endpoint.socket? &&
+      [directory, endpoint].all? { |info| info.uid == Process.uid && (info.mode & 077) == 0 }
+    Timeout.timeout(120) do
+      UNIXSocket.open(path) do |socket|
+        abort "Supervisor peer uid differs" unless socket.getpeereid.first == Process.uid
+        socket.puts(JSON.generate(action: "drain-for-update", owner: pid))
+        reply = JSON.parse(socket.gets(65537))
+        abort reply.fetch("error", "Unknown supervisor reply") unless reply["components"].is_a?(Hash)
+      end
+    end
+  ' "${BRAINLAYER_SUPERVISOR_SOCKET:-$HOME/.local/share/brainlayer/supervisor/control.sock}" "$$"
+}
+keg_identity() {
+  /usr/bin/ruby -e 'path=File.realpath(ARGV.fetch(0)); info=File.stat(path); puts [path,info.dev,info.ino].join("\n")' "$1"
+}
+verify_unchanged_keg() {
+  local current verifier
+  [ "$STEP" = formula ] && [ -n "${OLD_KEG_ID:-}" ] || return 1
+  current=$(keg_identity "$PREFIX/opt/brainlayer") && [ "$current" = "$OLD_KEG_ID" ] || return 1
+  verifier=$(find "$OLD_KEG" -path '*/brainlayer/launchd/release-verify-signatures.sh' -print -quit) || return 1
+  [ -f "$verifier" ] && bash "$verifier" "$OLD_KEG"
+}
 # A failed plist restore cannot be fixed by re-activation; say exactly how to put them back.
 restore_or_recover() {
   restore_agents && return 0
@@ -264,10 +301,13 @@ finish() {
         printf '%s\n' "$failed" > "$ROOT/last-failed"
       fi
     elif [ "$STOPPED" = 1 ]; then
-      if [ "$MUTATED" = 1 ] && [ "$CONSOLIDATED" = 0 ]; then
+      if [ "$MUTATED" = 1 ] && [ "$CONSOLIDATED" = 0 ] && ! verify_unchanged_keg; then
         state recovery-required "Step $STEP failed after stopping BrainBar. Verify the installed keg and finish service consolidation before running: $CLI brainbar activate --verify --timeout 90"
         cleanup
         exit "$rc"
+      fi
+      if [ "$MUTATED" = 1 ] && [ "$CONSOLIDATED" = 0 ]; then
+        FAILURE="Homebrew formula upgrade failed. BrainBar restarted from the verified installed keg. See update.log."
       fi
       # Stopped but never moved: bring the untouched app back.
       restore_or_recover
@@ -279,7 +319,7 @@ finish() {
     if [ "$MUTATED" = 0 ]; then
       state failed "${FAILURE:-Update preflight failed. Check Homebrew and try again. See update.log.}"
     else
-      state failed "Step $STEP failed. Run: /opt/homebrew/bin/brainlayer brainbar activate --verify --timeout 90"
+      state failed "${FAILURE:-Step $STEP failed. Run: /opt/homebrew/bin/brainlayer brainbar activate --verify --timeout 90}"
     fi
   fi
   cleanup
@@ -325,8 +365,16 @@ if [ "$HANDOFF" = 0 ]; then
   [ -w "$(dirname "$APP")" ] || { FAILURE="Homebrew needs permission. Run: brew upgrade --formula etanhey/layers/brainlayer; brew reinstall --cask etanhey/layers/brainbar"; echo "$FAILURE" >&2; exit 1; }
   pin
   preflight
+  OLD_KEG_ID=$(keg_identity "$PREFIX/opt/brainlayer") || exit 1
+  OLD_KEG=${OLD_KEG_ID%%$'\n'*}
+  CELLAR=$(cd "$PREFIX/Cellar/brainlayer" && pwd -P)
+  case "$OLD_KEG" in "$CELLAR/"*) ;; *) exit 1 ;; esac
   STEP=quiesce
   state "$STEP"
+  if ! drain_supervisor; then
+    FAILURE="Could not drain resident BrainLayer jobs. See update.log."
+    exit 1
+  fi
   quiesce_keg_launchers
   export BRAINBAR_UPDATE_QUIESCED=1
   STEP=formula
@@ -348,6 +396,11 @@ fi
 STEP=signatures
 state "$STEP"
 bash "$(dirname "$INSTALL")/release-verify-signatures.sh" "$K"
+# Consolidation verifies that the new supervisor has live continuous jobs.
+# Only the exact keg that just passed signatures may start those jobs early.
+verified=$(keg_identity "$K")
+printf '%s\n%s\n%s\n' "$$" "$OP" "$verified" > "$LOCK/verified-keg.new"
+mv "$LOCK/verified-keg.new" "$LOCK/verified-keg"
 STEP=consolidate
 state "$STEP"
 bash "$INSTALL" consolidate

@@ -39,7 +39,7 @@ struct LaunchctlWatcherProcessProbe: WatcherProcessProbing {
     struct CommandResult: Sendable, Equatable {
         let terminationStatus: Int32
         let output: String
-        var updateBlock: BrainBarKegLaunch.Blocked? = nil
+        var updateBlock: BrainBarKegLaunch.Blocked?
     }
 
     typealias CommandRunner = @Sendable ([String]) -> CommandResult

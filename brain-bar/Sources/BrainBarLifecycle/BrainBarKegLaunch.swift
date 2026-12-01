@@ -22,19 +22,18 @@ public enum BrainBarKegLaunch {
 
     public static func whileIdle<T>(root: String = root, _ launch: () throws -> T) throws -> T {
         try withLock(root: root, mode: LOCK_SH) {
-            if let pidFile = try read(root + "/update.lock/pid") {
-                guard let pid = Int32(pidFile.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 1 else {
-                    throw Blocked.custodyUnavailable
-                }
-                if kill(pid, 0) == 0 || errno == EPERM { throw Blocked.updating }
-                guard errno == ESRCH else { throw Blocked.custodyUnavailable }
-            }
-            if let state = try read(root + "/update-state"),
-               !["success", "failed", "cancelled"].contains(state.components(separatedBy: "\n").dropFirst().first ?? "") {
-                throw Blocked.updating
-            }
+            if try liveUpdatePID(root: root) != nil { throw Blocked.updating }
             return try launch()
         }
+    }
+
+    public static func liveUpdatePID(root: String = root) throws -> Int32? {
+        guard let text = try read(root + "/update.lock/pid", encoding: .ascii)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              text.utf8.count <= 10, text.utf8.allSatisfy({ (48...57).contains($0) }),
+              let pid = Int32(text), pid > 1 else { return nil }
+        if kill(pid, 0) == 0 || errno == EPERM { return pid }
+        guard errno == ESRCH else { throw Blocked.custodyUnavailable }
+        return nil
     }
 
     /// A waiting helper exits without mutating the keg. Only its own operation
@@ -63,8 +62,8 @@ public enum BrainBarKegLaunch {
         return try body()
     }
 
-    private static func read(_ path: String) throws -> String? {
-        do { return try String(contentsOfFile: path, encoding: .utf8) }
+    private static func read(_ path: String, encoding: String.Encoding = .utf8) throws -> String? {
+        do { return String(data: try Data(contentsOf: URL(fileURLWithPath: path)), encoding: encoding) }
         catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
         catch { throw Blocked.custodyUnavailable }
     }

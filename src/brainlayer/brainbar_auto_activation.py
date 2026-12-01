@@ -8,17 +8,14 @@ import plistlib
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
 from pathlib import Path
 
 from .brainbar_identity import JOBS, app_identity, loaded, running_bundle_matches
+from .brainbar_update_custody import UpdateInProgress, update_custody
+from .brainbar_update_custody import update_root as default_update_root
 from .deploy_drift import _atomic_write_json
 from .job_alerts import active_alerts, report
 from .pipeline.secret_scrub import scrub_secrets
-
-
-class UpdateInProgress(Exception):
-    """The activation job cannot start while an updater owns the keg."""
 
 
 class ProcessScanUnavailable(Exception):
@@ -73,8 +70,7 @@ def brew_active():
 class AutoActivator:
     def __init__(self, agents: Path, state: Path, update_root: Path | None = None):
         self.agents, self.state = agents, state
-        default = Path.home() / "Library/Application Support/BrainBar"
-        self.update_root = update_root or Path(os.environ.get("BRAINBAR_UPDATE_ROOT") or default)
+        self.update_root = update_root if update_root is not None else default_update_root()
 
     def tick(self):
         self.state.parent.mkdir(parents=True, exist_ok=True)
@@ -177,34 +173,8 @@ class AutoActivator:
             alerted = True
         _atomic_write_json(path, {"since": since, "alerted": alerted})
 
-    @contextmanager
     def update_custody(self):
-        self.update_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with (self.update_root / "update-custody.lock").open("a") as custody:
-            try:
-                fcntl.flock(custody, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise UpdateInProgress from None
-            try:
-                pid = int((self.update_root / "update.lock/pid").read_text(encoding="ascii"))
-                if pid <= 1:
-                    raise UpdateInProgress
-                os.kill(pid, 0)
-            except (FileNotFoundError, ProcessLookupError):
-                pass
-            except (PermissionError, ValueError, OverflowError):
-                raise UpdateInProgress from None
-            else:
-                raise UpdateInProgress
-            try:
-                phase = (self.update_root / "update-state").read_text(encoding="utf-8").splitlines()[1:2]
-            except FileNotFoundError:
-                phase = None
-            except UnicodeError:
-                raise UpdateInProgress from None
-            if phase is not None and phase not in (["success"], ["failed"], ["cancelled"]):
-                raise UpdateInProgress
-            yield custody
+        return update_custody(self.update_root)
 
     def _tick(self):
         # Standalone callers and pre-admission supervisors still fence the
