@@ -317,9 +317,14 @@ jobs:
           echo "BrainBar.zip size: $(stat -f%z dist/BrainBar.zip) bytes"
 
       - name: Verify packaged BrainBar.zip
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: |
           set -euo pipefail
-          bash scripts/verify-brainbar-zip.sh dist/BrainBar.zip "$RUNNER_TEMP"
+          # The working tree contains the release tag. Read the verifier from the workflow commit.
+          echo "Using scripts/verify-brainbar-zip.sh from workflow commit $WORKFLOW_SHA"
+          git show "$WORKFLOW_SHA:scripts/verify-brainbar-zip.sh" > "$RUNNER_TEMP/verify-brainbar-zip.sh"
+          bash "$RUNNER_TEMP/verify-brainbar-zip.sh" dist/BrainBar.zip "$RUNNER_TEMP"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
