@@ -140,6 +140,10 @@ LaunchServices unregistration when it stages a copy and after deleting one.
 It normally retains the rollback and failed replacement as ZIPs. If archiving
 fails, the copy stays staged and a healthy replacement stays active.
 
+Before activating BrainBar in either recovery procedure below, copy any missing
+LaunchAgent plists from `Backups.noindex/LaunchAgents-<operation>` to
+`~/Library/LaunchAgents/` with `cp -p`. Keep the plists that already exist.
+
 After an interrupted update, first check the installed BrainBar version. If it
 is the new version and `brainlayer brainbar activate --verify` passes, keep the
 installed app. Otherwise, check the `Rollback copy:` path in `update-state` or

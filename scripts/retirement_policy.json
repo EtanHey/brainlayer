@@ -570,14 +570,6 @@
         "target": "import urllib.request"
       }
     },
-    "19055443ef3c29da374748f8a8b68ce6939cb6397086ff3bd50dd3587b8a3fb9": {
-      "non_cloud_purpose": "Homebrew release updater: inherited local file-lock custody through supervisor/installer lifetime and the exec handoff to the new keg helper; stops BrainBar locally (launchctl bootout, SIGTERM/SIGKILL by bundle path) before pinned install, local codesign/Gatekeeper checks and recovery; no model transport. Shared auto-activation contention publishes an operation-owned local waiting receipt under shared custody and a serialized writer lock. Stages and unregisters local rollback bundles and failed replacements, retains ZIPs or hidden staged copies, unregisters copies after pruning, and registers the restored resident after rollback. No network or model transport added.",
-      "site": {
-        "body_sha256": "d10163524445020c163ae31d5515c06c93dab004c847d0bcd19ffc08b6e15f0d",
-        "kind": "non_python_source",
-        "path": "scripts/brainbar-update.sh"
-      }
-    },
     "194282e3fc48c47369582785bfca1e6d1d76b57fce82a9cbef7cf72c6342a1d2": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/cli/__init__.py <module>._status_count_unembedded",
       "site": {
@@ -1162,6 +1154,14 @@
         "owner": "<module>.main",
         "path": "scripts/mine_frustrations.py",
         "target": "sqlite3.connect"
+      }
+    },
+    "2e032a279c3894281992eeb30f8b61fd674502061d664b5eddce775f98fd2f97": {
+      "non_cloud_purpose": "Homebrew release updater: inherited local file-lock custody through supervisor/installer lifetime and the exec handoff to the new keg helper; stops BrainBar locally (launchctl bootout, SIGTERM/SIGKILL by bundle path) before pinned install, local codesign/Gatekeeper checks and recovery; no model transport. Shared auto-activation contention publishes an operation-owned local waiting receipt under shared custody and a serialized writer lock. Stages and unregisters local rollback bundles and failed replacements, retains ZIPs or hidden staged copies, unregisters copies after pruning, and registers the restored resident after rollback. No network or model transport added.",
+      "site": {
+        "body_sha256": "bd622956bf243028ea408cde466f3122cf3a27c0c0cdfdbfa2cd5471dea5871d",
+        "kind": "non_python_source",
+        "path": "scripts/brainbar-update.sh"
       }
     },
     "2e2d573bb07c9f0f34cc40f93d413e484ee300689d3544146ae41eab43cba237": {

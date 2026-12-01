@@ -138,25 +138,34 @@ prune_bundle_copy() {
     echo "Could not prune $1" >&2
   fi
 }
-# Record the new copy before pruning the one explicitly recorded by an earlier attempt.
-retain_copy() {
-  local record=$1 kind=$2 keep=$3 previous="" name
+# Keep the previous record until its pruning and unregistration have run.
+publish_copy_record() {
+  local record=$1 kind=$2 keep previous="" name
+  keep=$(cat "$record.new") || return 1
   if [ -f "$record" ]; then previous=$(cat "$record") || return 1; fi
-  printf '%s\n' "$keep" > "$record.new" && mv -f "$record.new" "$record" || return 1
-  [ "$previous" != "$keep" ] && [ "${previous%/*}" = "$BACKUPS" ] || return 0
-  name=${previous##*/}
-  case "$name" in
-    BrainBar."$kind"-*.app)
-      # Also attempt stale registrations whose bundles have already gone.
-      prune_bundle_copy "$previous" "$previous"
-      ;;
-    .BrainBar."$kind"-*.pending)
-      prune_bundle_copy "$previous" "$previous/bundle"
-      ;;
-    BrainBar."$kind"-*.zip)
-      rm -f "$previous" || echo "Could not prune $previous" >&2
-      ;;
-  esac
+  if [ "$previous" != "$keep" ] && [ "${previous%/*}" = "$BACKUPS" ]; then
+    name=${previous##*/}
+    case "$name" in
+      BrainBar."$kind"-*.app)
+        # Also attempt stale registrations whose bundles have already gone.
+        prune_bundle_copy "$previous" "$previous"
+        ;;
+      .BrainBar."$kind"-*.pending)
+        prune_bundle_copy "$previous" "$previous/bundle"
+        ;;
+      BrainBar."$kind"-*.zip)
+        rm -f "$previous" || echo "Could not prune $previous" >&2
+        ;;
+    esac
+  fi
+  mv -f "$record.new" "$record"
+}
+retain_copy() {
+  local record=$1 kind=$2 keep=$3
+  if [ -f "$record.new" ]; then publish_copy_record "$record" "$kind" || return 1; fi
+  # Publish the candidate separately so an interruption leaves both paths recoverable.
+  printf '%s\n' "$keep" > "$record.next" && mv -f "$record.next" "$record.new" || return 1
+  publish_copy_record "$record" "$kind"
 }
 # A BrainBar process is one whose executable (argv[0], as launchd starts it) is inside the bundle;
 # a process that only names a bundle path in a later argument (tail, codesign, grep) is not.

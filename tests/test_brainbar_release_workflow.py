@@ -318,7 +318,10 @@ def _run_fake_release(tmp_path: Path, fail_stage: str = "") -> tuple[int, list[s
         path.write_text(f"#!{sys.executable}\n" + _FAKE_RELEASE_COMMAND, encoding="utf-8")
         path.chmod(0o700)
     for command in ("bash", "mkdir", "mktemp", "rm", "ruby"):
-        (fake_bin / command).symlink_to(shutil.which(command))
+        executable = shutil.which(command)
+        if executable is None:
+            pytest.skip(f"Fake BrainBar release requires {command} on PATH")
+        (fake_bin / command).symlink_to(executable)
     scripts = tmp_path / "scripts"
     scripts.mkdir()
     (scripts / ZIP_VERIFIER.name).symlink_to(ZIP_VERIFIER)

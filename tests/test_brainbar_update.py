@@ -222,6 +222,11 @@ fi
         r"""
 case "$1" in
   -u)
+    if [ "$2" = "${TEST_INTERRUPT_UNREGISTER_PATH:-}" ]; then
+      printf 'interrupt before unregister %s\n' "$2" >> "$TEST_LOG"
+      kill -KILL "$PPID"
+      exit 1
+    fi
     printf 'unregister %s %s\n' "$(sed -n '2p' "$BRAINBAR_UPDATE_ROOT/update-state")" "$2" >> "$TEST_LOG"
     if [ ! -e "$2" ]; then printf 'unregister absent %s\n' "$2" >> "$TEST_LOG"; fi
     ;;
@@ -380,6 +385,7 @@ def test_success_order(install):
     assert not list(backup_dir.glob("*.app"))
     assert not pending.exists()
     assert f"unregister absent {pending}/bundle\n" in log
+    assert not (backup_dir / "LaunchAgents-test-operation").exists()
 
 
 @pytest.mark.parametrize("on_disk", [True, False], ids=["bundle", "stale-registration"])
@@ -395,6 +401,32 @@ def test_prunes_and_unregisters_legacy_backup(install, on_disk):
     assert result.returncode == 0, result.stderr
     assert f"unregister absent {previous}\n" in log
     assert not previous.exists()
+
+
+def test_interrupted_unregister_preserves_both_backup_records(install):
+    _, _, root, _ = install("busy")
+    backup_dir = root / "Backups.noindex"
+    previous = backup_dir / "BrainBar.backup-0.9.0-previous.app"
+    previous.mkdir()
+    record = root / "last-backup"
+    record.write_text(str(previous))
+
+    result, log, _, _ = install(TEST_INTERRUPT_UNREGISTER_PATH=str(previous))
+
+    assert result.returncode != 0
+    assert f"interrupt before unregister {previous}\n" in log
+    assert record.read_text().strip() == str(previous)
+    pending = backup_dir / "BrainBar.backup-1.0.0-test-operation.zip"
+    assert pending.is_file()
+    assert (root / "last-backup.new").read_text().strip() == str(pending)
+
+    result, log, _, _ = install(operation="retry", TEST_INTERRUPT_UNREGISTER_PATH="")
+
+    assert result.returncode == 0, result.stderr
+    assert f"unregister absent {previous}\n" in log
+    assert not pending.exists()
+    assert record.read_text().strip() == str(backup_dir / "BrainBar.backup-2.0.0-retry.zip")
+    assert not (root / "last-backup.new").exists()
 
 
 def test_prunes_and_unregisters_previous_staged_backup(install):
