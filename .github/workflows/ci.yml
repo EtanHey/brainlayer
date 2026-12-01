@@ -67,6 +67,9 @@ jobs:
               - 'scripts/launchd/**'
               - 'src/brainlayer/pause.py'
               - 'tests/test_fleet_watchdog.py'
+              - 'src/brainlayer/supervisor_*.py'
+              - 'tests/test_supervisor_child.py'
+              - 'tests/test_supervisor_jobs.py'
               - '.github/workflows/ci.yml'
             backup_verdict_tla:
               - 'formal/backup-verdict/**'
@@ -330,10 +333,16 @@ jobs:
       - name: Install test deps
         run: pip install pytest pyyaml
 
-      - name: Fleet-watchdog and pause-sentinel drills
+      # The real-child resource-policy tests skip when the suite runs niced (heavy-run/push-gated); this
+      # un-niced macOS runner is where they actually execute. -rs prints any skip.
+      - name: Fleet-watchdog, pause-sentinel and real-child policy drills
         env:
           PYTHONPATH: src
-        run: pytest tests/test_fleet_watchdog.py -v --tb=short
+        run: >-
+          pytest tests/test_fleet_watchdog.py -v --tb=short -rs
+          tests/test_supervisor_jobs.py::test_control_plane_policy_is_foreground_in_real_child
+          tests/test_supervisor_child.py::test_real_child_has_file_limit_nice_background_and_io_policy
+          tests/test_supervisor_child.py::test_observability_reader_is_nice_but_not_io_throttled
 
   installed-import-gate:
     name: installed wheel imports (python 3.13)

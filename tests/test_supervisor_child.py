@@ -9,6 +9,13 @@ import pytest
 from brainlayer.service_supervisor import Component
 
 
+def skip_if_niced_above(nice):
+    # heavy-run.sh/push-gated.sh run the suite at nice 10/15; unprivileged, setpriority can't go back down (EACCES).
+    current = os.getpriority(os.PRIO_PROCESS, 0)
+    if os.geteuid() != 0 and current > nice:
+        pytest.skip(f"test process runs at nice {current}; unprivileged, it cannot lower to {nice}")
+
+
 def test_child_environment_does_not_inherit_supervisor_denylist(tmp_path, monkeypatch):
     from brainlayer.supervisor_guard import gated_spawn
 
@@ -29,10 +36,7 @@ def test_real_child_has_file_limit_nice_background_and_io_policy(tmp_path):
     from brainlayer.supervisor_guard import gated_spawn
 
     policy = dict(SoftResourceLimits={"NumberOfFiles": 4096}, Nice=10, LowPriorityIO=True, ProcessType="Background")
-    current = os.getpriority(os.PRIO_PROCESS, 0)
-    if os.geteuid() != 0 and current > policy["Nice"]:
-        # push-gated.sh runs the suite at nice 15; an unprivileged child cannot lower it to 10 (EPERM).
-        pytest.skip(f"test process runs at nice {current}; unprivileged, it cannot lower to {policy['Nice']}")
+    skip_if_niced_above(policy["Nice"])
     code = "import os,resource,ctypes,json;lib=ctypes.CDLL(None);values=[resource.getrlimit(resource.RLIMIT_NOFILE)[0],os.getpriority(0,0),os.getpriority(4,0),lib.getiopolicy_np(0,0)];os.setpriority(4,0,0);lib.setiopolicy_np(0,0,0);print(json.dumps(values))"
     log = tmp_path / "policy"
     with log.open("wb") as output:
@@ -115,6 +119,7 @@ def test_observability_reader_is_nice_but_not_io_throttled():
 
     path = Path(__file__).resolve().parents[1] / "scripts/launchd/com.brainlayer.observability.plist"
     policy = plistlib.loads(path.read_bytes())
+    skip_if_niced_above(policy["Nice"])
     code = (
         "import runpy,sys,json,os,ctypes;"
         "runpy.run_path(sys.argv[1])['apply_policy'](json.loads(sys.argv[2]));"
