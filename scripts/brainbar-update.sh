@@ -142,10 +142,8 @@ prune_bundle_copy() {
     return 1
   fi
 }
-# Keep both records until pruning and unregistration of the previous copy succeed.
 publish_copy_record() {
-  local record=$1 kind=$2 keep previous="" name
-  keep=$(cat "$record.new") || return 1
+  local record=$1 kind=$2 keep=$3 previous="" name
   if [ -f "$record" ]; then previous=$(cat "$record") || return 1; fi
   if [ "$previous" != "$keep" ] && [ "${previous%/*}" = "$BACKUPS" ]; then
     name=${previous##*/}
@@ -162,14 +160,26 @@ publish_copy_record() {
         ;;
     esac
   fi
-  mv -f "$record.new" "$record"
+  printf '%s\n' "$keep" > "$record.next" && mv -f "$record.next" "$record"
 }
 retain_copy() {
-  local record=$1 kind=$2 keep=$3
-  if [ -f "$record.new" ]; then publish_copy_record "$record" "$kind" || return 1; fi
-  # Publish the candidate separately so an interruption leaves both paths recoverable.
-  printf '%s\n' "$keep" > "$record.next" && mv -f "$record.next" "$record.new" || return 1
-  publish_copy_record "$record" "$kind"
+  local record=$1 kind=$2 keep=$3 candidate
+  # Queue the latest copy before attempting cleanup, even if an earlier attempt failed.
+  {
+    if [ -f "$record.new" ]; then cat "$record.new" || return 1; fi
+    printf '%s\n' "$keep"
+  } > "$record.next" && mv -f "$record.next" "$record.new" || return 1
+  while IFS= read -r candidate < "$record.new"; do
+    # Publish first. A retry can safely replay the same candidate if interrupted here.
+    publish_copy_record "$record" "$kind" "$candidate" || return 1
+    sed '1d' "$record.new" > "$record.next" || return 1
+    if [ ! -s "$record.next" ]; then
+      rm -f "$record.next" "$record.new"
+      return
+    fi
+    mv -f "$record.next" "$record.new" || return 1
+  done
+  return 1
 }
 # A BrainBar process is one whose executable (argv[0], as launchd starts it) is inside the bundle;
 # a process that only names a bundle path in a later argument (tail, codesign, grep) is not.
@@ -289,7 +299,7 @@ finish() {
           retained="${failed%/*}"
           echo "Could not archive $failed; retained the staged copy" >&2
         fi
-        retain_copy "$ROOT/last-failed" failed "$retained" || echo "Could not record $retained" >&2
+        retain_copy "$ROOT/last-failed" failed "$retained" || echo "Could not finish retention for $retained" >&2
       fi
     elif [ "$STOPPED" = 1 ]; then
       # Stopped but never moved: bring the untouched app back.
@@ -411,7 +421,7 @@ if ! archive_copy "$STAGED" "$ARCHIVE"; then
   echo "Could not archive $STAGED; retained the staged copy" >&2
 fi
 state success
-retain_copy "$ROOT/last-backup" backup "$RETAINED" || echo "Could not record $RETAINED" >&2
+retain_copy "$ROOT/last-backup" backup "$RETAINED" || echo "Could not finish retention for $RETAINED" >&2
 if [ "$RETAINED" = "$ARCHIVE" ]; then
   prune_bundle_copy "${STAGED%/*}" "$STAGED" || true
 fi

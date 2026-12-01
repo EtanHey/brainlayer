@@ -148,8 +148,9 @@ After an interrupted update, first check the installed BrainBar version. If it
 is the new version and `brainlayer brainbar activate --verify` passes, keep the
 installed app. Otherwise, check the `Rollback copy:` path in `update-state` or
 `update.log`. For a completed update that kept its staged backup, append
-`/bundle` to the directory recorded in `last-backup`. If the staged bundle
-exists, stop both BrainBar services and move any resident bundle aside. Set
+`/bundle` to the directory recorded in `last-backup`. If backup cleanup is
+pending, use the last line of `last-backup.new` to find the newest copy. If the
+staged bundle exists, stop both BrainBar services and move any resident bundle aside. Set
 `staged_bundle` to that bundle path, then restore and verify activation.
 
 ```sh

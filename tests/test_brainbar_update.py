@@ -473,6 +473,37 @@ def test_failed_retention_cleanup_preserves_both_records_for_retry(install, fail
     assert not (root / "last-backup.new").exists()
 
 
+def test_repeated_cleanup_failures_keep_every_backup_tracked(install):
+    _, _, root, _ = install("busy")
+    backup_dir = root / "Backups.noindex"
+    previous = backup_dir / "BrainBar.backup-0.9.0-previous.app"
+    previous.mkdir()
+    record = root / "last-backup"
+    record.write_text(str(previous))
+    queue = root / "last-backup.new"
+
+    for operation in ("first", "second"):
+        result, _, _, _ = install(operation=operation, TEST_FAIL_UNREGISTER_PATH=str(previous))
+        assert result.returncode == 0, result.stderr
+        assert f"Could not unregister {previous}" in result.stderr
+
+    first = backup_dir / "BrainBar.backup-1.0.0-first.zip"
+    second = backup_dir / "BrainBar.backup-2.0.0-second.zip"
+    assert first.is_file() and second.is_file()
+    assert record.read_text().strip() == str(previous)
+    assert queue.read_text().splitlines() == [str(first), str(second)]
+
+    result, log, _, _ = install(operation="third", TEST_FAIL_UNREGISTER_PATH="")
+
+    assert result.returncode == 0, result.stderr
+    assert f"unregister absent {previous}\n" in log
+    assert not first.exists() and not second.exists()
+    latest = backup_dir / "BrainBar.backup-2.0.0-third.zip"
+    assert latest.is_file()
+    assert record.read_text().strip() == str(latest)
+    assert not queue.exists()
+
+
 def test_prunes_and_unregisters_previous_staged_backup(install):
     _, _, root, _ = install("busy")
     previous = root / "Backups.noindex/.BrainBar.backup-0.9.0-previous.pending"
