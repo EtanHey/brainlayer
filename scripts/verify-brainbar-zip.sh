@@ -17,7 +17,7 @@ cleanup() {
     if [ -e "$app" ]; then
         "$lsregister" -u "$app" || echo "Could not unregister $app from LaunchServices (it may already be absent)" >&2
     fi
-    ruby -rfileutils -e 'FileUtils.remove_entry_secure(ARGV.fetch(0))' "$verify_dir" || {
+    ruby -rfileutils -e 'FileUtils.remove_entry_secure(ARGV[0])' "$verify_dir" || {
         echo "Could not remove release verification directory: $verify_dir" >&2
         [ "$rc" -ne 0 ] || rc=1
     }
