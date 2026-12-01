@@ -5,8 +5,10 @@ import shutil
 
 import pytest
 
-from tests.test_consolidation_plan import setup as setup
-from tests.test_launchd_install import inputs as inputs
+from tests import test_consolidation_plan, test_launchd_install
+
+setup = test_consolidation_plan.setup
+inputs = test_launchd_install.inputs
 
 
 @pytest.mark.parametrize("label", ["com.brainlayer.daemon", "com.brainlayer.maintenance"])

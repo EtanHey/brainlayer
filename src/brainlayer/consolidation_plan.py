@@ -89,6 +89,21 @@ def interpreter_site(python):
     return site
 
 
+def _replace_launcher_values(value, values):
+    if isinstance(value, dict):
+        return {key: _replace_launcher_values(item, values) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_replace_launcher_values(item, values) for item in value]
+    if isinstance(value, str):
+        for key, item in values.items():
+            value = value.replace(key, item)
+        if "__BRAINLAYER_ENV_RUN__" in value:
+            raise ValueError("launcher wrapper must be supplied per launcher")
+        if re.search(r"__[A-Z_]+__", value):
+            raise ValueError(f"unresolved launcher placeholder: {value}")
+    return value
+
+
 def rendered_launchers(templates, home, python, env_file, *, job_apps=False):
     root = str(interpreter_site(python))
     values = {
@@ -98,25 +113,11 @@ def rendered_launchers(templates, home, python, env_file, *, job_apps=False):
         "__BRAINLAYER_DIR__": root,
     }
 
-    def replace(value):
-        if isinstance(value, dict):
-            return {key: replace(item) for key, item in value.items()}
-        if isinstance(value, list):
-            return [replace(item) for item in value]
-        if isinstance(value, str):
-            for key, item in values.items():
-                value = value.replace(key, item)
-            if "__BRAINLAYER_ENV_RUN__" in value:
-                raise ValueError("launcher wrapper must be supplied per launcher")
-            if re.search(r"__[A-Z_]+__", value):
-                raise ValueError(f"unresolved launcher placeholder: {value}")
-        return value
-
     result = {}
     for label, title in zip(NEW, ("BrainLayer Daemon", "BrainLayer Maintenance")):
         plist = plistlib.loads(read_owned(templates / f"{label}.plist"))
         plist["ProgramArguments"][0] = str(home / ".local/lib/brainlayer" / title)
-        plist = replace(plist)
+        plist = _replace_launcher_values(plist, values)
         if plist["Label"] != label or plist["ExitTimeOut"] < 25:
             raise ValueError("invalid consolidated launcher identity/shutdown budget")
         if plist.get("AssociatedBundleIdentifiers") != ["com.brainlayer.brainbar"]:
