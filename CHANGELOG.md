@@ -40,6 +40,17 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.19] - 2026-12-01
+
+### BrainBar's tabs follow your swipe in Apple's glass, updates no longer crash a background Python, and the updater's backup copies stop counting as a second BrainBar
+
+- BrainBar: a running Cursor is silver, not pink (#1925)
+- Keep updater and release copies out of BrainBar discovery (#1929)
+- Stop BrainBar from launching Python during updates (#1930)
+- BrainBar page tabs follow the swipe on the system's glass (#1924)
+
+Carried forward from 1.6.18: Run the nightly backup calendar at 14:00 instead of 03:15 (#1928).
+
 ## [1.6.18] - 2026-12-01
 
 - Add resumable Drive archiving with verified copies, protected-file rules and live-reference checks (#1919).
