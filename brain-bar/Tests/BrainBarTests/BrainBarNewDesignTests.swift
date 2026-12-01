@@ -406,6 +406,12 @@ final class BrainBarNewDesignTruthTests: XCTestCase {
         let c = i.capture
         let p = BrainBarMenuPresenter.present(c)
         let m = NDModel.make(i)
+        return headlineViolations(i, p, m) + areaViolations(c, m) + rowViolations(i, m)
+    }
+
+    /// The headline, count, icon and Needs-you rows against the presentation.
+    private static func headlineViolations(_ i: NDInputs, _ p: BrainBarMenuPresentation, _ m: NDModel) -> [String] {
+        let c = i.capture
         var out: [String] = []
         let say = BrainBarMenuPresenter.Say.self
         // The headline, count and icon: the presentation's, or more urgent, never calmer.
@@ -422,6 +428,12 @@ final class BrainBarNewDesignTruthTests: XCTestCase {
         let pf = p.rows.filter { $0.kind == .needsYou }
         if Array(m.faults.prefix(pf.count)).map(\.title) != pf.map { $0.strings.first ?? "" } { out.append("fault rows differ") }
         if Array(m.faults.prefix(pf.count)).map(\.action) != pf.map(\.action) { out.append("fault actions differ") }
+        return out
+    }
+
+    /// Areas: none reads fine unless proven; a red area has a counted row; a ring is explained; menu numbers match.
+    private static func areaViolations(_ c: BrainBarMenuCapture, _ m: NDModel) -> [String] {
+        var out: [String] = []
         // No area reads fine unless the presenter proves it fine (unknown never drawn as fine).
         let proven = BrainBarMenuPresenter.provenFine(c)
         for area in m.menuAreas where area.mark == .none && !proven.contains(area.thing) {
@@ -433,7 +445,21 @@ final class BrainBarNewDesignTruthTests: XCTestCase {
         }
         // A red area always has a counted Needs-you row behind it.
         if !m.faultThings.isEmpty, m.count < 1 { out.append("red area with nothing counted") }
-        // Unknown is dashed and "—", never a zero or a value; a value is never dashed.
+        // Design pre-pass 5b: a ring is explained by a dashed row, or says why in its help tag and VoiceOver.
+        for area in m.areas where area.mark == .unknown && !area.rows.contains(where: { $0.visual == .unknown }) && area.unknownReason == nil {
+            out.append("\(area.name): ring with no dashed row and no reason")
+        }
+        // Remembering's number is the newest conversation's age, a fact apart from its waveform.
+        for area in m.menuAreas where area.thing != .remembering && (area.visual == .unknown) != (area.number.value == "—") {
+            out.append("menu \(area.name): visual \(area.visual) number \(area.number.value)")
+        }
+        return out
+    }
+
+    /// Rows: unknown is dashed and "—", never a zero or a value; "none" rests on a fresh, measured empty queue.
+    private static func rowViolations(_ i: NDInputs, _ m: NDModel) -> [String] {
+        let c = i.capture
+        var out: [String] = []
         for row in m.areas.flatMap(\.rows) {
             if case .agent = row.visual { continue }  // an agent row draws its own unknown (dashed ring and bar)
             let dashed = row.visual == .unknown
@@ -444,14 +470,6 @@ final class BrainBarNewDesignTruthTests: XCTestCase {
             if row.visual == .emptyTrack, !(0...900).contains(c.verdictAwakeAgeS) || c.verdict == nil {
                 out.append("\(row.name): none on a stale reading")
             }
-        }
-        // Design pre-pass 5b: a ring is explained by a dashed row, or says why in its help tag and VoiceOver.
-        for area in m.areas where area.mark == .unknown && !area.rows.contains(where: { $0.visual == .unknown }) && area.unknownReason == nil {
-            out.append("\(area.name): ring with no dashed row and no reason")
-        }
-        // Remembering's number is the newest conversation's age, a fact apart from its waveform.
-        for area in m.menuAreas where area.thing != .remembering && (area.visual == .unknown) != (area.number.value == "—") {
-            out.append("menu \(area.name): visual \(area.visual) number \(area.number.value)")
         }
         return out
     }
@@ -603,12 +621,13 @@ final class BrainBarNewDesignTruthTests: XCTestCase {
     func testMeasuredZeroDrawsNothingAndUnknownIsDashed() throws {
         var i = BrainBarDesignFixture.inputs(.calm)
         let m = NDModel.make(i)
-        let gemini = m.areas.first { $0.name == "Agents" }!.rows.first { $0.id == "gemini" }!
+        let agents = try XCTUnwrap(m.areas.first { $0.name == "Agents" })
+        let gemini = try XCTUnwrap(agents.rows.first { $0.id == "gemini" })
         // The scale is the busiest agent's count (the fixture's Agents rows sum to its 24 h memories, L5).
         XCTAssertEqual(gemini.visual, .agent(sessions: 0, saves: 0, scale: try XCTUnwrap(i.agents.agents.compactMap(\.saves).max())))
         XCTAssertEqual(gemini.number.value, "0")
         i.agents = .unknown
-        let unknown = NDModel.make(i).areas.first { $0.name == "Agents" }!
+        let unknown = try XCTUnwrap(NDModel.make(i).areas.first { $0.name == "Agents" })
         XCTAssertEqual(unknown.mark, .unknown)
         XCTAssertTrue(unknown.rows.allSatisfy { $0.number.value == "—" })
     }
@@ -623,8 +642,9 @@ final class BrainBarNewDesignTruthTests: XCTestCase {
         XCTAssertTrue(m.faults.flatMap(\.facts).joined(separator: " ").contains("still being saved"), "VoiceOver and the report keep it")
     }
 
-    func testStaleReadingNeverSaysNone() {
-        let row = NDModel.make(BrainBarDesignFixture.inputs(.notConfirmed)).areas.first { $0.thing == .remembering }!.rows.first { $0.id == "stores" }!
+    func testStaleReadingNeverSaysNone() throws {
+        let area = try XCTUnwrap(NDModel.make(BrainBarDesignFixture.inputs(.notConfirmed)).areas.first { $0.thing == .remembering })
+        let row = try XCTUnwrap(area.rows.first { $0.id == "stores" })
         XCTAssertEqual(row.visual, .unknown)
         XCTAssertEqual(row.number.value, "—")
     }
@@ -882,7 +902,8 @@ final class BrainBarNewDesignBackupHistoryTests: XCTestCase {
         var i = BrainBarDesignFixture.inputs(.calm)
         i.capture.verdict = BrainBarHealthVerdict(dot: .red, checks: BrainBarDesignFixture.replacing(BrainBarDesignFixture.calmChecks(),
             BrainBarDesignFixture.check("integrity", .red)), notes: [], evaluatedAt: try XCTUnwrap(i.capture.verdict).evaluatedAt)
-        let row = NDModel.make(i).areas.first { $0.thing == .safe }!.rows.first { $0.id == "integrity" }!
+        let safe = try XCTUnwrap(NDModel.make(i).areas.first { $0.thing == .safe })
+        let row = try XCTUnwrap(safe.rows.first { $0.id == "integrity" })
         XCTAssertEqual(row.number.value, NDModel.Number.faultMark.value)
         XCTAssertTrue(row.accessibility.contains(BrainBarMenuPresenter.Say.s19.text), row.accessibility)
     }
@@ -2175,7 +2196,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
 
     /// Council r2a finding 2: one number for one fact. Drive's last backup is its newest copy of either kind: the Overview
     /// station, the dropdown and the Backups page agree in every fixture.
-    func testDriveSaysOneNumberOnEverySurface() {
+    func testDriveSaysOneNumberOnEverySurface() throws {
         func plain(_ s: String) -> String { s.replacingOccurrences(of: "\u{00A0}", with: " ") }
         var compared = 0
         for name in Fixture.Name.allCases {
@@ -2191,7 +2212,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
             let lanes = NDBackupsPage(store: store).lanes(store.model)
             let driveLanes = lanes.filter { ["backup_offsite", "transcripts"].contains($0.id) }.map { plain($0.number.text) }
             XCTAssertTrue(driveLanes.contains(plain(measure)), "\(name.rawValue): the Backups page shows the same copy (\(driveLanes))")
-            let row = r1.menuRows.first { $0.kind == .backups }!
+            let row = try XCTUnwrap(r1.menuRows.first { $0.kind == .backups })
             if row.tone == .fine {
                 let mac = store.inputs.capture.verdict?.checks.first { $0.name == "backup_local" }?.ageS ?? 0
                 XCTAssertEqual(row.value, Say.ago(NDFormat.ageText(max(mac, newest))), "\(name.rawValue): the Mac's or Drive's number")
@@ -2306,12 +2327,12 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
 
     /// R2A 5 is superseded by L40 (no actions on the chart). What remains: the answers lane clears Jobs' longer name and
     /// status (R1.5 change 23), and no lane crosses the Kept-safe frame.
-    func testR2A5LanesClearTheWords() {
+    func testR2A5LanesClearTheWords() throws {
         let L = NDPipelineLayout.self
         let fault = pipeline(.nightlyFailing)
         let jobsWords = L.labelRects(.jobs, fault).map(\.maxY).max() ?? 0
         XCTAssertGreaterThanOrEqual(L.yAnswers - jobsWords, 8, "the answers lane passes below Jobs' words")
-        let lane = L.connections.first { $0.pipe == .memorySearch }!.line
+        let lane = try XCTUnwrap(L.connections.first { $0.pipe == .memorySearch }).line
         XCTAssertGreaterThanOrEqual(lane.points[0].y - L.keptSafe.maxY, 8, "the Memory-to-Search lane runs below the frame")
     }
 
@@ -2401,9 +2422,9 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
     }
 
     /// R14: Memory-to-Search leaves the lower port with 8 pt frame clearance and turns once into Search.
-    func testMemoryToSearchIsOneCleanRoute() {
+    func testMemoryToSearchIsOneCleanRoute() throws {
         let L = NDPipelineLayout.self
-        let line = L.connections.first { $0.pipe == .memorySearch }!
+        let line = try XCTUnwrap(L.connections.first { $0.pipe == .memorySearch })
         XCTAssertEqual(line.corner, 10)
         let p = line.line.points
         XCTAssertEqual(p.count, 3, "R14: one clean turn below the copies")
