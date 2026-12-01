@@ -206,7 +206,8 @@ def test_pending_local_state_does_not_replace_last_offsite_verified_snapshot(loc
     assert error is None
 
 
-def test_snapshot_has_own_bounded_deadline_and_existing_service_identity(tmp_path):
+def test_snapshot_has_own_bounded_deadline_and_existing_service_identity(tmp_path, monkeypatch):
+    monkeypatch.setattr(calendar, "_configured_calendar_start", lambda *_: dt.time(3, 15))
     plan = calendar.calendar_steps("python", "cli", tmp_path, dt.date.today())
     step = next(s for s in plan.select() if s.name == "backup-snapshot")
     assert calendar.backup_deadline(step) < 28800
@@ -442,6 +443,7 @@ def test_weak_or_unverified_latest_proof_cannot_authorize_weekly(local_lane, tmp
 
 
 def test_default_snapshot_cap_has_measured_headroom_and_shutdown_reserve(tmp_path, monkeypatch):
+    monkeypatch.setattr(calendar, "_configured_calendar_start", lambda *_: dt.time(3, 15))
     monkeypatch.delenv("BRAINLAYER_BACKUP_SNAPSHOT_TIMEOUT_SECONDS", raising=False)
     monkeypatch.setenv("BRAINLAYER_ENV_FILE", str(tmp_path / "missing.env"))
     plan = calendar.calendar_steps("python", "cli", tmp_path, dt.date.today())
