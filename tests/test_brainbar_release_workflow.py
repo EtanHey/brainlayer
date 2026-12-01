@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import shutil
 import subprocess
 import sys
 from copy import deepcopy
@@ -13,6 +14,7 @@ from yaml.scanner import ScannerError
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "brainbar-release.yml"
+ZIP_VERIFIER = REPO_ROOT / "scripts" / "verify-brainbar-zip.sh"
 
 
 def _load_workflow() -> dict:
@@ -161,14 +163,8 @@ def _assert_gatekeeper_ready_release_contract(job: dict) -> None:
     assert "spctl --assess --type execute --verbose=4 dist/BrainBar.app" in runs, (
         "BrainBar release workflow must require Gatekeeper acceptance before packaging"
     )
-    assert 'ditto -x -k dist/BrainBar.zip "$verify_dir"' in runs, (
-        "BrainBar release workflow must unpack the final zip before publishing"
-    )
-    assert 'codesign --verify --deep --strict --verbose=4 "$verify_dir/BrainBar.app"' in runs, (
-        "BrainBar release workflow must verify the packaged app signature before publishing"
-    )
-    assert 'spctl --assess --type execute --verbose=4 "$verify_dir/BrainBar.app"' in runs, (
-        "BrainBar release workflow must require Gatekeeper acceptance on the packaged app before publishing"
+    assert 'bash scripts/verify-brainbar-zip.sh dist/BrainBar.zip "$RUNNER_TEMP"' in runs, (
+        "BrainBar release workflow must verify the packaged app and clean up before publishing"
     )
 
 
@@ -238,8 +234,8 @@ def test_release_workflow_with_signing_skip_fails_contract() -> None:
         _assert_gatekeeper_ready_release_contract(job)
 
 
-# This simulates ticket delivery, not Apple's network or PF itself. PATH contains only owned
-# fakes (plus mkdir/rm for the private extraction directory); no host sudo/PF can be reached.
+# This simulates ticket delivery. PATH contains owned fakes and scratch utilities
+# so host sudo, PF and LaunchServices cannot be reached.
 _FAKE_RELEASE_COMMAND = r"""
 import os
 import sys
@@ -260,6 +256,12 @@ if command == "ditto":
     sys.exit(0)
 if command in ("ls", "stat"):
     print("21")
+    sys.exit(0)
+if command == "lsregister":
+    assert args[0] == "-u", args
+    event = "unregister before deletion" if Path(args[1]).exists() else "unregister"
+    with (root / "commands.log").open("a") as log:
+        log.write(event + "\n")
     sys.exit(0)
 
 packaged = args[-1] != "dist/BrainBar.app"
@@ -307,15 +309,22 @@ if stage == "notary":
 def _run_fake_release(tmp_path: Path, fail_stage: str = "") -> tuple[int, list[str], str, str]:
     job = _release_job(_load_workflow())
     steps = job["steps"]
-    start = next(i for i, step in enumerate(steps) if step.get("name") == "Sign BrainBar.app")
+    start = next((i for i, step in enumerate(steps) if step.get("name") == "Sign BrainBar.app"), None)
+    assert start is not None, "BrainBar release workflow must sign the app"
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
-    for command in ("xcrun", "sudo", "pfctl", "ditto", "codesign", "spctl", "ls", "stat"):
+    for command in ("xcrun", "sudo", "pfctl", "ditto", "codesign", "spctl", "ls", "stat", "lsregister"):
         path = fake_bin / command
         path.write_text(f"#!{sys.executable}\n" + _FAKE_RELEASE_COMMAND, encoding="utf-8")
         path.chmod(0o700)
-    for command in ("mkdir", "rm"):
-        (fake_bin / command).symlink_to(f"/bin/{command}")
+    for command in ("bash", "mkdir", "mktemp", "rm", "ruby"):
+        executable = shutil.which(command)
+        if executable is None:
+            pytest.skip(f"Fake BrainBar release requires {command} on PATH")
+        (fake_bin / command).symlink_to(executable)
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / ZIP_VERIFIER.name).symlink_to(ZIP_VERIFIER)
     (tmp_path / "dist" / "BrainBar.app").mkdir(parents=True)
     runner_temp = tmp_path / "runner-temp"
     runner_temp.mkdir()
@@ -326,6 +335,7 @@ def _run_fake_release(tmp_path: Path, fail_stage: str = "") -> tuple[int, list[s
         "FAKE_ROOT": str(tmp_path),
         "FAIL_STAGE": fail_stage,
         "RUNNER_TEMP": str(runner_temp),
+        "BRAINBAR_LSREGISTER": str(fake_bin / "lsregister"),
         "GITHUB_ENV": str(github_env),
         "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
         "BRAINBAR_SIGNING_IDENTITY": "fake signing identity",
@@ -344,6 +354,7 @@ def _run_fake_release(tmp_path: Path, fail_stage: str = "") -> tuple[int, list[s
         else:
             assert step.get("if") == "steps.signing.outputs.signed == 'true'"
         if _is_release_step(step):
+            assert not list(runner_temp.glob(".brainbar-zip-verify.*"))
             with (tmp_path / "commands.log").open("a") as log:
                 log.write("release\n")  # Reachability sentinel; no GitHub action is executed.
             break
@@ -356,6 +367,7 @@ def _run_fake_release(tmp_path: Path, fail_stage: str = "") -> tuple[int, list[s
             capture_output=True,
             text=True,
             timeout=30,
+            check=False,
         )
         output += result.stdout + result.stderr
         returncode = result.returncode
@@ -363,6 +375,7 @@ def _run_fake_release(tmp_path: Path, fail_stage: str = "") -> tuple[int, list[s
             break
     (tmp_path / "output.log").write_text(output, encoding="utf-8")
     events = (tmp_path / "commands.log").read_text(encoding="utf-8").splitlines()
+    assert not list(runner_temp.glob(".brainbar-zip-verify.*"))
     return returncode, events, github_env.read_text(encoding="utf-8"), output
 
 
@@ -379,6 +392,7 @@ _RELEASE_EVENTS = [
     "packaged-signature",
     "packaged-validate",
     "packaged-gatekeeper",
+    "unregister",
     "release",
 ]
 
@@ -391,12 +405,15 @@ def test_ticket_transport_fallback_before_stapling(tmp_path: Path) -> None:
     assert github_env == "BRAINBAR_NOTARIZATION_STATUS=notarized and stapled\n"
 
 
-@pytest.mark.parametrize("fail_stage", _RELEASE_EVENTS[:-1])
+@pytest.mark.parametrize("fail_stage", _RELEASE_EVENTS[:-2])
 def test_release_aborts_at_each_failed_gate(tmp_path: Path, fail_stage: str) -> None:
     returncode, events, github_env, output = _run_fake_release(tmp_path, fail_stage)
 
     assert returncode == (68 if fail_stage == "staple" else 23), output
-    assert events == _RELEASE_EVENTS[: _RELEASE_EVENTS.index(fail_stage) + 1]
+    expected = _RELEASE_EVENTS[: _RELEASE_EVENTS.index(fail_stage) + 1]
+    if fail_stage.startswith("packaged-"):
+        expected.append("unregister")
+    assert events == expected
     if not fail_stage.startswith("packaged-"):
         assert "BRAINBAR_NOTARIZATION_STATUS" not in github_env
     assert "release" not in events

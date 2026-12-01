@@ -1794,14 +1794,6 @@
         "target": "socket.socket"
       }
     },
-    "4124769bdb835528277263a1652bf588b903afb3cfe39beeaa37b87ee2bd9d46": {
-      "non_cloud_purpose": "Homebrew release updater: inherited local file-lock custody through supervisor/installer lifetime and the exec handoff to the new keg helper; stops BrainBar locally (launchctl bootout, SIGTERM/SIGKILL by bundle path) before pinned install, local codesign/Gatekeeper checks and recovery; no model transport. Shared auto-activation contention publishes an operation-owned local waiting receipt under shared custody and a serialized writer lock; no network or model transport added. After terminal success, unregister the retained rollback bundle from the local LaunchServices registry.",
-      "site": {
-        "body_sha256": "a9d4a6898c901ba968cf8a70755aa199a2742689c5ea266d6cb855db3e357ff8",
-        "kind": "non_python_source",
-        "path": "scripts/brainbar-update.sh"
-      }
-    },
     "417efb5945b5fc6d37f5ee82bdc4f3eea5f76caa6883cd6eb48e898fcef4aa6d": {
       "non_cloud_purpose": "Offline local updater verification harness: subprocess runs only targeted pytest cases with injected fake brew, app, process sampler and keg against isolated deliberately broken script copies. No real brew, network, production data or model call.",
       "site": {
@@ -2450,6 +2442,14 @@
         "owner": "<module>._database_logical_size_bytes",
         "path": "src/brainlayer/backup_daily.py",
         "target": "sqlite3.connect"
+      }
+    },
+    "58eaa718897c3679a17729c39c5c8d1e2bd7e96c514ca22a4328ad5a39825e5f": {
+      "non_cloud_purpose": "Homebrew release updater: inherited local file-lock custody through supervisor/installer lifetime and the exec handoff to the new keg helper; stops BrainBar locally (launchctl bootout, SIGTERM/SIGKILL by bundle path) before pinned install, local codesign/Gatekeeper checks and recovery; no model transport. Shared auto-activation contention publishes an operation-owned local waiting receipt under shared custody and a serialized writer lock. Stages and unregisters local rollback bundles and failed replacements, retains ZIPs or hidden staged copies, unregisters copies after pruning, and registers the restored resident after rollback. No network or model transport added.",
+      "site": {
+        "body_sha256": "ebdbf96166ddd6010bc39b2612557a8828b0055f569d791b284d75c46b509244",
+        "kind": "non_python_source",
+        "path": "scripts/brainbar-update.sh"
       }
     },
     "59e1f0d35eb41868da718ffa8d4500a91f74643b7e6b17bb51d1c5dc811ff9bd": {
