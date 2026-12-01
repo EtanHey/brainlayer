@@ -29,7 +29,7 @@ def job_app_program(raw: bytes, home: Path) -> bytes:
             patched = candidate.read_bytes()
             original, result = plistlib.loads(raw), plistlib.loads(patched)
             launcher = result["ProgramArguments"][0]
-            if not launcher.endswith(".app/Contents/MacOS/JobLauncher"):
+            if not isinstance(launcher, str) or not launcher.endswith(".app/Contents/MacOS/JobLauncher"):
                 raise ValueError("Golems did not emit an app launcher")
             expected = plistlib.loads(raw)
             expected["ProgramArguments"][0] = launcher
