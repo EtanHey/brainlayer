@@ -195,26 +195,28 @@ import XCTest
         }
     }
 
-    func testHarnessColoursHoldTheirContrast() {
+    func testHarnessColoursHoldTheirContrast() throws {
         for appearance in [NSAppearance.Name.darkAqua, .aqua] {
+            let look = try XCTUnwrap(NSAppearance(named: appearance))
+            func resolved(_ color: NSColor) throws -> NSColor {
+                var out: NSColor?
+                look.performAsCurrentDrawingAppearance { out = color.usingColorSpace(.sRGB) }
+                return try XCTUnwrap(out, "\(color) has no sRGB form in \(appearance.rawValue)")
+            }
             var seen: Set<String> = []
             for family in AgentFamily.allCases {
                 let color = NDColor.harness(family)
                 // The number's bar, 4.5 : 1, which also covers the icon's 3 : 1.
                 XCTAssertGreaterThanOrEqual(contrast(color, NDColor.card, appearance), 4.5, "\(family) on the card, \(appearance.rawValue)")
                 // Distinct from each other and from the fault and notice colours they sit beside.
-                NSAppearance(named: appearance)!.performAsCurrentDrawingAppearance {
-                    let c = color.usingColorSpace(.sRGB)!
-                    seen.insert(String(format: "%.2f %.2f %.2f", c.redComponent, c.greenComponent, c.blueComponent))
-                }
+                let c = try resolved(color)
+                seen.insert(String(format: "%.2f %.2f %.2f", c.redComponent, c.greenComponent, c.blueComponent))
+                // w395: a grey has no hue (AppKit reports 0°, which is red's), so it cannot be read as a hue.
+                guard c.saturationComponent > 0.08 else { continue }
                 for other in [NDColor.red, NDColor.orange, NDColor.focus] {
-                    NSAppearance(named: appearance)!.performAsCurrentDrawingAppearance {
-                        let a = color.usingColorSpace(.sRGB)!, b = other.usingColorSpace(.sRGB)!
-                        // w395: a grey has no hue (AppKit reports 0°, which is red's), so it cannot be read as a hue.
-                        guard a.saturationComponent > 0.08 else { return }
-                        let hueGap = abs(a.hueComponent - b.hueComponent)
-                        XCTAssertGreaterThanOrEqual(min(hueGap, 1 - hueGap), 10.0 / 360, "\(family) is not read as \(other)")
-                    }
+                    let b = try resolved(other)
+                    let hueGap = abs(c.hueComponent - b.hueComponent)
+                    XCTAssertGreaterThanOrEqual(min(hueGap, 1 - hueGap), 10.0 / 360, "\(family) is not read as \(other)")
                 }
             }
             XCTAssertEqual(seen.count, AgentFamily.allCases.count, "four distinct colours in \(appearance.rawValue)")
