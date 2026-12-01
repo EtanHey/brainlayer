@@ -764,14 +764,21 @@ def test_sunday_full_waits_runs_real_vacuum_or_alerts_overrun(request, monkeypat
     )
     monkeypatch.setattr(maintenance, "_run_bounded_weekly_backup", lambda *_: pytest.fail("second snapshot"))
     plan = calendar_steps(sys.executable, "/unused/cli", path, dt.date(2026, 10, 11))
-    rejected = receipt == "unverified" and finish[0] < 6
+    rejected = receipt == "unverified"
     assert asyncio.run(
         run_calendar(plan, path / "calendar", path / "logs", now_fn=lambda: clock[0], sleep_fn=sleep)
     ) == int(rejected)
     assert ("maintenance-weekly" in seen) == (finish[0] < 6)
     assert (db.stat().st_size < before) == (finish[0] < 6 and not rejected)
     assert backups == []
-    uploaded = finish[0] < 6 and receipt != "unverified"
+    snapshot_end = clock[0].replace(hour=plan.nightly_start.hour, minute=plan.nightly_start.minute)
+    snapshot_end += maintenance_calendar.CALENDAR_RESERVATION
+    if snapshot_end <= clock[0]:
+        snapshot_end += dt.timedelta(days=1)
+    snapshot_fits = (snapshot_end - clock[0]).total_seconds() > (
+        15 + 1 + maintenance_calendar.SNAPSHOT_RECEIPT_RESERVE_SECONDS
+    )
+    uploaded = snapshot_fits and receipt != "unverified"
     assert seen[-1] == ("backup-daily" if uploaded else "wal-checkpoint")
     assert ("backup-daily" in seen) == uploaded
     assert ("maintenance-full" in job_alerts.active_alerts()) == (finish[0] >= 6)

@@ -5,6 +5,7 @@ import datetime as dt
 import os
 import signal
 from contextlib import asynccontextmanager
+from dataclasses import replace
 
 import pytest
 
@@ -144,3 +145,38 @@ def test_calendar_releases_heavy_custody_before_upload(
     )
     assert not heavy.exists()
     assert not upload.exists()
+
+
+@pytest.mark.parametrize("weekly", [False, True])
+@pytest.mark.parametrize("start_available", [False, True])
+def test_daytime_calendar_runs_snapshot_then_upload(runner, monkeypatch, tmp_path, weekly, start_available):  # noqa: F811
+    (tmp_path / "fixture.env").write_text("BRAINLAYER_BACKUP_SNAPSHOT_TIMEOUT_SECONDS=600\n")
+    monkeypatch.setenv("BRAINLAYER_JOB_ALERT_PATH", str(runner.alerts))
+    # The plan's lib-dir schedule must win over the package's schedule.
+    monkeypatch.setattr(calendar, "_configured_calendar_start", lambda *_: dt.time(3, 15))
+    now = dt.datetime(2026, 12, 2, 14)
+    plan = calendar.calendar_steps("/unused/python", "/unused/cli", tmp_path, now.date())
+    plan = replace(plan, nightly_start=dt.time(14) if start_available else None)
+    runner.directory.mkdir(mode=0o700)
+    calendar._atomic_write(
+        runner.directory / "state.json",
+        dict(deferrals={}, last_weekly="2026-11-22" if weekly else "2026-11-29"),
+    )
+    phases = []
+
+    async def execute(step, env, **kwargs):
+        if step.name in {"backup-snapshot", "backup-daily"}:
+            phases.append((step.name, env["BRAINLAYER_BACKUP_PHASE"]))
+        return 0
+
+    monkeypatch.setattr(calendar, "_execute_step", execute)
+    assert asyncio.run(calendar.run_calendar(plan, runner.directory, runner.logs, now_fn=lambda: now)) == 0
+    finished = {row["step"]: row for row in runner.rows() if row["event"] == "finished"}
+    if start_available:
+        assert phases == [("backup-snapshot", "snapshot"), ("backup-daily", "upload")]
+        assert finished["backup-snapshot"]["status"] == finished["backup-daily"]["status"] == "ok"
+        assert not any(row.get("reason") == "snapshot-incomplete" for row in runner.rows())
+    else:
+        assert phases == []
+        assert finished["backup-snapshot"]["status"] == "deferred"
+        assert finished["backup-daily"]["reason"] == "snapshot-incomplete"

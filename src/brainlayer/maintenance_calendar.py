@@ -67,7 +67,7 @@ KEYS = {
 DAYTIME_RECOVERY_STEPS = frozenset({"jsonl-backup"})
 RECOVERY_DEFER_REASONS = {
     "index": "It can run for a long time, so it waits for tonight's scheduled maintenance",
-    "backup-snapshot": "It must finish before 06:00, so it waits for tonight's scheduled maintenance",
+    "backup-snapshot": "It must finish within the configured calendar start plus its reservation window",
     "backup-daily": "It makes a database snapshot, so it waits for tonight's scheduled maintenance",
     **dict.fromkeys(
         ("maintenance-nightly", "maintenance-weekly", "repair-fts"),
@@ -390,7 +390,7 @@ def calendar_steps(python, cli, lib_dir, scheduled_date):
     try:
         start = _configured_calendar_start(lib_dir)
     except (OSError, ValueError, KeyError, TypeError):
-        # Only retries need the start time, and they refuse without it; the nightly must still run.
+        # Retries and snapshots refuse without the start; other nightly steps may still run.
         start = None
     return CalendarPlan(scheduled_date, steps, start)
 
@@ -638,7 +638,7 @@ def _service_name(step):
     return "backup-daily" if step.name == "backup-snapshot" else step.name
 
 
-def _bounded_snapshot_step(step, now, shutdown_timeout):
+def _bounded_snapshot_step(step, now, shutdown_timeout, plan=None):
     path = Path(os.environ.get("BRAINLAYER_ENV_FILE", get_user_env_path()))
     configured = configured_brainlayer_env_value("BRAINLAYER_BACKUP_SNAPSHOT_TIMEOUT_SECONDS", path)
     explicit = configured if configured is not None else os.environ.get("BRAINLAYER_BACKUP_SNAPSHOT_TIMEOUT_SECONDS")
@@ -646,8 +646,8 @@ def _bounded_snapshot_step(step, now, shutdown_timeout):
     requested = float(explicit if explicit is not None else min(step.timeout, default_snapshot_timeout_seconds()))
     if not math.isfinite(requested) or requested <= 0:
         raise ValueError("invalid snapshot timeout")
-    end = now.replace(hour=6, minute=0, second=0, microsecond=0)
-    seconds = int(min(requested, (end - now).total_seconds() - shutdown_timeout - 1))
+    # Keep snapshot work and shutdown inside the next configured calendar reservation.
+    seconds = _snapshot_work_budget(requested, now, shutdown_timeout, plan)
     # The backup's own deadline fires first, so its timeout receipt is written before this kill.
     # The full reserve always applies (#1422): a shrunken one cannot hold the 10 s grace plus the
     # receipt, so a window without a positive work budget beside it defers instead of spawning.
@@ -1141,7 +1141,7 @@ async def run_calendar(
     stop, heartbeat_stop, handlers, results = asyncio.Event(), asyncio.Event(), {}, {}
     guard, heartbeat, diagnostics = None, None, None
     active_step, runner_failed = None, 0
-    planned, plan_complete = isinstance(steps, CalendarPlan), False
+    plan, planned, plan_complete = steps, isinstance(steps, CalendarPlan), False
     kind = "recovery" if transcript_recovery or failed_recovery else "nightly" if planned else "manual"
     manual_failed = 0
     runner_started_at = None
@@ -1245,7 +1245,7 @@ async def run_calendar(
                 if step.name == "index":
                     bounded = await _blocking(_bounded_index_step, step, now_fn(), shutdown_timeout)
                 elif step.name == "backup-snapshot":
-                    bounded = await _blocking(_bounded_snapshot_step, step, now_fn(), shutdown_timeout)
+                    bounded = await _blocking(_bounded_snapshot_step, step, now_fn(), shutdown_timeout, plan)
                 if client is None or _snapshot_upload_dependency(step, steps, results):
                     code, reason = 75, "supervisor-status-unavailable" if client is None else "snapshot-incomplete"
                 elif bounded is None:
@@ -1506,3 +1506,20 @@ def _snapshot_upload_dependency(step, steps, results):
     ):
         return "snapshot-incomplete"
     return None
+
+
+def _snapshot_work_budget(requested, now, shutdown_timeout, plan):
+    """Bound against the first reservation end after now, including out-of-pause retries."""
+    try:
+        start = plan.nightly_start if isinstance(plan, CalendarPlan) else _configured_calendar_start()
+        if start is None:
+            raise ValueError("Nightly calendar start is unavailable")
+    except ValueError as exc:
+        LOG.warning("Snapshot deferred: configured calendar start is unavailable (%s)", exc)
+        return 0
+    for offset in (-1, 0, 1):
+        day = now + dt.timedelta(days=offset)
+        end = day.replace(hour=start.hour, minute=start.minute, second=0, microsecond=0) + CALENDAR_RESERVATION
+        if now < end:
+            break
+    return int(min(requested, (end - now).total_seconds() - shutdown_timeout - 1))
