@@ -27,7 +27,7 @@ final class BrainBarTabSegmentPressTests: XCTestCase {
         }
     }
 
-    /// A press during a settle anywhere on the tabs holds the pages where they are drawn; the first move then moves
+    /// A press on the moving selection during a settle holds the pages where they are drawn; the first move then moves
     /// them by that move only (no jump to where they were when the press began).
     func testAPressDuringASettleHoldsThePagesAndTheFirstMoveDoesNotJump() {
         let pager = GlassTabPager(count: 3)
@@ -36,15 +36,69 @@ final class BrainBarTabSegmentPressTests: XCTestCase {
         pager.tick(at: 0.05)
         XCTAssertEqual(pager.phase, .settling)
         let held = pager.progress
-        var press = GlassTabSegmentPress.begin(at: 200, geometry: geometry, pager: pager, time: 0.06)
+        let onSelection = geometry.indicatorFrame(progress: held).midX
+        var press = GlassTabSegmentPress.begin(at: onSelection, geometry: geometry, pager: pager, time: 0.06)
         XCTAssertEqual(pager.phase, .tracking, "held")
         XCTAssertEqual(pager.progress, held, accuracy: 1e-9)
         pager.tick(at: 0.2)
         XCTAssertEqual(pager.progress, held, accuracy: 1e-9, "a held pager does not keep settling")
-        press.move(to: 201, geometry: geometry, pager: pager, time: 0.07)
+        press.move(to: onSelection + 1, geometry: geometry, pager: pager, time: 0.07)
         // Between two segment centres the indicator's centre moves (w0 + w1) / 2 points per tab.
         let perTab: Double = held < 1 ? (78.5 + 84.5) / 2 : (84.5 + 52.5) / 2
         XCTAssertEqual(pager.progress, held + 1 / perTab, accuracy: 1e-6, "one point of pointer, one point of indicator")
+    }
+
+    /// w393 (1): a press that takes hold of a settle out of an overscroll keeps the overscroll: one point outward
+    /// continues outward. At 69a36e84 the first move jumped inward (-0.348 → -0.007 tab).
+    func testRegrabWhileSettlingFromOverscrollIsContinuous() {
+        let pager = GlassTabPager(count: 3)
+        pager.isLive = { true }
+        pager.grab(at: 0)
+        pager.drag(to: -1, at: 0.02)
+        pager.release(at: 0.2)
+        pager.tick(at: 0.21)
+        XCTAssertEqual(pager.phase, .settling)
+        let held = pager.progress
+        var press = GlassTabSegmentPress.begin(at: 39, geometry: geometry, pager: pager, time: 0.22)
+        press.move(to: 38, geometry: geometry, pager: pager, time: 0.23)
+        XCTAssertLessThan(pager.progress, held, "a fresh one-point outward drag continues outward")
+        XCTAssertEqual(pager.progress, held, accuracy: 0.02, "and by about one point, not a jump")
+    }
+
+    /// w393 (2): the tabs' widths change mid-press (a badge count arrives): the drag goes on the way it was going. At
+    /// 69a36e84 a one-point rightward move after Backups grew 20 pt jumped back (1.0 → 0.902 tab).
+    func testBadgeRelayoutDoesNotMakeADragMoveBackwards() {
+        var updated = geometry
+        updated.segments[1].size.width += 20
+        updated.segments[2].origin.x += 20
+        updated = GlassTabSegmentGeometry(segments: updated.segments)
+        let pager = GlassTabPager(count: 3, selection: 1)
+        let start = geometry.indicatorFrame(progress: 1).midX
+        var press = GlassTabSegmentPress.begin(at: start, geometry: geometry, pager: pager, time: 0)
+        press.move(to: start + 1, geometry: updated, pager: pager, time: 0.02)
+        XCTAssertGreaterThan(pager.progress, 1, "a one-point rightward drag continues right after a badge grows")
+        press.move(to: start + 2, geometry: updated, pager: pager, time: 0.04)
+        XCTAssertGreaterThan(pager.progress, 1, "and keeps going right")
+    }
+
+    /// w392 (2): a press on a tab that is not selected sends the selection there at once (on the pager's spring, as
+    /// the system's lens jumps to a pressed segment); dragging then moves it from there, under the pointer. At
+    /// 69a36e84 the selection left Overview while the pointer was over Jobs.
+    func testAPressOnAnotherTabSpringsThereThenFollowsThePointer() {
+        let pager = GlassTabPager(count: 3)
+        pager.isLive = { true }
+        let jobs = geometry.segments[2].midX
+        var press = GlassTabSegmentPress.begin(at: jobs, geometry: geometry, pager: pager, time: 0)
+        XCTAssertEqual(pager.selection, 2, "the pressed tab is the target at once")
+        XCTAssertEqual(pager.phase, .settling, "on the spring")
+        var t = 0.0
+        while pager.phase == .settling, t < 2 { t += 1.0 / 120; pager.tick(at: t) }
+        XCTAssertEqual(pager.progress, 2, "the selection is under the pointer")
+        // Drag left half way to Backups' centre: the selection follows from Jobs.
+        let half = (geometry.indicatorFrame(progress: 2).midX - geometry.indicatorFrame(progress: 1).midX) / 2
+        press.move(to: jobs - 1, geometry: geometry, pager: pager, time: t + 0.01)
+        press.move(to: jobs - half, geometry: geometry, pager: pager, time: t + 0.02)
+        XCTAssertEqual(pager.progress, 1.5, accuracy: 0.02, "half the way back to Backups, from Jobs")
     }
 
     /// A click (under `clickSlop`) on a segment selects it, even when the pages moved by that much; a drag lets go
