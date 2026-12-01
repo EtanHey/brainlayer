@@ -65,8 +65,6 @@ KEYS = {
 # Existing hourly recovery runs this step without a hold or any service pause.
 # Other candidates remain scheduled until they have an explicit daytime contract.
 DAYTIME_RECOVERY_STEPS = frozenset({"jsonl-backup"})
-# How long after the calendar's configured start retries stay paused: 03:15 + 2h45m was the old fixed 06:00.
-CALENDAR_RESERVATION = dt.timedelta(hours=2, minutes=45)
 RECOVERY_DEFER_REASONS = {
     "index": "It can run for a long time, so it waits for tonight's scheduled maintenance",
     "backup-snapshot": "It must finish before 06:00, so it waits for tonight's scheduled maintenance",
@@ -1487,3 +1485,8 @@ def _progress_record(directory, **event):
         record(directory, **event)
     except OSError as exc:
         LOG.warning("calendar progress write failed: %s", type(exc).__name__)
+
+
+# How long after the calendar's configured start retries stay paused: 03:15 + 2h45m was the old fixed 06:00 (#1928).
+# Kept at EOF so no line anchored in formal/backup-verdict/coverage.json moves.
+CALENDAR_RESERVATION = dt.timedelta(hours=2, minutes=45)
