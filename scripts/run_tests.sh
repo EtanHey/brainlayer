@@ -709,6 +709,8 @@ map_changed_files_to_pytests() {
   done <<< "$changed_list"
 }
 
+# run_step invokes this function through its command arguments.
+# shellcheck disable=SC2329
 run_pytest() {
   local -a timeout_args=(--timeout=300 --timeout-method=thread)
   if [ "$BRAINLAYER_USE_UV" = "1" ] && command -v uv >/dev/null 2>&1; then
