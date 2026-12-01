@@ -1,0 +1,7 @@
+worst |page - selection| = 0.025 tabs at t=11.450 (page 0.025, selection 0.000)
+selection steps > 0.2 tab in one frame: []
+page halfway crossings: [(2.833, 0.5), (5.4, 1.5), (7.9, 1.5), (10.533, 0.5)]
+Maximum adjacent step 0.113333 tab at 11.217s
+Worst gap 0.025000 tab at 11.567s
+Missing selection positions 0/691
+Ordered halfway crossings: [(2.833, 0.5, 'forward'), (5.4, 1.5, 'forward'), (7.9, 1.5, 'back'), (10.533, 0.5, 'back')]
