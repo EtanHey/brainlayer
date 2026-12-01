@@ -1050,12 +1050,38 @@ final class GlassTabSegmentedControl: NSSegmentedControl {
     }
 
     var onMouse: ((NSEvent) -> Void)?
+    /// Whether AppKit's own hover fill must not draw (a press is held, or the pages are moving): it is a flat second
+    /// selection, in 1.6.17's selection grey, that jumps a whole segment at a time under the pointer while the glass
+    /// slides (w399). At rest hover is the system's, unchanged.
+    var suppressesHover: () -> Bool = { false }
+
+    /// Clears AppKit's hover fill now (a press took the pointer, or the pages started moving under a parked pointer).
+    func clearHover(with event: NSEvent? = nil) {
+        guard let event = event ?? NSEvent.mouseEvent(with: .mouseMoved, location: .zero, modifierFlags: [],
+                                                      timestamp: CACurrentMediaTime(), windowNumber: window?.windowNumber ?? 0,
+                                                      context: nil, eventNumber: 0, clickCount: 0, pressure: 0)
+        else { return }
+        super.mouseExited(with: event)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        if !suppressesHover() { super.mouseEntered(with: event) }
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        if !suppressesHover() { super.mouseMoved(with: event) }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if !suppressesHover() { super.mouseExited(with: event) }
+    }
 
     override func mouseDown(with event: NSEvent) {
         guard let onMouse else {
             super.mouseDown(with: event)
             return
         }
+        clearHover(with: event)
         onMouse(event)
     }
 
@@ -1168,6 +1194,7 @@ final class GlassTabSegmentsView: NSView {
     /// The segments' rects need reading again (a layout or a change of labels or size since they were read).
     private var segmentsStale = true
     private var lastProgress: Double = 0
+    private var hoverCleared = false
     private var inkPending = false
     /// Whether a press is held: the selection swells by `GlassTabSegmentPress.pressedOutset`.
     private(set) var isPressed = false
@@ -1197,17 +1224,22 @@ final class GlassTabSegmentsView: NSView {
         control.setContentHuggingPriority(.required, for: .horizontal)
         control.setContentCompressionResistancePriority(.required, for: .horizontal)
         control.onMouse = { [weak self] event in self?.handle(event) }
+        control.suppressesHover = { [weak self] in
+            guard let self else { return false }
+            return self.press != nil || (self.pager?.phase ?? .resting) != .resting
+        }
         addSubview(control)
     }
 
     @available(*, unavailable, message: "built in code only")
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
-    /// The glass's tint: enough for the selection to read in both appearances, not only as refraction.
+    /// The glass's tint: enough for the selection to read in both appearances, not only as refraction. Light: black 0.14
+    /// (at 0.07 the M1 measured Δ11–15 against the capsule, against Δ30 for the system's own selected segment).
     static let glassTint = NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             ? NSColor.white.withAlphaComponent(0.14)
-            : NSColor.black.withAlphaComponent(0.07)
+            : NSColor.black.withAlphaComponent(0.14)
     }
 
     override var intrinsicContentSize: NSSize { control.intrinsicContentSize }
@@ -1403,12 +1435,22 @@ final class GlassTabSegmentsView: NSView {
         return spans
     }
 
-    /// Moves the selection to `progress`.
+    /// Moves the selection to `progress`. Under Reduce Motion a settle shows its target at once (the pages cross-fade;
+    /// the selection does not slide). The pages leaving rest under a parked pointer clear AppKit's hover fill.
     func place(progress: Double) {
         lastProgress = progress
+        let moving = (pager?.phase ?? .resting) != .resting
+        if moving, !hoverCleared {
+            hoverCleared = true
+            control.clearHover()
+        } else if !moving {
+            hoverCleared = false
+        }
         guard !geometry.segments.isEmpty, let cell = control.segmentCell else { return }
+        var shown = progress
+        if let pager, pager.reduceMotion, pager.phase == .settling { shown = pager.springTarget }
         let outset = isPressed ? GlassTabSegmentPress.pressedOutset : 0
-        let frame = geometry.indicatorFrame(progress: progress).insetBy(dx: -outset, dy: -outset)
+        let frame = geometry.indicatorFrame(progress: shown).insetBy(dx: -outset, dy: -outset)
         indicatorFrame = frame
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -1421,7 +1463,7 @@ final class GlassTabSegmentsView: NSView {
         } else {
             // The system draws its selected segment inside the segment's own frame: the one segment is as wide as the
             // frame less the control's own ends (measured at a known width).
-            let segment = geometry.segmentFrame(progress: progress).insetBy(dx: -outset, dy: 0)
+            let segment = geometry.segmentFrame(progress: shown).insetBy(dx: -outset, dy: 0)
             if systemIndicator.width(forSegment: 0) == 0 { systemIndicator.setWidth(10, forSegment: 0) }
             let ends = systemIndicator.intrinsicContentSize.width - systemIndicator.width(forSegment: 0)
             systemIndicator.setWidth(max(segment.width - ends, 1), forSegment: 0)

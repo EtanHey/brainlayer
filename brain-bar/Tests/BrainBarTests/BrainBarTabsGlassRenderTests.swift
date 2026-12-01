@@ -125,6 +125,56 @@ final class BrainBarTabsGlassRenderTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(tabs.control.layer?.zPosition ?? 0, glass.layer?.zPosition ?? 0)
     }
 
+    /// w399 (1): AppKit's hover fill (a flat second selection in 1.6.17's grey that jumps a segment at a time) is held
+    /// back while a press is held or the pages move, and is the system's again at rest. Offscreen there is no pointer to
+    /// hover with, so this checks the switch the control's hover overrides read; the M1 clip checks the pixels.
+    func testTheSystemHoverIsHeldBackWhilePressedOrMoving() throws {
+        let store = NDStore(fixture: BrainBarDesignFixture.inputs(.calm), page: .overview)
+        store.tabs.isLive = { true }
+        let (window, host) = BrainBarTabsFollowSwipeTests.windowed(NDPageTabs(store: store).fixedSize())
+        defer { window.close() }
+        BrainBarPageTabInkTests.applyUpdates(host)
+        let tabs = try XCTUnwrap(Self.find(GlassTabSegmentsView.self, in: host))
+        let control = tabs.control
+        XCTAssertFalse(control.suppressesHover(), "at rest hover is the system's")
+        let rest = tabs.indicatorFrame
+        let point = control.convert(NSPoint(x: rest.midX, y: rest.midY), to: nil)
+        func event(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: CACurrentMediaTime(),
+                                             windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
+                                             pressure: type == .leftMouseUp ? 0 : 1))
+        }
+        control.mouseDown(with: try event(.leftMouseDown))
+        XCTAssertTrue(control.suppressesHover(), "held back while the press is held")
+        control.mouseMoved(with: try event(.mouseMoved))  // swallowed, not drawn
+        control.mouseUp(with: try event(.leftMouseUp))
+        XCTAssertFalse(control.suppressesHover(), "back at rest after a click on the selected tab")
+        store.tabs.grab(at: 1)
+        store.tabs.drag(to: 0.4, at: 1.02)
+        XCTAssertTrue(control.suppressesHover(), "held back while the pages move")
+        store.tabs.jump(to: 0)
+        XCTAssertFalse(control.suppressesHover())
+    }
+
+    /// w399 (3): under Reduce Motion a click does not slide the selection: it shows the target at once while the pages
+    /// cross-fade. At 18f145ae it slid for about 0.3 s.
+    func testUnderReduceMotionAClickShowsTheTargetAtOnce() throws {
+        let store = NDStore(fixture: BrainBarDesignFixture.inputs(.calm), page: .overview)
+        store.tabs.isLive = { true }
+        let (window, host) = BrainBarTabsFollowSwipeTests.windowed(NDPageTabs(store: store).fixedSize())
+        defer { window.close() }
+        BrainBarPageTabInkTests.applyUpdates(host)
+        let tabs = try XCTUnwrap(Self.find(GlassTabSegmentsView.self, in: host))
+        let atJobs = tabs.geometry.indicatorFrame(progress: 2)
+        store.tabs.reduceMotion = true
+        let now = CACurrentMediaTime()
+        store.tabs.select(2, at: now)
+        store.tabs.tick(at: now + 1.0 / 120)  // the first frame
+        XCTAssertEqual(store.tabs.phase, .settling, "the pages cross-fade on the spring")
+        XCTAssertLessThan(store.tabs.progress, 1, "the pages are near the start of the cross-fade")
+        XCTAssertEqual(tabs.indicatorFrame, atJobs, "the selection is on Jobs from the first frame")
+    }
+
     static func find<T: NSView>(_ type: T.Type, in view: NSView) -> T? {
         if let match = view as? T { return match }
         for sub in view.subviews { if let found = find(type, in: sub) { return found } }
