@@ -168,51 +168,51 @@ import XCTest
         XCTAssertEqual(L.countFont.pointSize, 9)
     }
 
-    /// WCAG relative luminance of a dynamic colour in an appearance.
-    private func luminance(_ color: NSColor, _ appearance: NSAppearance.Name) -> CGFloat {
-        var out: CGFloat = 0
-        NSAppearance(named: appearance)!.performAsCurrentDrawingAppearance {
-            let c = color.usingColorSpace(.sRGB)!
-            func lin(_ v: CGFloat) -> CGFloat { v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
-            out = 0.2126 * lin(c.redComponent) + 0.7152 * lin(c.greenComponent) + 0.0722 * lin(c.blueComponent)
-        }
-        return out
+    /// A dynamic colour resolved to sRGB in an appearance.
+    private func srgb(_ color: NSColor, _ appearance: NSAppearance.Name) throws -> NSColor {
+        let look = try XCTUnwrap(NSAppearance(named: appearance))
+        var out: NSColor?
+        look.performAsCurrentDrawingAppearance { out = color.usingColorSpace(.sRGB) }
+        return try XCTUnwrap(out, "\(color) has no sRGB form in \(appearance.rawValue)")
     }
 
-    private func contrast(_ a: NSColor, _ b: NSColor, _ appearance: NSAppearance.Name) -> CGFloat {
-        let x = luminance(a, appearance), y = luminance(b, appearance)
+    /// WCAG relative luminance of a dynamic colour in an appearance.
+    private func luminance(_ color: NSColor, _ appearance: NSAppearance.Name) throws -> CGFloat {
+        let c = try srgb(color, appearance)
+        func lin(_ v: CGFloat) -> CGFloat { v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
+        return 0.2126 * lin(c.redComponent) + 0.7152 * lin(c.greenComponent) + 0.0722 * lin(c.blueComponent)
+    }
+
+    private func contrast(_ a: NSColor, _ b: NSColor, _ appearance: NSAppearance.Name) throws -> CGFloat {
+        let x = try luminance(a, appearance), y = try luminance(b, appearance)
         return (max(x, y) + 0.05) / (min(x, y) + 0.05)
     }
 
     /// The owner's call (29 Nov): Codex is blue, not OpenAI green. Its hue sits in the blue band in both appearances,
     /// at least 10° from the focus/accent blue, so a running Codex count never reads as a control.
-    func testCodexIsBlue() {
+    func testCodexIsBlue() throws {
         for appearance in [NSAppearance.Name.darkAqua, .aqua] {
-            NSAppearance(named: appearance)!.performAsCurrentDrawingAppearance {
-                let hue = NDColor.harness(.codex).usingColorSpace(.sRGB)!.hueComponent * 360
-                XCTAssertTrue((225...255).contains(hue), "Codex hue \(hue)° in \(appearance.rawValue) is not blue")
-            }
+            let hue = try srgb(NDColor.harness(.codex), appearance).hueComponent * 360
+            XCTAssertTrue((225...255).contains(hue), "Codex hue \(hue)° in \(appearance.rawValue) is not blue")
         }
     }
 
-    func testHarnessColoursHoldTheirContrast() {
+    func testHarnessColoursHoldTheirContrast() throws {
         for appearance in [NSAppearance.Name.darkAqua, .aqua] {
             var seen: Set<String> = []
             for family in AgentFamily.allCases {
                 let color = NDColor.harness(family)
                 // The number's bar, 4.5 : 1, which also covers the icon's 3 : 1.
-                XCTAssertGreaterThanOrEqual(contrast(color, NDColor.card, appearance), 4.5, "\(family) on the card, \(appearance.rawValue)")
+                XCTAssertGreaterThanOrEqual(try contrast(color, NDColor.card, appearance), 4.5, "\(family) on the card, \(appearance.rawValue)")
                 // Distinct from each other and from the fault and notice colours they sit beside.
-                NSAppearance(named: appearance)!.performAsCurrentDrawingAppearance {
-                    let c = color.usingColorSpace(.sRGB)!
-                    seen.insert(String(format: "%.2f %.2f %.2f", c.redComponent, c.greenComponent, c.blueComponent))
-                }
+                let c = try srgb(color, appearance)
+                seen.insert(String(format: "%.2f %.2f %.2f", c.redComponent, c.greenComponent, c.blueComponent))
+                // w395: a grey has no hue (AppKit reports 0°, which is red's), so it cannot be read as a hue.
+                guard c.saturationComponent > 0.08 else { continue }
                 for other in [NDColor.red, NDColor.orange, NDColor.focus] {
-                    NSAppearance(named: appearance)!.performAsCurrentDrawingAppearance {
-                        let a = color.usingColorSpace(.sRGB)!, b = other.usingColorSpace(.sRGB)!
-                        let hueGap = abs(a.hueComponent - b.hueComponent)
-                        XCTAssertGreaterThanOrEqual(min(hueGap, 1 - hueGap), 10.0 / 360, "\(family) is not read as \(other)")
-                    }
+                    let b = try srgb(other, appearance)
+                    let hueGap = abs(c.hueComponent - b.hueComponent)
+                    XCTAssertGreaterThanOrEqual(min(hueGap, 1 - hueGap), 10.0 / 360, "\(family) is not read as \(other)")
                 }
             }
             XCTAssertEqual(seen.count, AgentFamily.allCases.count, "four distinct colours in \(appearance.rawValue)")
