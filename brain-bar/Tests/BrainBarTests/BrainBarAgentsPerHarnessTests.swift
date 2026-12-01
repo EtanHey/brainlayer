@@ -210,6 +210,8 @@ import XCTest
                 for other in [NDColor.red, NDColor.orange, NDColor.focus] {
                     NSAppearance(named: appearance)!.performAsCurrentDrawingAppearance {
                         let a = color.usingColorSpace(.sRGB)!, b = other.usingColorSpace(.sRGB)!
+                        // w395: a grey has no hue (AppKit reports 0°, which is red's), so it cannot be read as a hue.
+                        guard a.saturationComponent > 0.08 else { return }
                         let hueGap = abs(a.hueComponent - b.hueComponent)
                         XCTAssertGreaterThanOrEqual(min(hueGap, 1 - hueGap), 10.0 / 360, "\(family) is not read as \(other)")
                     }
