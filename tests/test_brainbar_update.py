@@ -163,7 +163,13 @@ esac
     )
     command(
         commands / "mv",
-        'if [ "$1" = "$BRAINBAR_UPDATE_APP" ] && app_alive; then echo MOVED_RUNNING >> "$TEST_LOG"; fi\nexec /bin/mv "$@"\n',
+        r"""
+if [ "$1" = "$BRAINBAR_UPDATE_APP" ] && app_alive; then echo MOVED_RUNNING >> "$TEST_LOG"; fi
+if [ "${TEST_RECORD_UPDATE_STATES:-0}" = 1 ] && [ "$1" = "$BRAINBAR_UPDATE_ROOT/update-state.new" ]; then
+  printf 'state %s %s\n' "$(sed -n '2p' "$1")" "$(sed -n '3p' "$1")" >> "$TEST_LOG"
+fi
+exec /bin/mv "$@"
+""",
     )
     command(
         commands / "ps",
@@ -214,17 +220,28 @@ fi
     command(keg / "install.sh", 'echo consolidate >> "$TEST_LOG"; [ "$FAIL_STEP" != consolidate ]\n')
     command(
         commands / "lsregister",
-        r"""[ "$1" = -u ] || exit 1
-printf 'unregister %s %s\n' "$(sed -n '2p' "$BRAINBAR_UPDATE_ROOT/update-state")" "$2" >> "$TEST_LOG"
+        r"""
+case "$1" in
+  -u)
+    printf 'unregister %s %s\n' "$(sed -n '2p' "$BRAINBAR_UPDATE_ROOT/update-state")" "$2" >> "$TEST_LOG"
+    if [ ! -e "$2" ]; then printf 'unregister absent %s\n' "$2" >> "$TEST_LOG"; fi
+    ;;
+  -f)
+    [ "$2" = "$BRAINBAR_UPDATE_APP" ] && [ "$(cat "$2/identity")" = old ] || exit 1
+    printf 'register restored %s\n' "$2" >> "$TEST_LOG"
+    ;;
+  *) exit 1 ;;
+esac
 """,
     )
+    archive_guard = '[ "${TEST_FAIL_ARCHIVE:-0}" != 1 ] || exit 1\n'
     if sys.platform == "darwin":
-        command(commands / "ditto", '[ "$FAIL_STEP" != archive ] || exit 1\nexec /usr/bin/ditto "$@"\n')
+        command(commands / "ditto", archive_guard + 'exec /usr/bin/ditto "$@"\n')
     else:
         command(
             commands / "ditto",
-            """[ "$FAIL_STEP" != archive ] || exit 1
-exec "$TEST_PYTHON" -c '
+            archive_guard
+            + """exec "$TEST_PYTHON" -c '
 import sys, zipfile
 from pathlib import Path
 source, archive = map(Path, sys.argv[1:])
@@ -295,13 +312,30 @@ def test_swap_failure_restores_and_verifies_old_app(install, step):
     assert "failed" in (root / "update-state").read_text()
     assert f"unregister stop {root}/Backups.noindex/.BrainBar.backup-1.0.0-test-operation.pending/bundle\n" in log
     assert f"{root}/Backups.noindex/.BrainBar.failed-test-operation.pending/bundle" in log
+    assert log.index(f"register restored {app}\n") < log.rindex("\nactivate\n") + 1
     assert not list((root / "Backups.noindex").glob("*.app"))
     with zipfile.ZipFile(root / "Backups.noindex/BrainBar.failed-test-operation.zip") as failed:
         assert failed.read("bundle/identity").strip() == b"new"
 
 
-def test_archive_failure_restores_old_app_and_retains_failed_bundle_outside_indexes(install):
-    result, _, root, app = install("archive")
+def test_backup_archive_failure_keeps_healthy_update_and_staged_rollback(install):
+    result, log, root, app = install(TEST_FAIL_ARCHIVE="1")
+    assert result.returncode == 0, result.stderr
+    assert (root / "update-state").read_text().splitlines()[1] == "success"
+    assert (app / "identity").read_text().strip() == "new"
+    assert log.splitlines().count("activate") == 1
+    for label in ("brainbar", "brainbar-daemon"):
+        assert (app.parents[1] / f"loaded-com.brainlayer.{label}").is_file()
+    backup_dir = root / "Backups.noindex"
+    retained = backup_dir / ".BrainBar.backup-1.0.0-test-operation.pending"
+    assert (retained / "bundle/identity").read_text() == "old"
+    assert (root / "last-backup").read_text().strip() == str(retained)
+    assert "retained the staged copy" in result.stderr and str(retained / "bundle") in result.stderr
+    assert not list(backup_dir.glob(".zip-*"))
+
+
+def test_failed_replacement_stays_staged_if_its_archive_fails(install):
+    result, _, root, app = install("activate", TEST_FAIL_ARCHIVE="1")
     assert result.returncode != 0
     assert (app / "identity").read_text() == "old"
     backup_dir = root / "Backups.noindex"
@@ -311,6 +345,16 @@ def test_archive_failure_restores_old_app_and_retains_failed_bundle_outside_inde
     assert "retained the staged copy" in result.stderr
     assert not list(backup_dir.glob("*.app"))
     assert not list(backup_dir.glob(".zip-*"))
+
+
+def test_interrupted_swap_state_names_staged_rollback(install):
+    result, log, root, _ = install(TEST_RECORD_UPDATE_STATES="1")
+    assert result.returncode == 0, result.stderr
+    staged = root / "Backups.noindex/.BrainBar.backup-1.0.0-test-operation.pending/bundle"
+    for phase in ("stop", "cask", "approval", "activate", "health"):
+        assert f"state {phase} Rollback copy: {staged}\n" in log
+    assert log.index(f"state stop Rollback copy: {staged}") < log.index(f"unregister stop {staged}")
+    assert f"Rollback copy: {staged}" in result.stderr
 
 
 def test_success_order(install):
@@ -334,6 +378,7 @@ def test_success_order(install):
         assert backup.read("bundle/identity") == b"old"
     assert not list(backup_dir.glob("*.app"))
     assert not pending.exists()
+    assert f"unregister absent {pending}/bundle\n" in log
 
 
 @pytest.mark.parametrize("on_disk", [True, False], ids=["bundle", "stale-registration"])
@@ -347,7 +392,21 @@ def test_prunes_and_unregisters_legacy_backup(install, on_disk):
     result, log, _, _ = install()
 
     assert result.returncode == 0, result.stderr
-    assert f"{previous}\n" in log
+    assert f"unregister absent {previous}\n" in log
+    assert not previous.exists()
+
+
+def test_prunes_and_unregisters_previous_staged_backup(install):
+    _, _, root, _ = install("busy")
+    previous = root / "Backups.noindex/.BrainBar.backup-0.9.0-previous.pending"
+    bundle = previous / "bundle"
+    bundle.mkdir(parents=True)
+    (root / "last-backup").write_text(str(previous))
+
+    result, log, _, _ = install()
+
+    assert result.returncode == 0, result.stderr
+    assert f"unregister absent {bundle}\n" in log
     assert not previous.exists()
 
 

@@ -1060,14 +1060,6 @@
         "target": "ctypes.CDLL"
       }
     },
-    "2ae9828857363a023392fd04320f00d0c3e495938915137cffc014a2ea348210": {
-      "non_cloud_purpose": "Homebrew release updater: inherited local file-lock custody through supervisor/installer lifetime and the exec handoff to the new keg helper; stops BrainBar locally (launchctl bootout, SIGTERM/SIGKILL by bundle path) before pinned install, local codesign/Gatekeeper checks and recovery; no model transport. Shared auto-activation contention publishes an operation-owned local waiting receipt under shared custody and a serialized writer lock. Stages and unregisters local rollback bundles and failed replacements, retains ZIPs, and unregisters legacy bundles before pruning. No network or model transport added.",
-      "site": {
-        "body_sha256": "80a6abdf416f0e25cf73379dc354973b714ff4189b21fc050ee5f53ebbe92af3",
-        "kind": "non_python_source",
-        "path": "scripts/brainbar-update.sh"
-      }
-    },
     "2b4ea4c5df93a8a92ca3e7e84c93f1ba1dc504de6133ae2ffc9e939b2b666fbd": {
       "non_cloud_purpose": "BrainBar issues its own read-only T3 session (orchestration:read) to count running agents on both Macs. This source sends requests to the local T3 MCP endpoint on numeric loopback and uses T3's existing linked environments for the other Mac. Credential issuance has a 60 s timeout and at least 30 min between attempts.",
       "site": {
@@ -2110,6 +2102,14 @@
         "owner": "<module>",
         "path": "scripts/ci/crash_sweep_gate.py",
         "target": "from importlib.machinery import PathFinder"
+      }
+    },
+    "4bd4d1deb651e46ced41da19d5bf2d9b7664b5bd965fed842d9f4e0b859f863f": {
+      "non_cloud_purpose": "Homebrew release updater: inherited local file-lock custody through supervisor/installer lifetime and the exec handoff to the new keg helper; stops BrainBar locally (launchctl bootout, SIGTERM/SIGKILL by bundle path) before pinned install, local codesign/Gatekeeper checks and recovery; no model transport. Shared auto-activation contention publishes an operation-owned local waiting receipt under shared custody and a serialized writer lock. Stages and unregisters local rollback bundles and failed replacements, retains ZIPs or hidden staged copies, unregisters copies after pruning, and registers the restored resident after rollback. No network or model transport added.",
+      "site": {
+        "body_sha256": "ef84a28a6ebe701109bb47c972959bc086e27f70c88f835fd71b25b39191a7a6",
+        "kind": "non_python_source",
+        "path": "scripts/brainbar-update.sh"
       }
     },
     "4c2d63c91d45ff3e5cff002fc599c7972d353f8df0cf5d6a0305342f752610ab": {

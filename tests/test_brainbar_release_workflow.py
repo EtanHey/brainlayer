@@ -258,9 +258,10 @@ if command in ("ls", "stat"):
     print("21")
     sys.exit(0)
 if command == "lsregister":
-    assert args[0] == "-u" and Path(args[1]).is_dir(), args
+    assert args[0] == "-u", args
+    event = "unregister before deletion" if Path(args[1]).exists() else "unregister"
     with (root / "commands.log").open("a") as log:
-        log.write("unregister\n")
+        log.write(event + "\n")
     sys.exit(0)
 
 packaged = args[-1] != "dist/BrainBar.app"

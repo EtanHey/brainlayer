@@ -14,13 +14,12 @@ app="$verify_dir/BrainBar.app"
 
 cleanup() {
     local rc=$?
-    if [ -e "$app" ]; then
+    if ruby -rfileutils -e 'FileUtils.remove_entry_secure(ARGV[0])' "$verify_dir"; then
         "$lsregister" -u "$app" || echo "Could not unregister $app from LaunchServices (it may already be absent)" >&2
-    fi
-    ruby -rfileutils -e 'FileUtils.remove_entry_secure(ARGV[0])' "$verify_dir" || {
+    else
         echo "Could not remove release verification directory: $verify_dir" >&2
         [ "$rc" -ne 0 ] || rc=1
-    }
+    fi
     exit "$rc"
 }
 trap cleanup EXIT

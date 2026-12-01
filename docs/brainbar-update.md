@@ -134,11 +134,22 @@ belongs to the release mission.
 
 The shared script must remain executable in git, the wheel and the installed
 package. The app resolves and checks it off the main thread before showing Update.
-The last rollback and failed replacement are retained as ZIPs under
-`Backups.noindex`. During a swap, the updater moves the old app to a hidden
-`.pending` directory so it can rename it back if the update fails. It attempts
-LaunchServices unregistration when it stages a copy and before pruning a legacy
-bundle. A failed replacement stays staged if it cannot be archived.
+The updater moves the old app to a hidden `.pending` directory under
+`Backups.noindex` so it can rename it back if the update fails. It attempts
+LaunchServices unregistration when it stages a copy and after deleting one.
+It normally retains the rollback and failed replacement as ZIPs. If archiving
+fails, the copy stays staged and a healthy replacement stays active.
+
+For an interrupted swap, check the `Rollback copy:` path in `update-state` or
+`update.log`. For a completed update that kept its staged backup, append
+`/bundle` to the directory recorded in `last-backup`. If the staged bundle
+exists, stop both BrainBar services and move any resident bundle aside. Set
+`staged_bundle` to that bundle path, then restore and verify activation.
+
+```sh
+mv "$staged_bundle" /Applications/BrainBar.app
+/opt/homebrew/bin/brainlayer brainbar activate --verify --timeout 90
+```
 
 For manual recovery from a retained ZIP, use an empty scratch directory on the
 Applications volume. The archive carries resource forks and extended attributes.

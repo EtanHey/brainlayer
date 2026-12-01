@@ -129,9 +129,14 @@ archive_copy() {
   rm -f "$temp"
   return 1
 }
-remove_bundle_copy() {
-  ruby -rfileutils -e 'FileUtils.remove_entry_secure(ARGV[0]) if File.directory?(ARGV[0]) && !File.symlink?(ARGV[0])' "$1" ||
+prune_bundle_copy() {
+  if ruby -rfileutils -e 'FileUtils.remove_entry_secure(ARGV[0]) if File.directory?(ARGV[0]) && !File.symlink?(ARGV[0])' "$1" &&
+     [ ! -e "$1" ] && [ ! -L "$1" ]; then
+    # Unregister only after the copy is gone so it cannot be registered again.
+    unregister_copy "$2"
+  else
     echo "Could not prune $1" >&2
+  fi
 }
 # Record the new copy before pruning the one explicitly recorded by an earlier attempt.
 retain_copy() {
@@ -143,12 +148,10 @@ retain_copy() {
   case "$name" in
     BrainBar."$kind"-*.app)
       # Also attempt stale registrations whose bundles have already gone.
-      unregister_copy "$previous"
-      remove_bundle_copy "$previous"
+      prune_bundle_copy "$previous" "$previous"
       ;;
     .BrainBar."$kind"-*.pending)
-      unregister_copy "$previous/bundle"
-      remove_bundle_copy "$previous"
+      prune_bundle_copy "$previous" "$previous/bundle"
       ;;
     BrainBar."$kind"-*.zip)
       rm -f "$previous" || echo "Could not prune $previous" >&2
@@ -253,6 +256,8 @@ finish() {
       fi
       mv "$BACKUP" "$APP" || { state recovery-required "$BACKUP"; exit 1; }
       rmdir "${BACKUP%/*}" || echo "Could not prune ${BACKUP%/*}" >&2
+      unregister_copy "$BACKUP"
+      "$LSREGISTER" -f "$APP" || echo "Could not register $APP with LaunchServices" >&2
       restore_or_recover
       if ! "$CLI" brainbar activate --verify --timeout 90; then
         state recovery-required "Run: $CLI brainbar activate --verify --timeout 90"
@@ -263,7 +268,7 @@ finish() {
         archive="$BACKUPS/BrainBar.failed-$OP.zip"
         if archive_copy "$failed" "$archive"; then
           retained="$archive"
-          remove_bundle_copy "${failed%/*}"
+          prune_bundle_copy "${failed%/*}" "$failed"
         else
           retained="${failed%/*}"
           echo "Could not archive $failed; retained the staged copy" >&2
@@ -357,32 +362,41 @@ ARCHIVE="$BACKUPS/BrainBar.backup-$OLD-$OP.zip"
 SAVED="$BACKUPS/LaunchAgents-$OP"
 mkdir -p "$SAVED"
 for label in $LABELS; do cp -p "$AGENTS/$label.plist" "$SAVED/$label.plist"; done
+ROLLBACK_DETAIL="Rollback copy: $STAGED"
 STEP=stop
-state "$STEP"
+state "$STEP" "$ROLLBACK_DETAIL"
 stop_brainbar
 # Never move a running bundle: the move happens only after every BrainBar process has exited.
 stage_copy "$STAGED"
 BACKUP="$STAGED"
+echo "$ROLLBACK_DETAIL" >&2
 unregister_copy "$BACKUP"
 STEP=cask
-state "$STEP"
+state "$STEP" "$ROLLBACK_DETAIL"
 brew reinstall --cask etanhey/layers/brainbar </dev/null
 [ -d "$APP" ]
 restore_agents
 STEP=approval
-state "$STEP"
+state "$STEP" "$ROLLBACK_DETAIL"
 approve
 # One activation, after Homebrew has returned and both plists are in place.
 STEP=activate
-state "$STEP"
+state "$STEP" "$ROLLBACK_DETAIL"
 "$CLI" brainbar activate --verify --timeout 90
 STEP=health
-state "$STEP"
+state "$STEP" "$ROLLBACK_DETAIL"
 [ "$("$PLIST" -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")" = "$V" ]
-archive_copy "$BACKUP" "$ARCHIVE" || { STEP=archive; echo "Could not archive $BACKUP" >&2; exit 1; }
-# activate --verify above performs the real MCP handshake, not a socket-presence test.
-state success
+# Activation and version checks passed. Retention failures must leave the new app running.
 BACKUP=""
-retain_copy "$ROOT/last-backup" backup "$ARCHIVE" || echo "Could not record $ARCHIVE" >&2
-remove_bundle_copy "${STAGED%/*}"
+STOPPED=0
+RETAINED="$ARCHIVE"
+if ! archive_copy "$STAGED" "$ARCHIVE"; then
+  RETAINED="${STAGED%/*}"
+  echo "Could not archive $STAGED; retained the staged copy" >&2
+fi
+state success
+retain_copy "$ROOT/last-backup" backup "$RETAINED" || echo "Could not record $RETAINED" >&2
+if [ "$RETAINED" = "$ARCHIVE" ]; then
+  prune_bundle_copy "${STAGED%/*}" "$STAGED"
+fi
 rm -f "$SAVED"/*.plist && rmdir "$SAVED" || echo "Could not prune $SAVED" >&2
