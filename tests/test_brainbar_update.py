@@ -98,6 +98,10 @@ def install(tmp_path):
     root = tmp_path / "state"
     keg = tmp_path / "Cellar/brainlayer/2.0.0/lib/brainlayer/launchd"
     keg.mkdir(parents=True)
+    old_keg = tmp_path / "Cellar/brainlayer/1.0.0"
+    old_keg.mkdir()
+    (tmp_path / "opt").mkdir()
+    (tmp_path / "opt/brainlayer").symlink_to(old_keg)
     log = tmp_path / "commands"
 
     agents = tmp_path / "LaunchAgents"
@@ -114,7 +118,10 @@ def install(tmp_path):
         commands / "brew",
         """
 echo "brew $*" >> "$TEST_LOG"
-[ "$*" != "upgrade --formula etanhey/layers/brainlayer" ] || echo "formula-ppid $PPID" >> "$TEST_LOG"
+if [ "$*" = "upgrade --formula etanhey/layers/brainlayer" ]; then
+  echo "formula-ppid $PPID" >> "$TEST_LOG"
+  if app_alive; then echo ALIVE_AT_FORMULA >> "$TEST_LOG"; fi
+fi
 if [ "$1" = info ]; then
   if [ "$3" = --formula ]; then echo '{"formulae":[{"versions":{"stable":"2.0.0"}}]}'
   elif [ "$FAIL_STEP" = mismatch ]; then echo '{"casks":[{"version":"1.9.9"}]}'
@@ -137,7 +144,15 @@ elif [ "$2" = --cask ]; then
   if [ "$FAIL_STEP" != no-plists ] && [ "$FAIL_STEP" != restore-copy ]; then
     for label in brainbar brainbar-daemon; do echo cask > "$BRAINBAR_UPDATE_AGENTS/com.brainlayer.$label.plist"; done
   fi
-else [ "$FAIL_STEP" != formula ]; fi
+elif [ "$FAIL_STEP" = formula-missing-plists ]; then
+  rm -f "${BRAINBAR_UPDATE_AGENTS:?}"/com.brainlayer.brainbar*.plist
+  exit 1
+elif [ "$FAIL_STEP" = formula-moved ]; then
+  /bin/ln -sfn "$TEST_PREFIX/Cellar/brainlayer/2.0.0" "$TEST_PREFIX/opt/brainlayer"
+  exit 1
+else
+  case "$FAIL_STEP" in formula|formula-bad-signatures) exit 1 ;; esac
+fi
 """,
     )
     command(
@@ -204,6 +219,12 @@ if [ "$1" = -p ]; then
 elif [ "$1" = -w ]; then exit 0
 else echo com.apple.quarantine; fi
 """,
+    )
+    old_launchd = old_keg / "lib/brainlayer/launchd"
+    old_launchd.mkdir(parents=True)
+    command(
+        old_launchd / "release-verify-signatures.sh",
+        'echo old-signatures >> "$TEST_LOG"; [ "$FAIL_STEP" != formula-bad-signatures ]\n',
     )
     command(
         keg / "release-verify-signatures.sh",
@@ -303,18 +324,30 @@ fi
     return run
 
 
-@pytest.mark.parametrize("step", ["formula", "signatures", "consolidate"])
+@pytest.mark.parametrize("step", ["formula", "formula-missing-plists"])
+def test_unchanged_verified_keg_reactivates_after_brew_failure(install, step):
+    result, log, root, app = install(step)
+    assert result.returncode != 0
+    assert log.index("upgrade --formula") < log.index("old-signatures") < log.index("activate")
+    assert (root / "update-state").read_text().splitlines()[1] == "failed"
+    assert (app / "identity").read_text() == "old"
+
+
+@pytest.mark.parametrize("step", ["signatures", "consolidate", "formula-moved", "formula-bad-signatures"])
 def test_failure_before_cask_preserves_old_app(install, step):
     result, log, root, app = install(step)
     assert result.returncode != 0, result.stderr
     assert "--cask etanhey/layers/brainbar\n" not in log.replace("--json=v2 --cask", "metadata")
     assert "activate" not in log
+    assert (root / "update-state").read_text().splitlines()[1] == "recovery-required"
     assert (app / "identity").read_text() == "old"
     assert not (root / "update.lock").exists()
 
 
 @pytest.mark.parametrize("step", ["cask", "activate", "health"])
 def test_swap_failure_restores_and_verifies_old_app(install, step):
+    import fcntl
+
     result, log, root, app = install(step)
     assert result.returncode != 0
     assert (app / "identity").read_text() == "old"
@@ -326,6 +359,9 @@ def test_swap_failure_restores_and_verifies_old_app(install, step):
     assert not list((root / "Backups.noindex").glob("*.app"))
     with zipfile.ZipFile(root / "Backups.noindex/BrainBar.failed-test-operation.zip") as failed:
         assert failed.read("bundle/identity").strip() == b"new"
+    assert not (root / "update.lock").exists()
+    with (root / "update-custody.lock").open("r+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def test_backup_archive_failure_keeps_healthy_update_and_staged_rollback(install):
@@ -371,7 +407,8 @@ def test_success_order(install):
     result, log, root, app = install()
     assert result.returncode == 0, result.stderr
     assert (
-        log.index("upgrade --formula")
+        log.index("launchctl bootout")
+        < log.index("upgrade --formula")
         < log.index("signatures")
         < log.index("consolidate")
         < log.index("reinstall --cask")
@@ -839,6 +876,7 @@ def test_running_app_that_ignores_quit_is_stopped_before_bundle_moves(install, t
     try:
         _wait_for_command(proc, str(app_path / "Contents/MacOS/BrainBar"))
         result, log, root, _ = install()
+        assert "ALIVE_AT_FORMULA" not in log, "BrainBar was still running at the formula swap"
         assert "MOVED_RUNNING" not in log, "the running bundle was moved"
         assert "ALIVE_AT_CASK" not in log, "BrainBar was still running when Homebrew reinstalled the cask"
         assert proc.poll() is not None, "the old BrainBar process survived the update"
@@ -997,3 +1035,88 @@ def test_handoff_refuses_without_live_custody(install, tmp_path):
     )
     assert result.returncode == 75
     assert "waiting" in (root / "update-state").read_text()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the updater runs only on macOS")
+def test_formula_waits_for_reparented_brainbar_child(install, tmp_path):
+    """A child in a separate process group can outlive the stopped launcher."""
+    _, _, _, app = install("busy", BRAINBAR_UPDATE_STOP_TIMEOUT="1")
+    (tmp_path / "busy").unlink(missing_ok=True)
+    executable = str(app / "Contents/MacOS/BrainBar")
+    Path(executable).unlink()
+    Path(executable).symlink_to(os.path.realpath(sys.executable))
+    child_pid_path = tmp_path / "worker-pid"
+    launcher = (
+        "import os, pathlib, subprocess, sys, time;"
+        "child = subprocess.Popen([os.path.realpath(sys.executable), '-c', 'import time; time.sleep(60)'],"
+        " start_new_session=True);"
+        "pathlib.Path(sys.argv[1]).write_text(str(child.pid));"
+        "time.sleep(60)"
+    )
+    proc = subprocess.Popen([executable, "-c", launcher, str(child_pid_path)], start_new_session=True)
+    child_pid = None
+    try:
+        deadline = time.monotonic() + 5
+        while child_pid is None:
+            if child_pid_path.exists() and (value := child_pid_path.read_text()):
+                child_pid = int(value)
+                break
+            assert proc.poll() is None and time.monotonic() < deadline
+            time.sleep(0.02)
+        _wait_for_command(proc, executable)
+        result, log, root, _ = install()
+        assert "upgrade --formula" not in log, "Homebrew started while BrainBar's child still ran"
+        assert result.returncode != 0
+        assert "BrainBar child is still running" in (root / "update-state").read_text()
+        assert (app / "identity").read_text() == "old"
+        os.kill(child_pid, 0)
+    finally:
+        if child_pid is not None:
+            _kill(child_pid)
+        if proc.poll() is None:
+            _reap(proc)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="updater contacts the macOS launchd supervisor")
+@pytest.mark.parametrize("acknowledged", [False, True], ids=["protected-work", "drained"])
+def test_supervisor_drain_must_be_acknowledged_before_formula(install, tmp_path, acknowledged):
+    import json
+    import socket
+    import tempfile
+    import threading
+
+    (tmp_path / "loaded-com.brainlayer.daemon").touch()
+    with tempfile.TemporaryDirectory(prefix="bb-drain-") as directory:
+        path = str(Path(directory) / "s.sock")
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(path)
+            os.chmod(path, 0o600)
+            server.listen(1)
+            server.settimeout(8)
+            seen = []
+
+            def answer_drain():
+                with server.accept()[0] as connection:
+                    request = json.loads(connection.makefile("rb").readline())
+                    seen.append(request)
+                    if acknowledged:
+                        with (tmp_path / "commands").open("a") as log:
+                            log.write("drain-ack\n")
+                        connection.sendall(b'{"components":{}}\n')
+                    else:
+                        connection.sendall(b'{"error":"interval work still running"}\n')
+
+            worker = threading.Thread(target=answer_drain)
+            worker.start()
+            try:
+                result, log, root, _ = install(BRAINLAYER_SUPERVISOR_SOCKET=path)
+            finally:
+                worker.join(10)
+            assert seen and seen[0]["action"] == "drain-for-update" and seen[0]["owner"].isdigit()
+            if acknowledged:
+                assert result.returncode == 0, result.stderr
+                assert log.index("drain-ack") < log.index("launchctl bootout") < log.index("upgrade --formula")
+            else:
+                assert result.returncode != 0 and "interval work still running" in result.stderr
+                assert "upgrade --formula" not in log and "launchctl bootout" not in log
+                assert (root / "update-state").read_text().splitlines()[1] == "failed"

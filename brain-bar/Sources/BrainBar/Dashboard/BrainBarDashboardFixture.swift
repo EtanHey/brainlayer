@@ -463,8 +463,8 @@ enum BrainBarDashboardFixture {
             daemon: daemon,
             agentActivity: agentActivity,
             state: PipelineState.derive(daemon: daemon, stats: fixtureStats),
-            heartbeat: .empty,
             lastDataFetchedAt: lastDataFetchedAt,
+            heartbeat: .empty,
             lastFetchError: lastFetchError,
             snapshotFreshnessState: freshness
         )
@@ -480,8 +480,8 @@ enum BrainBarDashboardFixture {
             daemon: daemon,
             agentActivity: agentActivity,
             state: PipelineState.derive(daemon: daemon, stats: stats),
-            heartbeat: .empty,
             lastDataFetchedAt: fetchedAt,
+            heartbeat: .empty,
             snapshotFreshnessState: .live(ageSeconds: 0)
         )
     }

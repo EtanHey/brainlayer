@@ -24,8 +24,13 @@ def main():
     mutations = [
         (
             "second-preflight",
-            source.replace("  pin\n  preflight\n  STEP=formula", "  pin\n  STEP=formula"),
+            source.replace("  pin\n  preflight\n  OLD_KEG_ID", "  pin\n  OLD_KEG_ID"),
             "test_second_preflight_catches_work_started_during_update",
+        ),
+        (
+            "no-unchanged-keg-recovery",
+            source.replace(" && ! verify_unchanged_keg; then", "; then"),
+            "test_unchanged_verified_keg_reactivates_after_brew_failure",
         ),
         (
             "late-signature",
@@ -50,8 +55,13 @@ def main():
         ),
         (
             "no-stop",
-            source.replace('state "$STEP"\nstop_brainbar\n', 'state "$STEP"\n'),
+            source.replace("  quiesce_keg_launchers\n", ""),
             "test_running_app_that_ignores_quit_is_stopped_before_bundle_moves",
+        ),
+        (
+            "no-child-drain",
+            source.replace('  [ -n "$children" ] || return 0\n', "  return 0\n"),
+            "test_formula_waits_for_reparented_brainbar_child",
         ),
         (
             "rollback-no-stop",
@@ -107,6 +117,7 @@ def main():
             env=dict(os.environ, BRAINBAR_UPDATE_SCRIPT=str(script)),
             capture_output=True,
             text=True,
+            check=False,
         )
         output = result.stdout + result.stderr
         (directory / "red.log").write_text(output)
