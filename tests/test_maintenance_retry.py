@@ -87,7 +87,11 @@ def retry(tmp_path, monkeypatch):
         return 0
 
     monkeypatch.setattr(calendar, "_execute_step", execute)
-    plan = calendar.calendar_steps(sys.executable, "/unused", tmp_path, dt.date(2026, 10, 29))
+    # Pinned so these cases do not depend on the shipped schedule (the template moved to 14:00 in #1928).
+    plan = replace(
+        calendar.calendar_steps(sys.executable, "/unused", tmp_path, dt.date(2026, 10, 29)),
+        nightly_start=dt.time(3, 15),
+    )
     result = {}
 
     def run(hour=12, status=False, minute=0):
@@ -141,6 +145,14 @@ def test_quiet_window_is_reserved_even_when_nightly_not_started(retry, hour):
     assert retry.result["status"] == "refused"
     assert "nightly maintenance" in retry.result["reason"]
     assert not retry.executed
+
+
+@pytest.mark.parametrize(("hour", "status"), [(13, "refused"), (17, "accepted")])
+def test_retry_window_follows_a_daytime_calendar_start(retry, hour, status):
+    # A 14:00 calendar reserves the time just before it and its run after it, not a fixed 06:00 end (#1928).
+    retry.plan = replace(retry.plan, nightly_start=dt.time(14, 0))
+    assert retry.run(hour) == 0
+    assert retry.result["status"] == status
 
 
 def test_operator_disable_and_status_are_nonexecuting(retry):

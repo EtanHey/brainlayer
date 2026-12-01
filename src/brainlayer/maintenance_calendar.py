@@ -65,6 +65,8 @@ KEYS = {
 # Existing hourly recovery runs this step without a hold or any service pause.
 # Other candidates remain scheduled until they have an explicit daytime contract.
 DAYTIME_RECOVERY_STEPS = frozenset({"jsonl-backup"})
+# How long after the calendar's configured start retries stay paused: 03:15 + 2h45m was the old fixed 06:00.
+CALENDAR_RESERVATION = dt.timedelta(hours=2, minutes=45)
 RECOVERY_DEFER_REASONS = {
     "index": "It can run for a long time, so it waits for tonight's scheduled maintenance",
     "backup-snapshot": "It must finish before 06:00, so it waits for tonight's scheduled maintenance",
@@ -243,7 +245,7 @@ def _retry_window(plan, steps, now, guard_timeout, shutdown_timeout):
         day = now + dt.timedelta(days=offset)
         nightly = day.replace(hour=start.hour, minute=start.minute, second=0, microsecond=0)
         pause_start = nightly - dt.timedelta(seconds=duration)
-        pause_end = nightly.replace(hour=6, minute=0)
+        pause_end = nightly + CALENDAR_RESERVATION
         if now < pause_end:
             break
     blocked = pause_start <= now < pause_end
