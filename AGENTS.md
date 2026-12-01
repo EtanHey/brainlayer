@@ -118,6 +118,7 @@ Call `expand_palette` or set `BRAINLAYER_MCP_PROFILE=full` for the rest.
 - Review = Codex↔Claude pair + CodeRabbit (+ at most one bot); never write the Codex bot's at-mention token.
 - Request a lead-routed Claude pair review through the active collab lane.
 - Do not route mandatory reviews to Bugbot or Greptile.
+- UI work (BrainBar, `site/`): invoke BOTH design skills, `frontend-design:frontend-design` and `emil-design-eng`, before UI work begins, say so in your first message after the UI task arrives, and give the PR a `## Design skills` section saying where each shaped a choice. golems `scripts/ci/ui-skills-check.mjs`, run by `merge-preflight`, refuses a UI PR without it.
 
 ## Known Issues
 - Historical enrichment writer contention is retired; keep SQLite write/lock safety.
