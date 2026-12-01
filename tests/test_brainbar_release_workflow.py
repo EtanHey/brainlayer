@@ -364,6 +364,7 @@ def _run_fake_release(tmp_path: Path, fail_stage: str = "") -> tuple[int, list[s
             capture_output=True,
             text=True,
             timeout=30,
+            check=False,
         )
         output += result.stdout + result.stderr
         returncode = result.returncode

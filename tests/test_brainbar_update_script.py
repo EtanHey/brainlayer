@@ -199,6 +199,7 @@ printf '%s\\n' "${TEST_SPOTLIGHT_PATHS-/Applications/BrainBar.app}"
             text=True,
             env=self.env(**extra_env),
             timeout=30,
+            check=False,
         )
 
     @property
@@ -771,6 +772,7 @@ def test_update_brainbar_help_renders_recovery_templates_and_stops_on_missing_pr
         text=True,
         timeout=10,
         env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"},
+        check=False,
     )
     assert result.returncode == 0, result.stderr
     recovery = result.stdout.split("recovery-no-sudo:", 1)[1]
@@ -860,6 +862,7 @@ esac
             "BRAINLAYER_DEDUPE_BRAINBAR_SEARCH_ROOTS": str(tmp_path),
         },
         timeout=30,
+        check=False,
     )
 
     assert result.returncode == 0, result.stderr
@@ -898,6 +901,7 @@ def test_dedupe_brainbar_rejects_wrong_canonical_bundle_id(tmp_path: Path) -> No
             "BRAINLAYER_DEDUPE_BRAINBAR_SEARCH_ROOTS": str(tmp_path),
         },
         timeout=30,
+        check=False,
     )
 
     assert result.returncode == 1
