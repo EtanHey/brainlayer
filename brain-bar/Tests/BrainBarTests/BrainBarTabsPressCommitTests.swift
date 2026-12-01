@@ -1,0 +1,151 @@
+import AppKit
+import XCTest
+@testable import BrainBar
+
+@MainActor
+/// w398's round-2 probes on #1924 (Codex functional re-check), adopted as tests. Probe 5 is adapted to the provisional
+/// press (w398 finding 2): a press no longer commits on mouse-down, so it checks the target, no jump, and the commit on
+/// the click instead of `selection` right after the press.
+final class BrainBarTabsPressCommitTests: XCTestCase {
+    private let geometry = GlassTabSegmentGeometry(segments: [
+        CGRect(x: 0, y: 0, width: 78.5, height: 36),
+        CGRect(x: 78.5, y: 0, width: 84.5, height: 36),
+        CGRect(x: 163, y: 0, width: 52.5, height: 36)
+    ])
+
+    func testFastDragFromJobsDoesNotRubberBandAtOverview() {
+        let pager = GlassTabPager(count: 3)
+        pager.isLive = { true }
+        let jobs = geometry.segments[2].midX
+        var press = GlassTabSegmentPress.begin(at: jobs, geometry: geometry, pager: pager, time: 0)
+        pager.tick(at: 0.008)
+        let before = pager.progress
+        press.move(to: jobs - 12, geometry: geometry, pager: pager, time: 0.010)
+        let after = pager.progress
+        print("[w398] fast Jobs-to-Backups drag progress \(before) -> \(after)")
+        XCTAssertGreaterThan(after, 0, "A left drag starting on Jobs should not hit Overview's left rubber band")
+    }
+
+    func testMouseDownDoesNotCommitThePickerOrAppBeforeMouseUp() {
+        let pager = GlassTabPager(count: 3)
+        pager.isLive = { true }
+        var committed: [Int] = []
+        pager.onSelect = { committed.append($0) }
+        let tabs = ["Overview", "Backups", "Jobs"].map { GlassTab(title: $0, spokenLabel: $0) }
+        let picker = GlassTabSegments(pager: pager, tabs: tabs, accessibilityLabel: "Pages")
+        _ = GlassTabSegmentPress.begin(at: geometry.segments[2].midX, geometry: geometry, pager: pager, time: 0)
+        XCTAssertEqual(picker.accessibilitySelection.wrappedValue, 0, "The picker retains the committed selection while the mouse is down")
+        for step in 1...120 { pager.tick(at: Double(step) / 120) }
+        XCTAssertEqual(committed, [], "The app must not commit an unconfirmed click")
+    }
+
+    func testClosingTheWindowClearsItsPressSwell() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("glass toolbar") }
+        let store = NDStore(fixture: BrainBarDesignFixture.inputs(.calm), page: .overview)
+        let (window, toolbar) = TabInk.makeWindow(store: store, appearance: .darkAqua, content: false)
+        defer { withExtendedLifetime(toolbar) {} }
+        let frame = try XCTUnwrap(window.contentView?.superview)
+        frame.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        frame.layoutSubtreeIfNeeded()
+        let tabs = try XCTUnwrap(BrainBarTabsGlassRenderTests.find(GlassTabSegmentsView.self, in: frame))
+        let rest = tabs.indicatorFrame
+        let point = tabs.control.convert(NSPoint(x: rest.midX, y: rest.midY), to: nil)
+        let down = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [],
+                                                    timestamp: CACurrentMediaTime(), windowNumber: window.windowNumber,
+                                                    context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        tabs.control.mouseDown(with: down)
+        XCTAssertTrue(tabs.isPressed)
+        XCTAssertEqual(tabs.indicatorFrame.width - rest.width, 3, accuracy: 0.001)
+        window.close()
+        XCTAssertFalse(tabs.isPressed, "Closing cancels the press without mouse-up")
+        XCTAssertEqual(tabs.indicatorFrame, rest)
+    }
+
+    func testBackToBackLayoutMeasuresTheLatestBadgeGeometry() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("glass toolbar") }
+        let store = NDStore(fixture: BrainBarDesignFixture.inputs(.calm), page: .overview)
+        let (window, toolbar) = TabInk.makeWindow(store: store, appearance: .darkAqua, content: false)
+        defer { window.close(); withExtendedLifetime(toolbar) {} }
+        let frame = try XCTUnwrap(window.contentView?.superview)
+        frame.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        frame.layoutSubtreeIfNeeded()
+        let tabs = try XCTUnwrap(BrainBarTabsGlassRenderTests.find(GlassTabSegmentsView.self, in: frame))
+        XCTAssertTrue(tabs.drawsGlass)
+        func layout(_ number: String) {
+            tabs.configure(labels: ["Overview", "Backups " + number, "Jobs"], accessibilityLabel: "Pages",
+                           controlSize: tabs.control.controlSize)
+            tabs.setFrameSize(tabs.intrinsicContentSize)
+            tabs.layout()
+        }
+        layout("9999")
+        let first = tabs.geometry.segments
+        layout("999999999")
+        let second = tabs.geometry.segments
+        XCTAssertNotEqual(first, second, "the second layout supersedes the first pending measurement")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        let current = tabs.geometry
+        let currentInk = try XCTUnwrap(tabs.labelInk(segments: current.segments))
+        let expected = current.restFrames(labelInk: currentInk, in: GlassTabSegmentsView.bezel(of: tabs.control))
+        print("[w398] badge expected \(expected), got \(current.rests)")
+        XCTAssertEqual(current.rests, expected)
+    }
+
+    func testRetargetAnExistingSettleThenReleaseWithUnderThreePointsOfTravel() {
+        let pager = GlassTabPager(count: 3)
+        pager.isLive = { true }
+        pager.select(2, at: 0)
+        pager.tick(at: 0.008)
+        let progressBeforePress = pager.progress
+        let backups = geometry.segments[1].midX
+        var press = GlassTabSegmentPress.begin(at: backups, geometry: geometry, pager: pager, time: 0.009)
+        XCTAssertEqual(pager.selection, 2, "the press itself commits nothing")
+        XCTAssertEqual(pager.springTarget, 1, "the spring heads for the pressed tab")
+        XCTAssertEqual(pager.progress, progressBeforePress, accuracy: 1e-9)
+        pager.tick(at: 0.010)
+        let beforeMove = pager.progress
+        press.move(to: backups + 2.5, geometry: geometry, pager: pager, time: 0.011)
+        XCTAssertEqual(pager.progress, beforeMove, accuracy: 1e-9, "no jump: the spring keeps heading for the pointer")
+        press.end(at: CGPoint(x: backups + 2.5, y: 18), bounds: CGRect(x: 0, y: 0, width: 215.5, height: 36),
+                  geometry: geometry, pager: pager, time: 0.4)
+        XCTAssertEqual(pager.selection, 1, "the small move still selects the clicked tab")
+    }
+
+    /// w398 (2): a press on another tab let go off the bar with no drag leaves no committed page: the spring goes back.
+    func testAPressLetGoOffTheBarCommitsNothing() {
+        let pager = GlassTabPager(count: 3)
+        pager.isLive = { true }
+        var committed: [Int] = []
+        pager.onSelect = { committed.append($0) }
+        let press = GlassTabSegmentPress.begin(at: geometry.segments[2].midX, geometry: geometry, pager: pager, time: 0)
+        for step in 1...30 { pager.tick(at: Double(step) / 120) }
+        XCTAssertGreaterThan(pager.progress, 0, "the spring was heading for Jobs")
+        press.end(at: CGPoint(x: geometry.segments[2].midX, y: 120), bounds: CGRect(x: 0, y: 0, width: 215.5, height: 36),
+                  geometry: geometry, pager: pager, time: 0.3)
+        for step in 37...240 { pager.tick(at: Double(step) / 120) }
+        XCTAssertEqual(pager.selection, 0)
+        XCTAssertEqual(pager.progress, 0, "back on Overview")
+        XCTAssertEqual(pager.phase, .resting)
+        XCTAssertEqual(committed, [], "nothing was handed to the app")
+    }
+
+    func testChangingAppearanceKeepsTheSameWindowCentred() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("glass toolbar") }
+        let store = NDStore(fixture: BrainBarDesignFixture.inputs(.calm), page: .overview)
+        let (window, toolbar) = TabInk.makeWindow(store: store, appearance: .darkAqua, content: false)
+        defer { window.close(); withExtendedLifetime(toolbar) {} }
+        let frame = try XCTUnwrap(window.contentView?.superview)
+        for appearance in [NSAppearance.Name.darkAqua, .aqua, .darkAqua] {
+            window.appearance = NSAppearance(named: appearance)
+            frame.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+            frame.layoutSubtreeIfNeeded()
+            let tabs = try XCTUnwrap(BrainBarTabsGlassRenderTests.find(GlassTabSegmentsView.self, in: frame))
+            let geometry = tabs.geometry
+            let ink = try XCTUnwrap(tabs.labelInk(segments: geometry.segments))
+            let expected = geometry.restFrames(labelInk: ink, in: GlassTabSegmentsView.bezel(of: tabs.control))
+            XCTAssertEqual(geometry.rests, expected, "same-window switch to \(appearance.rawValue)")
+        }
+    }
+}

@@ -122,6 +122,11 @@ struct GlassTabSpring: Equatable {
     /// The position the fingers hold, before the rubber band: while tracking, where a drag continues from (past an end
     /// it is further out than `progress`); otherwise `progress`.
     var trackingPosition: Double { phase == .tracking ? raw : progress }
+    /// A target the spring heads for that is not a selection (a press on a tab, before its click or release commits
+    /// it): `selection`, the picker and `onSelect` stay where they are. nil: the spring heads for `selection`.
+    private(set) var provisionalTarget: Double?
+    /// Where the spring is heading.
+    var springTarget: Double { provisionalTarget ?? Double(selection) }
     var needsFrames: Bool { phase == .settling }
 
     /// How far past halfway the fingers must come back before the shown tab returns towards where the swipe started:
@@ -141,6 +146,7 @@ struct GlassTabSpring: Equatable {
     /// A gesture takes hold: from the presented position, interrupting any settle.
     func grab(at time: Double) {
         if phase == .resting { motionOrigin = selection }
+        provisionalTarget = nil
         raw = unrubber(progress)
         origin = selection
         samples = [(time, raw)]
@@ -199,11 +205,38 @@ struct GlassTabSpring: Equatable {
     /// Land on `index` at once.
     func jump(to index: Int) {
         let index = min(max(index, 0), lastIndex)
+        provisionalTarget = nil
         if selection != index { selection = index }
         progress = Double(index)
         velocity = 0
         samples = []
         setPhase(.resting)
+    }
+
+    /// A press on tab `index` (or, while it is dragged before the spring has caught up, at `position` in tabs): the spring
+    /// heads there, and nothing is selected until the click or release commits it (`select`, `release`) or the press is
+    /// let go elsewhere (`cancelPreview`). No rubber band: the target stays on the bar.
+    func preview(position: Double, at time: Double) {
+        let target = min(max(position, 0), Double(lastIndex))
+        if phase == .resting { motionOrigin = selection }
+        if phase == .tracking { velocity = 0 }
+        samples = []
+        provisionalTarget = target
+        if !isLive() {
+            progress = target
+            velocity = 0
+            setPhase(.resting)
+            return
+        }
+        if phase != .settling { lastTick = time }
+        setPhase(.settling)
+    }
+
+    /// The press that set a provisional target let go without committing: the spring heads back to the selection.
+    func cancelPreview(at time: Double) {
+        guard provisionalTarget != nil else { return }
+        provisionalTarget = nil
+        settle(to: selection, velocity: velocity, at: time)
     }
 
     /// Renders only: draw the pager at `position` without changing the selection.
@@ -221,12 +254,13 @@ struct GlassTabSpring: Equatable {
         // A clock that is behind the input (or a frame after a long stall) never runs the spring backwards or leaps.
         let dt = min(max(time - lastTick, 0), 0.1)
         lastTick = max(lastTick, time)
-        let target = Double(selection)
+        let target = springTarget
         let next = spring.advance(offset: progress - target, velocity: velocity, by: dt)
         if abs(next.offset) < Self.restDistance, abs(next.velocity) < Self.restSpeed {
             progress = target
             velocity = 0
-            setPhase(.resting)
+            // A provisional target is held, not rested on: resting is where a selection is handed to the app.
+            if provisionalTarget == nil { setPhase(.resting) }
         } else {
             progress = target + next.offset
             velocity = next.velocity
@@ -246,6 +280,7 @@ struct GlassTabSpring: Equatable {
 
     private func settle(to index: Int, velocity v: Double, at time: Double) {
         if phase == .resting { motionOrigin = selection }
+        provisionalTarget = nil
         samples = []
         velocity = reduceMotion ? 0 : min(max(v, -Self.maximumSpeed), Self.maximumSpeed)
         // At the first and last tab there is nothing past the target to show: carried-in velocity toward it is capped
@@ -868,21 +903,26 @@ struct GlassTabSegmentGeometry: Equatable {
 
 /// What a pointer press on the system's tabs does to the pager (drawing aside), so tests drive it without a window.
 /// - Press on the selection: it is held where it is drawn (a settle under it stops there), and moving drags it.
-/// - Press on another tab: the selection springs to that tab at once (as the system's lens jumps to a pressed
-///   segment), and moving then drags it from wherever the spring has brought it.
-/// - The drag follows the pointer 1:1 from the pager's own raw position (an overscroll is kept), from the first point
-///   the pointer moves; when the segments change size mid-press the anchor moves to where the pager is now, so the drag
-///   never reverses. Under `clickSlop` of travel the release is a click on the segment under it.
+/// - Press on another tab: the spring heads for that tab (as the system's lens goes to a pressed segment), but nothing
+///   is selected yet. Moving retargets the spring to the pointer's place, so the selection approaches the pointer
+///   continuously; once it has caught up (`catchUp`) the drag holds the pager 1:1.
+/// - The drag follows the pointer 1:1 from the pager's own raw position (an overscroll is kept); when the segments change
+///   size mid-press the anchor moves to where the pager is now, so the drag never reverses.
+/// - Release: under `clickSlop` of travel on the bar, a click on the segment under it (selected now); after a drag, the
+///   swipe's release rule; a press on another tab let go elsewhere without a drag goes back to the selection.
 struct GlassTabSegmentPress: Equatable {
     static let clickSlop: CGFloat = 3
     static let pressedLabelAlpha: CGFloat = 0.6
     /// How far the pressed selection swells, each side (pt): the glass answers the press, on the pager's spring.
     static let pressedOutset: CGFloat = 1.5
+    /// How close (in tabs) the spring must be to the pointer's place before the drag holds the pager 1:1.
+    static let catchUp = 0.02
 
     /// The segment under the press.
     var segment: Int?
-    /// The pager's raw position and the pointer's x where the drag is measured from (nil until the first move when
-    /// the press sprang to another tab), and the layout they were taken in.
+    /// A press on another tab: the tab the spring was sent to, until the drag catches up and holds the pager.
+    var chasedTab: Int?
+    /// The pager's raw position and the pointer's x where the drag is measured from, and the layout they were taken in.
     var anchorPosition: Double?
     var anchorX: CGFloat
     var anchorGeometry: GlassTabSegmentGeometry
@@ -897,10 +937,11 @@ struct GlassTabSegmentPress: Equatable {
         let segment = geometry.segment(at: x)
         let indicator = geometry.indicatorFrame(progress: pager.progress)
         let onSelection = x >= indicator.minX - geometry.inset && x <= indicator.maxX + geometry.inset
-        var press = GlassTabSegmentPress(segment: segment, anchorPosition: nil, anchorX: x, anchorGeometry: geometry,
-                                         lastX: x, startX: x)
+        var press = GlassTabSegmentPress(segment: segment, chasedTab: nil, anchorPosition: nil, anchorX: x,
+                                         anchorGeometry: geometry, lastX: x, startX: x)
         if !onSelection, let segment {
-            pager.select(segment, at: time)
+            press.chasedTab = segment
+            pager.preview(position: Double(segment), at: time)
         } else {
             if pager.phase == .settling { pager.grab(at: time) }
             press.anchorPosition = pager.trackingPosition
@@ -908,12 +949,32 @@ struct GlassTabSegmentPress: Equatable {
         return press
     }
 
+    /// Where the pointer puts the selection while a press on another tab is still being caught up with.
+    func chasedPosition(at x: CGFloat, geometry: GlassTabSegmentGeometry) -> Double? {
+        guard let chasedTab else { return nil }
+        return geometry.progress(forCentre: geometry.centre(forProgress: Double(chasedTab)) + (x - startX))
+    }
+
     @MainActor mutating func move(to x: CGFloat, geometry: GlassTabSegmentGeometry, pager: GlassTabPager, time: Double) {
         travelled = max(travelled, abs(x - startX))
         defer { lastX = x }
+        if let target = chasedPosition(at: x, geometry: geometry) {
+            guard abs(pager.progress - target) <= Self.catchUp else {
+                pager.preview(position: target, at: time)
+                return
+            }
+            // Caught up: the drag holds the pager, the selection under the pointer.
+            pager.grab(at: time)
+            pager.drag(to: target, at: time)
+            chasedTab = nil
+            anchorPosition = target
+            anchorX = x
+            anchorGeometry = geometry
+            return
+        }
         if anchorPosition == nil || geometry != anchorGeometry || pager.phase != .tracking {
-            // Take hold where the pager is now (a spring under way, or a layout that changed under the press), from
-            // the pointer's last point: the next point moves it by exactly the pointer's movement.
+            // Take hold where the pager is now (a layout that changed under the press, or a settle), from the pointer's
+            // last point: the next point moves it by exactly the pointer's movement.
             guard x != lastX || anchorPosition != nil else { return }
             if pager.phase != .tracking { pager.grab(at: time) }
             anchorPosition = pager.trackingPosition
@@ -930,6 +991,22 @@ struct GlassTabSegmentPress: Equatable {
         let onBar = point.y >= bounds.minY - 8 && point.y <= bounds.maxY + 8
         if travelled < Self.clickSlop, onBar, let index = geometry.segment(at: point.x) {
             pager.select(index, at: time)
+        } else if let target = chasedPosition(at: point.x, geometry: geometry) {
+            if travelled >= Self.clickSlop {
+                pager.select(Int(target.rounded()), at: time)
+            } else {
+                pager.cancelPreview(at: time)
+            }
+        } else if pager.phase == .tracking {
+            pager.release(at: time, oneStep: false)
+        }
+    }
+
+    /// The press ended without a mouse-up (the window closed, the view left it): nothing is selected that the press had
+    /// not committed; a held drag settles like a release.
+    @MainActor func cancel(pager: GlassTabPager, time: Double) {
+        if chasedTab != nil {
+            pager.cancelPreview(at: time)
         } else if pager.phase == .tracking {
             pager.release(at: time, oneStep: false)
         }
@@ -1165,10 +1242,34 @@ final class GlassTabSegmentsView: NSView {
         }
     }
 
+    private var closeObserver: NSObjectProtocol?
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow !== window { cancelPress() }
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         segmentsStale = true
         needsLayout = true
+        if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
+        closeObserver = nil
+        guard let window else { return }
+        // A window closed mid-press sends no mouse-up: the press ends here (the dashboard's window is kept and reopened).
+        closeObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window,
+                                                               queue: nil) { [weak self] _ in
+            MainActor.assumeIsolated { self?.cancelPress() }
+        }
+    }
+
+    /// Ends a press that got no mouse-up: the swell and the dim go, and the pager is left as `GlassTabSegmentPress.cancel`
+    /// says.
+    func cancelPress() {
+        guard let press else { return }
+        self.press = nil
+        if let pager { press.cancel(pager: pager, time: now()) }
+        setPressed(nil)
     }
 
     override func layout() {

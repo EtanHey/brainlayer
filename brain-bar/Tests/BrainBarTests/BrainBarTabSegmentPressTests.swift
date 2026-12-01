@@ -82,14 +82,15 @@ final class BrainBarTabSegmentPressTests: XCTestCase {
     }
 
     /// w392 (2): a press on a tab that is not selected sends the selection there at once (on the pager's spring, as
-    /// the system's lens jumps to a pressed segment); dragging then moves it from there, under the pointer. At
+    /// the system's lens goes to a pressed segment, provisionally); dragging then moves it from there, under the pointer. At
     /// 69a36e84 the selection left Overview while the pointer was over Jobs.
     func testAPressOnAnotherTabSpringsThereThenFollowsThePointer() {
         let pager = GlassTabPager(count: 3)
         pager.isLive = { true }
         let jobs = geometry.segments[2].midX
         var press = GlassTabSegmentPress.begin(at: jobs, geometry: geometry, pager: pager, time: 0)
-        XCTAssertEqual(pager.selection, 2, "the pressed tab is the target at once")
+        XCTAssertEqual(pager.springTarget, 2, "the pressed tab is the spring's target at once")
+        XCTAssertEqual(pager.selection, 0, "and nothing is selected until the click or release")
         XCTAssertEqual(pager.phase, .settling, "on the spring")
         var t = 0.0
         while pager.phase == .settling, t < 2 { t += 1.0 / 120; pager.tick(at: t) }
