@@ -69,6 +69,9 @@ struct GlassTabSpring: Equatable {
     /// The selected tab: the settle's target, and what VoiceOver and the app read.
     @Published private(set) var selection: Int
     private(set) var phase: Phase = .resting
+    /// Reports only crossings between rest and motion, including a grab before any progress changes.
+    private let motion = CurrentValueSubject<Bool, Never>(false)
+    var motionChanges: AnyPublisher<Bool, Never> { motion.eraseToAnyPublisher() }
     /// Tabs per second.
     private(set) var velocity: Double = 0
 
@@ -331,6 +334,7 @@ struct GlassTabSpring: Equatable {
         let rests = next == .resting && phase != .resting
         let moves = next != .resting && phase == .resting
         phase = next
+        if moves || rests { motion.send(moves) }
         updateShownSelection()
         if needsFrames != before { onNeedsFrames?(needsFrames) }
         if moves { onMove?() }
@@ -1056,27 +1060,12 @@ final class GlassTabSegmentedControl: NSSegmentedControl {
     }
 
     var onMouse: ((NSEvent) -> Void)?
-    /// Whether AppKit's own hover fill must not draw (a press is held, or the pages are moving): it is a flat second
-    /// selection, in 1.6.17's selection grey, that jumps a whole segment at a time under the pointer while the glass
-    /// slides (w399). At rest hover is the system's, unchanged. AppKit runs that hover from per-segment tracking areas
-    /// whose owner is the control's cell, so the cell is where it is held back (`GlassTabSegmentedCell.mouseEntered`).
-    var suppressesHover: () -> Bool = { false } {
-        didSet { segmentCell?.suppressesHover = { [weak self] in self?.suppressesHover() ?? false } }
-    }
-
-    /// Clears AppKit's hover fill now (a press took the pointer, or the pages started moving under a parked pointer):
-    /// each segment's hover area is told the pointer left it, as AppKit would on a real exit.
-    func clearHover() {
-        guard let cell = segmentCell else { return }
-        for area in trackingAreas where (area.owner as AnyObject?) === cell {
-            let location = convert(NSPoint(x: area.rect.midX, y: area.rect.midY), to: nil)
-            guard let exit = NSEvent.enterExitEvent(with: .mouseExited, location: location, modifierFlags: [],
-                                                    timestamp: CACurrentMediaTime(), windowNumber: window?.windowNumber ?? 0,
-                                                    context: nil, eventNumber: 0,
-                                                    trackingNumber: unsafeBitCast(area, to: Int.self), userData: nil)
-            else { continue }
-            GlassTabSegmentedCell.callSystemCell("mouseExited:", on: cell, with: exit)
-        }
+    func setHoverSuppressed(_ suppressed: Bool) {
+        guard let cell = segmentCell, cell.suppressesHover != suppressed,
+              GlassTabSegmentedCell.rolloverGateInstalled
+        else { return }
+        cell.suppressesHover = suppressed
+        updateTrackingAreas()
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -1084,7 +1073,6 @@ final class GlassTabSegmentedControl: NSSegmentedControl {
             super.mouseDown(with: event)
             return
         }
-        clearHover()
         onMouse(event)
     }
 
@@ -1116,23 +1104,28 @@ class GlassTabSegmentedCell: NSSegmentedCell {
     var segmentRects: [CGRect] = []
     /// Whether the selection is the system's glass (inside the toolbar's capsule) rather than its own selected segment.
     var glass = false
-    /// While true, AppKit's hover fill does not start (its per-segment tracking areas are owned by this cell).
-    var suppressesHover: () -> Bool = { false }
+    var suppressesHover = false
 
-    /// AppKit's segment hover: the cell owns each segment's tracking area and answers `mouseEntered:` (not declared to
-    /// Swift), so it is taken by selector and handed on to `NSSegmentedCell`'s own unless held back.
-    @objc(mouseEntered:) func segmentHoverEntered(_ event: NSEvent) {
-        guard !suppressesHover() else { return }
-        Self.callSystemCell("mouseEntered:", on: self, with: event)
-    }
-
-    /// Sends `selector` to `NSSegmentedCell`'s own implementation (the system's hover handling).
-    static func callSystemCell(_ selector: String, on cell: NSSegmentedCell, with event: NSEvent) {
-        let sel = NSSelectorFromString(selector)
-        guard let method = class_getInstanceMethod(NSSegmentedCell.self, sel) else { return }
-        typealias Handler = @convention(c) (AnyObject, Selector, NSEvent) -> Void
-        unsafeBitCast(method_getImplementation(method), to: Handler.self)(cell, sel, event)
-    }
+    /// AppKit rechecks the pointer and sets rollover when it rebuilds tracking after a toolbar geometry change.
+    /// Gate that rebuild on our cell subclass. If the system hook is unavailable, AppKit keeps its normal hover.
+    fileprivate static let rolloverGateInstalled: Bool = {
+        let selector = NSSelectorFromString("_needsRolloverTrackingWithPerSegmentTracking:")
+        guard let method = class_getInstanceMethod(NSSegmentedCell.self, selector),
+              let encoding = method_getTypeEncoding(method),
+              String(cString: encoding) == "B24@0:8^B16"
+        else { return false }
+        typealias NeedsTracking = @convention(c) (AnyObject, Selector, UnsafeMutableRawPointer?) -> Bool
+        let original = unsafeBitCast(method_getImplementation(method), to: NeedsTracking.self)
+        let needsTracking: @convention(block) (GlassTabSegmentedCell, UnsafeMutableRawPointer?) -> Bool = { cell, perSegment in
+            guard cell.suppressesHover else { return original(cell, selector, perSegment) }
+            perSegment?.storeBytes(of: false, as: Bool.self)
+            return false
+        }
+        let implementation = imp_implementationWithBlock(needsTracking)
+        if class_addMethod(GlassTabSegmentedCell.self, selector, implementation, encoding) { return true }
+        imp_removeBlock(implementation)
+        return false
+    }()
 
     override func drawInterior(withFrame frame: NSRect, in controlView: NSView) {
         guard let pressed = pressedSegment.flatMap({ segmentRects.indices.contains($0) ? segmentRects[$0] : nil }),
@@ -1206,6 +1199,7 @@ final class GlassTabSegmentsView: NSView {
     private weak var pager: GlassTabPager?
     private var now: () -> Double = CACurrentMediaTime
     private var watch: AnyCancellable?
+    private var watchMotion: AnyCancellable?
     private var press: GlassTabSegmentPress?
     /// The layout the selection is drawn from.
     private(set) var geometry = GlassTabSegmentGeometry(segments: [])
@@ -1214,7 +1208,6 @@ final class GlassTabSegmentsView: NSView {
     /// The segments' rects need reading again (a layout or a change of labels or size since they were read).
     private var segmentsStale = true
     private var lastProgress: Double = 0
-    private var hoverCleared = false
     private var inkPending = false
     /// Whether a press is held: the selection swells by `GlassTabSegmentPress.pressedOutset`.
     private(set) var isPressed = false
@@ -1244,10 +1237,6 @@ final class GlassTabSegmentsView: NSView {
         control.setContentHuggingPriority(.required, for: .horizontal)
         control.setContentCompressionResistancePriority(.required, for: .horizontal)
         control.onMouse = { [weak self] event in self?.handle(event) }
-        control.suppressesHover = { [weak self] in
-            guard let self else { return false }
-            return self.press != nil || (self.pager?.phase ?? .resting) != .resting
-        }
         addSubview(control)
     }
 
@@ -1304,6 +1293,12 @@ final class GlassTabSegmentsView: NSView {
         // `$progress` delivers each new value as it is set (before the property stores it), so it is used, not read back.
         watch = pager.$progress.sink { [weak self] value in
             MainActor.assumeIsolated { self?.place(progress: value) }
+        }
+        watchMotion = pager.motionChanges.sink { [weak self] moving in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.control.setHoverSuppressed(self.isPressed || moving)
+            }
         }
     }
 
@@ -1456,16 +1451,9 @@ final class GlassTabSegmentsView: NSView {
     }
 
     /// Moves the selection to `progress`. Under Reduce Motion a settle shows its target at once (the pages cross-fade;
-    /// the selection does not slide). The pages leaving rest under a parked pointer clear AppKit's hover fill.
+    /// the selection does not slide).
     func place(progress: Double) {
         lastProgress = progress
-        let moving = (pager?.phase ?? .resting) != .resting
-        if moving, !hoverCleared {
-            hoverCleared = true
-            control.clearHover()
-        } else if !moving {
-            hoverCleared = false
-        }
         guard !geometry.segments.isEmpty, let cell = control.segmentCell else { return }
         var shown = progress
         if let pager, pager.reduceMotion, pager.phase == .settling { shown = pager.springTarget }
@@ -1520,6 +1508,7 @@ final class GlassTabSegmentsView: NSView {
     /// release. The swell rides the pager's own frames; at rest it is applied at once.
     private func setPressed(_ segment: Int?) {
         isPressed = segment != nil
+        control.setHoverSuppressed(isPressed || (pager?.phase ?? .resting) != .resting)
         if control.segmentCell?.pressedSegment != segment {
             control.segmentCell?.pressedSegment = segment
             control.needsDisplay = true

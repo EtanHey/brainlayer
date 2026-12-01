@@ -125,37 +125,6 @@ final class BrainBarTabsGlassRenderTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(tabs.control.layer?.zPosition ?? 0, glass.layer?.zPosition ?? 0)
     }
 
-    /// w399 (1): AppKit's hover fill (a flat second selection in 1.6.17's grey that jumps a segment at a time) is held
-    /// back while a press is held or the pages move, and is the system's again at rest. Offscreen there is no pointer to
-    /// hover with, so this checks the switch the control's hover overrides read; the M1 clip checks the pixels.
-    func testTheSystemHoverIsHeldBackWhilePressedOrMoving() throws {
-        let store = NDStore(fixture: BrainBarDesignFixture.inputs(.calm), page: .overview)
-        store.tabs.isLive = { true }
-        let (window, host) = BrainBarTabsFollowSwipeTests.windowed(NDPageTabs(store: store).fixedSize())
-        defer { window.close() }
-        BrainBarPageTabInkTests.applyUpdates(host)
-        let tabs = try XCTUnwrap(Self.find(GlassTabSegmentsView.self, in: host))
-        let control = tabs.control
-        XCTAssertFalse(control.suppressesHover(), "at rest hover is the system's")
-        let rest = tabs.indicatorFrame
-        let point = control.convert(NSPoint(x: rest.midX, y: rest.midY), to: nil)
-        func event(_ type: NSEvent.EventType) throws -> NSEvent {
-            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: CACurrentMediaTime(),
-                                             windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
-                                             pressure: type == .leftMouseUp ? 0 : 1))
-        }
-        control.mouseDown(with: try event(.leftMouseDown))
-        XCTAssertTrue(control.suppressesHover(), "held back while the press is held")
-        control.mouseMoved(with: try event(.mouseMoved))  // swallowed, not drawn
-        control.mouseUp(with: try event(.leftMouseUp))
-        XCTAssertFalse(control.suppressesHover(), "back at rest after a click on the selected tab")
-        store.tabs.grab(at: 1)
-        store.tabs.drag(to: 0.4, at: 1.02)
-        XCTAssertTrue(control.suppressesHover(), "held back while the pages move")
-        store.tabs.jump(to: 0)
-        XCTAssertFalse(control.suppressesHover())
-    }
-
     /// w399 (3): under Reduce Motion a click does not slide the selection: it shows the target at once while the pages
     /// cross-fade. At 18f145ae it slid for about 0.3 s.
     func testUnderReduceMotionAClickShowsTheTargetAtOnce() throws {
@@ -175,19 +144,16 @@ final class BrainBarTabsGlassRenderTests: XCTestCase {
         XCTAssertEqual(tabs.indicatorFrame, atJobs, "the selection is on Jobs from the first frame")
     }
 
-    /// The M1 round-3 clips (w403): AppKit's hover pill still drew outside the glass during every press-drag (up to 21
-    /// levels off the track), because AppKit runs that hover from per-segment tracking areas owned by the CELL, which
-    /// the control's own mouse-entered overrides never see. Driven here the way AppKit drives it: the enter and exit
-    /// events go to each segment area's owner, and the window's drawing of the tabs is compared.
+    /// An existing rollover clears on press and the window's drawing returns to its unhovered state.
+    /// The M1 recording covers the onscreen provider with a live pointer.
     func testTheSystemHoverDrawsNothingWhilePressed() throws {
         guard #available(macOS 26.0, *) else { throw XCTSkip("the toolbar's glass look exists on macOS 26 and later") }
         let (_, window, toolbar, frame, tabs) = try self.toolbar(.darkAqua)
         defer { window.close(); withExtendedLifetime(toolbar) {} }
         let control = tabs.control
-        let areas = control.trackingAreas.filter { $0.userInfo?["item"] != nil }.sorted { $0.rect.minX < $1.rect.minX }
-        XCTAssertEqual(areas.count, 3, "one hover area per segment")
         func hover(_ type: NSEvent.EventType, _ index: Int) throws {
-            let area = areas[index]
+            let areas = control.trackingAreas.filter { $0.userInfo?["item"] != nil }.sorted { $0.rect.minX < $1.rect.minX }
+            let area = try XCTUnwrap(areas.indices.contains(index) ? areas[index] : nil)
             let location = control.convert(NSPoint(x: area.rect.midX, y: area.rect.midY), to: nil)
             let event = try XCTUnwrap(NSEvent.enterExitEvent(with: type, location: location, modifierFlags: [],
                                                              timestamp: CACurrentMediaTime(), windowNumber: window.windowNumber,
@@ -222,10 +188,6 @@ final class BrainBarTabsGlassRenderTests: XCTestCase {
         control.mouseDown(with: try mouse(.leftMouseDown))
         RunLoop.main.run(until: Date().addingTimeInterval(0.4))
         let pressed = try shot()
-        try hover(.mouseEntered, 2)
-        let pressedHover = try shot()
-        print("[w391-r4] hover while pressed: pixels changed=\(changed(pressed, pressedHover))")
-        XCTAssertLessThan(changed(pressed, pressedHover), 50, "no hover starts while the press is held")
         control.mouseUp(with: try mouse(.leftMouseUp))
         for index in 0..<3 { try hover(.mouseExited, index) }
         control.mouseDown(with: try mouse(.leftMouseDown))
@@ -234,6 +196,52 @@ final class BrainBarTabsGlassRenderTests: XCTestCase {
         print("[w391-r4] hover shown at the press: pixels left=\(changed(pressedClean, pressed))")
         XCTAssertLessThan(changed(pressedClean, pressed), 50, "the hover showing when the press began was cleared")
         control.mouseUp(with: try mouse(.leftMouseUp))
+    }
+
+    /// AppKit rebuilds the cell's tracking areas as the toolbar geometry changes during a drag.
+    func testTrackingAreaRebuildCannotRearmHoverWhilePressedOrMoving() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("requires the glass toolbar") }
+        let (store, window, toolbar, _, tabs) = try toolbar(.darkAqua)
+        defer { window.close(); withExtendedLifetime(toolbar) {} }
+        let control = tabs.control
+        store.tabs.isLive = { true }
+        func areaCount() -> Int {
+            control.trackingAreas.filter { $0.userInfo?["item"] != nil }.count
+        }
+        control.updateTrackingAreas()
+        XCTAssertEqual(areaCount(), 3, "the native per-segment tracking areas exist at rest")
+
+        let rest = tabs.indicatorFrame
+        let point = control.convert(NSPoint(x: rest.midX, y: rest.midY), to: nil)
+        func event(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                                            timestamp: CACurrentMediaTime(), windowNumber: window.windowNumber,
+                                            context: nil, eventNumber: 0, clickCount: 1,
+                                            pressure: type == .leftMouseUp ? 0 : 1))
+        }
+        func rebuild() {
+            let before = control.frame
+            control.setFrameSize(NSSize(width: before.width + 1, height: before.height))
+            control.frame = before
+            control.updateTrackingAreas()
+        }
+
+        control.mouseDown(with: try event(.leftMouseDown))
+        rebuild()
+        XCTAssertEqual(areaCount(), 0, "rebuilding during the hold cannot restore segment hover")
+        control.mouseUp(with: try event(.leftMouseUp))
+        XCTAssertEqual(areaCount(), 3, "the tracking areas come back on release at rest")
+
+        store.tabs.grab(at: 1)
+        XCTAssertEqual(areaCount(), 0, "a swipe disables hover before its first progress update")
+        store.tabs.drag(to: 0.4, at: 1.02)
+        rebuild()
+        XCTAssertEqual(areaCount(), 0, "rebuilding during a swipe cannot restore segment hover")
+        store.tabs.release(at: 1.03)
+        rebuild()
+        XCTAssertEqual(areaCount(), 0, "hover stays disabled through the settle")
+        store.tabs.jump(to: 0)
+        XCTAssertEqual(areaCount(), 3, "the tracking areas come back when the pager rests")
     }
 
     static func find<T: NSView>(_ type: T.Type, in view: NSView) -> T? {
