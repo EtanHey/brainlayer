@@ -705,7 +705,8 @@ private struct PillCutout: View {
 ///   bar outside a toolbar) the system's own selected segment (a one-segment control) at the moving frame.
 /// - Labels: on glass, AppKit draws the control itself (its own label layers, in their own places; it does not call
 ///   the cell there, and draws no separators with no selection). Off glass, `GlassTabDrawingCell` draws it where AppKit
-///   lays that cell out as its own, leaving the separators off the moving selection; otherwise `GlassTabSegmentedCell`.
+///   lays that cell out as its own (so a press dims its label); otherwise `GlassTabSegmentedCell`. Off glass the
+///   system's separators still cross the moving selection (no cell code can remove them; w391 round 2).
 ///   One ink whatever the selection, so nothing changes at the halfway point.
 /// - Press: the selection swells by `GlassTabSegmentPress.pressedOutset` while a press is held (drawn by the glass on
 ///   glass); off glass the pressed tab's label also dims.
@@ -989,9 +990,10 @@ final class GlassTabSegmentedControl: NSSegmentedControl {
     }
 }
 
-/// The tabs' cell: where AppKit draws through it, the separators between segments are left out (they would cross the
-/// moving selection) and the pressed segment's label dims. It overrides only `drawInterior`, which keeps the control's
-/// own metrics in every look. macOS 26's own drawing of the control (the toolbar's glass look) does not call it.
+/// The tabs' cell: where AppKit draws through it, the pressed segment's label dims. It overrides only `drawInterior`,
+/// which keeps the control's own metrics in every look. macOS 26's own drawing of the control (the toolbar's glass
+/// look) does not call it. The separators are the system's: no cell code removes them (off glass AppKit draws them
+/// outside anything a cell can redraw; measured, w391 round 2).
 class GlassTabSegmentedCell: NSSegmentedCell {
     /// The pressed segment: its label dims until release.
     var pressedSegment: Int?
@@ -1001,34 +1003,25 @@ class GlassTabSegmentedCell: NSSegmentedCell {
     var glass = false
 
     override func drawInterior(withFrame frame: NSRect, in controlView: NSView) {
-        let pressed = pressedSegment.flatMap { segmentRects.indices.contains($0) ? segmentRects[$0] : nil }
-        drawLabels(frame, in: controlView, excluding: pressed)
-        if let pressed, let context = NSGraphicsContext.current?.cgContext {
-            context.saveGState()
-            context.setAlpha(GlassTabSegmentPress.pressedLabelAlpha)
-            context.clip(to: pressed)
-            drawLabels(frame, in: controlView, excluding: nil)
-            context.restoreGState()
-        }
-    }
-
-    private func drawLabels(_ frame: NSRect, in controlView: NSView, excluding hole: CGRect?) {
-        NSGraphicsContext.saveGraphicsState()
-        let clip = NSBezierPath(rect: frame)
-        for (a, b) in zip(segmentRects, segmentRects.dropFirst()) {
-            let x = (a.maxX + b.minX) / 2
-            clip.append(NSBezierPath(rect: CGRect(x: x - 1.5, y: frame.minY, width: 3, height: frame.height)))
-        }
-        if let hole { clip.append(NSBezierPath(rect: hole)) }
-        clip.windingRule = .evenOdd
-        clip.addClip()
+        guard let pressed = pressedSegment.flatMap({ segmentRects.indices.contains($0) ? segmentRects[$0] : nil }),
+              let context = NSGraphicsContext.current?.cgContext
+        else { return super.drawInterior(withFrame: frame, in: controlView) }
+        context.saveGState()
+        context.addRect(frame)
+        context.addRect(pressed)
+        context.clip(using: .evenOdd)
         super.drawInterior(withFrame: frame, in: controlView)
-        NSGraphicsContext.restoreGraphicsState()
+        context.restoreGState()
+        context.saveGState()
+        context.setAlpha(GlassTabSegmentPress.pressedLabelAlpha)
+        context.clip(to: pressed)
+        super.drawInterior(withFrame: frame, in: controlView)
+        context.restoreGState()
     }
 }
 
-/// The cell that draws the whole control itself (macOS 26 otherwise draws it without its cell), so the separator gap
-/// and the press dim draw. Used off glass only: on glass AppKit's own drawing places the labels 1 to 1.5 pt from where
+/// The cell that draws the whole control itself (macOS 26 otherwise draws it without its cell), so the press dim
+/// draws. Used off glass only: on glass AppKit's own drawing places the labels 1 to 1.5 pt from where
 /// this cell does (measured), and the gap test measures AppKit's. Used only where AppKit lays it out exactly as its own
 /// cell: before macOS 26 a cell that overrides `draw(withFrame:in:)` gets legacy metrics (219 × 40 pt and no alignment
 /// insets, against 183 × 30 pt with 5 pt).
@@ -1053,7 +1046,7 @@ final class GlassTabDrawingCell: GlassTabSegmentedCell {
             && system.alignmentRectInsets.left == drawing.alignmentRectInsets.left
     }()
 
-    /// Overriding it is what makes macOS 26 draw the control through its cell (and so through `drawInterior`).
+    /// Overriding it is what makes macOS 26 draw the control through the cell, and so through `drawInterior`.
     override func draw(withFrame cellFrame: NSRect, in controlView: NSView) {
         super.draw(withFrame: cellFrame, in: controlView)
     }

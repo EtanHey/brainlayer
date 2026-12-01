@@ -108,48 +108,6 @@ final class BrainBarTabsGlassRenderTests: XCTestCase {
         }
     }
 
-    /// w392 (3): off glass (outside a toolbar, and every look but the toolbar's glass) the system's separators never
-    /// cross the selection: at p 0.5 the column between Overview and Backups, inside the selection, is the selection's
-    /// own colour. At 69a36e84 a separator crossed it (133 against a fill of 88, dark).
-    func testOffGlassNoSeparatorCrossesTheSelection() throws {
-        for appearance in [NSAppearance.Name.darkAqua, .aqua] {
-            let store = NDStore(fixture: BrainBarDesignFixture.inputs(.calm), page: .overview)
-            let host = NSHostingView(rootView: NDPageTabs(store: store).fixedSize().padding(12))
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 70), styleMask: [.titled],
-                                  backing: .buffered, defer: false)
-            window.isReleasedWhenClosed = false
-            window.appearance = NSAppearance(named: appearance)
-            window.contentView = host
-            defer { window.close() }
-            host.layoutSubtreeIfNeeded()
-            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
-            host.layoutSubtreeIfNeeded()
-            let tabs = try XCTUnwrap(Self.find(GlassTabSegmentsView.self, in: host))
-            XCTAssertFalse(tabs.drawsGlass)
-            store.tabs.present(0.5)
-            host.layoutSubtreeIfNeeded()
-            let segments = tabs.geometry.segments
-            let boundary = (segments[0].maxX + segments[1].minX) / 2
-            let rect = tabs.control.convert(tabs.control.bounds, to: host).integral
-            let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: rect))
-            host.cacheDisplay(in: rect, to: rep)
-            let scale = CGFloat(rep.pixelsWide) / rect.width
-            let x = Int(boundary * scale)
-            // Rows away from the labels: 2 pt inside the selection's top and bottom (bitmap rows run top-down).
-            let selection = tabs.indicatorFrame
-            func row(_ y: CGFloat) -> Int { Int(((tabs.control.isFlipped ? y : rect.height - y)) * scale) }
-            let rows = [row(selection.maxY - 2), row(selection.minY + 2)]
-            var worst: CGFloat = 0
-            for y in rows where y >= 0 && y < rep.pixelsHigh {
-                let line = Self.luminance(rep, x, y)
-                let beside = (Self.luminance(rep, x - Int(4 * scale), y) + Self.luminance(rep, x + Int(4 * scale), y)) / 2
-                worst = max(worst, abs(line - beside))
-            }
-            print("[w391-r2] \(appearance.rawValue) off glass p0.5: boundary x=\(boundary) worst separator contrast=\(worst * 255)")
-            XCTAssertLessThan(worst, 12.0 / 255, "\(appearance.rawValue): a separator crosses the selection")
-        }
-    }
-
     /// w392 (8): the glass is drawn behind the labels. AppKit's glass-era labels are plus-lighter layers inside the
     /// control, so their ink takes in whatever is behind them; the order is what this code owns. Offscreen drawing of
     /// `NSGlassEffectView` dims that ink under it (dark 250 → 220 with the cell drawing, 126 → 84 with AppKit's), the
