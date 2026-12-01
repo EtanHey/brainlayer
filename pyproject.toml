@@ -99,6 +99,7 @@ Issues = "https://github.com/EtanHey/brainlayer/issues"
 
 [project.scripts]
 brainlayer = "brainlayer.cli:app"
+brainlayer-scrub = "brainlayer.scrub_cli:main"
 brainlayer-mcp-stdio-bridge = "brainlayer.mcp_stdio_bridge:main"
 
 [build-system]
