@@ -24,18 +24,18 @@ def selection_centre(f):
     r = f[sel_y, cap0 + 6 : cap1 - 6]
     base = np.median(r)
     on = r > base + 6
-    best, start = (0, 0), None
+    longest, start = (0, 0), None
     for i, lit in enumerate(on):
         if lit and start is None:
             start = i
         if (not lit or i == len(on) - 1) and start is not None:
             end = i if not lit else i + 1
-            if end - start > best[1] - best[0]:
-                best = (start, end)
+            if end - start > longest[1] - longest[0]:
+                longest = (start, end)
             start = None
-    if best[1] - best[0] < 20:
+    if longest[1] - longest[0] < 20:
         return None
-    return cap0 + 6 + (best[0] + best[1]) / 2
+    return cap0 + 6 + (longest[0] + longest[1]) / 2
 
 band = slice(130, 1000)
 def profile(frame):

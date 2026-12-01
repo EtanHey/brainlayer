@@ -23,6 +23,7 @@ for r in rows:
 if worst[1] is None:
     print('worst |page - selection|: no frame with a measured selection in the window')
 else:
-    print('worst |page - selection| = %.3f tabs at t=%.3f (page %.3f, selection %.3f)' % worst)
+    gap, at, page_at, selection_at = worst
+    print(f'worst |page - selection| = {gap:.3f} tabs at t={at:.3f} (page {page_at:.3f}, selection {selection_at:.3f})')
 print('selection steps > 0.2 tab in one frame:', jumps)
 print('page halfway crossings:', cross)

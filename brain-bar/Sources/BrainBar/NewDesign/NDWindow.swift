@@ -14,7 +14,7 @@ struct NDWindowRoot: View {
     var drawsTrafficLights = false
     /// R1.10.3: the page the window draws, handed in by the window controller as the root view's own value when it swaps
     /// the page (nil: the store's `shownPage`, for renders and tests that host the root themselves).
-    var page: NDPage? = nil
+    var page: NDPage?
 
     var body: some View {
         let r1 = store.r1
@@ -39,9 +39,7 @@ struct NDWindowRoot: View {
         .foregroundStyle(ND.t1)
         .environment(\.ndPalette, .window)
     }
-}
 
-extension NDWindowRoot {
     /// The page this root last drew (D1's test reads it; nothing else does).
     func drawn(_ page: NDPage) {
 #if DEBUG
@@ -153,7 +151,7 @@ struct NDPageTabs: View {
 
     /// "Backups, 2 things need you": what VoiceOver says for a tab with a count.
     static func spokenLabel(_ title: String, count: Int) -> String {
-        count > 0
+        count >= 1
             ? "\(title), \(count == 1 ? BrainBarMenuPresenter.Say.countOne.text : BrainBarMenuPresenter.SurfaceSay.thingsNeedYou(count))"
             : title
     }
@@ -417,7 +415,7 @@ extension EnvironmentValues {
 /// A page's first line on Backups and Jobs: the title (17 Semibold) and its detail (13, t2).
 struct NDPageTop: View {
     let title: String
-    var detail: String? = nil
+    var detail: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -474,9 +472,9 @@ struct NDActivitySection: View {
     @ObservedObject var store: NDStore
     @State private var hover: Int?
     /// The plot's frame in the section, reported as laid out (D8.1's test).
-    var reportPlotFrame: ((CGRect) -> Void)? = nil
+    var reportPlotFrame: ((CGRect) -> Void)?
     /// R1.6 item 9: the readout's frame in the section, reported as laid out.
-    var reportReadoutFrame: ((CGRect) -> Void)? = nil
+    var reportReadoutFrame: ((CGRect) -> Void)?
 
     init(store: NDStore, hover: Int? = nil, reportPlotFrame: ((CGRect) -> Void)? = nil,
          reportReadoutFrame: ((CGRect) -> Void)? = nil) {
@@ -684,7 +682,7 @@ struct NDActivitySection: View {
 
     /// The bucket under the pointer: the pair whose pitch holds it; outside the plot, none.
     static func bucket(at x: CGFloat, count: Int) -> Int? {
-        guard count > 0, x >= 0, x < plotWidth else { return nil }
+        guard count >= 1, x >= 0, x < plotWidth else { return nil }
         return min(count - 1, Int(x / (plotWidth / CGFloat(count))))
     }
 

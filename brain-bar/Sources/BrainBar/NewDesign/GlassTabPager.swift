@@ -109,7 +109,7 @@ struct GlassTabSpring: Equatable {
     let commitDistance: Double?
 
     init(count: Int, selection: Int = 0, spring: GlassTabSpring = .standard, commitDistance: Double? = nil) {
-        precondition(count > 0)
+        precondition(count >= 1)
         self.count = count
         self.spring = spring
         self.commitDistance = commitDistance
@@ -409,7 +409,7 @@ struct GlassTabMetrics: Equatable {
     var countFont: NSFont { .monospacedDigitSystemFont(ofSize: countFontSize, weight: .semibold) }
 
     func countWidth(_ count: Int) -> CGFloat {
-        guard count > 0 else { return 0 }
+        guard count >= 1 else { return 0 }
         let numeral = NSAttributedString(string: String(count), attributes: [.font: countFont]).size().width
         return max(16, ceil(numeral) + 8)
     }
@@ -417,7 +417,7 @@ struct GlassTabMetrics: Equatable {
     /// The label's natural width, count included, before rounding its slot up to a whole point.
     func intrinsicLabelWidth(_ tab: GlassTab) -> CGFloat {
         let title = NSAttributedString(string: tab.title, attributes: [.font: titleFont]).size().width
-        return title + (tab.count > 0 ? countGap + countWidth(tab.count) : 0)
+        return title + (tab.count >= 1 ? countGap + countWidth(tab.count) : 0)
     }
 
     func labelWidth(_ tab: GlassTab) -> CGFloat { ceil(intrinsicLabelWidth(tab)) }
@@ -619,7 +619,7 @@ struct GlassTabBar: View {
                 .foregroundStyle(selected ? colors.selectedText : colors.text)
                 .lineLimit(1)
                 .fixedSize()
-            if tab.count > 0 {
+            if tab.count >= 1 {
                 Text(String(tab.count))
                     .font(Font(metrics.countFont))
                     .foregroundStyle(colors.countText)
@@ -688,7 +688,10 @@ struct GlassTabPress: Equatable {
     }
 
     @MainActor func end(at location: CGPoint, pager: GlassTabPager, tabs: [GlassTab], metrics: GlassTabMetrics, time: Double) {
-        if dragging { return pager.release(at: time, oneStep: false) }
+        if dragging {
+            pager.release(at: time, oneStep: false)
+            return
+        }
         if let index = metrics.slot(at: location.x, tabs), location.y >= -8, location.y <= metrics.height + 8 {
             pager.select(index, at: time)
         } else if onPill {
@@ -703,7 +706,7 @@ extension EnvironmentValues {
     /// glass, which the window server composites on screen.
     @Entry var glassTabSolidPill = false
     /// Renders only: draw the bar as if this press were held.
-    @Entry var glassTabPreviewPress: GlassTabPress? = nil
+    @Entry var glassTabPreviewPress: GlassTabPress?
 }
 
 /// The pill's shape as a mask: inside only, or everything but the inside.
@@ -764,7 +767,7 @@ struct GlassTabSegments: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// A segment's label: the title, then the count when there is one ("Backups 2").
-    static func label(_ tab: GlassTab) -> String { tab.count > 0 ? "\(tab.title) \(tab.count)" : tab.title }
+    static func label(_ tab: GlassTab) -> String { tab.count >= 1 ? "\(tab.title) \(tab.count)" : tab.title }
 
     var body: some View {
         Segments(labels: tabs.map(Self.label), pager: pager, accessibilityLabel: accessibilityLabel, now: now)
@@ -1057,9 +1060,13 @@ final class GlassTabSegmentedControl: NSSegmentedControl {
         selectedSegment = -1
         invalidateIntrinsicContentSize()
         needsDisplay = true
+        // The tracking areas belong to the cell that built them: rebuild them for the new one.
+        updateTrackingAreas()
     }
 
     var onMouse: ((NSEvent) -> Void)?
+    /// Holds AppKit's segment hover back (true: a press is held or the pages move) or lets it run again (false, at rest):
+    /// the cell's rollover gate answers AppKit's tracking rebuild. A no-op where the gate is not installed.
     func setHoverSuppressed(_ suppressed: Bool) {
         guard let cell = segmentCell, cell.suppressesHover != suppressed,
               GlassTabSegmentedCell.rolloverGateInstalled
@@ -1108,7 +1115,7 @@ class GlassTabSegmentedCell: NSSegmentedCell {
 
     /// AppKit rechecks the pointer and sets rollover when it rebuilds tracking after a toolbar geometry change.
     /// Gate that rebuild on our cell subclass. If the system hook is unavailable, AppKit keeps its normal hover.
-    fileprivate static let rolloverGateInstalled: Bool = {
+    static let rolloverGateInstalled: Bool = {
         let selector = NSSelectorFromString("_needsRolloverTrackingWithPerSegmentTracking:")
         guard let method = class_getInstanceMethod(NSSegmentedCell.self, selector),
               let encoding = method_getTypeEncoding(method),
