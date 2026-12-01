@@ -2102,14 +2102,6 @@
         "target": "subprocess.check_output"
       }
     },
-    "4b03b2eafb1d64838d72fd1e7aa46c2c538515e740358e45462ec0e7c88d324f": {
-      "non_cloud_purpose": "Homebrew release updater. Owner-only local supervisor drain, inherited custody through the installer and handoff, signature-gated recovery of the unchanged keg, and a verified replacement receipt for consolidation. Stops BrainBar jobs and their descendants before formula, checks local health and unregisters retained rollback after success.",
-      "site": {
-        "body_sha256": "66685d1ee04366b6b9b486b15bd439bdfb7a36a49133601f06033706d0e8c7f4",
-        "kind": "non_python_source",
-        "path": "scripts/brainbar-update.sh"
-      }
-    },
     "4b9b97737314e11702ffe1c4cc3153977f02db0788ce25a808a4e40c8810f446": {
       "non_cloud_purpose": "Bind stdlib importlib.machinery.PathFinder for read-only installed module spec resolution without package execution; no dynamic model loader, network transport or model sender.",
       "site": {
@@ -4520,6 +4512,14 @@
         "owner": "<module>.run_with_timeout.target",
         "path": "hooks/brainlayer-prompt-search.py",
         "target": "results.put"
+      }
+    },
+    "a04fae1ee7e22e0d5e4c2d1956da632b54b10036ce843b5bb7e94dc220d7afa0": {
+      "non_cloud_purpose": "Homebrew release updater. Owner-only supervisor drain and inherited local custody through handoff stop BrainBar and its descendants before formula upgrade. Signature checks gate unchanged-keg recovery and replacement consolidation. Local appraisal, activation and plist recovery protect the app swap. Stages rollback and failed bundles, retains ZIPs or staged copies, queues pending prunes, unregisters copies after deletion, and re-registers the restored app.",
+      "site": {
+        "body_sha256": "32c932572aa3c3a46b2db1844a9b8e34e30476a38f87bf9899e15bc483bc8d4a",
+        "kind": "non_python_source",
+        "path": "scripts/brainbar-update.sh"
       }
     },
     "a064792daf53f753f24b7664904f04476ade4b56ef8e4fc65a16aebe0f1a1dfc": {

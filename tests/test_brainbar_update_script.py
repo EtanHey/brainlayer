@@ -199,6 +199,7 @@ printf '%s\\n' "${TEST_SPOTLIGHT_PATHS-/Applications/BrainBar.app}"
             text=True,
             env=self.env(**extra_env),
             timeout=30,
+            check=False,
         )
 
     @property
@@ -611,6 +612,51 @@ def test_verify_uses_linked_keg_and_checks_app_discovery(
     assert "(expected 1.5.79)" in result.stdout
 
 
+def test_one_app_gate_ignores_trash_in_both_indexes(tmp_path: Path) -> None:
+    h = _Harness(tmp_path)
+    h.install_stubs(offered="1.5.79", registered="1.5.79")
+    trash = [str(h.home / ".Trash/BrainBar.app"), "/Volumes/External Drive/.Trashes/501/BrainBar.app"]
+    result = subprocess.run(
+        ["bash", str(UPDATE_SCRIPT.with_name("brainbar-one-app-check.sh"))],
+        env=h.env(
+            TEST_SPOTLIGHT_PATHS="\n".join([CANONICAL_APP, *trash]),
+            TEST_LS_DUMP="".join(_ls_bundle(path) for path in [CANONICAL_APP, *trash]),
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "PASS: exactly one BrainBar" in result.stdout
+
+
+@pytest.mark.parametrize("visible_on", [3, 10], ids=["catches-up", "times-out"])
+def test_one_app_gate_retries_spotlight_for_resident(tmp_path: Path, visible_on: int) -> None:
+    h = _Harness(tmp_path)
+    h.install_stubs(offered="1.5.79", registered="1.5.79")
+    count = tmp_path / "mdfind-count"
+    count.write_text("0")
+    _write_exec(h.bin_dir / "sleep", "#!/bin/bash\nexit 0\n")
+    _write_exec(
+        h.bin_dir / "mdfind",
+        f"""#!/bin/bash
+n=$(( $(cat {shlex.quote(str(count))}) + 1 ))
+echo "$n" > {shlex.quote(str(count))}
+if [ "$n" -ge {visible_on} ]; then echo {CANONICAL_APP}; fi
+""",
+    )
+    result = subprocess.run(
+        ["bash", str(UPDATE_SCRIPT.with_name("brainbar-one-app-check.sh"))],
+        env=h.env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert int(count.read_text()) == min(visible_on, 5)
+    assert "Spotlight: resident BrainBar is not indexed yet" in result.stderr
+    assert result.returncode == int(visible_on > 5), result.stderr
+
+
 def test_verify_strips_linked_keg_revision_suffix(tmp_path: Path) -> None:
     h = _Harness(tmp_path)
     h.install_stubs(
@@ -726,12 +772,16 @@ def test_update_brainbar_help_renders_recovery_templates_and_stops_on_missing_pr
         text=True,
         timeout=10,
         env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"},
+        check=False,
     )
     assert result.returncode == 0, result.stderr
     recovery = result.stdout.split("recovery-no-sudo:", 1)[1]
     assert 'test -x "$venv/bin/python" && test -x "$venv/bin/brainlayer" || exit' in recovery
     assert 'test -f "$app/Contents/Resources/install-services.py" || exit' in recovery
-    command = next(line.strip() for line in recovery.splitlines() if line.strip().startswith('"$venv/bin/python" -I '))
+    command = next(
+        (line.strip() for line in recovery.splitlines() if line.strip().startswith('"$venv/bin/python" -I ')), None
+    )
+    assert command is not None, "Recovery output is missing the isolated Python installer command"
     assert shlex.split(command) == [
         "$venv/bin/python",
         "-I",
@@ -815,6 +865,7 @@ esac
             "BRAINLAYER_DEDUPE_BRAINBAR_SEARCH_ROOTS": str(tmp_path),
         },
         timeout=30,
+        check=False,
     )
 
     assert result.returncode == 0, result.stderr
@@ -853,6 +904,7 @@ def test_dedupe_brainbar_rejects_wrong_canonical_bundle_id(tmp_path: Path) -> No
             "BRAINLAYER_DEDUPE_BRAINBAR_SEARCH_ROOTS": str(tmp_path),
         },
         timeout=30,
+        check=False,
     )
 
     assert result.returncode == 1
@@ -1046,7 +1098,8 @@ def test_corrupt_registration_falls_back_to_adoption(tmp_path: Path, damage: str
     if damage == "link":
         (h.caskroom / "1.5.78/BrainBar.app").unlink()
     else:
-        receipt = next(h.caskroom.glob(".metadata/*/*/Casks/*.json"))
+        receipt = next(h.caskroom.glob(".metadata/*/*/Casks/*.json"), None)
+        assert receipt is not None, "Fixture is missing its Homebrew cask receipt"
         receipt.write_text(
             "not json"
             if damage == "receipt"
@@ -1070,7 +1123,8 @@ def test_corrupt_registration_falls_back_to_adoption(tmp_path: Path, damage: str
 
 def test_current_homebrew_minimal_receipt_uses_upgrade(tmp_path: Path) -> None:
     h = _approval_harness(tmp_path, intact=True)
-    receipt = next(h.caskroom.glob(".metadata/*/*/Casks/*.json"))
+    receipt = next(h.caskroom.glob(".metadata/*/*/Casks/*.json"), None)
+    assert receipt is not None, "Fixture is missing its Homebrew cask receipt"
     receipt.write_text(json.dumps({"url_specs": {"only_path": "brainbar.zip"}}))
     (h.caskroom / ".metadata/INSTALL_RECEIPT.json").write_text(
         json.dumps(

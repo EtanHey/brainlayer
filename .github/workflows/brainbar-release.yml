@@ -319,13 +319,7 @@ jobs:
       - name: Verify packaged BrainBar.zip
         run: |
           set -euo pipefail
-          verify_dir="$RUNNER_TEMP/brainbar-zip-verify.noindex"
-          rm -rf "$verify_dir"
-          mkdir -p "$verify_dir"
-          ditto -x -k dist/BrainBar.zip "$verify_dir"
-          codesign --verify --deep --strict --verbose=4 "$verify_dir/BrainBar.app"
-          xcrun stapler validate "$verify_dir/BrainBar.app"
-          spctl --assess --type execute --verbose=4 "$verify_dir/BrainBar.app"
+          bash scripts/verify-brainbar-zip.sh dist/BrainBar.zip "$RUNNER_TEMP"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
