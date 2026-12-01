@@ -142,6 +142,57 @@ final class BrainBarTabsPressCommitTests: XCTestCase {
         XCTAssertGreaterThan(seen.last ?? 0, 1, "and are past Backups by the time the pointer reaches Jobs")
     }
 
+    /// The M1 round-3 clip (w403): at rest on Overview, press Jobs, move 55 pt straight down (x fixed), let go. Jobs was
+    /// committed: the vertical drag events let the spring "catch up" and the drag take hold, so the release committed
+    /// it. Driven through the control's real mouse handlers (events built in-process; nothing posted, no window
+    /// ordered in), with the spring ticking between events.
+    func testAReleaseStraightBelowTheBarCommitsNothingThroughTheRealHandlers() throws {
+        let pager = GlassTabPager(count: 3)
+        pager.isLive = { true }
+        var committed: [Int] = []
+        pager.onSelect = { committed.append($0) }
+        let tabs = ["Overview", "Backups", "Jobs"].map { GlassTab(title: $0, spokenLabel: $0) }
+        let (window, host) = BrainBarTabsFollowSwipeTests.windowed(GlassTabSegments(pager: pager, tabs: tabs, accessibilityLabel: "Pages").fixedSize())
+        defer { window.close() }
+        BrainBarPageTabInkTests.applyUpdates(host)
+        let view = try XCTUnwrap(BrainBarTabsGlassRenderTests.find(GlassTabSegmentsView.self, in: host))
+        let control = view.control
+        let jobs = try XCTUnwrap(view.geometry.segments.last)
+        let start = CACurrentMediaTime()
+        func event(_ type: NSEvent.EventType, down: CGFloat, at step: Int) throws -> NSEvent {
+            let y = control.isFlipped ? jobs.midY + down : jobs.midY - down
+            return try XCTUnwrap(NSEvent.mouseEvent(with: type, location: control.convert(NSPoint(x: jobs.midX, y: y), to: nil),
+                                                    modifierFlags: [], timestamp: start + Double(step) / 60,
+                                                    windowNumber: window.windowNumber, context: nil, eventNumber: step,
+                                                    clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1))
+        }
+        control.mouseDown(with: try event(.leftMouseDown, down: 0, at: 0))
+        for step in 1...40 {
+            pager.tick(at: start + Double(step) / 60)
+            control.mouseDragged(with: try event(.leftMouseDragged, down: 55 * CGFloat(min(step, 10)) / 10, at: step))
+        }
+        XCTAssertEqual(pager.selection, 0, "still Overview while the button is down below the bar")
+        control.mouseUp(with: try event(.leftMouseUp, down: 55, at: 41))
+        for step in 42...200 { pager.tick(at: start + Double(step) / 60) }
+        XCTAssertEqual(pager.selection, 0, "the release below the bar keeps Overview")
+        XCTAssertEqual(pager.progress, 0, "and the pages are back on it")
+        XCTAssertEqual(committed, [], "nothing was handed to the app")
+    }
+
+    /// Reduce Motion (w403 minor): a settle dissolves straight from the page it started on to its target; a click
+    /// Overview → Jobs never shows Backups.
+    func testUnderReduceMotionAClickDissolvesStraightToItsTarget() {
+        for progress in stride(from: 0.0, through: 2.0, by: 0.25) {
+            let backups = NDPageStrip.reduceMotionOpacity(1, progress: progress, phase: .settling, origin: 0, target: 2)
+            XCTAssertEqual(backups, 0, "p \(progress): Backups never shows")
+            let overview = NDPageStrip.reduceMotionOpacity(0, progress: progress, phase: .settling, origin: 0, target: 2)
+            let jobs = NDPageStrip.reduceMotionOpacity(2, progress: progress, phase: .settling, origin: 0, target: 2)
+            XCTAssertEqual(overview + jobs, 1, accuracy: 1e-9, "p \(progress): one dissolve")
+        }
+        XCTAssertEqual(NDPageStrip.reduceMotionOpacity(1, progress: 0.7, phase: .tracking, origin: 0, target: 0), 0.7,
+                       accuracy: 1e-9, "while the fingers hold the pages, neighbours cross-fade by distance")
+    }
+
     /// w398 (2): a press on another tab let go off the bar with no drag leaves no committed page: the spring goes back.
     func testAPressLetGoOffTheBarCommitsNothing() {
         let pager = GlassTabPager(count: 3)

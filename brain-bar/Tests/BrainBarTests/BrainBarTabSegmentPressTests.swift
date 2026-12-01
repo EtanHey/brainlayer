@@ -99,7 +99,12 @@ final class BrainBarTabSegmentPressTests: XCTestCase {
         let half = (geometry.indicatorFrame(progress: 2).midX - geometry.indicatorFrame(progress: 1).midX) / 2
         press.move(to: jobs - 1, geometry: geometry, pager: pager, time: t + 0.01)
         press.move(to: jobs - half, geometry: geometry, pager: pager, time: t + 0.02)
+        // The spring heads for the pointer's place and arrives under it (it holds the pager 1:1 once caught up).
+        var u = t + 0.02
+        while u < t + 1 { u += 1.0 / 120; pager.tick(at: u) }
         XCTAssertEqual(pager.progress, 1.5, accuracy: 0.02, "half the way back to Backups, from Jobs")
+        press.move(to: jobs - half - 1, geometry: geometry, pager: pager, time: u + 0.01)
+        XCTAssertEqual(pager.phase, .tracking, "caught up: the drag holds the pages")
     }
 
     /// A click (under `clickSlop`) on a segment selects it, even when the pages moved by that much; a drag lets go

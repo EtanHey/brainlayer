@@ -175,6 +175,67 @@ final class BrainBarTabsGlassRenderTests: XCTestCase {
         XCTAssertEqual(tabs.indicatorFrame, atJobs, "the selection is on Jobs from the first frame")
     }
 
+    /// The M1 round-3 clips (w403): AppKit's hover pill still drew outside the glass during every press-drag (up to 21
+    /// levels off the track), because AppKit runs that hover from per-segment tracking areas owned by the CELL, which
+    /// the control's own mouse-entered overrides never see. Driven here the way AppKit drives it: the enter and exit
+    /// events go to each segment area's owner, and the window's drawing of the tabs is compared.
+    func testTheSystemHoverDrawsNothingWhilePressed() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("the toolbar's glass look exists on macOS 26 and later") }
+        let (_, window, toolbar, frame, tabs) = try self.toolbar(.darkAqua)
+        defer { window.close(); withExtendedLifetime(toolbar) {} }
+        let control = tabs.control
+        let areas = control.trackingAreas.filter { $0.userInfo?["item"] != nil }.sorted { $0.rect.minX < $1.rect.minX }
+        XCTAssertEqual(areas.count, 3, "one hover area per segment")
+        func hover(_ type: NSEvent.EventType, _ index: Int) throws {
+            let area = areas[index]
+            let location = control.convert(NSPoint(x: area.rect.midX, y: area.rect.midY), to: nil)
+            let event = try XCTUnwrap(NSEvent.enterExitEvent(with: type, location: location, modifierFlags: [],
+                                                             timestamp: CACurrentMediaTime(), windowNumber: window.windowNumber,
+                                                             context: nil, eventNumber: 0,
+                                                             trackingNumber: unsafeBitCast(area, to: Int.self), userData: nil))
+            let owner = area.owner as AnyObject?
+            if type == .mouseEntered { owner?.mouseEntered?(with: event) } else { owner?.mouseExited?(with: event) }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        }
+        func shot() throws -> NSBitmapImageRep { try render(frame, tabs).0 }
+        func changed(_ a: NSBitmapImageRep, _ b: NSBitmapImageRep) -> Int {
+            var count = 0
+            for y in 0..<min(a.pixelsHigh, b.pixelsHigh) {
+                for x in 0..<min(a.pixelsWide, b.pixelsWide) where abs(Self.luminance(a, x, y) - Self.luminance(b, x, y)) > 3.0 / 255 {
+                    count += 1
+                }
+            }
+            return count
+        }
+        func mouse(_ type: NSEvent.EventType) throws -> NSEvent {
+            let rest = tabs.indicatorFrame
+            let point = control.convert(NSPoint(x: rest.midX, y: rest.midY), to: nil)
+            return try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: CACurrentMediaTime(),
+                                                    windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                                    clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1))
+        }
+        let base = try shot()
+        try hover(.mouseEntered, 1)
+        let hovered = try shot()
+        print("[w391-r4] hover at rest: pixels changed=\(changed(base, hovered))")
+        XCTAssertGreaterThan(changed(base, hovered), 1000, "at rest the system's hover draws")
+        control.mouseDown(with: try mouse(.leftMouseDown))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        let pressed = try shot()
+        try hover(.mouseEntered, 2)
+        let pressedHover = try shot()
+        print("[w391-r4] hover while pressed: pixels changed=\(changed(pressed, pressedHover))")
+        XCTAssertLessThan(changed(pressed, pressedHover), 50, "no hover starts while the press is held")
+        control.mouseUp(with: try mouse(.leftMouseUp))
+        for index in 0..<3 { try hover(.mouseExited, index) }
+        control.mouseDown(with: try mouse(.leftMouseDown))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        let pressedClean = try shot()
+        print("[w391-r4] hover shown at the press: pixels left=\(changed(pressedClean, pressed))")
+        XCTAssertLessThan(changed(pressedClean, pressed), 50, "the hover showing when the press began was cleared")
+        control.mouseUp(with: try mouse(.leftMouseUp))
+    }
+
     static func find<T: NSView>(_ type: T.Type, in view: NSView) -> T? {
         if let match = view as? T { return match }
         for sub in view.subviews { if let found = find(type, in: sub) { return found } }

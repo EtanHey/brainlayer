@@ -190,7 +190,10 @@ struct NDPageStrip: View {
                         // A page a whole width or more away draws nothing: with "Show scroll bars: Always" its legacy
                         // scroller knob otherwise showed a 5.5 pt sliver at the window's edge at rest (w380). It stays
                         // built and laid out (only its opacity changes), so a swipe never builds a page.
-                        .opacity(reduceMotion ? max(0, 1 - abs(distance)) : (abs(distance) < 1 ? 1 : 0))
+                        .opacity(reduceMotion
+                            ? Self.reduceMotionOpacity(index, progress: progress, phase: pager.phase,
+                                                       origin: pager.motionOrigin, target: pager.springTarget)
+                            : (abs(distance) < 1 ? 1 : 0))
                         .allowsHitTesting(Self.isLive(index, shown: pager.shownSelection))
                         .accessibilityHidden(!Self.isLive(index, shown: pager.shownSelection))
                 }
@@ -206,6 +209,17 @@ struct NDPageStrip: View {
             let animated = t.animation != nil
             MainActor.assumeIsolated { NDLaidOutPagesProbe.swap?(shown, animated) }
         }
+    }
+
+    /// Reduce Motion: a settle dissolves straight from the page it started on to its target (a click Overview → Jobs
+    /// never shows Backups); while the fingers hold the pages, the neighbours cross-fade by distance.
+    static func reduceMotionOpacity(_ index: Int, progress: Double, phase: GlassTabPager.Phase, origin: Int,
+                                    target: Double) -> Double {
+        guard phase == .settling, Double(origin) != target else { return max(0, 1 - abs(Double(index) - progress)) }
+        let f = min(max((progress - Double(origin)) / (target - Double(origin)), 0), 1)
+        if Double(index) == target.rounded() { return f }
+        if index == origin { return 1 - f }
+        return 0
     }
 
     /// The one rule for both: the page at `index` takes clicks and is read by VoiceOver only when it is the pager's
