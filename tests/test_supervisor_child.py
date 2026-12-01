@@ -29,6 +29,10 @@ def test_real_child_has_file_limit_nice_background_and_io_policy(tmp_path):
     from brainlayer.supervisor_guard import gated_spawn
 
     policy = dict(SoftResourceLimits={"NumberOfFiles": 4096}, Nice=10, LowPriorityIO=True, ProcessType="Background")
+    current = os.getpriority(os.PRIO_PROCESS, 0)
+    if os.geteuid() != 0 and current > policy["Nice"]:
+        # push-gated.sh runs the suite at nice 15; an unprivileged child cannot lower it to 10 (EPERM).
+        pytest.skip(f"test process runs at nice {current}; unprivileged, it cannot lower to {policy['Nice']}")
     code = "import os,resource,ctypes,json;lib=ctypes.CDLL(None);values=[resource.getrlimit(resource.RLIMIT_NOFILE)[0],os.getpriority(0,0),os.getpriority(4,0),lib.getiopolicy_np(0,0)];os.setpriority(4,0,0);lib.setiopolicy_np(0,0,0);print(json.dumps(values))"
     log = tmp_path / "policy"
     with log.open("wb") as output:
