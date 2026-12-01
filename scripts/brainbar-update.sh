@@ -107,7 +107,10 @@ FAILURE=""
 state() { printf '%s\n%s\n%s\n' "$OP" "$1" "${2:-}" > "$ROOT/update-state.new"; mv "$ROOT/update-state.new" "$ROOT/update-state"; }
 cleanup() { rm -f "$LOCK/pid" "$LOCK/operation" "$LOCK/formula.json" "$LOCK/cask.json"; rmdir "$LOCK"; }
 unregister_copy() {
-  "$LSREGISTER" -u "$1" || echo "Could not unregister $1 from LaunchServices (it may already be absent)" >&2
+  "$LSREGISTER" -u "$1" || {
+    echo "Could not unregister $1 from LaunchServices (it may already be absent)" >&2
+    return 1
+  }
 }
 stage_copy() {
   local destination=$1 directory=${1%/*}
@@ -136,9 +139,10 @@ prune_bundle_copy() {
     unregister_copy "$2"
   else
     echo "Could not prune $1" >&2
+    return 1
   fi
 }
-# Keep the previous record until its pruning and unregistration have run.
+# Keep both records until pruning and unregistration of the previous copy succeed.
 publish_copy_record() {
   local record=$1 kind=$2 keep previous="" name
   keep=$(cat "$record.new") || return 1
@@ -148,13 +152,13 @@ publish_copy_record() {
     case "$name" in
       BrainBar."$kind"-*.app)
         # Also attempt stale registrations whose bundles have already gone.
-        prune_bundle_copy "$previous" "$previous"
+        prune_bundle_copy "$previous" "$previous" || return 1
         ;;
       .BrainBar."$kind"-*.pending)
-        prune_bundle_copy "$previous" "$previous/bundle"
+        prune_bundle_copy "$previous" "$previous/bundle" || return 1
         ;;
       BrainBar."$kind"-*.zip)
-        rm -f "$previous" || echo "Could not prune $previous" >&2
+        rm -f "$previous" || { echo "Could not prune $previous" >&2; return 1; }
         ;;
     esac
   fi
@@ -264,11 +268,11 @@ finish() {
           state recovery-required "Restore $BACKUP to $APP"
           exit 1
         fi
-        unregister_copy "$failed"
+        unregister_copy "$failed" || true
       fi
       mv "$BACKUP" "$APP" || { state recovery-required "$BACKUP"; exit 1; }
       rmdir "${BACKUP%/*}" || echo "Could not prune ${BACKUP%/*}" >&2
-      unregister_copy "$BACKUP"
+      unregister_copy "$BACKUP" || true
       "$LSREGISTER" -f "$APP" || echo "Could not register $APP with LaunchServices" >&2
       restore_or_recover
       if ! "$CLI" brainbar activate --verify --timeout 90; then
@@ -280,7 +284,7 @@ finish() {
         archive="$BACKUPS/BrainBar.failed-$OP.zip"
         if archive_copy "$failed" "$archive"; then
           retained="$archive"
-          prune_bundle_copy "${failed%/*}" "$failed"
+          prune_bundle_copy "${failed%/*}" "$failed" || true
         else
           retained="${failed%/*}"
           echo "Could not archive $failed; retained the staged copy" >&2
@@ -382,7 +386,7 @@ stop_brainbar
 stage_copy "$STAGED"
 BACKUP="$STAGED"
 echo "$ROLLBACK_DETAIL" >&2
-unregister_copy "$BACKUP"
+unregister_copy "$BACKUP" || true
 STEP=cask
 state "$STEP" "$ROLLBACK_DETAIL"
 brew reinstall --cask etanhey/layers/brainbar </dev/null
@@ -409,6 +413,6 @@ fi
 state success
 retain_copy "$ROOT/last-backup" backup "$RETAINED" || echo "Could not record $RETAINED" >&2
 if [ "$RETAINED" = "$ARCHIVE" ]; then
-  prune_bundle_copy "${STAGED%/*}" "$STAGED"
+  prune_bundle_copy "${STAGED%/*}" "$STAGED" || true
 fi
 rm -f "$SAVED"/*.plist && rmdir "$SAVED" || echo "Could not prune $SAVED" >&2

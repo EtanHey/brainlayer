@@ -227,6 +227,10 @@ case "$1" in
       kill -KILL "$PPID"
       exit 1
     fi
+    if [ "$2" = "${TEST_FAIL_UNREGISTER_PATH:-}" ]; then
+      printf 'failed unregister %s\n' "$2" >> "$TEST_LOG"
+      exit 1
+    fi
     printf 'unregister %s %s\n' "$(sed -n '2p' "$BRAINBAR_UPDATE_ROOT/update-state")" "$2" >> "$TEST_LOG"
     if [ ! -e "$2" ]; then printf 'unregister absent %s\n' "$2" >> "$TEST_LOG"; fi
     ;;
@@ -424,6 +428,46 @@ def test_interrupted_unregister_preserves_both_backup_records(install):
 
     assert result.returncode == 0, result.stderr
     assert f"unregister absent {previous}\n" in log
+    assert not pending.exists()
+    assert record.read_text().strip() == str(backup_dir / "BrainBar.backup-2.0.0-retry.zip")
+    assert not (root / "last-backup.new").exists()
+
+
+@pytest.mark.parametrize("failure", ["delete", "unregister"])
+def test_failed_retention_cleanup_preserves_both_records_for_retry(install, failure):
+    _, _, root, app = install("busy")
+    backup_dir = root / "Backups.noindex"
+    previous = backup_dir / "BrainBar.backup-0.9.0-previous.app"
+    previous.mkdir()
+    record = root / "last-backup"
+    record.write_text(str(previous))
+    ruby = app.parents[1] / "bin/ruby"
+    ruby.write_text(
+        '#!/bin/bash\nif [ "$1" = -rfileutils ] && [ "${@: -1}" = "${TEST_FAIL_PRUNE_PATH:-}" ]; then exit 1; fi\n'
+        'exec /usr/bin/ruby "$@"\n'
+    )
+    ruby.chmod(0o700)
+
+    result, log, _, _ = install(
+        TEST_FAIL_PRUNE_PATH=str(previous) if failure == "delete" else "",
+        TEST_FAIL_UNREGISTER_PATH=str(previous) if failure == "unregister" else "",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert (app / "identity").read_text().strip() == "new"
+    assert (root / "update-state").read_text().splitlines()[1] == "success"
+    assert record.read_text().strip() == str(previous)
+    pending = backup_dir / "BrainBar.backup-1.0.0-test-operation.zip"
+    assert pending.is_file()
+    assert (root / "last-backup.new").read_text().strip() == str(pending)
+    assert previous.exists() == (failure == "delete")
+    assert f"unregister absent {previous}\n" not in log
+
+    result, log, _, _ = install(operation="retry", TEST_FAIL_PRUNE_PATH="", TEST_FAIL_UNREGISTER_PATH="")
+
+    assert result.returncode == 0, result.stderr
+    assert f"unregister absent {previous}\n" in log
+    assert not previous.exists()
     assert not pending.exists()
     assert record.read_text().strip() == str(backup_dir / "BrainBar.backup-2.0.0-retry.zip")
     assert not (root / "last-backup.new").exists()
