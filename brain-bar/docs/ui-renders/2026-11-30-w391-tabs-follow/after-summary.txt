@@ -1,0 +1,3 @@
+worst |page - selection| = 0.013 tabs at t=7.850 (page 1.547, selection 1.534)
+selection steps > 0.2 tab in one frame: []
+page halfway crossings: [(2.8, 0.5), (5.383, 1.5), (7.967, 1.5), (10.533, 0.5)]

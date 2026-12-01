@@ -201,6 +201,24 @@ def test_update_custody_defers_only_brainbar_then_revives_after_release(tmp_path
     assert released.bootstrapped() == set(labels)
 
 
+def test_brainbar_revival_admits_stale_receipt_after_owner_exits(tmp_path, monkeypatch):
+    root = tmp_path / "update-root"
+    root.mkdir()
+    monkeypatch.setenv("BRAINBAR_UPDATE_ROOT", str(root))
+    labels = ("com.brainlayer.brainbar", "com.brainlayer.brainbar-daemon", "com.brainlayer.watch")
+    (root / "update.lock").mkdir()
+    (root / "update.lock/pid").write_text(str(os.getpid()))
+    state = root / "update-state"
+    state.write_text("op\nrecovery-required\nSignatures failed\n", encoding="utf-8")
+    failed = _run_drill(tmp_path, agent_labels=labels)
+    assert failed.bootstrapped() == set(labels)
+    assert "update custody held" not in failed.log
+
+    state.write_text("op\nfailed\nOperator verified recovery\n", encoding="utf-8")
+    settled = _run_drill(tmp_path, agent_labels=labels)
+    assert settled.bootstrapped() == set(labels)
+
+
 def test_brainbar_revival_holds_custody_during_both_launchctl_children(tmp_path, monkeypatch):
     root = tmp_path / "update-root"
     root.mkdir()
@@ -640,7 +658,8 @@ def test_ubuntu_matrix_still_collects_this_file() -> None:
     steps = document["jobs"]["test"]["steps"]
 
     assert str(document["jobs"]["test"]["runs-on"]).startswith("ubuntu")
-    unit = next(step for step in steps if step.get("name") == "Unit tests")
+    unit = next((step for step in steps if step.get("name") == "Unit tests"), None)
+    assert unit is not None
     # `pytest tests/` collects this file; only the sentinel drills opt out, and they do it by
     # tool probe rather than by being excluded here.
     assert "tests/" in unit["run"]

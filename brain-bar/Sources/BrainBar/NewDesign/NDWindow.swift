@@ -14,7 +14,7 @@ struct NDWindowRoot: View {
     var drawsTrafficLights = false
     /// R1.10.3: the page the window draws, handed in by the window controller as the root view's own value when it swaps
     /// the page (nil: the store's `shownPage`, for renders and tests that host the root themselves).
-    var page: NDPage? = nil
+    var page: NDPage?
 
     var body: some View {
         let r1 = store.r1
@@ -39,9 +39,7 @@ struct NDWindowRoot: View {
         .foregroundStyle(ND.t1)
         .environment(\.ndPalette, .window)
     }
-}
 
-extension NDWindowRoot {
     /// The page this root last drew (D1's test reads it; nothing else does).
     func drawn(_ page: NDPage) {
 #if DEBUG
@@ -133,9 +131,9 @@ struct NDTitleBar: View {
 }
 
 /// The window's page tabs: Overview, Backups, Jobs, each with its count of problems, on the system's segmented control
-/// (`GlassTabSegments`): in the toolbar AppKit draws it as one glass capsule with a concentric selection, sized to its
-/// labels. The pages follow the fingers; the selection moves at the halfway point (Etan, 30 Nov 2026). R1.12 (§ D): a
-/// count is plain text in the label ("Backups 2"), never a red mark; it still says where the problem lives.
+/// (`GlassTabSegments`): in the toolbar AppKit draws it as one glass capsule sized to its labels, and one glass
+/// selection under the labels follows the pages, frame by frame (Etan, 30 Nov 2026). R1.12 (§ D): a count is plain text
+/// in the label ("Backups 2"), never a red mark; it still says where the problem lives.
 struct NDPageTabs: View {
     @ObservedObject var store: NDStore
     var body: some View { bar }
@@ -153,7 +151,7 @@ struct NDPageTabs: View {
 
     /// "Backups, 2 things need you": what VoiceOver says for a tab with a count.
     static func spokenLabel(_ title: String, count: Int) -> String {
-        count > 0
+        count >= 1
             ? "\(title), \(count == 1 ? BrainBarMenuPresenter.Say.countOne.text : BrainBarMenuPresenter.SurfaceSay.thingsNeedYou(count))"
             : title
     }
@@ -177,9 +175,9 @@ struct NDPageStrip: View {
         GeometryReader { geometry in
             let width = geometry.size.width
             let progress = pager.progress
-            // The page that takes clicks and is read by VoiceOver: the tab the control shows (`shownSelection`), while
-            // tracking and while settling. A release or click shows its pick at once, so the page it leaves stops
-            // taking clicks at once too, and exactly one page is live even at the halfway point (w383).
+            // The page that takes clicks and is read by VoiceOver: `shownSelection`, the nearest page while the fingers
+            // hold the pages and the pick once a release or click is made. So the page a release leaves stops taking
+            // clicks at once, and exactly one page is live even at the halfway point (w383).
             ZStack(alignment: .topLeading) {
                 ForEach(NDPage.allCases, id: \.self) { page in
                     let index = NDPage.allCases.firstIndex(of: page) ?? 0
@@ -190,7 +188,10 @@ struct NDPageStrip: View {
                         // A page a whole width or more away draws nothing: with "Show scroll bars: Always" its legacy
                         // scroller knob otherwise showed a 5.5 pt sliver at the window's edge at rest (w380). It stays
                         // built and laid out (only its opacity changes), so a swipe never builds a page.
-                        .opacity(reduceMotion ? max(0, 1 - abs(distance)) : (abs(distance) < 1 ? 1 : 0))
+                        .opacity(reduceMotion
+                            ? Self.reduceMotionOpacity(index, progress: progress, phase: pager.phase,
+                                                       origin: pager.motionOrigin, target: pager.springTarget)
+                            : (abs(distance) < 1 ? 1 : 0))
                         .allowsHitTesting(Self.isLive(index, shown: pager.shownSelection))
                         .accessibilityHidden(!Self.isLive(index, shown: pager.shownSelection))
                 }
@@ -208,8 +209,21 @@ struct NDPageStrip: View {
         }
     }
 
-    /// The one rule for both: the page at `index` takes clicks and is read by VoiceOver only when it is the tab the
-    /// control shows. Never by position alone (before w383, `abs(distance) < 0.5`: a page the release had already left
+    /// Reduce Motion: a settle dissolves straight from the page it started on to its target (a click Overview → Jobs
+    /// never shows Backups); while the fingers hold the pages, the neighbours cross-fade by distance.
+    static func reduceMotionOpacity(_ index: Int, progress: Double, phase: GlassTabPager.Phase, origin: Int,
+                                    target: Double) -> Double {
+        guard phase == .settling, Double(origin) != target else { return max(0, 1 - abs(Double(index) - progress)) }
+        // A target that resolves to the page the settle started on is that one page, not two fade ends.
+        if Int(target.rounded()) == origin { return index == origin ? 1 : 0 }
+        let f = min(max((progress - Double(origin)) / (target - Double(origin)), 0), 1)
+        if Double(index) == target.rounded() { return f }
+        if index == origin { return 1 - f }
+        return 0
+    }
+
+    /// The one rule for both: the page at `index` takes clicks and is read by VoiceOver only when it is the pager's
+    /// `shownSelection`. Never by position alone (before w383, `abs(distance) < 0.5`: a page the release had already left
     /// stayed live while it settled away, and at exactly halfway no page was).
     static func isLive(_ index: Int, shown: Int) -> Bool { index == shown }
 
@@ -403,7 +417,7 @@ extension EnvironmentValues {
 /// A page's first line on Backups and Jobs: the title (17 Semibold) and its detail (13, t2).
 struct NDPageTop: View {
     let title: String
-    var detail: String? = nil
+    var detail: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -460,9 +474,9 @@ struct NDActivitySection: View {
     @ObservedObject var store: NDStore
     @State private var hover: Int?
     /// The plot's frame in the section, reported as laid out (D8.1's test).
-    var reportPlotFrame: ((CGRect) -> Void)? = nil
+    var reportPlotFrame: ((CGRect) -> Void)?
     /// R1.6 item 9: the readout's frame in the section, reported as laid out.
-    var reportReadoutFrame: ((CGRect) -> Void)? = nil
+    var reportReadoutFrame: ((CGRect) -> Void)?
 
     init(store: NDStore, hover: Int? = nil, reportPlotFrame: ((CGRect) -> Void)? = nil,
          reportReadoutFrame: ((CGRect) -> Void)? = nil) {
@@ -670,7 +684,7 @@ struct NDActivitySection: View {
 
     /// The bucket under the pointer: the pair whose pitch holds it; outside the plot, none.
     static func bucket(at x: CGFloat, count: Int) -> Int? {
-        guard count > 0, x >= 0, x < plotWidth else { return nil }
+        guard count >= 1, x >= 0, x < plotWidth else { return nil }
         return min(count - 1, Int(x / (plotWidth / CGFloat(count))))
     }
 
@@ -944,7 +958,7 @@ struct NDButton: View {
     /// R1.3 change 16: the action under a station (20 pt high, 10 pt sides, 13 pt).
     var compact = false
     /// The spoken name when the visible one leans on what stands beside it ("Reconnect" under Google Drive).
-    var accessibility: String? = nil
+    var accessibility: String?
     /// R1.8 item 3: in the dropdown the menu's own row highlight is the keyboard's position, so the button takes no focus
     /// (it opened with a focus halo drawn on it).
     var takesFocus = true

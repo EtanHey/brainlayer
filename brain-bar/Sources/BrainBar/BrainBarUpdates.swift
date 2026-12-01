@@ -2,6 +2,7 @@ import Foundation
 import Combine
 import SwiftUI
 import Darwin
+import BrainBarLifecycle
 
 enum BrainBarReleaseFeed {
     enum FeedError: Error { case tapPending }
@@ -39,7 +40,8 @@ enum BrainBarReleaseFeed {
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
         func fetch(_ url: String) async throws -> Data {
-            let (data, response) = try await session.data(from: URL(string: url)!)
+            guard let endpoint = URL(string: url) else { throw URLError(.badURL) }
+            let (data, response) = try await session.data(from: endpoint)
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
             return data
         }
@@ -78,8 +80,9 @@ enum BrainBarReleaseFeed {
     private var lifecycleGeneration = 0
     private var checking = false
     private var launchedAt: Date?
+    private var waitingRetryAt: Date?
     private var transientResultUntil: Date?
-    nonisolated static let root = NSHomeDirectory() + "/Library/Application Support/BrainBar"
+    nonisolated static let root = BrainBarKegLaunch.root
     var busy: () -> String? = { "Job status unavailable" }
 
     init(installerPath: String? = nil, installed: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown",
@@ -94,17 +97,15 @@ enum BrainBarReleaseFeed {
         if let saved = defaults.string(forKey: "update.offer"), BrainBarReleaseFeed.newer(saved, than: installed) { offer = saved }
     }
 
-    func prepareInstaller() async {
+    func prepareInstaller(venvLib: String = "/opt/homebrew/opt/brainlayer/libexec/venv/lib") async {
         guard installerPath == nil else { return }
         let path = await Task.detached {
-            let p = Process(); let pipe = Pipe()
-            p.executableURL = URL(fileURLWithPath: "/opt/homebrew/opt/brainlayer/libexec/venv/bin/python")
-            p.arguments = ["-c", "import importlib.resources; print(importlib.resources.files(\"brainlayer\") / \"launchd/brainbar-update.sh\")"]
-            p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
-            do { try p.run() } catch { return Optional<String>.none }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
-            let path = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            return p.terminationStatus == 0 && FileManager.default.isExecutableFile(atPath: path) ? path : nil
+            let files = FileManager.default
+            let versions = (try? files.contentsOfDirectory(atPath: venvLib)) ?? []
+            let candidates = versions.filter { $0.hasPrefix("python3.") }
+                .map { venvLib + "/" + $0 + "/site-packages/brainlayer/launchd/brainbar-update.sh" }
+                .filter(files.isExecutableFile(atPath:))
+            return candidates.count == 1 ? candidates.first : nil
         }.value
         installerPath = path; installerAvailable = path != nil
         if path == nil { detail = "Update unavailable — reinstall brainlayer" }
@@ -124,15 +125,20 @@ enum BrainBarReleaseFeed {
             guard generation == lifecycleGeneration else { return }
             guard BrainBarReleaseFeed.components(latest) != nil else { throw URLError(.cannotParseResponse) }
             lastCheck = now()
-            let superseded = offer == nil || BrainBarReleaseFeed.newer(latest, than: offer!)
+            let superseded = offer.map { BrainBarReleaseFeed.newer(latest, than: $0) } ?? true
             if BrainBarReleaseFeed.newer(latest, than: installed), superseded {
                 offer = latest; defaults.set(latest, forKey: "update.offer"); snoozed = false
+            }
+            if previousPhase == .waiting, operation != nil {
+                phase = .waiting
+                detail = previousDetail
+                install()
+                return
             }
             phase = previousPhase == .failed && !superseded ? .failed : .idle
             detail = phase == .failed ? previousDetail : (force && offer == nil ? "Up to date" : "")
             transientResultUntil = detail == "Up to date" ? now().addingTimeInterval(5) : nil
             if !installerAvailable { detail = "Update unavailable — reinstall brainlayer" }
-            if previousPhase == .waiting, operation != nil { install() }
         } catch BrainBarReleaseFeed.FeedError.tapPending {
             guard generation == lifecycleGeneration else { return }
             phase = previousPhase; detail = "Release is reaching Homebrew"
@@ -145,7 +151,7 @@ enum BrainBarReleaseFeed {
     func install() {
         guard phase != .installing, let offer, let installerPath else { return }
         lifecycleGeneration += 1
-        if let job = busy() { phase = .waiting; detail = job == "Job status unavailable" ? "Will update when job status is available" : "Will update when \(job) finishes"; operation = operation ?? UUID().uuidString; return }
+        if let job = busy() { waitingRetryAt = now().addingTimeInterval(60); phase = .waiting; detail = job == "Job status unavailable" ? "Will update when job status is available" : "Will update when \(job) finishes"; operation = operation ?? UUID().uuidString; return }
         let id = operation ?? UUID().uuidString
         do {
             try publishJobs()
@@ -157,7 +163,18 @@ enum BrainBarReleaseFeed {
     func cancel() {
         guard let operation else { return }
         lifecycleGeneration += 1
-        if phase == .waiting { self.operation = nil; phase = .idle; detail = ""; return }
+        if phase == .waiting {
+            do {
+                if let receipt = try BrainBarKegLaunch.cancelWaiting(root: stateRoot, operation: operation) {
+                    applyReceipt(receipt.components(separatedBy: "\n"), active: false)
+                } else {
+                    self.operation = nil; phase = .idle; detail = ""
+                }
+            } catch {
+                detail = "Couldn't cancel just now. Try again in a moment."
+            }
+            return
+        }
         // The helper checks this only before formula mutation. It is never killed mid-swap.
         canCancel = false; detail = "Cancelling…"
         _ = FileManager.default.createFile(atPath: stateRoot + "/cancel-" + operation, contents: Data())
@@ -170,41 +187,58 @@ enum BrainBarReleaseFeed {
         }
         if phase == .installing {
             try? publishJobs()
-            if let text = try? String(contentsOfFile: stateRoot + "/update-state", encoding: .utf8) {
-                let lines = text.components(separatedBy: "\n")
-                if lines.count >= 3, lines[0] == operation {
-                    canCancel = lines[1] == "preflight" && detail != "Cancelling…"
-                    switch lines[1] {
-                    case "success": operation = nil; phase = .idle; detail = "Updated — relaunching"
-                    case "failed", "recovery-required": operation = nil; phase = .failed; detail = lines[2]
-                    case "waiting": phase = .waiting; lastAttempt = now(); lastCheck = nil; detail = lines[2]
-                    case "cancelled": phase = .idle; operation = nil; detail = "Cancelled"
-                    default: if detail != "Cancelling…" { detail = "Updating…" }
-                    }
-                } else if let launchedAt, now().timeIntervalSince(launchedAt) > 15 {
-                    phase = .failed; detail = "Update did not acquire custody. See update.log."
-                }
-            } else if let launchedAt, now().timeIntervalSince(launchedAt) > 15 {
-                phase = .failed; detail = "Update helper did not start. See update.log."
+            pollInstallingReceipt()
+            if phase == .idle || phase == .failed { return }
+        }
+        if phase == .waiting {
+            if now() >= (waitingRetryAt ?? .distantPast) {
+                waitingRetryAt = now().addingTimeInterval(60)
+                if busy() == nil { lastCheck = nil; await check() }
+            }
+        } else if lastAttempt.map({ now().timeIntervalSince($0) >= 6 * 3600 }) ?? true { await check() }
+    }
+
+    private func pollInstallingReceipt() {
+        guard let receipt = try? BrainBarKegLaunch.updateReceipt(root: stateRoot) else { return }
+        if let text = receipt.text {
+            let lines = text.components(separatedBy: "\n")
+            if lines.count >= 3, lines[0] == operation {
+                applyReceipt(lines, active: receipt.active)
+                return
             }
         }
-        if lastAttempt == nil || now().timeIntervalSince(lastAttempt!) >= 6 * 3600 { await check() }
+        if !receipt.active, let launchedAt, now().timeIntervalSince(launchedAt) > 15 {
+            phase = .failed
+            detail = receipt.text == nil ? "Update helper did not start. See update.log."
+                : "Update did not acquire custody. See update.log."
+        }
     }
 
     func resumeAttempt() {
-        guard let text = try? String(contentsOfFile: stateRoot + "/update-state", encoding: .utf8) else { return }
+        guard let receipt = try? BrainBarKegLaunch.updateReceipt(root: stateRoot), let text = receipt.text else { return }
         let lines = text.components(separatedBy: "\n")
         guard lines.count >= 3 else { phase = .failed; detail = "Unreadable update state"; return }
+        guard !["success", "cancelled"].contains(lines[1]) else { return }
+        operation = lines[0]
+        if receipt.active { detail = "Update in progress — see update.log" }
+        applyReceipt(lines, active: receipt.active)
+    }
+
+    private func applyReceipt(_ lines: [String], active: Bool) {
+        guard lines.count >= 3 else { phase = .failed; detail = "Unreadable update state"; return }
+        canCancel = active && lines[1] == "preflight" && detail != "Cancelling…"
         switch lines[1] {
-        case "success", "cancelled", "waiting": break
+        case "success": operation = nil; phase = .idle; detail = "Updated — relaunching"
         case "failed", "recovery-required": operation = nil; phase = .failed; detail = lines[2]
+        case "waiting": phase = .waiting; waitingRetryAt = now().addingTimeInterval(60); detail = lines[2]
+        case "cancelled": phase = .idle; operation = nil; detail = "Cancelled"
         default:
-            operation = lines[0]
-            if let text = try? String(contentsOfFile: stateRoot + "/update.lock/pid", encoding: .utf8),
-               let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)), kill(pid, 0) == 0 {
-                phase = .installing; detail = "Update in progress — see update.log"
+            if active {
+                phase = .installing
+                if detail != "Cancelling…" && detail != "Update in progress — see update.log" { detail = "Updating…" }
             } else {
-                phase = .failed; detail = "Interrupted update requires recovery. See update-state and update.log."
+                phase = .failed
+                detail = "Interrupted update requires recovery. See update-state and update.log."
             }
         }
     }
@@ -253,7 +287,7 @@ enum BrainBarReleaseFeed {
 struct BrainBarUpdateRow: View {
     @ObservedObject var updates: BrainBarUpdates
     var header = false
-    var showDetails: (() -> Void)? = nil
+    var showDetails: (() -> Void)?
     var body: some View {
         if !header || (updates.offer != nil && !updates.snoozed) {
             HStack(spacing: 10) {

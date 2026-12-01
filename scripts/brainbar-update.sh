@@ -35,7 +35,7 @@ if [ "${1:-}" != --custody-held ]; then
             warn "Another unsettled operation owns update-state"; exit 75
           end
           Tempfile.create("update-wait", root) do |state|
-            state.write("#{operation}\nwaiting\nWill update when BrainBar activation finishes\n")
+            state.write("#{operation}\nwaiting\nWill update when background jobs finish\n")
             state.close
             File.rename(state.path, path)
           end
@@ -79,7 +79,7 @@ elif ! mkdir "$LOCK" 2>/dev/null; then
     owner=$(cat "$LOCK/pid")
     if [[ "$owner" =~ ^[0-9]+$ ]] && ! kill -0 "$owner" 2>/dev/null; then
       # Reap only our known lock files. Durable unsettled state below still blocks retries.
-      rm -f "$LOCK/pid" "$LOCK/operation" "$LOCK/formula.json" "$LOCK/cask.json"
+      rm -f "$LOCK/pid" "$LOCK/operation" "$LOCK/formula.json" "$LOCK/cask.json" "$LOCK/verified-keg" "$LOCK/verified-keg.new"
       if ! rmdir "$LOCK"; then
         rmdir "$ROOT/update-reaper.lock"
         echo 'Unknown lock contents; inspect update.lock before recovery.' >&2
@@ -101,11 +101,13 @@ STEP=preflight
 MUTATED=0
 BACKUP=""
 SAVED=""
+FORMULA_SAVED="$ROOT/Backups.noindex/LaunchAgents-before-formula-$OP"
 STOPPED=0
+CONSOLIDATED=0
 UNKNOWN=0
 FAILURE=""
 state() { printf '%s\n%s\n%s\n' "$OP" "$1" "${2:-}" > "$ROOT/update-state.new"; mv "$ROOT/update-state.new" "$ROOT/update-state"; }
-cleanup() { rm -f "$LOCK/pid" "$LOCK/operation" "$LOCK/formula.json" "$LOCK/cask.json"; rmdir "$LOCK"; }
+cleanup() { rm -f "$LOCK/pid" "$LOCK/operation" "$LOCK/formula.json" "$LOCK/cask.json" "$LOCK/verified-keg" "$LOCK/verified-keg.new"; rmdir "$LOCK"; }
 unregister_copy() {
   "$LSREGISTER" -u "$1" || {
     echo "Could not unregister $1 from LaunchServices (it may already be absent)" >&2
@@ -192,8 +194,7 @@ app_pids() {
 scan() { pids=$(app_pids) || { UNKNOWN=1; echo 'Could not list processes; BrainBar state is unknown' >&2; return 1; }; }
 # Stop BrainBar ourselves: Homebrew's AppleScript quit needs Automation access a launchd job never has.
 stop_brainbar() {
-  local label rc deadline
-  local -a targets
+  local label rc deadline pid
   STOPPED=1
   for label in $LABELS; do
     rc=0
@@ -206,21 +207,110 @@ stop_brainbar() {
   done
   scan || return 1
   [ -n "$pids" ] || return 0
-  IFS=' ' read -r -a targets <<< "${pids//$'\n'/ }"
-  kill -TERM "${targets[@]}" 2>/dev/null || true
+  while IFS= read -r pid; do
+    kill -TERM "$pid" 2>/dev/null || true
+  done <<< "$pids"
   deadline=$((SECONDS + ${BRAINBAR_UPDATE_STOP_TIMEOUT:-30}))
   while [ "$SECONDS" -lt "$deadline" ]; do
     sleep 0.2
     scan || return 1
     [ -n "$pids" ] || return 0
   done
-  IFS=' ' read -r -a targets <<< "${pids//$'\n'/ }"
-  kill -KILL "${targets[@]}" 2>/dev/null || true
+  while IFS= read -r pid; do
+    kill -KILL "$pid" 2>/dev/null || true
+  done <<< "$pids"
   sleep 1
   scan || return 1
   [ -n "$pids" ] || return 0
   echo 'BrainBar did not exit' >&2
   return 1
+}
+# Capture descendants before launchd can reparent them. After stopping both
+# launchers, wait out the same PID/start-time pairs and any separate groups.
+quiesce_keg_launchers() {
+  local children still_running deadline
+  children=$(LC_ALL=C ps -axww -o pid=,ppid=,pgid=,lstart=,command= | BRAINBAR_EXE_PREFIX="$APP/Contents/MacOS/" awk '
+    {
+      parent[$1] = $2
+      group[$1] = $3
+      started[$1] = $4 " " $5 " " $6 " " $7 " " $8
+      command = $0
+      for (field = 1; field <= 8; field++) sub(/^[[:space:]]*[^[:space:]]+/, "", command)
+      sub(/^[[:space:]]+/, "", command)
+      if (index(command, ENVIRON["BRAINBAR_EXE_PREFIX"]) == 1) app[$1] = 1
+    }
+    END {
+      for (pid in parent) {
+        if (pid in app) continue
+        for (ancestor = parent[pid]; ancestor > 1 && ancestor in parent; ancestor = parent[ancestor]) {
+          if (ancestor in app) {
+            print pid, started[pid], (group[pid] == group[ancestor] ? 0 : group[pid])
+            break
+          }
+        }
+      }
+    }') || { UNKNOWN=1; return 1; }
+  stop_brainbar || return 1
+  [ -n "$children" ] || return 0
+  deadline=$((SECONDS + ${BRAINBAR_UPDATE_STOP_TIMEOUT:-30}))
+  while :; do
+    still_running=$(LC_ALL=C ps -axww -o pid=,stat=,pgid=,lstart= | BRAINBAR_CHILDREN="$children" awk '
+      BEGIN {
+        count = split(ENVIRON["BRAINBAR_CHILDREN"], rows, "\n")
+        for (i = 1; i <= count; i++) {
+          split(rows[i], fields, " ")
+          if (fields[7] > 1) groups[fields[7]] = 1
+          sub(/ [0-9]+$/, "", rows[i])
+          children[rows[i]] = 1
+        }
+      }
+      $2 !~ /^Z/ && ($3 in groups || ($1 " " $4 " " $5 " " $6 " " $7 " " $8) in children) { print $1 }
+    ') || { UNKNOWN=1; return 1; }
+    [ -n "$still_running" ] || return 0
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      FAILURE="BrainBar child is still running. Wait for it to finish, then retry."
+      echo "$FAILURE" >&2
+      return 1
+    fi
+    sleep 0.2
+  done
+}
+# The resident supervisor owns these process groups. Its launch admission stays
+# closed until this installer exits, so draining needs no durable pause/resume.
+drain_supervisor() {
+  local rc=0
+  launchctl print "gui/$(id -u)/com.brainlayer.daemon" >/dev/null 2>&1 || rc=$?
+  case "$rc" in
+    113) return 0 ;;
+    0) ;;
+    *) return 1 ;;
+  esac
+  /usr/bin/ruby -rsocket -rjson -rtimeout -e '
+    path, pid = ARGV
+    directory = File.lstat(File.dirname(path))
+    endpoint = File.lstat(path)
+    abort "Supervisor socket is not private" unless
+      directory.directory? && endpoint.socket? &&
+      [directory, endpoint].all? { |info| info.uid == Process.uid && (info.mode & 077) == 0 }
+    Timeout.timeout(120) do
+      UNIXSocket.open(path) do |socket|
+        abort "Supervisor peer uid differs" unless socket.getpeereid.first == Process.uid
+        socket.puts(JSON.generate(action: "drain-for-update", owner: pid))
+        reply = JSON.parse(socket.gets(65537))
+        abort reply.fetch("error", "Unknown supervisor reply") unless reply["components"].is_a?(Hash)
+      end
+    end
+  ' "${BRAINLAYER_SUPERVISOR_SOCKET:-$HOME/.local/share/brainlayer/supervisor/control.sock}" "$$"
+}
+keg_identity() {
+  /usr/bin/ruby -e 'path=File.realpath(ARGV.fetch(0)); info=File.stat(path); puts [path,info.dev,info.ino].join("\n")' "$1"
+}
+verify_unchanged_keg() {
+  local current verifier
+  [ "$STEP" = formula ] && [ -n "${OLD_KEG_ID:-}" ] || return 1
+  current=$(keg_identity "$PREFIX/opt/brainlayer") && [ "$current" = "$OLD_KEG_ID" ] || return 1
+  verifier=$(find "$OLD_KEG" -path '*/brainlayer/launchd/release-verify-signatures.sh' -print -quit) || return 1
+  [ -f "$verifier" ] && bash "$verifier" "$OLD_KEG"
 }
 # A failed plist restore cannot be fixed by re-activation; say exactly how to put them back.
 restore_or_recover() {
@@ -228,7 +318,7 @@ restore_or_recover() {
   state recovery-required "Restore plists: cp -p '$SAVED/com.brainlayer.brainbar.plist' '$SAVED/com.brainlayer.brainbar-daemon.plist' '$AGENTS/' then run: $CLI brainbar activate --verify --timeout 90"
   exit 1
 }
-# The cask uninstall trashes both plists; put back the saved copy of any that postflight did not write.
+# Homebrew may remove both plists; put back the saved copy of any that postflight did not write.
 restore_agents() {
   local label
   [ -n "$SAVED" ] || return 0
@@ -302,6 +392,14 @@ finish() {
         retain_copy "$ROOT/last-failed" failed "$retained" || echo "Could not finish retention for $retained" >&2
       fi
     elif [ "$STOPPED" = 1 ]; then
+      if [ "$MUTATED" = 1 ] && [ "$CONSOLIDATED" = 0 ] && ! verify_unchanged_keg; then
+        state recovery-required "Step $STEP failed after stopping BrainBar. Verify the installed keg and finish service consolidation before running: $CLI brainbar activate --verify --timeout 90"
+        cleanup
+        exit "$rc"
+      fi
+      if [ "$MUTATED" = 1 ] && [ "$CONSOLIDATED" = 0 ]; then
+        FAILURE="Homebrew formula upgrade failed. BrainBar restarted from the verified installed keg. See update.log."
+      fi
       # Stopped but never moved: bring the untouched app back.
       restore_or_recover
       if ! "$CLI" brainbar activate --verify --timeout 90; then
@@ -312,14 +410,17 @@ finish() {
     if [ "$MUTATED" = 0 ]; then
       state failed "${FAILURE:-Update preflight failed. Check Homebrew and try again. See update.log.}"
     else
-      state failed "Step $STEP failed. Run: /opt/homebrew/bin/brainlayer brainbar activate --verify --timeout 90"
+      state failed "${FAILURE:-Step $STEP failed. Run: $CLI brainbar activate --verify --timeout 90}"
     fi
+  fi
+  if [ -d "$FORMULA_SAVED" ]; then
+    rm -f "$FORMULA_SAVED"/*.plist && rmdir "$FORMULA_SAVED" || echo "Could not prune $FORMULA_SAVED" >&2
   fi
   cleanup
   exit "$rc"
 }
 trap finish EXIT
-trap 'if [ "$MUTATED" = 0 ]; then state cancelled; exit 0; fi' TERM INT
+trap 'if [ "$MUTATED" = 0 ] && [ "$STOPPED" = 0 ]; then state cancelled; exit 0; fi' TERM INT
 if [ "$HANDOFF" = 0 ]; then
   if [ -f "$ROOT/update-state" ]; then
     previous=$(sed -n '2p' "$ROOT/update-state")
@@ -358,11 +459,31 @@ if [ "$HANDOFF" = 0 ]; then
   [ -w "$(dirname "$APP")" ] || { FAILURE="Homebrew needs permission. Run: brew upgrade --formula etanhey/layers/brainlayer; brew reinstall --cask etanhey/layers/brainbar"; echo "$FAILURE" >&2; exit 1; }
   pin
   preflight
+  OLD_KEG_ID=$(keg_identity "$PREFIX/opt/brainlayer") || exit 1
+  OLD_KEG=${OLD_KEG_ID%%$'\n'*}
+  CELLAR=$(cd "$PREFIX/Cellar/brainlayer" && pwd -P)
+  case "$OLD_KEG" in "$CELLAR/"*) ;; *) exit 1 ;; esac
+  # Capture the old plists before stopping jobs or letting Homebrew mutate them.
+  mkdir -p "$FORMULA_SAVED"
+  for label in $LABELS; do
+    [ ! -f "$AGENTS/$label.plist" ] || cp -p "$AGENTS/$label.plist" "$FORMULA_SAVED/$label.plist" || exit 1
+  done
+  SAVED="$FORMULA_SAVED"
+  STEP=quiesce
+  state "$STEP"
+  if ! drain_supervisor; then
+    FAILURE="Could not drain resident BrainLayer jobs. See update.log."
+    exit 1
+  fi
+  quiesce_keg_launchers
+  export BRAINBAR_UPDATE_QUIESCED=1
   STEP=formula
   state "$STEP"
   MUTATED=1
   brew upgrade --formula etanhey/layers/brainlayer </dev/null
 else
+  STOPPED=${BRAINBAR_UPDATE_QUIESCED:-0}
+  if [ -d "$FORMULA_SAVED" ]; then SAVED="$FORMULA_SAVED"; fi
   STEP=formula
   MUTATED=1
 fi
@@ -376,18 +497,25 @@ fi
 STEP=signatures
 state "$STEP"
 bash "$(dirname "$INSTALL")/release-verify-signatures.sh" "$K"
+# Consolidation verifies that the new supervisor has live continuous jobs.
+# Only the exact keg that just passed signatures may start those jobs early.
+verified=$(keg_identity "$K")
+printf '%s\n%s\n%s\n' "$$" "$OP" "$verified" > "$LOCK/verified-keg.new"
+mv "$LOCK/verified-keg.new" "$LOCK/verified-keg"
 STEP=consolidate
 state "$STEP"
 bash "$INSTALL" consolidate
+CONSOLIDATED=1
 STEP=backup
 state "$STEP"
 OLD=$("$PLIST" -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")
 [[ "$OLD" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 STAGED="$BACKUPS/.BrainBar.backup-$OLD-$OP.pending/bundle"
 ARCHIVE="$BACKUPS/BrainBar.backup-$OLD-$OP.zip"
-SAVED="$BACKUPS/LaunchAgents-$OP"
-mkdir -p "$SAVED"
-for label in $LABELS; do cp -p "$AGENTS/$label.plist" "$SAVED/$label.plist"; done
+CASK_SAVED="$BACKUPS/LaunchAgents-$OP"
+mkdir -p "$CASK_SAVED"
+for label in $LABELS; do cp -p "$AGENTS/$label.plist" "$CASK_SAVED/$label.plist"; done
+SAVED="$CASK_SAVED"
 ROLLBACK_DETAIL="Rollback copy: $STAGED"
 STEP=stop
 state "$STEP" "$ROLLBACK_DETAIL"

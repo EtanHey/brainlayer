@@ -145,7 +145,7 @@ final class BrainBarMaintenanceRetryModel: ObservableObject {
             guard sampledGeneration == generation else { return }
             receipt = parse(result)
             if outcome != nil, let night = receipt?.scheduledDate, night != outcomeNight { outcome = nil }
-            if receipt == nil { error = "Retry availability could not be checked; see the calendar log." }
+            if receipt == nil { error = result?.updateBlock?.localizedDescription ?? "Retry availability could not be checked; see the calendar log." }
         }
         refreshTask = task
         await task.value
@@ -176,7 +176,11 @@ final class BrainBarMaintenanceRetryModel: ObservableObject {
         let selected = receipt?.steps ?? []
         let result = await Self.run(runner, arguments: ["maintenance-calendar", "--recover-failed"], timeout: 8_000)
         outcomeNight = night
-        if var value = parse(result) {
+        if let blocked = result?.updateBlock {
+            receipt = nil
+            error = blocked.localizedDescription
+            outcome = blocked.localizedDescription
+        } else if var value = parse(result) {
             outcomeNight = value.scheduledDate ?? night
             if value.failures.isEmpty { value.failures = receipt?.failures ?? [] }
             if value.deferred.isEmpty { value.deferred = receipt?.deferred ?? [] }

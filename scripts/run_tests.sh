@@ -250,6 +250,13 @@ map_changed_files_to_pytests() {
           mapped=1
         fi
         ;;
+      src/brainlayer/brainbar_update_custody.py)
+        test_path="$TEST_ROOT/test_brainbar_auto_activation.py"
+        if [ -f "$test_path" ]; then
+          append_unique "$test_path"
+          mapped=1
+        fi
+        ;;
       scripts/launchd/install.sh)
         test_path="$TEST_ROOT/test_launchd_hygiene.py"
         if [ -f "$test_path" ]; then
@@ -702,6 +709,8 @@ map_changed_files_to_pytests() {
   done <<< "$changed_list"
 }
 
+# run_step invokes this function through its command arguments.
+# shellcheck disable=SC2329
 run_pytest() {
   local -a timeout_args=(--timeout=300 --timeout-method=thread)
   if [ "$BRAINLAYER_USE_UV" = "1" ] && command -v uv >/dev/null 2>&1; then

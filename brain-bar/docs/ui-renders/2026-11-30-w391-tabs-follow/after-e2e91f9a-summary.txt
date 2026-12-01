@@ -1,0 +1,22 @@
+Tab 0 rest centre 777.5px from 49 frames
+Tab 1 rest centre 927.5px from 28 frames
+Tab 2 rest centre 1049.5px from 31 frames
+worst |page - selection| = 0.027 tabs at t=11.617 (page 0.027, selection 0.000)
+selection steps > 0.2 tab in one frame: []
+page halfway crossings: [(2.9, 0.5), (5.45, 1.5), (8.05, 1.5), (10.7, 0.5)]
+Maximum adjacent step 0.106667 tab at 11.350s
+Worst gap 0.027200 tab at 11.717s
+Missing selection positions 0/691
+Ordered halfway crossings: [(2.9, 0.5, 'forward'), (5.45, 1.5, 'forward'), (8.05, 1.5, 'back'), (10.7, 0.5, 'back')]
+
+Round 4 M1 fixture verdict: FAIL (flat AppKit hover remains visible during press-drag and parked-pointer swipe).
+Off-bar: Jobs is pressed, then pointer moves 55 pt down with x fixed. In the same take AXSelected stays Overview with mouse down and after mouse-up. The Jobs preview springs back to Overview.
+Reduce Motion: the first transition frame at 1.450 s places the glass on Jobs. Captured content dissolves directly from Overview into Jobs, with no Backups frame.
+Peak absolute 10 px median deviations at 2× row 52, versus same-position track:
+  Backups→Jobs immediate press-drag 21 (59/59 frames usable).
+  Overview→Jobs selected press-drag 21 (68/68).
+  Jobs off-bar press 22 (85/85).
+  Pointer parked on Backups during Overview→Backups swipe 20 (62/62).
+  Rest-hover positive control over Backups 19 (26/26).
+  Standard clip's later press-drag 22 (620/620).
+  Press-drag and in-motion threshold is 3. Peaks were visually checked for exposed flat AppKit fill.
