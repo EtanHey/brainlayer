@@ -629,12 +629,7 @@ final class MCPRouter: @unchecked Sendable {
 
         // Notifications have no id — don't respond.
         // Check both missing key AND explicit JSON null (NSNull from JSONSerialization).
-        let rawID = request["id"]
-        let isNotification = (rawID == nil || rawID is NSNull)
-        if isNotification {
-            return [:]
-        }
-        let id = rawID!
+        guard let id = request["id"], !(id is NSNull) else { return [:] }
 
         switch method {
         case "initialize":
@@ -993,6 +988,11 @@ final class MCPRouter: @unchecked Sendable {
                     metadata = fallback.metadata
                     kgSection = localKGSection()
                 }
+            } catch let blocked as BrainBarKegLaunch.Blocked {
+                let fallback = try searchViaBrainBarDatabase(reason: "helper_updating")
+                textSection = fallback.text + "\nSearch mode: BrainBar database fallback (\(blocked.localizedDescription))"
+                metadata = fallback.metadata
+                kgSection = localKGSection()
             } catch let failure as HybridBudgetFailure {
                 let reason = failure == .busy ? "hybrid helper busy past budget" : "hybrid helper exceeded budget"
                 NSLog("[BrainBar] Search mode: BrainBar database fallback (%@)", reason)
@@ -1041,6 +1041,9 @@ final class MCPRouter: @unchecked Sendable {
         guard let hybridSearchClient else { return nil }
         if let readinessProvider = hybridSearchClient as? HybridSearchReadinessProviding,
            !readinessProvider.isReady {
+            if let helper = hybridSearchClient as? HybridSearchHelperClient {
+                try helper.checkLaunchCustody()
+            }
             readinessProvider.startWarming()
             return nil
         }
@@ -1177,8 +1180,8 @@ final class MCPRouter: @unchecked Sendable {
                 source: "mcp",
                 project: project,
                 conversationID: session.conversationID,
-                callerModel: callerModel,
-                reason: "BACKUP_SNAPSHOT"
+                reason: "BACKUP_SNAPSHOT",
+                callerModel: callerModel
             )
         }
         guard let db = database else {
@@ -1189,8 +1192,8 @@ final class MCPRouter: @unchecked Sendable {
                 source: "mcp",
                 project: project,
                 conversationID: session.conversationID,
-                callerModel: callerModel,
-                reason: "DB_NOT_OPEN"
+                reason: "DB_NOT_OPEN",
+                callerModel: callerModel
             )
         }
         let hadPendingStoresBeforeAttempt = db.pendingStoreQueueSnapshot().depth > 0
@@ -1262,8 +1265,8 @@ final class MCPRouter: @unchecked Sendable {
                 source: "mcp",
                 project: project,
                 conversationID: session.conversationID,
-                callerModel: callerModel,
-                reason: "DB_NOT_OPEN"
+                reason: "DB_NOT_OPEN",
+                callerModel: callerModel
             )
         }
     }
@@ -1406,8 +1409,8 @@ final class MCPRouter: @unchecked Sendable {
         source: String,
         project: String?,
         conversationID: String,
-        callerModel: String? = nil,
-        reason: String
+        reason: String,
+        callerModel: String? = nil
     ) throws -> ToolOutput {
         guard let dbPath else {
             throw ToolError.noDatabase
@@ -1583,7 +1586,9 @@ final class MCPRouter: @unchecked Sendable {
             throw ToolError.missingParameter("importance or tags")
         }
         try db.updateChunk(id: chunkId, importance: importance, tags: tags)
-        return ToolOutput(text: "\u{2714} Updated \(chunkId)" + (importance != nil ? " imp:\(importance!)" : "") + (tags != nil ? " tags:\(tags!.joined(separator: ","))" : ""))
+        let updatedImportance = importance.map { " imp:\($0)" } ?? ""
+        let updatedTags = tags.map { " tags:\($0.joined(separator: ","))" } ?? ""
+        return ToolOutput(text: "\u{2714} Updated \(chunkId)" + updatedImportance + updatedTags)
     }
 
     private func handleBrainExpand(_ args: [String: Any]) throws -> ToolOutput {
@@ -1640,7 +1645,8 @@ final class MCPRouter: @unchecked Sendable {
         let limit = args["limit"] as? Int ?? 50
         let tags = try db.listTags(query: query, limit: limit)
         if tags.isEmpty {
-            return ToolOutput(text: "\u{2502} No tags found" + (query != nil ? " matching \"\(query!)\"" : ""))
+            let matchingQuery = query.map { " matching \"\($0)\"" } ?? ""
+            return ToolOutput(text: "\u{2502} No tags found" + matchingQuery)
         }
         var lines: [String] = []
         lines.append("\u{250c}\u{2500} brain_tags (\(tags.count) tags)")

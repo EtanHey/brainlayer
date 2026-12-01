@@ -1,4 +1,5 @@
 import Foundation
+import BrainBarLifecycle
 
 // "Reconnect Google Drive" (Etan: "click once and never again"). BrainBar reads and renews the
 // Drive access that BrainLayer's backups use ONLY through the backend's CLI contract:
@@ -12,6 +13,7 @@ struct BrainLayerCLIResult: Equatable, Sendable {
     let stdout: String
     /// The runner stopped the CLI at its timeout; it did not finish on its own.
     var timedOut = false
+    var updateBlock: BrainBarKegLaunch.Blocked?
 }
 
 /// Runs `brainlayer <arguments>`. Nil when the CLI cannot be found or launched. Injected in tests.
@@ -28,6 +30,7 @@ struct DriveAuthStatus: Equatable, Sendable {
 
     static func parse(_ result: BrainLayerCLIResult?) -> DriveAuthStatus {
         guard let result else { return unknown("brainlayer CLI not found") }
+        if let blocked = result.updateBlock { return unknown(blocked.localizedDescription) }
         guard let object = DriveAuthJSON.lastObject(in: result.stdout) else {
             if result.timedOut { return unknown("brainlayer backup auth --status did not finish in time") }
             return unknown(result.terminationStatus == 0
@@ -53,12 +56,14 @@ struct DriveAuthStatus: Equatable, Sendable {
 /// How a reconnect (`backup auth --json`) ended.
 enum DriveAuthOutcome: Equatable, Sendable {
     case ok
+    case updateDeferred(String)
     case cancelled(String)
     case timeout(String)
     case error(String)
 
     static func parse(_ result: BrainLayerCLIResult?) -> DriveAuthOutcome {
         guard let result else { return .error("brainlayer CLI not found") }
+        if let blocked = result.updateBlock { return .updateDeferred(blocked.localizedDescription) }
         guard let object = DriveAuthJSON.lastObject(in: result.stdout), let status = object["status"] as? String else {
             if result.timedOut { return .timeout("brainlayer backup auth did not finish in time") }
             return .error("brainlayer backup auth failed (exit \(result.terminationStatus))")
@@ -138,6 +143,7 @@ struct DriveAuthPresentation: Equatable, Sendable {
             } else if let lastOutcome {
                 switch lastOutcome {
                 case .ok: break
+                case let .updateDeferred(reason): detail = reason
                 case let .cancelled(reason): detail = "Reconnect was cancelled: \(reason)"
                 case let .timeout(reason): detail = "Reconnect timed out: \(reason)"
                 case let .error(reason): detail = "Reconnect failed: \(reason)"
@@ -201,6 +207,7 @@ enum DriveAuthJSON {
 /// deadline the whole group gets SIGTERM, a grace, then SIGKILL.
 struct ProcessBrainLayerCLIRunner: BrainLayerCLIRunning {
     var environment: [String: String] = ProcessInfo.processInfo.environment
+    var updateRoot = BrainBarKegLaunch.root
 
     /// `BRAINLAYER_CLI` when set (and it must exist), else the Homebrew formula's stable
     /// `opt/brainlayer/bin/brainlayer` under `HOMEBREW_PREFIX`, /opt/homebrew or /usr/local.
@@ -216,8 +223,14 @@ struct ProcessBrainLayerCLIRunner: BrainLayerCLIRunning {
         guard let executable = Self.resolveExecutable(
             environment: environment,
             isExecutable: { FileManager.default.isExecutableFile(atPath: $0) }
-        ) else { return nil }
-        return Self.spawn(executable: executable, arguments: arguments, environment: environment, timeout: timeout)
+        ) else {
+            do { return try BrainBarKegLaunch.whileIdle(root: updateRoot) { nil } }
+            catch let blocked as BrainBarKegLaunch.Blocked {
+                return .init(terminationStatus: 75, stdout: "", updateBlock: blocked)
+            } catch { return nil }
+        }
+        return Self.spawn(executable: executable, arguments: arguments, environment: environment, timeout: timeout,
+                          updateRoot: updateRoot)
     }
 
     /// SIGTERM to SIGKILL.
@@ -233,7 +246,8 @@ struct ProcessBrainLayerCLIRunner: BrainLayerCLIRunning {
         arguments: [String],
         environment: [String: String],
         timeout: TimeInterval,
-        grace: TimeInterval = terminationGrace
+        grace: TimeInterval = terminationGrace,
+        updateRoot: String = BrainBarKegLaunch.root
     ) -> BrainLayerCLIResult? {
         var pipeFDs: [Int32] = [-1, -1]
         guard pipe(&pipeFDs) == 0 else { return nil }
@@ -260,7 +274,17 @@ struct ProcessBrainLayerCLIRunner: BrainLayerCLIRunning {
         defer { (argv + envp).forEach { free($0) } }
 
         var pid: pid_t = 0
-        let spawned = posix_spawn(&pid, executable, &actions, &attributes, argv, envp)
+        let spawned: Int32
+        do {
+            spawned = try BrainBarKegLaunch.whileIdle(root: updateRoot) {
+                posix_spawn(&pid, executable, &actions, &attributes, argv, envp)
+            }
+        } catch {
+            close(writeFD)
+            close(readFD)
+            guard let blocked = error as? BrainBarKegLaunch.Blocked else { return nil }
+            return .init(terminationStatus: 75, stdout: "", updateBlock: blocked)
+        }
         close(writeFD)
         guard spawned == 0 else {
             close(readFD)
@@ -415,7 +439,7 @@ final class BrainBarDriveAuthModel: ObservableObject {
         // An older read (say, one begun before a reconnect) never overwrites a newer one.
         guard generation == statusGeneration else { return }
         status = DriveAuthStatus.parse(result)
-        lastCheckedAt = now()
+        lastCheckedAt = result?.updateBlock == nil ? now() : nil
     }
 
     /// Re-checks when the last check is older than `maxAge` (the status command starts Python).
@@ -438,6 +462,10 @@ final class BrainBarDriveAuthModel: ObservableObject {
         }.value
         let outcome = DriveAuthOutcome.parse(result)
         lastOutcome = outcome
+        if case let .updateDeferred(reason) = outcome {
+            status = .unknown(reason)
+            lastCheckedAt = nil
+        }
         isReconnecting = false
         if outcome == .ok { await refreshStatus() }
     }

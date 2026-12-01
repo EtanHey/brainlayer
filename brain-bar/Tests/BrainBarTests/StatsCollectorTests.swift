@@ -814,8 +814,8 @@ final class StatsCollectorTests: XCTestCase {
         let collector = StatsCollector(
             dbPath: tempDBPath,
             daemonMonitor: DaemonHealthMonitor(targetPID: ProcessInfo.processInfo.processIdentifier),
-            watcherProcessProbe: probe,
             agentActivityMonitor: .synthetic,
+            watcherProcessProbe: probe,
             databaseOpenConfiguration: BrainDatabase.OpenConfiguration(readOnly: true)
         )
         defer {
@@ -856,8 +856,8 @@ final class StatsCollectorTests: XCTestCase {
         let collector = StatsCollector(
             dbPath: tempDBPath,
             daemonMonitor: DaemonHealthMonitor(targetPID: ProcessInfo.processInfo.processIdentifier),
-            watcherProcessProbe: probe,
             agentActivityMonitor: .synthetic,
+            watcherProcessProbe: probe,
             statsRefreshCoalesceInterval: 5,
             databaseOpenConfiguration: BrainDatabase.OpenConfiguration(readOnly: true)
         )
@@ -900,8 +900,8 @@ final class StatsCollectorTests: XCTestCase {
         let collector = StatsCollector(
             dbPath: tempDBPath,
             daemonMonitor: DaemonHealthMonitor(targetPID: ProcessInfo.processInfo.processIdentifier),
-            watcherProcessProbe: probe,
             agentActivityMonitor: .synthetic,
+            watcherProcessProbe: probe,
             databaseOpenConfiguration: BrainDatabase.OpenConfiguration(readOnly: true)
         )
         defer {
@@ -940,8 +940,8 @@ final class StatsCollectorTests: XCTestCase {
         let collector = StatsCollector(
             dbPath: tempDBPath + ".missing",
             daemonMonitor: DaemonHealthMonitor(targetPID: ProcessInfo.processInfo.processIdentifier),
-            watcherProcessProbe: probe,
             agentActivityMonitor: .synthetic,
+            watcherProcessProbe: probe,
             databaseOpenConfiguration: BrainDatabase.OpenConfiguration(readOnly: true)
         )
         defer {
@@ -979,8 +979,8 @@ final class StatsCollectorTests: XCTestCase {
         let collector = StatsCollector(
             dbPath: tempDBPath,
             daemonMonitor: DaemonHealthMonitor(targetPID: ProcessInfo.processInfo.processIdentifier),
-            watcherProcessProbe: probe,
             agentActivityMonitor: .synthetic,
+            watcherProcessProbe: probe,
             databaseOpenConfiguration: BrainDatabase.OpenConfiguration(readOnly: true)
         )
         defer {

@@ -38,8 +38,8 @@ enum BrainBarAppSupport {
         StatsCollector(
             dbPath: dbPath,
             daemonMonitor: daemonMonitor,
-            watcherProcessProbe: watcherProcessProbe,
             agentActivityMonitor: agentActivityMonitor,
+            watcherProcessProbe: watcherProcessProbe,
             brainBusEvents: brainBusEvents,
             databaseOpenConfiguration: databaseOpenConfiguration
         )
