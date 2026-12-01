@@ -576,6 +576,49 @@ During the entire command, SQLite diagnostics log only error codes/classes, incl
 file handlers; the process's normal SQLite callback is restored after stores close.
 Failures retain value-free causal error categories and cleanup notes.
 
+### Filter command output before sharing
+
+Pipe output through `brainlayer-scrub` to apply the existing provider and labelled-secret
+patterns and exact matches from a local known-value index. Both match the raw text;
+overlapping matches are redacted as a union, preserving full coverage of punctuation-bearing
+credentials and longer provider tokens. It streams and flushes each
+line; non-UTF-8 bytes round-trip unchanged.
+
+Run `brainlayer-scrub --index` to build the index from local env files
+(`~/.config/golems/*.env`, `*.env.*`, and `~/.config/brainlayer/*.env`), Claude MCP env/headers,
+project `*/.mcp.json` files under `~/Gits`, including per-project Claude servers, and Codex MCP env/http_headers in `~/.codex/config.toml`.
+Repeated `--source PATH` arguments replace those defaults and require `--index`. Output lists source ordinals,
+counts and variable/header names, never values or anchors. Values must have at least 16
+characters and a secret label (including credential or pat), or match a provider pattern.
+Labels match whole segments split at `_`, `-`, `.`, and camelCase boundaries:
+key, token, secret, password, api, auth, access, credential, pat, authorization.
+The long words token, secret, password, passwd and credential also match within
+segments, except the non-secret word tokenizer. The apikey header is an explicit alias.
+Env values contribute both their first decoded word (the runtime consumer form) and
+full decoded text, preserving spaces. An unquoted hash starts a comment only at the
+start of the value or after whitespace; mid-word hashes remain literal. Malformed quoted
+assignments are skipped individually and counted.
+Version dates and numbers are skipped. Slash-prefixed and other path-like values
+remain eligible under secret labels, since credentials can contain slashes. Secret-labelled
+capability/webhook URLs are indexed. Multiline values contribute each line of at least
+16 characters; authorization headers also contribute the token after Bearer, Basic or token.
+Each value is limited to 1024 characters and each anchor to 32 distinct lengths; skipped
+values are counted. Unreadable or malformed sources are reported by safe filename and
+exception class and skipped; the build fails if no source is readable. Names outside
+`[A-Za-z0-9_.-]{1,64}` or containing known values or provider-shaped tokens become
+`<unprintable name>` in summaries and stored source labels.
+
+The index at `~/.config/brainlayer/known-secret-hashes.json` holds SHA256 hashes and
+matching metadata only: character lengths, four-character prefix anchors and source labels.
+It never holds full values; anchors and labels are still sensitive metadata. It is written
+atomically with mode 0600. `BRAINLAYER_SCRUB_INDEX` overrides its path;
+`BRAINLAYER_SCRUB_PROJECT_ROOTS` overrides project roots (separated by `os.pathsep`).
+Rebuild after rotating credentials. Known matches become `[REDACTED:known]`.
+
+A missing or corrupt index warns once on stderr with the rebuild command and still applies
+pattern filtering. `--strict` instead emits no stdout and exits 78. An empty index also warns, and is unusable under `--strict`. This filter does not change the storage pipeline
+and cannot guarantee removal of unknown credential formats.
+
 ### Google Drive authorization lifetime
 
 Google's token response determines the grant lifetime. Authorization and successful

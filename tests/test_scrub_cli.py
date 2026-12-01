@@ -1,0 +1,506 @@
+"""Acceptance checks use synthetic credentials and a fake home only."""
+
+import hashlib
+import json
+import os
+import select
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+VALUE = "figd_" + "q7Jm2Wz9r4Ht8Kv3Nc6Bx1Dy5Lp0Sa"
+SPECIAL = "demo" + "aZ9/+_bK2" * 4 + "="
+ROOT = os.environ.get("BRAINLAYER_SCRUB_TEST_SOURCE", str(Path(__file__).resolve().parents[1] / "src"))
+
+
+def env_for(home):
+    return {
+        **os.environ,
+        "HOME": str(home),
+        "PYTHONPATH": ROOT,
+        "BRAINLAYER_SCRUB_INDEX": str(home / "index.json"),
+        "BRAINLAYER_SCRUB_PROJECT_ROOTS": str(home / "projects"),
+    }
+
+
+def cli(home, *args, data=b""):
+    return subprocess.run(
+        [sys.executable, "-m", "brainlayer.scrub_cli", *args],
+        input=data,
+        capture_output=True,
+        env=env_for(home),
+        timeout=15,
+        check=False,
+    )
+
+
+def build(home, value=VALUE):
+    source = home / "synthetic.env"
+    source.write_text(f'export API_TOKEN="{value}"\nSHORT_TOKEN=short\nDISPLAY_NAME={value}\n')
+    result = cli(home, "--index", "--source", str(source))
+    assert result.returncode == 0, result.stderr
+    return result
+
+
+def test_known_only_and_embedded(tmp_path):
+    build(tmp_path)
+    from brainlayer.pipeline.secret_scrub import redact_known_values
+
+    index = [
+        {
+            "sha256": hashlib.sha256(VALUE.encode()).hexdigest(),
+            "length": len(VALUE),
+            "anchor": VALUE[:4],
+            "source": "synthetic.env:API_TOKEN",
+        }
+    ]
+    assert redact_known_values(VALUE, [])[0] == VALUE
+    assert redact_known_values(VALUE, index) == ("[REDACTED:known]", 1)
+    for value in (VALUE, SPECIAL):
+        build(tmp_path, value)
+        for form in (f"KEY={value}", f'"X-Token": "{value}"', f"--access-token {value}", f"?key={value}&x=1"):
+            result = cli(tmp_path, data=form.encode())
+            assert result.returncode == 0
+            assert value.encode() not in result.stdout
+            assert b"[REDACTED:known]" in result.stdout
+
+
+def test_index_private_and_output_safe(tmp_path):
+    result = build(tmp_path)
+    raw = (tmp_path / "index.json").read_bytes()
+    assert VALUE.encode() not in raw
+    assert (tmp_path / "index.json").stat().st_mode & 0o777 == 0o600
+    assert b"API_TOKEN" in result.stdout
+    assert VALUE.encode() not in result.stdout + result.stderr
+    assert VALUE[:4].encode() not in result.stdout + result.stderr
+    entries = json.loads(raw)
+    assert len(entries) == 1
+    assert set(entries[0]) == {"sha256", "length", "anchor", "source"}
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_missing_corrupt_and_strict(tmp_path, corrupt):
+    if corrupt:
+        (tmp_path / "index.json").write_text("{bad")
+    result = cli(tmp_path, data=("sbp_" + "a" * 40 + "\n").encode() * 2)
+    assert result.returncode == 0
+    assert result.stdout.count(b"[REDACTED:supabase]") == 2
+    assert result.stderr.count(b"brainlayer-scrub --index") == 1
+    strict = cli(tmp_path, "--strict", data=VALUE.encode())
+    assert strict.returncode == 78
+    assert strict.stdout == b""
+
+
+def test_streaming_and_invalid_utf8(tmp_path):
+    build(tmp_path)
+    with subprocess.Popen(
+        [sys.executable, "-m", "brainlayer.scrub_cli"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env_for(tmp_path),
+    ) as proc:
+        try:
+            proc.stdin.write(VALUE.encode() + b"\xff\n")
+            proc.stdin.flush()
+            assert select.select([proc.stdout], [], [], 10)[0], "line not flushed before EOF"
+            assert proc.stdout.readline() == b"[REDACTED:known]\xff\n"
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=10)
+    assert cli(tmp_path, data=b"\x80\xffplain\n").stdout == b"\x80\xffplain\n"
+
+
+def test_defaults_and_selection(tmp_path):
+    envdir = tmp_path / ".config/golems"
+    envdir.mkdir(parents=True)
+    (envdir / "test.env.local").write_text(
+        f"PAT={VALUE}\nPATH_TOKEN=/some/very/long/path/here\n"
+        "PUBLIC_URL=https://example.com/long/path\nNUMBER_TOKEN=1234567890123456\nFLAG_TOKEN=true\n"
+    )
+    braindir = tmp_path / ".config/brainlayer"
+    braindir.mkdir()
+    (braindir / "test.env").write_text(f"OTHER=sbp_{'a' * 40}\n")
+    project = tmp_path / "projects/demo"
+    project.mkdir(parents=True)
+    config = {
+        "mcpServers": {"demo": {"env": {"API_KEY": VALUE, "DISPLAY": VALUE}, "headers": {"Authorization": SPECIAL}}}
+    }
+    (project / ".mcp.json").write_text(json.dumps(config))
+    (tmp_path / ".claude.json").write_text(json.dumps(config))
+    codex = tmp_path / ".codex"
+    codex.mkdir()
+    (codex / "config.toml").write_text(f'[mcp_servers.demo.env]\nCREDENTIAL="{VALUE}"\n')
+    result = cli(tmp_path, "--index")
+    assert result.returncode == 0, result.stderr
+    entries = json.loads((tmp_path / "index.json").read_text())
+    assert len(entries) == 8
+    assert all(not e["source"].endswith((":DISPLAY", ":PUBLIC_URL", ":NUMBER_TOKEN", ":FLAG_TOKEN")) for e in entries)
+
+
+def test_cli_import_is_light(tmp_path):
+    script = (
+        "import sys; import brainlayer.scrub_cli; "
+        'assert "brainlayer.pipeline.semantic_style" not in sys.modules; '
+        'assert "sentence_transformers" not in sys.modules; '
+        'assert "brainlayer.embeddings" not in sys.modules'
+    )
+    result = subprocess.run([sys.executable, "-c", script], env=env_for(tmp_path), capture_output=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("payload", [b"{}", b"[{}]", b"[null]", b"not json"])
+def test_malformed_index_never_echoes_content(tmp_path, payload):
+    (tmp_path / "index.json").write_bytes(payload)
+    result = cli(tmp_path, "--strict", data=VALUE.encode())
+    assert result.returncode == 78
+    assert result.stdout == b""
+    assert VALUE.encode() not in result.stderr
+
+
+def test_multiple_lengths_shared_and_overlapping_anchors():
+    from brainlayer.pipeline.secret_scrub import redact_known_values
+
+    values = ["abcd" + "x" * 16, "abcd" + "x" * 20, "x" * 20 + "end"]
+    entries = [
+        {"anchor": v[:4], "length": len(v), "sha256": hashlib.sha256(v.encode()).hexdigest(), "source": "demo:TOKEN"}
+        for v in values
+    ]
+    text = values[1] + "end"
+    assert redact_known_values(text, entries)[0] == "[REDACTED:known]"
+
+
+def test_source_error_does_not_echo_value_or_replace_index(tmp_path):
+    build(tmp_path)
+    old = (tmp_path / "index.json").read_bytes()
+    source = tmp_path / "bad.json"
+    source.write_text('{"mcpServers":' + VALUE)
+    result = cli(tmp_path, "--index", "--source", str(source))
+    assert result.returncode == 78
+    assert VALUE.encode() not in result.stdout + result.stderr
+    assert VALUE[:4].encode() not in result.stdout + result.stderr
+    assert (tmp_path / "index.json").read_bytes() == old
+
+
+def json_source(home, values, name="synthetic.json"):
+    source = home / name
+    source.write_text(json.dumps({"mcpServers": {"demo": {"env": values}}}))
+    return source
+
+
+@pytest.mark.parametrize("form", ["KEY={}", "password: {}", '{{"password": "{}"}}'])
+def test_r1_raw_known_before_patterns(tmp_path, form):
+    # Mixed-case + digits so scrub_secrets' assignment rule redacts the prefix up to "!" (a low-entropy prefix is
+    # rejected by that rule and would let the old pass order pass this test).
+    value = "Synth3ticPassw0rdAbcdEfghIj!@#$%&*syntheticTail"
+    source = json_source(tmp_path, {"DB_PASSWORD": value})
+    assert cli(tmp_path, "--index", "--source", str(source)).returncode == 0
+    result = cli(tmp_path, data=form.format(value).encode())
+    assert b"[REDACTED:known]" in result.stdout
+    assert b"syntheticTail" not in result.stdout
+
+
+def test_r1_uri_before_provider_patterns(tmp_path):
+    value = "https://demo:syntheticPassword@example.invalid/path/sbp_" + "a" * 40
+    source = json_source(tmp_path, {"API_TOKEN": value})
+    assert cli(tmp_path, "--index", "--source", str(source)).returncode == 0
+    assert cli(tmp_path, data=value.encode()).stdout == b"[REDACTED:known]"
+
+
+def test_r1_multiline_json(tmp_path):
+    lines = [
+        "-----BEGIN SYNTHETIC " + "PRIVATE KEY-----",  # split so the publication guard's PEM-header rule stays quiet
+        "syntheticPemLineOne0123456789",
+        "syntheticPemLineTwo0123456789",
+        "-----END SYNTHETIC PRIVATE KEY-----",
+    ]
+    source = json_source(tmp_path, {"PRIVATE_KEY": "\n".join(lines)})
+    assert cli(tmp_path, "--index", "--source", str(source)).returncode == 0
+    assert cli(tmp_path, data="\n".join(lines).encode()).stdout == b"\n".join([b"[REDACTED:known]"] * 4)
+
+
+@pytest.mark.parametrize("name", ["BAD TOKEN\nNAME", "TOKEN_" + "n" * 70, VALUE])
+def test_r1_names_are_safe(tmp_path, name):
+    source = json_source(tmp_path, {"API_TOKEN": VALUE, name: "sbp_" + "a" * 40})
+    result = cli(tmp_path, "--index", "--source", str(source))
+    assert result.returncode == 0
+    assert b"<unprintable name>" in result.stdout
+    assert name.encode() not in result.stdout
+    assert VALUE.encode() not in (tmp_path / "index.json").read_bytes()
+
+
+def test_r1_segment_selection(tmp_path):
+    values = {
+        "DATA_PATH": "data/models/foo/bar.bin",
+        "API_VERSION": "2024-06-01-preview",
+        "TOKENIZER_MODEL": "bert-base-uncased-model",
+        "AUTHOR_NAME": "Jane Developer Example",
+        "DISPATCH_QUEUE": "default-dispatch-queue",
+    }
+    secret_names = [
+        "SUPABASE_ACCESS_TOKEN",
+        "API_KEY",
+        "GITHUB_PAT",
+        "X-Figma-Token",
+        "Authorization",
+        "DB_PASSWORD",
+        "apiKey",
+    ]
+    values.update(dict.fromkeys(secret_names, VALUE))
+    source = json_source(tmp_path, values)
+    assert cli(tmp_path, "--index", "--source", str(source)).returncode == 0
+    entries = json.loads((tmp_path / "index.json").read_text())
+    assert {e["source"].split(":")[1] for e in entries} == set(secret_names)
+
+
+def test_r1_webhook(tmp_path):
+    value = "https://example.invalid/webhook/synthetic-capability"
+    source = json_source(tmp_path, {"WEBHOOK_TOKEN": value})
+    assert cli(tmp_path, "--index", "--source", str(source)).returncode == 0
+    assert cli(tmp_path, data=value.encode()).stdout == b"[REDACTED:known]"
+
+
+@pytest.mark.parametrize("kind", ["multiline", "null", "missing", "quote", "ipv6"])
+def test_r1_one_bad_source_isolated(tmp_path, kind):
+    good = json_source(tmp_path, {"API_TOKEN": VALUE})
+    bad = tmp_path / "bad.env"
+    if kind == "multiline":
+        bad.write_text('API_TOKEN="first line\nsecond line"\n')
+    elif kind == "null":
+        bad = tmp_path / "bad.json"
+        bad.write_text('{"mcpServers":{"bad":{"env":null}}}')
+    elif kind == "quote":
+        bad.write_text('API_TOKEN="synthetic\\"quotedValue0123456789"\n')
+    elif kind == "ipv6":
+        bad = json_source(tmp_path, {"API_TOKEN": "https://[invalid/long-synthetic-token"}, "bad.json")
+    result = cli(tmp_path, "--index", "--source", str(bad), "--source", str(good))
+    assert result.returncode == 0
+    if kind in {"null", "missing"}:
+        assert b"skipped bad." in result.stdout
+        assert b"Error)" in result.stdout
+    assert cli(tmp_path, data=VALUE.encode()).stdout == b"[REDACTED:known]"
+
+
+def test_r1_env_runtime_escapes(tmp_path):
+    source = tmp_path / "synthetic.env"
+    source.write_text('API_TOKEN="synthetic\\"quotedValue0123456789"\n')
+    assert cli(tmp_path, "--index", "--source", str(source)).returncode == 0
+    assert cli(tmp_path, data=b'synthetic"quotedValue0123456789').stdout == b"[REDACTED:known]"
+
+
+def test_r1_env_linear_whitespace(tmp_path):
+    import time
+
+    source = tmp_path / "synthetic.env"
+    source.write_text('API_TOKEN="' + VALUE + '"' + " " * 100000 + "# comment\n")
+    start = time.monotonic()
+    result = cli(tmp_path, "--index", "--source", str(source))
+    assert result.returncode == 0
+    assert time.monotonic() - start < 3
+
+
+def test_r1_nested_claude_and_codex_headers(tmp_path):
+    (tmp_path / ".claude.json").write_text(
+        json.dumps(
+            {
+                "projects": {
+                    "demo": {
+                        "mcpServers": {"demo": {"env": {"API_TOKEN": VALUE}, "headers": {"Authorization": SPECIAL}}}
+                    }
+                }
+            }
+        )
+    )
+    (tmp_path / ".codex").mkdir()
+    (tmp_path / ".codex/config.toml").write_text(f'[mcp_servers.demo.http_headers]\nAuthorization="{VALUE}"\n')
+    assert cli(tmp_path, "--index").returncode == 0
+    entries = json.loads((tmp_path / "index.json").read_text())
+    assert len(entries) == 3
+    assert cli(tmp_path, data=VALUE.encode()).stdout == b"[REDACTED:known]"
+
+
+def test_r1_source_requires_index(tmp_path):
+    result = cli(tmp_path, "--source", "unused")
+    assert result.returncode == 2
+    assert b"usage:" in result.stderr
+
+
+def test_r1_bounded_same_anchor(tmp_path):
+    import time
+
+    source = json_source(tmp_path, {f"TOKEN_{n}": "z" * n for n in range(16, 516)})
+    start = time.monotonic()
+    result = cli(tmp_path, "--index", "--source", str(source))
+    assert result.returncode == 0
+    entries = json.loads((tmp_path / "index.json").read_text())
+    assert len({e["length"] for e in entries}) <= 32
+    assert b"exceeding index limits" in result.stdout
+    assert cli(tmp_path, data=b"z" * 100000).stdout == b"[REDACTED:known]"
+    assert time.monotonic() - start < 8
+
+
+@pytest.mark.parametrize("kind", ["long", "lengths"])
+def test_r1_hostile_saved_index_rejected(tmp_path, kind):
+    lengths = [100000] if kind == "long" else range(16, 60)
+    entries = [{"length": n, "anchor": "zzzz", "sha256": "a" * 64, "source": "demo:TOKEN"} for n in lengths]
+    (tmp_path / "index.json").write_text(json.dumps(entries))
+    result = cli(tmp_path, "--strict", data=b"z" * 1000)
+    assert result.returncode == 78
+    assert result.stdout == b""
+
+
+def test_r1_long_source_skipped(tmp_path):
+    source = json_source(tmp_path, {"API_TOKEN": "z" * 2000})
+    result = cli(tmp_path, "--index", "--source", str(source))
+    assert result.returncode == 0
+    assert b"exceeding index limits" in result.stdout
+    assert json.loads((tmp_path / "index.json").read_text()) == []
+
+
+def test_r1_empty_index_strict(tmp_path):
+    source = json_source(tmp_path, {"DISPLAY": VALUE})
+    result = cli(tmp_path, "--index", "--source", str(source))
+    assert b"0 entries" in result.stderr
+    result = cli(tmp_path, "--strict", data=b"plain")
+    assert result.returncode == 78
+    assert result.stdout == b""
+
+
+def test_r1_directory_private(tmp_path):
+    env = env_for(tmp_path)
+    env["BRAINLAYER_SCRUB_INDEX"] = str(tmp_path / "private/index.json")
+    source = json_source(tmp_path, {"API_TOKEN": VALUE})
+    result = subprocess.run(
+        [sys.executable, "-m", "brainlayer.scrub_cli", "--index", "--source", str(source)],
+        env=env,
+        capture_output=True,
+        umask=0,
+        check=False,
+    )
+    assert result.returncode == 0
+    assert (tmp_path / "private").stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.parametrize("scheme", ["Bearer", "Basic", "token"])
+def test_r1_header_token_alone(tmp_path, scheme):
+    source = json_source(tmp_path, {"Authorization": f"{scheme} {VALUE}"})
+    assert cli(tmp_path, "--index", "--source", str(source)).returncode == 0
+    assert cli(tmp_path, data=VALUE.encode()).stdout == b"[REDACTED:known]"
+
+
+def test_r1_broken_pipe_quiet(tmp_path):
+    build(tmp_path)
+    reader, writer = os.pipe()
+    os.close(reader)
+    result = subprocess.run(
+        [sys.executable, "-m", "brainlayer.scrub_cli"],
+        input=b"plain\n" * 1000,
+        stdout=writer,
+        stderr=subprocess.PIPE,
+        env=env_for(tmp_path),
+        check=False,
+    )
+    os.close(writer)
+    assert result.returncode == 0
+    assert result.stderr == b""
+
+
+@pytest.mark.parametrize("name", ["NGROK_AUTHTOKEN", "apikey", "ACCESSTOKEN", "SECRETKEY", "servicepasswd"])
+def test_r2_compound_secret_names(tmp_path, name):
+    source = json_source(tmp_path, {name: VALUE})
+    assert cli(tmp_path, "--index", "--source", str(source)).returncode == 0
+    result = cli(tmp_path, data=("tool --value " + VALUE).encode())
+    assert result.stdout == b"tool --value [REDACTED:known]"
+
+
+def test_r2_slash_base64_secret(tmp_path):
+    value = "SyntheticSlashCredential/AbCdEf0123456789"
+    source = json_source(tmp_path, {"AWS_SECRET_ACCESS_KEY": value})
+    assert cli(tmp_path, "--index", "--source", str(source)).returncode == 0
+    assert cli(tmp_path, data=value.encode()).stdout == b"[REDACTED:known]"
+
+
+def test_r2_apostrophe_comment_and_bad_line(tmp_path):
+    source = tmp_path / "synthetic.env"
+    source.write_text(
+        f"API_KEY={VALUE}\nOTHER_TOKEN={SPECIAL} # don't share\nHASH_TOKEN={SPECIAL}#suffix\nBAD_TOKEN=\"unfinished\n"
+    )
+    result = cli(tmp_path, "--index", "--source", str(source))
+    assert result.returncode == 0
+    assert b"skipped 1 malformed env lines" in result.stdout
+    assert cli(tmp_path, data=f"{VALUE}\n{SPECIAL}\n".encode()).stdout == b"[REDACTED:known]\n[REDACTED:known]\n"
+
+
+@pytest.mark.parametrize("value", ["correct horse battery staple x", "synthetic   spaced   credential"])
+def test_r2_unquoted_full_secret_with_spaces(tmp_path, value):
+    source = tmp_path / "synthetic.env"
+    source.write_text(f"API_SECRET={value}\n")
+    assert cli(tmp_path, "--index", "--source", str(source)).returncode == 0
+    assert cli(tmp_path, data=value.encode()).stdout == b"[REDACTED:known]"
+
+
+def test_bots_known_prefix_of_provider_token(tmp_path):
+    prefix = "sbp_" + "a" * 16
+    build(tmp_path, prefix)
+    result = cli(tmp_path, "--strict", data=(prefix + "a" * 24).encode())
+    assert result.returncode == 0
+    assert result.stdout == b"[REDACTED:known]"
+
+
+@pytest.mark.parametrize("suffix", ["", " # don't share"])
+def test_bots_literal_hash_in_spaced_value(tmp_path, suffix):
+    value = "correct horse#battery staple x"
+    source = tmp_path / "synthetic.env"
+    source.write_text("API_SECRET=" + value + suffix + "\n")
+    assert cli(tmp_path, "--index", "--source", str(source)).returncode == 0
+    result = cli(tmp_path, "--strict", data=value.encode())
+    assert result.returncode == 0
+    assert result.stdout == b"[REDACTED:known]"
+
+
+def test_bots_escaped_space_before_hash(tmp_path):
+    # In a shell, "correct\ #battery..." is one word: the escaped space does not start a comment.
+    source = tmp_path / "synthetic.env"
+    source.write_text("API_SECRET=correct\\ #batteryStaple7\n")
+    assert cli(tmp_path, "--index", "--source", str(source)).returncode == 0
+    result = cli(tmp_path, "--strict", data=b"correct #batteryStaple7")
+    assert result.returncode == 0
+    assert result.stdout == b"[REDACTED:known]"
+
+
+def test_bots_slash_prefixed_value(tmp_path):
+    value = "/" + "AbCdEf0123456789" * 2 + "GhIjKlMnO"
+    source = tmp_path / "synthetic.env"
+    source.write_text("AWS_SECRET_ACCESS_KEY=" + value + "\nDATA_PATH=" + value + "\n")
+    assert cli(tmp_path, "--index", "--source", str(source)).returncode == 0
+    entries = json.loads((tmp_path / "index.json").read_text())
+    assert len(entries) == 1
+    assert entries[0]["source"].endswith(":AWS_SECRET_ACCESS_KEY")
+    assert cli(tmp_path, "--strict", data=value.encode()).stdout == b"[REDACTED:known]"
+
+
+@pytest.mark.parametrize("separator", ["  ", "\t"])
+def test_bots_authorization_whitespace(tmp_path, separator):
+    source = tmp_path / "synthetic.json"
+    source.write_text(
+        json.dumps({"mcpServers": {"demo": {"headers": {"Authorization": "Bearer" + separator + VALUE}}}})
+    )
+    assert cli(tmp_path, "--index", "--source", str(source)).returncode == 0
+    assert cli(tmp_path, "--strict", data=VALUE.encode()).stdout == b"[REDACTED:known]"
+
+
+@pytest.mark.parametrize("location", ["filename", "field"])
+def test_bots_provider_shaped_names(tmp_path, location):
+    token = "sbp_" + "a" * 40
+    name = "API_TOKEN_" + token + "_VALUE" if location == "field" else "API_TOKEN"
+    source = tmp_path / ((token if location == "filename" else "synthetic") + ".json")
+    source.write_text(json.dumps({"mcpServers": {"demo": {"env": {name: VALUE}}}}))
+    result = cli(tmp_path, "--index", "--source", str(source))
+    assert result.returncode == 0
+    assert token.encode() not in result.stdout + result.stderr
+    entries = json.loads((tmp_path / "index.json").read_text())
+    assert len(entries) == 1
+    assert token not in entries[0]["source"]
+    assert "<unprintable name>" in entries[0]["source"]
