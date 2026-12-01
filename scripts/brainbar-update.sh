@@ -99,6 +99,7 @@ STEP=preflight
 MUTATED=0
 BACKUP=""
 SAVED=""
+FORMULA_SAVED="$ROOT/Backups.noindex/LaunchAgents-before-formula-$OP"
 STOPPED=0
 CONSOLIDATED=0
 UNKNOWN=0
@@ -240,7 +241,7 @@ restore_or_recover() {
   state recovery-required "Restore plists: cp -p '$SAVED/com.brainlayer.brainbar.plist' '$SAVED/com.brainlayer.brainbar-daemon.plist' '$AGENTS/' then run: $CLI brainbar activate --verify --timeout 90"
   exit 1
 }
-# The cask uninstall trashes both plists; put back the saved copy of any that postflight did not write.
+# Homebrew may remove both plists; put back the saved copy of any that postflight did not write.
 restore_agents() {
   local label
   [ -n "$SAVED" ] || return 0
@@ -323,8 +324,11 @@ finish() {
     if [ "$MUTATED" = 0 ]; then
       state failed "${FAILURE:-Update preflight failed. Check Homebrew and try again. See update.log.}"
     else
-      state failed "${FAILURE:-Step $STEP failed. Run: /opt/homebrew/bin/brainlayer brainbar activate --verify --timeout 90}"
+      state failed "${FAILURE:-Step $STEP failed. Run: $CLI brainbar activate --verify --timeout 90}"
     fi
+  fi
+  if [ -d "$FORMULA_SAVED" ]; then
+    rm -f "$FORMULA_SAVED"/*.plist && rmdir "$FORMULA_SAVED" || echo "Could not prune $FORMULA_SAVED" >&2
   fi
   cleanup
   exit "$rc"
@@ -373,6 +377,12 @@ if [ "$HANDOFF" = 0 ]; then
   OLD_KEG=${OLD_KEG_ID%%$'\n'*}
   CELLAR=$(cd "$PREFIX/Cellar/brainlayer" && pwd -P)
   case "$OLD_KEG" in "$CELLAR/"*) ;; *) exit 1 ;; esac
+  # Capture the old plists before stopping jobs or letting Homebrew mutate them.
+  mkdir -p "$FORMULA_SAVED"
+  for label in $LABELS; do
+    [ ! -f "$AGENTS/$label.plist" ] || cp -p "$AGENTS/$label.plist" "$FORMULA_SAVED/$label.plist" || exit 1
+  done
+  SAVED="$FORMULA_SAVED"
   STEP=quiesce
   state "$STEP"
   if ! drain_supervisor; then
@@ -387,6 +397,7 @@ if [ "$HANDOFF" = 0 ]; then
   brew upgrade --formula etanhey/layers/brainlayer </dev/null
 else
   STOPPED=${BRAINBAR_UPDATE_QUIESCED:-0}
+  if [ -d "$FORMULA_SAVED" ]; then SAVED="$FORMULA_SAVED"; fi
   STEP=formula
   MUTATED=1
 fi
@@ -414,9 +425,10 @@ state "$STEP"
 OLD=$("$PLIST" -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")
 [[ "$OLD" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 BACKUP="$ROOT/Backups.noindex/BrainBar.backup-$OLD-$OP.app"
-SAVED="$ROOT/Backups.noindex/LaunchAgents-$OP"
-mkdir -p "$SAVED"
-for label in $LABELS; do cp -p "$AGENTS/$label.plist" "$SAVED/$label.plist"; done
+CASK_SAVED="$ROOT/Backups.noindex/LaunchAgents-$OP"
+mkdir -p "$CASK_SAVED"
+for label in $LABELS; do cp -p "$AGENTS/$label.plist" "$CASK_SAVED/$label.plist"; done
+SAVED="$CASK_SAVED"
 STEP=stop
 state "$STEP"
 stop_brainbar

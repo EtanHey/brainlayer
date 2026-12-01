@@ -23,19 +23,13 @@ checks the job snapshot and process list. The app retries a waiting update
 after 60 seconds once the busy check clears. It uses the same operation
 and copied helper.
 
-The scheduled calendar launcher takes a shared, nonblocking lock before it
-execs keg Python. It holds the lease for the run. If an update owns custody,
-the launcher journals `update-lock-wait` and waits up to 30 minutes. If the
-lock clears it completes the scheduled run. At the deadline it journals
-`deferred` and raises the existing database backup alert. The updater waits
-for a backup that already holds custody.
-
 Once the installer has exclusive custody, it asks the resident supervisor to
 drain its continuous jobs. It refuses to proceed while an interval job is
 still active. The helper then stops BrainBar and drains its children before
 the formula upgrade.
-It verifies the installed keg and consolidates services before saving the
-LaunchAgent plists and backing up the old app. After the cask reinstall, it checks
+The helper saves the current LaunchAgent plists before the formula upgrade.
+After signature verification and consolidation, it saves the current plists
+again for the cask reinstall and backs up the old app. After the cask reinstall, it checks
 the plists, verifies the bundle signature and Gatekeeper assessment, and carries
 the old approval. The final activation verifies a real MCP handshake. The helper
 then checks the installed bundle version.
@@ -79,7 +73,7 @@ admission again before restarting. After signatures pass, an owner-bound receipt
 allows the verified replacement supervisor to start its continuous jobs for
 consolidation readiness. The existing activation lock is unchanged.
 
-The Swift launchers, Python job admission, calendar, and fleet watchdog check
+The Swift launchers, Python job admission, and fleet watchdog check
 the same kernel flock. When the shared lock is available, launch can proceed
 even if an old receipt names a PID now used by another process. The supervisor
 requires both exclusive custody and a live PID for owner-bound operations.

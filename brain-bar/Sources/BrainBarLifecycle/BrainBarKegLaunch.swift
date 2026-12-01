@@ -41,14 +41,29 @@ public enum BrainBarKegLaunch {
         return nil
     }
 
+    /// Read an idle receipt under shared custody so an installer cannot finish
+    /// between reading its last step and deciding whether it is still active.
+    public static func updateReceipt(root: String) throws -> (text: String?, active: Bool) {
+        let path = root + "/update-state"
+        do {
+            return try whileIdle(root: root) { (try read(path), false) }
+        } catch Blocked.updating {
+            return (try read(path), true)
+        }
+    }
+
     /// A waiting helper exits without mutating the keg. Only its own operation
     /// can settle the receipt, using the same exclusive lock as the installer.
-    public static func cancelWaiting(root: String, operation: String) throws {
+    @discardableResult
+    public static func cancelWaiting(root: String, operation: String) throws -> String? {
         try withLock(root: root, mode: LOCK_EX) {
-            let lines = try read(root + "/update-state")?.components(separatedBy: "\n") ?? []
-            guard lines.count >= 2, lines[0] == operation, lines[1] == "waiting" else { return }
+            let receipt = try read(root + "/update-state")
+            let lines = receipt?.components(separatedBy: "\n") ?? []
+            guard lines.count >= 2, lines[0] == operation else { return nil }
+            guard lines[1] == "waiting" else { return receipt }
             try Data("\(operation)\ncancelled\n\n".utf8)
                 .write(to: URL(fileURLWithPath: root + "/update-state"), options: .atomic)
+            return nil
         }
     }
 

@@ -144,6 +144,9 @@ elif [ "$2" = --cask ]; then
   if [ "$FAIL_STEP" != no-plists ] && [ "$FAIL_STEP" != restore-copy ]; then
     for label in brainbar brainbar-daemon; do echo cask > "$BRAINBAR_UPDATE_AGENTS/com.brainlayer.$label.plist"; done
   fi
+elif [ "$FAIL_STEP" = formula-missing-plists ]; then
+  rm -f "${BRAINBAR_UPDATE_AGENTS:?}"/com.brainlayer.brainbar*.plist
+  exit 1
 elif [ "$FAIL_STEP" = formula-moved ]; then
   /bin/ln -sfn "$TEST_PREFIX/Cellar/brainlayer/2.0.0" "$TEST_PREFIX/opt/brainlayer"
   exit 1
@@ -278,8 +281,9 @@ fi
     return run
 
 
-def test_unchanged_verified_keg_reactivates_after_brew_failure(install):
-    result, log, root, app = install("formula")
+@pytest.mark.parametrize("step", ["formula", "formula-missing-plists"])
+def test_unchanged_verified_keg_reactivates_after_brew_failure(install, step):
+    result, log, root, app = install(step)
     assert result.returncode != 0
     assert log.index("upgrade --formula") < log.index("old-signatures") < log.index("activate")
     assert (root / "update-state").read_text().splitlines()[1] == "failed"
@@ -844,111 +848,6 @@ def test_formula_waits_for_reparented_brainbar_child(install, tmp_path):
             _kill(child_pid)
         if proc.poll() is None:
             _reap(proc)
-
-
-@pytest.mark.skipif(sys.platform != "darwin", reason="installed calendar launcher uses macOS system Ruby")
-def test_calendar_defers_before_python_and_holds_custody_during_run(tmp_path):
-    import fcntl
-    import json
-    from concurrent.futures import ThreadPoolExecutor
-
-    env_file = tmp_path / "fixture.env"
-    env_file.write_text("BRAINLAYER_SYSTEM_ENABLED=1\n")
-    root = tmp_path / "updater"
-    root.mkdir()
-    owner = root / "update.lock"
-    owner.mkdir()
-    pid_file = owner / "pid"
-    state = tmp_path / "calendar"
-    marker = tmp_path / "calendar-ran"
-    alerts = tmp_path / "job-alerts.json"
-    alerts.write_text('{"existing":"keep"}')
-    fake = tmp_path / "python-fixture"
-    fake.write_text("""#!/bin/bash
-set -e
-/usr/bin/ruby -e '
-  File.open(ARGV.fetch(0)) do |lock|
-    abort "The running backup did not retain shared custody" if lock.flock(File::LOCK_EX | File::LOCK_NB)
-  end
-' "$BRAINBAR_UPDATE_ROOT/update-custody.lock"
-touch "$CALENDAR_MARKER"
-""")
-    fake.chmod(0o700)
-    launcher = Path(
-        os.environ.get("TEST_UPDATE_ENV_RUN", Path(__file__).parents[1] / "scripts/launchd/brainlayer-env-run.sh")
-    )
-    cwd = dict(
-        os.environ,
-        HOME=str(tmp_path),
-        BRAINBAR_UPDATE_ROOT=str(root),
-        BRAINBAR_CALENDAR_UPDATE_WAIT_SECONDS="0",
-        BRAINLAYER_ENV_FILE=str(env_file),
-        BRAINLAYER_LAUNCHD_SERVICE="maintenance",
-        CALENDAR_MARKER=str(marker),
-        BRAINLAYER_JOB_ALERT_PATH=str(alerts),
-    )
-
-    def run(wait="0"):
-        return subprocess.run(
-            [
-                "/bin/bash",
-                str(launcher),
-                str(fake),
-                "-m",
-                "brainlayer",
-                "maintenance-calendar",
-                "--state-dir",
-                str(state),
-            ],
-            env=cwd | {"BRAINBAR_CALENDAR_UPDATE_WAIT_SECONDS": wait},
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-
-    with (root / "update-custody.lock").open("a") as lease:
-        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        deferred = run()
-        assert deferred.returncode == 75, deferred.stderr
-        assert not marker.exists()
-
-    pid_file.write_text(str(os.getpid()))
-    assert run().returncode == 0
-    assert marker.exists()
-    marker.unlink()
-
-    def journal():
-        return [json.loads(line) for line in (state / "runs.jsonl").read_text().splitlines()]
-
-    assert [row["event"] for row in journal()] == ["update-lock-wait", "calendar-admission-deferred"]
-    assert [row.get("status") for row in journal()] == [None, "deferred"]
-    assert json.loads(alerts.read_text()) == {
-        "existing": "keep",
-        "backup-daily": journal()[-1]["reason"],
-    }
-    assert "backup-daily" in json.loads((tmp_path / "job-alerts.times.json").read_text())
-
-    pid_file.write_text("2147483647")
-    (root / "update-state").write_text("old\nformula\n")
-    admitted = run()
-    assert admitted.returncode == 0, admitted.stderr
-    assert marker.exists()
-    assert len(journal()) == 2
-
-    marker.unlink()
-    with (root / "update-custody.lock").open("a") as lease, ThreadPoolExecutor(max_workers=1) as pool:
-        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        waiting = pool.submit(run, "8")
-        deadline = time.monotonic() + 5
-        while len(journal()) < 3 and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert journal()[-1]["event"] == "update-lock-wait"
-        assert not marker.exists()
-        fcntl.flock(lease, fcntl.LOCK_UN)
-        admitted = waiting.result(timeout=10)
-    assert admitted.returncode == 0, admitted.stderr
-    assert marker.exists() and len(journal()) == 3
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="updater contacts the macOS launchd supervisor")

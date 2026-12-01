@@ -804,6 +804,69 @@ def test_update_drain_refuses_live_interval_then_stops_only_continuous_jobs(tmp_
     assert not watch.paused
 
 
+def test_drain_rechecks_owner_after_pending_startup(tmp_path, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from brainlayer.service_supervisor import Component, Supervisor
+
+    root = tmp_path / "update"
+    lock = root / "update.lock"
+    lock.mkdir(parents=True)
+    (lock / "pid").write_text(str(os.getpid()))
+    supervisor = Supervisor({"watch": Component(("watch",), update_root=root)}, tmp_path / "control.sock")
+    stop = AsyncMock()
+    monkeypatch.setattr(supervisor, "_stop_child", stop)
+    with (root / "update-custody.lock").open("a") as custody:
+        fcntl.flock(custody, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        async def finish_start(_child):
+            fcntl.flock(custody, fcntl.LOCK_UN)
+
+        monkeypatch.setattr(supervisor, "_wait_start", finish_start)
+        with pytest.raises(ValueError, match="live update owner"):
+            asyncio.run(supervisor._drain_for_update(str(os.getpid())))
+    stop.assert_not_awaited()
+
+
+def test_drain_waits_for_all_stops_before_reporting_error(tmp_path, monkeypatch):
+    import asyncio
+
+    from brainlayer.service_supervisor import Component, Supervisor
+
+    root = tmp_path / "update"
+    lock = root / "update.lock"
+    lock.mkdir(parents=True)
+    (lock / "pid").write_text(str(os.getpid()))
+    watch = Component(("watch",), update_root=root)
+    hotlane = Component(("hotlane",), update_root=root)
+    supervisor = Supervisor({"watch": watch, "hotlane": hotlane}, tmp_path / "control.sock")
+
+    async def run():
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def stop(child):
+            if child is watch:
+                raise RuntimeError("watch cleanup failed")
+            started.set()
+            await finish.wait()
+
+        monkeypatch.setattr(supervisor, "_stop_child", stop)
+        drain = asyncio.create_task(supervisor._drain_for_update(str(os.getpid())))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            done, pending = await asyncio.wait({drain}, timeout=0.05)
+            assert not done and drain in pending
+        finally:
+            finish.set()
+            with pytest.raises(RuntimeError, match="watch cleanup failed"):
+                await drain
+
+    with (root / "update-custody.lock").open("a") as custody:
+        fcntl.flock(custody, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        asyncio.run(run())
+
+
 def test_only_verified_replacement_continuous_jobs_start_during_consolidation(tmp_path, monkeypatch):
     from brainlayer import service_supervisor
 

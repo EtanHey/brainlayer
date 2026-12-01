@@ -165,8 +165,11 @@ enum BrainBarReleaseFeed {
         lifecycleGeneration += 1
         if phase == .waiting {
             do {
-                try BrainBarKegLaunch.cancelWaiting(root: stateRoot, operation: operation)
-                self.operation = nil; phase = .idle; detail = ""
+                if let receipt = try BrainBarKegLaunch.cancelWaiting(root: stateRoot, operation: operation) {
+                    applyReceipt(receipt.components(separatedBy: "\n"), active: false)
+                } else {
+                    self.operation = nil; phase = .idle; detail = ""
+                }
             } catch {
                 detail = "Could not cancel while update custody is held. Try again."
             }
@@ -184,28 +187,8 @@ enum BrainBarReleaseFeed {
         }
         if phase == .installing {
             try? publishJobs()
-            if let text = try? String(contentsOfFile: stateRoot + "/update-state", encoding: .utf8) {
-                let lines = text.components(separatedBy: "\n")
-                if lines.count >= 3, lines[0] == operation {
-                    canCancel = lines[1] == "preflight" && detail != "Cancelling…"
-                    switch lines[1] {
-                    case "success": operation = nil; phase = .idle; detail = "Updated — relaunching"
-                    case "failed", "recovery-required": operation = nil; phase = .failed; detail = lines[2]
-                    case "waiting": phase = .waiting; waitingRetryAt = now().addingTimeInterval(60); detail = lines[2]
-                    case "cancelled": phase = .idle; operation = nil; detail = "Cancelled"
-                    default:
-                        if (try? BrainBarKegLaunch.liveUpdatePID(root: stateRoot)) == nil {
-                            canCancel = false
-                            phase = .failed
-                            detail = "Interrupted update requires recovery. See update-state and update.log."
-                        } else if detail != "Cancelling…" { detail = "Updating…" }
-                    }
-                } else if let launchedAt, now().timeIntervalSince(launchedAt) > 15 {
-                    phase = .failed; detail = "Update did not acquire custody. See update.log."
-                }
-            } else if let launchedAt, now().timeIntervalSince(launchedAt) > 15 {
-                phase = .failed; detail = "Update helper did not start. See update.log."
-            }
+            pollInstallingReceipt()
+            if phase == .idle || phase == .failed { return }
         }
         if phase == .waiting {
             if now() >= (waitingRetryAt ?? .distantPast) {
@@ -215,22 +198,47 @@ enum BrainBarReleaseFeed {
         } else if lastAttempt.map({ now().timeIntervalSince($0) >= 6 * 3600 }) ?? true { await check() }
     }
 
+    private func pollInstallingReceipt() {
+        guard let receipt = try? BrainBarKegLaunch.updateReceipt(root: stateRoot) else { return }
+        if let text = receipt.text {
+            let lines = text.components(separatedBy: "\n")
+            if lines.count >= 3, lines[0] == operation {
+                applyReceipt(lines, active: receipt.active)
+                return
+            }
+        }
+        if !receipt.active, let launchedAt, now().timeIntervalSince(launchedAt) > 15 {
+            phase = .failed
+            detail = receipt.text == nil ? "Update helper did not start. See update.log."
+                : "Update did not acquire custody. See update.log."
+        }
+    }
+
     func resumeAttempt() {
-        guard let text = try? String(contentsOfFile: stateRoot + "/update-state", encoding: .utf8) else { return }
+        guard let receipt = try? BrainBarKegLaunch.updateReceipt(root: stateRoot), let text = receipt.text else { return }
         let lines = text.components(separatedBy: "\n")
         guard lines.count >= 3 else { phase = .failed; detail = "Unreadable update state"; return }
+        guard !["success", "cancelled"].contains(lines[1]) else { return }
+        operation = lines[0]
+        if receipt.active { detail = "Update in progress — see update.log" }
+        applyReceipt(lines, active: receipt.active)
+    }
+
+    private func applyReceipt(_ lines: [String], active: Bool) {
+        guard lines.count >= 3 else { phase = .failed; detail = "Unreadable update state"; return }
+        canCancel = active && lines[1] == "preflight" && detail != "Cancelling…"
         switch lines[1] {
-        case "success", "cancelled": break
-        case "waiting":
-            operation = lines[0]; phase = .waiting; detail = lines[2]
-            waitingRetryAt = now().addingTimeInterval(60)
+        case "success": operation = nil; phase = .idle; detail = "Updated — relaunching"
         case "failed", "recovery-required": operation = nil; phase = .failed; detail = lines[2]
+        case "waiting": phase = .waiting; waitingRetryAt = now().addingTimeInterval(60); detail = lines[2]
+        case "cancelled": phase = .idle; operation = nil; detail = "Cancelled"
         default:
-            operation = lines[0]
-            if (try? BrainBarKegLaunch.liveUpdatePID(root: stateRoot)) != nil {
-                phase = .installing; detail = "Update in progress — see update.log"
+            if active {
+                phase = .installing
+                if detail != "Cancelling…" && detail != "Update in progress — see update.log" { detail = "Updating…" }
             } else {
-                phase = .failed; detail = "Interrupted update requires recovery. See update-state and update.log."
+                phase = .failed
+                detail = "Interrupted update requires recovery. See update-state and update.log."
             }
         }
     }

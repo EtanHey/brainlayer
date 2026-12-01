@@ -218,6 +218,14 @@
         "target": "import subprocess"
       }
     },
+    "0c81add8e3aa9555e8beb25a3f322a059df0e5a6a5d9553032e0e7878430d25f": {
+      "non_cloud_purpose": "Release-feed checks, filesystem-only installer discovery, and local launchd install custody. Retries parked updates when jobs clear. No model transport.",
+      "site": {
+        "body_sha256": "6c858b5579f40023f9a8c8eecbf5279313f46d5a0184fb541fc82527c458f1ca",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBar/BrainBarUpdates.swift"
+      }
+    },
     "0cae249235c5c27570d18a939c4b5eb04463c75502e59d934725923d49a188ac": {
       "non_cloud_purpose": "Local APFS volume detection and separate-process cp-c snapshot copying, including subprocess exception/import metadata; no network or model sender.",
       "site": {
@@ -2094,6 +2102,14 @@
         "target": "subprocess.check_output"
       }
     },
+    "4b03b2eafb1d64838d72fd1e7aa46c2c538515e740358e45462ec0e7c88d324f": {
+      "non_cloud_purpose": "Homebrew release updater. Owner-only local supervisor drain, inherited custody through the installer and handoff, signature-gated recovery of the unchanged keg, and a verified replacement receipt for consolidation. Stops BrainBar jobs and their descendants before formula, checks local health and unregisters retained rollback after success.",
+      "site": {
+        "body_sha256": "66685d1ee04366b6b9b486b15bd439bdfb7a36a49133601f06033706d0e8c7f4",
+        "kind": "non_python_source",
+        "path": "scripts/brainbar-update.sh"
+      }
+    },
     "4b9b97737314e11702ffe1c4cc3153977f02db0788ce25a808a4e40c8810f446": {
       "non_cloud_purpose": "Bind stdlib importlib.machinery.PathFinder for read-only installed module spec resolution without package execution; no dynamic model loader, network transport or model sender.",
       "site": {
@@ -3408,14 +3424,6 @@
         "owner": "<module>.boot_id",
         "path": "src/brainlayer/maintenance_control.py",
         "target": "ctypes.CDLL"
-      }
-    },
-    "78bd68546611a8999f5a55c032525b9ce39acaa18910154116061a0e9c00450d": {
-      "non_cloud_purpose": "Private launchd configuration and local calendar admission before keg Python exec. Shared custody preserves running backups. The calendar records its bounded wait and uses the existing local job alert on timeout.",
-      "site": {
-        "body_sha256": "b95abf602c9f33ba1cc1bbaebf0c994a34172e4c8ec933ad8378f3bd2105f3a3",
-        "kind": "non_python_source",
-        "path": "scripts/launchd/brainlayer-env-run.sh"
       }
     },
     "79343417b0e866f661f3af1d34d5a944d56b914d837f420253db5afe270724b4": {
@@ -4830,14 +4838,6 @@
         "owner": "<module>.drive_offload_holds",
         "path": "src/brainlayer/drive_archive.py",
         "target": "subprocess.run"
-      }
-    },
-    "ac5228fea18affd5bd076f4567fab3e22ece906d5ae1ab1dd444e140a1df24c1": {
-      "non_cloud_purpose": "Release-feed checks, filesystem-only installer discovery, and local launchd install custody. Retries parked updates when jobs clear. No model transport.",
-      "site": {
-        "body_sha256": "424711ed12941930c1ba606e9d03ffac8626d7cc3e50aea7511fb25321db11e4",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBar/BrainBarUpdates.swift"
       }
     },
     "ad6522adc4bc39857a4d36d679d90aa650e061e10c9246d5289d36ffce90ccd9": {
@@ -6648,14 +6648,6 @@
         "owner": "<module>.native_id",
         "path": "scripts/harness_probe_t3.py",
         "target": "sqlite3.connect"
-      }
-    },
-    "ea55d91fea0a177047389cc412fad2260e96a2b51e514c7d6b200b9cd5edb08a": {
-      "non_cloud_purpose": "Homebrew release updater. Owner-only local supervisor drain, inherited custody through the installer and handoff, signature-gated recovery of the unchanged keg, and a verified replacement receipt for consolidation. Stops BrainBar jobs and their descendants before formula, checks local health and unregisters retained rollback after success.",
-      "site": {
-        "body_sha256": "9b4823c3eb1235176225364499d9959d6ab73149450e0699443738e2375e54a6",
-        "kind": "non_python_source",
-        "path": "scripts/brainbar-update.sh"
       }
     },
     "ea840c08afedc3200fe4da9589754b6775e48a559481aaf32932ce03737e36fb": {

@@ -160,6 +160,44 @@ final class BrainBarKegLaunchTests: XCTestCase {
         XCTAssertNoThrow(try BrainBarKegLaunch.whileIdle(root: root.path) {})
     }
 
+    @MainActor func testCancelObservesSettledReceipt() throws {
+        let root = try fixture()
+        let state = root.appendingPathComponent("update-state")
+        let suite = "update-test-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = BrainBarUpdates(installed: "2.0.0", stateRoot: root.path, defaults: defaults, feed: { "2.0.0" })
+        try write("op\nwaiting\nWaiting for backup\n", to: state)
+        model.resumeAttempt()
+        try write("op\nrecovery-required\nInspect the installed keg\n", to: state)
+        model.cancel()
+        XCTAssertEqual(model.phase, .failed)
+        XCTAssertEqual(model.detail, "Inspect the installed keg")
+    }
+
+    @MainActor func testReceiptDuringCustodySettlesToSuccessAfterRelease() async throws {
+        let root = try fixture()
+        let state = root.appendingPathComponent("update-state")
+        try write("op\nformula\nUpdating\n", to: state)
+        let custody = open(root.appendingPathComponent("update-custody.lock").path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        XCTAssertGreaterThanOrEqual(custody, 0)
+        defer { close(custody) }
+        XCTAssertEqual(flock(custody, LOCK_EX | LOCK_NB), 0)
+        let suite = "update-test-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = BrainBarUpdates(installed: "2.0.0", stateRoot: root.path, defaults: defaults, feed: { "2.0.0" })
+        model.resumeAttempt()
+        XCTAssertEqual(model.phase, .installing, "Custody is already held before the helper publishes its PID")
+        await model.tick()
+        XCTAssertEqual(model.phase, .installing)
+        try write("op\nsuccess\n\n", to: state)
+        XCTAssertEqual(flock(custody, LOCK_UN), 0)
+        await model.tick()
+        XCTAssertEqual(model.phase, .idle)
+        XCTAssertEqual(model.detail, "Updated — relaunching")
+    }
+
     @MainActor func testInstallerLookupReadsPackagedScriptDuringCustodyWithoutPython() async throws {
         let root = try fixture()
         let state = root.appendingPathComponent("update-state")

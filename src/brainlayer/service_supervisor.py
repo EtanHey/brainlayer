@@ -469,28 +469,36 @@ class Supervisor:
         if self.path.with_name("maintenance.json").exists():
             recover_hold(self.path)
 
-    def _gated_update_components(self, owner: str):
-        gated = [child for child in self.components.values() if child.update_root is not None]
+    @staticmethod
+    def _require_update_owner(gated, owner: str):
         roots = {child.update_root for child in gated}
         live_owner = live_update_pid(roots.pop()) if len(roots) == 1 else None
         if live_owner is None or str(live_owner) != owner:
             raise ValueError("drain requires the live update owner")
-        return gated
 
     async def _drain_for_update(self, owner: str):
-        gated = self._gated_update_components(owner)
+        gated = [child for child in self.components.values() if child.update_root is not None]
+        self._require_update_owner(gated, owner)
         async with self.lock:
             if self.stop.is_set():
                 raise RuntimeError("supervisor stopping")
             await asyncio.gather(*(self._wait_start(child) for child in gated))
+            self._require_update_owner(gated, owner)
             if any(child.process and child.process.poll() is None for child in gated if child.interval):
                 raise RuntimeError("interval work still running")
             # No persistent pause to recover. The installer holds the exclusive flock
             # and all scheduler paths still check it when attempting to restart.
             continuous = [child for child in gated if not child.interval]
-            await asyncio.gather(*(self._stop_child(child) for child in continuous))
-            if any(child.process is not None for child in continuous):
-                raise RuntimeError("continuous jobs did not drain")
+            results = await asyncio.gather(*(self._stop_child(child) for child in continuous), return_exceptions=True)
+            self._require_continuous_drain(continuous, results)
+
+    @staticmethod
+    def _require_continuous_drain(continuous, results):
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        if any(child.process is not None for child in continuous):
+            raise RuntimeError("continuous jobs did not drain")
 
     @staticmethod
     def _restartable(child):
