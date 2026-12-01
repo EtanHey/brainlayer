@@ -956,7 +956,7 @@ struct NDButton: View {
     /// R1.3 change 16: the action under a station (20 pt high, 10 pt sides, 13 pt).
     var compact = false
     /// The spoken name when the visible one leans on what stands beside it ("Reconnect" under Google Drive).
-    var accessibility: String? = nil
+    var accessibility: String?
     /// R1.8 item 3: in the dropdown the menu's own row highlight is the keyboard's position, so the button takes no focus
     /// (it opened with a focus halo drawn on it).
     var takesFocus = true

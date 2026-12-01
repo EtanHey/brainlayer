@@ -23,7 +23,8 @@ import SwiftUI
         NSApplication.shared.setActivationPolicy(.prohibited)
         let name = "BrainBarNewDesignSwitchTests." + UUID().uuidString
         addTeardownBlock { UserDefaults(suiteName: name)?.removePersistentDomain(forName: name) }
-        return UserDefaults(suiteName: name)!
+        guard let suite = UserDefaults(suiteName: name) else { preconditionFailure("no scratch defaults suite \(name)") }
+        return suite
     }
 
     /// R1.10.1 and R1.10.3, on the window controller's real switch path and the real window content, for every fixture and
@@ -426,11 +427,12 @@ final class BrainBarNewDesignTruthTests: XCTestCase {
         for area in m.menuAreas where area.mark == .none && !proven.contains(area.thing) {
             out.append("\(area.name) drawn fine, not proven")
         }
-        for area in m.areas where area.thing != nil && area.mark == .none && !proven.contains(area.thing!) {
+        for area in m.areas where area.mark == .none {
+            guard let thing = area.thing, !proven.contains(thing) else { continue }
             out.append("\(area.name) panel fine, not proven")
         }
         // A red area always has a counted Needs-you row behind it.
-        if !m.faultThings.isEmpty, m.count == 0 { out.append("red area with nothing counted") }
+        if !m.faultThings.isEmpty, m.count < 1 { out.append("red area with nothing counted") }
         // Unknown is dashed and "—", never a zero or a value; a value is never dashed.
         for row in m.areas.flatMap(\.rows) {
             if case .agent = row.visual { continue }  // an agent row draws its own unknown (dashed ring and bar)
@@ -479,7 +481,7 @@ final class BrainBarNewDesignTruthTests: XCTestCase {
             tally.add((n, local, [:]))
         }
         var checked = tally.outputs, found = tally.violations
-        for c in try BrainBarMenuPresentationTests.loadCases().map({ try BrainBarMenuPresentationTests.capture($0["inputs"] as! [String: Any]) }) {
+        for c in try BrainBarMenuPresentationTests.loadCases().map({ try BrainBarMenuPresentationTests.capture(try XCTUnwrap($0["inputs"] as? [String: Any])) }) {
             found += Self.violations(NDInputs(capture: c))
             checked += 1
         }
@@ -525,28 +527,33 @@ final class BrainBarNewDesignTruthTests: XCTestCase {
     }
 
     /// L4: the Drive fault drops the Drive copy's age where a gauge shows it; VoiceOver and the report keep it.
-    func testDriveFaultDropsTheAgeTheGaugeShows() {
+    func testDriveFaultDropsTheAgeTheGaugeShows() throws {
         var c = BrainBarDesignFixture.inputs(.driveSignedOut).capture
         c.backupDailyFailures = 2  // the Drive row absorbs a failing database copy and says its age (R15)
         let checks = (c.verdict?.checks ?? []).map { k -> BrainBarHealthVerdict.Check in
             k.name == "backup_offsite" ? BrainBarDesignFixture.check("backup_offsite", .red, age: 21 * 3600, limit: 18 * 3600) : k
         }
-        c.verdict = BrainBarHealthVerdict(dot: .red, checks: checks, notes: [], evaluatedAt: c.verdict!.evaluatedAt)
+        c.verdict = BrainBarHealthVerdict(dot: .red, checks: checks, notes: [], evaluatedAt: try XCTUnwrap(c.verdict).evaluatedAt)
         let m = NDModel.make(NDInputs(capture: c))
-        let drive = m.faults.first { $0.concerns.contains("drive_auth") }
-        XCTAssertNotNil(drive)
-        XCTAssertTrue(drive!.facts.joined(separator: " ").contains("Your newest backup in Google Drive is"), drive!.facts.description)
-        XCTAssertFalse(drive!.shownFacts.joined(separator: " ").contains("Your newest backup in Google Drive is"))
-        XCTAssertTrue(drive!.shownFacts.joined(separator: " ").contains("Backups can’t upload until you reconnect it."))
+        let drive = try XCTUnwrap(m.faults.first { $0.concerns.contains("drive_auth") })
+        XCTAssertTrue(drive.facts.joined(separator: " ").contains("Your newest backup in Google Drive is"), drive.facts.description)
+        XCTAssertFalse(drive.shownFacts.joined(separator: " ").contains("Your newest backup in Google Drive is"))
+        XCTAssertTrue(drive.shownFacts.joined(separator: " ").contains("Backups can’t upload until you reconnect it."))
     }
 
-    func testConcernedRowsTurnFaultAndTheDropdownShowsTheConcernedCopy() {
+    func testConcernedRowsTurnFaultAndTheDropdownShowsTheConcernedCopy() throws {
         let m = NDModel.make(BrainBarDesignFixture.inputs(.driveSignedOut))
-        let rows = m.areas.first { $0.thing == .safe }!.rows
-        guard case let .gauge(g)? = rows.first(where: { $0.id == "backup_offsite" })?.visual else { return XCTFail("gauge") }
+        let rows = try XCTUnwrap(m.areas.first { $0.thing == .safe }).rows
+        guard case let .gauge(g)? = rows.first(where: { $0.id == "backup_offsite" })?.visual else {
+            XCTFail("gauge")
+            return
+        }
         XCTAssertTrue(g.concerned)
         XCTAssertEqual(g.tone, .fault)
-        guard case let .gauge(local)? = rows.first(where: { $0.id == "backup_local" })?.visual else { return XCTFail("gauge") }
+        guard case let .gauge(local)? = rows.first(where: { $0.id == "backup_local" })?.visual else {
+            XCTFail("gauge")
+            return
+        }
         XCTAssertFalse(local.concerned)
         XCTAssertEqual(local.tone, .fine)
         XCTAssertEqual(m.menuAreas.first { $0.thing == .safe }?.number.text, "27\u{00A0}h")
@@ -567,12 +574,18 @@ final class BrainBarNewDesignTruthTests: XCTestCase {
         var i = BrainBarDesignFixture.inputs(.calm)
         i.nightlyLastRun = .ran(i.capture.now.addingTimeInterval(-40 * 3600))
         let m = NDModel.make(i)
-        guard case let .gauge(g)? = m.areas.first(where: { $0.thing == .upkeep })?.rows.first?.visual else { return XCTFail("gauge") }
+        guard case let .gauge(g)? = m.areas.first(where: { $0.thing == .upkeep })?.rows.first?.visual else {
+            XCTFail("gauge")
+            return
+        }
         XCTAssertTrue(g.pinned)
         XCTAssertEqual(g.tone, .fine)
         XCTAssertEqual(m.headline, "All good")
         i.nightlyLastRun = .unread
-        guard case .unknown? = NDModel.make(i).areas.first(where: { $0.thing == .upkeep })?.rows.first?.visual else { return XCTFail("dashed") }
+        guard case .unknown? = NDModel.make(i).areas.first(where: { $0.thing == .upkeep })?.rows.first?.visual else {
+            XCTFail("dashed")
+            return
+        }
     }
 
     func testAgentsColumnCountsMemories() throws {
@@ -587,12 +600,12 @@ final class BrainBarNewDesignTruthTests: XCTestCase {
         XCTAssertTrue(agents.rows.contains { $0.number.value.contains(",") }, "thousands separator like the title bar")
     }
 
-    func testMeasuredZeroDrawsNothingAndUnknownIsDashed() {
+    func testMeasuredZeroDrawsNothingAndUnknownIsDashed() throws {
         var i = BrainBarDesignFixture.inputs(.calm)
         let m = NDModel.make(i)
         let gemini = m.areas.first { $0.name == "Agents" }!.rows.first { $0.id == "gemini" }!
         // The scale is the busiest agent's count (the fixture's Agents rows sum to its 24 h memories, L5).
-        XCTAssertEqual(gemini.visual, .agent(sessions: 0, saves: 0, scale: i.agents.agents.compactMap(\.saves).max()!))
+        XCTAssertEqual(gemini.visual, .agent(sessions: 0, saves: 0, scale: try XCTUnwrap(i.agents.agents.compactMap(\.saves).max())))
         XCTAssertEqual(gemini.number.value, "0")
         i.agents = .unknown
         let unknown = NDModel.make(i).areas.first { $0.name == "Agents" }!
@@ -632,7 +645,8 @@ final class BrainBarNewDesignTruthTests: XCTestCase {
 
 /// L2: the backup-history reader, on invented lines only.
 final class BrainBarNewDesignBackupHistoryTests: XCTestCase {
-    let now = ISO8601DateFormatter().date(from: "2026-11-15T08:00:00+02:00")!
+    /// 2026-11-15T08:00:00+02:00.
+    let now = Date(timeIntervalSince1970: 1794722400)
 
     private func log(_ lines: [String]) -> NDBackupHistoryReader.Log { .init(lines: lines.map { Substring($0) }, unreadable: false) }
     private func at(_ hoursAgo: Double) -> String {
@@ -673,7 +687,10 @@ final class BrainBarNewDesignBackupHistoryTests: XCTestCase {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("nd-history-" + UUID().uuidString)
         let history = NDBackupHistoryReader.read(databaseLog: dir.appendingPathComponent("missing.log"),
                                                  conversationLog: dir.appendingPathComponent("missing-too.log"), now: now)
-        guard case let .read(lanes) = history else { return XCTFail("read") }
+        guard case let .read(lanes) = history else {
+            XCTFail("read")
+            return
+        }
         XCTAssertNil(lanes.local)
         XCTAssertNil(lanes.conversations)
     }
@@ -726,25 +743,27 @@ final class BrainBarNewDesignBackupHistoryTests: XCTestCase {
         NSApplication.shared.setActivationPolicy(.prohibited)
         let name = "BrainBarNewDesignReviewTests." + UUID().uuidString
         addTeardownBlock { UserDefaults(suiteName: name)?.removePersistentDomain(forName: name) }
-        return UserDefaults(suiteName: name)!
+        guard let suite = UserDefaults(suiteName: name) else { preconditionFailure("no scratch defaults suite \(name)") }
+        return suite
     }
 
     /// F01: Settings reads the same accepted Drive row as every surface: a stale green check is not "Connected", a
     /// duplicated name is not read, and Reconnect appears only with the counted Drive fault.
-    func testSettingsDriveComesFromTheAcceptedRow() {
+    func testSettingsDriveComesFromTheAcceptedRow() throws {
         XCTAssertEqual(NDModel.make(BrainBarDesignFixture.inputs(.calm)).drive, .init(state: "Connected", action: nil))
         XCTAssertEqual(NDModel.make(BrainBarDesignFixture.inputs(.notConfirmed)).drive.state, "—", "18 minutes old: not current")
         let fault = NDModel.make(BrainBarDesignFixture.inputs(.driveSignedOut)).drive
         XCTAssertEqual(fault.state, "Disconnected")
         XCTAssertEqual(fault.action?.kind, .reconnectDrive)
         var twice = BrainBarDesignFixture.inputs(.calm)
-        let checks = twice.capture.verdict!.checks + [BrainBarDesignFixture.check("drive_auth", .red)]
-        twice.capture.verdict = BrainBarHealthVerdict(dot: .red, checks: checks, notes: [], evaluatedAt: twice.capture.verdict!.evaluatedAt)
+        let verdict = try XCTUnwrap(twice.capture.verdict)
+        let checks = verdict.checks + [BrainBarDesignFixture.check("drive_auth", .red)]
+        twice.capture.verdict = BrainBarHealthVerdict(dot: .red, checks: checks, notes: [], evaluatedAt: verdict.evaluatedAt)
         XCTAssertEqual(NDModel.make(twice).drive.state, "—", "a duplicated check is never read for its fields")
     }
 
     /// F02: a last-run time alone is never a success dot.
-    func testJobsDrawASuccessOnlyForARecordedSuccess() {
+    func testJobsDrawASuccessOnlyForARecordedSuccess() throws {
         let now = BrainBarDesignFixture.now
         func observation(exit: Int32?, pid: Int32? = nil, damaged: Bool? = nil, failures: Int? = nil) -> BrainLayerLaunchdJobObservation {
             var o = BrainLayerLaunchdJobObservation(loadState: .loaded, runs: 1, lastExitCode: exit, lastRunAt: now,
@@ -761,7 +780,7 @@ final class BrainBarNewDesignBackupHistoryTests: XCTestCase {
         XCTAssertEqual(NDStore.outcome(observation(exit: 0, pid: 42)), .running)
 
         var inputs = BrainBarDesignFixture.inputs(.calm)
-        inputs.jobs = inputs.jobs!.map { var j = $0; if j.job == .decay { j.lastOutcome = .unknown }; if j.job == .drain { j.lastOutcome = .failed }; return j }
+        inputs.jobs = try XCTUnwrap(inputs.jobs).map { var j = $0; if j.job == .decay { j.lastOutcome = .unknown }; if j.job == .drain { j.lastOutcome = .failed }; return j }
         let store = NDStore(fixture: inputs, page: .jobs)
         let lanes = NDJobsPage(store: store).lanes(store.model)
         XCTAssertEqual(lanes.first { $0.job == .decay }?.events.first?.kind, .unknown)
@@ -807,7 +826,8 @@ final class BrainBarNewDesignBackupHistoryTests: XCTestCase {
         let gate = DispatchSemaphore(value: 0), started = Flag()
         store.readHistory = { @Sendable known, _, _ in
             started.set(); gate.wait()
-            return (.read(NDBackupLanes(local: [], drive: [], conversations: [], integrity: [])), known!)
+            guard let known else { preconditionFailure("the read is handed a known time") }
+            return (.read(NDBackupLanes(local: [], drive: [], conversations: [], integrity: [])), known)
         }
         store.setWindowActive(true)
         var didStart = false
@@ -849,18 +869,19 @@ final class BrainBarNewDesignBackupHistoryTests: XCTestCase {
     }
 
     /// F07: the row is named for what it measures: the conversation reader's heartbeat.
-    func testReaderRowIsNamedForTheHeartbeat() {
-        let row = NDModel.make(BrainBarDesignFixture.inputs(.calm)).areas.first { $0.thing == .remembering }!.rows.first!
+    func testReaderRowIsNamedForTheHeartbeat() throws {
+        let area = try XCTUnwrap(NDModel.make(BrainBarDesignFixture.inputs(.calm)).areas.first { $0.thing == .remembering })
+        let row = try XCTUnwrap(area.rows.first)
         XCTAssertEqual(row.name, "Read")  // R1.12 (§ C): the stage's one name
         XCTAssertTrue(row.accessibility.contains("last reported"), row.accessibility)
         XCTAssertTrue(NDModel.make(BrainBarDesignFixture.inputs(.calm)).areas.flatMap(\.rows).allSatisfy { $0.name != "New conversations" })
     }
 
     /// N04: a failed database check says what failed to VoiceOver.
-    func testFailedDatabaseCheckIsSpokenInRegistryWords() {
+    func testFailedDatabaseCheckIsSpokenInRegistryWords() throws {
         var i = BrainBarDesignFixture.inputs(.calm)
         i.capture.verdict = BrainBarHealthVerdict(dot: .red, checks: BrainBarDesignFixture.replacing(BrainBarDesignFixture.calmChecks(),
-            BrainBarDesignFixture.check("integrity", .red)), notes: [], evaluatedAt: i.capture.verdict!.evaluatedAt)
+            BrainBarDesignFixture.check("integrity", .red)), notes: [], evaluatedAt: try XCTUnwrap(i.capture.verdict).evaluatedAt)
         let row = NDModel.make(i).areas.first { $0.thing == .safe }!.rows.first { $0.id == "integrity" }!
         XCTAssertEqual(row.number.value, NDModel.Number.faultMark.value)
         XCTAssertTrue(row.accessibility.contains(BrainBarMenuPresenter.Say.s19.text), row.accessibility)
@@ -987,9 +1008,9 @@ final class BrainBarNewDesignBackupHistoryTests: XCTestCase {
     func testSwitchedOffJobSaysOff() throws {
         var i = BrainBarDesignFixture.inputs(.calm)
         let index = try XCTUnwrap(i.jobs?.firstIndex { !$0.continuous })
-        i.jobs![index].enabled = false
+        i.jobs?[index].enabled = false
         let store = NDStore(fixture: i, page: .jobs)
-        let lane = try XCTUnwrap(NDJobsPage(store: store).lanes(store.model).first { $0.job == i.jobs![index].job })
+        let lane = try XCTUnwrap(NDJobsPage(store: store).lanes(store.model).first { $0.job == i.jobs?[index].job })
         XCTAssertEqual(lane.number.value, BrainBarMenuPresenter.SurfaceSay.off)
         XCTAssertTrue(lane.number.secondary)
         XCTAssertFalse(lane.events.contains { $0.kind == .next }, "a switched-off job has no next run")
@@ -1127,7 +1148,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
             let code = try String(contentsOf: dir.appendingPathComponent(file), encoding: .utf8).components(separatedBy: "\n")
                 .map { $0.components(separatedBy: "//")[0] }.joined(separator: "\n")
             for match in literal.matches(in: code, range: NSRange(code.startIndex..., in: code)) {
-                let s = String(code[Range(match.range(at: 1), in: code)!])
+                let s = String(code[try XCTUnwrap(Range(match.range(at: 1), in: code))])
                 let words = s.range(of: #"^[A-Z\\(]"#, options: .regularExpression) != nil && s.contains(" ")
                 let sentence = words && (s.range(of: #"[a-z)][.…]$"#, options: .regularExpression) != nil
                     || s.range(of: #"[a-z]\. [A-Z]"#, options: .regularExpression) != nil)
@@ -1321,8 +1342,8 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
     func testNoPageIsClippedUnderTheFooter() throws {
         var three = Fixture.inputs(.twoFaults)
         three.capture.verdict = BrainBarHealthVerdict(
-            dot: .red, checks: Fixture.replacing(three.capture.verdict!.checks, Fixture.check("stores", .red, age: 7200, limit: 1800)),
-            notes: [], evaluatedAt: three.capture.verdict!.evaluatedAt)
+            dot: .red, checks: Fixture.replacing(try XCTUnwrap(three.capture.verdict).checks, Fixture.check("stores", .red, age: 7200, limit: 1800)),
+            notes: [], evaluatedAt: try XCTUnwrap(three.capture.verdict).evaluatedAt)
         three.savesWaiting = 38
         three.oldestSaveQueuedAt = Fixture.fixedNow.addingTimeInterval(-7200)
         var cases: [(String, NDInputs)] = Fixture.Name.allCases.map { ($0.rawValue, Fixture.inputs($0)) }
@@ -1582,11 +1603,11 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(NDMotion.waitingDelay, NDMotion.buttonLeavesDuration, "the line waits for the button to go")
         XCTAssertEqual(NDMotion.buttonLeavesDuration, 0.16, accuracy: 0.0001)
         let dark = NDColor.read.usingColorSpace(.sRGB).flatMap { _ in
-            NSAppearance(named: .darkAqua).map { appearance -> NSColor? in
+            NSAppearance(named: .darkAqua).flatMap { appearance -> NSColor? in
                 var resolved: NSColor?
                 appearance.performAsCurrentDrawingAppearance { resolved = NDColor.read.usingColorSpace(.sRGB) }
                 return resolved
-            } ?? nil
+            }
         }
         let c = dark ?? NSColor.black
         // R1.2 change 21: #8189A0 in dark.
@@ -1678,8 +1699,8 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
         let r1 = NDR1.make(i, NDModel.make(i))
         let at = try XCTUnwrap(i.capture.verdict?.evaluatedAt)
         XCTAssertEqual(r1.pipeline.lastKnownAt, NDR1.hhmm(at, i.capture), "the evaluation's time, never the render time")
-        XCTAssertEqual(Say.valuesLastKnownAt(r1.pipeline.lastKnownAt!), "not confirmed: values last known at 06:00")
-        XCTAssertEqual(Say.lastKnownAt(r1.pipeline.lastKnownAt!), "Last known at 06:00")
+        XCTAssertEqual(Say.valuesLastKnownAt(try XCTUnwrap(r1.pipeline.lastKnownAt)), "not confirmed: values last known at 06:00")
+        XCTAssertEqual(Say.lastKnownAt(try XCTUnwrap(r1.pipeline.lastKnownAt)), "Last known at 06:00")
         XCTAssertEqual(NDMenuHeadline.detail(r1, lastVerdictHadRed: false), Say.nothingKnownBrokenShort)
         XCTAssertNil(NDMenuHeadline.detail(r1, lastVerdictHadRed: true), "only when the last confirmed verdict had no red check")
     }
@@ -1804,9 +1825,9 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
         XCTAssertTrue(NDStationPopover.faultLines(.jobs, item: item, i).contains(Say.memoryStillSaves))
         for name in ["stores", "search"] {
             i = Fixture.inputs(.nightlyFailing)
-            i.capture.verdict = BrainBarHealthVerdict(dot: .amber, checks: Fixture.replacing(i.capture.verdict!.checks,
+            i.capture.verdict = BrainBarHealthVerdict(dot: .amber, checks: Fixture.replacing(try XCTUnwrap(i.capture.verdict).checks,
                                                                                                Fixture.check(name, .amber, age: 7200, limit: 3600)),
-                                                      notes: [], evaluatedAt: i.capture.verdict!.evaluatedAt)
+                                                      notes: [], evaluatedAt: try XCTUnwrap(i.capture.verdict).evaluatedAt)
             let lines = NDStationPopover.faultLines(.jobs, item: item, i)
             XCTAssertFalse(lines.contains(Say.memoryStillSaves), name)
             XCTAssertTrue(lines.contains(Say.notCheckedOrTidiedSince), name)
@@ -1819,24 +1840,24 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
         // R1.12 (5e): Drive's fault panel is its title, its two rows and Reconnect; the rows carry each upload's age.
         XCTAssertEqual(NDStationPopover.faultLines(.drive, item: item, i), [])
         XCTAssertEqual(NDStationPopover.model(.drive, item: item, i, NDModel.make(i), NDPipelineState.make(i)).rows.map(\.label), ["Database", "Sessions"])
-        i.capture.verdict = BrainBarHealthVerdict(dot: .red, checks: Fixture.replacing(i.capture.verdict!.checks,
+        i.capture.verdict = BrainBarHealthVerdict(dot: .red, checks: Fixture.replacing(try XCTUnwrap(i.capture.verdict).checks,
                                                                                          Fixture.check("backup_local", .amber, age: 40 * 3600, limit: 36 * 3600)),
-                                                  notes: [], evaluatedAt: i.capture.verdict!.evaluatedAt)
+                                                  notes: [], evaluatedAt: try XCTUnwrap(i.capture.verdict).evaluatedAt)
         XCTAssertFalse(NDStationPopover.faultLines(.drive, item: item, i).contains(Say.localCopyStillMade))
     }
 
-    func testByMeaningBehindOnlyFromTheEmbeddingChecksAge() {
+    func testByMeaningBehindOnlyFromTheEmbeddingChecksAge() throws {
         // R1.12 (F): a notice says "catching up"; a stall keeps its backlog age, read from the check.
         XCTAssertEqual(pipeline(.meaningBehind).status[.search]?.text, Say.catchingUp)
         var stalled = Fixture.inputs(.meaningBehind)
-        stalled.capture.verdict = BrainBarHealthVerdict(dot: .red, checks: Fixture.replacing(stalled.capture.verdict!.checks,
+        stalled.capture.verdict = BrainBarHealthVerdict(dot: .red, checks: Fixture.replacing(try XCTUnwrap(stalled.capture.verdict).checks,
                                                                                                Fixture.check("embedding", .red, age: 2 * 3600, limit: 3600)),
-                                                        notes: [], evaluatedAt: stalled.capture.verdict!.evaluatedAt)
+                                                        notes: [], evaluatedAt: try XCTUnwrap(stalled.capture.verdict).evaluatedAt)
         XCTAssertEqual(NDPipelineState.make(stalled).status[.search]?.text, Say.byMeaningBehind(NDFormat.ageText(2 * 3600)))
         var i = Fixture.inputs(.meaningBehind)
-        i.capture.verdict = BrainBarHealthVerdict(dot: .amber, checks: Fixture.replacing(i.capture.verdict!.checks,
+        i.capture.verdict = BrainBarHealthVerdict(dot: .amber, checks: Fixture.replacing(try XCTUnwrap(i.capture.verdict).checks,
                                                                                            Fixture.check("embedding", .amber, age: nil, limit: 3600)),
-                                                  notes: [], evaluatedAt: i.capture.verdict!.evaluatedAt)
+                                                  notes: [], evaluatedAt: try XCTUnwrap(i.capture.verdict).evaluatedAt)
         let drawn = NDPipelineState.make(i)
         XCTAssertEqual(drawn.treatment(.search), .notice)
         XCTAssertFalse(drawn.status[.search]?.text.hasPrefix("by meaning") == true, "no age read, no age said")
@@ -1907,7 +1928,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
 
     /// R1.4 change 17 (L36): every line ends 3 pt outside the fault ring (r 18.5 from a station's centre, arrow tips on
     /// that point), or 3 pt from the Memory box or the agents' frame; the same geometry in every state.
-    func testEveryLineEndsAtTheLineEndDistance() {
+    func testEveryLineEndsAtTheLineEndDistance() throws {
         let L = NDPipelineLayout.self
         func check(_ p: CGPoint, _ end: NDPipelineLayout.End, _ what: String) {
             switch end {
@@ -1921,9 +1942,10 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
         }
         for c in L.connections {
             let ends = L.ends(c.pipe)
-            check(c.line.points.first!, ends.start, "\(c.pipe) start")
-            check(c.line.points.last!, ends.end, "\(c.pipe) end")
-            for p in [c.line.points.first!, c.line.points.last!] {
+            let first = try XCTUnwrap(c.line.points.first), last = try XCTUnwrap(c.line.points.last)
+            check(first, ends.start, "\(c.pipe) start")
+            check(last, ends.end, "\(c.pipe) end")
+            for p in [first, last] {
                 for s in L.stations.keys {
                     XCTAssertGreaterThanOrEqual(hypot(p.x - L.point(s).x, p.y - L.point(s).y), L.lineEnd - 0.01,
                                                 "\(c.pipe): no end inside \(s)'s circle")
@@ -2511,8 +2533,8 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
     func testLightTokensMeetTheirContrast() throws {
         func rgba(_ c: NSColor) -> (r: Double, g: Double, b: Double, a: Double) {
             var out = (r: 0.0, g: 0.0, b: 0.0, a: 0.0)
-            NSAppearance(named: .aqua)!.performAsCurrentDrawingAppearance {
-                let s = c.usingColorSpace(.sRGB)!
+            NSAppearance(named: .aqua)?.performAsCurrentDrawingAppearance {
+                guard let s = c.usingColorSpace(.sRGB) else { return }
                 out = (Double(s.redComponent), Double(s.greenComponent), Double(s.blueComponent), Double(s.alphaComponent))
             }
             return out
@@ -3102,7 +3124,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
         let material = dark ? NDMenuMaterial.dark : NDMenuMaterial.light
         let m = material.tint * material.alpha + desktop * (1 - material.alpha)
         var resolved = NSColor.clear
-        NSAppearance(named: dark ? .darkAqua : .aqua)!.performAsCurrentDrawingAppearance { resolved = color.usingColorSpace(.sRGB)! }
+        NSAppearance(named: dark ? .darkAqua : .aqua)?.performAsCurrentDrawingAppearance { resolved = color.usingColorSpace(.sRGB) ?? .clear }
         let a = resolved.alphaComponent
         let text = luminance(resolved.redComponent * 255 * a + m * (1 - a), resolved.greenComponent * 255 * a + m * (1 - a),
                              resolved.blueComponent * 255 * a + m * (1 - a))
