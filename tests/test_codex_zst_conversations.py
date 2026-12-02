@@ -74,5 +74,5 @@ def test_fork_pair_keeps_two_conversations(compress, tmp_path, monkeypatch):
     instance.poll_once()
     instance.stop()
     create_flush_callback(tmp_path / "x.db", arbitrated=True)(entries)
-    rows = [json.loads(p.read_text()) for p in (tmp_path / "queue").glob("*.jsonl")]
+    rows = [json.loads(line) for p in (tmp_path / "queue").glob("*.jsonl") for line in p.read_text().splitlines()]
     assert {r["conversation_id"] for r in rows} == {"parent", "fork"}
