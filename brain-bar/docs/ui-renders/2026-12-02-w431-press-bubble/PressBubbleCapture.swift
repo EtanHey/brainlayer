@@ -18,7 +18,9 @@ final class Capture: NSObject, NSApplicationDelegate, NSToolbarDelegate {
         window.titlebarAppearsTransparent = true
         window.toolbarStyle = .unified
         window.appearance = NSAppearance(named: .darkAqua)
-        window.backgroundColor = NSColor(srgbRed: 0.13, green: 0.13, blue: 0.14, alpha: 1)
+        let background = NSColor(srgbRed: 0.13, green: 0.13, blue: 0.14, alpha: 1)
+        window.backgroundColor = background
+        window.hasShadow = false
         window.isReleasedWhenClosed = false
         if let screen = NSScreen.screens.first {
             let visible = screen.visibleFrame
@@ -28,7 +30,8 @@ final class Capture: NSObject, NSApplicationDelegate, NSToolbarDelegate {
             GlassTabPagerClock(pager: pager)
             if ownCapsule { segments(.automatic) }
         }
-        window.contentView = NSHostingView(rootView: content.frame(maxWidth: .infinity, maxHeight: .infinity))
+        window.contentView = NSHostingView(rootView: content.frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(nsColor: background).ignoresSafeArea()))
         if !ownCapsule {
             let toolbar = NSToolbar(identifier: "PressBubbleCapture")
             toolbar.delegate = self
@@ -87,10 +90,23 @@ final class Capture: NSObject, NSApplicationDelegate, NSToolbarDelegate {
         let bezel = view.hostedCapsule != nil ? shape.bounds : GlassTabSegmentsView.bezel(of: view.control)
         let bounds = window.convertToScreen(shape.convert(bezel, to: nil))
         let scale = screen.backingScaleFactor
-        // Keep the 1.6.17 comparison at its original native-pixel scale. Move the window to clear the frame.
+        // Keep the 1.6.17 comparison at its original native-pixel scale.
         let width = 488, height = 120
         let cropX = Int(((bounds.midX - display.minX) * scale - Double(width) / 2).rounded(.down)) & ~1
-        let cropY = Int(((display.maxY - bounds.midY) * scale - Double(height) / 2).rounded(.down)) & ~1
+        let centredY = Int(((display.maxY - bounds.midY) * scale - Double(height) / 2).rounded(.down)) & ~1
+        // The toolbar sits high in the fixture. Start below its top edge and keep the native scale.
+        let insideTop = (Int(((display.maxY - window.frame.maxY) * scale).rounded(.up)) + 5) & ~1
+        let cropY = max(centredY, insideTop)
+        let cropBounds = NSRect(x: display.minX + CGFloat(cropX) / scale,
+                                y: display.maxY - CGFloat(cropY + height) / scale,
+                                width: CGFloat(width) / scale, height: CGFloat(height) / scale)
+        let lensExtent = bounds.insetBy(dx: 0, dy: -bounds.height * 0.10)
+        guard display.contains(cropBounds), window.frame.contains(cropBounds),
+              cropBounds.insetBy(dx: 0, dy: 1 / scale).contains(lensExtent) else {
+            print("Capture crop does not fit the fixture and both lens edges: \(cropBounds), lens: \(lensExtent)")
+            window.close()
+            exit(2)
+        }
         let crop = "\(cropX):\(cropY):\(width):\(height)"
         let point: (Double) -> CGPoint = { progress in
             let local = NSPoint(x: view.geometry.centre(forProgress: progress), y: view.control.bounds.midY)

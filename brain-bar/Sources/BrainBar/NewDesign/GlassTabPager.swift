@@ -1277,6 +1277,7 @@ final class GlassTabSegmentsView: NSView {
     let glassIndicator: NSView?
     /// The clear press lens lives above the window's capsule, outside its glass compositing group.
     private(set) var pressLens: NSView?
+    private var pressLabels: GlassTabPressLabels?
     /// The system's selected segment, shown anywhere else: one selected segment, sized to the selection's frame.
     let systemIndicator: NSSegmentedControl = {
         let control = NSSegmentedControl(labels: [""], trackingMode: .selectOne, target: nil, action: nil)
@@ -1415,6 +1416,7 @@ final class GlassTabSegmentsView: NSView {
         applyCapsuleWidths()
         if changed {
             segmentsStale = true
+            pressLabels?.needsDisplay = true
             invalidateIntrinsicContentSize()
             needsLayout = true
         }
@@ -1777,6 +1779,7 @@ final class GlassTabSegmentsView: NSView {
         guard valid(rects) else { return }
         segmentsStale = false
         control.segmentCell?.segmentRects = rects
+        pressLabels?.needsDisplay = true
         // An early draw can consume the invalidation before the capsule cell has its new rects.
         if hostedCapsule != nil { control.needsDisplay = true }
         // The bar's own capsule: each selection is its segment inset by the toolbar's 4.5 pt (the segments are sized to
@@ -1852,9 +1855,15 @@ final class GlassTabSegmentsView: NSView {
         guard rect.width > 0, rect.height > 0, let rep = frameView.bitmapImageRepForCachingDisplay(in: rect) else { return nil }
         let hidden = glassIndicator?.isHidden ?? true
         let lensHidden = pressLens?.isHidden ?? true
+        let labelsHidden = pressLabels?.isHidden ?? true
+        let controlAlpha = control.alphaValue
         glassIndicator?.isHidden = true
         pressLens?.isHidden = true
+        pressLabels?.isHidden = true
+        if controlAlpha != 1 { control.alphaValue = 1 }
         frameView.cacheDisplay(in: rect, to: rep)
+        if controlAlpha != 1 { control.alphaValue = controlAlpha }
+        pressLabels?.isHidden = labelsHidden
         glassIndicator?.isHidden = hidden
         pressLens?.isHidden = lensHidden
         let scale = CGFloat(rep.pixelsWide) / rect.width
@@ -1908,7 +1917,7 @@ final class GlassTabSegmentsView: NSView {
                 placePressLens(frame, restingIndicator: container)
             }
         } else {
-            pressLens?.removeFromSuperview()
+            removePressOverlay()
             glassIndicator?.alphaValue = 1
             // The system draws its selected segment inside the segment's own frame: the one segment is as wide as the
             // frame less the control's own ends (measured at a known width).
@@ -1926,23 +1935,42 @@ final class GlassTabSegmentsView: NSView {
     private func placePressLens(_ frame: CGRect, restingIndicator: NSGlassEffectContainerView) {
         let amount = min(max(bubbleAmount, 0), 1)
         guard amount > 0, let host = window?.contentView?.superview else {
-            pressLens?.removeFromSuperview()
+            removePressOverlay()
             restingIndicator.alphaValue = 1
             return
         }
 
-        // The nested material ended at the bezel in the native capture despite its larger frame. Composite the clear
-        // lens above the capsule so it can sample the labels and draw beyond the capsule's glass group.
+        // The window-frame host lets the lens clear the bezel. Draw the labels in front of it so their ink
+        // never enters its refracted backdrop, even when the lens crosses between tabs.
         let lens = (pressLens as? GlassTabPressLens) ?? GlassTabPressLens(frame: .zero)
         pressLens = lens
+        let labels = pressLabels ?? GlassTabPressLabels(control: control)
+        pressLabels = labels
         if lens.superview !== host {
             host.addSubview(lens, positioned: .above, relativeTo: nil)
+            host.addSubview(labels, positioned: .above, relativeTo: lens)
+            labels.needsDisplay = true
+            control.alphaValue = 0
         }
         lens.frame = host.convert(frame, from: control)
+        labels.frame = host.convert(control.bounds, from: control)
+        let labelFrames = geometry.rests
+        if labels.toolbarLabelFrames != labelFrames {
+            labels.toolbarLabelFrames = labelFrames
+            labels.needsDisplay = true
+        }
         lens.glass.frame = lens.bounds
         lens.glass.cornerRadius = frame.height / 2
-        lens.alphaValue = amount
+        // Clear glass draws its own highlight. Composite it more softly over the capsule.
+        lens.alphaValue = amount * 0.55
         restingIndicator.alphaValue = 1 - amount
+    }
+
+    private func removePressOverlay() {
+        guard pressLens?.superview != nil else { return }
+        pressLens?.removeFromSuperview()
+        pressLabels?.removeFromSuperview()
+        control.alphaValue = 1
     }
 
     /// `indicatorFrame` for a caller that cannot name this type (tests that also run against builds without it).
@@ -2053,6 +2081,52 @@ final class GlassTabSegmentsView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? {
         let local = convert(point, from: superview)
         return bounds.contains(local) ? control : nil
+    }
+}
+
+private final class GlassTabPressLabels: NSView {
+    private weak var control: GlassTabSegmentedControl?
+    var toolbarLabelFrames: [CGRect] = []
+
+    init(control: GlassTabSegmentedControl) {
+        self.control = control
+        super.init(frame: .zero)
+        setAccessibilityElement(false)
+    }
+
+    @available(*, unavailable, message: "built in code only")
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override var isFlipped: Bool { control?.isFlipped ?? false }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let control, let cell = control.segmentCell, cell.segmentRects.count == cell.segmentCount else { return }
+        if let capsuleCell = cell as? GlassTabCapsuleCell {
+            capsuleCell.drawInterior(withFrame: bounds, in: control)
+            return
+        }
+        // The native toolbar cell delegates labels to its glass layers. Reuse its strings and template
+        // images here, centred on the same measured ink that positions the resting indicator.
+        let frames = toolbarLabelFrames.count == cell.segmentCount ? toolbarLabelFrames : cell.segmentRects
+        let font = control.font ?? NSFont.systemFont(ofSize: NSFont.systemFontSize(for: control.controlSize))
+        for (i, frame) in frames.enumerated() {
+            if let image = cell.image(forSegment: i) {
+                let tinted = NSImage(size: image.size, flipped: false) { rect in
+                    image.draw(in: rect)
+                    NSColor.labelColor.setFill()
+                    rect.fill(using: .sourceIn)
+                    return true
+                }
+                tinted.draw(in: NSRect(x: frame.midX - image.size.width / 2, y: frame.midY - image.size.height / 2,
+                                       width: image.size.width, height: image.size.height))
+            } else {
+                let title = NSAttributedString(string: cell.label(forSegment: i) ?? "",
+                                               attributes: [.font: font, .foregroundColor: NSColor.labelColor])
+                let size = title.size()
+                title.draw(at: NSPoint(x: frame.midX - size.width / 2, y: frame.midY - size.height / 2))
+            }
+        }
     }
 }
 

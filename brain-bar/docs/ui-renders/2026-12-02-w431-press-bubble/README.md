@@ -20,4 +20,10 @@ Set `W431_STATE_SHEET_OUT` and run `GlassTabStateSheetTests.testPressBubbleState
 
 The [r1 toolbar recording](tabs.mov), [r1 held frame](pressed.png) and [r1 comparison with installed 1.6.17](press-comparison.png) remain as evidence of the first prototype. The five-second display capture encoded 4.575 seconds at 488 × 120. The held frame comes from 1.75 seconds. The older crop trims the lens vertically.
 
-The [r2 recording](r2/tabs.mov) captures Backups held, the drag to Jobs and release on Jobs. The [held frame](r2/pressed.png) and [same-scale 1.6.17 comparison](r2/press-comparison.png) come from the native M1 toolbar fixture built at `09615360`. The five-second recorder setting yielded 4.075 seconds at 488 × 120. Held pixels extend past both bezel edges. The bottom-right corner stayed constant across all 179 frames. A thin desktop strip remains at the top. Claude’s visual review is pending.
+The [r2 recording](r2/tabs.mov) captures Backups held, the drag to Jobs and release on Jobs. The [held frame](r2/pressed.png) and [same-scale 1.6.17 comparison](r2/press-comparison.png) come from the native M1 toolbar fixture built at `09615360`. The five-second recorder setting yielded 4.075 seconds at 488 × 120. Held pixels extend past both bezel edges. The bottom-right corner stayed constant across all 179 frames. The look review found blurred labels, a bright rim and a thin desktop strip at the top.
+
+## Round 3
+
+While the lens is visible, a foreground view draws the segmented cell's labels and icons above the glass. The control underneath handles the gesture. The clear lens reaches 55% opacity at full press to soften its own rim, with the existing spring driving the material transition and size. The fixture keeps the 488 × 120 native crop inside its plain background and checks that both edges of the expanded lens fit.
+
+The [r3 state sheet](r3/state-sheet.png) shows rest, pressed and dragging in both appearances for the toolbar and both self-hosted layouts. Offscreen drawing shows the lens geometry and foreground labels. The focused M4 run passed 98 cases with two opt-in skips. Desktop and 390 pt rest renders matched the w429 after images byte for byte, with exact AE 0 for both. The M1 recording is needed to check the native rim, label continuity at press and release, and capture framing.

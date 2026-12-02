@@ -240,7 +240,19 @@ final class GlassTabStateSheetTests: XCTestCase {
             XCTAssertTrue(bar.frame.bounds.contains(lens.frame))
             XCTAssertEqual(material.style, .clear)
             XCTAssertNil(material.tintColor)
+            XCTAssertGreaterThan(lens.alphaValue, 0)
+            XCTAssertLessThan(lens.alphaValue, 1)
             XCTAssertNil(lens.hitTest(NSPoint(x: lens.frame.midX, y: lens.frame.midY)))
+            let lensIndex = try XCTUnwrap(bar.frame.subviews.firstIndex(of: lens))
+            let foreground = try XCTUnwrap(bar.frame.subviews.dropFirst(lensIndex + 1).first)
+            XCTAssertEqual(foreground.frame, control.convert(control.bounds, to: bar.frame))
+            XCTAssertNil(foreground.hitTest(foreground.frame.origin))
+            XCTAssertEqual(control.alphaValue, 0)
+            let shown = try Self.shot(bar).representation(using: .png, properties: [:])
+            foreground.isHidden = true
+            let unlabelled = try Self.shot(bar).representation(using: .png, properties: [:])
+            foreground.isHidden = false
+            XCTAssertNotEqual(shown, unlabelled, "The foreground contributes visible tab content")
             XCTAssertEqual(bar.tabs.glassIndicator?.alphaValue, 0)
             try Self.send(.leftMouseDragged, x: end, to: bar)
             XCTAssertEqual(bar.tabs.indicatorFrame.midX, end, accuracy: 0.01)
@@ -248,6 +260,8 @@ final class GlassTabStateSheetTests: XCTestCase {
             try Self.send(.leftMouseUp, x: end, to: bar)
             XCTAssertLessThanOrEqual(bar.tabs.indicatorFrame.height, rest.height)
             XCTAssertNil(lens.superview)
+            XCTAssertNil(foreground.superview)
+            XCTAssertEqual(control.alphaValue, 1)
             XCTAssertEqual(bar.tabs.glassIndicator?.alphaValue, 1)
 
             bar.pager.grab(at: 1)
