@@ -30,6 +30,12 @@ exec their service command. API keys stay out of rendered LaunchAgent plists.
 
 Control defaults to `~/.local/share/brainlayer/supervisor/control.sock`; the environment override is resolved identically by supervisor and adapters. Read-only health never connects to control. Healing with unavailable or malformed control returns a critical `supervisor_control_unavailable` result, preserves badge/canary checks, and records failed heals. Mutations wait for the advertised component exit grace plus five seconds.
 The staged supervisor uses a 15-second shutdown cap; its future plist must allow at least 25 seconds.
+
+In-place reconciliation requires `StartCalendarInterval` to be present in both maintenance plists.
+It accepts a dictionary or a nonempty list of dictionaries. Each entry must contain only integer
+`Hour` (0–23) and `Minute` (0–59). Invalid schedules stop reconciliation and journal replay before
+either can publish a plist. The packaged maintenance template requires a single daily 14:00 schedule.
+
 On every successful migrated result, including recovery and same-keg reruns, `install.sh consolidate`
 refreshes existing supervisor script copies in
 `~/.local/lib/brainlayer` from the package, preserving each copy's mode. It reports

@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .component_jobs import NON_ENV_RUN, _legacy_configured
 from .hook_python import DEFAULT_KEG_PYTHON, HOOK_PYTHON_ENV, is_pinned_interpreter
+from .launcher_policy_reconcile import CALENDAR_KEY, validate_calendar_interval
 from .supervisor_adapters import ALIASES, ARCHIVED
 from .supervisor_jobs import PLIST_KEYS, resource_policy
 
@@ -125,9 +126,14 @@ def rendered_launchers(templates, home, python, env_file, *, job_apps=False):
             raise ValueError("invalid consolidated launcher association")
         if label == NEW[0]:
             valid = plist.get("KeepAlive") is True and plist.get("RunAtLoad") is True
-            valid = valid and "StartCalendarInterval" not in plist and "StartInterval" not in plist
+            valid = valid and CALENDAR_KEY not in plist and "StartInterval" not in plist
         else:
-            valid = plist.get("StartCalendarInterval") == {"Hour": 14, "Minute": 0}
+            interval = plist.get(CALENDAR_KEY)
+            try:
+                validate_calendar_interval(interval)
+            except ValueError as failure:
+                raise ValueError(f"invalid consolidated launch behavior: {label}. {failure}") from failure
+            valid = interval == {"Hour": 14, "Minute": 0}
             valid = valid and not plist.get("KeepAlive") and not plist.get("RunAtLoad")
             valid = valid and "StartInterval" not in plist
         if not valid:
