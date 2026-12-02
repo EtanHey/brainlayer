@@ -49,6 +49,22 @@ Symlinks, hard links, non-regular files and files owned by another user are refu
 `brainlayer doctor` reports when a copy differs from the installed package.
 Missing-count comparisons accept ticks at least 240 seconds apart. A slow healthy hotlane during big ingest can still look stalled when arrivals outrun embeddings; net counts alone cannot distinguish overload from a wedge.
 
+### Doctor
+
+Use `brainlayer doctor --read-only` for inspection without the database write
+probe or alarm emission. It still reports diagnostic warnings and failures and
+exits nonzero for fatal findings. The index census keeps its temporary tables in
+memory. SQLite can still create `-wal` and `-shm` sidecars when it opens a
+WAL-mode database that lacks them.
+In `--json` output, `roundtrip_latency_seconds` is `null` and the
+`roundtrip_vector_probe_skipped` issue records `reason: read_only`. Plain
+output also reports that the probe was skipped.
+
+Without `--read-only`, doctor runs the store-to-hybrid vector probe and emits
+alarms for eligible findings. With queued work, a flat 10-second sample of the
+drained count warns. Doctor reports stalls using the drain's five-minute
+heartbeat and progress gates. Watcher polls describe intake activity.
+
 ### Enrichment (retired)
 
 LLM chunk and session enrichment is retired. Provider, backend, model, concurrency,

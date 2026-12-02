@@ -2,7 +2,7 @@
 
 `brainlayer health-check` is allowed to heal; doctor is a loud gate. It reports
 fatal issues with a non-zero exit and never kickstarts, bootstraps, or rebuilds
-indexes.
+indexes. Read-only mode skips the write probe and alarm emission.
 """
 
 from __future__ import annotations
@@ -322,6 +322,7 @@ class DoctorConfig:
     #: the canonical DB). Doctor decodes the validity bitmaps only, which is
     #: cheap; the full payload sweep belongs to the census script.
     index_completeness_verify_payload: bool = False
+    read_only: bool = False
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.embedding_grace_hours) or self.embedding_grace_hours < 0:
@@ -495,7 +496,12 @@ def _unvectored_age_stats(db_path: Path, now: datetime, window_hours: int | None
     return max(0.0, max(ages, default=0.0)), unknown_age_count
 
 
-def _index_completeness(db_path: Path, *, verify_payload: bool = False) -> dict[str, Any]:
+def _index_completeness(
+    db_path: Path,
+    *,
+    verify_payload: bool = False,
+    memory_scratch: bool = False,
+) -> dict[str, Any]:
     """Set-difference completeness in both directions (repair f).
 
     chunk -> aux: an active chunk with no row in the FTS index its content_class
@@ -513,6 +519,10 @@ def _index_completeness(db_path: Path, *, verify_payload: bool = False) -> dict[
     conn = sqlite3.connect(f"file:{db_path.expanduser()}?mode=ro", uri=True, timeout=30)
     conn.isolation_level = None
     try:
+        if memory_scratch:
+            # Own the snapshot so the census keeps its scratch tables in memory.
+            conn.execute("PRAGMA temp_store = MEMORY")
+            conn.execute("BEGIN")
         return index_census(conn, verify_vector_payload=verify_payload, collect_ids=False).summary()
     finally:
         conn.close()
@@ -547,20 +557,6 @@ def _is_retryable_probe_writer_conflict(reason: str) -> bool:
         or "database table is locked" in lowered
         or "sqlite_busy" in lowered
     )
-
-
-def _health_updated_recently(health: dict[str, Any], now: datetime, max_age_seconds: float) -> bool:
-    raw_updated_at = health.get("updated_at")
-    if not isinstance(raw_updated_at, str) or not raw_updated_at:
-        return False
-    try:
-        updated_at = datetime.fromisoformat(raw_updated_at.replace("Z", "+00:00"))
-    except ValueError:
-        return False
-    if updated_at.tzinfo is None:
-        updated_at = updated_at.replace(tzinfo=UTC)
-    age_seconds = max(0.0, now.timestamp() - updated_at.astimezone(UTC).timestamp())
-    return age_seconds < max(0.0, max_age_seconds)
 
 
 def _roundtrip_probe(db_path: Path, timeout_seconds: float) -> tuple[bool, float, str]:
@@ -677,6 +673,7 @@ def _check_deploy_drift(
     labels: tuple[str, ...],
     provenance_dir: Path,
     command_runner: CommandRunner,
+    emit_alarms: bool = True,
 ) -> None:
     _check_script_copy_drift(result, home=Path.home(), templates=Path(__file__).parent / "launchd")
     for label in labels:
@@ -699,7 +696,8 @@ def _check_deploy_drift(
             continue
         message = f"daemon {label} running stale code, redeploy needed"
         context = finding.to_context()
-        emit_alarm(build_alarm("deploy_drift", message, _redact_home_paths(context)))
+        if emit_alarms:
+            emit_alarm(build_alarm("deploy_drift", message, _redact_home_paths(context)))
         result.issues.append(
             DoctorIssue(
                 "deploy_drift",
@@ -844,6 +842,16 @@ def run_doctor(
         mcp_paths = config.mcp_config_paths if config.mcp_config_paths is not None else default_mcp_config_paths()
         result.issues.extend(_legacy_python_mcp_config_issues(mcp_paths))
 
+    if config.read_only:
+        result.issues.append(
+            DoctorIssue(
+                "roundtrip_vector_probe_skipped",
+                "info",
+                "Read-only mode skipped the store-to-hybrid vector round-trip",
+                {"reason": "read_only"},
+            )
+        )
+
     store: VectorStore | None = None
     try:
         store = VectorStore(config.db_path, readonly=True)
@@ -914,6 +922,7 @@ def run_doctor(
                 completeness = _index_completeness(
                     config.db_path,
                     verify_payload=config.index_completeness_verify_payload,
+                    memory_scratch=config.read_only,
                 )
                 result.index_completeness = completeness
                 # BOTH directions, and never a count comparison: a surplus aux
@@ -964,7 +973,7 @@ def run_doctor(
             except Exception as exc:
                 fatal("index_completeness_failed", f"could not check index completeness: {exc}")
 
-        if config.roundtrip_probe_enabled:
+        if config.roundtrip_probe_enabled and not config.read_only:
             ok, latency, reason = _roundtrip_probe(config.db_path, config.roundtrip_timeout_seconds)
             result.roundtrip_latency_seconds = round(latency, 4)
             if not ok:
@@ -1028,6 +1037,7 @@ def run_doctor(
             labels=config.deploy_drift_labels,
             provenance_dir=config.deploy_provenance_dir,
             command_runner=command_runner,
+            emit_alarms=not config.read_only,
         )
 
     ps_output = ps_output_fn()
@@ -1055,64 +1065,36 @@ def run_doctor(
             and queue_contains_only_enrichment(config.queue_dir, queue_count)
         )
     drain_health = _load_json(config.drain_health_path)
-    watcher_health = _load_json(config.watcher_health_path)
-    # Drain should publish heartbeat cycles even while the durable queue is empty.
-    # Only durable queued work participates in drain liveness after producer retirement.
-    pending_drain_liveness_issue = check_drain_liveness(
+    sample_now = now
+    drain_moving = False
+    drain_cycles_advanced = False
+    if queue_count > 0:
+        time.sleep(max(0.0, config.queue_movement_sample_seconds))
+        next_drain_health = _load_json(config.drain_health_path)
+        drain_moving = _counter_increased(drain_health.get("drained_total"), next_drain_health.get("drained_total"))
+        drain_cycles_advanced = _counter_increased(
+            drain_health.get("drain_cycles"), next_drain_health.get("drain_cycles")
+        )
+        drain_health = next_drain_health
+        sample_now = now_fn()
+
+    # The drain heartbeat and the drain's own progress verdict govern fatal
+    # severity. The short sample can see a drain cycle without a finished batch.
+    active_drain_liveness_issue = check_drain_liveness(
         drain_label=config.drain_label,
         drain_loaded=drain_loaded,
         queue_count=queue_count,
         drain_health=drain_health,
-        now=now,
+        now=sample_now,
         stale_seconds=config.drain_liveness_stale_seconds,
     )
-    drain_total = drain_health.get("drained_total")
-    drain_cycles = drain_health.get("drain_cycles")
-    watcher_poll_count = watcher_health.get("poll_count")
-    has_drain_backlog = queue_count > 0
-    drain_moving = queue_count == 0
-    drain_liveness_moving = not has_drain_backlog
-    watcher_moving = queue_count == 0
-    sampled_drain_liveness_issue = pending_drain_liveness_issue
-    if has_drain_backlog:
-        time.sleep(max(0.0, config.queue_movement_sample_seconds))
-        next_drain_health = _load_json(config.drain_health_path)
-        next_drain_total = next_drain_health.get("drained_total")
-        next_drain_cycles = next_drain_health.get("drain_cycles")
-        drain_total_moving = _counter_increased(drain_total, next_drain_total)
-        sample_now = now_fn()
-        recent_drain_heartbeat = _health_updated_recently(
-            next_drain_health,
-            sample_now,
-            config.drain_liveness_stale_seconds,
-        )
-        drain_moving = queue_count == 0 or drain_total_moving
-        drain_liveness_moving = (
-            drain_total_moving or _counter_increased(drain_cycles, next_drain_cycles) or recent_drain_heartbeat
-        )
-        drain_total = next_drain_health.get("drained_total", drain_total)
-        drain_cycles = next_drain_health.get("drain_cycles", drain_cycles)
-        if queue_count > 0:
-            next_watcher_health = _load_json(config.watcher_health_path)
-            watcher_moving = _counter_increased(watcher_poll_count, next_watcher_health.get("poll_count"))
-            watcher_poll_count = next_watcher_health.get("poll_count", watcher_poll_count)
-        sampled_drain_liveness_issue = check_drain_liveness(
-            drain_label=config.drain_label,
-            drain_loaded=drain_loaded,
-            queue_count=queue_count,
-            drain_health=next_drain_health,
-            now=sample_now,
-            stale_seconds=config.drain_liveness_stale_seconds,
-        )
-    queue_moving = drain_moving or watcher_moving
-    active_drain_liveness_issue = sampled_drain_liveness_issue if has_drain_backlog else pending_drain_liveness_issue
     if active_drain_liveness_issue is not None:
-        suppress_stale_drain = (
-            active_drain_liveness_issue.code == STALLED_CODE and has_drain_backlog and drain_liveness_moving
+        suppress_stale_drain = active_drain_liveness_issue.code == STALLED_CODE and (
+            drain_moving or drain_cycles_advanced
         )
         suppress_held_progress = active_drain_liveness_issue.code == PROGRESS_STALLED_CODE and legacy_queue_held
         if not suppress_stale_drain and not suppress_held_progress:
-            if isinstance(active_drain_liveness_issue, BrainLayerAlarm):
+            if not config.read_only and isinstance(active_drain_liveness_issue, BrainLayerAlarm):
                 emit_alarm(active_drain_liveness_issue)
             result.issues.append(
                 DoctorIssue(
@@ -1128,22 +1110,22 @@ def run_doctor(
             "historical metadata updates are held by the existing maintenance sentinel",
             queue_count=queue_count,
         )
-    elif queue_count > 0 and not queue_moving:
-        fatal(
+    elif queue_count > 0 and not drain_moving:
+        warning(
             "queue_not_moving_with_backlog",
-            "durable queue has backlog and watcher/drain movement counters did not advance",
+            "durable queue has backlog and sampling observed no increase in the drained count",
             queue_count=queue_count,
-            drain_total=drain_total,
-            watcher_poll_count=watcher_poll_count,
+            drain_total=drain_health.get("drained_total"),
+            watcher_poll_count=_load_json(config.watcher_health_path).get("poll_count"),
         )
-    elif queue_count >= config.queue_warning_count:
+    elif drain_moving and queue_count >= config.queue_warning_count:
         warning(
             "queue_backed_up_but_moving",
-            "durable queue is backed up but movement counters are present",
+            "durable queue is backed up and the drained count advanced during sampling",
             queue_count=queue_count,
             queue_bytes=queue_bytes,
-            drain_total=drain_total,
-            watcher_poll_count=watcher_poll_count,
+            drain_total=drain_health.get("drained_total"),
+            watcher_poll_count=_load_json(config.watcher_health_path).get("poll_count"),
         )
 
     result.ok = not any(issue.severity == "fatal" for issue in result.issues)
