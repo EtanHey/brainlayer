@@ -868,16 +868,20 @@ struct GlassTabSegmentGeometry: Equatable {
     /// control's own drawing (`restFrames(labelInk:in:)`): centred on the label's ink with the system's padding.
     var rests: [CGRect]
 
-    init(segments: [CGRect], rests: [CGRect]? = nil) {
+    /// A fixed inset (the bar's own capsule: the toolbar's 4.5 pt at any capsule height); nil: 1/8 of the height.
+    var fixedInset: CGFloat?
+
+    init(segments: [CGRect], rests: [CGRect]? = nil, fixedInset: CGFloat? = nil) {
         self.segments = segments
-        let inset = (segments.first?.height ?? 0) / 8
+        self.fixedInset = fixedInset
+        let inset = fixedInset ?? (segments.first?.height ?? 0) / 8
         self.rests = rests ?? segments.map { $0.isEmpty ? $0 : $0.insetBy(dx: inset, dy: inset) }
     }
 
     /// The selection's inset from the capsule, equal on every side. AppKit draws its own selected segment one-eighth of
     /// the control's height inside the capsule (4.5 pt in macOS 26's 36 pt toolbar capsule, measured on macOS 27), so
     /// the corners stay concentric with the capsule.
-    var inset: CGFloat { (segments.first?.height ?? 0) / 8 }
+    var inset: CGFloat { fixedInset ?? (segments.first?.height ?? 0) / 8 }
 
     /// The system's padding around a selected label's ink: 8.5 pt in the 36 pt capsule, scaled with the height
     /// (measured on macOS 27's own selection: Overview runs 4.5…77 pt around ink at 12.5…68).
@@ -1098,6 +1102,7 @@ final class GlassTabSegmentedControl: NSSegmentedControl {
             new.setLabel(old.label(forSegment: i) ?? "", forSegment: i)
             new.setImage(old.image(forSegment: i), forSegment: i)
             new.setImageScaling(old.imageScaling(forSegment: i), forSegment: i)
+            new.setWidth(old.width(forSegment: i), forSegment: i)
         }
         new.segmentStyle = old.segmentStyle
         new.controlSize = old.controlSize
@@ -1384,6 +1389,7 @@ final class GlassTabSegmentsView: NSView {
             changed = true
         }
         updateCapsuleHosting()
+        applyCapsuleWidths()
         if changed {
             segmentsStale = true
             invalidateIntrinsicContentSize()
@@ -1404,8 +1410,8 @@ final class GlassTabSegmentsView: NSView {
     /// The titles as last configured (a tab with an icon draws its title inside its image).
     private(set) var titles: [String] = []
 
-    /// The gap between an icon and the title under it (VoiceBar 2.4.8: 3 pt).
-    static let stackedGap: CGFloat = 3
+    /// The gap between an icon and the title under it (VoiceBar 2.4.8: 3 pt; 2 pt keeps 4 pt clear inside the selection).
+    static let stackedGap: CGFloat = 2
 
     /// A tab's icon above its title, centred on each other, as one template image (VoiceBar 2.4.8's Settings row: the
     /// symbol at the label size, semibold; the title 3 pt smaller, medium; 3 pt between). The image's accessibility
@@ -1431,11 +1437,44 @@ final class GlassTabSegmentsView: NSView {
         return image
     }
 
-    /// The bar's own capsule when no height is given: the toolbar's for the size; with icons stacked over titles, 38 pt
-    /// at large (VoiceBar 2.4.8's row, which the shared bar is never shorter than), scaled the same way.
+    /// The bar's own capsule when no height is given: the toolbar's for the size; with icons stacked over titles, 46 pt
+    /// at large (VoiceBar 2.4.8's row height), scaled the same way: 2.4.8's icon, gap and title (28.5 pt of ink) then
+    /// sit inside the 4.5 pt-inset selection with at least 4 pt to spare above and below.
     var defaultCapsuleHeight: CGFloat {
         let toolbar = Self.capsuleHeight(for: control.controlSize)
-        return symbols.contains { $0 != nil } ? toolbar * 38 / 36 : toolbar
+        return symbols.contains { $0 != nil } ? toolbar * 46 / 36 : toolbar
+    }
+
+    /// The selection's inset in the bar's own capsule: the toolbar's 4.5 pt at large, scaled with the size.
+    static func capsuleInset(for size: NSControl.ControlSize) -> CGFloat { capsuleHeight(for: size) / 8 }
+
+    /// The system's padding between a selected label and its selection: 8.5 pt in the toolbar's 36 pt capsule.
+    static func capsulePadding(for size: NSControl.ControlSize) -> CGFloat { capsuleHeight(for: size) * 8.5 / 36 }
+
+    /// Whether the segments' widths are this bar's own (the bar's own capsule), so leaving it hands them back to AppKit.
+    private var setsSegmentWidths = false
+
+    /// In the bar's own capsule each segment is its content (title, or icon over title) plus the system's padding and
+    /// the selection's inset on both sides, so the selection (the segment inset by `capsuleInset`) holds the content
+    /// with the toolbar's 8.5 pt either side. Elsewhere AppKit sizes the segments to their labels, as before.
+    private func applyCapsuleWidths() {
+        guard hostedCapsule != nil else {
+            if setsSegmentWidths {
+                for i in 0..<control.segmentCount { control.setWidth(0, forSegment: i) }
+                setsSegmentWidths = false
+            }
+            return
+        }
+        let size = control.controlSize
+        let font = control.font ?? NSFont.systemFont(ofSize: NSFont.systemFontSize(for: size))
+        let margin = Self.capsulePadding(for: size) + Self.capsuleInset(for: size)
+        for i in 0..<control.segmentCount {
+            let content = control.image(forSegment: i)?.size.width
+                ?? NSAttributedString(string: control.label(forSegment: i) ?? "", attributes: [.font: font]).size().width
+            let width = ceil(content + 2 * margin)
+            if control.width(forSegment: i) != width { control.setWidth(width, forSegment: i) }
+        }
+        setsSegmentWidths = true
     }
 
     /// The toolbar's capsule height for a control size: 36 pt at large (macOS 26's toolbar), scaled down with it.
@@ -1488,6 +1527,7 @@ final class GlassTabSegmentsView: NSView {
         }
         if responder { window?.makeFirstResponder(control) }
         hoveredSegment = nil
+        applyCapsuleWidths()
         updateHover()
         updateTrackingAreas()
         segmentsStale = true
@@ -1510,11 +1550,12 @@ final class GlassTabSegmentsView: NSView {
     private(set) var hoveredSegment: Int?
     private var hoverArea: NSTrackingArea?
 
-    /// The hover fill's colour: what AppKit's toolbar hover measures (dark: white 0.10; light: black 0.07).
+    /// The hover fill's colour: half the glass selection's own tint (`glassTint`, 0.14), below it in both appearances,
+    /// so a hovered tab never reads as more selected than the selection (dark: white 0.05; light: black 0.035).
     static let hoverFill = NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor.white.withAlphaComponent(0.10)
-            : NSColor.black.withAlphaComponent(0.07)
+            ? NSColor.white.withAlphaComponent(0.05)
+            : NSColor.black.withAlphaComponent(0.035)
     }
 
     /// The pointer is at `x` (control coordinates; nil: it left the bar).
@@ -1674,7 +1715,11 @@ final class GlassTabSegmentsView: NSView {
         guard valid(rects) else { return }
         segmentsStale = false
         control.segmentCell?.segmentRects = rects
-        let next = GlassTabSegmentGeometry(segments: rects)
+        // The bar's own capsule: each selection is its segment inset by the toolbar's 4.5 pt (the segments are sized to
+        // their content plus the system's padding, and the cell draws the content centred in them), so the selection
+        // encloses its icon and title, centred, on every tab. Elsewhere: the toolbar's measured rest frames (below).
+        let next = GlassTabSegmentGeometry(segments: rects,
+                                           fixedInset: hostedCapsule == nil ? nil : Self.capsuleInset(for: control.controlSize))
         if next.segments != geometry.segments {
             geometry = next
             // A press keeps going in the new layout from where the pager is (`GlassTabSegmentPress.move` rebases).
@@ -1682,7 +1727,7 @@ final class GlassTabSegmentsView: NSView {
         }
         // On glass the rest frames come from the labels' ink, read once AppKit has placed its label layers for this
         // layout (drawn during `layout()` they still sit where the last layout put them).
-        guard control.segmentCell?.glass == true, !inkPending else { return }
+        guard control.segmentCell?.glass == true, hostedCapsule == nil, !inkPending else { return }
         inkPending = true
         DispatchQueue.main.async { [weak self] in
             MainActor.assumeIsolated {
@@ -1691,7 +1736,7 @@ final class GlassTabSegmentsView: NSView {
                 // The segments as they are now: a layout while this pass was pending replaced them, and it scheduled
                 // nothing itself.
                 let current = self.geometry.segments
-                guard self.control.segmentCell?.glass == true, !current.isEmpty,
+                guard self.control.segmentCell?.glass == true, self.hostedCapsule == nil, !current.isEmpty,
                       let ink = self.labelInk(segments: current) else { return }
                 var measured = self.geometry
                 measured.rests = measured.restFrames(labelInk: ink, in: Self.bezel(of: self.control))

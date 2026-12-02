@@ -117,8 +117,8 @@ final class GlassTabSharedCapsuleTests: XCTestCase {
         let tall = try Sheet.hostedBar(.darkAqua, tabs: Sheet.settings, capsuleHeight: 38)
         defer { tall.window.close(); withExtendedLifetime(tall.keep) {} }
         XCTAssertEqual(try XCTUnwrap(tall.tabs.hostedCapsule).bounds.height, 38, accuracy: 0.5)
-        XCTAssertEqual(tall.tabs.geometry.inset, 38.0 / 8, accuracy: 0.25, "the same 1/8 inset: concentric")
-        XCTAssertEqual(tall.tabs.indicatorFrame.height, 38 - 2 * 38.0 / 8, accuracy: 0.5)
+        XCTAssertEqual(tall.tabs.geometry.inset, 4.5, accuracy: 0.01, "the toolbar's 4.5 pt at any height: concentric")
+        XCTAssertEqual(tall.tabs.indicatorFrame.height, 38 - 9, accuracy: 0.5)
     }
 
     /// Fail-first (red at main: `GlassTab` had no symbol): each icon sits ABOVE its title (VoiceBar 2.4.8's Settings
@@ -129,8 +129,8 @@ final class GlassTabSharedCapsuleTests: XCTestCase {
         for appearance in [NSAppearance.Name.darkAqua, .aqua] {
             let bar = try Sheet.hostedBar(appearance, tabs: Sheet.settings)
             defer { bar.window.close(); withExtendedLifetime(bar.keep) {} }
-            XCTAssertEqual(try XCTUnwrap(bar.tabs.hostedCapsule).bounds.height, 38, accuracy: 0.5,
-                           "with icons the capsule is 2.4.8's 38 pt by default, never shorter")
+            XCTAssertEqual(try XCTUnwrap(bar.tabs.hostedCapsule).bounds.height, 46, accuracy: 0.5,
+                           "with icons the capsule is 2.4.8's 46 pt row by default, never shorter")
             // The control's own drawing on its own (transparent where it draws nothing): its ink is its alpha, clear of
             // the glass and its rim.
             let control = bar.tabs.control
@@ -158,6 +158,66 @@ final class GlassTabSharedCapsuleTests: XCTestCase {
                 XCTAssertEqual(top, bottom, accuracy: 3, "\(title): the pair centred down the capsule")
             }
         }
+    }
+
+    /// Look round 1 (lead, #1939 at 0a25394c): in the icon row the selection missed its content (General's ring began at
+    /// the capsule's inset with the gear to its right; History's cut through the "H"). Now, for every tab of both rows,
+    /// the selection at rest on it holds the tab's whole content (icon and title, or title) with at least 4 pt on every
+    /// side, and their centres agree within 1 pt.
+    func testTheSelectionHoldsItsContentCentredOnEveryTab() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("the system's glass exists on macOS 26 and later") }
+        for appearance in [NSAppearance.Name.darkAqua, .aqua] {
+            for list in [Sheet.pages, Sheet.settings] {
+                let bar = try Sheet.hostedBar(appearance, tabs: list)
+                defer { bar.window.close(); withExtendedLifetime(bar.keep) {} }
+                let control = bar.tabs.control
+                let bezel = GlassTabSegmentsView.bezel(of: control)
+                let rep = try XCTUnwrap(control.bitmapImageRepForCachingDisplay(in: bezel))
+                control.cacheDisplay(in: bezel, to: rep)
+                let scale = CGFloat(rep.pixelsWide) / bezel.width
+                for (i, segment) in bar.tabs.geometry.segments.enumerated() {
+                    let title = list[i].title
+                    let content = try XCTUnwrap(Self.contentBounds(rep, scale: scale, segment: segment, bezel: bezel,
+                                                                   flipped: control.isFlipped), "\(title) draws")
+                    bar.pager.jump(to: i)
+                    let selection = bar.tabs.indicatorFrame
+                    let margins = (left: content.minX - selection.minX, right: selection.maxX - content.maxX,
+                                   bottom: content.minY - selection.minY, top: selection.maxY - content.maxY)
+                    print("[w424] r2 \(appearance.rawValue) \(list.count) tabs \(title): selection \(selection) content \(content) margins \(margins)")
+                    XCTAssertGreaterThanOrEqual(min(margins.left, margins.right, margins.top, margins.bottom), 4,
+                                                "\(title): the selection holds its content with 4 pt on every side")
+                    XCTAssertEqual(content.midX, selection.midX, accuracy: 1, "\(title): centred across")
+                    // A title alone centres optically on its cap band (baseline to cap height), as AppKit sets it:
+                    // a descender ("p" in Backups) hangs below. An icon over a title centres on its whole ink.
+                    var midY = content.midY
+                    if list[i].symbol == nil {
+                        let cap = (control.font ?? NSFont.systemFont(ofSize: NSFont.systemFontSize(for: control.controlSize))).capHeight
+                        midY = control.isFlipped ? content.minY + cap / 2 : content.maxY - cap / 2
+                    }
+                    XCTAssertEqual(midY, selection.midY, accuracy: 1, "\(title): centred down")
+                }
+            }
+        }
+    }
+
+    /// The bounds (control coordinates) of what the control draws in a segment: its alpha in the control's own drawing.
+    private static func contentBounds(_ rep: NSBitmapImageRep, scale: CGFloat, segment: CGRect, bezel: CGRect,
+                                      flipped: Bool) -> CGRect? {
+        let lo = max(Int(((segment.minX - bezel.minX) * scale).rounded()), 0)
+        let hi = min(Int(((segment.maxX - bezel.minX) * scale).rounded()) - 1, rep.pixelsWide - 1)
+        var minX = Int.max, maxX = Int.min, minRow = Int.max, maxRow = Int.min
+        for y in 0..<rep.pixelsHigh {
+            for x in lo...hi where (rep.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.3 {
+                minX = min(minX, x); maxX = max(maxX, x); minRow = min(minRow, y); maxRow = max(maxRow, y)
+            }
+        }
+        guard minX <= maxX else { return nil }
+        let x0 = bezel.minX + CGFloat(minX) / scale, x1 = bezel.minX + CGFloat(maxX + 1) / scale
+        // Bitmap rows run top-down.
+        let top = CGFloat(minRow) / scale, bottom = CGFloat(maxRow + 1) / scale
+        let y0 = flipped ? bezel.minY + top : bezel.maxY - bottom
+        let y1 = flipped ? bezel.minY + bottom : bezel.maxY - top
+        return CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
     }
 
     /// No divider in the bar's own capsule in any state: rest, hover, pressed, dragging, mid-swipe, released (the 2.4.9
