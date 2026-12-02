@@ -2170,7 +2170,7 @@ class JSONLWatcher:
             self._pending_discarded_progress.pop(filepath, None)
             self._advance_confirmed_offsets({filepath: (read_end, inode, generation)})
 
-    def _advance_confirmed_offsets(self, confirmations: dict[str, tuple[int, int, int]]) -> bool:
+    def _advance_confirmed_offsets(self, confirmations: dict[str, tuple[int, int, int]]) -> None:
         advanced = False
         for filepath, (offset, source_inode, source_generation) in confirmations.items():
             current_offset, _current_inode = self.registry.get(filepath)
@@ -2195,7 +2195,8 @@ class JSONLWatcher:
                 if offset > current_offset and self.registry.get(filepath) == (offset, source_inode):
                     advanced = True
                 self._advance_quarantined_offsets(filepath, source_inode, source_generation)
-        return advanced
+        if advanced:
+            self._record_poll_progress()
 
     def _prune_persisted_growth_backfill(self) -> None:
         """Drop a plain file's backfill marker once offsets.json holds an offset past its frontier.
@@ -2251,8 +2252,7 @@ class JSONLWatcher:
             ]
             if eligible_offsets:
                 current_confirmations[filepath] = (max(eligible_offsets), current_inode, current_generation)
-        if self._advance_confirmed_offsets(current_confirmations):
-            self._last_confirmed_batch_at = datetime.now(timezone.utc)
+        self._advance_confirmed_offsets(current_confirmations)
 
     def _advance_quarantined_offsets(self, filepath: str, source_inode: int, source_generation: int) -> None:
         """Advance over consecutive durably quarantined records after prior bytes confirm."""
@@ -3147,12 +3147,22 @@ class JSONLWatcher:
     def _before_flush(self) -> None:
         self._publish_poll_activity(first=True)
 
-    def _publish_poll_activity(self, *, first: bool = False) -> None:
-        """Refresh liveness at work boundaries on the poll thread, with no timer writer."""
+    def _record_poll_progress(self) -> None:
+        if self._next_poll_activity_at is None:
+            return
+        first_progress = self._last_confirmed_batch_at is None
+        self._last_confirmed_batch_at = datetime.now(timezone.utc)
+        self._publish_poll_activity(force=first_progress)
+
+    def _publish_poll_activity(self, *, first: bool = False, force: bool = False) -> None:
+        """Publish activity without advancing the timestamp beyond a measured event."""
         if self.health_path is None or self._next_poll_activity_at is None:
             return
+        progress = self._last_confirmed_batch_at
+        if self._completed_health is None and progress is None:
+            return
         now = time.monotonic()
-        if now < self._next_poll_activity_at and not (first and not self._poll_activity_written):
+        if not force and now < self._next_poll_activity_at and not (first and not self._poll_activity_written):
             return
         self._next_poll_activity_at = now + _POLL_ACTIVITY_INTERVAL_S
         self._poll_activity_written = True
@@ -3168,13 +3178,13 @@ class JSONLWatcher:
             payload = json.loads(self._completed_health)
         assert self._unfinished_since is not None
         payload.update(
-            updated_at=datetime.now(timezone.utc).isoformat(),
             poll_count=self.poll_count,
             poll_in_progress=True,
             unfinished_since=self._unfinished_since.isoformat(),
         )
-        if self._last_confirmed_batch_at is not None:
-            payload["last_confirmed_batch_at"] = self._last_confirmed_batch_at.isoformat()
+        if progress is not None:
+            payload["updated_at"] = progress.isoformat()
+            payload["last_confirmed_batch_at"] = payload["updated_at"]
         self._write_health_file(json.dumps(payload, sort_keys=True))
 
     def _health_alerts(self, watchdog: dict[str, Any]) -> dict[str, Any]:
@@ -3530,8 +3540,9 @@ class JSONLWatcher:
             self._poll_activity_written = False
             try:
                 result = self._poll_once()
-                self._unfinished_since = None
-                self._last_confirmed_batch_at = None
+                if not self.indexer.queue_publish_failed:
+                    self._unfinished_since = None
+                    self._last_confirmed_batch_at = None
                 return result
             finally:
                 self._next_poll_activity_at = None
@@ -3844,7 +3855,7 @@ class JSONLWatcher:
                     self.on_tick()
                 except Exception:
                     logger.exception("Watcher tick callback failed")
-            completed = True
+            completed = not self.indexer.queue_publish_failed
             return total_new
         finally:
             # Periodic registry flush

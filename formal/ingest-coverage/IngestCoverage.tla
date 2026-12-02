@@ -113,16 +113,18 @@ Tick(f, w, o) ==
   LET woke   == asleep
       polls  == f \notin ({"dead", "stuck"} \cup Activity)
       completedWrite == polls /\ f # "blind_stale"    \* tmp write + replace fails: stale
-      writes == completedWrite \/ f \in Activity     \* activity retains completed diagnostics
+      confirmedBatch == f = "activity_progress" /\ (w \/ backlog)
+      heartbeatWrite == completedWrite \/ confirmedBatch \/ (f = "activity" /\ Mut = "activity_masks_completion")
+      writes == heartbeatWrite \/ (f \in Activity /\ hbA >= 0)  \* activity can reuse an existing timestamp
       early  == writes /\ ~(woke /\ o = "monitorFirst")
+      heartbeatEarly == early /\ heartbeatWrite
       completedEarly == early /\ completedWrite
       \* A real batch can refresh the work clock; activity alone cannot.
-      confirmedBatch == f = "activity_progress" /\ (w \/ backlog)
       attemptAge == IF f \in Activity /\ pollAge < 0 THEN 0 ELSE Inc(pollAge)
       ageAtRead == IF early /\ confirmedBatch THEN 0 ELSE attemptAge
       incompleteAtRead == IF early THEN f \in Activity ELSE fileActivity
-      rA == IF early THEN 0 ELSE Inc(hbA)              \* heartbeat age at the read
-      rW == IF early THEN 0 ELSE Wall(Inc(hbW))
+      rA == IF heartbeatEarly THEN 0 ELSE Inc(hbA)     \* heartbeat age at the read
+      rW == IF heartbeatEarly THEN 0 ELSE Wall(Inc(hbW))
       seen == f # "blind_unreadable" /\ rA >= 0        \* watcher_health_fact returned a time
       reset == Mut = "sleep_resets" /\ woke            \* mutation: a wake forgives the clock
       \* clock = max(watcher, persisted): a newer heartbeat if seen, else the persisted one
@@ -233,8 +235,8 @@ Tick(f, w, o) ==
      /\ growthAge' = IF f \in Activity THEN growthAge ELSE gAge
      /\ growthAlarm' = IF f \in Activity THEN growthAlarm ELSE gAlarm
      /\ fault' = f /\ asleep' = FALSE /\ slept' = 0
-     /\ hbA' = IF writes THEN 0 ELSE rA
-     /\ hbW' = IF writes THEN 0 ELSE rW
+     /\ hbA' = IF heartbeatWrite THEN 0 ELSE rA
+     /\ hbW' = IF heartbeatWrite THEN 0 ELSE rW
      /\ pA' = IF known THEN cA ELSE pA
      /\ pW' = IF known THEN cW ELSE pW
      /\ resumed' = res
@@ -266,7 +268,7 @@ Tick(f, w, o) ==
      /\ fileNew' = IF codesSeen THEN completedWrite /\ ~completedEarly ELSE fileNew \/ completedWrite
      /\ sBlind' = sB
      /\ obs' = IF f = "blind_unreadable" THEN "unreadable"
-               ELSE IF rA < 0 THEN "missing" ELSE IF early THEN "fresh" ELSE "old"
+               ELSE IF rA < 0 THEN "missing" ELSE IF heartbeatEarly THEN "fresh" ELSE "old"
 
 Explore == \/ \E f \in Faults, w \in BOOLEAN, o \in {"watcherFirst", "monitorFirst"}: Tick(f, w, o)
            \/ Sleep
@@ -311,9 +313,9 @@ CatchUpReadIsAmber == (fault \in {"catchup", "fakecatch"} /\ obs = "fresh") => v
    (IngestFailureLeavesGreen) cannot see 0730dd20's fault: a catching_up label
    reset the count, so a flickering stall stayed amber forever. *)
 StallReachesRed == (lagRun >= AlertRed /\ readLag) => v = "red"
-(* Explore allows an arbitrary number of activity writes. Once the completion
-   age crosses RedT, a fresh activity-only read must still be red. *)
-IncompletePollReachesRed == (fault = "activity" /\ obs = "fresh" /\ pollAge > RedT) => v = "red"
+(* Explore allows arbitrarily many activity-only writes; none renews freshness. *)
+ActivityDoesNotRefreshHeartbeat == fault = "activity" => obs # "fresh"
+IncompletePollReachesRed == (fault = "activity" /\ obs = "old" /\ pollAge > RedT) => v = "red"
 (* Replay helper: violated exactly when the script has run, so TLC prints it. *)
 ScriptRunning == t < Len(Script)
 =============================================================================

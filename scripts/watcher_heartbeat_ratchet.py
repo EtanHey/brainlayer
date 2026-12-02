@@ -121,9 +121,12 @@ def measure(directory: Path, evidence_root: Path | None = None) -> dict:
     flush = create_flush_callback(directory / "private.db", arbitrated=True)
 
     def observe_first_flush(items):
-        if not first_activity.exists():
-            first_activity.write_bytes(health.read_bytes())
+        if health.exists():
+            raise RuntimeError("first flush advertised activity before confirmed work")
         return flush(items)
+
+    def observe_confirmed_batch():
+        first_activity.write_bytes(health.read_bytes())
 
     watcher = JSONLWatcher(
         watch_roots=[WatchRoot("custom", source)],
@@ -131,6 +134,7 @@ def measure(directory: Path, evidence_root: Path | None = None) -> dict:
         health_path=health,
         batch_size=1,
         on_flush=observe_first_flush,
+        on_tick=observe_confirmed_batch,
     )
     results = []
 

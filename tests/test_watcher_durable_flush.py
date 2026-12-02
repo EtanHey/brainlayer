@@ -14,8 +14,8 @@ import pytest
 
 from brainlayer import queue_io
 from brainlayer.drain import burn_drain_once, drain_once
-from brainlayer.health_facts import watcher_health_fact, watcher_health_observation
-from brainlayer.health_verdict import GREEN, UNOBSERVED, Facts, Thresholds, evaluate
+from brainlayer.health_facts import watcher_health_observation
+from brainlayer.health_verdict import GREEN, Facts, Thresholds, evaluate
 from brainlayer.vector_store import VectorStore
 from brainlayer.watcher import JSONLWatcher
 from brainlayer.watcher_bridge import create_flush_callback
@@ -55,7 +55,7 @@ def make_watcher(paths, tmp_path):
     )
 
 
-def test_first_poll_reports_activity_while_flush_is_blocked(paths, tmp_path, monkeypatch):
+def test_first_poll_keeps_health_unmeasured_while_flush_is_blocked(paths, tmp_path, monkeypatch):
     watcher = make_watcher(paths, tmp_path)
     _root, source, queue, _db = paths
     entered, release = threading.Event(), threading.Event()
@@ -83,17 +83,7 @@ def test_first_poll_reports_activity_while_flush_is_blocked(paths, tmp_path, mon
         assert list(queue.glob("watcher-*.jsonl"))
         assert watcher.registry.get(str(source))[0] == 0
         assert not (tmp_path / "offsets.json").exists()
-        assert watcher.health_path.exists(), "first flush is blocked and watcher health is still absent"
-        activity = json.loads(watcher.health_path.read_text())
-        assert activity["poll_count"] == 0
-        assert activity["poll_in_progress"] is True
-        assert activity["last_completed_at"] is None
-        assert datetime.fromisoformat(activity["updated_at"]).tzinfo is not None
-        assert watcher_health_fact(watcher.health_path) == (
-            datetime.fromisoformat(activity["updated_at"]),
-            UNOBSERVED,
-            None,
-        )
+        assert not watcher.health_path.exists(), "the first queue publication has not succeeded"
     finally:
         release.set()
         worker.join(10)
@@ -103,7 +93,7 @@ def test_first_poll_reports_activity_while_flush_is_blocked(paths, tmp_path, mon
     completed = json.loads(watcher.health_path.read_text())
     assert completed["poll_count"] == 1
     assert completed["poll_in_progress"] is False
-    assert completed["updated_at"] == completed["last_completed_at"] > activity["updated_at"]
+    assert completed["updated_at"] == completed["last_completed_at"]
     assert watcher.registry.get(str(source))[0] == source.stat().st_size
     assert json.loads((tmp_path / "offsets.json").read_text())[str(source)]["offset"] == source.stat().st_size
 
@@ -162,7 +152,7 @@ def test_fresh_activity_cannot_hide_repeated_failed_polls(paths, tmp_path, monke
     assert verdict.check("ingest").state == RED
     assert "poll has not completed" in verdict.check("ingest").note
     assert all(snapshot["poll_in_progress"] for snapshot in snapshots)
-    assert len({snapshot["updated_at"] for snapshot in snapshots}) == 5
+    assert len({snapshot["updated_at"] for snapshot in snapshots}) == 1
     assert len({snapshot["unfinished_since"] for snapshot in snapshots}) == 1
 
     for expected in (RED, GREEN):
@@ -280,7 +270,7 @@ def test_long_poll_activity_keeps_the_last_completed_measurements(paths, tmp_pat
         and snapshot["catch_up"] == previous["catch_up"]
         for snapshot in during
     )
-    assert previous["updated_at"] < first["updated_at"] < last["updated_at"]
+    assert previous["updated_at"] == first["updated_at"] < last["updated_at"]
     completed = json.loads(watcher.health_path.read_text())
     assert completed["updated_at"] > last["updated_at"]
     assert completed["poll_count"] == previous["poll_count"] + 1
@@ -421,7 +411,7 @@ def test_restart_replays_unconfirmed_intents_idempotently_through_the_existing_d
             watcher.poll_once()
 
     assert watcher.registry.get(str(source))[0] == 0
-    assert json.loads(watcher.health_path.read_text())["last_completed_at"] is None
+    assert not watcher.health_path.exists()
     (uncertain,) = queue.glob("watcher-*.jsonl")
     first_ids = [json.loads(line)["chunk_id"] for line in uncertain.read_text().splitlines()]
     # The old file was visible and may already have reached the drain.

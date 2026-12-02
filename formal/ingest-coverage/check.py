@@ -69,18 +69,18 @@ CASES = [
     case(
         "real-unfinished-poll",
         "guarantee",
-        "A fresh activity-only sample goes red when the unfinished poll crosses the completion age limit",
+        "Activity-only samples preserve the heartbeat and go red when a known work clock expires",
         faults=("none", "activity"),
-        inv=("IncompletePollReachesRed",),
+        inv=("ActivityDoesNotRefreshHeartbeat", "IncompletePollReachesRed"),
     ),
     case(
         "mut-unfinished-poll",
         "mutation",
-        "Keep fresh activity green indefinitely by ignoring the completion age",
+        "Allow activity alone to renew the heartbeat",
         mut="activity_masks_completion",
         faults=("none", "activity"),
-        inv=("IncompletePollReachesRed",),
-        expect="IncompletePollReachesRed",
+        inv=("ActivityDoesNotRefreshHeartbeat",),
+        expect="ActivityDoesNotRefreshHeartbeat",
     ),
     case(
         "finding-real-growth",
