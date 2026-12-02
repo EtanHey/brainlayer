@@ -352,6 +352,12 @@ class DoctorResult:
     fts5_health: dict[str, Any] | None = None
     cli_path_shadow: dict[str, Any] | None = None
 
+    def fatal(self, code: str, message: str, **details: Any) -> None:
+        self.issues.append(DoctorIssue(code, "fatal", message, details))
+
+    def warning(self, code: str, message: str, **details: Any) -> None:
+        self.issues.append(DoctorIssue(code, "warning", message, details))
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -491,10 +497,12 @@ def _doctor_db_snapshot(db_path: Path) -> Iterator[apsw.Connection]:
 class _DoctorSnapshotStore(VectorStore):
     """Run the existing count and FTS diagnostics on the guarded snapshot."""
 
-    def __init__(self, conn: apsw.Connection):
+    def __init__(self, db_path: Path, conn: apsw.Connection):
         self.conn = conn
-        self._readonly = True
-        self._fts5_health_cache = {}
+        super().__init__(db_path, readonly=True)
+
+    def _init_readonly_db(self) -> None:
+        """Use the existing guarded snapshot instead of opening a second connection."""
 
     def _get_read_conn(self) -> apsw.Connection:
         return self.conn
@@ -865,6 +873,113 @@ def _check_brainbar_version_consistency(
     )
 
 
+def _check_vector_coverage(
+    config: DoctorConfig, result: DoctorResult, now: datetime, snapshot: apsw.Connection | None
+) -> None:
+    try:
+        result.recent_unvectored_chunks = _recent_unvectored_chunks(
+            config.db_path,
+            now,
+            config.recent_window_hours,
+            snapshot=snapshot,
+        )
+        if result.recent_unvectored_chunks > 0:
+            oldest_age, _ = _unvectored_age_stats(config.db_path, now, config.recent_window_hours, snapshot=snapshot)
+            report = result.fatal if oldest_age > config.embedding_grace_hours else result.warning
+            report(
+                "recent_unvectored_chunks",
+                "recent active chunks are missing chunk_vectors_rowids rows",
+                count=result.recent_unvectored_chunks,
+                window_hours=config.recent_window_hours,
+                oldest_age_hours=oldest_age,
+                grace_hours=config.embedding_grace_hours,
+            )
+    except Exception as exc:
+        result.fatal("recent_vector_coverage_failed", f"could not check recent vector coverage: {exc}")
+
+    try:
+        result.missing_vectors = (
+            int(snapshot.execute(MISSING_EMBEDDINGS_SQL).fetchone()[0])
+            if snapshot is not None
+            else count_missing_embeddings(config.db_path)
+        )
+        if result.missing_vectors and result.missing_vectors > 0:
+            oldest_age, unknown_age_count = _unvectored_age_stats(config.db_path, now, snapshot=snapshot)
+            if unknown_age_count:
+                result.warning(
+                    "unvectored_age_unknown",
+                    "active unvectored chunks have unknown creation age",
+                    count=unknown_age_count,
+                )
+            report = result.fatal if oldest_age > config.embedding_grace_hours else result.warning
+            report(
+                "vector_parity_gap",
+                "active chunks are missing chunk_vectors_rowids rows",
+                count=result.missing_vectors,
+                oldest_age_hours=oldest_age,
+                grace_hours=config.embedding_grace_hours,
+            )
+    except Exception as exc:
+        result.fatal("vector_parity_failed", f"could not check vector parity: {exc}")
+
+
+def _check_index_coverage(config: DoctorConfig, result: DoctorResult, snapshot: apsw.Connection | None) -> None:
+    try:
+        completeness = _index_completeness(
+            config.db_path,
+            verify_payload=config.index_completeness_verify_payload,
+            snapshot=snapshot,
+        )
+        result.index_completeness = completeness
+        # BOTH directions, and never a count comparison: a surplus aux
+        # row hides a missing one, which is how 3,536 chunks went
+        # unfindable while fts5_health reported the index in sync.
+        #
+        # The fatal gates are LEXICAL only. Ordinary embed lag is always
+        # non-zero on a live DB, so folding it in here would leave doctor
+        # permanently red and make "completeness codes silent" an exit
+        # criterion no repair run could ever satisfy. Missing vectors
+        # already have an owner and a check of their own
+        # (`vector_parity_gap` above, `brainlayer reembed-backfill`).
+        if completeness["lexical_chunk_to_aux"] > 0:
+            result.fatal(
+                "index_completeness_chunk_to_aux",
+                "active chunks are missing the lexical rows their class routes to",
+                **completeness["chunk_to_aux"],
+            )
+        if completeness["lexical_aux_to_chunk"] > 0:
+            result.fatal(
+                "index_completeness_aux_to_chunk",
+                "lexical index rows or pointers do not resolve back to a live chunk",
+                **completeness["aux_to_chunk"],
+            )
+        # A phantom vector IS worth a fatal: the pointer exists, so
+        # `vector_parity_gap` counts the chunk as embedded while
+        # semantic search can never return it. Nothing else looks.
+        if completeness["phantom_vectors"] > 0:
+            result.fatal(
+                "index_completeness_phantom_vectors",
+                "chunk_vectors_rowids rows whose vec0 payload is dead (invalid bit, missing blob, or all-zero)",
+                count=completeness["phantom_vectors"],
+                checked=completeness["aux_to_chunk"]["vector_payload_checked"],
+                remediation="re-embed these chunks via brainlayer reembed-backfill",
+            )
+        orphan_vectors = completeness["aux_to_chunk"]["orphan_vector_rowids"]
+        orphan_binary = completeness["aux_to_chunk"]["orphan_binary_rowids"]
+        if orphan_vectors or orphan_binary:
+            # Warning, not fatal: no code path in this repo removes a
+            # vec0 rowid row, so fataling would paint doctor permanently
+            # red with no owner able to clear it.
+            result.warning(
+                "index_completeness_orphan_vector_rowids",
+                "vec0 rowid rows point at chunks that no longer exist; no automated repair owns these",
+                orphan_vector_rowids=orphan_vectors,
+                orphan_binary_rowids=orphan_binary,
+            )
+    except Exception as exc:
+        result.fatal("index_completeness_failed", f"could not check index completeness: {exc}")
+
+
 def _check_database(
     config: DoctorConfig,
     result: DoctorResult,
@@ -872,23 +987,21 @@ def _check_database(
     *,
     snapshot: apsw.Connection | None = None,
 ) -> None:
-    def fatal(code: str, message: str, **details: Any) -> None:
-        result.issues.append(DoctorIssue(code, "fatal", message, details))
-
-    def warning(code: str, message: str, **details: Any) -> None:
-        result.issues.append(DoctorIssue(code, "warning", message, details))
-
     store: VectorStore | None = None
     try:
-        store = _DoctorSnapshotStore(snapshot) if snapshot is not None else VectorStore(config.db_path, readonly=True)
+        store = (
+            _DoctorSnapshotStore(config.db_path, snapshot)
+            if snapshot is not None
+            else VectorStore(config.db_path, readonly=True)
+        )
         result.chunk_count = int(store.count())
         if result.chunk_count <= 0:
-            fatal("zero_chunks", "BrainLayer DB has zero chunks")
+            result.fatal("zero_chunks", "BrainLayer DB has zero chunks")
 
         fts_health = store.check_fts5_health(cache_ttl_seconds=0, auto_rebuild=False)
         result.fts5_health = fts_health
         if not bool(fts_health.get("synced")):
-            fatal(
+            result.fatal(
                 "fts5_desync",
                 "FTS5 index is out of sync; doctor will not rebuild it",
                 chunk_count=fts_health.get("chunk_count"),
@@ -896,121 +1009,21 @@ def _check_database(
                 desync_pct=fts_health.get("desync_pct"),
             )
     except Exception as exc:
-        fatal("db_open_failed", f"could not inspect DB: {exc}")
+        result.fatal("db_open_failed", f"could not inspect DB: {exc}")
     finally:
         if store is not None and snapshot is None:
             store.close()
 
     if result.chunk_count and result.chunk_count > 0:
-        try:
-            result.recent_unvectored_chunks = _recent_unvectored_chunks(
-                config.db_path,
-                now,
-                config.recent_window_hours,
-                snapshot=snapshot,
-            )
-            if result.recent_unvectored_chunks > 0:
-                oldest_age, _ = _unvectored_age_stats(
-                    config.db_path, now, config.recent_window_hours, snapshot=snapshot
-                )
-                report = fatal if oldest_age > config.embedding_grace_hours else warning
-                report(
-                    "recent_unvectored_chunks",
-                    "recent active chunks are missing chunk_vectors_rowids rows",
-                    count=result.recent_unvectored_chunks,
-                    window_hours=config.recent_window_hours,
-                    oldest_age_hours=oldest_age,
-                    grace_hours=config.embedding_grace_hours,
-                )
-        except Exception as exc:
-            fatal("recent_vector_coverage_failed", f"could not check recent vector coverage: {exc}")
-
-        try:
-            result.missing_vectors = (
-                int(snapshot.execute(MISSING_EMBEDDINGS_SQL).fetchone()[0])
-                if snapshot is not None
-                else count_missing_embeddings(config.db_path)
-            )
-            if result.missing_vectors and result.missing_vectors > 0:
-                oldest_age, unknown_age_count = _unvectored_age_stats(config.db_path, now, snapshot=snapshot)
-                if unknown_age_count:
-                    warning(
-                        "unvectored_age_unknown",
-                        "active unvectored chunks have unknown creation age",
-                        count=unknown_age_count,
-                    )
-                report = fatal if oldest_age > config.embedding_grace_hours else warning
-                report(
-                    "vector_parity_gap",
-                    "active chunks are missing chunk_vectors_rowids rows",
-                    count=result.missing_vectors,
-                    oldest_age_hours=oldest_age,
-                    grace_hours=config.embedding_grace_hours,
-                )
-        except Exception as exc:
-            fatal("vector_parity_failed", f"could not check vector parity: {exc}")
-
+        _check_vector_coverage(config, result, now, snapshot)
         if config.index_completeness_enabled:
-            try:
-                completeness = _index_completeness(
-                    config.db_path,
-                    verify_payload=config.index_completeness_verify_payload,
-                    snapshot=snapshot,
-                )
-                result.index_completeness = completeness
-                # BOTH directions, and never a count comparison: a surplus aux
-                # row hides a missing one, which is how 3,536 chunks went
-                # unfindable while fts5_health reported the index in sync.
-                #
-                # The fatal gates are LEXICAL only. Ordinary embed lag is always
-                # non-zero on a live DB, so folding it in here would leave doctor
-                # permanently red and make "completeness codes silent" an exit
-                # criterion no repair run could ever satisfy. Missing vectors
-                # already have an owner and a check of their own
-                # (`vector_parity_gap` above, `brainlayer reembed-backfill`).
-                if completeness["lexical_chunk_to_aux"] > 0:
-                    fatal(
-                        "index_completeness_chunk_to_aux",
-                        "active chunks are missing the lexical rows their class routes to",
-                        **completeness["chunk_to_aux"],
-                    )
-                if completeness["lexical_aux_to_chunk"] > 0:
-                    fatal(
-                        "index_completeness_aux_to_chunk",
-                        "lexical index rows or pointers do not resolve back to a live chunk",
-                        **completeness["aux_to_chunk"],
-                    )
-                # A phantom vector IS worth a fatal: the pointer exists, so
-                # `vector_parity_gap` counts the chunk as embedded while
-                # semantic search can never return it. Nothing else looks.
-                if completeness["phantom_vectors"] > 0:
-                    fatal(
-                        "index_completeness_phantom_vectors",
-                        "chunk_vectors_rowids rows whose vec0 payload is dead (invalid bit, missing blob, or all-zero)",
-                        count=completeness["phantom_vectors"],
-                        checked=completeness["aux_to_chunk"]["vector_payload_checked"],
-                        remediation="re-embed these chunks via brainlayer reembed-backfill",
-                    )
-                orphan_vectors = completeness["aux_to_chunk"]["orphan_vector_rowids"]
-                orphan_binary = completeness["aux_to_chunk"]["orphan_binary_rowids"]
-                if orphan_vectors or orphan_binary:
-                    # Warning, not fatal: no code path in this repo removes a
-                    # vec0 rowid row, so fataling would paint doctor permanently
-                    # red with no owner able to clear it.
-                    warning(
-                        "index_completeness_orphan_vector_rowids",
-                        "vec0 rowid rows point at chunks that no longer exist; no automated repair owns these",
-                        orphan_vector_rowids=orphan_vectors,
-                        orphan_binary_rowids=orphan_binary,
-                    )
-            except Exception as exc:
-                fatal("index_completeness_failed", f"could not check index completeness: {exc}")
+            _check_index_coverage(config, result, snapshot)
 
         if config.roundtrip_probe_enabled and not config.read_only:
             ok, latency, reason = _roundtrip_probe(config.db_path, config.roundtrip_timeout_seconds)
             result.roundtrip_latency_seconds = round(latency, 4)
             if not ok:
-                fatal(
+                result.fatal(
                     "roundtrip_vector_probe_failed",
                     "store-to-hybrid vector round-trip did not return the probe",
                     latency_seconds=result.roundtrip_latency_seconds,
@@ -1018,76 +1031,12 @@ def _check_database(
                 )
 
 
-def run_doctor(
+def _check_services(
     config: DoctorConfig,
-    *,
-    ps_output_fn: Callable[[], str | None] = _default_ps_output,
-    command_runner: CommandRunner = _default_command_runner,
-    now_fn: Callable[[], datetime] = lambda: datetime.now(UTC),
-) -> DoctorResult:
-    now = now_fn()
-    result = DoctorResult(checked_at=now.isoformat(), ok=True, exit_code=0)
-
-    def fatal(code: str, message: str, **details: Any) -> None:
-        result.issues.append(DoctorIssue(code, "fatal", message, details))
-
-    def warning(code: str, message: str, **details: Any) -> None:
-        result.issues.append(DoctorIssue(code, "warning", message, details))
-
-    _check_cli_path_shadow(result)
-
-    db_config_error = get_brainlayer_db_config_error()
-    if db_config_error is not None:
-        fatal(
-            "brainlayer_db_config_invalid",
-            "BRAINLAYER_DB configuration is invalid; runtime fell back to the canonical database",
-            error=db_config_error,
-            remediation="fix BRAINLAYER_DB in ~/.config/brainlayer/brainlayer.env, then rerun doctor",
-        )
-
-    if config.version_check_enabled:
-        _check_brainbar_version_consistency(
-            result,
-            version_check_path=config.version_check_path,
-            version_check_required=config.version_check_required,
-            command_runner=command_runner,
-        )
-
-    if config.spotlight_check_enabled:
-        spotlight_issue = _spotlight_exclusion_issue(config.db_path)
-        if spotlight_issue is not None:
-            result.issues.append(spotlight_issue)
-
-    if config.mcp_config_check_enabled:
-        mcp_paths = config.mcp_config_paths if config.mcp_config_paths is not None else default_mcp_config_paths()
-        result.issues.extend(_legacy_python_mcp_config_issues(mcp_paths))
-
-    if config.read_only:
-        result.issues.append(
-            DoctorIssue(
-                "roundtrip_vector_probe_skipped",
-                "info",
-                "Read-only mode skipped the store-to-hybrid vector round-trip",
-                {"reason": "read_only"},
-            )
-        )
-
-    if config.read_only:
-        try:
-            with _doctor_db_snapshot(config.db_path) as snapshot:
-                _check_database(config, result, now, snapshot=snapshot)
-        except (apsw.Error, OSError, RuntimeError) as exc:
-            if result.chunk_count is None:
-                fatal(
-                    "read_only_db_unmeasured",
-                    f"Database diagnostics were unmeasured because a read-only SQLite snapshot could not open: {exc}",
-                    reason=str(exc),
-                )
-            else:
-                fatal("read_only_db_snapshot_failed", f"Read-only SQLite snapshot failed: {exc}", reason=str(exc))
-    else:
-        _check_database(config, result, now)
-
+    result: DoctorResult,
+    command_runner: CommandRunner,
+    ps_output_fn: Callable[[], str | None],
+) -> bool | None:
     from .supervisor_adapters import SupervisorCommands, adapt_commands
 
     service_runner = adapt_commands(
@@ -1146,7 +1095,7 @@ def run_doctor(
 
     ps_output = ps_output_fn()
     if ps_output is None:
-        fatal(
+        result.fatal(
             "process_snapshot_failed",
             "could not read the process table; hot-lane daemon liveness was not evaluated",
         )
@@ -1154,8 +1103,18 @@ def run_doctor(
         hotlane_processes = parse_hotlane_processes(ps_output)
         result.hotlane_running = bool(hotlane_processes)
         if not hotlane_processes:
-            fatal("hotlane_dead", "hot-lane embedding process is not running")
+            result.fatal("hotlane_dead", "hot-lane embedding process is not running")
 
+    return drain_loaded
+
+
+def _check_queue_drain(
+    config: DoctorConfig,
+    result: DoctorResult,
+    drain_loaded: bool | None,
+    now: datetime,
+    now_fn: Callable[[], datetime],
+) -> None:
     queue_count, queue_bytes, _queue_oldest_age = _queue_stats(config.queue_dir, now)
     result.queue_count = queue_count
     result.queue_bytes = queue_bytes
@@ -1209,13 +1168,13 @@ def run_doctor(
                 )
             )
     if queue_count > 0 and legacy_queue_held:
-        warning(
+        result.warning(
             "legacy_queue_held",
             "historical metadata updates are held by the existing maintenance sentinel",
             queue_count=queue_count,
         )
     elif queue_count > 0 and not drain_moving:
-        warning(
+        result.warning(
             "queue_not_moving_with_backlog",
             "durable queue has backlog and sampling observed no increase in the drained count",
             queue_count=queue_count,
@@ -1223,7 +1182,7 @@ def run_doctor(
             watcher_poll_count=_load_json(config.watcher_health_path).get("poll_count"),
         )
     elif drain_moving and queue_count >= config.queue_warning_count:
-        warning(
+        result.warning(
             "queue_backed_up_but_moving",
             "durable queue is backed up and the drained count advanced during sampling",
             queue_count=queue_count,
@@ -1231,6 +1190,76 @@ def run_doctor(
             drain_total=drain_health.get("drained_total"),
             watcher_poll_count=_load_json(config.watcher_health_path).get("poll_count"),
         )
+
+
+def run_doctor(
+    config: DoctorConfig,
+    *,
+    ps_output_fn: Callable[[], str | None] = _default_ps_output,
+    command_runner: CommandRunner = _default_command_runner,
+    now_fn: Callable[[], datetime] = lambda: datetime.now(UTC),
+) -> DoctorResult:
+    now = now_fn()
+    result = DoctorResult(checked_at=now.isoformat(), ok=True, exit_code=0)
+
+    _check_cli_path_shadow(result)
+
+    db_config_error = get_brainlayer_db_config_error()
+    if db_config_error is not None:
+        result.fatal(
+            "brainlayer_db_config_invalid",
+            "BRAINLAYER_DB configuration is invalid; runtime fell back to the canonical database",
+            error=db_config_error,
+            remediation="fix BRAINLAYER_DB in ~/.config/brainlayer/brainlayer.env, then rerun doctor",
+        )
+
+    if config.version_check_enabled:
+        _check_brainbar_version_consistency(
+            result,
+            version_check_path=config.version_check_path,
+            version_check_required=config.version_check_required,
+            command_runner=command_runner,
+        )
+
+    if config.spotlight_check_enabled:
+        spotlight_issue = _spotlight_exclusion_issue(config.db_path)
+        if spotlight_issue is not None:
+            result.issues.append(spotlight_issue)
+
+    if config.mcp_config_check_enabled:
+        mcp_paths = config.mcp_config_paths if config.mcp_config_paths is not None else default_mcp_config_paths()
+        result.issues.extend(_legacy_python_mcp_config_issues(mcp_paths))
+
+    if config.read_only:
+        result.issues.append(
+            DoctorIssue(
+                "roundtrip_vector_probe_skipped",
+                "info",
+                "Read-only mode skipped the store-to-hybrid vector round-trip",
+                {"reason": "read_only"},
+            )
+        )
+
+    if config.read_only:
+        try:
+            with _doctor_db_snapshot(config.db_path) as snapshot:
+                _check_database(config, result, now, snapshot=snapshot)
+        except (apsw.Error, OSError, RuntimeError) as exc:
+            if result.chunk_count is None:
+                result.fatal(
+                    "read_only_db_unmeasured",
+                    f"Database diagnostics were unmeasured because a read-only SQLite snapshot could not open: {exc}",
+                    reason=str(exc),
+                )
+            else:
+                result.fatal(
+                    "read_only_db_snapshot_failed", f"Read-only SQLite snapshot failed: {exc}", reason=str(exc)
+                )
+    else:
+        _check_database(config, result, now)
+
+    drain_loaded = _check_services(config, result, command_runner, ps_output_fn)
+    _check_queue_drain(config, result, drain_loaded, now, now_fn)
 
     result.ok = not any(issue.severity == "fatal" for issue in result.issues)
     result.exit_code = 0 if result.ok else 1

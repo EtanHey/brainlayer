@@ -2064,7 +2064,9 @@ def test_doctor_cli_read_only_leaves_closed_wal_directory_intact(doctor_cli_fixt
     assert payload["index_completeness"] is None
     assert payload["hotlane_running"] is True
     assert payload["queue_count"] == 0
-    issue = next(issue for issue in payload["issues"] if issue["code"] == "read_only_db_unmeasured")
+    issues = {issue["code"]: issue for issue in payload["issues"]}
+    assert "read_only_db_unmeasured" in issues, payload
+    issue = issues["read_only_db_unmeasured"]
     assert issue["severity"] == "fatal"
     assert issue["details"]["reason"]
 
@@ -2103,7 +2105,9 @@ def test_doctor_cli_read_only_reads_committed_rows_from_live_wal(doctor_cli_fixt
         payload = json.loads(result.stdout)
         if os.geteuid() == 0:
             assert result.returncode == 1, result.stdout + result.stderr
-            issue = next(issue for issue in payload["issues"] if issue["code"] == "read_only_db_unmeasured")
+            issues = {issue["code"]: issue for issue in payload["issues"]}
+            assert "read_only_db_unmeasured" in issues, payload
+            issue = issues["read_only_db_unmeasured"]
             assert "without sudo" in issue["details"]["reason"]
             assert payload["chunk_count"] is None
             return
