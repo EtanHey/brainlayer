@@ -153,7 +153,7 @@ struct NDPipelineChart: View {
             }
             // One pointer target for the whole column; provider names remain available to VoiceOver.
             ForEach(NDPipelineLayout.agentRows, id: \.0.rawValue) { family, _ in
-                let c = NDPipelineLayout.iconCentre(family)
+                let c = Self.drawnIconCentre(family, state: state)
                 Color.clear.frame(width: 22, height: 22)
                     .accessibilityElement()
                     .accessibilityLabel(Self.providerLabel(family, state: state))
@@ -415,6 +415,13 @@ struct NDPipelineChart: View {
         return n
     }
 
+    /// w417: where a provider's icon is drawn: centred with its count as one group when it has one (ring and badge with
+    /// it), on the column's centre line when it has none. The drawing and the VoiceOver frame both read this.
+    static func drawnIconCentre(_ family: AgentFamily, state: NDPipelineState) -> CGPoint {
+        let faulted = !state.allUnconfirmed && state.agentFaults[family] != nil
+        return NDPipelineLayout.iconCentre(family, count: agentCount(family, state: state), faulted: faulted)
+    }
+
     /// w307: what VoiceOver reads for a provider ("Claude, 7 agents running").
     static func providerLabel(_ family: AgentFamily, state: NDPipelineState) -> String {
         Say.agentsRunning(NDProvider.name(family), state.columnRunning[family])
@@ -433,7 +440,7 @@ struct NDPipelineChart: View {
 
     /// The agents (R1.4 changes 1 to 3): four provider icons in one column, in the label colour; a provider a check names
     /// takes the fault treatment at icon scale (red icon, 1.5 pt ring at r 12, the badge on its top-right). w307: a harness
-    /// with running agents is drawn in its colour with its count beside it.
+    /// with running agents is drawn in its colour with its count beside it; w417: the icon and count centre as one group.
     static func drawAgents(_ ctx: GraphicsContext, state: NDPipelineState, hovered: NDStation?) {
         typealias L = NDPipelineLayout
         let unconf = state.allUnconfirmed
@@ -445,7 +452,7 @@ struct NDPipelineChart: View {
                        with: .color(ND.t2), lineWidth: 1)
         }
         for (family, _) in L.agentRows {
-            let c = L.iconCentre(family)
+            let c = drawnIconCentre(family, state: state)
             let sev = unconf ? nil : state.agentFaults[family]
             let color = agentIconColor(family, state: state)
             let icon = NDProvider.icon(family)

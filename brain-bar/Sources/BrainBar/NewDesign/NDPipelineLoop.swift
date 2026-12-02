@@ -44,13 +44,46 @@ enum NDPipelineLayout {
         CTLineCreateWithAttributedString(NSAttributedString(string: countText(count), attributes: [.font: countFont]))
     }
 
+    /// The count's start, measured from the icon's centre: 1.5 pt after the icon's box, or 16 pt beside a faulted ring.
+    static func countLead(faulted: Bool) -> CGFloat { faulted ? 16 : iconSize / 2 + 1.5 }
+    /// The fault ring's outer edge: r 12 plus half its 1.5 pt stroke.
+    static let faultRingOuter: CGFloat = 12.75
+    /// Half the width of a faulted mark (the ring), or of the icon's box.
+    static func markHalfWidth(faulted: Bool) -> CGFloat { faulted ? faultRingOuter : iconSize / 2 }
+
+    /// How far the mark's left edge sits left of the icon's centre: the ring for a faulted icon, otherwise the logo's own
+    /// ink. Cursor's cube fills 14 of its 16 pt box, so centring on the box would leave its group 0.5 pt right.
+    static func markLeft(_ family: AgentFamily, faulted: Bool) -> CGFloat {
+        if faulted { return faultRingOuter }
+        let icon = NDProvider.icon(family), half = iconSize / 2
+        let box = CGRect(x: -half, y: -half, width: iconSize, height: iconSize)
+        let ink = NDSVGPath.path(icon.path, viewBox: icon.viewBox, in: box).boundingRect
+        return ink.isEmpty ? half : -ink.minX
+    }
+
+    /// w417, the owner's call (2 Dec): "make sure the numbers and the logos are centered as one when there are both; the
+    /// dull ones can stay centered as now." With a count, the mark (the logo's ink, or a faulted icon's ring) + its 1.5 pt
+    /// (or ring) gap + the count's ink is one group centred on the column's centre line; without one the icon stays on
+    /// it. The shift lands on the 2× pixel grid (0.5 pt), so the moved icon is as crisp as an idle one. A group wider than the column's
+    /// inside (only a faulted ring beside 3+ digits) holds its mark 1 pt inside the left border and lets the count's plate
+    /// break the right one, as it did before. The ring, the badge, the count, the plate and the VoiceOver frame all follow
+    /// this point; the column, its hit area and the connectors (which attach to the column) do not move.
+    static func iconCentre(_ family: AgentFamily, count: Int?, faulted: Bool) -> CGPoint {
+        let slot = iconCentre(family)
+        guard let count, count > 0 else { return slot }
+        let ink = CTLineGetImageBounds(countLine(count), nil)
+        let left = -markLeft(family, faulted: faulted), right = countLead(faulted: faulted) + ink.maxX
+        let centred = ((slot.x - (left + right) / 2) * 2).rounded() / 2
+        let leftmost = agentsFrame.minX + 1 + markLeft(family, faulted: faulted)
+        return CGPoint(x: max(centred, leftmost), y: slot.y)
+    }
+
     /// The count's typographic box: its advance width by the figures' cap height, the baseline on its bottom edge.
     static func countRect(_ family: AgentFamily, count: Int, faulted: Bool) -> CGRect {
-        let c = iconCentre(family)
+        let c = iconCentre(family, count: count, faulted: faulted)
         let cap = countFont.capHeight
         let width = CGFloat(CTLineGetTypographicBounds(countLine(count), nil, nil, nil))
-        let x = faulted ? c.x + 16 : c.x + iconSize / 2 + 1.5
-        return CGRect(x: x, y: c.y - 1 - cap / 2, width: width, height: cap)
+        return CGRect(x: c.x + countLead(faulted: faulted), y: c.y - 1 - cap / 2, width: width, height: cap)
     }
 
     /// The figures' ink, as drawn: what the frame, the connectors and the other rows must clear.
@@ -61,8 +94,8 @@ enum NDPipelineLayout {
     }
 
     /// The card-coloured plate under a count that reaches the column's border: the border (and the hover outline) breaks
-    /// around the figures, as a caption breaks a frame's border. Only a count that reaches the border gets one (3 digits, or
-    /// 2 beside a faulted provider's ring); it never reaches a connector (geometry test).
+    /// around the figures, as a caption breaks a frame's border. w417: with the group centred, only a faulted ring beside
+    /// 3+ digits still reaches it; it never reaches a connector (geometry test).
     static func countPlate(_ family: AgentFamily, count: Int, faulted: Bool) -> CGRect? {
         let ink = countInk(family, count: count, faulted: faulted)
         return ink.maxX > agentsFrame.maxX - 0.5 ? ink.insetBy(dx: -1.5, dy: -1) : nil
