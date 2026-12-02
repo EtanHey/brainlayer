@@ -506,3 +506,164 @@ def test_sigkill_policy_journal_staging_rename_and_fsync_boundaries_recover(tmp_
         assert json.loads(raw)[HOT]["plist"]["LowPriorityIO"] is False
         assert not json.loads((root / "launchd.json").read_bytes())["violations"]
     print(f"POLICY_CRASH_CUTS={len(cuts)}")
+
+
+MAINTENANCE = "com.brainlayer.maintenance"
+DAEMON = "com.brainlayer.daemon"
+OLD_SCHEDULE = {"Hour": 3, "Minute": 15}
+NEW_SCHEDULE = {"Hour": 14, "Minute": 0}
+
+
+def _launcher(label, **overrides):
+    template = plistlib.loads((ROOT / "scripts/launchd" / f"{label}.plist").read_bytes())
+    return plistlib.dumps(template | overrides, sort_keys=False)
+
+
+def _published(**raw_by_label):
+    return {"published_files": {f"{label}.plist": raw.hex() for label, raw in raw_by_label.items()}}
+
+
+def test_maintenance_schedule_change_is_a_reconcilable_transition():
+    """#1928 moved maintenance from 03:15 to 14:00; consolidation must reconcile it, not refuse."""
+    from brainlayer.launcher_policy_reconcile import transition, validate
+
+    old = _launcher(MAINTENANCE, StartCalendarInterval=OLD_SCHEDULE)
+    new = _launcher(MAINTENANCE)
+    daemon = _launcher(DAEMON)
+    assert plistlib.loads(new)["StartCalendarInterval"] == NEW_SCHEDULE
+
+    pending = transition(_published(**{MAINTENANCE: old, DAEMON: daemon}), {MAINTENANCE: new, DAEMON: daemon})
+
+    assert pending["diff"] == {MAINTENANCE: {"StartCalendarInterval": {"old": OLD_SCHEDULE, "new": NEW_SCHEDULE}}}
+    assert set(pending["files"]) == {f"{MAINTENANCE}.plist"}
+    assert pending["files"][f"{MAINTENANCE}.plist"]["new_sha256"] == hashlib.sha256(new).hexdigest()
+    validate(json.loads(json.dumps(pending)))  # The journal round-trips through JSON before recovery validates it.
+
+
+@pytest.mark.parametrize(
+    "label,overrides",
+    [
+        (DAEMON, {"StartCalendarInterval": NEW_SCHEDULE}),
+        (MAINTENANCE, {"StartCalendarInterval": OLD_SCHEDULE, "ProgramArguments": ["/foreign/command"]}),
+        (MAINTENANCE, {"StartCalendarInterval": OLD_SCHEDULE, "StartInterval": 60}),
+    ],
+    ids=["schedule-on-daemon", "schedule-plus-program-on-maintenance", "schedule-plus-interval-on-maintenance"],
+)
+def test_schedule_allowance_stays_narrow(label, overrides):
+    """Only maintenance's StartCalendarInterval is allowed; anything else still needs an explicit replan."""
+    from brainlayer.launcher_policy_reconcile import _transition, transition, validate
+
+    old = _launcher(label, **overrides)
+    new = _launcher(label)
+    with pytest.raises(ValueError, match="explicit replan required"):
+        _transition(_published(**{label: old}), {label: new})
+    assert transition(_published(**{label: old}), {label: new}) is None
+    forged = {
+        "files": {
+            f"{label}.plist": {
+                "old_bytes": old.hex(),
+                "new_bytes": new.hex(),
+                "old_sha256": hashlib.sha256(old).hexdigest(),
+                "new_sha256": hashlib.sha256(new).hexdigest(),
+            }
+        },
+        "diff": {label: {key: {"old": value, "new": plistlib.loads(new).get(key)} for key, value in overrides.items()}},
+    }
+    with pytest.raises(ValueError, match="explicit replan required"):
+        validate(forged)
+
+
+def _install_old_maintenance_schedule(setup, runner):
+    """Rewrite a fresh consolidation so its journal and live plist carry the pre-#1928 03:15 schedule."""
+    result = invoke(setup, runner)
+    home, agents, _ = setup
+    journal_path = home / ".local/share/brainlayer/supervisor/migration.json"
+    journal = json.loads(journal_path.read_bytes())
+    name = f"{MAINTENANCE}.plist"
+    old = plistlib.loads(bytes.fromhex(journal["published_files"][name]))
+    assert old["StartCalendarInterval"] == NEW_SCHEDULE
+    old["StartCalendarInterval"] = OLD_SCHEDULE
+    raw = plistlib.dumps(old, sort_keys=False)
+    (agents / name).write_bytes(raw)
+    journal["published_files"][name] = raw.hex()
+    journal["published_sha256"][name] = hashlib.sha256(raw).hexdigest()
+    journal["configuration_sha256"][MAINTENANCE] = hashlib.sha256(raw).hexdigest()
+    journal_path.write_text(json.dumps(journal))
+    runner.calls.clear()
+    assert result["phase"] == "migrated"
+    return journal
+
+
+@pytest.mark.parametrize("keg", ["keg1", "keg2"], ids=["same-keg", "keg-upgrade"])
+def test_consolidate_republishes_maintenance_schedule_under_idle_locks(setup, monkeypatch, capsys, keg):
+    from brainlayer import launchd_consolidation as migration
+
+    runner = Launchctl()
+    before = _install_old_maintenance_schedule(setup, runner)
+    home, agents, _ = setup
+    for relative in (
+        ".local/share/brainlayer/supervisor/maintenance.lock",
+        ".local/share/brainlayer/.maintenance.lock",
+    ):
+        (home / relative).touch(mode=0o600)
+    acquire, held_during_publish = migration._acquire_maintenance_idle, []
+    locked = []
+
+    def tracking_acquire(path_home):
+        fds = acquire(path_home)
+        locked.append(len(fds))
+        return fds
+
+    publish = migration.update
+
+    def tracking_update(path, *args):
+        if path.name == f"{MAINTENANCE}.plist":
+            held_during_publish.append(list(locked))
+        return publish(path, *args)
+
+    monkeypatch.setattr(migration, "_acquire_maintenance_idle", tracking_acquire)
+    monkeypatch.setattr(migration, "update", tracking_update)
+
+    result = invoke(setup, runner, keg)
+
+    launcher = agents / f"{MAINTENANCE}.plist"
+    assert plistlib.loads(launcher.read_bytes())["StartCalendarInterval"] == NEW_SCHEDULE
+    assert locked == [2] and held_during_publish == [[2]]
+    restarted = [
+        (
+            call[0],
+            call[1].rsplit("/", 1)[-1] if call[0] == "bootout" else plistlib.loads(Path(call[2]).read_bytes())["Label"],
+        )
+        for call in runner.calls
+        if call[0] in {"bootout", "bootstrap"}
+    ]
+    assert restarted[:2] == [("bootout", MAINTENANCE), ("bootstrap", MAINTENANCE)]
+    assert result["phase"] == "migrated" and result["keg"] == keg
+    assert result["configuration_sha256"][MAINTENANCE] == hashlib.sha256(launcher.read_bytes()).hexdigest()
+    assert result["published_sha256"][launcher.name] == result["configuration_sha256"][MAINTENANCE]
+    assert result["configuration_sha256"][DAEMON] == before["configuration_sha256"][DAEMON]
+    assert result["launcher_policy_reconciliations"][-1]["diff"] == {
+        MAINTENANCE: {"StartCalendarInterval": {"old": OLD_SCHEDULE, "new": NEW_SCHEDULE}}
+    }
+    assert f"{MAINTENANCE}: StartCalendarInterval" in capsys.readouterr().err
+    # The next consolidate's configuration_sha256 check passes and changes nothing.
+    runner.calls.clear()
+    assert invoke(setup, runner, keg) == result
+    assert all(call[0] in {"print", "print-disabled"} for call in runner.calls)
+
+
+def test_live_calendar_refuses_schedule_reconcile_without_changes(setup):
+    runner = Launchctl()
+    _install_old_maintenance_schedule(setup, runner)
+    home, agents, _ = setup
+    receipt = home / ".local/share/brainlayer/supervisor/migration.json"
+    before = receipt.read_bytes()
+    launcher = agents / f"{MAINTENANCE}.plist"
+    launcher_bytes = launcher.read_bytes()
+
+    with pytest.raises(RuntimeError, match="busy, retry later"):
+        invoke(setup, runner, alive=lambda _pid: True)
+
+    assert receipt.read_bytes() == before
+    assert launcher.read_bytes() == launcher_bytes
+    assert all(call[0] in {"print", "print-disabled"} for call in runner.calls)
