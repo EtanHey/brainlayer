@@ -47,7 +47,7 @@
 - Upgrades reconcile the maintenance job's new 14:00 schedule instead of refusing with "explicit replan required"; an existing install keeps its current launcher type (#1937)
 - Release the backup heavy slot before the Drive upload; the lock now names its owner, and the snapshot window follows the configured calendar start, so the 14:00 run takes its snapshot (#1934)
 - BrainBar: in the agents column, a running harness's logo and count are centred together; idle logos unchanged (#1938)
-- Name installer-owned BrainLayer jobs on new installs, so Login Items lists them by name; existing installs keep their launcher until a later adoption release (#1931)
+- Name installer-owned BrainLayer jobs on a first install where the Golems job app is available, so Login Items lists them by name; existing installs keep their launcher until a later adoption release (#1931)
 - Verify BrainBar ZIPs for tags that predate the verifier (#1933)
 - Skip the real-child resource-policy tests when the suite runs niced, and run them on the macOS CI job (#1935)
 - Docs: UI work names both design skills in the PR body (#1926)
