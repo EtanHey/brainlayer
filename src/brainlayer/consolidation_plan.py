@@ -105,6 +105,7 @@ def _replace_launcher_values(value, values):
 
 
 def rendered_launchers(templates, home, python, env_file, *, job_apps=False):
+    """Render both launchers, optionally applying job apps to all or a set of labels."""
     root = str(interpreter_site(python))
     values = {
         "__HOME__": str(home),
@@ -132,7 +133,7 @@ def rendered_launchers(templates, home, python, env_file, *, job_apps=False):
         if not valid:
             raise ValueError(f"invalid consolidated launch behavior: {label}")
         raw = plistlib.dumps(plist, sort_keys=False)
-        if job_apps:
+        if job_apps is True or (job_apps and label in job_apps):
             from .job_app_program import job_app_program
 
             raw = job_app_program(raw, home)

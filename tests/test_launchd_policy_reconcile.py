@@ -12,9 +12,10 @@ from unittest.mock import patch
 
 import pytest
 
-from tests.test_consolidation_plan import ROOT
+from tests.test_consolidation_plan import DOMAIN, ROOT
 from tests.test_consolidation_plan import setup as legacy_setup  # noqa: F401
 from tests.test_launchd_consolidation import Launchctl, invoke
+from tests.test_launchd_consolidation import job_app_host as job_app_host
 from tests.test_launchd_consolidation_recovery import PROBE, scratch
 from tests.test_launchd_revert import revert
 from tests.test_launchd_revert import setup as setup
@@ -573,6 +574,49 @@ def test_schedule_allowance_stays_narrow(label, overrides):
         validate(forged)
 
 
+@pytest.mark.parametrize(
+    "old_has_schedule,new_has_schedule",
+    [(True, False), (False, True), (False, False)],
+    ids=["removed", "added", "missing-on-both-sides"],
+)
+@pytest.mark.parametrize("entry", ["transition", "validate"])
+def test_calendar_key_must_be_present_on_both_sides(old_has_schedule, new_has_schedule, entry):
+    from brainlayer.launcher_policy_reconcile import _transition, validate
+
+    key = "StartCalendarInterval"
+    before = plistlib.loads(_launcher(MAINTENANCE, StartCalendarInterval=OLD_SCHEDULE, Nice=11))
+    after = plistlib.loads(_launcher(MAINTENANCE))
+    if not old_has_schedule:
+        before.pop(key)
+    if not new_has_schedule:
+        after.pop(key)
+    old, new = plistlib.dumps(before), plistlib.dumps(after)
+
+    if entry == "transition":
+        with pytest.raises(ValueError, match="explicit replan required"):
+            _transition(_published(**{MAINTENANCE: old}), {MAINTENANCE: new})
+    else:
+        forged = {
+            "files": {
+                f"{MAINTENANCE}.plist": {
+                    "old_bytes": old.hex(),
+                    "new_bytes": new.hex(),
+                    "old_sha256": hashlib.sha256(old).hexdigest(),
+                    "new_sha256": hashlib.sha256(new).hexdigest(),
+                }
+            },
+            "diff": {
+                MAINTENANCE: {
+                    field: {"old": before.get(field), "new": after.get(field)}
+                    for field in (key, "Nice")
+                    if before.get(field) != after.get(field)
+                }
+            },
+        }
+        with pytest.raises(ValueError, match="explicit replan required"):
+            validate(forged)
+
+
 def _install_old_maintenance_schedule(setup, runner):
     """Rewrite a fresh consolidation so its journal and live plist carry the pre-#1928 03:15 schedule."""
     result = invoke(setup, runner)
@@ -592,6 +636,40 @@ def _install_old_maintenance_schedule(setup, runner):
     runner.calls.clear()
     assert result["phase"] == "migrated"
     return journal
+
+
+def test_upgrading_plain_wrappers_reconciles_only_the_schedule_when_job_apps_are_enabled(setup, job_app_host):
+    enabled, calls = job_app_host
+    runner = Launchctl()
+    before = _install_old_maintenance_schedule(setup, runner)
+    enabled.update({DAEMON, MAINTENANCE})
+    calls.clear()
+
+    result = invoke(setup, runner)
+
+    assert calls == []
+    home, agents, _ = setup
+    for label, title in ((DAEMON, "BrainLayer Daemon"), (MAINTENANCE, "BrainLayer Maintenance")):
+        name = f"{label}.plist"
+        published = (agents / name).read_bytes()
+        plist = plistlib.loads(published)
+        assert plist["ProgramArguments"][0] == str(home / ".local/lib/brainlayer" / title)
+        assert plist["AssociatedBundleIdentifiers"] == ["com.brainlayer.brainbar"]
+        assert published.hex() == result["published_files"][name]
+        assert hashlib.sha256(published).hexdigest() == result["configuration_sha256"][label]
+    assert result["published_files"][f"{DAEMON}.plist"] == before["published_files"][f"{DAEMON}.plist"]
+    assert result["daemon_pinned"] == before["daemon_pinned"]
+    assert result["launcher_policy_reconciliations"][-1]["diff"] == {
+        MAINTENANCE: {"StartCalendarInterval": {"old": OLD_SCHEDULE, "new": NEW_SCHEDULE}}
+    }
+    assert [call for call in runner.calls if call[0] in {"bootout", "bootstrap"}] == [
+        ("bootout", f"{DOMAIN}/{MAINTENANCE}"),
+        ("bootstrap", DOMAIN, str(agents / f"{MAINTENANCE}.plist")),
+    ]
+    runner.calls.clear()
+    assert invoke(setup, runner) == result
+    assert calls == []
+    assert all(call[0] in {"print", "print-disabled"} for call in runner.calls)
 
 
 @pytest.mark.parametrize("keg", ["keg1", "keg2"], ids=["same-keg", "keg-upgrade"])

@@ -6,14 +6,8 @@ import plistlib
 POLICY_KEYS = frozenset({"ProcessType", "Nice", "LowPriorityIO", "SoftResourceLimits"})
 # Keys one launcher may also change in place, beside the policy keys. A maintenance schedule edit
 # (#1928 moved 03:15 to 14:00) needs only stop, replace and bootstrap under the maintenance-idle locks,
-# which the reconcile path already does. Every other key, and these keys on any other launcher,
-# still refuses with "explicit replan required".
+# which the reconcile path already does. These keys must exist on both sides of the transition.
 RECONCILABLE_KEYS = {"com.brainlayer.maintenance": frozenset({"StartCalendarInterval"})}
-
-
-def reconcilable_keys(label):
-    """Return the keys a launcher may change through the journaled reconcile path."""
-    return POLICY_KEYS | RECONCILABLE_KEYS.get(label, frozenset())
 
 
 def _transition(previous, prepared):
@@ -26,7 +20,10 @@ def _transition(previous, prepared):
         before, after = plistlib.loads(old), plistlib.loads(new)
         if before.get("Label") != label or after.get("Label") != label:
             raise ValueError(f"launcher identity changed: {label}")
-        allowed = reconcilable_keys(label)
+        required = RECONCILABLE_KEYS.get(label, frozenset())
+        if not required <= before.keys() or not required <= after.keys():
+            raise ValueError("launcher configuration changed; explicit replan required")
+        allowed = POLICY_KEYS | required
         old_fixed = {key: value for key, value in before.items() if key not in allowed}
         new_fixed = {key: value for key, value in after.items() if key not in allowed}
         if old_fixed != new_fixed:
