@@ -108,12 +108,13 @@ import XCTest
     func testACountNeverReachesAConnectorAnIconOrAnotherCount() {
         let lines = connectorRects()
         XCTAssertFalse(lines.isEmpty)
-        let icons = L.agentRows.map { family, _ -> CGRect in
-            let c = L.iconCentre(family)
-            return CGRect(x: c.x - L.iconSize / 2, y: c.y - L.iconSize / 2, width: L.iconSize, height: L.iconSize)
-        }
         for count in [7, 42, 88, 999] {
             for faulted in [false, true] {
+                // w417: each icon is drawn where its group centres it.
+                let icons = L.agentRows.map { family, _ -> CGRect in
+                    let c = L.iconCentre(family, count: count, faulted: faulted)
+                    return CGRect(x: c.x - L.iconSize / 2, y: c.y - L.iconSize / 2, width: L.iconSize, height: L.iconSize)
+                }
                 let marks = L.agentRows.map { footprint($0.0, count, faulted) }
                 for (index, (family, _)) in L.agentRows.enumerated() {
                     let mark = marks[index]
@@ -127,7 +128,7 @@ import XCTest
                     XCTAssertLessThan(mark.maxX, L.point(.read).x - L.lineEnd, "\(label) stays left of Read")
                     if faulted {
                         // The ring (r 12, 1.5 pt) and the badge (r 7.2 at +8.5, -8.5) keep 1.5 pt to the figures.
-                        let c = L.iconCentre(family)
+                        let c = L.iconCentre(family, count: count, faulted: true)
                         let ink = L.countInk(family, count: count, faulted: true)
                         XCTAssertGreaterThanOrEqual(ink.minX, c.x + 12.75 + 1.5, "\(label) clears the ring")
                         let badge = CGPoint(x: c.x + 8.5, y: c.y - 8.5)
@@ -142,19 +143,20 @@ import XCTest
         XCTAssertEqual(L.agentRows.map(\.1), [36, 60, 84, 108])
     }
 
-    /// #1899 R1 (B3): 1 and 2 digits sit inside the column's border (its inner edge at x 59.5) with no plate; only a count
-    /// that reaches the border (3 digits, or one beside a faulted ring) breaks it on a plate.
-    func testTwoDigitsStayInsideTheColumnAndOnlyWiderCountsBreakItsBorder() {
+    /// #1899 R1 (B3): counts sit inside the column's border (its inner edge at x 59.5) with no plate. w417: centred with
+    /// its icon, a 3-digit count fits too; only a faulted ring beside 3 digits still breaks the border on a plate.
+    func testCountsStayInsideTheColumnAndOnlyAFaultedWideGroupBreaksItsBorder() {
         let inner = L.agentsFrame.maxX - 0.5
         for family in AgentFamily.allCases {
-            for count in [1, 7, 10, 12, 23, 47, 88, 99] {
+            for count in [1, 7, 10, 12, 23, 47, 88, 99, 100, 128, 999] {
                 let ink = L.countInk(family, count: count, faulted: false)
                 XCTAssertLessThanOrEqual(ink.maxX, inner - 0.5, "\(family) \(count) ends inside the border")
-                XCTAssertGreaterThanOrEqual(ink.minX, L.iconCentre(family).x + L.iconSize / 2 + 1.5, "\(family) \(count) clears the icon")
+                let c = L.iconCentre(family, count: count, faulted: false)
+                XCTAssertGreaterThanOrEqual(ink.minX, c.x + L.iconSize / 2 + 1.5, "\(family) \(count) clears the icon")
                 XCTAssertNil(L.countPlate(family, count: count, faulted: false), "\(family) \(count) needs no plate")
             }
             for count in [100, 128, 999] {
-                XCTAssertNotNil(L.countPlate(family, count: count, faulted: false), "\(family) \(count) breaks the border")
+                XCTAssertNotNil(L.countPlate(family, count: count, faulted: true), "\(family) \(count) faulted breaks the border")
             }
         }
         XCTAssertEqual(L.countFontSize, 9)
@@ -242,7 +244,7 @@ import XCTest
         let chart = NDPipelineChart(state: store.r1.pipeline, memories: nil, items: store.r1.stationItems, interactive: false)
         let rep = try NDRenderHarness.host(chart, size: NDPipelineLayout.size, appearance: appearance)
         let scale = CGFloat(rep.pixelsWide) / NDPipelineLayout.size.width
-        let c = NDPipelineLayout.iconCentre(.gemini), half = NDPipelineLayout.iconSize / 2
+        let c = NDPipelineChart.drawnIconCentre(.gemini, state: store.r1.pipeline), half = NDPipelineLayout.iconSize / 2
         var families: Set<String> = []
         var y = c.y - half
         while y < c.y + half {
