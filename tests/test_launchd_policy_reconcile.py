@@ -617,8 +617,8 @@ def test_calendar_key_must_be_present_on_both_sides(old_has_schedule, new_has_sc
             validate(forged)
 
 
-def _install_old_maintenance_schedule(setup, runner):
-    """Rewrite a fresh consolidation so its journal and live plist carry the pre-#1928 03:15 schedule."""
+def _install_old_maintenance_schedule(setup, runner, interval=OLD_SCHEDULE):
+    """Seed a prior schedule in both the migration journal and the live plist."""
     result = invoke(setup, runner)
     home, agents, _ = setup
     journal_path = home / ".local/share/brainlayer/supervisor/migration.json"
@@ -626,7 +626,7 @@ def _install_old_maintenance_schedule(setup, runner):
     name = f"{MAINTENANCE}.plist"
     old = plistlib.loads(bytes.fromhex(journal["published_files"][name]))
     assert old["StartCalendarInterval"] == NEW_SCHEDULE
-    old["StartCalendarInterval"] = OLD_SCHEDULE
+    old["StartCalendarInterval"] = interval
     raw = plistlib.dumps(old, sort_keys=False)
     (agents / name).write_bytes(raw)
     journal["published_files"][name] = raw.hex()
@@ -745,3 +745,134 @@ def test_live_calendar_refuses_schedule_reconcile_without_changes(setup):
     assert receipt.read_bytes() == before
     assert launcher.read_bytes() == launcher_bytes
     assert all(call[0] in {"print", "print-disabled"} for call in runner.calls)
+
+
+def _propose_maintenance_schedule(monkeypatch, interval):
+    from brainlayer import launchd_consolidation as migration
+
+    render = migration.rendered_launchers
+
+    def rendered(*args, **kwargs):
+        prepared = render(*args, **kwargs)
+        plist = plistlib.loads(prepared[MAINTENANCE])
+        plist.update(StartCalendarInterval=interval, Nice=11)
+        prepared[MAINTENANCE] = plistlib.dumps(plist, sort_keys=False)
+        return prepared
+
+    monkeypatch.setattr(migration, "rendered_launchers", rendered)
+
+
+def _assert_schedule_reconcile_refused(setup, runner, error=RuntimeError):
+    home, agents, _ = setup
+    receipt = home / ".local/share/brainlayer/supervisor/migration.json"
+    files = [receipt, *agents.glob("*.plist*")]
+    before = {path: path.read_bytes() for path in files}
+
+    with pytest.raises(error, match="invalid StartCalendarInterval"):
+        invoke(setup, runner)
+
+    assert {path: path.read_bytes() for path in files} == before
+    assert all(call[0] in {"print", "print-disabled"} for call in runner.calls)
+
+
+@pytest.mark.parametrize("side", ["published", "proposed"])
+@pytest.mark.parametrize(
+    "interval",
+    [
+        "14:00",
+        {},
+        [],
+        [NEW_SCHEDULE, "14:00"],
+        [NEW_SCHEDULE, {"Hour": 1}],
+        {"Hour": 14, "Minute": False},
+        {"Hour": 14, "Minute": 0.0},
+        {"Hour": True, "Minute": 30},
+        {"Hour": 24, "Minute": 0},
+        {"Hour": 0, "Minute": -1},
+        {"Hour": 14, "Minute": 0, "Weekday": 1},
+    ],
+    ids=[
+        "scalar",
+        "wildcard",
+        "empty-list",
+        "mixed-list",
+        "incomplete-list-entry",
+        "boolean-minute",
+        "float-minute",
+        "boolean-hour",
+        "hour-out-of-range",
+        "minute-out-of-range",
+        "weekday",
+    ],
+)
+def test_consolidate_refuses_invalid_calendar_schedule(setup, job_app_host, monkeypatch, side, interval):
+    runner = Launchctl()
+    _install_old_maintenance_schedule(setup, runner, interval if side == "published" else NEW_SCHEDULE)
+    if side == "proposed":
+        _propose_maintenance_schedule(monkeypatch, interval)
+
+    _assert_schedule_reconcile_refused(setup, runner)
+
+
+@pytest.mark.parametrize(
+    "original,proposed",
+    [(OLD_SCHEDULE, [{"Hour": 0, "Minute": 0}, {"Hour": 23, "Minute": 59}]), ([OLD_SCHEDULE], NEW_SCHEDULE)],
+    ids=["dict-to-list", "list-to-dict"],
+)
+def test_consolidate_accepts_valid_calendar_schedule_transitions(setup, job_app_host, monkeypatch, original, proposed):
+    runner = Launchctl()
+    _install_old_maintenance_schedule(setup, runner, original)
+    _propose_maintenance_schedule(monkeypatch, proposed)
+
+    result = invoke(setup, runner)
+
+    launcher = setup[1] / f"{MAINTENANCE}.plist"
+    assert plistlib.loads(launcher.read_bytes())["StartCalendarInterval"] == proposed
+    assert result["launcher_policy_reconciliations"][-1]["diff"][MAINTENANCE]["StartCalendarInterval"] == {
+        "old": original,
+        "new": proposed,
+    }
+
+
+def test_consolidate_refuses_boolean_minute_in_real_template(setup, job_app_host, monkeypatch, tmp_path):
+    from brainlayer import launchd_consolidation as migration
+
+    runner = Launchctl()
+    _install_old_maintenance_schedule(setup, runner)
+    templates = tmp_path / "templates"
+    templates.mkdir()
+    (templates / f"{DAEMON}.plist").write_bytes(_launcher(DAEMON))
+    (templates / f"{MAINTENANCE}.plist").write_bytes(
+        _launcher(MAINTENANCE, StartCalendarInterval={"Hour": 14, "Minute": False})
+    )
+    render = migration.rendered_launchers
+    monkeypatch.setattr(migration, "rendered_launchers", lambda _, *args, **kwargs: render(templates, *args, **kwargs))
+
+    _assert_schedule_reconcile_refused(setup, runner, ValueError)
+
+
+def test_consolidate_recovery_refuses_invalid_calendar_schedule(setup, job_app_host):
+    runner = Launchctl()
+    journal = _install_old_maintenance_schedule(setup, runner)
+    name = f"{MAINTENANCE}.plist"
+    old = bytes.fromhex(journal["published_files"][name])
+    invalid = [NEW_SCHEDULE, {}]
+    new = plistlib.dumps(plistlib.loads(old) | {"StartCalendarInterval": invalid})
+    journal.update(
+        phase="migrating",
+        launcher_policy_reconcile={
+            "files": {
+                name: {
+                    "old_bytes": old.hex(),
+                    "new_bytes": new.hex(),
+                    "old_sha256": hashlib.sha256(old).hexdigest(),
+                    "new_sha256": hashlib.sha256(new).hexdigest(),
+                }
+            },
+            "diff": {MAINTENANCE: {"StartCalendarInterval": {"old": OLD_SCHEDULE, "new": invalid}}},
+        },
+    )
+    receipt = setup[0] / ".local/share/brainlayer/supervisor/migration.json"
+    receipt.write_text(json.dumps(journal))
+
+    _assert_schedule_reconcile_refused(setup, runner)
