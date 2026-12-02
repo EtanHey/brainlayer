@@ -129,7 +129,10 @@ def rendered_launchers(templates, home, python, env_file, *, job_apps=False):
             valid = valid and CALENDAR_KEY not in plist and "StartInterval" not in plist
         else:
             interval = plist.get(CALENDAR_KEY)
-            validate_calendar_interval(interval)
+            try:
+                validate_calendar_interval(interval)
+            except ValueError as failure:
+                raise ValueError(f"invalid consolidated launch behavior: {label}. {failure}") from failure
             valid = interval == {"Hour": 14, "Minute": 0}
             valid = valid and not plist.get("KeepAlive") and not plist.get("RunAtLoad")
             valid = valid and "StartInterval" not in plist
