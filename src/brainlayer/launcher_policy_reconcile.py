@@ -28,6 +28,11 @@ def validate_calendar_interval(interval: object) -> None:
         )
 
 
+def _validate_launcher_calendar(launcher):
+    if CALENDAR_KEY in launcher:
+        validate_calendar_interval(launcher[CALENDAR_KEY])
+
+
 def _transition(previous, prepared):
     """Return a verifiable reconcilable-key transition, or raise for any other edit."""
     files = {}
@@ -39,9 +44,8 @@ def _transition(previous, prepared):
         if before.get("Label") != label or after.get("Label") != label:
             raise ValueError(f"launcher identity changed: {label}")
         # Validate even equal schedules: plist booleans and floats can compare equal to integers.
-        for launcher in (before, after):
-            if CALENDAR_KEY in launcher:
-                validate_calendar_interval(launcher[CALENDAR_KEY])
+        _validate_launcher_calendar(before)
+        _validate_launcher_calendar(after)
         required = RECONCILABLE_KEYS.get(label, frozenset())
         if not required <= before.keys() or not required <= after.keys():
             raise ValueError("launcher configuration changed; explicit replan required")

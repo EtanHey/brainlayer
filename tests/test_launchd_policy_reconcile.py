@@ -617,7 +617,7 @@ def test_calendar_key_must_be_present_on_both_sides(old_has_schedule, new_has_sc
             validate(forged)
 
 
-def _install_old_maintenance_schedule(setup, runner, interval=OLD_SCHEDULE):
+def _install_old_maintenance_schedule(setup, runner, interval):
     """Seed a prior schedule in both the migration journal and the live plist."""
     result = invoke(setup, runner)
     home, agents, _ = setup
@@ -641,7 +641,7 @@ def _install_old_maintenance_schedule(setup, runner, interval=OLD_SCHEDULE):
 def test_upgrading_plain_wrappers_reconciles_only_the_schedule_when_job_apps_are_enabled(setup, job_app_host):
     enabled, calls = job_app_host
     runner = Launchctl()
-    before = _install_old_maintenance_schedule(setup, runner)
+    before = _install_old_maintenance_schedule(setup, runner, OLD_SCHEDULE)
     enabled.update({DAEMON, MAINTENANCE})
     calls.clear()
 
@@ -677,7 +677,7 @@ def test_consolidate_republishes_maintenance_schedule_under_idle_locks(setup, mo
     from brainlayer import launchd_consolidation as migration
 
     runner = Launchctl()
-    before = _install_old_maintenance_schedule(setup, runner)
+    before = _install_old_maintenance_schedule(setup, runner, OLD_SCHEDULE)
     home, agents, _ = setup
     for relative in (
         ".local/share/brainlayer/supervisor/maintenance.lock",
@@ -732,7 +732,7 @@ def test_consolidate_republishes_maintenance_schedule_under_idle_locks(setup, mo
 
 def test_live_calendar_refuses_schedule_reconcile_without_changes(setup):
     runner = Launchctl()
-    _install_old_maintenance_schedule(setup, runner)
+    _install_old_maintenance_schedule(setup, runner, OLD_SCHEDULE)
     home, agents, _ = setup
     receipt = home / ".local/share/brainlayer/supervisor/migration.json"
     before = receipt.read_bytes()
@@ -838,7 +838,7 @@ def test_consolidate_refuses_boolean_minute_in_real_template(setup, job_app_host
     from brainlayer import launchd_consolidation as migration
 
     runner = Launchctl()
-    _install_old_maintenance_schedule(setup, runner)
+    _install_old_maintenance_schedule(setup, runner, OLD_SCHEDULE)
     templates = tmp_path / "templates"
     templates.mkdir()
     (templates / f"{DAEMON}.plist").write_bytes(_launcher(DAEMON))
@@ -853,7 +853,7 @@ def test_consolidate_refuses_boolean_minute_in_real_template(setup, job_app_host
 
 def test_consolidate_recovery_refuses_invalid_calendar_schedule(setup, job_app_host):
     runner = Launchctl()
-    journal = _install_old_maintenance_schedule(setup, runner)
+    journal = _install_old_maintenance_schedule(setup, runner, OLD_SCHEDULE)
     name = f"{MAINTENANCE}.plist"
     old = bytes.fromhex(journal["published_files"][name])
     invalid = [NEW_SCHEDULE, {}]
