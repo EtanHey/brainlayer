@@ -47,6 +47,7 @@ final class NDPipelineLabelView: NSView {
         field.frame = CGRect(x: p.x - size.width / 2, y: p.y - capMiddle, width: size.width, height: size.height)
     }
 
+    @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
@@ -67,8 +68,8 @@ struct NDPipelineChart: View {
     var interactive = true
     var popover: (NDStation) -> AnyView? = { _ in nil }
     /// Render harness only: one station drawn hovered, its popover drawn where AppKit would open it.
-    var previewHover: NDStation? = nil
-    var backupProgress: BrainBarBackupProgress? = nil
+    var previewHover: NDStation?
+    var backupProgress: BrainBarBackupProgress?
     @State private var hovered: NDStation?
     @StateObject private var panels = NDPanelPresenter()
 
@@ -153,7 +154,7 @@ struct NDPipelineChart: View {
             }
             // One pointer target for the whole column; provider names remain available to VoiceOver.
             ForEach(NDPipelineLayout.agentRows, id: \.0.rawValue) { family, _ in
-                let c = NDPipelineLayout.iconCentre(family)
+                let c = Self.drawnIconCentre(family, state: state)
                 Color.clear.frame(width: 22, height: 22)
                     .accessibilityElement()
                     .accessibilityLabel(Self.providerLabel(family, state: state))
@@ -415,6 +416,13 @@ struct NDPipelineChart: View {
         return n
     }
 
+    /// w417: where a provider's icon is drawn: centred with its count as one group when it has one (ring and badge with
+    /// it), on the column's centre line when it has none. The drawing and the VoiceOver frame both read this.
+    static func drawnIconCentre(_ family: AgentFamily, state: NDPipelineState) -> CGPoint {
+        let faulted = !state.allUnconfirmed && state.agentFaults[family] != nil
+        return NDPipelineLayout.iconCentre(family, count: agentCount(family, state: state), faulted: faulted)
+    }
+
     /// w307: what VoiceOver reads for a provider ("Claude, 7 agents running").
     static func providerLabel(_ family: AgentFamily, state: NDPipelineState) -> String {
         Say.agentsRunning(NDProvider.name(family), state.columnRunning[family])
@@ -433,7 +441,7 @@ struct NDPipelineChart: View {
 
     /// The agents (R1.4 changes 1 to 3): four provider icons in one column, in the label colour; a provider a check names
     /// takes the fault treatment at icon scale (red icon, 1.5 pt ring at r 12, the badge on its top-right). w307: a harness
-    /// with running agents is drawn in its colour with its count beside it.
+    /// with running agents is drawn in its colour with its count beside it; w417: the icon and count centre as one group.
     static func drawAgents(_ ctx: GraphicsContext, state: NDPipelineState, hovered: NDStation?) {
         typealias L = NDPipelineLayout
         let unconf = state.allUnconfirmed
@@ -445,7 +453,7 @@ struct NDPipelineChart: View {
                        with: .color(ND.t2), lineWidth: 1)
         }
         for (family, _) in L.agentRows {
-            let c = L.iconCentre(family)
+            let c = drawnIconCentre(family, state: state)
             let sev = unconf ? nil : state.agentFaults[family]
             let color = agentIconColor(family, state: state)
             let icon = NDProvider.icon(family)
@@ -529,46 +537,80 @@ struct NDPipelineChart: View {
     }
 
     static func drawStations(_ ctx: GraphicsContext, state: NDPipelineState, hovered: NDStation?) {
-        typealias L = NDPipelineLayout
-        for station in NDStation.allCases where L.stations[station] != nil {
-            let p = L.point(station)
+        for station in NDStation.allCases where NDPipelineLayout.stations[station] != nil {
             let t = state.treatment(station)
             let m = marks(t)
-            if let ring = m.ring {
-                let r = NDPipelineLayout.ringRadius
-                let rect = CGRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r)
-                ctx.stroke(Path(ellipseIn: rect), with: .color(ring), style: StrokeStyle(lineWidth: m.ringDashed ? 1 : 1.5, dash: m.ringDashed ? [2, 2] : []))
-            }
-            if hovered == station {
-                let rr: CGFloat = t == .fault || t == .notice ? 18.5 : 15.5
-                ctx.stroke(Path(ellipseIn: CGRect(x: p.x - rr, y: p.y - rr, width: 2 * rr, height: 2 * rr)), with: .color(ND.t2), lineWidth: 1)
-            }
-            let node = Path(ellipseIn: CGRect(x: p.x - 13, y: p.y - 13, width: 26, height: 26))
-            ctx.fill(node, with: .color(hovered == station ? ND.raised : ND.node))
-            ctx.stroke(node, with: .color(ND.hair2), lineWidth: 1)
-            if station == .mac {
-                macWithArrow(ctx, at: p, color: m.nameRed ? ND.red : ND.t2)
-            } else if station == .jobs || station == .weekly {
-                Self.jobGlyph(ctx, station, at: p, size: 14, color: m.nameRed ? ND.red : ND.t2)
-            } else {
-                symbol(ctx, L.symbols[station] ?? "circle", at: p, size: 14, color: m.nameRed ? ND.red : ND.t2)
-            }
-            if let badge = m.badge {
-                let b = badgeCentre(p)
-                ctx.fill(Path(ellipseIn: CGRect(x: b.x - 7.6, y: b.y - 7.6, width: 15.2, height: 15.2)), with: .color(ND.card))
-                symbol(ctx, badge, at: b, size: 12, color: m.ring ?? ND.red)
-            }
-            put(ctx, text(L.name(station), size: 13, color: m.nameRed ? ND.redText : ND.t1, weight: m.nameRed ? .semibold : .regular),
-                x: p.x, baseline: p.y + 29, size: 13, anchor: .middle)
-            if let status = state.status[station] {
-                // A status can carry its own severity on a calm station: Read's "Cursor not read" (R1.4 change 3).
-                let own: NDModel.Tone = state.allUnconfirmed ? .fine : status.severity == .red ? .fault : status.severity == .orange ? .warn : .fine
-                let tone = m.statusTone == .fine ? own : m.statusTone
-                // R1.12 (E2): not confirmed, the stations keep their last-known values in `t3`, as clock times.
-                let color: Color = state.allUnconfirmed ? ND.t3 : tone == .fault ? ND.redText : tone == .warn ? ND.orangeText : ND.t2
-                put(ctx, text(status.text, size: 11, color: color, weight: tone == .fine ? .regular : .semibold, mono: true),
-                    x: p.x, baseline: L.statusTop(station) + 10, size: 11, anchor: .middle)
-            }
+            drawStationMark(ctx, station, treatment: t, marks: m, hovered: hovered)
+            drawStationWords(ctx, station, state: state, marks: m)
+        }
+    }
+
+    /// A station's circle: its fault ring, the hover ring, the node, its glyph and its badge.
+    static func drawStationMark(_ ctx: GraphicsContext, _ station: NDStation, treatment t: NDPipelineState.Treatment, marks m: Marks,
+                                hovered: NDStation?) {
+        typealias L = NDPipelineLayout
+        let p = L.point(station)
+        if let ring = m.ring {
+            let r = NDPipelineLayout.ringRadius
+            let rect = CGRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r)
+            ctx.stroke(Path(ellipseIn: rect), with: .color(ring), style: StrokeStyle(lineWidth: m.ringDashed ? 1 : 1.5, dash: m.ringDashed ? [2, 2] : []))
+        }
+        if hovered == station {
+            let rr: CGFloat = t == .fault || t == .notice ? 18.5 : 15.5
+            ctx.stroke(Path(ellipseIn: CGRect(x: p.x - rr, y: p.y - rr, width: 2 * rr, height: 2 * rr)), with: .color(ND.t2), lineWidth: 1)
+        }
+        let node = Path(ellipseIn: CGRect(x: p.x - 13, y: p.y - 13, width: 26, height: 26))
+        ctx.fill(node, with: .color(hovered == station ? ND.raised : ND.node))
+        ctx.stroke(node, with: .color(ND.hair2), lineWidth: 1)
+        drawStationGlyph(ctx, station, at: p, color: m.nameRed ? ND.red : ND.t2)
+        if let badge = m.badge {
+            let b = badgeCentre(p)
+            ctx.fill(Path(ellipseIn: CGRect(x: b.x - 7.6, y: b.y - 7.6, width: 15.2, height: 15.2)), with: .color(ND.card))
+            symbol(ctx, badge, at: b, size: 12, color: m.ring ?? ND.red)
+        }
+    }
+
+    /// The glyph inside a station's node.
+    static func drawStationGlyph(_ ctx: GraphicsContext, _ station: NDStation, at p: CGPoint, color: Color) {
+        switch station {
+        case .mac: macWithArrow(ctx, at: p, color: color)
+        case .jobs, .weekly: jobGlyph(ctx, station, at: p, size: 14, color: color)
+        default: symbol(ctx, NDPipelineLayout.symbols[station] ?? "circle", at: p, size: 14, color: color)
+        }
+    }
+
+    /// A station's name and its status line.
+    static func drawStationWords(_ ctx: GraphicsContext, _ station: NDStation, state: NDPipelineState, marks m: Marks) {
+        typealias L = NDPipelineLayout
+        let p = L.point(station)
+        put(ctx, text(L.name(station), size: 13, color: m.nameRed ? ND.redText : ND.t1, weight: m.nameRed ? .semibold : .regular),
+            x: p.x, baseline: p.y + 29, size: 13, anchor: .middle)
+        if let status = state.status[station] {
+            // A status can carry its own severity on a calm station: Read's "Cursor not read" (R1.4 change 3).
+            let tone = statusTone(status, state: state, marks: m)
+            put(ctx, text(status.text, size: 11, color: statusColor(tone, state: state), weight: tone == .fine ? .regular : .semibold, mono: true),
+                x: p.x, baseline: L.statusTop(station) + 10, size: 11, anchor: .middle)
+        }
+    }
+
+    /// A status line's tone: the station's own treatment, or the status's own severity on a calm station.
+    static func statusTone(_ status: NDPipelineState.Status, state: NDPipelineState, marks m: Marks) -> NDModel.Tone {
+        guard m.statusTone == .fine else { return m.statusTone }
+        if state.allUnconfirmed { return .fine }
+        switch status.severity {
+        case .red: return .fault
+        case .orange: return .warn
+        default: return .fine
+        }
+    }
+
+    /// R1.12 (E2): not confirmed, the stations keep their last-known values in `t3`, as clock times.
+    static func statusColor(_ tone: NDModel.Tone, state: NDPipelineState) -> Color {
+        if state.allUnconfirmed { return ND.t3 }
+        switch tone {
+        case .fault: return ND.redText
+        case .warn: return ND.orangeText
+        default: return ND.t2
         }
     }
 }
@@ -580,7 +622,7 @@ struct NDStationHitShape: Shape {
     let circle: CGRect
     let label: CGRect?
     /// A station's ring is a circle; the agents' group and the Memory box are rounded rectangles.
-    var round: Bool? = nil
+    var round: Bool?
     var rectangular = false
     func path(in rect: CGRect) -> Path {
         if rectangular { return Path(circle) }
@@ -601,7 +643,7 @@ struct NDStationButton: View {
     @ObservedObject var presenter: NDPanelPresenter
     let shape: NDStationHitShape
     /// The spoken name, when it is not the station's (a failing provider's icon names the provider).
-    var spoken: String? = nil
+    var spoken: String?
     var content: () -> AnyView?
     var layout: (AnyView) -> NDPipelineLayout.Panel
     @State private var overStation = false
@@ -1078,8 +1120,8 @@ struct NDStationPopover: View {
 
     /// "Claude, Codex and Antigravity".
     static func list(_ names: [String]) -> String {
-        guard names.count > 1 else { return names.first ?? "" }
-        return names.dropLast().joined(separator: ", ") + " and " + names.last!
+        guard names.count > 1, let last = names.last else { return names.first ?? "" }
+        return names.dropLast().joined(separator: ", ") + " and " + last
     }
 
     /// The eight station explanations, as written in CHANGES-R1.3 § F.

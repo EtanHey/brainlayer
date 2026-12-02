@@ -71,7 +71,7 @@ import XCTest
                 out.size = crop.size
                 try NDRenderHarness.write(out, name: "agents-\(name)-\(suffix)", in: dir)
                 // The icon's ink as drawn: the pixel farthest from the card inside the Cursor icon.
-                let c = NDPipelineLayout.iconCentre(.cursor), half = NDPipelineLayout.iconSize / 2
+                let c = NDPipelineChart.drawnIconCentre(.cursor, state: store.r1.pipeline), half = NDPipelineLayout.iconSize / 2
                 let cardL = try luminance(NDColor.card, appearance)
                 var best: (CGFloat, String) = (1, "")
                 var y = c.y - half
