@@ -356,6 +356,8 @@ def _db_has(db: Path, marker: str) -> bool:
 
 def _publish_unfinished_poll(watcher, *, progress: bool) -> None:
     """Interrupt after discovery or after a real batch has advanced its offset."""
+    publish_activity = watcher.indexer.on_flush_start
+    assert publish_activity is not None
 
     class InterruptedPoll(Exception):
         pass
@@ -363,7 +365,7 @@ def _publish_unfinished_poll(watcher, *, progress: bool) -> None:
     def interrupt_at_checkpoint(*_):
         SimTime.awake += 31
         try:
-            watcher._publish_poll_activity()
+            publish_activity()
         finally:
             SimTime.awake -= 31
         raise InterruptedPoll
@@ -375,6 +377,28 @@ def _publish_unfinished_poll(watcher, *, progress: bool) -> None:
         except InterruptedPoll:
             return
     raise AssertionError("poll escaped the replay interruption")
+
+
+def _sample_watcher_tick(watcher, fault: str, health: Path, read, *, monitor_first: bool):
+    """Apply the trace's watcher/monitor ordering around a single observation."""
+    from brainlayer.health_verdict import UNOBSERVED
+
+    def poll():
+        if fault in ("activity", "activity_progress"):
+            _publish_unfinished_poll(watcher, progress=fault == "activity_progress")
+        elif fault not in ("dead", "stuck"):
+            watcher.poll_once()
+
+    if not monitor_first:
+        poll()
+    if fault == "partial" and health.exists():
+        payload = json.loads(health.read_text())
+        health.write_text(json.dumps({k: payload[k] for k in ("updated_at", "poll_count")}))
+    # A read error leaves the file itself intact.
+    seen = UNOBSERVED if fault == "blind_unreadable" else read()
+    if monitor_first:
+        poll()
+    return seen
 
 
 def run_real(provider: str, trace: dict[str, Any], work: Path) -> list[dict[str, Any]]:
@@ -527,24 +551,7 @@ def run_real(provider: str, trace: dict[str, Any], work: Path) -> list[dict[str,
                     handle.write((json.dumps(record) + "\n") * (40 if f == "growth" else 1))
                 lines.append(record)
                 pending[marker] = f if f in ("coverage", "drift", "growth") else "none"
-            activity = f in ("activity", "activity_progress")
-            polls = f not in ("dead", "stuck") and not activity
-            monitor_first = asleep and event["o"] == "monitorFirst"
-            if polls and not monitor_first:
-                watcher.poll_once()
-            if activity and not monitor_first:
-                _publish_unfinished_poll(watcher, progress=f == "activity_progress")
-            if f == "partial" and health.exists():  # a payload with only its heartbeat fields
-                payload = json.loads(health.read_text())
-                health.write_text(json.dumps({k: payload[k] for k in ("updated_at", "poll_count")}))
-            if f == "blind_unreadable":  # this tick's read fails; the file itself is left intact
-                seen = UNOBSERVED
-            else:
-                seen = read()
-            if polls and monitor_first:
-                watcher.poll_once()
-            if activity and monitor_first:
-                _publish_unfinished_poll(watcher, progress=f == "activity_progress")
+            seen = _sample_watcher_tick(watcher, f, health, read, monitor_first=asleep and event["o"] == "monitorFirst")
             asleep = False
             verdict = evaluate(facts_now(seen), prior, Thresholds())
             prior, current = verdict.state, verdict.check("ingest").state

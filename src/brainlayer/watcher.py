@@ -3177,6 +3177,31 @@ class JSONLWatcher:
             payload["last_confirmed_batch_at"] = self._last_confirmed_batch_at.isoformat()
         self._write_health_file(json.dumps(payload, sort_keys=True))
 
+    def _health_alerts(self, watchdog: dict[str, Any]) -> dict[str, Any]:
+        """Combine watchdog reasons with bounded file-failure details."""
+        all_failure_payloads = [
+            {key: value for key, value in failure.items() if key != "_fingerprint"}
+            for _filepath, failure in sorted(self._file_ingestion_failures.items())
+        ]
+        failure_payloads = all_failure_payloads[:_MAX_HEALTH_FAILURE_DETAILS]
+        failure_overflow_count = len(all_failure_payloads) - len(failure_payloads)
+        alert_reasons = list(watchdog.get("alert_reasons", [])) + self._growth_snapshot()
+        if all_failure_payloads and "file_ingestion_failure" not in alert_reasons:
+            alert_reasons.append("file_ingestion_failure")
+        if self._quarantined_record_count_total and "quarantined_record" not in alert_reasons:
+            alert_reasons.append("quarantined_record")
+        return {
+            **watchdog,
+            "alerting": bool(alert_reasons)
+            or bool(watchdog.get("alerting"))
+            or bool(all_failure_payloads)
+            or bool(self._quarantined_record_count_total),
+            "alert_reasons": alert_reasons,
+            "file_ingestion_failure_count": len(all_failure_payloads),
+            "file_ingestion_failures": failure_payloads,
+            "file_ingestion_failures_overflow_count": failure_overflow_count,
+        }
+
     def _write_health_snapshot(self, files: list[str]):
         if not self.health_path:
             return
@@ -3237,25 +3262,7 @@ class JSONLWatcher:
             # Visible, never a stall: T3-origin sessions read and waiting for T3 to link them.
             "held_for_linkage": held_for_linkage,
         }
-        all_failure_payloads = [
-            {key: value for key, value in failure.items() if key != "_fingerprint"}
-            for _filepath, failure in sorted(self._file_ingestion_failures.items())
-        ]
-        failure_payloads = all_failure_payloads[:_MAX_HEALTH_FAILURE_DETAILS]
-        failure_overflow_count = len(all_failure_payloads) - len(failure_payloads)
-        alert_reasons = list(watchdog.get("alert_reasons", [])) + self._growth_snapshot()
-        if all_failure_payloads and "file_ingestion_failure" not in alert_reasons:
-            alert_reasons.append("file_ingestion_failure")
-        if self._quarantined_record_count_total and "quarantined_record" not in alert_reasons:
-            alert_reasons.append("quarantined_record")
-        watchdog = {
-            **watchdog,
-            "alerting": bool(alert_reasons)
-            or bool(watchdog.get("alerting"))
-            or bool(all_failure_payloads)
-            or bool(self._quarantined_record_count_total),
-            "alert_reasons": alert_reasons,
-        }
+        watchdog = self._health_alerts(watchdog)
         coverage_degraded = (
             active_entries_per_min > 0
             and watchdog_inserts_per_min / active_entries_per_min < self.coverage_watchdog.coverage_ratio_threshold
@@ -3281,9 +3288,6 @@ class JSONLWatcher:
             "failed_flush_inputs_per_minute": failed_flush_inputs_per_min,
             "watcher_chunks_output_per_minute": outputs_per_min,
             "max_offset_lag_bytes": max_lag,
-            "file_ingestion_failure_count": len(all_failure_payloads),
-            "file_ingestion_failures": failure_payloads,
-            "file_ingestion_failures_overflow_count": failure_overflow_count,
             "quarantined_record_count_total": self._quarantined_record_count_total,
             "quarantined_records": list(self._quarantined_records),
             "vanished_source_count_total": self._vanished_source_count_total,
@@ -3566,6 +3570,28 @@ class JSONLWatcher:
                 # its persisted offset is gone, so the marker could never be pruned (#1827)
                 self._growth_backfill.pop(filepath, None)
 
+    def _admit_archive_read(self, filepath: str, remaining_files: int, remaining_bytes: int) -> bool:
+        from .codex_zst import queue_has_capacity
+
+        tailer = self._tailers.get(filepath)
+        if tailer is not None:
+            tailer.bytes_read = 0
+        if self._archive_complete(filepath):
+            return False
+        # An old decoded offset is representation evidence, not completeness proof.
+        # Cold represented sessions are held at zero decode cost for reconciliation.
+        if tailer is None and self.registry.get(filepath)[0] > 0 and self.registry.archive(filepath) is None:
+            return False
+        failure = self._file_ingestion_failures.get(filepath, {})
+        if getattr(tailer, "archive_token", None) == self._archive_stats.get(filepath):
+            if getattr(tailer, "terminal_failure", None) or str(failure.get("error", "")).startswith(
+                ("zstd decode failed", "compressed rollout ends before its decoded checkpoint")
+            ):
+                return False
+        if self._can_skip_unchanged(filepath):
+            return False
+        return remaining_files > 0 and remaining_bytes > 0 and queue_has_capacity()
+
     def _poll_once(self) -> int:
         total_new = 0
         files: list[str] = []
@@ -3579,8 +3605,6 @@ class JSONLWatcher:
             files = self._discover_jsonl_files()
             self._publish_poll_activity(first=self.poll_count == 0)
             self._reconcile_discovered_files(files)
-
-            from .codex_zst import queue_has_capacity
 
             zst_files, zst_bytes = self._zst_limits
             if zst_files:
@@ -3602,27 +3626,7 @@ class JSONLWatcher:
                 self._publish_poll_activity()
                 compressed = self._physical_files.get(filepath, filepath).endswith(".jsonl.zst")
                 if compressed:
-                    if filepath in self._tailers:
-                        self._tailers[filepath].bytes_read = 0
-                    if self._archive_complete(filepath):
-                        continue
-                    # An old decoded offset is representation evidence, not completeness proof.
-                    # Cold represented sessions are held at zero decode cost for reconciliation.
-                    if (
-                        filepath not in self._tailers
-                        and self.registry.get(filepath)[0] > 0
-                        and self.registry.archive(filepath) is None
-                    ):
-                        continue
-                    failure = self._file_ingestion_failures.get(filepath, {})
-                    if getattr(self._tailers.get(filepath), "archive_token", None) == self._archive_stats.get(filepath):
-                        if getattr(self._tailers.get(filepath), "terminal_failure", None) or str(
-                            failure.get("error", "")
-                        ).startswith(("zstd decode failed", "compressed rollout ends before its decoded checkpoint")):
-                            continue
-                    if self._can_skip_unchanged(filepath):
-                        continue
-                    if zst_files <= 0 or zst_bytes <= 0 or not queue_has_capacity():
+                    if not self._admit_archive_read(filepath, zst_files, zst_bytes):
                         continue
                     zst_files -= 1
                 if self._denylisted(filepath):

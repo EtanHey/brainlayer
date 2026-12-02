@@ -107,10 +107,10 @@
         "src/brainlayer/health_verdict.py:628-638 (drive_event; #1599 reused receipts: ok only with drive_auth_probe ok)"
       ],
       "IngestRaw": [
-        "src/brainlayer/health_verdict.py:525-548 (heartbeat clock and age)",
+        "src/brainlayer/health_verdict.py:479-499 (_ingest_check heartbeat clock and age)",
         "src/brainlayer/health_verdict.py:303 (_graced_age)",
         "src/brainlayer/health_facts.py:248 (reads heartbeat, completed diagnostics and unfinished-poll clock separately)",
-        "src/brainlayer/health_verdict.py:461 and :553-555 (unfinished-poll age and completed stall handling are covered by IngestCoverage)"
+        "src/brainlayer/health_verdict.py:469 and :507-509 (unfinished-poll age and completed stall handling are covered by IngestCoverage)"
       ],
       "StoresRaw": [
         "src/brainlayer/health_verdict.py:432-461 (pending via _stall_age, latched canary, evidence = not pending.graced and ...)",
@@ -123,7 +123,7 @@
         "src/brainlayer/health_facts.py:538-549 (R11: recent progress or load pause is evidence only for a non-empty queue; progress does not reset the stall start; only net queue shrink resets it)"
       ],
       "Hold": [
-        "src/brainlayer/health_verdict.py:720-747 (a prior severity holds without evidence and recovery uses consecutive good reads)",
+        "src/brainlayer/health_verdict.py:734-761 (a prior) severity holds without evidence and recovery uses consecutive good reads)",
         "67d23f14 health_verdict.py:476-507 (ObservedHysteresis=FALSE, replayed by bug-s1a5-* and conform-*-main)"
       ],
       "RoundTrip": [

@@ -18,8 +18,8 @@ struct WatcherHealthFile: Sendable, Equatable {
     var earliestQuarantinedRecordAt: Date?
     /// BrainLayer #1827 (release 1.6.6): `catch_up`, the watcher's measured catch-up. nil when the producer is older and
     /// writes none.
-    var catchUp: WatcherCatchUp? = nil
-    var incompleteSince: Date? = nil
+    var catchUp: WatcherCatchUp?
+    var incompleteSince: Date?
 }
 
 /// `catch_up` in watcher-health.json (BrainLayer #1827): `state` is none, behind, catching_up (a lag at a new low over
