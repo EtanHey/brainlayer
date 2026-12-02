@@ -244,6 +244,11 @@ def test_control_plane_policy_is_foreground_in_real_child(tmp_path):
 
     template = Path(__file__).resolve().parents[1] / "scripts/launchd/com.brainlayer.daemon.plist"
     policy = resource_policy(plistlib.loads(template.read_bytes()))
+    current = os.getpriority(os.PRIO_PROCESS, 0)
+    if os.geteuid() != 0 and current > policy["Nice"]:
+        # heavy-run.sh and push-gated.sh run the suite under `nice`; an unprivileged child can never
+        # lower its niceness back to the policy (EACCES). ci.yml's launchd (macos-15) job runs it un-niced.
+        pytest.skip(f"test process runs at nice {current}; unprivileged, it cannot lower to {policy['Nice']}")
     code = (
         "import ctypes,json,os; print(json.dumps(dict(nice=os.getpriority(os.PRIO_PROCESS,0),"
         "background=os.getpriority(4,0),io=ctypes.CDLL(None).getiopolicy_np(0,0))))"
