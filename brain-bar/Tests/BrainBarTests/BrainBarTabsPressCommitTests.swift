@@ -56,7 +56,7 @@ final class BrainBarTabsPressCommitTests: XCTestCase {
                                                     context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
         tabs.control.mouseDown(with: down)
         XCTAssertTrue(tabs.isPressed)
-        XCTAssertEqual(tabs.indicatorFrame.width - rest.width, 3, accuracy: 0.001)
+        XCTAssertGreaterThan(tabs.indicatorFrame.height, GlassTabSegmentsView.bezel(of: tabs.control).height)
         window.close()
         XCTAssertFalse(tabs.isPressed, "Closing cancels the press without mouse-up")
         XCTAssertEqual(tabs.indicatorFrame, rest)

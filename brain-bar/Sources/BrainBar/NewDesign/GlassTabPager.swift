@@ -766,8 +766,8 @@ enum GlassTabCapsule: Equatable {
 ///   lays that cell out as its own (so a press dims its label); otherwise `GlassTabSegmentedCell`. Off glass the
 ///   system's separators still cross the moving selection (no cell code can remove them; w391 round 2).
 ///   One ink whatever the selection, so nothing changes at the halfway point.
-/// - Press: the selection swells by `GlassTabSegmentPress.pressedOutset` while a press is held (drawn by the glass on
-///   glass); off glass the pressed tab's label also dims.
+/// - Press: the same glass selection grows past the capsule and springs back on release. Off glass the selection
+///   keeps the system segment's slight outset and the pressed tab's label dims.
 ///
 /// Pointer (`GlassTabSegmentPress`): a press on another tab sends the selection there on the spring, and a press on the
 /// selection holds it; moving then drags it 1:1, and the release settles like a trackpad release, landing on any tab.
@@ -1298,8 +1298,11 @@ final class GlassTabSegmentsView: NSView {
     private var segmentsStale = true
     private var lastProgress: Double = 0
     private var inkPending = false
-    /// Whether a press is held: the selection swells by `GlassTabSegmentPress.pressedOutset`.
+    /// Whether a pointer press is held. Trackpad swipes never set this.
     private(set) var isPressed = false
+    private var bubbleAmount: Double = 0
+    private var bubbleStart: (time: Double, amount: Double)?
+    private var bubbleLink: CADisplayLink?
 
     override init(frame: NSRect) {
         if #available(macOS 26.0, *) {
@@ -1316,6 +1319,7 @@ final class GlassTabSegmentsView: NSView {
             glassIndicator = nil
         }
         super.init(frame: frame)
+        clipsToBounds = false
         addSubview(systemIndicator)
         if let glassIndicator { addSubview(glassIndicator) }
         control.segmentStyle = .automatic
@@ -1541,6 +1545,7 @@ final class GlassTabSegmentsView: NSView {
             let glass = NSGlassEffectView()
             glass.setAccessibilityElement(false)
             let content = NSView()
+            content.clipsToBounds = false
             glass.contentView = content
             for part in parts {
                 part.removeFromSuperview()
@@ -1691,7 +1696,10 @@ final class GlassTabSegmentsView: NSView {
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
-        if newWindow !== window { cancelPress() }
+        if newWindow !== window {
+            cancelPress()
+            finishBubble()
+        }
     }
 
     override func viewDidMoveToWindow() {
@@ -1705,7 +1713,10 @@ final class GlassTabSegmentsView: NSView {
         // A window closed mid-press sends no mouse-up: the press ends here (the dashboard's window is kept and reopened).
         closeObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window,
                                                                queue: nil) { [weak self] _ in
-            MainActor.assumeIsolated { self?.cancelPress() }
+            MainActor.assumeIsolated {
+                self?.cancelPress()
+                self?.finishBubble()
+            }
         }
     }
 
@@ -1870,8 +1881,17 @@ final class GlassTabSegmentsView: NSView {
         guard !geometry.segments.isEmpty, let cell = control.segmentCell else { return }
         var shown = progress
         if let pager, pager.reduceMotion, pager.phase == .settling { shown = pager.displayedPosition }
+        let rest = geometry.indicatorFrame(progress: shown)
         let outset = isPressed ? GlassTabSegmentPress.pressedOutset : 0
-        let frame = geometry.indicatorFrame(progress: shown).insetBy(dx: -outset, dy: -outset)
+        let frame: CGRect
+        if cell.glass {
+            let capsuleHeight = hostedCapsule?.bounds.height ?? Self.bezel(of: control).height
+            // The 1.6.17 reference shows at least 84 px of lens over a 72 px capsule (the crop cuts off the lens).
+            let rise = max(0, (capsuleHeight * 1.20 - rest.height) / 2)
+            frame = rest.insetBy(dx: -rise * bubbleAmount, dy: -rise * bubbleAmount)
+        } else {
+            frame = rest.insetBy(dx: -outset, dy: -outset)
+        }
         indicatorFrame = frame
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -1939,10 +1959,11 @@ final class GlassTabSegmentsView: NSView {
     }
     #endif
 
-    /// The press state: the selection swells (the glass answers the press) and the pressed tab's label dims, until
-    /// release. The swell rides the pager's own frames; at rest it is applied at once.
+    /// The press changes the size of the existing material. The pager still owns its centre during the entire drag.
     private func setPressed(_ segment: Int?) {
+        let wasPressed = isPressed
         isPressed = segment != nil
+        if wasPressed != isPressed { animateBubble() }
         control.setHoverSuppressed(isPressed || (pager?.phase ?? .resting) != .resting)
         if control.segmentCell?.pressedSegment != segment {
             control.segmentCell?.pressedSegment = segment
@@ -1950,6 +1971,43 @@ final class GlassTabSegmentsView: NSView {
         }
         place(progress: lastProgress)
         updateHover()
+    }
+
+    private func animateBubble() {
+        guard drawsGlass, pager?.reduceMotion != true, window?.isVisible == true else {
+            finishBubble()
+            return
+        }
+        bubbleStart = (CACurrentMediaTime(), bubbleAmount)
+        if bubbleLink == nil {
+            let link = displayLink(target: self, selector: #selector(bubbleFrame(_:)))
+            link.add(to: .main, forMode: .common)
+            bubbleLink = link
+        }
+    }
+
+    @objc private func bubbleFrame(_ link: CADisplayLink) {
+        guard let start = bubbleStart, window?.isVisible == true, pager?.reduceMotion != true else {
+            finishBubble()
+            return
+        }
+        let target: Double = isPressed ? 1 : 0
+        let spring = GlassTabSpring(response: isPressed ? 0.18 : 0.25)
+        let step = spring.advance(offset: start.amount - target, velocity: 0, by: max(0, link.targetTimestamp - start.time))
+        if abs(step.offset) < 0.002 {
+            finishBubble()
+        } else {
+            bubbleAmount = target + step.offset
+            place(progress: lastProgress)
+        }
+    }
+
+    private func finishBubble() {
+        bubbleLink?.invalidate()
+        bubbleLink = nil
+        bubbleStart = nil
+        bubbleAmount = isPressed ? 1 : 0
+        place(progress: lastProgress)
     }
 
     /// Keyboard (Space on the focused segment) and accessibility actions: the control's pick, handed to the pager's

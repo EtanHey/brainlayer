@@ -118,7 +118,8 @@ final class GlassTabStateSheetTests: XCTestCase {
     static func shot(_ bar: Bar) throws -> NSBitmapImageRep {
         bar.frame.layoutSubtreeIfNeeded()
         let shape = bar.tabs.hostedCapsule ?? bar.tabs.control
-        let rect = shape.convert(shape.bounds, to: bar.frame).insetBy(dx: -10, dy: -8).integral
+        let indicator = bar.tabs.control.convert(bar.tabs.indicatorFrame, to: bar.frame)
+        let rect = shape.convert(shape.bounds, to: bar.frame).insetBy(dx: -10, dy: -8).union(indicator).integral
             .intersection(bar.frame.bounds)
         let rep = try XCTUnwrap(bar.frame.bitmapImageRepForCachingDisplay(in: rect))
         // The title bar band is transparent in the toolbar window: lay the window's backdrop under it.
@@ -198,29 +199,78 @@ final class GlassTabStateSheetTests: XCTestCase {
         guard let out = ProcessInfo.processInfo.environment["W424_STATE_SHEET_OUT"] else {
             throw XCTSkip("set W424_STATE_SHEET_OUT to write the state sheet")
         }
+        try writeStateSheet(to: out, columns: Column.allCases, pressBubble: false)
+    }
+
+    func testPressBubbleStateSheet() throws {
+        guard let out = ProcessInfo.processInfo.environment["W431_STATE_SHEET_OUT"] else {
+            throw XCTSkip("Set W431_STATE_SHEET_OUT to write the press-bubble state sheet")
+        }
+        try writeStateSheet(to: out, columns: [.rest, .pressed, .dragging], pressBubble: true)
+    }
+
+    func testPointerGrowsTheSameGlassIndicatorWhileSwipeKeepsItsRestingHeight() throws {
+        guard #available(macOS 26, *) else { throw XCTSkip("Requires macOS 26 glass") }
+        let bars = [
+            try Self.toolbarBar(.darkAqua),
+            try Self.hostedBar(.darkAqua, tabs: Self.pages),
+            try Self.hostedBar(.darkAqua, tabs: Self.settings),
+        ]
+        defer { bars.forEach { $0.window.close() } }
+        for bar in bars {
+            bar.pager.reduceMotion = true
+            bar.pager.jump(to: 1)
+            let control = bar.tabs.control
+            let capsule = bar.tabs.hostedCapsule.map { control.convert($0.bounds, from: $0) }
+                ?? GlassTabSegmentsView.bezel(of: control)
+            let rest = bar.tabs.indicatorFrame
+            let start = bar.tabs.geometry.centre(forProgress: 1)
+            let end = bar.tabs.geometry.centre(forProgress: 1.5)
+            try Self.send(.leftMouseDown, x: start, to: bar)
+            let pressed = bar.tabs.indicatorFrame
+            XCTAssertEqual(pressed.midX, rest.midX, accuracy: 0.01)
+            XCTAssertEqual(pressed.midY, rest.midY, accuracy: 0.01)
+            XCTAssertEqual(pressed.height, 1.20 * capsule.height, accuracy: 0.01)
+            XCTAssertLessThan(pressed.minY, capsule.minY)
+            XCTAssertGreaterThan(pressed.maxY, capsule.maxY)
+            try Self.send(.leftMouseDragged, x: end, to: bar)
+            XCTAssertEqual(bar.tabs.indicatorFrame.midX, end, accuracy: 0.01)
+            XCTAssertEqual(bar.tabs.indicatorFrame.height, pressed.height, accuracy: 0.01)
+            try Self.send(.leftMouseUp, x: end, to: bar)
+            XCTAssertLessThanOrEqual(bar.tabs.indicatorFrame.height, rest.height)
+
+            bar.pager.grab(at: 1)
+            bar.pager.drag(to: 1.5, at: 1.1)
+            XCTAssertEqual(bar.tabs.indicatorFrame, bar.tabs.geometry.indicatorFrame(progress: 1.5))
+        }
+    }
+
+    private func writeStateSheet(to out: String, columns: [Column], pressBubble: Bool) throws {
         var blocks: [(String, [(String, [(NSBitmapImageRep, String)])])] = []
         for appearance in [NSAppearance.Name.darkAqua, .aqua] {
             var rows: [(String, [(NSBitmapImageRep, String)])] = []
             let makers: [(String, () throws -> Bar)] = [
-                ("BrainBar toolbar, 3 tabs (reference)", { try Self.toolbarBar(appearance) }),
+                ("BrainBar toolbar, 3 tabs", { try Self.toolbarBar(appearance) }),
                 ("Own capsule, 3 tabs", { try Self.hostedBar(appearance, tabs: Self.pages) }),
                 ("Own capsule, 5 tabs with icons", { try Self.hostedBar(appearance, tabs: Self.settings) }),
                 ("Off toolbar today (.system), 3 tabs", { try Self.hostedBar(appearance, tabs: Self.pages, capsule: .system) }),
             ]
-            for (name, make) in makers {
+            for (name, make) in pressBubble ? Array(makers.dropLast()) : makers {
                 let bar = try make()
                 defer { bar.window.close(); withExtendedLifetime(bar.keep) {} }
+                XCTAssertFalse(bar.window.isVisible)
                 var cells: [(NSBitmapImageRep, String)] = []
-                for column in Column.allCases { cells.append(try Self.render(bar, column: column)) }
+                for column in columns { cells.append(try Self.render(bar, column: column)) }
                 rows.append((name, cells))
             }
             blocks.append((appearance == .darkAqua ? "Dark" : "Light", rows))
         }
-        let strips = try Self.references.map { name, file -> (String, NSBitmapImageRep) in
+        let strips = try (pressBubble ? [] : Self.references).map { name, file -> (String, NSBitmapImageRep) in
             let data = try Data(contentsOf: Self.rendersDirectory.appendingPathComponent(file))
             return (name, try XCTUnwrap(NSBitmapImageRep(data: data)))
         }
-        let sheet = try Self.compose(blocks, references: strips)
+        let sheet = try Self.compose(blocks, columns: columns, references: strips,
+                                     title: pressBubble ? "Press bubble · offscreen geometry" : "GlassTabPager: shared glass tabs")
         let url = URL(fileURLWithPath: out).appendingPathComponent("state-sheet.png")
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try XCTUnwrap(sheet.representation(using: .png, properties: [:])).write(to: url)
@@ -229,13 +279,14 @@ final class GlassTabStateSheetTests: XCTestCase {
 
     /// Lays the cells out in a grid (pixels, 2×), with the column and row names.
     static func compose(_ blocks: [(String, [(String, [(NSBitmapImageRep, String)])])],
-                        references: [(String, NSBitmapImageRep)] = []) throws -> NSBitmapImageRep {
+                        columns: [Column] = Column.allCases, references: [(String, NSBitmapImageRep)] = [],
+                        title: String = "GlassTabPager: shared glass tabs") throws -> NSBitmapImageRep {
         let gap = 24, label = 300, header = 56, caption = 30
         let referencesHeight = references.reduce(0) { $0 + $1.1.pixelsHigh + gap }
         let columnWidth = blocks.flatMap { $0.1.flatMap { $0.1.map(\.0.pixelsWide) } }.max() ?? 0
         let rowHeight = (blocks.flatMap { $0.1.flatMap { $0.1.map(\.0.pixelsHigh) } }.max() ?? 0) + caption
         let rowsTotal = blocks.reduce(0) { $0 + $1.1.count }
-        let width = label + Column.allCases.count * (columnWidth + gap) + gap
+        let width = label + columns.count * (columnWidth + gap) + gap
         let height = header + referencesHeight + blocks.count * header + rowsTotal * (rowHeight + gap) + gap
         let rep = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
                                                  bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -253,7 +304,7 @@ final class GlassTabStateSheetTests: XCTestCase {
                                                                            .foregroundColor: colour])
             attributed.draw(at: NSPoint(x: x, y: top - Int(attributed.size().height)))
         }
-        text("GlassTabPager: shared glass tabs (w424). Columns: " + Column.allCases.map(\.rawValue).joined(separator: ", "),
+        text(title,
              x: gap, top: y - 12, size: 26, weight: .semibold)
         y -= header
         // The references at the sheet's own zoom (pixel for pixel).
@@ -265,7 +316,7 @@ final class GlassTabStateSheetTests: XCTestCase {
         }
         for (blockName, rows) in blocks {
             text(blockName, x: gap, top: y - 10, size: 24, weight: .semibold)
-            for (i, column) in Column.allCases.enumerated() {
+            for (i, column) in columns.enumerated() {
                 text(column.rawValue, x: label + i * (columnWidth + gap) + gap, top: y - 14, size: 22)
             }
             y -= header
