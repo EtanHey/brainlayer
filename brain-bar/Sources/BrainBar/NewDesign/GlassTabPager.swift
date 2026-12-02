@@ -766,7 +766,7 @@ enum GlassTabCapsule: Equatable {
 ///   lays that cell out as its own (so a press dims its label); otherwise `GlassTabSegmentedCell`. Off glass the
 ///   system's separators still cross the moving selection (no cell code can remove them; w391 round 2).
 ///   One ink whatever the selection, so nothing changes at the halfway point.
-/// - Press: the same glass selection grows past the capsule and springs back on release. Off glass the selection
+/// - Press: the selection grows into clear glass above the capsule and springs back on release. Off glass the selection
 ///   keeps the system segment's slight outset and the pressed tab's label dims.
 ///
 /// Pointer (`GlassTabSegmentPress`): a press on another tab sends the selection there on the spring, and a press on the
@@ -1275,6 +1275,8 @@ final class GlassTabSegmentsView: NSView {
     let control = GlassTabSegmentedControl(labels: [], trackingMode: .selectOne, target: nil, action: nil)
     /// The glass selection (macOS 26 and later), shown only inside the system's glass.
     let glassIndicator: NSView?
+    /// The clear press lens lives above the window's capsule, outside its glass compositing group.
+    private(set) var pressLens: NSView?
     /// The system's selected segment, shown anywhere else: one selected segment, sized to the selection's frame.
     let systemIndicator: NSSegmentedControl = {
         let control = NSSegmentedControl(labels: [""], trackingMode: .selectOne, target: nil, action: nil)
@@ -1849,9 +1851,12 @@ final class GlassTabSegmentsView: NSView {
         let rect = control.convert(control.bounds, to: frameView).integral
         guard rect.width > 0, rect.height > 0, let rep = frameView.bitmapImageRepForCachingDisplay(in: rect) else { return nil }
         let hidden = glassIndicator?.isHidden ?? true
+        let lensHidden = pressLens?.isHidden ?? true
         glassIndicator?.isHidden = true
+        pressLens?.isHidden = true
         frameView.cacheDisplay(in: rect, to: rep)
         glassIndicator?.isHidden = hidden
+        pressLens?.isHidden = lensHidden
         let scale = CGFloat(rep.pixelsWide) / rect.width
         guard scale > 0 else { return nil }
         func luminance(_ x: Int, _ y: Int) -> CGFloat {
@@ -1900,8 +1905,11 @@ final class GlassTabSegmentsView: NSView {
             if #available(macOS 26.0, *), let container = glassIndicator as? NSGlassEffectContainerView {
                 container.contentView?.frame = container.bounds
                 (container.contentView as? NSGlassEffectView)?.cornerRadius = frame.height / 2
+                placePressLens(frame, restingIndicator: container)
             }
         } else {
+            pressLens?.removeFromSuperview()
+            glassIndicator?.alphaValue = 1
             // The system draws its selected segment inside the segment's own frame: the one segment is as wide as the
             // frame less the control's own ends (measured at a known width).
             let segment = geometry.segmentFrame(progress: shown).insetBy(dx: -outset, dy: 0)
@@ -1912,6 +1920,29 @@ final class GlassTabSegmentsView: NSView {
             systemIndicator.frame = systemIndicator.frame(forAlignmentRect: host.convert(segment, from: control))
         }
         CATransaction.commit()
+    }
+
+    @available(macOS 26, *)
+    private func placePressLens(_ frame: CGRect, restingIndicator: NSGlassEffectContainerView) {
+        let amount = min(max(bubbleAmount, 0), 1)
+        guard amount > 0, let host = window?.contentView?.superview else {
+            pressLens?.removeFromSuperview()
+            restingIndicator.alphaValue = 1
+            return
+        }
+
+        // The nested material ended at the bezel in the native capture despite its larger frame. Composite the clear
+        // lens above the capsule so it can sample the labels and draw beyond the capsule's glass group.
+        let lens = (pressLens as? GlassTabPressLens) ?? GlassTabPressLens(frame: .zero)
+        pressLens = lens
+        if lens.superview !== host {
+            host.addSubview(lens, positioned: .above, relativeTo: nil)
+        }
+        lens.frame = host.convert(frame, from: control)
+        lens.glass.frame = lens.bounds
+        lens.glass.cornerRadius = frame.height / 2
+        lens.alphaValue = amount
+        restingIndicator.alphaValue = 1 - amount
     }
 
     /// `indicatorFrame` for a caller that cannot name this type (tests that also run against builds without it).
@@ -1959,7 +1990,7 @@ final class GlassTabSegmentsView: NSView {
     }
     #endif
 
-    /// The press changes the size of the existing material. The pager still owns its centre during the entire drag.
+    /// The press drives both size and the material transition. The pager owns the centre during the entire drag.
     private func setPressed(_ segment: Int?) {
         let wasPressed = isPressed
         isPressed = segment != nil
@@ -2023,6 +2054,23 @@ final class GlassTabSegmentsView: NSView {
         let local = convert(point, from: superview)
         return bounds.contains(local) ? control : nil
     }
+}
+
+@available(macOS 26, *)
+private final class GlassTabPressLens: NSGlassEffectContainerView {
+    let glass = NSGlassEffectView()
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        glass.style = .clear
+        contentView = glass
+        setAccessibilityElement(false)
+    }
+
+    @available(*, unavailable, message: "built in code only")
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
 // MARK: - The clock

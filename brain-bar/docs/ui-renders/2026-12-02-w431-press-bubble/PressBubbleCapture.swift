@@ -20,7 +20,10 @@ final class Capture: NSObject, NSApplicationDelegate, NSToolbarDelegate {
         window.appearance = NSAppearance(named: .darkAqua)
         window.backgroundColor = NSColor(srgbRed: 0.13, green: 0.13, blue: 0.14, alpha: 1)
         window.isReleasedWhenClosed = false
-        window.center()
+        if let screen = NSScreen.screens.first {
+            let visible = screen.visibleFrame
+            window.setFrameTopLeftPoint(NSPoint(x: visible.minX + 32, y: visible.maxY - 72))
+        }
         let content = ZStack {
             GlassTabPagerClock(pager: pager)
             if ownCapsule { segments(.automatic) }
@@ -84,11 +87,11 @@ final class Capture: NSObject, NSApplicationDelegate, NSToolbarDelegate {
         let bezel = view.hostedCapsule != nil ? shape.bounds : GlassTabSegmentsView.bezel(of: view.control)
         let bounds = window.convertToScreen(shape.convert(bezel, to: nil))
         let scale = screen.backingScaleFactor
-        let x = Int(((bounds.minX - 20) * scale).rounded(.down)) & ~1
-        let y = Int(((display.maxY - bounds.maxY - 12) * scale).rounded(.down)) & ~1
-        let width = Int(((bounds.width + 40) * scale).rounded(.up)) & ~1
-        let height = Int(((bounds.height + 24) * scale).rounded(.up)) & ~1
-        let crop = "\(x):\(y):\(width):\(height)"
+        // Keep the 1.6.17 comparison at its original native-pixel scale. Move the window to clear the frame.
+        let width = 488, height = 120
+        let cropX = Int(((bounds.midX - display.minX) * scale - Double(width) / 2).rounded(.down)) & ~1
+        let cropY = Int(((display.maxY - bounds.midY) * scale - Double(height) / 2).rounded(.down)) & ~1
+        let crop = "\(cropX):\(cropY):\(width):\(height)"
         let point: (Double) -> CGPoint = { progress in
             let local = NSPoint(x: view.geometry.centre(forProgress: progress), y: view.control.bounds.midY)
             let screenPoint = self.window.convertPoint(toScreen: view.control.convert(local, to: nil))
@@ -115,9 +118,13 @@ final class Capture: NSObject, NSApplicationDelegate, NSToolbarDelegate {
     func observe(view: GlassTabSegmentsView) {
         after(1.75) {
             print("held=\(view.isPressed) indicator=\(view.indicatorFrame)")
-            var ancestor: NSView? = view
+            if let lens = view.pressLens {
+                print("pressLens=\(lens.convert(lens.bounds, to: nil)) host=\(String(describing: lens.superview))")
+            }
+            var ancestor = view.glassIndicator
             while let current = ancestor {
-                print("\(type(of: current)) clips=\(current.clipsToBounds) masks=\(current.layer?.masksToBounds ?? false)")
+                print("\(type(of: current)) windowBounds=\(current.convert(current.bounds, to: nil))"
+                      + " clips=\(current.clipsToBounds) masks=\(current.layer?.masksToBounds ?? false)")
                 ancestor = current.superview
             }
         }

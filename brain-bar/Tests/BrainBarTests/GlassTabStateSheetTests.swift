@@ -209,7 +209,7 @@ final class GlassTabStateSheetTests: XCTestCase {
         try writeStateSheet(to: out, columns: [.rest, .pressed, .dragging], pressBubble: true)
     }
 
-    func testPointerGrowsTheSameGlassIndicatorWhileSwipeKeepsItsRestingHeight() throws {
+    func testPointerGrowsAClearLensOutsideTheCapsuleWhileSwipeKeepsItsRestingHeight() throws {
         guard #available(macOS 26, *) else { throw XCTSkip("Requires macOS 26 glass") }
         let bars = [
             try Self.toolbarBar(.darkAqua),
@@ -233,15 +233,27 @@ final class GlassTabStateSheetTests: XCTestCase {
             XCTAssertEqual(pressed.height, 1.20 * capsule.height, accuracy: 0.01)
             XCTAssertLessThan(pressed.minY, capsule.minY)
             XCTAssertGreaterThan(pressed.maxY, capsule.maxY)
+            let lens = try XCTUnwrap(bar.tabs.pressLens as? NSGlassEffectContainerView)
+            let material = try XCTUnwrap(lens.contentView as? NSGlassEffectView)
+            XCTAssertTrue(lens.superview === bar.frame)
+            XCTAssertEqual(lens.frame, control.convert(pressed, to: bar.frame))
+            XCTAssertTrue(bar.frame.bounds.contains(lens.frame))
+            XCTAssertEqual(material.style, .clear)
+            XCTAssertNil(material.tintColor)
+            XCTAssertNil(lens.hitTest(NSPoint(x: lens.frame.midX, y: lens.frame.midY)))
+            XCTAssertEqual(bar.tabs.glassIndicator?.alphaValue, 0)
             try Self.send(.leftMouseDragged, x: end, to: bar)
             XCTAssertEqual(bar.tabs.indicatorFrame.midX, end, accuracy: 0.01)
             XCTAssertEqual(bar.tabs.indicatorFrame.height, pressed.height, accuracy: 0.01)
             try Self.send(.leftMouseUp, x: end, to: bar)
             XCTAssertLessThanOrEqual(bar.tabs.indicatorFrame.height, rest.height)
+            XCTAssertNil(lens.superview)
+            XCTAssertEqual(bar.tabs.glassIndicator?.alphaValue, 1)
 
             bar.pager.grab(at: 1)
             bar.pager.drag(to: 1.5, at: 1.1)
             XCTAssertEqual(bar.tabs.indicatorFrame, bar.tabs.geometry.indicatorFrame(progress: 1.5))
+            XCTAssertNil(lens.superview)
         }
     }
 
