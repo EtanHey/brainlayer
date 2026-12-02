@@ -137,6 +137,27 @@ def revert(home, journal, domain, run, **options):
     return restore(home, journal, domain, run, **options)
 
 
+def _prepare_launchers(previous, templates, home, python, env_file):
+    job_apps = False
+    if previous is None:
+        job_apps = True
+    elif previous.get("phase") == "migrated":
+        # Keep the existing launcher type for each label, even when the host enables more job apps.
+        adopted = set()
+        for label in NEW:
+            plist = plistlib.loads(bytes.fromhex(previous["published_files"][f"{label}.plist"]))
+            args = plist.get("ProgramArguments")
+            if (
+                isinstance(args, list)
+                and args
+                and isinstance(args[0], str)
+                and args[0].endswith(".app/Contents/MacOS/JobLauncher")
+            ):
+                adopted.add(label)
+        job_apps = adopted or False
+    return rendered_launchers(templates, home, python, env_file, job_apps=job_apps)
+
+
 def _migrate(
     *, home, templates, env_file, python, keg, domain, run, alive=pid_alive, verify=None, clock=time, retry=None
 ):
@@ -162,7 +183,7 @@ def _migrate(
     if pending:
         prepared = {label: bytes.fromhex(previous["published_files"][f"{label}.plist"]) for label in NEW}
     else:
-        prepared = rendered_launchers(templates, home, python, env_file, job_apps=True)
+        prepared = _prepare_launchers(previous, templates, home, python, env_file)
         launcher_env = plistlib.loads(prepared[NEW[0]])["EnvironmentVariables"]
         if not _legacy_configured(launcher_env, env_file, contents=read_owned(env_file).decode()):
             raise RuntimeError("new daemon is configured OFF; refusing handoff")

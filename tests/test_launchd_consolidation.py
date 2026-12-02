@@ -72,6 +72,55 @@ def invoke(setup, runner, keg="keg1", **options):
         )
 
 
+@pytest.fixture
+def job_app_host(monkeypatch):
+    from brainlayer import job_app_program
+
+    enabled, calls = set(), []
+    names = {NEW: "Daemon (BrainLayer)", "com.brainlayer.maintenance": "Maintenance (BrainLayer)"}
+
+    def render(raw, home):
+        plist = plistlib.loads(raw)
+        label = plist["Label"]
+        calls.append(label)
+        if label not in enabled:
+            return raw
+        jobs = home / "Library/Application Support/Golems/Jobs.noindex"
+        plist["ProgramArguments"][0] = str(jobs / f"{names[label]}.app/Contents/MacOS/JobLauncher")
+        plist["AssociatedBundleIdentifiers"].append(f"{label}.app")
+        return plistlib.dumps(plist, sort_keys=False)
+
+    monkeypatch.setattr(job_app_program, "job_app_program", render)
+    return enabled, calls
+
+
+@pytest.mark.parametrize("enabled_label", [NEW, "com.brainlayer.maintenance"])
+def test_first_migration_renders_enabled_job_apps_and_replay_preserves_each_launcher(
+    setup, job_app_host, enabled_label
+):
+    enabled, calls = job_app_host
+    runner = Launchctl()
+    labels = (NEW, "com.brainlayer.maintenance")
+    enabled.add(enabled_label)
+    result = invoke(setup, runner)
+
+    assert calls == list(labels)
+    for label in labels:
+        name = f"{label}.plist"
+        live = (setup[1] / name).read_bytes()
+        assert live.hex() == result["published_files"][name]
+        plist = plistlib.loads(live)
+        assert plist["ProgramArguments"][0].endswith(".app/Contents/MacOS/JobLauncher") == (label == enabled_label)
+        assert (f"{label}.app" in plist["AssociatedBundleIdentifiers"]) == (label == enabled_label)
+
+    enabled.update(labels)
+    calls.clear()
+    runner.calls.clear()
+    assert invoke(setup, runner) == result
+    assert calls == [enabled_label]
+    assert all(call[0] in {"print", "print-disabled"} for call in runner.calls)
+
+
 def test_first_install_archives_files_markers_and_revivers_before_new_writers(setup):
     home, agents, _ = setup
     runner = Launchctl()

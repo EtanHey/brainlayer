@@ -1,13 +1,17 @@
-"""Journal launcher plist transitions that change policy keys only."""
+"""Journal launcher plist transitions that change policy keys, or an allowed per-label key, only."""
 
 import hashlib
 import plistlib
 
 POLICY_KEYS = frozenset({"ProcessType", "Nice", "LowPriorityIO", "SoftResourceLimits"})
+# Keys one launcher may also change in place, beside the policy keys. A maintenance schedule edit
+# (#1928 moved 03:15 to 14:00) needs only stop, replace and bootstrap under the maintenance-idle locks,
+# which the reconcile path already does. These keys must exist on both sides of the transition.
+RECONCILABLE_KEYS = {"com.brainlayer.maintenance": frozenset({"StartCalendarInterval"})}
 
 
 def _transition(previous, prepared):
-    """Return a verifiable policy-only transition, or raise for any other edit."""
+    """Return a verifiable reconcilable-key transition, or raise for any other edit."""
     files = {}
     diff = {}
     for label, new in prepared.items():
@@ -16,13 +20,17 @@ def _transition(previous, prepared):
         before, after = plistlib.loads(old), plistlib.loads(new)
         if before.get("Label") != label or after.get("Label") != label:
             raise ValueError(f"launcher identity changed: {label}")
-        old_nonpolicy = {key: value for key, value in before.items() if key not in POLICY_KEYS}
-        new_nonpolicy = {key: value for key, value in after.items() if key not in POLICY_KEYS}
-        if old_nonpolicy != new_nonpolicy:
+        required = RECONCILABLE_KEYS.get(label, frozenset())
+        if not required <= before.keys() or not required <= after.keys():
+            raise ValueError("launcher configuration changed; explicit replan required")
+        allowed = POLICY_KEYS | required
+        old_fixed = {key: value for key, value in before.items() if key not in allowed}
+        new_fixed = {key: value for key, value in after.items() if key not in allowed}
+        if old_fixed != new_fixed:
             raise ValueError("launcher configuration changed; explicit replan required")
         changes = {
             key: {"old": before.get(key), "new": after.get(key)}
-            for key in sorted(POLICY_KEYS)
+            for key in sorted(allowed)
             if before.get(key) != after.get(key)
         }
         if changes:
@@ -39,9 +47,9 @@ def _transition(previous, prepared):
 
 
 def transition(previous, prepared):
-    """Collect policy-only changes per launcher.
+    """Collect reconcilable changes per launcher (policy keys plus RECONCILABLE_KEYS for its label).
 
-    A launcher whose non-policy keys differ from its published bytes is left out, not refused:
+    A launcher whose other keys differ from its published bytes is left out, not refused:
     the existing journal checks own that case (a restart fallback pins a different daemon than
     the requested configuration, and a real configuration change must still refuse there).
     """
