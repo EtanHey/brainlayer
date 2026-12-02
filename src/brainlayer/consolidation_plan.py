@@ -14,8 +14,6 @@ from .supervisor_adapters import ALIASES, ARCHIVED
 from .supervisor_jobs import PLIST_KEYS, resource_policy
 
 NEW = ("com.brainlayer.daemon", "com.brainlayer.maintenance")
-# The named wrapper each consolidated launcher runs as ProgramArguments[0], under ~/.local/lib/brainlayer.
-LAUNCHER_TITLES = {"com.brainlayer.daemon": "BrainLayer Daemon", "com.brainlayer.maintenance": "BrainLayer Maintenance"}
 # Setuptools' standard shim is the sole trusted executable .pth line.
 DISTUTILS_PTH = (
     "import os; var = 'SETUPTOOLS_USE_DISTUTILS'; enabled = os.environ.get(var, 'local') == 'local'; "
@@ -116,9 +114,9 @@ def rendered_launchers(templates, home, python, env_file, *, job_apps=False):
     }
 
     result = {}
-    for label in NEW:
+    for label, title in zip(NEW, ("BrainLayer Daemon", "BrainLayer Maintenance")):
         plist = plistlib.loads(read_owned(templates / f"{label}.plist"))
-        plist["ProgramArguments"][0] = str(home / ".local/lib/brainlayer" / LAUNCHER_TITLES[label])
+        plist["ProgramArguments"][0] = str(home / ".local/lib/brainlayer" / title)
         plist = _replace_launcher_values(plist, values)
         if plist["Label"] != label or plist["ExitTimeOut"] < 25:
             raise ValueError("invalid consolidated launcher identity/shutdown budget")

@@ -248,8 +248,7 @@ def _migrate(
         own_locks = held_locks is None and "com.brainlayer.maintenance" in changed
         locks = _acquire_maintenance_idle(home) if own_locks else (held_locks or [])
         try:
-            # Restarting either launcher under a live calendar run is refused, as the keg restart defers it.
-            if changed & set(NEW):
+            if "com.brainlayer.maintenance" in changed:
                 _, calendar_pid = observe(NEW[1])
                 if calendar_pid is not None and alive(calendar_pid):
                     raise RuntimeError("calendar is active; maintenance busy, retry later")

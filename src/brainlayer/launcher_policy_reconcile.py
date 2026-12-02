@@ -1,10 +1,7 @@
-"""Journal launcher plist transitions that change policy keys, an allowed per-label key, or adopt the job app."""
+"""Journal launcher plist transitions that change policy keys, or an allowed per-label key, only."""
 
 import hashlib
 import plistlib
-from pathlib import Path
-
-from .consolidation_plan import LAUNCHER_TITLES
 
 POLICY_KEYS = frozenset({"ProcessType", "Nice", "LowPriorityIO", "SoftResourceLimits"})
 # Keys one launcher may also change in place, beside the policy keys. A maintenance schedule edit
@@ -14,49 +11,9 @@ POLICY_KEYS = frozenset({"ProcessType", "Nice", "LowPriorityIO", "SoftResourceLi
 RECONCILABLE_KEYS = {"com.brainlayer.maintenance": frozenset({"StartCalendarInterval"})}
 
 
-# The installer's own job-app adoption (rendered_launchers(..., job_apps=True) -> job_app_program): ProgramArguments[0]
-# moves from the named wrapper to the job app's JobLauncher and the app's bundle id is appended to
-# AssociatedBundleIdentifiers; nothing else changes. App names and folder are the Golems job-apps manifest entries
-# for these labels (`name`, `appsDir`); they are pinned here so journal validation never reads a mutable manifest.
-# A different app path, argument or bundle id still refuses with "explicit replan required".
-JOB_APP_KEYS = frozenset({"ProgramArguments", "AssociatedBundleIdentifiers"})
-JOB_APP_FOLDER = "Library/Application Support/Golems/Jobs.noindex"
-JOB_APP_NAMES = {
-    "com.brainlayer.daemon": "Daemon (BrainLayer)",
-    "com.brainlayer.maintenance": "Maintenance (BrainLayer)",
-}
-
-
 def reconcilable_keys(label):
     """Return the keys a launcher may change through the journaled reconcile path."""
     return POLICY_KEYS | RECONCILABLE_KEYS.get(label, frozenset())
-
-
-def job_app_adoption(label, before, after):
-    """True only when after is exactly the installer's job-app patch of before's named wrapper."""
-    if label not in JOB_APP_NAMES:
-        return False
-    old_args, new_args = before.get("ProgramArguments"), after.get("ProgramArguments")
-    if (
-        not isinstance(old_args, list)
-        or not isinstance(new_args, list)
-        or not old_args
-        or not isinstance(old_args[0], str)
-    ):
-        return False
-    wrapper = Path(old_args[0])
-    if len(wrapper.parents) < 4:
-        return False
-    home = wrapper.parents[3]
-    if old_args[0] != str(home / ".local/lib/brainlayer" / LAUNCHER_TITLES[label]):
-        return False
-    launcher = home / JOB_APP_FOLDER / f"{JOB_APP_NAMES[label]}.app" / "Contents/MacOS/JobLauncher"
-    if new_args != [str(launcher), *old_args[1:]]:
-        return False
-    old_ids = before.get("AssociatedBundleIdentifiers", [])
-    return isinstance(old_ids, list) and after.get("AssociatedBundleIdentifiers") == list(
-        dict.fromkeys([*old_ids, f"{label}.app"])
-    )
 
 
 def _transition(previous, prepared):
@@ -70,8 +27,6 @@ def _transition(previous, prepared):
         if before.get("Label") != label or after.get("Label") != label:
             raise ValueError(f"launcher identity changed: {label}")
         allowed = reconcilable_keys(label)
-        if job_app_adoption(label, before, after):
-            allowed |= JOB_APP_KEYS
         old_fixed = {key: value for key, value in before.items() if key not in allowed}
         new_fixed = {key: value for key, value in after.items() if key not in allowed}
         if old_fixed != new_fixed:
@@ -95,7 +50,7 @@ def _transition(previous, prepared):
 
 
 def transition(previous, prepared):
-    """Collect reconcilable changes per launcher (policy keys, RECONCILABLE_KEYS, the installer's job-app adoption).
+    """Collect reconcilable changes per launcher (policy keys plus RECONCILABLE_KEYS for its label).
 
     A launcher whose other keys differ from its published bytes is left out, not refused:
     the existing journal checks own that case (a restart fallback pins a different daemon than
