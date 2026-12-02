@@ -235,6 +235,77 @@ final class GlassTabSharedCapsuleTests: XCTestCase {
         XCTAssertNil(control.image(forSegment: 3))
     }
 
+    func testOnlyResolvedIconsIncreaseTheDefaultCapsuleHeight() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("the system's glass exists on macOS 26 and later") }
+        let titles = try Self.bareBar(labels: ["One", "Two"], symbols: ["", "no.such.symbol"])
+        defer { titles.window.close() }
+        XCTAssertEqual(try XCTUnwrap(titles.tabs.hostedCapsule).bounds.height, 36, accuracy: 0.5)
+
+        let settings = try Sheet.hostedBar(.darkAqua, tabs: Sheet.settings)
+        defer { settings.window.close(); withExtendedLifetime(settings.keep) {} }
+        XCTAssertEqual(try XCTUnwrap(settings.tabs.hostedCapsule).bounds.height, 46, accuracy: 0.5)
+    }
+
+    func testTabCountChangesRedrawEveryLabelAfterLayout() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("the system's glass exists on macOS 26 and later") }
+        let three = ["One", "Two", "Three"]
+        let bar = try Self.bareBar(labels: three)
+        defer { bar.window.close() }
+        XCTAssertFalse(bar.window.isVisible)
+        let control = bar.tabs.control
+        control.wantsLayer = true
+        let layer = try XCTUnwrap(control.layer)
+        // Keep the control's bounds steady so resizing it cannot supply a redraw on its own.
+        for labels in [three + ["Four", "Five"], three] {
+            bar.tabs.configure(labels: labels, accessibilityLabel: "Tabs", controlSize: .large, capsule: .automatic)
+            // Model the early display in refreshSegments when AppKit needs a draw to expose its accessibility rects.
+            layer.displayIfNeeded()
+            // Call layout before AppKit's subtree pass can consume a newly scheduled draw.
+            bar.tabs.layout()
+            let segments = bar.tabs.geometry.segments
+            XCTAssertEqual(segments.count, labels.count)
+            XCTAssertTrue(layer.needsDisplay(), "\(labels.count) tabs: layout queues the next draw")
+
+            // Drain only scheduled drawing. cacheDisplay would force a draw even if layout forgot to request one.
+            layer.displayIfNeeded()
+            let bezel = GlassTabSegmentsView.bezel(of: control)
+            let scale: CGFloat = 2
+            let rep = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(ceil(bezel.width * scale)),
+                                                    pixelsHigh: Int(ceil(bezel.height * scale)), bitsPerSample: 8,
+                                                    samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                                    colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+            let context = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: rep)).cgContext
+            context.scaleBy(x: scale, y: scale)
+            context.translateBy(x: -bezel.minX, y: -bezel.minY)
+            layer.render(in: context)
+            for (label, segment) in zip(labels, segments) {
+                XCTAssertNotNil(Self.contentBounds(rep, scale: scale, segment: segment, bezel: bezel,
+                                                   flipped: control.isFlipped), "\(labels.count) tabs: \(label) has ink")
+            }
+        }
+    }
+
+    func testPressDragReleaseMovesHoverToTheReleaseTab() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("the system's glass exists on macOS 26 and later") }
+        let bar = try Self.bareBar(labels: ["One", "Two", "Three"])
+        defer { bar.window.close() }
+        let tabs = bar.tabs
+        XCTAssertEqual(tabs.geometry.segments.count, 3)
+        let first = try XCTUnwrap(tabs.geometry.segments.first).midX
+        let last = try XCTUnwrap(tabs.geometry.segments.last).midX
+        bar.pager.jump(to: 1)
+        tabs.pointerHover(atControlX: first)
+        XCTAssertFalse(tabs.hoverIndicator.isHidden, "hover starts on the first tab")
+        try Sheet.send(.leftMouseDown, x: first, to: bar)
+        try Sheet.send(.leftMouseDragged, x: last, to: bar)
+        try Sheet.send(.leftMouseUp, x: last, to: bar)
+        // Park selection elsewhere so the hover fill becomes observable when the pager is resting.
+        bar.pager.jump(to: 1)
+        XCTAssertFalse(tabs.hoverIndicator.isHidden)
+        let hoverFrame = tabs.control.convert(tabs.hoverIndicator.bounds, from: tabs.hoverIndicator)
+        XCTAssertEqual(hoverFrame.midX, last, accuracy: 0.5)
+    }
+
     /// w425 P2: hover is tracked while another app is active (VoiceBar's notch drawer is a non-activating panel).
     func testHoverIsTrackedWhileAnotherAppIsActive() throws {
         guard #available(macOS 26.0, *) else { throw XCTSkip("the system's glass exists on macOS 26 and later") }
@@ -355,6 +426,7 @@ final class GlassTabSharedCapsuleTests: XCTestCase {
                                       flipped: Bool) -> CGRect? {
         let lo = max(Int(((segment.minX - bezel.minX) * scale).rounded()), 0)
         let hi = min(Int(((segment.maxX - bezel.minX) * scale).rounded()) - 1, rep.pixelsWide - 1)
+        guard lo <= hi else { return nil }
         var minX = Int.max, maxX = Int.min, minRow = Int.max, maxRow = Int.min
         for y in 0..<rep.pixelsHigh {
             for x in lo...hi where (rep.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.3 {

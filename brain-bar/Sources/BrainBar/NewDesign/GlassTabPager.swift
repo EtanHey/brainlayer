@@ -1465,7 +1465,8 @@ final class GlassTabSegmentsView: NSView {
     /// sit inside the 4.5 pt-inset selection with at least 4 pt to spare above and below.
     var defaultCapsuleHeight: CGFloat {
         let toolbar = Self.capsuleHeight(for: control.controlSize)
-        return symbols.contains { $0 != nil } ? toolbar * 46 / 36 : toolbar
+        let hasIcon = (0..<control.segmentCount).contains { control.image(forSegment: $0) != nil }
+        return hasIcon ? toolbar * 46 / 36 : toolbar
     }
 
     /// The least height the bar's own capsule may take: its tallest content (an icon over a title, or a title) inside
@@ -1763,6 +1764,8 @@ final class GlassTabSegmentsView: NSView {
         guard valid(rects) else { return }
         segmentsStale = false
         control.segmentCell?.segmentRects = rects
+        // An early draw can consume the invalidation before the capsule cell has its new rects.
+        if hostedCapsule != nil { control.needsDisplay = true }
         // The bar's own capsule: each selection is its segment inset by the toolbar's 4.5 pt (the segments are sized to
         // their content plus the system's padding, and the cell draws the content centred in them), so the selection
         // encloses its icon and title, centred, on every tab. Elsewhere: the toolbar's measured rest frames (below).
@@ -1917,6 +1920,10 @@ final class GlassTabSegmentsView: NSView {
         case .leftMouseUp:
             press?.end(at: point, bounds: control.bounds, geometry: geometry, pager: pager, time: time)
             press = nil
+            if let capsule = hostedCapsule {
+                let inside = capsule.bounds.contains(capsule.convert(point, from: control))
+                pointerHover(atControlX: inside ? point.x : nil)
+            }
             setPressed(nil)
         default:
             break
