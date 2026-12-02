@@ -397,7 +397,7 @@ struct GlassTab: Equatable {
     var title: String
     var count = 0
     var spokenLabel: String
-    var symbol: String? = nil
+    var symbol: String?
 }
 
 /// The bar's measurements. Every slot's width is its title (one weight for all labels) plus its count, so a selection
@@ -783,10 +783,10 @@ struct GlassTabSegments: View {
     var capsule: GlassTabCapsule = .system
     /// The control's size. nil: the environment's (a toolbar asks for large); a bar hosting its own capsule is large,
     /// the toolbar's size, unless this says otherwise.
-    var size: ControlSize? = nil
+    var size: ControlSize?
     /// The height of a capsule the bar hosts itself. nil: the toolbar's capsule for the size (36 pt at large). Taller
     /// keeps the same 1/8 inset, so the selection stays concentric (VoiceBar's notch rows: 38 pt, 2.4.8's capsule).
-    var capsuleHeight: CGFloat? = nil
+    var capsuleHeight: CGFloat?
     /// Time source for clicks (tests replace it).
     var now: () -> Double = CACurrentMediaTime
 
@@ -824,8 +824,8 @@ struct GlassTabSegments: View {
         let pager: GlassTabPager
         let accessibilityLabel: String
         var capsule: GlassTabCapsule = .system
-        var size: ControlSize? = nil
-        var capsuleHeight: CGFloat? = nil
+        var size: ControlSize?
+        var capsuleHeight: CGFloat?
         let now: () -> Double
 
         func makeNSView(context: Context) -> GlassTabSegmentsView {
@@ -841,8 +841,8 @@ struct GlassTabSegments: View {
             // control it hosts directly, but not to one inside a container, so it is passed on here.
             let controlSize = size.map(Self.controlSize)
                 ?? (capsule == .system ? Self.controlSize(context.environment.controlSize) : .large)
-            view.configure(labels: labels, symbols: symbols, accessibilityLabel: accessibilityLabel,
-                           controlSize: controlSize, capsule: capsule, capsuleHeight: capsuleHeight)
+            view.configure(labels: labels, accessibilityLabel: accessibilityLabel, controlSize: controlSize,
+                           symbols: symbols, capsule: capsule, capsuleHeight: capsuleHeight)
             view.attach(pager, now: now)
         }
 
@@ -921,19 +921,29 @@ struct GlassTabSegmentGeometry: Equatable {
     /// The selection's centre at `progress`, continued past the ends by the end tab's width (the inverse of
     /// `progress(forCentre:)`), so a drag that starts in an overscroll keeps it.
     func centre(forProgress p: Double) -> CGFloat {
-        let centres = rests.map(\.midX)
+        // In the direction of increasing tabs (right to left, segment 0 is the rightmost): x is mirrored, so one rule
+        // serves both directions.
+        let s = direction
+        let centres = rests.map { $0.midX * s }
         guard let first = centres.first, let last = centres.last else { return 0 }
-        if p <= 0 { return first + CGFloat(p) * max(segments[0].width, 1) }
+        if p <= 0 { return (first + CGFloat(p) * max(segments[0].width, 1)) * s }
         let top = Double(centres.count - 1)
-        if p >= top { return last + CGFloat(p - top) * max(segments[segments.count - 1].width, 1) }
+        if p >= top { return (last + CGFloat(p - top) * max(segments[segments.count - 1].width, 1)) * s }
         let i = Int(p.rounded(.down)), t = CGFloat(p - Double(i))
-        return centres[i] + (centres[i + 1] - centres[i]) * t
+        return (centres[i] + (centres[i + 1] - centres[i]) * t) * s
+    }
+
+    /// 1 when the tabs run left to right, -1 right to left (segment 0 to the right of the last).
+    var direction: CGFloat {
+        guard let first = segments.first, let last = segments.last, segments.count > 1 else { return 1 }
+        return first.midX > last.midX ? -1 : 1
     }
 
     /// The position (in tabs) whose selection centre is at `x`: piecewise linear between rest centres, and past an end
     /// by that end's width, so a drag maps 1:1 onto the pager (whose rubber band takes over past an end).
     func progress(forCentre x: CGFloat) -> Double {
-        let centres = rests.map(\.midX)
+        let s = direction, x = x * s
+        let centres = rests.map { $0.midX * s }
         guard let first = centres.first, let last = centres.last else { return 0 }
         if x <= first { return Double((x - first) / max(segments[0].width, 1)) }
         if x >= last { return Double(centres.count - 1) + Double((x - last) / max(segments[segments.count - 1].width, 1)) }
@@ -1103,6 +1113,7 @@ final class GlassTabSegmentedControl: NSSegmentedControl {
             new.setImage(old.image(forSegment: i), forSegment: i)
             new.setImageScaling(old.imageScaling(forSegment: i), forSegment: i)
             new.setWidth(old.width(forSegment: i), forSegment: i)
+            new.setToolTip(old.toolTip(forSegment: i), forSegment: i)
         }
         new.segmentStyle = old.segmentStyle
         new.controlSize = old.controlSize
@@ -1277,6 +1288,7 @@ final class GlassTabSegmentsView: NSView {
     private var now: () -> Double = CACurrentMediaTime
     private var watch: AnyCancellable?
     private var watchMotion: AnyCancellable?
+    private var watchSelection: AnyCancellable?
     private var press: GlassTabSegmentPress?
     /// The layout the selection is drawn from.
     private(set) var geometry = GlassTabSegmentGeometry(segments: [])
@@ -1333,7 +1345,7 @@ final class GlassTabSegmentsView: NSView {
         guard hostedCapsule != nil else { return size }
         // The capsule is the bezel: the control's visible width, at the toolbar capsule's height (or taller).
         let insets = control.alignmentRectInsets
-        let height = max(capsuleHeight ?? defaultCapsuleHeight, size.height - insets.top - insets.bottom)
+        let height = max(capsuleHeight ?? defaultCapsuleHeight, size.height - insets.top - insets.bottom, minimumCapsuleHeight)
         return NSSize(width: size.width - insets.left - insets.right, height: height)
     }
 
@@ -1347,8 +1359,8 @@ final class GlassTabSegmentsView: NSView {
         return hostedCapsule != nil || systemGlassAround
     }
 
-    func configure(labels: [String], symbols: [String?] = [], accessibilityLabel: String,
-                   controlSize: NSControl.ControlSize, capsule: GlassTabCapsule = .system, capsuleHeight: CGFloat? = nil) {
+    func configure(labels: [String], accessibilityLabel: String, controlSize: NSControl.ControlSize,
+                   symbols: [String?] = [], capsule: GlassTabCapsule = .system, capsuleHeight: CGFloat? = nil) {
         var changed = false
         if control.controlSize != controlSize {
             control.controlSize = controlSize
@@ -1360,11 +1372,13 @@ final class GlassTabSegmentsView: NSView {
             changed = true
         }
         let symbols = labels.indices.map { symbols.indices.contains($0) ? symbols[$0] : nil }
+        // The icons as resolved: an empty or unknown symbol name resolves to none, and that tab keeps its title.
+        let icons = symbols.map { $0.flatMap { Self.symbolIcon($0, controlSize: controlSize) } }
         // A tab with an icon draws the icon ABOVE its title (VoiceBar 2.4.8's Settings row): the system lays a segment's
         // image beside its label, never above it, so the pair is one template image in the segment's own image slot
         // (AppKit sizes the segment to it and tints it with the label colour) and the label slot stays empty.
         for (i, label) in labels.enumerated() {
-            let shown = symbols[i] == nil ? label : ""
+            let shown = icons[i] == nil ? label : ""
             guard control.label(forSegment: i) != shown else { continue }
             control.setLabel(shown, forSegment: i)
             changed = true
@@ -1374,7 +1388,6 @@ final class GlassTabSegmentsView: NSView {
             titles = labels
             // One icon box for the row, the tallest symbol's height: each glyph is centred in it and every title starts
             // under it, so the titles share one baseline whatever their icons' heights (Narration's speaker is shorter).
-            let icons = symbols.map { $0.flatMap { Self.symbolIcon($0, controlSize: controlSize) } }
             let iconBox = icons.compactMap { $0?.size.height }.max() ?? 0
             for (i, label) in labels.enumerated() {
                 let image = icons[i].map { Self.stackedImage(icon: $0, iconBox: iconBox, title: label, controlSize: controlSize) }
@@ -1419,6 +1432,7 @@ final class GlassTabSegmentsView: NSView {
 
     /// A tab's icon: the symbol at the label size, semibold (VoiceBar 2.4.8's Settings row).
     static func symbolIcon(_ name: String, controlSize: NSControl.ControlSize) -> NSImage? {
+        guard !name.isEmpty else { return nil }
         let configuration = NSImage.SymbolConfiguration(pointSize: NSFont.systemFontSize(for: controlSize), weight: .semibold)
         return NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(configuration)
     }
@@ -1452,6 +1466,15 @@ final class GlassTabSegmentsView: NSView {
     var defaultCapsuleHeight: CGFloat {
         let toolbar = Self.capsuleHeight(for: control.controlSize)
         return symbols.contains { $0 != nil } ? toolbar * 46 / 36 : toolbar
+    }
+
+    /// The least height the bar's own capsule may take: its tallest content (an icon over a title, or a title) inside
+    /// the selection's inset above and below, so an undersized `capsuleHeight` never clips it.
+    var minimumCapsuleHeight: CGFloat {
+        let font = control.font ?? NSFont.systemFont(ofSize: NSFont.systemFontSize(for: control.controlSize))
+        let titles = NSAttributedString(string: "Hg", attributes: [.font: font]).size().height
+        let images = (0..<control.segmentCount).compactMap { control.image(forSegment: $0)?.size.height }.max() ?? 0
+        return ceil(max(titles, images) + 2 * Self.capsuleInset(for: control.controlSize))
     }
 
     /// The selection's inset in the bar's own capsule: the toolbar's 4.5 pt at large, scaled with the size.
@@ -1575,9 +1598,10 @@ final class GlassTabSegmentsView: NSView {
 
     /// Shows the fill on the hovered tab: not on the selection, and not while a press is held or the pages move (as
     /// AppKit's hover is held back then).
-    func updateHover() {
+    /// `selection`: the selection being set (`$selection` delivers it before the pager stores it).
+    func updateHover(selection: Int? = nil) {
         guard hostedCapsule != nil, let index = hoveredSegment, geometry.rests.indices.contains(index), !isPressed,
-              let pager, pager.phase == .resting, index != pager.selection
+              let pager, pager.phase == .resting, index != (selection ?? pager.selection)
         else {
             hoverIndicator.isHidden = true
             return
@@ -1604,24 +1628,35 @@ final class GlassTabSegmentsView: NSView {
         if let hoverArea { removeTrackingArea(hoverArea) }
         hoverArea = nil
         guard hostedCapsule != nil else { return }
-        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .mouseMoved, .activeInActiveApp, .inVisibleRect],
+        // `.activeAlways`: VoiceBar's notch drawer is a non-activating panel, so another app is usually active while the
+        // pointer is over it (its own hover tracker uses `.activeAlways` too).
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
                                   owner: self, userInfo: nil)
         addTrackingArea(area)
         hoverArea = area
     }
 
     override func mouseEntered(with event: NSEvent) {
-        guard hostedCapsule != nil else { return super.mouseEntered(with: event) }
+        guard hostedCapsule != nil else {
+            super.mouseEntered(with: event)
+            return
+        }
         pointerHover(atControlX: control.convert(event.locationInWindow, from: nil).x)
     }
 
     override func mouseMoved(with event: NSEvent) {
-        guard hostedCapsule != nil else { return super.mouseMoved(with: event) }
+        guard hostedCapsule != nil else {
+            super.mouseMoved(with: event)
+            return
+        }
         pointerHover(atControlX: control.convert(event.locationInWindow, from: nil).x)
     }
 
     override func mouseExited(with event: NSEvent) {
-        guard hostedCapsule != nil else { return super.mouseExited(with: event) }
+        guard hostedCapsule != nil else {
+            super.mouseExited(with: event)
+            return
+        }
         pointerHover(atControlX: nil)
     }
 
@@ -1644,6 +1679,10 @@ final class GlassTabSegmentsView: NSView {
                 self.control.setHoverSuppressed(self.isPressed || moving)
                 self.updateHover()
             }
+        }
+        // A selection made at rest (a jump) has no motion to report: the hover fill leaves the newly selected tab here.
+        watchSelection = pager.$selection.sink { [weak self] value in
+            MainActor.assumeIsolated { self?.updateHover(selection: value) }
         }
     }
 
@@ -1729,10 +1768,11 @@ final class GlassTabSegmentsView: NSView {
         // encloses its icon and title, centred, on every tab. Elsewhere: the toolbar's measured rest frames (below).
         let next = GlassTabSegmentGeometry(segments: rects,
                                            fixedInset: hostedCapsule == nil ? nil : Self.capsuleInset(for: control.controlSize))
-        if next.segments != geometry.segments {
+        if next.segments != geometry.segments || next.fixedInset != geometry.fixedInset {
             geometry = next
             // A press keeps going in the new layout from where the pager is (`GlassTabSegmentPress.move` rebases).
             place(progress: lastProgress)
+            updateHover()
         }
         // On glass the rest frames come from the labels' ink, read once AppKit has placed its label layers for this
         // layout (drawn during `layout()` they still sit where the last layout put them).
@@ -1777,11 +1817,13 @@ final class GlassTabSegmentsView: NSView {
             }
             return (object.accessibilityChildren?() ?? []).flatMap { rects($0) }
         }
-        let hits = (control.accessibilityChildren() ?? []).flatMap { rects($0) }.sorted { $0.minX < $1.minX }
-        guard let first = hits.first, let last = hits.last, last.maxX > first.minX else { return [] }
+        // In segment order (the accessibility children's), each with its own frame: right to left AppKit mirrors the
+        // segments, so a position order would hand one tab another's frame (w425).
+        let hits = (control.accessibilityChildren() ?? []).flatMap { rects($0) }
+        guard let minX = hits.map(\.minX).min(), let maxX = hits.map(\.maxX).max(), maxX > minX else { return [] }
         let bezel = Self.bezel(of: control)
-        let scale = bezel.width / (last.maxX - first.minX)
-        func x(_ hit: CGFloat) -> CGFloat { bezel.minX + (hit - first.minX) * scale }
+        let scale = bezel.width / (maxX - minX)
+        func x(_ hit: CGFloat) -> CGFloat { bezel.minX + (hit - minX) * scale }
         return hits.map { CGRect(x: x($0.minX), y: bezel.minY, width: x($0.maxX) - x($0.minX), height: bezel.height) }
     }
 

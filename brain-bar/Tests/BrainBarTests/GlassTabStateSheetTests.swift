@@ -48,10 +48,12 @@ final class GlassTabStateSheetTests: XCTestCase {
 
     /// The bar outside a toolbar, through the SwiftUI API VoiceBar uses, on a plain backdrop.
     static func hostedBar(_ appearance: NSAppearance.Name, tabs list: [GlassTab],
-                          capsule: GlassTabCapsule = .automatic, capsuleHeight: CGFloat? = nil) throws -> Bar {
+                          capsule: GlassTabCapsule = .automatic, capsuleHeight: CGFloat? = nil,
+                          layoutDirection: LayoutDirection = .leftToRight) throws -> Bar {
         let pager = GlassTabPager(count: list.count)
         let root = GlassTabSegments(pager: pager, tabs: list, accessibilityLabel: "Tabs", capsule: capsule,
                                     capsuleHeight: capsuleHeight)
+            .environment(\.layoutDirection, layoutDirection)
             .padding(24)
             .background(Color(nsColor: backdrop(appearance)))
         let host = NSHostingView(rootView: root)

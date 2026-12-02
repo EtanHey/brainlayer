@@ -116,9 +116,12 @@ final class GlassTabSharedCapsuleTests: XCTestCase {
         // VoiceBar's notch rows: a 38 pt capsule, never shorter than 2.4.8's (NotchTabLayout.rowHeight 46 − 8).
         let tall = try Sheet.hostedBar(.darkAqua, tabs: Sheet.settings, capsuleHeight: 38)
         defer { tall.window.close(); withExtendedLifetime(tall.keep) {} }
-        XCTAssertEqual(try XCTUnwrap(tall.tabs.hostedCapsule).bounds.height, 38, accuracy: 0.5)
+        // 38 pt is asked for; the icons over titles need their content plus 4.5 pt above and below (w425 P3: never clipped).
+        let height = try XCTUnwrap(tall.tabs.hostedCapsule).bounds.height
+        XCTAssertGreaterThanOrEqual(height, 38)
+        XCTAssertEqual(height, max(38, tall.tabs.minimumCapsuleHeight), accuracy: 0.5)
         XCTAssertEqual(tall.tabs.geometry.inset, 4.5, accuracy: 0.01, "the toolbar's 4.5 pt at any height: concentric")
-        XCTAssertEqual(tall.tabs.indicatorFrame.height, 38 - 9, accuracy: 0.5)
+        XCTAssertEqual(tall.tabs.indicatorFrame.height, height - 9, accuracy: 0.5)
     }
 
     /// Fail-first (red at main: `GlassTab` had no symbol): each icon sits ABOVE its title (VoiceBar 2.4.8's Settings
@@ -158,6 +161,127 @@ final class GlassTabSharedCapsuleTests: XCTestCase {
                 XCTAssertEqual(top, bottom, accuracy: 3, "\(title): the pair centred down the capsule")
             }
         }
+    }
+
+    // MARK: Codex review w425 (#1939 at e8f67f02)
+
+    /// A bare bar in a borderless offscreen window (AppKit only), for what the SwiftUI path cannot set.
+    private static func bareBar(labels: [String], symbols: [String?] = [], size: NSControl.ControlSize = .large,
+                                capsuleHeight: CGFloat? = nil, rightToLeft: Bool = false) throws -> Sheet.Bar {
+        let pager = GlassTabPager(count: labels.count)
+        let tabs = GlassTabSegmentsView()
+        if rightToLeft {
+            tabs.userInterfaceLayoutDirection = .rightToLeft
+            tabs.control.userInterfaceLayoutDirection = .rightToLeft
+        }
+        tabs.configure(labels: labels, accessibilityLabel: "Tabs", controlSize: size, symbols: symbols,
+                       capsule: .automatic, capsuleHeight: capsuleHeight)
+        tabs.attach(pager, now: CACurrentMediaTime)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 120), styleMask: [.borderless],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: .darkAqua)
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 900, height: 120))
+        window.contentView = root
+        root.addSubview(tabs)
+        let fit = tabs.intrinsicContentSize
+        tabs.frame = NSRect(x: 20, y: 20, width: fit.width, height: fit.height)
+        let frame = try XCTUnwrap(root.superview)
+        frame.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        let refit = tabs.intrinsicContentSize
+        tabs.frame = NSRect(x: 20, y: 20, width: refit.width, height: refit.height)
+        frame.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        return Sheet.Bar(window: window, frame: frame, tabs: tabs, pager: pager, keep: nil)
+    }
+
+    /// w425 P2: right to left, each tab keeps its own frame. AppKit mirrors the segments (segment 0 on the right, the
+    /// Codex probe measured 42/76/53 pt against 53/76/42 left to right); the rects were sorted by x and read as segment
+    /// indexes, and the drag mapping assumed centres that grow with the index. Now the rects keep the accessibility
+    /// children's (segment) order, and the geometry runs in either direction. Offscreen AppKit here does not mirror a
+    /// control (neither `userInterfaceLayoutDirection` nor SwiftUI's `layoutDirection` reaches its layout), so the
+    /// mirrored layout is given to the geometry directly: segment 0 the rightmost and widest.
+    func testRightToLeftKeepsEachTabWithItsOwnFrame() throws {
+        let segments = [CGRect(x: 100, y: 0, width: 150, height: 36), CGRect(x: 50, y: 0, width: 50, height: 36),
+                        CGRect(x: 0, y: 0, width: 50, height: 36)]
+        let geometry = GlassTabSegmentGeometry(segments: segments, fixedInset: 4.5)
+        XCTAssertEqual(geometry.direction, -1)
+        XCTAssertEqual(geometry.segment(at: 175), 0, "a press on the right lands on the first tab")
+        XCTAssertEqual(geometry.segment(at: 25), 2)
+        XCTAssertEqual(geometry.indicatorFrame(progress: 0), segments[0].insetBy(dx: 4.5, dy: 4.5), "its own (wide) frame")
+        XCTAssertEqual(geometry.centre(forProgress: 0), segments[0].midX, accuracy: 1e-6)
+        XCTAssertEqual(geometry.centre(forProgress: 1), segments[1].midX, accuracy: 1e-6)
+        XCTAssertLessThan(geometry.centre(forProgress: 0.5), segments[0].midX, "moving on moves left")
+        for p in [-0.3, 0, 0.25, 0.5, 1, 1.75, 2, 2.4] {
+            XCTAssertEqual(geometry.progress(forCentre: geometry.centre(forProgress: p)), p, accuracy: 1e-6, "round trip at \(p)")
+        }
+        // A drag to the left from the first tab moves the pager forward, 1:1.
+        XCTAssertEqual(geometry.progress(forCentre: segments[0].midX - 50), 50.0 / (segments[0].midX - segments[1].midX), accuracy: 1e-6)
+    }
+
+    /// w425 P2: an empty or unknown symbol keeps the tab's title (the label was cleared before the symbol resolved).
+    func testAnEmptyOrUnknownSymbolKeepsTheTitle() throws {
+        let tabs = GlassTabSegmentsView()
+        tabs.configure(labels: ["One", "Two", "Three", "Four"], accessibilityLabel: "Tabs", controlSize: .large,
+                       symbols: ["", "gearshape", nil, "no.such.symbol.w424"], capsule: .automatic)
+        let control = tabs.control
+        XCTAssertEqual(control.label(forSegment: 0), "One", "an empty symbol name: the title stays")
+        XCTAssertNil(control.image(forSegment: 0))
+        XCTAssertEqual(control.label(forSegment: 1), "", "a real symbol: the title is drawn under it")
+        XCTAssertNotNil(control.image(forSegment: 1))
+        XCTAssertEqual(control.label(forSegment: 2), "Three")
+        XCTAssertEqual(control.label(forSegment: 3), "Four", "an unknown symbol: the title stays")
+        XCTAssertNil(control.image(forSegment: 3))
+    }
+
+    /// w425 P2: hover is tracked while another app is active (VoiceBar's notch drawer is a non-activating panel).
+    func testHoverIsTrackedWhileAnotherAppIsActive() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("the system's glass exists on macOS 26 and later") }
+        let bar = try Self.bareBar(labels: ["One", "Two", "Three"])
+        defer { bar.window.close() }
+        bar.tabs.updateTrackingAreas()
+        let area = try XCTUnwrap(bar.tabs.trackingAreas.first { ($0.owner as AnyObject?) === bar.tabs })
+        XCTAssertTrue(area.options.contains(.activeAlways))
+        XCTAssertFalse(area.options.contains(.activeInActiveApp))
+    }
+
+    /// w425 P3: icon tabs keep their tooltips across the cell swap the first layout makes.
+    func testIconTabsKeepTheirTooltipsAcrossTheCellSwap() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("the system's glass exists on macOS 26 and later") }
+        let bar = try Self.bareBar(labels: ["One", "Two longer"], symbols: ["gearshape", "waveform"])
+        defer { bar.window.close() }
+        XCTAssertTrue(bar.tabs.control.cell is GlassTabCapsuleCell, "the first layout swapped the cell")
+        XCTAssertEqual(bar.tabs.control.toolTip(forSegment: 0), "One")
+        XCTAssertEqual(bar.tabs.control.toolTip(forSegment: 1), "Two longer")
+    }
+
+    /// w425 P3: an undersized `capsuleHeight` never clips the content: the capsule is at least the tallest content plus
+    /// the selection's inset above and below.
+    func testAnUndersizedCapsuleHeightNeverClipsTheContent() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("the system's glass exists on macOS 26 and later") }
+        for size in [NSControl.ControlSize.mini, .large] {
+            let bar = try Self.bareBar(labels: ["One", "Two"], symbols: ["gearshape", "waveform"], size: size, capsuleHeight: 1)
+            defer { bar.window.close() }
+            let image = try XCTUnwrap(bar.tabs.control.image(forSegment: 0))
+            let capsule = try XCTUnwrap(bar.tabs.hostedCapsule).bounds
+            let inset = GlassTabSegmentsView.capsuleInset(for: size)
+            XCTAssertGreaterThanOrEqual(capsule.height, image.size.height + 2 * inset - 0.5, "\(size): the capsule holds it")
+            XCTAssertGreaterThanOrEqual(bar.tabs.indicatorFrame.height, image.size.height - 0.5, "\(size): so does the selection")
+        }
+    }
+
+    /// w425 P3: a selection made at rest (a jump) takes the hover fill off the newly selected tab.
+    func testAJumpAtRestTakesTheHoverFillOffTheSelection() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("the system's glass exists on macOS 26 and later") }
+        let bar = try Self.bareBar(labels: ["One", "Two", "Three"])
+        defer { bar.window.close() }
+        bar.tabs.pointerHover(atControlX: bar.tabs.geometry.segments[1].midX)
+        XCTAssertFalse(bar.tabs.hoverIndicator.isHidden, "hovering a tab that is not selected")
+        bar.pager.jump(to: 1)
+        XCTAssertTrue(bar.tabs.hoverIndicator.isHidden, "the hovered tab is now the selection")
+        bar.pager.jump(to: 0)
+        XCTAssertFalse(bar.tabs.hoverIndicator.isHidden, "and back when the selection leaves it")
     }
 
     /// Look round 2 (lead, #1939 at f153dfb4): "Narration" sat about 1 pt above the other titles, because its speaker is
