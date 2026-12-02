@@ -667,3 +667,218 @@ def test_live_calendar_refuses_schedule_reconcile_without_changes(setup):
     assert receipt.read_bytes() == before
     assert launcher.read_bytes() == launcher_bytes
     assert all(call[0] in {"print", "print-disabled"} for call in runner.calls)
+
+
+# The installer's job-app patch, spelled out literally from Golems' job-apps manifest (appsDir, name) and
+# job_app_program (ProgramArguments[0] only, bundle id "<label>.app" appended), not from the code under test.
+JOB_APPS_DIR = "Library/Application Support/Golems/Jobs.noindex"
+WRAPPERS = {DAEMON: "BrainLayer Daemon", MAINTENANCE: "BrainLayer Maintenance"}
+APP_NAMES = {DAEMON: "Daemon (BrainLayer)", MAINTENANCE: "Maintenance (BrainLayer)"}
+HOME = "/home/someone"
+
+
+def _wrapped(label, home=HOME, **overrides):
+    document = plistlib.loads(_launcher(label, **overrides))
+    document["ProgramArguments"][0] = f"{home}/.local/lib/brainlayer/{WRAPPERS[label]}"
+    return document
+
+
+def _adopted(document, label, home=HOME):
+    document = json.loads(json.dumps(document))
+    document["ProgramArguments"][0] = f"{home}/{JOB_APPS_DIR}/{APP_NAMES[label]}.app/Contents/MacOS/JobLauncher"
+    document["AssociatedBundleIdentifiers"] = [*document["AssociatedBundleIdentifiers"], f"{label}.app"]
+    return document
+
+
+def _dump(document):
+    return plistlib.dumps(document, sort_keys=False)
+
+
+@pytest.mark.parametrize("label", [DAEMON, MAINTENANCE])
+def test_installer_job_app_adoption_is_reconcilable(label):
+    from brainlayer.launcher_policy_reconcile import transition, validate
+
+    before = _wrapped(label)
+    after = _adopted(before, label)
+    pending = transition(_published(**{label: _dump(before)}), {label: _dump(after)})
+
+    assert pending["diff"] == {
+        label: {
+            "AssociatedBundleIdentifiers": {
+                "old": ["com.brainlayer.brainbar"],
+                "new": ["com.brainlayer.brainbar", f"{label}.app"],
+            },
+            "ProgramArguments": {"old": before["ProgramArguments"], "new": after["ProgramArguments"]},
+        }
+    }
+    validate(json.loads(json.dumps(pending)))
+
+
+def test_installer_job_app_adoption_with_schedule_change_is_one_transition():
+    from brainlayer.launcher_policy_reconcile import transition, validate
+
+    before = _wrapped(MAINTENANCE, StartCalendarInterval=OLD_SCHEDULE)
+    after = _adopted(_wrapped(MAINTENANCE), MAINTENANCE)
+    pending = transition(_published(**{MAINTENANCE: _dump(before)}), {MAINTENANCE: _dump(after)})
+
+    assert set(pending["diff"][MAINTENANCE]) == {
+        "AssociatedBundleIdentifiers",
+        "ProgramArguments",
+        "StartCalendarInterval",
+    }
+    validate(json.loads(json.dumps(pending)))
+
+
+def _off_shape(label, case):
+    before = _wrapped(label)
+    after = _adopted(before, label)
+    if case == "app-name":
+        after["ProgramArguments"][0] = f"{HOME}/{JOB_APPS_DIR}/{WRAPPERS[label]}.app/Contents/MacOS/JobLauncher"
+    elif case == "former-apps-dir":
+        after["ProgramArguments"][0] = (
+            f"{HOME}/Applications/Golems Jobs/{APP_NAMES[label]}.app/Contents/MacOS/JobLauncher"
+        )
+    elif case == "other-home":
+        after["ProgramArguments"][0] = f"/home/other/{JOB_APPS_DIR}/{APP_NAMES[label]}.app/Contents/MacOS/JobLauncher"
+    elif case == "extra-argument":
+        after["ProgramArguments"].append("--extra")
+    elif case == "changed-interpreter":
+        after["ProgramArguments"][1] = "/foreign/python"
+    elif case == "extra-bundle-id":
+        after["AssociatedBundleIdentifiers"].append("com.foreign.app")
+    elif case == "dropped-bundle-id":
+        after["AssociatedBundleIdentifiers"] = [f"{label}.app"]
+    elif case == "no-bundle-id":
+        after["AssociatedBundleIdentifiers"] = ["com.brainlayer.brainbar"]
+    elif case == "foreign-wrapper":
+        before["ProgramArguments"][0] = f"{HOME}/.local/lib/brainlayer/Something Else"
+    return before, after
+
+
+@pytest.mark.parametrize("label", [DAEMON, MAINTENANCE])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "app-name",
+        "former-apps-dir",
+        "other-home",
+        "extra-argument",
+        "changed-interpreter",
+        "extra-bundle-id",
+        "dropped-bundle-id",
+        "no-bundle-id",
+        "foreign-wrapper",
+    ],
+)
+def test_job_app_adoption_off_the_installer_shape_still_refuses(label, case):
+    from brainlayer.launcher_policy_reconcile import _transition, transition, validate
+
+    before, after = _off_shape(label, case)
+    published, prepared = _published(**{label: _dump(before)}), {label: _dump(after)}
+    with pytest.raises(ValueError, match="explicit replan required"):
+        _transition(published, prepared)
+    assert transition(published, prepared) is None
+    keys = ("ProgramArguments", "AssociatedBundleIdentifiers")
+    forged = {
+        "files": {
+            f"{label}.plist": {
+                "old_bytes": _dump(before).hex(),
+                "new_bytes": _dump(after).hex(),
+                "old_sha256": hashlib.sha256(_dump(before)).hexdigest(),
+                "new_sha256": hashlib.sha256(_dump(after)).hexdigest(),
+            }
+        },
+        "diff": {label: {key: {"old": before[key], "new": after[key]} for key in keys if before[key] != after[key]}},
+    }
+    with pytest.raises(ValueError, match="explicit replan required"):
+        validate(forged)
+
+
+def _render_with_job_apps(monkeypatch):
+    """Make consolidation render the installer's job-app patch, as Golems' helper emits it on the M4."""
+    from brainlayer import launchd_consolidation as migration
+
+    render = migration.rendered_launchers
+
+    def adopted(templates, home, *args, **kwargs):
+        prepared = render(templates, home, *args, **kwargs)
+        return {label: _dump(_adopted(plistlib.loads(raw), label, home=str(home))) for label, raw in prepared.items()}
+
+    monkeypatch.setattr(migration, "rendered_launchers", adopted)
+
+
+@pytest.mark.parametrize("keg", ["keg1", "keg2"], ids=["same-keg", "keg-upgrade"])
+def test_consolidate_reconciles_schedule_and_job_app_adoption_together(setup, monkeypatch, capsys, keg):
+    """The real M4 combination: a 03:15 wrapper journal meets 14:00 templates rendered with job apps."""
+    runner = Launchctl()
+    _install_old_maintenance_schedule(setup, runner)
+    home, agents, _ = setup
+    (home / ".local/share/brainlayer/supervisor/maintenance.lock").touch(mode=0o600)
+    _render_with_job_apps(monkeypatch)
+
+    result = invoke(setup, runner, keg)
+
+    for label in (DAEMON, MAINTENANCE):
+        launcher = agents / f"{label}.plist"
+        document = plistlib.loads(launcher.read_bytes())
+        assert document["ProgramArguments"][0] == (
+            f"{home}/{JOB_APPS_DIR}/{APP_NAMES[label]}.app/Contents/MacOS/JobLauncher"
+        )
+        assert document["AssociatedBundleIdentifiers"] == ["com.brainlayer.brainbar", f"{label}.app"]
+        assert result["published_sha256"][launcher.name] == hashlib.sha256(launcher.read_bytes()).hexdigest()
+        assert result["configuration_sha256"][label] == result["published_sha256"][launcher.name]
+    assert plistlib.loads((agents / f"{MAINTENANCE}.plist").read_bytes())["StartCalendarInterval"] == NEW_SCHEDULE
+    diff = result["launcher_policy_reconciliations"][-1]["diff"]
+    assert set(diff) == {DAEMON, MAINTENANCE}
+    assert set(diff[DAEMON]) == {"AssociatedBundleIdentifiers", "ProgramArguments"}
+    assert set(diff[MAINTENANCE]) == {"AssociatedBundleIdentifiers", "ProgramArguments", "StartCalendarInterval"}
+    restarted = [
+        (
+            call[0],
+            call[1].rsplit("/", 1)[-1] if call[0] == "bootout" else plistlib.loads(Path(call[2]).read_bytes())["Label"],
+        )
+        for call in runner.calls
+        if call[0] in {"bootout", "bootstrap"}
+    ]
+    assert restarted[:4] == [
+        ("bootout", DAEMON),
+        ("bootstrap", DAEMON),
+        ("bootout", MAINTENANCE),
+        ("bootstrap", MAINTENANCE),
+    ]
+    assert result["phase"] == "migrated" and result["keg"] == keg
+    if keg == "keg2":
+        daemon = agents / f"{DAEMON}.plist"
+        assert plistlib.loads(bytes.fromhex(result["daemon_pinned"]))["ProgramArguments"][0].endswith("JobLauncher")
+        assert (agents / f"{DAEMON}.plist.loaded-keg").read_bytes() == b"keg2\n"
+        assert result["published_files"][daemon.name] == daemon.read_bytes().hex()
+    capsys.readouterr()
+    runner.calls.clear()
+    assert invoke(setup, runner, keg) == result
+    assert all(call[0] in {"print", "print-disabled"} for call in runner.calls)
+
+
+def test_daemon_only_adoption_refuses_under_a_live_calendar_without_changes(setup, monkeypatch):
+    runner = Launchctl()
+    invoke(setup, runner)
+    home, agents, _ = setup
+    receipt = home / ".local/share/brainlayer/supervisor/migration.json"
+    before = receipt.read_bytes()
+    daemon_bytes = (agents / f"{DAEMON}.plist").read_bytes()
+    from brainlayer import launchd_consolidation as migration
+
+    render = migration.rendered_launchers
+
+    def daemon_adopted(templates, home, *args, **kwargs):
+        prepared = render(templates, home, *args, **kwargs)
+        return prepared | {DAEMON: _dump(_adopted(plistlib.loads(prepared[DAEMON]), DAEMON, home=str(home)))}
+
+    monkeypatch.setattr(migration, "rendered_launchers", daemon_adopted)
+    runner.calls.clear()
+
+    with pytest.raises(RuntimeError, match="busy, retry later"):
+        invoke(setup, runner, alive=lambda _pid: True)
+
+    assert receipt.read_bytes() == before
+    assert (agents / f"{DAEMON}.plist").read_bytes() == daemon_bytes
+    assert all(call[0] in {"print", "print-disabled"} for call in runner.calls)
