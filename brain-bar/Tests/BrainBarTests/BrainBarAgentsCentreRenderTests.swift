@@ -10,17 +10,18 @@ import XCTest
     typealias L = NDPipelineLayout
 
     /// Every family carries 7, 12 and 120 once, with one idle row in each scenario.
-    static let scenarios: [[AgentFamily: Int?]] = [
+    static let scenarios: [[AgentFamily: Int]] = [
         [.claude: 7, .codex: 12, .cursor: 120, .gemini: 0],
         [.claude: 12, .codex: 120, .cursor: 0, .gemini: 7],
         [.claude: 120, .codex: 0, .cursor: 7, .gemini: 12],
         [.claude: 0, .codex: 7, .cursor: 12, .gemini: 120],
     ]
-    static let idle: [AgentFamily: Int?] = [.claude: 0, .codex: 0, .cursor: 0, .gemini: 0]
+    static let idle: [AgentFamily: Int] = [.claude: 0, .codex: 0, .cursor: 0, .gemini: 0]
 
-    static func render(_ running: [AgentFamily: Int?], fixture: BrainBarDesignFixture.Name = .calm,
-                       appearance: NSAppearance.Name) throws -> NSBitmapImageRep {
-        let store = NDStore(fixture: BrainBarAgentsPerHarnessRenderTests.inputs(fixture, running), page: .overview)
+    static func render(_ running: [AgentFamily: Int], appearance: NSAppearance.Name,
+                       fixture: BrainBarDesignFixture.Name = .calm) throws -> NSBitmapImageRep {
+        let store = NDStore(fixture: BrainBarAgentsPerHarnessRenderTests.inputs(fixture, running.mapValues { Optional($0) }),
+                            page: .overview)
         let chart = NDPipelineChart(state: store.r1.pipeline, memories: nil, items: store.r1.stationItems, interactive: false)
         return try NDRenderHarness.host(chart, size: L.size, appearance: appearance)
     }
@@ -58,11 +59,11 @@ import XCTest
                 let rep = try Self.render(scenario, appearance: appearance)
                 for family in AgentFamily.allCases {
                     let span = try Self.inkSpan(rep, row: Self.row(family))
-                    let count = scenario[family] ?? nil
-                    if let count, count > 0 {
+                    let running = scenario[family, default: 0]
+                    if running > 0 {
                         let error = abs((span.lowerBound + span.upperBound) / 2 - L.agentsFrame.midX)
                         worst = max(worst, error)
-                        XCTAssertLessThanOrEqual(error, 0.5, "\(family) \(count) \(suffix): ink \(span) is off the centre line by \(error) pt")
+                        XCTAssertLessThanOrEqual(error, 0.5, "\(family) \(running) \(suffix): ink \(span) is off the centre line by \(error) pt")
                     } else {
                         XCTAssertEqual(span, try Self.inkSpan(rest, row: Self.row(family)), "\(family) idle \(suffix) did not move")
                     }
@@ -82,7 +83,7 @@ import XCTest
         let prefix = env["BRAINBAR_W417_PREFIX"] ?? "after"
         let dir = URL(fileURLWithPath: path, isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let cases: [(String, BrainBarDesignFixture.Name, [AgentFamily: Int?])] = [
+        let cases: [(String, BrainBarDesignFixture.Name, [AgentFamily: Int])] = [
             ("running", .calm, [.claude: 7, .codex: 2, .cursor: 3, .gemini: 0]),
             ("wide", .calm, [.claude: 12, .codex: 120, .cursor: 0, .gemini: 0]),
             // The fixture faults Cursor: its ring and badge move with the icon.
@@ -92,7 +93,7 @@ import XCTest
         let crop = CGRect(x: 0, y: 6, width: 110, height: 132)
         for (suffix, appearance) in NDRenderHarness.appearances {
             for (name, fixture, running) in cases {
-                let rep = try Self.render(running, fixture: fixture, appearance: appearance)
+                let rep = try Self.render(running, appearance: appearance, fixture: fixture)
                 let scale = CGFloat(rep.pixelsWide) / L.size.width
                 let px = CGRect(x: crop.minX * scale, y: crop.minY * scale, width: crop.width * scale, height: crop.height * scale)
                 guard let cg = rep.cgImage?.cropping(to: px) else { throw XCTSkip("crop failed") }
