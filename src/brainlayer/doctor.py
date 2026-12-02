@@ -18,10 +18,13 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
+
+import apsw
 
 from .alarm import BrainLayerAlarm, build_alarm, emit_alarm
 from .chunk_write import insert_canonical_chunk
@@ -37,6 +40,7 @@ from .health_check import (
     DEFAULT_DRAIN_LABEL,
     DEFAULT_HOTLANE_LABEL,
     DEFAULT_WATCH_LABEL,
+    MISSING_EMBEDDINGS_SQL,
     CommandRunner,
     _default_command_runner,
     _default_ps_output,
@@ -440,9 +444,67 @@ def _ro_conn(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
-def _recent_unvectored_chunks(db_path: Path, now: datetime, window_hours: int) -> int:
+class _DoctorReadVFS(apsw.VFS):
+    """Preserve Unix SQLite locking while denying writable file opens."""
+
+    def xOpen(self, name, flags):
+        journal_files = apsw.SQLITE_OPEN_WAL | apsw.SQLITE_OPEN_MAIN_JOURNAL
+        if not flags[0] & (apsw.SQLITE_OPEN_MAIN_DB | journal_files):
+            raise apsw.ReadOnlyError("doctor uses memory for SQLite scratch space")
+        if flags[0] & journal_files and os.geteuid() == 0:
+            # Unix SQLite can fchown existing journals and SHM as root,
+            # even when the underlying descriptor was opened read-only.
+            raise apsw.ReadOnlyError("inspect SQLite journal files as the database owner without sudo")
+        # SQLite normally requests READWRITE | CREATE for WAL, even for a
+        # read-only main connection. Enforce this at open, including on races.
+        writable = apsw.SQLITE_OPEN_READWRITE | apsw.SQLITE_OPEN_CREATE | apsw.SQLITE_OPEN_DELETEONCLOSE
+        flags[0] = (flags[0] & ~writable) | apsw.SQLITE_OPEN_READONLY
+        return super().xOpen(name, flags)
+
+    def xDelete(self, filename, syncdir):
+        raise apsw.ReadOnlyError(f"read-only doctor cannot delete {filename}")
+
+
+@contextmanager
+def _doctor_db_snapshot(db_path: Path) -> Iterator[apsw.Connection]:
+    if "unix" not in apsw.vfs_names():
+        raise apsw.CantOpenError("SQLite's Unix read-only sidecar support is unavailable")
+    vfs_name = f"brainlayer-doctor-{uuid.uuid4().hex}"
+    vfs = _DoctorReadVFS(vfs_name, "unix")
+    try:
+        # The Unix VFS opens SHM outside xOpen. This URI option prevents it
+        # from creating, truncating or writable-mapping the WAL index.
+        uri = db_path.expanduser().resolve().as_uri() + "?mode=ro&readonly_shm=1"
+        flags = apsw.SQLITE_OPEN_READONLY | apsw.SQLITE_OPEN_URI
+        with closing(apsw.Connection(uri, flags=flags, vfs=vfs_name)) as conn:
+            conn.set_busy_timeout(5_000)
+            conn.execute("PRAGMA temp_store = MEMORY")
+            conn.execute("BEGIN")
+            # Enter the locked snapshot now. Missing sidecars or required
+            # recovery raise here, before any measurements are returned.
+            conn.execute("SELECT name FROM sqlite_schema LIMIT 1").fetchall()
+            yield conn
+    finally:
+        vfs.unregister()
+
+
+class _DoctorSnapshotStore(VectorStore):
+    """Run the existing count and FTS diagnostics on the guarded snapshot."""
+
+    def __init__(self, conn: apsw.Connection):
+        self.conn = conn
+        self._readonly = True
+        self._fts5_health_cache = {}
+
+    def _get_read_conn(self) -> apsw.Connection:
+        return self.conn
+
+
+def _recent_unvectored_chunks(
+    db_path: Path, now: datetime, window_hours: int, *, snapshot: apsw.Connection | None = None
+) -> int:
     cutoff = (now - timedelta(hours=window_hours)).isoformat()
-    with _ro_conn(db_path) as conn:
+    with nullcontext(snapshot) if snapshot is not None else closing(_ro_conn(db_path)) as conn:
         row = conn.execute(
             """
             SELECT COUNT(*)
@@ -461,11 +523,17 @@ def _recent_unvectored_chunks(db_path: Path, now: datetime, window_hours: int) -
     return int(row[0] if row else 0)
 
 
-def _unvectored_age_stats(db_path: Path, now: datetime, window_hours: int | None = None) -> tuple[float, int]:
+def _unvectored_age_stats(
+    db_path: Path,
+    now: datetime,
+    window_hours: int | None = None,
+    *,
+    snapshot: apsw.Connection | None = None,
+) -> tuple[float, int]:
     """Return oldest known age and the count with unknown creation age."""
     # EXCEPT bounds all-time content reads to missing IDs; a LEFT JOIN scans all content.
     # The recent path can instead use the created_at index.
-    with _ro_conn(db_path) as conn:
+    with nullcontext(snapshot) if snapshot is not None else closing(_ro_conn(db_path)) as conn:
         rows = conn.execute(
             """
             SELECT c.created_at FROM chunks c
@@ -500,7 +568,7 @@ def _index_completeness(
     db_path: Path,
     *,
     verify_payload: bool = False,
-    memory_scratch: bool = False,
+    snapshot: apsw.Connection | None = None,
 ) -> dict[str, Any]:
     """Set-difference completeness in both directions (repair f).
 
@@ -513,16 +581,15 @@ def _index_completeness(
     """
     from .index_completeness import census as index_census
 
+    if snapshot is not None:
+        return index_census(snapshot, verify_vector_payload=verify_payload, collect_ids=False).summary()
+
     # Not `_ro_conn`: the census stages its working set in TEMP tables, and
     # `PRAGMA query_only` refuses writes to the temp database too. `mode=ro` is
     # the guarantee that matters -- the main DB stays physically read-only.
     conn = sqlite3.connect(f"file:{db_path.expanduser()}?mode=ro", uri=True, timeout=30)
     conn.isolation_level = None
     try:
-        if memory_scratch:
-            # Own the snapshot so the census keeps its scratch tables in memory.
-            conn.execute("PRAGMA temp_store = MEMORY")
-            conn.execute("BEGIN")
         return index_census(conn, verify_vector_payload=verify_payload, collect_ids=False).summary()
     finally:
         conn.close()
@@ -798,63 +865,22 @@ def _check_brainbar_version_consistency(
     )
 
 
-def run_doctor(
+def _check_database(
     config: DoctorConfig,
+    result: DoctorResult,
+    now: datetime,
     *,
-    ps_output_fn: Callable[[], str | None] = _default_ps_output,
-    command_runner: CommandRunner = _default_command_runner,
-    now_fn: Callable[[], datetime] = lambda: datetime.now(UTC),
-) -> DoctorResult:
-    now = now_fn()
-    result = DoctorResult(checked_at=now.isoformat(), ok=True, exit_code=0)
-
+    snapshot: apsw.Connection | None = None,
+) -> None:
     def fatal(code: str, message: str, **details: Any) -> None:
         result.issues.append(DoctorIssue(code, "fatal", message, details))
 
     def warning(code: str, message: str, **details: Any) -> None:
         result.issues.append(DoctorIssue(code, "warning", message, details))
 
-    _check_cli_path_shadow(result)
-
-    db_config_error = get_brainlayer_db_config_error()
-    if db_config_error is not None:
-        fatal(
-            "brainlayer_db_config_invalid",
-            "BRAINLAYER_DB configuration is invalid; runtime fell back to the canonical database",
-            error=db_config_error,
-            remediation="fix BRAINLAYER_DB in ~/.config/brainlayer/brainlayer.env, then rerun doctor",
-        )
-
-    if config.version_check_enabled:
-        _check_brainbar_version_consistency(
-            result,
-            version_check_path=config.version_check_path,
-            version_check_required=config.version_check_required,
-            command_runner=command_runner,
-        )
-
-    if config.spotlight_check_enabled:
-        spotlight_issue = _spotlight_exclusion_issue(config.db_path)
-        if spotlight_issue is not None:
-            result.issues.append(spotlight_issue)
-
-    if config.mcp_config_check_enabled:
-        mcp_paths = config.mcp_config_paths if config.mcp_config_paths is not None else default_mcp_config_paths()
-        result.issues.extend(_legacy_python_mcp_config_issues(mcp_paths))
-
-    if config.read_only:
-        result.issues.append(
-            DoctorIssue(
-                "roundtrip_vector_probe_skipped",
-                "info",
-                "Read-only mode skipped the store-to-hybrid vector round-trip",
-                {"reason": "read_only"},
-            )
-        )
-
     store: VectorStore | None = None
     try:
-        store = VectorStore(config.db_path, readonly=True)
+        store = _DoctorSnapshotStore(snapshot) if snapshot is not None else VectorStore(config.db_path, readonly=True)
         result.chunk_count = int(store.count())
         if result.chunk_count <= 0:
             fatal("zero_chunks", "BrainLayer DB has zero chunks")
@@ -872,7 +898,7 @@ def run_doctor(
     except Exception as exc:
         fatal("db_open_failed", f"could not inspect DB: {exc}")
     finally:
-        if store is not None:
+        if store is not None and snapshot is None:
             store.close()
 
     if result.chunk_count and result.chunk_count > 0:
@@ -881,9 +907,12 @@ def run_doctor(
                 config.db_path,
                 now,
                 config.recent_window_hours,
+                snapshot=snapshot,
             )
             if result.recent_unvectored_chunks > 0:
-                oldest_age, _ = _unvectored_age_stats(config.db_path, now, config.recent_window_hours)
+                oldest_age, _ = _unvectored_age_stats(
+                    config.db_path, now, config.recent_window_hours, snapshot=snapshot
+                )
                 report = fatal if oldest_age > config.embedding_grace_hours else warning
                 report(
                     "recent_unvectored_chunks",
@@ -897,9 +926,13 @@ def run_doctor(
             fatal("recent_vector_coverage_failed", f"could not check recent vector coverage: {exc}")
 
         try:
-            result.missing_vectors = count_missing_embeddings(config.db_path)
+            result.missing_vectors = (
+                int(snapshot.execute(MISSING_EMBEDDINGS_SQL).fetchone()[0])
+                if snapshot is not None
+                else count_missing_embeddings(config.db_path)
+            )
             if result.missing_vectors and result.missing_vectors > 0:
-                oldest_age, unknown_age_count = _unvectored_age_stats(config.db_path, now)
+                oldest_age, unknown_age_count = _unvectored_age_stats(config.db_path, now, snapshot=snapshot)
                 if unknown_age_count:
                     warning(
                         "unvectored_age_unknown",
@@ -922,7 +955,7 @@ def run_doctor(
                 completeness = _index_completeness(
                     config.db_path,
                     verify_payload=config.index_completeness_verify_payload,
-                    memory_scratch=config.read_only,
+                    snapshot=snapshot,
                 )
                 result.index_completeness = completeness
                 # BOTH directions, and never a count comparison: a surplus aux
@@ -983,6 +1016,77 @@ def run_doctor(
                     latency_seconds=result.roundtrip_latency_seconds,
                     reason=reason,
                 )
+
+
+def run_doctor(
+    config: DoctorConfig,
+    *,
+    ps_output_fn: Callable[[], str | None] = _default_ps_output,
+    command_runner: CommandRunner = _default_command_runner,
+    now_fn: Callable[[], datetime] = lambda: datetime.now(UTC),
+) -> DoctorResult:
+    now = now_fn()
+    result = DoctorResult(checked_at=now.isoformat(), ok=True, exit_code=0)
+
+    def fatal(code: str, message: str, **details: Any) -> None:
+        result.issues.append(DoctorIssue(code, "fatal", message, details))
+
+    def warning(code: str, message: str, **details: Any) -> None:
+        result.issues.append(DoctorIssue(code, "warning", message, details))
+
+    _check_cli_path_shadow(result)
+
+    db_config_error = get_brainlayer_db_config_error()
+    if db_config_error is not None:
+        fatal(
+            "brainlayer_db_config_invalid",
+            "BRAINLAYER_DB configuration is invalid; runtime fell back to the canonical database",
+            error=db_config_error,
+            remediation="fix BRAINLAYER_DB in ~/.config/brainlayer/brainlayer.env, then rerun doctor",
+        )
+
+    if config.version_check_enabled:
+        _check_brainbar_version_consistency(
+            result,
+            version_check_path=config.version_check_path,
+            version_check_required=config.version_check_required,
+            command_runner=command_runner,
+        )
+
+    if config.spotlight_check_enabled:
+        spotlight_issue = _spotlight_exclusion_issue(config.db_path)
+        if spotlight_issue is not None:
+            result.issues.append(spotlight_issue)
+
+    if config.mcp_config_check_enabled:
+        mcp_paths = config.mcp_config_paths if config.mcp_config_paths is not None else default_mcp_config_paths()
+        result.issues.extend(_legacy_python_mcp_config_issues(mcp_paths))
+
+    if config.read_only:
+        result.issues.append(
+            DoctorIssue(
+                "roundtrip_vector_probe_skipped",
+                "info",
+                "Read-only mode skipped the store-to-hybrid vector round-trip",
+                {"reason": "read_only"},
+            )
+        )
+
+    if config.read_only:
+        try:
+            with _doctor_db_snapshot(config.db_path) as snapshot:
+                _check_database(config, result, now, snapshot=snapshot)
+        except (apsw.Error, OSError, RuntimeError) as exc:
+            if result.chunk_count is None:
+                fatal(
+                    "read_only_db_unmeasured",
+                    f"Database diagnostics were unmeasured because a read-only SQLite snapshot could not open: {exc}",
+                    reason=str(exc),
+                )
+            else:
+                fatal("read_only_db_snapshot_failed", f"Read-only SQLite snapshot failed: {exc}", reason=str(exc))
+    else:
+        _check_database(config, result, now)
 
     from .supervisor_adapters import SupervisorCommands, adapt_commands
 

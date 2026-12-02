@@ -53,9 +53,13 @@ Missing-count comparisons accept ticks at least 240 seconds apart. A slow health
 
 Use `brainlayer doctor --read-only` for inspection without the database write
 probe or alarm emission. It still reports diagnostic warnings and failures and
-exits nonzero for fatal findings. The index census keeps its temporary tables in
-memory. SQLite can still create `-wal` and `-shm` sidecars when it opens a
-WAL-mode database that lacks them.
+exits nonzero for fatal findings. The database diagnostics use one locked SQLite
+read snapshot through the Unix VFS and keep scratch tables in memory. On a live
+WAL database the snapshot includes committed WAL transactions. Run doctor as the
+database owner without sudo. It requires readable WAL sidecars and does not
+create them. If SQLite cannot open a snapshot under
+these constraints, doctor leaves the DB metrics unset and continues with the
+other diagnostics. `read_only_db_unmeasured` makes the exit status nonzero.
 In `--json` output, `roundtrip_latency_seconds` is `null` and the
 `roundtrip_vector_probe_skipped` issue records `reason: read_only`. Plain
 output also reports that the probe was skipped.

@@ -6,7 +6,7 @@ import plistlib
 import sqlite3
 import subprocess
 import sys
-from contextlib import closing
+from contextlib import ExitStack, closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -1991,6 +1991,9 @@ def test_doctor_cli_read_only_side_effects(doctor_cli_fixture, monkeypatch, read
         """)
     finally:
         store.close()
+    if read_only:
+        with closing(sqlite3.connect(config.db_path)) as conn:
+            assert conn.execute("PRAGMA journal_mode = DELETE").fetchone() == ("delete",)
     repo_root = config.db_path.parent / "stale-checkout"
     old_commit, _ = _git_repo_with_two_commits(repo_root)
     _write_daemon_provenance(
@@ -2011,6 +2014,7 @@ def test_doctor_cli_read_only_side_effects(doctor_cli_fixture, monkeypatch, read
         config.queue_dir / "pending.jsonl",
     )
     before = {path: path.read_bytes() for path in observed_paths}
+    before_paths = set(config.db_path.parent.iterdir())
 
     result = CliRunner().invoke(app, [*args, "--json", *(["--read-only"] if read_only else [])])
 
@@ -2027,11 +2031,89 @@ def test_doctor_cli_read_only_side_effects(doctor_cli_fixture, monkeypatch, read
         assert payload["roundtrip_latency_seconds"] is None
         assert issues["roundtrip_vector_probe_skipped"]["details"]["reason"] == "read_only"
         assert {path: path.read_bytes() for path in observed_paths} == before
+        assert set(config.db_path.parent.iterdir()) == before_paths
     else:
         assert {alarm.code for alarm in emitted} == {"deploy_drift", "drain_liveness_stalled"}
         assert payload["roundtrip_latency_seconds"] is not None
     with closing(sqlite3.connect(f"{config.db_path.as_uri()}?mode=ro", uri=True)) as conn:
         assert conn.execute("SELECT count(*) FROM probe_writes").fetchone()[0] == (0 if read_only else 1)
+
+
+def test_doctor_cli_read_only_leaves_closed_wal_directory_intact(doctor_cli_fixture):
+    config, _, args = doctor_cli_fixture
+    source_dir = config.db_path.parent
+    before_names = {path.name for path in source_dir.iterdir()}
+    assert {"cli-doctor.db-wal", "cli-doctor.db-shm"}.isdisjoint(before_names)
+    before_db = config.db_path.read_bytes()
+
+    result = subprocess.run(
+        [sys.executable, "-m", "brainlayer", *args, "--read-only", "--json"],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert {path.name for path in source_dir.iterdir()} == before_names
+    assert config.db_path.read_bytes() == before_db
+    assert result.returncode == 1, result.stdout + result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["chunk_count"] is None
+    assert payload["fts5_health"] is None
+    assert payload["missing_vectors"] is None
+    assert payload["index_completeness"] is None
+    assert payload["hotlane_running"] is True
+    assert payload["queue_count"] == 0
+    issue = next(issue for issue in payload["issues"] if issue["code"] == "read_only_db_unmeasured")
+    assert issue["severity"] == "fatal"
+    assert issue["details"]["reason"]
+
+
+def test_doctor_cli_read_only_reads_committed_rows_from_live_wal(doctor_cli_fixture):
+    config, _, args = doctor_cli_fixture
+    # Keep these descriptors open until SQLite closes. On Unix, closing even an
+    # unrelated descriptor for one of these inodes drops this process's locks.
+    with ExitStack() as observations, VectorStore(config.db_path) as writer:
+        writer.conn.execute("PRAGMA wal_autocheckpoint = 0")
+        writer.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        db = observations.enter_context(config.db_path.open("rb"))
+        before_db = db.read()
+        with writer.conn:
+            _insert_chunk(writer, "committed-only-in-wal", created_at=datetime.now(UTC).isoformat())
+        wal = observations.enter_context(config.db_path.with_suffix(".db-wal").open("rb"))
+        shm = observations.enter_context(config.db_path.with_suffix(".db-shm").open("rb"))
+        before_wal, before_shm = wal.read(), shm.read()
+        assert before_wal and before_shm
+        db.seek(0)
+        assert db.read() == before_db
+        before_paths = set(config.db_path.parent.iterdir())
+
+        result = subprocess.run(
+            [sys.executable, "-m", "brainlayer", *args, "--read-only", "--json"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+        assert set(config.db_path.parent.iterdir()) == before_paths
+        for file, before in ((db, before_db), (wal, before_wal), (shm, before_shm)):
+            file.seek(0)
+            assert file.read() == before
+        payload = json.loads(result.stdout)
+        if os.geteuid() == 0:
+            assert result.returncode == 1, result.stdout + result.stderr
+            issue = next(issue for issue in payload["issues"] if issue["code"] == "read_only_db_unmeasured")
+            assert "without sudo" in issue["details"]["reason"]
+            assert payload["chunk_count"] is None
+            return
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert payload["chunk_count"] == 3
+        assert payload["missing_vectors"] == 1
+        assert payload["recent_unvectored_chunks"] == 1
+        assert payload["fts5_health"]["chunk_count"] == 3
+        assert payload["fts5_health"]["synced"] is True
+        assert payload["index_completeness"]["lexical_chunk_to_aux"] == 0
 
 
 # ── repair (f): index completeness, both directions ──────────────────────────
