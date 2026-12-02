@@ -744,6 +744,8 @@ enum GlassTabCapsule: Equatable {
     /// The toolbar's where there is one; anywhere else the bar hosts its own `NSGlassEffectView` capsule, so it is glass
     /// at rest with no dividers and no stroke (VoiceBar's notch drawers). Before macOS 26: the system's own look.
     case automatic
+    /// A bar in a glass surface that is not a toolbar. Give the tabs their own capsule.
+    case hosted
 }
 
 /// The pager's tabs on the system's segmented control, with one selection that follows the fingers (Etan, 30 Nov 2026,
@@ -1527,8 +1529,8 @@ final class GlassTabSegmentsView: NSView {
 
     /// Whether this bar hosts its own capsule now: `.automatic`, macOS 26 and later, and no system glass around it.
     var wantsHostedCapsule: Bool {
-        guard #available(macOS 26.0, *), capsule == .automatic, glassIndicator != nil else { return false }
-        return !systemGlassAround
+        guard #available(macOS 26.0, *), glassIndicator != nil else { return false }
+        return capsule == .hosted || (capsule == .automatic && !systemGlassAround)
     }
 
     /// Puts the selection and the control inside a capsule of the bar's own, or back directly in the bar.
