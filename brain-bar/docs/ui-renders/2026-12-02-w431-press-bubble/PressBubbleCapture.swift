@@ -133,7 +133,7 @@ final class Capture: NSObject, NSApplicationDelegate, NSToolbarDelegate {
 }
 
 @main
-struct PressBubbleCapture {
+enum PressBubbleCapture {
     @MainActor static func main() {
         guard CommandLine.arguments.count >= 2 else { exit(64) }
         if CommandLine.arguments[1] == "--drive" {
