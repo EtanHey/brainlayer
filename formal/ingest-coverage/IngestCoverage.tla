@@ -60,9 +60,9 @@ vars == <<t, fault, asleep, slept, hbA, hbW, pA, pW, resumed, grace,
    finding-real-drift shows it stays green. *)
 Shapes == {"dead", "stuck", "lag", "coverage", "dbfail",
            "blind_stale", "blind_unreadable", "rootgone", "rewrite", "rewrite_lossy", "drift", "growth", "partial",
-           "catchup", "fakecatch"}
+           "catchup", "fakecatch", "activity"}
 NoProgress == {"dead", "stuck", "lag", "coverage", "dbfail", "rootgone", "rewrite_lossy", "drift", "growth",
-               "fakecatch"}
+               "fakecatch", "activity"}
 \* Ground truth: records these faults consume and never index (independent of Mut).
 Dropping == {"coverage", "rewrite_lossy", "drift", "growth"}
 \* Mutation rewrite_progress: count every rewrite as progress, lossy or not.
@@ -108,9 +108,11 @@ Sleep == /\ asleep' = TRUE
    watcher's first poll ("monitorFirst") or after it. *)
 Tick(f, w, o) ==
   LET woke   == asleep
-      polls  == f \notin {"dead", "stuck"}
-      writes == polls /\ f # "blind_stale"            \* tmp write + replace fails: stale
+      polls  == f \notin {"dead", "stuck", "activity"}
+      completedWrite == polls /\ f # "blind_stale"    \* tmp write + replace fails: stale
+      writes == completedWrite \/ f = "activity"      \* heartbeat only; retain completed diagnostics
       early  == writes /\ ~(woke /\ o = "monitorFirst")
+      completedEarly == early /\ completedWrite
       rA == IF early THEN 0 ELSE Inc(hbA)              \* heartbeat age at the read
       rW == IF early THEN 0 ELSE Wall(Inc(hbW))
       seen == f # "blind_unreadable" /\ rA >= 0        \* watcher_health_fact returned a time
@@ -168,9 +170,9 @@ Tick(f, w, o) ==
       \* frozen file is not a new check); with no count running, any read counts.
       \* mutation partial_clear: a payload without stall fields reads as "no stall"
       codesSeen == seen /\ (f # "partial" \/ Mut = "partial_clear")
-      inFile == IF f = "partial" THEN FALSE ELSE IF early THEN alertWritten ELSE fileAlert
-      inCatch == IF f = "partial" THEN FALSE ELSE IF early THEN catchWritten ELSE fileCatch
-      advanced == early \/ fileNew \/ alertT = 0
+      inFile == IF f = "partial" THEN FALSE ELSE IF completedEarly THEN alertWritten ELSE fileAlert
+      inCatch == IF f = "partial" THEN FALSE ELSE IF completedEarly THEN catchWritten ELSE fileCatch
+      advanced == completedEarly \/ fileNew \/ alertT = 0
       \* A catching_up-only snapshot HOLDS the count (round 1); Mut catch_resets = 0730dd20 resets it.
       aT == CASE Rule # "real" -> 0
               [] ~codesSeen -> alertT
@@ -217,7 +219,9 @@ Tick(f, w, o) ==
                     [] OTHER -> 0
       stalledNow == backlogNow /\ ~progress
   IN /\ t' = IF Script = <<>> THEN t ELSE t + 1
-     /\ growthSamples' = samples /\ growthAge' = gAge /\ growthAlarm' = gAlarm
+     /\ growthSamples' = IF f = "activity" THEN growthSamples ELSE samples
+     /\ growthAge' = IF f = "activity" THEN growthAge ELSE gAge
+     /\ growthAlarm' = IF f = "activity" THEN growthAlarm ELSE gAlarm
      /\ fault' = f /\ asleep' = FALSE /\ slept' = 0
      /\ hbA' = IF writes THEN 0 ELSE rA
      /\ hbW' = IF writes THEN 0 ELSE rW
@@ -227,8 +231,8 @@ Tick(f, w, o) ==
      /\ grace' = IF known THEN g ELSE -1
      /\ v' = vNext /\ unk' = unk1 /\ good' = goodNext
      /\ alertT' = aT
-     /\ fileAlert' = IF writes THEN alertWritten ELSE fileAlert
-     /\ fileCatch' = IF writes THEN catchWritten ELSE fileCatch
+     /\ fileAlert' = IF completedWrite THEN alertWritten ELSE fileAlert
+     /\ fileCatch' = IF completedWrite THEN catchWritten ELSE fileCatch
      \* ghost: stall-coded snapshots the monitor READ (a new one) in the current no-progress
      \* episode. A catching_up label in between (fakecatch) never erases them; progress does.
      /\ lagRun' = IF ~stalledNow THEN 0
@@ -247,7 +251,7 @@ Tick(f, w, o) ==
      /\ covPrev' = IF polls THEN covC ELSE covPrev
      /\ rootPrev' = IF polls THEN rootC ELSE rootPrev
      /\ covLinger' = IF polls THEN (f = "coverage" /\ covC /\ covPrev) ELSE covLinger
-     /\ fileNew' = IF codesSeen THEN writes /\ ~early ELSE fileNew \/ writes
+     /\ fileNew' = IF codesSeen THEN completedWrite /\ ~completedEarly ELSE fileNew \/ completedWrite
      /\ sBlind' = sB
      /\ obs' = IF f = "blind_unreadable" THEN "unreadable"
                ELSE IF rA < 0 THEN "missing" ELSE IF early THEN "fresh" ELSE "old"

@@ -71,7 +71,6 @@ def measure(directory: Path, evidence_root: Path | None = None) -> dict:
     for key in ("AXIOM_TOKEN", "BRAINLAYER_INGEST_DENYLIST"):
         os.environ.pop(key, None)
     sys.path.insert(0, str(ROOT / "src"))
-    from brainlayer import queue_io
     from brainlayer.queue_io import enqueue_store
     from brainlayer.watcher import JSONLWatcher, WatchRoot
     from brainlayer.watcher_bridge import create_flush_callback
@@ -118,12 +117,20 @@ def measure(directory: Path, evidence_root: Path | None = None) -> dict:
         + "\n"
     )
     health = directory / "watcher-health.json"
+    first_activity = directory / "first-activity.json"
+    flush = create_flush_callback(directory / "private.db", arbitrated=True)
+
+    def observe_first_flush(items):
+        if not first_activity.exists():
+            first_activity.write_bytes(health.read_bytes())
+        return flush(items)
+
     watcher = JSONLWatcher(
         watch_roots=[WatchRoot("custom", source)],
         registry_path=directory / "offsets.json",
         health_path=health,
         batch_size=1,
-        on_flush=create_flush_callback(directory / "private.db", arbitrated=True),
+        on_flush=observe_first_flush,
     )
     results = []
 
@@ -145,19 +152,7 @@ def measure(directory: Path, evidence_root: Path | None = None) -> dict:
             raise RuntimeError(f"{name}: expected {expected}, got {result}")
 
     queue = directory / "queue"
-    first_activity = directory / "first-activity.json"
-    sync_directory = queue_io._sync_directory
-
-    def observe_first_publication(path):
-        if path == queue:
-            first_activity.write_bytes(health.read_bytes())
-        sync_directory(path)
-
-    queue_io._sync_directory = observe_first_publication
-    try:
-        watcher.poll_once()
-    finally:
-        queue_io._sync_directory = sync_directory
+    watcher.poll_once()
     activity = json.loads(first_activity.read_text())
     if (
         activity["poll_in_progress"] is not True

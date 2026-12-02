@@ -3289,8 +3289,7 @@ class JSONLWatcher:
         if (
             watchdog.get("alerting") is True
             and "coverage_drop" in watchdog.get("alert_reasons", [])
-            and active_entries_per_min > 0
-            and durable_writes_per_min <= 0
+            and durable_writes_per_min <= 0 < active_entries_per_min
         ):
             try:
                 raise_alarm(
@@ -3517,6 +3516,40 @@ class JSONLWatcher:
             finally:
                 self._next_poll_activity_at = None
 
+    def _reconcile_discovered_files(self, files: list[str]) -> None:
+        """Prune poll-local errors and retire tailers for disappeared or excluded files."""
+        live_files = {filepath for filepath in files if not self._denylisted(filepath)}
+        self._file_ingestion_failures = {
+            filepath: failure for filepath, failure in self._file_ingestion_failures.items() if filepath in live_files
+        }
+        self._pending_quarantined_offsets = {
+            filepath: pending
+            for filepath, pending in self._pending_quarantined_offsets.items()
+            if filepath in live_files
+        }
+        self._maybe_prune_offsets(files)
+
+        for filepath, known_tailer in list(self._tailers.items()):
+            if (
+                filepath not in live_files
+                and filepath not in self._vanished_sources
+                and not self._denylisted(filepath)
+                and self._source_is_gone(filepath)
+            ):
+                self._retire_vanished_source(filepath, known_tailer)
+
+        for filepath in list(self._tailers):
+            if filepath not in live_files and hasattr(self._tailers[filepath], "decoder"):
+                self._drop_tailer(filepath)
+            if self._denylisted(filepath):
+                self._vanished_sources.discard(filepath)
+                self._drop_tailer(filepath)
+                self._file_providers.pop(filepath, None)
+                self._pending_quarantined_offsets.pop(filepath, None)
+                self.registry.remove(filepath)
+                # its persisted offset is gone, so the marker could never be pruned (#1827)
+                self._growth_backfill.pop(filepath, None)
+
     def _poll_once(self) -> int:
         total_new = 0
         files: list[str] = []
@@ -3529,39 +3562,7 @@ class JSONLWatcher:
         try:
             files = self._discover_jsonl_files()
             self._publish_poll_activity(first=self.poll_count == 0)
-            live_files = {filepath for filepath in files if not self._denylisted(filepath)}
-            self._file_ingestion_failures = {
-                filepath: failure
-                for filepath, failure in self._file_ingestion_failures.items()
-                if filepath in live_files
-            }
-            self._pending_quarantined_offsets = {
-                filepath: pending
-                for filepath, pending in self._pending_quarantined_offsets.items()
-                if filepath in live_files
-            }
-            self._maybe_prune_offsets(files)
-
-            for filepath, known_tailer in list(self._tailers.items()):
-                if (
-                    filepath not in live_files
-                    and filepath not in self._vanished_sources
-                    and not self._denylisted(filepath)
-                    and self._source_is_gone(filepath)
-                ):
-                    self._retire_vanished_source(filepath, known_tailer)
-
-            for filepath in list(self._tailers):
-                if filepath not in live_files and hasattr(self._tailers[filepath], "decoder"):
-                    self._drop_tailer(filepath)
-                if self._denylisted(filepath):
-                    self._vanished_sources.discard(filepath)
-                    self._drop_tailer(filepath)
-                    self._file_providers.pop(filepath, None)
-                    self._pending_quarantined_offsets.pop(filepath, None)
-                    self.registry.remove(filepath)
-                    # its persisted offset is gone, so the marker could never be pruned (#1827)
-                    self._growth_backfill.pop(filepath, None)
+            self._reconcile_discovered_files(files)
 
             from .codex_zst import queue_has_capacity
 

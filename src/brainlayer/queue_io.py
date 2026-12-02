@@ -238,8 +238,45 @@ def _watcher_chunk_event(
     return event
 
 
-def enqueue_watcher_chunk(*, queue_dir: Path | None = None, **chunk: Any) -> Path:
-    return enqueue_jsonl(_watcher_chunk_event(**chunk), source="watcher", queue_dir=queue_dir)
+def enqueue_watcher_chunk(
+    *,
+    chunk_id: str,
+    content: str,
+    metadata: dict[str, Any],
+    source_file: str,
+    project: str | None,
+    content_type: str,
+    value_type: str,
+    created_at: str,
+    conversation_id: str,
+    source_end_offset: int | None = None,
+    sender: str | None = None,
+    tags: list[str] | None = None,
+    chunk_origin: str | None = None,
+    content_class: str | None = None,
+    provenance_class: str | None = None,
+    source_class: str | None = None,
+    queue_dir: Path | None = None,
+) -> Path:
+    event = _watcher_chunk_event(
+        chunk_id=chunk_id,
+        content=content,
+        metadata=metadata,
+        source_file=source_file,
+        project=project,
+        content_type=content_type,
+        value_type=value_type,
+        created_at=created_at,
+        conversation_id=conversation_id,
+        source_end_offset=source_end_offset,
+        sender=sender,
+        tags=tags,
+        chunk_origin=chunk_origin,
+        content_class=content_class,
+        provenance_class=provenance_class,
+        source_class=source_class,
+    )
+    return enqueue_jsonl(event, source="watcher", queue_dir=queue_dir)
 
 
 def enqueue_watcher_chunks(chunks: list[dict[str, Any]], *, queue_dir: Path | None = None) -> Path:

@@ -241,11 +241,11 @@ def watcher_health_fact(path: Path) -> tuple[datetime | None, Any, Any]:
 
     poll_count is None unless the stall codes are observed (they validate it).
     """
-    heartbeat, codes, count, _completed = _watcher_health_observation(path)
+    heartbeat, codes, count, _completed = watcher_health_observation(path)
     return heartbeat, codes, count
 
 
-def _watcher_health_observation(path: Path) -> tuple[datetime | None, Any, Any, datetime | None]:
+def watcher_health_observation(path: Path) -> tuple[datetime | None, Any, Any, datetime | None]:
     try:
         payload = json.loads(path.expanduser().read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -601,7 +601,7 @@ def collect_facts(
             "backup": backup_job,
             "transcripts": lambda: transcript_facts(read_receipts(config.jsonl_backup_log_path)),
             "drive_token": lambda: read_drive_token(config.drive_token_path or resolve_paths()[0]),
-            "watcher": lambda: _watcher_health_observation(config.watcher_health_path),
+            "watcher": lambda: watcher_health_observation(config.watcher_health_path),
             "pause": lambda: pause_sentinel_state(config.pause_sentinel_path, now),
             "drain": lambda: json.loads(config.drain_health_path.expanduser().read_text(encoding="utf-8")),
             "replay": lambda: first_pending_store(config.pending_stores_path),

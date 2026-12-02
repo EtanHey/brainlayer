@@ -404,6 +404,13 @@ def _catching_up_note(code: str) -> str:
     return "watcher catching up" + (": " + ", ".join(parts) if parts else "")
 
 
+def _watcher_stall_snapshot(facts: Facts, watcher: datetime | None) -> list | None:
+    completed = watcher if facts.watcher_completed_at is UNOBSERVED else _aware(facts.watcher_completed_at)
+    if completed is None:
+        return None
+    return [completed.astimezone(UTC).isoformat(), facts.watcher_poll_count]
+
+
 def _ingest_stall(facts: Facts, before: Mapping[str, Any], watcher: datetime | None, t: Thresholds) -> _Stall:
     """The watcher's stall codes as a severity, counted once per new snapshot.
 
@@ -428,8 +435,7 @@ def _ingest_stall(facts: Facts, before: Mapping[str, Any], watcher: datetime | N
         blind = 0
         if facts.stores_paused:
             codes = tuple(c for c in codes if c != "coverage_drop")  # the paused drain writes nothing
-        completed = watcher if facts.watcher_completed_at is UNOBSERVED else _aware(facts.watcher_completed_at)
-        snapshot = [completed.astimezone(UTC).isoformat(), facts.watcher_poll_count] if completed else None
+        snapshot = _watcher_stall_snapshot(facts, watcher)
         if seen != snapshot:
             ticks, seen = (ticks + 1 if codes else ticks if catching_up else 0), snapshot
     elif not isinstance(codes, tuple):

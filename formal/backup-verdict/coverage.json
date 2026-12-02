@@ -9,8 +9,8 @@
   "backup_disk_gate_fix_round_note": "2026-11-30 #1918 R1: receipt-only allocated blocks must cover both capacity gaps before rotation; unchanged newer-file hash proofs cache by device/inode/size/mtime/ctime. Fresh receipt eligibility and deletion MD5 checks remain. Uploaded-but-unverified snapshots cannot fill the newer cohort. Private upload custody logs and a staging-busy deferral change no verification facts or RemoveAfterUpload OffOK condition. Re-pin backup_daily and backup_heavy_gate; no model transition changes.",
   "sources": {
     "src/brainlayer/health_verdict.py": {
-      "sha": "#1827 watcher-catchup round 1",
-      "sha256": "a10214bfcb11b57aa01041f22408ccabd56fa7ef89e1e233ffc9d4b595b872a6"
+      "sha": "#1942 watcher activity and completed stall observations",
+      "sha256": "a6fb489a02e6b27935b2875519da840210183056e0c7d3af405963e2de6efb7b"
     },
     "src/brainlayer/backup_daily.py": {
       "sha": "2026-11-30 backup-disk-gate: re-read TakeSnapshot, Upload and RemoveAfterUpload. Pre-upload rotation uses the existing sweep with current exact Drive proof for every deleted artifact, plus a newer intact integrity-checked local retention slot under staging custody. RemoveAfterUpload already requires only the removed snapshot's OffOK, not the newer snapshot's upload. local_sweep remains housekeeping and grants no verified fact. No model change. Existing historical line references retain line_refs_at provenance. 2026-11-30 lead CI fix (ea2ffc476): _archive_rotation_reclaimable returns 0 when the machine id is unresolvable (fail closed, like an unreadable journal), so admission keeps the real disk-shortfall reason and no early rotation happens. That only removes a RemoveAfterUpload opportunity; no model change.",
@@ -33,8 +33,8 @@
       "sha256": "04e9630b97221b4fe40725804465612496a8cb9552048d018379b209d72971c1"
     },
     "src/brainlayer/health_facts.py": {
-      "sha": "#1827 watcher-catchup CodeRabbit round",
-      "sha256": "efe0c9f5fc2165509d66428b4da6ef9b9b52286148a2c4327ff689408306940d"
+      "sha": "#1942 watcher activity and completed stall observations",
+      "sha256": "0556f2c027693c4d7a24eb3187028389e8e4f6f7271998d2bd44a41437dfb37a"
     },
     "src/brainlayer/backup_sleep.py": {
       "sha": "887b6fd4932ac8d863fa997479e7bc25fd79bf31 (clock routing and note coalescing R1)",
@@ -107,8 +107,9 @@
         "src/brainlayer/health_verdict.py:628-638 (drive_event; #1599 reused receipts: ok only with drive_auth_probe ok)"
       ],
       "IngestRaw": [
-        "src/brainlayer/health_verdict.py:393-415",
-        "src/brainlayer/health_verdict.py:277-318 (_graced_age)"
+        "src/brainlayer/health_verdict.py:515-546 (heartbeat clock and age; completed stall checks are separately modelled in IngestCoverage)",
+        "src/brainlayer/health_verdict.py:302 (_graced_age)",
+        "src/brainlayer/health_facts.py:248 (watcher_health_observation reads updated_at separately from completion)"
       ],
       "StoresRaw": [
         "src/brainlayer/health_verdict.py:432-461 (pending via _stall_age, latched canary, evidence = not pending.graced and ...)",
@@ -121,7 +122,7 @@
         "src/brainlayer/health_facts.py:538-549 (R11: recent progress or load pause is evidence only for a non-empty queue; progress does not reset the stall start; only net queue shrink resets it)"
       ],
       "Hold": [
-        "src/brainlayer/health_verdict.py:510-544 (S1a-5, merged: good_ticks resets unless observed-good; hysteresis red observing amber stays red; ObservedHysteresis=TRUE)",
+        "src/brainlayer/health_verdict.py:707-734 (a prior severity holds without evidence; observed-good hysteresis)",
         "67d23f14 health_verdict.py:476-507 (ObservedHysteresis=FALSE, replayed by bug-s1a5-* and conform-*-main)"
       ],
       "RoundTrip": [
@@ -212,5 +213,6 @@
   "backup_clone_r1_note": "R1: pending run-stop/deadline flags survive SQLite callback exception clearing; TimeoutError propagates, never selects fallback. This is existing failed/stopped outcome, no successful snapshot/upload fact. Staging-flock/uid/age/shape/PID guarded private-clone sweep removes only abandoned unverified temporary copies; surviving COW growth adds conservative admission reservation (including retained dated raws), with no removal of verified archive facts. Integrity failure raises a diagnostic job key even if VACUUM succeeds, cleared only by a later healthy clone check. Diagnostic per-key lifecycle and filesystem/PID safety are code-tested, not additional modeled properties. No receipt reader/verdict transition change. Re-pin three sources and run current-backup/current-vacuum require-sync.",
   "retention_apfs_merge_note": "2026-11-23 (lead): merge main 89eb7417 (#1867 APFS clone R1, plus #1865/#1868/#1855) into local-retention c3db0a18. Only this pin file conflicted: backup_daily.py and backup_heavy_gate.py merged without conflict and are re-pinned to the merged bytes; backup_retention.py (#1859) and backup_clone.py (#1867) keep their own pins; every provenance note from both sides is kept. No model change on either side; the clone sweep touches only owned .brainlayer-clone-* staging copies and the retention cohort only verified daily snapshots.",
   "drive_config_retention_merge_note": "2026-11-23 (lead): merge #1859 head b2d15b32 (local retention incl. main through #1869) into #1862. Only this pin file conflicted; sources merged without conflict; shared source pins re-pinned to the merged bytes; all notes from both sides kept. No model change on either side.",
-  "backup_lock_r2_note": "2026-12-01 #1934 B1: re-read the mapped receipt/weekly and calendar guard/journal action bodies. Snapshot work now ends before the first configured calendar start plus CALENDAR_RESERVATION after now, including out-of-pause retries and midnight-spanning reservations. Missing start defers with a warning. This only changes wall-clock admission, below the models; successful receipt facts, upload dependency, weekly advancement, guard/custody and journal ordering are unchanged. No model/property change. Source code is pinned to 00ca59b19c7919689209164e0fba700d3e13d06d. Existing source line numbers did not move; helper appended at EOF."
+  "backup_lock_r2_note": "2026-12-01 #1934 B1: re-read the mapped receipt/weekly and calendar guard/journal action bodies. Snapshot work now ends before the first configured calendar start plus CALENDAR_RESERVATION after now, including out-of-pause retries and midnight-spanning reservations. Missing start defers with a warning. This only changes wall-clock admission, below the models; successful receipt facts, upload dependency, weekly advancement, guard/custody and journal ordering are unchanged. No model/property change. Source code is pinned to 00ca59b19c7919689209164e0fba700d3e13d06d. Existing source line numbers did not move; helper appended at EOF.",
+  "watcher_activity_note": "PR #1942: PipeVerdict's hb is the observed watcher heartbeat, which can now be an activity checkpoint within an unfinished poll. The max clock, wake-grace, and heartbeat-age evidence rules are unchanged. PipeVerdict has no completed stall snapshot identity or retention state; the ingest-coverage activity-then-stuck trace covers that distinction. Backup receipt, removal, and VACUUM transitions are unchanged."
 }

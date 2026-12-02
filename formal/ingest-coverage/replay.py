@@ -28,6 +28,7 @@ import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
@@ -80,6 +81,14 @@ def _fault(f, ticks=9, after="none"):
 
 
 SCENARIOS: dict[str, dict[str, Any]] = {
+    "activity-then-stuck": {
+        "clock": "confirmed",
+        "events": [_awake()] * 2
+        + [_awake("lag")] * 2
+        + [_awake("activity")] * 7
+        + [_awake("stuck")] * 8
+        + [_awake()] * 4,
+    },
     "growth-changed-body": {"clock": "confirmed", "events": _fault("growth")},
     "growth-idle": {
         "clock": "confirmed",
@@ -157,7 +166,7 @@ def model_trace(name: str, out: Path) -> dict[str, Any]:
         "Rule": '"real"',
         "Mut": '"none"',
         "Clock": f'"{scenario["clock"]}"',
-        "Faults": check.tla_set(("none", *SHAPES)),
+        "Faults": check.tla_set(("none", *SHAPES, "activity")),
     }
     cfg = work / f"{module}.cfg"
     cfg.write_text(
@@ -335,11 +344,33 @@ def _db_has(db: Path, marker: str) -> bool:
         conn.close()
 
 
+def _publish_unfinished_poll(watcher) -> None:
+    """Drive real discovery and let a checkpoint publish before interrupting the poll."""
+
+    class InterruptedPoll(Exception):
+        pass
+
+    def interrupt_after_discovery(_files):
+        SimTime.awake += 31
+        try:
+            watcher._publish_poll_activity()
+        finally:
+            SimTime.awake -= 31
+        raise InterruptedPoll
+
+    with patch.object(watcher, "_maybe_prune_offsets", interrupt_after_discovery):
+        try:
+            watcher.poll_once()
+        except InterruptedPoll:
+            return
+    raise AssertionError("poll escaped the replay interruption")
+
+
 def run_real(provider: str, trace: dict[str, Any], work: Path) -> list[dict[str, Any]]:
     """Drive the real watcher + verdict through ``trace``; one observation per event."""
     import brainlayer.watcher as watcher_module
     import brainlayer.watcher_bridge as bridge_module
-    from brainlayer.health_facts import watcher_health_fact
+    from brainlayer.health_facts import watcher_health_observation
     from brainlayer.health_verdict import UNOBSERVED, Facts, Thresholds, evaluate
     from brainlayer.watcher import JSONLWatcher, default_watch_roots
     from brainlayer.watcher_bridge import create_flush_callback
@@ -401,19 +432,20 @@ def run_real(provider: str, trace: dict[str, Any], work: Path) -> list[dict[str,
         wall, awake = start, 0.0
 
         def facts_now(seen):
-            updated, codes, polls = seen if seen is not UNOBSERVED else (UNOBSERVED, UNOBSERVED, None)
+            updated, codes, polls, completed = seen if seen is not UNOBSERVED else (UNOBSERVED, UNOBSERVED, None, None)
             return Facts(
                 now=wall,
                 watcher_updated_at=updated,
                 watcher_stall_codes=codes,
                 watcher_poll_count=polls,
+                watcher_completed_at=completed,
                 awake_clock_s=awake if confirmed else None,
                 boot_session="replay-boot" if confirmed else None,
             )
 
         def read():
             try:
-                value = watcher_health_fact(health)
+                value = watcher_health_observation(health)
             except Exception:
                 return UNOBSERVED
             return value
@@ -481,10 +513,12 @@ def run_real(provider: str, trace: dict[str, Any], work: Path) -> list[dict[str,
                     handle.write((json.dumps(record) + "\n") * (40 if f == "growth" else 1))
                 lines.append(record)
                 pending[marker] = f if f in ("coverage", "drift", "growth") else "none"
-            polls = f not in ("dead", "stuck")
+            polls = f not in ("dead", "stuck", "activity")
             monitor_first = asleep and event["o"] == "monitorFirst"
             if polls and not monitor_first:
                 watcher.poll_once()
+            if f == "activity":
+                _publish_unfinished_poll(watcher)
             if f == "partial" and health.exists():  # a payload with only its heartbeat fields
                 payload = json.loads(health.read_text())
                 health.write_text(json.dumps({k: payload[k] for k in ("updated_at", "poll_count")}))
