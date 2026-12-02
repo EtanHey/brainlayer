@@ -26,19 +26,32 @@ final class BrainBarInstanceLock: @unchecked Sendable {
         let directory = URL(fileURLWithPath: lockPath).deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
 
-        let fd = open(lockPath, O_RDWR | O_CREAT, 0o600)
+        let fd = open(lockPath, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
         guard fd >= 0 else {
             throw AcquireError.openFailed(String(cString: strerror(errno)))
+        }
+        var transferred = false
+        defer { if !transferred { close(fd) } }
+
+        var info = stat()
+        guard fstat(fd, &info) == 0 else {
+            throw AcquireError.openFailed(String(cString: strerror(errno)))
+        }
+        guard info.st_mode & S_IFMT == S_IFREG,
+              info.st_uid == geteuid(),
+              info.st_nlink == 1,
+              info.st_mode & 0o022 == 0 else {
+            throw AcquireError.openFailed(
+                "expected an owned, singly linked regular file without group or other write bits"
+            )
         }
 
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
             let lockErrno = errno
-            let message = String(cString: strerror(lockErrno))
-            close(fd)
             if lockErrno == EWOULDBLOCK {
                 throw AcquireError.alreadyRunning
             }
-            throw AcquireError.lockFailed(message)
+            throw AcquireError.lockFailed(String(cString: strerror(lockErrno)))
         }
 
         var pidLine = "\(getpid())\n".data(using: .utf8) ?? Data()
@@ -49,6 +62,7 @@ final class BrainBarInstanceLock: @unchecked Sendable {
         }
         fsync(fd)
 
+        transferred = true
         return BrainBarInstanceLock(fd: fd, lockPath: lockPath)
     }
 
