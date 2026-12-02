@@ -28,6 +28,12 @@ the `ingest` check is amber or red. It stays non-green until progress resumes. A
 `SleepIsNotFailure` (closing the lid never leaves green by itself) and
 `StallAcrossWakeStillCounts` (a stall that was running when the lid closed still counts after wake).
 
+`IncompletePollReachesRed` checks fresh activity indefinitely. Refreshing the heartbeat leaves the
+completion age intact, using the first unfinished attempt before there has been a completion.
+The age advances on awake ticks and saturates above the red threshold, so state exploration can
+cover a poll that never finishes. The mutation that ignores this age must violate the invariant.
+The activity replay traces cover continued activity, silence, and resumed completion.
+
 ## Run
 
 From the repository root, with Python 3.11+ and Java 17:

@@ -39,14 +39,14 @@ CONSTANTS AmberT, RedT, UnknownAmber, Recovery, SleepGap, WakeGrace, AlertRed,
 VARIABLES t, fault, asleep, slept, hbA, hbW, pA, pW, resumed, grace,
           v, unk, good, alertT, fileAlert, backlog, dropped, stall, blindRun, faultEver, wokeInStall, obs,
           covPrev, rootPrev, covLinger, fileNew, sBlind, partialRun, growthSamples, growthAge, growthAlarm,
-          fileCatch, lagRun, readLag
+          fileCatch, lagRun, readLag, pollAge, fileActivity
 
 NoScript == <<>>   \* cfg files cannot spell <<>>: they say Script <- NoScript
 
 vars == <<t, fault, asleep, slept, hbA, hbW, pA, pW, resumed, grace,
           v, unk, good, alertT, fileAlert, backlog, dropped, stall, blindRun, faultEver, wokeInStall, obs,
           covPrev, rootPrev, covLinger, fileNew, sBlind, partialRun, growthSamples, growthAge, growthAlarm,
-          fileCatch, lagRun, readLag>>
+          fileCatch, lagRun, readLag, pollAge, fileActivity>>
 
 (* The eight shapes, with shape 8 split in two. "stuck" is a live process whose
    poll loop no longer completes, so poll_count and updated_at freeze together
@@ -60,7 +60,8 @@ vars == <<t, fault, asleep, slept, hbA, hbW, pA, pW, resumed, grace,
    finding-real-drift shows it stays green. *)
 Shapes == {"dead", "stuck", "lag", "coverage", "dbfail",
            "blind_stale", "blind_unreadable", "rootgone", "rewrite", "rewrite_lossy", "drift", "growth", "partial",
-           "catchup", "fakecatch", "activity"}
+           "catchup", "fakecatch", "activity", "activity_progress"}
+Activity == {"activity", "activity_progress"}
 NoProgress == {"dead", "stuck", "lag", "coverage", "dbfail", "rootgone", "rewrite_lossy", "drift", "growth",
                "fakecatch", "activity"}
 \* Ground truth: records these faults consume and never index (independent of Mut).
@@ -87,6 +88,8 @@ Init == /\ t = 0 /\ fault = "none" /\ asleep = FALSE /\ slept = 0
         /\ growthSamples = <<0,0,0,0,0,0,0>> /\ growthAge = 0 /\ growthAlarm = FALSE
         /\ fileNew = FALSE /\ sBlind = 0 /\ partialRun = 0 /\ fileCatch = FALSE /\ lagRun = 0 /\ readLag = FALSE
         /\ IF Script = <<>> THEN InitSteady \/ InitFresh ELSE InitSteady
+        /\ pollAge = IF Activity \cap Faults # {} THEN hbA ELSE 0
+        /\ fileActivity = FALSE
 
 (* Lid closed: no watcher poll, no agent writes, no health tick. Wall time runs. *)
 Sleep == /\ asleep' = TRUE
@@ -101,18 +104,23 @@ Sleep == /\ asleep' = TRUE
          /\ t' = IF Script = <<>> THEN t ELSE t + 1
          /\ UNCHANGED <<fault, hbA, pA, v, unk, good, alertT, fileAlert, backlog, dropped, stall, blindRun,
                         faultEver, wokeInStall, covPrev, rootPrev, covLinger, fileNew, sBlind, partialRun,
-                        fileCatch, lagRun, readLag>>
+                        fileCatch, lagRun, readLag, pollAge, fileActivity>>
 
 (* One awake health tick. f: the fault this tick; w: the agent appends;
    o: on the first tick after a wake, whether the monitor reads before the
    watcher's first poll ("monitorFirst") or after it. *)
 Tick(f, w, o) ==
   LET woke   == asleep
-      polls  == f \notin {"dead", "stuck", "activity"}
+      polls  == f \notin ({"dead", "stuck"} \cup Activity)
       completedWrite == polls /\ f # "blind_stale"    \* tmp write + replace fails: stale
-      writes == completedWrite \/ f = "activity"      \* heartbeat only; retain completed diagnostics
+      writes == completedWrite \/ f \in Activity     \* activity retains completed diagnostics
       early  == writes /\ ~(woke /\ o = "monitorFirst")
       completedEarly == early /\ completedWrite
+      \* A real batch can refresh the work clock; activity alone cannot.
+      confirmedBatch == f = "activity_progress" /\ (w \/ backlog)
+      attemptAge == IF f \in Activity /\ pollAge < 0 THEN 0 ELSE Inc(pollAge)
+      ageAtRead == IF early /\ confirmedBatch THEN 0 ELSE attemptAge
+      incompleteAtRead == IF early THEN f \in Activity ELSE fileActivity
       rA == IF early THEN 0 ELSE Inc(hbA)              \* heartbeat age at the read
       rW == IF early THEN 0 ELSE Wall(Inc(hbW))
       seen == f # "blind_unreadable" /\ rA >= 0        \* watcher_health_fact returned a time
@@ -196,7 +204,9 @@ Tick(f, w, o) ==
       raw0 == CASE Mut = "stale_green" /\ seen -> "green"           \* age ignored
                 [] Mut = "trust_alive" /\ f # "dead" -> "green"     \* frozen poll_count ignored
                 [] OTHER -> IF known THEN AgeState(age) ELSE "unknown"
-      raw == IF raw0 # "unknown" /\ Rank(alertState) > Rank(raw0) THEN alertState ELSE raw0
+      overdue == seen /\ incompleteAtRead /\ ageAtRead > RedT /\ Mut # "activity_masks_completion"
+      raw == IF overdue THEN "red"
+             ELSE IF raw0 # "unknown" /\ Rank(alertState) > Rank(raw0) THEN alertState ELSE raw0
       evidence == CASE Mut = "trust_alive" /\ f # "dead" -> TRUE
                     [] Mut = "stale_green" /\ seen -> TRUE
                     [] OTHER -> seen /\ ~graced /\ (Rule # "real" \/ codesSeen)
@@ -219,9 +229,9 @@ Tick(f, w, o) ==
                     [] OTHER -> 0
       stalledNow == backlogNow /\ ~progress
   IN /\ t' = IF Script = <<>> THEN t ELSE t + 1
-     /\ growthSamples' = IF f = "activity" THEN growthSamples ELSE samples
-     /\ growthAge' = IF f = "activity" THEN growthAge ELSE gAge
-     /\ growthAlarm' = IF f = "activity" THEN growthAlarm ELSE gAlarm
+     /\ growthSamples' = IF f \in Activity THEN growthSamples ELSE samples
+     /\ growthAge' = IF f \in Activity THEN growthAge ELSE gAge
+     /\ growthAlarm' = IF f \in Activity THEN growthAlarm ELSE gAlarm
      /\ fault' = f /\ asleep' = FALSE /\ slept' = 0
      /\ hbA' = IF writes THEN 0 ELSE rA
      /\ hbW' = IF writes THEN 0 ELSE rW
@@ -233,6 +243,8 @@ Tick(f, w, o) ==
      /\ alertT' = aT
      /\ fileAlert' = IF completedWrite THEN alertWritten ELSE fileAlert
      /\ fileCatch' = IF completedWrite THEN catchWritten ELSE fileCatch
+     /\ pollAge' = IF Activity \cap Faults = {} \/ completedWrite \/ confirmedBatch THEN 0 ELSE attemptAge
+     /\ fileActivity' = IF writes THEN f \in Activity ELSE fileActivity
      \* ghost: stall-coded snapshots the monitor READ (a new one) in the current no-progress
      \* episode. A catching_up label in between (fakecatch) never erases them; progress does.
      /\ lagRun' = IF ~stalledNow THEN 0
@@ -265,6 +277,7 @@ Next == IF Script = <<>> THEN Explore ELSE Scripted
 Spec == Init /\ [][Next]_vars
 
 TypeOK == /\ partialRun \in 0..Cap /\ fault \in Faults \cup {"none"} /\ v \in {"green", "amber", "red", "unknown"}
+          /\ pollAge \in (-1)..Cap /\ fileActivity \in BOOLEAN
           /\ stall \in 0..Cap /\ blindRun \in 0..Cap /\ hbA \in -1..Cap /\ pA \in -1..Cap
 
 (* A wired agent's content waits with no ingest progress for more than N awake
@@ -298,6 +311,9 @@ CatchUpReadIsAmber == (fault \in {"catchup", "fakecatch"} /\ obs = "fresh") => v
    (IngestFailureLeavesGreen) cannot see 0730dd20's fault: a catching_up label
    reset the count, so a flickering stall stayed amber forever. *)
 StallReachesRed == (lagRun >= AlertRed /\ readLag) => v = "red"
+(* Explore allows an arbitrary number of activity writes. Once the completion
+   age crosses RedT, a fresh activity-only read must still be red. *)
+IncompletePollReachesRed == (fault = "activity" /\ obs = "fresh" /\ pollAge > RedT) => v = "red"
 (* Replay helper: violated exactly when the script has run, so TLC prints it. *)
 ScriptRunning == t < Len(Script)
 =============================================================================

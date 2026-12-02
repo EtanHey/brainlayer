@@ -2019,6 +2019,8 @@ class JSONLWatcher:
         self._next_poll_activity_at: float | None = None
         self._poll_activity_written = False
         self._completed_health: str | None = None
+        self._unfinished_since: datetime | None = None
+        self._last_confirmed_batch_at: datetime | None = None
         self.poll_interval_s = poll_interval_s
         self.registry_flush_interval_s = registry_flush_interval_s
         self.max_lines_per_file = max(1, max_lines_per_file)
@@ -2168,7 +2170,8 @@ class JSONLWatcher:
             self._pending_discarded_progress.pop(filepath, None)
             self._advance_confirmed_offsets({filepath: (read_end, inode, generation)})
 
-    def _advance_confirmed_offsets(self, confirmations: dict[str, tuple[int, int, int]]) -> None:
+    def _advance_confirmed_offsets(self, confirmations: dict[str, tuple[int, int, int]]) -> bool:
+        advanced = False
         for filepath, (offset, source_inode, source_generation) in confirmations.items():
             current_offset, _current_inode = self.registry.get(filepath)
             fingerprint = self._confirmed_fingerprint(filepath, offset, source_inode)
@@ -2189,7 +2192,10 @@ class JSONLWatcher:
                     fingerprint=fingerprint,
                     archive=archive,
                 )
+                if offset > current_offset and self.registry.get(filepath) == (offset, source_inode):
+                    advanced = True
                 self._advance_quarantined_offsets(filepath, source_inode, source_generation)
+        return advanced
 
     def _prune_persisted_growth_backfill(self) -> None:
         """Drop a plain file's backfill marker once offsets.json holds an offset past its frontier.
@@ -2245,7 +2251,8 @@ class JSONLWatcher:
             ]
             if eligible_offsets:
                 current_confirmations[filepath] = (max(eligible_offsets), current_inode, current_generation)
-        self._advance_confirmed_offsets(current_confirmations)
+        if self._advance_confirmed_offsets(current_confirmations):
+            self._last_confirmed_batch_at = datetime.now(timezone.utc)
 
     def _advance_quarantined_offsets(self, filepath: str, source_inode: int, source_generation: int) -> None:
         """Advance over consecutive durably quarantined records after prior bytes confirm."""
@@ -3159,11 +3166,15 @@ class JSONLWatcher:
             }
         else:
             payload = json.loads(self._completed_health)
+        assert self._unfinished_since is not None
         payload.update(
             updated_at=datetime.now(timezone.utc).isoformat(),
             poll_count=self.poll_count,
             poll_in_progress=True,
+            unfinished_since=self._unfinished_since.isoformat(),
         )
+        if self._last_confirmed_batch_at is not None:
+            payload["last_confirmed_batch_at"] = self._last_confirmed_batch_at.isoformat()
         self._write_health_file(json.dumps(payload, sort_keys=True))
 
     def _write_health_snapshot(self, files: list[str]):
@@ -3509,10 +3520,15 @@ class JSONLWatcher:
     def poll_once(self) -> int:
         """Run one poll cycle. Returns number of new lines found."""
         with self._poll_lock:
+            if self._unfinished_since is None:
+                self._unfinished_since = datetime.now(timezone.utc)
             self._next_poll_activity_at = time.monotonic() + _POLL_ACTIVITY_INTERVAL_S
             self._poll_activity_written = False
             try:
-                return self._poll_once()
+                result = self._poll_once()
+                self._unfinished_since = None
+                self._last_confirmed_batch_at = None
+                return result
             finally:
                 self._next_poll_activity_at = None
 

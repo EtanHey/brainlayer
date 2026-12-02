@@ -21,8 +21,9 @@ from typing import Any
 class PublishedQueueSyncError(OSError):
     """An intent is visible, but its directory barrier did not confirm durability."""
 
-    def __init__(self, published_path: Path, error: Exception):
+    def __init__(self, published_path: Path, error: Exception, identity: tuple[int, int] | None = None):
         self.published_path = published_path
+        self.identity = identity
         super().__init__(f"{error}; queue intent published at {published_path}; durability unconfirmed, do not retry")
 
 
@@ -138,6 +139,7 @@ def enqueue_jsonl_batch(events: list[dict[str, Any]], *, source: str, queue_dir:
     tmp_path = final_path.with_suffix(".tmp")
     _write_synced_queue_file(tmp_path, "\n".join(lines) + "\n")
     try:
+        identity = _queue_file_identity(tmp_path) if source == "watcher" else None
         tmp_path.replace(final_path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
@@ -147,7 +149,7 @@ def enqueue_jsonl_batch(events: list[dict[str, Any]], *, source: str, queue_dir:
     except Exception as error:
         # Preserve the visible intent. Callers must neither acknowledge durable
         # publication nor create a second fallback copy after this boundary.
-        raise PublishedQueueSyncError(final_path, error) from error
+        raise PublishedQueueSyncError(final_path, error, identity) from error
     return final_path
 
 
@@ -290,6 +292,30 @@ def enqueue_watcher_chunks(chunks: list[dict[str, Any]], *, queue_dir: Path | No
         raise WatcherQueuePublishError(
             f"{error.__cause__}; durability of {error.published_path.name} is unconfirmed"
         ) from error
+    except OSError as error:
+        raise WatcherQueuePublishError(str(error)) from error
+
+
+def _queue_file_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_dev, stat.st_ino
+
+
+def confirm_watcher_publication(receipt: PublishedQueueSyncError) -> bool:
+    """Retry the directory barrier for an unchanged visible intent.
+
+    The drain may consume or rewrite a file before or during this check. Re-publish
+    from the transcript if the original name no longer refers to the original file.
+    """
+    path = receipt.published_path
+    try:
+        if receipt.identity is None or _queue_file_identity(path) != receipt.identity:
+            return False
+        _sync_directory(path.parent)
+        return _queue_file_identity(path) == receipt.identity
     except OSError as error:
         raise WatcherQueuePublishError(str(error)) from error
 

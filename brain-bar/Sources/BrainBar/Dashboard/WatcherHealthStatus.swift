@@ -1,8 +1,7 @@
 import Foundation
 
 /// What the Python watcher last wrote to `watcher-health.json` beside the resolved DB.
-/// `poll_count` and `updated_at` advance on every poll (~60-95 s apart); see AGENTS.md
-/// "Real-time JSONL Watcher".
+/// Activity can refresh the heartbeat before a poll has completed.
 struct WatcherHealthFile: Sendable, Equatable {
     var updatedAt: Date
     var pollCount: Int
@@ -20,6 +19,7 @@ struct WatcherHealthFile: Sendable, Equatable {
     /// BrainLayer #1827 (release 1.6.6): `catch_up`, the watcher's measured catch-up. nil when the producer is older and
     /// writes none.
     var catchUp: WatcherCatchUp? = nil
+    var incompleteSince: Date? = nil
 }
 
 /// `catch_up` in watcher-health.json (BrainLayer #1827): `state` is none, behind, catching_up (a lag at a new low over
@@ -145,6 +145,14 @@ enum WatcherHealthStatus: Sendable, Equatable {
                 what: "Watcher heartbeat stopped updating",
                 since: health.updatedAt,
                 action: "Check \(logHint), then restart the Watcher job"
+            )], heartbeatAt: health.updatedAt)
+        }
+        if let since = health.incompleteSince,
+           sleepHistory.elapsed(since: since, now: now) > staleHeartbeatSeconds {
+            return .degraded(issues: [WatcherHealthIssue(
+                what: "Watcher is active but its poll has not completed",
+                since: since,
+                action: "Check \(logHint) for repeated poll errors"
             )], heartbeatAt: health.updatedAt)
         }
         var issues: [WatcherHealthIssue] = []
@@ -418,6 +426,22 @@ enum WatcherHealthReader {
         )
         if let block = payload["catch_up"] {
             file.catchUp = catchUp(block)
+        }
+        if let value = payload["poll_in_progress"] {
+            guard let inProgress = strictBool(value) else {
+                return .unreadable(path: path, reason: "poll_in_progress must be a boolean")
+            }
+            if inProgress {
+                guard let since = date(payload["last_completed_at"]) ?? date(payload["unfinished_since"]),
+                      since <= updatedAt else {
+                    return .unreadable(path: path, reason: "unfinished poll has no valid clock")
+                }
+                let progress = date(payload["last_confirmed_batch_at"]) ?? since
+                guard progress <= updatedAt else {
+                    return .unreadable(path: path, reason: "confirmed batch time exceeds heartbeat")
+                }
+                file.incompleteSince = max(since, progress)
+            }
         }
         return .readable(file)
     }

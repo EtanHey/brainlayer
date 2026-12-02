@@ -7,15 +7,15 @@ import stat
 import threading
 import time
 from contextlib import closing
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from brainlayer import queue_io
 from brainlayer.drain import burn_drain_once, drain_once
-from brainlayer.health_facts import watcher_health_fact
-from brainlayer.health_verdict import UNOBSERVED
+from brainlayer.health_facts import watcher_health_fact, watcher_health_observation
+from brainlayer.health_verdict import GREEN, UNOBSERVED, Facts, Thresholds, evaluate
 from brainlayer.vector_store import VectorStore
 from brainlayer.watcher import JSONLWatcher
 from brainlayer.watcher_bridge import create_flush_callback
@@ -108,6 +108,73 @@ def test_first_poll_reports_activity_while_flush_is_blocked(paths, tmp_path, mon
     assert json.loads((tmp_path / "offsets.json").read_text())[str(source)]["offset"] == source.stat().st_size
 
 
+@pytest.mark.parametrize("prior_completion", [False, True], ids=["first-ever", "after-completion"])
+def test_fresh_activity_cannot_hide_repeated_failed_polls(paths, tmp_path, monkeypatch, prior_completion):
+    import brainlayer.watcher as watcher_module
+    from brainlayer.health_check import HealthCheckResult
+    from brainlayer.health_facts import collect_facts
+    from brainlayer.health_verdict import RED
+    from tests.test_health_facts import _config
+
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    watcher = make_watcher(paths, tmp_path)
+    config = _config(evidence, watcher_health_path=watcher.health_path)
+    now = datetime(2026, 11, 2, 6, tzinfo=UTC)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(watcher_module, "datetime", Clock)
+    if prior_completion:
+        watcher.poll_once()
+    discover = watcher._discover_jsonl_files
+    seconds = 0
+    monotonic = time.monotonic
+
+    def slow_discovery():
+        nonlocal seconds
+        seconds += 31
+        return discover()
+
+    def fail_retry():
+        raise RuntimeError("incomplete fixture poll")
+
+    result = HealthCheckResult(checked_at=now.isoformat(), ok=True)
+    prior = collectors = None
+    thresholds = Thresholds(ingest_amber_s=45, ingest_red_s=90)
+    snapshots = []
+    with monkeypatch.context() as failures:
+        failures.setattr(time, "monotonic", lambda: monotonic() + seconds)
+        failures.setattr(watcher, "_discover_jsonl_files", slow_discovery)
+        failures.setattr(watcher, "_retry_discarded_progress", fail_retry)
+        for _ in range(5):
+            now += timedelta(seconds=31)
+            with pytest.raises(RuntimeError, match="incomplete fixture poll"):
+                watcher.poll_once()
+            assert watcher.poll_count == int(prior_completion)
+            snapshots.append(json.loads(watcher.health_path.read_text()))
+            facts, collectors = collect_facts(config, result, collectors, now)
+            verdict = evaluate(facts, prior, thresholds)
+            prior = verdict.state
+    assert verdict.check("ingest").state == RED
+    assert "poll has not completed" in verdict.check("ingest").note
+    assert all(snapshot["poll_in_progress"] for snapshot in snapshots)
+    assert len({snapshot["updated_at"] for snapshot in snapshots}) == 5
+    assert len({snapshot["unfinished_since"] for snapshot in snapshots}) == 1
+
+    for expected in (RED, GREEN):
+        now += timedelta(seconds=31)
+        watcher.poll_once()
+        facts, collectors = collect_facts(config, result, collectors, now)
+        assert facts.watcher_incomplete_since is None
+        verdict = evaluate(facts, prior, thresholds)
+        prior = verdict.state
+        assert verdict.check("ingest").state == expected
+
+
 def test_one_flush_syncs_one_queue_file_and_publication_directory(paths, tmp_path, monkeypatch):
     _root, source, queue, db = paths
     VectorStore(db).close()
@@ -152,29 +219,60 @@ def test_one_flush_syncs_one_queue_file_and_publication_directory(paths, tmp_pat
 
 
 def test_long_poll_activity_keeps_the_last_completed_measurements(paths, tmp_path, monkeypatch):
+    import brainlayer.watcher as watcher_module
+
+    now = datetime(2026, 11, 2, 6, tzinfo=UTC)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(watcher_module, "datetime", Clock)
     watcher = make_watcher(paths, tmp_path)
     watcher.poll_once()
     previous = json.loads(watcher.health_path.read_text())
     _root, source, queue, _db = paths
-    for name in ("other", "another"):
+    for name in ("second", "third", "fourth", "fifth", "sixth"):
         source.with_stem(name).write_bytes(source.read_bytes())
 
     sync = queue_io._sync_directory
     clock = time.monotonic
     elapsed = 0.0
     during = []
+    thresholds = Thresholds()
+    between_batches_s = thresholds.ingest_red_s / 4 + 1
 
     def between_flushes(directory):
-        nonlocal elapsed
+        nonlocal elapsed, now
         sync(directory)
         if directory == queue:
             during.append(json.loads(watcher.health_path.read_text()))
-            elapsed += 31.0
+            heartbeat, codes, count, completion, unfinished = watcher_health_observation(watcher.health_path)
+            facts = Facts(
+                now=now,
+                watcher_updated_at=heartbeat,
+                watcher_stall_codes=codes,
+                watcher_poll_count=count,
+                watcher_completed_at=completion,
+                watcher_incomplete_since=unfinished,
+            )
+            state = evaluate(facts, thresholds=thresholds).check("ingest").state
+            assert state == GREEN
+            elapsed += between_batches_s
+            now += timedelta(seconds=between_batches_s)
 
     monkeypatch.setattr(time, "monotonic", lambda: clock() + elapsed)
     monkeypatch.setattr(queue_io, "_sync_directory", between_flushes)
+    now += timedelta(seconds=1)
     watcher.poll_once()
-    first, second = during
+    assert len(during) == 5
+    first, last = during[0], during[-1]
+    assert len({snapshot["last_confirmed_batch_at"] for snapshot in during[1:]}) == 4
+    assert last["last_confirmed_batch_at"] > first["updated_at"]
+    assert (
+        datetime.fromisoformat(last["updated_at"]) - datetime.fromisoformat(first["updated_at"])
+    ).total_seconds() > thresholds.ingest_red_s
     assert all(
         snapshot["poll_in_progress"]
         and snapshot["poll_count"] == previous["poll_count"]
@@ -182,13 +280,14 @@ def test_long_poll_activity_keeps_the_last_completed_measurements(paths, tmp_pat
         and snapshot["catch_up"] == previous["catch_up"]
         for snapshot in during
     )
-    assert previous["updated_at"] < first["updated_at"] < second["updated_at"]
+    assert previous["updated_at"] < first["updated_at"] < last["updated_at"]
     completed = json.loads(watcher.health_path.read_text())
-    assert completed["updated_at"] > second["updated_at"]
+    assert completed["updated_at"] > last["updated_at"]
     assert completed["poll_count"] == previous["poll_count"] + 1
 
 
-def test_drain_preserves_failed_event_and_commits_the_other_batch_events(paths, tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["ordinary", "burn"])
+def test_drain_preserves_failed_event_and_commits_the_other_batch_events(paths, tmp_path, monkeypatch, mode):
     _root, _source, queue, db = paths
     with VectorStore(db) as store:
         store.conn.execute(
@@ -201,10 +300,15 @@ def test_drain_preserves_failed_event_and_commits_the_other_batch_events(paths, 
     make_watcher(paths, tmp_path).poll_once()
     (queued,) = queue.glob("watcher-*.jsonl")
 
-    monkeypatch.setenv("BRAINLAYER_DRAIN_MAX_EVENTS_PER_TRANSACTION", "1")
-    assert drain_once(db_path=db, queue_dir=queue) == 1
-    assert drain_once(db_path=db, queue_dir=queue) == 0
-    assert drain_once(db_path=db, queue_dir=queue) == 1
+    if mode == "burn":
+        result = burn_drain_once(db_path=db, queue_dir=queue)
+        assert result.applied_events == 2
+        assert result.failed_files == 1
+    else:
+        monkeypatch.setenv("BRAINLAYER_DRAIN_MAX_EVENTS_PER_TRANSACTION", "1")
+        assert drain_once(db_path=db, queue_dir=queue) == 1
+        assert drain_once(db_path=db, queue_dir=queue) == 0
+        assert drain_once(db_path=db, queue_dir=queue) == 1
     assert json.loads(queued.read_text())["content"] == MESSAGES[1]
     with closing(sqlite3.connect(db)) as conn:
         assert conn.execute("SELECT content FROM chunks ORDER BY source_end_offset").fetchall() == [
@@ -212,7 +316,10 @@ def test_drain_preserves_failed_event_and_commits_the_other_batch_events(paths, 
             (MESSAGES[2],),
         ]
         conn.execute("DROP TRIGGER reject_fixture_message")
-    assert drain_once(db_path=db, queue_dir=queue) == 1
+    if mode == "burn":
+        assert burn_drain_once(db_path=db, queue_dir=queue).applied_events == 1
+    else:
+        assert drain_once(db_path=db, queue_dir=queue) == 1
     assert not queued.exists()
 
 
@@ -249,11 +356,42 @@ def test_queue_sync_failure_retains_the_whole_batch_for_one_later_retry(paths, t
 
     assert attempts == [boundary] * 3
     assert not list(queue.glob("*.tmp"))
-    assert len(list(queue.glob("*.jsonl"))) == (3 if boundary == "after_rename" else 0)
+    assert len(list(queue.glob("*.jsonl"))) == (1 if boundary == "after_rename" else 0)
     watcher.poll_once()
     assert watcher.registry.get(str(source))[0] == source.stat().st_size
     assert watcher.indexer.total_outputs == len(MESSAGES)
     assert watcher.indexer.retained_failed_input_count() == 0
+
+
+def test_retry_after_drain_consumed_uncertain_publication(paths, tmp_path, monkeypatch):
+    _root, source, queue, db = paths
+    VectorStore(db).close()
+    watcher = make_watcher(paths, tmp_path)
+    sync_directory = queue_io._sync_directory
+
+    def fail_publication(directory):
+        if directory == queue:
+            raise OSError("fixture publication unconfirmed")
+        sync_directory(directory)
+
+    with monkeypatch.context() as failure:
+        failure.setattr(queue_io, "_sync_directory", fail_publication)
+        watcher.poll_once()
+    assert watcher.registry.get(str(source))[0] == 0
+    (uncertain,) = queue.glob("watcher-*.jsonl")
+    first_ids = [json.loads(line)["chunk_id"] for line in uncertain.read_text().splitlines()]
+    assert drain_once(db_path=db, queue_dir=queue) == len(MESSAGES)
+    assert not uncertain.exists()
+
+    watcher.poll_once()
+    (republication,) = queue.glob("watcher-*.jsonl")
+    assert [json.loads(line)["chunk_id"] for line in republication.read_text().splitlines()] == first_ids
+    assert watcher.registry.get(str(source))[0] == source.stat().st_size
+    assert drain_once(db_path=db, queue_dir=queue) == len(MESSAGES)
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT count(*) FROM chunks WHERE source = 'realtime_watcher'").fetchone() == (
+            len(MESSAGES),
+        )
 
 
 @pytest.mark.parametrize("mode", ["ordinary", "burn"])

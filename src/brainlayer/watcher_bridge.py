@@ -52,7 +52,13 @@ from .pipeline.chunk import chunk_content
 from .pipeline.classify import classify_content, classify_thinking
 from .pipeline.correction_detection import build_correction_tags
 from .pipeline.secret_scrub import scrub_secrets
-from .queue_io import enqueue_watcher_chunk, enqueue_watcher_chunks
+from .queue_io import (
+    PublishedQueueSyncError,
+    WatcherQueuePublishError,
+    confirm_watcher_publication,
+    enqueue_watcher_chunk,
+    enqueue_watcher_chunks,
+)
 from .queued_messages import queued_user_text
 from .t3_provenance import (
     T3_LINKAGE_HOLD_KEY,
@@ -461,12 +467,44 @@ def create_flush_callback(
 
         _record_watcher_liveness(store.conn, chunk_id, ingested_at)
 
+    pending_publication: tuple[tuple[dict, ...], PublishedQueueSyncError, FlushWatermarks, set[str]] | None = None
+
+    def record_flush(watermarks: FlushWatermarks, source_files: set[str], latency_ms: float) -> None:
+        if watermarks.inserted > 0:
+            logger.info(
+                "Flushed %d chunks (%d skipped) in %.1fms",
+                watermarks.inserted,
+                watermarks.skipped,
+                latency_ms,
+            )
+        try:
+            from .telemetry import emit_watcher_flush
+
+            emit_watcher_flush(
+                chunks_indexed=watermarks.inserted,
+                chunks_skipped=watermarks.skipped,
+                latency_ms=latency_ms,
+                source_files=list(source_files),
+            )
+        except Exception:
+            pass
+
     def flush_to_db(entries: list[dict[str, Any]]) -> FlushWatermarks:
         """Process raw JSONL entries through pipeline and insert into DB."""
         import time as _time
 
+        nonlocal pending_publication
         flush_start = _time.monotonic()
         metrics = IngestMetrics("watcher", "realtime", entries)
+        if pending_publication is not None:
+            inputs, receipt, watermarks, source_files = pending_publication
+            same_inputs = len(inputs) == len(entries) and all(a is b for a, b in zip(inputs, entries))
+            if same_inputs and metrics.run("publish", confirm_watcher_publication, receipt):
+                pending_publication = None
+                record_flush(watermarks, source_files, (_time.monotonic() - flush_start) * 1000)
+                metrics.finish("queued")
+                return watermarks
+            pending_publication = None
         t3_selection = os.environ.get("BRAINLAYER_T3_STATE_DB")
         t3_state_db = Path(t3_selection).expanduser() if t3_selection else None
         t3_linkage_resolved = True
@@ -934,43 +972,24 @@ def create_flush_callback(
             if entry_confirmed:
                 confirm_entry(entry, source_file)
 
+        watermarks = FlushWatermarks(
+            confirmed_offsets, inserted=inserted, skipped=skipped, deferred_entries=deferred_entries
+        )
         if preview_chunks is not None:
-            return FlushWatermarks(
-                confirmed_offsets, inserted=inserted, skipped=skipped, deferred_entries=deferred_entries
-            )
+            return watermarks
         if queued_chunks:
             # Watermarks and publication telemetry can leave this callback only
             # after both the file and its final directory entry are durable.
-            metrics.run("publish", enqueue_watcher_chunks, queued_chunks)
-        latency_ms = (_time.monotonic() - flush_start) * 1000
+            try:
+                metrics.run("publish", enqueue_watcher_chunks, queued_chunks)
+            except WatcherQueuePublishError as error:
+                if isinstance(error.__cause__, PublishedQueueSyncError):
+                    pending_publication = tuple(entries), error.__cause__, watermarks, source_files_seen
+                raise
 
-        if inserted > 0:
-            logger.info(
-                "Flushed %d chunks (%d skipped) in %.1fms",
-                inserted,
-                skipped,
-                latency_ms,
-            )
-
-        try:
-            from .telemetry import emit_watcher_flush
-
-            emit_watcher_flush(
-                chunks_indexed=inserted,
-                chunks_skipped=skipped,
-                latency_ms=latency_ms,
-                source_files=list(source_files_seen),
-            )
-        except Exception:
-            pass
-
+        record_flush(watermarks, source_files_seen, (_time.monotonic() - flush_start) * 1000)
         metrics.finish("queued" if arbitrated else "completed")
-        return FlushWatermarks(
-            confirmed_offsets,
-            inserted=inserted,
-            skipped=skipped,
-            deferred_entries=deferred_entries,
-        )
+        return watermarks
 
     flush_to_db.close = store.close if store is not None else lambda: None
     return flush_to_db

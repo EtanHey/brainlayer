@@ -67,6 +67,22 @@ def case(
 
 CASES = [
     case(
+        "real-unfinished-poll",
+        "guarantee",
+        "A fresh activity-only sample goes red when the unfinished poll crosses the completion age limit",
+        faults=("none", "activity"),
+        inv=("IncompletePollReachesRed",),
+    ),
+    case(
+        "mut-unfinished-poll",
+        "mutation",
+        "Keep fresh activity green indefinitely by ignoring the completion age",
+        mut="activity_masks_completion",
+        faults=("none", "activity"),
+        inv=("IncompletePollReachesRed",),
+        expect="IncompletePollReachesRed",
+    ),
+    case(
         "finding-real-growth",
         "guarantee",
         "High-volume unknown format leaves green after 30 minutes",

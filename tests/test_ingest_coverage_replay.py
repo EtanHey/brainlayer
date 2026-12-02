@@ -84,13 +84,37 @@ def test_the_replay_catches_activity_inflating_the_completed_stall_count(tmp_pat
     read = health_facts.watcher_health_observation
 
     def conflate_activity_and_completion(path):
-        updated, codes, polls, _completed = read(path)
-        return updated, codes, polls, updated
+        updated, codes, polls, _completed, incomplete = read(path)
+        return updated, codes, polls, updated, incomplete
 
     monkeypatch.setattr(health_facts, "watcher_health_observation", conflate_activity_and_completion)
     trace = replay.load_trace("activity-then-stuck")
     bad = replay.mismatches(trace, replay.run_real("claude", trace, tmp_path / "work"))
     assert any("awake/activity" in tick for tick in bad)
+
+
+def test_the_replay_catches_ignoring_unfinished_poll_age(tmp_path, monkeypatch):
+    import brainlayer.health_verdict as verdict
+
+    monkeypatch.setattr(verdict, "_unfinished_watcher_overdue", lambda *_: False)
+    trace = replay.load_trace("activity-unfinished")
+    bad = replay.mismatches(trace, replay.run_real("claude", trace, tmp_path / "work"))
+    assert any("awake/activity" in tick for tick in bad)
+
+
+def test_the_replay_catches_discarding_durable_progress(tmp_path, monkeypatch):
+    from brainlayer.watcher import JSONLWatcher
+
+    confirm = JSONLWatcher._advance_confirmed_batch
+
+    def forget_progress(watcher, *args):
+        confirm(watcher, *args)
+        watcher._last_confirmed_batch_at = None
+
+    monkeypatch.setattr(JSONLWatcher, "_advance_confirmed_batch", forget_progress)
+    trace = replay.load_trace("activity-progress-then-stalls")
+    bad = replay.mismatches(trace, replay.run_real("claude", trace, tmp_path / "work"))
+    assert any("awake/activity_progress" in tick for tick in bad)
 
 
 def test_the_replay_catches_a_watcher_that_stops_detecting_rewrites(tmp_path, monkeypatch):

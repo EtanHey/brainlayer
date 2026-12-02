@@ -239,7 +239,7 @@
    "obs": "fresh",
    "pA": 0,
    "stall": 9,
-   "v": "amber"
+   "v": "red"
   },
   {
    "backlog": true,
@@ -247,7 +247,7 @@
    "obs": "old",
    "pA": 1,
    "stall": 10,
-   "v": "amber"
+   "v": "red"
   },
   {
    "backlog": true,
@@ -255,7 +255,7 @@
    "obs": "old",
    "pA": 2,
    "stall": 11,
-   "v": "amber"
+   "v": "red"
   },
   {
    "backlog": true,
@@ -263,7 +263,7 @@
    "obs": "old",
    "pA": 3,
    "stall": 12,
-   "v": "amber"
+   "v": "red"
   },
   {
    "backlog": true,
@@ -271,7 +271,7 @@
    "obs": "old",
    "pA": 4,
    "stall": 13,
-   "v": "amber"
+   "v": "red"
   },
   {
    "backlog": true,
@@ -279,7 +279,7 @@
    "obs": "old",
    "pA": 5,
    "stall": 14,
-   "v": "amber"
+   "v": "red"
   },
   {
    "backlog": true,
@@ -287,7 +287,7 @@
    "obs": "old",
    "pA": 6,
    "stall": 15,
-   "v": "amber"
+   "v": "red"
   },
   {
    "backlog": true,

@@ -1718,6 +1718,7 @@ def burn_drain_once(
                 metrics.run("begin", conn.execute, "BEGIN IMMEDIATE")
                 prefetched_state = metrics.run("apply", _prefetch_enrichment_state, conn, all_events)
                 fallback_markers_by_path: dict[Path, list[FallbackReplayMarker]] = {}
+                rejected_by_path: dict[Path, list[dict[str, Any]]] = {}
                 attempt_applied_events = 0
                 attempt_skipped_verified_stale = 0
                 for path, events in batch:
@@ -1735,7 +1736,15 @@ def burn_drain_once(
                             )
                             attempt_skipped_verified_stale += 1
                             continue
-                        applied = metrics.run("apply", _apply_event, conn, event)
+                        apply = (
+                            _apply_watcher_batch_event
+                            if _event_payload(event).get("kind") == "watcher_chunk"
+                            else _apply_event
+                        )
+                        applied = metrics.run("apply", apply, conn, event)
+                        if applied is None:
+                            rejected_by_path.setdefault(path, []).append(event)
+                            continue
                         attempt_applied_events += 1
                         if applied.chunk_id:
                             committed_events.append(event)
@@ -1787,15 +1796,20 @@ def burn_drain_once(
                     conn.close()
 
         fallback_markers_to_apply: list[FallbackReplayMarker] = []
-        for path, _events in batch:
-            paused_events = paused_events_by_path.get(path)
-            if paused_events:
+        for path, events in batch:
+            rejected = rejected_by_path.get(path, [])
+            if rejected:
+                result.failed_files += 1
+                if len(rejected) == len(events):
+                    continue  # nothing from this file committed; keep its original bytes
+            held_events = paused_events_by_path.get(path, []) + rejected
+            if held_events:
                 try:
-                    _preserve_remaining_events(path, paused_events)
+                    _preserve_remaining_events(path, held_events)
                 except OSError as exc:
                     _log(
                         log_path,
-                        f"burn drain committed but could not preserve held historical metadata updates in {path}: {exc}",
+                        f"burn drain committed but could not preserve held events in {path}: {exc}",
                     )
                 continue
             try:

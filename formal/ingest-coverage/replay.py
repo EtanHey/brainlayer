@@ -81,6 +81,14 @@ def _fault(f, ticks=9, after="none"):
 
 
 SCENARIOS: dict[str, dict[str, Any]] = {
+    "activity-progress-then-stalls": {
+        "clock": "confirmed",
+        "events": [_awake()] * 2 + [_awake("activity_progress")] * 9 + [_awake("activity")] * 9 + [_awake()] * 4,
+    },
+    "activity-unfinished": {
+        "clock": "confirmed",
+        "events": [_awake()] * 2 + [_awake("activity")] * 9 + [_awake()] * 4,
+    },
     "activity-then-stuck": {
         "clock": "confirmed",
         "events": [_awake()] * 2
@@ -161,12 +169,14 @@ def model_trace(name: str, out: Path) -> dict[str, Any]:
         + ",\n  ".join(_tla_value(e) for e in events)
         + "\n>>\n====\n"
     )
+    activity = tuple(label for label in ("activity", "activity_progress") if any(e["f"] == label for e in events))
+    faults = ("none", *SHAPES, *activity)
     consts = {
         **MODEL,
         "Rule": '"real"',
         "Mut": '"none"',
         "Clock": f'"{scenario["clock"]}"',
-        "Faults": check.tla_set(("none", *SHAPES, "activity")),
+        "Faults": check.tla_set(faults),
     }
     cfg = work / f"{module}.cfg"
     cfg.write_text(
@@ -344,13 +354,13 @@ def _db_has(db: Path, marker: str) -> bool:
         conn.close()
 
 
-def _publish_unfinished_poll(watcher) -> None:
-    """Drive real discovery and let a checkpoint publish before interrupting the poll."""
+def _publish_unfinished_poll(watcher, *, progress: bool) -> None:
+    """Interrupt after discovery or after a real batch has advanced its offset."""
 
     class InterruptedPoll(Exception):
         pass
 
-    def interrupt_after_discovery(_files):
+    def interrupt_at_checkpoint(*_):
         SimTime.awake += 31
         try:
             watcher._publish_poll_activity()
@@ -358,7 +368,8 @@ def _publish_unfinished_poll(watcher) -> None:
             SimTime.awake -= 31
         raise InterruptedPoll
 
-    with patch.object(watcher, "_maybe_prune_offsets", interrupt_after_discovery):
+    checkpoint = "_retry_discarded_progress" if progress else "_maybe_prune_offsets"
+    with patch.object(watcher, checkpoint, interrupt_at_checkpoint):
         try:
             watcher.poll_once()
         except InterruptedPoll:
@@ -432,13 +443,16 @@ def run_real(provider: str, trace: dict[str, Any], work: Path) -> list[dict[str,
         wall, awake = start, 0.0
 
         def facts_now(seen):
-            updated, codes, polls, completed = seen if seen is not UNOBSERVED else (UNOBSERVED, UNOBSERVED, None, None)
+            updated, codes, polls, completed, incomplete = (
+                seen if seen is not UNOBSERVED else (UNOBSERVED, UNOBSERVED, None, None, None)
+            )
             return Facts(
                 now=wall,
                 watcher_updated_at=updated,
                 watcher_stall_codes=codes,
                 watcher_poll_count=polls,
                 watcher_completed_at=completed,
+                watcher_incomplete_since=incomplete,
                 awake_clock_s=awake if confirmed else None,
                 boot_session="replay-boot" if confirmed else None,
             )
@@ -513,12 +527,13 @@ def run_real(provider: str, trace: dict[str, Any], work: Path) -> list[dict[str,
                     handle.write((json.dumps(record) + "\n") * (40 if f == "growth" else 1))
                 lines.append(record)
                 pending[marker] = f if f in ("coverage", "drift", "growth") else "none"
-            polls = f not in ("dead", "stuck", "activity")
+            activity = f in ("activity", "activity_progress")
+            polls = f not in ("dead", "stuck") and not activity
             monitor_first = asleep and event["o"] == "monitorFirst"
             if polls and not monitor_first:
                 watcher.poll_once()
-            if f == "activity":
-                _publish_unfinished_poll(watcher)
+            if activity and not monitor_first:
+                _publish_unfinished_poll(watcher, progress=f == "activity_progress")
             if f == "partial" and health.exists():  # a payload with only its heartbeat fields
                 payload = json.loads(health.read_text())
                 health.write_text(json.dumps({k: payload[k] for k in ("updated_at", "poll_count")}))
@@ -528,6 +543,8 @@ def run_real(provider: str, trace: dict[str, Any], work: Path) -> list[dict[str,
                 seen = read()
             if polls and monitor_first:
                 watcher.poll_once()
+            if activity and monitor_first:
+                _publish_unfinished_poll(watcher, progress=f == "activity_progress")
             asleep = False
             verdict = evaluate(facts_now(seen), prior, Thresholds())
             prior, current = verdict.state, verdict.check("ingest").state

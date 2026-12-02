@@ -120,6 +120,7 @@ class Facts:
     watcher_stall_codes: Any = ()
     watcher_poll_count: int | None = None  # with the completion timestamp, identifies the stall check
     watcher_completed_at: Any = UNOBSERVED
+    watcher_incomplete_since: datetime | None = None
     ingest_paused: bool = False
     unindexed_agents: Any = UNOBSERVED  # ("<agent>: <root>", ...) found by the known-agent census this check
     census_incomplete: tuple[str, ...] = ()  # agents the census could not measure this check
@@ -457,6 +458,15 @@ def _ingest_stall(facts: Facts, before: Mapping[str, Any], watcher: datetime | N
     return _Stall(read, None, "", keep)
 
 
+def _unfinished_watcher_overdue(facts: Facts, before: Mapping[str, Any], t: Thresholds) -> bool:
+    start = facts.watcher_incomplete_since
+    if start is None:
+        return False
+    # Reuse suspension accounting. A fresh activity write cannot renew this clock or its grace.
+    prior = {"suspensions": before.get("suspensions", ())}
+    return _graced_age(start, prior, facts.now, None, t.ingest_red_s, t.ingest_red_s, "", True, 0).state == RED
+
+
 def _raw_checks(
     facts: Facts,
     prior: Mapping[str, Mapping[str, Any]],
@@ -540,6 +550,9 @@ def _raw_checks(
             # Measured progress only when the catch-up amber IS the state (a stale heartbeat's
             # own red or amber is not progress).
             r.progress = stall.progress and r.state == AMBER and stall.state == AMBER
+        if _unfinished_watcher_overdue(facts, p("ingest"), t):
+            r.state, r.amber_s, r.progress = RED, None, False
+            r.note = "watcher poll has not completed within the ingest limit"
         if facts.ingest_paused and r.state == RED:
             r.state, r.note = AMBER, r.note + " (watcher paused by maintenance)"
     r.keep.update(stall.keep)

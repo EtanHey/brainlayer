@@ -1115,14 +1115,18 @@ class TestThinkingPolicy:
             (_LONG_TEXT, "cli-agent"),
         }
 
-    def test_queued_thinking_chunk_carries_the_hidden_class(self, tmp_path):
+    def test_queued_thinking_chunk_carries_the_hidden_class(self, tmp_path, monkeypatch):
         preview: list[dict] = []
+        queue = tmp_path / "queue"
+        monkeypatch.setenv("BRAINLAYER_QUEUE_DIR", str(queue))
         entry = _thinking_entry({"type": "thinking", "thinking": _THINKING})
         entry["_source_file"] = self._session(tmp_path)
 
         create_flush_callback(tmp_path / "unused.db", arbitrated=True, preview_chunks=preview)([entry])
 
         assert [(row["content"], row["source_class"]) for row in preview] == [(_THINKING, "agent-thinking")]
+        assert not (tmp_path / "unused.db").exists()
+        assert not queue.exists()
 
     def test_short_thinking_meets_the_same_length_gates_as_text(self, tmp_path, monkeypatch):
         short = "Check the offset first."  # 23 chars: passes the 20-char entry gate, fails the 50-char text gate.
