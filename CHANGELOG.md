@@ -42,10 +42,12 @@
 
 ## [1.6.20] - 2026-12-02
 
-### The backup holds the heavy slot only for its snapshot, BrainLayer's jobs show by name in Login Items, and a niced test run no longer fails a tag push
+### Upgrades accept the 14:00 backup schedule, the backup holds the heavy slot only for its snapshot, and BrainBar's agents column centres a running harness's logo and count
 
+- Upgrades reconcile the maintenance job's new 14:00 schedule instead of refusing with "explicit replan required"; an existing install keeps its current launcher type (#1937)
 - Release the backup heavy slot before the Drive upload; the lock now names its owner, and the snapshot window follows the configured calendar start, so the 14:00 run takes its snapshot (#1934)
-- Name installer-owned BrainLayer jobs, so Login Items lists them by name (#1931)
+- BrainBar: in the agents column, a running harness's logo and count are centred together; idle logos unchanged (#1938)
+- Name installer-owned BrainLayer jobs on new installs, so Login Items lists them by name; existing installs keep their launcher until a later adoption release (#1931)
 - Verify BrainBar ZIPs for tags that predate the verifier (#1933)
 - Skip the real-child resource-policy tests when the suite runs niced, and run them on the macOS CI job (#1935)
 - Docs: UI work names both design skills in the PR body (#1926)
