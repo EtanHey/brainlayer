@@ -1,0 +1,226 @@
+import AppKit
+import SwiftUI
+import XCTest
+@testable import BrainBar
+
+/// w424: GlassTabPager is the one tab control for BrainBar and VoiceBar. Outside a toolbar (VoiceBar's notch drawers)
+/// the default still draws the system's segmented look, with dividers and the system's selected segment; `.automatic`
+/// hosts the bar's own glass capsule, glass at rest with no dividers. Icons sit before the title, the pair centred in its
+/// segment. Ink tests on the window's own offscreen drawing: no window is ordered in and nothing takes the pointer.
+@MainActor
+final class GlassTabSharedCapsuleTests: XCTestCase {
+    typealias Sheet = GlassTabStateSheetTests
+
+    private static func luminance(_ rep: NSBitmapImageRep, _ x: Int, _ y: Int) -> CGFloat {
+        guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return 0 }
+        return (c.redComponent + c.greenComponent + c.blueComponent) / 3
+    }
+
+    /// The window's drawing of the bar's control rect (2×), the selection hidden or shown.
+    private static func draw(_ bar: Sheet.Bar, selection: Bool) throws -> (NSBitmapImageRep, CGRect) {
+        bar.frame.layoutSubtreeIfNeeded()
+        let tabs = bar.tabs
+        // The selection and the hover fill are glass and fill capsules, not dividers: hidden, so only what the control
+        // draws is measured.
+        let glass = tabs.glassIndicator?.isHidden ?? true, system = tabs.systemIndicator.isHidden
+        let hover = tabs.hoverIndicator.isHidden
+        if !selection {
+            tabs.glassIndicator?.isHidden = true
+            tabs.systemIndicator.isHidden = true
+            tabs.hoverIndicator.isHidden = true
+        }
+        defer {
+            tabs.glassIndicator?.isHidden = glass
+            tabs.systemIndicator.isHidden = system
+            tabs.hoverIndicator.isHidden = hover
+        }
+        let bezel = GlassTabSegmentsView.bezel(of: tabs.control)
+        let rect = tabs.control.convert(bezel, to: bar.frame).integral
+        let rep = try XCTUnwrap(bar.frame.bitmapImageRepForCachingDisplay(in: rect))
+        bar.frame.cacheDisplay(in: rect, to: rep)
+        return (rep, rect)
+    }
+
+    /// Divider columns: at each inner segment boundary, a column (±2 px) that stands out from the columns 4–6 px either
+    /// side across the middle half of the bar, on most rows. Measured with the selection hidden.
+    private static func dividers(_ bar: Sheet.Bar) throws -> [Int] {
+        let (rep, rect) = try draw(bar, selection: false)
+        let scale = CGFloat(rep.pixelsWide) / rect.width
+        let bezel = GlassTabSegmentsView.bezel(of: bar.tabs.control)
+        let rows = Array(Int(CGFloat(rep.pixelsHigh) * 0.3)..<Int(CGFloat(rep.pixelsHigh) * 0.7))
+        var found: [Int] = []
+        for segment in bar.tabs.geometry.segments.dropLast() {
+            let boundary = Int(((segment.maxX - bezel.minX) * scale).rounded())
+            let hits = (boundary - 2...boundary + 2).filter { x in
+                guard x - 6 >= 0, x + 6 < rep.pixelsWide else { return false }
+                let standing = rows.filter { y in
+                    let side = (luminance(rep, x - 5, y) + luminance(rep, x + 5, y)) / 2
+                    return abs(luminance(rep, x, y) - side) > 0.04
+                }
+                return standing.count * 2 > rows.count
+            }
+            if !hits.isEmpty { found.append(boundary) }
+        }
+        return found
+    }
+
+    /// Fail-first (red at main: `GlassTabCapsule` did not exist, and a bar outside a toolbar could only draw the
+    /// system's segmented look): outside a toolbar the default keeps the system's look (dividers, the system's selected
+    /// segment), and `.automatic` draws its own glass capsule with no dividers and the glass selection.
+    func testOutsideAToolbarTheOwnCapsuleIsGlassWithNoDividers() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("the system's glass exists on macOS 26 and later") }
+        for appearance in [NSAppearance.Name.darkAqua, .aqua] {
+            let today = try Sheet.hostedBar(appearance, tabs: Sheet.pages, capsule: .system)
+            defer { today.window.close(); withExtendedLifetime(today.keep) {} }
+            XCTAssertFalse(today.tabs.drawsGlass, "\(appearance.rawValue): off a toolbar the default is the system's look")
+            XCTAssertNil(today.tabs.hostedCapsule)
+            XCTAssertFalse(today.tabs.systemIndicator.isHidden, "the system's own selected segment")
+            let todayDividers = try Self.dividers(today)
+            print("[w424] \(appearance.rawValue) .system dividers at px \(todayDividers)")
+            XCTAssertFalse(todayDividers.isEmpty, "\(appearance.rawValue): the system's look draws dividers (the rejected look)")
+
+            let own = try Sheet.hostedBar(appearance, tabs: Sheet.pages, capsule: .automatic)
+            defer { own.window.close(); withExtendedLifetime(own.keep) {} }
+            XCTAssertTrue(own.tabs.hostedCapsule is NSGlassEffectView, "\(appearance.rawValue): its own glass capsule")
+            XCTAssertTrue(own.tabs.drawsGlass, "the selection is the system's glass")
+            XCTAssertTrue(own.tabs.systemIndicator.isHidden)
+            XCTAssertEqual(own.tabs.glassIndicator?.isHidden, false)
+            let ownDividers = try Self.dividers(own)
+            print("[w424] \(appearance.rawValue) .automatic dividers at px \(ownDividers)")
+            XCTAssertEqual(ownDividers, [], "\(appearance.rawValue): no dividers in the bar's own capsule")
+            // Glass at rest: the capsule's drawing stands apart from the backdrop around it, near both ends.
+            let capsule = try XCTUnwrap(own.tabs.hostedCapsule)
+            let rect = capsule.convert(capsule.bounds, to: own.frame).insetBy(dx: -6, dy: -6).integral
+            let rep = try XCTUnwrap(own.frame.bitmapImageRepForCachingDisplay(in: rect))
+            own.frame.cacheDisplay(in: rect, to: rep)
+            let mid = rep.pixelsHigh / 2, outside = Self.luminance(rep, 2, mid)
+            let inside = Self.luminance(rep, rep.pixelsWide - 30, mid)
+            print("[w424] \(appearance.rawValue) capsule inside \(inside) outside \(outside)")
+            XCTAssertGreaterThan(abs(inside - outside), 0.01, "\(appearance.rawValue): the capsule is drawn at rest")
+        }
+    }
+
+    /// Default sizing: the bar's own capsule is the toolbar's height at large (36 pt), and the selection keeps the
+    /// toolbar's concentric 1/8 inset (4.5 pt); a taller capsule (VoiceBar's 38 pt) keeps the same ratio.
+    func testTheOwnCapsuleHasTheToolbarsMetrics() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("the system's glass exists on macOS 26 and later") }
+        let bar = try Sheet.hostedBar(.darkAqua, tabs: Sheet.pages)
+        defer { bar.window.close(); withExtendedLifetime(bar.keep) {} }
+        let capsule = try XCTUnwrap(bar.tabs.hostedCapsule)
+        XCTAssertEqual(capsule.bounds.height, 36, accuracy: 0.5)
+        XCTAssertEqual(bar.tabs.geometry.inset, 4.5, accuracy: 0.25)
+        let selection = bar.tabs.indicatorFrame
+        XCTAssertEqual(selection.height, 36 - 9, accuracy: 0.5, "concentric: 4.5 pt above and below")
+        XCTAssertGreaterThanOrEqual(selection.minX, bar.tabs.geometry.inset - 0.5)
+
+        // VoiceBar's notch rows: a 38 pt capsule, never shorter than 2.4.8's (NotchTabLayout.rowHeight 46 − 8).
+        let tall = try Sheet.hostedBar(.darkAqua, tabs: Sheet.settings, capsuleHeight: 38)
+        defer { tall.window.close(); withExtendedLifetime(tall.keep) {} }
+        XCTAssertEqual(try XCTUnwrap(tall.tabs.hostedCapsule).bounds.height, 38, accuracy: 0.5)
+        XCTAssertEqual(tall.tabs.geometry.inset, 38.0 / 8, accuracy: 0.25, "the same 1/8 inset: concentric")
+        XCTAssertEqual(tall.tabs.indicatorFrame.height, 38 - 2 * 38.0 / 8, accuracy: 0.5)
+    }
+
+    /// Fail-first (red at main: `GlassTab` had no symbol): each icon sits ABOVE its title (VoiceBar 2.4.8's Settings
+    /// row; beside it is the 2.4.9 look Etan rejected), icon and title centred on each other, and the pair centred in
+    /// its segment, across and down. The segment keeps its name for VoiceOver.
+    func testIconsSitAboveTheTitleAndThePairIsCentred() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("the system's glass exists on macOS 26 and later") }
+        for appearance in [NSAppearance.Name.darkAqua, .aqua] {
+            let bar = try Sheet.hostedBar(appearance, tabs: Sheet.settings)
+            defer { bar.window.close(); withExtendedLifetime(bar.keep) {} }
+            XCTAssertEqual(try XCTUnwrap(bar.tabs.hostedCapsule).bounds.height, 38, accuracy: 0.5,
+                           "with icons the capsule is 2.4.8's 38 pt by default, never shorter")
+            // The control's own drawing on its own (transparent where it draws nothing): its ink is its alpha, clear of
+            // the glass and its rim.
+            let control = bar.tabs.control
+            let bezel = GlassTabSegmentsView.bezel(of: control)
+            let rep = try XCTUnwrap(control.bitmapImageRepForCachingDisplay(in: bezel))
+            control.cacheDisplay(in: bezel, to: rep)
+            let scale = CGFloat(rep.pixelsWide) / bezel.width
+            for (i, segment) in bar.tabs.geometry.segments.enumerated() {
+                let title = Sheet.settings[i].title
+                let image = try XCTUnwrap(bar.tabs.control.image(forSegment: i), "\(title) has its icon")
+                XCTAssertEqual(image.accessibilityDescription, title, "the segment keeps its name")
+                XCTAssertEqual(bar.tabs.control.label(forSegment: i), "", "the title is drawn with the icon, under it")
+                let blobs = Self.inkRuns(rep, scale: scale, segment: segment, bezel: bezel)
+                print("[w424] \(appearance.rawValue) \(title): runs \(blobs.map { "y \($0.rows) x \($0.columns)" })")
+                XCTAssertGreaterThanOrEqual(blobs.count, 2, "\(title): an icon and a title, one above the other")
+                guard let icon = blobs.first, let text = blobs.last, blobs.count >= 2 else { continue }
+                XCTAssertLessThan(icon.rows.upperBound, text.rows.lowerBound, "\(title): the icon is above the title")
+                let iconCentre = (icon.columns.lowerBound + icon.columns.upperBound) / 2
+                let textCentre = (text.columns.lowerBound + text.columns.upperBound) / 2
+                XCTAssertEqual(iconCentre, textCentre, accuracy: 1.5, "\(title): icon centred over its title")
+                let left = min(icon.columns.lowerBound, text.columns.lowerBound) - segment.minX
+                let right = segment.maxX - max(icon.columns.upperBound, text.columns.upperBound)
+                XCTAssertEqual(left, right, accuracy: 2.5, "\(title): the pair centred across its segment")
+                let top = icon.rows.lowerBound - segment.minY, bottom = segment.maxY - text.rows.upperBound
+                XCTAssertEqual(top, bottom, accuracy: 3, "\(title): the pair centred down the capsule")
+            }
+        }
+    }
+
+    /// No divider in the bar's own capsule in any state: rest, hover, pressed, dragging, mid-swipe, released (the 2.4.9
+    /// rows drew hairline dividers; so does the system's look off a toolbar). Measured with the selection hidden, so
+    /// only what the control draws is tested.
+    func testTheOwnCapsuleDrawsNoDividerInAnyState() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("the system's glass exists on macOS 26 and later") }
+        for appearance in [NSAppearance.Name.darkAqua, .aqua] {
+            for list in [Sheet.pages, Sheet.settings] {
+                let bar = try Sheet.hostedBar(appearance, tabs: list)
+                defer { bar.window.close(); withExtendedLifetime(bar.keep) {} }
+                let control = bar.tabs.control
+                func centre(_ p: Double) -> CGFloat { bar.tabs.geometry.centre(forProgress: p) }
+                func check(_ state: String) throws {
+                    let found = try Self.dividers(bar)
+                    XCTAssertEqual(found, [], "\(appearance.rawValue) \(list.count) tabs, \(state): no divider")
+                }
+                try check("rest")
+                bar.tabs.pointerHover(atControlX: centre(1))
+                XCTAssertFalse(bar.tabs.hoverIndicator.isHidden, "the hover fill shows on a tab that is not selected")
+                try check("hover")
+                bar.tabs.pointerHover(atControlX: nil)
+                XCTAssertTrue(bar.tabs.hoverIndicator.isHidden)
+                bar.pager.jump(to: 1)
+                try Sheet.send(.leftMouseDown, x: centre(1), to: bar)
+                XCTAssertEqual(control.segmentCell?.pressedSegment, 1)
+                try check("pressed")
+                try Sheet.send(.leftMouseDragged, x: centre(1) + 4, to: bar)
+                try Sheet.send(.leftMouseDragged, x: centre(1.5), to: bar)
+                try check("dragging")
+                try Sheet.send(.leftMouseUp, x: centre(1.5), to: bar)
+                bar.pager.jump(to: 0)
+                bar.pager.grab(at: 1)
+                bar.pager.drag(to: 0.5, at: 1.05)
+                try check("mid-swipe")
+                bar.pager.release(at: 1.2)
+                if bar.pager.phase != .resting { bar.pager.jump(to: bar.pager.selection) }
+                try check("released")
+            }
+        }
+    }
+
+    /// Vertical runs of ink (alpha) in a segment of the control's own drawing, top to bottom, each with its row extent
+    /// (from the bezel's top edge, offset by the segment's minY) and column extent in control points.
+    private static func inkRuns(_ rep: NSBitmapImageRep, scale: CGFloat,
+                                segment: CGRect, bezel: CGRect) -> [(rows: ClosedRange<CGFloat>, columns: ClosedRange<CGFloat>)] {
+        let lo = max(Int(((segment.minX - bezel.minX) * scale).rounded()), 0)
+        let hi = min(Int(((segment.maxX - bezel.minX) * scale).rounded()) - 1, rep.pixelsWide - 1)
+        guard lo < hi else { return [] }
+        var inkRows: [(y: Int, xs: [Int])] = []
+        for y in 0..<rep.pixelsHigh {
+            let xs = (lo...hi).filter { (rep.colorAt(x: $0, y: y)?.alphaComponent ?? 0) > 0.3 }
+            if !xs.isEmpty { inkRows.append((y, xs)) }
+        }
+        var runs: [[(y: Int, xs: [Int])]] = []
+        for row in inkRows {
+            if let lastRow = runs.last?.last, row.y - lastRow.y <= 1 { runs[runs.count - 1].append(row) } else { runs.append([row]) }
+        }
+        return runs.filter { $0.count >= 2 }.map { run in
+            let xs = run.flatMap(\.xs)
+            let minY = CGFloat(run.first?.y ?? 0) / scale, maxY = CGFloat((run.last?.y ?? 0) + 1) / scale
+            let minX = CGFloat(xs.min() ?? 0) / scale, maxX = CGFloat((xs.max() ?? 0) + 1) / scale
+            return (rows: (segment.minY + minY)...(segment.minY + maxY), columns: (bezel.minX + minX)...(bezel.minX + maxX))
+        }
+    }
+}
