@@ -44,13 +44,46 @@ enum NDPipelineLayout {
         CTLineCreateWithAttributedString(NSAttributedString(string: countText(count), attributes: [.font: countFont]))
     }
 
+    /// The count's start, measured from the icon's centre: 1.5 pt after the icon's box, or 16 pt beside a faulted ring.
+    static func countLead(faulted: Bool) -> CGFloat { faulted ? 16 : iconSize / 2 + 1.5 }
+    /// The fault ring's outer edge: r 12 plus half its 1.5 pt stroke.
+    static let faultRingOuter: CGFloat = 12.75
+    /// Half the width of a faulted mark (the ring), or of the icon's box.
+    static func markHalfWidth(faulted: Bool) -> CGFloat { faulted ? faultRingOuter : iconSize / 2 }
+
+    /// How far the mark's left edge sits left of the icon's centre: the ring for a faulted icon, otherwise the logo's own
+    /// ink. Cursor's cube fills 14 of its 16 pt box, so centring on the box would leave its group 0.5 pt right.
+    static func markLeft(_ family: AgentFamily, faulted: Bool) -> CGFloat {
+        if faulted { return faultRingOuter }
+        let icon = NDProvider.icon(family), half = iconSize / 2
+        let box = CGRect(x: -half, y: -half, width: iconSize, height: iconSize)
+        let ink = NDSVGPath.path(icon.path, viewBox: icon.viewBox, in: box).boundingRect
+        return ink.isEmpty ? half : -ink.minX
+    }
+
+    /// w417, the owner's call (2 Dec): "make sure the numbers and the logos are centered as one when there are both; the
+    /// dull ones can stay centered as now." With a count, the mark (the logo's ink, or a faulted icon's ring) + its 1.5 pt
+    /// (or ring) gap + the count's ink is one group centred on the column's centre line; without one the icon stays on
+    /// it. The shift lands on the 2× pixel grid (0.5 pt), so the moved icon is as crisp as an idle one. A group wider than the column's
+    /// inside (only a faulted ring beside 3+ digits) holds its mark 1 pt inside the left border and lets the count's plate
+    /// break the right one, as it did before. The ring, the badge, the count, the plate and the VoiceOver frame all follow
+    /// this point; the column, its hit area and the connectors (which attach to the column) do not move.
+    static func iconCentre(_ family: AgentFamily, count: Int?, faulted: Bool) -> CGPoint {
+        let slot = iconCentre(family)
+        guard let running = count, running > 0 else { return slot }
+        let ink = CTLineGetImageBounds(countLine(running), nil)
+        let left = -markLeft(family, faulted: faulted), right = countLead(faulted: faulted) + ink.maxX
+        let centred = ((slot.x - (left + right) / 2) * 2).rounded() / 2
+        let leftmost = agentsFrame.minX + 1 + markLeft(family, faulted: faulted)
+        return CGPoint(x: max(centred, leftmost), y: slot.y)
+    }
+
     /// The count's typographic box: its advance width by the figures' cap height, the baseline on its bottom edge.
     static func countRect(_ family: AgentFamily, count: Int, faulted: Bool) -> CGRect {
-        let c = iconCentre(family)
+        let c = iconCentre(family, count: count, faulted: faulted)
         let cap = countFont.capHeight
         let width = CGFloat(CTLineGetTypographicBounds(countLine(count), nil, nil, nil))
-        let x = faulted ? c.x + 16 : c.x + iconSize / 2 + 1.5
-        return CGRect(x: x, y: c.y - 1 - cap / 2, width: width, height: cap)
+        return CGRect(x: c.x + countLead(faulted: faulted), y: c.y - 1 - cap / 2, width: width, height: cap)
     }
 
     /// The figures' ink, as drawn: what the frame, the connectors and the other rows must clear.
@@ -61,8 +94,8 @@ enum NDPipelineLayout {
     }
 
     /// The card-coloured plate under a count that reaches the column's border: the border (and the hover outline) breaks
-    /// around the figures, as a caption breaks a frame's border. Only a count that reaches the border gets one (3 digits, or
-    /// 2 beside a faulted provider's ring); it never reaches a connector (geometry test).
+    /// around the figures, as a caption breaks a frame's border. w417: with the group centred, only a faulted ring beside
+    /// 3+ digits still reaches it; it never reaches a connector (geometry test).
     static func countPlate(_ family: AgentFamily, count: Int, faulted: Bool) -> CGRect? {
         let ink = countInk(family, count: count, faulted: faulted)
         return ink.maxX > agentsFrame.maxX - 0.5 ? ink.insetBy(dx: -1.5, dy: -1) : nil
@@ -283,7 +316,7 @@ enum NDPipelineLayout {
         /// R2 item 2: the body scrolls only when the screen made it shorter than its content.
         var scrolls = false
         enum ClearanceException: Equatable { case topRowBelowBothSidesBlocked }
-        var clearanceException: ClearanceException? = nil
+        var clearanceException: ClearanceException?
     }
 
     static let arrowLength: CGFloat = 10
@@ -406,67 +439,98 @@ enum NDPipelineLayout {
 
     /// A full-height candidate at one edge. No narrowing: content is measured at this same width for every candidate.
     static func panelCandidate(_ s: NDStation, edge: Edge, state: NDPipelineState, actions: Set<NDStation>,
-                               actionWidths: [NDStation: CGFloat] = [:], height: CGFloat,
+                               height: CGFloat, actionWidths: [NDStation: CGFloat] = [:],
                                width overrideWidth: CGFloat? = nil, allowsInteriorOverlap: Bool = false,
                                displayedWords: [NDStation: [CGRect]] = [:]) -> Panel? {
         let own = circle(s), width = overrideWidth ?? panelSide(s, hasAction: actions.contains(s)).width
         let words = panelWords(s, state: state, displayedWords: displayedWords)
         let anchor = words.reduce(own) { $0.union($1) }
         let horizontal = edge == .top || edge == .bottom
-        let tip: CGPoint
-        let body: CGRect
-        switch edge {
-        case .top:
-            tip = CGPoint(x: own.midX, y: own.minY)
-            // Top-row bodies clear the copies' one-point outline; the notch still targets its own station.
-            let bottom = topRowPanels.contains(s) ? min(tip.y - arrowLength, keptSafe.minY - 4.5) : tip.y - arrowLength
-            body = CGRect(x: tip.x - width / 2, y: bottom - height, width: width, height: height)
-        case .bottom:
-            tip = CGPoint(x: own.midX, y: anchor.maxY)
-            body = CGRect(x: tip.x - width / 2, y: tip.y + arrowLength, width: width, height: height)
-        case .trailing:
-            tip = CGPoint(x: anchor.maxX, y: own.midY)
-            body = CGRect(x: tip.x + arrowLength, y: tip.y - height / 2, width: width, height: height)
-        case .leading:
-            tip = CGPoint(x: anchor.minX, y: own.midY)
-            body = CGRect(x: tip.x - arrowLength - width, y: tip.y - height / 2, width: width, height: height)
-        }
+        let (tip, body) = panelTipAndBody(s, edge: edge, own: own, anchor: anchor, width: width, height: height)
         let ceiling = panelCeiling(s)
         let low = horizontal ? max(windowInside.minX, tip.x - width + arrowInset) : max(ceiling, tip.y - height + arrowInset)
         let rightLimit = copyPanels.contains(s) ? cardsRightEdge : windowInside.maxX
         let high = horizontal ? min(rightLimit - width, tip.x - arrowInset) : min(footerTop - 4 - height, tip.y - arrowInset)
         guard low <= high else { return nil }
-        let arrowBox = horizontal
-            ? CGRect(x: tip.x - arrowHalfWidth, y: min(tip.y, edge == .top ? body.maxY : body.minY), width: 2 * arrowHalfWidth,
-                     height: abs(tip.y - (edge == .top ? body.maxY : body.minY)))
-            : CGRect(x: min(tip.x, edge == .leading ? body.maxX : body.minX), y: tip.y - arrowHalfWidth, width: arrowLength, height: 2 * arrowHalfWidth)
+        let arrowBox = panelArrowBox(edge: edge, tip: tip, body: body)
         let obstacles = panelObstacles(s, state: state, actions: actions, actionWidths: actionWidths, interior: true, displayedWords: displayedWords)
         let bodyObstacles = panelBodyObstacles(s, interior: true)
         let desired = horizontal ? body.minX : body.minY
-        // The nearest legal point is either the centre, a window limit or an obstacle boundary.
-        var positions = [min(max(desired, low), high), low, high]
-        for rect in obstacles + bodyObstacles {
-            positions += horizontal ? [rect.minX - width, rect.maxX] : [rect.minY - height, rect.maxY]
-        }
         // A copy panel either clears an axis word or holds all of it.
         let wholeOrNone = copyPanels.contains(s) ? activityAxisWords : []
-        for rect in wholeOrNone {
-            positions += horizontal ? [rect.minX - width, rect.maxX, rect.minX, rect.maxX - width]
-                : [rect.minY - height, rect.maxY, rect.minY, rect.maxY - height]
-        }
+        let positions = panelPositions(desired: desired, low: low, high: high, horizontal: horizontal, size: body.size,
+                                       obstacles: obstacles + bodyObstacles, wholeOrNone: wholeOrNone)
         for position in positions.sorted(by: { abs($0 - desired) < abs($1 - desired) }) where position >= low && position <= high {
             var placed = body
             if horizontal { placed.origin.x = position } else { placed.origin.y = position }
             let outer = placed.union(arrowBox)
-            guard placed.minX >= windowInside.minX, placed.maxX <= min(windowInside.maxX, rightLimit),
-                  placed.minY >= ceiling, placed.maxY <= footerTop - 4,
-                  !obstacles.contains(where: { outer.intersects($0) }),
-                  !bodyObstacles.contains(where: { placed.intersects($0) }),
-                  !wholeOrNone.contains(where: { placed.intersects($0) && !placed.contains($0) }) else { continue }
+            let limits = PanelLimits(minX: windowInside.minX, maxX: min(windowInside.maxX, rightLimit), minY: ceiling, maxY: footerTop - 4)
+            guard panelIsClear(placed, outer: outer, limits: limits, obstacles: obstacles, bodyObstacles: bodyObstacles,
+                               wholeOrNone: wholeOrNone) else { continue }
             return Panel(edge: edge, anchor: anchor, tip: tip, body: placed, outer: outer,
                          clearanceException: nil)
         }
         return nil
+    }
+
+    /// Where a panel's notch tip sits on its station and where its body hangs from it, for one edge.
+    static func panelTipAndBody(_ s: NDStation, edge: Edge, own: CGRect, anchor: CGRect, width: CGFloat,
+                                height: CGFloat) -> (CGPoint, CGRect) {
+        switch edge {
+        case .top:
+            let tip = CGPoint(x: own.midX, y: own.minY)
+            // Top-row bodies clear the copies' one-point outline; the notch still targets its own station.
+            let bottom = topRowPanels.contains(s) ? min(tip.y - arrowLength, keptSafe.minY - 4.5) : tip.y - arrowLength
+            return (tip, CGRect(x: tip.x - width / 2, y: bottom - height, width: width, height: height))
+        case .bottom:
+            let tip = CGPoint(x: own.midX, y: anchor.maxY)
+            return (tip, CGRect(x: tip.x - width / 2, y: tip.y + arrowLength, width: width, height: height))
+        case .trailing:
+            let tip = CGPoint(x: anchor.maxX, y: own.midY)
+            return (tip, CGRect(x: tip.x + arrowLength, y: tip.y - height / 2, width: width, height: height))
+        case .leading:
+            let tip = CGPoint(x: anchor.minX, y: own.midY)
+            return (tip, CGRect(x: tip.x - arrowLength - width, y: tip.y - height / 2, width: width, height: height))
+        }
+    }
+
+    /// The edges a placed panel body must stay within.
+    struct PanelLimits { var minX, maxX, minY, maxY: CGFloat }
+
+    /// A placed body (and its notch) is legal when it stays inside `limits`, its outline misses every obstacle, its body
+    /// misses every body obstacle, and it either clears or wholly holds each whole-or-none word.
+    static func panelIsClear(_ placed: CGRect, outer: CGRect, limits: PanelLimits, obstacles: [CGRect], bodyObstacles: [CGRect],
+                             wholeOrNone: [CGRect]) -> Bool {
+        guard placed.minX >= limits.minX, placed.maxX <= limits.maxX, placed.minY >= limits.minY, placed.maxY <= limits.maxY
+        else { return false }
+        return !obstacles.contains { outer.intersects($0) } && !bodyObstacles.contains { placed.intersects($0) }
+            && !wholeOrNone.contains { placed.intersects($0) && !placed.contains($0) }
+    }
+
+    /// The notch's box, between its tip and the body's facing edge.
+    static func panelArrowBox(edge: Edge, tip: CGPoint, body: CGRect) -> CGRect {
+        if edge == .top || edge == .bottom {
+            let face = edge == .top ? body.maxY : body.minY
+            return CGRect(x: tip.x - arrowHalfWidth, y: min(tip.y, face), width: 2 * arrowHalfWidth, height: abs(tip.y - face))
+        }
+        return CGRect(x: min(tip.x, edge == .leading ? body.maxX : body.minX), y: tip.y - arrowHalfWidth, width: arrowLength,
+                      height: 2 * arrowHalfWidth)
+    }
+
+    /// The candidate positions along the panel's free axis: the nearest legal point is either the centre, a window limit
+    /// or an obstacle boundary; a whole-or-none word adds both of its sides.
+    static func panelPositions(desired: CGFloat, low: CGFloat, high: CGFloat, horizontal: Bool, size: CGSize,
+                               obstacles: [CGRect], wholeOrNone: [CGRect]) -> [CGFloat] {
+        let width = size.width, height = size.height
+        var positions = [min(max(desired, low), high), low, high]
+        for rect in obstacles {
+            positions += horizontal ? [rect.minX - width, rect.maxX] : [rect.minY - height, rect.maxY]
+        }
+        for rect in wholeOrNone {
+            positions += horizontal ? [rect.minX - width, rect.maxX, rect.minX, rect.maxX - width]
+                : [rect.minY - height, rect.maxY, rect.minY, rect.maxY - height]
+        }
+        return positions
     }
 
     /// L58b: progressively widen above, preserving content measurement and the same window margins.
@@ -475,7 +539,7 @@ enum NDPipelineLayout {
         let normal = panelSide(s, hasAction: false).width
         let limit = windowInside.maxX - windowInside.minX
         guard normal < limit else { return [] }
-        let widths = stride(from: normal + 40, to: limit, by: 40).map { $0 }
+        let widths = Array(stride(from: normal + 40, to: limit, by: 40))
         let besideAgents = windowInside.maxX - agentsFrame.maxX - 4
         return Array(Set(widths + [besideAgents, 800, limit])).filter { $0 > normal && $0 <= limit }.sorted()
     }
@@ -485,12 +549,15 @@ enum NDPipelineLayout {
         let normal = panelSide(s, hasAction: false).width
         let height = heightAtWidth(normal)
         if s == .memory {
-            let left = [.jobs, .queue].flatMap { panelWords($0, state: state, displayedWords: displayedWords) }.map(\.maxX).max()! + 4
-            let right = panelWords(.weekly, state: state, displayedWords: displayedWords).map(\.minX).min()! - 4
-            let width = min(normal, right - left)
-            if width >= 2 * arrowInset,
-               let below = panelCandidate(s, edge: .bottom, state: state, actions: [], height: heightAtWidth(width),
-                                          width: width, displayedWords: displayedWords) { return below }
+            let leftWords = [.jobs, .queue].flatMap { panelWords($0, state: state, displayedWords: displayedWords) }.map(\.maxX)
+            let rightWords = panelWords(.weekly, state: state, displayedWords: displayedWords).map(\.minX)
+            if let leftmost = leftWords.max(), let rightmost = rightWords.min() {
+                let left = leftmost + 4, right = rightmost - 4
+                let width = min(normal, right - left)
+                if width >= 2 * arrowInset,
+                   let below = panelCandidate(s, edge: .bottom, state: state, actions: [], height: heightAtWidth(width),
+                                              width: width, displayedWords: displayedWords) { return below }
+            }
         }
         if topRowPanels.contains(s) {
             if let above = panelCandidate(s, edge: .top, state: state, actions: [], height: height,
@@ -516,20 +583,20 @@ enum NDPipelineLayout {
         return panel(s, state: state, actions: [], height: height, width: normal, displayedWords: displayedWords)
     }
 
-    static func panel(_ s: NDStation, state: NDPipelineState, actions: Set<NDStation>, actionWidths: [NDStation: CGFloat] = [:],
-                      height: CGFloat, width overrideWidth: CGFloat? = nil, displayedWords: [NDStation: [CGRect]] = [:]) -> Panel {
+    static func panel(_ s: NDStation, state: NDPipelineState, actions: Set<NDStation>, height: CGFloat,
+                      actionWidths: [NDStation: CGFloat] = [:], width overrideWidth: CGFloat? = nil, displayedWords: [NDStation: [CGRect]] = [:]) -> Panel {
         let preferred = panelSide(s, hasAction: actions.contains(s)).edge
-        if let panel = panelCandidate(s, edge: preferred, state: state, actions: actions, actionWidths: actionWidths, height: height, width: overrideWidth, displayedWords: displayedWords) {
+        if let panel = panelCandidate(s, edge: preferred, state: state, actions: actions, height: height, actionWidths: actionWidths, width: overrideWidth, displayedWords: displayedWords) {
             return panel
         }
         if topRowPanels.contains(s) {
             for side: Edge in [.trailing, .leading] {
-                if let panel = panelCandidate(s, edge: side, state: state, actions: actions, actionWidths: actionWidths, height: height, width: overrideWidth, displayedWords: displayedWords) {
+                if let panel = panelCandidate(s, edge: side, state: state, actions: actions, height: height, actionWidths: actionWidths, width: overrideWidth, displayedWords: displayedWords) {
                     return panel
                 }
             }
-            if let panel = panelCandidate(s, edge: .bottom, state: state, actions: actions, actionWidths: actionWidths,
-                                          height: height, width: overrideWidth, displayedWords: displayedWords) {
+            if let panel = panelCandidate(s, edge: .bottom, state: state, actions: actions, height: height,
+                                          actionWidths: actionWidths, width: overrideWidth, displayedWords: displayedWords) {
                 return panel
             }
         }
@@ -537,14 +604,14 @@ enum NDPipelineLayout {
         let ownBottom = panelWords(s, state: state, displayedWords: displayedWords).reduce(circle(s).maxY) { max($0, $1.maxY) }
         let bottomHeight = max(32, min(height, footerTop - 4 - ownBottom - arrowLength))
         if topRowPanels.contains(s), var panel = panelCandidate(s, edge: .bottom, state: state, actions: actions,
-                                                                actionWidths: actionWidths, height: bottomHeight, width: overrideWidth,
+                                                                height: bottomHeight, actionWidths: actionWidths, width: overrideWidth,
                                                                 displayedWords: displayedWords) {
             panel.scrolls = bottomHeight < height
             return panel
         }
         let room = preferred == .top ? circle(s).minY - arrowLength - (keptSafe.maxY + 4) : footerTop - 4 - ownBottom - arrowLength
         let fittedHeight = max(32, min(height, room))
-        if var panel = panelCandidate(s, edge: preferred, state: state, actions: actions, actionWidths: actionWidths, height: fittedHeight, width: overrideWidth, displayedWords: displayedWords) {
+        if var panel = panelCandidate(s, edge: preferred, state: state, actions: actions, height: fittedHeight, actionWidths: actionWidths, width: overrideWidth, displayedWords: displayedWords) {
             panel.scrolls = fittedHeight < height
             return panel
         }
@@ -555,7 +622,7 @@ enum NDPipelineLayout {
         for candidateWidth in candidateWidths {
             for edge: Edge in [preferred, .top, .trailing, .leading, .bottom] {
                 if var candidate = panelCandidate(s, edge: edge, state: state, actions: actions,
-                    actionWidths: actionWidths, height: 40, width: candidateWidth, displayedWords: displayedWords) {
+                    height: 40, actionWidths: actionWidths, width: candidateWidth, displayedWords: displayedWords) {
                     candidate.scrolls = true
                     return candidate
                 }
