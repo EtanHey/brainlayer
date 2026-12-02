@@ -975,7 +975,7 @@ def test_watcher_stage_timings_use_fake_clock(tmp_path, monkeypatch):
     monkeypatch.setenv("BRAINLAYER_QUEUE_DIR", str(tmp_path / "queue"))
     clock = [0.0]
     monkeypatch.setattr(telemetry, "_MONOTONIC", lambda: clock[0])
-    classify, chunk, publish = bridge.classify_content, bridge.chunk_content, bridge.enqueue_watcher_chunk
+    classify, chunk, publish = bridge.classify_content, bridge.chunk_content, bridge.enqueue_watcher_chunks
 
     def timed(fn, seconds):
         def run(*args, **kwargs):
@@ -986,7 +986,7 @@ def test_watcher_stage_timings_use_fake_clock(tmp_path, monkeypatch):
 
     monkeypatch.setattr(bridge, "classify_content", timed(classify, 0.02))
     monkeypatch.setattr(bridge, "chunk_content", timed(chunk, 0.03))
-    monkeypatch.setattr(bridge, "enqueue_watcher_chunk", timed(publish, 0.04))
+    monkeypatch.setattr(bridge, "enqueue_watcher_chunks", timed(publish, 0.04))
     monkeypatch.setattr(bridge, "resolve_t3_sources", timed(lambda _path: [], 0.01))
     monkeypatch.setattr(bridge, "scrub_secrets", timed(bridge.scrub_secrets, 0.05))
     entry = _make_jsonl_entry(text=_LONG_TEXT, entry_type="assistant")

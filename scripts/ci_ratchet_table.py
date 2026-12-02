@@ -2082,9 +2082,23 @@ def row_watcher_heartbeat(report: Path | None, unavailable: str | None, measured
         validate_stores(data["stores"])
         cases = data["cases"]
         expected = {
-            k: "running" for k in ("fresh", "refresh_recovery", "boundary_300", "future", "timezone", "scan_recovery")
+            k: "running"
+            for k in (
+                "fresh",
+                "refresh_recovery",
+                "boundary_300",
+                "future",
+                "timezone",
+                "scan_recovery",
+                "first_flush_activity",
+            )
         }
-        expected.update({k: "degraded" for k in ("stale", "unrelated_store", "boundary_over_300", "scan_in_progress")})
+        expected.update(
+            {
+                k: "degraded"
+                for k in ("stale", "unrelated_store", "boundary_over_300", "scan_in_progress", "blocked_flush_stale")
+            }
+        )
         expected.update(missing="unknown", malformed="unknown", stopped="stopped")
         if len(cases) != len(expected) or {c["name"] for c in cases} != set(expected) or CASES != set(expected):
             raise ValueError("missing or duplicate freshness case")

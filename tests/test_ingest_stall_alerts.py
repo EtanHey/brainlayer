@@ -79,6 +79,15 @@ FULL = {
     "db_probe_failed_for_s": 0.0,
     "roots_missing": [],
 }
+
+
+def test_activity_updates_do_not_repeat_the_last_completed_stall_check(tmp_path):
+    stalled = {**FULL, "alert_reasons": ["coverage_drop"], "last_completed_at": NOW.isoformat()}
+    activity = {**stalled, "poll_in_progress": True}
+    states = _states(_config(tmp_path), [stalled] + [activity] * 7 + [{**FULL, "poll_count": 2}] * 2)
+    assert states == ["amber"] * 8 + ["amber", "green"]
+
+
 BROKEN = {
     "truncated to its heartbeat": {"poll_count": 1},
     "probe failed, no duration": {**FULL, "db_probe_failed": True, "db_probe_failed_for_s": None},

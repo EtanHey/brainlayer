@@ -26,6 +26,10 @@ class PublishedQueueSyncError(OSError):
         super().__init__(f"{error}; queue intent published at {published_path}; durability unconfirmed, do not retry")
 
 
+class WatcherQueuePublishError(OSError):
+    """The watcher batch could not be durably queued; retain its inputs for replay."""
+
+
 def _safe_source_name(source: str) -> str:
     safe = "".join(char if char.isalnum() or char in {".", "_", "-"} else "_" for char in source)
     return safe.strip("._-") or "queue"
@@ -189,7 +193,7 @@ def enqueue_store(
     )
 
 
-def enqueue_watcher_chunk(
+def _watcher_chunk_event(
     *,
     chunk_id: str,
     content: str,
@@ -207,8 +211,7 @@ def enqueue_watcher_chunk(
     content_class: str | None = None,
     provenance_class: str | None = None,
     source_class: str | None = None,
-    queue_dir: Path | None = None,
-) -> Path:
+) -> dict[str, Any]:
     event = {
         "kind": "watcher_chunk",
         "chunk_id": chunk_id,
@@ -232,11 +235,26 @@ def enqueue_watcher_chunk(
         event["provenance_class"] = provenance_class
     if source_class is not None:
         event["source_class"] = source_class
-    return enqueue_jsonl(
-        event,
-        source="watcher",
-        queue_dir=queue_dir,
-    )
+    return event
+
+
+def enqueue_watcher_chunk(*, queue_dir: Path | None = None, **chunk: Any) -> Path:
+    return enqueue_jsonl(_watcher_chunk_event(**chunk), source="watcher", queue_dir=queue_dir)
+
+
+def enqueue_watcher_chunks(chunks: list[dict[str, Any]], *, queue_dir: Path | None = None) -> Path:
+    events = [_watcher_chunk_event(**chunk) for chunk in chunks]
+    try:
+        return enqueue_jsonl_batch(events, source="watcher", queue_dir=queue_dir)
+    except PublishedQueueSyncError as error:
+        # The transcript is the retry log. If rename succeeded and the final
+        # sync failed, the drain may have seen the batch. Stable chunk IDs make
+        # replay safe without acknowledging a file of unconfirmed durability.
+        raise WatcherQueuePublishError(
+            f"{error.__cause__}; durability of {error.published_path.name} is unconfirmed"
+        ) from error
+    except OSError as error:
+        raise WatcherQueuePublishError(str(error)) from error
 
 
 def enqueue_rewind_archive_batch(

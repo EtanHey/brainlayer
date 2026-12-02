@@ -1,0 +1,307 @@
+"""Exercise the watcher, its real queue publication barriers and the existing drain on fixtures."""
+
+import json
+import os
+import sqlite3
+import stat
+import threading
+import time
+from contextlib import closing
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+from brainlayer import queue_io
+from brainlayer.drain import burn_drain_once, drain_once
+from brainlayer.health_facts import watcher_health_fact
+from brainlayer.health_verdict import UNOBSERVED
+from brainlayer.vector_store import VectorStore
+from brainlayer.watcher import JSONLWatcher
+from brainlayer.watcher_bridge import create_flush_callback
+
+MESSAGES = (
+    "A garden maintenance log records which vegetable beds needed irrigation this morning.",
+    "The geometry workshop moved its weekly meeting to a classroom near the library.",
+    "We compared the telescope photographs against a chart of the evening sky.",
+)
+
+
+@pytest.fixture
+def paths(tmp_path, monkeypatch):
+    root = tmp_path / "projects"
+    source = root / "fixture-project" / "session.jsonl"
+    source.parent.mkdir(parents=True)
+    records = [
+        json.dumps({"type": "user", "message": {"role": "user", "content": message}}) + "\n" for message in MESSAGES
+    ]
+    source.write_text("".join(records))
+    queue = tmp_path / "queue"
+    db = tmp_path / "fixture.db"
+    monkeypatch.setenv("BRAINLAYER_QUEUE_DIR", str(queue))
+    monkeypatch.setenv("BRAINLAYER_DRAIN_EMBED", "0")
+    return root, source, queue, db
+
+
+def make_watcher(paths, tmp_path):
+    root, _source, _queue, db = paths
+    return JSONLWatcher(
+        watch_dir=root,
+        registry_path=tmp_path / "offsets.json",
+        health_path=tmp_path / "watcher-health.json",
+        on_flush=create_flush_callback(db, arbitrated=True),
+        batch_size=1,
+        registry_flush_interval_s=0,
+    )
+
+
+def test_first_poll_reports_activity_while_flush_is_blocked(paths, tmp_path, monkeypatch):
+    watcher = make_watcher(paths, tmp_path)
+    _root, source, queue, _db = paths
+    entered, release = threading.Event(), threading.Event()
+    sync = queue_io._sync_directory
+    errors = []
+
+    def block_publication(directory):
+        if directory == queue and not entered.is_set():
+            entered.set()
+            if not release.wait(10):
+                raise RuntimeError("fixture did not release the publication barrier")
+        sync(directory)
+
+    def poll():
+        try:
+            watcher.poll_once()
+        except BaseException as error:
+            errors.append(error)
+
+    monkeypatch.setattr(queue_io, "_sync_directory", block_publication)
+    worker = threading.Thread(target=poll)
+    worker.start()
+    try:
+        assert entered.wait(10)
+        assert list(queue.glob("watcher-*.jsonl"))
+        assert watcher.registry.get(str(source))[0] == 0
+        assert not (tmp_path / "offsets.json").exists()
+        assert watcher.health_path.exists(), "first flush is blocked and watcher health is still absent"
+        activity = json.loads(watcher.health_path.read_text())
+        assert activity["poll_count"] == 0
+        assert activity["poll_in_progress"] is True
+        assert activity["last_completed_at"] is None
+        assert datetime.fromisoformat(activity["updated_at"]).tzinfo is not None
+        assert watcher_health_fact(watcher.health_path) == (
+            datetime.fromisoformat(activity["updated_at"]),
+            UNOBSERVED,
+            None,
+        )
+    finally:
+        release.set()
+        worker.join(10)
+
+    assert not worker.is_alive()
+    assert not errors
+    completed = json.loads(watcher.health_path.read_text())
+    assert completed["poll_count"] == 1
+    assert completed["poll_in_progress"] is False
+    assert completed["updated_at"] == completed["last_completed_at"] > activity["updated_at"]
+    assert watcher.registry.get(str(source))[0] == source.stat().st_size
+    assert json.loads((tmp_path / "offsets.json").read_text())[str(source)]["offset"] == source.stat().st_size
+
+
+def test_one_flush_syncs_one_queue_file_and_publication_directory(paths, tmp_path, monkeypatch):
+    _root, source, queue, db = paths
+    VectorStore(db).close()
+    barriers = []
+    sync_fd = queue_io._sync_queue_fd
+    sync_directory = queue_io._sync_directory
+
+    def record_file_sync(fd):
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            barriers.append("file")
+        sync_fd(fd)
+
+    def record_directory_sync(directory):
+        if directory == queue:
+            barriers.append("directory")
+        sync_directory(directory)
+
+    monkeypatch.setattr(queue_io, "_sync_queue_fd", record_file_sync)
+    monkeypatch.setattr(queue_io, "_sync_directory", record_directory_sync)
+    watcher = make_watcher(paths, tmp_path)
+    assert watcher.poll_once() == len(MESSAGES)
+    assert barriers == ["file", "directory"]
+    (queued,) = queue.glob("watcher-*.jsonl")
+    events = [json.loads(line) for line in queued.read_text().splitlines()]
+    assert [event["content"] for event in events] == list(MESSAGES)
+    assert [event["kind"] for event in events] == ["watcher_chunk"] * len(MESSAGES)
+    assert [event["source"] for event in events] == ["watcher"] * len(MESSAGES)
+    assert len({event["chunk_id"] for event in events}) == len(MESSAGES)
+    assert [event["source_end_offset"] for event in events] == list(line_end_offsets(source))
+    assert watcher.registry.get(str(source))[0] == source.stat().st_size
+
+    monkeypatch.setenv("BRAINLAYER_DRAIN_MAX_EVENTS_PER_TRANSACTION", "1")
+    for remaining in range(len(MESSAGES) - 1, -1, -1):
+        assert drain_once(db_path=db, queue_dir=queue) == 1
+        if remaining:
+            assert [json.loads(line) for line in queued.read_text().splitlines()] == events[-remaining:]
+    assert not queued.exists()
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute(
+            "SELECT content, source_end_offset FROM chunks WHERE source = 'realtime_watcher' ORDER BY source_end_offset"
+        ).fetchall() == list(zip(MESSAGES, line_end_offsets(source), strict=True))
+
+
+def test_long_poll_activity_keeps_the_last_completed_measurements(paths, tmp_path, monkeypatch):
+    watcher = make_watcher(paths, tmp_path)
+    watcher.poll_once()
+    previous = json.loads(watcher.health_path.read_text())
+    _root, source, queue, _db = paths
+    for name in ("other", "another"):
+        source.with_stem(name).write_bytes(source.read_bytes())
+
+    sync = queue_io._sync_directory
+    clock = time.monotonic
+    elapsed = 0.0
+    during = []
+
+    def between_flushes(directory):
+        nonlocal elapsed
+        sync(directory)
+        if directory == queue:
+            during.append(json.loads(watcher.health_path.read_text()))
+            elapsed += 31.0
+
+    monkeypatch.setattr(time, "monotonic", lambda: clock() + elapsed)
+    monkeypatch.setattr(queue_io, "_sync_directory", between_flushes)
+    watcher.poll_once()
+    first, second = during
+    assert all(
+        snapshot["poll_in_progress"]
+        and snapshot["poll_count"] == previous["poll_count"]
+        and snapshot["last_completed_at"] == previous["updated_at"]
+        and snapshot["catch_up"] == previous["catch_up"]
+        for snapshot in during
+    )
+    assert previous["updated_at"] < first["updated_at"] < second["updated_at"]
+    completed = json.loads(watcher.health_path.read_text())
+    assert completed["updated_at"] > second["updated_at"]
+    assert completed["poll_count"] == previous["poll_count"] + 1
+
+
+def test_drain_preserves_failed_event_and_commits_the_other_batch_events(paths, tmp_path, monkeypatch):
+    _root, _source, queue, db = paths
+    with VectorStore(db) as store:
+        store.conn.execute(
+            f"""
+            CREATE TRIGGER reject_fixture_message BEFORE INSERT ON chunks
+            WHEN NEW.content = '{MESSAGES[1]}'
+            BEGIN SELECT RAISE(ABORT, 'fixture constraint'); END
+            """
+        )
+    make_watcher(paths, tmp_path).poll_once()
+    (queued,) = queue.glob("watcher-*.jsonl")
+
+    monkeypatch.setenv("BRAINLAYER_DRAIN_MAX_EVENTS_PER_TRANSACTION", "1")
+    assert drain_once(db_path=db, queue_dir=queue) == 1
+    assert drain_once(db_path=db, queue_dir=queue) == 0
+    assert drain_once(db_path=db, queue_dir=queue) == 1
+    assert json.loads(queued.read_text())["content"] == MESSAGES[1]
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT content FROM chunks ORDER BY source_end_offset").fetchall() == [
+            (MESSAGES[0],),
+            (MESSAGES[2],),
+        ]
+        conn.execute("DROP TRIGGER reject_fixture_message")
+    assert drain_once(db_path=db, queue_dir=queue) == 1
+    assert not queued.exists()
+
+
+@pytest.mark.parametrize("boundary", ["before_rename", "after_rename"])
+def test_queue_sync_failure_retains_the_whole_batch_for_one_later_retry(paths, tmp_path, monkeypatch, boundary):
+    _root, source, queue, _db = paths
+    watcher = make_watcher(paths, tmp_path)
+    sync_fd, sync_directory = queue_io._sync_queue_fd, queue_io._sync_directory
+    attempts = []
+
+    def fail():
+        attempts.append(boundary)
+        raise OSError("fixture durability barrier unavailable")
+
+    def file_sync(fd):
+        if boundary == "before_rename" and stat.S_ISREG(os.fstat(fd).st_mode):
+            fail()
+        sync_fd(fd)
+
+    def directory_sync(directory):
+        if boundary == "after_rename" and directory == queue:
+            fail()
+        sync_directory(directory)
+
+    with monkeypatch.context() as failure:
+        failure.setattr(queue_io, "_sync_queue_fd", file_sync)
+        failure.setattr(queue_io, "_sync_directory", directory_sync)
+        failure.setenv("BRAINLAYER_WATCHER_FLUSH_RETAIN_LIMIT", "1")
+        for _ in range(3):
+            watcher.poll_once()
+            assert watcher.registry.get(str(source))[0] == 0
+            assert watcher.indexer.total_outputs == 0
+            assert watcher.indexer.retained_failed_input_count() == len(MESSAGES)
+
+    assert attempts == [boundary] * 3
+    assert not list(queue.glob("*.tmp"))
+    assert len(list(queue.glob("*.jsonl"))) == (3 if boundary == "after_rename" else 0)
+    watcher.poll_once()
+    assert watcher.registry.get(str(source))[0] == source.stat().st_size
+    assert watcher.indexer.total_outputs == len(MESSAGES)
+    assert watcher.indexer.retained_failed_input_count() == 0
+
+
+@pytest.mark.parametrize("mode", ["ordinary", "burn"])
+def test_restart_replays_unconfirmed_intents_idempotently_through_the_existing_drain(
+    paths, tmp_path, monkeypatch, mode
+):
+    _root, source, queue, db = paths
+    VectorStore(db).close()
+    watcher = make_watcher(paths, tmp_path)
+    sync = queue_io._sync_directory
+
+    def drain():
+        if mode == "ordinary":
+            return drain_once(db_path=db, queue_dir=queue)
+        result = burn_drain_once(db_path=db, queue_dir=queue)
+        assert result.failed_files == 0
+        return result.applied_events
+
+    def interrupt_before_directory_sync(directory):
+        if directory == queue:
+            raise KeyboardInterrupt
+        sync(directory)
+
+    with monkeypatch.context() as interruption:
+        interruption.setattr(queue_io, "_sync_directory", interrupt_before_directory_sync)
+        with pytest.raises(KeyboardInterrupt):
+            watcher.poll_once()
+
+    assert watcher.registry.get(str(source))[0] == 0
+    assert json.loads(watcher.health_path.read_text())["last_completed_at"] is None
+    (uncertain,) = queue.glob("watcher-*.jsonl")
+    first_ids = [json.loads(line)["chunk_id"] for line in uncertain.read_text().splitlines()]
+    # The old file was visible and may already have reached the drain.
+    assert drain() == len(MESSAGES)
+    restarted = make_watcher(paths, tmp_path)
+    assert restarted.poll_once() == len(MESSAGES)
+    (replay,) = queue.glob("watcher-*.jsonl")
+    assert [json.loads(line)["chunk_id"] for line in replay.read_text().splitlines()] == first_ids
+    assert restarted.registry.get(str(source))[0] == source.stat().st_size
+    assert drain() == len(MESSAGES)
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT count(*) FROM chunks WHERE source = 'realtime_watcher'").fetchone() == (
+            len(MESSAGES),
+        )
+
+
+def line_end_offsets(source: Path):
+    offset = 0
+    for line in source.read_bytes().splitlines(keepends=True):
+        offset += len(line)
+        yield offset

@@ -118,7 +118,8 @@ class Facts:
     # incomplete or malformed payload. () is the default so callers that predate the codes keep
     # heartbeat-only behaviour.
     watcher_stall_codes: Any = ()
-    watcher_poll_count: int | None = None  # with updated_at, the identity of the snapshot read
+    watcher_poll_count: int | None = None  # with the completion timestamp, identifies the stall check
+    watcher_completed_at: Any = UNOBSERVED
     ingest_paused: bool = False
     unindexed_agents: Any = UNOBSERVED  # ("<agent>: <root>", ...) found by the known-agent census this check
     census_incomplete: tuple[str, ...] = ()  # agents the census could not measure this check
@@ -406,11 +407,10 @@ def _catching_up_note(code: str) -> str:
 def _ingest_stall(facts: Facts, before: Mapping[str, Any], watcher: datetime | None, t: Thresholds) -> _Stall:
     """The watcher's stall codes as a severity, counted once per new snapshot.
 
-    Each new snapshot carrying a code is one more alert check. A snapshot is new when its
-    updated_at or poll_count changed (changed, not increased: a backwards clock correction still
-    counts); a re-read frozen file is not a new check and keeps the count. Codes UNOBSERVED (an incomplete or malformed payload,
-    or no read) are never a no-stall reading: the count holds and a blind streak runs, which
-    turns amber after ``unknown_amber_ticks`` like any unknown.
+    Each new completed snapshot carrying a code is one more alert check. Activity updates keep
+    that snapshot's timestamp and poll count. Older producers use updated_at for completion.
+    Codes UNOBSERVED hold the count and run a blind streak, which turns amber after
+    ``unknown_amber_ticks`` like any unknown.
     """
     ticks = int(before.get("alert_ticks") or 0)
     seen = before.get("alert_seen")
@@ -428,7 +428,8 @@ def _ingest_stall(facts: Facts, before: Mapping[str, Any], watcher: datetime | N
         blind = 0
         if facts.stores_paused:
             codes = tuple(c for c in codes if c != "coverage_drop")  # the paused drain writes nothing
-        snapshot = [watcher.astimezone(UTC).isoformat(), facts.watcher_poll_count]
+        completed = watcher if facts.watcher_completed_at is UNOBSERVED else _aware(facts.watcher_completed_at)
+        snapshot = [completed.astimezone(UTC).isoformat(), facts.watcher_poll_count] if completed else None
         if seen != snapshot:
             ticks, seen = (ticks + 1 if codes else ticks if catching_up else 0), snapshot
     elif not isinstance(codes, tuple):

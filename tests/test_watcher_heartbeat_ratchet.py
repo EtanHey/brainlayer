@@ -23,9 +23,14 @@ def evidence(tmp_path, monkeypatch):
     }
     compile_sources["ProcessEvidence.swift"] = digest(enum_file)
     expected = dict.fromkeys(
-        ["fresh", "refresh_recovery", "boundary_300", "future", "timezone", "scan_recovery"], "running"
+        ["fresh", "refresh_recovery", "boundary_300", "future", "timezone", "scan_recovery", "first_flush_activity"],
+        "running",
     )
-    expected.update(dict.fromkeys(["stale", "unrelated_store", "boundary_over_300", "scan_in_progress"], "degraded"))
+    expected.update(
+        dict.fromkeys(
+            ["stale", "unrelated_store", "boundary_over_300", "scan_in_progress", "blocked_flush_stale"], "degraded"
+        )
+    )
     expected.update(missing="unknown", malformed="unknown", stopped="stopped")
     return {
         "schema": 2,

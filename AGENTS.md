@@ -352,9 +352,12 @@ brainlayer search "how did I implement authentication"
 - Offset persistence: `~/.local/share/brainlayer/offsets.json` (survives restarts)
 - Rewind detection: file shrink = checkpoint restore → soft-archives reverted chunks
 - Axiom telemetry: startup, flush, error, heartbeat (60s threshold, but it is checked once per poll, so at the 30s poll default the real spacing is ~60-95s — measured 91s; do not alert on a 60s cadence) to `brainlayer-watcher` dataset
-- **Liveness: read `watcher-health.json`, not a log stream.** It is the canonical surface, it is
-  JSON, and both `poll_count` and `updated_at` advance on every poll — which is what a sampler
-  needs. Its path is **database-relative** (`watcher-health.json` beside the resolved DB), so with
+- **Liveness: read `watcher-health.json`.** `updated_at` also refreshes at work checkpoints
+  during a long poll. A blocked operation cannot refresh itself. `poll_in_progress` identifies
+  activity snapshots, which retain the previous coverage and stall measurements.
+  `poll_count` counts completed polls per process. `last_completed_at` identifies when those
+  measurements were taken and is null until the first poll finishes. Drain progress has its own health file.
+  Its path is **database-relative** (`watcher-health.json` beside the resolved DB), so with
   `BRAINLAYER_DB` set it is NOT under `~/.local/share/brainlayer` —
   `~/.local/share/brainlayer/watcher-health.json` is only the canonical-DB default. The startup
   banner prints the path it actually used; `BRAINLAYER_WATCHER_HEALTH_PATH` overrides it outright.

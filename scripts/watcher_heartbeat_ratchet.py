@@ -71,6 +71,7 @@ def measure(directory: Path, evidence_root: Path | None = None) -> dict:
     for key in ("AXIOM_TOKEN", "BRAINLAYER_INGEST_DENYLIST"):
         os.environ.pop(key, None)
     sys.path.insert(0, str(ROOT / "src"))
+    from brainlayer import queue_io
     from brainlayer.queue_io import enqueue_store
     from brainlayer.watcher import JSONLWatcher, WatchRoot
     from brainlayer.watcher_bridge import create_flush_callback
@@ -124,20 +125,14 @@ def measure(directory: Path, evidence_root: Path | None = None) -> dict:
         batch_size=1,
         on_flush=create_flush_callback(directory / "private.db", arbitrated=True),
     )
-    watcher.poll_once()
-    payload = json.loads(health.read_text())
-    queued = list((directory / "queue").glob("watcher-*.jsonl"))
-    if not queued or not all(json.loads(p.read_text())["content"] for p in queued):
-        raise RuntimeError("real watcher bridge did not produce queued ingest")
-    heartbeat = datetime.fromisoformat(payload["updated_at"])
     results = []
 
-    def check(name, expected, now=None, process="running"):
+    def check(name, expected, now=None, process="running", path=health):
         result = json.loads(
             subprocess.check_output(
                 [
                     str(binary),
-                    str(health),
+                    str(path),
                     (now or datetime.now(timezone.utc)).isoformat(),
                     process,
                 ],
@@ -148,6 +143,36 @@ def measure(directory: Path, evidence_root: Path | None = None) -> dict:
         results.append({"name": name, "expected": expected, "observed": result["state"]})
         if result["state"] != expected:
             raise RuntimeError(f"{name}: expected {expected}, got {result}")
+
+    queue = directory / "queue"
+    first_activity = directory / "first-activity.json"
+    sync_directory = queue_io._sync_directory
+
+    def observe_first_publication(path):
+        if path == queue:
+            first_activity.write_bytes(health.read_bytes())
+        sync_directory(path)
+
+    queue_io._sync_directory = observe_first_publication
+    try:
+        watcher.poll_once()
+    finally:
+        queue_io._sync_directory = sync_directory
+    activity = json.loads(first_activity.read_text())
+    if (
+        activity["poll_in_progress"] is not True
+        or activity["poll_count"] != 0
+        or activity["last_completed_at"] is not None
+    ):
+        raise RuntimeError("first queue publication did not expose an unfinished poll")
+    at = datetime.fromisoformat(activity["updated_at"])
+    check("first_flush_activity", "running", at, path=first_activity)
+    check("blocked_flush_stale", "degraded", at + timedelta(seconds=301), path=first_activity)
+    payload = json.loads(health.read_text())
+    queued = list(queue.glob("watcher-*.jsonl"))
+    if not queued or not all(json.loads(line)["content"] for p in queued for line in p.read_text().splitlines()):
+        raise RuntimeError("real watcher bridge did not produce queued ingest")
+    heartbeat = datetime.fromisoformat(payload["updated_at"])
 
     check("fresh", "running")
     check("boundary_300", "running", heartbeat + timedelta(seconds=300))
@@ -225,7 +250,7 @@ def measure(directory: Path, evidence_root: Path | None = None) -> dict:
                 raise RuntimeError("store stimulus escaped the held filesystem barrier")
             store(index)
         validate_stores(stores)
-        if health.read_bytes() != before_scan or not progress or watcher.poll_count != refreshed["poll_count"] + 1:
+        if health.read_bytes() != before_scan or not progress or watcher.poll_count != refreshed["poll_count"]:
             raise RuntimeError("scan progress incorrectly became a completed heartbeat")
         check("scan_in_progress", "degraded")
         scan_delay_seconds = time.monotonic() - scan_started

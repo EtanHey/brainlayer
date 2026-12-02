@@ -52,7 +52,7 @@ from .pipeline.chunk import chunk_content
 from .pipeline.classify import classify_content, classify_thinking
 from .pipeline.correction_detection import build_correction_tags
 from .pipeline.secret_scrub import scrub_secrets
-from .queue_io import enqueue_watcher_chunk
+from .queue_io import enqueue_watcher_chunk, enqueue_watcher_chunks
 from .queued_messages import queued_user_text
 from .t3_provenance import (
     T3_LINKAGE_HOLD_KEY,
@@ -484,6 +484,7 @@ def create_flush_callback(
         inserted = 0
         skipped = 0
         deferred_entries: list[dict[str, Any]] = []
+        queued_chunks: list[dict[str, Any]] = []
         source_files_seen: set[str] = set()
         confirmed_offsets: dict[str, int] = {}
         t3_session_identity_cache: dict = {}
@@ -515,9 +516,7 @@ def create_flush_callback(
             provenance_class: str,
             source_class: str | None,
         ) -> None:
-            metrics.run(
-                "publish",
-                enqueue_watcher_chunk if preview_chunks is None else lambda **row: preview_chunks.append(row),
+            row = dict(
                 chunk_id=chunk_id,
                 content=clean_content,
                 metadata=metadata,
@@ -535,6 +534,12 @@ def create_flush_callback(
                 provenance_class=provenance_class,
                 source_class=source_class,
             )
+            if preview_chunks is not None:
+                preview_chunks.append(row)
+            elif arbitrated:
+                queued_chunks.append(row)
+            else:
+                metrics.run("publish", enqueue_watcher_chunk, **row)
 
         for entry in entries:
             source_file = entry.get("_source_file", "unknown")
@@ -933,6 +938,10 @@ def create_flush_callback(
             return FlushWatermarks(
                 confirmed_offsets, inserted=inserted, skipped=skipped, deferred_entries=deferred_entries
             )
+        if queued_chunks:
+            # Watermarks and publication telemetry can leave this callback only
+            # after both the file and its final directory entry are durable.
+            metrics.run("publish", enqueue_watcher_chunks, queued_chunks)
         latency_ms = (_time.monotonic() - flush_start) * 1000
 
         if inserted > 0:

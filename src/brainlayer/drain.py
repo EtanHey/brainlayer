@@ -1303,6 +1303,19 @@ def _apply_event(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
     return ApplyResult()
 
 
+def _apply_watcher_batch_event(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult | None:
+    """Isolate event data errors while preserving retry on database or storage failures."""
+    conn.execute("SAVEPOINT watcher_queue_event")
+    try:
+        result = _apply_event(conn, event)
+    except (TypeError, ValueError, OverflowError, apsw.BindingsError, apsw.ConstraintError) as error:
+        conn.execute("ROLLBACK TO watcher_queue_event")
+        logger.error("Watcher event %s remains queued: %s", event.get("chunk_id"), error)
+        result = None
+    conn.execute("RELEASE watcher_queue_event")
+    return result
+
+
 def _read_events(path: Path) -> list[dict[str, Any]]:
     events = []
     for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
@@ -1845,6 +1858,10 @@ def drain_once(
             if not events:
                 _unlink_processed_file(path, log_path)
                 continue
+            watcher_batch = len(events) > 1 and all(
+                _event_payload(event).get("kind") == "watcher_chunk" for event in events
+            )
+            apply_event = _apply_watcher_batch_event if watcher_batch else _apply_event
             events_to_apply: list[dict[str, Any]] = []
             remaining_events: list[dict[str, Any]] = []
             for event in events:
@@ -1884,6 +1901,7 @@ def drain_once(
                 collision_ids: list[str] = []
                 store_chunk_ids: list[str] = []
                 fallback_markers: list[FallbackReplayMarker] = []
+                failed_events: list[dict[str, Any]] = []
                 metrics = (
                     encoding_metrics
                     if attempt == 0
@@ -1908,7 +1926,10 @@ def drain_once(
                     ensure_dedupe_schema(conn)
                     metrics.run("begin", conn.execute, "BEGIN IMMEDIATE")
                     for event in events_to_apply:
-                        result = metrics.run("apply", _apply_event, conn, event)
+                        result = metrics.run("apply", apply_event, conn, event)
+                        if result is None:
+                            failed_events.append(event)
+                            continue
                         if result.chunk_id:
                             committed_events.append(event)
                             store_chunk_ids.append(result.chunk_id)
@@ -1942,9 +1963,14 @@ def drain_once(
                     for chunk_id in collision_ids:
                         _log(log_path, f"WARN: queued chunk_id {chunk_id} collided with existing row, dropped")
                     queue_cleanup_succeeded = True
-                    if remaining_events:
+                    if failed_events and not (attempt_drained or remaining_events):
+                        # All events still need retry and none are waiting behind them.
+                        queue_cleanup_succeeded = False
+                    elif remaining_events or failed_events:
                         try:
-                            _preserve_remaining_events(path, remaining_events)
+                            # Read the unattempted tail before retrying a data error. If the
+                            # rewrite fails, the committed events can replay idempotently.
+                            _preserve_remaining_events(path, remaining_events + failed_events)
                         except OSError as exc:
                             queue_cleanup_succeeded = False
                             _log(
