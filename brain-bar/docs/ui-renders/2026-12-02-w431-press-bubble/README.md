@@ -14,4 +14,4 @@ Set `W431_STATE_SHEET_OUT` and run `GlassTabStateSheetTests.testPressBubbleState
 
 [PressBubbleCapture.swift](PressBubbleCapture.swift) is a standalone capture fixture compiled with GlassTabPager.swift. In the toolbar fixture, live pointer input grew the selection from 27 pt at rest to 43.2 pt while held, then settled on Jobs at 27 pt. The immediate toolbar ancestors reported that they allow drawing beyond their bounds. The window frame clips at the window boundary.
 
-The M1's Screen Recording permission denied display capture from SSH. The five-second video, the matching still and live material/clipping inspection await the capture from a local M1 session with existing Screen Recording permission.
+The [local M1 toolbar recording](tabs.mov) shows Backups held, the drag toward Jobs and Jobs selected on release. The five-second display capture encoded 4.575 seconds at 488 × 120. The [held frame](pressed.png) comes from 1.75 seconds. The [comparison with installed 1.6.17](press-comparison.png) preserves source pixel scale. The older crop trims the lens vertically. Claude visual review is pending.
