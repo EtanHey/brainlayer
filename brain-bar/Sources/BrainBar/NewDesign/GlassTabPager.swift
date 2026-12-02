@@ -1372,8 +1372,12 @@ final class GlassTabSegmentsView: NSView {
         if self.symbols != symbols || titles != labels || changed {
             self.symbols = symbols
             titles = labels
+            // One icon box for the row, the tallest symbol's height: each glyph is centred in it and every title starts
+            // under it, so the titles share one baseline whatever their icons' heights (Narration's speaker is shorter).
+            let icons = symbols.map { $0.flatMap { Self.symbolIcon($0, controlSize: controlSize) } }
+            let iconBox = icons.compactMap { $0?.size.height }.max() ?? 0
             for (i, label) in labels.enumerated() {
-                let image = symbols[i].flatMap { Self.stackedImage(symbol: $0, title: label, controlSize: controlSize) }
+                let image = icons[i].map { Self.stackedImage(icon: $0, iconBox: iconBox, title: label, controlSize: controlSize) }
                 guard image != nil || control.image(forSegment: i) != nil else { continue }
                 control.setImage(image, forSegment: i)
                 control.setImageScaling(.scaleNone, forSegment: i)
@@ -1413,23 +1417,28 @@ final class GlassTabSegmentsView: NSView {
     /// The gap between an icon and the title under it (VoiceBar 2.4.8: 3 pt; 2 pt keeps 4 pt clear inside the selection).
     static let stackedGap: CGFloat = 2
 
+    /// A tab's icon: the symbol at the label size, semibold (VoiceBar 2.4.8's Settings row).
+    static func symbolIcon(_ name: String, controlSize: NSControl.ControlSize) -> NSImage? {
+        let configuration = NSImage.SymbolConfiguration(pointSize: NSFont.systemFontSize(for: controlSize), weight: .semibold)
+        return NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(configuration)
+    }
+
     /// A tab's icon above its title, centred on each other, as one template image (VoiceBar 2.4.8's Settings row: the
-    /// symbol at the label size, semibold; the title 3 pt smaller, medium; 3 pt between). The image's accessibility
-    /// description is the title, so the segment keeps its name.
-    static func stackedImage(symbol: String, title: String, controlSize: NSControl.ControlSize) -> NSImage? {
+    /// title 3 pt smaller than the label size, medium; `stackedGap` between). The icon is centred in an `iconBox`-tall
+    /// box shared by the row, so every title sits at the same height in its image and the row's titles share a
+    /// baseline. The image's accessibility description is the title, so the segment keeps its name.
+    static func stackedImage(icon: NSImage, iconBox: CGFloat, title: String, controlSize: NSControl.ControlSize) -> NSImage {
         let base = NSFont.systemFontSize(for: controlSize)
-        let configuration = NSImage.SymbolConfiguration(pointSize: base, weight: .semibold)
-        guard let icon = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
-            .withSymbolConfiguration(configuration) else { return nil }
         let font = NSFont.systemFont(ofSize: max(base - 3, 9), weight: .medium)
         let text = NSAttributedString(string: title, attributes: [.font: font, .foregroundColor: NSColor.black])
         let textSize = text.size()
-        let size = NSSize(width: ceil(max(icon.size.width, textSize.width)),
-                          height: ceil(icon.size.height + stackedGap + textSize.height))
+        let box = max(iconBox, icon.size.height)
+        let size = NSSize(width: ceil(max(icon.size.width, textSize.width)), height: ceil(box + stackedGap + textSize.height))
         let image = NSImage(size: size, flipped: true) { rect in
-            let iconRect = NSRect(x: (rect.width - icon.size.width) / 2, y: 0, width: icon.size.width, height: icon.size.height)
+            let iconRect = NSRect(x: (rect.width - icon.size.width) / 2, y: (box - icon.size.height) / 2,
+                                  width: icon.size.width, height: icon.size.height)
             icon.draw(in: iconRect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
-            text.draw(at: NSPoint(x: (rect.width - textSize.width) / 2, y: icon.size.height + stackedGap))
+            text.draw(at: NSPoint(x: (rect.width - textSize.width) / 2, y: box + stackedGap))
             return true
         }
         image.isTemplate = true

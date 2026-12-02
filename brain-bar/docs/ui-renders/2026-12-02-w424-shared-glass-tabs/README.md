@@ -29,6 +29,7 @@ To regenerate: `W424_STATE_SHEET_OUT=<dir> swift test --filter GlassTabStateShee
   - The selection is the segment inset by the toolbar's 4.5 pt, which keeps it concentric with the capsule.
   - Its cell, `GlassTabCapsuleCell`, draws each segment's content centred in its rect, so every selection holds its icon and title (or title) with at least 4 pt on every side, centred (r2, `testTheSelectionHoldsItsContentCentredOnEveryTab`).
   - It draws only labels and icons: no dividers in any state, and the glass is visible at rest.
+  - In the icon row every icon is centred in one shared box (the row's tallest symbol), so all titles share one baseline (r3, `testTheTitlesUnderTheIconsShareOneBaseline`).
 - **No stroke of our own.** Nothing in the capsule path draws a stroke or border. A grep of `GlassTabPager.swift` for stroke and border finds only `strokeBorder` in `GlassTabBar`, the hand-drawn bar that BrainBar's range switch still uses, which is not part of the tab bar.
   - The hairline edge on the selection and on the capsule in this sheet is `NSGlassEffectView`'s own material rim, drawn offscreen. The toolbar row shows the same edge.
   - Whether it reads as a stroke on screen is decided by voicelayer-lead's capture on the M1.

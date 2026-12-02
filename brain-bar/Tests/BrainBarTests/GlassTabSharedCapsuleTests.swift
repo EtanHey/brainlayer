@@ -160,6 +160,32 @@ final class GlassTabSharedCapsuleTests: XCTestCase {
         }
     }
 
+    /// Look round 2 (lead, #1939 at f153dfb4): "Narration" sat about 1 pt above the other titles, because its speaker is
+    /// shorter and each icon-and-title image was centred on its own height. Now the row's icons share one box, so in
+    /// the 5-tab row every title's cap line (each title starts with a capital) agrees within 0.5 pt: one baseline.
+    func testTheTitlesUnderTheIconsShareOneBaseline() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("the system's glass exists on macOS 26 and later") }
+        for appearance in [NSAppearance.Name.darkAqua, .aqua] {
+            let bar = try Sheet.hostedBar(appearance, tabs: Sheet.settings)
+            defer { bar.window.close(); withExtendedLifetime(bar.keep) {} }
+            let control = bar.tabs.control
+            let bezel = GlassTabSegmentsView.bezel(of: control)
+            let rep = try XCTUnwrap(control.bitmapImageRepForCachingDisplay(in: bezel))
+            control.cacheDisplay(in: bezel, to: rep)
+            let scale = CGFloat(rep.pixelsWide) / bezel.width
+            var capLines: [CGFloat] = []
+            for (i, segment) in bar.tabs.geometry.segments.enumerated() {
+                let runs = Self.inkRuns(rep, scale: scale, segment: segment, bezel: bezel)
+                let title = try XCTUnwrap(runs.last, "\(Sheet.settings[i].title) draws its title")
+                XCTAssertGreaterThanOrEqual(runs.count, 2)
+                capLines.append(title.rows.lowerBound)
+            }
+            print("[w424] r3 \(appearance.rawValue) title cap lines \(capLines)")
+            let spread = (capLines.max() ?? 0) - (capLines.min() ?? 0)
+            XCTAssertLessThanOrEqual(spread, 0.5, "\(appearance.rawValue): every title on one baseline (cap lines \(capLines))")
+        }
+    }
+
     /// Look round 1 (lead, #1939 at 0a25394c): in the icon row the selection missed its content (General's ring began at
     /// the capsule's inset with the gear to its right; History's cut through the "H"). Now, for every tab of both rows,
     /// the selection at rest on it holds the tab's whole content (icon and title, or title) with at least 4 pt on every
