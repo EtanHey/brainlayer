@@ -40,6 +40,18 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.20] - 2026-12-02
+
+### Upgrades accept the 14:00 backup schedule, the backup holds the heavy slot only for its snapshot, and BrainBar's agents column centres a running harness's logo and count
+
+- Upgrades reconcile the maintenance job's new 14:00 schedule instead of refusing with "explicit replan required"; an existing install keeps its current launcher type (#1937)
+- Release the backup heavy slot before the Drive upload; the lock now names its owner, and the snapshot window follows the configured calendar start, so the 14:00 run takes its snapshot (#1934)
+- BrainBar: in the agents column, a running harness's logo and count are centred together; idle logos unchanged (#1938)
+- Name installer-owned BrainLayer jobs on a first install where the Golems job app is available, so Login Items lists them by name; existing installs keep their launcher until a later adoption release (#1931)
+- Verify BrainBar ZIPs for tags that predate the verifier (#1933)
+- Skip the real-child resource-policy tests when the suite runs niced, and run them on the macOS CI job (#1935)
+- Docs: UI work names both design skills in the PR body (#1926)
+
 ## [1.6.19] - 2026-12-01
 
 ### BrainBar's tabs follow your swipe in Apple's glass, future updates (from 1.6.19 on) no longer crash a background Python, and the updater's backup copies stop counting as a second BrainBar
