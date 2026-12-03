@@ -11,8 +11,8 @@ import SwiftUI
 // glass lens, focus and the arrow keys. BrainBar's page tabs (`GlassTabSegments`, over this pager) and its range switch
 // are the same control, differing only in labels, size and what a pick does.
 //
-// 1. Live tracking: the pages follow the fingers 1:1 (`progress`); the control's selection moves once per swipe, to
-//    the tab the swipe will settle on (`shownSelection`), never between two tabs.
+// 1. Live tracking: the pages follow the fingers up to the neighbouring tab. The control highlights the nearest
+//    reachable tab (`shownSelection`), with a wider threshold when the fingers reverse direction.
 // 2. Release: one spring settles the pages on the tab picked by position + projected velocity.
 // 3. Click: the same spring, from the presented position.
 // 4. No layout shift: the segments size to their labels (`.fit`); a selection never re-lays out a label.
@@ -136,11 +136,11 @@ struct GlassTabSpring: Equatable {
     static let returnHysteresis = 0.1
 
     /// The one tab that is live now (BrainBar: the page that takes clicks and is read by VoiceOver, `NDPageStrip`):
-    /// while the fingers hold the pages, the nearest one, so it moves at the halfway point (with `returnHysteresis`
+    /// while the fingers hold the pages, the nearest reachable one, so it moves at halfway (with `returnHysteresis`
     /// on the way back); otherwise the selection, which a release, click or key already picked, so it lands there at
     /// once while the pages still settle. Published, and recomputed on every change of position or phase: a release
     /// whose settle changes neither the selection nor the position (it only starts the spring) still reaches it at
-    /// once (w381). The tabs themselves draw `progress`, never this.
+    /// once (w381). The native strip also uses this index for its highlight.
     @Published private(set) var shownSelection: Int
 
     // MARK: Tracking (two fingers)
@@ -357,13 +357,17 @@ struct GlassTabSpring: Equatable {
         if rests { onRest?() }
     }
 
-    /// `shownSelection` for the present position and phase. While tracking, the nearest tab, reached at the halfway
+    /// `shownSelection` for the present position and phase. While tracking, the nearest reachable tab at the halfway
     /// point going away from where the swipe started and `returnHysteresis` further on the way back.
     private func updateShownSelection() {
         var shown = selection
         if phase == .tracking {
             shown = shownSelection
-            let nearest = min(max(Int(progress.rounded()), 0), lastIndex)
+            // A re-grab can start outside the release's range while an earlier click is still settling.
+            let lower = max(0, origin - 1)
+            let upper = min(lastIndex, origin + 1)
+            shown = min(max(shown, lower), upper)
+            let nearest = min(max(Int(progress.rounded()), lower), upper)
             if nearest != shown {
                 let back = abs(nearest - origin) < abs(shown - origin)
                 let needed = 0.5 + (back ? Self.returnHysteresis : 0)
@@ -495,11 +499,9 @@ struct GlassTabControl: View {
     }
 }
 
-/// The pager's tabs: `GlassTabControl` showing the pager's `shownSelection`. The pages follow the fingers 1:1; the
-/// control's selection moves once per swipe, to the tab the swipe will settle on:
-/// - while the fingers hold the pages, the nearest tab, reached at the halfway point going away from where the swipe
-///   started and only 0.1 of a tab further on the way back (`GlassTabPager.returnHysteresis`), so a slow swipe that
-///   hovers at the halfway point never flickers it;
+/// The pager's tabs show `shownSelection` through `GlassTabControl`:
+/// - while the fingers hold the pages, the highlight follows the nearest reachable tab. It moves at halfway on
+///   the way out and 0.1 tab further back on reversal, so it can change again beyond the return threshold;
 /// - at the release, the tab the release picked (position plus projected velocity, the settle's own target), so a flick
 ///   that lifts before halfway moves it once, at the lift.
 /// A click, a press-drag across the tabs, Space and the arrow keys are the control's own; its pick goes through `select`.
@@ -516,16 +518,20 @@ struct GlassTabSegments: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// The pager's `shownSelection`, taken only when it changes: a swipe's frames never re-run this view.
     @State private var shown: Int?
+    @State private var pickerSelection: Int?
 
     /// A segment's label: the title, then the count when there is one ("Backups 2").
     static func label(_ tab: GlassTab) -> String { tab.count >= 1 ? "\(tab.title) \(tab.count)" : tab.title }
 
+    /// During a held swipe, the strip shows the live tab while VoiceOver keeps the last committed pick.
+    /// The picker's value changes once on commit, so moving across the threshold doesn't announce a page.
     var body: some View {
         GlassTabControl(labels: tabs.map(Self.label), symbols: tabs.map(\.symbol), selected: shown ?? pager.shownSelection,
                         accessibilityLabel: accessibilityLabel, capsule: capsule, size: size,
                         pick: { [pager, now] in pager.select($0, at: now()) })
             .fixedSize()
             .onReceive(pager.$shownSelection.removeDuplicates()) { value in if shown != value { shown = value } }
+            .onReceive(pager.$selection.removeDuplicates()) { pickerSelection = $0 }
             .onAppear { pager.reduceMotion = reduceMotion }
             .onChange(of: reduceMotion) { _, value in pager.reduceMotion = value }
             .accessibilityRepresentation {
@@ -539,7 +545,7 @@ struct GlassTabSegments: View {
     /// What VoiceOver's picker reads and sets: the selected tab, which changes when a release, click or key commits to
     /// it (never at each frame of a swipe). A pick goes through `select`, like a click.
     var accessibilitySelection: Binding<Int> {
-        Binding(get: { pager.selection }, set: { pager.select($0, at: now()) })
+        Binding(get: { pickerSelection ?? pager.selection }, set: { pager.select($0, at: now()) })
     }
 }
 

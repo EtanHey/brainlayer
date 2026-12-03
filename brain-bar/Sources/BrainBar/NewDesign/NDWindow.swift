@@ -132,8 +132,8 @@ struct NDTitleBar: View {
 
 /// The window's page tabs: Overview, Backups, Jobs, each with its count of problems, on the system's segmented control
 /// (`GlassTabSegments`, the same control as the range switch): in the toolbar AppKit draws it as one glass capsule sized
-/// to its labels, with its own selection and press; the selection moves once per swipe, to the page it will settle on. R1.12 (§ D): a count is plain text
-/// in the label ("Backups 2"), never a red mark; it still says where the problem lives.
+/// to its labels. The highlight follows the nearest reachable page during a swipe and the picked page on lift.
+/// R1.12 (§ D): a count is plain text in the label ("Backups 2").
 struct NDPageTabs: View {
     @ObservedObject var store: NDStore
     var body: some View { bar }

@@ -25,6 +25,7 @@ final class BrainBarNativeTabSelectionTests: XCTestCase {
 
             check("Rest")
             try simulatePointerTracking(control, check: check)
+            XCTAssertEqual(pager.selection, 1, "Lift action selected Backups in the pager")
             pager.jump(to: 0)
             check("Reset")
             pager.grab(at: 1)
@@ -105,42 +106,75 @@ final class BrainBarNativeTabSelectionTests: XCTestCase {
         XCTAssertEqual(control.selectedSegment, 0, "Crossing the return threshold switches it back")
     }
 
-    func testSelectionFlipMovesThePresentedPageByOnlyTheEventDelta() throws {
+    func testLongHeldSwipeKeepsBackupsSelectedThroughRelease() throws {
         let store = fixture()
-        let size = NSSize(width: 400, height: 320)
-        let host = HiddenHost(NDWindowRoot(store: store, drawsTrafficLights: true), size: size)
+        let host = HiddenHost(NDPageTabs(store: store), size: NSSize(width: 390, height: 80))
         defer { host.window.close() }
-        host.layout(turn: 0.2)
-        let tabs = try control(in: host.view, named: "Pages")
-        let scrollViews = views(in: host.view).compactMap { $0 as? NSScrollView }
-        func visibleWidth(_ scroll: NSScrollView) -> CGFloat {
-            scroll.convert(scroll.bounds, to: host.view).intersection(host.view.bounds).width
+        let control = try control(in: host.view, named: "Pages")
+        let pager = store.tabs
+        XCTAssertEqual(control.selectedSegment, 0, "Starts on Overview")
+
+        pager.grab(at: 1)
+        for step in 1...16 {
+            pager.drag(by: 0.1, at: 1 + Double(step) * 0.05)
+            host.layout()
+            XCTAssertEqual(control.selectedSegment, step < 5 ? 0 : 1, "Held at step \(step)")
         }
-        let page = try XCTUnwrap(scrollViews.max { visibleWidth($0) < visibleWidth($1) }, "Overview has a page scroll view")
-        XCTAssertGreaterThan(visibleWidth(page), size.width / 2)
-        func presentedLeft() -> CGFloat {
-            if let presented = page.layer?.presentation(), let root = host.view.layer?.presentation() {
-                return presented.convert(presented.bounds, to: root).minX
-            }
-            return page.convert(page.bounds, to: host.view).minX
-        }
-        let rest = presentedLeft()
-        store.drivePages(.grab(-192), at: 1, width: size.width)
+        host.layout(turn: 0.06)
+        XCTAssertEqual(control.selectedSegment, 1, "Backups while paused")
+        let picker = NDPageTabs(store: store).bar.accessibilitySelection
+        XCTAssertEqual(picker.wrappedValue, 0, "VoiceOver still reports Overview during the hold")
+        pager.release(at: 2.1)
         host.layout()
-        let before = presentedLeft()
-        XCTAssertEqual(before - rest, -192, accuracy: 0.5)
-        XCTAssertEqual(store.tabs.shownSelection, 0)
+        XCTAssertEqual(control.selectedSegment, 1, "Backups after lifting")
+        XCTAssertEqual(picker.wrappedValue, 1, "VoiceOver reports Backups on commit")
+        XCTAssertEqual(pager.selection, 1)
+    }
+
+    func testSwipeInterruptingAJobsClickHighlightsAReachableTab() throws {
+        let store = fixture()
+        let host = HiddenHost(NDPageTabs(store: store), size: NSSize(width: 390, height: 80))
+        defer { host.window.close() }
+        let control = try control(in: host.view, named: "Pages")
+        let pager = store.tabs
+        pager.isLive = { true }
+        pager.select(2, at: 1)
+        pager.tick(at: 1.01)
+        XCTAssertLessThan(pager.progress, 0.5, "The slide is still over Overview")
+
+        pager.grab(at: 1.02)
+        host.layout()
+        XCTAssertEqual(control.selectedSegment, 1, "Backups is the nearest tab reachable from Jobs")
+        pager.release(at: 1.3)
+        host.layout()
+        XCTAssertEqual(control.selectedSegment, 1, "Lifting settles on Backups")
+    }
+
+    // Offscreen, Core Animation can return a presentation layer that never advances (observed on macOS 15 CI).
+    // This pins the pager's offset and the native index; presented page travel needs a visible window.
+    func testSwipeEventDeltaUpdatesPagerOffsetAndNativeSelectionOffscreen() throws {
+        let store = fixture()
+        let width: CGFloat = 400
+        let host = HiddenHost(NDPageTabs(store: store), size: NSSize(width: width, height: 80))
+        defer { host.window.close() }
+        let tabs = try control(in: host.view, named: "Pages")
+
+        store.drivePages(.grab(-192), at: 1, width: width)
+        host.layout()
+        let before = store.tabs.progress
+        XCTAssertEqual(before, 0.48, accuracy: 0.001)
         XCTAssertEqual(tabs.selectedSegment, 0, "Native Overview selection before the flip")
 
         let delta: CGFloat = -16
-        store.drivePages(.move(delta), at: 1.05, width: size.width)
-        host.layout(turn: 0.001)
-        XCTAssertEqual(store.tabs.shownSelection, 1)
+        store.drivePages(.move(delta), at: 1.05, width: width)
+        host.layout()
+        let after = store.tabs.progress
+        XCTAssertEqual(after - before, 0.04, accuracy: 0.001)
         XCTAssertEqual(store.tabs.phase, .tracking)
-        XCTAssertEqual(presentedLeft() - before, delta, accuracy: 0.5, "Immediate movement at the selection flip")
-        host.layout(turn: 0.06)
         XCTAssertEqual(tabs.selectedSegment, 1, "Native Backups selection after the flip")
-        XCTAssertEqual(presentedLeft() - before, delta, accuracy: 0.5, "No movement after the fingers stop")
+        host.layout(turn: 0.06)
+        XCTAssertEqual(store.tabs.progress, after, accuracy: 0.001)
+        XCTAssertEqual(tabs.selectedSegment, 1, "Backups stays selected while held")
     }
 
     func testRangeAndPageTabsHaveTheSameRestGeometry() throws {
@@ -210,8 +244,14 @@ final class BrainBarNativeTabSelectionTests: XCTestCase {
         configure(labels, .large, .automatic)
         let capsuleWidth = measuredView.intrinsicContentSize.width
         XCTAssertGreaterThan(capsuleWidth, 0, "Changing the capsule must leave a measurable control")
-        measuredView.layoutSubtreeIfNeeded()
-        XCTAssertEqual(measuredView.intrinsicContentSize.width, capsuleWidth, accuracy: 0.5)
+        #if W440_MAIN
+        let control = measuredView.control
+        #else
+        let control = measuredView
+        #endif
+        control.layoutSubtreeIfNeeded()
+        control.sizeToFit()
+        XCTAssertEqual(control.bounds.width, capsuleWidth, accuracy: 0.5, "Width of the fitted native control")
     }
 
     func testWriteNativeTabStateSheets() throws {
@@ -327,12 +367,11 @@ final class BrainBarNativeTabSelectionTests: XCTestCase {
         check("Press")
         _ = cell.continueTracking(last: start, current: end, in: control)
         check("Drag")
-        let selectedBeforeLift = control.selectedSegment
+        XCTAssertEqual(control.selectedSegment, 0, "Overview while the drag is held")
         cell.stopTracking(last: start, current: end, in: control, mouseIsUp: true)
-        // NSControl dispatches the action after its cell ends tracking. The callbacks alone only change the cell.
-        if control.selectedSegment >= 0, control.selectedSegment != selectedBeforeLift {
-            XCTAssertTrue(control.sendAction(control.action, to: control.target))
-        }
+        XCTAssertEqual(control.selectedSegment, 1, "The cell selects Backups on lift")
+        // The offscreen cell callbacks update selection. Dispatch the control action that AppKit sends on lift.
+        XCTAssertTrue(control.sendAction(control.action, to: control.target))
         check("Lift")
     }
 

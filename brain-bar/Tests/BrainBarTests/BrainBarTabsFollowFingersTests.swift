@@ -274,9 +274,10 @@ final class BrainBarTabsFollowFingersTests: XCTestCase {
             window.setFrame(target, display: false)
             finish()
         }
-        let tallest = NDPage.allCases.map {
-            NDPageHeight.window(store, page: $0, screen: controller.fitScreenHeight, titleBarHeight: controller.fitTitleBarHeight)
-        }.max()!
+        let heights = NDPage.allCases.map { page in
+            NDPageHeight.window(store, page: page, screen: controller.fitScreenHeight, titleBarHeight: controller.fitTitleBarHeight)
+        }
+        let tallest = try XCTUnwrap(heights.max())
         for page in NDPage.allCases {
             XCTAssertEqual(NDPageHeight.fitted(store, page: page, screen: controller.fitScreenHeight,
                                                titleBarHeight: controller.fitTitleBarHeight), tallest, "\(page): the tallest page's")
