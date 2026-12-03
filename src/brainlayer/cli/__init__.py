@@ -1760,13 +1760,14 @@ def doctor_command(
         help="Drain health JSON path.",
     ),
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+    read_only: bool = typer.Option(False, "--read-only", help="Skip the write probe and suppress alarm emission."),
     no_mcp_config_check: bool = typer.Option(
         False,
         "--no-mcp-config-check",
         help="Skip owned MCP config shape checks (socket migration gate).",
     ),
 ) -> None:
-    """Run the read-only BrainLayer doctor health gate."""
+    """Run BrainLayer diagnostics. Use --read-only for inspection."""
     from ..doctor import DoctorConfig
 
     result = _run_doctor_cli(
@@ -1776,6 +1777,7 @@ def doctor_command(
             watcher_health_path=watcher_health_path.expanduser(),
             drain_health_path=drain_health_path.expanduser(),
             mcp_config_check_enabled=not no_mcp_config_check,
+            read_only=read_only,
         )
     )
     payload = result.to_dict()
