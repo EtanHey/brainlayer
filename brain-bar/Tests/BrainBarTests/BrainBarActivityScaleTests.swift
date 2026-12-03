@@ -118,10 +118,10 @@ import SwiftUI
         XCTAssertEqual(charts.savesFoot - NDWaveform.savedHeight(ownerWave(calls: [1, 0], saves: [8, 0]), saves: 8, size: .hero), ticks[0].y)
         XCTAssertEqual(charts.linesFoot - NDWaveform.readHeight(ownerWave(), reads: 30, size: .hero), ticks[1].y)
         XCTAssertEqual(NDActivitySection.scaleAccessibility(ownerWave(), known: true, minutes: 2),
-                       " Upper chart, saved and read by agents: full height is 8 a minute."
+                       " Upper chart, saved and read by agents: full height is 8 reads by agents a minute."
                        + " Lower chart, session lines ingested: full height is 30 a minute.")
         XCTAssertEqual(NDActivitySection.scaleAccessibility(ownerWave(), known: true, minutes: 48),
-                       " Upper chart, saved and read by agents: full height is 8 per 24 minutes."
+                       " Upper chart, saved and read by agents: full height is 8 reads by agents per 24 minutes."
                        + " Lower chart, session lines ingested: full height is 30 per 24 minutes.")
     }
 
@@ -177,6 +177,35 @@ import SwiftUI
 
     /// w435: each chart's gutter group (scale line, then name; caption lines about 13 pt tall, centred on their y) sits
     /// inside its own chart, so the lower chart's count never stands next to the upper chart's name.
+    /// w435 round 2 (QA BB-4, "the top label names the series it belongs to"): the upper chart's scale is shared, so its
+    /// name says both series in every range, whichever of them set the number; VoiceOver says the same and names the
+    /// series that set the count. At 291462a0 the name was "saved" alone, under a teal reads-by-agents number at 24 h.
+    func testTheUpperChartsNameSaysBothSeriesInEveryRange() {
+        let savesSet = ownerWave(calls: [1, 0], saves: [3, 0])   // 1 h shape: saves set the shared scale
+        let readsSet = ownerWave(calls: [288, 0], saves: [3, 0]) // 24 h shape: reads by agents set it (teal number)
+        XCTAssertFalse(NDActivitySection.scaleTicks(savesSet)[0].setByAgentReads)
+        XCTAssertTrue(NDActivitySection.scaleTicks(readsSet)[0].setByAgentReads)
+        let top = NDActivitySection.chartNameWords(.top)
+        XCTAssertEqual(top.map(\.word).joined(), "saved · read")
+        XCTAssertEqual(top.map(\.ink), [.saved, .separator, .agentRead], "each word in its own series' colour")
+        XCTAssertEqual(NDActivitySection.chartNameWords(.bottom).map(\.word), ["lines"])
+        XCTAssertEqual(NDActivitySection.chartNameWords(.bottom).map(\.ink), [.lines])
+        // The name fits the gutter on one line at full size.
+        let font = NSFont.systemFont(ofSize: NDScale.caption, weight: .medium)
+        let width = NSAttributedString(string: "saved · read", attributes: [.font: font]).size().width
+        XCTAssertLessThanOrEqual(width, NDActivitySection.gutter, "saved · read fits the gutter")
+        // VoiceOver: the same name in both cases; the count names the series that set it, like the number's colour.
+        XCTAssertEqual(NDActivitySection.scaleAccessibility(savesSet, known: true, minutes: 2),
+                       " Upper chart, saved and read by agents: full height is 3 saves a minute."
+                       + " Lower chart, session lines ingested: full height is 30 a minute.")
+        XCTAssertEqual(NDActivitySection.scaleAccessibility(readsSet, known: true, minutes: 2),
+                       " Upper chart, saved and read by agents: full height is 288 reads by agents a minute."
+                       + " Lower chart, session lines ingested: full height is 30 a minute.")
+        XCTAssertEqual(BrainBarMenuPresenter.SurfaceSay.activityScaleAccessibility(top: "1", bottom: nil), "Upper chart, saved and read by agents: full height is 1 save a minute.")
+        XCTAssertEqual(BrainBarMenuPresenter.SurfaceSay.activityScaleAccessibility(top: "1", topSetByAgentReads: true, bottom: nil),
+                       "Upper chart, saved and read by agents: full height is 1 read by agents a minute.")
+    }
+
     func testEachChartsGutterGroupStaysInItsOwnChart() {
         let canvas = NDActivitySection.canvas
         let c = NDWaveform.charts(canvas, nowTick: true, size: .hero)

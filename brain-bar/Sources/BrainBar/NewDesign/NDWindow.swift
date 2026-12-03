@@ -561,8 +561,7 @@ struct NDActivitySection: View {
                 // Grouped, the gap between the charts also separates their labels, so "105" never reads as the upper
                 // chart's.
                 ForEach(Chart.allCases, id: \.self) { chart in
-                    Text(chart == .top ? Say.saved : Say.sessionLinesWord).font(NDType.captionMedium)
-                        .foregroundStyle(chart == .top ? ND.savedText : ND.readText)
+                    Self.chartName(chart).font(NDType.captionMedium).lineLimit(1)
                         .frame(width: Self.gutter, alignment: .leading)
                         .position(x: Self.gutter / 2, y: Self.nameY(chart))
                 }
@@ -705,6 +704,29 @@ struct NDActivitySection: View {
     /// w435: a chart's scale, count and span on one unbroken line: "3/min", "36/3 min", "1,511/24 min".
     static func scaleLabel(_ count: Int, unit: String) -> String { NDFormat.integer(count) + unit }
 
+    /// w435 round 2 (QA BB-4, "the top label names the series it belongs to"): a chart's name, word by word, each word in
+    /// its series' colour. The upper chart's scale is shared by saves and reads by agents, so its name is both,
+    /// "saved · read", in every range: the name never changes meaning when reads by agents set the number (24 h, 3 h)
+    /// or saves do (1 h). The number keeps the colour of the series that set it.
+    enum NameInk: Equatable { case saved, agentRead, separator, lines }
+    static func chartNameWords(_ chart: Chart) -> [(word: String, ink: NameInk)] {
+        chart == .top
+            ? [(Say.saved, .saved), (Say.chartNameSeparator, .separator), (Say.readWord, .agentRead)]
+            : [(Say.sessionLinesWord, .lines)]
+    }
+
+    static func chartName(_ chart: Chart) -> Text {
+        chartNameWords(chart).reduce(Text("")) { name, part in
+            let color: Color = switch part.ink {
+            case .saved: ND.savedText
+            case .agentRead: ND.agentRead
+            case .separator: ND.t3
+            case .lines: ND.readText
+            }
+            return name + Text(part.word).foregroundStyle(color)
+        }
+    }
+
     /// w435: the gutter's two lines (scale, name) stand 13 pt apart, inside their chart.
     static let lineDrop: CGFloat = 13
 
@@ -752,7 +774,9 @@ struct NDActivitySection: View {
     static func scaleAccessibility(_ wave: NDWave?, known: Bool, minutes: Int = 60) -> String {
         let ticks = scaleTicks(wave, known: known)
         guard !ticks.isEmpty, let wave else { return "" }
-        return " " + Say.activityScaleAccessibility(top: ticks.first { $0.chart == .top }.map { NDFormat.integer($0.count) },
+        let top = ticks.first { $0.chart == .top }
+        return " " + Say.activityScaleAccessibility(top: top.map { NDFormat.integer($0.count) },
+                                                     topSetByAgentReads: top?.setByAgentReads ?? false,
                                                      bottom: ticks.first { $0.chart == .bottom }.map { NDFormat.integer($0.count) },
                                                      minutes: max(1, minutes / max(wave.count, 1)))
     }

@@ -689,14 +689,23 @@ extension BrainBarMenuPresenter {
             return "\(count) reads by agents."
         }
         /// w435: what each chart's full height stands for, for VoiceOver (the gutter numbers' words), chart by chart.
-        static func activityScaleAccessibility(top: String?, bottom: String?, minutes: Int = 1) -> String {
+        /// Round 2: the upper chart's name is "saved and read by agents" in every range (the gutter's "saved · read"), and
+        /// its count says which series set it, as the number's colour does.
+        static func activityScaleAccessibility(top: String?, topSetByAgentReads: Bool = false, bottom: String?,
+                                               minutes: Int = 1) -> String {
             let per = minutes == 1 ? "a minute" : "per \(minutes) minutes"
-            let upper = top.map { "Upper chart, saved and read by agents: full height is \($0) \(per)." }
+            let upper = top.map { count in
+                let one = count == "1"
+                let noun = topSetByAgentReads ? (one ? "read by agents" : "reads by agents") : (one ? "save" : "saves")
+                return "Upper chart, saved and read by agents: full height is \(count) \(noun) \(per)."
+            }
             let lower = bottom.map { "Lower chart, session lines ingested: full height is \($0) \(per)." }
             return [upper, lower].compactMap { $0 }.joined(separator: " ")
         }
         static let saved = "saved"
         static let sessionLinesWord = "lines"
+        static let readWord = "read"
+        static let chartNameSeparator = " · "
         static let now = "now"
         static let pipeline = "Pipeline"
         static let goesIn = "Goes in"
