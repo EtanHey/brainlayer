@@ -156,10 +156,14 @@ struct GlassTabSpring: Equatable {
         setPhase(.tracking)
     }
 
-    /// The fingers moved by `delta` tabs.
+    /// A trackpad swipe moves by `delta` tabs, stopping at the neighbours of the gesture's origin.
+    /// A settle interrupted outside that range comes back into range with the fingers.
     func drag(by delta: Double, at time: Double) {
         if phase != .tracking { grab(at: time) }
-        raw += delta
+        let lower = Double(max(0, origin - 1))
+        let upper = Double(min(lastIndex, origin + 1))
+        // An interrupted settle can start outside these bounds. Let its position come back into range with the fingers.
+        raw = min(max(raw + delta, min(raw, lower)), max(raw, upper))
         record(time)
     }
 
@@ -174,10 +178,17 @@ struct GlassTabSpring: Equatable {
     /// trackpad flick to the neighbouring tab; a dragged pill may land on any tab.
     func release(at time: Double, oneStep: Bool = true) {
         guard phase == .tracking else { return }
-        let v = measuredVelocity(at: time)
+        var v = measuredVelocity(at: time)
         var target = Int((progress + v * Self.projection).rounded())
         if oneStep { target = min(max(target, origin - 1), origin + 1) }
         target = min(max(target, 0), lastIndex)
+        if oneStep {
+            // A critically damped spring moves monotonically to its target when its initial speed toward it is
+            // between zero and ω·|distance|. Keep velocity projection for the pick and apply that bound to the settle.
+            let distance = Double(target) - progress
+            let direction = distance.sign.unit
+            v = direction * min(max(0, v * direction), spring.omega * abs(distance))
+        }
         settle(to: target, velocity: v, at: time)
     }
 

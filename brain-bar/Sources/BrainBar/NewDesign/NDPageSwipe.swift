@@ -7,8 +7,8 @@ import SwiftUI
 ///
 /// - A gesture picks its axis once, from its first 6 pt: sideways only when it is 1.5 times more horizontal than
 ///   vertical. A vertical gesture stays the page's own scroll for its whole length and never moves a page.
-/// - Once it is sideways, the whole travel so far is handed over at once (`grab`), then every step as it comes (`move`),
-///   so the pages never lag the fingers by the slop.
+/// - Once it is sideways, the deciding step takes hold (`grab`), then every step moves the pages (`move`).
+///   Only the current delta moves the pages, including the step that locks the axis.
 /// - Its end (or cancel) is the release; the pager picks the tab from position plus projected velocity, one tab at most.
 struct NDPagePager: Equatable {
     enum Axis: Equatable { case undecided, horizontal, vertical }
@@ -26,8 +26,7 @@ struct NDPagePager: Equatable {
         travel = .zero
     }
 
-    /// One more step of the gesture: the sideways distance to move the pages by now, or nil while it is not a page
-    /// swipe. On the step that decides the axis, that is the whole sideways travel so far.
+    /// One more step of the gesture: this event's sideways delta once the axis is known, or nil for other events.
     mutating func move(dx: CGFloat, dy: CGFloat) -> CGFloat? {
         switch axis {
         case .vertical: return nil
@@ -37,7 +36,7 @@ struct NDPagePager: Equatable {
             travel.height += dy
             guard max(abs(travel.width), abs(travel.height)) >= Self.slop else { return nil }
             axis = abs(travel.width) > abs(travel.height) * Self.horizontalBias ? .horizontal : .vertical
-            return axis == .horizontal ? travel.width : nil
+            return axis == .horizontal ? dx : nil
         }
     }
 
@@ -66,7 +65,7 @@ struct NDPageSwipe: Equatable {
         var overSidewaysScroller = false
     }
 
-    /// What the pages do with an event: take hold and move by the travel so far, move by a step, or let go.
+    /// What the pages do with an event: take hold and move by this step, move by a step, or let go.
     enum Drive: Equatable {
         case grab(CGFloat)
         case move(CGFloat)
@@ -204,7 +203,10 @@ struct NDPageSwipeMonitor: NSViewRepresentable {
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            guard let window else { return detach() }
+            guard let window else {
+                detach()
+                return
+            }
             attach(to: window, isVisible: { [weak window] in window?.isVisible ?? false }, hitView: { [weak window] location in
                 // `hitTest` takes a point in the content view's superview's coordinates.
                 window?.contentView.flatMap { $0.hitTest($0.superview?.convert(location, from: nil) ?? location) }
@@ -213,7 +215,10 @@ struct NDPageSwipeMonitor: NSViewRepresentable {
 
         /// Follow `target`'s (the window's) open and close. Tests pass a stand-in object and post its notifications.
         func attach(to target: AnyObject, isVisible: @escaping () -> Bool, hitView: @escaping (NSPoint) -> NSView? = { _ in nil }) {
-            if observed === target { return listenIfVisible() }
+            if observed === target {
+                listenIfVisible()
+                return
+            }
             detach()
             observed = target
             isWindowVisible = isVisible
