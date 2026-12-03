@@ -391,11 +391,13 @@ private extension FloatingPointSign {
 
 // MARK: - The tab bar
 
-/// One tab: its title, an optional count drawn in a small pill after it, and what VoiceOver says.
+/// One tab: its title, an optional count drawn in a small pill after it, what VoiceOver says, and an optional SF Symbol
+/// drawn above the title (VoiceBar 2.4.8's Settings row; the system's tab bar draws the pair in the segment's image slot).
 struct GlassTab: Equatable {
     var title: String
     var count = 0
     var spokenLabel: String
+    var symbol: String?
 }
 
 /// The bar's measurements. Every slot's width is its title (one weight for all labels) plus its count, so a selection
@@ -735,6 +737,15 @@ private struct PillCutout: View {
 
 // MARK: - The system's tab bar
 
+/// Where the system's tab bar gets its glass capsule.
+enum GlassTabCapsule: Equatable {
+    /// The toolbar's (macOS 26 and later); off a toolbar, the system's own segmented look (BrainBar's window, unchanged).
+    case system
+    /// The toolbar's where there is one; anywhere else the bar hosts its own `NSGlassEffectView` capsule, so it is glass
+    /// at rest with no dividers and no stroke (VoiceBar's notch drawers). Before macOS 26: the system's own look.
+    case automatic
+}
+
 /// The pager's tabs on the system's segmented control, with one selection that follows the fingers (Etan, 30 Nov 2026,
 /// on 1.6.17: "BrainBar tabs do not update until the next page locks in"). In the toolbar, AppKit draws the glass capsule
 /// around the tabs and the labels in the system font, with keyboard focus. The segments size to their labels (`.fit`),
@@ -766,6 +777,16 @@ struct GlassTabSegments: View {
     @ObservedObject var pager: GlassTabPager
     let tabs: [GlassTab]
     var accessibilityLabel: String
+    /// Where the glass capsule comes from. `.system` (the default): the toolbar's, and off a toolbar the system's own
+    /// segmented look. `.automatic`: the toolbar's where there is one, otherwise the bar hosts its own (VoiceBar's notch
+    /// drawers, which have no toolbar).
+    var capsule: GlassTabCapsule = .system
+    /// The control's size. nil: the environment's (a toolbar asks for large); a bar hosting its own capsule is large,
+    /// the toolbar's size, unless this says otherwise.
+    var size: ControlSize?
+    /// The height of a capsule the bar hosts itself. nil: the toolbar's capsule for the size (36 pt at large). Taller
+    /// keeps the same 1/8 inset, so the selection stays concentric (VoiceBar's notch rows: 38 pt, 2.4.8's capsule).
+    var capsuleHeight: CGFloat?
     /// Time source for clicks (tests replace it).
     var now: () -> Double = CACurrentMediaTime
 
@@ -775,7 +796,9 @@ struct GlassTabSegments: View {
     static func label(_ tab: GlassTab) -> String { tab.count >= 1 ? "\(tab.title) \(tab.count)" : tab.title }
 
     var body: some View {
-        Segments(labels: tabs.map(Self.label), pager: pager, accessibilityLabel: accessibilityLabel, now: now)
+        Segments(labels: tabs.map(Self.label), symbols: tabs.map(\.symbol), pager: pager,
+                 accessibilityLabel: accessibilityLabel, capsule: capsule, size: size, capsuleHeight: capsuleHeight,
+                 now: now)
             .fixedSize()
             .onAppear { pager.reduceMotion = reduceMotion }
             .onChange(of: reduceMotion) { _, value in pager.reduceMotion = value }
@@ -797,8 +820,12 @@ struct GlassTabSegments: View {
     /// of the pager is a frame of the indicator, during a pointer drag too.
     struct Segments: NSViewRepresentable {
         let labels: [String]
+        var symbols: [String?] = []
         let pager: GlassTabPager
         let accessibilityLabel: String
+        var capsule: GlassTabCapsule = .system
+        var size: ControlSize?
+        var capsuleHeight: CGFloat?
         let now: () -> Double
 
         func makeNSView(context: Context) -> GlassTabSegmentsView {
@@ -812,7 +839,10 @@ struct GlassTabSegments: View {
         private func update(_ view: GlassTabSegmentsView, context: Context) {
             // In a toolbar the system asks for its large size (macOS 26: a 36 pt capsule). SwiftUI hands that size to a
             // control it hosts directly, but not to one inside a container, so it is passed on here.
-            view.configure(labels: labels, accessibilityLabel: accessibilityLabel, controlSize: Self.controlSize(context.environment.controlSize))
+            let controlSize = size.map(Self.controlSize)
+                ?? (capsule == .system ? Self.controlSize(context.environment.controlSize) : .large)
+            view.configure(labels: labels, accessibilityLabel: accessibilityLabel, controlSize: controlSize,
+                           symbols: symbols, capsule: capsule, capsuleHeight: capsuleHeight)
             view.attach(pager, now: now)
         }
 
@@ -838,16 +868,20 @@ struct GlassTabSegmentGeometry: Equatable {
     /// control's own drawing (`restFrames(labelInk:in:)`): centred on the label's ink with the system's padding.
     var rests: [CGRect]
 
-    init(segments: [CGRect], rests: [CGRect]? = nil) {
+    /// A fixed inset (the bar's own capsule: the toolbar's 4.5 pt at any capsule height); nil: 1/8 of the height.
+    var fixedInset: CGFloat?
+
+    init(segments: [CGRect], rests: [CGRect]? = nil, fixedInset: CGFloat? = nil) {
         self.segments = segments
-        let inset = (segments.first?.height ?? 0) / 8
+        self.fixedInset = fixedInset
+        let inset = fixedInset ?? (segments.first?.height ?? 0) / 8
         self.rests = rests ?? segments.map { $0.isEmpty ? $0 : $0.insetBy(dx: inset, dy: inset) }
     }
 
     /// The selection's inset from the capsule, equal on every side. AppKit draws its own selected segment one-eighth of
     /// the control's height inside the capsule (4.5 pt in macOS 26's 36 pt toolbar capsule, measured on macOS 27), so
     /// the corners stay concentric with the capsule.
-    var inset: CGFloat { (segments.first?.height ?? 0) / 8 }
+    var inset: CGFloat { fixedInset ?? (segments.first?.height ?? 0) / 8 }
 
     /// The system's padding around a selected label's ink: 8.5 pt in the 36 pt capsule, scaled with the height
     /// (measured on macOS 27's own selection: Overview runs 4.5…77 pt around ink at 12.5…68).
@@ -887,19 +921,29 @@ struct GlassTabSegmentGeometry: Equatable {
     /// The selection's centre at `progress`, continued past the ends by the end tab's width (the inverse of
     /// `progress(forCentre:)`), so a drag that starts in an overscroll keeps it.
     func centre(forProgress p: Double) -> CGFloat {
-        let centres = rests.map(\.midX)
+        // In the direction of increasing tabs (right to left, segment 0 is the rightmost): x is mirrored, so one rule
+        // serves both directions.
+        let s = direction
+        let centres = rests.map { $0.midX * s }
         guard let first = centres.first, let last = centres.last else { return 0 }
-        if p <= 0 { return first + CGFloat(p) * max(segments[0].width, 1) }
+        if p <= 0 { return (first + CGFloat(p) * max(segments[0].width, 1)) * s }
         let top = Double(centres.count - 1)
-        if p >= top { return last + CGFloat(p - top) * max(segments[segments.count - 1].width, 1) }
+        if p >= top { return (last + CGFloat(p - top) * max(segments[segments.count - 1].width, 1)) * s }
         let i = Int(p.rounded(.down)), t = CGFloat(p - Double(i))
-        return centres[i] + (centres[i + 1] - centres[i]) * t
+        return (centres[i] + (centres[i + 1] - centres[i]) * t) * s
+    }
+
+    /// 1 when the tabs run left to right, -1 right to left (segment 0 to the right of the last).
+    var direction: CGFloat {
+        guard let first = segments.first, let last = segments.last, segments.count > 1 else { return 1 }
+        return first.midX > last.midX ? -1 : 1
     }
 
     /// The position (in tabs) whose selection centre is at `x`: piecewise linear between rest centres, and past an end
     /// by that end's width, so a drag maps 1:1 onto the pager (whose rubber band takes over past an end).
     func progress(forCentre x: CGFloat) -> Double {
-        let centres = rests.map(\.midX)
+        let s = direction, x = x * s
+        let centres = rests.map { $0.midX * s }
         guard let first = centres.first, let last = centres.last else { return 0 }
         if x <= first { return Double((x - first) / max(segments[0].width, 1)) }
         if x >= last { return Double(centres.count - 1) + Double((x - last) / max(segments[segments.count - 1].width, 1)) }
@@ -1048,11 +1092,29 @@ final class GlassTabSegmentedControl: NSSegmentedControl {
     /// `GlassTabSegmentedCell` (AppKit draws the control: on glass, its own label layers in their own places),
     /// keeping every segment, the size, the style, the target and the action.
     func useDrawingCell(_ drawing: Bool) {
-        guard (cell is GlassTabDrawingCell) != drawing, let old = segmentCell else { return }
-        let new: GlassTabSegmentedCell = drawing ? GlassTabDrawingCell() : GlassTabSegmentedCell()
+        useCell(drawing ? GlassTabDrawingCell.self : GlassTabSegmentedCell.self)
+    }
+
+    /// Swaps in a cell of `kind` (`GlassTabCapsuleCell` in the bar's own capsule: labels only, no bezel, no dividers).
+    func useCell(_ kind: GlassTabSegmentedCell.Type) {
+        guard let old = segmentCell, type(of: old) != kind else { return }
+        let new: GlassTabSegmentedCell
+        if kind == GlassTabCapsuleCell.self {
+            new = GlassTabCapsuleCell()
+        } else if kind == GlassTabDrawingCell.self {
+            new = GlassTabDrawingCell()
+        } else {
+            new = GlassTabSegmentedCell()
+        }
         new.trackingMode = old.trackingMode
         new.segmentCount = old.segmentCount
-        for i in 0..<old.segmentCount { new.setLabel(old.label(forSegment: i) ?? "", forSegment: i) }
+        for i in 0..<old.segmentCount {
+            new.setLabel(old.label(forSegment: i) ?? "", forSegment: i)
+            new.setImage(old.image(forSegment: i), forSegment: i)
+            new.setImageScaling(old.imageScaling(forSegment: i), forSegment: i)
+            new.setWidth(old.width(forSegment: i), forSegment: i)
+            new.setToolTip(old.toolTip(forSegment: i), forSegment: i)
+        }
         new.segmentStyle = old.segmentStyle
         new.controlSize = old.controlSize
         new.font = old.font
@@ -1188,6 +1250,24 @@ final class GlassTabDrawingCell: GlassTabSegmentedCell {
     }
 }
 
+/// The cell inside the bar's own glass capsule: it draws the labels (and icons) only, through `drawInterior`, so the
+/// press dims a label as elsewhere. No bezel and no dividers: off a toolbar AppKit draws both even inside an
+/// `NSGlassEffectView` (measured on macOS 27, w424), and the capsule is the glass's. Overriding `draw(withFrame:in:)` is
+/// also what makes macOS 26 draw the control through its cell.
+final class GlassTabCapsuleCell: GlassTabSegmentedCell {
+    override func draw(withFrame cellFrame: NSRect, in controlView: NSView) {
+        drawInterior(withFrame: cellFrame, in: controlView)
+    }
+
+    /// Each segment's own content (its icon and label) in its rect, and nothing between them: `drawInterior` would also
+    /// draw the dividers. Until the segments' rects are known (the first layout) nothing is drawn. A press does not dim
+    /// the label here: in the toolbar's capsule AppKit does not dim it either, and the swelling glass answers the press.
+    override func drawInterior(withFrame frame: NSRect, in controlView: NSView) {
+        guard segmentRects.count == segmentCount else { return }
+        for (i, rect) in segmentRects.enumerated() { drawSegment(i, inFrame: rect, with: controlView) }
+    }
+}
+
 /// The control with its selection behind it. Follows the pager directly: each change of `progress` moves the
 /// selection, with no SwiftUI pass in between. Inside the system's glass capsule (a toolbar, macOS 26 and later) the
 /// selection is the system's glass; anywhere else it is the system's own selected segment (a one-segment control).
@@ -1208,6 +1288,7 @@ final class GlassTabSegmentsView: NSView {
     private var now: () -> Double = CACurrentMediaTime
     private var watch: AnyCancellable?
     private var watchMotion: AnyCancellable?
+    private var watchSelection: AnyCancellable?
     private var press: GlassTabSegmentPress?
     /// The layout the selection is drawn from.
     private(set) var geometry = GlassTabSegmentGeometry(segments: [])
@@ -1259,18 +1340,27 @@ final class GlassTabSegmentsView: NSView {
             : NSColor.black.withAlphaComponent(0.14)
     }
 
-    override var intrinsicContentSize: NSSize { control.intrinsicContentSize }
-    override var alignmentRectInsets: NSEdgeInsets { control.alignmentRectInsets }
+    override var intrinsicContentSize: NSSize {
+        let size = control.intrinsicContentSize
+        guard hostedCapsule != nil else { return size }
+        // The capsule is the bezel: the control's visible width, at the toolbar capsule's height (or taller).
+        let insets = control.alignmentRectInsets
+        let height = max(capsuleHeight ?? defaultCapsuleHeight, size.height - insets.top - insets.bottom, minimumCapsuleHeight)
+        return NSSize(width: size.width - insets.left - insets.right, height: height)
+    }
+
+    override var alignmentRectInsets: NSEdgeInsets { hostedCapsule == nil ? control.alignmentRectInsets : NSEdgeInsets() }
 
     /// Whether the selection is glass: on macOS 26 and later, inside the system's own glass (the toolbar's capsule,
     /// an `NSGlassEffectView` around this view). Elsewhere (an app linked before macOS 26 draws no capsule; a bar
     /// outside a toolbar) the system's own selected segment matches the control the system draws there.
     var drawsGlass: Bool {
         guard #available(macOS 26.0, *), glassIndicator != nil else { return false }
-        return sequence(first: superview, next: { $0?.superview }).contains { $0 is NSGlassEffectView }
+        return hostedCapsule != nil || systemGlassAround
     }
 
-    func configure(labels: [String], accessibilityLabel: String, controlSize: NSControl.ControlSize) {
+    func configure(labels: [String], accessibilityLabel: String, controlSize: NSControl.ControlSize,
+                   symbols: [String?] = [], capsule: GlassTabCapsule = .system, capsuleHeight: CGFloat? = nil) {
         var changed = false
         if control.controlSize != controlSize {
             control.controlSize = controlSize
@@ -1281,17 +1371,299 @@ final class GlassTabSegmentsView: NSView {
             control.segmentCount = labels.count
             changed = true
         }
-        for (i, label) in labels.enumerated() where control.label(forSegment: i) != label {
-            control.setLabel(label, forSegment: i)
+        let symbols = labels.indices.map { symbols.indices.contains($0) ? symbols[$0] : nil }
+        // The icons as resolved: an empty or unknown symbol name resolves to none, and that tab keeps its title.
+        let icons = symbols.map { $0.flatMap { Self.symbolIcon($0, controlSize: controlSize) } }
+        // A tab with an icon draws the icon ABOVE its title (VoiceBar 2.4.8's Settings row): the system lays a segment's
+        // image beside its label, never above it, so the pair is one template image in the segment's own image slot
+        // (AppKit sizes the segment to it and tints it with the label colour) and the label slot stays empty.
+        for (i, label) in labels.enumerated() {
+            let shown = icons[i] == nil ? label : ""
+            guard control.label(forSegment: i) != shown else { continue }
+            control.setLabel(shown, forSegment: i)
+            changed = true
+        }
+        if self.symbols != symbols || titles != labels || changed {
+            self.symbols = symbols
+            titles = labels
+            // One icon box for the row, the tallest symbol's height: each glyph is centred in it and every title starts
+            // under it, so the titles share one baseline whatever their icons' heights (Narration's speaker is shorter).
+            let iconBox = icons.compactMap { $0?.size.height }.max() ?? 0
+            for (i, label) in labels.enumerated() {
+                let image = icons[i].map { Self.stackedImage(icon: $0, iconBox: iconBox, title: label, controlSize: controlSize) }
+                guard image != nil || control.image(forSegment: i) != nil else { continue }
+                control.setImage(image, forSegment: i)
+                control.setImageScaling(.scaleNone, forSegment: i)
+                control.setToolTip(image == nil ? nil : label, forSegment: i)
+            }
             changed = true
         }
         if control.accessibilityLabel() != accessibilityLabel { control.setAccessibilityLabel(accessibilityLabel) }
         if control.selectedSegment != -1 { control.selectedSegment = -1 }
+        if self.capsule != capsule || self.capsuleHeight != capsuleHeight {
+            self.capsule = capsule
+            self.capsuleHeight = capsuleHeight
+            changed = true
+        }
+        updateCapsuleHosting()
+        applyCapsuleWidths()
         if changed {
             segmentsStale = true
             invalidateIntrinsicContentSize()
             needsLayout = true
         }
+    }
+
+    // MARK: The bar's own capsule (`GlassTabCapsule.automatic`)
+
+    /// The SF Symbols per segment, as last configured (an icon above the title; nil: title only).
+    private(set) var symbols: [String?] = []
+    private(set) var capsule: GlassTabCapsule = .system
+    private(set) var capsuleHeight: CGFloat?
+    /// The glass capsule this bar hosts itself, when it is `.automatic` and nothing around it is the system's glass. The
+    /// selection and the control live in its content view, so AppKit draws them as it does inside the toolbar's capsule.
+    private(set) var hostedCapsule: NSView?
+
+    /// The titles as last configured (a tab with an icon draws its title inside its image).
+    private(set) var titles: [String] = []
+
+    /// The gap between an icon and the title under it (VoiceBar 2.4.8: 3 pt; 2 pt keeps 4 pt clear inside the selection).
+    static let stackedGap: CGFloat = 2
+
+    /// A tab's icon: the symbol at the label size, semibold (VoiceBar 2.4.8's Settings row).
+    static func symbolIcon(_ name: String, controlSize: NSControl.ControlSize) -> NSImage? {
+        guard !name.isEmpty else { return nil }
+        let configuration = NSImage.SymbolConfiguration(pointSize: NSFont.systemFontSize(for: controlSize), weight: .semibold)
+        return NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(configuration)
+    }
+
+    /// A tab's icon above its title, centred on each other, as one template image (VoiceBar 2.4.8's Settings row: the
+    /// title 3 pt smaller than the label size, medium; `stackedGap` between). The icon is centred in an `iconBox`-tall
+    /// box shared by the row, so every title sits at the same height in its image and the row's titles share a
+    /// baseline. The image's accessibility description is the title, so the segment keeps its name.
+    static func stackedImage(icon: NSImage, iconBox: CGFloat, title: String, controlSize: NSControl.ControlSize) -> NSImage {
+        let base = NSFont.systemFontSize(for: controlSize)
+        let font = NSFont.systemFont(ofSize: max(base - 3, 9), weight: .medium)
+        let text = NSAttributedString(string: title, attributes: [.font: font, .foregroundColor: NSColor.black])
+        let textSize = text.size()
+        let box = max(iconBox, icon.size.height)
+        let size = NSSize(width: ceil(max(icon.size.width, textSize.width)), height: ceil(box + stackedGap + textSize.height))
+        let image = NSImage(size: size, flipped: true) { rect in
+            let iconRect = NSRect(x: (rect.width - icon.size.width) / 2, y: (box - icon.size.height) / 2,
+                                  width: icon.size.width, height: icon.size.height)
+            icon.draw(in: iconRect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+            text.draw(at: NSPoint(x: (rect.width - textSize.width) / 2, y: box + stackedGap))
+            return true
+        }
+        image.isTemplate = true
+        image.accessibilityDescription = title
+        return image
+    }
+
+    /// The bar's own capsule when no height is given: the toolbar's for the size; with icons stacked over titles, 46 pt
+    /// at large (VoiceBar 2.4.8's row height), scaled the same way: 2.4.8's icon, gap and title (28.5 pt of ink) then
+    /// sit inside the 4.5 pt-inset selection with at least 4 pt to spare above and below.
+    var defaultCapsuleHeight: CGFloat {
+        let toolbar = Self.capsuleHeight(for: control.controlSize)
+        let hasIcon = (0..<control.segmentCount).contains { control.image(forSegment: $0) != nil }
+        return hasIcon ? toolbar * 46 / 36 : toolbar
+    }
+
+    /// The least height the bar's own capsule may take: its tallest content (an icon over a title, or a title) inside
+    /// the selection's inset above and below, so an undersized `capsuleHeight` never clips it.
+    var minimumCapsuleHeight: CGFloat {
+        let font = control.font ?? NSFont.systemFont(ofSize: NSFont.systemFontSize(for: control.controlSize))
+        let titles = NSAttributedString(string: "Hg", attributes: [.font: font]).size().height
+        let images = (0..<control.segmentCount).compactMap { control.image(forSegment: $0)?.size.height }.max() ?? 0
+        return ceil(max(titles, images) + 2 * Self.capsuleInset(for: control.controlSize))
+    }
+
+    /// The selection's inset in the bar's own capsule: the toolbar's 4.5 pt at large, scaled with the size.
+    static func capsuleInset(for size: NSControl.ControlSize) -> CGFloat { capsuleHeight(for: size) / 8 }
+
+    /// The system's padding between a selected label and its selection: 8.5 pt in the toolbar's 36 pt capsule.
+    static func capsulePadding(for size: NSControl.ControlSize) -> CGFloat { capsuleHeight(for: size) * 8.5 / 36 }
+
+    /// Whether the segments' widths are this bar's own (the bar's own capsule), so leaving it hands them back to AppKit.
+    private var setsSegmentWidths = false
+
+    /// In the bar's own capsule each segment is its content (title, or icon over title) plus the system's padding and
+    /// the selection's inset on both sides, so the selection (the segment inset by `capsuleInset`) holds the content
+    /// with the toolbar's 8.5 pt either side. Elsewhere AppKit sizes the segments to their labels, as before.
+    private func applyCapsuleWidths() {
+        guard hostedCapsule != nil else {
+            if setsSegmentWidths {
+                for i in 0..<control.segmentCount { control.setWidth(0, forSegment: i) }
+                setsSegmentWidths = false
+            }
+            return
+        }
+        let size = control.controlSize
+        let font = control.font ?? NSFont.systemFont(ofSize: NSFont.systemFontSize(for: size))
+        let margin = Self.capsulePadding(for: size) + Self.capsuleInset(for: size)
+        for i in 0..<control.segmentCount {
+            let content = control.image(forSegment: i)?.size.width
+                ?? NSAttributedString(string: control.label(forSegment: i) ?? "", attributes: [.font: font]).size().width
+            let width = ceil(content + 2 * margin)
+            if control.width(forSegment: i) != width { control.setWidth(width, forSegment: i) }
+        }
+        setsSegmentWidths = true
+    }
+
+    /// The toolbar's capsule height for a control size: 36 pt at large (macOS 26's toolbar), scaled down with it.
+    static func capsuleHeight(for size: NSControl.ControlSize) -> CGFloat {
+        switch size {
+        case .mini: return 20
+        case .small: return 24
+        case .regular: return 30
+        default: return 36
+        }
+    }
+
+    /// The system's glass around this bar (a toolbar's capsule), not counting a capsule it hosts itself.
+    private var systemGlassAround: Bool {
+        sequence(first: superview, next: { $0?.superview }).contains { $0 is NSGlassEffectView }
+    }
+
+    /// Whether this bar hosts its own capsule now: `.automatic`, macOS 26 and later, and no system glass around it.
+    var wantsHostedCapsule: Bool {
+        guard #available(macOS 26.0, *), capsule == .automatic, glassIndicator != nil else { return false }
+        return !systemGlassAround
+    }
+
+    /// Puts the selection and the control inside a capsule of the bar's own, or back directly in the bar.
+    private func updateCapsuleHosting() {
+        let wants = wantsHostedCapsule
+        guard wants != (hostedCapsule != nil) else { return }
+        let parts: [NSView] = [systemIndicator, hoverIndicator] + (glassIndicator.map { [$0] } ?? []) + [control]
+        let responder = window?.firstResponder === control
+        if wants, #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView()
+            glass.setAccessibilityElement(false)
+            let content = NSView()
+            glass.contentView = content
+            for part in parts {
+                part.removeFromSuperview()
+                content.addSubview(part)
+            }
+            addSubview(glass)
+            hostedCapsule = glass
+        } else {
+            // The hover fill is the bar's own capsule's: the toolbar's capsule draws AppKit's hover.
+            for part in parts where part !== hoverIndicator {
+                part.removeFromSuperview()
+                addSubview(part)
+            }
+            hoverIndicator.removeFromSuperview()
+            hostedCapsule?.removeFromSuperview()
+            hostedCapsule = nil
+        }
+        if responder { window?.makeFirstResponder(control) }
+        hoveredSegment = nil
+        applyCapsuleWidths()
+        updateHover()
+        updateTrackingAreas()
+        segmentsStale = true
+        invalidateIntrinsicContentSize()
+        needsLayout = true
+    }
+
+    // MARK: Hover in the bar's own capsule
+
+    /// The hover fill (the bar's own capsule only): in the toolbar's capsule AppKit draws a soft fill on the tab under
+    /// the pointer, but it tracks no hover off a toolbar, so the bar draws the same fill itself, at that tab's rest frame.
+    let hoverIndicator: NSView = {
+        let view = NSView()
+        view.wantsLayer = true
+        view.isHidden = true
+        view.setAccessibilityElement(false)
+        return view
+    }()
+    /// The segment under the pointer, while it is over the bar's own capsule.
+    private(set) var hoveredSegment: Int?
+    private var hoverArea: NSTrackingArea?
+
+    /// The hover fill's colour: half the glass selection's own tint (`glassTint`, 0.14), below it in both appearances,
+    /// so a hovered tab never reads as more selected than the selection (dark: white 0.05; light: black 0.035).
+    static let hoverFill = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor.white.withAlphaComponent(0.05)
+            : NSColor.black.withAlphaComponent(0.035)
+    }
+
+    /// The pointer is at `x` (control coordinates; nil: it left the bar).
+    func pointerHover(atControlX x: CGFloat?) {
+        hoveredSegment = x.flatMap { geometry.segment(at: $0) }
+        updateHover()
+    }
+
+    /// Shows the fill on the hovered tab: not on the selection, and not while a press is held or the pages move (as
+    /// AppKit's hover is held back then).
+    /// `selection`: the selection being set (`$selection` delivers it before the pager stores it).
+    func updateHover(selection: Int? = nil) {
+        guard hostedCapsule != nil, let index = hoveredSegment, geometry.rests.indices.contains(index), !isPressed,
+              let pager, pager.phase == .resting, index != (selection ?? pager.selection)
+        else {
+            hoverIndicator.isHidden = true
+            return
+        }
+        let frame = geometry.rests[index]
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        hoverIndicator.frame = (hoverIndicator.superview ?? self).convert(frame, from: control)
+        hoverIndicator.layer?.cornerRadius = frame.height / 2
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            hoverIndicator.layer?.backgroundColor = Self.hoverFill.cgColor
+        }
+        hoverIndicator.isHidden = false
+        CATransaction.commit()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateHover()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverArea { removeTrackingArea(hoverArea) }
+        hoverArea = nil
+        guard hostedCapsule != nil else { return }
+        // `.activeAlways`: VoiceBar's notch drawer is a non-activating panel, so another app is usually active while the
+        // pointer is over it (its own hover tracker uses `.activeAlways` too).
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard hostedCapsule != nil else {
+            super.mouseEntered(with: event)
+            return
+        }
+        pointerHover(atControlX: control.convert(event.locationInWindow, from: nil).x)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard hostedCapsule != nil else {
+            super.mouseMoved(with: event)
+            return
+        }
+        pointerHover(atControlX: control.convert(event.locationInWindow, from: nil).x)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        guard hostedCapsule != nil else {
+            super.mouseExited(with: event)
+            return
+        }
+        pointerHover(atControlX: nil)
+    }
+
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        updateCapsuleHosting()
     }
 
     func attach(_ pager: GlassTabPager, now: @escaping () -> Double) {
@@ -1306,7 +1678,12 @@ final class GlassTabSegmentsView: NSView {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.control.setHoverSuppressed(self.isPressed || moving)
+                self.updateHover()
             }
+        }
+        // A selection made at rest (a jump) has no motion to report: the hover fill leaves the newly selected tab here.
+        watchSelection = pager.$selection.sink { [weak self] value in
+            MainActor.assumeIsolated { self?.updateHover(selection: value) }
         }
     }
 
@@ -1319,6 +1696,7 @@ final class GlassTabSegmentsView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        updateCapsuleHosting()
         segmentsStale = true
         needsLayout = true
         if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
@@ -1342,11 +1720,26 @@ final class GlassTabSegmentsView: NSView {
 
     override func layout() {
         super.layout()
-        control.frame = bounds
+        if #available(macOS 26.0, *), let capsule = hostedCapsule as? NSGlassEffectView {
+            // The capsule fills the bar; the control's bezel fills the capsule (its alignment margins reach past it), so
+            // the selection's 1/8 inset is measured from the capsule, as in the toolbar.
+            capsule.frame = bounds
+            capsule.cornerRadius = bounds.height / 2
+            capsule.contentView?.frame = capsule.bounds
+            let insets = control.alignmentRectInsets
+            control.frame = NSRect(x: -insets.left, y: -insets.bottom, width: bounds.width + insets.left + insets.right,
+                                   height: bounds.height + insets.top + insets.bottom)
+        } else {
+            control.frame = bounds
+        }
         let glass = drawsGlass
         // On glass AppKit draws the control itself (its labels in their own places, the ink the gap test measures);
         // off glass the cell draws it, so the separators stay off the moving selection and the press dims a label.
-        control.useDrawingCell(!glass && GlassTabDrawingCell.keepsSystemMetrics)
+        if hostedCapsule != nil {
+            control.useCell(GlassTabCapsuleCell.self)
+        } else {
+            control.useDrawingCell(!glass && GlassTabDrawingCell.keepsSystemMetrics)
+        }
         if control.segmentCell?.glass != glass {
             control.segmentCell?.glass = glass
             control.needsDisplay = true
@@ -1371,15 +1764,22 @@ final class GlassTabSegmentsView: NSView {
         guard valid(rects) else { return }
         segmentsStale = false
         control.segmentCell?.segmentRects = rects
-        let next = GlassTabSegmentGeometry(segments: rects)
-        if next.segments != geometry.segments {
+        // An early draw can consume the invalidation before the capsule cell has its new rects.
+        if hostedCapsule != nil { control.needsDisplay = true }
+        // The bar's own capsule: each selection is its segment inset by the toolbar's 4.5 pt (the segments are sized to
+        // their content plus the system's padding, and the cell draws the content centred in them), so the selection
+        // encloses its icon and title, centred, on every tab. Elsewhere: the toolbar's measured rest frames (below).
+        let next = GlassTabSegmentGeometry(segments: rects,
+                                           fixedInset: hostedCapsule == nil ? nil : Self.capsuleInset(for: control.controlSize))
+        if next.segments != geometry.segments || next.fixedInset != geometry.fixedInset {
             geometry = next
             // A press keeps going in the new layout from where the pager is (`GlassTabSegmentPress.move` rebases).
             place(progress: lastProgress)
+            updateHover()
         }
         // On glass the rest frames come from the labels' ink, read once AppKit has placed its label layers for this
         // layout (drawn during `layout()` they still sit where the last layout put them).
-        guard control.segmentCell?.glass == true, !inkPending else { return }
+        guard control.segmentCell?.glass == true, hostedCapsule == nil, !inkPending else { return }
         inkPending = true
         DispatchQueue.main.async { [weak self] in
             MainActor.assumeIsolated {
@@ -1388,7 +1788,7 @@ final class GlassTabSegmentsView: NSView {
                 // The segments as they are now: a layout while this pass was pending replaced them, and it scheduled
                 // nothing itself.
                 let current = self.geometry.segments
-                guard self.control.segmentCell?.glass == true, !current.isEmpty,
+                guard self.control.segmentCell?.glass == true, self.hostedCapsule == nil, !current.isEmpty,
                       let ink = self.labelInk(segments: current) else { return }
                 var measured = self.geometry
                 measured.rests = measured.restFrames(labelInk: ink, in: Self.bezel(of: self.control))
@@ -1420,11 +1820,13 @@ final class GlassTabSegmentsView: NSView {
             }
             return (object.accessibilityChildren?() ?? []).flatMap { rects($0) }
         }
-        let hits = (control.accessibilityChildren() ?? []).flatMap { rects($0) }.sorted { $0.minX < $1.minX }
-        guard let first = hits.first, let last = hits.last, last.maxX > first.minX else { return [] }
+        // In segment order (the accessibility children's), each with its own frame: right to left AppKit mirrors the
+        // segments, so a position order would hand one tab another's frame (w425).
+        let hits = (control.accessibilityChildren() ?? []).flatMap { rects($0) }
+        guard let minX = hits.map(\.minX).min(), let maxX = hits.map(\.maxX).max(), maxX > minX else { return [] }
         let bezel = Self.bezel(of: control)
-        let scale = bezel.width / (last.maxX - first.minX)
-        func x(_ hit: CGFloat) -> CGFloat { bezel.minX + (hit - first.minX) * scale }
+        let scale = bezel.width / (maxX - minX)
+        func x(_ hit: CGFloat) -> CGFloat { bezel.minX + (hit - minX) * scale }
         return hits.map { CGRect(x: x($0.minX), y: bezel.minY, width: x($0.maxX) - x($0.minX), height: bezel.height) }
     }
 
@@ -1474,7 +1876,7 @@ final class GlassTabSegmentsView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if let glassIndicator, cell.glass {
-            glassIndicator.frame = convert(frame, from: control)
+            glassIndicator.frame = (glassIndicator.superview ?? self).convert(frame, from: control)
             if #available(macOS 26.0, *), let container = glassIndicator as? NSGlassEffectContainerView {
                 container.contentView?.frame = container.bounds
                 (container.contentView as? NSGlassEffectView)?.cornerRadius = frame.height / 2
@@ -1486,7 +1888,8 @@ final class GlassTabSegmentsView: NSView {
             if systemIndicator.width(forSegment: 0) == 0 { systemIndicator.setWidth(10, forSegment: 0) }
             let ends = systemIndicator.intrinsicContentSize.width - systemIndicator.width(forSegment: 0)
             systemIndicator.setWidth(max(segment.width - ends, 1), forSegment: 0)
-            systemIndicator.frame = systemIndicator.frame(forAlignmentRect: convert(segment, from: control))
+            let host = systemIndicator.superview ?? self
+            systemIndicator.frame = systemIndicator.frame(forAlignmentRect: host.convert(segment, from: control))
         }
         CATransaction.commit()
     }
@@ -1517,6 +1920,10 @@ final class GlassTabSegmentsView: NSView {
         case .leftMouseUp:
             press?.end(at: point, bounds: control.bounds, geometry: geometry, pager: pager, time: time)
             press = nil
+            if let capsule = hostedCapsule {
+                let inside = capsule.bounds.contains(capsule.convert(point, from: control))
+                pointerHover(atControlX: inside ? point.x : nil)
+            }
             setPressed(nil)
         default:
             break
@@ -1542,6 +1949,7 @@ final class GlassTabSegmentsView: NSView {
             control.needsDisplay = true
         }
         place(progress: lastProgress)
+        updateHover()
     }
 
     /// Keyboard (Space on the focused segment) and accessibility actions: the control's pick, handed to the pager's
