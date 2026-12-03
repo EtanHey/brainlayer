@@ -11,7 +11,7 @@
   "sources": [
     {
       "path": "src/brainlayer/health_verdict.py",
-      "sha256": "0ffaf8a3db8f20d73c2e79d6cc7a3fb19f329a8b9e33b2a5939ee334d3940205"
+      "sha256": "e7c01b2edbe84876ac97941c7705138e24d5aa4d44951824b79776905c7cf089"
     },
     {
       "path": "src/brainlayer/health_facts.py",
@@ -19,7 +19,7 @@
     },
     {
       "path": "src/brainlayer/watcher.py",
-      "sha256": "43c0e6e37f538039310d7d8977426c67b55f080508faf2e893a0eff247ecbf35"
+      "sha256": "4c76e196351ddd8ec16f7af9a1e05473cea1c685804bdb4c02f302746b39dd2d"
     },
     {
       "path": "src/brainlayer/badge_state.py",

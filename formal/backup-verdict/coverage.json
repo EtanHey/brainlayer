@@ -9,8 +9,8 @@
   "backup_disk_gate_fix_round_note": "2026-11-30 #1918 R1: receipt-only allocated blocks must cover both capacity gaps before rotation; unchanged newer-file hash proofs cache by device/inode/size/mtime/ctime. Fresh receipt eligibility and deletion MD5 checks remain. Uploaded-but-unverified snapshots cannot fill the newer cohort. Private upload custody logs and a staging-busy deferral change no verification facts or RemoveAfterUpload OffOK condition. Re-pin backup_daily and backup_heavy_gate; no model transition changes.",
   "sources": {
     "src/brainlayer/health_verdict.py": {
-      "sha": "#1942 R1 watcher activity and unfinished poll age",
-      "sha256": "0ffaf8a3db8f20d73c2e79d6cc7a3fb19f329a8b9e33b2a5939ee334d3940205"
+      "sha": "#1942 hosted follow-up extracts watcher verdict and census helpers",
+      "sha256": "e7c01b2edbe84876ac97941c7705138e24d5aa4d44951824b79776905c7cf089"
     },
     "src/brainlayer/backup_daily.py": {
       "sha": "2026-11-30 backup-disk-gate: re-read TakeSnapshot, Upload and RemoveAfterUpload. Pre-upload rotation uses the existing sweep with current exact Drive proof for every deleted artifact, plus a newer intact integrity-checked local retention slot under staging custody. RemoveAfterUpload already requires only the removed snapshot's OffOK, not the newer snapshot's upload. local_sweep remains housekeeping and grants no verified fact. No model change. Existing historical line references retain line_refs_at provenance. 2026-11-30 lead CI fix (ea2ffc476): _archive_rotation_reclaimable returns 0 when the machine id is unresolvable (fail closed, like an unreadable journal), so admission keeps the real disk-shortfall reason and no early rotation happens. That only removes a RemoveAfterUpload opportunity; no model change.",

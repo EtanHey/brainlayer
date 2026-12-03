@@ -187,114 +187,58 @@
   },
   {
    "backlog": true,
-   "hbA": 0,
-   "obs": "fresh",
-   "pA": 0,
-   "stall": 3,
-   "v": "amber"
-  },
-  {
-   "backlog": true,
-   "hbA": 0,
-   "obs": "fresh",
-   "pA": 0,
-   "stall": 4,
-   "v": "amber"
-  },
-  {
-   "backlog": true,
-   "hbA": 0,
-   "obs": "fresh",
-   "pA": 0,
-   "stall": 5,
-   "v": "amber"
-  },
-  {
-   "backlog": true,
-   "hbA": 0,
-   "obs": "fresh",
-   "pA": 0,
-   "stall": 6,
-   "v": "amber"
-  },
-  {
-   "backlog": true,
-   "hbA": 0,
-   "obs": "fresh",
-   "pA": 0,
-   "stall": 7,
-   "v": "amber"
-  },
-  {
-   "backlog": true,
-   "hbA": 0,
-   "obs": "fresh",
-   "pA": 0,
-   "stall": 8,
-   "v": "amber"
-  },
-  {
-   "backlog": true,
-   "hbA": 0,
-   "obs": "fresh",
-   "pA": 0,
-   "stall": 9,
-   "v": "red"
-  },
-  {
-   "backlog": true,
    "hbA": 1,
    "obs": "old",
    "pA": 1,
-   "stall": 10,
-   "v": "red"
+   "stall": 3,
+   "v": "amber"
   },
   {
    "backlog": true,
    "hbA": 2,
    "obs": "old",
    "pA": 2,
-   "stall": 11,
-   "v": "red"
+   "stall": 4,
+   "v": "amber"
   },
   {
    "backlog": true,
    "hbA": 3,
    "obs": "old",
    "pA": 3,
-   "stall": 12,
-   "v": "red"
+   "stall": 5,
+   "v": "amber"
   },
   {
    "backlog": true,
    "hbA": 4,
    "obs": "old",
    "pA": 4,
-   "stall": 13,
-   "v": "red"
+   "stall": 6,
+   "v": "amber"
   },
   {
    "backlog": true,
    "hbA": 5,
    "obs": "old",
    "pA": 5,
-   "stall": 14,
-   "v": "red"
+   "stall": 7,
+   "v": "amber"
   },
   {
    "backlog": true,
    "hbA": 6,
    "obs": "old",
    "pA": 6,
-   "stall": 15,
-   "v": "red"
+   "stall": 8,
+   "v": "amber"
   },
   {
    "backlog": true,
    "hbA": 7,
    "obs": "old",
    "pA": 7,
-   "stall": 16,
+   "stall": 9,
    "v": "red"
   },
   {
@@ -302,6 +246,62 @@
    "hbA": 8,
    "obs": "old",
    "pA": 8,
+   "stall": 10,
+   "v": "red"
+  },
+  {
+   "backlog": true,
+   "hbA": 9,
+   "obs": "old",
+   "pA": 9,
+   "stall": 11,
+   "v": "red"
+  },
+  {
+   "backlog": true,
+   "hbA": 10,
+   "obs": "old",
+   "pA": 10,
+   "stall": 12,
+   "v": "red"
+  },
+  {
+   "backlog": true,
+   "hbA": 11,
+   "obs": "old",
+   "pA": 11,
+   "stall": 13,
+   "v": "red"
+  },
+  {
+   "backlog": true,
+   "hbA": 12,
+   "obs": "old",
+   "pA": 12,
+   "stall": 14,
+   "v": "red"
+  },
+  {
+   "backlog": true,
+   "hbA": 13,
+   "obs": "old",
+   "pA": 13,
+   "stall": 15,
+   "v": "red"
+  },
+  {
+   "backlog": true,
+   "hbA": 14,
+   "obs": "old",
+   "pA": 14,
+   "stall": 16,
+   "v": "red"
+  },
+  {
+   "backlog": true,
+   "hbA": 15,
+   "obs": "old",
+   "pA": 15,
    "stall": 17,
    "v": "red"
   },
