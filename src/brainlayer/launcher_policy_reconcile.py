@@ -4,10 +4,33 @@ import hashlib
 import plistlib
 
 POLICY_KEYS = frozenset({"ProcessType", "Nice", "LowPriorityIO", "SoftResourceLimits"})
+CALENDAR_KEY = "StartCalendarInterval"
 # Keys one launcher may also change in place, beside the policy keys. A maintenance schedule edit
 # (#1928 moved 03:15 to 14:00) needs only stop, replace and bootstrap under the maintenance-idle locks,
 # which the reconcile path already does. These keys must exist on both sides of the transition.
-RECONCILABLE_KEYS = {"com.brainlayer.maintenance": frozenset({"StartCalendarInterval"})}
+RECONCILABLE_KEYS = {"com.brainlayer.maintenance": frozenset({CALENDAR_KEY})}
+
+
+def validate_calendar_interval(interval: object) -> None:
+    """Require a daily clock time in every entry."""
+    entries = interval if isinstance(interval, list) else [interval]
+    if not entries or not all(
+        isinstance(entry, dict)
+        and entry.keys() == {"Hour", "Minute"}
+        and type(entry["Hour"]) is int
+        and 0 <= entry["Hour"] <= 23
+        and type(entry["Minute"]) is int
+        and 0 <= entry["Minute"] <= 59
+        for entry in entries
+    ):
+        raise ValueError(
+            "invalid StartCalendarInterval: every schedule must specify only integer Hour (0-23) and Minute (0-59)"
+        )
+
+
+def _validate_launcher_calendar(launcher):
+    if CALENDAR_KEY in launcher:
+        validate_calendar_interval(launcher[CALENDAR_KEY])
 
 
 def _transition(previous, prepared):
@@ -20,6 +43,9 @@ def _transition(previous, prepared):
         before, after = plistlib.loads(old), plistlib.loads(new)
         if before.get("Label") != label or after.get("Label") != label:
             raise ValueError(f"launcher identity changed: {label}")
+        # Validate even equal schedules: plist booleans and floats can compare equal to integers.
+        _validate_launcher_calendar(before)
+        _validate_launcher_calendar(after)
         required = RECONCILABLE_KEYS.get(label, frozenset())
         if not required <= before.keys() or not required <= after.keys():
             raise ValueError("launcher configuration changed; explicit replan required")

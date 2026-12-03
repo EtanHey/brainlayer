@@ -1,3 +1,4 @@
+import Darwin
 import XCTest
 import SQLite3
 @testable import BrainBar
@@ -56,11 +57,17 @@ final class BrainBarReliabilityTests: XCTestCase {
     }
 
     func testSingleInstanceLockRejectsSecondOwner() throws {
-        let directory = makeReliabilityTempDirectory()
-        let lockPath = directory.appendingPathComponent("brainbar.sock.lock").path
+        let lockURL = try makeInstanceLockTempDirectory().appendingPathComponent("instance.lock")
+        let lockPath = lockURL.path
 
         let first = try BrainBarInstanceLock.acquire(lockPath: lockPath)
         defer { first.release() }
+
+        let attributes = try FileManager.default.attributesOfItem(atPath: lockPath)
+        XCTAssertEqual(attributes[.type] as? FileAttributeType, .typeRegular)
+        XCTAssertEqual(attributes[.ownerAccountID] as? NSNumber, NSNumber(value: geteuid()))
+        XCTAssertEqual(attributes[.posixPermissions] as? NSNumber, NSNumber(value: 0o600))
+        XCTAssertEqual(try String(contentsOf: lockURL, encoding: .utf8), "\(getpid())\n")
 
         XCTAssertThrowsError(try BrainBarInstanceLock.acquire(lockPath: lockPath)) { error in
             guard case BrainBarInstanceLock.AcquireError.alreadyRunning = error else {
@@ -71,13 +78,11 @@ final class BrainBarReliabilityTests: XCTestCase {
     }
 
     func testInstanceLockPathSurvivesReleaseAndReacquireContends() throws {
-        let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            .appendingPathComponent(".build.noindex/instance-lock-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = try makeInstanceLockTempDirectory()
         let path = directory.appendingPathComponent("instance.lock").path
         let first = try BrainBarInstanceLock.acquire(lockPath: path)
-        let inode = try FileManager.default.attributesOfItem(atPath: path)[.systemFileNumber] as? NSNumber
+        defer { first.release() }
+        let inode = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: path)[.systemFileNumber] as? NSNumber)
         first.release()
         XCTAssertTrue(FileManager.default.fileExists(atPath: path))
         let second = try BrainBarInstanceLock.acquire(lockPath: path)
@@ -87,6 +92,33 @@ final class BrainBarReliabilityTests: XCTestCase {
         XCTAssertThrowsError(try BrainBarInstanceLock.acquire(lockPath: path)) { error in
             XCTAssertEqual(error as? BrainBarInstanceLock.AcquireError, .alreadyRunning)
         }
+    }
+
+    func testInstanceLockRejectsGroupWritableFileBeforeWritingPID() throws {
+        let lockURL = try makeInstanceLockTempDirectory().appendingPathComponent("instance.lock")
+        let originalMetadata = Data("0\n".utf8)
+        try originalMetadata.write(to: lockURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o660], ofItemAtPath: lockURL.path)
+
+        XCTAssertThrowsError(try BrainBarInstanceLock.acquire(lockPath: lockURL.path)) { error in
+            guard case BrainBarInstanceLock.AcquireError.openFailed = error else {
+                XCTFail("Expected openFailed, got \(error)")
+                return
+            }
+        }
+        XCTAssertEqual(try Data(contentsOf: lockURL), originalMetadata)
+    }
+
+    func testInstanceLockRejectsDirectory() throws {
+        let directory = try makeInstanceLockTempDirectory()
+        XCTAssertThrowsError(try BrainBarInstanceLock.acquire(lockPath: directory.path)) { error in
+            guard case BrainBarInstanceLock.AcquireError.openFailed = error else {
+                XCTFail("Expected openFailed, got \(error)")
+                return
+            }
+        }
+        let attributes = try FileManager.default.attributesOfItem(atPath: directory.path)
+        XCTAssertEqual(attributes[.type] as? FileAttributeType, .typeDirectory)
     }
 
     func testInitializeReturnsImmediatelyWhileStartupDatabaseIsWriteLocked() throws {
@@ -328,6 +360,16 @@ final class BrainBarReliabilityTests: XCTestCase {
         let content = try XCTUnwrap(result["content"] as? [[String: Any]])
         let text = content.compactMap { $0["text"] as? String }.joined(separator: "\n")
         XCTAssertTrue(text.contains("Read-only WAL search survives"), text)
+    }
+
+    private func makeInstanceLockTempDirectory() throws -> URL {
+        let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent(".build.noindex/instance-lock-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
+        )
+        tempDirectories.append(directory)
+        return directory
     }
 
     private func makeReliabilityTempDirectory() -> URL {
