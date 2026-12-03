@@ -10,11 +10,11 @@ import XCTest
 final class BrainBarTabSwipeTests: XCTestCase {
     // MARK: The axis (VoiceBar's NotchHistoryCategoryPager rules)
 
-    func testASidewaysGestureIsHandedOverWholeAndAVerticalOneNever() {
+    func testASidewaysGestureStartsWithTheAxisLockingDeltaAndAVerticalOneNeverDoes() {
         var pager = NDPagePager()
         pager.begin()
         XCTAssertNil(pager.move(dx: -3, dy: 0), "inside the 6 pt slop no axis is chosen")
-        XCTAssertEqual(pager.move(dx: -60, dy: 4), -63, "the step that decides hands over the whole travel so far")
+        XCTAssertEqual(pager.move(dx: -60, dy: 4), -60, "the step that decides moves the pages by its own delta")
         XCTAssertEqual(pager.move(dx: -40, dy: 0), -40, "then each step as it comes")
         XCTAssertTrue(pager.end(), "a page swipe ended: release")
 
@@ -61,8 +61,8 @@ final class BrainBarTabSwipeTests: XCTestCase {
         var swipe = NDPageSwipe()
         XCTAssertEqual(swipe.route(.init(phase: .began)), .init(), "the axis is not known yet: the page sees it")
         XCTAssertEqual(swipe.route(.init(phase: .changed, dx: -4)), .init(), "still inside the slop")
-        XCTAssertEqual(swipe.route(.init(phase: .changed, dx: -12)), .init(swallow: true, drive: .grab(-16)),
-                       "now sideways: kept from the page, and the pages take hold with the travel so far")
+        XCTAssertEqual(swipe.route(.init(phase: .changed, dx: -12)), .init(swallow: true, drive: .grab(-12)),
+                       "now sideways: kept from the page, and the pages take hold and apply this delta")
         for _ in 0..<8 { XCTAssertEqual(swipe.route(.init(phase: .changed, dx: -12)), .init(swallow: true, drive: .move(-12))) }
         XCTAssertEqual(swipe.route(.init(phase: .ended)), .init(swallow: false, drive: .release),
                        "released at the end, and the page's scroll view sees its gesture end")
@@ -339,8 +339,8 @@ final class BrainBarTabSwipeTests: XCTestCase {
         // Left: swallowed once sideways, one step on release, momentum kept from the page until it ends.
         let kept = try gestureEvents(dx: -120).map { probe.route($0, in: window, at: at) }
         XCTAssertEqual(kept.filter { $0 }.count, 10, "every changed step is kept from the page (the first 12 pt step already passes the 6 pt slop)")
-        XCTAssertFalse(kept.first!, "began reaches the page")
-        XCTAssertFalse(kept.last!, "ended reaches the page")
+        XCTAssertFalse(try XCTUnwrap(kept.first), "began reaches the page")
+        XCTAssertFalse(try XCTUnwrap(kept.last), "ended reaches the page")
         XCTAssertEqual(directions(drives), [1])
         XCTAssertEqual(drives.first, .grab(-12), "the first sideways step takes hold")
         XCTAssertEqual(drives.dropFirst().dropLast(), Array(repeating: .move(-12), count: 9), "then moves step by step")
@@ -404,7 +404,7 @@ final class BrainBarTabSwipeTests: XCTestCase {
 
     /// A trackpad gesture of 10 equal steps, 1/120 s apart (began, changed ×10, ended), through the router into `store`'s
     /// pages. Not live (no window), so the release lands at once.
-    private func gesture(_ swipe: inout NDPageSwipe, dx: CGFloat, dy: CGFloat = 0, store: NDStore) {
+    private func gesture(_ swipe: inout NDPageSwipe, dx: CGFloat, store: NDStore, dy: CGFloat = 0) {
         var time = 100.0
         func feed(_ event: NDPageSwipe.Event) {
             if let drive = swipe.route(event).drive { store.drivePages(drive, at: time, width: NDGrid.windowWidth) }
