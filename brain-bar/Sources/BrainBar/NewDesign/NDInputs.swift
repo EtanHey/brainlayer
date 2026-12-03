@@ -9,23 +9,23 @@ struct NDInputs: Sendable {
     /// vector check, an unloaded watcher job), read from the shared status snapshot as the old menu read them.
     var extras: [NDExtra] = []
     /// Total memories; nil before the first read.
-    var memories: Int? = nil
+    var memories: Int?
     /// Searchable by meaning: vector-indexed share of what can be searched (app's own read). Nil when not measured.
-    var searchable: Double? = nil
+    var searchable: Double?
     /// Waiting saves: queue depth and the oldest's time (app's own read). Nil depth when not measured.
-    var savesWaiting: Int? = nil
-    var oldestSaveQueuedAt: Date? = nil
+    var savesWaiting: Int?
+    var oldestSaveQueuedAt: Date?
     /// The watcher's heartbeat age, read by the app itself (R20: kept when the verdict is stale).
-    var watcherHeartbeatAgeS: Double? = nil
+    var watcherHeartbeatAgeS: Double?
     /// The dropdown waveform: the last hour in 24 buckets.
-    var menuWave: NDWave? = nil
+    var menuWave: NDWave?
     /// The hero waveform, 60 buckets per range.
     var heroWaves: [NDRange: NDWave] = [:]
     /// Live sessions per agent and memories attributed to it in the last 24 h (field `saves`); nil members are unknown.
     var agents: NDAgents = .unknown
-    var t3Agents: T3AgentSnapshot? = nil
+    var t3Agents: T3AgentSnapshot?
     /// The background jobs as launchd and their logs report them; nil when not sampled yet.
-    var jobs: [NDJobInput]? = nil
+    var jobs: [NDJobInput]?
     /// A week of backup attempts from the backup logs (L2).
     var backupHistory: NDBackupHistory = .unread
     /// The last nightly and weekly upkeep runs (drawing scale only, L3).
@@ -34,18 +34,18 @@ struct NDInputs: Sendable {
     /// Google Drive, for wording and the reconnect state only (F14: never a status source).
     var driveReconnecting = false
     /// The newest local copy, for the Backups page's "Newest copy" and Show in Finder.
-    var newestLocalCopyAt: Date? = nil
+    var newestLocalCopyAt: Date?
     /// R1.5 change 8 (L45): the REAL number of compressed database copies found on this Mac (not the keep setting).
-    var localCopiesKept: Int? = nil
+    var localCopiesKept: Int?
     var canRevealLocalCopy = false
-    var backupProgress: BrainBarBackupProgress? = nil
-    var backupWaiting: BrainBarBackupWaiting? = nil
+    var backupProgress: BrainBarBackupProgress?
+    var backupWaiting: BrainBarBackupWaiting?
     var backupWaitingSentence: String? { backupWaiting?.sentence(in: capture.timeZone) }
-    var driveRetention: BrainBarDriveRetention? = nil
+    var driveRetention: BrainBarDriveRetention?
     /// A copy of the report failed: the copy row says so until it goes (R12).
     var copyReportFailed = false
     /// Invented settings-file evidence for no-IO captures; live Settings reads its config model instead.
-    var settingsBackups: BrainBarSettingsBackupSummary? = nil
+    var settingsBackups: BrainBarSettingsBackupSummary?
 }
 
 /// R1.5 (L42, L45): what the backup does with the copies on this Mac, from `src/brainlayer/backup_daily.py`. It keeps the
@@ -113,21 +113,21 @@ struct NDWave: Equatable, Sendable {
     var saves: [Int]
     var reads: [Int]
     /// Search + recall calls from the daemon's sidecar; nil is unavailable, never a measured zero.
-    var agentReads: [Int]? = nil
-    var agentReadsPeakPerMinute: Int? = nil
+    var agentReads: [Int]?
+    var agentReadsPeakPerMinute: Int?
     /// False when the database could not be read: the waveform is unknown (dashed), never empty.
     var readable = true
     /// When the newest bucket ends; a later end by one bucket width is a shift (motion 5).
-    var endsAt: Date? = nil
+    var endsAt: Date?
     /// The newest bucket's index on the wave's fixed bucket grid (`endsAt` / bucket width), set by `linked(after:)`.
-    var sequence: Int? = nil
+    var sequence: Int?
     /// Review B1: the bucket that left on the left edge when this sample is exactly one bucket later than the one it
     /// replaced. The moving layer keeps it, sliding out under the plot's clip, so no hole opens.
-    var outgoing: Bucket? = nil
+    var outgoing: Bucket?
     /// w315 R2: the outgoing bucket's reads by agents (nil with no outgoing bucket, or when the previous sample had none),
     /// so the window's shared upper scale keeps it while it slides out, exactly as the saves' and lines' peaks keep theirs.
     /// Beside `Bucket`, not in it: a bar's identity stays its saves and lines.
-    var outgoingAgentReads: Int? = nil
+    var outgoingAgentReads: Int?
 
     struct Bucket: Equatable, Sendable {
         var saves: Int
@@ -147,9 +147,9 @@ struct NDWave: Equatable, Sendable {
     var count: Int { max(saves.count, reads.count) }
 
     /// The bucket grid index of a wave ending at `end` with `count` buckets over `minutes`.
-    static func sequence(endsAt end: Date?, minutes: Int, count: Int) -> Int? {
-        guard let end, count > 0 else { return nil }
-        let width = Double(minutes * 60) / Double(count)
+    static func sequence(endsAt end: Date?, minutes: Int, count bucketCount: Int) -> Int? {
+        guard let end, bucketCount > 0 else { return nil }
+        let width = Double(minutes * 60) / Double(bucketCount)
         return Int((end.timeIntervalSinceReferenceDate / width + 1e-6).rounded(.down))
     }
 
@@ -180,7 +180,7 @@ struct NDAgents: Equatable, Sendable {
         var saves: Int?
         /// #1899 R1: agents of this harness running now (live sessions only, `AgentRunning`); nil when liveness is unknown.
         /// The `.gemini` row is Antigravity (`agy`, any model); the Gemini CLI has no row here.
-        var running: Int? = nil
+        var running: Int?
     }
     var agents: [Agent]
 
@@ -200,10 +200,10 @@ struct NDJobInput: Equatable, Sendable, Identifiable {
     var lastOutcome: NDRunOutcome = .unknown
     /// R1.10: the job's own run-failure streak from its calendar history (nil when the history is damaged or unread);
     /// the weekly clean's "failed {n} weeks" reads it.
-    var failureStreak: Int? = nil
+    var failureStreak: Int?
     /// The sampled schedule's interval; nil when no cadence was confirmed.
-    var scheduleInterval: TimeInterval? = nil
-    var scheduleCalendar: DateComponents? = nil
+    var scheduleInterval: TimeInterval?
+    var scheduleCalendar: DateComponents?
 
     var runsFrequently: Bool { scheduleInterval.map { $0 > 0 && $0 < 3600 } ?? false }
 }

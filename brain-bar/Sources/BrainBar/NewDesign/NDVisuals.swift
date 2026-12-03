@@ -36,7 +36,7 @@ extension EnvironmentValues {
 /// Unknown is always this: a dashed line, 3 pt dash, 3 pt gap, 1.5 pt, Ink 2.
 struct NDDashed: View {
     @Environment(\.ndPalette) private var palette
-    var color: Color? = nil
+    var color: Color?
     var lineWidth: CGFloat = 1.5
     var body: some View {
         Canvas { ctx, size in
@@ -70,10 +70,10 @@ struct NDWaveform: View {
     let size: Size
     var nowTick = false
     /// The bucket under the pointer (H2): that pair at 100 %, every other bar at 32 %, a 1 pt line marks it.
-    var hover: Int? = nil
+    var hover: Int?
     /// R1.6 item 6: where the last confirmed check falls, 0 to 1 from the left. From there on the plot is hatched and
     /// draws no bars; the bars before it are dimmed. Nil when the state is confirmed.
-    var noDataFrom: CGFloat? = nil
+    var noDataFrom: CGFloat?
 
     var body: some View {
         let target = wave?.sequence ?? 0
@@ -277,8 +277,8 @@ struct NDWaveStrip: View, Animatable {
     let size: NDWaveform.Size
     let palette: NDPalette
     let nowTick: Bool
-    var hover: Int? = nil
-    var noDataFrom: CGFloat? = nil
+    var hover: Int?
+    var noDataFrom: CGFloat?
 
     nonisolated var animatableData: Double {
         get { phase }
@@ -550,7 +550,7 @@ struct NDRail: View {
         enum Kind: Equatable { case ok, fail, next, unknown, unconfirmed, retried }
         var hours: Double
         var kind: Kind
-        var help: String? = nil
+        var help: String?
     }
     @Environment(\.ndPalette) private var palette
     var past: Double
@@ -563,12 +563,12 @@ struct NDRail: View {
     /// The log could not be read: the dashed line to now.
     var unknown = false
     /// Drive disconnected: a Fault dashed line from the last dot (hours, ≤ 0) to now; no next ring.
-    var stalledFrom: Double? = nil
+    var stalledFrom: Double?
     /// Review N1: the row's newest copy is unknown, so the line from its first dot (hours, <= 0) to now is the unknown
     /// stroke (Ink 2, 1.5 pt, 3 / 3 dashes), as the Overview lane draws it.
-    var unconfirmedFrom: Double? = nil
+    var unconfirmedFrom: Double?
     /// A run beyond the left end: its age, with room before the rail.
-    var olderLabel: String? = nil
+    var olderLabel: String?
     var nowLine = true
 
     static let olderLabelGap: CGFloat = 8

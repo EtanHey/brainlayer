@@ -5,7 +5,7 @@ import Vision
 
 final class BrainBarAgentReadActivityTests: XCTestCase {
     @MainActor
-    func testReadColourIsDistinctAndVisibleOnBothCardBackgrounds() {
+    func testReadColourIsDistinctAndVisibleOnBothCardBackgrounds() throws {
         func luminance(_ color: NSColor) -> Double {
             let values = [color.redComponent, color.greenComponent, color.blueComponent].map { value in
                 let v = Double(value)
@@ -14,22 +14,29 @@ final class BrainBarAgentReadActivityTests: XCTestCase {
             return values[0] * 0.2126 + values[1] * 0.7152 + values[2] * 0.0722
         }
         for (_, appearance) in NDRenderHarness.appearances {
-            NSAppearance(named: appearance)!.performAsCurrentDrawingAppearance {
-                let color = NDColor.agentRead.usingColorSpace(.sRGB)!
-                for other in [NDColor.accent, NDColor.saved, NDColor.read] {
-                    XCTAssertNotEqual(color, other.usingColorSpace(.sRGB)!)
+            let look = try XCTUnwrap(NSAppearance(named: appearance))
+            look.performAsCurrentDrawingAppearance {
+                guard let color = NDColor.agentRead.usingColorSpace(.sRGB),
+                      let card = NDColor.card.usingColorSpace(.sRGB) else {
+                    return XCTFail("Activity colours must resolve in sRGB")
                 }
-                let a = luminance(color), b = luminance(NDColor.card.usingColorSpace(.sRGB)!)
+                for other in [NDColor.accent, NDColor.saved, NDColor.read] {
+                    guard let resolved = other.usingColorSpace(.sRGB) else {
+                        return XCTFail("Comparison colours must resolve in sRGB")
+                    }
+                    XCTAssertNotEqual(color, resolved)
+                }
+                let a = luminance(color), b = luminance(card)
                 XCTAssertGreaterThanOrEqual((max(a, b) + 0.05) / (min(a, b) + 0.05), 3)
             }
         }
     }
 
     @MainActor
-    func testInventedCallTrafficIncludesQuietAndIndependentBusyStretches() {
+    func testInventedCallTrafficIncludesQuietAndIndependentBusyStretches() throws {
         for range in NDRange.allCases {
-            let wave = BrainBarDesignFixture.inputs(.calm).heroWaves[range]!
-            let calls = wave.agentReads!
+            let wave = try XCTUnwrap(BrainBarDesignFixture.inputs(.calm).heroWaves[range])
+            let calls = try XCTUnwrap(wave.agentReads)
             XCTAssertTrue(calls.prefix(7).allSatisfy { $0 == 0 })
             XCTAssertGreaterThan(calls.max() ?? 0, 0)
             XCTAssertTrue(zip(calls, wave.saves).contains { pair in pair.0 > pair.1 })
@@ -251,7 +258,7 @@ final class BrainBarAgentReadActivityTests: XCTestCase {
         for state in ActivityState.allCases {
             for range in NDRange.allCases {
                 let inputs = Self.activityInputs(state, range: range)
-                let wave = inputs.heroWaves[range]!
+                let wave = try XCTUnwrap(inputs.heroWaves[range])
                 let store = NDStore(fixture: inputs, page: .overview)
                 store.range = range
                 let naturalWidth = NSHostingView(rootView: NDActivitySection(store: store)

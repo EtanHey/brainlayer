@@ -5,15 +5,15 @@ import XCTest
 @MainActor final class BrainBarFirstLookPagesTests: XCTestCase {
     private final class DesignDefaults: UserDefaults, @unchecked Sendable {
         var choice: String?
-        init(choice: String? = nil) {
+        init?(choice: String? = nil) {
             self.choice = choice
-            super.init(suiteName: "BrainBarFirstLookPages." + UUID().uuidString)!
+            super.init(suiteName: "BrainBarFirstLookPages." + UUID().uuidString)
         }
         override func string(forKey key: String) -> String? { key == BrainBarDesign.key ? choice : nil }
     }
 
-    func testNewIsTheOnlyDesignDespiteStoredClassic() {
-        let defaults = DesignDefaults()
+    func testNewIsTheOnlyDesignDespiteStoredClassic() throws {
+        let defaults = try XCTUnwrap(DesignDefaults())
         XCTAssertEqual(BrainBarDesign.current(in: defaults), .new)
         XCTAssertNil(defaults.choice, "reading does not store a preference")
         defaults.choice = "classic"
@@ -148,9 +148,9 @@ import XCTest
         XCTAssertLessThan(label.maxX, dotX - 3.5, "older-count slot clears the left-edge failure dot")
     }
 
-    func testEveryStoredDesignResolvesToNewWithoutRewritingTheValue() {
+    func testEveryStoredDesignResolvesToNewWithoutRewritingTheValue() throws {
         for raw in ["invalid", "", "classic", "new"] {
-            let defaults = DesignDefaults(choice: raw)
+            let defaults = try XCTUnwrap(DesignDefaults(choice: raw))
             XCTAssertEqual(BrainBarDesign.current(in: defaults), .new)
             XCTAssertEqual(defaults.choice, raw)
         }
@@ -199,9 +199,9 @@ import XCTest
         }
     }
 
-    func testScheduleEvidenceUsesCalendarAndSupervisorIntervals() {
+    func testScheduleEvidenceUsesCalendarAndSupervisorIntervals() throws {
         var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
         let now = BrainBarDesignFixture.inputs(.calm).capture.now
         let provider = BrainLayerLaunchdStatusProvider(commandRunner: { command in
             if command.first == "/bin/launchctl" { return .init(terminationStatus: 0, output: "runs = 1") }
@@ -218,9 +218,10 @@ import XCTest
         XCTAssertEqual(observations[.drain]?.scheduleInterval, 300)
     }
 
-    func testBothJobHoversUseTheSameCadenceAsTheirRails() {
-        let at = ISO8601DateFormatter().date(from: "2026-11-23T04:00:00Z")!
-        let capture = BrainBarMenuCapture(now: at.addingTimeInterval(-3600), timeZone: TimeZone(secondsFromGMT: 0)!)
+    func testBothJobHoversUseTheSameCadenceAsTheirRails() throws {
+        let at = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-11-23T04:00:00Z"))
+        let utc = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let capture = BrainBarMenuCapture(now: at.addingTimeInterval(-3600), timeZone: utc)
         for job in [BrainLayerLaunchdJob.drain, .walCheckpoint] {
             var input = NDJobInput(job: job, enabled: true, continuous: false, lastRun: nil, nextRun: at,
                                    loaded: true, scheduleInterval: 300)
