@@ -449,7 +449,7 @@ struct GlassTabControl: View {
         let pick: (Int) -> Void
 
         func makeNSView(context: Context) -> GlassTabSegmentedControl {
-            let control = GlassTabSegmentedControl()
+            let control = GlassTabSegmentedControl(labels: labels)
             update(control, context: context)
             return control
         }
@@ -457,9 +457,8 @@ struct GlassTabControl: View {
         func updateNSView(_ control: GlassTabSegmentedControl, context: Context) { update(control, context: context) }
 
         /// The control's own size, whatever is proposed: its segments are sized to their labels (`.fit`).
+        /// Read only: sizing runs inside a layout pass, so nothing here may configure or lay out the control.
         func sizeThatFits(_ proposal: ProposedViewSize, nsView control: GlassTabSegmentedControl, context: Context) -> CGSize? {
-            update(control, context: context)
-            control.layoutSubtreeIfNeeded()
             let size = control.intrinsicContentSize
             return size.width > 0 && size.height > 0 ? size : nil
         }
@@ -549,8 +548,9 @@ final class GlassTabSegmentedControl: NSSegmentedControl {
     static let tabsRole = 1
     static let automaticRole = 0
 
-    convenience init() {
-        self.init(labels: [], trackingMode: .selectOne, target: nil, action: nil)
+    /// Built with its labels: a control built empty measures 0 × 0 until it is laid out (see `configure`).
+    convenience init(labels: [String]) {
+        self.init(labels: labels, trackingMode: .selectOne, target: nil, action: nil)
         target = self
         action = #selector(picked(_:))
         segmentStyle = .automatic
@@ -573,21 +573,27 @@ final class GlassTabSegmentedControl: NSSegmentedControl {
             changed = true
         }
         let symbols = labels.indices.map { symbols.indices.contains($0) ? symbols[$0] : nil }
-        if changed || titles != labels || self.symbols != symbols {
+        let labelsChanged = changed || titles != labels || self.symbols != symbols
+        if labelsChanged {
             titles = labels
             self.symbols = symbols
             applyLabels(controlSize: controlSize)
         }
         if self.accessibilityLabel() != accessibilityLabel { setAccessibilityLabel(accessibilityLabel) }
-        if self.capsule != capsule {
-            self.capsule = capsule
-            updateLook()
-        }
+        if self.capsule != capsule { self.capsule = capsule }
+        // The look before the measure below: a capsule's padding changes the control's width.
+        if applyLook() { changed = true }
         if segmentCount > 0 {
             let shown = min(max(selected, 0), segmentCount - 1)
             if selectedSegment != shown { selectedSegment = shown }
         }
-        if changed { invalidateIntrinsicContentSize() }
+        if changed || labelsChanged {
+            // AppKit re-measures a segmented control only when it lays itself out: until then its intrinsic size is the
+            // one from its old labels and size (measured, w436: 63.5 pt for "1 h / 3 h / 24 h" set on three empty
+            // segments, 115.5 pt after a layout). So it lays itself out here, then tells SwiftUI its size changed.
+            layoutSubtreeIfNeeded()
+            invalidateIntrinsicContentSize()
+        }
     }
 
     /// Each tab's title, or its icon above its title as one template image in the segment's image slot (the system lays
@@ -624,15 +630,23 @@ final class GlassTabSegmentedControl: NSSegmentedControl {
         return sequence(first: superview, next: { $0?.superview }).contains { $0 is NSGlassEffectView }
     }
 
-    /// Gives the control its own capsule, or hands the look back to the system, as `capsule` and its place ask.
+    /// Gives the control its own capsule, or hands the look back to the system, as `capsule` and its place ask, and
+    /// re-measures it when that changed its look (moved into or out of a toolbar's glass).
     func updateLook() {
+        guard applyLook() else { return }
+        layoutSubtreeIfNeeded()
+        invalidateIntrinsicContentSize()
+    }
+
+    /// Sets the look `capsule` and the control's place ask for; returns whether it changed.
+    @discardableResult private func applyLook() -> Bool {
         let wants: Bool
         switch capsule {
         case .system: wants = false
         case .hosted: wants = true
         case .automatic: wants = !insideSystemGlass
         }
-        guard wants != drawsOwnCapsule else { return }
+        guard wants != drawsOwnCapsule else { return false }
         drawsOwnCapsule = wants
         if #available(macOS 26.0, *) { borderShape = wants ? .capsule : .automatic }
         if responds(to: NSSelectorFromString("setRole:")) {
@@ -640,8 +654,8 @@ final class GlassTabSegmentedControl: NSSegmentedControl {
         } else {
             selectedSegmentBezelColor = wants ? .unemphasizedSelectedContentBackgroundColor : nil
         }
-        invalidateIntrinsicContentSize()
         needsDisplay = true
+        return true
     }
 
     @objc private func picked(_ sender: NSSegmentedControl) {

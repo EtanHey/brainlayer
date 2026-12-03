@@ -58,6 +58,8 @@ final class BrainBarRangeSwitchGlassTests: XCTestCase {
         XCTAssertEqual(control.font?.pointSize, 11, "11 pt labels, as before")
         XCTAssertEqual(control.selectedSegment, 1, "3 h selected")
         XCTAssertEqual(control.accessibilityLabel(), "Range", "VoiceOver: a radio group named Range")
+        print("[w436-range-size] fitting \(hosted.fittingSize) intrinsic \(control.intrinsicContentSize)")
+        XCTAssertGreaterThan(hosted.fittingSize.width, 0, "the hosted switch takes its own width")
         XCTAssertLessThanOrEqual(hosted.fittingSize.height, 22, "fits the heading's 22 pt row")
         // The page tabs' look: a capsule, and the tabs role's neutral concentric selection where AppKit has it (27),
         // else the neutral selection colour (never the accent's).
