@@ -39,14 +39,14 @@ CONSTANTS AmberT, RedT, UnknownAmber, Recovery, SleepGap, WakeGrace, AlertRed,
 VARIABLES t, fault, asleep, slept, hbA, hbW, pA, pW, resumed, grace,
           v, unk, good, alertT, fileAlert, backlog, dropped, stall, blindRun, faultEver, wokeInStall, obs,
           covPrev, rootPrev, covLinger, fileNew, sBlind, partialRun, growthSamples, growthAge, growthAlarm,
-          fileCatch, lagRun, readLag
+          fileCatch, lagRun, readLag, pollAge, fileActivity
 
 NoScript == <<>>   \* cfg files cannot spell <<>>: they say Script <- NoScript
 
 vars == <<t, fault, asleep, slept, hbA, hbW, pA, pW, resumed, grace,
           v, unk, good, alertT, fileAlert, backlog, dropped, stall, blindRun, faultEver, wokeInStall, obs,
           covPrev, rootPrev, covLinger, fileNew, sBlind, partialRun, growthSamples, growthAge, growthAlarm,
-          fileCatch, lagRun, readLag>>
+          fileCatch, lagRun, readLag, pollAge, fileActivity>>
 
 (* The eight shapes, with shape 8 split in two. "stuck" is a live process whose
    poll loop no longer completes, so poll_count and updated_at freeze together
@@ -60,9 +60,10 @@ vars == <<t, fault, asleep, slept, hbA, hbW, pA, pW, resumed, grace,
    finding-real-drift shows it stays green. *)
 Shapes == {"dead", "stuck", "lag", "coverage", "dbfail",
            "blind_stale", "blind_unreadable", "rootgone", "rewrite", "rewrite_lossy", "drift", "growth", "partial",
-           "catchup", "fakecatch"}
+           "catchup", "fakecatch", "activity", "activity_progress"}
+Activity == {"activity", "activity_progress"}
 NoProgress == {"dead", "stuck", "lag", "coverage", "dbfail", "rootgone", "rewrite_lossy", "drift", "growth",
-               "fakecatch"}
+               "fakecatch", "activity"}
 \* Ground truth: records these faults consume and never index (independent of Mut).
 Dropping == {"coverage", "rewrite_lossy", "drift", "growth"}
 \* Mutation rewrite_progress: count every rewrite as progress, lossy or not.
@@ -87,6 +88,8 @@ Init == /\ t = 0 /\ fault = "none" /\ asleep = FALSE /\ slept = 0
         /\ growthSamples = <<0,0,0,0,0,0,0>> /\ growthAge = 0 /\ growthAlarm = FALSE
         /\ fileNew = FALSE /\ sBlind = 0 /\ partialRun = 0 /\ fileCatch = FALSE /\ lagRun = 0 /\ readLag = FALSE
         /\ IF Script = <<>> THEN InitSteady \/ InitFresh ELSE InitSteady
+        /\ pollAge = IF Activity \cap Faults # {} THEN hbA ELSE 0
+        /\ fileActivity = FALSE
 
 (* Lid closed: no watcher poll, no agent writes, no health tick. Wall time runs. *)
 Sleep == /\ asleep' = TRUE
@@ -101,18 +104,27 @@ Sleep == /\ asleep' = TRUE
          /\ t' = IF Script = <<>> THEN t ELSE t + 1
          /\ UNCHANGED <<fault, hbA, pA, v, unk, good, alertT, fileAlert, backlog, dropped, stall, blindRun,
                         faultEver, wokeInStall, covPrev, rootPrev, covLinger, fileNew, sBlind, partialRun,
-                        fileCatch, lagRun, readLag>>
+                        fileCatch, lagRun, readLag, pollAge, fileActivity>>
 
 (* One awake health tick. f: the fault this tick; w: the agent appends;
    o: on the first tick after a wake, whether the monitor reads before the
    watcher's first poll ("monitorFirst") or after it. *)
 Tick(f, w, o) ==
   LET woke   == asleep
-      polls  == f \notin {"dead", "stuck"}
-      writes == polls /\ f # "blind_stale"            \* tmp write + replace fails: stale
+      polls  == f \notin ({"dead", "stuck"} \cup Activity)
+      completedWrite == polls /\ f # "blind_stale"    \* tmp write + replace fails: stale
+      confirmedBatch == f = "activity_progress" /\ (w \/ backlog)
+      heartbeatWrite == completedWrite \/ confirmedBatch \/ (f = "activity" /\ Mut = "activity_masks_completion")
+      writes == heartbeatWrite \/ (f \in Activity /\ hbA >= 0)  \* activity can reuse an existing timestamp
       early  == writes /\ ~(woke /\ o = "monitorFirst")
-      rA == IF early THEN 0 ELSE Inc(hbA)              \* heartbeat age at the read
-      rW == IF early THEN 0 ELSE Wall(Inc(hbW))
+      heartbeatEarly == early /\ heartbeatWrite
+      completedEarly == early /\ completedWrite
+      \* A real batch can refresh the work clock; activity alone cannot.
+      attemptAge == IF f \in Activity /\ pollAge < 0 THEN 0 ELSE Inc(pollAge)
+      ageAtRead == IF early /\ confirmedBatch THEN 0 ELSE attemptAge
+      incompleteAtRead == IF early THEN f \in Activity ELSE fileActivity
+      rA == IF heartbeatEarly THEN 0 ELSE Inc(hbA)     \* heartbeat age at the read
+      rW == IF heartbeatEarly THEN 0 ELSE Wall(Inc(hbW))
       seen == f # "blind_unreadable" /\ rA >= 0        \* watcher_health_fact returned a time
       reset == Mut = "sleep_resets" /\ woke            \* mutation: a wake forgives the clock
       \* clock = max(watcher, persisted): a newer heartbeat if seen, else the persisted one
@@ -168,9 +180,9 @@ Tick(f, w, o) ==
       \* frozen file is not a new check); with no count running, any read counts.
       \* mutation partial_clear: a payload without stall fields reads as "no stall"
       codesSeen == seen /\ (f # "partial" \/ Mut = "partial_clear")
-      inFile == IF f = "partial" THEN FALSE ELSE IF early THEN alertWritten ELSE fileAlert
-      inCatch == IF f = "partial" THEN FALSE ELSE IF early THEN catchWritten ELSE fileCatch
-      advanced == early \/ fileNew \/ alertT = 0
+      inFile == IF f = "partial" THEN FALSE ELSE IF completedEarly THEN alertWritten ELSE fileAlert
+      inCatch == IF f = "partial" THEN FALSE ELSE IF completedEarly THEN catchWritten ELSE fileCatch
+      advanced == completedEarly \/ fileNew \/ alertT = 0
       \* A catching_up-only snapshot HOLDS the count (round 1); Mut catch_resets = 0730dd20 resets it.
       aT == CASE Rule # "real" -> 0
               [] ~codesSeen -> alertT
@@ -194,7 +206,9 @@ Tick(f, w, o) ==
       raw0 == CASE Mut = "stale_green" /\ seen -> "green"           \* age ignored
                 [] Mut = "trust_alive" /\ f # "dead" -> "green"     \* frozen poll_count ignored
                 [] OTHER -> IF known THEN AgeState(age) ELSE "unknown"
-      raw == IF raw0 # "unknown" /\ Rank(alertState) > Rank(raw0) THEN alertState ELSE raw0
+      overdue == seen /\ incompleteAtRead /\ ageAtRead > RedT /\ Mut # "activity_masks_completion"
+      raw == IF overdue THEN "red"
+             ELSE IF raw0 # "unknown" /\ Rank(alertState) > Rank(raw0) THEN alertState ELSE raw0
       evidence == CASE Mut = "trust_alive" /\ f # "dead" -> TRUE
                     [] Mut = "stale_green" /\ seen -> TRUE
                     [] OTHER -> seen /\ ~graced /\ (Rule # "real" \/ codesSeen)
@@ -217,18 +231,22 @@ Tick(f, w, o) ==
                     [] OTHER -> 0
       stalledNow == backlogNow /\ ~progress
   IN /\ t' = IF Script = <<>> THEN t ELSE t + 1
-     /\ growthSamples' = samples /\ growthAge' = gAge /\ growthAlarm' = gAlarm
+     /\ growthSamples' = IF f \in Activity THEN growthSamples ELSE samples
+     /\ growthAge' = IF f \in Activity THEN growthAge ELSE gAge
+     /\ growthAlarm' = IF f \in Activity THEN growthAlarm ELSE gAlarm
      /\ fault' = f /\ asleep' = FALSE /\ slept' = 0
-     /\ hbA' = IF writes THEN 0 ELSE rA
-     /\ hbW' = IF writes THEN 0 ELSE rW
+     /\ hbA' = IF heartbeatWrite THEN 0 ELSE rA
+     /\ hbW' = IF heartbeatWrite THEN 0 ELSE rW
      /\ pA' = IF known THEN cA ELSE pA
      /\ pW' = IF known THEN cW ELSE pW
      /\ resumed' = res
      /\ grace' = IF known THEN g ELSE -1
      /\ v' = vNext /\ unk' = unk1 /\ good' = goodNext
      /\ alertT' = aT
-     /\ fileAlert' = IF writes THEN alertWritten ELSE fileAlert
-     /\ fileCatch' = IF writes THEN catchWritten ELSE fileCatch
+     /\ fileAlert' = IF completedWrite THEN alertWritten ELSE fileAlert
+     /\ fileCatch' = IF completedWrite THEN catchWritten ELSE fileCatch
+     /\ pollAge' = IF Activity \cap Faults = {} \/ completedWrite \/ confirmedBatch THEN 0 ELSE attemptAge
+     /\ fileActivity' = IF writes THEN f \in Activity ELSE fileActivity
      \* ghost: stall-coded snapshots the monitor READ (a new one) in the current no-progress
      \* episode. A catching_up label in between (fakecatch) never erases them; progress does.
      /\ lagRun' = IF ~stalledNow THEN 0
@@ -247,10 +265,10 @@ Tick(f, w, o) ==
      /\ covPrev' = IF polls THEN covC ELSE covPrev
      /\ rootPrev' = IF polls THEN rootC ELSE rootPrev
      /\ covLinger' = IF polls THEN (f = "coverage" /\ covC /\ covPrev) ELSE covLinger
-     /\ fileNew' = IF codesSeen THEN writes /\ ~early ELSE fileNew \/ writes
+     /\ fileNew' = IF codesSeen THEN completedWrite /\ ~completedEarly ELSE fileNew \/ completedWrite
      /\ sBlind' = sB
      /\ obs' = IF f = "blind_unreadable" THEN "unreadable"
-               ELSE IF rA < 0 THEN "missing" ELSE IF early THEN "fresh" ELSE "old"
+               ELSE IF rA < 0 THEN "missing" ELSE IF heartbeatEarly THEN "fresh" ELSE "old"
 
 Explore == \/ \E f \in Faults, w \in BOOLEAN, o \in {"watcherFirst", "monitorFirst"}: Tick(f, w, o)
            \/ Sleep
@@ -261,6 +279,7 @@ Next == IF Script = <<>> THEN Explore ELSE Scripted
 Spec == Init /\ [][Next]_vars
 
 TypeOK == /\ partialRun \in 0..Cap /\ fault \in Faults \cup {"none"} /\ v \in {"green", "amber", "red", "unknown"}
+          /\ pollAge \in (-1)..Cap /\ fileActivity \in BOOLEAN
           /\ stall \in 0..Cap /\ blindRun \in 0..Cap /\ hbA \in -1..Cap /\ pA \in -1..Cap
 
 (* A wired agent's content waits with no ingest progress for more than N awake
@@ -294,6 +313,9 @@ CatchUpReadIsAmber == (fault \in {"catchup", "fakecatch"} /\ obs = "fresh") => v
    (IngestFailureLeavesGreen) cannot see 0730dd20's fault: a catching_up label
    reset the count, so a flickering stall stayed amber forever. *)
 StallReachesRed == (lagRun >= AlertRed /\ readLag) => v = "red"
+(* Explore allows arbitrarily many activity-only writes; none renews freshness. *)
+ActivityDoesNotRefreshHeartbeat == fault = "activity" => obs # "fresh"
+IncompletePollReachesRed == (fault = "activity" /\ obs = "old" /\ pollAge > RedT) => v = "red"
 (* Replay helper: violated exactly when the script has run, so TLC prints it. *)
 ScriptRunning == t < Len(Script)
 =============================================================================

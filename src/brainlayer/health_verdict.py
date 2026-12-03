@@ -118,7 +118,9 @@ class Facts:
     # incomplete or malformed payload. () is the default so callers that predate the codes keep
     # heartbeat-only behaviour.
     watcher_stall_codes: Any = ()
-    watcher_poll_count: int | None = None  # with updated_at, the identity of the snapshot read
+    watcher_poll_count: int | None = None  # with the completion timestamp, identifies the stall check
+    watcher_completed_at: Any = UNOBSERVED
+    watcher_incomplete_since: datetime | None = None
     ingest_paused: bool = False
     unindexed_agents: Any = UNOBSERVED  # ("<agent>: <root>", ...) found by the known-agent census this check
     census_incomplete: tuple[str, ...] = ()  # agents the census could not measure this check
@@ -403,14 +405,30 @@ def _catching_up_note(code: str) -> str:
     return "watcher catching up" + (": " + ", ".join(parts) if parts else "")
 
 
+def _watcher_stall_snapshot(facts: Facts, watcher: datetime | None) -> list | None:
+    completed = watcher if facts.watcher_completed_at is UNOBSERVED else _aware(facts.watcher_completed_at)
+    if completed is None:
+        return None
+    return [completed.astimezone(UTC).isoformat(), facts.watcher_poll_count]
+
+
+def _split_watcher_stall_codes(codes: tuple[str, ...], stores_paused: bool) -> tuple[tuple[str, ...], list[str]]:
+    stalls, catch_up = [], []
+    for code in codes:
+        if code.startswith(CATCHING_UP_PREFIX):
+            catch_up.append(code)
+        elif not (stores_paused and code == "coverage_drop"):
+            stalls.append(code)  # the paused drain writes nothing
+    return tuple(stalls), catch_up
+
+
 def _ingest_stall(facts: Facts, before: Mapping[str, Any], watcher: datetime | None, t: Thresholds) -> _Stall:
     """The watcher's stall codes as a severity, counted once per new snapshot.
 
-    Each new snapshot carrying a code is one more alert check. A snapshot is new when its
-    updated_at or poll_count changed (changed, not increased: a backwards clock correction still
-    counts); a re-read frozen file is not a new check and keeps the count. Codes UNOBSERVED (an incomplete or malformed payload,
-    or no read) are never a no-stall reading: the count holds and a blind streak runs, which
-    turns amber after ``unknown_amber_ticks`` like any unknown.
+    Each new completed snapshot carrying a code is one more alert check. Activity updates keep
+    that snapshot's timestamp and poll count. Older producers use updated_at for completion.
+    Codes UNOBSERVED hold the count and run a blind streak, which turns amber after
+    ``unknown_amber_ticks`` like any unknown.
     """
     ticks = int(before.get("alert_ticks") or 0)
     seen = before.get("alert_seen")
@@ -422,13 +440,11 @@ def _ingest_stall(facts: Facts, before: Mapping[str, Any], watcher: datetime | N
     # (#1827 round 1: a reset let a lag that flickered to catching_up stay amber forever). It
     # reads amber, and may step a red check down (progress); the next stall snapshot continues
     # the held count, so a stall after a catch-up is red again at once if it was red before.
-    catching_up = [c for c in codes if c.startswith(CATCHING_UP_PREFIX)] if read else []
+    catching_up = []
     if read:
-        codes = tuple(c for c in codes if not c.startswith(CATCHING_UP_PREFIX))
+        codes, catching_up = _split_watcher_stall_codes(codes, facts.stores_paused)
         blind = 0
-        if facts.stores_paused:
-            codes = tuple(c for c in codes if c != "coverage_drop")  # the paused drain writes nothing
-        snapshot = [watcher.astimezone(UTC).isoformat(), facts.watcher_poll_count]
+        snapshot = _watcher_stall_snapshot(facts, watcher)
         if seen != snapshot:
             ticks, seen = (ticks + 1 if codes else ticks if catching_up else 0), snapshot
     elif not isinstance(codes, tuple):
@@ -448,6 +464,80 @@ def _ingest_stall(facts: Facts, before: Mapping[str, Any], watcher: datetime | N
     if blind >= t.unknown_amber_ticks:
         return _Stall(read, AMBER, f"watcher stall signals unreadable ({blind} checks in a row)", keep)
     return _Stall(read, None, "", keep)
+
+
+def _unfinished_watcher_overdue(facts: Facts, before: Mapping[str, Any], t: Thresholds) -> bool:
+    start = facts.watcher_incomplete_since
+    if start is None:
+        return False
+    # Reuse suspension accounting. A fresh activity write cannot renew this clock or its grace.
+    prior = {"suspensions": before.get("suspensions", ())}
+    return _graced_age(start, prior, facts.now, None, t.ingest_red_s, t.ingest_red_s, "", True, 0).state == RED
+
+
+def _ingest_check(facts: Facts, before: Mapping[str, Any], t: Thresholds, resumed_at: datetime | None) -> _Raw:
+    watcher = _aware(facts.watcher_updated_at)
+    persisted = _parse(before.get("clock"))
+    clock = max((x for x in (watcher, persisted) if x is not None), default=None)
+    stall = _ingest_stall(facts, before, watcher, t)
+    if clock is None:
+        r = _Raw(UNKNOWN, "watcher heartbeat not observed", threshold_s=t.ingest_red_s, evidence=False)
+    else:
+        r = _graced_age(
+            clock,
+            before,
+            facts.now,
+            resumed_at,
+            t.ingest_amber_s,
+            t.ingest_red_s,
+            "heartbeat age is",
+            True,
+            t.wake_grace_s,
+        )
+        r.evidence = r.evidence and watcher is not None and stall.read  # observed heartbeat AND stall reading
+        if watcher is None:
+            r.note = f"watcher heartbeat not observed; {r.note}"
+        if stall.state is not None:
+            if _RANK[stall.state] > _RANK[r.state]:
+                r.state, r.amber_s = stall.state, None
+            r.note = "; ".join(x for x in (r.note, stall.note) if x)
+            # Measured progress only when the catch-up amber IS the state (a stale heartbeat's
+            # own red or amber is not progress).
+            r.progress = stall.progress and r.state == AMBER and stall.state == AMBER
+        if _unfinished_watcher_overdue(facts, before, t):
+            r.state, r.amber_s, r.progress = RED, None, False
+            r.note = "watcher poll has not completed within the ingest limit"
+        if facts.ingest_paused and r.state == RED:
+            r.state, r.note = AMBER, r.note + " (watcher paused by maintenance)"
+    r.keep.update(stall.keep)
+    _apply_ingest_census(r, facts, before.get("census"))
+    return r
+
+
+def _apply_ingest_census(r: _Raw, facts: Facts, prior_census: Any) -> None:
+    # Known-agent census: only a measured census replaces the last one; an unmeasured tick holds it.
+    prior_census = list(prior_census) if isinstance(prior_census, list) else None
+    unmeasured = facts.unindexed_agents is UNOBSERVED
+    partial = not unmeasured and bool(facts.census_incomplete)
+    if unmeasured:
+        census = prior_census
+    else:
+        # Per agent: a measured agent replaces its prior entry; an unmeasured one keeps it.
+        held = [e for e in prior_census or () if e.split(":", 1)[0] in facts.census_incomplete]
+        census = list(dict.fromkeys([*held, *facts.unindexed_agents]))
+    if census:
+        if r.state in (GREEN, UNKNOWN):
+            r.state = AMBER
+        found = "an agent BrainLayer does not index is running: " + "; ".join(census)
+        if unmeasured:
+            found += " (census not measured this check; holds until a measured census clears it)"
+        elif partial:
+            found += f" (census incomplete for {', '.join(facts.census_incomplete)}; their last measured state holds)"
+        r.note = f"{r.note}; {found}" if r.note else found
+    if census is not None:
+        r.keep["census"] = census
+    r.typed["unindexed_agents"] = census
+    r.typed["census_incomplete"] = None if unmeasured else list(facts.census_incomplete)
 
 
 def _raw_checks(
@@ -505,63 +595,7 @@ def _raw_checks(
         else _Raw(GREEN)
     )
 
-    watcher = _aware(facts.watcher_updated_at)
-    persisted = _parse(p("ingest").get("clock"))
-    clock = max((x for x in (watcher, persisted) if x is not None), default=None)
-    stall = _ingest_stall(facts, p("ingest"), watcher, t)
-    if clock is None:
-        r = _Raw(UNKNOWN, "watcher heartbeat not observed", threshold_s=t.ingest_red_s, evidence=False)
-    else:
-        r = _graced_age(
-            clock,
-            p("ingest"),
-            now,
-            resumed_at,
-            t.ingest_amber_s,
-            t.ingest_red_s,
-            "heartbeat age is",
-            True,
-            t.wake_grace_s,
-        )
-        r.evidence = r.evidence and watcher is not None and stall.read  # observed heartbeat AND stall reading
-        if watcher is None:
-            r.note = f"watcher heartbeat not observed; {r.note}"
-        if stall.state is not None:
-            if _RANK[stall.state] > _RANK[r.state]:
-                r.state, r.amber_s = stall.state, None
-            r.note = "; ".join(x for x in (r.note, stall.note) if x)
-            # Measured progress only when the catch-up amber IS the state (a stale heartbeat's
-            # own red or amber is not progress).
-            r.progress = stall.progress and r.state == AMBER and stall.state == AMBER
-        if facts.ingest_paused and r.state == RED:
-            r.state, r.note = AMBER, r.note + " (watcher paused by maintenance)"
-    r.keep.update(stall.keep)
-    raw["ingest"] = r
-    # Known-agent census: only a measured census replaces the last one; an unmeasured tick holds it.
-    prior_census = p("ingest").get("census")
-    prior_census = list(prior_census) if isinstance(prior_census, list) else None
-    unmeasured = facts.unindexed_agents is UNOBSERVED
-    partial = not unmeasured and bool(facts.census_incomplete)
-    if unmeasured:
-        census = prior_census
-    else:
-        # Per agent: a measured agent replaces its prior entry; an unmeasured one keeps it.
-        held = [e for e in prior_census or () if e.split(":", 1)[0] in facts.census_incomplete]
-        census = list(dict.fromkeys([*held, *facts.unindexed_agents]))
-    ingest = raw["ingest"]
-    if census:
-        if ingest.state in (GREEN, UNKNOWN):
-            ingest.state = AMBER
-        found = "an agent BrainLayer does not index is running: " + "; ".join(census)
-        if unmeasured:
-            found += " (census not measured this check; holds until a measured census clears it)"
-        elif partial:
-            found += f" (census incomplete for {', '.join(facts.census_incomplete)}; their last measured state holds)"
-        ingest.note = f"{ingest.note}; {found}" if ingest.note else found
-    if census is not None:
-        ingest.keep["census"] = census
-    ingest.typed["unindexed_agents"] = census
-    ingest.typed["census_incomplete"] = None if unmeasured else list(facts.census_incomplete)
+    raw["ingest"] = _ingest_check(facts, p("ingest"), t, resumed_at)
 
     raw["embedding"] = _stall_age(
         facts.embedding_stalled_since,

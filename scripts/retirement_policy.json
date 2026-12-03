@@ -426,6 +426,16 @@
         "target": "subprocess.run"
       }
     },
+    "1529ef9a0059121d83c6ea79f86821f7ef102abf5aedd76f88c96890a0777e83": {
+      "non_cloud_purpose": "Runs the freshly compiled private Swift reader against synthetic watcher health or the first-flush snapshot copied into the same temporary fixture directory. Local fixture execution only.",
+      "site": {
+        "call_sha256": "cd8ecdb4119538767eb3583ad68aecf8c7242187da0cda2d13d3203c4fef31f1",
+        "kind": "child_process",
+        "owner": "<module>.measure.check",
+        "path": "scripts/watcher_heartbeat_ratchet.py",
+        "target": "subprocess.check_output"
+      }
+    },
     "152c44cc4ee073c1879177830c6b348f8e03be262422ab34ff6256643257ca3c": {
       "non_cloud_purpose": "Read path, size and SHA-256 fields from a saved JSON resumable-upload receipt dictionary to compare the retained local artifact identity before the existing Drive upload. Dictionary metadata lookup only; no network or cloud-model send.",
       "site": {
@@ -2550,16 +2560,6 @@
         "owner": "<module>._count_chunks",
         "path": "src/brainlayer/backup_daily.py",
         "target": "sqlite3.connect"
-      }
-    },
-    "5e50076da60c13e438075d687e04107d9606581451311899f5f2c75bce84def3": {
-      "non_cloud_purpose": "Executes the freshly compiled private native consumer against synthetic watcher health; path is locally constructed, never receipt-supplied; no network/model call.",
-      "site": {
-        "call_sha256": "43021264b8880b9f302851990cc56c835d81c8216fe4c49d0fe624cbde11c8ef",
-        "kind": "child_process",
-        "owner": "<module>.measure.check",
-        "path": "scripts/watcher_heartbeat_ratchet.py",
-        "target": "subprocess.check_output"
       }
     },
     "5efbc0753a92f2f18e4025347c2c15928aa84bf1954f547141ff6d1787dc3de6": {
