@@ -42,13 +42,14 @@
 
 ## [1.6.21] - 2026-12-03
 
-### BrainBar and VoiceBar share one glass tab control, watcher health stays current during long polls, and `doctor --read-only` inspects without writing or raising false drain alarms
+### The watcher publishes health snapshots during long polls and `doctor --read-only` skips write probes and alarm emission
 
-- BrainBar and VoiceBar use one glass tab control, with its own capsule and the icon above the title. Drawers that already sit on glass host their tabs at the toolbar's 36 pt height (#1939, #1945)
+- BrainBar's window and VoiceBar use the same glass tab control from one shared file (#1939)
+- Drawers that already sit on glass host their tabs at the toolbar's 36 pt height (#1945)
 - BrainBar checks its instance-lock file before writing its PID: a symlink, a non-regular file, another owner, an extra hard link or a file writable by group or others is refused (#1943)
 - Upgrades refuse a malformed maintenance schedule. Only a daily schedule with whole-number Hour and Minute is accepted, so an empty schedule, which launchd would run every minute, is refused (#1941)
-- The watcher keeps `watcher-health.json` current during a long poll. Its `updated_at` advances only on committed progress or a completed poll, and queue writes sync once per batch instead of once per chunk (#1942)
-- `brainlayer doctor --read-only` reads one guarded snapshot and skips the write probe and alarms. A flat ten-second queue sample is now a warning; only a confirmed drain stall is fatal (#1944)
+- The watcher publishes `watcher-health.json` snapshots during long polls. `updated_at` advances only on committed progress or a completed poll, so blocked work can still be marked stale. Queue writes sync once per batch (#1942)
+- `brainlayer doctor --read-only` skips the write probe and alarm emission and uses a guarded snapshot when available. A flat ten-second queue sample with backlog alone is a warning. Unmeasurable drain progress can still be fatal (#1944)
 - CI: changes to the service supervisor run the macOS launchd policy job, which now fails when a required test skips (#1946)
 
 ## [1.6.20] - 2026-12-02
