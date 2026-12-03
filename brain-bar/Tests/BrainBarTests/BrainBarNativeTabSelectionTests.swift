@@ -256,9 +256,10 @@ final class BrainBarNativeTabSelectionTests: XCTestCase {
             .padding(24)
             .frame(width: size.width, height: size.height, alignment: .topLeading)
             .background(Color(nsColor: .windowBackgroundColor))
-            let host = HiddenHost(root, size: size, appearance: appearance)
-            defer { host.window.close() }
-            try NDRenderHarness.write(snapshot(host.view), name: "state-sheet-\(suffix)", in: directory)
+            // Window-less, like every BrainBar render: a captured window draws a native selected segment as a blank pill
+            // with no label, main's own range switch included (w436 look round 2).
+            try NDRenderHarness.write(NDRenderHarness.host(root, size: size, appearance: appearance),
+                                      name: "state-sheet-\(suffix)", in: directory)
         }
         try writeSwipeFrames(in: directory)
     }
@@ -266,16 +267,19 @@ final class BrainBarNativeTabSelectionTests: XCTestCase {
     private func writeSwipeFrames(in directory: URL) throws {
         let store = fixture()
         let size = NSSize(width: NDGrid.windowWidth, height: 272)
-        let host = HiddenHost(NDWindowRoot(store: store, drawsTrafficLights: true), size: size)
-        defer { host.window.close() }
+        let host = NSHostingView(rootView: NDWindowRoot(store: store, drawsTrafficLights: true))
+        host.frame = NSRect(origin: .zero, size: size)
+        host.appearance = NSAppearance(named: .darkAqua)
         store.tabs.grab(at: 1)
         for index in 0...20 {
             if index > 0 {
                 let target = Double(index) / 20
                 store.tabs.drag(by: target - store.tabs.trackingPosition, at: 1 + Double(index) / 30)
             }
-            host.layout(turn: 0.04)
-            try NDRenderHarness.write(snapshot(host.view), name: String(format: "swipe-%02d", index), in: directory)
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.04))
+            host.layoutSubtreeIfNeeded()
+            try NDRenderHarness.write(snapshot(host), name: String(format: "swipe-%02d", index), in: directory)
         }
     }
 

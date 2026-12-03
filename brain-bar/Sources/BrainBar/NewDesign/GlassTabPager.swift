@@ -542,6 +542,18 @@ final class GlassTabSegmentedControl: NSSegmentedControl {
     /// The titles and symbols as last configured (a tab with an icon draws its title inside its image).
     private(set) var titles: [String] = []
     private(set) var symbols: [String?] = []
+    /// The width and height this control reports, measured on `sizer` (see `remeasure`).
+    private var measured: NSSize?
+    /// An identical control that is never drawn, laid out to measure this one. AppKit re-measures a segmented control only
+    /// when it lays itself out, and laying the shown control out before the system does makes it draw its selected
+    /// segment as a blank pill with no label (w436 look round 2: "1 h" vanished). So the shown control is never laid
+    /// out here; its twin is.
+    private lazy var sizer: NSSegmentedControl = {
+        let twin = NSSegmentedControl(labels: [], trackingMode: .selectOne, target: nil, action: nil)
+        twin.segmentStyle = .automatic
+        twin.segmentDistribution = .fit
+        return twin
+    }()
 
     /// `NSSegmentedControl.Role.tabs`. The release build's SDK (Xcode 26) has no `role`, so it is set by name where the
     /// running AppKit has it; with a macOS 27 SDK this becomes `if #available(macOS 27, *) { role = .tabs }`.
@@ -577,7 +589,7 @@ final class GlassTabSegmentedControl: NSSegmentedControl {
         if labelsChanged {
             titles = labels
             self.symbols = symbols
-            applyLabels(controlSize: controlSize)
+            Self.applyLabels(titles, symbols: symbols, controlSize: controlSize, to: self)
         }
         if self.accessibilityLabel() != accessibilityLabel { setAccessibilityLabel(accessibilityLabel) }
         if self.capsule != capsule { self.capsule = capsule }
@@ -587,30 +599,43 @@ final class GlassTabSegmentedControl: NSSegmentedControl {
             let shown = min(max(selected, 0), segmentCount - 1)
             if selectedSegment != shown { selectedSegment = shown }
         }
-        if changed || labelsChanged {
-            // AppKit re-measures a segmented control only when it lays itself out: until then its intrinsic size is the
-            // one from its old labels and size (measured, w436: 63.5 pt for "1 h / 3 h / 24 h" set on three empty
-            // segments, 115.5 pt after a layout). So it lays itself out here, then tells SwiftUI its size changed.
-            layoutSubtreeIfNeeded()
-            invalidateIntrinsicContentSize()
-        }
+        if changed || labelsChanged || measured == nil { remeasure() }
+    }
+
+    override var intrinsicContentSize: NSSize { measured ?? super.intrinsicContentSize }
+
+    /// Measures the current labels, size and look on `sizer`, then tells SwiftUI the size changed. Until a segmented
+    /// control lays itself out its intrinsic size is the one from its old labels and size (measured, w436: 63.5 pt for
+    /// "1 h / 3 h / 24 h" set on three empty segments, 115.5 pt after a layout).
+    private func remeasure() {
+        let twin = sizer
+        twin.controlSize = controlSize
+        twin.font = font
+        if twin.segmentCount != segmentCount { twin.segmentCount = segmentCount }
+        Self.applyLabels(titles, symbols: symbols, controlSize: controlSize, to: twin)
+        Self.setLook(drawsOwnCapsule, on: twin)
+        twin.needsLayout = true
+        twin.layoutSubtreeIfNeeded()
+        measured = twin.intrinsicContentSize
+        invalidateIntrinsicContentSize()
     }
 
     /// Each tab's title, or its icon above its title as one template image in the segment's image slot (the system lays
     /// an image beside a label, never above it). An empty or unknown symbol name resolves to none: that tab keeps its title.
-    private func applyLabels(controlSize: NSControl.ControlSize) {
+    private static func applyLabels(_ titles: [String], symbols: [String?], controlSize: NSControl.ControlSize,
+                                    to control: NSSegmentedControl) {
         let icons = symbols.map { $0.flatMap { Self.symbolIcon($0, controlSize: controlSize) } }
         // One icon box for the row, the tallest symbol's height, so the titles under the icons share one baseline.
         let iconBox = icons.compactMap { $0?.size.height }.max() ?? 0
         for (i, title) in titles.enumerated() {
-            let image = icons[i].map { Self.stackedImage(icon: $0, iconBox: iconBox, title: title, controlSize: controlSize) }
+            let image = icons[i].map { stackedImage(icon: $0, iconBox: iconBox, title: title, controlSize: controlSize) }
             let shown = image == nil ? title : ""
-            if label(forSegment: i) != shown { setLabel(shown, forSegment: i) }
-            guard image != nil || self.image(forSegment: i) != nil else { continue }
-            setImage(image, forSegment: i)
+            if control.label(forSegment: i) != shown { control.setLabel(shown, forSegment: i) }
+            guard image != nil || control.image(forSegment: i) != nil else { continue }
+            control.setImage(image, forSegment: i)
             // Never clipped by the control's height: a taller image is scaled down to fit it.
-            setImageScaling(.scaleProportionallyDown, forSegment: i)
-            setToolTip(image == nil ? nil : title, forSegment: i)
+            control.setImageScaling(.scaleProportionallyDown, forSegment: i)
+            control.setToolTip(image == nil ? nil : title, forSegment: i)
         }
     }
 
@@ -634,8 +659,7 @@ final class GlassTabSegmentedControl: NSSegmentedControl {
     /// re-measures it when that changed its look (moved into or out of a toolbar's glass).
     func updateLook() {
         guard applyLook() else { return }
-        layoutSubtreeIfNeeded()
-        invalidateIntrinsicContentSize()
+        remeasure()
     }
 
     /// Sets the look `capsule` and the control's place ask for; returns whether it changed.
@@ -648,14 +672,19 @@ final class GlassTabSegmentedControl: NSSegmentedControl {
         }
         guard wants != drawsOwnCapsule else { return false }
         drawsOwnCapsule = wants
-        if #available(macOS 26.0, *) { borderShape = wants ? .capsule : .automatic }
-        if responds(to: NSSelectorFromString("setRole:")) {
-            setValue(wants ? Self.tabsRole : Self.automaticRole, forKey: "role")
-        } else {
-            selectedSegmentBezelColor = wants ? .unemphasizedSelectedContentBackgroundColor : nil
-        }
+        Self.setLook(wants, on: self)
         needsDisplay = true
         return true
+    }
+
+    /// The capsule look (`wants`) or the system's, on `control`.
+    private static func setLook(_ wants: Bool, on control: NSSegmentedControl) {
+        if #available(macOS 26.0, *) { control.borderShape = wants ? .capsule : .automatic }
+        if control.responds(to: NSSelectorFromString("setRole:")) {
+            control.setValue(wants ? tabsRole : automaticRole, forKey: "role")
+        } else {
+            control.selectedSegmentBezelColor = wants ? .unemphasizedSelectedContentBackgroundColor : nil
+        }
     }
 
     @objc private func picked(_ sender: NSSegmentedControl) {
