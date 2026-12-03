@@ -2631,9 +2631,11 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
     func testActivityHoverPicksTheBucketUnderThePointer() {
         XCTAssertEqual(NDActivitySection.bucket(at: 0, count: 60), 0)
         XCTAssertEqual(NDActivitySection.bucket(at: 13.4, count: 60), 1)
-        XCTAssertEqual(NDActivitySection.bucket(at: 767.9, count: 60), 59)
+        // w435: the plot is 742 pt (the gutter grew to 78 for one-line scales); gutter + plot stay 820.
+        XCTAssertEqual(NDActivitySection.gutter + NDActivitySection.plotWidth, 820)
+        XCTAssertEqual(NDActivitySection.bucket(at: 741.9, count: 60), 59)
         XCTAssertNil(NDActivitySection.bucket(at: -1, count: 60))
-        XCTAssertNil(NDActivitySection.bucket(at: 768, count: 60), "R1.2: a 768 pt plot inside its surface")
+        XCTAssertNil(NDActivitySection.bucket(at: 742, count: 60), "R1.2: a 742 pt plot inside its surface")
         XCTAssertNil(NDActivitySection.bucket(at: 10, count: 0))
     }
 

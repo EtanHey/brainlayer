@@ -168,9 +168,9 @@ struct NDWaveform: View {
 
     /// w315: the one rule from a count to a height. Linear in the chart's scale, zero for zero, at least `minVisible`
     /// for any other count, never past the chart's full height.
-    static func scaledHeight(_ count: Int, peak: Int, extent: CGFloat, minVisible: CGFloat) -> CGFloat {
-        guard count > 0, peak > 0 else { return 0 }
-        return min(extent, max(minVisible, CGFloat(count) / CGFloat(peak) * extent))
+    static func scaledHeight(_ value: Int, peak: Int, extent: CGFloat, minVisible: CGFloat) -> CGFloat {
+        guard value > 0, peak > 0 else { return 0 }
+        return min(extent, max(minVisible, CGFloat(value) / CGFloat(peak) * extent))
     }
 
     /// The saved bar's height for a bucket, exactly as the strip draws it (on the upper chart's shared scale).
@@ -290,7 +290,7 @@ struct NDWaveStrip: View, Animatable {
     }
 
     private func draw(_ ctx: GraphicsContext, _ canvas: CGSize) {
-        guard let wave, wave.readable, wave.count > 0 else { return }
+        guard let wave, wave.readable, wave.count >= 1 else { return }
         let charts = NDWaveform.charts(canvas, nowTick: nowTick, size: size)
         let (bw, gap) = NDWaveform.layout(width: canvas.width, count: wave.count, size: size)
         let offset = NDWaveform.offset(target: target, phase: phase, pitch: bw + gap)

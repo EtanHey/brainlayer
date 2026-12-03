@@ -382,11 +382,13 @@ enum NDPipelineLayout {
     /// copy, the Activity chart is not what is being read; opening below lands on Weekly clean's words.
     static let copyPanels: Set<NDStation> = [.mac, .drive]
     static let copyPanelMaxWidth: CGFloat = 320
+    /// w435: the narrower widths a copy panel tries above its station when 320 pt has no legal place (widest first).
+    static let narrowedCopyPanelWidths: [CGFloat] = [304, 288, 272]
     /// w303 review: the Activity and Pipeline cards' right edge in chart coordinates (the chart's 820 pt plus the card's
     /// 16 pt padding). A copy panel over the cards stops there rather than at the window's 12 pt inset.
     static var cardsRightEdge: CGFloat { size.width + 16 }
     /// w303 review: the Activity card's axis words in chart coordinates, for every range (oldest at the plot's left, the
-    /// middle centred, "now" at its right; the plot starts after the 52 pt gutter, at chart x 52), 4 pt of margin around
+    /// middle centred, "now" at its right; the plot starts after the gutter, at chart x `NDActivitySection.gutter`), 4 pt of margin around
     /// each. A copy panel covers each one whole or not at all: before, Local copy's edge cut "30 min ago" to "30 mi".
     static var activityAxisWords: [CGRect] {
         let y = activityBottom - 16 - 14, left = NDActivitySection.gutter, right = left + NDActivitySection.plotWidth
@@ -563,6 +565,14 @@ enum NDPipelineLayout {
             if let above = panelCandidate(s, edge: .top, state: state, actions: [], height: height,
                                           width: normal, displayedWords: displayedWords) { return above }
             for width in widenedPanelWidths(s) {
+                if let above = panelCandidate(s, edge: .top, state: state, actions: [], height: heightAtWidth(width),
+                                              width: width, displayedWords: displayedWords) { return above }
+            }
+            // w435: the Activity plot starts after a 78 pt gutter, so its middle axis word ends 13 pt further right than
+            // it did. A 320 pt copy panel whose body is shorter than the axis row is tall can then neither hold that word
+            // nor fit between it and "now". A slightly narrower copy panel, its content measured at that width, clears
+            // both; before this it fell through to a clipped 32 pt body.
+            for width in copyPanels.contains(s) ? narrowedCopyPanelWidths : [] {
                 if let above = panelCandidate(s, edge: .top, state: state, actions: [], height: heightAtWidth(width),
                                               width: width, displayedWords: displayedWords) { return above }
             }

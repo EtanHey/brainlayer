@@ -175,7 +175,7 @@ import SwiftUI
         XCTAssertEqual(NDWaveform.savedHeight(wave, saves: 1, size: .menu), NDWaveform.extents(.menu).saves)
     }
 
-    /// w435: each chart's gutter group (count, span, name; caption lines about 13 pt tall, centred on their y) sits
+    /// w435: each chart's gutter group (scale line, then name; caption lines about 13 pt tall, centred on their y) sits
     /// inside its own chart, so the lower chart's count never stands next to the upper chart's name.
     func testEachChartsGutterGroupStaysInItsOwnChart() {
         let canvas = NDActivitySection.canvas
@@ -188,6 +188,15 @@ import SwiftUI
         XCTAssertLessThanOrEqual(top.1, c.savesFoot, "the upper group ends above the upper baseline")
         XCTAssertLessThanOrEqual(bottom.1, c.linesFoot, "the lower group ends above the lower baseline")
         XCTAssertGreaterThanOrEqual(bottom.0 - top.1, 20, "the two groups stand clearly apart")
+        // Lead look (w435 r1): count and span on ONE unbroken line, the name under it; the widest real scale fits the
+        // gutter at full size, 6 pt clear of the plot.
+        XCTAssertEqual(NDActivitySection.scaleLabel(3, unit: NDActivitySection.scaleUnit(nil, minutes: 1)), "3/min")
+        XCTAssertEqual(NDActivitySection.scaleLabel(36, unit: "/3 min"), "36/3 min")
+        XCTAssertEqual(NDActivitySection.scaleLabel(1_511, unit: "/24 min"), "1,511/24 min")
+        XCTAssertEqual(NDActivitySection.nameY(.top), 13, "the name is the group's second line")
+        let font = NSFont.monospacedDigitSystemFont(ofSize: NDScale.caption, weight: .regular)
+        let widest = NSAttributedString(string: "1,511/24 min", attributes: [.font: font]).size().width
+        XCTAssertLessThanOrEqual(widest, NDActivitySection.gutter - 6, "1,511/24 min fits without shrinking")
         // The dropdown keeps its mirrored sparkline (w435 leaves `.menu` alone): one shared line, lines hang below it.
         let menu = NDWaveform.charts(CGSize(width: 172, height: 20), nowTick: false, size: .menu)
         XCTAssertEqual(menu.baselines.count, 1)

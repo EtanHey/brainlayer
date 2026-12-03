@@ -51,9 +51,9 @@ final class BrainBarAgentReadActivityTests: XCTestCase {
 
     @MainActor
     /// w435: the legend no longer carries "up to N/min" per series; each chart's gutter names its span under its count.
-    func testAllSeriesCaptionsUseTheSelectedBucketSpan() {
+    func testAllSeriesCaptionsUseTheSelectedBucketSpan() throws {
         for (range, unit) in [(NDRange.hour, "/min"), (.threeHours, "/3 min"), (.day, "/24 min")] {
-            let wave = BrainBarDesignFixture.inputs(.calm).heroWaves[range]!
+            let wave = try XCTUnwrap(BrainBarDesignFixture.inputs(.calm).heroWaves[range])
             XCTAssertEqual(NDActivitySection.scaleUnit(wave, minutes: range.minutes), unit)
         }
     }
@@ -294,7 +294,7 @@ final class BrainBarAgentReadActivityTests: XCTestCase {
                         // caption words by `scaleUnit` (BrainBarFirstLookPagesTests), its look by the w435 state sheet.
                         XCTAssertLessThanOrEqual(compactText.components(separatedBy: suffix).count - 1, ticks.count, context)
                         if state == .sixDigit {
-                            for total in [wave.savesTotal, wave.readsTotal, wave.agentReads!.reduce(0, +)] {
+                            for total in [wave.savesTotal, wave.readsTotal, try XCTUnwrap(wave.agentReads).reduce(0, +)] {
                                 XCTAssertTrue(text.contains(NDFormat.integer(total)), context)
                             }
                         }

@@ -488,9 +488,11 @@ struct NDActivitySection: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.ndPreviewHover) private var previewHover
 
-    static let gutter: CGFloat = 52
-    /// R1.2: the chart is 820 wide inside its surface: a 52 pt gutter and a 768 pt plot.
-    static let plotWidth: CGFloat = 768
+    /// w435: the gutter holds each chart's scale on one unbroken line; the widest real one, "1,511/24 min" at 11 pt, is
+    /// 70.8 pt, so 78 pt leaves it 6 pt clear of the plot.
+    static let gutter: CGFloat = 78
+    /// R1.2: the chart is 820 wide inside its surface: (w435) a 78 pt gutter and a 742 pt plot.
+    static let plotWidth: CGFloat = 742
     static let plotHeight: CGFloat = 112
     static let headerHeight: CGFloat = 22
 
@@ -554,27 +556,24 @@ struct NDActivitySection: View {
             .frame(height: Self.headerHeight)
             .accessibilityElement(children: .combine)
             ZStack(alignment: .topLeading) {
-                // w435: each chart's gutter reads top-down as one group at the chart's own top: its count (level with its
-                // dashed line), its span, its name in the series' text colour (H1). Grouped, the gap between the charts
-                // also separates their labels, so "105" never reads as the upper chart's.
+                // w435: each chart's gutter is two lines at the chart's own top: its scale, count and span unbroken
+                // ("3/min", "1,511/24 min"), level with its dashed line; then its name in the series' text colour (H1).
+                // Grouped, the gap between the charts also separates their labels, so "105" never reads as the upper
+                // chart's.
                 ForEach(Chart.allCases, id: \.self) { chart in
                     Text(chart == .top ? Say.saved : Say.sessionLinesWord).font(NDType.captionMedium)
                         .foregroundStyle(chart == .top ? ND.savedText : ND.readText)
                         .frame(width: Self.gutter, alignment: .leading)
                         .position(x: Self.gutter / 2, y: Self.nameY(chart))
                 }
-                // w315/w435: each chart's full-height count, level with its own dashed line, and the span it counts under
-                // it ("/min"), so a height reads without hovering. Teal when reads by agents set the upper scale.
+                // w315/w435: each chart's full-height count and its span on one line, so a height reads without hovering.
+                // Teal when reads by agents set the upper scale.
                 ForEach(Self.scaleTicks(wave, known: known), id: \.chart) { tick in
-                    Text(NDFormat.integer(tick.count)).font(NDType.captionNumber)
+                    Text(Self.scaleLabel(tick.count, unit: unit)).font(NDType.captionNumber)
                         .foregroundStyle(tick.setByAgentReads ? ND.agentRead : ND.t3)
-                        .lineLimit(1).minimumScaleFactor(0.7)
+                        .lineLimit(1).minimumScaleFactor(0.8)
                         .frame(width: Self.gutter - 6, alignment: .leading)
                         .position(x: (Self.gutter - 6) / 2, y: tick.y)
-                    Text(unit).font(NDType.caption).foregroundStyle(ND.t3)
-                        .lineLimit(1).minimumScaleFactor(0.7)
-                        .frame(width: Self.gutter - 6, alignment: .leading)
-                        .position(x: (Self.gutter - 6) / 2, y: tick.y + Self.unitDrop)
                 }
                 .transaction { $0.animation = nil }
                 // Council r2a finding 3: the hover reads the pointer in the plot's own coordinates, the same origin the
@@ -703,13 +702,16 @@ struct NDActivitySection: View {
         Say.perSpan(minutes: max(1, minutes / max(wave?.count ?? 1, 1)))
     }
 
-    /// w435: the gutter's lines (count, span, name) stand 13 pt apart, inside their chart.
-    static let unitDrop: CGFloat = 13
+    /// w435: a chart's scale, count and span on one unbroken line: "3/min", "36/3 min", "1,511/24 min".
+    static func scaleLabel(_ count: Int, unit: String) -> String { NDFormat.integer(count) + unit }
 
-    /// w435: the y of a chart's name in the gutter: under its count and span, at a fixed place whether or not the chart
-    /// has a count, so nothing moves when counts arrive.
+    /// w435: the gutter's two lines (scale, name) stand 13 pt apart, inside their chart.
+    static let lineDrop: CGFloat = 13
+
+    /// w435: the y of a chart's name in the gutter: under its scale, at a fixed place whether or not the chart has a
+    /// count, so nothing moves when counts arrive.
     static func nameY(_ chart: Chart, canvas: CGSize = NDActivitySection.canvas) -> CGFloat {
-        (chart == .top ? NDWaveform.savesTop(canvas, nowTick: true) : NDWaveform.linesTop(canvas, nowTick: true)) + 2 * unitDrop
+        (chart == .top ? NDWaveform.savesTop(canvas, nowTick: true) : NDWaveform.linesTop(canvas, nowTick: true)) + lineDrop
     }
 
     /// A reads-by-agents point's y: on the upper chart's shared scale (`peak` is `NDWaveform.savesScale`), through the
