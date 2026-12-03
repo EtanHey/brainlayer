@@ -40,6 +40,16 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.22] - 2026-12-03
+
+### BrainBar uses native tabs and gives each Activity chart its own scale
+
+- A slow horizontal swipe tracks only as far as the neighbouring page and settles on the page the selection shows (#1949).
+- The page tabs and the 1 h / 3 h / 24 h Activity switch use one native segmented control. macOS draws selection, press and focus (#1950).
+- The Diagnostics window uses BrainBar's shared palette and type. Light mode uses the app background, and clipboard failures use the same red as other errors (#1952).
+- Overview → Activity shows saves and reads by agents in the upper chart and session lines in the lower chart. Each chart has its own scale (#1947).
+- CI allows the hosted macOS Swift job to run for up to 45 minutes (#1951).
+
 ## [1.6.21] - 2026-12-03
 
 ### The watcher publishes health snapshots during long polls and `doctor --read-only` skips write probes and alarm emission
