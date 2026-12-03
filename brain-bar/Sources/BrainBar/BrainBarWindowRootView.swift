@@ -472,18 +472,6 @@ enum BrainBarIngestBandLayout {
     }
 }
 
-enum BrainBarOnePageStatusTone: Sendable, Equatable {
-    case green
-    case amber
-    case neutral
-}
-
-struct BrainBarOnePageStatus: Sendable, Equatable {
-    let headline: String
-    let reason: String?
-    let tone: BrainBarOnePageStatusTone
-}
-
 struct BrainBarOnePagePresentation: Sendable, Equatable {
     let status: BrainBarOnePageStatus
     var attentionItems: [String]
