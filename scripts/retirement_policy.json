@@ -996,6 +996,16 @@
         "target": "sqlite3.connect"
       }
     },
+    "2875d1460f52c1c6d5d317d354db023032bd82da8a4777d9ae669b83c63a2773": {
+      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/doctor.py local supervisor control socket read for doctor child liveness; no cloud model transport.",
+      "site": {
+        "call_sha256": "a6a5a823e696de2d7b8b2de528f9a77605f6b7c5c9b71cedf36b2aff641e4825",
+        "kind": "generic_send",
+        "owner": "<module>._check_services",
+        "path": "src/brainlayer/doctor.py",
+        "target": "service_runner.request"
+      }
+    },
     "28aba63758cf55b045b15bee0c1e2254158de16a1a607424bf7be9bf40ce0058": {
       "non_cloud_purpose": "Local parsing of LinkedIn profile URLs into a normalized identity key for the KG importer; no network call, no transport invocation. Site: src/brainlayer/linkedin_import.py <module> from urllib.parse import urlsplit.",
       "site": {
@@ -2030,16 +2040,6 @@
         "owner": "<module>.run_bridge",
         "path": "src/brainlayer/mcp_stdio_bridge.py",
         "target": "socket.socket().send"
-      }
-    },
-    "4801d06e630383403d493981ebc949565f4a03de5233d9e9233195d074a8855b": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/doctor.py local supervisor control socket read for doctor child liveness; no cloud model transport.",
-      "site": {
-        "call_sha256": "a6a5a823e696de2d7b8b2de528f9a77605f6b7c5c9b71cedf36b2aff641e4825",
-        "kind": "generic_send",
-        "owner": "<module>.run_doctor",
-        "path": "src/brainlayer/doctor.py",
-        "target": "service_runner.request"
       }
     },
     "4898f8475525eb19152098cd119c73abf2fd7bfe14ca550692c42485657e8337": {
@@ -4072,16 +4072,6 @@
         "owner": "<module>.get_mcp_processes",
         "path": "scripts/cleanup_stale_mcp.py",
         "target": "subprocess.SubprocessError"
-      }
-    },
-    "8f0a78aefdb665657ccb4e8ccb2c61f16967c322b8a29b6b569337eb52732558": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/doctor.py synthetic CompletedProcess result for a live supervised child; no process launch or cloud model transport.",
-      "site": {
-        "call_sha256": "7ade17dd9014e8dea9966c744cfbdc484552f44affbfb0d494900aed870fec99",
-        "kind": "transport_call",
-        "owner": "<module>.run_doctor.service_status",
-        "path": "src/brainlayer/doctor.py",
-        "target": "subprocess.CompletedProcess"
       }
     },
     "90527e4bc3ac91388ddd254c9e76671904968e73cb1d74defb6c6ce6f7a63970": {
@@ -6728,6 +6718,16 @@
         "owner": "<module>.main",
         "path": "src/brainlayer/index_completeness.py",
         "target": "sqlite3.connect"
+      }
+    },
+    "eb6bc7a3648951c28e776f8b80e361008cf418215733a5c2e5d737db7be8882d": {
+      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/doctor.py synthetic CompletedProcess result for a live supervised child; no process launch or cloud model transport.",
+      "site": {
+        "call_sha256": "7ade17dd9014e8dea9966c744cfbdc484552f44affbfb0d494900aed870fec99",
+        "kind": "transport_call",
+        "owner": "<module>._check_services.service_status",
+        "path": "src/brainlayer/doctor.py",
+        "target": "subprocess.CompletedProcess"
       }
     },
     "ec3ce1d0d07f150fa4931bf0e40cbd40ee4043edf0da35196f8a1fc3a0188ef9": {

@@ -6,6 +6,7 @@ import plistlib
 import sqlite3
 import subprocess
 import sys
+from contextlib import ExitStack, closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -1339,7 +1340,7 @@ def test_run_doctor_exits_nonzero_when_queue_backlog_is_not_moving(tmp_path):
     )
 
     assert result.exit_code == 1
-    assert any(issue.code == "queue_not_moving_with_backlog" for issue in result.issues)
+    assert {issue.code: issue.severity for issue in result.issues}["drain_liveness_stalled"] == "fatal"
 
 
 def test_run_doctor_does_not_treat_recent_drain_heartbeat_as_queue_movement(tmp_path):
@@ -1359,8 +1360,8 @@ def test_run_doctor_does_not_treat_recent_drain_heartbeat_as_queue_movement(tmp_
         now_fn=lambda: NOW,
     )
 
-    assert result.exit_code == 1
-    assert any(issue.code == "queue_not_moving_with_backlog" for issue in result.issues)
+    assert result.exit_code == 0
+    assert {issue.code: issue.severity for issue in result.issues}["queue_not_moving_with_backlog"] == "warning"
     assert not [issue for issue in result.issues if issue.code == "drain_liveness_stalled"]
 
 
@@ -1709,7 +1710,7 @@ def test_run_doctor_suppresses_stale_liveness_when_drain_counter_advances(tmp_pa
     assert not [issue for issue in result.issues if issue.code == "queue_not_moving_with_backlog"]
 
 
-def test_run_doctor_suppresses_stale_liveness_but_fails_queue_when_only_drain_cycles_advance(
+def test_run_doctor_suppresses_stale_liveness_but_warns_when_only_drain_cycles_advance(
     tmp_path,
     monkeypatch,
 ):
@@ -1745,11 +1746,11 @@ def test_run_doctor_suppresses_stale_liveness_but_fails_queue_when_only_drain_cy
         now_fn=lambda: NOW,
     )
 
-    assert result.exit_code == 1
-    assert result.ok is False
+    assert result.exit_code == 0
+    assert result.ok is True
     assert drain_reads == 2
     assert not [issue for issue in result.issues if issue.code == "drain_liveness_stalled"]
-    assert any(issue.code == "queue_not_moving_with_backlog" for issue in result.issues)
+    assert {issue.code: issue.severity for issue in result.issues}["queue_not_moving_with_backlog"] == "warning"
 
 
 def test_run_doctor_uses_sample_time_for_post_sample_drain_liveness(tmp_path, monkeypatch):
@@ -1837,9 +1838,9 @@ def test_run_doctor_suppresses_stale_liveness_when_sampled_heartbeat_is_fresh(tm
     assert result.exit_code == 0
     assert result.ok is True
     assert drain_reads == 2
-    assert watcher_reads == 2
+    assert watcher_reads == 1
     assert not [issue for issue in result.issues if issue.code == "drain_liveness_stalled"]
-    assert not [issue for issue in result.issues if issue.code == "queue_not_moving_with_backlog"]
+    assert {issue.code: issue.severity for issue in result.issues}["queue_not_moving_with_backlog"] == "warning"
 
 
 def test_doctor_cli_is_registered_with_json_and_db_options():
@@ -1887,6 +1888,236 @@ def test_doctor_cli_json_uses_injected_runner_and_db_option(tmp_path, monkeypatc
     compat = json.loads((Path(__file__).parent / "fixtures/service-json-retirement-v1.json").read_text())
     assert set(payload) == set(compat["doctor_keys"])
     assert payload["enrichment_backlog"] is None
+
+
+@pytest.fixture
+def doctor_cli_fixture(tmp_path, monkeypatch):
+    from brainlayer.cli import app
+
+    db_path = tmp_path / "cli-doctor.db"
+    monkeypatch.setenv("BRAINLAYER_DB", str(db_path))
+    monkeypatch.setenv("BRAINLAYER_WRITER_PIDFILE_DIR", str(tmp_path))
+    _build_db(db_path)
+    config = _doctor_config(tmp_path, db_path)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, script in {
+        "launchctl": 'test "$1" = print',
+        "ps": f"printf '%s' '{_hotlane_ps()}'",
+    }.items():
+        path = bin_dir / name
+        path.write_text(f"#!/bin/sh\n{script}\n")
+        path.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    args = [
+        "doctor",
+        "--db",
+        str(db_path),
+        "--queue-dir",
+        str(config.queue_dir),
+        "--watcher-health-path",
+        str(config.watcher_health_path),
+        "--drain-health-path",
+        str(config.drain_health_path),
+    ]
+    return config, app, args
+
+
+@pytest.mark.parametrize("stall", [None, "progress", "heartbeat"])
+def test_doctor_cli_flat_queue_sample(doctor_cli_fixture, monkeypatch, stall):
+    import brainlayer.doctor as doctor
+
+    config, app, args = doctor_cli_fixture
+    pending = config.queue_dir / "pending.jsonl"
+    pending.write_text('{"kind":"watcher_chunk"}\n')
+    now = datetime.now(UTC)
+    stale = now - timedelta(minutes=6)
+    recent = now - timedelta(seconds=60)
+    drain_health = {
+        "updated_at": (stale if stall == "heartbeat" else recent).isoformat(),
+        "drained_total": 40,
+        "drain_cycles": 3,
+        "last_progress_at": (stale if stall else recent).isoformat(),
+        "state": "ok",
+    }
+    if stall:
+        os.utime(pending, (stale.timestamp(), stale.timestamp()))
+    if stall == "progress":
+        drain_health.update(
+            state="drain_progress_stalled",
+            reason="queue_count=1 oldest_age_seconds=360 last_progress_age_seconds=360; no files processed",
+        )
+    config.drain_health_path.write_text(json.dumps(drain_health))
+
+    def sample(seconds):
+        assert seconds == 10
+        if stall:
+            config.watcher_health_path.write_text(json.dumps({"poll_count": 13}))
+
+    monkeypatch.setattr(doctor, "time", SimpleNamespace(sleep=sample, monotonic=doctor.time.monotonic))
+    emitted = []
+    monkeypatch.setattr(doctor, "emit_alarm", emitted.append)
+    result = CliRunner().invoke(app, [*args, "--json"])
+    payload = json.loads(result.stdout)
+    issues = {issue["code"]: issue for issue in payload["issues"]}
+
+    assert result.exit_code == (1 if stall else 0), payload
+    assert payload["roundtrip_latency_seconds"] is not None
+    sample_issue = issues["queue_not_moving_with_backlog"]
+    assert sample_issue["severity"] == "warning"
+    if stall:
+        code = "drain_progress_stalled" if stall == "progress" else "drain_liveness_stalled"
+        assert issues[code]["severity"] == "fatal"
+        assert sample_issue["details"]["watcher_poll_count"] == 13
+        assert [alarm.code for alarm in emitted] == [code]
+    else:
+        assert not emitted
+
+
+@pytest.mark.parametrize("read_only", [True, False])
+def test_doctor_cli_read_only_side_effects(doctor_cli_fixture, monkeypatch, read_only):
+    import brainlayer.doctor as doctor
+
+    config, app, args = doctor_cli_fixture
+    # The real write probe deletes its chunk afterwards. Keep a receipt in the
+    # fixture DB so the test can distinguish a skipped probe from a cleaned one.
+    store = VectorStore(config.db_path)
+    try:
+        store.conn.execute("CREATE TABLE probe_writes (chunk_id TEXT)")
+        store.conn.execute("""
+            CREATE TRIGGER count_probe_writes AFTER INSERT ON chunks
+            WHEN NEW.content_type = 'doctor_probe'
+            BEGIN INSERT INTO probe_writes VALUES (NEW.id); END
+        """)
+    finally:
+        store.close()
+    if read_only:
+        with closing(sqlite3.connect(config.db_path)) as conn:
+            assert conn.execute("PRAGMA journal_mode = DELETE").fetchone() == ("delete",)
+    repo_root = config.db_path.parent / "stale-checkout"
+    old_commit, _ = _git_repo_with_two_commits(repo_root)
+    _write_daemon_provenance(
+        config.deploy_provenance_dir,
+        label="com.brainlayer.drain",
+        repo_root=repo_root,
+        launch_commit=old_commit,
+    )
+    (config.queue_dir / "pending.jsonl").write_text('{"kind":"watcher_chunk"}\n')
+    _write_drain_health(config.drain_health_path, updated_at=datetime.now(UTC) - timedelta(minutes=6))
+    monkeypatch.setattr(doctor, "time", SimpleNamespace(sleep=lambda _: None, monotonic=doctor.time.monotonic))
+    emitted = []
+    monkeypatch.setattr(doctor, "emit_alarm", emitted.append)
+    observed_paths = (
+        config.db_path,
+        config.drain_health_path,
+        config.watcher_health_path,
+        config.queue_dir / "pending.jsonl",
+    )
+    before = {path: path.read_bytes() for path in observed_paths}
+    before_paths = set(config.db_path.parent.iterdir())
+
+    result = CliRunner().invoke(app, [*args, "--json", *(["--read-only"] if read_only else [])])
+
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.stdout)
+    issues = {issue["code"]: issue for issue in payload["issues"]}
+    assert issues["deploy_drift"]["severity"] == "fatal"
+    assert issues["drain_liveness_stalled"]["severity"] == "fatal"
+    assert payload["chunk_count"] == 2
+    assert payload["fts5_health"]["synced"] is True
+    assert payload["index_completeness"]["lexical_chunk_to_aux"] == 0
+    if read_only:
+        assert not emitted
+        assert payload["roundtrip_latency_seconds"] is None
+        assert issues["roundtrip_vector_probe_skipped"]["details"]["reason"] == "read_only"
+        assert {path: path.read_bytes() for path in observed_paths} == before
+        assert set(config.db_path.parent.iterdir()) == before_paths
+    else:
+        assert {alarm.code for alarm in emitted} == {"deploy_drift", "drain_liveness_stalled"}
+        assert payload["roundtrip_latency_seconds"] is not None
+    with closing(sqlite3.connect(f"{config.db_path.as_uri()}?mode=ro", uri=True)) as conn:
+        assert conn.execute("SELECT count(*) FROM probe_writes").fetchone()[0] == (0 if read_only else 1)
+
+
+def test_doctor_cli_read_only_leaves_closed_wal_directory_intact(doctor_cli_fixture):
+    config, _, args = doctor_cli_fixture
+    source_dir = config.db_path.parent
+    before_names = {path.name for path in source_dir.iterdir()}
+    assert {"cli-doctor.db-wal", "cli-doctor.db-shm"}.isdisjoint(before_names)
+    before_db = config.db_path.read_bytes()
+
+    result = subprocess.run(
+        [sys.executable, "-m", "brainlayer", *args, "--read-only", "--json"],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert {path.name for path in source_dir.iterdir()} == before_names
+    assert config.db_path.read_bytes() == before_db
+    assert result.returncode == 1, result.stdout + result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["chunk_count"] is None
+    assert payload["fts5_health"] is None
+    assert payload["missing_vectors"] is None
+    assert payload["index_completeness"] is None
+    assert payload["hotlane_running"] is True
+    assert payload["queue_count"] == 0
+    issues = {issue["code"]: issue for issue in payload["issues"]}
+    assert "read_only_db_unmeasured" in issues, payload
+    issue = issues["read_only_db_unmeasured"]
+    assert issue["severity"] == "fatal"
+    assert issue["details"]["reason"]
+
+
+def test_doctor_cli_read_only_reads_committed_rows_from_live_wal(doctor_cli_fixture):
+    config, _, args = doctor_cli_fixture
+    # Keep these descriptors open until SQLite closes. On Unix, closing even an
+    # unrelated descriptor for one of these inodes drops this process's locks.
+    with ExitStack() as observations, VectorStore(config.db_path) as writer:
+        writer.conn.execute("PRAGMA wal_autocheckpoint = 0")
+        writer.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        db = observations.enter_context(config.db_path.open("rb"))
+        before_db = db.read()
+        with writer.conn:
+            _insert_chunk(writer, "committed-only-in-wal", created_at=datetime.now(UTC).isoformat())
+        wal = observations.enter_context(config.db_path.with_suffix(".db-wal").open("rb"))
+        shm = observations.enter_context(config.db_path.with_suffix(".db-shm").open("rb"))
+        before_wal, before_shm = wal.read(), shm.read()
+        assert before_wal and before_shm
+        db.seek(0)
+        assert db.read() == before_db
+        before_paths = set(config.db_path.parent.iterdir())
+
+        result = subprocess.run(
+            [sys.executable, "-m", "brainlayer", *args, "--read-only", "--json"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+        assert set(config.db_path.parent.iterdir()) == before_paths
+        for file, before in ((db, before_db), (wal, before_wal), (shm, before_shm)):
+            file.seek(0)
+            assert file.read() == before
+        payload = json.loads(result.stdout)
+        if os.geteuid() == 0:
+            assert result.returncode == 1, result.stdout + result.stderr
+            issues = {issue["code"]: issue for issue in payload["issues"]}
+            assert "read_only_db_unmeasured" in issues, payload
+            issue = issues["read_only_db_unmeasured"]
+            assert "without sudo" in issue["details"]["reason"]
+            assert payload["chunk_count"] is None
+            return
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert payload["chunk_count"] == 3
+        assert payload["missing_vectors"] == 1
+        assert payload["recent_unvectored_chunks"] == 1
+        assert payload["fts5_health"]["chunk_count"] == 3
+        assert payload["fts5_health"]["synced"] is True
+        assert payload["index_completeness"]["lexical_chunk_to_aux"] == 0
 
 
 # ── repair (f): index completeness, both directions ──────────────────────────
