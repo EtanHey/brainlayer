@@ -404,7 +404,7 @@ final class BrainBarTabSwipeTests: XCTestCase {
 
     /// A trackpad gesture of 10 equal steps, 1/120 s apart (began, changed ×10, ended), through the router into `store`'s
     /// pages. Not live (no window), so the release lands at once.
-    private func gesture(_ swipe: inout NDPageSwipe, dx: CGFloat, dy: CGFloat = 0, store: NDStore) {
+    private func gesture(_ swipe: inout NDPageSwipe, dx: CGFloat, store: NDStore, dy: CGFloat = 0) {
         var time = 100.0
         func feed(_ event: NDPageSwipe.Event) {
             if let drive = swipe.route(event).drive { store.drivePages(drive, at: time, width: NDGrid.windowWidth) }
