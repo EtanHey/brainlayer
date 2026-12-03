@@ -59,12 +59,13 @@ final class BrainBarCoherenceD1Tests: XCTestCase {
             throw XCTSkip("Set BRAINBAR_COHERENCE_D1_RENDER to capture the offscreen surface set.")
         }
         guard NSString(string: path).isAbsolutePath else {
-            return XCTFail("BRAINBAR_COHERENCE_D1_RENDER must name an absolute directory.")
+            XCTFail("BRAINBAR_COHERENCE_D1_RENDER must name an absolute directory.")
+            return
         }
         let directory = URL(fileURLWithPath: path, isDirectory: true)
         let images = try NDRenderHarness.renderAll(to: directory)
-        XCTAssertFalse(images.filter { $0.hasSuffix("-dark") }.isEmpty)
-        XCTAssertFalse(images.filter { $0.hasSuffix("-light") }.isEmpty)
+        XCTAssertTrue(images.contains { $0.hasSuffix("-dark") })
+        XCTAssertTrue(images.contains { $0.hasSuffix("-light") })
     }
     #endif
 }
