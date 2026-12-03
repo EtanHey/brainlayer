@@ -11,6 +11,39 @@ import XCTest
 final class GlassTabSharedCapsuleTests: XCTestCase {
     typealias Sheet = GlassTabStateSheetTests
 
+    func testDrawerWithGlassAncestorCanHostItsOwnTextCapsule() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("requires native glass") }
+        let drawer = NSGlassEffectView(frame: NSRect(x: 0, y: 0, width: 400, height: 180))
+        let content = NSView(frame: drawer.bounds)
+        drawer.contentView = content
+        let tabs = GlassTabSegmentsView(frame: NSRect(x: 0, y: 0, width: 300, height: 36))
+        content.addSubview(tabs)
+        let labels = ["Dictations", "Recordings"]
+        tabs.configure(labels: labels, accessibilityLabel: "History", controlSize: .large, capsule: .automatic)
+        XCTAssertNil(tabs.hostedCapsule)
+        tabs.configure(labels: labels, accessibilityLabel: "History", controlSize: .large, capsule: .hosted)
+        tabs.layoutSubtreeIfNeeded()
+        let capsule = try XCTUnwrap(tabs.hostedCapsule as? NSGlassEffectView)
+        XCTAssertTrue(tabs.control.isDescendant(of: capsule))
+        XCTAssertTrue(tabs.control.cell is GlassTabCapsuleCell)
+        XCTAssertEqual(tabs.intrinsicContentSize.height, 36, accuracy: 0.5)
+        tabs.configure(labels: labels, accessibilityLabel: "History", controlSize: .large, capsule: .automatic)
+        XCTAssertNil(tabs.hostedCapsule)
+    }
+
+    func testExplicitDrawerCapsuleSizesToItsOwnContent() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("requires native glass") }
+        let tabs = GlassTabSegmentsView(frame: .zero)
+        let labels = ["Dictations", "Recordings"]
+        tabs.configure(labels: labels, accessibilityLabel: "History", capsule: .hosted)
+        XCTAssertEqual(tabs.control.controlSize, .large)
+        XCTAssertEqual(tabs.intrinsicContentSize.height, 36, accuracy: 0.5)
+        tabs.configure(labels: labels, accessibilityLabel: "History", capsule: .hosted, capsuleHeight: 1)
+        XCTAssertEqual(tabs.intrinsicContentSize.height, tabs.minimumCapsuleHeight, accuracy: 0.5)
+        tabs.configure(labels: labels, accessibilityLabel: "Settings", symbols: ["mic", "waveform"], capsule: .hosted)
+        XCTAssertEqual(tabs.intrinsicContentSize.height, 46, accuracy: 0.5)
+    }
+
     private static func luminance(_ rep: NSBitmapImageRep, _ x: Int, _ y: Int) -> CGFloat {
         guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return 0 }
         return (c.redComponent + c.greenComponent + c.blueComponent) / 3

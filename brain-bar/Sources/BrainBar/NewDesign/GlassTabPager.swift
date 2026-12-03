@@ -744,6 +744,8 @@ enum GlassTabCapsule: Equatable {
     /// The toolbar's where there is one; anywhere else the bar hosts its own `NSGlassEffectView` capsule, so it is glass
     /// at rest with no dividers and no stroke (VoiceBar's notch drawers). Before macOS 26: the system's own look.
     case automatic
+    /// A bar in a glass surface that is not a toolbar. Give the tabs their own capsule.
+    case hosted
 }
 
 /// The pager's tabs on the system's segmented control, with one selection that follows the fingers (Etan, 30 Nov 2026,
@@ -840,7 +842,7 @@ struct GlassTabSegments: View {
             // In a toolbar the system asks for its large size (macOS 26: a 36 pt capsule). SwiftUI hands that size to a
             // control it hosts directly, but not to one inside a container, so it is passed on here.
             let controlSize = size.map(Self.controlSize)
-                ?? (capsule == .system ? Self.controlSize(context.environment.controlSize) : .large)
+                ?? (capsule == .system ? Self.controlSize(context.environment.controlSize) : GlassTabSegmentsView.hostedControlSize)
             view.configure(labels: labels, accessibilityLabel: accessibilityLabel, controlSize: controlSize,
                            symbols: symbols, capsule: capsule, capsuleHeight: capsuleHeight)
             view.attach(pager, now: now)
@@ -1345,7 +1347,10 @@ final class GlassTabSegmentsView: NSView {
         guard hostedCapsule != nil else { return size }
         // The capsule is the bezel: the control's visible width, at the toolbar capsule's height (or taller).
         let insets = control.alignmentRectInsets
-        let height = max(capsuleHeight ?? defaultCapsuleHeight, size.height - insets.top - insets.bottom, minimumCapsuleHeight)
+        // A segmented control inside a full drawer can report a 40 pt stock bezel.
+        // Our capsule draws its own bezel; only its content needs a minimum height.
+        let contentHeight = max(capsuleHeight ?? defaultCapsuleHeight, minimumCapsuleHeight)
+        let height = capsule == .hosted ? contentHeight : max(contentHeight, size.height - insets.top - insets.bottom)
         return NSSize(width: size.width - insets.left - insets.right, height: height)
     }
 
@@ -1359,7 +1364,9 @@ final class GlassTabSegmentsView: NSView {
         return hostedCapsule != nil || systemGlassAround
     }
 
-    func configure(labels: [String], accessibilityLabel: String, controlSize: NSControl.ControlSize,
+    static let hostedControlSize = NSControl.ControlSize.large
+
+    func configure(labels: [String], accessibilityLabel: String, controlSize: NSControl.ControlSize = hostedControlSize,
                    symbols: [String?] = [], capsule: GlassTabCapsule = .system, capsuleHeight: CGFloat? = nil) {
         var changed = false
         if control.controlSize != controlSize {
@@ -1525,10 +1532,10 @@ final class GlassTabSegmentsView: NSView {
         sequence(first: superview, next: { $0?.superview }).contains { $0 is NSGlassEffectView }
     }
 
-    /// Whether this bar hosts its own capsule now: `.automatic`, macOS 26 and later, and no system glass around it.
+    /// A hosted bar supplies its own capsule even when the enclosing surface also uses glass.
     var wantsHostedCapsule: Bool {
-        guard #available(macOS 26.0, *), capsule == .automatic, glassIndicator != nil else { return false }
-        return !systemGlassAround
+        guard #available(macOS 26.0, *), glassIndicator != nil else { return false }
+        return capsule == .hosted || (capsule == .automatic && !systemGlassAround)
     }
 
     /// Puts the selection and the control inside a capsule of the bar's own, or back directly in the bar.
