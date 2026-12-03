@@ -464,8 +464,9 @@ struct GlassTabControl: View {
         }
 
         private func update(_ control: GlassTabSegmentedControl, context: Context) {
-            control.configure(labels: labels, symbols: symbols, selected: selected, accessibilityLabel: accessibilityLabel,
-                              controlSize: Self.controlSize(context.environment.controlSize), capsule: capsule)
+            control.configure(labels: labels, selected: selected, accessibilityLabel: accessibilityLabel,
+                              controlSize: Self.controlSize(context.environment.controlSize), capsule: capsule,
+                              symbols: symbols)
             control.pick = pick
         }
 
@@ -571,8 +572,8 @@ final class GlassTabSegmentedControl: NSSegmentedControl {
         setContentCompressionResistancePriority(.required, for: .horizontal)
     }
 
-    func configure(labels: [String], symbols: [String?] = [], selected: Int, accessibilityLabel: String,
-                   controlSize: NSControl.ControlSize, capsule: GlassTabCapsule) {
+    func configure(labels: [String], selected: Int, accessibilityLabel: String,
+                   controlSize: NSControl.ControlSize, capsule: GlassTabCapsule, symbols: [String?] = []) {
         var changed = false
         if self.controlSize != controlSize {
             self.controlSize = controlSize

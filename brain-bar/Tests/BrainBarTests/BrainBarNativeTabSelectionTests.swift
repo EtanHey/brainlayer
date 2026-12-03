@@ -306,8 +306,8 @@ final class BrainBarNativeTabSelectionTests: XCTestCase {
     }
 
     private func control(in root: NSView, named label: String) throws -> NSSegmentedControl {
-        try XCTUnwrap(views(in: root).compactMap { $0 as? NSSegmentedControl }.first {
-            $0.accessibilityLabel() == label && $0.segmentCount == 3
+        try XCTUnwrap(views(in: root).compactMap { $0 as? NSSegmentedControl }.first { control in
+            control.accessibilityLabel() == label && control.segmentCount == 3
         }, "Missing \(label) control")
     }
 
