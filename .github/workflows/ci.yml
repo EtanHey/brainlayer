@@ -67,6 +67,7 @@ jobs:
               - 'scripts/launchd/**'
               - 'src/brainlayer/pause.py'
               - 'tests/test_fleet_watchdog.py'
+              - 'src/brainlayer/service_supervisor.py'
               - 'src/brainlayer/supervisor_*.py'
               - 'tests/test_supervisor_child.py'
               - 'tests/test_supervisor_jobs.py'
@@ -333,16 +334,31 @@ jobs:
       - name: Install test deps
         run: pip install pytest pyyaml
 
-      # The real-child resource-policy tests skip when the suite runs niced (heavy-run/push-gated); this
-      # un-niced macOS runner is where they actually execute. -rs prints any skip.
-      - name: Fleet-watchdog, pause-sentinel and real-child policy drills
+      - name: Fleet-watchdog and pause-sentinel drills
         env:
           PYTHONPATH: src
-        run: >-
-          pytest tests/test_fleet_watchdog.py -v --tb=short -rs
-          tests/test_supervisor_jobs.py::test_control_plane_policy_is_foreground_in_real_child
-          tests/test_supervisor_child.py::test_real_child_has_file_limit_nice_background_and_io_policy
-          tests/test_supervisor_child.py::test_observability_reader_is_nice_but_not_io_throttled
+        run: pytest tests/test_fleet_watchdog.py -v --tb=short -rs
+
+      # The real-child policy tests may skip under nice (heavy-run/push-gated).
+      # Require all three on this un-niced macOS runner.
+      - name: Real-child policy drills
+        env:
+          PYTHONPATH: src
+        run: |
+          report="$RUNNER_TEMP/launchd-policy.xml"
+          pytest -v --tb=short -rs --junitxml="$report" \
+            tests/test_supervisor_jobs.py::test_control_plane_policy_is_foreground_in_real_child \
+            tests/test_supervisor_child.py::test_real_child_has_file_limit_nice_background_and_io_policy \
+            tests/test_supervisor_child.py::test_observability_reader_is_nice_but_not_io_throttled
+          python3 - "$report" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          skipped = ET.parse(sys.argv[1]).findall(".//testcase[skipped]")
+          for case in skipped:
+              print(f"::error::Required macOS policy test skipped: {case.attrib['name']}")
+          sys.exit(bool(skipped))
+          PY
 
   installed-import-gate:
     name: installed wheel imports (python 3.13)
