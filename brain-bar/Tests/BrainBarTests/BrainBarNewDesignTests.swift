@@ -2066,7 +2066,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
         let i = Fixture.inputs(.calm)
         let rows = NDStationPopover.rows(.queue, i, NDModel.make(i))
         XCTAssertEqual(rows.map(\.label), [Say.waitingRow])
-        XCTAssertEqual(rows.map(\.value), [Say.none])
+        XCTAssertEqual(rows.map(\.value), [Say.noneWord])
         let stuck = Fixture.inputs(.savesStuck)
         XCTAssertTrue(NDStationPopover.rows(.queue, stuck, NDModel.make(stuck)).isEmpty, "\"none\" only when it is measured empty")
     }

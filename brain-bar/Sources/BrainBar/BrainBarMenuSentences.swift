@@ -628,9 +628,7 @@ extension BrainBarMenuPresenter {
 // The new design's surface sentences live with the wording registry, outside the menu sentence inventory (its own
 // labels and state words are the spec's copy deck). `BrainBarNewDesignWordsTests` keeps sentences out of NewDesign/.
 extension BrainBarMenuPresenter {
-    struct SurfaceSay {
-        private init() {}
-
+    enum SurfaceSay {
         static let diagnostics = "Diagnostics"
         static let openDiagnostics = "Open"
         static func diagnosticState(_ state: BrainBarHealthVerdict.State) -> String {
@@ -939,7 +937,7 @@ extension BrainBarMenuPresenter {
         static let theseThreeHours = "these 3 hours"
         static let today = "today"
         static let waitingRow = "Waiting"
-        static let none = "none"
+        static let noneWord = "none"
         static let lastCheck = "Last check"
         static let railTitle = "Session files, copied as they are"
         static let railLine = "The agents\u{2019} session files go to your Google Drive as they are."

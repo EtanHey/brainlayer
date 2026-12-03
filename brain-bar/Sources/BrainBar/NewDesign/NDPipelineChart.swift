@@ -1175,7 +1175,7 @@ struct NDStationPopover: View {
                 return Line(label: NDProvider.name(family), value: Say.runningCount(running), quiet: (running ?? 0) == 0)
             }
         case .queue:
-            return i.savesWaiting == 0 ? [Line(label: Say.waitingRow, value: Say.none)] : []
+            return i.savesWaiting == 0 ? [Line(label: Say.waitingRow, value: Say.noneWord)] : []
         case .drive:
             // R2 item 4: the two uploads Drive receives, each its own age (the station shows the database copy's).
             let checks = i.capture.verdict?.checks ?? []
