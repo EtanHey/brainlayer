@@ -284,9 +284,8 @@ import SwiftUI
             XCTAssertEqual(store.page, page)
             XCTAssertEqual(store.drawnPageForTesting, page, "the window root drew the page the tab names")
             XCTAssertEqual(store.tabs.selection, index, "the selected tab names the same page")
-            // w391: the control keeps no selection; the one selection beside it draws the pager's position (checked
-            // against the segments in `BrainBarTabsFollowSwipeTests`; this item is never in a window).
-            XCTAssertEqual(control.selectedSegment, -1, "the system control draws no selection of its own")
+            // w436: the system control's own selection is the one selection, on the page the tab names.
+            XCTAssertEqual(control.selectedSegment, index, "the system control shows the selected page")
             XCTAssertEqual(store.tabs.progress, Double(index), "a window never shown lands at once")
             // L25: the window's fitted height (`NDWindowSizing`: the tallest page's, or the page's own under L17), capped
             // the way the controller caps it (the runner's screen is small: 644 pt).
