@@ -5,38 +5,40 @@ import XCTest
 @MainActor final class BrainBarFirstLookPagesTests: XCTestCase {
     private final class DesignDefaults: UserDefaults, @unchecked Sendable {
         var choice: String?
-        init(choice: String? = nil) {
+        init?(choice: String? = nil) {
             self.choice = choice
-            super.init(suiteName: "BrainBarFirstLookPages." + UUID().uuidString)!
+            super.init(suiteName: "BrainBarFirstLookPages." + UUID().uuidString)
         }
         override func string(forKey key: String) -> String? { key == BrainBarDesign.key ? choice : nil }
     }
 
-    func testNewIsTheOnlyDesignDespiteStoredClassic() {
-        let defaults = DesignDefaults()
+    func testNewIsTheOnlyDesignDespiteStoredClassic() throws {
+        let defaults = try XCTUnwrap(DesignDefaults())
         XCTAssertEqual(BrainBarDesign.current(in: defaults), .new)
         XCTAssertNil(defaults.choice, "reading does not store a preference")
         defaults.choice = "classic"
         XCTAssertEqual(BrainBarDesign.current(in: defaults), .new)
     }
 
-    func testActivityScaleLabelsUseTheirOwnPeaks() {
-        XCTAssertEqual(NDActivitySection.headerHeight, 22, "scale captions must not increase the Activity header")
-        let wave = NDWave(saves: [1, 7, 2], reads: [31, 4, 3])
-        let labels = NDActivitySection.scaleLabels(wave, minutes: 3)
-        XCTAssertEqual(labels.saves, "up to 7/min")
-        XCTAssertEqual(labels.reads, "up to 31/min")
-        XCTAssertNotEqual(labels.saves, labels.reads)
-        var sliding = wave
-        sliding.outgoing = .init(saves: 17, reads: 43)
-        XCTAssertEqual(NDActivitySection.scaleLabels(sliding, minutes: 3).saves, "up to 17/min")
-        XCTAssertEqual(NDActivitySection.scaleLabels(sliding, minutes: 3).reads, "up to 43/min")
-        let wide = NDWave(saves: Array(repeating: 7, count: 60), reads: Array(repeating: 31, count: 60))
-        XCTAssertEqual(NDActivitySection.scaleLabels(wide, minutes: 180).saves, "up to 7/3 min")
-        XCTAssertEqual(NDActivitySection.scaleLabels(wide, minutes: 1440).reads, "up to 31/24 min")
-        let zero = NDActivitySection.scaleLabels(NDWave(saves: [0], reads: [0]), minutes: 1)
-        XCTAssertNil(zero.saves)
-        XCTAssertNil(zero.reads)
+    /// Each chart's gutter shows the span of its bucket.
+    func testActivityScaleUnitsNameTheBucketSpan() {
+        XCTAssertEqual(NDActivitySection.headerHeight, 22, "the legend must not increase the Activity header")
+        let wave = NDWave(saves: Array(repeating: 7, count: 60), reads: Array(repeating: 31, count: 60))
+        XCTAssertEqual(NDActivitySection.scaleUnit(wave, minutes: 60), "/min")
+        XCTAssertEqual(NDActivitySection.scaleUnit(wave, minutes: 180), "/3 min")
+        XCTAssertEqual(NDActivitySection.scaleUnit(wave, minutes: 1440), "/24 min")
+        XCTAssertEqual(NDActivitySection.scaleUnit(nil, minutes: 1), "/min")
+    }
+
+    func testActivityScaleTicksKeepOutgoingSaveAndSessionLinePeaks() {
+        let end = Date(timeIntervalSinceReferenceDate: 600)
+        let before = NDWave(saves: [17, 7], reads: [43, 31], endsAt: end)
+        let next = NDWave(saves: [7, 3], reads: [31, 4], endsAt: end.addingTimeInterval(60))
+        let shifting = next.linked(after: before, minutes: 2)
+
+        let ticks = NDActivitySection.scaleTicks(shifting)
+        XCTAssertEqual(ticks.first { $0.chart == .top }?.count, 17)
+        XCTAssertEqual(ticks.first { $0.chart == .bottom }?.count, 43)
     }
 
     private func find<T>(_ type: T.Type, in value: Any) -> T? {
@@ -146,9 +148,9 @@ import XCTest
         XCTAssertLessThan(label.maxX, dotX - 3.5, "older-count slot clears the left-edge failure dot")
     }
 
-    func testEveryStoredDesignResolvesToNewWithoutRewritingTheValue() {
+    func testEveryStoredDesignResolvesToNewWithoutRewritingTheValue() throws {
         for raw in ["invalid", "", "classic", "new"] {
-            let defaults = DesignDefaults(choice: raw)
+            let defaults = try XCTUnwrap(DesignDefaults(choice: raw))
             XCTAssertEqual(BrainBarDesign.current(in: defaults), .new)
             XCTAssertEqual(defaults.choice, raw)
         }
@@ -197,9 +199,9 @@ import XCTest
         }
     }
 
-    func testScheduleEvidenceUsesCalendarAndSupervisorIntervals() {
+    func testScheduleEvidenceUsesCalendarAndSupervisorIntervals() throws {
         var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
         let now = BrainBarDesignFixture.inputs(.calm).capture.now
         let provider = BrainLayerLaunchdStatusProvider(commandRunner: { command in
             if command.first == "/bin/launchctl" { return .init(terminationStatus: 0, output: "runs = 1") }
@@ -216,9 +218,10 @@ import XCTest
         XCTAssertEqual(observations[.drain]?.scheduleInterval, 300)
     }
 
-    func testBothJobHoversUseTheSameCadenceAsTheirRails() {
-        let at = ISO8601DateFormatter().date(from: "2026-11-23T04:00:00Z")!
-        let capture = BrainBarMenuCapture(now: at.addingTimeInterval(-3600), timeZone: TimeZone(secondsFromGMT: 0)!)
+    func testBothJobHoversUseTheSameCadenceAsTheirRails() throws {
+        let at = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-11-23T04:00:00Z"))
+        let utc = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let capture = BrainBarMenuCapture(now: at.addingTimeInterval(-3600), timeZone: utc)
         for job in [BrainLayerLaunchdJob.drain, .walCheckpoint] {
             var input = NDJobInput(job: job, enabled: true, continuous: false, lastRun: nil, nextRun: at,
                                    loaded: true, scheduleInterval: 300)

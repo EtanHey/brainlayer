@@ -161,7 +161,7 @@ final class BrainBarTopPanelsFitTests: XCTestCase {
     /// A copy panel ends at the cards' right edge (836 in chart coordinates), and covers each Activity axis word whole or
     /// not at all, for every range.
     func testCopyPanelsKeepToTheCardsAndNeverCutAnAxisWord() throws {
-        let plotLeft: CGFloat = 52, plotRight: CGFloat = 52 + 768, axisTop = L.activityBottom - 16 - 14
+        let plotLeft = NDActivitySection.gutter, plotRight = NDActivitySection.gutter + NDActivitySection.plotWidth, axisTop = L.activityBottom - 16 - 14
         for (name, store) in try stores() {
             let chart = chart(store)
             for station: NDStation in [.mac, .drive] {

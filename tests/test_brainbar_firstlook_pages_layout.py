@@ -65,11 +65,17 @@ def test_new_settings_has_no_design_choice_or_switch_back_caption():
     assert "You can switch back at any time." not in sentences
 
 
-def test_activity_labels_carry_each_halfs_scale():
+def test_each_activity_chart_carries_its_own_scale_in_the_gutter():
+    # w435: two charts, each with its own scale and name in the gutter, not one legend scale per mirrored half.
     source = (ROOT / "NewDesign/NDWindow.swift").read_text()
-    assert "scale: known ? scales?.saves : nil" in source
-    assert "scale: known ? scales?.reads : nil" in source
-    assert "Text(scale).font(NDType.caption).foregroundStyle(ND.t3)" in source
+    gutter = source.split("ForEach(Self.scaleTicks(wave, known: known), id: \\.chart) { tick in", 1)[1]
+    gutter = gutter.split(".transaction", 1)[0]
+    assert "Text(Self.scaleLabel(tick.count, unit: unit))" in gutter
+    assert ".frame(width: Self.gutter - 6, alignment: .leading)" in gutter
+    assert ".position(x: (Self.gutter - 6) / 2, y: tick.y)" in gutter
+    assert "Self.chartName(chart)" in source
+    # w435 round 2 (QA BB-4): the shared upper scale's name says both series, in every range.
+    assert "[(Say.saved, .saved), (Say.chartNameSeparator, .separator), (Say.readWord, .agentRead)]" in source
 
 
 def test_old_design_preferences_cannot_select_another_design():
@@ -79,17 +85,19 @@ def test_old_design_preferences_cannot_select_another_design():
     assert "defaults.string(forKey:" not in source
 
 
-def test_activity_header_stays_22_points_and_scale_stays_inline():
+def test_activity_header_stays_22_points_and_scale_leaves_the_legend():
     source = (ROOT / "NewDesign/NDWindow.swift").read_text()
     assert "static let headerHeight: CGFloat = 22" in source
-    assert ".frame(height: Self.headerHeight)" in source
     header = source.split("@ViewBuilder private func chart(", 1)[1].split(
         ".accessibilityElement(children: .combine)", 1
     )[0]
     assert ".lineLimit(1)" in header
+    assert ".frame(height: Self.headerHeight)" in header
     legend = source.split("private func legend(color:", 1)[1].split("/// The hover readout", 1)[0]
     assert "VStack" not in legend
-    assert "Text(scale).font(NDType.caption).foregroundStyle(ND.t3)" in legend
+    # w435: the legend no longer repeats "up to N/min"; each chart's gutter says its scale.
+    assert "scale" not in legend.split("{", 1)[0]
+    assert "Text(scale)" not in legend
 
 
 def test_queue_and_storage_help_does_not_promise_a_fixed_cadence():
@@ -103,9 +111,12 @@ def test_queue_and_storage_help_does_not_promise_a_fixed_cadence():
 
 def test_scale_wording_uses_slash_with_bucket_units():
     source = (ROOT / "BrainBarMenuSentences.swift").read_text()
-    formatter = source.split("static func upTo(", 1)[1].split("// Revision", 1)[0]
+    formatter = source.split("static func perSpan(", 1)[1].split("}", 1)[0]
     assert "/min" in formatter and "/\\(minutes) min" in formatter
     assert " per " not in formatter
+    window = (ROOT / "NewDesign/NDWindow.swift").read_text()
+    assert "let unit = Self.scaleUnit(wave, minutes: range.minutes)" in window
+    assert "Say.perSpan(minutes: max(1, minutes / max(wave?.count ?? 1, 1)))" in window
 
 
 def test_stored_design_regression_checks_new_menu_and_icon():

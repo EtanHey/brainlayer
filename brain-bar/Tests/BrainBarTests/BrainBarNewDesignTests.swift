@@ -957,7 +957,7 @@ final class BrainBarNewDesignBackupHistoryTests: XCTestCase {
                 let mid = NDWaveform.offset(target: target, phase: Double(target) - 0.5, pitch: pitch)
                 XCTAssertEqual(mid, pitch / 2, accuracy: 0.0001)
                 XCTAssertEqual(NDWaveform.offset(target: target, phase: Double(target), pitch: pitch), 0)
-                XCTAssertEqual(NDWaveform.baseline(canvas, nowTick: true), NDWaveform.baseline(canvas, nowTick: true))
+                let charts = NDWaveform.charts(canvas, nowTick: true, size: size)
                 let atStart = NDWaveform.strip(after, width: canvas.width, size: size, offset: pitch)
                 let during = NDWaveform.strip(after, width: canvas.width, size: size, offset: mid)
                 let rest = NDWaveform.strip(after, width: canvas.width, size: size, offset: 0)
@@ -965,6 +965,18 @@ final class BrainBarNewDesignBackupHistoryTests: XCTestCase {
                 XCTAssertEqual(atStart.count, count + 1)
                 XCTAssertEqual(during.count, count + 1)
                 XCTAssertEqual(rest.count, count)
+                // Both sets of bars stay on their baselines while the strip moves horizontally.
+                for (moving, settled) in zip(during.dropFirst(), rest) {
+                    let movingBars = NDWaveform.barRects(after, bucket: moving.bucket, x: moving.x,
+                                                        width: bw, charts: charts, size: size)
+                    let settledBars = NDWaveform.barRects(after, bucket: settled.bucket, x: settled.x,
+                                                         width: bw, charts: charts, size: size)
+                    XCTAssertEqual(moving.x - settled.x, mid, accuracy: 0.0001)
+                    XCTAssertEqual(movingBars.saves?.maxY, settledBars.saves?.maxY, "the saves baseline holds")
+                    XCTAssertEqual(size == .hero ? movingBars.lines?.maxY : movingBars.lines?.minY,
+                                   size == .hero ? settledBars.lines?.maxY : settledBars.lines?.minY,
+                                   "the session-lines baseline holds")
+                }
                 // At t = 0 the strip's first n entries are exactly the bars on screen before the change.
                 for i in 0..<count {
                     XCTAssertEqual(atStart[i].x, shown[i].x, accuracy: 0.0001, "bar \(i) does not move at t = 0")
@@ -1613,8 +1625,9 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
         for bucket in [0, 30, 59] {
             XCTAssertEqual(try XCTUnwrap(plotFrame(hover: bucket)), rest, "bucket \(bucket)")
         }
-        XCTAssertEqual(Say.upTo("4", minutes: 1), "up to 4/min")
-        XCTAssertEqual(Say.upTo("83", minutes: 3), "up to 83/3 min")
+        // w435: the span now sits under each chart's own count in its gutter ("/min"), no longer "up to N/min" in the legend.
+        XCTAssertEqual(Say.perSpan(minutes: 1), "/min")
+        XCTAssertEqual(Say.perSpan(minutes: 3), "/3 min")
     }
 
     /// Council r2a finding 4: the Reconnect hand-off never shows both: the line starts when the button's fade has ended,
@@ -2052,7 +2065,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
         let i = Fixture.inputs(.calm)
         let rows = NDStationPopover.rows(.queue, i, NDModel.make(i))
         XCTAssertEqual(rows.map(\.label), [Say.waitingRow])
-        XCTAssertEqual(rows.map(\.value), [Say.none])
+        XCTAssertEqual(rows.map(\.value), [Say.noneWord])
         let stuck = Fixture.inputs(.savesStuck)
         XCTAssertTrue(NDStationPopover.rows(.queue, stuck, NDModel.make(stuck)).isEmpty, "\"none\" only when it is measured empty")
     }
@@ -2095,7 +2108,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
             XCTAssertFalse(drawing.contains(moved), "the chart draws \(moved) at rest")
         }
         let window = try String(contentsOf: dir.appendingPathComponent("NDWindow.swift"), encoding: .utf8)
-        XCTAssertTrue(window.contains("Say.upTo("), "Activity carries each half's scale at rest")
+        XCTAssertTrue(window.contains("Say.perSpan("), "Activity carries each chart's scale at rest (w435: in its gutter)")
         for name in Fixture.Name.allCases {
             let texts = pipeline(name).status.values.map(\.text)
             XCTAssertFalse(texts.contains(Say.working), name.rawValue)  // R1.12 (F) brings "empty" back as Save queue's status
@@ -2629,9 +2642,11 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
     func testActivityHoverPicksTheBucketUnderThePointer() {
         XCTAssertEqual(NDActivitySection.bucket(at: 0, count: 60), 0)
         XCTAssertEqual(NDActivitySection.bucket(at: 13.4, count: 60), 1)
-        XCTAssertEqual(NDActivitySection.bucket(at: 767.9, count: 60), 59)
+        // w435: the plot is 742 pt (the gutter grew to 78 for one-line scales); gutter + plot stay 820.
+        XCTAssertEqual(NDActivitySection.gutter + NDActivitySection.plotWidth, 820)
+        XCTAssertEqual(NDActivitySection.bucket(at: 741.9, count: 60), 59)
         XCTAssertNil(NDActivitySection.bucket(at: -1, count: 60))
-        XCTAssertNil(NDActivitySection.bucket(at: 768, count: 60), "R1.2: a 768 pt plot inside its surface")
+        XCTAssertNil(NDActivitySection.bucket(at: 742, count: 60), "R1.2: a 742 pt plot inside its surface")
         XCTAssertNil(NDActivitySection.bucket(at: 10, count: 0))
     }
 

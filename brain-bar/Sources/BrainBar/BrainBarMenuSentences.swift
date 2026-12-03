@@ -79,8 +79,12 @@ extension BrainBarMenuPresenter {
         private static func drive(_ c: Capture, missing: Bool) -> Bool { red(c, "drive_auth") && (c.driveAuthModel == .missing) == missing }
         /// F07's truth: an `embedding` check red, or amber within its threshold (above it, progress was seen: F06).
         private static func stalled(_ c: Capture, _ ok: (BrainBarHealthVerdict.Check) -> Bool = { _ in true }) -> Bool {
-            c.verdict?.checks.contains { k in
-                k.name == "embedding" && (k.state == .red || (k.state == .amber && valid(k.ageS) && k.thresholdS.map { k.ageS! <= $0 } == true)) && ok(k)
+            c.verdict?.checks.contains { check in
+                guard check.name == "embedding" else { return false }
+                if check.state == .red { return ok(check) }
+                guard check.state == .amber, let age = check.ageS, valid(age),
+                      let threshold = check.thresholdS, age <= threshold else { return false }
+                return ok(check)
             } == true
         }
         /// R02: green or amber ingest lag under the app's escalation limit is being handled.
@@ -155,9 +159,9 @@ extension BrainBarMenuPresenter {
         /// older one, L55’s approximation: the lag is the watcher’s only alert (R10’s quarantined records aside).
         static func lagDraining(_ c: Capture) -> Bool {
             guard c.watcher?.alertReasons.allSatisfy({ ["offset_lag", "quarantined_record"].contains($0) }) == true,
-                  states(c, "ingest", [.red, .amber]).allSatisfy({
-                      $0.blind != true && ($0.blindCodes ?? []).isEmpty
-                          && ($0.contextCodes ?? []).allSatisfy { ["offset_lag", "quarantined_record"].contains($0) }
+                  states(c, "ingest", [.red, .amber]).allSatisfy({ check in
+                      check.blind != true && (check.blindCodes ?? []).isEmpty
+                          && (check.contextCodes ?? []).allSatisfy { ["offset_lag", "quarantined_record"].contains($0) }
                   }) else { return false }
             if c.watcher?.catchUp != nil { return producerCatchingUp(c) }
             return lagShown(c) && c.watcher?.alertReasons.allSatisfy { ["offset_lag", "quarantined_record"].contains($0) } == true
@@ -178,7 +182,8 @@ extension BrainBarMenuPresenter {
             allGoodProven(c) && p.headline == allGood.text && allGoodDate(c).map { at($0, c) } == v[0]
         }
         static let checkSoon = S("R31", .claim, "Check soon") { c, p, _ in
-            p.count == 0 && appEscalationCauses(c).isEmpty && (c.verdict?.checks.contains { $0.state.uiKind == .notice } == true
+            let attentionCount = p.count
+            return attentionCount == 0 && appEscalationCauses(c).isEmpty && (c.verdict?.checks.contains { $0.state.uiKind == .notice } == true
                 || c.watcher.map { w in w.readable && w.fresh && w.alertReasons.contains { !["offset_lag", "quarantined_record"].contains($0) && !($0 == "coverage_drop" && w.dbProbeFailed) } } == true)
         }
         static let checkingMemory = S("X01", .neutral, "Checking on your memory…")
@@ -380,7 +385,11 @@ extension BrainBarMenuPresenter {
         static let fineNoun: [Thing: String] = [.remembering: "saving", .finding: "search", .safe: "backups", .upkeep: "upkeep"]
 
         /// "saving, search and upkeep": the words joined; `list` capitalises the first.
-        static func joined(_ words: [String]) -> String { words.count < 2 ? words.joined() : words.dropLast().joined(separator: ", ") + " and " + words.last! }
+        static func joined(_ words: [String]) -> String {
+            let leading = words.dropLast()
+            guard !leading.isEmpty, let last = words.last else { return words.joined() }
+            return leading.joined(separator: ", ") + " and " + last
+        }
         static func list(_ words: [String]) -> String { let s = joined(words); return s.prefix(1).uppercased() + s.dropFirst() }
 
         /// The things a list of nouns names, distinct and in the things' order, read leniently (any case, any order, repeats).
@@ -409,30 +418,41 @@ extension BrainBarMenuPresenter {
             case "age":
                 let hours = value.split(separator: " ").first.flatMap { Double($0) }.map { [c.now.addingTimeInterval(-$0 * 3600)] } ?? []
                 return (spoken(c) + hours + (value.hasPrefix("from ") ? moments(String(value.dropFirst(5)), c) : [])).contains { copyAge(since: $0, c) == value }
-            case "over":
-                // A stall's age: just over the count of units the words name. The empty form is the formatter's for no age over a minute.
-                let words = value.split(separator: " "), unit = words.last.map { $0.hasPrefix("hour") ? 3600.0 : $0.hasPrefix("minute") ? 60 : 0 } ?? 0
-                let n = words.count < 2 ? nil : ["a", "an"].contains(words[words.count - 2]) ? 1 : Double(words[words.count - 2])
-                return value.isEmpty || n.map { over($0 * unit + 1).map { " " + $0 } == value } == true
-            // R1.11: the words its formatter makes for a quantity the capture holds, byte for byte.
-            // Read back to the quantity the words name, said again, byte for byte; whether it is the capture's is the condition's.
-            case "size":
-                let parts = value.split(separator: "\u{00A0}")
-                guard parts.count == 2, let n = Double(parts[0]), n.isFinite, n > 0, n < 1e9 else { return false }
-                let bytes = Int((n * (parts[1] == "GB" ? 1_073_741_824 : parts[1] == "MB" ? 1_048_576 : .nan)).rounded(.down))
-                return size(bytes) == value
-            case "span":
-                let parts = value.split(separator: "\u{00A0}")
-                guard parts.count == 2, let n = Int(parts[0]), n > 0, n < 1_000_000,
-                      let unit = ["min": 60.0, "h": 3600, "d": 86_400][String(parts[1])] else { return false }
-                return span(Double(n) * unit) == value
+            case "over": return fitsOver(value)
+            case "size": return fitsSize(value)
+            case "span": return fitsSpan(value)
             case "provider": return providerNames.values.contains(value)  // L38's names; whether one is named is the condition's
-            case "thing", "two", "fine", "fines":
-                let nouns = slot.hasPrefix("fine") ? fineNoun : behindNoun, named = things(value, nouns)
-                let said = (slot.hasPrefix("fine") ? list : joined)(named.compactMap { nouns[$0] })
-                return said == value && (slot == "two" ? named.count == 2 : slot == "fines" ? named.count >= 2 : named.count == 1)
+            case "thing", "two", "fine", "fines": return fitsThings(slot, value)
             default: return false
             }
+        }
+
+        private static func fitsOver(_ value: String) -> Bool {
+            // A stall's age: just over the count of units the words name. The empty form is the formatter's for no age over a minute.
+            let words = value.split(separator: " "), unit = words.last.map { $0.hasPrefix("hour") ? 3600.0 : $0.hasPrefix("minute") ? 60 : 0 } ?? 0
+            let n = words.count < 2 ? nil : ["a", "an"].contains(words[words.count - 2]) ? 1 : Double(words[words.count - 2])
+            return value.isEmpty || n.map { over($0 * unit + 1).map { " " + $0 } == value } == true
+        }
+
+        // R1.11: read the quantity back and require exactly the formatter's words.
+        private static func fitsSize(_ value: String) -> Bool {
+            let parts = value.split(separator: "\u{00A0}")
+            guard parts.count == 2, let n = Double(parts[0]), n.isFinite, n > 0, n < 1e9 else { return false }
+            let bytes = Int((n * (parts[1] == "GB" ? 1_073_741_824 : parts[1] == "MB" ? 1_048_576 : .nan)).rounded(.down))
+            return size(bytes) == value
+        }
+
+        private static func fitsSpan(_ value: String) -> Bool {
+            let parts = value.split(separator: "\u{00A0}")
+            guard parts.count == 2, let n = Int(parts[0]), n > 0, n < 1_000_000,
+                  let unit = ["min": 60.0, "h": 3600, "d": 86_400][String(parts[1])] else { return false }
+            return span(Double(n) * unit) == value
+        }
+
+        private static func fitsThings(_ slot: String, _ value: String) -> Bool {
+            let nouns = slot.hasPrefix("fine") ? fineNoun : behindNoun, named = things(value, nouns)
+            let said = (slot.hasPrefix("fine") ? list : joined)(named.compactMap { nouns[$0] })
+            return said == value && (slot == "two" ? named.count == 2 : slot == "fines" ? named.count >= 2 : named.count == 1)
         }
 
         /// Every moment the presenter says as `{at}`, `{HH:mm}` or `{age}`: the last known backup, the all-good copy, the running
@@ -443,8 +463,13 @@ extension BrainBarMenuPresenter {
             // dates), and only a moment the formatter has words for (CI on #1790).
             let last = c.lastKnownBackupAt.flatMap { $0 <= c.now && sayable($0) ? $0 : nil }
             let eta = runningUpload(c)?.onSchedule?.eta.flatMap { calendar(c).isDate(minute($0, c), inSameDayAs: c.now) ? $0 : nil }
-            let copies = (c.verdict?.checks ?? []).filter { ["backup_local", "backup_offsite"].contains($0.name) && valid($0.ageS) }
-                .map { c.verdict!.evaluatedAt.addingTimeInterval(-$0.ageS!) }.filter { copyAge(since: $0, c) != nil }
+            let copies = c.verdict.map { verdict in
+                verdict.checks.compactMap { check -> Date? in
+                    guard ["backup_local", "backup_offsite"].contains(check.name),
+                          let age = check.ageS, valid(age) else { return nil }
+                    return verdict.evaluatedAt.addingTimeInterval(-age)
+                }.filter { copyAge(since: $0, c) != nil }
+            } ?? []
             // R1.11: the watcher's last read (A4) and the verdict's own time (D2, D4), each at or before now.
             let read = c.watcher?.lastReadAt.flatMap { $0 <= c.now && sayable($0) ? $0 : nil }
             let evaluated = c.verdict.flatMap { $0.evaluatedAt <= c.now && sayable($0.evaluatedAt) ? $0.evaluatedAt : nil }
@@ -688,17 +713,24 @@ extension BrainBarMenuPresenter {
             guard let count else { return "Reads by agents unavailable." }
             return "\(count) reads by agents."
         }
-        /// w315: what each half's full height stands for, for VoiceOver (the gutter numbers' words).
-        static func activityScaleAccessibility(up: String?, down: String?) -> String {
-            switch (up, down) {
-            case let (up?, down?): "Full height above the line is \(up) saved or read by agents, below it \(down) session lines."
-            case let (up?, nil): "Full height above the line is \(up) saved or read by agents."
-            case let (nil, down?): "Full height below the line is \(down) session lines."
-            case (nil, nil): ""
+        /// w435: what each chart's full height stands for, for VoiceOver (the gutter numbers' words), chart by chart.
+        /// Round 2: the upper chart's name is "saved and read by agents" in every range (the gutter's "saved · read"), and
+        /// its count says which series set it, as the number's colour does.
+        static func activityScaleAccessibility(top: String?, bottom: String?, topSetByAgentReads: Bool = false,
+                                               minutes: Int = 1) -> String {
+            let per = minutes == 1 ? "a minute" : "per \(minutes) minutes"
+            let upper = top.map { count in
+                let one = count == "1"
+                let noun = topSetByAgentReads ? (one ? "read by agents" : "reads by agents") : (one ? "save" : "saves")
+                return "Upper chart, saved and read by agents: full height is \(count) \(noun) \(per)."
             }
+            let lower = bottom.map { "Lower chart, session lines ingested: full height is \($0) \(per)." }
+            return [upper, lower].compactMap { $0 }.joined(separator: " ")
         }
         static let saved = "saved"
         static let sessionLinesWord = "lines"
+        static let readWord = "read"
+        static let chartNameSeparator = " · "
         static let now = "now"
         static let pipeline = "Pipeline"
         static let goesIn = "Goes in"
@@ -848,8 +880,8 @@ extension BrainBarMenuPresenter {
         static func driveAgo(_ age: String) -> String { "Drive \(age) ago" }
         static func macAgo(_ age: String) -> String { "Local copy \(age) ago" }  // R1.12 (§ C): the dropdown's Backups value
         static let lastKnown = "last known"
-        /// Each half's scale names the real bucket span, not a bare number that reads like an axis floor.
-        static func upTo(_ value: String, minutes: Int) -> String { minutes == 1 ? "up to \(value)/min" : "up to \(value)/\(minutes) min" }
+        /// w435: each chart's scale names the real bucket span under its count, not a bare number that reads like an axis floor.
+        static func perSpan(minutes: Int) -> String { minutes == 1 ? "/min" : "/\(minutes) min" }
         // Revision 1.2 (L23, L24, L26).
         static let checkSoon = "Check soon"
         static func lastDriveUpload(_ age: String) -> String { "Last Drive upload \(age) ago." }
@@ -905,7 +937,7 @@ extension BrainBarMenuPresenter {
         static let theseThreeHours = "these 3 hours"
         static let today = "today"
         static let waitingRow = "Waiting"
-        static let none = "none"
+        static let noneWord = "none"
         static let lastCheck = "Last check"
         static let railTitle = "Session files, copied as they are"
         static let railLine = "The agents\u{2019} session files go to your Google Drive as they are."
