@@ -241,15 +241,32 @@ def watcher_health_fact(path: Path) -> tuple[datetime | None, Any, Any]:
 
     poll_count is None unless the stall codes are observed (they validate it).
     """
+    heartbeat, codes, count, _completed, _incomplete = watcher_health_observation(path)
+    return heartbeat, codes, count
+
+
+def watcher_health_observation(path: Path) -> tuple[datetime | None, Any, Any, datetime | None, datetime | None]:
     try:
         payload = json.loads(path.expanduser().read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return None, (), None
+        return None, (), None, None, None
     updated = _aware(payload.get("updated_at")) if isinstance(payload, dict) else None
     if updated is None:
         raise ValueError("watcher-health.json has no updated_at")
-    codes = watcher_stall_codes(payload)
-    return updated, codes, None if codes is UNOBSERVED else payload["poll_count"]
+    in_progress = payload.get("poll_in_progress", False)
+    if not isinstance(in_progress, bool):
+        raise ValueError("watcher-health.json poll_in_progress must be a boolean")
+    completed = _aware(payload.get("last_completed_at", None if in_progress else payload["updated_at"]))
+    incomplete = None
+    if in_progress:
+        incomplete = completed or _aware(payload.get("unfinished_since"))
+        progress = _aware(payload.get("last_confirmed_batch_at"))
+        if incomplete is not None and progress is not None:
+            incomplete = max(incomplete, progress)
+        if incomplete is None or incomplete > updated:
+            raise ValueError("watcher-health.json has no valid unfinished-poll clock")
+    codes = watcher_stall_codes(payload) if completed is not None else UNOBSERVED
+    return updated, codes, None if codes is UNOBSERVED else payload["poll_count"], completed, incomplete
 
 
 def first_pending_store(pending_path: Path) -> datetime | None:
@@ -595,7 +612,7 @@ def collect_facts(
             "backup": backup_job,
             "transcripts": lambda: transcript_facts(read_receipts(config.jsonl_backup_log_path)),
             "drive_token": lambda: read_drive_token(config.drive_token_path or resolve_paths()[0]),
-            "watcher": lambda: watcher_health_fact(config.watcher_health_path),
+            "watcher": lambda: watcher_health_observation(config.watcher_health_path),
             "pause": lambda: pause_sentinel_state(config.pause_sentinel_path, now),
             "drain": lambda: json.loads(config.drain_health_path.expanduser().read_text(encoding="utf-8")),
             "replay": lambda: first_pending_store(config.pending_stores_path),
@@ -687,8 +704,8 @@ def collect_facts(
     boot = got["boot"]
     boot_session = boot.stdout.strip() if getattr(boot, "returncode", None) == 0 else None
     awake_clock = awake_sample if boot_session else None
-    heartbeat, stall_codes, poll_count = (
-        got["watcher"] if got["watcher"] is not UNOBSERVED else (UNOBSERVED, UNOBSERVED, None)
+    heartbeat, stall_codes, poll_count, completed_poll_at, incomplete_since = (
+        got["watcher"] if got["watcher"] is not UNOBSERVED else (UNOBSERVED, UNOBSERVED, None, None, None)
     )
     facts = Facts(
         now=now,
@@ -700,6 +717,8 @@ def collect_facts(
         watcher_updated_at=heartbeat,
         watcher_stall_codes=stall_codes,
         watcher_poll_count=poll_count,
+        watcher_completed_at=completed_poll_at,
+        watcher_incomplete_since=incomplete_since,
         ingest_paused=paused(config.watch_label),
         unindexed_agents=tuple(result.unindexed_agents) if result.unindexed_agents is not None else UNOBSERVED,
         census_incomplete=tuple(result.agent_census_incomplete),

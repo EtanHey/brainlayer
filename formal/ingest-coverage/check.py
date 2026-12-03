@@ -67,6 +67,22 @@ def case(
 
 CASES = [
     case(
+        "real-unfinished-poll",
+        "guarantee",
+        "Activity-only samples preserve the heartbeat and go red when a known work clock expires",
+        faults=("none", "activity"),
+        inv=("ActivityDoesNotRefreshHeartbeat", "IncompletePollReachesRed"),
+    ),
+    case(
+        "mut-unfinished-poll",
+        "mutation",
+        "Allow activity alone to renew the heartbeat",
+        mut="activity_masks_completion",
+        faults=("none", "activity"),
+        inv=("ActivityDoesNotRefreshHeartbeat",),
+        expect="ActivityDoesNotRefreshHeartbeat",
+    ),
+    case(
         "finding-real-growth",
         "guarantee",
         "High-volume unknown format leaves green after 30 minutes",

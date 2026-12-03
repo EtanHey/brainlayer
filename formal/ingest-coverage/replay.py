@@ -28,6 +28,7 @@ import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
@@ -80,6 +81,22 @@ def _fault(f, ticks=9, after="none"):
 
 
 SCENARIOS: dict[str, dict[str, Any]] = {
+    "activity-progress-then-stalls": {
+        "clock": "confirmed",
+        "events": [_awake()] * 2 + [_awake("activity_progress")] * 9 + [_awake("activity")] * 9 + [_awake()] * 4,
+    },
+    "activity-unfinished": {
+        "clock": "confirmed",
+        "events": [_awake()] * 2 + [_awake("activity")] * 9 + [_awake()] * 4,
+    },
+    "activity-then-stuck": {
+        "clock": "confirmed",
+        "events": [_awake()] * 2
+        + [_awake("lag")] * 2
+        + [_awake("activity")] * 7
+        + [_awake("stuck")] * 8
+        + [_awake()] * 4,
+    },
     "growth-changed-body": {"clock": "confirmed", "events": _fault("growth")},
     "growth-idle": {
         "clock": "confirmed",
@@ -152,12 +169,14 @@ def model_trace(name: str, out: Path) -> dict[str, Any]:
         + ",\n  ".join(_tla_value(e) for e in events)
         + "\n>>\n====\n"
     )
+    activity = tuple(label for label in ("activity", "activity_progress") if any(e["f"] == label for e in events))
+    faults = ("none", *SHAPES, *activity)
     consts = {
         **MODEL,
         "Rule": '"real"',
         "Mut": '"none"',
         "Clock": f'"{scenario["clock"]}"',
-        "Faults": check.tla_set(("none", *SHAPES)),
+        "Faults": check.tla_set(faults),
     }
     cfg = work / f"{module}.cfg"
     cfg.write_text(
@@ -335,11 +354,58 @@ def _db_has(db: Path, marker: str) -> bool:
         conn.close()
 
 
+def _publish_unfinished_poll(watcher, *, progress: bool) -> None:
+    """Interrupt after discovery or after a real batch has advanced its offset."""
+    publish_activity = watcher.indexer.on_flush_start
+    assert publish_activity is not None
+
+    class InterruptedPoll(Exception):
+        pass
+
+    def interrupt_at_checkpoint(*_):
+        SimTime.awake += 31
+        try:
+            publish_activity()
+        finally:
+            SimTime.awake -= 31
+        raise InterruptedPoll
+
+    checkpoint = "_retry_discarded_progress" if progress else "_maybe_prune_offsets"
+    with patch.object(watcher, checkpoint, interrupt_at_checkpoint):
+        try:
+            watcher.poll_once()
+        except InterruptedPoll:
+            return
+    raise AssertionError("poll escaped the replay interruption")
+
+
+def _sample_watcher_tick(watcher, fault: str, health: Path, read, *, monitor_first: bool):
+    """Apply the trace's watcher/monitor ordering around a single observation."""
+    from brainlayer.health_verdict import UNOBSERVED
+
+    def poll():
+        if fault in ("activity", "activity_progress"):
+            _publish_unfinished_poll(watcher, progress=fault == "activity_progress")
+        elif fault not in ("dead", "stuck"):
+            watcher.poll_once()
+
+    if not monitor_first:
+        poll()
+    if fault == "partial" and health.exists():
+        payload = json.loads(health.read_text())
+        health.write_text(json.dumps({k: payload[k] for k in ("updated_at", "poll_count")}))
+    # A read error leaves the file itself intact.
+    seen = UNOBSERVED if fault == "blind_unreadable" else read()
+    if monitor_first:
+        poll()
+    return seen
+
+
 def run_real(provider: str, trace: dict[str, Any], work: Path) -> list[dict[str, Any]]:
     """Drive the real watcher + verdict through ``trace``; one observation per event."""
     import brainlayer.watcher as watcher_module
     import brainlayer.watcher_bridge as bridge_module
-    from brainlayer.health_facts import watcher_health_fact
+    from brainlayer.health_facts import watcher_health_observation
     from brainlayer.health_verdict import UNOBSERVED, Facts, Thresholds, evaluate
     from brainlayer.watcher import JSONLWatcher, default_watch_roots
     from brainlayer.watcher_bridge import create_flush_callback
@@ -401,19 +467,23 @@ def run_real(provider: str, trace: dict[str, Any], work: Path) -> list[dict[str,
         wall, awake = start, 0.0
 
         def facts_now(seen):
-            updated, codes, polls = seen if seen is not UNOBSERVED else (UNOBSERVED, UNOBSERVED, None)
+            updated, codes, polls, completed, incomplete = (
+                seen if seen is not UNOBSERVED else (UNOBSERVED, UNOBSERVED, None, None, None)
+            )
             return Facts(
                 now=wall,
                 watcher_updated_at=updated,
                 watcher_stall_codes=codes,
                 watcher_poll_count=polls,
+                watcher_completed_at=completed,
+                watcher_incomplete_since=incomplete,
                 awake_clock_s=awake if confirmed else None,
                 boot_session="replay-boot" if confirmed else None,
             )
 
         def read():
             try:
-                value = watcher_health_fact(health)
+                value = watcher_health_observation(health)
             except Exception:
                 return UNOBSERVED
             return value
@@ -481,19 +551,7 @@ def run_real(provider: str, trace: dict[str, Any], work: Path) -> list[dict[str,
                     handle.write((json.dumps(record) + "\n") * (40 if f == "growth" else 1))
                 lines.append(record)
                 pending[marker] = f if f in ("coverage", "drift", "growth") else "none"
-            polls = f not in ("dead", "stuck")
-            monitor_first = asleep and event["o"] == "monitorFirst"
-            if polls and not monitor_first:
-                watcher.poll_once()
-            if f == "partial" and health.exists():  # a payload with only its heartbeat fields
-                payload = json.loads(health.read_text())
-                health.write_text(json.dumps({k: payload[k] for k in ("updated_at", "poll_count")}))
-            if f == "blind_unreadable":  # this tick's read fails; the file itself is left intact
-                seen = UNOBSERVED
-            else:
-                seen = read()
-            if polls and monitor_first:
-                watcher.poll_once()
+            seen = _sample_watcher_tick(watcher, f, health, read, monitor_first=asleep and event["o"] == "monitorFirst")
             asleep = False
             verdict = evaluate(facts_now(seen), prior, Thresholds())
             prior, current = verdict.state, verdict.check("ingest").state

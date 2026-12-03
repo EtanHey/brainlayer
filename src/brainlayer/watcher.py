@@ -47,6 +47,7 @@ from .alarm import BrainLayerAlarm, raise_alarm
 from .claude_paths import UUID_RE
 from .ingest_denylist import _match_parts as match_glob_parts
 from .ingest_denylist import is_denylisted, is_directory_denylisted
+from .queue_io import WatcherQueuePublishError
 from .queued_messages import queued_user_text
 from .zstd_stream import logical_jsonl_path
 
@@ -66,6 +67,7 @@ _WATCH_CATCHUP_BUDGET_ENV = "BRAINLAYER_WATCH_CATCHUP_BUDGET_S"
 _DEFAULT_WATCH_CATCHUP_BUDGET_S = 10.0
 _MAX_HEALTH_FAILURE_DETAILS = 100
 _MAX_HEALTH_QUARANTINE_DETAILS = 100
+_POLL_ACTIVITY_INTERVAL_S = 30.0
 # A tailer's evidence that a path under the same inode (renamed back, or a new file handed a
 # freed inode) is still the file it read: the last consumed bytes ending at its offset, plus a
 # digest of the file's head. The tail alone is not enough -- a rewrite whose records line up
@@ -1753,11 +1755,13 @@ class BatchIndexer:
         batch_size: int = 10,
         flush_interval_ms: int = 100,
         on_confirm_batch: Callable[[dict[str, int], list[dict]], None] | None = None,
+        on_flush_start: Callable[[], None] | None = None,
     ):
         self.on_flush = on_flush
         self.batch_size = batch_size
         self.flush_interval_ms = flush_interval_ms
         self.on_confirm_batch = on_confirm_batch
+        self.on_flush_start = on_flush_start
         self._buffer: list[dict] = []
         self._lock = threading.Lock()
         self._last_flush = time.monotonic()
@@ -1765,6 +1769,7 @@ class BatchIndexer:
         self.total_outputs = 0
         self.total_failed_inputs = 0
         self._flush_failures = 0
+        self.queue_publish_failed = False
 
     def add(self, items: list[dict]):
         """Add parsed lines to the buffer."""
@@ -1800,7 +1805,10 @@ class BatchIndexer:
         batch = self._buffer
         self._last_flush = time.monotonic()
         count = len(batch)
+        self.queue_publish_failed = False
         try:
+            if self.on_flush_start:
+                self.on_flush_start()
             result = self.on_flush(batch)
             deferred_entries = self._deferred_entries(batch, result)
             watermarks = self._confirmed_watermarks(batch, result, deferred_entries)
@@ -1810,6 +1818,14 @@ class BatchIndexer:
             self._flush_failures = 0
             self.total_flushed += count - len(deferred_entries)
             self.total_outputs += getattr(result, "inserted", count)
+        except WatcherQueuePublishError as error:
+            # Storage failure applies to the entire flush. Leave all offsets
+            # unconfirmed and try again in a later poll, without singleton writes
+            # or poison-record quarantine.
+            logger.error("Watcher queue publication failed (%d items): %s", count, error)
+            self.queue_publish_failed = True
+            self._flush_failures += 1
+            self.total_failed_inputs += count
         except Exception as e:
             logger.error("Batch flush failed (%d items), retaining in buffer: %s", count, e)
             self.total_failed_inputs += self._isolate_failed_flush(batch, e)
@@ -1899,6 +1915,11 @@ class BatchIndexer:
         for item in batch:
             try:
                 result = self.on_flush([item])
+            except WatcherQueuePublishError as error:
+                logger.error("Watcher queue publication failed during flush isolation: %s", error)
+                self.queue_publish_failed = True
+                self._flush_failures += 1
+                return len(batch)
             except Exception:
                 retained.append(item)
                 failed_inputs += 1
@@ -1992,7 +2013,14 @@ class JSONLWatcher:
             batch_size=batch_size,
             flush_interval_ms=flush_interval_ms,
             on_confirm_batch=self._advance_confirmed_batch,
+            on_flush_start=self._before_flush,
         )
+        self._poll_lock = threading.Lock()
+        self._next_poll_activity_at: float | None = None
+        self._poll_activity_written = False
+        self._completed_health: str | None = None
+        self._unfinished_since: datetime | None = None
+        self._last_confirmed_batch_at: datetime | None = None
         self.poll_interval_s = poll_interval_s
         self.registry_flush_interval_s = registry_flush_interval_s
         self.max_lines_per_file = max(1, max_lines_per_file)
@@ -2143,6 +2171,7 @@ class JSONLWatcher:
             self._advance_confirmed_offsets({filepath: (read_end, inode, generation)})
 
     def _advance_confirmed_offsets(self, confirmations: dict[str, tuple[int, int, int]]) -> None:
+        advanced = False
         for filepath, (offset, source_inode, source_generation) in confirmations.items():
             current_offset, _current_inode = self.registry.get(filepath)
             fingerprint = self._confirmed_fingerprint(filepath, offset, source_inode)
@@ -2163,7 +2192,11 @@ class JSONLWatcher:
                     fingerprint=fingerprint,
                     archive=archive,
                 )
+                if offset > current_offset and self.registry.get(filepath) == (offset, source_inode):
+                    advanced = True
                 self._advance_quarantined_offsets(filepath, source_inode, source_generation)
+        if advanced:
+            self._record_poll_progress()
 
     def _prune_persisted_growth_backfill(self) -> None:
         """Drop a plain file's backfill marker once offsets.json holds an offset past its frontier.
@@ -2327,6 +2360,7 @@ class JSONLWatcher:
                                 stat_result.st_ino,
                             )
                         discovered.append((mtime, path, root.provider))
+                        self._publish_poll_activity()
             except OSError:
                 continue
         discovered.sort(key=lambda item: item[0], reverse=True)
@@ -3100,6 +3134,84 @@ class JSONLWatcher:
                 reasons.append(f"growth_not_indexed:{provider}")
         return sorted(reasons)
 
+    def _write_health_file(self, snapshot: str) -> None:
+        assert self.health_path is not None
+        try:
+            self.health_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.health_path.with_suffix(".tmp")
+            tmp_path.write_text(snapshot, encoding="utf-8")
+            tmp_path.replace(self.health_path)
+        except OSError:
+            logger.debug("Failed to write watcher health snapshot", exc_info=True)
+
+    def _before_flush(self) -> None:
+        self._publish_poll_activity(first=True)
+
+    def _record_poll_progress(self) -> None:
+        if self._next_poll_activity_at is None:
+            return
+        first_progress = self._last_confirmed_batch_at is None
+        self._last_confirmed_batch_at = datetime.now(timezone.utc)
+        self._publish_poll_activity(force=first_progress)
+
+    def _publish_poll_activity(self, *, first: bool = False, force: bool = False) -> None:
+        """Publish activity without advancing the timestamp beyond a measured event."""
+        if self.health_path is None or self._next_poll_activity_at is None:
+            return
+        progress = self._last_confirmed_batch_at
+        if self._completed_health is None and progress is None:
+            return
+        now = time.monotonic()
+        if not force and now < self._next_poll_activity_at and not (first and not self._poll_activity_written):
+            return
+        self._next_poll_activity_at = now + _POLL_ACTIVITY_INTERVAL_S
+        self._poll_activity_written = True
+        if self._completed_health is None:
+            payload = {
+                "alert_reasons": [],
+                "last_completed_at": None,
+                "source_growth": self._growth,
+                "growth_backfill": self._growth_backfill,
+                "log_destinations": self.log_destinations,
+            }
+        else:
+            payload = json.loads(self._completed_health)
+        assert self._unfinished_since is not None
+        payload.update(
+            poll_count=self.poll_count,
+            poll_in_progress=True,
+            unfinished_since=self._unfinished_since.isoformat(),
+        )
+        if progress is not None:
+            payload["updated_at"] = progress.isoformat()
+            payload["last_confirmed_batch_at"] = payload["updated_at"]
+        self._write_health_file(json.dumps(payload, sort_keys=True))
+
+    def _health_alerts(self, watchdog: dict[str, Any]) -> dict[str, Any]:
+        """Combine watchdog reasons with bounded file-failure details."""
+        all_failure_payloads = [
+            {key: value for key, value in failure.items() if key != "_fingerprint"}
+            for _filepath, failure in sorted(self._file_ingestion_failures.items())
+        ]
+        failure_payloads = all_failure_payloads[:_MAX_HEALTH_FAILURE_DETAILS]
+        failure_overflow_count = len(all_failure_payloads) - len(failure_payloads)
+        alert_reasons = list(watchdog.get("alert_reasons", [])) + self._growth_snapshot()
+        if all_failure_payloads and "file_ingestion_failure" not in alert_reasons:
+            alert_reasons.append("file_ingestion_failure")
+        if self._quarantined_record_count_total and "quarantined_record" not in alert_reasons:
+            alert_reasons.append("quarantined_record")
+        return {
+            **watchdog,
+            "alerting": bool(alert_reasons)
+            or bool(watchdog.get("alerting"))
+            or bool(all_failure_payloads)
+            or bool(self._quarantined_record_count_total),
+            "alert_reasons": alert_reasons,
+            "file_ingestion_failure_count": len(all_failure_payloads),
+            "file_ingestion_failures": failure_payloads,
+            "file_ingestion_failures_overflow_count": failure_overflow_count,
+        }
+
     def _write_health_snapshot(self, files: list[str]):
         if not self.health_path:
             return
@@ -3160,34 +3272,19 @@ class JSONLWatcher:
             # Visible, never a stall: T3-origin sessions read and waiting for T3 to link them.
             "held_for_linkage": held_for_linkage,
         }
-        all_failure_payloads = [
-            {key: value for key, value in failure.items() if key != "_fingerprint"}
-            for _filepath, failure in sorted(self._file_ingestion_failures.items())
-        ]
-        failure_payloads = all_failure_payloads[:_MAX_HEALTH_FAILURE_DETAILS]
-        failure_overflow_count = len(all_failure_payloads) - len(failure_payloads)
-        alert_reasons = list(watchdog.get("alert_reasons", [])) + self._growth_snapshot()
-        if all_failure_payloads and "file_ingestion_failure" not in alert_reasons:
-            alert_reasons.append("file_ingestion_failure")
-        if self._quarantined_record_count_total and "quarantined_record" not in alert_reasons:
-            alert_reasons.append("quarantined_record")
-        watchdog = {
-            **watchdog,
-            "alerting": bool(alert_reasons)
-            or bool(watchdog.get("alerting"))
-            or bool(all_failure_payloads)
-            or bool(self._quarantined_record_count_total),
-            "alert_reasons": alert_reasons,
-        }
+        watchdog = self._health_alerts(watchdog)
         coverage_degraded = (
             active_entries_per_min > 0
             and watchdog_inserts_per_min / active_entries_per_min < self.coverage_watchdog.coverage_ratio_threshold
         )
         durable_writes_per_min = watchdog_inserts_per_min
         zero_write_degraded = coverage_degraded and durable_writes_per_min <= 0
+        completed_at = datetime.now(timezone.utc).isoformat()
         payload = {
-            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "updated_at": completed_at,
+            "last_completed_at": completed_at,
             "poll_count": self.poll_count,
+            "poll_in_progress": False,
             "providers": sorted({root.provider for root in self.watch_roots}),
             "source_growth": self._growth,
             "growth_backfill": self._growth_backfill,
@@ -3201,9 +3298,6 @@ class JSONLWatcher:
             "failed_flush_inputs_per_minute": failed_flush_inputs_per_min,
             "watcher_chunks_output_per_minute": outputs_per_min,
             "max_offset_lag_bytes": max_lag,
-            "file_ingestion_failure_count": len(all_failure_payloads),
-            "file_ingestion_failures": failure_payloads,
-            "file_ingestion_failures_overflow_count": failure_overflow_count,
             "quarantined_record_count_total": self._quarantined_record_count_total,
             "quarantined_records": list(self._quarantined_records),
             "vanished_source_count_total": self._vanished_source_count_total,
@@ -3214,19 +3308,13 @@ class JSONLWatcher:
             "log_destinations": self.log_destinations,
             **watchdog,
         }
-        try:
-            self.health_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = self.health_path.with_suffix(".tmp")
-            tmp_path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
-            tmp_path.replace(self.health_path)
-        except OSError:
-            logger.debug("Failed to write watcher health snapshot", exc_info=True)
+        self._completed_health = json.dumps(payload, sort_keys=True)
+        self._write_health_file(self._completed_health)
 
         if (
             watchdog.get("alerting") is True
             and "coverage_drop" in watchdog.get("alert_reasons", [])
-            and active_entries_per_min > 0
-            and durable_writes_per_min <= 0
+            and durable_writes_per_min <= 0 < active_entries_per_min
         ):
             try:
                 raise_alarm(
@@ -3445,51 +3533,89 @@ class JSONLWatcher:
 
     def poll_once(self) -> int:
         """Run one poll cycle. Returns number of new lines found."""
+        with self._poll_lock:
+            if self._unfinished_since is None:
+                self._unfinished_since = datetime.now(timezone.utc)
+            self._next_poll_activity_at = time.monotonic() + _POLL_ACTIVITY_INTERVAL_S
+            self._poll_activity_written = False
+            try:
+                result = self._poll_once()
+                if not self.indexer.queue_publish_failed:
+                    self._unfinished_since = None
+                    self._last_confirmed_batch_at = None
+                return result
+            finally:
+                self._next_poll_activity_at = None
+
+    def _reconcile_discovered_files(self, files: list[str]) -> None:
+        """Prune poll-local errors and retire tailers for disappeared or excluded files."""
+        live_files = {filepath for filepath in files if not self._denylisted(filepath)}
+        self._file_ingestion_failures = {
+            filepath: failure for filepath, failure in self._file_ingestion_failures.items() if filepath in live_files
+        }
+        self._pending_quarantined_offsets = {
+            filepath: pending
+            for filepath, pending in self._pending_quarantined_offsets.items()
+            if filepath in live_files
+        }
+        self._maybe_prune_offsets(files)
+
+        for filepath, known_tailer in list(self._tailers.items()):
+            if (
+                filepath not in live_files
+                and filepath not in self._vanished_sources
+                and not self._denylisted(filepath)
+                and self._source_is_gone(filepath)
+            ):
+                self._retire_vanished_source(filepath, known_tailer)
+
+        for filepath in list(self._tailers):
+            if filepath not in live_files and hasattr(self._tailers[filepath], "decoder"):
+                self._drop_tailer(filepath)
+            if self._denylisted(filepath):
+                self._vanished_sources.discard(filepath)
+                self._drop_tailer(filepath)
+                self._file_providers.pop(filepath, None)
+                self._pending_quarantined_offsets.pop(filepath, None)
+                self.registry.remove(filepath)
+                # its persisted offset is gone, so the marker could never be pruned (#1827)
+                self._growth_backfill.pop(filepath, None)
+
+    def _admit_archive_read(self, filepath: str, remaining_files: int, remaining_bytes: int) -> bool:
+        from .codex_zst import queue_has_capacity
+
+        tailer = self._tailers.get(filepath)
+        if tailer is not None:
+            tailer.bytes_read = 0
+        if self._archive_complete(filepath):
+            return False
+        # An old decoded offset is representation evidence, not completeness proof.
+        # Cold represented sessions are held at zero decode cost for reconciliation.
+        if tailer is None and self.registry.get(filepath)[0] > 0 and self.registry.archive(filepath) is None:
+            return False
+        failure = self._file_ingestion_failures.get(filepath, {})
+        if getattr(tailer, "archive_token", None) == self._archive_stats.get(filepath):
+            if getattr(tailer, "terminal_failure", None) or str(failure.get("error", "")).startswith(
+                ("zstd decode failed", "compressed rollout ends before its decoded checkpoint")
+            ):
+                return False
+        if self._can_skip_unchanged(filepath):
+            return False
+        return remaining_files > 0 and remaining_bytes > 0 and queue_has_capacity()
+
+    def _poll_once(self) -> int:
         total_new = 0
         files: list[str] = []
         self._growth_poll = {}
         self._growth_activity = {}
         self._fork_parent_held = {}
-        self.poll_count += 1
         self.last_poll_made_progress = False
+        completed = False
 
         try:
             files = self._discover_jsonl_files()
-            live_files = {filepath for filepath in files if not self._denylisted(filepath)}
-            self._file_ingestion_failures = {
-                filepath: failure
-                for filepath, failure in self._file_ingestion_failures.items()
-                if filepath in live_files
-            }
-            self._pending_quarantined_offsets = {
-                filepath: pending
-                for filepath, pending in self._pending_quarantined_offsets.items()
-                if filepath in live_files
-            }
-            self._maybe_prune_offsets(files)
-
-            for filepath, known_tailer in list(self._tailers.items()):
-                if (
-                    filepath not in live_files
-                    and filepath not in self._vanished_sources
-                    and not self._denylisted(filepath)
-                    and self._source_is_gone(filepath)
-                ):
-                    self._retire_vanished_source(filepath, known_tailer)
-
-            for filepath in list(self._tailers):
-                if filepath not in live_files and hasattr(self._tailers[filepath], "decoder"):
-                    self._drop_tailer(filepath)
-                if self._denylisted(filepath):
-                    self._vanished_sources.discard(filepath)
-                    self._drop_tailer(filepath)
-                    self._file_providers.pop(filepath, None)
-                    self._pending_quarantined_offsets.pop(filepath, None)
-                    self.registry.remove(filepath)
-                    # its persisted offset is gone, so the marker could never be pruned (#1827)
-                    self._growth_backfill.pop(filepath, None)
-
-            from .codex_zst import queue_has_capacity
+            self._publish_poll_activity(first=self.poll_count == 0)
+            self._reconcile_discovered_files(files)
 
             zst_files, zst_bytes = self._zst_limits
             if zst_files:
@@ -3503,30 +3629,15 @@ class JSONLWatcher:
                         )
                     )
                 )
+            if self.indexer.queue_publish_failed:
+                self.indexer.flush()
             for filepath in self._poll_order(files):
+                if self.indexer.queue_publish_failed:
+                    break
+                self._publish_poll_activity()
                 compressed = self._physical_files.get(filepath, filepath).endswith(".jsonl.zst")
                 if compressed:
-                    if filepath in self._tailers:
-                        self._tailers[filepath].bytes_read = 0
-                    if self._archive_complete(filepath):
-                        continue
-                    # An old decoded offset is representation evidence, not completeness proof.
-                    # Cold represented sessions are held at zero decode cost for reconciliation.
-                    if (
-                        filepath not in self._tailers
-                        and self.registry.get(filepath)[0] > 0
-                        and self.registry.archive(filepath) is None
-                    ):
-                        continue
-                    failure = self._file_ingestion_failures.get(filepath, {})
-                    if getattr(self._tailers.get(filepath), "archive_token", None) == self._archive_stats.get(filepath):
-                        if getattr(self._tailers.get(filepath), "terminal_failure", None) or str(
-                            failure.get("error", "")
-                        ).startswith(("zstd decode failed", "compressed rollout ends before its decoded checkpoint")):
-                            continue
-                    if self._can_skip_unchanged(filepath):
-                        continue
-                    if zst_files <= 0 or zst_bytes <= 0 or not queue_has_capacity():
+                    if not self._admit_archive_read(filepath, zst_files, zst_bytes):
                         continue
                     zst_files -= 1
                 if self._denylisted(filepath):
@@ -3736,13 +3847,15 @@ class JSONLWatcher:
                     logger.exception("Poll file error: %s", filepath)
                     self._record_file_ingestion_failure(filepath, error)
 
-            self.indexer.tick()
+            if not self.indexer.queue_publish_failed:
+                self.indexer.tick()
             self._retry_discarded_progress()
             if self.on_tick:
                 try:
                     self.on_tick()
                 except Exception:
                     logger.exception("Watcher tick callback failed")
+            completed = not self.indexer.queue_publish_failed
             return total_new
         finally:
             # Periodic registry flush
@@ -3757,7 +3870,9 @@ class JSONLWatcher:
             # refuses when the tailer is behind the recorded size.
             self._observed_file_stats = dict(self._current_file_stats)
 
-            self._write_health_snapshot(files)
+            if completed:
+                self.poll_count += 1
+                self._write_health_snapshot(files)
 
     def start(self):
         """Start the watcher loop (blocking). Call stop() from another thread."""

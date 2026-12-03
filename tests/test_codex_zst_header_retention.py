@@ -92,7 +92,7 @@ def test_restart_transition_replays_header_and_project(compress, tmp_path, monke
     from brainlayer.watcher_bridge import create_flush_callback
 
     rows = []
-    monkeypatch.setattr("brainlayer.watcher_bridge.enqueue_watcher_chunk", lambda **row: rows.append(row))
+    monkeypatch.setattr("brainlayer.watcher_bridge.enqueue_watcher_chunks", rows.extend)
     with read_only():
         result = create_flush_callback(tmp_path / "fixture.db", arbitrated=True)(entries)
     assert not result.deferred_entries

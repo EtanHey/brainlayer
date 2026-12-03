@@ -28,6 +28,12 @@ the `ingest` check is amber or red. It stays non-green until progress resumes. A
 `SleepIsNotFailure` (closing the lid never leaves green by itself) and
 `StallAcrossWakeStillCounts` (a stall that was running when the lid closed still counts after wake).
 
+`ActivityDoesNotRefreshHeartbeat` requires activity-only snapshots to keep the last observed work
+timestamp. With no confirmed work or completed poll, there is no heartbeat to publish.
+`IncompletePollReachesRed` checks indefinitely repeated activity after that work clock exceeds the
+red threshold. The clock advances on awake ticks and saturates above the threshold. Confirmed
+progress and completed polls refresh it. The replay traces cover progress, silence, and recovery.
+
 ## Run
 
 From the repository root, with Python 3.11+ and Java 17:

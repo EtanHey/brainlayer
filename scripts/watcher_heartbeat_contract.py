@@ -7,6 +7,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = {
+    "first_flush_activity",
+    "blocked_flush_stale",
     "fresh",
     "stale",
     "unrelated_store",
