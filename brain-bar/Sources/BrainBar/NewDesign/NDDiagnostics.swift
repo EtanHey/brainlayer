@@ -57,28 +57,31 @@ struct NDDiagnosticsPresentation {
     }
 }
 
-private struct NDDiagnosticsView: View {
+struct NDDiagnosticsView: View {
     @ObservedObject var store: NDStore
     private typealias Say = BrainBarMenuPresenter.SurfaceSay
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text(store.r1.footerLeft).font(.system(size: 11)).foregroundStyle(.secondary)
+            Text(store.r1.footerLeft).font(NDType.caption).foregroundStyle(ND.t2)
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     ForEach(Array(NDDiagnosticsPresentation(store.inputs).rows.enumerated()), id: \.offset) { _, row in
-                        Text(row.text).font(.system(size: 13)).textSelection(.enabled)
-                            .foregroundStyle(row.state == .red ? Color.red : Color.primary)
+                        Text(row.text).font(NDType.body).textSelection(.enabled)
+                            .foregroundStyle(row.state == .red ? ND.redText : ND.t1)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
             }
             Button(Say.copyFullReport) { store.copyReport() }
             if store.inputs.copyReportFailed {
-                Text(Say.copyFailed).font(.system(size: 11))
+                Text(Say.copyFailed).font(NDType.caption).foregroundStyle(ND.redText)
             }
         }
         .padding(20)
         .frame(minWidth: 400, minHeight: 240)
+        .background(ND.bg)
+        .foregroundStyle(ND.t1)
+        .environment(\.ndPalette, .window)
     }
 }
