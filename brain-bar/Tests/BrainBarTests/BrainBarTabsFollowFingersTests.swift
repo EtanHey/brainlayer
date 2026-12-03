@@ -9,65 +9,21 @@ import XCTest
 @MainActor
 final class BrainBarTabsFollowFingersTests: XCTestCase {
     private let frame = 1.0 / 120
-    private var tabs: [GlassTab] { NDPageTabs.tabs(NDStore(fixture: BrainBarDesignFixture.inputs(.twoFaults)).r1) }
-    /// The hand-drawn bar's model (the range switch draws it; the page tabs are the system's control now).
-    private let metrics = GlassTabMetrics()
-
-    // MARK: (a) Fixed slots
-
-    /// Spec 4: every selection lays out every tab in the same slot. On main the selected label was drawn Medium and
-    /// sized to itself, so the selected tab widened and its neighbours moved ([86, 80, 58] vs [85, 82, 58]).
-    func testSlotWidthsAreIdenticalForEverySelection() throws {
-        let store = NDStore(fixture: BrainBarDesignFixture.inputs(.twoFaults), page: .overview)
-        var sizes: [CGSize] = []
-        var frames: [[CGRect]] = []
-        for page in NDPage.allCases {
-            store.page = page
-            frames.append(metrics.slotFrames(NDPageTabs.tabs(store.r1)))
-            let host = NSHostingView(rootView: NDPageTabs(store: store).fixedSize())
-            host.layoutSubtreeIfNeeded()
-            sizes.append(host.fittingSize)
-        }
-        for (i, row) in frames.enumerated() { XCTAssertEqual(row, frames[0], "selection \(i): every slot in place") }
-        for size in sizes { XCTAssertEqual(size, sizes[0], "the bar never changes size with the selection") }
-        // Each slot fits its title at the selected weight, so the selected style never needs more room.
-        for (tab, frame) in zip(tabs, metrics.slotFrames(tabs)) {
-            let medium = NSAttributedString(string: tab.title, attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .medium)])
-            XCTAssertGreaterThanOrEqual(frame.width, medium.size().width + 2 * metrics.padding, tab.title)
-        }
-        // The range switch is the system segmented control: BrainBarRangeSwitchGlassTests pins it.
-    }
-
-    /// Spec 1 and 2: between slots the pill's frame interpolates; at rest it is the slot's frame exactly.
-    func testThePillInterpolatesBetweenSlotsAndRestsOnTheSlot() {
-        let slots = metrics.slotFrames(tabs).map { $0.insetBy(dx: metrics.inset, dy: metrics.inset) }
-        for (i, slot) in slots.enumerated() { XCTAssertEqual(metrics.pillFrame(tabs, progress: Double(i)), slot) }
-        let half = metrics.pillFrame(tabs, progress: 0.5)
-        XCTAssertEqual(half.minX, (slots[0].minX + slots[1].minX) / 2, accuracy: 1e-9)
-        XCTAssertEqual(half.width, (slots[0].width + slots[1].width) / 2, accuracy: 1e-9)
-        XCTAssertEqual(metrics.pillFrame(tabs, progress: -0.2), slots[0], "past an end the pill stays on the end slot")
-        for p in stride(from: 0.0, through: 2.0, by: 0.05) {
-            let centre = metrics.pillFrame(tabs, progress: p).midX
-            XCTAssertEqual(metrics.progress(forPillCentre: centre, tabs), p, accuracy: 1e-9, "a dragged pill maps back")
-        }
-    }
-
     // MARK: (b) One spring, sampled at 120 Hz
 
-    /// The pill and the pages, sampled every 1/120 s through a slow swipe across every tab, a fast flick, a click on the
-    /// far tab and a click during a settle: no frame moves either more than 1/3 of a tab, and each ends exactly on the
-    /// destination slot within 0.5 s of the last input.
+    /// The pages, sampled every 1/120 s through a slow swipe across every tab, a fast flick, a click on the far tab and a
+    /// click during a settle: no frame moves them more than 1/3 of a page, and each ends exactly on the destination page
+    /// within 0.5 s of the last input. (The tabs' selection is the system control's own; it never draws in between.)
     func testEveryScriptMovesSmoothlyAndRestsOnTheSlotWithinHalfASecond() {
         let width = Double(NDGrid.windowWidth)
-        let third = Double(metrics.slotWidths(tabs).min()!) / 3
         var report: [String] = []
 
         /// `script` drives the pager and calls `frame()` once per 1/120 s it lets pass (each a drawn frame).
         func run(_ name: String, from start: Int, script: (GlassTabPager, inout Double, () -> Void) -> Void, expect: Int) {
             let pager = GlassTabPager(count: 3, selection: start)
             pager.isLive = { true }
-            var frames: [(pill: CGRect, content: Double)] = []
-            func sample() { frames.append((metrics.pillFrame(tabs, progress: pager.progress), pager.progress * width)) }
+            var frames: [Double] = []
+            func sample() { frames.append(pager.progress * width) }
             sample()
             var time = 50.0
             script(pager, &time, sample)
@@ -79,21 +35,14 @@ final class BrainBarTabsFollowFingersTests: XCTestCase {
                 sample()
                 if pager.phase == .resting, restedAt == nil { restedAt = time }
             }
-            var maxPill = 0.0, maxContent = 0.0
-            for (a, b) in zip(frames, frames.dropFirst()) {
-                maxPill = max(maxPill, Double(abs(b.pill.minX - a.pill.minX)), Double(abs(b.pill.maxX - a.pill.maxX)))
-                maxContent = max(maxContent, abs(b.content - a.content))
-            }
+            var maxContent = 0.0
+            for (a, b) in zip(frames, frames.dropFirst()) { maxContent = max(maxContent, abs(b - a)) }
             let settle = (restedAt ?? .infinity) - lastInput
-            report.append(String(format: "%@: max pill step %.2f pt (limit %.2f), max content step %.1f pt (limit %.0f), rest %.3f s",
-                                 name, maxPill, third, maxContent, width / 3, settle))
-            XCTAssertLessThanOrEqual(maxPill, third, "\(name): the pill never jumps")
+            report.append(String(format: "%@: max content step %.1f pt (limit %.0f), rest %.3f s",
+                                 name, maxContent, width / 3, settle))
             XCTAssertLessThanOrEqual(maxContent, width / 3, "\(name): the pages never jump")
             XCTAssertEqual(pager.selection, expect, name)
             XCTAssertLessThanOrEqual(settle, 0.5, "\(name): at rest within 0.5 s")
-            XCTAssertEqual(metrics.pillFrame(tabs, progress: pager.progress),
-                           metrics.slotFrames(tabs)[expect].insetBy(dx: metrics.inset, dy: metrics.inset),
-                           "\(name): the pill rests on the destination slot's exact frame")
             XCTAssertEqual(pager.progress * width, Double(expect) * width, "\(name): the page rests exactly in place")
         }
 
@@ -634,111 +583,7 @@ final class BrainBarTabsFollowFingersTests: XCTestCase {
         XCTAssertEqual(store.page, .overview, "the store follows the tabs back to Overview")
     }
 
-    /// C2: SwiftUI ends a gesture without `onEnded` when it cancels it. A pill press (or drag) cancelled that way used
-    /// to leave the pager held in `.tracking` with no clock running, and the next drag reused the old pill centre. The
-    /// bar's gesture-state reset now cancels the press: the held pill settles on the nearest tab, and a new press
-    /// starts from where the pill is drawn.
-    func testACancelledPillDragLetsThePillGo() {
-        let pager = GlassTabPager(count: 3, selection: 0)
-        pager.isLive = { true }
-        let pill = metrics.pillFrame(tabs, progress: 0)
-        var press = GlassTabPress.begin(at: CGPoint(x: pill.midX, y: pill.midY), pager: pager, tabs: tabs, metrics: metrics, time: 0)
-        press.move(translation: 30, pager: pager, tabs: tabs, metrics: metrics, time: 0.05)
-        XCTAssertEqual(pager.phase, .tracking, "a pill drag holds the pager")
-        var live: GlassTabPress? = press
-        GlassTabPress.gestureDidReset(&live, pager: pager, time: 0.1) // no onEnded: cancelled
-        XCTAssertNil(live, "the press is cleared")
-        XCTAssertNotEqual(pager.phase, .tracking, "the hold is let go")
-        var time = 0.1
-        for _ in 0..<120 where pager.phase != .resting {
-            time += frame
-            pager.tick(at: time)
-        }
-        XCTAssertEqual(pager.progress, Double(pager.selection), "it settles on a tab")
-        // After a normal mouse-up (`onEnded` cleared the press), the reset changes nothing.
-        var ended: GlassTabPress? = nil
-        GlassTabPress.gestureDidReset(&ended, pager: pager, time: time)
-        XCTAssertEqual(pager.phase, .resting)
-        // A new press starts from where the pill is drawn now, not from the cancelled press's centre.
-        let now = metrics.pillFrame(tabs, progress: pager.progress)
-        let next = GlassTabPress.begin(at: CGPoint(x: now.midX, y: now.midY), pager: pager, tabs: tabs, metrics: metrics, time: time)
-        XCTAssertEqual(next.pillCentre, now.midX)
-    }
-
     // MARK: Review r1: the pressed pill, one weight, the ends
-
-    /// B2: a press on the pill during a settle holds the pill where it is drawn; a drag that starts after a pause moves
-    /// from there, never from where the pill was when pressed earlier in the settle.
-    func testAPressedPillHoldsDuringASettleAndDragsFromWhereItIs() {
-        let pager = GlassTabPager(count: 3, selection: 0)
-        pager.isLive = { true }
-        var time = 0.0
-        pager.select(2, at: time)
-        for _ in 0..<8 {
-            time += frame
-            pager.tick(at: time)
-        }
-        let drawn = pager.progress
-        XCTAssertGreaterThan(drawn, 0.3)
-        let centre = metrics.pillFrame(tabs, progress: drawn)
-        var press = GlassTabPress.begin(at: CGPoint(x: centre.midX, y: centre.midY), pager: pager, tabs: tabs, metrics: metrics,
-                                        time: time)
-        XCTAssertTrue(press.onPill)
-        for _ in 0..<30 { // a 250 ms pause: the settle under the press is stopped
-            time += frame
-            pager.tick(at: time)
-            press.move(translation: 1, pager: pager, tabs: tabs, metrics: metrics, time: time) // under the drag threshold
-        }
-        XCTAssertEqual(pager.progress, drawn, "held where it was drawn")
-        time += frame
-        press.move(translation: 6, pager: pager, tabs: tabs, metrics: metrics, time: time)
-        XCTAssertEqual(pager.progress, metrics.progress(forPillCentre: centre.midX + 6, tabs), accuracy: 1e-9,
-                       "the drag moves from where the pill is drawn")
-        XCTAssertGreaterThan(pager.progress, drawn, "never rewound")
-        time += frame
-        press.end(at: CGPoint(x: centre.midX + 6, y: centre.midY), pager: pager, tabs: tabs, metrics: metrics, time: time)
-        XCTAssertEqual(pager.phase, .settling)
-    }
-
-    /// N4 and N5: the press response. On the pill: held, swelling to 1.03 (drawn from the press, released on the same
-    /// spring). On another tab: that label dims to 0.6, and nothing is selected until the release.
-    func testPressFeedbackAndCommitOnRelease() {
-        XCTAssertEqual(GlassTabPress.pillScale, 1.03)
-        XCTAssertEqual(GlassTabPress.pressedLabelOpacity, 0.6)
-        let pager = GlassTabPager(count: 3, selection: 0)
-        pager.isLive = { true }
-        let jobs = metrics.slotFrames(tabs)[2]
-        let press = GlassTabPress.begin(at: CGPoint(x: jobs.midX, y: jobs.midY), pager: pager, tabs: tabs, metrics: metrics, time: 0)
-        XCTAssertFalse(press.onPill)
-        XCTAssertEqual(press.slot, 2, "the pressed tab's label dims")
-        XCTAssertEqual(pager.selection, 0, "mouse-down selects nothing")
-        XCTAssertEqual(pager.phase, .resting)
-        press.end(at: CGPoint(x: jobs.midX, y: jobs.midY), pager: pager, tabs: tabs, metrics: metrics, time: 0.2)
-        XCTAssertEqual(pager.selection, 2, "mouse-up commits")
-        // A press on the resting pill and a release in place: held, then back at rest on the same tab.
-        let rest = GlassTabPager(count: 3, selection: 1)
-        rest.isLive = { true }
-        let pill = metrics.pillFrame(tabs, progress: 1)
-        let held = GlassTabPress.begin(at: CGPoint(x: pill.midX, y: pill.midY), pager: rest, tabs: tabs, metrics: metrics, time: 0)
-        XCTAssertTrue(held.onPill)
-        XCTAssertNil(held.slot)
-        held.end(at: CGPoint(x: pill.midX, y: pill.midY), pager: rest, tabs: tabs, metrics: metrics, time: 0.3)
-        XCTAssertEqual(rest.phase, .resting)
-        XCTAssertEqual(rest.progress, 1)
-    }
-
-    /// N3: every label at one weight, so the pill splits a label on colour only; the slot is that label's width.
-    func testLabelsUseOneWeight() {
-        let font = metrics.titleFont
-        XCTAssertEqual(font.pointSize, 13)
-        let traits = NSFontManager.shared.weight(of: font)
-        XCTAssertEqual(traits, NSFontManager.shared.weight(of: NSFont.systemFont(ofSize: 13, weight: .medium)))
-        for (tab, width) in zip(tabs, metrics.slotWidths(tabs)) {
-            let title = NSAttributedString(string: tab.title, attributes: [.font: font]).size().width
-            XCTAssertEqual(width, ceil(title + (tab.count > 0 ? metrics.countGap + metrics.countWidth(tab.count) : 0)) + 2 * metrics.padding,
-                           tab.title)
-        }
-    }
 
     /// N7: a hard flick onto the first or last tab never crosses it (nothing lies past the end to show).
     func testAHardFlickAtTheEndsNeverCrossesTheEnd() {
@@ -768,66 +613,6 @@ final class BrainBarTabsFollowFingersTests: XCTestCase {
     }
 
     // MARK: Renders (offscreen)
-
-    /// The header at progress 0, 0.5, 1, 1.5, 2 and at rest after a click, dark and light; and one window mid-swipe.
-    /// `BRAINBAR_W294_RENDER_DIR` writes the PNGs and the state table.
-    func testHeaderRendersAcrossTheSwipe() throws {
-        guard let dir = ProcessInfo.processInfo.environment["BRAINBAR_W294_RENDER_DIR"] else { return }
-        let url = URL(fileURLWithPath: dir, isDirectory: true)
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        var table = ["| state | progress | pill x | pill width | slot frames (x, width) |", "|---|---|---|---|---|"]
-        for (suffix, appearance) in NDRenderHarness.appearances {
-            let store = NDStore(fixture: BrainBarDesignFixture.inputs(.twoFaults), page: .overview)
-            let states: [(String, Double?)] = [("p0", 0), ("p0.5", 0.5), ("p1", 1), ("p1.5", 1.5), ("p2", 2), ("rest-after-click-jobs", nil)]
-            for (name, progress) in states {
-                if let progress { store.tabs.present(progress) } else { store.tabs.select(2, at: 0) }
-                let size = NSSize(width: 520, height: NDGrid.titleBar)
-                for (style, solid) in [("glass", false), ("solid", true)] {
-                    let view = NDPageTabs(store: store).fixedSize().environment(\.glassTabSolidPill, solid)
-                        .frame(width: size.width, height: size.height).background(ND.bar)
-                    let rep = try NDRenderHarness.host(view, size: size, appearance: appearance)
-                    try NDRenderHarness.write(rep, name: "after-header-\(name)-\(style)-\(suffix)", in: url)
-                }
-                if suffix == "dark" {
-                    let t = NDPageTabs.tabs(store.r1)
-                    let pill = metrics.pillFrame(t, progress: store.tabs.progress)
-                    let slots = metrics.slotFrames(t).map { "(\(Int($0.minX)), \(Int($0.width)))" }.joined(separator: " ")
-                    table.append("| \(name) | \(store.tabs.progress) | \(pill.minX) | \(pill.width) | \(slots) |")
-                }
-            }
-            // Review r1: the press states (pill held and swelled; another tab's label dimmed until release).
-            let pressed = NDStore(fixture: BrainBarDesignFixture.inputs(.twoFaults), page: .overview)
-            let t = NDPageTabs.tabs(pressed.r1)
-            let presses: [(String, GlassTabPress)] = [
-                ("press-pill", GlassTabPress(onPill: true, slot: nil, pillCentre: metrics.pillFrame(t, progress: 0).midX)),
-                ("press-jobs", GlassTabPress(onPill: false, slot: 2, pillCentre: metrics.pillFrame(t, progress: 0).midX)),
-            ]
-            for (name, press) in presses {
-                let size = NSSize(width: 520, height: NDGrid.titleBar)
-                let view = NDPageTabs(store: pressed).fixedSize().environment(\.glassTabSolidPill, true)
-                    .environment(\.glassTabPreviewPress, press).transaction { $0.disablesAnimations = true }
-                    .frame(width: size.width, height: size.height).background(ND.bar)
-                try NDRenderHarness.write(try NDRenderHarness.host(view, size: size, appearance: appearance),
-                                          name: "after-header-\(name)-solid-\(suffix)", in: url)
-            }
-            // The harness's click slide (the default fixed-height capture): the pager's spring sampled at 0-200 ms.
-            _ = try NDRenderHarness.pageSwitch(from: .overview, to: .jobs, name: "after-switch-overview-to-jobs-\(suffix)",
-                                               appearance: appearance, in: url)
-            // The window at each page and mid-swipe, at the one fixed height (the tallest page's).
-            for page in NDPage.allCases {
-                let store = NDStore(fixture: BrainBarDesignFixture.inputs(.twoFaults), page: page)
-                _ = try NDRenderHarness.window(store, name: "after-window-fixed-\(page.rawValue)-\(suffix)", appearance: appearance, in: url)
-            }
-            let window = NDStore(fixture: BrainBarDesignFixture.inputs(.calm), page: .overview)
-            window.tabs.present(0.5)
-            let size = NSSize(width: NDGrid.windowWidth, height: NDPageHeight.fitted(window, page: .overview, screen: nil))
-            let root = NDWindowRoot(store: window, drawsTrafficLights: true).environment(\.glassTabSolidPill, true)
-                .frame(width: size.width, height: size.height)
-            try NDRenderHarness.write(try NDRenderHarness.host(root, size: size, appearance: appearance),
-                                      name: "after-window-mid-swipe-p0.5-\(suffix)", in: url)
-        }
-        try table.joined(separator: "\n").write(to: url.appendingPathComponent("state-table.md"), atomically: true, encoding: .utf8)
-    }
 
     // MARK: Helpers
 

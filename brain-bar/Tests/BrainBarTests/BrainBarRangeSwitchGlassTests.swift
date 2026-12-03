@@ -63,7 +63,7 @@ final class BrainBarRangeSwitchGlassTests: XCTestCase {
         // else the neutral selection colour (never the accent's).
         if #available(macOS 26.0, *) { XCTAssertEqual(control.borderShape, .capsule) }
         if control.responds(to: NSSelectorFromString("role")) {
-            XCTAssertEqual(control.value(forKey: "role") as? Int, NDRangeControl.tabsRole, "the tabs role")
+            XCTAssertEqual(control.value(forKey: "role") as? Int, GlassTabSegmentedControl.tabsRole, "the tabs role")
         } else {
             XCTAssertEqual(control.selectedSegmentBezelColor, .unemphasizedSelectedContentBackgroundColor)
         }
