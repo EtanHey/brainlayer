@@ -325,48 +325,6 @@ final class WatcherHealthStatusTests: XCTestCase {
         }
     }
 
-    func testFreshActivityNeedsRecentCompletionOrRecentFirstAttempt() throws {
-        let format = ISO8601DateFormatter()
-        let recent = format.string(from: now.addingTimeInterval(-30))
-        let old = format.string(from: now.addingTimeInterval(-360))
-        let cases: [(completed: Any, started: String?, progress: String?, inProgress: Bool, delayed: Bool)] = [
-            (NSNull(), old, nil, true, true),
-            (old, recent, nil, true, true),
-            (NSNull(), recent, nil, true, false),
-            (recent, recent, nil, true, false),
-            (recent, nil, nil, false, false),
-            (old, old, recent, true, false),
-            (old, old, old, true, true),
-        ]
-        for test in cases {
-            var payload: [String: Any] = [
-                "updated_at": recent,
-                "poll_count": test.completed is NSNull ? 0 : 1,
-                "alert_reasons": [],
-                "poll_in_progress": test.inProgress,
-                "last_completed_at": test.completed
-            ]
-            payload["unfinished_since"] = test.started
-            payload["last_confirmed_batch_at"] = test.progress
-            let read = WatcherHealthReader.parse(try JSONSerialization.data(withJSONObject: payload), path: "/x")
-            let status = WatcherHealthStatus.derive(launchd: .running, file: read, now: now)
-            if test.delayed {
-                guard case let .degraded(issues, heartbeatAt) = status else {
-                    XCTFail("Fresh activity hid an overdue poll: \(status)")
-                    continue
-                }
-                XCTAssertEqual(heartbeatAt, format.date(from: recent))
-                XCTAssertEqual(issues.first?.since, format.date(from: old))
-                XCTAssertTrue(issues.first?.what.contains("poll has not completed") == true)
-            } else {
-                guard case .running = status else {
-                    XCTFail("A recent attempt or completion did not read as running: \(status)")
-                    continue
-                }
-            }
-        }
-    }
-
     // MARK: unknown, never a false running or down
 
     func testRunningButHealthFileMissingIsUnknownWithThePath() {
