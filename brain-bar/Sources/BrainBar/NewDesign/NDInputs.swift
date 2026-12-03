@@ -108,7 +108,7 @@ enum NDRange: String, CaseIterable, Sendable, Identifiable {
     }
 }
 
-/// Writes per bucket, oldest first. Saves by agents above the line, conversations read below (V1).
+/// Writes per bucket, oldest first. Saves by agents in the upper chart, session lines ingested in the lower (V1, w435).
 struct NDWave: Equatable, Sendable {
     var saves: [Int]
     var reads: [Int]

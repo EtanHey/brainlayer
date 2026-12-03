@@ -688,14 +688,12 @@ extension BrainBarMenuPresenter {
             guard let count else { return "Reads by agents unavailable." }
             return "\(count) reads by agents."
         }
-        /// w315: what each half's full height stands for, for VoiceOver (the gutter numbers' words).
-        static func activityScaleAccessibility(up: String?, down: String?) -> String {
-            switch (up, down) {
-            case let (up?, down?): "Full height above the line is \(up) saved or read by agents, below it \(down) session lines."
-            case let (up?, nil): "Full height above the line is \(up) saved or read by agents."
-            case let (nil, down?): "Full height below the line is \(down) session lines."
-            case (nil, nil): ""
-            }
+        /// w435: what each chart's full height stands for, for VoiceOver (the gutter numbers' words), chart by chart.
+        static func activityScaleAccessibility(top: String?, bottom: String?, minutes: Int = 1) -> String {
+            let per = minutes == 1 ? "a minute" : "per \(minutes) minutes"
+            let upper = top.map { "Upper chart, saved and read by agents: full height is \($0) \(per)." }
+            let lower = bottom.map { "Lower chart, session lines ingested: full height is \($0) \(per)." }
+            return [upper, lower].compactMap { $0 }.joined(separator: " ")
         }
         static let saved = "saved"
         static let sessionLinesWord = "lines"
@@ -848,8 +846,8 @@ extension BrainBarMenuPresenter {
         static func driveAgo(_ age: String) -> String { "Drive \(age) ago" }
         static func macAgo(_ age: String) -> String { "Local copy \(age) ago" }  // R1.12 (§ C): the dropdown's Backups value
         static let lastKnown = "last known"
-        /// Each half's scale names the real bucket span, not a bare number that reads like an axis floor.
-        static func upTo(_ value: String, minutes: Int) -> String { minutes == 1 ? "up to \(value)/min" : "up to \(value)/\(minutes) min" }
+        /// w435: each chart's scale names the real bucket span under its count, not a bare number that reads like an axis floor.
+        static func perSpan(minutes: Int) -> String { minutes == 1 ? "/min" : "/\(minutes) min" }
         // Revision 1.2 (L23, L24, L26).
         static let checkSoon = "Check soon"
         static func lastDriveUpload(_ age: String) -> String { "Last Drive upload \(age) ago." }

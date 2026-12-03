@@ -2,11 +2,12 @@ import XCTest
 import SwiftUI
 @testable import BrainBar
 
-/// w315: how the Activity chart turns counts into heights. Saves and reads by agents share the upper half's scale;
-/// session lines keep the lower half's own; each half's full-height count is drawn beside it.
+/// w315: how the Activity chart turns counts into heights. Saves and reads by agents share the upper chart's scale;
+/// session lines keep the lower chart's own (w435: two charts, not two halves of one); each chart's full-height count is
+/// drawn beside it.
 @MainActor final class BrainBarActivityScaleTests: XCTestCase {
-    private let up = NDWaveform.halves(.hero).up
-    private let down = NDWaveform.halves(.hero).down
+    private let up = NDWaveform.extents(.hero).saves
+    private let down = NDWaveform.extents(.hero).lines
 
     /// The owner's case: one save, one read by an agent and three session lines in one bucket.
     private func ownerWave(lines: [Int] = [3, 30], calls: [Int] = [1, 8], saves: [Int] = [1, 0]) -> NDWave {
@@ -25,16 +26,16 @@ import SwiftUI
         }
         // On screen: the only 9 reads are in the leftmost bucket; saves never exceed 1.
         let before = sample([9, 1, 1, 0], saves: [1, 1, 0, 1], at: 0).linked(after: nil, minutes: 4)
-        XCTAssertEqual(NDWaveform.upPeak(before), 9)
+        XCTAssertEqual(NDWaveform.savesScale(before), 9)
         // One bucket later: the 9 is the outgoing bucket sliding out under the clip.
         let shifting = sample([1, 1, 0, 1], saves: [1, 0, 1, 1], at: 1).linked(after: before, minutes: 4)
         XCTAssertNotNil(shifting.outgoing, "a one-bucket shift")
-        XCTAssertEqual(NDWaveform.upPeak(shifting), 9, "the leaving peak still sets the scale")
+        XCTAssertEqual(NDWaveform.savesScale(shifting), 9, "the leaving peak still sets the scale")
         XCTAssertEqual(NDWaveform.savedHeight(shifting, saves: 1, size: .hero), up / 9, accuracy: 0.001)
-        let tick = try XCTUnwrap(NDActivitySection.scaleTicks(shifting).first { $0.half == .up })
+        let tick = try XCTUnwrap(NDActivitySection.scaleTicks(shifting).first { $0.chart == .top })
         XCTAssertEqual(tick.count, 9)
         XCTAssertTrue(tick.setByAgentReads, "still teal: the reads set it")
-        XCTAssertEqual(tick, NDActivitySection.scaleTicks(before).first { $0.half == .up }, "number, colour and line hold")
+        XCTAssertEqual(tick, NDActivitySection.scaleTicks(before).first { $0.chart == .top }, "number, colour and line hold")
         // The heights are the wave's, not the animation phase's: every strip position draws the same save height.
         let pitch = NDActivitySection.plotWidth / 4
         for offset in [pitch, pitch / 2, 1, 0] {
@@ -45,8 +46,8 @@ import SwiftUI
         }
         // Once the next sample has no outgoing 9, the scale follows what is on screen.
         let after = sample([1, 0, 1, 1], saves: [0, 1, 1, 1], at: 2).linked(after: shifting, minutes: 4)
-        XCTAssertEqual(NDWaveform.upPeak(after), 1)
-        XCTAssertFalse(try XCTUnwrap(NDActivitySection.scaleTicks(after).first { $0.half == .up }).setByAgentReads)
+        XCTAssertEqual(NDWaveform.savesScale(after), 1)
+        XCTAssertFalse(try XCTUnwrap(NDActivitySection.scaleTicks(after).first { $0.chart == .top }).setByAgentReads)
     }
 
     /// Final pass on 4f74d09a: reads by agents turn unavailable on the very sample that shifts their only peak out.
@@ -61,7 +62,7 @@ import SwiftUI
             .linked(after: before, minutes: 2)
         XCTAssertNotNil(shifting.outgoing, "a one-bucket shift")
         XCTAssertEqual(shifting.outgoingAgentReads, 9)
-        XCTAssertEqual(NDWaveform.upPeak(shifting), 9, "the leaving peak still sets the scale")
+        XCTAssertEqual(NDWaveform.savesScale(shifting), 9, "the leaving peak still sets the scale")
         XCTAssertEqual(NDWaveform.savedHeight(shifting, saves: 1, size: .hero),
                        NDWaveform.savedHeight(before, saves: 1, size: .hero), accuracy: 0.001)
         // With no reads at all on screen or leaving, there is no reads peak.
@@ -69,62 +70,67 @@ import SwiftUI
                           endsAt: t0.addingTimeInterval(2 * width))
             .linked(after: shifting, minutes: 2)
         XCTAssertNil(gone.agentReadsPeak)
-        XCTAssertEqual(NDWaveform.upPeak(gone), 1)
+        XCTAssertEqual(NDWaveform.savesScale(gone), 1)
     }
 
     func testOneSaveAndOneAgentReadDrawTheSameHeightWhateverEachSeriesPeaks() {
         let wave = ownerWave()
         let canvas = NDActivitySection.canvas
-        let axis = NDWaveform.baseline(canvas, nowTick: true).midY
+        let axis = NDWaveform.charts(canvas, nowTick: true, size: .hero).baselines[0].midY
         let save = NDWaveform.savedHeight(wave, saves: 1, size: .hero)
-        let read = axis - NDActivitySection.agentReadY(count: 1, peak: NDWaveform.upPeak(wave), canvas: canvas)
+        let read = axis - NDActivitySection.agentReadY(count: 1, peak: NDWaveform.savesScale(wave), canvas: canvas)
         XCTAssertEqual(save, read, accuracy: 0.001)
-        XCTAssertEqual(save, up / 8, accuracy: 0.001, "one of eight, the upper half's shared peak")
-        // Eight reads reach the full half; so would eight saves.
+        XCTAssertEqual(save, up / 8, accuracy: 0.001, "one of eight, the upper chart's shared peak")
+        // Eight reads reach the upper chart's full height; so would eight saves.
         XCTAssertEqual(axis - NDActivitySection.agentReadY(count: 8, peak: 8, canvas: canvas), up, accuracy: 0.001)
     }
 
     func testHeightsAreProportionalToCountsWithinEachHalfsScale() {
         let wave = ownerWave()
-        XCTAssertEqual(NDWaveform.upPeak(wave), 8)
-        XCTAssertEqual(NDWaveform.downPeak(wave), 30)
+        XCTAssertEqual(NDWaveform.savesScale(wave), 8)
+        XCTAssertEqual(NDWaveform.linesScale(wave), 30)
         XCTAssertEqual(NDWaveform.readHeight(wave, reads: 3, size: .hero), down * 3 / 30, accuracy: 0.001)
         XCTAssertEqual(NDWaveform.readHeight(wave, reads: 30, size: .hero), down, accuracy: 0.001)
-        // Within a half, the ratio of heights is the ratio of counts.
+        // Within a chart, the ratio of heights is the ratio of counts.
         let sharedPeak = NDWave(saves: [2, 6], reads: [10, 20], agentReads: [4, 0], readable: true)
         XCTAssertEqual(NDWaveform.savedHeight(sharedPeak, saves: 6, size: .hero)
                        / NDWaveform.savedHeight(sharedPeak, saves: 2, size: .hero), 3, accuracy: 0.001)
         XCTAssertEqual(NDWaveform.readHeight(sharedPeak, reads: 20, size: .hero)
                        / NDWaveform.readHeight(sharedPeak, reads: 10, size: .hero), 2, accuracy: 0.001)
-        // When the session-line peak is the owner's three, three lines fill their half.
+        // When the session-line peak is the owner's three, three lines fill their chart.
         let quiet = ownerWave(lines: [3, 0], calls: [1, 0])
         XCTAssertEqual(NDWaveform.readHeight(quiet, reads: 3, size: .hero), down, accuracy: 0.001)
     }
 
-    func testEachHalfCarriesItsScaleCueAtItsFullHeight() {
+    /// w435: was "each half"; each chart's tick is now at the top of its own chart (upper 0, lower 67), not at the far
+    /// ends of one mirrored plot (upper 0, lower 107.5).
+    func testEachChartCarriesItsScaleCueAtItsFullHeight() {
         let canvas = NDActivitySection.canvas
-        let cy = NDWaveform.plot(canvas, nowTick: true).cy
+        let charts = NDWaveform.charts(canvas, nowTick: true, size: .hero)
         let ticks = NDActivitySection.scaleTicks(ownerWave())
-        XCTAssertEqual(ticks, [.init(half: .up, count: 8, y: cy - 0.5 - up, setByAgentReads: true),
-                               .init(half: .down, count: 30, y: cy + 0.5 + down)])
+        XCTAssertEqual(ticks, [.init(chart: .top, count: 8, y: charts.savesFoot - up, setByAgentReads: true),
+                               .init(chart: .bottom, count: 30, y: charts.linesFoot - down)])
+        XCTAssertEqual(ticks.map(\.y), [0, 67], "the upper chart's top, then the lower chart's, 10 pt under the upper baseline")
         // R1 (N1): the upper number is the reads' colour only when reads by agents set the shared peak.
         XCTAssertFalse(NDActivitySection.scaleTicks(ownerWave(calls: [1, 0], saves: [8, 0]))[0].setByAgentReads, "saves set it")
         XCTAssertFalse(NDActivitySection.scaleTicks(ownerWave(calls: [4, 0], saves: [4, 0]))[0].setByAgentReads, "a tie is the saves'")
-        // The tallest bar in each half ends exactly at its tick.
-        XCTAssertEqual(cy - 0.5 - NDWaveform.savedHeight(ownerWave(calls: [1, 0], saves: [8, 0]), saves: 8, size: .hero), ticks[0].y)
-        XCTAssertEqual(cy + 0.5 + NDWaveform.readHeight(ownerWave(), reads: 30, size: .hero), ticks[1].y)
-        XCTAssertEqual(NDActivitySection.scaleAccessibility(ownerWave(), known: true),
-                       " Full height above the line is 8 saved or read by agents, below it 30 session lines.")
+        // The tallest bar in each chart ends exactly at its tick, growing up from that chart's own baseline.
+        XCTAssertEqual(charts.savesFoot - NDWaveform.savedHeight(ownerWave(calls: [1, 0], saves: [8, 0]), saves: 8, size: .hero), ticks[0].y)
+        XCTAssertEqual(charts.linesFoot - NDWaveform.readHeight(ownerWave(), reads: 30, size: .hero), ticks[1].y)
+        XCTAssertEqual(NDActivitySection.scaleAccessibility(ownerWave(), known: true, minutes: 2),
+                       " Upper chart, saved and read by agents: full height is 8 a minute."
+                       + " Lower chart, session lines ingested: full height is 30 a minute.")
+        XCTAssertEqual(NDActivitySection.scaleAccessibility(ownerWave(), known: true, minutes: 48),
+                       " Upper chart, saved and read by agents: full height is 8 per 24 minutes."
+                       + " Lower chart, session lines ingested: full height is 30 per 24 minutes.")
     }
 
-    func testNoCueForAnEmptyHalfAnUnknownChartOrUnconfirmedCounts() {
-        let canvas = NDActivitySection.canvas
-        let cy = NDWaveform.plot(canvas, nowTick: true).cy
+    func testNoCueForAnEmptyChartAnUnknownChartOrUnconfirmedCounts() {
         XCTAssertEqual(NDActivitySection.scaleTicks(NDWave(saves: [0, 0], reads: [0, 0], agentReads: [0, 0])), [])
         XCTAssertEqual(NDActivitySection.scaleTicks(NDWave(saves: [0, 0], reads: [4, 0], agentReads: nil)),
-                       [.init(half: .down, count: 4, y: cy + 0.5 + down)])
+                       [.init(chart: .bottom, count: 4, y: 67)])
         XCTAssertEqual(NDActivitySection.scaleTicks(NDWave(saves: [0, 2], reads: [0, 0])),
-                       [.init(half: .up, count: 2, y: cy - 0.5 - up)])
+                       [.init(chart: .top, count: 2, y: 0)])
         XCTAssertEqual(NDActivitySection.scaleTicks(NDWave(saves: [3], reads: [3], readable: false)), [])
         XCTAssertEqual(NDActivitySection.scaleTicks(ownerWave(), known: false), [])
         XCTAssertEqual(NDActivitySection.scaleTicks(nil), [])
@@ -149,7 +155,7 @@ import SwiftUI
         }
         // The agent-read line lifts a lone read off the axis by the same floor.
         let canvas = NDActivitySection.canvas
-        let axis = NDWaveform.baseline(canvas, nowTick: true).midY
+        let axis = NDWaveform.charts(canvas, nowTick: true, size: .hero).baselines[0].midY
         XCTAssertEqual(axis - NDActivitySection.agentReadY(count: 1, peak: 300, canvas: canvas), min)
     }
 
@@ -160,12 +166,33 @@ import SwiftUI
         XCTAssertEqual(NDWaveform.scaledHeight(0, peak: 0, extent: up, minVisible: 2), 0)
         XCTAssertEqual(NDWaveform.scaledHeight(5, peak: 0, extent: up, minVisible: 2), 0)
         let canvas = NDActivitySection.canvas
-        XCTAssertEqual(NDActivitySection.agentReadY(count: 0, peak: 8, canvas: canvas), NDWaveform.baseline(canvas, nowTick: true).midY)
+        XCTAssertEqual(NDActivitySection.agentReadY(count: 0, peak: 8, canvas: canvas), NDWaveform.charts(canvas, nowTick: true, size: .hero).baselines[0].midY)
     }
 
     func testTheDropdownSparklineDrawsNoReadLineSoItsSavesKeepTheirOwnScale() {
         let wave = ownerWave()
-        XCTAssertEqual(NDWaveform.upPeak(wave, size: .menu), 1)
-        XCTAssertEqual(NDWaveform.savedHeight(wave, saves: 1, size: .menu), NDWaveform.halves(.menu).up)
+        XCTAssertEqual(NDWaveform.savesScale(wave, size: .menu), 1)
+        XCTAssertEqual(NDWaveform.savedHeight(wave, saves: 1, size: .menu), NDWaveform.extents(.menu).saves)
+    }
+
+    /// w435: each chart's gutter group (count, span, name; caption lines about 13 pt tall, centred on their y) sits
+    /// inside its own chart, so the lower chart's count never stands next to the upper chart's name.
+    func testEachChartsGutterGroupStaysInItsOwnChart() {
+        let canvas = NDActivitySection.canvas
+        let c = NDWaveform.charts(canvas, nowTick: true, size: .hero)
+        let half: CGFloat = 6.5
+        let top = (NDWaveform.savesTop(canvas, nowTick: true) - half, NDActivitySection.nameY(.top) + half)
+        let bottom = (NDWaveform.linesTop(canvas, nowTick: true) - half, NDActivitySection.nameY(.bottom) + half)
+        XCTAssertEqual(NDWaveform.savesTop(canvas, nowTick: true), 0)
+        XCTAssertEqual(NDWaveform.linesTop(canvas, nowTick: true), 67)
+        XCTAssertLessThanOrEqual(top.1, c.savesFoot, "the upper group ends above the upper baseline")
+        XCTAssertLessThanOrEqual(bottom.1, c.linesFoot, "the lower group ends above the lower baseline")
+        XCTAssertGreaterThanOrEqual(bottom.0 - top.1, 20, "the two groups stand clearly apart")
+        // The dropdown keeps its mirrored sparkline (w435 leaves `.menu` alone): one shared line, lines hang below it.
+        let menu = NDWaveform.charts(CGSize(width: 172, height: 20), nowTick: false, size: .menu)
+        XCTAssertEqual(menu.baselines.count, 1)
+        XCTAssertFalse(menu.linesGrowUp)
+        XCTAssertEqual(menu.savesFoot, menu.baselines[0].minY)
+        XCTAssertEqual(menu.linesFoot, menu.baselines[0].maxY)
     }
 }

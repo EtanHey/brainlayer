@@ -958,7 +958,7 @@ final class BrainBarNewDesignBackupHistoryTests: XCTestCase {
                 let mid = NDWaveform.offset(target: target, phase: Double(target) - 0.5, pitch: pitch)
                 XCTAssertEqual(mid, pitch / 2, accuracy: 0.0001)
                 XCTAssertEqual(NDWaveform.offset(target: target, phase: Double(target), pitch: pitch), 0)
-                XCTAssertEqual(NDWaveform.baseline(canvas, nowTick: true), NDWaveform.baseline(canvas, nowTick: true))
+                XCTAssertEqual(NDWaveform.charts(canvas, nowTick: true, size: size), NDWaveform.charts(canvas, nowTick: true, size: size))
                 let atStart = NDWaveform.strip(after, width: canvas.width, size: size, offset: pitch)
                 let during = NDWaveform.strip(after, width: canvas.width, size: size, offset: mid)
                 let rest = NDWaveform.strip(after, width: canvas.width, size: size, offset: 0)
@@ -1614,8 +1614,9 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
         for bucket in [0, 30, 59] {
             XCTAssertEqual(try XCTUnwrap(plotFrame(hover: bucket)), rest, "bucket \(bucket)")
         }
-        XCTAssertEqual(Say.upTo("4", minutes: 1), "up to 4/min")
-        XCTAssertEqual(Say.upTo("83", minutes: 3), "up to 83/3 min")
+        // w435: the span now sits under each chart's own count in its gutter ("/min"), no longer "up to N/min" in the legend.
+        XCTAssertEqual(Say.perSpan(minutes: 1), "/min")
+        XCTAssertEqual(Say.perSpan(minutes: 3), "/3 min")
     }
 
     /// Council r2a finding 4: the Reconnect hand-off never shows both: the line starts when the button's fade has ended,
@@ -2096,7 +2097,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
             XCTAssertFalse(drawing.contains(moved), "the chart draws \(moved) at rest")
         }
         let window = try String(contentsOf: dir.appendingPathComponent("NDWindow.swift"), encoding: .utf8)
-        XCTAssertTrue(window.contains("Say.upTo("), "Activity carries each half's scale at rest")
+        XCTAssertTrue(window.contains("Say.perSpan("), "Activity carries each chart's scale at rest (w435: in its gutter)")
         for name in Fixture.Name.allCases {
             let texts = pipeline(name).status.values.map(\.text)
             XCTAssertFalse(texts.contains(Say.working), name.rawValue)  // R1.12 (F) brings "empty" back as Save queue's status

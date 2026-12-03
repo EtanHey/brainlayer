@@ -20,23 +20,15 @@ import XCTest
         XCTAssertEqual(BrainBarDesign.current(in: defaults), .new)
     }
 
-    func testActivityScaleLabelsUseTheirOwnPeaks() {
-        XCTAssertEqual(NDActivitySection.headerHeight, 22, "scale captions must not increase the Activity header")
-        let wave = NDWave(saves: [1, 7, 2], reads: [31, 4, 3])
-        let labels = NDActivitySection.scaleLabels(wave, minutes: 3)
-        XCTAssertEqual(labels.saves, "up to 7/min")
-        XCTAssertEqual(labels.reads, "up to 31/min")
-        XCTAssertNotEqual(labels.saves, labels.reads)
-        var sliding = wave
-        sliding.outgoing = .init(saves: 17, reads: 43)
-        XCTAssertEqual(NDActivitySection.scaleLabels(sliding, minutes: 3).saves, "up to 17/min")
-        XCTAssertEqual(NDActivitySection.scaleLabels(sliding, minutes: 3).reads, "up to 43/min")
-        let wide = NDWave(saves: Array(repeating: 7, count: 60), reads: Array(repeating: 31, count: 60))
-        XCTAssertEqual(NDActivitySection.scaleLabels(wide, minutes: 180).saves, "up to 7/3 min")
-        XCTAssertEqual(NDActivitySection.scaleLabels(wide, minutes: 1440).reads, "up to 31/24 min")
-        let zero = NDActivitySection.scaleLabels(NDWave(saves: [0], reads: [0]), minutes: 1)
-        XCTAssertNil(zero.saves)
-        XCTAssertNil(zero.reads)
+    /// w435: replaces "scale labels use their own peaks": the header keeps 22 pt, and each chart's gutter carries the
+    /// span its own count is per (the counts themselves are `scaleTicks`, tested in BrainBarActivityScaleTests).
+    func testActivityScaleUnitsNameTheBucketSpan() {
+        XCTAssertEqual(NDActivitySection.headerHeight, 22, "the legend must not increase the Activity header")
+        let wave = NDWave(saves: Array(repeating: 7, count: 60), reads: Array(repeating: 31, count: 60))
+        XCTAssertEqual(NDActivitySection.scaleUnit(wave, minutes: 60), "/min")
+        XCTAssertEqual(NDActivitySection.scaleUnit(wave, minutes: 180), "/3 min")
+        XCTAssertEqual(NDActivitySection.scaleUnit(wave, minutes: 1440), "/24 min")
+        XCTAssertEqual(NDActivitySection.scaleUnit(nil, minutes: 1), "/min")
     }
 
     private func find<T>(_ type: T.Type, in value: Any) -> T? {

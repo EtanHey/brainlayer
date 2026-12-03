@@ -39,21 +39,22 @@ final class BrainBarAgentReadActivityTests: XCTestCase {
     }
 
     @MainActor
-    func testReadLineZeroIsOnAxisAndPeakUsesTheSavedHalf() {
+    /// w435: the line's axis is the upper chart's own baseline (56.5), no longer the shared mirrored line (63).
+    func testReadLineZeroIsOnAxisAndPeakUsesTheSavedChart() {
         let canvas = NDActivitySection.canvas
-        let axis = NDWaveform.baseline(canvas, nowTick: true).midY
+        let axis = NDWaveform.charts(canvas, nowTick: true, size: .hero).baselines[0].midY
+        XCTAssertEqual(axis, 56.5)
         XCTAssertEqual(NDActivitySection.agentReadY(count: 0, peak: 12, canvas: canvas), axis)
         XCTAssertEqual(NDActivitySection.agentReadY(count: 12, peak: 12, canvas: canvas),
-                       axis - NDWaveform.halves(.hero).up)
+                       axis - NDWaveform.extents(.hero).saves)
     }
 
     @MainActor
+    /// w435: the legend no longer carries "up to N/min" per series; each chart's gutter names its span under its count.
     func testAllSeriesCaptionsUseTheSelectedBucketSpan() {
-        for range in NDRange.allCases {
+        for (range, unit) in [(NDRange.hour, "/min"), (.threeHours, "/3 min"), (.day, "/24 min")] {
             let wave = BrainBarDesignFixture.inputs(.calm).heroWaves[range]!
-            let span = range.minutes / wave.count
-            XCTAssertEqual(NDActivitySection.agentReadScale(wave, minutes: range.minutes),
-                           BrainBarMenuPresenter.SurfaceSay.upTo(String(wave.agentReads!.max()!), minutes: span))
+            XCTAssertEqual(NDActivitySection.scaleUnit(wave, minutes: range.minutes), unit)
         }
     }
 
@@ -279,13 +280,19 @@ final class BrainBarAgentReadActivityTests: XCTestCase {
                         XCTAssertTrue(text.contains("session lines ingested"), context)
                         XCTAssertTrue(text.contains("reads by agents"), context)
                         XCTAssertTrue(text.contains("saved by agents"), context)
-                        let peaks = wave.readable ? [wave.savesPeak, wave.readsPeak, wave.agentReads?.max() ?? 0].filter { $0 > 0 }.count : 0
-                        XCTAssertEqual(text.components(separatedBy: "up to").count - 1, peaks, context)
+                        // w435: the legend no longer says "up to N/min"; each chart's gutter carries its own span caption
+                        // under its count, one per chart with anything in it (saves and reads by agents share the upper).
+                        XCTAssertEqual(text.components(separatedBy: "up to").count - 1, 0, context)
+                        let ticks = NDActivitySection.scaleTicks(wave)
                         let span = max(1, range.minutes / wave.count)
                         let suffix = span == 1 ? "/min" : "/\(span)min"
                         XCTAssertFalse(text.contains(" per "), context)
                         let compactText = text.filter { !$0.isWhitespace }
-                        XCTAssertEqual(compactText.components(separatedBy: suffix).count - 1, peaks, context)
+                        // Vision reads the gutter's stacked small text unreliably (the "/" as "J", "1", "¡" or "Î", and at
+                        // times drops a count: "/min saved /min lines"), so OCR only checks that no chart gains an extra
+                        // caption. Each chart's count and y are pinned by `scaleTicks` (BrainBarActivityScaleTests), its
+                        // caption words by `scaleUnit` (BrainBarFirstLookPagesTests), its look by the w435 state sheet.
+                        XCTAssertLessThanOrEqual(compactText.components(separatedBy: suffix).count - 1, ticks.count, context)
                         if state == .sixDigit {
                             for total in [wave.savesTotal, wave.readsTotal, wave.agentReads!.reduce(0, +)] {
                                 XCTAssertTrue(text.contains(NDFormat.integer(total)), context)

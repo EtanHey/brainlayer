@@ -6,7 +6,7 @@ import SwiftUI
 /// `brain-bar/docs/ui-renders/2026-11-28-activity-scale/` came from round 0 of this file, which used only API on main.
 /// Since round 2 the per-case verification block (from the `R2 (Cursor C3)` comment down to the end of its
 /// `if let calls` check, including `let wave` and `let expected`) calls branch-only API (`scaleTicks`, `minVisible`,
-/// `upPeak`, `agentReadY`), so this file no longer compiles on main; re-rendering a "before" needs that whole block removed.
+/// `upPeak`, `agentReadY`; w435 renamed them `extents`, `savesScale` and `charts`), so this file no longer compiles on main; re-rendering a "before" needs that whole block removed.
 final class BrainBarActivityScaleRenderTests: XCTestCase {
     enum Case: String, CaseIterable {
         /// The owner's moment: one save, one read by an agent and three session lines in one bucket (index 40), with
@@ -55,7 +55,7 @@ final class BrainBarActivityScaleRenderTests: XCTestCase {
         let wave = try XCTUnwrap(Self.inputs(.sharedUp).heroWaves[.hour])
         XCTAssertEqual(wave.savesPeak, 1)
         XCTAssertEqual(wave.agentReads?.max(), 8)
-        XCTAssertEqual(NDWaveform.savedHeight(wave, saves: 1, size: .hero), NDWaveform.halves(.hero).up / 8, accuracy: 0.001)
+        XCTAssertEqual(NDWaveform.savedHeight(wave, saves: 1, size: .hero), NDWaveform.extents(.hero).saves / 8, accuracy: 0.001)
     }
 
     /// Before and after renders, dark and light, at rest and with the case's column hovered.
@@ -65,24 +65,25 @@ final class BrainBarActivityScaleRenderTests: XCTestCase {
         NSApplication.shared.setActivationPolicy(.prohibited)
         let output = ProcessInfo.processInfo.environment["BRAINBAR_ACTIVITY_SCALE_PROOF_DIR"]
         let canvas = NDActivitySection.canvas
-        let cy = NDWaveform.plot(canvas, nowTick: true).cy
-        let axis = NDWaveform.baseline(canvas, nowTick: true).midY
-        let (up, down) = NDWaveform.halves(.hero)
+        // w435: each chart on its own baseline (upper foot 56, lower foot 111), no longer one mirrored line at 63.
+        let charts = NDWaveform.charts(canvas, nowTick: true, size: .hero)
+        let axis = charts.baselines[0].midY
+        let (up, down) = NDWaveform.extents(.hero)
         for c in Case.allCases {
             let store = NDStore(fixture: Self.inputs(c), page: .overview)
             store.range = c.range
             // R2 (Cursor C3): the wave actually hosted below carries the expected cues and heights.
             let wave = try XCTUnwrap(store.inputs.heroWaves[c.range], c.rawValue)
             XCTAssertEqual(NDActivitySection.scaleTicks(wave),
-                           [.init(half: .up, count: c.expectedUp.count, y: cy - 0.5 - up, setByAgentReads: c.expectedUp.byReads),
-                            .init(half: .down, count: c.expectedDown, y: cy + 0.5 + down)], c.rawValue)
+                           [.init(chart: .top, count: c.expectedUp.count, y: charts.savesFoot - up, setByAgentReads: c.expectedUp.byReads),
+                            .init(chart: .bottom, count: c.expectedDown, y: charts.linesFoot - down)], c.rawValue)
             let saves = wave.saves[c.hover]
             let expected = saves == 0 ? 0 : max(NDWaveform.minVisible(.hero), CGFloat(saves) / CGFloat(c.expectedUp.count) * up)
             XCTAssertEqual(NDWaveform.savedHeight(wave, saves: saves, size: .hero), expected, accuracy: 0.001, c.rawValue)
             XCTAssertEqual(NDWaveform.columnTop(wave, index: c.hover, canvas: canvas, nowTick: true, size: .hero),
-                           cy - 0.5 - expected, accuracy: 0.001, "\(c.rawValue): the readout sits on the drawn bar")
+                           charts.savesFoot - expected, accuracy: 0.001, "\(c.rawValue): the readout sits on the drawn bar")
             if let calls = wave.agentReads, calls[c.hover] == saves {
-                XCTAssertEqual(axis - NDActivitySection.agentReadY(count: calls[c.hover], peak: NDWaveform.upPeak(wave), canvas: canvas),
+                XCTAssertEqual(axis - NDActivitySection.agentReadY(count: calls[c.hover], peak: NDWaveform.savesScale(wave), canvas: canvas),
                                expected, accuracy: 0.001, "\(c.rawValue): equal counts above the line, equal heights")
             }
             for (name, appearance) in NDRenderHarness.appearances {
