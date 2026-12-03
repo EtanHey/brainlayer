@@ -97,12 +97,11 @@ import SwiftUI
         return written
     }
 
-    static func window(_ store: NDStore, name: String, appearance: NSAppearance.Name, size: NSSize? = nil,
-                       in directory: URL) throws -> String {
+    static func window(_ store: NDStore, name: String, appearance: NSAppearance.Name, in directory: URL,
+                       size: NSSize? = nil) throws -> String {
         // The window's fitted height (`NDWindowSizing`: the tallest page's, or L17's per-page height).
         let size = size ?? NSSize(width: NDGrid.windowWidth, height: NDPageHeight.fitted(store, page: store.page, screen: nil))
-        // `cacheDisplay` cannot capture Liquid Glass, so the tab pill is drawn as its solid stand-in.
-        let view = NDWindowRoot(store: store, drawsTrafficLights: true).environment(\.glassTabSolidPill, true)
+        let view = NDWindowRoot(store: store, drawsTrafficLights: true)
             .frame(width: size.width, height: size.height)
         try write(host(view, size: size, appearance: appearance), name: name, in: directory)
         return name
@@ -193,9 +192,9 @@ import SwiftUI
         let height = NDPageHeight.fitted(NDStore(fixture: BrainBarDesignFixture.inputs(.calm), page: from), page: from, screen: nil)
         let size = NSSize(width: CGFloat(samples.count) * (NDGrid.windowWidth + gap) + gap, height: height + 2 * gap)
         let frames: [AnyView] = samples.map { progress in
-            let frameStore = NDStore(fixture: BrainBarDesignFixture.inputs(.calm), page: from)
+            let frameStore = NDStore(fixture: BrainBarDesignFixture.inputs(.calm), page: to)
             frameStore.tabs.present(progress)
-            return AnyView(NDWindowRoot(store: frameStore, drawsTrafficLights: true).environment(\.glassTabSolidPill, true)
+            return AnyView(NDWindowRoot(store: frameStore, drawsTrafficLights: true)
                 .frame(width: NDGrid.windowWidth, height: height)
                 .background(ND.bg)
                 .clipped()
