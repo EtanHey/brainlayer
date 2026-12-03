@@ -84,7 +84,7 @@ final class BrainBarActivityScaleRenderTests: XCTestCase {
                            charts.savesFoot - expected, accuracy: 0.001, "\(c.rawValue): the readout sits on the drawn bar")
             if let calls = wave.agentReads, calls[c.hover] == saves {
                 XCTAssertEqual(axis - NDActivitySection.agentReadY(count: calls[c.hover], peak: NDWaveform.savesScale(wave), canvas: canvas),
-                               expected, accuracy: 0.001, "\(c.rawValue): equal counts above the line, equal heights")
+                               expected, accuracy: 0.001, "\(c.rawValue): equal save and agent-read counts have equal heights in the upper chart")
             }
             for (name, appearance) in NDRenderHarness.appearances {
                 for (mode, hover) in [("rest", nil), ("hover", c.hover)] as [(String, Int?)] {

@@ -776,8 +776,8 @@ struct NDActivitySection: View {
         guard !ticks.isEmpty, let wave else { return "" }
         let top = ticks.first { $0.chart == .top }
         return " " + Say.activityScaleAccessibility(top: top.map { NDFormat.integer($0.count) },
-                                                     topSetByAgentReads: top?.setByAgentReads ?? false,
                                                      bottom: ticks.first { $0.chart == .bottom }.map { NDFormat.integer($0.count) },
+                                                     topSetByAgentReads: top?.setByAgentReads ?? false,
                                                      minutes: max(1, minutes / max(wave.count, 1)))
     }
 

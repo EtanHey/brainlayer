@@ -691,7 +691,7 @@ extension BrainBarMenuPresenter {
         /// w435: what each chart's full height stands for, for VoiceOver (the gutter numbers' words), chart by chart.
         /// Round 2: the upper chart's name is "saved and read by agents" in every range (the gutter's "saved · read"), and
         /// its count says which series set it, as the number's colour does.
-        static func activityScaleAccessibility(top: String?, topSetByAgentReads: Bool = false, bottom: String?,
+        static func activityScaleAccessibility(top: String?, bottom: String?, topSetByAgentReads: Bool = false,
                                                minutes: Int = 1) -> String {
             let per = minutes == 1 ? "a minute" : "per \(minutes) minutes"
             let upper = top.map { count in

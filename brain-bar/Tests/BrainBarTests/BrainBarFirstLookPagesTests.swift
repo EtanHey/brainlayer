@@ -20,8 +20,7 @@ import XCTest
         XCTAssertEqual(BrainBarDesign.current(in: defaults), .new)
     }
 
-    /// w435: replaces "scale labels use their own peaks": the header keeps 22 pt, and each chart's gutter carries the
-    /// span its own count is per (the counts themselves are `scaleTicks`, tested in BrainBarActivityScaleTests).
+    /// Each chart's gutter shows the span of its bucket.
     func testActivityScaleUnitsNameTheBucketSpan() {
         XCTAssertEqual(NDActivitySection.headerHeight, 22, "the legend must not increase the Activity header")
         let wave = NDWave(saves: Array(repeating: 7, count: 60), reads: Array(repeating: 31, count: 60))
@@ -29,6 +28,17 @@ import XCTest
         XCTAssertEqual(NDActivitySection.scaleUnit(wave, minutes: 180), "/3 min")
         XCTAssertEqual(NDActivitySection.scaleUnit(wave, minutes: 1440), "/24 min")
         XCTAssertEqual(NDActivitySection.scaleUnit(nil, minutes: 1), "/min")
+    }
+
+    func testActivityScaleTicksKeepOutgoingSaveAndSessionLinePeaks() {
+        let end = Date(timeIntervalSinceReferenceDate: 600)
+        let before = NDWave(saves: [17, 7], reads: [43, 31], endsAt: end)
+        let next = NDWave(saves: [7, 3], reads: [31, 4], endsAt: end.addingTimeInterval(60))
+        let shifting = next.linked(after: before, minutes: 2)
+
+        let ticks = NDActivitySection.scaleTicks(shifting)
+        XCTAssertEqual(ticks.first { $0.chart == .top }?.count, 17)
+        XCTAssertEqual(ticks.first { $0.chart == .bottom }?.count, 43)
     }
 
     private func find<T>(_ type: T.Type, in value: Any) -> T? {

@@ -195,14 +195,16 @@ import SwiftUI
         let width = NSAttributedString(string: "saved · read", attributes: [.font: font]).size().width
         XCTAssertLessThanOrEqual(width, NDActivitySection.gutter, "saved · read fits the gutter")
         // VoiceOver: the same name in both cases; the count names the series that set it, like the number's colour.
-        XCTAssertEqual(NDActivitySection.scaleAccessibility(savesSet, known: true, minutes: 2),
-                       " Upper chart, saved and read by agents: full height is 3 saves a minute."
-                       + " Lower chart, session lines ingested: full height is 30 a minute.")
-        XCTAssertEqual(NDActivitySection.scaleAccessibility(readsSet, known: true, minutes: 2),
-                       " Upper chart, saved and read by agents: full height is 288 reads by agents a minute."
-                       + " Lower chart, session lines ingested: full height is 30 a minute.")
+        let savesSpeech = " Upper chart, saved and read by agents: full height is 3 saves a minute."
+            + " Lower chart, session lines ingested: full height is 30 a minute."
+        let readsSpeech = " Upper chart, saved and read by agents: full height is 288 reads by agents a minute."
+            + " Lower chart, session lines ingested: full height is 30 a minute."
+        XCTAssertEqual(Array(NDActivitySection.scaleAccessibility(savesSet, known: true, minutes: 2).utf8),
+                       Array(savesSpeech.utf8))
+        XCTAssertEqual(Array(NDActivitySection.scaleAccessibility(readsSet, known: true, minutes: 2).utf8),
+                       Array(readsSpeech.utf8))
         XCTAssertEqual(BrainBarMenuPresenter.SurfaceSay.activityScaleAccessibility(top: "1", bottom: nil), "Upper chart, saved and read by agents: full height is 1 save a minute.")
-        XCTAssertEqual(BrainBarMenuPresenter.SurfaceSay.activityScaleAccessibility(top: "1", topSetByAgentReads: true, bottom: nil),
+        XCTAssertEqual(BrainBarMenuPresenter.SurfaceSay.activityScaleAccessibility(top: "1", bottom: nil, topSetByAgentReads: true),
                        "Upper chart, saved and read by agents: full height is 1 read by agents a minute.")
     }
 

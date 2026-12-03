@@ -958,7 +958,7 @@ final class BrainBarNewDesignBackupHistoryTests: XCTestCase {
                 let mid = NDWaveform.offset(target: target, phase: Double(target) - 0.5, pitch: pitch)
                 XCTAssertEqual(mid, pitch / 2, accuracy: 0.0001)
                 XCTAssertEqual(NDWaveform.offset(target: target, phase: Double(target), pitch: pitch), 0)
-                XCTAssertEqual(NDWaveform.charts(canvas, nowTick: true, size: size), NDWaveform.charts(canvas, nowTick: true, size: size))
+                let charts = NDWaveform.charts(canvas, nowTick: true, size: size)
                 let atStart = NDWaveform.strip(after, width: canvas.width, size: size, offset: pitch)
                 let during = NDWaveform.strip(after, width: canvas.width, size: size, offset: mid)
                 let rest = NDWaveform.strip(after, width: canvas.width, size: size, offset: 0)
@@ -966,6 +966,18 @@ final class BrainBarNewDesignBackupHistoryTests: XCTestCase {
                 XCTAssertEqual(atStart.count, count + 1)
                 XCTAssertEqual(during.count, count + 1)
                 XCTAssertEqual(rest.count, count)
+                // Both sets of bars stay on their baselines while the strip moves horizontally.
+                for (moving, settled) in zip(during.dropFirst(), rest) {
+                    let movingBars = NDWaveform.barRects(after, bucket: moving.bucket, x: moving.x,
+                                                        width: bw, charts: charts, size: size)
+                    let settledBars = NDWaveform.barRects(after, bucket: settled.bucket, x: settled.x,
+                                                         width: bw, charts: charts, size: size)
+                    XCTAssertEqual(moving.x - settled.x, mid, accuracy: 0.0001)
+                    XCTAssertEqual(movingBars.saves?.maxY, settledBars.saves?.maxY, "the saves baseline holds")
+                    XCTAssertEqual(size == .hero ? movingBars.lines?.maxY : movingBars.lines?.minY,
+                                   size == .hero ? settledBars.lines?.maxY : settledBars.lines?.minY,
+                                   "the session-lines baseline holds")
+                }
                 // At t = 0 the strip's first n entries are exactly the bars on screen before the change.
                 for i in 0..<count {
                     XCTAssertEqual(atStart[i].x, shown[i].x, accuracy: 0.0001, "bar \(i) does not move at t = 0")
