@@ -203,7 +203,10 @@ struct NDPageSwipeMonitor: NSViewRepresentable {
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            guard let window else { return detach() }
+            guard let window else {
+                detach()
+                return
+            }
             attach(to: window, isVisible: { [weak window] in window?.isVisible ?? false }, hitView: { [weak window] location in
                 // `hitTest` takes a point in the content view's superview's coordinates.
                 window?.contentView.flatMap { $0.hitTest($0.superview?.convert(location, from: nil) ?? location) }
@@ -212,7 +215,10 @@ struct NDPageSwipeMonitor: NSViewRepresentable {
 
         /// Follow `target`'s (the window's) open and close. Tests pass a stand-in object and post its notifications.
         func attach(to target: AnyObject, isVisible: @escaping () -> Bool, hitView: @escaping (NSPoint) -> NSView? = { _ in nil }) {
-            if observed === target { return listenIfVisible() }
+            if observed === target {
+                listenIfVisible()
+                return
+            }
             detach()
             observed = target
             isWindowVisible = isVisible

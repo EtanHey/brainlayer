@@ -3,6 +3,65 @@ import XCTest
 
 @MainActor
 final class BrainBarTabsSlowSwipeTests: XCTestCase {
+    func testATouchDuringMomentumGrabsThePresentedOffset() {
+        let width = NDGrid.windowWidth
+        let store = NDStore(fixture: BrainBarDesignFixture.inputs(.calm), page: .backups)
+        let pager = store.tabs
+        pager.isLive = { true }
+        var swipe = NDPageSwipe()
+        var time = 1.0
+        let frame = 1.0 / 120
+        func offset() -> CGFloat { -CGFloat(pager.progress) * width }
+        @discardableResult
+        func route(_ event: NDPageSwipe.Event) -> NDPageSwipe.Decision {
+            let before = offset()
+            let decision = swipe.route(event)
+            if let drive = decision.drive { store.drivePages(drive, at: time, width: width) }
+            XCTAssertLessThanOrEqual(abs(offset() - before), abs(event.dx) + 1e-8)
+            return decision
+        }
+
+        route(.init(phase: .began))
+        for _ in 0..<120 {
+            time += frame
+            route(.init(phase: .changed, dx: -3))
+        }
+        time += frame
+        route(.init(phase: .ended))
+        let releasedOffset = offset()
+        XCTAssertEqual(pager.phase, .settling)
+        XCTAssertEqual(pager.selection, 2)
+
+        // Let the display advance independently of the scroll events for 75 ms before the second touch.
+        for index in 0..<9 {
+            time += frame
+            pager.tick(at: time)
+            let phase: NDPageSwipe.Event = index == 0 ? .init(momentumPhase: .began, dx: -4)
+                : index == 8 ? .init(momentumPhase: .ended) : .init(momentumPhase: .changed, dx: -2)
+            XCTAssertEqual(route(phase), .init(swallow: true))
+        }
+        let presentedOffset = offset()
+        XCTAssertGreaterThan(releasedOffset - presentedOffset, 200, "the spring has travelled far enough to expose a stale origin")
+        XCTAssertGreaterThan(presentedOffset, -2 * width)
+        XCTAssertEqual(pager.phase, .settling)
+
+        route(.init(phase: .began))
+        time += frame / 2
+        route(.init(phase: .changed, dx: -1))
+        time += frame / 2
+        route(.init(phase: .changed, dx: -2))
+        XCTAssertEqual(offset(), presentedOffset, accuracy: 1e-8)
+        time += frame / 2
+        route(.init(phase: .changed, dx: -3))
+        XCTAssertEqual(pager.phase, .tracking)
+        XCTAssertEqual(offset(), presentedOffset - 3, accuracy: 1e-8)
+        time += frame
+        pager.tick(at: time)
+        XCTAssertEqual(offset(), presentedOffset - 3, accuracy: 1e-8, "the interrupted spring no longer moves the pages")
+        route(.init(phase: .changed, dx: -4))
+        XCTAssertEqual(offset(), presentedOffset - 7, accuracy: 1e-8)
+    }
+
     func testSlowScrollPhasesKeepThePagesWithinTheFingersAndTheReleaseDestination() throws {
         // A recorded-shape replay, with 1–4 pt scroll deltas for about 1.5 s. Input events and display frames
         // have separate clocks. The last few events put the release near the destination or reverse near halfway.

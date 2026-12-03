@@ -339,8 +339,8 @@ final class BrainBarTabSwipeTests: XCTestCase {
         // Left: swallowed once sideways, one step on release, momentum kept from the page until it ends.
         let kept = try gestureEvents(dx: -120).map { probe.route($0, in: window, at: at) }
         XCTAssertEqual(kept.filter { $0 }.count, 10, "every changed step is kept from the page (the first 12 pt step already passes the 6 pt slop)")
-        XCTAssertFalse(kept.first!, "began reaches the page")
-        XCTAssertFalse(kept.last!, "ended reaches the page")
+        XCTAssertFalse(try XCTUnwrap(kept.first), "began reaches the page")
+        XCTAssertFalse(try XCTUnwrap(kept.last), "ended reaches the page")
         XCTAssertEqual(directions(drives), [1])
         XCTAssertEqual(drives.first, .grab(-12), "the first sideways step takes hold")
         XCTAssertEqual(drives.dropFirst().dropLast(), Array(repeating: .move(-12), count: 9), "then moves step by step")

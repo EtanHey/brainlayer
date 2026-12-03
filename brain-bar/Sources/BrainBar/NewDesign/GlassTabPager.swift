@@ -160,7 +160,8 @@ struct GlassTabSpring: Equatable {
         setPhase(.tracking)
     }
 
-    /// A trackpad swipe moves by `delta` tabs, stopping at the neighbouring pages.
+    /// A trackpad swipe moves by `delta` tabs, stopping at the neighbours of the gesture's origin.
+    /// A settle interrupted outside that range comes back into range with the fingers.
     func drag(by delta: Double, at time: Double) {
         if phase != .tracking { grab(at: time) }
         let lower = Double(max(0, origin - 1))
