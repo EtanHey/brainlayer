@@ -622,6 +622,11 @@ final class GlassTabSegmentedControl: NSSegmentedControl {
 
     override var intrinsicContentSize: NSSize { measured ?? super.intrinsicContentSize }
 
+    #if DEBUG
+    /// AppKit's own measurement of this control after layout, independent of the measuring twin.
+    var laidOutIntrinsicWidthForTesting: CGFloat { super.intrinsicContentSize.width }
+    #endif
+
     /// Measures the current labels, size and look on `sizer`, then tells SwiftUI the size changed. Until a segmented
     /// control lays itself out its intrinsic size is the one from its old labels and size (measured, w436: 63.5 pt for
     /// "1 h / 3 h / 24 h" set on three empty segments, 115.5 pt after a layout).
