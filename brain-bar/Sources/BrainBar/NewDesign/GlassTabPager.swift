@@ -6,13 +6,11 @@ import SwiftUI
 // A tab bar whose pages follow the fingers (tab-swipe spec, agreed by BrainBar and VoiceBar, 27 Nov 2026).
 // Self-contained on purpose: no app types, so this one file can be handed to VoiceBar as it is.
 //
-// One control draws every tab strip: `GlassTabControl`, the system's own segmented control (Etan, 3 Dec 2026, on the
-// 1 h / 3 h / 24 h switch: "just use this everywhere"). AppKit draws its capsule, its one selection, the press and its
-// glass lens, focus and the arrow keys. BrainBar's page tabs (`GlassTabSegments`, over this pager) and its range switch
-// are the same control, differing only in labels, size and what a pick does.
+// The page tabs and range switch share the system's segmented control. The pager moves the page tabs' lens
+// while a swipe or settle is in flight. AppKit draws the rest of the control and the resting selection.
 //
-// 1. Live tracking: the pages follow the fingers up to the neighbouring tab. The control highlights the nearest
-//    reachable tab (`shownSelection`), with a wider threshold when the fingers reverse direction.
+// 1. Live tracking: the pages and lens follow the fingers. The nearest reachable page takes hits and accessibility,
+//    with a wider threshold when the fingers reverse direction.
 // 2. Release: one spring settles the pages on the tab picked by position + projected velocity.
 // 3. Click: the same spring, from the presented position.
 // 4. No layout shift: the segments size to their labels (`.fit`); a selection never re-lays out a label.
@@ -68,11 +66,16 @@ struct GlassTabSpring: Equatable {
     /// Reports only crossings between rest and motion, including a grab before any progress changes.
     private let motion = CurrentValueSubject<Bool, Never>(false)
     var motionChanges: AnyPublisher<Bool, Never> { motion.eraseToAnyPublisher() }
+    /// Sent after the pager has finished updating a frame, including phase changes with no change in progress.
+    private let presentation = PassthroughSubject<Void, Never>()
+    var presentationChanges: AnyPublisher<Void, Never> { presentation.eraseToAnyPublisher() }
     /// Tabs per second.
     private(set) var velocity: Double = 0
 
     /// Reduce Motion: no velocity is carried into a settle (so the pill never overshoots), and no rubber band.
-    var reduceMotion = false
+    var reduceMotion = false {
+        didSet { if reduceMotion != oldValue { presentation.send() } }
+    }
     /// Whether frames are being drawn now (a visible window). When not, a change of selection lands at once.
     var isLive: () -> Bool = { false }
     /// A selection the user made here (click, release, keyboard, dragged pill), delivered when the pill and pages come
@@ -140,7 +143,7 @@ struct GlassTabSpring: Equatable {
     /// on the way back); otherwise the selection, which a release, click or key already picked, so it lands there at
     /// once while the pages still settle. Published, and recomputed on every change of position or phase: a release
     /// whose settle changes neither the selection nor the position (it only starts the spring) still reaches it at
-    /// once (w381). The native strip also uses this index for its highlight.
+    /// once (w381).
     @Published private(set) var shownSelection: Int
 
     // MARK: Tracking (two fingers)
@@ -277,6 +280,7 @@ struct GlassTabSpring: Equatable {
         } else {
             progress = target + next.offset
             velocity = next.velocity
+            presentation.send()
             commitOnArrival()
         }
     }
@@ -320,6 +324,7 @@ struct GlassTabSpring: Equatable {
         let shown = rubber(raw)
         if shown != progress { progress = shown }
         updateShownSelection()
+        presentation.send()
         // Two inputs at one instant (a take-hold and its first step) are one sample: the later position.
         if let last = samples.last, last.time == time { samples.removeLast() }
         samples.append((time, raw))
@@ -348,6 +353,7 @@ struct GlassTabSpring: Equatable {
         phase = next
         if moves || rests { motion.send(moves) }
         updateShownSelection()
+        presentation.send()
         if needsFrames != before { onNeedsFrames?(needsFrames) }
         if moves { onMove?() }
         if next == .resting, selection != committed {
@@ -425,12 +431,7 @@ enum GlassTabCapsule: Equatable {
     case hosted
 }
 
-/// The tabs: one system segmented control, whose selection, press, lens, hover, focus ring and arrow keys are all
-/// AppKit's (Etan, 3 Dec 2026, pointing at the 1 h / 3 h / 24 h switch: use this one everywhere). It is the same control
-/// for the page tabs and the range switch; they differ only in labels, size and what a pick does.
-///
-/// `selected` is the one tab the control shows. The control never shows a selection between two tabs, never shows two,
-/// and never shows none: there is no indicator of ours to disagree with the system's own.
+/// Shared native segmented control. Only page tabs supply a pager and draw a traveling lens.
 struct GlassTabControl: View {
     let labels: [String]
     /// An SF Symbol per tab, drawn above its title (VoiceBar's Settings row); nil: the title only.
@@ -440,6 +441,7 @@ struct GlassTabControl: View {
     var capsule: GlassTabCapsule = .automatic
     /// nil: the environment's (a toolbar asks for large).
     var size: ControlSize?
+    var pager: GlassTabPager?
     let pick: (Int) -> Void
 
     var body: some View {
@@ -447,11 +449,11 @@ struct GlassTabControl: View {
         // goes through the environment.
         if let size {
             Control(labels: labels, symbols: symbols, selected: selected, accessibilityLabel: accessibilityLabel,
-                    capsule: capsule, pick: pick)
+                    capsule: capsule, pager: pager, pick: pick)
                 .controlSize(size)
         } else {
             Control(labels: labels, symbols: symbols, selected: selected, accessibilityLabel: accessibilityLabel,
-                    capsule: capsule, pick: pick)
+                    capsule: capsule, pager: pager, pick: pick)
         }
     }
 
@@ -461,6 +463,7 @@ struct GlassTabControl: View {
         let selected: Int
         let accessibilityLabel: String
         let capsule: GlassTabCapsule
+        let pager: GlassTabPager?
         let pick: (Int) -> Void
 
         func makeNSView(context: Context) -> GlassTabSegmentedControl {
@@ -479,6 +482,7 @@ struct GlassTabControl: View {
         }
 
         private func update(_ control: GlassTabSegmentedControl, context: Context) {
+            control.attach(pager)
             control.configure(labels: labels, selected: selected, accessibilityLabel: accessibilityLabel,
                               controlSize: Self.controlSize(context.environment.controlSize), capsule: capsule,
                               symbols: symbols)
@@ -499,13 +503,8 @@ struct GlassTabControl: View {
     }
 }
 
-/// The pager's tabs show `shownSelection` through `GlassTabControl`:
-/// - while the fingers hold the pages, the highlight follows the nearest reachable tab. It moves at halfway on
-///   the way out and 0.1 tab further back on reversal, so it can change again beyond the return threshold;
-/// - at the release, the tab the release picked (position plus projected velocity, the settle's own target), so a flick
-///   that lifts before halfway moves it once, at the lift.
-/// A click, a press-drag across the tabs, Space and the arrow keys are the control's own; its pick goes through `select`.
-/// VoiceOver reads each tab's spoken label ("Backups, 2 things need you") through a picker of the committed selection.
+/// Page tabs share the pager's presented position. AppKit still handles presses, keyboard focus and picks.
+/// VoiceOver reads the committed target through a picker, so a held swipe does not announce a tentative page.
 struct GlassTabSegments: View {
     let pager: GlassTabPager
     let tabs: [GlassTab]
@@ -516,21 +515,16 @@ struct GlassTabSegments: View {
     var now: () -> Double = CACurrentMediaTime
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// The pager's `shownSelection`, taken only when it changes: a swipe's frames never re-run this view.
-    @State private var shown: Int?
     @State private var pickerSelection: Int?
 
     /// A segment's label: the title, then the count when there is one ("Backups 2").
     static func label(_ tab: GlassTab) -> String { tab.count >= 1 ? "\(tab.title) \(tab.count)" : tab.title }
 
-    /// During a held swipe, the strip shows the live tab while VoiceOver keeps the last committed pick.
-    /// The picker's value changes once on commit, so moving across the threshold doesn't announce a page.
     var body: some View {
-        GlassTabControl(labels: tabs.map(Self.label), symbols: tabs.map(\.symbol), selected: shown ?? pager.shownSelection,
-                        accessibilityLabel: accessibilityLabel, capsule: capsule, size: size,
+        GlassTabControl(labels: tabs.map(Self.label), symbols: tabs.map(\.symbol), selected: pager.shownSelection,
+                        accessibilityLabel: accessibilityLabel, capsule: capsule, size: size, pager: pager,
                         pick: { [pager, now] in pager.select($0, at: now()) })
             .fixedSize()
-            .onReceive(pager.$shownSelection.removeDuplicates()) { value in if shown != value { shown = value } }
             .onReceive(pager.$selection.removeDuplicates()) { pickerSelection = $0 }
             .onAppear { pager.reduceMotion = reduceMotion }
             .onChange(of: reduceMotion) { _, value in pager.reduceMotion = value }
@@ -549,11 +543,15 @@ struct GlassTabSegments: View {
     }
 }
 
-/// The control itself. `selectedSegment` is always one of its segments once it has any: it shows `selected` and nothing
-/// else, and AppKit draws that selection, the press and the lens.
+/// AppKit owns hit testing, labels, focus and the capsule. The pager supplies the lens only while moving.
 final class GlassTabSegmentedControl: NSSegmentedControl {
     /// What a pick (click, press-drag release, Space, arrow keys, VoiceOver) does.
     var pick: ((Int) -> Void)?
+    private weak var pager: GlassTabPager?
+    private var presentation: AnyCancellable?
+    private var lens: NSView?
+    private var lensEndpoints: [CGRect] = []
+    private var lensGeometryNeedsLayout = true
     private(set) var capsule: GlassTabCapsule = .automatic
     /// Whether the control draws its own capsule now (`GlassTabCapsule.hosted`'s look).
     private(set) var drawsOwnCapsule = false
@@ -613,11 +611,131 @@ final class GlassTabSegmentedControl: NSSegmentedControl {
         if self.capsule != capsule { self.capsule = capsule }
         // The look before the measure below: a capsule's padding changes the control's width.
         if applyLook() { changed = true }
-        if segmentCount > 0 {
-            let shown = min(max(selected, 0), segmentCount - 1)
-            if selectedSegment != shown { selectedSegment = shown }
+        if changed || labelsChanged || measured == nil {
+            remeasure()
+            invalidateLensGeometry()
         }
-        if changed || labelsChanged || measured == nil { remeasure() }
+        if pager != nil {
+            updateLens()
+        } else {
+            showNativeSelection(selected)
+        }
+    }
+
+    func attach(_ pager: GlassTabPager?) {
+        guard self.pager !== pager else { return }
+        self.pager = pager
+        presentation = pager?.presentationChanges.sink { [weak self] in self?.updateLens() }
+        if pager == nil {
+            lens?.isHidden = true
+        } else {
+            invalidateLensGeometry()
+        }
+    }
+
+    private func invalidateLensGeometry() {
+        guard pager != nil else { return }
+        lensGeometryNeedsLayout = true
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        // Moving the lens subview also requests a layout. Refresh only when the native geometry changes.
+        guard pager != nil, lensGeometryNeedsLayout else { return }
+        lensGeometryNeedsLayout = false
+        lensEndpoints = readLensEndpoints()
+        updateLens()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        let changed = frame.size != newSize
+        super.setFrameSize(newSize)
+        if changed { invalidateLensGeometry() }
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        invalidateLensGeometry()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateLensColor()
+        invalidateLensGeometry()
+    }
+
+    /// The cell's laid-out accessibility children expose the actual .fit widths (width(forSegment:) is zero).
+    /// The hit frames include the padding between the native pills. The extra-large toolbar style has a 4 pt
+    /// vertical inset and wider outer padding than the large style (measured from both appearances).
+    private func readLensEndpoints() -> [CGRect] {
+        guard let window, let segments = cell?.accessibilityChildren() as? [NSAccessibilityElement],
+              segments.count == segmentCount else { return [] }
+        let frames = segments.map { convert(window.convertFromScreen($0.accessibilityFrame()), from: nil) }
+        guard frames.allSatisfy({ !$0.isEmpty }) else { return [] }
+        let rtl = frames.count > 1 && frames[0].midX > frames[1].midX
+        let extraLarge: Bool
+        if #available(macOS 26.0, *) { extraLarge = controlSize == .extraLarge } else { extraLarge = false }
+        let vertical: CGFloat = extraLarge ? 4 : 2
+        let endpoints = frames.enumerated().map { index, frame in
+            let leading: CGFloat = index == 0 ? (extraLarge ? 3 : 1) : 2
+            let trailing: CGFloat = extraLarge && index == frames.count - 1 ? 5 : 3
+            return CGRect(x: frame.minX + (rtl ? trailing : leading), y: frame.minY + vertical + (isFlipped ? -1 : 1),
+                          width: frame.width - leading - trailing, height: frame.height - 2 * vertical)
+        }
+        return endpoints.allSatisfy { !$0.isEmpty } ? endpoints : []
+    }
+
+    private func updateLens() {
+        guard let pager else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        guard pager.phase != .resting, !lensEndpoints.isEmpty else {
+            showNativeSelection(pager.shownSelection)
+            lens?.isHidden = true
+            return
+        }
+
+        let position = min(max(pager.displayedPosition, 0), Double(lensEndpoints.count - 1))
+        let index = Int(position)
+        let first = lensEndpoints[index]
+        let next = lensEndpoints[min(index + 1, lensEndpoints.count - 1)]
+        let fraction = position - Double(index)
+        let frame = CGRect(x: first.minX + (next.minX - first.minX) * fraction, y: first.minY,
+                           width: first.width + (next.width - first.width) * fraction, height: first.height)
+        let lens: NSView
+        if let existing = self.lens {
+            lens = existing
+        } else {
+            lens = GlassTabMotionLens(frame: frame)
+            lens.identifier = NSUserInterfaceItemIdentifier("GlassTabMotionLens")
+            lens.wantsLayer = true
+            lens.layer?.cornerCurve = .continuous
+            addSubview(lens, positioned: .below, relativeTo: nil)
+            self.lens = lens
+            updateLensColor()
+        }
+        lens.frame = frame
+        lens.layer?.cornerRadius = frame.height / 2
+        // In the neutral toolbar both native label states have the same ink. Keeping AppKit's labels above the
+        // moving fill avoids a second text renderer and keeps their color stable during a reversal.
+        if selectedSegment >= 0 { selectedSegment = -1 }
+        lens.isHidden = false
+    }
+
+    private func updateLensColor() {
+        guard let layer = lens?.layer else { return }
+        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        layer.backgroundColor = dark ? NSColor.white.withAlphaComponent(0.112).cgColor
+                                     : NSColor.black.withAlphaComponent(0.08).cgColor
+    }
+
+    private func showNativeSelection(_ selected: Int) {
+        guard segmentCount > 0 else { return }
+        let shown = min(max(selected, 0), segmentCount - 1)
+        if selectedSegment != shown { selectedSegment = shown }
     }
 
     override var intrinsicContentSize: NSSize { measured ?? super.intrinsicContentSize }
@@ -670,6 +788,8 @@ final class GlassTabSegmentedControl: NSSegmentedControl {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         updateLook()
+        invalidateLensGeometry()
+        updateLens()
     }
 
     /// The system's glass around the control (a toolbar's capsule on macOS 26 and later).
@@ -683,6 +803,7 @@ final class GlassTabSegmentedControl: NSSegmentedControl {
     func updateLook() {
         guard applyLook() else { return }
         remeasure()
+        invalidateLensGeometry()
     }
 
     /// Sets the look `capsule` and the control's place ask for; returns whether it changed.
@@ -746,6 +867,12 @@ final class GlassTabSegmentedControl: NSSegmentedControl {
         image.accessibilityDescription = title
         return image
     }
+}
+
+/// Plays no part in the control's input or accessibility tree.
+private final class GlassTabMotionLens: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func isAccessibilityElement() -> Bool { false }
 }
 
 // MARK: - The clock
