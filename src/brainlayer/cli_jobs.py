@@ -9,7 +9,7 @@ from pathlib import Path
 import typer
 
 
-def register(app, jobs_app, schedule_app):
+def register_schedule(schedule_app):
     @schedule_app.command("list")
     def schedule_list(json_output: bool = typer.Option(False, "--json")):
         """Read the loaded daily maintenance schedule."""
@@ -60,6 +60,8 @@ def register(app, jobs_app, schedule_app):
         if result["status"] != "ok":
             raise typer.Exit(1)
 
+
+def register(app, jobs_app):
     @app.command("maintenance-calendar")
     def maintenance_calendar(
         lib_dir: Path = typer.Option(Path(__file__).parent / "launchd", "--lib-dir"),

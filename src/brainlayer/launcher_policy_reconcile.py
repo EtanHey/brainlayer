@@ -33,6 +33,15 @@ def _validate_launcher_calendar(launcher):
         validate_calendar_interval(launcher[CALENDAR_KEY])
 
 
+def _allowed_keys(label, before, after, inactive_calendar):
+    required = RECONCILABLE_KEYS.get(label, frozenset())
+    if inactive_calendar and label in RECONCILABLE_KEYS and CALENDAR_KEY not in before and CALENDAR_KEY not in after:
+        required = frozenset()
+    if not required <= before.keys() or not required <= after.keys():
+        raise ValueError("launcher configuration changed; explicit replan required")
+    return POLICY_KEYS | required
+
+
 def _transition(previous, prepared, *, inactive_calendar=False):
     """Return a verifiable reconcilable-key transition, or raise for any other edit."""
     files = {}
@@ -46,17 +55,7 @@ def _transition(previous, prepared, *, inactive_calendar=False):
         # Validate even equal schedules: plist booleans and floats can compare equal to integers.
         _validate_launcher_calendar(before)
         _validate_launcher_calendar(after)
-        required = RECONCILABLE_KEYS.get(label, frozenset())
-        if (
-            inactive_calendar
-            and label in RECONCILABLE_KEYS
-            and CALENDAR_KEY not in before
-            and CALENDAR_KEY not in after
-        ):
-            required = frozenset()
-        if not required <= before.keys() or not required <= after.keys():
-            raise ValueError("launcher configuration changed; explicit replan required")
-        allowed = POLICY_KEYS | required
+        allowed = _allowed_keys(label, before, after, inactive_calendar)
         old_fixed = {key: value for key, value in before.items() if key not in allowed}
         new_fixed = {key: value for key, value in after.items() if key not in allowed}
         if old_fixed != new_fixed:

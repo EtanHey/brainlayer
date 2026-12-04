@@ -25,6 +25,13 @@ def loaded_calendar(text):
         for line in lines
     ):
         raise ValueError("Maintenance has an activation trigger that Schedule cannot edit.")
+    body = _calendar_trigger(lines)
+    if body is None:
+        return None
+    return _descriptor_time(body)
+
+
+def _calendar_trigger(lines):
     if "\tevent triggers = {" not in lines:
         if "\tevent channels = {" in lines:
             raise ValueError("Maintenance has an activation trigger that Schedule cannot edit.")
@@ -38,6 +45,10 @@ def loaded_calendar(text):
         raise ValueError("Maintenance must have exactly one trigger for Schedule to edit it.")
     if body.count("\t\t\tstream = com.apple.launchd.calendarinterval") != 1:
         raise ValueError("Maintenance must have a daily calendar trigger for Schedule to edit it.")
+    return body
+
+
+def _descriptor_time(body):
     try:
         start = body.index("\t\t\tdescriptor = {") + 1
         end = body.index("\t\t\t}", start)

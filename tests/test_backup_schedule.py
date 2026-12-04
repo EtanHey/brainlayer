@@ -423,6 +423,32 @@ def test_next_occurrence_uses_local_offset_across_dst():
     assert next_occurrence(dt.time(1, 30), now).isoformat() == "2026-11-01T01:30:00-05:00"
 
 
+def _disposable_transport(configured_path, native, domain, label, scratch):
+    fake = CalendarLaunchctl()
+    target = f"{domain}/{label}"
+
+    def route(argv):
+        assert argv[0] == "launchctl"
+        action, requested = argv[1:3]
+        if action in {"print", "bootout"} and requested == TARGET:
+            real = native(action, target)
+            if action == "print" and real.returncode == 0:
+                real.stdout = real.stdout.replace(f"\tpath = {scratch}\n", f"\tpath = {configured_path}\n")
+            return real
+        if action == "bootstrap" and requested == DOMAIN:
+            document = plistlib.loads(Path(argv[3]).read_bytes())
+            if document["Label"] == MAINTENANCE:
+                inert = {"Label": label, "ProgramArguments": ["/usr/bin/true"]}
+                if "StartCalendarInterval" in document:
+                    inert["StartCalendarInterval"] = document["StartCalendarInterval"]
+                scratch.write_bytes(plistlib.dumps(inert))
+                return native(action, domain, str(scratch))
+        return fake(argv)
+
+    route.calls = fake.calls
+    return route
+
+
 @pytest.mark.skipif(
     sys.platform != "darwin" or os.environ.get("BRAINLAYER_TEST_DISPOSABLE_LAUNCHD") != "1",
     reason="Requires explicit opt-in to a disposable macOS LaunchAgent",
@@ -437,37 +463,11 @@ def test_install_and_cli_with_real_disposable_launchd_calendar(setup, job_app_ho
     domain = f"gui/{os.getuid()}"
     target = f"{domain}/{label}"
     scratch = tmp_path / f"{label}.plist"
-    fake = CalendarLaunchctl()
-    loaded = False
 
     def native(*args):
         return subprocess.run(["/bin/launchctl", *args], capture_output=True, text=True, check=False)
 
-    def route(argv):
-        nonlocal loaded
-        assert argv[0] == "launchctl"
-        action, requested = argv[1:3]
-        if action in {"print", "bootout"} and requested == TARGET:
-            real = native(action, target)
-            if action == "bootout" and real.returncode == 0:
-                loaded = False
-            if action == "print" and real.returncode == 0:
-                real.stdout = real.stdout.replace(f"\tpath = {scratch}\n", f"\tpath = {setup[1] / NAME}\n")
-            return real
-        if action == "bootstrap" and requested == DOMAIN:
-            document = plistlib.loads(Path(argv[3]).read_bytes())
-            if document["Label"] == MAINTENANCE:
-                inert = {"Label": label, "ProgramArguments": ["/usr/bin/true"]}
-                if "StartCalendarInterval" in document:
-                    inert["StartCalendarInterval"] = document["StartCalendarInterval"]
-                scratch.write_bytes(plistlib.dumps(inert))
-                real = native(action, domain, str(scratch))
-                if real.returncode == 0:
-                    loaded = True
-                return real
-        return fake(argv)
-
-    route.calls = fake.calls
+    route = _disposable_transport(setup[1] / NAME, native, domain, label, scratch)
     try:
         invoke(setup, route)
         assert_roundtrip(setup, route, monkeypatch)
@@ -505,15 +505,13 @@ def test_install_and_cli_with_real_disposable_launchd_calendar(setup, job_app_ho
             ({"StartInterval": 3600}, "activation trigger"),
         ):
             assert native("bootout", target).returncode == 0
-            loaded = False
             scratch.write_bytes(plistlib.dumps({"Label": label, "ProgramArguments": ["/usr/bin/true"], **triggers}))
             assert native("bootstrap", domain, str(scratch)).returncode == 0
-            loaded = True
             unsupported = run_cli("list")["jobs"][0]
             assert not unsupported["editable"] and unsupported["enabled"]
             assert unsupported["time"] is unsupported["next_run"] is None
             assert reason in unsupported["reason"]
     finally:
-        if loaded:
+        if native("print", target).returncode == 0:
             assert native("bootout", target).returncode == 0
         assert native("print", target).returncode == 113

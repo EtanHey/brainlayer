@@ -173,20 +173,19 @@ def _prepare_launchers(previous, templates, home, python, env_file, *, schedule=
     return prepared
 
 
+def _validate_published_files(previous):
+    permitted = {f"{label}{suffix}" for label in NEW for suffix in (".plist", ".plist.loaded-keg")}
+    if (
+        not set(previous["published_files"]).issubset(permitted)
+        or not {f"{label}.plist" for label in NEW}.issubset(previous["published_files"])
+        or previous["published_sha256"]
+        != {name: hashlib.sha256(bytes.fromhex(raw)).hexdigest() for name, raw in previous["published_files"].items()}
+    ):
+        raise RuntimeError("invalid published-file custody; operator reconciliation required")
+
+
 def _migrate(
-    *,
-    home,
-    templates,
-    env_file,
-    python,
-    keg,
-    domain,
-    run,
-    alive=pid_alive,
-    verify=None,
-    clock=time,
-    retry=None,
-    schedule=None,
+    *, home, templates, env_file, python, keg, domain, run, alive=pid_alive, verify=None, clock=time, retry=None
 ):
     supervisor_ready_grace()
     agents, control = home / "Library/LaunchAgents", home / ".local/share/brainlayer/supervisor"
@@ -194,19 +193,11 @@ def _migrate(
     runtime = LaunchdRuntime(domain, run, alive=alive, clock=clock)
     previous_bytes = read_owned(receipt) if os.path.lexists(receipt) and retry is None else None
     previous = json.loads(previous_bytes) if previous_bytes is not None else None
+    # A retry starts a fresh migration but retains the setting from the rolled-back receipt.
+    schedule_journal = json.loads(retry) if retry is not None else previous
+    schedule = read_setting(schedule_journal or {})
     if previous is not None:
-        schedule = read_setting(previous)
-        permitted = {f"{label}{suffix}" for label in NEW for suffix in (".plist", ".plist.loaded-keg")}
-        if (
-            not set(previous["published_files"]).issubset(permitted)
-            or not {f"{label}.plist" for label in NEW}.issubset(previous["published_files"])
-            or previous["published_sha256"]
-            != {
-                name: hashlib.sha256(bytes.fromhex(raw)).hexdigest()
-                for name, raw in previous["published_files"].items()
-            }
-        ):
-            raise RuntimeError("invalid published-file custody; operator reconciliation required")
+        _validate_published_files(previous)
     pending = previous is not None and previous.get("phase") == "migrating"
     if pending:
         prepared = {label: bytes.fromhex(previous["published_files"][f"{label}.plist"]) for label in NEW}
@@ -683,7 +674,6 @@ def _migrate(
                 verify=verify,
                 clock=clock,
                 retry=previous_bytes,
-                schedule=schedule,
             )
         if pending:
             try:

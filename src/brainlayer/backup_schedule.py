@@ -103,6 +103,10 @@ def _definition(home, journal):
         raise ScheduleError("The maintenance definition differs from its migration journal.")
     document = plistlib.loads(raw)
     setting = read_setting(journal)
+    return path, raw, _definition_time(document, setting)
+
+
+def _definition_time(document, setting):
     if (
         document.get("Label") != LABEL
         or any(document.get(key) for key in ("RunAtLoad", "KeepAlive", "StartOnMount", "Disabled"))
@@ -112,7 +116,7 @@ def _definition(home, journal):
     ):
         raise ScheduleError("The maintenance definition has unsupported activation settings.")
     if CALENDAR_KEY not in document and setting and not setting["enabled"]:
-        return path, raw, None
+        return None
     try:
         entries = document[CALENDAR_KEY]
         validate_calendar_interval(entries)
@@ -123,7 +127,7 @@ def _definition(home, journal):
         raise ScheduleError("The installed maintenance definition has no single daily schedule.") from None
     if setting and (not setting["enabled"] or daily != parse_time(setting["time"])):
         raise ScheduleError("The maintenance definition differs from the saved schedule.")
-    return path, raw, daily
+    return daily
 
 
 def verified_off_receipt(home, loaded_report):
@@ -145,17 +149,14 @@ def verified_off_receipt(home, loaded_report):
             _, raw, daily = _definition(home, journal)
             if daily is None and read_owned(path) == raw:
                 return receipt
-    except (OSError, RuntimeError, ValueError, TypeError, KeyError, plistlib.InvalidFileException, ExpatError):
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, ExpatError):
         # An unverifiable Off setting leaves the producer's schedule error in place.
         pass
     return None
 
 
 def _operator_disabled(runtime):
-    from .consolidation_plan import disabled_overrides
-
-    result = runtime._checked("print-disabled", runtime.domain)
-    return disabled_overrides(result.stdout).get(LABEL) == "disabled"
+    return runtime.disabled_overrides().get(LABEL) == "disabled"
 
 
 def _loaded_report(runtime, path):
@@ -201,24 +202,10 @@ def _job(setting=None, *, enabled=True, daily=None, next_run=None, reason=""):
     )
 
 
-def _current(home, runtime, journal):
+def _editability_reason(home, journal, daily):
     from .consolidation_plan import read_owned
-    from .launchd_calendar import local_now, next_occurrence
 
-    setting = read_setting(journal)
-    try:
-        loaded, daily = _observe(runtime, home / "Library/LaunchAgents" / PLIST)
-    except (ValueError, RuntimeError, OSError) as failure:
-        reason = (
-            str(failure)
-            if isinstance(failure, (ScheduleError, ValueError))
-            else "Launchd could not report the maintenance schedule."
-        )
-        return _job(setting, reason=reason)
-    if not loaded:
-        return _job(setting, enabled=False, reason="Maintenance was disabled directly in launchd.")
     reason = ""
-    intentionally_off = daily is None and setting is not None and not setting["enabled"]
     if PENDING in journal:
         reason = "An interrupted schedule change needs recovery. Run consolidate or set the schedule again."
     elif journal.get("phase") != "migrated":
@@ -234,6 +221,26 @@ def _current(home, runtime, journal):
             reason = str(failure)
         except (OSError, ValueError, TypeError, KeyError):
             reason = "The maintenance plist ownership could not be verified."
+    return reason
+
+
+def _current(home, runtime, journal):
+    from .launchd_calendar import local_now, next_occurrence
+
+    setting = read_setting(journal)
+    try:
+        loaded, daily = _observe(runtime, home / "Library/LaunchAgents" / PLIST)
+    except (ValueError, RuntimeError, OSError) as failure:
+        reason = (
+            str(failure)
+            if isinstance(failure, (ScheduleError, ValueError))
+            else "Launchd could not report the maintenance schedule."
+        )
+        return _job(setting, reason=reason)
+    if not loaded:
+        return _job(setting, enabled=False, reason="Maintenance was disabled directly in launchd.")
+    intentionally_off = daily is None and setting is not None and not setting["enabled"]
+    reason = _editability_reason(home, journal, daily)
     next_run = None
     if daily is not None:
         try:
@@ -314,7 +321,7 @@ def recover_schedule(home, runtime, receipt, expected, journal):
     if current != old:
         archive_replace(path, current, old, archive, write_launch_agent)
     if not runtime.observe(LABEL)["loaded"]:
-        runtime._checked("bootstrap", runtime.domain, path)
+        runtime.bootstrap(path)
     _expect(runtime, path, daily)
     archive_replace(receipt, expected, json.dumps(previous).encode(), archive, write_new_file)
 
@@ -327,6 +334,44 @@ def list_schedule(home, runtime):
         return {"schema": 1, "jobs": [_current(home, runtime, journal)]}
 
 
+def _requested_setting(current_time, time, off, on, default):
+    if sum((time is not None, off, on, default)) != 1:
+        raise ScheduleError("Choose exactly one of --time, --off, --on, or --default.")
+    if default:
+        return _shipped_setting()
+    return {"time": time if time is not None else current_time, "enabled": not off}
+
+
+def _updated_journal(journal, new, settings, *, default, preserve_source):
+    committed = dict(journal)
+    if default:
+        committed.pop(SETTING, None)
+    elif not preserve_source:
+        committed[SETTING] = settings
+    digest = hashlib.sha256(new).hexdigest()
+    committed.update(
+        published_files=journal["published_files"] | {PLIST: new.hex()},
+        published_sha256=journal["published_sha256"] | {PLIST: digest},
+        configuration_sha256=journal["configuration_sha256"] | {LABEL: digest},
+    )
+    return committed
+
+
+def _rollback_write(home, runtime, receipt, archive, expected, committed_bytes, pending, pending_bytes):
+    from .consolidation_plan import read_owned
+    from .migration_custody import write_new_file
+    from .migration_journal import archive_replace
+
+    receipt_now = read_owned(receipt)
+    if receipt_now == committed_bytes:
+        archive_replace(receipt, committed_bytes, pending_bytes, archive, write_new_file)
+        receipt_now = pending_bytes
+    if receipt_now == pending_bytes:
+        recover_schedule(home, runtime, receipt, pending_bytes, pending)
+    elif receipt_now != expected:
+        raise ScheduleError("The maintenance migration journal changed.")
+
+
 def _set_locked(home, runtime, receipt, expected, journal, time, off, on, default):
     from .consolidation_plan import read_owned
     from .migration_custody import write_launch_agent, write_new_file
@@ -335,29 +380,15 @@ def _set_locked(home, runtime, receipt, expected, journal, time, off, on, defaul
     current = _current(home, runtime, journal)
     if not current["editable"]:
         raise ScheduleError(current["reason"])
-    if sum((time is not None, off, on, default)) != 1:
-        raise ScheduleError("Choose exactly one of --time, --off, --on, or --default.")
+    settings = _requested_setting(current["time"], time, off, on, default)
     path, old, daily = _definition(home, journal)
     archive = _archive(home, journal)
-    settings = (
-        _shipped_setting() if default else {"time": time if time is not None else current["time"], "enabled": not off}
-    )
     saved = parse_time(settings["time"])
     target = saved if settings["enabled"] else None
     new = apply_setting(old, settings) if target != daily else old
     if read_owned(path) != old:
         raise ScheduleError("The maintenance plist changed before the schedule could be saved.")
-    committed = dict(journal)
-    if default:
-        committed.pop(SETTING, None)
-    elif not (on and current["enabled"]):
-        committed[SETTING] = settings
-    digest = hashlib.sha256(new).hexdigest()
-    committed.update(
-        published_files=journal["published_files"] | {PLIST: new.hex()},
-        published_sha256=journal["published_sha256"] | {PLIST: digest},
-        configuration_sha256=journal["configuration_sha256"] | {LABEL: digest},
-    )
+    committed = _updated_journal(journal, new, settings, default=default, preserve_source=on and current["enabled"])
     pending = journal | {"phase": "migrating", PENDING: settings}
     pending_bytes = json.dumps(pending).encode()
     committed_bytes = json.dumps(committed).encode()
@@ -373,22 +404,16 @@ def _set_locked(home, runtime, receipt, expected, journal, time, off, on, defaul
             if new != old:
                 _stop_idle(runtime, state)
                 archive_replace(path, old, new, archive, write_launch_agent)
-                runtime._checked("bootstrap", runtime.domain, path)
+                runtime.bootstrap(path)
             job = _current(home, runtime, committed)
-            if not job["editable"] or job["enabled"] != settings["enabled"] or job["time"] != settings["time"]:
+            observed = {"time": job["time"], "enabled": job["enabled"]}
+            if not job["editable"] or observed != settings:
                 raise ScheduleError("Launchd did not report the expected maintenance schedule.")
             archive_replace(receipt, pending_bytes, committed_bytes, archive, write_new_file)
             return job
         except BaseException as failure:
             try:
-                receipt_now = read_owned(receipt)
-                if receipt_now == committed_bytes:
-                    archive_replace(receipt, committed_bytes, pending_bytes, archive, write_new_file)
-                    receipt_now = pending_bytes
-                if receipt_now == pending_bytes:
-                    recover_schedule(home, runtime, receipt, pending_bytes, pending)
-                elif receipt_now != expected:
-                    raise ScheduleError("The maintenance migration journal changed.")
+                _rollback_write(home, runtime, receipt, archive, expected, committed_bytes, pending, pending_bytes)
             except Exception:
                 raise ScheduleError(
                     "Maintenance schedule recovery is pending. Run consolidate to retry recovery."
