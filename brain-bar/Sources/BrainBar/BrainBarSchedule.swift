@@ -63,9 +63,14 @@ final class BrainBarScheduleModel: ObservableObject {
         /// Unsent edits in the order they were made, at most one per control: the CLI takes one flag per write.
         var pending: [Change] = []
         var inFlight: Change?
-        var error: String?
-        /// Which control the error belongs to (true for the time), so a later save of the other control keeps it shown.
-        var errorIsTime: Bool?
+        /// Each control's own save error, keyed by `Change.isTime`. One control's failure or success never replaces or
+        /// clears the other's, so a time that never saved stays reported after the switch saves.
+        var errors: [Bool: String] = [:]
+        var error: String? {
+            let reasons = [errors[true], errors[false]].compactMap { $0 }
+            guard let first = reasons.first else { return nil }
+            return reasons.count == 2 && reasons[1] != first ? first + " " + reasons[1] : first
+        }
 
         var id: String { job.id }
         var showsControls: Bool { job.editable && job.time != nil }
@@ -146,7 +151,7 @@ final class BrainBarScheduleModel: ObservableObject {
         let previous = rows
         rows = list.jobs.map { job in
             let old = previous.first { $0.id == job.id }
-            return Row(job: job, error: old?.error, errorIsTime: old?.errorIsTime)
+            return Row(job: job, errors: old?.errors ?? [:])
         }
         listError = nil
     }
@@ -171,7 +176,7 @@ final class BrainBarScheduleModel: ObservableObject {
         editGeneration += 1
         var row = rows[index]
         // A new edit dismisses its own control's error; the other control's error stays until that control saves.
-        if row.errorIsTime.map({ $0 == change.isTime }) ?? true { row.error = nil; row.errorIsTime = nil }
+        row.errors[change.isTime] = nil
         row.pending.removeAll { $0.isTime == change.isTime }
         row.pending.append(change)
         rows[index] = row
@@ -215,13 +220,7 @@ final class BrainBarScheduleModel: ObservableObject {
                 failure = Self.failure(result, action: "save this schedule")
             }
             // Each write settles only its own control's error: a successful Off keeps a failed time's reason shown.
-            if let failure {
-                row.error = failure
-                row.errorIsTime = change.isTime
-            } else if row.errorIsTime == change.isTime {
-                row.error = nil
-                row.errorIsTime = nil
-            }
+            row.errors[change.isTime] = failure
         }
         row.pending = []
         row.inFlight = nil

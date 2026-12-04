@@ -249,6 +249,43 @@ final class BrainBarScheduleBehaviorTests: XCTestCase {
         XCTAssertEqual(row.time?.wireValue, "17:00")
     }
 
+    // Review R2 of 989daf2cb: when both queued writes fail, the switch's error must not replace the time's, and a
+    // successful switch retry must still report that the time never saved.
+    func testBothFailuresThenASwitchRetryStillReportTheUnsavedTime() async throws {
+        let offFails = ScheduleFlag()
+        let model = BrainBarScheduleModel(runner: FakeScheduleCLI { arguments, _ in
+            switch arguments {
+            case ["schedule", "list", "--json"]:
+                return Self.list(Self.parent())
+            case ["schedule", "set", "backup", "--time", "16:30", "--json"]:
+                return Self.reply(Self.parent(), error: "The time could not be saved.")
+            case ["schedule", "set", "backup", "--off", "--json"]:
+                return offFails.isSet ? Self.reply(Self.parent(), error: "The switch could not be saved.")
+                    : Self.reply(Self.parent(enabled: false, nextRun: nil))
+            default:
+                XCTFail("Unexpected CLI arguments: \(arguments)")
+                return nil
+            }
+        }, debounce: .milliseconds(50))
+        await model.load()
+
+        offFails.set(true)
+        model.editTime(id: "backup", time: .init(hour: 16, minute: 30))
+        model.setEnabled(id: "backup", enabled: false)
+        await model.waitForSave(id: "backup")
+        var row = try XCTUnwrap(model.row(id: "backup"))
+        XCTAssertEqual(row.error, "The time could not be saved. The switch could not be saved.")
+        XCTAssertTrue(row.enabled)
+
+        offFails.set(false)
+        model.setEnabled(id: "backup", enabled: false)
+        await model.waitForSave(id: "backup")
+        row = try XCTUnwrap(model.row(id: "backup"))
+        XCTAssertFalse(row.enabled)
+        XCTAssertEqual(row.time?.wireValue, "14:00")
+        XCTAssertEqual(row.error, "The time could not be saved.", "The retried switch hid that 16:30 never saved")
+    }
+
 #if DEBUG
     // CodeRabbit on #1957: a stalled Drive lane draws no next-run marker, so its Next cell must not promise a time.
     // Healthy lanes keep the scheduled time, and an Off schedule still reads Off.
@@ -467,6 +504,14 @@ private struct FakeScheduleCLI: BrainLayerCLIRunning {
     func run(_ arguments: [String], timeout: TimeInterval) -> BrainLayerCLIResult? {
         response(arguments, timeout)
     }
+}
+
+private final class ScheduleFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    func set(_ newValue: Bool) { lock.withLock { value = newValue } }
+    var isSet: Bool { lock.withLock { value } }
 }
 
 private final class ScheduleCalls: @unchecked Sendable {
