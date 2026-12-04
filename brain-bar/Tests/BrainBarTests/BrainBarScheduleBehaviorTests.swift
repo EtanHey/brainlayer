@@ -1,0 +1,285 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import SwiftUI
+import XCTest
+@testable import BrainBar
+
+@MainActor
+final class BrainBarScheduleBehaviorTests: XCTestCase {
+    func testReadOnlyJobShowsReasonAndCannotBeChanged() async throws {
+        let model = BrainBarScheduleModel(runner: FakeScheduleCLI { arguments, _ in
+            XCTAssertEqual(arguments, ["schedule", "list", "--json"])
+            return Self.list(Self.parent(), Self.interval)
+        })
+        await model.load()
+
+        let backup = try XCTUnwrap(model.row(id: "backup"))
+        XCTAssertTrue(backup.showsControls)
+        let interval = try XCTUnwrap(model.row(id: "checkpoint"))
+        XCTAssertFalse(interval.showsControls)
+        XCTAssertEqual(interval.readOnlyReason, "Runs on an interval.")
+        model.setEnabled(id: interval.id, enabled: false)
+        await model.waitForSave(id: interval.id)
+        XCTAssertEqual(model.row(id: interval.id), interval)
+    }
+
+    func testErrorUsesReturnedScheduleAndReason() async throws {
+        let model = BrainBarScheduleModel(runner: FakeScheduleCLI { arguments, _ in
+            if arguments == ["schedule", "list", "--json"] { return Self.list(Self.parent()) }
+            XCTAssertEqual(arguments, ["schedule", "set", "backup", "--time", "16:30", "--json"])
+            return Self.reply(Self.parent(time: "13:45", nextRun: "2026-11-15T13:45:00+02:00"),
+                              error: "The maintenance window is busy.")
+        }, debounce: .zero)
+        await model.load()
+        model.editTime(id: "backup", time: .init(hour: 16, minute: 30))
+        await model.waitForSave(id: "backup")
+
+        let row = try XCTUnwrap(model.row(id: "backup"))
+        XCTAssertFalse(row.isSaving)
+        XCTAssertEqual(row.time?.wireValue, "13:45")
+        XCTAssertEqual(row.nextRun, ISO8601DateFormatter().date(from: "2026-11-15T13:45:00+02:00"))
+        XCTAssertEqual(row.error, "The maintenance window is busy.")
+    }
+
+    func testOnlyNonzeroMissingCommandOnStderrDisablesTheProbe() async {
+        let diagnostic = "No such command 'schedule'."
+        let cases: [(BrainLayerCLIResult, Bool)] = [
+            (.init(terminationStatus: 2, stdout: "", stderr: diagnostic), true),
+            (.init(terminationStatus: 0, stdout: "", stderr: diagnostic), false),
+            (.init(terminationStatus: 2, stdout: diagnostic), false),
+            (.init(terminationStatus: 1, stdout: #"{"reason":"Could not read launchd."}"#, stderr: "Unexpected failure"), false),
+        ]
+        for (result, unsupported) in cases {
+            let model = BrainBarScheduleModel(runner: FakeScheduleCLI { _, _ in result })
+            await model.load()
+
+            XCTAssertEqual(model.isUnsupported, unsupported)
+            XCTAssertEqual(model.needsLoad(now: .distantFuture), !unsupported)
+            XCTAssertEqual(model.listError == nil, unsupported)
+            XCTAssertTrue(model.rows.isEmpty)
+            if result.terminationStatus == 1 {
+                XCTAssertEqual(model.listError, "Could not read launchd.")
+            }
+        }
+    }
+
+    func testArrowBurstSavesLastTimeAndShowsOptimisticStateWhileWaitingForCLI() async throws {
+        let gate = ScheduleReplyGate()
+        let model = BrainBarScheduleModel(runner: FakeScheduleCLI { arguments, timeout in
+            if arguments == ["schedule", "list", "--json"] { return Self.list(Self.parent()) }
+            XCTAssertEqual(arguments, ["schedule", "set", "backup", "--time", "16:30", "--json"])
+            XCTAssertEqual(timeout, 20)
+            XCTAssertFalse(Thread.isMainThread)
+            return gate.hold(Self.reply(Self.parent(time: "16:31", nextRun: "2026-11-15T16:31:00+02:00")))
+        }, debounce: .milliseconds(25))
+        await model.load()
+
+        model.editTime(id: "backup", time: .init(hour: 16, minute: 29))
+        model.editTime(id: "backup", time: .init(hour: 16, minute: 30))
+        defer { gate.release.signal() }
+        let started = await gate.hasStarted()
+        XCTAssertTrue(started)
+        let pending = try XCTUnwrap(model.row(id: "backup"))
+        XCTAssertTrue(pending.isSaving)
+        XCTAssertTrue(pending.isWriting)
+        XCTAssertEqual(pending.time?.wireValue, "16:30")
+
+        gate.release.signal()
+        await model.waitForSave(id: "backup")
+        XCTAssertFalse(try XCTUnwrap(model.row(id: "backup")).isSaving)
+        XCTAssertEqual(model.row(id: "backup")?.time?.wireValue, "16:31")
+    }
+
+    func testTurningOffClearsTheNextRunAndTurningOnUsesTheStoredTime() async throws {
+        let model = BrainBarScheduleModel(runner: FakeScheduleCLI { arguments, _ in
+            switch arguments {
+            case ["schedule", "list", "--json"]:
+                return Self.list(Self.parent())
+            case ["schedule", "set", "backup", "--off", "--json"]:
+                return Self.reply(Self.parent(enabled: false, nextRun: nil))
+            case ["schedule", "set", "backup", "--on", "--json"]:
+                return Self.reply(Self.parent())
+            default:
+                XCTFail("Unexpected CLI arguments: \(arguments)")
+                return nil
+            }
+        })
+
+        await model.load()
+        model.setEnabled(id: "backup", enabled: false)
+        XCTAssertEqual(model.row(id: "backup")?.nextRunText(now: .now), "Off")
+        await model.waitForSave(id: "backup")
+        let off = try XCTUnwrap(model.row(id: "backup"))
+        XCTAssertNil(off.nextRun)
+        XCTAssertEqual(off.nextRunText(now: .now), "Off")
+        XCTAssertEqual(off.time?.wireValue, "14:00")
+
+        model.setEnabled(id: "backup", enabled: true)
+        await model.waitForSave(id: "backup")
+        XCTAssertEqual(model.row(id: "backup")?.enabled, true)
+        XCTAssertNotNil(model.row(id: "backup")?.nextRun)
+    }
+
+#if DEBUG
+    func testBackupsAndJobsShareOneParentScheduleAndItsReadback() async throws {
+        let readback = "2026-11-15T16:31:00+02:00"
+        let store = NDStore(fixture: BrainBarDesignFixture.inputs(.calm), scheduleRunner: FakeScheduleCLI { arguments, _ in
+            switch arguments {
+            case ["schedule", "list", "--json"]:
+                return Self.list(Self.parent(), Self.interval)
+            case ["schedule", "set", "backup", "--time", "16:30", "--json"]:
+                return Self.reply(Self.parent(time: "16:31", nextRun: readback))
+            default:
+                return nil
+            }
+        }, scheduleDebounce: .zero)
+        await store.schedule.load()
+        XCTAssertEqual(store.backupScheduleRows.map(\.id), ["backup"])
+        XCTAssertNotNil(store.ownSchedule(for: .walCheckpoint))
+        XCTAssertNil(store.ownSchedule(for: .backupDaily))
+
+        store.schedule.editTime(id: "backup", time: .init(hour: 16, minute: 30))
+        XCTAssertTrue(try XCTUnwrap(store.backupScheduleRows.first).isSaving)
+        XCTAssertTrue(try XCTUnwrap(store.scheduleForLane(.maintenanceNightly)).isSaving)
+        await store.schedule.waitForSave(id: "backup")
+
+        let next = try XCTUnwrap(ISO8601DateFormatter().date(from: readback))
+        let hours = next.timeIntervalSince(store.inputs.capture.now) / 3600
+        let backups = NDBackupsPage(store: store).lanes(store.model)
+        XCTAssertEqual(backups.count, 4)
+        XCTAssertTrue(backups.allSatisfy { $0.events.contains { $0.kind == .next && $0.hours == hours } })
+        let jobs = NDJobsPage(store: store).lanes(store.model)
+        let nightly = try XCTUnwrap(jobs.first { $0.job == .maintenanceNightly })
+        XCTAssertEqual(nightly.events.first { $0.kind == .next }?.hours, hours)
+    }
+
+    func testRenderScheduleProofWhenRequested() async throws {
+        let path = try XCTUnwrapOrSkip(ProcessInfo.processInfo.environment["BRAINBAR_SCHEDULE_RENDER_DIR"])
+        XCTAssertTrue(NSString(string: path).isAbsolutePath)
+        let directory = URL(fileURLWithPath: path, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        print("Schedule render preflight: screenCapture=\(CGPreflightScreenCaptureAccess()) accessibility=\(AXIsProcessTrusted())")
+        NSApplication.shared.setActivationPolicy(.prohibited)
+
+        let gate = ScheduleReplyGate()
+        let store = NDStore(fixture: BrainBarDesignFixture.inputs(.calm), scheduleRunner: FakeScheduleCLI { arguments, _ in
+            switch arguments {
+            case ["schedule", "list", "--json"]:
+                return Self.list(Self.parent(), Self.interval)
+            case ["schedule", "set", "backup", "--time", "16:30", "--json"]:
+                return gate.hold(Self.reply(Self.parent(time: "16:31", nextRun: "2026-11-15T16:31:00+02:00")))
+            case ["schedule", "set", "backup", "--time", "17:00", "--json"]:
+                return Self.reply(Self.parent(time: "16:31", nextRun: "2026-11-15T16:31:00+02:00"),
+                                  error: "The maintenance window is busy.")
+            case ["schedule", "set", "backup", "--off", "--json"]:
+                return Self.reply(Self.parent(time: "16:31", enabled: false, nextRun: nil))
+            default:
+                XCTFail("Unexpected CLI arguments: \(arguments)")
+                return nil
+            }
+        }, scheduleDebounce: .zero)
+
+        try capture(store, page: .backups, state: "before", directory: directory)
+        try capture(store, page: .jobs, state: "before", directory: directory)
+        await store.schedule.load()
+        XCTAssertTrue(try XCTUnwrap(store.schedule.row(id: "backup")).showsControls)
+        try capture(store, page: .backups, state: "rest", directory: directory)
+        try capture(store, page: .jobs, state: "rest", directory: directory)
+
+        store.schedule.editTime(id: "backup", time: .init(hour: 16, minute: 30))
+        defer { gate.release.signal() }
+        let started = await gate.hasStarted()
+        XCTAssertTrue(started)
+        XCTAssertTrue(try XCTUnwrap(store.schedule.row(id: "backup")).isSaving)
+        try capture(store, page: .backups, state: "saving", directory: directory)
+        gate.release.signal()
+        await store.schedule.waitForSave(id: "backup")
+        XCTAssertEqual(store.schedule.row(id: "backup")?.time?.wireValue, "16:31")
+        try capture(store, page: .backups, state: "saved", directory: directory)
+
+        store.schedule.editTime(id: "backup", time: .init(hour: 17, minute: 0))
+        await store.schedule.waitForSave(id: "backup")
+        XCTAssertNotNil(store.schedule.row(id: "backup")?.error)
+        try capture(store, page: .backups, state: "error", directory: directory)
+
+        store.schedule.setEnabled(id: "backup", enabled: false)
+        await store.schedule.waitForSave(id: "backup")
+        XCTAssertEqual(store.schedule.row(id: "backup")?.nextRunText(now: .now), "Off")
+        try capture(store, page: .backups, state: "off", directory: directory)
+    }
+
+    private func capture(_ store: NDStore, page: NDPage, state: String, directory: URL) throws {
+        let pageView = page == .jobs ? AnyView(NDJobsPage(store: store)) : AnyView(NDBackupsPage(store: store))
+        let size = NSSize(width: NDGrid.windowWidth, height: 500)
+        let view = pageView.padding(NDGrid.pageSide)
+            .frame(width: size.width, height: size.height, alignment: .topLeading)
+            .background(ND.bg)
+            .environment(\.ndPalette, .window)
+        for (theme, appearance) in NDRenderHarness.appearances {
+            let still = try NDRenderHarness.host(view, size: size, appearance: appearance)
+            try NDRenderHarness.write(still, name: "\(page.rawValue)-\(state)-\(theme)", in: directory)
+        }
+    }
+
+    private func XCTUnwrapOrSkip(_ value: String?) throws -> String {
+        guard let value else { throw XCTSkip("Set BRAINBAR_SCHEDULE_RENDER_DIR to capture offscreen schedule states.") }
+        return value
+    }
+#endif
+
+    nonisolated private static func parent(time: String = "14:00", enabled: Bool = true,
+                                           nextRun: String? = "2026-11-15T14:00:00+02:00") -> String {
+        """
+        {"id":"backup","label":"com.brainlayer.maintenance","title":"Maintenance and backups","enabled":\(enabled), "time":"\(time)",
+        "next_run":\(nextRun.map { #""\#($0)""# } ?? "null"),"editable":true,"source":"setting","reason":""}
+        """
+    }
+
+    nonisolated private static let interval = """
+    {"id":"checkpoint","label":"com.brainlayer.wal-checkpoint","title":"WAL checkpoint","enabled":true,"time":null,
+    "next_run":null,"editable":false,"source":"default","reason":"Runs on an interval."}
+    """
+
+    nonisolated private static func list(_ jobs: String...) -> BrainLayerCLIResult {
+        .init(terminationStatus: 0, stdout: """
+        {"schema":1,"jobs":[\(jobs.joined(separator: ","))]}
+        """)
+    }
+
+    nonisolated private static func reply(_ job: String, error: String? = nil) -> BrainLayerCLIResult {
+        if let error {
+            return .init(terminationStatus: 1, stdout: """
+            {"status":"error","reason":"\(error)","job":\(job)}
+            """)
+        }
+        return .init(terminationStatus: 0, stdout: """
+        {"status":"ok","job":\(job)}
+        """)
+    }
+}
+
+private struct FakeScheduleCLI: BrainLayerCLIRunning {
+    let response: @Sendable ([String], TimeInterval) -> BrainLayerCLIResult?
+
+    func run(_ arguments: [String], timeout: TimeInterval) -> BrainLayerCLIResult? {
+        response(arguments, timeout)
+    }
+}
+
+private struct ScheduleReplyGate: Sendable {
+    let started = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+
+    func hasStarted() async -> Bool {
+        await Task.detached { waitForStart() }.value
+    }
+
+    private func waitForStart() -> Bool { started.wait(timeout: .now() + 5) == .success }
+
+    func hold(_ response: BrainLayerCLIResult) -> BrainLayerCLIResult {
+        started.signal()
+        _ = release.wait(timeout: .now() + 15)
+        return response
+    }
+}
