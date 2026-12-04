@@ -13,6 +13,7 @@ from typing import Any, Callable, Mapping, Sequence
 from brainlayer import backup_daily, jsonl_backup
 from brainlayer.backup_daily import _backup_log_path
 from brainlayer.backup_retention_invariant import inspect_jsonl_retention_invariant
+from brainlayer.backup_schedule import verified_off_receipt
 from brainlayer.health_check import (
     DEFAULT_JSONL_BACKUP_MAX_AGE_SECONDS,
     _jsonl_backup_attempt_time,
@@ -428,6 +429,7 @@ def build_backups_section(
     launchd_override = env.get("BRAINLAYER_OBSERVABILITY_LAUNCHD_OUTPUT")
     observed_label, extra_inputs = LABEL, []
     launchd_not_loaded = False
+    schedule_off = False
     schedule_error: str | None = None
     command_failure: str | None = None
     if launchd_override:
@@ -487,6 +489,12 @@ def build_backups_section(
             if isinstance(command_stderr, str):
                 command_stderr = command_stderr.encode("utf-8")
             launchd_text = (command_stdout + command_stderr).decode("utf-8", errors="replace")
+            if schedule_error and exit_code == 0 and observed_label in launchd_text:
+                receipt = verified_off_receipt(Path.home(), launchd_text)
+                if receipt is not None:
+                    extra_inputs.append(record_input(receipt, status="read", rows_or_bytes=None))
+                    schedule_off = True
+                    schedule_error = None
             if exit_code == 113 and "Could not find service" in launchd_text:
                 launchd_status, launchd_not_loaded = "read", True
             elif exit_code == 0 and observed_label in launchd_text:
@@ -647,6 +655,7 @@ def build_backups_section(
         "launchd": {
             "label": LABEL,
             "bootstrapped": bootstrapped,
+            **({"schedule_state": "off"} if schedule_off else {}),
             "disabled_dir_present": disabled_present,
         },
         "db_snapshot": snapshot,

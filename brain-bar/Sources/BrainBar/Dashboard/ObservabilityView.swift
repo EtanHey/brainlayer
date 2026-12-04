@@ -338,6 +338,7 @@ struct ObservabilityDocument: Codable, Sendable {
     struct Launchd: Codable, Sendable {
         let label: String
         let bootstrapped, disabledDirPresent: Bool
+        var scheduleState: String? = nil
     }
     struct Input: Codable, Sendable { let path: String, status: String }
 }
@@ -495,6 +496,7 @@ enum ObservabilityCardTone: String, Equatable, Sendable { case standard, neutral
 enum ObservabilityStatusTone: String, Equatable, Hashable, Sendable { case green, amber, red, neutral }
 
 struct ObservabilityStatusLine: Equatable, Sendable {
+    static let scheduleOff = Self(text: "Backup schedule: Off", tone: .neutral)
     let text: String
     let tone: ObservabilityStatusTone
 }
@@ -507,7 +509,7 @@ struct ObservabilityStatusRows: View {
         ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
             HStack(alignment: .firstTextBaseline, spacing: 7) {
                 BrainBarStatusDot(color: color(line.tone))
-                Text(line.text).foregroundStyle(textColor)
+                Text(line.text).foregroundStyle(line == .scheduleOff ? Color.secondary : textColor)
             }
         }
     }
@@ -534,6 +536,7 @@ struct ObservabilityBackupStatus: Equatable, Sendable {
     var uploadUnconfirmed = false
     var freshnessCheckTitle = "Up to date"
     var freshnessCheckValue = "Unknown"
+    var scheduleOff = false
 
     var lines: [ObservabilityStatusLine] {
         [upload, snapshot] + [snapshotUpload].compactMap { $0 } + [job, freshness, retention, archives] + [error].compactMap { $0 }
@@ -738,7 +741,11 @@ enum ObservabilityPresentation {
 
         let job: ObservabilityStatusLine
         let jobLabel = backups.launchd?.label ?? "com.brainlayer.jsonl-backup"
-        if let jobStatus {
+        let scheduleOff = backups.launchd?.scheduleState == "off" && backups.launchd?.bootstrapped == true &&
+            jobStatus?.tone != .red && jobStatus?.tone != .amber
+        if scheduleOff {
+            job = .scheduleOff
+        } else if let jobStatus {
             job = jobStatus
         } else if backups.launchd?.bootstrapped == true {
             job = .init(text: "Transcript backup (\(jobLabel)): loaded", tone: .green)
@@ -840,7 +847,7 @@ enum ObservabilityPresentation {
             errorIsJobAlert: backups.errorType?.hasPrefix(jobAlertPrefix) == true, snapshotUpload: snapshotUpload, uploadInProgress: verifying || (backups.localUploadPending(now: now) && backups.localSnapshot?.uploadState == "pending"),
             uploadQueued: backups.localSnapshot?.uploadState == "pending" && !verifying,
             uploadUnconfirmed: backups.localUploadPending(now: now) && backups.localSnapshot?.uploadState == "in_progress",
-            freshnessCheckTitle: freshnessCheckTitle, freshnessCheckValue: freshnessCheckValue
+            freshnessCheckTitle: freshnessCheckTitle, freshnessCheckValue: freshnessCheckValue, scheduleOff: scheduleOff
         )
     }
 
