@@ -50,7 +50,6 @@ final class BrainBarStatusPopoverController: NSObject, NSMenuDelegate {
     let statusItemForTesting: any BrainBarStatusItem
     let contextMenuForTesting: NSMenu
 
-#if BRAINBAR_UI
     private var menuQuit: () -> Void = { BrainBarProcessControl.quit() }
     private var menuRestart: () -> Void = { BrainBarProcessControl.restart() }
     private var diagnosticsOpener: (() -> Void)?
@@ -119,8 +118,6 @@ final class BrainBarStatusPopoverController: NSObject, NSMenuDelegate {
         if button.accessibilityLabel() != label { button.setAccessibilityLabel(label) }
         if button.toolTip != r1.headline { button.toolTip = r1.headline }
     }
-
-#endif
     private let workspace: any BrainBarWorkspaceActing
     private let runtime: BrainBarRuntime
     private let dashboardPanelController: BrainBarDashboardPanelController?
@@ -137,26 +134,8 @@ final class BrainBarStatusPopoverController: NSObject, NSMenuDelegate {
     /// The badge as read, before reconciling with the job-alert state; re-reconciled on menu open.
     private var rawBadgePresentation: BadgeStatePresentation?
     private var jobAlertsURL: URL?
-    private var verdictItems: [NSMenuItem] = []
-    private var latestStats: BrainDatabase.DashboardStats?
-    /// The icon's full render identity: buckets, dot, and the appearance it is drawn for (R2-1).
-    private struct RenderedIcon: Equatable {
-        let agent: [Int], watcher: [Int], dot: BrainBarRenderedDot
-        var badgeOn: Bool { dot != .green }
-        /// The button's appearance, and the app's (SwiftUI resolves the icon's colors from it).
-        let appearance: NSAppearance.Name?, appAppearance: NSAppearance.Name?, increaseContrast: Bool
-    }
-#if !BRAINBAR_UI
-    private let statusPublisher = BrainBarUIStatusPublisher()
-#endif
-    private var lastRenderedIcon: RenderedIcon?
     private var appearanceObservation: NSKeyValueObservation?
     private var appAppearanceObservation: NSKeyValueObservation?
-    private var latestState: PipelineState?
-    private let statusLineItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    /// Shown for a job alert or a structured backup failure.
-    private let showLogItem = NSMenuItem(title: BrainBarStatusPopoverController.showLogTitle, action: nil, keyEquivalent: "")
-
     init(
         workspace: any BrainBarWorkspaceActing,
         runtime: BrainBarRuntime,
@@ -226,7 +205,6 @@ final class BrainBarStatusPopoverController: NSObject, NSMenuDelegate {
             + ["", "Open Dashboard", "Settings…", "", "Restart BrainBar", "", "Quit BrainBar"]
     }
 
-#if BRAINBAR_UI
     /// An action label, never a claim that a file or folder has already opened.
     static func showLogItemTitle(
         for badge: BadgeStatePresentation,
@@ -244,7 +222,6 @@ final class BrainBarStatusPopoverController: NSObject, NSMenuDelegate {
         if let log = BrainBarJobAlerts.logURL(forKey: key, paths: paths), fileExists(log) { return showLogTitle }
         return "Open logs folder"
     }
-#endif
 
     func toggle(_ sender: Any?) {
         dashboardPanelController?.toggle(anchoredTo: statusItemForTesting.button)
@@ -264,13 +241,8 @@ final class BrainBarStatusPopoverController: NSObject, NSMenuDelegate {
         runtimeCancellables.removeAll()
         collectorCancellables.removeAll()
         statusModelCancellables.removeAll()
-#if BRAINBAR_UI
         newDesignCancellables.removeAll()
         if hasNewDesignStore { newDesignStore.setIconActive(false) }
-#endif
-#if !BRAINBAR_UI
-        statusPublisher.flush()
-#endif
         badgeReadGeneration = UUID()
         appearanceObservation?.invalidate()
         appearanceObservation = nil
@@ -291,12 +263,7 @@ final class BrainBarStatusPopoverController: NSObject, NSMenuDelegate {
     private func configureStatusItem() {
         statusItemForTesting.menu = contextMenuForTesting
         guard let button = statusItemForTesting.button else { return }
-#if BRAINBAR_UI
         renderNewIcon()
-#else
-        button.image = NSImage(systemSymbolName: "brain", accessibilityDescription: "BrainBar")
-        button.toolTip = "BrainBar"
-#endif
         observeAppearance(of: button)
     }
 
@@ -307,17 +274,14 @@ final class BrainBarStatusPopoverController: NSObject, NSMenuDelegate {
                 self?.bindCollector(collector)
             }
             .store(in: &runtimeCancellables)
-#if BRAINBAR_UI
         runtime.$jobsModel
             .receive(on: RunLoop.main)
             .sink { [weak self] model in
                 self?.bindStatusModel(model)
             }
             .store(in: &runtimeCancellables)
-#endif
     }
 
-#if BRAINBAR_UI
     func openNotificationDestination() {
         let button: NSButton? = statusItemForTesting.button
         BrainBarNotificationClick.perform(hasButton: button != nil, popup: {
@@ -339,13 +303,10 @@ final class BrainBarStatusPopoverController: NSObject, NSMenuDelegate {
             .store(in: &statusModelCancellables)
         renderCurrentStatus()
     }
-#endif
 
-    /// The verdict every surface shares; without the app model (daemon target), the badge alone.
+    /// The verdict every surface shares; without the shared model, the badge alone.
     private var currentVerdict: BrainBarStatusVerdict {
-#if BRAINBAR_UI
         if let model = runtime.jobsModel { return model.publishedStatus.verdict }
-#endif
         let badge = badgePresentation
         if let health = badge.healthVerdict {
             let fresh = health.isFresh(now: Date())
@@ -361,15 +322,7 @@ final class BrainBarStatusPopoverController: NSObject, NSMenuDelegate {
     }
 
     private func renderCurrentStatus() {
-#if BRAINBAR_UI
         renderNewIcon()
-#else
-        if let stats = latestStats, let state = latestState {
-            renderStatusIcon(stats: stats, state: state)
-        } else {
-            updateTooltip()
-        }
-#endif
     }
 
     private func bindCollector(_ collector: StatsCollector?) {
@@ -378,16 +331,12 @@ final class BrainBarStatusPopoverController: NSObject, NSMenuDelegate {
         badgeReadGeneration = UUID()
         badgePresentation = .failVisible("Badge state has not been read yet.")
         rawBadgePresentation = nil
-        latestStats = nil
-        latestState = nil
         guard let collector else { return }
 
         Publishers.CombineLatest(collector.$stats, collector.$state)
             .receive(on: RunLoop.main)
-            .sink { [weak self] stats, state in
-                self?.latestStats = stats
-                self?.latestState = state
-                self?.renderStatusIcon(stats: stats, state: state)
+            .sink { [weak self] _, _ in
+                self?.renderStatusIcon()
             }
             .store(in: &collectorCancellables)
 
@@ -415,10 +364,8 @@ final class BrainBarStatusPopoverController: NSObject, NSMenuDelegate {
         history: BadgeReadHistory,
         generation: UUID
     ) {
-#if BRAINBAR_UI
         // B6: in the app, the model's one sampler reads the badge and alerts; no second timer read.
         guard runtime.jobsModel == nil else { return }
-#endif
         badgeReadQueue.async { [weak self] in
             let raw = BadgeStateReader.read(url: url, now: Date(), cadence: cadence, history: history)
             // B2: a recovered job alert clears here exactly as on Backups and the Dashboard.
@@ -433,26 +380,11 @@ final class BrainBarStatusPopoverController: NSObject, NSMenuDelegate {
         }
     }
 
-    private func renderStatusIcon(stats: BrainDatabase.DashboardStats, state _: PipelineState) {
+    private func renderStatusIcon() {
         // Setting NSStatusBarButton.image relayouts its variable-length status item.
-        // Keep AppKit's tracking anchor stable; collectors still cache the latest state.
+        // Keep AppKit's tracking anchor stable.
         guard !isStopped, !isMenuTracking else { return }
-#if BRAINBAR_UI
         renderNewIcon()
-#else
-        let appearance = statusItemForTesting.button?.effectiveAppearance ?? NSAppearance.currentDrawing()
-        let icon = RenderedIcon(agent: stats.recentAgentWriteBuckets, watcher: stats.recentWatcherWriteBuckets,
-                                dot: currentVerdict.dot,
-                                appearance: appearance.bestMatch(from: Self.iconAppearances),
-                                appAppearance: NSApplication.shared.effectiveAppearance.bestMatch(from: Self.iconAppearances),
-                                increaseContrast: Self.increaseContrast())
-        if icon != lastRenderedIcon || statusItemForTesting.button?.image == nil {
-            statusItemForTesting.button?.image = Self.statusIconImage(stats: stats, badgeOn: icon.badgeOn, dot: icon.dot)
-            lastRenderedIcon = icon
-        }
-        updateTooltip()
-        publishRenderedStatus()
-#endif
     }
 
     struct VerdictRow: Equatable {
@@ -479,7 +411,6 @@ final class BrainBarStatusPopoverController: NSObject, NSMenuDelegate {
     }
 
     static let menuWidth: CGFloat = 390
-    static let menuContentWidth: CGFloat = menuWidth - 28
 
     static func backupReceiptColor(_ tone: ObservabilityStatusTone, verdictMode: Bool) -> NSColor {
         if verdictMode { return .secondaryLabelColor }
@@ -527,60 +458,6 @@ final class BrainBarStatusPopoverController: NSObject, NSMenuDelegate {
         return image
     }
 
-    /// One disabled, hosted row; used in the menu and in its submenus.
-    private func infoItem(_ row: VerdictRow, lineLimit: Int?, separator: Bool = false) -> NSMenuItem {
-        let item = NSMenuItem(title: row.text, action: nil, keyEquivalent: "")
-        item.isEnabled = false
-        item.toolTip = row.text
-        let view = NSHostingView(rootView: Self.verdictDetailRow(row, width: Self.menuContentWidth,
-            separator: separator, lineLimit: lineLimit).padding(.horizontal, 14).padding(.vertical, 4))
-        view.frame.size = view.fittingSize
-        item.view = view
-        return item
-    }
-
-    /// "+N more": a native submenu with every row past the cap, then Open Dashboard, so the menu
-    /// itself never grows.
-    private func overflowItem(_ compact: BrainBarCompactNotices) -> NSMenuItem? {
-        guard let title = compact.overflowTitle else { return nil }
-        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-        item.attributedTitle = NSAttributedString(string: title, attributes: [
-            .font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.secondaryLabelColor,
-        ])
-        item.toolTip = compact.overflow.map(\.text).joined(separator: "\n")
-        let submenu = NSMenu(title: title)
-        submenu.autoenablesItems = false
-        for row in compact.overflow { submenu.addItem(infoItem(row, lineLimit: nil)) }
-        item.submenu = submenu
-        submenu.addItem(.separator())
-        let open = NSMenuItem(title: "Open Dashboard", action: #selector(openDashboard(_:)), keyEquivalent: "")
-        open.target = self
-        submenu.addItem(open)
-        return item
-    }
-
-#if !BRAINBAR_UI
-    private func publishRenderedStatus() {
-        guard let dbPath = runtime.databasePath else { return }
-        let health = badgePresentation.healthVerdict
-        let verdict = currentVerdict
-        var items = verdict.currentItems
-        if verdict.dot != .green && items.isEmpty {
-            items = [.init(text: "Health check: \(verdict.dot.rawValue)", kind: .notice)]
-        }
-        let receipt = BrainBarUIStatusReceipt(renderedAt: Date(), dot: verdict.dot,
-            source: verdict.dotOverride == nil || verdict.healthVerdictIsStale ? "fallback" : "verdict", verdictEvaluatedAt: health?.evaluatedAt,
-            reasons: items.map(\.text),
-            appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown",
-            gitCommit: Bundle.main.object(forInfoDictionaryKey: "GitCommit") as? String ?? "unknown", items: items)
-        statusPublisher.publish(receipt, to: BrainBarUIStatusReceipt.url(dbPath: dbPath))
-    }
-
-#endif
-
-    /// The system Increase Contrast setting (High Contrast reaches the icon through it).
-    nonisolated(unsafe) static var increaseContrast: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast }
-
     static let iconAppearances: [NSAppearance.Name] = [.aqua, .darkAqua, .accessibilityHighContrastAqua,
                                                        .accessibilityHighContrastDarkAqua]
 
@@ -611,34 +488,19 @@ final class BrainBarStatusPopoverController: NSObject, NSMenuDelegate {
         renderCurrentStatus()
     }
 
-    private func updateTooltip() {
-        guard !isStopped, !isMenuTracking else { return }
-#if BRAINBAR_UI
-        statusItemForTesting.button?.toolTip = newDesignStore.model.headline
-#else
-        statusItemForTesting.button?.toolTip = currentVerdict.tooltip
-#endif
-    }
-
 #if DEBUG
-#if BRAINBAR_UI
     func setDiagnosticsOpenerForTesting(_ opener: @escaping () -> Void) { diagnosticsOpener = opener }
-#endif
     func setMenuTrackingForTesting(_ tracking: Bool) { isMenuTracking = tracking }
     var statusVerdictForTesting: BrainBarStatusVerdict { currentVerdict }
     var statusDotForTesting: Bool { currentVerdict.needsAttention }
-    /// The badge input retained when the real status-item image was rendered; nil before rendering.
-    var renderedStatusDotForTesting: Bool? { lastRenderedIcon?.badgeOn }
-    func renderStatusIconForTesting(stats: BrainDatabase.DashboardStats, state: PipelineState) {
-        renderStatusIcon(stats: stats, state: state)
+    func renderStatusIconForTesting(stats _: BrainDatabase.DashboardStats, state _: PipelineState) {
+        renderStatusIcon()
     }
     func setBadgeForTesting(_ raw: BadgeStatePresentation, alertsURL: URL) {
         rawBadgePresentation = raw
         badgePresentation = raw
         jobAlertsURL = alertsURL
-#if BRAINBAR_UI
         runtime.jobsModel?.applyHealthBadge(raw, alertsRead: BrainBarJobAlerts.readResult(url: alertsURL))
-#endif
     }
 #endif
 
@@ -666,7 +528,6 @@ final class BrainBarStatusPopoverController: NSObject, NSMenuDelegate {
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-#if BRAINBAR_UI
         if let model = runtime.jobsModel {
             // B6: opening the menu reads no file. It shows the sampler's cached inputs, and only
             // re-publishes from them (e.g. a Drive change that landed since the last tick).
@@ -676,41 +537,11 @@ final class BrainBarStatusPopoverController: NSObject, NSMenuDelegate {
         } else {
             reconcileBadgeFromAlertFile()
         }
-#else
-        reconcileBadgeFromAlertFile()
-#endif
-#if BRAINBAR_UI
         newDesignStore.refresh()
         newMenuBuilder.populate(menu)
         renderNewIcon()
-#else
-        // S5: the menu text is the shared verdict, the same one the icon and Dashboard render.
-        let verdict = currentVerdict
-
-        for item in verdictItems { menu.removeItem(item) }
-        verdictItems = []
-        let health = badgePresentation.healthVerdict.flatMap { $0.isFresh(now: Date()) ? $0 : nil }
-
-        // At most three ranked rows, then "+N more"; nothing is dropped.
-        let compact = BrainBarCompactNotices(rows: Self.problemRows(verdict, health: health))
-        for (index, row) in compact.visible.enumerated() {
-            verdictItems.append(infoItem(row, lineLimit: Self.menuRowLineLimit,
-                separator: index > 0 && row.state == nil && compact.visible[index - 1].state != nil))
-        }
-        if let overflow = overflowItem(compact) { verdictItems.append(overflow) }
-        for (index, item) in verdictItems.enumerated() { menu.insertItem(item, at: 1 + index) }
-        statusLineItem.title = Self.statusLineTitle(for: verdict)
-        statusLineItem.image = verdict.isChecking && compact.entries.isEmpty ? nil : Self.headlineDotImage(verdict.dot)
-        statusLineItem.attributedTitle = NSAttributedString(string: statusLineItem.title,
-            attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: NSColor.labelColor])
-        // The row's tooltip keeps every current reason: dot issues first, then neutral notices.
-        let fullReason = (verdict.attention + verdict.notices).joined(separator: "; ")
-        statusLineItem.toolTip = fullReason.isEmpty ? nil : fullReason
-
-#endif
     }
 
-#if BRAINBAR_UI
     @objc private func openDiagnostics(_ sender: Any?) {
         contextMenuForTesting.cancelTracking()
         Task { @MainActor [weak self] in
@@ -722,9 +553,8 @@ final class BrainBarStatusPopoverController: NSObject, NSMenuDelegate {
     func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) {
         newMenuBuilder.menu(menu, willHighlight: item)
     }
-#endif
 
-    /// Without the app model (the daemon target), the menu reconciles the badge with the alert file.
+    /// Without the shared model, the menu reconciles the badge with the alert file.
     private func reconcileBadgeFromAlertFile() {
         guard let raw = rawBadgePresentation, let jobAlertsURL else { return }
         badgePresentation = raw.reconciled(with: BrainBarJobAlerts.read(url: jobAlertsURL))
@@ -738,66 +568,10 @@ final class BrainBarStatusPopoverController: NSObject, NSMenuDelegate {
         NotificationCenter.default.addObserver(self, selector: #selector(menuTrackingDidBegin(_:)),
             name: NSMenu.didBeginTrackingNotification, object: contextMenuForTesting)
         contextMenuForTesting.autoenablesItems = false
-#if BRAINBAR_UI
         newMenuBuilder.populate(contextMenuForTesting)
-#else
-        statusLineItem.title = Self.statusLineTitle(for: badgePresentation)
-        statusLineItem.toolTip = badgePresentation.reason.isEmpty ? nil : badgePresentation.reason
-        statusLineItem.isEnabled = false
-        contextMenuForTesting.addItem(statusLineItem)
-
-        contextMenuForTesting.addItem(NSMenuItem.separator())
-        contextMenuForTesting.addItem(
-            NSMenuItem(
-                title: "Open Dashboard",
-                action: #selector(openDashboard(_:)),
-                keyEquivalent: ""
-            )
-        )
-        contextMenuForTesting.addItem(
-            NSMenuItem(
-                title: "Settings…",
-                action: #selector(openSettings(_:)),
-                keyEquivalent: ""
-            )
-        )
-
-        contextMenuForTesting.addItem(NSMenuItem.separator())
-        contextMenuForTesting.addItem(
-            NSMenuItem(
-                title: "Restart BrainBar",
-                action: #selector(restartBrainBar(_:)),
-                keyEquivalent: ""
-            )
-        )
-        contextMenuForTesting.addItem(NSMenuItem.separator())
-        contextMenuForTesting.addItem(
-            NSMenuItem(
-                title: "Quit BrainBar",
-                action: #selector(quitBrainBar(_:)),
-                keyEquivalent: ""
-            )
-        )
-
-        for item in contextMenuForTesting.items where item.action != nil {
-            item.target = self
-        }
-#endif
-    }
-
-    @objc private func openDashboard(_ sender: Any?) {
-        dashboardPanelController?.showDashboard()
-    }
-
-    @objc private func restartBrainBar(_ sender: Any?) {
-        BrainBarProcessControl.restart()
     }
 
     @objc private func openSettings(_ sender: Any?) {
         BrainBarSettingsActions.openSettingsWindow(databasePath: runtime.databasePath)
-    }
-
-    @objc private func quitBrainBar(_ sender: Any?) {
-        BrainBarProcessControl.quit()
     }
 }
