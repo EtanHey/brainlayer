@@ -2343,6 +2343,7 @@ IDX_FOCUSED_MAPPINGS = (
             "test_maintenance_calendar_leases.py",
             "test_index_calendar_custody.py",
             "test_index_calendar_deferrals.py",
+            "test_backup_occurrence.py",
         ),
     ),
     (
