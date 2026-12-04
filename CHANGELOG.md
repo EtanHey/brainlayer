@@ -46,6 +46,7 @@
 
 - BrainBar's tab highlight moves with the page during a horizontal swipe. It settles with the page on release and returns with it when the swipe is cancelled (#1955).
 - Use `brainlayer schedule list` and `brainlayer schedule set backup` to choose a maintenance and backup time, turn automatic runs off or on, or restore the default. Schedule changes are recoverable and refuse to run during maintenance. Saved settings survive keg upgrades, and BrainBar shows a verified disabled schedule as Off (#1956).
+- In BrainBar’s Backups and Jobs pages, change the backup time and turn automatic runs off or on. Changes save in the order you make them, and the reason for a failed save stays visible (#1957).
 
 ## [1.6.22] - 2026-12-03
 
