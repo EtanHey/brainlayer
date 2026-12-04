@@ -42,6 +42,23 @@ final class BrainBarCLIRunnerTests: XCTestCase {
         XCTAssertLessThan(elapsed, 2)
     }
 
+    func test_stderr_is_separate_and_only_captured_for_the_opted_in_arguments() throws {
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let arguments = ["-c", #"printf '{}\n'; printf "No such command 'schedule'.\n" >&2; exit 2"#]
+        let runner = ProcessBrainLayerCLIRunner(environment: ["BRAINLAYER_CLI": "/bin/sh"], updateRoot: scratch.path,
+                                               captureStandardErrorFor: arguments)
+        let captured = try XCTUnwrap(runner.run(arguments, timeout: 5))
+        XCTAssertEqual(captured.terminationStatus, 2)
+        XCTAssertEqual(captured.stdout, "{}\n")
+        XCTAssertEqual(captured.stderr, "No such command 'schedule'.\n")
+
+        let otherArguments = arguments + ["another-call"]
+        let ignored = try XCTUnwrap(runner.run(otherArguments, timeout: 5))
+        XCTAssertEqual(ignored.stdout, captured.stdout)
+        XCTAssertEqual(ignored.stderr, "")
+    }
+
     func test_a_child_that_ignores_sigterm_is_killed_with_its_group_at_timeout_plus_grace() {
         // Ignored signals survive exec, so the backgrounded sleep ignores SIGTERM too.
         let (result, elapsed) = sh(#"trap "" TERM; sleep 5 & echo "pids $$ $!"; wait"#, timeout: 0.3, grace: 0.3)
