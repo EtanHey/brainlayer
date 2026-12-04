@@ -53,6 +53,21 @@ def _make_stub_bin(tmp_path: Path, *, pytest_exit: int, bun_exit: int | None) ->
     return pytest_log, bun_log
 
 
+def _expose_pytest_stub_as_module(tmp_path: Path, env: dict[str, str]) -> None:
+    """Use the same argument recorder for PATH pytest and the full suite's python -m pytest."""
+    directory = tmp_path / "bin"
+    (directory / "pytest.py").write_text(
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "stub = str(Path(__file__).with_name('pytest'))\n"
+        "os.execv(stub, [stub, *sys.argv[1:]])\n"
+    )
+    paths = [str(directory)]
+    if env.get("PYTHONPATH"):
+        paths.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(paths)
+
+
 # By PREFIX, not by name: the enumerated list went stale the moment #775 added
 # BRAINLAYER_PREPUSH_TAG downstream, and a `git push origin vX` -- which is exactly when the hook
 # exports it -- then failed its own gate, because three tests below measured the ambient tag branch
@@ -959,6 +974,7 @@ def test_changed_only_scope_falls_back_when_mapped_and_unmapped_sources_change(t
     pytest_log, bun_log = _make_stub_bin(tmp_path, pytest_exit=0, bun_exit=0)
 
     env = _script_env()
+    _expose_pytest_stub_as_module(tmp_path, env)
     env["PATH"] = f"{tmp_path / 'bin'}:{env['PATH']}"
     env["BRAINLAYER_TEST_ROOT"] = str(test_root)
     env["BRAINLAYER_USE_UV"] = "0"
@@ -1167,6 +1183,7 @@ def test_worker_prepush_excludes_real_db_test_files(tmp_path: Path) -> None:
     pytest_log, bun_log = _make_stub_bin(tmp_path, pytest_exit=0, bun_exit=0)
 
     env = _script_env()
+    _expose_pytest_stub_as_module(tmp_path, env)
     env["PATH"] = f"{tmp_path / 'bin'}:{env['PATH']}"
     env["BRAINLAYER_TEST_ROOT"] = str(test_root)
     env["BRAINLAYER_USE_UV"] = "0"
@@ -1179,9 +1196,10 @@ def test_worker_prepush_excludes_real_db_test_files(tmp_path: Path) -> None:
     result = subprocess.run(["bash", str(SCRIPT_PATH)], capture_output=True, text=True, env=env)
 
     assert result.returncode == 0
-    logged = pytest_log.read_text()
-    assert f"--ignore={test_root / 'test_vector_store.py'}" in logged
-    assert f"--ignore={test_root / 'test_engine.py'}" in logged
+    full_calls = [line for line in pytest_log.read_text().splitlines() if f"{test_root}/ -v" in line]
+    assert len(full_calls) == 1
+    assert f"--ignore={test_root / 'test_vector_store.py'}" in full_calls[0]
+    assert f"--ignore={test_root / 'test_engine.py'}" in full_calls[0]
 
 
 def test_default_unit_mark_expression_deselects_embedding_model_tests() -> None:
