@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from tests.test_full_suite_receipt import ROOT, calls, git, receipts, run
-from tests.test_full_suite_receipt import lane as lane
+from tests.test_full_suite_receipt import lane as lane  # explicit fixture re-export for pytest collection
 
 
 def commit(repo: Path) -> None:
@@ -361,6 +361,7 @@ where = ["src"]
         capture_output=True,
         text=True,
         timeout=60,
+        check=False,
     )
     assert synced.returncode == 0, synced.stdout + synced.stderr
     commit(repo)  # Includes uv.lock; normal uv invocation must keep a clean tree.

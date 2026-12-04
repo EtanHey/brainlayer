@@ -16,6 +16,7 @@ import importlib.util
 import json
 import os
 import platform
+import shutil
 import stat
 import subprocess
 import sys
@@ -30,8 +31,17 @@ def encoded(value: object) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
 
 
+def executable(name: str) -> str:
+    path = shutil.which(name)
+    if path is None:
+        raise FileNotFoundError(f"missing required executable: {name}")
+    return os.path.abspath(path)
+
+
 def git(root: Path, *args: str) -> str:
-    return subprocess.check_output(["git", "-C", str(root), *args], text=True, stderr=subprocess.DEVNULL).strip()
+    return subprocess.check_output(
+        [executable("git"), "-C", str(root), *args], text=True, stderr=subprocess.DEVNULL
+    ).strip()
 
 
 def private(path: Path, *, directory: bool = False) -> None:
@@ -74,7 +84,7 @@ def key_for(common: str) -> bytes:
         return key
 
 
-def context(root: Path, command: list[str], mark: str) -> tuple[dict, Path, bytes]:
+def verify_checkout(root: Path) -> None:
     if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
         raise ValueError("CI evidence is outside local trust context")
     # A caller's alternate test root, tree name or pytest selectors are not proof
@@ -92,6 +102,10 @@ def context(root: Path, command: list[str], mark: str) -> tuple[dict, Path, byte
         spec = importlib.util.find_spec("brainlayer")
         if spec is None or spec.origin is None or Path(spec.origin).resolve() != source:
             raise ValueError("Python does not resolve BrainLayer from this checkout")
+
+
+def context(root: Path, command: list[str], mark: str) -> tuple[dict, Path, bytes]:
+    verify_checkout(root)
     tree = git(root, "rev-parse", "HEAD^{tree}")
     common = git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
     cache = Path(os.environ.get("BRAINLAYER_PREPUSH_CACHE_DIR", str(Path(common) / "brainlayer-full-suite-v1")))
@@ -215,8 +229,8 @@ def enter_gate(root: Path, command: list[str], mark: str) -> None:
             os.close(fd)
     if expected == "uncacheable" and fd == 9:
         os.close(fd)
-    os.execvp(
-        "bash",
+    os.execv(
+        executable("bash"),
         ["bash", str(root / "scripts/run_tests.sh"), "--prepush-budgeted", "--receipt-gate", expected, sys.executable],
     )
 
@@ -235,7 +249,7 @@ def run(root: Path, command: list[str], mark: str, pending: Path, expected: str 
     if candidate and reusable(candidate[1], candidate[0], candidate[2]):
         print(f"REUSE: proven local full pytest suite for tree {candidate[0]['tree']} ({candidate[1]})", flush=True)
         return 0
-    result = subprocess.run(command, cwd=root).returncode
+    result = subprocess.run(command, cwd=root, check=False).returncode
     if result == 0 and candidate:
         try:
             # A test, concurrent edit, environment or dependency change during

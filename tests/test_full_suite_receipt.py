@@ -98,7 +98,12 @@ def test_full_execution():
 def run(lane, expected=0, **changes):
     repo, env = lane
     result = subprocess.run(
-        ["bash", str(repo / "scripts/run_tests.sh")], env={**env, **changes}, capture_output=True, text=True, timeout=30
+        ["bash", str(repo / "scripts/run_tests.sh")],
+        env={**env, **changes},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
     )
     assert result.returncode == (1 if changes.get("SUITE_FAIL") == "1" else expected), result.stdout + result.stderr
     return result.stdout
