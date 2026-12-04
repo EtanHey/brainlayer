@@ -29,25 +29,28 @@ def _save(directory: Path, occurrence: dict) -> None:
     sync_directory(directory)
 
 
-def _receipt_proof(day: dt.date, now: dt.datetime, *, closed: bool) -> tuple[str | None, bool]:
+def _refresh_proof(occurrence: dict, now: dt.datetime, *, closed: bool = False) -> dict:
+    day = dt.datetime.fromisoformat(occurrence["due"]).date()
     db = backup.get_db_path()
     log = backup._backup_log_path(None, db_path=db)
     try:
         receipts = backup._read_backup_receipts(log, strict=True)
     except FileNotFoundError:
-        return None, False
+        return occurrence
     cutoff = dt.datetime.combine(day + dt.timedelta(days=1), dt.time()).astimezone(dt.UTC) if closed else now
     staging = Path(os.environ.get("BRAINLAYER_BACKUP_STAGING_DIR", str(backup.DEFAULT_STAGING_DIR))).expanduser()
     dated = []
     for row in receipts:
-        if row.get("db") != str(db) or not row.get("snapshot_created_at"):
+        if row.get("backup_log_provenance") != "real" or row.get("db") != str(db) or not row.get("snapshot_created_at"):
             continue
         created = backup._snapshot_created_time(row)
         if created is None or backup.local_backup_date(created) != day:
             continue
         if closed and "recorded_at" not in row:
-            # Legacy receipts date the snapshot, but cannot date Drive verification.
-            row = row | {"recorded_at": created.isoformat(), "verified": False}
+            # Creation dates the bytes. An open-day observation can also date
+            # legacy Drive proof for this snapshot, before any later revocation.
+            observed = occurrence["offsite_verified"] and occurrence["snapshot_created_at"] == created.isoformat()
+            row = row | {"recorded_at": created.isoformat(), "verified": observed and row.get("verified") is True}
         try:
             recorded = dt.datetime.fromisoformat(row.get("recorded_at", row.get("attempted_at")))
         except (KeyError, TypeError, ValueError):
@@ -59,11 +62,13 @@ def _receipt_proof(day: dt.date, now: dt.datetime, *, closed: bool) -> tuple[str
             # moved artifact cannot release today's reservation as a local copy.
             row = row | {"local_verified": False}
         dated.append(row)
+    if not dated:
+        return occurrence
     proof = backup_facts(dated)
-    return (
-        proof.local_verified_at.isoformat() if proof.local_verified_at else None,
-        proof.offsite_verified_at is not None,
-    )
+    return occurrence | {
+        "snapshot_created_at": proof.local_verified_at.isoformat() if proof.local_verified_at else None,
+        "offsite_verified": proof.offsite_verified_at is not None,
+    }
 
 
 def _local_archive_present(row: dict, staging: Path) -> bool:
@@ -79,15 +84,6 @@ def _local_archive_present(row: dict, staging: Path) -> bool:
         )
     except (OSError, KeyError, TypeError, ValueError):
         return False
-
-
-def _refresh_proof(occurrence: dict, now: dt.datetime, *, closed: bool = False) -> dict:
-    day = dt.datetime.fromisoformat(occurrence["due"]).date()
-    snapshot, offsite = _receipt_proof(day, now, closed=closed)
-    return occurrence | {
-        "snapshot_created_at": snapshot or occurrence["snapshot_created_at"],
-        "offsite_verified": offsite or occurrence["offsite_verified"],
-    }
 
 
 def _append_once(path: Path, marker: bytes, body: bytes) -> None:
@@ -207,7 +203,7 @@ def reconcile(directory: Path, now: dt.datetime) -> dict | None:
     due = dt.datetime.combine(wall.date(), daily)
     if occurrence.get("due") != due.isoformat():
         occurrence = _new(due)
-    if wall >= due and not occurrence["offsite_verified"]:
+    if wall >= due:
         occurrence = _refresh_proof(occurrence, now)
     if occurrence != priority.read_occurrence(directory):
         _save(directory, occurrence)

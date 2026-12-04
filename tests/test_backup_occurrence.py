@@ -306,6 +306,52 @@ def test_snapshot_and_drive_have_separate_midnight_proofs(deployment):
     assert inbox.read_text().count("[brainlayer-backup-missed") == 1
 
 
+@pytest.mark.parametrize("check_before_midnight", [False, True])
+def test_later_checksum_mismatch_revokes_saved_occurrence(deployment, check_before_midnight):
+    from brainlayer import backup_occurrence as work
+
+    _, state, alerts, _, log, db = deployment
+    receipt(log, db, clock(6), verified=True, recorded=clock(8))
+    assert work.reconcile(state, clock(14))["offsite_verified"]
+    mismatch = json.loads(log.read_text()) | {"recorded_at": clock(17).isoformat(), "drive_md5_match": False}
+    with log.open("a") as stream:
+        stream.write(json.dumps(mismatch) + "\n")
+    if check_before_midnight:
+        observed = work.reconcile(state, clock(18))
+        assert not observed["offsite_verified"] and observed["snapshot_created_at"] is None
+    work.reconcile(state, clock(0, 1, day=DAY + dt.timedelta(days=1)))
+    assert (
+        "Snapshot unconfirmed. Drive verification unconfirmed." in json.loads(alerts.read_text())["backup-missed-day"]
+    )
+
+
+def test_next_day_revocation_does_not_rewrite_closed_day(deployment):
+    from brainlayer import backup_occurrence as work
+
+    _, state, alerts, _, log, db = deployment
+    receipt(log, db, clock(6), verified=True, recorded=clock(8))
+    assert work.reconcile(state, clock(14))["offsite_verified"]
+    midnight = clock(0, day=DAY + dt.timedelta(days=1))
+    mismatch = json.loads(log.read_text()) | {"recorded_at": midnight.isoformat(), "drive_md5_match": False}
+    with log.open("a") as stream:
+        stream.write(json.dumps(mismatch) + "\n")
+    work.reconcile(state, midnight)
+    assert not alerts.exists() or "backup-missed-day" not in json.loads(alerts.read_text())
+
+
+def test_legacy_drive_proof_observed_before_midnight_survives_rollover(deployment):
+    from brainlayer import backup_occurrence as work
+
+    _, state, alerts, _, log, db = deployment
+    receipt(log, db, clock(6), verified=True)
+    row = json.loads(log.read_text())
+    del row["recorded_at"]
+    log.write_text(json.dumps(row) + "\n")
+    assert work.reconcile(state, clock(14))["offsite_verified"]
+    work.reconcile(state, clock(0, 1, day=DAY + dt.timedelta(days=1)))
+    assert not alerts.exists() or "backup-missed-day" not in json.loads(alerts.read_text())
+
+
 def test_inbox_retries_without_blocking_today_or_duplicating_brainbar(deployment):
     from brainlayer import backup_occurrence as work
 
