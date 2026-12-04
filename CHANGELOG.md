@@ -40,6 +40,13 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.23] - 2026-12-04
+
+### BrainBar tracks swipe progress and BrainLayer makes backup schedules editable
+
+- BrainBar's tab highlight moves with the page during a horizontal swipe. It settles with the page on release and returns with it when the swipe is cancelled (#1955).
+- Use `brainlayer schedule list` and `brainlayer schedule set backup` to choose a maintenance and backup time, turn automatic runs off or on, or restore the default. Schedule changes are recoverable and refuse to run during maintenance. Saved settings survive keg upgrades, and BrainBar shows a verified disabled schedule as Off (#1956).
+
 ## [1.6.22] - 2026-12-03
 
 ### BrainBar uses native tabs and gives each Activity chart its own scale
