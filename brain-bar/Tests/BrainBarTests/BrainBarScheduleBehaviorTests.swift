@@ -188,7 +188,9 @@ final class BrainBarScheduleBehaviorTests: XCTestCase {
             case ["schedule", "set", "backup", "--time", "16:30", "--json"]:
                 return Self.reply(Self.parent(time: "16:30", nextRun: "2026-11-15T16:30:00+02:00"))
             case ["schedule", "set", "backup", "--off", "--json"]:
-                return Self.reply(Self.parent(time: "16:30", enabled: false, nextRun: nil))
+                // Read back whichever time the fake CLI last saved, so a dropped time write cannot pass unseen.
+                let saved = calls.all.last { $0.contains("--time") }?[4] ?? "14:00"
+                return Self.reply(Self.parent(time: saved, enabled: false, nextRun: nil))
             default:
                 XCTFail("Unexpected CLI arguments: \(arguments)")
                 return nil
@@ -204,6 +206,47 @@ final class BrainBarScheduleBehaviorTests: XCTestCase {
         let row = try XCTUnwrap(model.row(id: "backup"))
         XCTAssertEqual(row.time?.wireValue, "16:30")
         XCTAssertFalse(row.enabled)
+    }
+
+    // Review of 99954ee12: a successful Off must not wipe the reason a time write just failed for.
+    func testFailedTimeKeepsItsErrorThroughASuccessfulSwitch() async throws {
+        let model = BrainBarScheduleModel(runner: FakeScheduleCLI { arguments, _ in
+            switch arguments {
+            case ["schedule", "list", "--json"]:
+                return Self.list(Self.parent())
+            case ["schedule", "set", "backup", "--time", "16:30", "--json"]:
+                return Self.reply(Self.parent(), error: "The maintenance window is busy.")
+            case ["schedule", "set", "backup", "--off", "--json"]:
+                return Self.reply(Self.parent(enabled: false, nextRun: nil))
+            case ["schedule", "set", "backup", "--on", "--json"]:
+                return Self.reply(Self.parent())
+            case ["schedule", "set", "backup", "--time", "17:00", "--json"]:
+                return Self.reply(Self.parent(time: "17:00", nextRun: "2026-11-15T17:00:00+02:00"))
+            default:
+                XCTFail("Unexpected CLI arguments: \(arguments)")
+                return nil
+            }
+        }, debounce: .milliseconds(50))
+        await model.load()
+
+        model.editTime(id: "backup", time: .init(hour: 16, minute: 30))
+        model.setEnabled(id: "backup", enabled: false)
+        await model.waitForSave(id: "backup")
+        var row = try XCTUnwrap(model.row(id: "backup"))
+        XCTAssertEqual(row.error, "The maintenance window is busy.")
+        XCTAssertEqual(row.time?.wireValue, "14:00")
+        XCTAssertFalse(row.enabled)
+
+        model.setEnabled(id: "backup", enabled: true)
+        await model.waitForSave(id: "backup")
+        XCTAssertEqual(model.row(id: "backup")?.error, "The maintenance window is busy.",
+                       "Switching does not dismiss the time's error")
+        model.editTime(id: "backup", time: .init(hour: 17, minute: 0))
+        XCTAssertNil(model.row(id: "backup")?.error, "A new time edit dismisses the time's error")
+        await model.waitForSave(id: "backup")
+        row = try XCTUnwrap(model.row(id: "backup"))
+        XCTAssertNil(row.error)
+        XCTAssertEqual(row.time?.wireValue, "17:00")
     }
 
 #if DEBUG
@@ -224,10 +267,15 @@ final class BrainBarScheduleBehaviorTests: XCTestCase {
         XCTAssertNotNil(drive.stalledFrom)
         XCTAssertFalse(drive.events.contains { $0.kind == .next })
         XCTAssertNil(drive.scheduledNextText, "A stalled lane promised a next run its rail does not draw")
-        XCTAssertNotNil(stalled.first { $0.id == "backup_local" }?.scheduledNextText)
+        XCTAssertFalse(drive.accessibility.contains(BrainBarMenuPresenter.SurfaceSay.nextRunAt("")), "VoiceOver promised a next run on a stalled lane")
+        let local = try XCTUnwrap(stalled.first { $0.id == "backup_local" })
+        XCTAssertNotNil(local.scheduledNextText)
+        XCTAssertTrue(local.accessibility.contains(BrainBarMenuPresenter.SurfaceSay.nextRunAt("")))
 
         let off = await lanes(.driveSignedOut, enabled: false)
-        XCTAssertEqual(off.first { $0.id == "backup_offsite" }?.scheduledNextText, "Off")
+        let offDrive = try XCTUnwrap(off.first { $0.id == "backup_offsite" })
+        XCTAssertEqual(offDrive.scheduledNextText, "Off")
+        XCTAssertTrue(offDrive.accessibility.hasSuffix(BrainBarMenuPresenter.SurfaceSay.off), "VoiceOver still says the schedule is off")
     }
 #endif
 

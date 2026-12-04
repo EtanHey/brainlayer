@@ -320,14 +320,16 @@ struct NDBackupsPage: View {
                 unconfirmedFrom = events.filter { $0.kind != .next }.map(\.hours).min()
             }
             let waitingDetail = waiting ? store.inputs.backupWaitingSentence : nil
+            // A stalled lane draws no next-run marker, so neither its Next cell nor VoiceOver names a time; Off stays Off.
+            let hidesNext = stalled && next != nil
             let accessibility = Self.laneAccessibility(name, attempts: attempts, row: row,
-                                                       scheduleDetail: scheduleDetail, waitingDetail: waitingDetail)
+                                                       scheduleDetail: hidesNext ? nil : scheduleDetail,
+                                                       waitingDetail: waitingDetail)
             return Lane(id: id, name: name, events: events, unknown: attempts == nil,
                         stalledFrom: stalled ? (history.lastRunHours ?? -Self.past) : nil, unconfirmedFrom: unconfirmedFrom,
                         help: history.retryHelp,
                         number: number, strong: strong, accessibility: accessibility,
-                        // A stalled lane draws no next-run marker, so its Next cell names no time either; Off stays Off.
-                        scheduledNextText: stalled && next != nil ? nil : scheduledNextText)
+                        scheduledNextText: hidesNext ? nil : scheduledNextText)
         }
         // R1.12 (§ C, E1): one name per thing, from the deck: the Drive copies by what they hold, and the check by what it
         // checks (the local copy, not memory itself: its help tag says which is which).

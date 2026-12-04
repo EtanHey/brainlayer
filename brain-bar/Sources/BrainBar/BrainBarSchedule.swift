@@ -64,6 +64,8 @@ final class BrainBarScheduleModel: ObservableObject {
         var pending: [Change] = []
         var inFlight: Change?
         var error: String?
+        /// Which control the error belongs to (true for the time), so a later save of the other control keeps it shown.
+        var errorIsTime: Bool?
 
         var id: String { job.id }
         var showsControls: Bool { job.editable && job.time != nil }
@@ -142,7 +144,10 @@ final class BrainBarScheduleModel: ObservableObject {
             return
         }
         let previous = rows
-        rows = list.jobs.map { job in Row(job: job, error: previous.first { $0.id == job.id }?.error) }
+        rows = list.jobs.map { job in
+            let old = previous.first { $0.id == job.id }
+            return Row(job: job, error: old?.error, errorIsTime: old?.errorIsTime)
+        }
         listError = nil
     }
 
@@ -165,7 +170,8 @@ final class BrainBarScheduleModel: ObservableObject {
               let index = rows.firstIndex(where: { $0.id == id }), rows[index].showsControls else { return }
         editGeneration += 1
         var row = rows[index]
-        row.error = nil
+        // A new edit dismisses its own control's error; the other control's error stays until that control saves.
+        if row.errorIsTime.map({ $0 == change.isTime }) ?? true { row.error = nil; row.errorIsTime = nil }
         row.pending.removeAll { $0.isTime == change.isTime }
         row.pending.append(change)
         rows[index] = row
@@ -188,25 +194,33 @@ final class BrainBarScheduleModel: ObservableObject {
         while !row.pending.isEmpty, row.showsControls {
             let change = row.pending.removeFirst()
             row.inFlight = change
-            row.error = nil
             rows[index] = row
 
             let result = await Self.run(runner, ["schedule", "set", id] + change.arguments + ["--json"])
             row = rows[index]
             let reply = result.flatMap { Self.decode(SetReply.self, $0.stdout) }
             let readback = reply?.job.flatMap { $0.id == id && $0.label == row.job.label ? $0 : nil }
+            var failure: String?
             if let result, !result.timedOut, result.updateBlock == nil, let reply {
                 switch (result.terminationStatus, reply.status, readback) {
                 case (0, .ok, let job?):
                     row.job = job
                 case (1, .error, let job):
                     if let job { row.job = job }
-                    row.error = Self.reason(reply.reason, fallback: "Couldn’t save this schedule.")
+                    failure = Self.reason(reply.reason, fallback: "Couldn’t save this schedule.")
                 default:
-                    row.error = Self.failure(result, action: "save this schedule")
+                    failure = Self.failure(result, action: "save this schedule")
                 }
             } else {
-                row.error = Self.failure(result, action: "save this schedule")
+                failure = Self.failure(result, action: "save this schedule")
+            }
+            // Each write settles only its own control's error: a successful Off keeps a failed time's reason shown.
+            if let failure {
+                row.error = failure
+                row.errorIsTime = change.isTime
+            } else if row.errorIsTime == change.isTime {
+                row.error = nil
+                row.errorIsTime = nil
             }
         }
         row.pending = []
