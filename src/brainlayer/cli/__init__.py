@@ -53,10 +53,12 @@ jobs_app = typer.Typer(help="Inspect and restart installed BrainLayer LaunchAgen
 app.add_typer(jobs_app, name="jobs")
 backup_app = typer.Typer(help="Manage BrainLayer backup authorization")
 app.add_typer(backup_app, name="backup")
+schedule_app = typer.Typer(help="Inspect and change the maintenance schedule")
+app.add_typer(schedule_app, name="schedule")
 
 from ..cli_jobs import register as register_jobs_commands
 
-register_jobs_commands(app, jobs_app)
+register_jobs_commands(app, jobs_app, schedule_app)
 
 from ..cli_drive_archive import register as register_drive_archive_commands
 

@@ -105,7 +105,7 @@ def _replace_launcher_values(value, values):
     return value
 
 
-def rendered_launchers(templates, home, python, env_file, *, job_apps=False):
+def rendered_launchers(templates, home, python, env_file, *, job_apps=False, backup_schedule=None):
     """Render both launchers, optionally applying job apps to all or a set of labels."""
     root = str(interpreter_site(python))
     values = {
@@ -143,6 +143,10 @@ def rendered_launchers(templates, home, python, env_file, *, job_apps=False):
             from .job_app_program import job_app_program
 
             raw = job_app_program(raw, home)
+        if label == NEW[1] and backup_schedule is not None:
+            from .backup_schedule import apply_setting
+
+            raw = apply_setting(raw, backup_schedule)
         result[label] = raw
     return result
 

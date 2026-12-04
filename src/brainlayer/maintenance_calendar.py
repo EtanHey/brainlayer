@@ -216,12 +216,19 @@ class CalendarPlan:
 
 
 def _configured_calendar_start(lib_dir=None):
+    from .backup_schedule import PLIST, parse_time, read_journal, read_setting, schedule_templates
+
+    # Keep explicit recovery bounded against the saved wall time even when
+    # automatic runs are off. A release template only supplies the default.
+    try:
+        _, _, journal = read_journal(Path.home())
+        if setting := read_setting(journal):
+            return parse_time(setting["time"])
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise ValueError("The saved maintenance schedule is unreadable") from exc
     # The installed package ships the launchd templates; source checkouts use the
     # same template. An explicitly supplied lib-dir schedule takes precedence.
-    candidates = ([lib_dir / "com.brainlayer.maintenance.plist"] if lib_dir else []) + [
-        Path(__file__).parent / "launchd/com.brainlayer.maintenance.plist",
-        Path(__file__).parents[2] / "scripts/launchd/com.brainlayer.maintenance.plist",
-    ]
+    candidates = ([lib_dir / PLIST] if lib_dir else []) + list(schedule_templates())
     path = next((path for path in candidates if path.exists()), None)
     if path is None:
         raise ValueError("Nightly calendar start is unavailable")
