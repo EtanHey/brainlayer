@@ -561,13 +561,15 @@ Custody.forget = slow_forget
     assert process.wait(timeout=6) == -signal.SIGKILL
     eventually(lambda: not any(exists(c["pid"]) for c in before.values() if c["pid"]))
     rows = [json.loads(line) for line in (path / "operation-events.jsonl").read_text().splitlines()]
-    row = next(row for row in rows if row["event"] == "heartbeat-suppressed")
+    row = next((row for row in rows if row["event"] == "heartbeat-suppressed"), None)
+    assert row is not None, "missing heartbeat-suppressed event"
     assert row["reason"] == "operation-overdue" and row["operation"] == "spawn:drain"
     assert row["age_s"] >= row["budget_s"] == 2
     assert row["deadline_monotonic"] == row["started_monotonic"] + 2
     assert row["parent_pid"] == process.pid and row["parent_start_time"]
     timeouts = [json.loads(line) for line in (path / "guard-events.jsonl").read_text().splitlines()]
-    timeout = next(row for row in timeouts if row["event"] == "guard-timeout")
+    timeout = next((row for row in timeouts if row["event"] == "guard-timeout"), None)
+    assert timeout is not None, "missing guard-timeout event"
     assert timeout["ts"] >= row["ts"]
 
 
