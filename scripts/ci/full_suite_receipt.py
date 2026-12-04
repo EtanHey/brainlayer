@@ -8,6 +8,7 @@ all checkouts. CI never reads or writes them. A miss always executes the command
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import hmac
 import importlib.metadata
@@ -15,8 +16,6 @@ import importlib.util
 import json
 import os
 import platform
-import shlex
-import shutil
 import stat
 import subprocess
 import sys
@@ -47,18 +46,32 @@ def key_for(common: str) -> bytes:
     directory.mkdir(parents=True, mode=0o700, exist_ok=True)
     private(directory, directory=True)
     path = directory / hashlib.sha256(common.encode()).hexdigest()
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        pass
-    else:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(os.urandom(32))
-    private(path)
-    key = path.read_bytes()
-    if len(key) != 32:
-        raise ValueError("invalid receipt key")
-    return key
+    # Keep the lock inode stable and publish the key atomically. Recover only
+    # a private truncated key left by the previous direct-write implementation.
+    lock = path.with_suffix(".lock")
+    with os.fdopen(os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), "rb") as stream:
+        private(lock)
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        if path.is_symlink():
+            raise ValueError("receipt key must not be a symlink")
+        if path.exists():
+            private(path)
+            key = path.read_bytes()
+            if len(key) == 32:
+                return key
+            if len(key) > 32:
+                raise ValueError("invalid receipt key")
+        fd, temporary = tempfile.mkstemp(prefix=".key-", dir=directory)
+        try:
+            key = os.urandom(32)
+            with os.fdopen(fd, "wb") as output:
+                output.write(key)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, path)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+        return key
 
 
 def context(root: Path, command: list[str], mark: str) -> tuple[dict, Path, bytes]:
@@ -84,17 +97,8 @@ def context(root: Path, command: list[str], mark: str) -> tuple[dict, Path, byte
     cache = Path(os.environ.get("BRAINLAYER_PREPUSH_CACHE_DIR", str(Path(common) / "brainlayer-full-suite-v1")))
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     private(cache, directory=True)
-    executable = Path(shutil.which(command[0]) or command[0]).resolve(strict=True)
-    launcher = executable.read_bytes()
-    if not launcher.startswith(b"#!"):
-        raise ValueError("pytest interpreter is not identifiable")
-    interpreter = shlex.split(launcher.splitlines()[0][2:].decode())
-    if interpreter[:1] == ["/usr/bin/env"]:
-        interpreter = interpreter[1:]
-        if interpreter:
-            interpreter[0] = shutil.which(interpreter[0]) or interpreter[0]
-    if len(interpreter) != 1 or Path(interpreter[0]).parent != Path(sys.executable).parent:
-        raise ValueError("pytest and receipt Python environments differ")
+    if command[:3] != [sys.executable, "-m", "pytest"]:
+        raise ValueError("pytest must execute with the recorded Python")
     # Include the exact command (markers/exclusions), interpreter, installed
     # distributions and executable bytes. Paths within a checkout normalize so
     # a detached worktree can consume the same suite, on this machine only.
@@ -105,6 +109,9 @@ def context(root: Path, command: list[str], mark: str) -> tuple[dict, Path, byte
         "SHLVL",
         "_",
         "PYTEST_CURRENT_TEST",
+        # Darwin rewrites this process service identity across exec; it does
+        # not select tests or Python dependencies.
+        "XPC_SERVICE_NAME",
         "BRAINLAYER_PREPUSH_SCOPE",
         "BRAINLAYER_PREPUSH_TAG",
         "BRAINLAYER_PREPUSH_SELECT_BUDGET",
@@ -125,14 +132,14 @@ def context(root: Path, command: list[str], mark: str) -> tuple[dict, Path, byte
         if name not in operational and not name.startswith("BRAINLAYER_CHANGED_FILES")
     }
     identity = {
-        "schema": 1,
+        "schema": 2,
         "tree": tree,
         "suite": "run_tests.sh/full-unit",
         "command": [arg.replace(str(root), "{root}") for arg in command],
         "mark": mark,
         "python": sys.version,
         "packages": packages,
-        "executable_sha256": hashlib.sha256(launcher.replace(str(root).encode(), b"{root}")).hexdigest(),
+        "executable_sha256": hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest(),
         # Never persist environment values (which may contain credentials).
         "environment_sha256": hashlib.sha256(encoded(environment)).hexdigest(),
         "platform": list(platform.uname()),
@@ -169,11 +176,58 @@ def publish(path: Path, identity: dict, key: bytes) -> None:
         Path(temporary).unlink(missing_ok=True)
 
 
-def run(root: Path, command: list[str], mark: str, pending: Path) -> int:
+def pytest_command(command: list[str]) -> list[str]:
+    if command[:1] != ["pytest"]:
+        raise ValueError("expected runner pytest invocation")
+    return [sys.executable, "-m", "pytest", *command[1:]]
+
+
+def enter_gate(root: Path, command: list[str], mark: str) -> None:
+    """Exec the complete gate holding its context lock, after heavy admission.
+
+    The shell owns fd 9 and closes it around every test/helper invocation. No
+    pytest descendant can retain ownership after the gate process dies.
+    """
+    fd = None
+    expected = "uncacheable"
+    try:
+        actual = pytest_command(command)
+        before, destination, _ = context(root, actual, mark)
+        lock = destination.with_suffix(".lock")
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        private(lock)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("WAIT: equivalent full-suite producer owns this context", flush=True)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        after, _, _ = context(root, actual, mark)
+        if after == before:
+            expected = destination.stem
+            os.dup2(fd, 9, inheritable=True)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"full-suite receipt: coordination unavailable ({exc}); executing gate", flush=True)
+    finally:
+        if fd is not None and fd != 9:
+            os.close(fd)
+    if expected == "uncacheable" and fd == 9:
+        os.close(fd)
+    os.execvp(
+        "bash",
+        ["bash", str(root / "scripts/run_tests.sh"), "--prepush-budgeted", "--receipt-gate", expected, sys.executable],
+    )
+
+
+def run(root: Path, command: list[str], mark: str, pending: Path, expected: str | None) -> int:
     candidate = None
     try:
-        candidate = context(root, command, mark)
+        actual = pytest_command(command)
+        candidate = context(root, actual, mark)
+        if expected != candidate[1].stem:
+            raise ValueError("producer context changed or has no verified lease")
+        command = actual
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        candidate = None
         print(f"full-suite receipt: unavailable ({exc}); executing suite", flush=True)
     if candidate and reusable(candidate[1], candidate[0], candidate[2]):
         print(f"REUSE: proven local full pytest suite for tree {candidate[0]['tree']} ({candidate[1]})", flush=True)
@@ -216,17 +270,25 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--mark", required=True)
-    parser.add_argument("--pending", type=Path, required=True)
+    parser.add_argument("--pending", type=Path)
+    parser.add_argument("--expected")
+    parser.add_argument("--gate", action="store_true")
     parser.add_argument("--finalize", action="store_true")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if args.finalize:
+        if args.pending is None:
+            parser.error("pending receipt required")
         finalize(args.root.resolve(), args.mark, args.pending)
         return 0
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         parser.error("pytest command required")
-    return run(args.root.resolve(), command, args.mark, args.pending)
+    if args.gate:
+        enter_gate(args.root.resolve(), command, args.mark)
+    if args.pending is None:
+        parser.error("pending receipt required")
+    return run(args.root.resolve(), command, args.mark, args.pending, args.expected)
 
 
 if __name__ == "__main__":

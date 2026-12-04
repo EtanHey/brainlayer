@@ -6,7 +6,6 @@ import hashlib
 import hmac
 import json
 import os
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -26,10 +25,14 @@ def lane(tmp_path):
     (repo / "scripts" / "ci").mkdir(parents=True)
     (repo / "tests").mkdir()
     script = (ROOT / "scripts/run_tests.sh").read_text()
-    if os.environ.get("RECEIPT_TEST_BASE"):
-        script = git(ROOT, "show", "HEAD:scripts/run_tests.sh")
+    base = os.environ.get("RECEIPT_TEST_BASE")
+    if base:
+        script = git(ROOT, "show", f"{base}:scripts/run_tests.sh")
     (repo / "scripts/run_tests.sh").write_text(script)
-    shutil.copy(ROOT / "scripts/ci/full_suite_receipt.py", repo / "scripts/ci/full_suite_receipt.py")
+    helper = (ROOT / "scripts/ci/full_suite_receipt.py").read_text()
+    if base:
+        helper = git(ROOT, "show", f"{base}:scripts/ci/full_suite_receipt.py")
+    (repo / "scripts/ci/full_suite_receipt.py").write_text(helper)
     (repo / "tests/test_think_recall_integration.py").write_text("""import os
 from pathlib import Path
 
@@ -41,13 +44,27 @@ def test_full_execution():
     p = Path(os.environ["SUITE_CALLS"])
     with p.open("a") as stream:
         stream.write("full\\n")
+    if os.environ.get("SUITE_EVENTS"):
+        with open(os.environ["SUITE_EVENTS"], "w") as events:
+            events.write("unit\\n")
+        with open(os.environ["SUITE_RELEASE"], "rb", buffering=0) as release:
+            assert release.read(1) == b"x"
+    if os.environ.get("SUITE_EXECUTABLE"):
+        import sys
+        Path(os.environ["SUITE_EXECUTABLE"]).write_text(sys.executable)
+    if os.environ.get("IMPORT_LOG"):
+        import brainlayer
+        with open(os.environ["IMPORT_LOG"], "a") as stream:
+            stream.write(brainlayer.__file__ + "\\n")
     assert os.environ.get("SUITE_FAIL") != "1"
+    if os.environ.get("SUITE_FAIL_FIRST"):
+        assert len(p.read_text().splitlines()) != 1
     if os.environ.get("SUITE_SIGNAL"):
         import signal
         os.kill(os.getpid(), signal.SIGTERM)
 """)
     (repo / "pytest.ini").write_text("[pytest]\n")
-    (repo / ".gitignore").write_text("__pycache__/\n.pytest_cache/\n")
+    (repo / ".gitignore").write_text("__pycache__/\n.pytest_cache/\n.venv/\n")
     git(repo, "init", "-q", "-b", "main")
     git(repo, "add", ".")
     git(
@@ -103,7 +120,7 @@ def test_repeat_reuses_full_suite_but_reruns_registration(lane):
     run(lane)
     output = run(lane)
     assert "PASS: pytest MCP tool registration" in output
-    assert calls(lane) == ["full"]
+    assert calls(lane) == ["full"], output
     assert "REUSE: proven local full pytest suite" in output
     assert len(receipts(lane)) == 1
 

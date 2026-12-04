@@ -13,6 +13,7 @@ UNIT_MARK_EXPR="${BRAINLAYER_PYTEST_MARK_EXPR:-not integration and not live and 
 BRAINLAYER_PREPUSH="${BRAINLAYER_PREPUSH:-0}"
 BRAINLAYER_PREPUSH_SCOPE="${BRAINLAYER_PREPUSH_SCOPE:-full}"
 exit_status=0
+receipt_lock_held=0
 declare -a targeted_pytest_files=()
 declare -a unmapped_changed_files=()
 changed_source_unmapped=0
@@ -30,7 +31,13 @@ run_step() {
   shift
 
   echo "==> $label"
-  "$@"
+  if [ "$receipt_lock_held" = "1" ]; then
+    # A function redirection can save fd 9 on another descriptor while Bash
+    # waits. Close it permanently in a subshell before starting any test/helper.
+    ( exec 9>&-; "$@" )
+  else
+    "$@"
+  fi
   local rc=$?
   exit_status=$(( exit_status | rc ))
 
@@ -669,8 +676,9 @@ map_changed_files_to_pytests() {
         ;;
       scripts/ci/full_suite_receipt.py)
         test_path="$TEST_ROOT/test_full_suite_receipt.py"
-        if [ -f "$test_path" ]; then
+        if [ -f "$test_path" ] && [ -f "$TEST_ROOT/test_full_suite_receipt_overlap.py" ]; then
           append_unique "$test_path"
+          append_unique "$TEST_ROOT/test_full_suite_receipt_overlap.py"
           mapped=1
         fi
         ;;
@@ -680,6 +688,9 @@ map_changed_files_to_pytests() {
           append_unique "$test_path"
           if [ -f "$TEST_ROOT/test_full_suite_receipt.py" ]; then
             append_unique "$TEST_ROOT/test_full_suite_receipt.py"
+          fi
+          if [ -f "$TEST_ROOT/test_full_suite_receipt_overlap.py" ]; then
+            append_unique "$TEST_ROOT/test_full_suite_receipt_overlap.py"
           fi
           mapped=1
         fi
@@ -691,7 +702,7 @@ map_changed_files_to_pytests() {
         # test_release_tag_contains.py must escalate, never narrow to nothing. Mapping it to
         # zero targets and still printing "test gate passed" is the same unchecked-claim
         # fail-open the gate exists to close, one level up.
-        .github/workflows/*.yml|.github/workflows/*.yaml|src/brainlayer/*.py|scripts/launchd/install.sh|scripts/hotlane_brainbar_daemon.py|scripts/kg_rebuild.py|scripts/release_tag_contains.py|scripts/check_stray_apps.py|scripts/harness_probe_contract.py|scripts/harness_probe.py|scripts/harness_probe_native.py|scripts/harness_probe_t3.py|scripts/harness_probe_aqua.py)
+        .github/workflows/*.yml|.github/workflows/*.yaml|src/brainlayer/*.py|scripts/ci/full_suite_receipt.py|scripts/launchd/install.sh|scripts/hotlane_brainbar_daemon.py|scripts/kg_rebuild.py|scripts/release_tag_contains.py|scripts/check_stray_apps.py|scripts/harness_probe_contract.py|scripts/harness_probe.py|scripts/harness_probe_native.py|scripts/harness_probe_t3.py|scripts/harness_probe_aqua.py)
           changed_source_unmapped=1
           unmapped_changed_files+=("$changed")
           ;;
@@ -825,16 +836,30 @@ if [ "${#pytest_unit_cmd[@]}" -gt 0 ]; then
   if [ "$full_unit_suite" = "1" ] && [ "$BRAINLAYER_PREPUSH" = "1" ] && [ -f "$ROOT_DIR/scripts/ci/full_suite_receipt.py" ]; then
     # Only the full unit invocation is reusable. Registration, isolated, Bun,
     # shell and the hook's release checks run on every invocation.
+    receipt_python=(python3)
+    if [ "$BRAINLAYER_USE_UV" = "1" ] && command -v uv >/dev/null 2>&1; then
+      receipt_python=(uv run --extra dev python)
+    fi
+    helper="$ROOT_DIR/scripts/ci/full_suite_receipt.py"
+    if [ "${2:-}" != "--receipt-gate" ]; then
+      # The heavy-slot helper and selected deadline are already outside us.
+      # Re-enter only this runner; never acquire another heavy slot/deadline.
+      exec "${receipt_python[@]}" "$helper" --root "$ROOT_DIR" --mark "$UNIT_MARK_EXPR" --gate -- \
+        pytest --timeout=300 --timeout-method=thread "${pytest_unit_cmd[@]:1}"
+    fi
+    # uv prepared the environment before coordination. Reuse that exact Python
+    # for receipt helpers; recursively invoking uv would rewrite PATH again.
+    receipt_python=("${4:-python3}")
+    if [ "${3:-uncacheable}" != "uncacheable" ]; then
+      receipt_lock_held=1
+    fi
     receipt_pending="$(mktemp "${TMPDIR:-/tmp}/brainlayer-suite.XXXXXXXX")" || exit 1
     trap 'rm -f "$receipt_pending"' EXIT
     receipt_tool() {
-      local helper="$ROOT_DIR/scripts/ci/full_suite_receipt.py"
-      if [ "$BRAINLAYER_USE_UV" = "1" ] && command -v uv >/dev/null 2>&1; then
-        uv run --extra dev python "$helper" --root "$ROOT_DIR" --mark "$UNIT_MARK_EXPR" --pending "$receipt_pending" "$@"
-      else
-        python3 "$helper" --root "$ROOT_DIR" --mark "$UNIT_MARK_EXPR" --pending "$receipt_pending" "$@"
-      fi
+      "${receipt_python[@]}" "$helper" --root "$ROOT_DIR" --mark "$UNIT_MARK_EXPR" \
+        --pending "$receipt_pending" --expected "${receipt_expected:-uncacheable}" "$@"
     }
+    receipt_expected="${3:-uncacheable}"
     run_step "pytest unit suite" receipt_tool -- pytest --timeout=300 --timeout-method=thread "${pytest_unit_cmd[@]:1}"
   else
     run_step "pytest unit suite" "${pytest_unit_cmd[@]}"
@@ -893,7 +918,7 @@ if [ "$exit_status" -ne 0 ]; then
 else
   echo "BrainLayer test gate passed."
   if [ -n "$receipt_pending" ]; then
-    receipt_tool --finalize
+    ( exec 9>&-; receipt_tool --finalize )
   fi
 fi
 

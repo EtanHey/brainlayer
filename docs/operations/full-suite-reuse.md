@@ -8,10 +8,14 @@ The receipt is shared across linked worktrees through the Git common directory:
 `brainlayer-full-suite-v1/<identity digest>.json`. A commit with a different SHA
 but an identical tree can qualify, including a detached release worktree.
 Changing the tree, marker expression, ignore arguments, Python version, installed
-distribution versions, pytest launcher, host/platform or relevant environment
+distribution versions, Python executable, host/platform or relevant environment
 causes a miss. Checkout-relative paths normalize across worktrees. Other
 environment values are represented only by a hash; their contents are never saved.
 A fresh venv qualifies only if its context is equivalent; a mismatch runs the suite.
+The full pytest command uses the receipt helper's exact `sys.executable -m pytest`.
+The non-uv path cannot accidentally execute a different interpreter through a
+same-directory pytest shebang. The normal uv path prepares its environment once
+before coordination, then keeps that selected Python for receipt operations.
 
 Only a clean checkout with the committed `tests/` root qualifies. Caller-provided
 tree names and pytest selector/plugin environment overrides disable reuse.
@@ -28,12 +32,35 @@ atomically only after the full unit invocation **and every remaining runner gate
 pass and the context is revalidated. Failure or interruption before promotion
 cannot publish reusable evidence. Old timestamp-only `.full.ok` files never qualify.
 Cache problems are reported and execute the suite normally.
-Concurrent cache misses can both execute; in-progress evidence is never reusable.
+
+Equivalent callers acquire one context-specific OS file lock before the unit
+invocation. The gate process holds it through registration, isolated, Bun and
+shell checks and receipt promotion. A waiting caller revalidates its context,
+then reuses only a published success and runs all its own ancillary checks.
+Independent contexts use separate locks and can run concurrently. Failure or
+death before publication leaves no reusable success; the surviving waiter can
+become producer. In-progress evidence never qualifies. Tests and helpers do not
+inherit the gate's lock descriptor, so an orphan cannot retain ownership after
+the gate dies. Lock files stay in place; their contents or PID timestamps never
+establish ownership. The kernel releases ownership when the holder dies.
+
+Admission order remains heavy slot, selected deadline, then context lock. The
+coordinator re-enters only the runner and never reacquires a heavy slot or starts
+a nested deadline. Darwin's changing `XPC_SERVICE_NAME` and heavy admission IDs
+identify orchestration processes and are excluded from the environment digest;
+ordinary test-affecting environment changes still invalidate evidence.
+
+Key creation uses a short, separate OS lock and atomic replacement. Only an
+owner-only regular key shorter than 32 bytes can recover from an interrupted
+old direct write; missing keys are created normally. A valid key is preserved.
+Symlink, non-private and oversized key paths are rejected, with tests executed
+without caching. Regenerating a truncated key invalidates its old signatures.
 
 A hit skips only the full unit invocation. MCP registration, isolated eval/hook
 routing, Bun and regression shell gates run again. A changed-only targeted run
-never creates a full-suite receipt. A tag range that requires the full invocation
-can consume matching evidence; a targeted tag range retains its existing checks.
+never creates a full-suite receipt. A changed-only release-tag range with an
+empty, unmapped or no-target selection escalates to the full invocation and may
+produce or consume equivalent evidence. A targeted tag range retains its checks.
 
 ## Release boundaries
 
