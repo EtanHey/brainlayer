@@ -240,13 +240,19 @@ class TestToolDescription:
 
 
 class TestRejectedNeverFollowsACommittedWrite:
+    @pytest.mark.parametrize("slow_writer", [False, True], ids=["normal", "slow-writer"])
     @pytest.mark.asyncio
-    async def test_unknown_outcome_after_commit_is_never_reported_as_rejected(self, tmp_path, monkeypatch):
+    async def test_unknown_outcome_after_commit_is_never_reported_as_rejected(self, tmp_path, monkeypatch, slow_writer):
         """The reviewer's repro: store_memory returns an outcome word we don't know.
 
         Whatever the handler answers, it may not be REJECTED -- the row is on disk.
         A loud failure is acceptable here; a confident lie is not.
         """
+        import threading
+        import time
+
+        import apsw
+
         import brainlayer.store as store_module
         from brainlayer.mcp.store_handler import _store
 
@@ -259,9 +265,27 @@ class TestRejectedNeverFollowsACommittedWrite:
             result["outcome"] = "aggregated"
             return result
 
-        monkeypatch.setenv("BRAINLAYER_STORE_BUSY_BUDGET_MS", "400")
+        # This tests a committed receipt, not the deadline for a busy writer.
+        monkeypatch.setenv("BRAINLAYER_STORE_BUSY_BUDGET_MS", "5000")
         monkeypatch.delenv("BRAINLAYER_ARBITRATED", raising=False)
         monkeypatch.delenv("BRAINLAYER_INTERACTIVE_STORE_QUEUE", raising=False)
+
+        locked = threading.Event()
+
+        def hold_write_lock():
+            conn = apsw.Connection(str(tmp_path / "clarity.db"))
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                locked.set()
+                time.sleep(0.6)
+                conn.execute("ROLLBACK")
+            finally:
+                conn.close()
+
+        writer = threading.Thread(target=hold_write_lock) if slow_writer else None
+        if writer:
+            writer.start()
+            assert locked.wait(5), "second connection did not acquire its write lock"
 
         with (
             patch("brainlayer.mcp.store_handler._get_vector_store", return_value=store),
@@ -284,6 +308,8 @@ class TestRejectedNeverFollowsACommittedWrite:
                 # Failing loudly on an unknown outcome word is a legitimate fix.
                 response = None
 
+        if writer:
+            writer.join()
         assert _row_count(store) == 1, "the write must have really committed for this to be the bug"
         if response is not None:
             assert "REJECTED" not in _response_text(response)
