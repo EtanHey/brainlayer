@@ -593,7 +593,9 @@ def build_backups_section(
             for key, reason in job_alerts.items()
         )
         if not (reclaim_failure and generic_db_alerts):
-            error_type = "job_alert:" + next(iter(job_alerts.values()))
+            # Keep the dated missed-day explanation on the Backups card when
+            # a transient job alert is also active.
+            error_type = "job_alert:" + (job_alerts.get("backup-missed-day") or next(iter(job_alerts.values())))
         alert_input = record_input(resolved_alert_path, status="read", rows_or_bytes=None)
         inputs.append(alert_input)
         if alert_input.get("status") == "future":

@@ -28,6 +28,7 @@ from .backup_daily import (
     default_snapshot_timeout_seconds,
     local_backup_date,
 )
+from .backup_priority import OCCURRENCE_ENV, RECOVERY_ENV
 from .config import configured_brainlayer_env_value, get_user_env_path
 from .drive_credentials import _atomic_write
 from .index_budget import CALENDAR_INDEX_UNWIND_S, calendar_index_budget_s
@@ -664,6 +665,9 @@ def _bounded_snapshot_step(step, now, shutdown_timeout, plan=None):
         raise ValueError("invalid snapshot timeout")
     # Keep snapshot work and shutdown inside the next configured calendar reservation.
     seconds = _snapshot_work_budget(requested, now, shutdown_timeout, plan)
+    if OCCURRENCE_ENV in step.env:
+        midnight = dt.datetime.combine(now.date() + dt.timedelta(days=1), dt.time()).astimezone(dt.UTC)
+        seconds = min(seconds, int((midnight - now.astimezone(dt.UTC)).total_seconds() - shutdown_timeout - 1))
     # The backup's own deadline fires first, so its timeout receipt is written before this kill.
     # The full reserve always applies (#1422): a shrunken one cannot hold the 10 s grace plus the
     # receipt, so a window without a positive work budget beside it defers instead of spawning.
@@ -1116,11 +1120,13 @@ async def run_calendar(
     transcript_recovery=False,
     failed_recovery=False,
     upload_recovery=False,
+    snapshot_schedule=False,
+    snapshot_recovery=False,
     recovery_status=False,
     recovery_result=None,
 ):
     failed_recovery = failed_recovery or upload_recovery
-    if failed_recovery and transcript_recovery:
+    if sum((failed_recovery, transcript_recovery, snapshot_recovery)) > 1:
         raise ValueError("Choose only one recovery mode")
     reply = recovery_result if recovery_result is not None else {}
     if guard_timeout is None:
@@ -1137,7 +1143,13 @@ async def run_calendar(
     token = _calendar_operations.set(operations)
     try:
         leases, custody = await _admit_calendar(
-            steps, directory, date, transcript_recovery or failed_recovery, guard_timeout, shutdown_timeout, sleep_fn
+            steps,
+            directory,
+            date,
+            transcript_recovery or failed_recovery or snapshot_recovery,
+            guard_timeout,
+            shutdown_timeout,
+            sleep_fn,
         )
     except BaseException:
         _calendar_operations.reset(token)
@@ -1158,11 +1170,14 @@ async def run_calendar(
     guard, heartbeat, diagnostics = None, None, None
     active_step, runner_failed = None, 0
     plan, planned, plan_complete = steps, isinstance(steps, CalendarPlan), False
-    kind = "recovery" if transcript_recovery or failed_recovery else "nightly" if planned else "manual"
+    recovery = transcript_recovery or failed_recovery or snapshot_recovery
+    kind = "recovery" if recovery else "nightly" if planned else "manual"
     manual_failed = 0
     runner_started_at = None
     # Recovery owes only its selected steps; a nightly owes its plan even if startup fails.
-    expected_steps = () if transcript_recovery or failed_recovery else (steps.candidates if planned else steps)
+    expected_steps = () if recovery else (steps.candidates if planned else steps)
+    dated_snapshot = snapshot_schedule or snapshot_recovery
+    occurrence = None
     loop = asyncio.get_running_loop()
     try:
         await _blocking(custody.recover, min(1, shutdown_timeout / 2))
@@ -1182,6 +1197,15 @@ async def run_calendar(
         if not isinstance(state, dict) or not isinstance(state.get("deferrals"), dict):
             raise ValueError("unknown calendar state")
         await _blocking(_recover_abandoned, directory, state, steps, today=now_fn().date())
+        if dated_snapshot:
+            from . import backup_occurrence
+
+            now = now_fn()
+            occurrence = await _blocking(backup_occurrence.reconcile, directory, now)
+            if snapshot_recovery:
+                date = now.date()
+            elif date != now.date():
+                occurrence = None  # A delayed full invocation cannot pick up tomorrow's occurrence.
         manual_failed = int(kind == "manual" and bool(state.get("incomplete_run")))
         if transcript_recovery:
             # The freshness decision shares custody with the entire nightly plan. A competing
@@ -1193,9 +1217,16 @@ async def run_calendar(
             steps = tuple(step for step in candidates if step.name == "jsonl-backup")
             if len(steps) != 1:
                 raise ValueError("transcript recovery requires one transcript step")
+        elif snapshot_recovery:
+            if occurrence is None or occurrence["snapshot_created_at"]:
+                return 0
+            steps = tuple(step for step in steps.candidates if step.name == "backup-snapshot")
         elif planned and not failed_recovery:
             marker = dt.date.fromisoformat(state["last_weekly"]) if state.get("last_weekly") else None
             steps = steps.select(marker)
+            if snapshot_schedule:
+                # Spend the reserved slot on the snapshot before starting indexing.
+                steps.sort(key=lambda step: step.name != "backup-snapshot")
         steps = tuple(steps)
         expected_steps = steps
         weekly_substitution = planned and any(step.name == "maintenance-weekly" for step in steps)
@@ -1215,7 +1246,7 @@ async def run_calendar(
         await _blocking(
             record,
             directory,
-            event="transcript-recovery" if transcript_recovery or failed_recovery else "runner",
+            event="transcript-recovery" if recovery else "runner",
             kind=kind,
             guard=guard.pid,
             guard_start_time=start_time(guard.pid),
@@ -1248,6 +1279,8 @@ async def run_calendar(
             code, missed, reason, step_failed = 1, False, None, False
             invocation = uuid.uuid4().hex if step.name == "backup-daily" else None
             run_id = uuid.uuid4().hex if step.name in MAINTENANCE_STEPS else None
+            tracked = dated_snapshot and step.name == "backup-snapshot"
+            reused = tracked and occurrence is not None and occurrence["snapshot_created_at"] is not None
             try:
                 if failed_recovery:
                     blocked, window, window_reason = await _blocking(
@@ -1261,8 +1294,30 @@ async def run_calendar(
                 if step.name == "index":
                     bounded = await _blocking(_bounded_index_step, step, now_fn(), shutdown_timeout)
                 elif step.name == "backup-snapshot":
-                    bounded = await _blocking(_bounded_snapshot_step, step, now_fn(), shutdown_timeout, plan)
-                if client is None or _snapshot_upload_dependency(step, steps, results):
+                    if tracked and occurrence is not None:
+                        step = replace(
+                            step,
+                            env=step.env
+                            | {
+                                OCCURRENCE_ENV: occurrence["due"],
+                                RECOVERY_ENV: str(int(snapshot_recovery)),
+                            },
+                        )
+                    if not reused:
+                        bounded = await _blocking(_bounded_snapshot_step, step, now_fn(), shutdown_timeout, plan)
+                if reused:
+                    await _blocking(
+                        record,
+                        directory,
+                        event="snapshot-reused",
+                        scheduled_date=date.isoformat(),
+                        snapshot_created_at=occurrence["snapshot_created_at"],
+                        offsite_verified=occurrence["offsite_verified"],
+                    )
+                    code = 0
+                elif tracked and occurrence is None:
+                    code, reason = 75, "snapshot-not-due"
+                elif client is None or _snapshot_upload_dependency(step, steps, results):
                     code, reason = 75, "supervisor-status-unavailable" if client is None else "snapshot-incomplete"
                 elif bounded is None:
                     code, reason = 75, "maintenance-window"
@@ -1358,6 +1413,12 @@ async def run_calendar(
                 stop.set()  # Custody/protocol failures abort; ordinary child failures remain isolated.
             # Receipt fsync, alert locking and osascript must not starve the guard heartbeat.
             stopped = stop.is_set() and not step_failed
+            if tracked and occurrence is not None and not reused:
+                confirmed = await _blocking(
+                    backup_occurrence.finish_snapshot, directory, occurrence, now_fn(), code, reason
+                )
+                if not confirmed and code == 0:
+                    code, reason = 75, "snapshot-receipt-unconfirmed"
             if code not in (0, 75) and not stopped:
                 results[step.name] = "failed"  # Retain the child failure even if completion is cancelled.
             results[step.name] = await _finish_step(
@@ -1460,7 +1521,7 @@ async def run_calendar(
             raise
         finally:
             try:
-                if not failed_recovery or runner_started_at is not None:
+                if not (failed_recovery or snapshot_recovery) or runner_started_at is not None:
                     await _blocking(
                         record,
                         directory,

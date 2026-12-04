@@ -391,6 +391,9 @@ def _append_json_log(path: Path, payload: dict[str, Any]) -> None:
         fcntl.flock(handle, fcntl.LOCK_EX)
         with path.open("rb") as reader:
             prefix = _receipt_append_prefix(handle.fileno(), reader.fileno())
+        if payload.get("snapshot_created_at"):
+            # Completion evidence must not be backdated to the start of a long-running upload.
+            payload["recorded_at"] = dt.datetime.now(dt.UTC).isoformat()
         handle.write(prefix + json.dumps(payload, sort_keys=True) + "\n")
         handle.flush()
         os.fsync(handle.fileno())  # Persist before close releases the lock shared with log_cap.
@@ -5413,6 +5416,7 @@ def main(argv: list[str] | None = None) -> int:
     if _env_flag_enabled(BACKUP_SUPERVISED_CHILD_ENV):
         return _run_backup_process(timeout_seconds)
     from .backup_heavy_gate import BackupGateDeferred, backup_heavy_gate, expected_phase_seconds
+    from .backup_priority import OCCURRENCE_ENV, RECOVERY_ENV
     from .job_alerts import report
 
     key = "backup-snapshot" if snapshot_phase else "backup-daily"
@@ -5429,6 +5433,9 @@ def main(argv: list[str] | None = None) -> int:
             if deadline is not None
             else admission_started + timeout_seconds - minimum_work
         )
+        if snapshot_phase and os.environ.get(OCCURRENCE_ENV) and os.environ.get(RECOVERY_ENV) == "1":
+            # The next supervisor tick retries under the same dated reservation.
+            admission_deadline = min(admission_deadline, admission_started + 15)
         with backup_heavy_gate(deadline=admission_deadline, job_key=key):
             timeout_seconds -= math.floor(time.monotonic() - admission_started)
             code = _supervise_backup_process(

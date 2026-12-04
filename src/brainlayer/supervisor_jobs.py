@@ -282,6 +282,17 @@ def _add_backup_recovery(components, path):
         stdout=logs / "database-upload-recovery.out.log",
         stderr=logs / "database-upload-recovery.err.log",
     )
+    upload = components["database-upload-recovery"]
+    components["database-snapshot-recovery"] = replace(
+        upload,
+        argv=tuple("--recover-snapshot" if arg == "--recover-upload" else arg for arg in upload.argv),
+        interval=300,
+        # The snapshot itself uses the calendar's bounded work deadline. Keep the
+        # supervisor backstop long enough to reap the group after an in-flight attempt.
+        run_timeout=TRANSCRIPT_RECOVERY_RUN_TIMEOUT,
+        stdout=logs / "database-snapshot-recovery.out.log",
+        stderr=logs / "database-snapshot-recovery.err.log",
+    )
 
 
 def run_daemon(manifest: Path, socket: Path | None = None):

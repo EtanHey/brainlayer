@@ -74,6 +74,18 @@ def test_m1_post_lock_resource_deferral_frees_next_before_retry(admission, monke
         assert not next_slot.exists()
 
 
+def test_backup_release_preserves_replacement_owner(admission):  # noqa: F811
+    path, _ = admission
+    lock = path / "lock"
+    parked = path / "parked"
+    with pytest.raises(RuntimeError, match="Backup lock directory changed"), gate.backup_heavy_gate():
+        lock.rename(parked)
+        lock.mkdir()
+        (lock / "owner").write_text("foreign owner")
+    assert (lock / "owner").read_text() == "foreign owner"
+    assert "brainlayer-backup" in (parked / "owner").read_text()
+
+
 @pytest.mark.parametrize("weekly", [False, True])
 @pytest.mark.parametrize("snapshot_code", [0, 1, 75])
 def test_calendar_releases_heavy_custody_before_upload(

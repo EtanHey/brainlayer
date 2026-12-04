@@ -15,6 +15,7 @@ LABEL = "com.brainlayer.maintenance"
 PLIST = f"{LABEL}.plist"
 SETTING = "backup_schedule"
 PENDING = "backup_schedule_pending"
+SCHEDULE_CHANGED = "backup_schedule_changed_at"
 
 
 class ScheduleError(RuntimeError):
@@ -405,6 +406,8 @@ def _set_locked(home, runtime, receipt, expected, journal, time, off, on, defaul
     if read_owned(path) != old:
         raise ScheduleError("The maintenance plist changed before the schedule could be saved.")
     committed = _updated_journal(journal, new, settings, default=default, preserve_source=on and current["enabled"])
+    if target != daily:
+        committed[SCHEDULE_CHANGED] = dt.datetime.now(dt.UTC).isoformat()
     pending = journal | {"phase": "migrating", PENDING: settings}
     pending_bytes = json.dumps(pending).encode()
     committed_bytes = json.dumps(committed).encode()

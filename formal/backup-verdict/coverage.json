@@ -14,20 +14,20 @@
       "sha256": "e7c01b2edbe84876ac97941c7705138e24d5aa4d44951824b79776905c7cf089"
     },
     "src/brainlayer/backup_daily.py": {
-      "sha": "2026-11-30 backup-disk-gate: re-read TakeSnapshot, Upload and RemoveAfterUpload. Pre-upload rotation uses the existing sweep with current exact Drive proof for every deleted artifact, plus a newer intact integrity-checked local retention slot under staging custody. RemoveAfterUpload already requires only the removed snapshot's OffOK, not the newer snapshot's upload. local_sweep remains housekeeping and grants no verified fact. No model change. Existing historical line references retain line_refs_at provenance. 2026-11-30 lead CI fix (ea2ffc476): _archive_rotation_reclaimable returns 0 when the machine id is unresolvable (fail closed, like an unreadable journal), so admission keeps the real disk-shortfall reason and no early rotation happens. That only removes a RemoveAfterUpload opportunity; no model change.",
-      "sha256": "c2ba7a26924d6876d91f7474a00a0bdb014e8a41a2ef043151e6fe748d067b1f"
+      "sha": "2026-12-04 M4 backup occurrence: The journal records observation time for dated receipts. Snapshot recovery caps only its gate wait. The modeled local/Drive verification and proof-before-removal transitions are unchanged.",
+      "sha256": "b61e4491fb8768e8c3c1a2e6cc29bf850ec30ae54ab053fcd5fc20297a53cc96"
     },
     "src/brainlayer/backup_heavy_gate.py": {
-      "sha": "2026-12-01 backup-lock: atomic fleet owner publication and cleanup on all releases; M1 post-acquisition pressure/disk deferral withdraws .next before retry. Re-read BackupVerdict TakeSnapshot/Upload/RemoveAfterUpload and gate admission: no receipt, verification fact, or modeled transition changes.",
-      "sha256": "cbf4f0df84c166cd334335b97a3e580ebd5df421a331c1cdc491873c561c32ef"
+      "sha": "2026-12-04 M4 backup occurrence: Dated M4 attempts revalidate the scheduled occurrence at admission. Identity-checked releases preserve foreign locks. Gate deferral still adds no receipt proof.",
+      "sha256": "bb7ba65e7a684ebdefcb8bd033f4170e3268e96aaf736687f76cde91598ce66c"
     },
     "src/brainlayer/maintenance.py": {
       "sha": "5882de81",
       "sha256": "4b624f51ae2047026dda8599329337a4b8022da375c46c54f428849abecc1587"
     },
     "src/brainlayer/maintenance_calendar.py": {
-      "sha": "35685593a742ff923ae65da38e7c7581996c0fe4",
-      "sha256": "e6853447b64ecb1a3fc1b8d4e584ad7d6ef49156c60d9b874e2b4175b40402ac"
+      "sha": "2026-12-04 M4 backup occurrence: Automatic M4 snapshots run first and resume from durable dated proof. Recovery uses the existing group custody. Exit 75 still defers, and weekly advancement still requires all three weekly success results.",
+      "sha256": "c681bd524f1fd63859ea68931c5c7e9e547445bfa586c71d92ccba0712677246"
     },
     "src/brainlayer/job_alerts.py": {
       "sha": "40f6e6da (atomic opt-in reason refresh)",
@@ -93,9 +93,9 @@
       "Weekly": [
         "src/brainlayer/maintenance.py:1417-1440 (freelist gate; an EXIT_DEFERRED abort is vacuum deferred, #1641)",
         "src/brainlayer/backup_daily.py:3272-3298 (_recent_local_verified_backup: strict read since #1685; latest receipt per snapshot; excludes md5 mismatch, local_removed, abandoned, superseded)",
-        "src/brainlayer/maintenance_calendar.py:873 (exit75 is deferred)",
-        "src/brainlayer/maintenance_calendar.py:1349-1353 (HoldWindowClosed / #1668 HoldBusy defer with75)",
-        "src/brainlayer/maintenance_calendar.py:1381-1382 (last_weekly only on three ok results)"
+        "src/brainlayer/maintenance_calendar.py:877 (exit75 is deferred)",
+        "src/brainlayer/maintenance_calendar.py:1404-1408 (HoldWindowClosed / #1668 HoldBusy defer with75)",
+        "src/brainlayer/maintenance_calendar.py:1442-1444 (last_weekly only on three ok results)"
       ],
       "Damage": [
         "src/brainlayer/backup_daily.py:315-370 (_scan_backup_receipts / _read_backup_receipts: an uncertain line raises under strict)",
@@ -216,5 +216,6 @@
   "retention_apfs_merge_note": "2026-11-23 (lead): merge main 89eb7417 (#1867 APFS clone R1, plus #1865/#1868/#1855) into local-retention c3db0a18. Only this pin file conflicted: backup_daily.py and backup_heavy_gate.py merged without conflict and are re-pinned to the merged bytes; backup_retention.py (#1859) and backup_clone.py (#1867) keep their own pins; every provenance note from both sides is kept. No model change on either side; the clone sweep touches only owned .brainlayer-clone-* staging copies and the retention cohort only verified daily snapshots.",
   "drive_config_retention_merge_note": "2026-11-23 (lead): merge #1859 head b2d15b32 (local retention incl. main through #1869) into #1862. Only this pin file conflicted; sources merged without conflict; shared source pins re-pinned to the merged bytes; all notes from both sides kept. No model change on either side.",
   "backup_lock_r2_note": "2026-12-01 #1934 B1: re-read the mapped receipt/weekly and calendar guard/journal action bodies. Snapshot work now ends before the first configured calendar start plus CALENDAR_RESERVATION after now, including out-of-pause retries and midnight-spanning reservations. Missing start defers with a warning. This only changes wall-clock admission, below the models; successful receipt facts, upload dependency, weekly advancement, guard/custody and journal ordering are unchanged. No model/property change. Source code is pinned to 00ca59b19c7919689209164e0fba700d3e13d06d. Existing source line numbers did not move; helper appended at EOF.",
-  "watcher_activity_note": "PR #1942: PipeVerdict consumes the observed work heartbeat, grace and evidence hold; IngestCoverage models the producer distinction between activity-only snapshots, confirmed progress and completion. Backup receipt, removal and VACUUM transitions are unchanged."
+  "watcher_activity_note": "PR #1942: PipeVerdict consumes the observed work heartbeat, grace and evidence hold; IngestCoverage models the producer distinction between activity-only snapshots, confirmed progress and completion. Backup receipt, removal and VACUUM transitions are unchanged.",
+  "dated_m4_occurrence_note": "2026-12-04: The receipt timestamps support the calendar's new day-close observer, which the verdict model does not cover. Calendar ordering, same-day retry, and missed-day inbox idempotence are exercised separately through isolated processes. TakeSnapshot, Upload, RemoveAfterUpload, and WeeklyRun retain their receipt and weekly-result conditions."
 }

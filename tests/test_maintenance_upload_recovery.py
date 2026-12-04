@@ -274,6 +274,10 @@ def test_supervisor_registers_hourly_upload_recovery(tmp_path, monkeypatch):
     assert upload.env["BRAINLAYER_BACKUP_STAGING_DIR"] == str(tmp_path / "backups")
     assert upload.run_timeout < components["transcript-backup-recovery"].run_timeout
     assert upload.exit_timeout == 60
+    snapshot = components["database-snapshot-recovery"]
+    assert snapshot.interval == 300
+    assert "--recover-snapshot" in snapshot.argv and "--recover-upload" not in snapshot.argv
+    assert snapshot.env == upload.env
 
 
 def test_exhausted_newest_snapshot_does_not_upload_it_via_another_attempt(upload_lane):

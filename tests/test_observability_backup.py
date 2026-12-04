@@ -343,6 +343,19 @@ def test_active_job_alert_enters_backup_health_surface_from_supplied_env(tmp_pat
     assert build_backups_section(env=env, record_input=future_record, now=NOW)["state"] == "unmeasurable"
 
 
+def test_missed_backup_explanation_remains_visible_with_a_transient_alert(tmp_path):
+    alerts = tmp_path / "alerts.json"
+    missed = "2026-12-04 database backup missed. Snapshot unconfirmed. Drive verification unconfirmed."
+    alerts.write_text(json.dumps({"backup-daily": "Database backup waiting", "backup-missed-day": missed}))
+    env = {**_env("healthy-dev"), "BRAINLAYER_JOB_ALERT_PATH": str(alerts), "BRAINLAYER_DB": str(tmp_path / "db")}
+
+    def record(path, **kwargs):
+        return {"path": str(path), "status": kwargs.get("status", "read")}
+
+    result = build_backups_section(env=env, record_input=record, now=NOW)
+    assert result["error_type"] == "job_alert:" + missed
+
+
 def test_usable_expiring_consent_does_not_force_backup_error(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
