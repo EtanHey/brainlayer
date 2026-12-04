@@ -321,7 +321,9 @@ struct NDBackupsPage: View {
             let waitingLate = waiting && waitingOnLateCopy
             let strong = row?.strong == true && !waitingLate
             let stalled = stalls && (driveDown || (id == "backup_offsite" && strong && store.inputs.backupProgress?.isStalled == true))
-            let next = schedule == nil ? fallbackNext : schedule?.nextRun
+            let (next, scheduleDetail, scheduledNextText) = Self.scheduleTerms(
+                schedule, fallbackNext: fallbackNext, capture: store.inputs.capture
+            )
             if let next, !stalled {
                 events.append(.init(hours: next.timeIntervalSince(now) / 3600, kind: .next,
                                     help: Say.nextRunAt(NDR1.hhmm(next, store.inputs.capture))))
@@ -344,15 +346,12 @@ struct NDBackupsPage: View {
                 unconfirmedFrom = events.filter { $0.kind != .next }.map(\.hours).min()
             }
             let waitingDetail = waiting ? store.inputs.backupWaitingSentence : nil
-            let scheduleDetail = schedule?.enabled == false ? Say.off : schedule?.nextRun.map {
-                Say.nextRunAt(NDR1.hhmm($0, store.inputs.capture))
-            }
             let accessibility = [spoken + newest, scheduleDetail, waitingDetail].compactMap { $0 }.joined(separator: ". ")
             return Lane(id: id, name: name, events: events, unknown: attempts == nil,
                         stalledFrom: stalled ? (lastRunHours ?? -Self.past) : nil, unconfirmedFrom: unconfirmedFrom,
                         help: retryHelp.isEmpty ? nil : retryHelp.joined(separator: " "),
                         number: number, strong: strong, accessibility: accessibility,
-                        scheduledNextText: schedule?.nextRunText(now: now))
+                        scheduledNextText: scheduledNextText)
         }
         // R1.12 (§ C, E1): one name per thing, from the deck: the Drive copies by what they hold, and the check by what it
         // checks (the local copy, not memory itself: its help tag says which is which).
@@ -368,6 +367,17 @@ struct NDBackupsPage: View {
                  schedule: conversationsSchedule, stalls: true),
             check,
         ]
+    }
+
+    private static func scheduleTerms(
+        _ schedule: BrainBarScheduleModel.Row?, fallbackNext: Date?, capture: BrainBarMenuCapture
+    ) -> (next: Date?, detail: String?, nextText: String?) {
+        guard let schedule else { return (fallbackNext, nil, nil) }
+        let next = schedule.nextRun
+        let detail = schedule.enabled ? next.map { next in
+            Say.nextRunAt(NDR1.hhmm(next, capture))
+        } : Say.off
+        return (next, detail, schedule.nextRunText(now: capture.now))
     }
 
     /// On this page a concerned copy's age is the fault itself (comp 12): Fault Semibold.

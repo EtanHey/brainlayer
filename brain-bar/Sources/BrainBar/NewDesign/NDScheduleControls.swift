@@ -53,8 +53,8 @@ struct NDScheduleTimeControl: View {
                 let current = model.row(id: row.id)?.time ?? time
                 return Date(timeIntervalSince1970: Double(current.hour * 3600 + current.minute * 60))
             },
-            set: {
-                let components = Self.clock.dateComponents([.hour, .minute], from: $0)
+            set: { date in
+                let components = Self.clock.dateComponents([.hour, .minute], from: date)
                 if let hour = components.hour, let minute = components.minute {
                     model.editTime(id: row.id, time: .init(hour: hour, minute: minute))
                 }
