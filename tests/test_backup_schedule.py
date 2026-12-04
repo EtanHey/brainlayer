@@ -200,7 +200,7 @@ def test_backup_health_recognizes_only_verified_schedule_off(installed, monkeypa
 
     monkeypatch.setattr(observability_backup.subprocess, "run", launchctl)
     health = observability_backup.build_backups_section(env=env, record_input=recorder, now=NOW)
-    assert health["launchd"]["bootstrapped"] is False
+    assert health["launchd"]["bootstrapped"] is (drift is None)
     assert health["db_snapshot"]["verified"] is True
     if drift:
         assert health["error_type"].startswith("maintenance_schedule_unavailable:")
