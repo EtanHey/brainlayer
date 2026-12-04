@@ -250,6 +250,13 @@ map_changed_files_to_pytests() {
           mapped=1
         fi
         ;;
+      src/brainlayer/cli_schedule.py|src/brainlayer/launchd_calendar.py)
+        test_path="$TEST_ROOT/test_backup_schedule.py"
+        if [ -f "$test_path" ]; then
+          append_unique "$test_path"
+          mapped=1
+        fi
+        ;;
       src/brainlayer/brainbar_update_custody.py)
         test_path="$TEST_ROOT/test_brainbar_auto_activation.py"
         if [ -f "$test_path" ]; then

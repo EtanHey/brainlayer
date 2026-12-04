@@ -197,6 +197,12 @@ class CalendarPlan:
     scheduled_date: dt.date
     candidates: tuple[Step, ...]
     nightly_start: dt.time | None = None
+    schedule_lib_dir: Path | None = None
+
+    def current_start(self):
+        if self.schedule_lib_dir is not None:
+            return _plan_calendar_start(self.schedule_lib_dir)
+        return self.nightly_start
 
     def select(self, last_weekly=None):
         sunday = self.scheduled_date - dt.timedelta(days=(self.scheduled_date.weekday() + 1) % 7)
@@ -216,12 +222,19 @@ class CalendarPlan:
 
 
 def _configured_calendar_start(lib_dir=None):
+    from .backup_schedule import PLIST, parse_time, read_journal, read_setting, schedule_templates
+
+    # Keep explicit recovery bounded against the saved wall time even when
+    # automatic runs are off. A release template only supplies the default.
+    try:
+        _, _, journal = read_journal(Path.home())
+        if setting := read_setting(journal):
+            return parse_time(setting["time"])
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise ValueError("The saved maintenance schedule is unreadable") from exc
     # The installed package ships the launchd templates; source checkouts use the
-    # same template. An explicitly supplied lib-dir schedule takes precedence.
-    candidates = ([lib_dir / "com.brainlayer.maintenance.plist"] if lib_dir else []) + [
-        Path(__file__).parent / "launchd/com.brainlayer.maintenance.plist",
-        Path(__file__).parents[2] / "scripts/launchd/com.brainlayer.maintenance.plist",
-    ]
+    # same template. A supplied lib-dir is the first source for the shipped default.
+    candidates = ([lib_dir / PLIST] if lib_dir else []) + list(schedule_templates())
     path = next((path for path in candidates if path.exists()), None)
     if path is None:
         raise ValueError("Nightly calendar start is unavailable")
@@ -233,8 +246,16 @@ def _configured_calendar_start(lib_dir=None):
     return dt.time(interval["Hour"], interval.get("Minute", 0))
 
 
+def _plan_calendar_start(lib_dir):
+    try:
+        return _configured_calendar_start(lib_dir)
+    except (OSError, ValueError, KeyError, TypeError):
+        # Other nightly steps may proceed while snapshots and retries refuse.
+        return None
+
+
 def _retry_window(plan, steps, now, guard_timeout, shutdown_timeout):
-    start = plan.nightly_start if isinstance(plan, CalendarPlan) else _configured_calendar_start()
+    start = plan.current_start() if isinstance(plan, CalendarPlan) else _configured_calendar_start()
     if start is None:
         raise ValueError("Nightly calendar start is unavailable")
     duration = sum(step.timeout for step in steps) + guard_timeout + MAX_STALL_GRACE_S + 2 * shutdown_timeout
@@ -387,12 +408,7 @@ def calendar_steps(python, cli, lib_dir, scheduled_date):
         ),
     )
     steps[3].env["BRAINLAYER_JSONL_BACKUP_DRIVE_FOLDER"] = "Brain Drive/06_ARCHIVE/backups/claude-jsonl"
-    try:
-        start = _configured_calendar_start(lib_dir)
-    except (OSError, ValueError, KeyError, TypeError):
-        # Retries and snapshots refuse without the start; other nightly steps may still run.
-        start = None
-    return CalendarPlan(scheduled_date, steps, start)
+    return CalendarPlan(scheduled_date, steps, _plan_calendar_start(lib_dir), schedule_lib_dir=lib_dir)
 
 
 RUNS_ROTATE_BYTES = 2 * 1024 * 1024
@@ -1511,7 +1527,7 @@ def _snapshot_upload_dependency(step, steps, results):
 def _snapshot_work_budget(requested, now, shutdown_timeout, plan):
     """Bound against the first reservation end after now, including out-of-pause retries."""
     try:
-        start = plan.nightly_start if isinstance(plan, CalendarPlan) else _configured_calendar_start()
+        start = plan.current_start() if isinstance(plan, CalendarPlan) else _configured_calendar_start()
         if start is None:
             raise ValueError("Nightly calendar start is unavailable")
     except ValueError as exc:

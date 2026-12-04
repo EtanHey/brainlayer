@@ -1149,8 +1149,8 @@ def _db_receipt(created_at: str, name: str, **extra: object) -> dict[str, object
     }
 
 
-def _assert_backups_schema(result: dict[str, object]) -> None:
-    for version in ("v1", "v2"):
+def _assert_backups_schema(result: dict[str, object], versions=("v1", "v2")) -> None:
+    for version in versions:
         schema = json.loads((FIXTURES / f"observability-schema.{version}.json").read_text())
         jsonschema.validate(result, {"$defs": schema["$defs"], "$ref": "#/$defs/backups"})
 

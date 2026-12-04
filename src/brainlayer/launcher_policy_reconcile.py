@@ -33,7 +33,16 @@ def _validate_launcher_calendar(launcher):
         validate_calendar_interval(launcher[CALENDAR_KEY])
 
 
-def _transition(previous, prepared):
+def _allowed_keys(label, before, after, inactive_calendar):
+    required = RECONCILABLE_KEYS.get(label, frozenset())
+    if inactive_calendar and label in RECONCILABLE_KEYS and CALENDAR_KEY not in before and CALENDAR_KEY not in after:
+        required = frozenset()
+    if not required <= before.keys() or not required <= after.keys():
+        raise ValueError("launcher configuration changed; explicit replan required")
+    return POLICY_KEYS | required
+
+
+def _transition(previous, prepared, *, inactive_calendar=False):
     """Return a verifiable reconcilable-key transition, or raise for any other edit."""
     files = {}
     diff = {}
@@ -46,10 +55,7 @@ def _transition(previous, prepared):
         # Validate even equal schedules: plist booleans and floats can compare equal to integers.
         _validate_launcher_calendar(before)
         _validate_launcher_calendar(after)
-        required = RECONCILABLE_KEYS.get(label, frozenset())
-        if not required <= before.keys() or not required <= after.keys():
-            raise ValueError("launcher configuration changed; explicit replan required")
-        allowed = POLICY_KEYS | required
+        allowed = _allowed_keys(label, before, after, inactive_calendar)
         old_fixed = {key: value for key, value in before.items() if key not in allowed}
         new_fixed = {key: value for key, value in after.items() if key not in allowed}
         if old_fixed != new_fixed:
@@ -72,7 +78,7 @@ def _transition(previous, prepared):
     return {"files": files, "diff": diff}
 
 
-def transition(previous, prepared):
+def transition(previous, prepared, *, inactive_calendar=False):
     """Collect reconcilable changes per launcher (policy keys plus RECONCILABLE_KEYS for its label).
 
     A launcher whose other keys differ from its published bytes is left out, not refused:
@@ -82,7 +88,7 @@ def transition(previous, prepared):
     files, diff = {}, {}
     for label, new in prepared.items():
         try:
-            one = _transition(previous, {label: new})
+            one = _transition(previous, {label: new}, inactive_calendar=inactive_calendar)
         except ValueError as failure:
             if "explicit replan required" in str(failure):
                 continue
@@ -93,7 +99,7 @@ def transition(previous, prepared):
     return {"files": files, "diff": diff} if diff else None
 
 
-def validate(pending):
+def validate(pending, *, inactive_calendar=False):
     """Validate journal custody without consulting mutable templates."""
     if set(pending) != {"files", "diff"} or set(pending["files"]) != {f"{label}.plist" for label in pending["diff"]}:
         raise ValueError("invalid launcher policy journal")
@@ -104,6 +110,8 @@ def validate(pending):
         if hashlib.sha256(new).hexdigest() != item["new_sha256"]:
             raise ValueError("invalid new launcher policy hash")
         label = name.removesuffix(".plist")
-        candidate = _transition({"published_files": {name: old.hex()}}, {label: new})
+        candidate = _transition(
+            {"published_files": {name: old.hex()}}, {label: new}, inactive_calendar=inactive_calendar
+        )
         if candidate != {"files": {name: item}, "diff": {label: pending["diff"][label]}}:
             raise ValueError("invalid launcher policy transition")
