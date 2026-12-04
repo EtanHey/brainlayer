@@ -465,7 +465,10 @@ if [ "$HANDOFF" = 0 ]; then
 fi
 PREFIX=$(brew --prefix)
 CLI="$PREFIX/bin/brainlayer"
-K="$PREFIX/Cellar/brainlayer/$V"
+CELLAR=$(brew --cellar brainlayer)
+[[ "$CELLAR" = /* && -d "$CELLAR" ]]
+CELLAR=$(cd "$CELLAR" && pwd -P)
+K="$CELLAR/$V"
 NODE_BEFORE=unmeasured
 if [ "$HANDOFF" = 0 ]; then
   [ -w "$(dirname "$APP")" ] || { FAILURE="Homebrew needs permission. Run: brew upgrade --formula etanhey/layers/brainlayer; brew reinstall --cask etanhey/layers/brainbar"; echo "$FAILURE" >&2; exit 1; }
@@ -473,7 +476,6 @@ if [ "$HANDOFF" = 0 ]; then
   preflight
   OLD_KEG_ID=$(keg_identity "$PREFIX/opt/brainlayer") || exit 1
   OLD_KEG=${OLD_KEG_ID%%$'\n'*}
-  CELLAR=$(cd "$PREFIX/Cellar/brainlayer" && pwd -P)
   case "$OLD_KEG" in "$CELLAR/"*) ;; *) exit 1 ;; esac
   OLD_VERIFIER=$(find "$OLD_KEG" -path '*/brainlayer/launchd/release-verify-signatures.sh' -print -quit)
   if [ -n "$OLD_VERIFIER" ] && grep -qx '# brainlayer-homebrew-node-check: 1' "$OLD_VERIFIER"; then
@@ -574,6 +576,8 @@ NODE_DETAIL="Homebrew Node before the update: $NODE_BEFORE. After the update: $N
 case "$NODE_BEFORE:$NODE_SAMPLE" in
   healthy:broken)
     FAILURE="BrainBar is running. Homebrew Node stopped working during the update. Restore a compatible Homebrew Node. See update.log." ;;
+  healthy:unmeasured)
+    FAILURE="BrainBar is running. The release check could not verify the previously working Homebrew Node. Repeat the installed Node probe before accepting the release. See update.log." ;;
   healthy:absent|broken:absent)
     FAILURE="BrainBar is running. Homebrew Node disappeared during the update. Restore the previous Homebrew Node installation. See update.log." ;;
   broken:broken)

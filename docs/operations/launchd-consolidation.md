@@ -76,6 +76,8 @@ Activation requires review, merged prerequisites and real serving/sleep-wake pro
 
    Compare the result with the baseline. If working Node now fails to start or an installed Node
    disappeared, withhold release acceptance and leave the verified BrainLayer services running.
+   A healthy baseline also requires a successful final probe. If the final probe cannot measure
+   Node, keep BrainLayer running and withhold acceptance until the installed probe confirms startup.
    Report a continuing baseline failure as pre-existing. An unmeasured baseline cannot establish
    when a break began. A clean machine needs no Node installation.
 

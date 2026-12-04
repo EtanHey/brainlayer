@@ -47,18 +47,22 @@ if [[ ! -x "$keg_python" ]]; then
     exit 2
 fi
 if [[ "$check_node" == 1 ]]; then
-    exec "$keg_python" -I - "$keg_path" <<'PY'
+    if ! prefix="$(brew --prefix)" || [[ "$prefix" != /* || ! -d "$prefix" ]]; then
+        printf 'ERROR: could not determine the Homebrew prefix for the Node probe\n' >&2
+        exit 2
+    fi
+    if ! rack="$(brew --cellar brainlayer)" || [[ "$rack" != /* || ! "$rack" -ef "${keg_path%/*}" ]]; then
+        printf 'ERROR: BrainLayer keg does not belong to the selected Homebrew installation\n' >&2
+        exit 2
+    fi
+    exec "$keg_python" -I - "$prefix" <<'PY'
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 
-keg = Path(sys.argv[1])
-if keg.parent.name != "brainlayer" or keg.parent.parent.name != "Cellar":
-    print(f"ERROR: cannot determine the Homebrew prefix from BrainLayer keg: {keg}", file=sys.stderr)
-    sys.exit(2)
-prefix = keg.parents[2]
+prefix = Path(sys.argv[1])
 # Check the linked Homebrew command first, then the opt path for an unlinked Node keg.
 node = prefix / "bin/node"
 if not os.path.lexists(node):

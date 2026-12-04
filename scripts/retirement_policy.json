@@ -3676,6 +3676,14 @@
         "target": "socket.socket"
       }
     },
+    "84592a1dd0aaf5c8f68f25091e2dab934bf26a0e7966d4c9a7bea9bd3f4bb357": {
+      "non_cloud_purpose": "Homebrew release updater. Owner-only supervisor drain and inherited local custody through handoff stop BrainBar and its descendants before formula upgrade. Signature checks gate unchanged-keg recovery and replacement consolidation. Local appraisal, activation and plist recovery protect the app swap. Stages rollback and failed bundles, retains ZIPs or staged copies, queues pending prunes, unregisters copies after deletion, and re-registers the restored app. Compares local Homebrew Node startup before the formula and after verified BrainBar activation, preserving the running app when a measured Node regression fails the update receipt. Withholds acceptance if the final probe cannot verify a previously healthy Node.",
+      "site": {
+        "body_sha256": "7f8a248d96f2958942bcb36387ae0a53bdf445ff2491650d259e596c0ea8f196",
+        "kind": "non_python_source",
+        "path": "scripts/brainbar-update.sh"
+      }
+    },
     "84c0c675ede8b44e1bf3b8d63846088595a241f1ad698fff27b785cb0589f5a2": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/pipeline/brain_graph.py <module>.compute_entity_positions",
       "site": {
@@ -4472,14 +4480,6 @@
         "owner": "<module>.control_client",
         "path": "src/brainlayer/maintenance_control.py",
         "target": "subprocess.run"
-      }
-    },
-    "9eb638d2edb0e388d2426f983571ba2ee431c1e72f596ec769761babe25879ab": {
-      "non_cloud_purpose": "Homebrew release updater. Owner-only supervisor drain and inherited local custody through handoff stop BrainBar and its descendants before formula upgrade. Signature checks gate unchanged-keg recovery and replacement consolidation. Local appraisal, activation and plist recovery protect the app swap. Stages rollback and failed bundles, retains ZIPs or staged copies, queues pending prunes, unregisters copies after deletion, and re-registers the restored app. Compares local Homebrew Node startup before the formula and after verified BrainBar activation, preserving the running app when a measured Node regression fails the update receipt.",
-      "site": {
-        "body_sha256": "f055205231641fbaf0f665af3c466c16d0c05ad50537da1ec2167628e93411cb",
-        "kind": "non_python_source",
-        "path": "scripts/brainbar-update.sh"
       }
     },
     "9ec66c6483975a5d55243ef673bb058efdcafac97dcb9907606eeaaca8c79451": {

@@ -123,6 +123,7 @@ change_node() {
     broken) /bin/ln -sfn "$TEST_PREFIX/Cellar/llhttp/9.5" "$TEST_PREFIX/opt/llhttp" ;;
     repaired) /bin/ln -sfn "$TEST_PREFIX/Cellar/llhttp/9.4" "$TEST_PREFIX/opt/llhttp" ;;
     lost) rm "${TEST_PREFIX:?}/bin/node" ;;
+    unmeasured) touch "$TEST_PREFIX/probe-unavailable" ;;
   esac
 }
 echo "brew $*" >> "$TEST_LOG"
@@ -138,7 +139,10 @@ if [ "$1" = info ]; then
 elif [ "$1" = update ]; then
   if [ "$FAIL_STEP" = late-busy ]; then touch "$TEST_PREFIX/busy"; fi
   exit 0
-elif [ "$1" = --prefix ]; then echo "$TEST_PREFIX"
+elif [ "$1" = --prefix ]; then
+  [ ! -f "$TEST_PREFIX/probe-unavailable" ] || exit 1
+  echo "$TEST_PREFIX"
+elif [ "$*" = "--cellar brainlayer" ]; then echo "$TEST_PREFIX/Cellar/brainlayer"
 elif [ "$2" = --cask ]; then
   if [ "$1" = upgrade ] && [ -f "$TEST_PREFIX/cask-recorded" ]; then exit 0; fi
   if [ "${TEST_NODE_PHASE:-}" = cask ]; then change_node; fi
@@ -353,6 +357,7 @@ fi
         ),
         pytest.param("9.4", "", "", False, "", "success", "After the update: healthy", id="healthy"),
         pytest.param(None, "", "", False, "", "success", "After the update: absent", id="absent"),
+        pytest.param("9.4", "cask", "unmeasured", False, "", "failed", "could not verify", id="unmeasured-final"),
         pytest.param(
             "9.4",
             "formula",
