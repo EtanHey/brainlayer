@@ -5,6 +5,10 @@ Status: BLOCKED until every required gate has evidence.
 - Release tag / commit:
 - `scripts/release_tag_contains.py <tag> <PRs/SHAs>` table:
 - Installed keg path/version and `release-verify-signatures.sh` result:
+- Homebrew Node baseline and final result (path and `--version`, startup failure, absent, or
+  unmeasured). Use installed `release-verify-signatures.sh --homebrew-node <keg-path>`
+  after service verification. Withhold acceptance if a healthy baseline has an unmeasured final result.
+  Record BrainLayer service health separately.
 - Installed module import assertions:
 - Supervisor health (`scan_error: null`, watch `source: supervisor`):
 - MBP harness probe exit code, start time, worktree commit, private artifact paths:
