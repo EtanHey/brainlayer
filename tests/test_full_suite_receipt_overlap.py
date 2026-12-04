@@ -167,8 +167,12 @@ def test_tree_changed_while_waiting_executes_without_reuse(lane, runners):
     assert not receipts(lane)
 
 
-@pytest.mark.parametrize("other_version", [False, True], ids=["aliases", "different-binaries"])
-def test_two_interpreter_executables_in_one_bin(lane, other_version):
+@pytest.mark.parametrize(
+    ("other_version", "rejection"),
+    [(False, None), (True, None), (False, "dirty"), (False, "ci"), (False, "public-cache")],
+    ids=["aliases", "different-binaries", "dirty", "ci", "public-cache"],
+)
+def test_two_interpreter_executables_in_one_bin(lane, other_version, rejection):
     repo, env = lane
     directory = repo.parent / "bin"
     directory.mkdir()
@@ -187,9 +191,24 @@ def test_two_interpreter_executables_in_one_bin(lane, other_version):
     # discovery; explicitly give both the same installed pytest dependencies.
     env["PYTHONPATH"] = os.pathsep.join(path for path in sys.path if "site-packages" in path)
     env["SUITE_EXECUTABLE"] = str(repo.parent / "executable")
-    run(lane)
+    if rejection == "dirty":
+        (repo / "untracked").touch()
+    elif rejection == "ci":
+        env["CI"] = "1"
+    elif rejection == "public-cache":
+        cache = repo.parent / "shared-cache"
+        cache.mkdir()
+        cache.chmod(0o755)
+        env["BRAINLAYER_PREPUSH_CACHE_DIR"] = str(cache)
+    output = run(lane)
     assert Path(env["SUITE_EXECUTABLE"]).read_text() == str(directory / "python3")
-    assert "REUSE:" in run(lane)
+    if rejection:
+        assert "REUSE:" not in output
+        assert not receipts(lane)
+        if rejection == "public-cache":
+            assert not list(cache.glob("*.json"))
+    else:
+        assert "REUSE:" in run(lane)
 
 
 @pytest.mark.parametrize("length", [0, 8])

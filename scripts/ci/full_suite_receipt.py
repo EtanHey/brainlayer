@@ -238,11 +238,10 @@ def enter_gate(root: Path, command: list[str], mark: str) -> None:
 def run(root: Path, command: list[str], mark: str, pending: Path, expected: str | None) -> int:
     candidate = None
     try:
-        actual = pytest_command(command)
-        candidate = context(root, actual, mark)
+        command = pytest_command(command)
+        candidate = context(root, command, mark)
         if expected != candidate[1].stem:
             raise ValueError("producer context changed or has no verified lease")
-        command = actual
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         candidate = None
         print(f"full-suite receipt: unavailable ({exc}); executing suite", flush=True)
