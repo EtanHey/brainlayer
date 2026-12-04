@@ -306,11 +306,10 @@ keg_identity() {
   /usr/bin/ruby -e 'path=File.realpath(ARGV.fetch(0)); info=File.stat(path); puts [path,info.dev,info.ino].join("\n")' "$1"
 }
 verify_unchanged_keg() {
-  local current verifier
+  local current
   [ "$STEP" = formula ] && [ -n "${OLD_KEG_ID:-}" ] || return 1
   current=$(keg_identity "$PREFIX/opt/brainlayer") && [ "$current" = "$OLD_KEG_ID" ] || return 1
-  verifier=$(find "$OLD_KEG" -path '*/brainlayer/launchd/release-verify-signatures.sh' -print -quit) || return 1
-  [ -f "$verifier" ] && bash "$verifier" "$OLD_KEG"
+  [ -f "$OLD_VERIFIER" ] && bash "$OLD_VERIFIER" "$OLD_KEG"
 }
 # A failed plist restore cannot be fixed by re-activation; say exactly how to put them back.
 restore_or_recover() {
@@ -393,7 +392,7 @@ finish() {
       fi
     elif [ "$STOPPED" = 1 ]; then
       if [ "$MUTATED" = 1 ] && [ "$CONSOLIDATED" = 0 ] && ! verify_unchanged_keg; then
-        state recovery-required "Step $STEP failed after stopping BrainBar. Verify the installed keg and finish service consolidation before running: $CLI brainbar activate --verify --timeout 90"
+        state recovery-required "${FAILURE:-Step $STEP failed after stopping BrainBar.} Verify the installed keg and finish service consolidation before running: $CLI brainbar activate --verify --timeout 90"
         cleanup
         exit "$rc"
       fi
@@ -463,6 +462,17 @@ if [ "$HANDOFF" = 0 ]; then
   OLD_KEG=${OLD_KEG_ID%%$'\n'*}
   CELLAR=$(cd "$PREFIX/Cellar/brainlayer" && pwd -P)
   case "$OLD_KEG" in "$CELLAR/"*) ;; *) exit 1 ;; esac
+  OLD_VERIFIER=$(find "$OLD_KEG" -path '*/brainlayer/launchd/release-verify-signatures.sh' -print -quit)
+  if [ -n "$OLD_VERIFIER" ] && grep -qx '# brainlayer-homebrew-node-check: 1' "$OLD_VERIFIER"; then
+    echo 'Checking Homebrew Node before the formula upgrade.'
+    if ! bash "$OLD_VERIFIER" --homebrew-node "$OLD_KEG"; then
+      FAILURE="Homebrew Node failed before the formula upgrade. See update.log."
+      exit 1
+    fi
+    preflight
+  else
+    echo 'Homebrew Node baseline unavailable in the current keg.'
+  fi
   # Capture the old plists before stopping jobs or letting Homebrew mutate them.
   mkdir -p "$FORMULA_SAVED"
   for label in $LABELS; do
@@ -497,6 +507,10 @@ fi
 STEP=signatures
 state "$STEP"
 bash "$(dirname "$INSTALL")/release-verify-signatures.sh" "$K"
+if ! bash "$(dirname "$INSTALL")/release-verify-signatures.sh" --homebrew-node "$K"; then
+  FAILURE="Homebrew Node failed after the formula upgrade. See update.log."
+  exit 1
+fi
 # Consolidation verifies that the new supervisor has live continuous jobs.
 # Only the exact keg that just passed signatures may start those jobs early.
 verified=$(keg_identity "$K")
@@ -533,6 +547,10 @@ restore_agents
 STEP=approval
 state "$STEP" "$ROLLBACK_DETAIL"
 approve
+if ! bash "$(dirname "$INSTALL")/release-verify-signatures.sh" --homebrew-node "$K"; then
+  FAILURE="Homebrew Node failed after the cask install. See update.log."
+  exit 1
+fi
 # One activation, after Homebrew has returned and both plists are in place.
 STEP=activate
 state "$STEP" "$ROLLBACK_DETAIL"

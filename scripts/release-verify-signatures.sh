@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
+# brainlayer-homebrew-node-check: 1
 set -euo pipefail
 
-if [[ $# -gt 1 ]]; then
-    printf 'Usage: %s [brainlayer-keg]\n' "$0" >&2
+check_node=0
+if [[ "${1:-}" == --homebrew-node ]]; then
+    check_node=1
+    shift
+fi
+if [[ $# -gt 1 || ( "$check_node" == 1 && $# -ne 1 ) ]]; then
+    printf 'Usage: %s [brainlayer-keg] | --homebrew-node brainlayer-keg\n' "$0" >&2
     exit 2
 fi
 
@@ -31,15 +37,61 @@ if [[ "$(cd "$native_root" && pwd -P)" != "$native_root" ]]; then
     printf 'ERROR: native extension root escapes keg: %s\n' "$native_root" >&2
     exit 2
 fi
-if ! command -v "$codesign_bin" >/dev/null 2>&1; then
+if [[ "$check_node" == 0 ]] && ! command -v "$codesign_bin" >/dev/null 2>&1; then
     printf 'ERROR: codesign executable not found: %s\n' "$codesign_bin" >&2
     exit 2
 fi
-
 keg_python="$native_root/bin/python"
 if [[ ! -x "$keg_python" ]]; then
     printf 'ERROR: keg python not executable: %s\n' "$keg_python" >&2
     exit 2
+fi
+if [[ "$check_node" == 1 ]]; then
+    exec "$keg_python" -I - "$keg_path" <<'PY'
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+keg = Path(sys.argv[1])
+if keg.parent.name != "brainlayer" or keg.parent.parent.name != "Cellar":
+    sys.exit(f"ERROR: cannot determine the Homebrew prefix from BrainLayer keg: {keg}")
+prefix = keg.parents[2]
+# Check the linked Homebrew command first, then the opt path for an unlinked Node keg.
+node = prefix / "bin/node"
+if not os.path.lexists(node):
+    opt = prefix / "opt/node"
+    if not os.path.lexists(opt):
+        print("Homebrew Node: absent")
+        sys.exit(0)
+    node = opt / "bin/node"
+
+try:
+    result = subprocess.run(
+        [str(node), "--version"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=10,
+        check=False,
+    )
+except subprocess.TimeoutExpired:
+    sys.exit(f"ERROR: {node} --version timed out after 10 seconds")
+except OSError as exc:
+    sys.exit(f"ERROR: could not start {node} --version: {exc.strerror}")
+
+if result.returncode:
+    print(f"ERROR: {node} --version failed (status {result.returncode})", file=sys.stderr)
+    for line in result.stderr.splitlines()[:3]:
+        print(line, file=sys.stderr)
+    sys.exit(1)
+version = result.stdout.strip()
+if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?", version):
+    sys.exit(f"ERROR: {node} --version did not report a Node version")
+print(f"Homebrew Node: {node} {version}")
+PY
 fi
 if ! python_versioned="$("$keg_python" -I -c 'import sys; print(f"python{sys.version_info.major}.{sys.version_info.minor}")')"; then
     printf 'ERROR: keg python could not report its version: %s\n' "$keg_python" >&2

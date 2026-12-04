@@ -5,6 +5,8 @@ Status: BLOCKED until every required gate has evidence.
 - Release tag / commit:
 - `scripts/release_tag_contains.py <tag> <PRs/SHAs>` table:
 - Installed keg path/version and `release-verify-signatures.sh` result:
+- Homebrew Node path and `--version` before and after Homebrew, or absence on a clean host
+  (installed `release-verify-signatures.sh --homebrew-node <keg-path>` after installation):
 - Installed module import assertions:
 - Supervisor health (`scan_error: null`, watch `source: supervisor`):
 - MBP harness probe exit code, start time, worktree commit, private artifact paths:

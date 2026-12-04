@@ -28,8 +28,25 @@ Activation requires review, merged prerequisites and real serving/sleep-wake pro
    ```
 
    Require a successful print of the loaded job with no `pid = ...` line. Any PID means the calendar is active: wait for it to finish and check again; do not interrupt its backup upload. A failed print is unknown, not idle: stop and reconcile it. Recheck immediately before the formula upgrade. This snapshot does not reserve the maintenance window; if a calendar run can start before consolidation finishes, defer the upgrade.
-2. Explicitly upgrade the formula with `brew upgrade --formula etanhey/layers/brainlayer`. The cask's `depends_on formula: "brainlayer"` can otherwise bundle this upgrade; do not let it bypass the calendar check or consolidation.
-3. Immediately run the installed `brainlayer/launchd/install.sh consolidate`. Its signature/interpreter preflight must pass before any restart. A keg change re-pins the daemon interpreter and restarts the supervisor onto the new keg. Do not start another maintenance task in between. If consolidation refuses because the calendar became active, stop the deploy; do not force a restart or continue to the cask.
+2. Before upgrading, record the Homebrew Node path and its `--version` result. Check
+   `$(brew --prefix)/bin/node`, falling back to `$(brew --prefix)/opt/node/bin/node` for an
+   unlinked Node keg. Record absence if neither is installed. Stop if an installed Node
+   already fails to start. Then explicitly upgrade the formula with
+   `brew upgrade --formula etanhey/layers/brainlayer`.
+3. Run the new keg's Node check after Homebrew returns and before consolidation:
+
+   ```bash
+   keg="$(brew --prefix etanhey/layers/brainlayer)"
+   verifier="$(find -H "$keg" -path '*/brainlayer/launchd/release-verify-signatures.sh' -print -quit)"
+   bash "$verifier" --homebrew-node "$keg"
+   ```
+
+   Require exit 0. Compare the receipt with the baseline. If previously working Node
+   now fails or disappears, stop the release. A clean machine needs no Node installation.
+   Next run the installed `brainlayer/launchd/install.sh consolidate`. Its signature/interpreter
+   preflight must pass before any restart. A keg change re-pins the daemon interpreter and restarts
+   the supervisor onto the new keg. Do not start another maintenance task in between. If consolidation
+   refuses because the calendar became active, stop the deploy.
 
    With #1316, the post-flip/pre-consolidate window intentionally shows critical `job_scan_failed` ("keg mapping unavailable"), with no restarts; consolidate clears the ambiguity, and kickstarting the daemon is not a remedy.
 
@@ -54,7 +71,12 @@ Activation requires review, merged prerequisites and real serving/sleep-wake pro
    Run first on the MBP, then over `ssh m1` in that user's normal login environment. This runs fresh
    sessions with real user config and tiny tagged stores; it must not change services or config.
    See [the receipt template](release-receipt-template.md) for proof limits and required fields.
-6. Upgrade the cask only after verification and the harness gate pass; its postflight runs afterward. For the formula-only 1.5.58 release, the cask remains 1.5.57.
+6. Upgrade the cask only after verification and the harness gate pass. Repeat the installed Node
+   check after the cask returns and record it before marking the release successful. For the
+   formula-only 1.5.58 release, the cask remains 1.5.57.
+
+On a first install, record the same Node baseline before `brew install --formula etanhey/layers/brainlayer`
+or a cask install that pulls the formula. Run the installed Node check after Homebrew returns.
 
 `brainlayer jobs restart --all --verify` skips `com.brainlayer.daemon` and `com.brainlayer.maintenance` while the migration journal phase is `migrating`, `migrated` or `reverting`, with reason `supervisor-owned: keg changes go through install.sh consolidate`. It does not restart or verify those labels. A skip receipt does not prove supervisor health or a successful keg upgrade; consolidation and the preceding gates own that proof.
 With no journal, or `reverted` / `rolled_back`, legacy restart behavior remains. An unreadable journal or unknown phase refuses restart before commands. Other jobs retain their restart and verification checks.
