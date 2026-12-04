@@ -47,6 +47,7 @@ from .supervisor_guard import (
 from .supervisor_jobs import TRANSCRIPT_RECOVERY_EXIT_TIMEOUT, TRANSCRIPT_RECOVERY_RUN_TIMEOUT
 
 LOG = logging.getLogger(__name__)
+CALENDAR_SHUTDOWN_TIMEOUT = 15
 
 NAMES = tuple(
     "index,backup-daily,maintenance-nightly,jsonl-backup,p0-counter,wal-checkpoint,maintenance-weekly,decay,repair-fts,backup-snapshot".split(
@@ -1110,7 +1111,7 @@ async def run_calendar(
     logs,
     *,
     guard_timeout=None,
-    shutdown_timeout=15,
+    shutdown_timeout=CALENDAR_SHUTDOWN_TIMEOUT,
     operation_timeout=120,
     install_signals=False,
     scheduled_date=None,
@@ -1599,4 +1600,5 @@ def _snapshot_work_budget(requested, now, shutdown_timeout, plan):
         end = day.replace(hour=start.hour, minute=start.minute, second=0, microsecond=0) + CALENDAR_RESERVATION
         if now < end:
             break
-    return int(min(requested, (end - now).total_seconds() - shutdown_timeout - 1))
+    window = min(CALENDAR_RESERVATION.total_seconds(), (end - now).total_seconds())
+    return int(min(requested, window - shutdown_timeout - 1))

@@ -8,6 +8,7 @@ import plistlib
 import select
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -92,10 +93,12 @@ def test_probe_refuses_unavailable_and_uncommitted_schedule(tmp_path):
     assert not reply.stdout and not reply.stderr
 
 
-def test_probe_gives_midnight_start_its_full_priority_window(tmp_path):
+def test_probe_gives_midnight_start_its_full_priority_window(tmp_path, monkeypatch):
+    from brainlayer.backup_priority import database_identity, occurrence_path
+
+    monkeypatch.setenv("BRAINLAYER_DB", str(tmp_path / "db"))
     install_schedule(tmp_path, "00:02")
     assert run_probe(tmp_path, clock(23, 56)).returncode == 75  # today's pending
-    from brainlayer.backup_priority import occurrence_path
 
     path = occurrence_path(tmp_path / ".local/share/brainlayer/supervisor/calendar")
     path.parent.mkdir()
@@ -103,8 +106,10 @@ def test_probe_gives_midnight_start_its_full_priority_window(tmp_path):
         json.dumps(
             {
                 "due": "2026-12-04T00:02:00",
+                "database": database_identity(),
                 "snapshot_created_at": clock(0, 40).isoformat(),
-                "offsite_verified": False,
+                "offsite_verified": True,
+                "offsite_snapshot_created_at": clock(0, 40).isoformat(),
                 "cause": "",
             }
         )
@@ -141,15 +146,19 @@ def deployment(tmp_path, monkeypatch):
     return home, calendar, alerts, inbox, log, db
 
 
-def receipt(log, db, created, *, verified=False, recorded=None):
+def receipt(log, db, created, *, verified=False, recorded=None, name=None):
     staging = log.with_name("staging")
     staging.mkdir(exist_ok=True)
-    snapshot = staging / f"{created.date()}.db.zst"
+    snapshot = staging / (name or f"{created.date()}.db.zst")
     snapshot.write_bytes(b"archive fixture")
     row = {
         "db": str(db),
         "snapshot": str(snapshot),
-        "local_artifact": {"size": snapshot.stat().st_size},
+        "local_artifact": {
+            "path": str(snapshot.resolve()),
+            "size": snapshot.stat().st_size,
+            "sha256": hashlib.sha256(snapshot.read_bytes()).hexdigest(),
+        },
         "snapshot_created_at": created.isoformat(),
         "attempted_at": created.isoformat(),
         "recorded_at": (recorded or created).isoformat(),
@@ -237,6 +246,172 @@ def test_missing_local_copy_does_not_satisfy_a_due_occurrence(deployment):
     assert run_probe(home, clock(14)).returncode == 75
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_same_day_database_switch_requires_new_proof(deployment, monkeypatch, legacy):
+    from brainlayer import backup_occurrence as work
+    from brainlayer import backup_priority as priority
+
+    home, state, _, _, log, db = deployment
+    receipt(log, db, clock(6), verified=True)
+    assert work.reconcile(state, clock(14))["offsite_verified"]
+    assert run_probe(home, clock(14)).returncode == 0
+    if legacy:
+        path = priority.occurrence_path(state)
+        persisted = json.loads(path.read_text())
+        persisted.pop("database", None)
+        path.write_text(json.dumps(persisted))
+        assert run_probe(home, clock(14)).returncode == 75
+        assert work.reconcile(state, clock(14))["offsite_verified"]
+    monkeypatch.setenv("BRAINLAYER_DB", str(db.with_name("new.db")))
+    monkeypatch.setenv("BRAINLAYER_BACKUP_LOG_PATH", str(log.with_name("missing.jsonl")))
+    persisted_before_probe = priority.occurrence_path(state).read_bytes()
+    assert run_probe(home, clock(14)).returncode == 75
+    assert priority.occurrence_path(state).read_bytes() == persisted_before_probe
+    pending = work.reconcile(state, clock(14))
+    assert pending["snapshot_created_at"] is None and not pending["offsite_verified"]
+
+
+@pytest.mark.parametrize("replace_archive", [False, True])
+def test_occurrence_proof_rejects_same_size_archive_changes(deployment, monkeypatch, replace_archive):
+    from brainlayer import backup_daily as backup
+    from brainlayer import backup_occurrence as work
+
+    home, state, _, _, log, db = deployment
+    archive = receipt(log, db, clock(6))
+    older = receipt(log, db, clock(5), name="earlier.db.zst")
+    real_hash = backup._upload_identity
+    hashed = []
+
+    def tracked_hash(path):
+        hashed.append(path)
+        return real_hash(path)
+
+    monkeypatch.setattr(backup, "_upload_identity", tracked_hash)
+    for _ in range(3):
+        assert work.reconcile(state, clock(14))["snapshot_created_at"]
+        assert run_probe(home, clock(14)).returncode == 0
+    unchanged_calls = hashed.copy()
+    # The periodic supervisor starts a fresh process, so an in-memory cache is insufficient.
+    child = """
+import datetime,sys
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+from brainlayer import backup_daily,backup_occurrence
+def unexpected_hash(path):
+    raise AssertionError('unchanged archive was rehashed after restart')
+backup_daily._upload_identity=unexpected_hash
+assert backup_occurrence.reconcile(Path(sys.argv[2]),datetime.datetime.fromisoformat(sys.argv[3]))['snapshot_created_at']
+"""
+    source = Path(__file__).resolve().parents[1] / "src"
+    subprocess.run(
+        [sys.executable, "-I", "-c", child, str(source), str(state), clock(14).isoformat()], timeout=10, check=True
+    )
+    older.unlink()
+    damaged = archive.with_suffix(".new") if replace_archive else archive
+    damaged.write_bytes(b"!" * archive.stat().st_size)
+    if replace_archive:
+        damaged.replace(archive)
+    assert run_probe(home, clock(14)).returncode == 75
+    assert work.reconcile(state, clock(14))["snapshot_created_at"] is None
+    assert unchanged_calls == [archive, older]
+    assert hashed == [archive, older, archive]
+
+
+def test_existing_inbox_row_must_sync_before_outbox_clears(deployment, monkeypatch):
+    from brainlayer import backup_occurrence as work
+
+    _, state, _, inbox, _, _ = deployment
+    real_sync = os.fsync
+    syncs = []
+
+    def fail_once(fd):
+        if os.path.samestat(os.fstat(fd), inbox.stat()):
+            syncs.append(fd)
+            if len(syncs) == 1:
+                raise OSError("synthetic inbox fsync failure")
+        real_sync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_once)
+    work.reconcile(state, clock(14))
+    next_day = clock(0, 1, day=DAY + dt.timedelta(days=1))
+    work.reconcile(state, next_day)
+    outbox = state / "backup-missed-delivery.json"
+    assert json.loads(outbox.read_text())
+    work.reconcile(state, next_day)
+    assert len(syncs) == 2
+    assert json.loads(outbox.read_text()) == {}
+    assert inbox.read_text().count("[brainlayer-backup-missed") == 1
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_inbox_short_writes_and_trailing_partial_row(tmp_path, monkeypatch, interrupt):
+    from brainlayer import backup_occurrence as work
+
+    inbox = tmp_path / "inbox.md"
+    marker, body = b"- [brainlayer-backup-missed fixture 2026-12-04] ", b"missed on a synthetic host"
+    unrelated = b"# Existing text\nAn unrelated unfinished line"
+    inbox.write_bytes(unrelated)
+    real_write = os.write
+    calls = []
+
+    def short_write(fd, chunk):
+        calls.append(fd)
+        if interrupt and len(calls) > 1:
+            raise OSError("synthetic write interruption")
+        return real_write(fd, chunk[: len(marker) + 4])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "write", short_write)
+        if interrupt:
+            with pytest.raises(OSError):
+                work._append_once(inbox, marker, body)
+        else:
+            work._append_once(inbox, marker, body)
+    work._append_once(inbox, marker, body)
+    assert inbox.read_bytes() == unrelated + b"\n" + marker + body + b"\n"
+
+
+@pytest.mark.parametrize("keep_archive", [False, True])
+def test_unreadable_rollover_cannot_keep_cached_drive_proof(deployment, keep_archive):
+    from brainlayer import backup_occurrence as work
+
+    _, state, alerts, _, log, db = deployment
+    archive = receipt(log, db, clock(6), verified=True)
+    assert work.reconcile(state, clock(14))["offsite_verified"]
+    revoked = json.loads(log.read_text()) | {"recorded_at": clock(17).isoformat(), "drive_md5_match": False}
+    with log.open("a") as stream:
+        stream.write("damaged line\n" + json.dumps(revoked) + "\n")
+    if not keep_archive:
+        archive.unlink()
+    work.reconcile(state, clock(0, 1, day=DAY + dt.timedelta(days=1)))
+    reason = json.loads(alerts.read_text())["backup-missed-day"]
+    if keep_archive:
+        assert "Snapshot verified" in reason and "Drive verification was not confirmed" in reason
+    else:
+        assert "Snapshot unconfirmed. Drive verification unconfirmed." in reason
+
+
+def test_rollover_skips_unattended_off_dates_and_keeps_enabled_misses(deployment):
+    from brainlayer import backup_occurrence as work
+
+    home, state, _, inbox, _, _ = deployment
+    work.reconcile(state, clock(14))
+    journal = install_schedule(home, "16:30")
+    state_doc = json.loads(journal.read_text()) | {
+        "backup_schedule_changed_at": clock(12, day=DAY + dt.timedelta(days=3)).isoformat(),
+        "backup_schedule_history": [
+            {"date": "2026-12-05", "time": None},
+            {"date": "2026-12-07", "time": "16:30"},
+        ],
+    }
+    journal.write_text(json.dumps(state_doc))
+    following = clock(0, 1, day=DAY + dt.timedelta(days=4))
+    work.reconcile(state, following)
+    work.reconcile(state, following)
+    dates = [line.split()[3] for line in inbox.read_text().splitlines() if line.startswith("- [brainlayer-")]
+    assert dates == ["2026-12-04]", "2026-12-07]"]
+
+
 @pytest.mark.parametrize("damaged", [False, True])
 def test_rollover_distinguishes_missing_and_unreadable_receipts(deployment, damaged):
     from brainlayer import backup_occurrence as work
@@ -270,7 +445,7 @@ def test_rollover_uses_the_committed_same_day_schedule_revision(deployment, new_
     assert work.reconcile(state, clock(0, 1, day=next_day)) is None
     saved = json.loads((state / "backup-occurrence.json").read_text())
     if new_time is None:
-        assert saved == {}
+        assert saved.get("disabled") is True and saved["due"] == f"{next_day}T00:00:00"
         assert not alerts.exists()
         assert "[brainlayer-backup-missed" not in inbox.read_text()
     else:
@@ -474,6 +649,50 @@ lock.rmdir()
 """
 
 
+def _reap_test_child(child):
+    if child.poll() is not None:
+        return
+    child.terminate()
+    try:
+        child.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait(timeout=2)
+
+
+def _ready_lines(child, count, *, timeout=10):
+    deadline = time.monotonic() + timeout
+    fd = child.stdout.fileno()
+    lines, line = [], bytearray()
+    try:
+        while len(lines) < count:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+                raise TimeoutError("Child readiness handshake did not complete")
+            byte = os.read(fd, 1)
+            if not byte:
+                raise EOFError("Child exited before completing readiness")
+            line.extend(byte)
+            if byte == b"\n":
+                lines.append(line.decode())
+                line.clear()
+    except BaseException:
+        _reap_test_child(child)
+        raise
+    return lines
+
+
+@pytest.mark.parametrize(("output", "count"), [(b"contention\n", 2), (b"hel", 1)])
+def test_readiness_deadline_reaps_child_after_partial_handshake(output, count):
+    with subprocess.Popen(
+        [sys.executable, "-c", f"import os,time; os.write(1, {output!r}); time.sleep(60)"],
+        stdout=subprocess.PIPE,
+    ) as child:
+        with pytest.raises(TimeoutError, match="handshake"):
+            _ready_lines(child, count, timeout=0.5)
+        assert child.returncode is not None
+
+
 @pytest.mark.parametrize("mode", ["move", "off"])
 def test_waiting_snapshot_revalidates_a_committed_schedule_change(deployment, monkeypatch, mode):
     home, _, _, _, _, _ = deployment
@@ -492,9 +711,9 @@ def test_waiting_snapshot_revalidates_a_committed_schedule_change(deployment, mo
         text=True,
     )
     try:
-        assert select.select([waiter.stdout], [], [], 10)[0], "Backup did not enter its wait"
-        assert "held by another lane" in waiter.stdout.readline()
-        assert "blocked" in waiter.stdout.readline()
+        contention, blocked = _ready_lines(waiter, 2)
+        assert "held by another lane" in contention
+        assert "blocked" in blocked
         install_schedule(home, "16:30" if mode == "move" else "14:00", enabled=mode == "move")
         stdout, stderr = waiter.communicate("continue\n", timeout=10)
         assert waiter.returncode == 75, stderr
@@ -503,9 +722,7 @@ def test_waiting_snapshot_revalidates_a_committed_schedule_change(deployment, mo
         assert run_probe(home, clock(16, 25)).returncode == (75 if mode == "move" else 0)
         assert (lock / "owner").read_text() == "foreign lane"
     finally:
-        if waiter.poll() is None:
-            waiter.terminate()
-            waiter.wait(timeout=10)
+        _reap_test_child(waiter)
 
 
 def test_calendar_retries_after_gate_exhaustion_with_no_snapshot(deployment, monkeypatch):
@@ -560,7 +777,7 @@ def test_calendar_retries_after_gate_exhaustion_with_no_snapshot(deployment, mon
         text=True,
     )
     try:
-        assert holder.stdout.readline() == "held\n"
+        assert _ready_lines(holder, 1) == ["held\n"]
         assert run(snapshot_schedule=True) == 0
         assert phases[0] == "backup-snapshot"
         assert "backup-daily" not in phases
@@ -571,9 +788,7 @@ def test_calendar_retries_after_gate_exhaustion_with_no_snapshot(deployment, mon
         holder.communicate("release\n", timeout=10)
         assert holder.returncode == 0
     finally:
-        if holder.poll() is None:
-            holder.terminate()
-            holder.wait(timeout=10)
+        _reap_test_child(holder)
 
     when[0] = clock(14, 55)
     assert run(snapshot_recovery=True) == 0

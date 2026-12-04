@@ -280,6 +280,29 @@ def test_supervisor_registers_hourly_upload_recovery(tmp_path, monkeypatch):
     assert snapshot.env == upload.env
 
 
+def test_snapshot_supervisor_covers_configured_calendar_budget(tmp_path, monkeypatch):
+    from brainlayer import maintenance_calendar as calendar
+    from brainlayer.service_supervisor import Component
+    from brainlayer.supervisor_jobs import with_brainbar_monitor
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    env_file = tmp_path / "fixture.env"
+    env_file.write_text("BRAINLAYER_BACKUP_SNAPSHOT_TIMEOUT_SECONDS=9600\n")
+    monkeypatch.setenv("BRAINLAYER_ENV_FILE", str(env_file))
+    monkeypatch.setattr(calendar, "_configured_calendar_start", lambda: dt.time(14))
+    source = Component(("/unused",), env={"BRAINLAYER_ENV_FILE": str(env_file)}, stderr=tmp_path / "logs/job.log")
+    snapshot = with_brainbar_monitor({"observability": source}, tmp_path / "control.sock")["database-snapshot-recovery"]
+    now = dt.datetime(2026, 12, 4, 14).astimezone()
+    step = calendar.Step("backup-snapshot", ("/unused",), 5400)
+    admitted = calendar._bounded_snapshot_step(step, now, 15)
+    assert 7500 < admitted.timeout <= calendar.CALENDAR_RESERVATION.total_seconds() - 15
+    assert snapshot.run_timeout >= admitted.timeout + 15
+    env_file.write_text("BRAINLAYER_BACKUP_SNAPSHOT_TIMEOUT_SECONDS=20000\n")
+    after_reservation = calendar._bounded_snapshot_step(step, now.replace(hour=17), 15)
+    assert after_reservation.timeout == calendar.CALENDAR_RESERVATION.total_seconds() - 16
+    assert snapshot.run_timeout >= after_reservation.timeout + 15
+
+
 def test_exhausted_newest_snapshot_does_not_upload_it_via_another_attempt(upload_lane):
     from brainlayer.maintenance_upload_recovery import pending_upload_step, reserve_upload_attempt
 

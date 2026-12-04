@@ -283,13 +283,15 @@ def _add_backup_recovery(components, path):
         stderr=logs / "database-upload-recovery.err.log",
     )
     upload = components["database-upload-recovery"]
+    from .maintenance_calendar import CALENDAR_RESERVATION, CALENDAR_SHUTDOWN_TIMEOUT
+
     components["database-snapshot-recovery"] = replace(
         upload,
         argv=tuple("--recover-snapshot" if arg == "--recover-upload" else arg for arg in upload.argv),
         interval=300,
         # The snapshot itself uses the calendar's bounded work deadline. Keep the
         # supervisor backstop long enough to reap the group after an in-flight attempt.
-        run_timeout=TRANSCRIPT_RECOVERY_RUN_TIMEOUT,
+        run_timeout=CALENDAR_RESERVATION.total_seconds() + 2 * CALENDAR_SHUTDOWN_TIMEOUT + upload.exit_timeout,
         stdout=logs / "database-snapshot-recovery.out.log",
         stderr=logs / "database-snapshot-recovery.err.log",
     )

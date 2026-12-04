@@ -2,9 +2,11 @@
 
 import asyncio
 import datetime as dt
+import errno
 import os
 import signal
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import pytest
 
@@ -84,6 +86,48 @@ def test_backup_release_preserves_replacement_owner(admission):  # noqa: F811
         (lock / "owner").write_text("foreign owner")
     assert (lock / "owner").read_text() == "foreign owner"
     assert "brainlayer-backup" in (parked / "owner").read_text()
+
+
+@pytest.mark.parametrize("foreign", [False, True])
+def test_descriptor_open_failure_does_not_strand_heavy_slot(admission, monkeypatch, foreign):  # noqa: F811
+    path, _ = admission
+    lock = path / "lock"
+    real_open = os.open
+
+    def exhausted(candidate, flags, *args, **kwargs):
+        if flags & os.O_DIRECTORY and Path(candidate).parent == path:
+            if foreign:
+                if lock.exists():
+                    lock.rename(path / "displaced")
+                lock.mkdir()
+            raise OSError(errno.EMFILE, "synthetic descriptor exhaustion")
+        return real_open(candidate, flags, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", exhausted)
+        with pytest.raises(OSError, match="descriptor exhaustion"), gate.backup_heavy_gate():
+            pytest.fail("admitted without custody")
+    if foreign:
+        assert lock.is_dir() and not list(lock.iterdir())
+        lock.rmdir()
+    assert not lock.exists()
+    with gate.backup_heavy_gate():
+        assert (lock / "owner").is_file()
+
+
+def test_native_claim_does_not_replace_empty_foreign_lock(tmp_path):
+    lock = tmp_path / "lock"
+    lock.mkdir()
+    foreign = lock.stat()
+    with pytest.raises(FileExistsError):
+        gate._acquire_backup_lock(lock, "backup-snapshot")
+    assert os.path.samestat(foreign, lock.stat())
+    assert list(tmp_path.iterdir()) == [lock]
+    lock.rmdir()
+    directory, owner = gate._acquire_backup_lock(lock, "backup-snapshot")
+    assert os.path.samestat(os.fstat(directory), lock.stat())
+    gate._release_backup_lock(lock, directory, owner)
+    assert not lock.exists()
 
 
 @pytest.mark.parametrize("weekly", [False, True])

@@ -3636,6 +3636,30 @@ def _local_snapshot_intact(receipt: Mapping[str, Any], *, cache_identity: bool =
         return False
 
 
+def verify_dated_local_archive(
+    receipt: Mapping[str, Any], staging: Path, *, cached: dict | None = None
+) -> tuple[Path, tuple[int, ...]] | None:
+    """Verify the receipt against its archive and return the identity checked by the writer."""
+    from .backup_priority import archive_identity
+
+    try:
+        path = Path(receipt["snapshot"])
+        if path.parent.resolve() != staging.resolve():
+            return None
+        identity = archive_identity(path)
+        if identity is None:
+            return None
+        if isinstance(cached, dict) and cached.get("path") == str(path) and cached.get("identity") == list(identity):
+            artifact = cached.get("artifact")
+            if isinstance(artifact, dict) and isinstance(artifact.get("sha256"), str) and len(artifact["sha256"]) == 64:
+                return (path, identity) if artifact == receipt.get("local_artifact") else None
+        if _local_snapshot_intact(receipt, cache_identity=True) and archive_identity(path) == identity:
+            return path, identity
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    return None
+
+
 def _recent_local_verified_backup(
     log_path: Path, db_path: Path, *, now: dt.datetime, max_age_hours: float
 ) -> dict[str, Any] | None:

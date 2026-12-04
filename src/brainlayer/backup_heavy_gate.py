@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import fcntl
 import math
 import os
@@ -384,12 +385,9 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                 mask = signal.pthread_sigmask(signal.SIG_BLOCK, previous)
                 try:
                     try:
-                        lock.mkdir(mode=0o700)
+                        owned_fd, owner = _acquire_backup_lock(lock, job_key)
                     except FileExistsError:
                         reason = lane_busy
-                    else:
-                        owned_fd = os.open(lock, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-                        owner = _publish_backup_owner(owned_fd, job_key)
                 finally:
                     signal.pthread_sigmask(signal.SIG_SETMASK, mask)
                 if reason is not None and reservation is not None:
@@ -464,7 +462,7 @@ def _check_scheduled_due(due: str) -> None:
 
 
 def _publish_backup_owner(directory: int, job_key: str) -> os.stat_result:
-    """Publish the fleet-readable owner only after mkdir grants us custody."""
+    """Publish the fleet-readable owner in a directory already held by descriptor."""
     content = (
         f"lane=brainlayer-backup job={job_key} pid={os.getpid()} start={datetime.now().astimezone().isoformat()}\n"
     )
@@ -481,6 +479,40 @@ def _publish_backup_owner(directory: int, job_key: str) -> os.stat_result:
             except FileNotFoundError:
                 pass
     return identity
+
+
+def _rename_lock_exclusive(source: Path, destination: Path) -> None:
+    """Atomically claim the name without replacing even an empty competing directory."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    old, new = os.fsencode(source), os.fsencode(destination)
+    if sys.platform == "darwin":
+        rename_excl = 0x4
+        result = libc.renamex_np(old, new, rename_excl)
+    else:
+        at_fdcwd, rename_noreplace = -100, 1
+        result = libc.renameat2(at_fdcwd, old, at_fdcwd, new, rename_noreplace)
+    if result:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), destination)
+
+
+def _acquire_backup_lock(lock: Path, job_key: str) -> tuple[int, os.stat_result]:
+    # Acquire the descriptor and write the owner before exposing the fleet lock name.
+    # An open/owner failure leaves only a private temporary directory to clean up.
+    staged = Path(tempfile.mkdtemp(dir=lock.parent, prefix=f".{lock.name}-"))
+    try:
+        fd = os.open(staged, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except BaseException:
+        staged.rmdir()  # Do not require a spare descriptor to clean up an EMFILE failure.
+        raise
+    owner = None
+    try:
+        owner = _publish_backup_owner(fd, job_key)
+        _rename_lock_exclusive(staged, lock)
+    except BaseException:
+        _release_backup_lock(staged, fd, owner)
+        raise
+    return fd, owner
 
 
 def _release_backup_lock(lock: Path, directory: int, owner: os.stat_result | None) -> None:

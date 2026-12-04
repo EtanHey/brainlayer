@@ -10,8 +10,16 @@ import sys
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
-from .backup_schedule import LABEL, PENDING, PLIST, SCHEDULE_CHANGED, _definition_time, read_setting
-from .paths import _guard_test_runtime_path
+from .backup_schedule import (
+    LABEL,
+    PENDING,
+    PLIST,
+    SCHEDULE_CHANGED,
+    _definition_time,
+    read_schedule_history,
+    read_setting,
+)
+from .paths import _guard_test_runtime_path, resolve_db_path
 
 RESERVED = 75
 UNVERIFIABLE = 2
@@ -39,6 +47,13 @@ def _read_owned(path: Path, *, private: bool = True) -> bytes:
 
 def schedule(home: Path) -> tuple[dt.time | None, dt.datetime | None]:
     """Read the committed, matching schedule without touching launchd or the DB."""
+    daily, changed_at, _ = schedule_with_history(home)
+    return daily, changed_at
+
+
+def schedule_with_history(
+    home: Path,
+) -> tuple[dt.time | None, dt.datetime | None, tuple[tuple[dt.date, dt.time | None], ...]]:
     import hashlib
     import plistlib
 
@@ -50,10 +65,10 @@ def schedule(home: Path) -> tuple[dt.time | None, dt.datetime | None]:
         try:
             plist.lstat()
         except FileNotFoundError:
-            return None, None
+            return None, None, ()
         raise ValueError("Maintenance plist has no committed migration") from None
     if journal.get("phase") == "reverted" and not plist.exists():
-        return None, None
+        return None, None, ()
     if journal.get("phase") != "migrated" or PENDING in journal:
         raise ValueError("Maintenance schedule transaction is unresolved")
     raw = _read_owned(plist, private=False)
@@ -65,9 +80,13 @@ def schedule(home: Path) -> tuple[dt.time | None, dt.datetime | None]:
     if changed_at is not None and changed_at.tzinfo is None:
         raise ValueError("Maintenance schedule revision lacks a timezone")
     try:
-        return _definition_time(plistlib.loads(raw), read_setting(journal)), changed_at
+        daily = _definition_time(plistlib.loads(raw), read_setting(journal))
     except ExpatError as exc:
         raise ValueError("Maintenance schedule plist is malformed") from exc
+    history = read_schedule_history(journal)
+    if history and history[-1][1] != daily:
+        raise ValueError("Maintenance schedule history disagrees with the current setting")
+    return daily, changed_at, history
 
 
 def occurrence_path(directory: Path) -> Path:
@@ -98,6 +117,40 @@ def read_occurrence(directory: Path) -> dict:
     return value
 
 
+def database_identity(path: Path | None = None) -> str:
+    return str((path if path is not None else resolve_db_path()).resolve())
+
+
+def archive_identity(path: Path) -> tuple[int, ...] | None:
+    """Identify unchanged archive bytes using metadata only."""
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def archive_proof_present(proof: dict | None) -> bool:
+    if proof is None:
+        return False
+    try:
+        identity = archive_identity(Path(proof["path"]))
+        return identity is not None and list(identity) == proof["identity"]
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+
+
+def _has_current_proof(occurrence: dict, now: dt.datetime) -> bool:
+    if occurrence.get("database") != database_identity() or not (created := occurrence["snapshot_created_at"]):
+        return False
+    captured = dt.datetime.fromisoformat(created).astimezone()
+    if captured.date() != now.date() or captured > now:
+        return False
+    if occurrence["offsite_verified"] and occurrence.get("offsite_snapshot_created_at") == created:
+        return True
+    archive = occurrence.get("local_archive")
+    return bool(archive and archive.get("created_at") == created and archive_proof_present(archive))
+
+
 def check(home: Path, now: dt.datetime) -> int:
     try:
         daily, _ = schedule(home)
@@ -111,11 +164,8 @@ def check(home: Path, now: dt.datetime) -> int:
         if wall < today - LEAD_TIME:
             return 0
         occurrence = read_occurrence(home / CONTROL / "calendar")
-        if wall >= today and occurrence.get("due") == today.isoformat():
-            if created := occurrence["snapshot_created_at"]:
-                captured = dt.datetime.fromisoformat(created).astimezone()
-                if captured.date() == today.date() and captured <= now:
-                    return 0
+        if wall >= today and occurrence.get("due") == today.isoformat() and _has_current_proof(occurrence, now):
+            return 0
         return RESERVED
     except (OSError, ValueError, RuntimeError, AttributeError, KeyError, TypeError):
         return UNVERIFIABLE
