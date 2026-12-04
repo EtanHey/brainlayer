@@ -167,6 +167,9 @@ final class BrainBarTabLensTests: XCTestCase {
             Self.layout(view)
             tabs = try XCTUnwrap(Self.findTabs(view))
             pager.isLive = { true }
+            // The view copies the Mac's Reduce Motion setting on appear, and CI runners have it on.
+            // These tests model the default; the Reduce Motion case opts in itself.
+            pager.reduceMotion = false
         }
 
         static func labels(_ titles: [String]) -> [GlassTab] {
