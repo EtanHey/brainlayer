@@ -296,27 +296,8 @@ struct NDBackupsPage: View {
         func lane(_ id: String, _ name: String, _ attempts: [NDAttempt]?, fallbackNext: Date?,
                   schedule: BrainBarScheduleModel.Row?, stalls: Bool) -> Lane {
             let row = rows.first { $0.id == id }
-            // R1.2 change 13: a failed attempt followed by a success within the same night (12 h) is one hollow red
-            // ring ("failed, then copied on retry"); a failure with no later success that night stays a filled red dot.
-            let sorted = (attempts ?? []).sorted { $0.at < $1.at }
-            let lastRunHours = sorted.lazy.filter { !$0.isErrorEvent }
-                .map { $0.at.timeIntervalSince(now) / 3600 }.filter { $0 >= -Self.past }.max()
-            var events: [NDRail.Event] = []
-            var retryHelp: [String] = []
-            var skip: Set<Int> = []
-            for (index, attempt) in sorted.enumerated() where !skip.contains(index) {
-                let hours = attempt.at.timeIntervalSince(now) / 3600
-                if !attempt.ok, !attempt.isErrorEvent, let retry = sorted.indices.first(where: { $0 > index && sorted[$0].ok
-                        && sorted[$0].at.timeIntervalSince(attempt.at) <= 12 * 3600 }) {
-                    skip.insert(retry)
-                    events.append(.init(hours: hours, kind: .retried))
-                    retryHelp.append(Say.uploadFailedRetried(NDR1.hhmm(attempt.at, store.inputs.capture),
-                                                             NDR1.hhmm(sorted[retry].at, store.inputs.capture)))
-                } else {
-                    events.append(.init(hours: hours, kind: attempt.ok ? .ok : .fail))
-                }
-            }
-            events = events.filter { $0.hours >= -Self.past }
+            let history = Self.attemptEvents(attempts, capture: store.inputs.capture)
+            var events = history.events
             let waiting = id == "backup_offsite" && store.inputs.backupWaiting != nil
             let waitingLate = waiting && waitingOnLateCopy
             let strong = row?.strong == true && !waitingLate
@@ -328,13 +309,6 @@ struct NDBackupsPage: View {
                 events.append(.init(hours: next.timeIntervalSince(now) / 3600, kind: .next,
                                     help: Say.nextRunAt(NDR1.hhmm(next, store.inputs.capture))))
             }
-            let runs = attempts?.filter { !$0.isErrorEvent } ?? []
-            let count = runs.count, failed = runs.filter { !$0.ok }.count
-            let retentionErrors = attempts?.filter(\.isErrorEvent).count ?? 0
-            let errors = retentionErrors > 0 ? ", \(retentionErrors) retention \(retentionErrors == 1 ? "error" : "errors")" : ""
-            let spoken = attempts == nil ? "\(name): the record could not be read"
-                : "\(name): \(count) \(count == 1 ? "attempt" : "attempts") this week, \(failed) failed" + errors
-            let newest = row.map { ", newest " + ($0.number.value == "—" ? "not known" : $0.number.text) } ?? ""
             var number = strong ? faultNumber(row?.number) : row?.number ?? .unknown
             if waitingLate, number.value != NDModel.Number.unknown.value { number.tone = .warn }
             // Review N1: when the newest cell is unknown, the attempts keep their places (the log is the app's own read,
@@ -346,10 +320,11 @@ struct NDBackupsPage: View {
                 unconfirmedFrom = events.filter { $0.kind != .next }.map(\.hours).min()
             }
             let waitingDetail = waiting ? store.inputs.backupWaitingSentence : nil
-            let accessibility = [spoken + newest, scheduleDetail, waitingDetail].compactMap { $0 }.joined(separator: ". ")
+            let accessibility = Self.laneAccessibility(name, attempts: attempts, row: row,
+                                                       scheduleDetail: scheduleDetail, waitingDetail: waitingDetail)
             return Lane(id: id, name: name, events: events, unknown: attempts == nil,
-                        stalledFrom: stalled ? (lastRunHours ?? -Self.past) : nil, unconfirmedFrom: unconfirmedFrom,
-                        help: retryHelp.isEmpty ? nil : retryHelp.joined(separator: " "),
+                        stalledFrom: stalled ? (history.lastRunHours ?? -Self.past) : nil, unconfirmedFrom: unconfirmedFrom,
+                        help: history.retryHelp,
                         number: number, strong: strong, accessibility: accessibility,
                         scheduledNextText: scheduledNextText)
         }
@@ -367,6 +342,47 @@ struct NDBackupsPage: View {
                  schedule: conversationsSchedule, stalls: true),
             check,
         ]
+    }
+
+    private static func attemptEvents(
+        _ attempts: [NDAttempt]?, capture: BrainBarMenuCapture
+    ) -> (events: [NDRail.Event], lastRunHours: Double?, retryHelp: String?) {
+        let now = capture.now
+        // R1.2 change 13: a failed attempt followed by a success within the same night (12 h) is one hollow red
+        // ring ("failed, then copied on retry"); a failure with no later success that night stays a filled red dot.
+        let sorted = (attempts ?? []).sorted { $0.at < $1.at }
+        let lastRunHours = sorted.lazy.filter { !$0.isErrorEvent }
+            .map { $0.at.timeIntervalSince(now) / 3600 }.filter { $0 >= -Self.past }.max()
+        var events: [NDRail.Event] = []
+        var retryHelp: [String] = []
+        var skip: Set<Int> = []
+        for (index, attempt) in sorted.enumerated() where !skip.contains(index) {
+            let hours = attempt.at.timeIntervalSince(now) / 3600
+            if !attempt.ok, !attempt.isErrorEvent, let retry = sorted.indices.first(where: { $0 > index && sorted[$0].ok
+                    && sorted[$0].at.timeIntervalSince(attempt.at) <= 12 * 3600 }) {
+                skip.insert(retry)
+                events.append(.init(hours: hours, kind: .retried))
+                retryHelp.append(Say.uploadFailedRetried(NDR1.hhmm(attempt.at, capture),
+                                                         NDR1.hhmm(sorted[retry].at, capture)))
+            } else {
+                events.append(.init(hours: hours, kind: attempt.ok ? .ok : .fail))
+            }
+        }
+        events = events.filter { $0.hours >= -Self.past }
+        return (events, lastRunHours, retryHelp.isEmpty ? nil : retryHelp.joined(separator: " "))
+    }
+
+    private static func laneAccessibility(
+        _ name: String, attempts: [NDAttempt]?, row: NDModel.Row?, scheduleDetail: String?, waitingDetail: String?
+    ) -> String {
+        let runs = attempts?.filter { !$0.isErrorEvent } ?? []
+        let count = runs.count, failed = runs.filter { !$0.ok }.count
+        let retentionErrors = attempts?.filter(\.isErrorEvent).count ?? 0
+        let errors = retentionErrors > 0 ? ", \(retentionErrors) retention \(retentionErrors == 1 ? "error" : "errors")" : ""
+        let spoken = attempts == nil ? "\(name): the record could not be read"
+            : "\(name): \(count) \(count == 1 ? "attempt" : "attempts") this week, \(failed) failed" + errors
+        let newest = row.map { ", newest " + ($0.number.value == "—" ? "not known" : $0.number.text) } ?? ""
+        return [spoken + newest, scheduleDetail, waitingDetail].compactMap { $0 }.joined(separator: ". ")
     }
 
     private static func scheduleTerms(
