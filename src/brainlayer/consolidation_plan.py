@@ -105,7 +105,28 @@ def _replace_launcher_values(value, values):
     return value
 
 
-def rendered_launchers(templates, home, python, env_file, *, job_apps=False):
+def _validate_consolidated_launcher(plist, label):
+    if plist["Label"] != label or plist["ExitTimeOut"] < 25:
+        raise ValueError("invalid consolidated launcher identity/shutdown budget")
+    if plist.get("AssociatedBundleIdentifiers") != ["com.brainlayer.brainbar"]:
+        raise ValueError("invalid consolidated launcher association")
+    if label == NEW[0]:
+        valid = plist.get("KeepAlive") is True and plist.get("RunAtLoad") is True
+        valid = valid and CALENDAR_KEY not in plist and "StartInterval" not in plist
+    else:
+        interval = plist.get(CALENDAR_KEY)
+        try:
+            validate_calendar_interval(interval)
+        except ValueError as failure:
+            raise ValueError(f"invalid consolidated launch behavior: {label}. {failure}") from failure
+        valid = interval == {"Hour": 14, "Minute": 0}
+        valid = valid and not plist.get("KeepAlive") and not plist.get("RunAtLoad")
+        valid = valid and "StartInterval" not in plist
+    if not valid:
+        raise ValueError(f"invalid consolidated launch behavior: {label}")
+
+
+def rendered_launchers(templates, home, python, env_file, *, job_apps=False, backup_schedule=None):
     """Render both launchers, optionally applying job apps to all or a set of labels."""
     root = str(interpreter_site(python))
     values = {
@@ -120,29 +141,16 @@ def rendered_launchers(templates, home, python, env_file, *, job_apps=False):
         plist = plistlib.loads(read_owned(templates / f"{label}.plist"))
         plist["ProgramArguments"][0] = str(home / ".local/lib/brainlayer" / title)
         plist = _replace_launcher_values(plist, values)
-        if plist["Label"] != label or plist["ExitTimeOut"] < 25:
-            raise ValueError("invalid consolidated launcher identity/shutdown budget")
-        if plist.get("AssociatedBundleIdentifiers") != ["com.brainlayer.brainbar"]:
-            raise ValueError("invalid consolidated launcher association")
-        if label == NEW[0]:
-            valid = plist.get("KeepAlive") is True and plist.get("RunAtLoad") is True
-            valid = valid and CALENDAR_KEY not in plist and "StartInterval" not in plist
-        else:
-            interval = plist.get(CALENDAR_KEY)
-            try:
-                validate_calendar_interval(interval)
-            except ValueError as failure:
-                raise ValueError(f"invalid consolidated launch behavior: {label}. {failure}") from failure
-            valid = interval == {"Hour": 14, "Minute": 0}
-            valid = valid and not plist.get("KeepAlive") and not plist.get("RunAtLoad")
-            valid = valid and "StartInterval" not in plist
-        if not valid:
-            raise ValueError(f"invalid consolidated launch behavior: {label}")
+        _validate_consolidated_launcher(plist, label)
         raw = plistlib.dumps(plist, sort_keys=False)
         if job_apps is True or (job_apps and label in job_apps):
             from .job_app_program import job_app_program
 
             raw = job_app_program(raw, home)
+        if label == NEW[1] and backup_schedule is not None:
+            from .backup_schedule import apply_setting
+
+            raw = apply_setting(raw, backup_schedule)
         result[label] = raw
     return result
 

@@ -322,6 +322,20 @@ VoiceLayer exports, which read only the packaged dictionary.
 
 ## Scheduled Tasks (macOS)
 
+On a consolidated installation, `com.brainlayer.maintenance` runs maintenance and backups
+daily at 14:00 local time. Inspect or change its schedule with the BrainLayer CLI.
+
+| Command | Result |
+|---------|--------|
+| `brainlayer schedule list --json` | Show the loaded calendar and its next local run. |
+| `brainlayer schedule set backup --time 16:30 --json` | Enable the schedule at 16:30 local time. |
+| `brainlayer schedule set backup --off --json` | Stop automatic runs and remember the last time. |
+| `brainlayer schedule set backup --on --json` | Resume automatic runs at the saved time. |
+| `brainlayer schedule set backup --default --json` | Clear the override and restore the shipped schedule. |
+
+Install and consolidation retain the saved schedule. Schedule changes require idle maintenance
+and a single daily trigger. An operator-disabled job remains under launchd control.
+
 BrainLayer includes launchd plist templates for automated operation:
 
 | Service | Schedule | Description |

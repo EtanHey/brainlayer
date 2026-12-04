@@ -51,6 +51,14 @@ class LaunchdRuntime:
             raise RuntimeError(f"launchctl {action} failed for {target}: {result.returncode}")
         return result
 
+    def bootstrap(self, path):
+        self._checked("bootstrap", self.domain, path)
+
+    def disabled_overrides(self):
+        from .consolidation_plan import disabled_overrides
+
+        return disabled_overrides(self._checked("print-disabled", self.domain).stdout)
+
     def observe(self, label):
         if label not in set(ALIASES) | ARCHIVED | set(NEW):
             raise ValueError("refusing non-owned launchd service")

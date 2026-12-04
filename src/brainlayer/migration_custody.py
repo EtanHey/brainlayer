@@ -2,9 +2,11 @@
 
 import fcntl
 import os
+import re
 import stat
 import uuid
 from contextlib import contextmanager
+from pathlib import Path
 
 
 def write_new_file(path, content, mode=0o600):
@@ -69,8 +71,22 @@ def _write_exclusive(path, content, mode, *, private_parent):
         os.close(directory)
 
 
+def migration_archive(agents, journal):
+    archive = Path(journal["archive"])
+    if (
+        archive.parent != agents
+        or not re.fullmatch(r"\.archive-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}", archive.name)
+        or archive.resolve() != archive.absolute()
+        or archive.stat().st_uid != os.getuid()
+        or stat.S_IMODE(archive.stat().st_mode) != 0o700
+        or not archive.is_dir()
+    ):
+        raise RuntimeError("migration archive custody changed")
+    return archive
+
+
 @contextmanager
-def migration_lock(home):
+def migration_lock(home, *, blocking=False):
     """Hold owner-only transaction custody, refusing a concurrent installer."""
     agents, control = home / "Library/LaunchAgents", home / ".local/share/brainlayer/supervisor"
     if agents.resolve() != agents.absolute() or control.resolve() != control.absolute():
@@ -85,7 +101,7 @@ def migration_lock(home):
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o077:
             raise ValueError("migration lock must be owner-only and regular")
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
         except BlockingIOError as exc:
             raise RuntimeError("migration busy") from exc
         yield control

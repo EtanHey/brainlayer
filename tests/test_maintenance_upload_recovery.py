@@ -85,6 +85,7 @@ def upload_lane(runner, tmp_path, monkeypatch):
     plan = replace(
         plan,
         nightly_start=dt.time(3, 15),
+        schedule_lib_dir=None,
         candidates=tuple(
             replace(step, argv=(sys.executable, str(script))) if step.name == "backup-daily" else step
             for step in plan.candidates
