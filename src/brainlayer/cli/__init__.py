@@ -57,7 +57,7 @@ schedule_app = typer.Typer(help="Inspect and change the maintenance schedule")
 app.add_typer(schedule_app, name="schedule")
 
 from ..cli_jobs import register as register_jobs_commands
-from ..cli_jobs import register_schedule
+from ..cli_schedule import register_schedule
 
 register_jobs_commands(app, jobs_app)
 register_schedule(schedule_app)

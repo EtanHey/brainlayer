@@ -7,6 +7,7 @@ import plistlib
 import re
 from contextlib import contextmanager
 from pathlib import Path
+from xml.parsers.expat import ExpatError
 
 from .launcher_policy_reconcile import CALENDAR_KEY, validate_calendar_interval
 
@@ -59,7 +60,7 @@ def _shipped_setting():
         entry = plistlib.loads(template.read_bytes())[CALENDAR_KEY]
         validate_calendar_interval(entry)
         daily = dt.time(entry["Hour"], entry["Minute"])
-    except (OSError, ValueError, TypeError, KeyError, StopIteration):
+    except (OSError, ValueError, TypeError, KeyError, StopIteration, ExpatError):
         raise ScheduleError("The shipped maintenance schedule could not be read.") from None
     return {"time": daily.isoformat(timespec="minutes"), "enabled": True}
 
@@ -132,8 +133,6 @@ def _definition_time(document, setting):
 
 def verified_off_receipt(home, loaded_report):
     """Return the committed setting's evidence only for the matching, trigger-free service."""
-    from xml.parsers.expat import ExpatError
-
     from .consolidation_plan import read_owned
     from .launchd_calendar import loaded_calendar
 
@@ -207,7 +206,10 @@ def _editability_reason(home, journal, daily):
 
     reason = ""
     if PENDING in journal:
-        reason = "An interrupted schedule change needs recovery. Run consolidate or set the schedule again."
+        reason = (
+            "An interrupted schedule change needs recovery. "
+            "Retry brainlayer schedule set backup with the intended option."
+        )
     elif journal.get("phase") != "migrated":
         reason = "A completed maintenance installation is required to edit its schedule."
     else:
@@ -334,9 +336,7 @@ def list_schedule(home, runtime):
         return {"schema": 1, "jobs": [_current(home, runtime, journal)]}
 
 
-def _requested_setting(current_time, time, off, on, default):
-    if sum((time is not None, off, on, default)) != 1:
-        raise ScheduleError("Choose exactly one of --time, --off, --on, or --default.")
+def _requested_setting(current_time, time, off, default):
     if default:
         return _shipped_setting()
     return {"time": time if time is not None else current_time, "enabled": not off}
@@ -357,19 +357,35 @@ def _updated_journal(journal, new, settings, *, default, preserve_source):
     return committed
 
 
-def _rollback_write(home, runtime, receipt, archive, expected, committed_bytes, pending, pending_bytes):
+def _recover_write(home, runtime, receipt, archive, expected, committed_bytes, pending, pending_bytes):
     from .consolidation_plan import read_owned
     from .migration_custody import write_new_file
-    from .migration_journal import archive_replace
+    from .migration_journal import archive_replace, sync_directory
 
     receipt_now = read_owned(receipt)
     if receipt_now == committed_bytes:
-        archive_replace(receipt, committed_bytes, pending_bytes, archive, write_new_file)
-        receipt_now = pending_bytes
+        # The verified schedule was published. Complete the directory sync if the
+        # original publish failed after rename, preserving the committed state.
+        try:
+            sync_directory(receipt.parent)
+        except OSError:
+            archive_replace(receipt, committed_bytes, pending_bytes, archive, write_new_file)
+            receipt_now = pending_bytes
+        else:
+            return True
     if receipt_now == pending_bytes:
         recover_schedule(home, runtime, receipt, pending_bytes, pending)
     elif receipt_now != expected:
         raise ScheduleError("The maintenance migration journal changed.")
+    return False
+
+
+def _confirmed_job(home, runtime, committed, settings):
+    job = _current(home, runtime, committed)
+    observed = {"time": job["time"], "enabled": job["enabled"]}
+    if not job["editable"] or observed != settings:
+        raise ScheduleError("Launchd did not report the expected maintenance schedule.")
+    return job
 
 
 def _set_locked(home, runtime, receipt, expected, journal, time, off, on, default):
@@ -380,7 +396,7 @@ def _set_locked(home, runtime, receipt, expected, journal, time, off, on, defaul
     current = _current(home, runtime, journal)
     if not current["editable"]:
         raise ScheduleError(current["reason"])
-    settings = _requested_setting(current["time"], time, off, on, default)
+    settings = _requested_setting(current["time"], time, off, default)
     path, old, daily = _definition(home, journal)
     archive = _archive(home, journal)
     saved = parse_time(settings["time"])
@@ -405,19 +421,21 @@ def _set_locked(home, runtime, receipt, expected, journal, time, off, on, defaul
                 _stop_idle(runtime, state)
                 archive_replace(path, old, new, archive, write_launch_agent)
                 runtime.bootstrap(path)
-            job = _current(home, runtime, committed)
-            observed = {"time": job["time"], "enabled": job["enabled"]}
-            if not job["editable"] or observed != settings:
-                raise ScheduleError("Launchd did not report the expected maintenance schedule.")
+            job = _confirmed_job(home, runtime, committed, settings)
             archive_replace(receipt, pending_bytes, committed_bytes, archive, write_new_file)
             return job
         except BaseException as failure:
             try:
-                _rollback_write(home, runtime, receipt, archive, expected, committed_bytes, pending, pending_bytes)
+                committed_on_disk = _recover_write(
+                    home, runtime, receipt, archive, expected, committed_bytes, pending, pending_bytes
+                )
             except Exception:
                 raise ScheduleError(
-                    "Maintenance schedule recovery is pending. Run consolidate to retry recovery."
+                    "Maintenance schedule recovery could not be confirmed. "
+                    "Check brainlayer schedule list --json and retry brainlayer schedule set backup with the intended option."
                 ) from failure
+            if committed_on_disk and isinstance(failure, Exception):
+                return _confirmed_job(home, runtime, committed, settings)
             raise
 
 
@@ -431,6 +449,10 @@ def set_schedule(home, runtime, job_id, *, time=None, off=False, on=False, defau
         try:
             if job_id != "backup":
                 raise ScheduleError("Choose the backup schedule.")
+            if sum((time is not None, off, on, default)) != 1:
+                raise ScheduleError("Choose exactly one of --time, --off, --on, or --default.")
+            if time is not None:
+                parse_time(time)
             with migration_lock(home, blocking=True) as control:
                 receipt, expected, journal = read_journal(home)
                 if PENDING in journal:

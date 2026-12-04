@@ -5,7 +5,6 @@ import datetime as dt
 import os
 import signal
 from contextlib import asynccontextmanager
-from dataclasses import replace
 
 import pytest
 
@@ -152,11 +151,16 @@ def test_calendar_releases_heavy_custody_before_upload(
 def test_daytime_calendar_runs_snapshot_then_upload(runner, monkeypatch, tmp_path, weekly, start_available):  # noqa: F811
     (tmp_path / "fixture.env").write_text("BRAINLAYER_BACKUP_SNAPSHOT_TIMEOUT_SECONDS=600\n")
     monkeypatch.setenv("BRAINLAYER_JOB_ALERT_PATH", str(runner.alerts))
+
     # The plan's lib-dir schedule must win over the package's schedule.
-    monkeypatch.setattr(calendar, "_configured_calendar_start", lambda *_: dt.time(3, 15))
+    def calendar_start(lib_dir=None):
+        if lib_dir == tmp_path:
+            return dt.time(14) if start_available else None
+        return dt.time(3, 15)
+
+    monkeypatch.setattr(calendar, "_configured_calendar_start", calendar_start)
     now = dt.datetime(2026, 12, 2, 14)
     plan = calendar.calendar_steps("/unused/python", "/unused/cli", tmp_path, now.date())
-    plan = replace(plan, nightly_start=dt.time(14) if start_available else None)
     runner.directory.mkdir(mode=0o700)
     calendar._atomic_write(
         runner.directory / "state.json",

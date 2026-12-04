@@ -55,22 +55,6 @@ def test_revert_restores_original_bytes_loaded_set_and_retains_journal_archive(s
     assert not any(c[0] in {"bootstrap", "bootout", "enable", "disable"} for c in runner.calls)
 
 
-def test_reconsolidating_after_revert_retains_the_disabled_schedule(setup):
-    from tests.test_backup_schedule import CalendarLaunchctl, current, set_time
-
-    runner = CalendarLaunchctl()
-    home = setup[0]
-    invoke(setup, runner)
-    assert set_time(home, runner, time="16:30")["status"] == "ok"
-    result = set_time(home, runner, off=True)
-    assert result["status"] == "ok"
-    off = result["job"]
-    assert (off["enabled"], off["time"], off["source"]) == (False, "16:30", "setting")
-    assert revert(setup, runner)["phase"] == "reverted"
-    assert invoke(setup, runner)["phase"] == "migrated"
-    assert current(home, runner) == off
-
-
 def test_revert_preserves_enabled_disabled_and_absent_overrides(setup):
     class TriState(Launchctl):
         def __call__(self, argv):

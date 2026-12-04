@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import plistlib
+import shutil
 import subprocess
 import sys
 import threading
@@ -15,11 +16,13 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from tests import test_consolidation_plan, test_launchd_consolidation
+from tests import test_consolidation_plan, test_launchd_consolidation, test_launchd_revert
 from tests.test_consolidation_plan import DOMAIN, ROOT
 from tests.test_launchd_consolidation import Launchctl, invoke
 from tests.test_launchd_policy_reconcile import MAINTENANCE, _install_old_maintenance_schedule
 
+revert_setup = test_launchd_revert.setup
+legacy_setup = test_consolidation_plan.setup
 setup = test_consolidation_plan.setup
 job_app_host = test_launchd_consolidation.job_app_host
 
@@ -126,6 +129,52 @@ def test_install_and_consolidate_keep_the_saved_1630_schedule(setup, job_app_hos
     result = runner(["launchctl", "print", TARGET])
     assert '"Hour" => 16' in result.stdout
     assert '"Minute" => 30' in result.stdout
+
+
+def test_reconsolidating_after_revert_retains_the_disabled_schedule(revert_setup):
+    from tests.test_launchd_revert import revert
+
+    setup = revert_setup
+    runner = CalendarLaunchctl()
+    home = setup[0]
+    invoke(setup, runner)
+    assert set_time(home, runner, time="16:30")["status"] == "ok"
+    result = set_time(home, runner, off=True)
+    assert result["status"] == "ok"
+    off = result["job"]
+    assert (off["enabled"], off["time"], off["source"]) == (False, "16:30", "setting")
+    assert revert(setup, runner)["phase"] == "reverted"
+    assert invoke(setup, runner)["phase"] == "migrated"
+    assert current(home, runner) == off
+
+
+def test_saved_time_survives_a_keg_upgrade(setup, job_app_host, monkeypatch):
+    home, agents, _ = setup
+    cellar = home / "Cellar/brainlayer"
+    old_keg = cellar / "1.6.23"
+    new_keg = cellar / "1.6.24"
+    old_keg.mkdir(parents=True)
+    opt = home / "opt/brainlayer"
+    opt.parent.mkdir()
+    opt.symlink_to(old_keg, target_is_directory=True)
+
+    runner = CalendarLaunchctl()
+    invoke(setup, runner, keg=str(old_keg))
+    change = set_time(home, runner, time="16:30")
+    assert change["status"] == "ok"
+    shutil.copytree(old_keg, new_keg)
+    opt.unlink()
+    opt.symlink_to(new_keg, target_is_directory=True)
+
+    _, consolidate = entrypoints(setup, runner, monkeypatch, keg=str(new_keg))
+    consolidate()
+    journal = json.loads((home / ".local/share/brainlayer/supervisor/migration.json").read_bytes())
+    assert journal["keg"] == str(new_keg)
+    assert journal["backup_schedule"] == {"time": "16:30", "enabled": True}
+    assert plistlib.loads((agents / NAME).read_bytes())["StartCalendarInterval"] == SCHEDULE
+    assert runner.calendar == SCHEDULE
+    job = current(home, runner)
+    assert (job["editable"], job["enabled"], job["time"], job["source"]) == (True, True, "16:30", "setting")
 
 
 @pytest.fixture
@@ -235,11 +284,40 @@ def test_default_drops_only_schedule_override_and_survives_install(setup, instal
     assert runner.calendar == {"Hour": 14, "Minute": 0}
 
 
+def test_default_with_truncated_shipped_plist_returns_json_and_keeps_schedule(installed, tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from brainlayer import backup_schedule, migration_runtime
+    from brainlayer.cli import app
+
+    home, runner = installed
+    assert set_time(home, runner, time="16:30")["status"] == "ok"
+    template = tmp_path / "broken.plist"
+    template.write_bytes(b'<?xml version="1.0"?><plist><dict>')
+    monkeypatch.setattr(backup_schedule, "schedule_templates", lambda: (template,))
+    monkeypatch.setenv("HOME", str(home))
+    runtime = migration_runtime.LaunchdRuntime(DOMAIN, runner)
+    monkeypatch.setattr(migration_runtime, "LaunchdRuntime", lambda *_: runtime)
+    response = CliRunner().invoke(app, ["schedule", "set", "backup", "--default", "--json"])
+    assert response.exit_code == 1
+    result = json.loads(response.stdout)
+    assert result["status"] == "error"
+    assert result["reason"] == "The shipped maintenance schedule could not be read."
+    assert result["job"]["time"] == "16:30" and result["job"]["source"] == "setting"
+    assert runner.calendar == SCHEDULE
+
+
 def test_on_preserves_default_source_when_already_enabled(installed):
     home, runner = installed
     before = current(home, runner)
     assert before["enabled"] and before["source"] == "default"
-    assert set_time(home, runner, on=True) == {"status": "ok", "job": before}
+    runner.calls.clear()
+    response = set_time(home, runner, on=True)
+    assert response["status"] == "ok"
+    assert {k: v for k, v in response["job"].items() if k != "next_run"} == {
+        k: v for k, v in before.items() if k != "next_run"
+    }
+    assert all(action in {"print", "print-disabled"} for action, _ in runner.calls)
 
 
 def test_failed_default_restores_user_off_setting(installed):
@@ -266,7 +344,7 @@ def test_consolidate_recovers_an_interrupted_schedule_change(setup, installed, m
     journal = json.loads(old_receipt) | {"phase": "migrating", "backup_schedule_pending": requested}
     receipt.write_text(json.dumps(journal))
     if stage == "intent":
-        assert "interrupted schedule change" in current(home, runner)["reason"]
+        assert "brainlayer schedule set backup" in current(home, runner)["reason"]
     if stage != "intent":
         runner(["launchctl", "bootout", TARGET])
     if stage in {"published", "bootstrapped"}:
@@ -314,6 +392,87 @@ def test_failed_launchd_readback_restores_loaded_calendar(installed):
     assert failure["status"] == "error"
     assert failure["job"]["time"] == "16:30"
     assert runner.calendar == SCHEDULE
+
+
+@pytest.mark.parametrize("retry_sync_fails", [False, True])
+def test_failure_after_final_rename_reports_the_durable_calendar(installed, monkeypatch, retry_sync_fails):
+    from brainlayer import migration_journal
+
+    home, runner = installed
+    original = migration_journal.archive_replace
+    original_sync = migration_journal.sync_directory
+    after_final_rename = False
+
+    def sync(path):
+        nonlocal after_final_rename
+        if after_final_rename and retry_sync_fails:
+            after_final_rename = False
+            raise OSError("cannot confirm final rename")
+        original_sync(path)
+
+    def fault(path, expected, content, archive, writer):
+        nonlocal after_final_rename
+        if path.name == "migration.json":
+            after, before = json.loads(content), json.loads(expected)
+            if "backup_schedule_pending" in before and after.get("backup_schedule", {}).get("time") == "16:30":
+                original(path, expected, content, archive, writer)
+                after_final_rename = True
+                raise OSError("after final rename")
+            if not retry_sync_fails and "backup_schedule" in before and "backup_schedule_pending" in after:
+                raise OSError("before another rename")
+        return original(path, expected, content, archive, writer)
+
+    monkeypatch.setattr(migration_journal, "archive_replace", fault)
+    monkeypatch.setattr(migration_journal, "sync_directory", sync)
+    result = set_time(home, runner, time="16:30")
+    if retry_sync_fails:
+        assert result["status"] == "error" and result["job"]["time"] == "14:00"
+        assert runner.calendar == {"Hour": 14, "Minute": 0}
+    else:
+        assert result["status"] == "ok" and result["job"]["time"] == "16:30"
+        assert runner.calendar == SCHEDULE
+    assert current(home, runner)["editable"]
+
+
+def test_invalid_options_leave_pending_change_untouched(installed):
+    from brainlayer.backup_schedule import PENDING
+
+    home, runner = installed
+    receipt = home / ".local/share/brainlayer/supervisor/migration.json"
+    pending = json.loads(receipt.read_bytes()) | {"phase": "migrating", PENDING: {"enabled": True, "time": "16:30"}}
+    contents = json.dumps(pending).encode()
+    receipt.write_bytes(contents)
+    runner.calls.clear()
+    for options in ({"off": True, "default": True}, {"time": "25:00"}):
+        assert set_time(home, runner, **options)["status"] == "error"
+        assert receipt.read_bytes() == contents
+        assert all(action in {"print", "print-disabled"} for action, _ in runner.calls)
+    assert set_time(home, runner, time="16:30")["status"] == "ok"
+
+
+@pytest.mark.parametrize("args", [("list",), ("set", "backup", "--off")])
+def test_schedule_without_gui_domain_returns_json(monkeypatch, args):
+    from typer.testing import CliRunner
+
+    from brainlayer.cli import app
+
+    monkeypatch.setattr(os, "getuid", lambda: 0)
+    response = CliRunner().invoke(app, ["schedule", *args, "--json"])
+    assert response.exit_code == 1
+    data = json.loads(response.stdout)
+    job = data["jobs"][0] if args == ("list",) else data["job"]
+    assert not job["editable"] and "GUI" in job["reason"]
+
+
+def test_snapshot_budget_reads_schedule_again_after_plan_creation(installed, monkeypatch):
+    from brainlayer import maintenance_calendar as calendar
+
+    home, runner = installed
+    monkeypatch.setattr(Path, "home", lambda: home)
+    now = dt.datetime(2026, 12, 4, 17, 0)
+    plan = calendar.calendar_steps("python", "brainlayer", ROOT / "scripts/launchd", now.date())
+    assert set_time(home, runner, time="15:00")["status"] == "ok"
+    assert calendar._snapshot_work_budget(7200, now, 20, plan) == 45 * 60 - 21
 
 
 def test_holds_calendar_custody_and_refuses_hand_edited_plist(installed):
