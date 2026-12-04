@@ -203,8 +203,11 @@ def enter_gate(root: Path, command: list[str], mark: str) -> None:
             fcntl.flock(fd, fcntl.LOCK_EX)
         after, _, _ = context(root, actual, mark)
         if after == before:
+            if fd == 9:
+                os.set_inheritable(fd, True)
+            else:
+                os.dup2(fd, 9, inheritable=True)
             expected = destination.stem
-            os.dup2(fd, 9, inheritable=True)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"full-suite receipt: coordination unavailable ({exc}); executing gate", flush=True)
     finally:

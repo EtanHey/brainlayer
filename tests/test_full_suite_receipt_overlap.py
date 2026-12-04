@@ -371,3 +371,43 @@ where = ["src"]
     assert "REUSE:" in run(lane)
     assert calls(lane) == ["full"]
     assert Path(env["IMPORT_LOG"]).read_text().splitlines() == [str(source)]
+
+
+@pytest.mark.parametrize(("mode", "expected"), [("already-nine", "context held"), ("dup-fails", "uncacheable absent")])
+def test_gate_exec_only_advertises_an_inherited_lock(tmp_path, mode, expected):
+    runner = tmp_path / "scripts" / "run_tests.sh"
+    runner.parent.mkdir()
+    runner.write_text('if { true <&9; } 2>/dev/null; then fd=held; else fd=absent; fi\necho "$3 $fd"\n')
+    program = """
+import os
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, sys.argv[1])
+import full_suite_receipt as receipt
+
+root = Path(sys.argv[2])
+mode = sys.argv[3]
+if mode == "already-nine":
+    # Make 9 the next free descriptor in this isolated process.
+    while True:
+        fd = os.open(os.devnull, os.O_RDONLY)
+        if fd >= 9:
+            assert fd == 9
+            os.close(fd)
+            break
+with patch.object(receipt, "context", return_value=("tree", root / "context.json", None)):
+    if mode == "dup-fails":
+        with patch.object(os, "dup2", side_effect=OSError("injected dup failure")):
+            receipt.enter_gate(root, ["pytest"], "")
+    else:
+        receipt.enter_gate(root, ["pytest"], "")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", program, str(ROOT / "scripts" / "ci"), str(tmp_path), mode],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert result.stdout.splitlines()[-1] == expected
