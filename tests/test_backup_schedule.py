@@ -252,10 +252,14 @@ def test_backup_health_recognizes_only_verified_schedule_off(installed, monkeypa
     assert health["launchd"]["bootstrapped"] is (drift is None)
     assert health["db_snapshot"]["verified"] is True
     if drift:
+        assert "schedule_state" not in health["launchd"]
         assert health["error_type"].startswith("maintenance_schedule_unavailable:")
     else:
+        assert health["state"] == "measured"
         assert health["error_type"] is None
-    _assert_backups_schema(health)
+        golden = ROOT / "tests/fixtures/observability/launchd/verified-off.json"
+        assert health["launchd"] == json.loads(golden.read_text())
+    _assert_backups_schema(health, versions=("v1", "v2") if drift else ("v2",))
 
 
 @pytest.mark.parametrize("off", [False, True])

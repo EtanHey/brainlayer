@@ -429,6 +429,7 @@ def build_backups_section(
     launchd_override = env.get("BRAINLAYER_OBSERVABILITY_LAUNCHD_OUTPUT")
     observed_label, extra_inputs = LABEL, []
     launchd_not_loaded = False
+    schedule_off = False
     schedule_error: str | None = None
     command_failure: str | None = None
     if launchd_override:
@@ -492,6 +493,7 @@ def build_backups_section(
                 receipt = verified_off_receipt(Path.home(), launchd_text)
                 if receipt is not None:
                     extra_inputs.append(record_input(receipt, status="read", rows_or_bytes=None))
+                    schedule_off = True
                     schedule_error = None
             if exit_code == 113 and "Could not find service" in launchd_text:
                 launchd_status, launchd_not_loaded = "read", True
@@ -653,6 +655,7 @@ def build_backups_section(
         "launchd": {
             "label": LABEL,
             "bootstrapped": bootstrapped,
+            **({"schedule_state": "off"} if schedule_off else {}),
             "disabled_dir_present": disabled_present,
         },
         "db_snapshot": snapshot,
