@@ -172,6 +172,43 @@ def test_set_off_on_survive_install_and_consolidate(setup, installed, monkeypatc
     assert_roundtrip(setup, installed[1], monkeypatch)
 
 
+@pytest.mark.parametrize("drift", [None, "disk", "loaded", "pending"])
+def test_backup_health_recognizes_only_verified_schedule_off(installed, monkeypatch, tmp_path, drift):
+    from brainlayer import observability_backup
+    from tests.test_observability_backup import NOW, _assert_backups_schema, _command_env
+
+    home, runner = installed
+    assert set_time(home, runner, off=True)["status"] == "ok"
+    env, recorder = _command_env(tmp_path)
+    monkeypatch.setattr(Path, "home", lambda: home)
+    if drift == "disk":
+        path = home / "Library/LaunchAgents" / NAME
+        path.write_bytes(path.read_bytes() + b"\n")
+    elif drift == "loaded":
+        runner.interval = 60
+    elif drift == "pending":
+        path = home / ".local/share/brainlayer/supervisor/migration.json"
+        journal = json.loads(path.read_bytes())
+        journal.update(phase="migrating", backup_schedule_pending={"time": "16:30", "enabled": True})
+        path.write_text(json.dumps(journal))
+
+    def launchctl(argv, **kwargs):
+        if argv[-1].endswith("/" + observability_backup.LABEL):
+            return subprocess.CompletedProcess(argv, 113, b"", b"Could not find service")
+        result = runner(["launchctl", "print", TARGET])
+        return subprocess.CompletedProcess(argv, result.returncode, result.stdout.encode(), result.stderr.encode())
+
+    monkeypatch.setattr(observability_backup.subprocess, "run", launchctl)
+    health = observability_backup.build_backups_section(env=env, record_input=recorder, now=NOW)
+    assert health["launchd"]["bootstrapped"] is False
+    assert health["db_snapshot"]["verified"] is True
+    if drift:
+        assert health["error_type"].startswith("maintenance_schedule_unavailable:")
+    else:
+        assert health["error_type"] is None
+    _assert_backups_schema(health)
+
+
 @pytest.mark.parametrize("off", [False, True])
 def test_default_drops_only_schedule_override_and_survives_install(setup, installed, monkeypatch, off):
     home, runner = installed
@@ -198,6 +235,13 @@ def test_default_drops_only_schedule_override_and_survives_install(setup, instal
     assert runner.calendar == {"Hour": 14, "Minute": 0}
 
 
+def test_on_preserves_default_source_when_already_enabled(installed):
+    home, runner = installed
+    before = current(home, runner)
+    assert before["enabled"] and before["source"] == "default"
+    assert set_time(home, runner, on=True) == {"status": "ok", "job": before}
+
+
 def test_failed_default_restores_user_off_setting(installed):
     home, runner = installed
     assert set_time(home, runner, time="16:30")["status"] == "ok"
@@ -221,6 +265,8 @@ def test_consolidate_recovers_an_interrupted_schedule_change(setup, installed, m
     requested = {"enabled": False, "time": "16:30"}
     journal = json.loads(old_receipt) | {"phase": "migrating", "backup_schedule_pending": requested}
     receipt.write_text(json.dumps(journal))
+    if stage == "intent":
+        assert "interrupted schedule change" in current(home, runner)["reason"]
     if stage != "intent":
         runner(["launchctl", "bootout", TARGET])
     if stage in {"published", "bootstrapped"}:

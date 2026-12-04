@@ -227,7 +227,7 @@ def _configured_calendar_start(lib_dir=None):
     except (OSError, ValueError, RuntimeError) as exc:
         raise ValueError("The saved maintenance schedule is unreadable") from exc
     # The installed package ships the launchd templates; source checkouts use the
-    # same template. An explicitly supplied lib-dir schedule takes precedence.
+    # same template. A supplied lib-dir is the first source for the shipped default.
     candidates = ([lib_dir / PLIST] if lib_dir else []) + list(schedule_templates())
     path = next((path for path in candidates if path.exists()), None)
     if path is None:

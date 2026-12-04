@@ -126,6 +126,31 @@ def _definition(home, journal):
     return path, raw, daily
 
 
+def verified_off_receipt(home, loaded_report):
+    """Return the committed setting's evidence only for the matching, trigger-free service."""
+    from xml.parsers.expat import ExpatError
+
+    from .consolidation_plan import read_owned
+    from .launchd_calendar import loaded_calendar
+
+    try:
+        path = home / "Library/LaunchAgents" / PLIST
+        if f"\tpath = {path}" not in loaded_report.splitlines() or loaded_calendar(loaded_report) is not None:
+            return None
+        receipt, _, journal = read_journal(home)
+        if journal.get("phase") != "migrated" or PENDING in journal:
+            return None
+        setting = read_setting(journal)
+        if setting and not setting["enabled"]:
+            _, raw, daily = _definition(home, journal)
+            if daily is None and read_owned(path) == raw:
+                return receipt
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, plistlib.InvalidFileException, ExpatError):
+        # An unverifiable Off setting leaves the producer's schedule error in place.
+        pass
+    return None
+
+
 def _operator_disabled(runtime):
     from .consolidation_plan import disabled_overrides
 
@@ -194,7 +219,9 @@ def _current(home, runtime, journal):
         return _job(setting, enabled=False, reason="Maintenance was disabled directly in launchd.")
     reason = ""
     intentionally_off = daily is None and setting is not None and not setting["enabled"]
-    if journal.get("phase") != "migrated":
+    if PENDING in journal:
+        reason = "An interrupted schedule change needs recovery. Run consolidate or set the schedule again."
+    elif journal.get("phase") != "migrated":
         reason = "A completed maintenance installation is required to edit its schedule."
     else:
         try:
@@ -323,7 +350,7 @@ def _set_locked(home, runtime, receipt, expected, journal, time, off, on, defaul
     committed = dict(journal)
     if default:
         committed.pop(SETTING, None)
-    else:
+    elif not (on and current["enabled"]):
         committed[SETTING] = settings
     digest = hashlib.sha256(new).hexdigest()
     committed.update(
