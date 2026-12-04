@@ -326,7 +326,8 @@ struct NDBackupsPage: View {
                         stalledFrom: stalled ? (history.lastRunHours ?? -Self.past) : nil, unconfirmedFrom: unconfirmedFrom,
                         help: history.retryHelp,
                         number: number, strong: strong, accessibility: accessibility,
-                        scheduledNextText: scheduledNextText)
+                        // A stalled lane draws no next-run marker, so its Next cell names no time either; Off stays Off.
+                        scheduledNextText: stalled && next != nil ? nil : scheduledNextText)
         }
         // R1.12 (§ C, E1): one name per thing, from the deck: the Drive copies by what they hold, and the check by what it
         // checks (the local copy, not memory itself: its help tag says which is which).

@@ -51,30 +51,38 @@ final class BrainBarScheduleModel: ObservableObject {
             case let .enabled(on): [on ? "--on" : "--off"]
             }
         }
+
+        var isTime: Bool {
+            if case .time = self { return true }
+            return false
+        }
     }
 
     struct Row: Equatable, Identifiable {
         var job: BrainBarScheduleJob
-        var pending: Change?
+        /// Unsent edits in the order they were made, at most one per control: the CLI takes one flag per write.
+        var pending: [Change] = []
         var inFlight: Change?
         var error: String?
 
         var id: String { job.id }
         var showsControls: Bool { job.editable && job.time != nil }
         var isWriting: Bool { inFlight != nil }
-        var isSaving: Bool { pending != nil || isWriting }
+        var isSaving: Bool { !pending.isEmpty || isWriting }
         var readOnlyReason: String? {
             showsControls ? nil : BrainBarScheduleModel.reason(job.reason, fallback: "Schedule time is unavailable.")
         }
+        /// Each control shows its own newest unconfirmed value, so a pending switch never hides the time being saved
+        /// and a pending time never hides the switch being saved. A time save turns the job on, but the switch stays
+        /// as confirmed until the CLI says so.
+        private var unconfirmed: [Change] { [inFlight].compactMap { $0 } + pending }
         var time: BrainBarScheduleTime? {
-            if case let .time(value) = pending ?? inFlight { return value }
+            for case let .time(value) in unconfirmed.reversed() { return value }
             return job.time
         }
         var enabled: Bool {
-            switch pending ?? inFlight {
-            case let .enabled(on): on
-            case .time, nil: job.enabled
-            }
+            for case let .enabled(on) in unconfirmed.reversed() { return on }
+            return job.enabled
         }
         var nextRun: Date? { enabled ? job.nextRun : nil }
     }
@@ -158,7 +166,8 @@ final class BrainBarScheduleModel: ObservableObject {
         editGeneration += 1
         var row = rows[index]
         row.error = nil
-        row.pending = change
+        row.pending.removeAll { $0.isTime == change.isTime }
+        row.pending.append(change)
         rows[index] = row
         guard !row.isWriting else { return }
 
@@ -176,9 +185,9 @@ final class BrainBarScheduleModel: ObservableObject {
     private func save(id: String) async {
         guard let runner, let index = rows.firstIndex(where: { $0.id == id }) else { return }
         var row = rows[index]
-        while let change = row.pending, row.showsControls {
+        while !row.pending.isEmpty, row.showsControls {
+            let change = row.pending.removeFirst()
             row.inFlight = change
-            row.pending = nil
             row.error = nil
             rows[index] = row
 
@@ -200,7 +209,7 @@ final class BrainBarScheduleModel: ObservableObject {
                 row.error = Self.failure(result, action: "save this schedule")
             }
         }
-        row.pending = nil
+        row.pending = []
         row.inFlight = nil
         saves[id] = nil
         rows[index] = row

@@ -130,6 +130,107 @@ final class BrainBarScheduleBehaviorTests: XCTestCase {
         XCTAssertFalse(try XCTUnwrap(model.row(id: "backup")).isSaving)
     }
 
+    // CodeRabbit on #1957: a pending switch must not hide the time being saved, and a pending time must not hide the
+    // switch being saved. Each control shows its own newest unconfirmed value.
+    func testEachControlKeepsItsOwnUnconfirmedValue() async throws {
+        let time = ScheduleReplyGate()
+        let off = ScheduleReplyGate()
+        let model = BrainBarScheduleModel(runner: FakeScheduleCLI { arguments, _ in
+            switch arguments {
+            case ["schedule", "list", "--json"]:
+                return Self.list(Self.parent())
+            case ["schedule", "set", "backup", "--time", "16:30", "--json"]:
+                return time.hold(Self.reply(Self.parent(time: "16:30", nextRun: "2026-11-15T16:30:00+02:00")))
+            case ["schedule", "set", "backup", "--off", "--json"]:
+                return off.hold(Self.reply(Self.parent(time: "16:30", enabled: false, nextRun: nil)))
+            case ["schedule", "set", "backup", "--time", "17:00", "--json"]:
+                return Self.reply(Self.parent(time: "17:00", nextRun: "2026-11-15T17:00:00+02:00"))
+            default:
+                XCTFail("Unexpected CLI arguments: \(arguments)")
+                return nil
+            }
+        }, debounce: .zero)
+        await model.load()
+        defer { time.release.signal(); off.release.signal() }
+
+        model.editTime(id: "backup", time: .init(hour: 16, minute: 30))
+        let timeStarted = await time.hasStarted()
+        XCTAssertTrue(timeStarted)
+        model.setEnabled(id: "backup", enabled: false)
+        var row = try XCTUnwrap(model.row(id: "backup"))
+        XCTAssertEqual(row.time?.wireValue, "16:30", "The pending switch hid the time being saved")
+        XCTAssertFalse(row.enabled)
+
+        time.release.signal()
+        let offStarted = await off.hasStarted()
+        XCTAssertTrue(offStarted)
+        model.editTime(id: "backup", time: .init(hour: 17, minute: 0))
+        row = try XCTUnwrap(model.row(id: "backup"))
+        XCTAssertFalse(row.enabled, "The pending time hid the switch being saved")
+        XCTAssertEqual(row.time?.wireValue, "17:00")
+
+        off.release.signal()
+        await model.waitForSave(id: "backup")
+        row = try XCTUnwrap(model.row(id: "backup"))
+        XCTAssertFalse(row.isSaving)
+        XCTAssertEqual(row.time?.wireValue, "17:00")
+        XCTAssertTrue(row.enabled, "A saved time turns the schedule on")
+    }
+
+    // A time still waiting out its debounce is sent before a switch flipped right after it, not dropped.
+    func testSwitchRightAfterATimeEditSendsBoth() async throws {
+        let calls = ScheduleCalls()
+        let model = BrainBarScheduleModel(runner: FakeScheduleCLI { arguments, _ in
+            calls.add(arguments)
+            switch arguments {
+            case ["schedule", "list", "--json"]:
+                return Self.list(Self.parent())
+            case ["schedule", "set", "backup", "--time", "16:30", "--json"]:
+                return Self.reply(Self.parent(time: "16:30", nextRun: "2026-11-15T16:30:00+02:00"))
+            case ["schedule", "set", "backup", "--off", "--json"]:
+                return Self.reply(Self.parent(time: "16:30", enabled: false, nextRun: nil))
+            default:
+                XCTFail("Unexpected CLI arguments: \(arguments)")
+                return nil
+            }
+        }, debounce: .seconds(5))
+        await model.load()
+
+        model.editTime(id: "backup", time: .init(hour: 16, minute: 30))
+        model.setEnabled(id: "backup", enabled: false)
+        await model.waitForSave(id: "backup")
+
+        XCTAssertEqual(calls.all.dropFirst().map { $0.dropFirst(3).first }, ["--time", "--off"])
+        let row = try XCTUnwrap(model.row(id: "backup"))
+        XCTAssertEqual(row.time?.wireValue, "16:30")
+        XCTAssertFalse(row.enabled)
+    }
+
+#if DEBUG
+    // CodeRabbit on #1957: a stalled Drive lane draws no next-run marker, so its Next cell must not promise a time.
+    // Healthy lanes keep the scheduled time, and an Off schedule still reads Off.
+    func testStalledDriveLaneShowsNoScheduledNextTime() async throws {
+        func lanes(_ fixture: BrainBarDesignFixture.Name, enabled: Bool) async -> [NDBackupsPage.Lane] {
+            let store = NDStore(fixture: BrainBarDesignFixture.inputs(fixture), scheduleRunner: FakeScheduleCLI { arguments, _ in
+                arguments == ["schedule", "list", "--json"]
+                    ? Self.list(Self.parent(enabled: enabled, nextRun: enabled ? "2026-11-15T14:00:00+02:00" : nil)) : nil
+            }, scheduleDebounce: .zero)
+            await store.schedule.load()
+            return NDBackupsPage(store: store).lanes(store.model)
+        }
+
+        let stalled = await lanes(.driveSignedOut, enabled: true)
+        let drive = try XCTUnwrap(stalled.first { $0.id == "backup_offsite" })
+        XCTAssertNotNil(drive.stalledFrom)
+        XCTAssertFalse(drive.events.contains { $0.kind == .next })
+        XCTAssertNil(drive.scheduledNextText, "A stalled lane promised a next run its rail does not draw")
+        XCTAssertNotNil(stalled.first { $0.id == "backup_local" }?.scheduledNextText)
+
+        let off = await lanes(.driveSignedOut, enabled: false)
+        XCTAssertEqual(off.first { $0.id == "backup_offsite" }?.scheduledNextText, "Off")
+    }
+#endif
+
     func testTurningOffClearsTheNextRunAndTurningOnUsesTheStoredTime() async throws {
         let model = BrainBarScheduleModel(runner: FakeScheduleCLI { arguments, _ in
             switch arguments {
@@ -318,6 +419,14 @@ private struct FakeScheduleCLI: BrainLayerCLIRunning {
     func run(_ arguments: [String], timeout: TimeInterval) -> BrainLayerCLIResult? {
         response(arguments, timeout)
     }
+}
+
+private final class ScheduleCalls: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [[String]] = []
+
+    func add(_ arguments: [String]) { lock.withLock { items.append(arguments) } }
+    var all: [[String]] { lock.withLock { items } }
 }
 
 private struct ScheduleReplyGate: Sendable {
