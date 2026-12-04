@@ -8,6 +8,9 @@ import SwiftUI
 @MainActor final class NDStore: ObservableObject {
     @Published private(set) var inputs: NDInputs
     @Published private(set) var model: NDModel
+    let schedule: BrainBarScheduleModel
+    private var scheduleObservation: AnyCancellable?
+    private static let maintenanceCalendarLabel = "com.brainlayer.maintenance"
     /// What round 1 of the design draws (pipeline, headline items, dropdown rows, footer), from the same inputs.
     var r1: NDR1 { NDR1.make(inputs, model) }
     /// The Activity range. The switch (`NDRangeControl`, the system's segmented control) sets it as the pick lands in
@@ -37,6 +40,7 @@ import SwiftUI
             // A change made anywhere else (a menu item, a test) moves the tabs and pages too; one made by the tabs is
             // already their selection.
             tabs.follow(NDPage.allCases.firstIndex(of: page) ?? 0)
+            requestScheduleRead(now: Date())
             // A window refit (a per-page height under L17) waits for the pill and pages to come to rest: while two pages share the window
             // mid-swipe or mid-settle, nothing but the pages and the pill moves (tab-swipe spec 4; the QA judge saw the
             // height change right after each page swap on 1.6.13).
@@ -189,19 +193,24 @@ import SwiftUI
         self.runtime = runtime
         self.workspace = workspace
         isFixture = false
+        let runner = ProcessBrainLayerCLIRunner(captureStandardErrorFor: BrainBarScheduleModel.listArguments)
+        schedule = BrainBarScheduleModel(runner: runner)
         let first = NDStore.sample(runtime: runtime, previous: nil, now: Date())
         inputs = first
         model = NDModel.make(first)
         report = Self.reportText(model, verdict: first.capture.verdict, extras: first.extras, now: first.capture.now)
         connectTabs()
+        observeSchedule()
     }
 
     /// A store that holds one invented moment and reads nothing (headless renders, tests, capture mode).
     init(fixture: NDInputs, page: NDPage = .overview, runtime: BrainBarRuntime? = nil,
-         workspace: any BrainBarWorkspaceActing = NDStore.inertWorkspace) {
+         workspace: any BrainBarWorkspaceActing = NDStore.inertWorkspace,
+         scheduleRunner: (any BrainLayerCLIRunning)? = nil, scheduleDebounce: Duration = .milliseconds(600)) {
         self.runtime = runtime
         self.workspace = workspace
         isFixture = true
+        schedule = BrainBarScheduleModel(runner: scheduleRunner, debounce: scheduleDebounce)
         inputs = fixture
         model = NDModel.make(fixture)
         self.page = page
@@ -209,6 +218,35 @@ import SwiftUI
         report = Self.reportText(model, verdict: fixture.capture.verdict, extras: fixture.extras, version: "fixture",
                                  now: fixture.capture.now)
         connectTabs()
+        observeSchedule()
+    }
+
+    private func observeSchedule() {
+        // The pages and their window-height observer refresh from the same schedule rows.
+        scheduleObservation = schedule.objectWillChange.sink { [weak self] in
+            MainActor.assumeIsolated { self?.objectWillChange.send() }
+        }
+    }
+
+    private func requestScheduleRead(now: Date) {
+        guard windowActive, page != .overview, schedule.needsLoad(now: now) else { return }
+        Task { await schedule.load(now: now) }
+    }
+
+    func ownSchedule(for job: BrainLayerLaunchdJob) -> BrainBarScheduleModel.Row? {
+        schedule.row(label: job.launchdLabel)
+    }
+
+    func scheduleForLane(_ job: BrainLayerLaunchdJob) -> BrainBarScheduleModel.Row? {
+        if let own = ownSchedule(for: job) { return own }
+        guard !job.isContinuous else { return nil }
+        return schedule.row(label: Self.maintenanceCalendarLabel)
+    }
+
+    var backupScheduleRows: [BrainBarScheduleModel.Row] {
+        let labels = [Self.maintenanceCalendarLabel, BrainLayerLaunchdJob.backupDaily.launchdLabel,
+                      BrainLayerLaunchdJob.jsonlBackup.launchdLabel]
+        return schedule.rows.filter { labels.contains($0.job.label) }
     }
 
     private func connectTabs() {
@@ -294,6 +332,7 @@ import SwiftUI
     func refresh() {
         guard !isFixture, let runtime, iconActive || windowActive || diagnosticsActive else { return }
         let next = Self.sample(runtime: runtime, previous: inputs, now: Date())
+        requestScheduleRead(now: next.capture.now)
         inputs = next
         let model = NDModel.make(next)
         if model != self.model { self.model = model }
