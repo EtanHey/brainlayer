@@ -45,8 +45,11 @@ def _receipt_proof(day: dt.date, now: dt.datetime, *, closed: bool) -> tuple[str
         created = backup._snapshot_created_time(row)
         if created is None or backup.local_backup_date(created) != day:
             continue
+        if closed and "recorded_at" not in row:
+            # Legacy receipts date the snapshot, but cannot date Drive verification.
+            row = row | {"recorded_at": created.isoformat(), "verified": False}
         try:
-            recorded = dt.datetime.fromisoformat(row.get("recorded_at") or ("" if closed else row["attempted_at"]))
+            recorded = dt.datetime.fromisoformat(row.get("recorded_at", row.get("attempted_at")))
         except (KeyError, TypeError, ValueError):
             continue
         if recorded.tzinfo is None or recorded > cutoff or (closed and recorded == cutoff):

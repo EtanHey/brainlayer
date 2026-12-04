@@ -180,6 +180,52 @@ def test_late_wake_reuses_exact_proof_only_after_due(deployment):
     assert run_probe(home, clock(14, day=DAY + dt.timedelta(days=1))).returncode == 75
 
 
+def test_legacy_local_proof_survives_first_reconcile_after_midnight(deployment):
+    from brainlayer import backup_occurrence as work
+
+    _, state, alerts, _, log, db = deployment
+    work.reconcile(state, clock(14))
+    receipt(log, db, clock(16), verified=True)
+    row = json.loads(log.read_text())
+    del row["recorded_at"]
+    log.write_text(json.dumps(row) + "\n")
+    work.reconcile(state, clock(0, 1, day=DAY + dt.timedelta(days=1)))
+    reason = json.loads(alerts.read_text())["backup-missed-day"]
+    assert "Snapshot verified (captured 2026-12-04T16:00:00" in reason
+    assert "Drive verification was not confirmed by midnight" in reason
+
+
+def test_calendar_skips_snapshot_after_verified_morning_catchup(deployment, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from brainlayer import maintenance_calendar as calendar
+
+    home, state, _, _, log, db = deployment
+    created = clock(6, 24)
+    receipt(log, db, created, verified=True, recorded=clock(8, 5))
+    client = SimpleNamespace(path=home / "fixture.sock", request=lambda: {}, _disabled=lambda *_a, **_k: set())
+    monkeypatch.setattr(calendar.maintenance_control, "control_client", lambda: client)
+    phases = []
+
+    async def execute(step, env, **kwargs):
+        phases.append(step.name)
+        return 0
+
+    monkeypatch.setattr(calendar, "_execute_step", execute)
+    plan = calendar.calendar_steps(sys.executable, "/unused/brainlayer", home, DAY)
+    assert (
+        asyncio.run(calendar.run_calendar(plan, state, home / "logs", now_fn=lambda: clock(14), snapshot_schedule=True))
+        == 0
+    )
+    assert "index" in phases
+    assert "backup-snapshot" not in phases
+    events = [json.loads(line) for line in (state / "runs.jsonl").read_text().splitlines()]
+    (reused,) = [event for event in events if event["event"] == "snapshot-reused"]
+    assert dt.datetime.fromisoformat(reused["snapshot_created_at"]) == created
+    assert reused["offsite_verified"] is True
+
+
 def test_missing_local_copy_does_not_satisfy_a_due_occurrence(deployment):
     from brainlayer import backup_occurrence as work
 
@@ -203,24 +249,37 @@ def test_midnight_publishes_once_after_restart(deployment):
     after_midnight = clock(0, 1, day=DAY + dt.timedelta(days=1))
     source = Path(__file__).resolve().parents[1] / "src"
 
-    for _ in range(2):
+    # Crash after the inbox append was synced but before the outbox can be cleared.
+    child = """
+import datetime, os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from brainlayer import backup_occurrence
+if sys.argv[4] == "interrupt":
+    append_once = backup_occurrence._append_once
+    def interrupt_after_append(*args):
+        append_once(*args)
+        os._exit(86)
+    backup_occurrence._append_once = interrupt_after_append
+backup_occurrence.reconcile(Path(sys.argv[2]), datetime.datetime.fromisoformat(sys.argv[3]))
+"""
+    for mode, expected in (("interrupt", 86), ("resume", 0), ("repeat", 0)):
         result = subprocess.run(
             [
                 sys.executable,
                 "-I",
                 "-c",
-                "import datetime, sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
-                "from brainlayer.backup_occurrence import reconcile; "
-                "reconcile(Path(sys.argv[2]), datetime.datetime.fromisoformat(sys.argv[3]))",
+                child,
                 str(source),
                 str(calendar),
                 after_midnight.isoformat(),
+                mode,
             ],
             capture_output=True,
             timeout=15,
             check=False,
         )
-        assert result.returncode == 0, result.stderr.decode()
+        assert result.returncode == expected, result.stderr.decode()
     reason = json.loads(alerts.read_text())["backup-missed-day"]
     assert "2026-12-04" in reason and "another lane held the heavy-work slot" in reason
     assert "Snapshot unconfirmed. Drive verification unconfirmed." in reason
