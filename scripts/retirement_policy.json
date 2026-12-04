@@ -3676,6 +3676,14 @@
         "target": "socket.socket"
       }
     },
+    "84592a1dd0aaf5c8f68f25091e2dab934bf26a0e7966d4c9a7bea9bd3f4bb357": {
+      "non_cloud_purpose": "Homebrew release updater. Owner-only supervisor drain and inherited local custody through handoff stop BrainBar and its descendants before formula upgrade. Signature checks gate unchanged-keg recovery and replacement consolidation. Local appraisal, activation and plist recovery protect the app swap. Stages rollback and failed bundles, retains ZIPs or staged copies, queues pending prunes, unregisters copies after deletion, and re-registers the restored app. Compares local Homebrew Node startup before the formula and after verified BrainBar activation, preserving the running app when a measured Node regression fails the update receipt. Withholds acceptance if the final probe cannot verify a previously healthy Node.",
+      "site": {
+        "body_sha256": "7f8a248d96f2958942bcb36387ae0a53bdf445ff2491650d259e596c0ea8f196",
+        "kind": "non_python_source",
+        "path": "scripts/brainbar-update.sh"
+      }
+    },
     "84c0c675ede8b44e1bf3b8d63846088595a241f1ad698fff27b785cb0589f5a2": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/pipeline/brain_graph.py <module>.compute_entity_positions",
       "site": {
@@ -4522,14 +4530,6 @@
         "owner": "<module>.run_with_timeout.target",
         "path": "hooks/brainlayer-prompt-search.py",
         "target": "results.put"
-      }
-    },
-    "a04fae1ee7e22e0d5e4c2d1956da632b54b10036ce843b5bb7e94dc220d7afa0": {
-      "non_cloud_purpose": "Homebrew release updater. Owner-only supervisor drain and inherited local custody through handoff stop BrainBar and its descendants before formula upgrade. Signature checks gate unchanged-keg recovery and replacement consolidation. Local appraisal, activation and plist recovery protect the app swap. Stages rollback and failed bundles, retains ZIPs or staged copies, queues pending prunes, unregisters copies after deletion, and re-registers the restored app.",
-      "site": {
-        "body_sha256": "32c932572aa3c3a46b2db1844a9b8e34e30476a38f87bf9899e15bc483bc8d4a",
-        "kind": "non_python_source",
-        "path": "scripts/brainbar-update.sh"
       }
     },
     "a064792daf53f753f24b7664904f04476ade4b56ef8e4fc65a16aebe0f1a1dfc": {

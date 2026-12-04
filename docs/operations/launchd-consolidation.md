@@ -28,8 +28,16 @@ Activation requires review, merged prerequisites and real serving/sleep-wake pro
    ```
 
    Require a successful print of the loaded job with no `pid = ...` line. Any PID means the calendar is active: wait for it to finish and check again; do not interrupt its backup upload. A failed print is unknown, not idle: stop and reconcile it. Recheck immediately before the formula upgrade. This snapshot does not reserve the maintenance window; if a calendar run can start before consolidation finishes, defer the upgrade.
-2. Explicitly upgrade the formula with `brew upgrade --formula etanhey/layers/brainlayer`. The cask's `depends_on formula: "brainlayer"` can otherwise bundle this upgrade; do not let it bypass the calendar check or consolidation.
-3. Immediately run the installed `brainlayer/launchd/install.sh consolidate`. Its signature/interpreter preflight must pass before any restart. A keg change re-pins the daemon interpreter and restarts the supervisor onto the new keg. Do not start another maintenance task in between. If consolidation refuses because the calendar became active, stop the deploy; do not force a restart or continue to the cask.
+2. Before upgrading, record the Homebrew Node path and its `--version` result. Check
+   `$(brew --prefix)/bin/node`, falling back to `$(brew --prefix)/opt/node/bin/node` for an
+   unlinked Node keg. Record a startup failure as pre-existing, absence if neither is
+   installed, or an unmeasured baseline if no check ran. Continue the BrainLayer upgrade
+   with the recorded baseline. Explicitly upgrade the formula with
+   `brew upgrade --formula etanhey/layers/brainlayer`.
+3. Immediately run the installed `brainlayer/launchd/install.sh consolidate`. Its signature/interpreter
+   preflight must pass before any restart. A keg change re-pins the daemon interpreter and restarts
+   the supervisor onto the new keg. Do not start another maintenance task in between. If consolidation
+   refuses because the calendar became active, stop the deploy.
 
    With #1316, the post-flip/pre-consolidate window intentionally shows critical `job_scan_failed` ("keg mapping unavailable"), with no restarts; consolidate clears the ambiguity, and kickstarting the daemon is not a remedy.
 
@@ -54,7 +62,27 @@ Activation requires review, merged prerequisites and real serving/sleep-wake pro
    Run first on the MBP, then over `ssh m1` in that user's normal login environment. This runs fresh
    sessions with real user config and tiny tagged stores; it must not change services or config.
    See [the receipt template](release-receipt-template.md) for proof limits and required fields.
-6. Upgrade the cask only after verification and the harness gate pass; its postflight runs afterward. For the formula-only 1.5.58 release, the cask remains 1.5.57.
+6. Upgrade the cask only after verification and the harness gate pass. Complete the normal
+   activation checks. For a formula-only release, use the verified supervisor as the service check.
+7. Record the installed Node result after Homebrew and service verification finish:
+
+   ```bash
+   keg="$(brew --prefix etanhey/layers/brainlayer)"
+   verifier="$(find -H "$keg" -path '*/brainlayer/launchd/release-verify-signatures.sh' -print -quit)"
+   node_status=0
+   bash "$verifier" --homebrew-node "$keg" || node_status=$?
+   printf 'Homebrew Node probe exit: %s\n' "$node_status"
+   ```
+
+   Compare the result with the baseline. If working Node now fails to start or an installed Node
+   disappeared, withhold release acceptance and leave the verified BrainLayer services running.
+   A healthy baseline also requires a successful final probe. If the final probe cannot measure
+   Node, keep BrainLayer running and withhold acceptance until the installed probe confirms startup.
+   Report a continuing baseline failure as pre-existing. An unmeasured baseline cannot establish
+   when a break began. A clean machine needs no Node installation.
+
+On a first install, record the same Node baseline before `brew install --formula etanhey/layers/brainlayer`
+or a cask install that pulls the formula. Run the installed Node check after Homebrew returns.
 
 `brainlayer jobs restart --all --verify` skips `com.brainlayer.daemon` and `com.brainlayer.maintenance` while the migration journal phase is `migrating`, `migrated` or `reverting`, with reason `supervisor-owned: keg changes go through install.sh consolidate`. It does not restart or verify those labels. A skip receipt does not prove supervisor health or a successful keg upgrade; consolidation and the preceding gates own that proof.
 With no journal, or `reverted` / `rolled_back`, legacy restart behavior remains. An unreadable journal or unknown phase refuses restart before commands. Other jobs retain their restart and verification checks.
