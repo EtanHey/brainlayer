@@ -56,24 +56,24 @@ final class BrainBarScheduleModel: ObservableObject {
     struct Row: Equatable, Identifiable {
         var job: BrainBarScheduleJob
         var pending: Change?
-        var isWriting = false
+        var inFlight: Change?
         var error: String?
 
         var id: String { job.id }
         var showsControls: Bool { job.editable && job.time != nil }
-        var isSaving: Bool { pending != nil }
+        var isWriting: Bool { inFlight != nil }
+        var isSaving: Bool { pending != nil || isWriting }
         var readOnlyReason: String? {
             showsControls ? nil : BrainBarScheduleModel.reason(job.reason, fallback: "Schedule time is unavailable.")
         }
         var time: BrainBarScheduleTime? {
-            if case let .time(value) = pending { return value }
+            if case let .time(value) = pending ?? inFlight { return value }
             return job.time
         }
         var enabled: Bool {
-            switch pending {
-            case .time: true
+            switch pending ?? inFlight {
             case let .enabled(on): on
-            case nil: job.enabled
+            case .time, nil: job.enabled
             }
         }
         var nextRun: Date? { enabled ? job.nextRun : nil }
@@ -153,46 +153,57 @@ final class BrainBarScheduleModel: ObservableObject {
     }
 
     private func queue(id: String, change: Change, delay: Duration) {
-        guard let index = rows.firstIndex(where: { $0.id == id }), rows[index].showsControls,
-              !rows[index].isWriting else { return }
-        saves[id]?.cancel()
+        guard runner != nil,
+              let index = rows.firstIndex(where: { $0.id == id }), rows[index].showsControls else { return }
         editGeneration += 1
-        rows[index].error = nil
-        rows[index].pending = change
+        var row = rows[index]
+        row.error = nil
+        row.pending = change
+        rows[index] = row
+        guard !row.isWriting else { return }
+
+        saves[id]?.cancel()
         saves[id] = Task { [weak self] in
             if delay > .zero {
                 do { try await Task.sleep(for: delay) }
                 catch { return }
             }
             guard !Task.isCancelled else { return }
-            await self?.save(id: id, change: change)
+            await self?.save(id: id)
         }
     }
 
-    private func save(id: String, change: Change) async {
+    private func save(id: String) async {
         guard let runner, let index = rows.firstIndex(where: { $0.id == id }) else { return }
-        rows[index].isWriting = true
-        let result = await Self.run(runner, ["schedule", "set", id] + change.arguments + ["--json"])
-        let reply = result.flatMap { Self.decode(SetReply.self, $0.stdout) }
         var row = rows[index]
-        let readback = reply?.job.flatMap { $0.id == id && $0.label == row.job.label ? $0 : nil }
-        if let result, !result.timedOut, result.updateBlock == nil, let reply {
-            switch (result.terminationStatus, reply.status, readback) {
-            case (0, .ok, let job?):
-                row.job = job
-            case (1, .error, let job):
-                if let job { row.job = job }
-                row.error = Self.reason(reply.reason, fallback: "Couldn’t save this schedule.")
-            default:
+        while let change = row.pending, row.showsControls {
+            row.inFlight = change
+            row.pending = nil
+            row.error = nil
+            rows[index] = row
+
+            let result = await Self.run(runner, ["schedule", "set", id] + change.arguments + ["--json"])
+            row = rows[index]
+            let reply = result.flatMap { Self.decode(SetReply.self, $0.stdout) }
+            let readback = reply?.job.flatMap { $0.id == id && $0.label == row.job.label ? $0 : nil }
+            if let result, !result.timedOut, result.updateBlock == nil, let reply {
+                switch (result.terminationStatus, reply.status, readback) {
+                case (0, .ok, let job?):
+                    row.job = job
+                case (1, .error, let job):
+                    if let job { row.job = job }
+                    row.error = Self.reason(reply.reason, fallback: "Couldn’t save this schedule.")
+                default:
+                    row.error = Self.failure(result, action: "save this schedule")
+                }
+            } else {
                 row.error = Self.failure(result, action: "save this schedule")
             }
-        } else {
-            row.error = Self.failure(result, action: "save this schedule")
         }
         row.pending = nil
-        row.isWriting = false
-        rows[index] = row
+        row.inFlight = nil
         saves[id] = nil
+        rows[index] = row
     }
 
     private struct ListReply: Decodable {

@@ -91,6 +91,45 @@ final class BrainBarScheduleBehaviorTests: XCTestCase {
         XCTAssertEqual(model.row(id: "backup")?.time?.wireValue, "16:31")
     }
 
+    func testNewestEditDuringSaveWaitsForFirstReplyAndShowsSecondReadback() async throws {
+        let first = ScheduleReplyGate()
+        let second = ScheduleReplyGate()
+        let model = BrainBarScheduleModel(runner: FakeScheduleCLI { arguments, _ in
+            switch arguments {
+            case ["schedule", "list", "--json"]:
+                return Self.list(Self.parent())
+            case ["schedule", "set", "backup", "--time", "16:30", "--json"]:
+                return first.hold(Self.reply(Self.parent(time: "16:31", nextRun: "2026-11-15T16:31:00+02:00")))
+            case ["schedule", "set", "backup", "--time", "18:30", "--json"]:
+                return second.hold(Self.reply(Self.parent(time: "18:31", nextRun: "2026-11-15T18:31:00+02:00")))
+            default:
+                XCTFail("Unexpected CLI arguments: \(arguments)")
+                return nil
+            }
+        }, debounce: .zero)
+        await model.load()
+        defer { first.release.signal(); second.release.signal() }
+
+        model.editTime(id: "backup", time: .init(hour: 16, minute: 30))
+        let firstStarted = await first.hasStarted()
+        XCTAssertTrue(firstStarted)
+        model.editTime(id: "backup", time: .init(hour: 17, minute: 30))
+        model.editTime(id: "backup", time: .init(hour: 18, minute: 30))
+        XCTAssertEqual(model.row(id: "backup")?.time?.wireValue, "18:30")
+        XCTAssertFalse(second.hasStartedImmediately())
+
+        first.release.signal()
+        let secondStarted = await second.hasStarted()
+        XCTAssertTrue(secondStarted)
+        XCTAssertEqual(model.row(id: "backup")?.job.time?.wireValue, "16:31")
+        XCTAssertEqual(model.row(id: "backup")?.time?.wireValue, "18:30")
+        XCTAssertTrue(try XCTUnwrap(model.row(id: "backup")).isSaving)
+        second.release.signal()
+        await model.waitForSave(id: "backup")
+        XCTAssertEqual(model.row(id: "backup")?.time?.wireValue, "18:31")
+        XCTAssertFalse(try XCTUnwrap(model.row(id: "backup")).isSaving)
+    }
+
     func testTurningOffClearsTheNextRunAndTurningOnUsesTheStoredTime() async throws {
         let model = BrainBarScheduleModel(runner: FakeScheduleCLI { arguments, _ in
             switch arguments {
@@ -100,6 +139,8 @@ final class BrainBarScheduleBehaviorTests: XCTestCase {
                 return Self.reply(Self.parent(enabled: false, nextRun: nil))
             case ["schedule", "set", "backup", "--on", "--json"]:
                 return Self.reply(Self.parent())
+            case ["schedule", "set", "backup", "--time", "16:30", "--json"]:
+                return Self.reply(Self.parent(time: "16:30", nextRun: "2026-11-15T16:30:00+02:00"))
             default:
                 XCTFail("Unexpected CLI arguments: \(arguments)")
                 return nil
@@ -116,6 +157,18 @@ final class BrainBarScheduleBehaviorTests: XCTestCase {
         XCTAssertEqual(off.time?.wireValue, "14:00")
 
         model.setEnabled(id: "backup", enabled: true)
+        await model.waitForSave(id: "backup")
+        XCTAssertEqual(model.row(id: "backup")?.enabled, true)
+        XCTAssertNotNil(model.row(id: "backup")?.nextRun)
+
+        model.setEnabled(id: "backup", enabled: false)
+        await model.waitForSave(id: "backup")
+        model.editTime(id: "backup", time: .init(hour: 16, minute: 30))
+        let pending = try XCTUnwrap(model.row(id: "backup"))
+        XCTAssertTrue(pending.isSaving)
+        XCTAssertEqual(pending.time?.wireValue, "16:30")
+        XCTAssertFalse(pending.enabled, "The switch stays off until the CLI confirms the time save")
+        XCTAssertNil(pending.nextRun)
         await model.waitForSave(id: "backup")
         XCTAssertEqual(model.row(id: "backup")?.enabled, true)
         XCTAssertNotNil(model.row(id: "backup")?.nextRun)
@@ -276,6 +329,8 @@ private struct ScheduleReplyGate: Sendable {
     }
 
     private func waitForStart() -> Bool { started.wait(timeout: .now() + 5) == .success }
+
+    func hasStartedImmediately() -> Bool { started.wait(timeout: .now()) == .success }
 
     func hold(_ response: BrainLayerCLIResult) -> BrainLayerCLIResult {
         started.signal()

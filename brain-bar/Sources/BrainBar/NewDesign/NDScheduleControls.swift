@@ -41,7 +41,6 @@ struct NDScheduleTimeControl: View {
                     .environment(\.timeZone, Self.clock.timeZone)
                     .controlSize(.small)
                     .fixedSize()
-                    .disabled(row.isWriting)
             }
         }
         .frame(width: Self.column)
@@ -78,7 +77,6 @@ struct NDScheduleToggle: View {
         .controlSize(.small)
         .tint(ND.switchOn)
         .help(row.enabled ? Say.turnOff(row.job.title) : Say.turnOn(row.job.title))
-        .disabled(row.isWriting)
     }
 }
 
