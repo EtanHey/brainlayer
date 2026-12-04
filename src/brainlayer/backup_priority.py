@@ -74,9 +74,14 @@ def occurrence_path(directory: Path) -> Path:
     return directory / "backup-occurrence.json"
 
 
+def read_backup_state(path: Path) -> dict:
+    """Decode a private backup state file after verifying ownership and links."""
+    return json.loads(_read_owned(path))
+
+
 def read_occurrence(directory: Path) -> dict:
     try:
-        value = json.loads(_read_owned(occurrence_path(directory)))
+        value = read_backup_state(occurrence_path(directory))
     except FileNotFoundError:
         return {}
     if value == {}:

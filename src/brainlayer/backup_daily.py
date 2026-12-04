@@ -3523,6 +3523,19 @@ def _snapshot_created_time(receipt: Mapping[str, Any]) -> dt.datetime | None:
         return None
 
 
+def read_dated_backup_receipts(db_path: Path) -> list[tuple[dt.datetime, dict[str, Any]]]:
+    """Strictly read real receipts with an exact snapshot time for this database, in journal order."""
+    db = str(db_path)
+    log = _backup_log_path(None, db_path=db_path)
+    dated = []
+    for receipt in _read_backup_receipts(log, strict=True):
+        if receipt.get("backup_log_provenance") != "real" or receipt.get("db") != db:
+            continue
+        if receipt.get("snapshot_created_at") and (created := _snapshot_created_time(receipt)) is not None:
+            dated.append((created, receipt))
+    return dated
+
+
 def _resume_fresh_enough(receipt: Mapping[str, Any], now: dt.datetime) -> bool:
     created = _snapshot_created_time(receipt)
     hours = _configured_positive_number(BACKUP_RESUME_MAX_AGE_HOURS_ENV, 36)

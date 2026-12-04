@@ -14,8 +14,8 @@
       "sha256": "e7c01b2edbe84876ac97941c7705138e24d5aa4d44951824b79776905c7cf089"
     },
     "src/brainlayer/backup_daily.py": {
-      "sha": "2026-12-04 M4 backup occurrence: The journal records observation time for dated receipts. Snapshot recovery caps only its gate wait. The modeled local/Drive verification and proof-before-removal transitions are unchanged.",
-      "sha256": "b61e4491fb8768e8c3c1a2e6cc29bf850ec30ae54ab053fcd5fc20297a53cc96"
+      "sha": "2026-12-05 #1965 review follow-up: A strict, database-scoped reader exposes already-dated receipts to occurrence reconciliation. Existing parser, receipt writer and modeled proof transitions retain their implementation.",
+      "sha256": "83d518eb9294cca7dcce6c77e99f2e004c9a87f821e34292a1bf821d4de96638"
     },
     "src/brainlayer/backup_heavy_gate.py": {
       "sha": "2026-12-04 M4 backup occurrence: Dated M4 attempts revalidate the scheduled occurrence at admission. Identity-checked releases preserve foreign locks. Gate deferral still adds no receipt proof.",

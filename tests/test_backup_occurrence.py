@@ -170,6 +170,7 @@ def test_late_wake_reuses_exact_proof_only_after_due(deployment):
     home, calendar, _, _, log, db = deployment
     previous_day = DAY - dt.timedelta(days=1)
     receipt(log, db, clock(23, day=previous_day), verified=True)
+    receipt(log, db.with_name("other.db"), clock(6), verified=True)
     assert work.reconcile(calendar, clock(13, 54)) is None
     assert run_probe(home, clock(13, 55)).returncode == 75
     pending = work.reconcile(calendar, clock(15, 15))
@@ -236,6 +237,49 @@ def test_missing_local_copy_does_not_satisfy_a_due_occurrence(deployment):
     assert run_probe(home, clock(14)).returncode == 75
 
 
+@pytest.mark.parametrize("damaged", [False, True])
+def test_rollover_distinguishes_missing_and_unreadable_receipts(deployment, damaged):
+    from brainlayer import backup_occurrence as work
+
+    _, state, alerts, _, log, db = deployment
+    work.reconcile(state, clock(14))
+    if damaged:
+        receipt(log, db, clock(16), verified=True)
+        with log.open("a") as stream:
+            stream.write("invalid receipt\n")
+    work.reconcile(state, clock(0, 1, day=DAY + dt.timedelta(days=1)))
+    reason = json.loads(alerts.read_text())["backup-missed-day"]
+    expected = "The backup receipt journal was unavailable at rollover" if damaged else work.NO_ATTEMPT
+    assert expected in reason
+    assert "Snapshot unconfirmed. Drive verification unconfirmed." in reason
+
+
+@pytest.mark.parametrize("new_time", [None, "16:30"])
+def test_rollover_uses_the_committed_same_day_schedule_revision(deployment, new_time):
+    from brainlayer import backup_occurrence as work
+    from brainlayer.backup_schedule import SCHEDULE_CHANGED
+
+    home, state, alerts, inbox, _, _ = deployment
+    occurrence = work.reconcile(state, clock(14))
+    assert not work.finish_snapshot(state, occurrence, clock(14, 30), 75, None)
+    journal = install_schedule(home, new_time or "14:00", enabled=new_time is not None)
+    revision = json.loads(journal.read_text()) | {SCHEDULE_CHANGED: clock(15).isoformat()}
+    journal.write_text(json.dumps(revision))
+
+    next_day = DAY + dt.timedelta(days=1)
+    assert work.reconcile(state, clock(0, 1, day=next_day)) is None
+    saved = json.loads((state / "backup-occurrence.json").read_text())
+    if new_time is None:
+        assert saved == {}
+        assert not alerts.exists()
+        assert "[brainlayer-backup-missed" not in inbox.read_text()
+    else:
+        assert saved["due"] == f"{next_day}T{new_time}:00"
+        reason = json.loads(alerts.read_text())["backup-missed-day"]
+        assert work.NO_ATTEMPT in reason
+        assert inbox.read_text().count("[brainlayer-backup-missed") == 1
+
+
 def test_midnight_publishes_once_after_restart(deployment):
     from brainlayer import backup_occurrence as work
     from brainlayer.job_alerts import report
@@ -255,7 +299,14 @@ import datetime, os, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from brainlayer import backup_occurrence
-if sys.argv[4] == "interrupt":
+if sys.argv[4] == "before-outbox":
+    atomic_write = backup_occurrence._atomic_write
+    def interrupt_before_outbox(path, content):
+        if path.name == "backup-missed-delivery.json":
+            os._exit(85)
+        atomic_write(path, content)
+    backup_occurrence._atomic_write = interrupt_before_outbox
+elif sys.argv[4] == "interrupt":
     append_once = backup_occurrence._append_once
     def interrupt_after_append(*args):
         append_once(*args)
@@ -263,7 +314,7 @@ if sys.argv[4] == "interrupt":
     backup_occurrence._append_once = interrupt_after_append
 backup_occurrence.reconcile(Path(sys.argv[2]), datetime.datetime.fromisoformat(sys.argv[3]))
 """
-    for mode, expected in (("interrupt", 86), ("resume", 0), ("repeat", 0)):
+    for mode, expected in (("before-outbox", 85), ("interrupt", 86), ("resume", 0), ("repeat", 0)):
         result = subprocess.run(
             [
                 sys.executable,
@@ -280,6 +331,8 @@ backup_occurrence.reconcile(Path(sys.argv[2]), datetime.datetime.fromisoformat(s
             check=False,
         )
         assert result.returncode == expected, result.stderr.decode()
+        if mode == "before-outbox":
+            assert json.loads((calendar / "backup-occurrence.json").read_text())["due"] == occurrence["due"]
     reason = json.loads(alerts.read_text())["backup-missed-day"]
     assert "2026-12-04" in reason and "another lane held the heavy-work slot" in reason
     assert "Snapshot unconfirmed. Drive verification unconfirmed." in reason

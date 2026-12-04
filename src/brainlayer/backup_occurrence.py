@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import datetime as dt
 import fcntl
-import json
 import logging
 import os
 import stat
@@ -29,39 +28,54 @@ def _save(directory: Path, occurrence: dict) -> None:
     sync_directory(directory)
 
 
-def _refresh_proof(occurrence: dict, now: dt.datetime, *, closed: bool = False) -> dict:
-    day = dt.datetime.fromisoformat(occurrence["due"]).date()
-    db = backup.get_db_path()
-    log = backup._backup_log_path(None, db_path=db)
+def _legacy_closed_receipt(row: dict, created: dt.datetime, occurrence: dict) -> dict:
+    if "recorded_at" in row:
+        return row
+    # Creation dates the bytes. An open-day observation can also date legacy
+    # Drive proof for this snapshot, before any later revocation.
+    observed = occurrence["offsite_verified"] and occurrence["snapshot_created_at"] == created.isoformat()
+    return row | {"recorded_at": created.isoformat(), "verified": observed and row.get("verified") is True}
+
+
+def _recorded_by(row: dict, cutoff: dt.datetime, *, closed: bool) -> bool:
     try:
-        receipts = backup._read_backup_receipts(log, strict=True)
-    except FileNotFoundError:
-        return occurrence
+        recorded = dt.datetime.fromisoformat(row.get("recorded_at", row.get("attempted_at")))
+    except (TypeError, ValueError):
+        return False
+    if recorded.tzinfo is None:
+        return False
+    return recorded < cutoff if closed else recorded <= cutoff
+
+
+def _proof_receipts(
+    receipts: list[tuple[dt.datetime, dict]], occurrence: dict, now: dt.datetime, *, closed: bool
+) -> list[dict]:
+    day = dt.datetime.fromisoformat(occurrence["due"]).date()
     cutoff = dt.datetime.combine(day + dt.timedelta(days=1), dt.time()).astimezone(dt.UTC) if closed else now
     staging = Path(os.environ.get("BRAINLAYER_BACKUP_STAGING_DIR", str(backup.DEFAULT_STAGING_DIR))).expanduser()
     dated = []
-    for row in receipts:
-        if row.get("backup_log_provenance") != "real" or row.get("db") != str(db) or not row.get("snapshot_created_at"):
+    for created, row in receipts:
+        if backup.local_backup_date(created) != day:
             continue
-        created = backup._snapshot_created_time(row)
-        if created is None or backup.local_backup_date(created) != day:
-            continue
-        if closed and "recorded_at" not in row:
-            # Creation dates the bytes. An open-day observation can also date
-            # legacy Drive proof for this snapshot, before any later revocation.
-            observed = occurrence["offsite_verified"] and occurrence["snapshot_created_at"] == created.isoformat()
-            row = row | {"recorded_at": created.isoformat(), "verified": observed and row.get("verified") is True}
-        try:
-            recorded = dt.datetime.fromisoformat(row.get("recorded_at", row.get("attempted_at")))
-        except (KeyError, TypeError, ValueError):
-            continue
-        if recorded.tzinfo is None or recorded > cutoff or (closed and recorded == cutoff):
+        if closed:
+            row = _legacy_closed_receipt(row, created, occurrence)
+        if not _recorded_by(row, cutoff, closed=closed):
             continue
         if not closed and row.get("local_verified") is True and not _local_archive_present(row, staging):
             # The backup already performed its integrity/hash check. A missing or
             # moved artifact cannot release today's reservation as a local copy.
             row = row | {"local_verified": False}
         dated.append(row)
+    return dated
+
+
+def _refresh_proof(occurrence: dict, now: dt.datetime, *, closed: bool = False) -> dict:
+    db = backup.get_db_path()
+    try:
+        receipts = backup.read_dated_backup_receipts(db)
+    except FileNotFoundError:
+        return occurrence
+    dated = _proof_receipts(receipts, occurrence, now, closed=closed)
     if not dated:
         return occurrence
     proof = backup_facts(dated)
@@ -157,49 +171,60 @@ def _new(due: dt.datetime) -> dict:
     return {"due": due.isoformat(), "snapshot_created_at": None, "offsite_verified": False, "cause": NO_ATTEMPT}
 
 
-def reconcile(directory: Path, now: dt.datetime) -> dict | None:
-    """Retire closed occurrences and return today's due occurrence, if enabled."""
-    wall = now.replace(tzinfo=None)
-    daily, changed_at = priority.schedule(Path.home())
-    change_day = changed_at.astimezone().date() if changed_at is not None else None
-    previous = priority.read_occurrence(directory)
-    occurrence = previous
-    outbox = directory / "backup-missed-delivery.json"
+def _read_outbox(outbox: Path) -> dict[str, str]:
     try:
-        pending = json.loads(priority._read_owned(outbox))
+        pending = priority.read_backup_state(outbox)
     except FileNotFoundError:
-        pending = {}
+        return {}
     for day, message in pending.items():
         dt.date.fromisoformat(day)
         if not isinstance(message, str) or "\n" in message or "\r" in message:
             raise ValueError("Invalid missed backup delivery")
-    if previous:
-        due = dt.datetime.fromisoformat(previous["due"])
-        while due.date() < wall.date():
-            if change_day is not None and change_day <= due.date() and daily != due.time():
-                occurrence = _new(dt.datetime.combine(due.date(), daily)) if daily is not None else {}
-                _save(directory, occurrence)
-                if not occurrence:
-                    break
-                due = dt.datetime.fromisoformat(occurrence["due"])
-            try:
-                closed = _refresh_proof(occurrence, now, closed=True)
-            except (OSError, backup.BackupReceiptUnreadableError):
-                # The day closed without independently readable receipt evidence.
-                closed = occurrence | {"cause": "The backup receipt journal was unavailable at rollover"}
-            if not closed["offsite_verified"]:
-                pending.setdefault(due.date().isoformat(), _missed_message(closed))
-                _atomic_write(outbox, pending)
-                sync_directory(directory)
-            due += dt.timedelta(days=1)
+    return pending
+
+
+def _roll_over(
+    outbox: Path,
+    pending: dict[str, str],
+    occurrence: dict,
+    now: dt.datetime,
+    daily: dt.time | None,
+    change_day: dt.date | None,
+) -> dict:
+    if not occurrence:
+        return occurrence
+    directory = outbox.parent
+    due = dt.datetime.fromisoformat(occurrence["due"])
+    while due.date() < now.date():
+        if change_day is not None and change_day <= due.date() and daily != due.time():
+            if daily is None:
+                _save(directory, {})
+                return {}
+            due = dt.datetime.combine(due.date(), daily)
             occurrence = _new(due)
-            # Advance only after the closed day's alert has entered the durable outbox.
             _save(directory, occurrence)
-    _deliver_missed(outbox, pending)
+        try:
+            closed = _refresh_proof(occurrence, now, closed=True)
+        except (OSError, backup.BackupReceiptUnreadableError):
+            # The day closed without independently readable receipt evidence.
+            closed = occurrence | {"cause": "The backup receipt journal was unavailable at rollover"}
+        if not closed["offsite_verified"]:
+            pending.setdefault(due.date().isoformat(), _missed_message(closed))
+            _atomic_write(outbox, pending)
+            sync_directory(directory)
+        due += dt.timedelta(days=1)
+        occurrence = _new(due)
+        # Advance only after the closed day's alert has entered the durable outbox.
+        _save(directory, occurrence)
+    return occurrence
+
+
+def _schedule_today(directory: Path, occurrence: dict, now: dt.datetime, daily: dt.time | None) -> dict | None:
     if daily is None:
         if occurrence:
             _save(directory, {})
         return None
+    wall = now.replace(tzinfo=None)
     due = dt.datetime.combine(wall.date(), daily)
     if occurrence.get("due") != due.isoformat():
         occurrence = _new(due)
@@ -208,6 +233,18 @@ def reconcile(directory: Path, now: dt.datetime) -> dict | None:
     if occurrence != priority.read_occurrence(directory):
         _save(directory, occurrence)
     return occurrence if wall >= due else None
+
+
+def reconcile(directory: Path, now: dt.datetime) -> dict | None:
+    """Retire closed occurrences and return today's due occurrence, if enabled."""
+    daily, changed_at = priority.schedule(Path.home())
+    change_day = changed_at.astimezone().date() if changed_at is not None else None
+    occurrence = priority.read_occurrence(directory)
+    outbox = directory / "backup-missed-delivery.json"
+    pending = _read_outbox(outbox)
+    occurrence = _roll_over(outbox, pending, occurrence, now, daily, change_day)
+    _deliver_missed(outbox, pending)
+    return _schedule_today(directory, occurrence, now, daily)
 
 
 def finish_snapshot(directory: Path, occurrence: dict, now: dt.datetime, code: int, reason: str | None) -> bool:
