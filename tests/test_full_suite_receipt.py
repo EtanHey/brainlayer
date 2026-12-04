@@ -14,9 +14,12 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _clean_git_env() -> dict[str, str]:
+    return {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+
+
 def git(repo: Path, *args: str) -> str:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    return subprocess.check_output(["git", "-C", str(repo), *args], env=env, text=True).strip()
+    return subprocess.check_output(["git", "-C", str(repo), *args], env=_clean_git_env(), text=True).strip()
 
 
 @pytest.fixture
