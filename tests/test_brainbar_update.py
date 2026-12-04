@@ -118,13 +118,18 @@ def install(tmp_path):
     command(
         commands / "brew",
         """
+change_node() {
+  case "${TEST_NODE_CHANGE:-}" in
+    broken) /bin/ln -sfn "$TEST_PREFIX/Cellar/llhttp/9.5" "$TEST_PREFIX/opt/llhttp" ;;
+    repaired) /bin/ln -sfn "$TEST_PREFIX/Cellar/llhttp/9.4" "$TEST_PREFIX/opt/llhttp" ;;
+    lost) rm "${TEST_PREFIX:?}/bin/node" ;;
+  esac
+}
 echo "brew $*" >> "$TEST_LOG"
 if [ "$*" = "upgrade --formula etanhey/layers/brainlayer" ]; then
   echo "formula-ppid $PPID" >> "$TEST_LOG"
   if app_alive; then echo ALIVE_AT_FORMULA >> "$TEST_LOG"; fi
-  if [ "$FAIL_STEP" = node-linkage ]; then
-    /bin/ln -sfn "$TEST_PREFIX/Cellar/llhttp/9.5" "$TEST_PREFIX/opt/llhttp"
-  fi
+  if [ "${TEST_NODE_PHASE:-}" = formula ]; then change_node; fi
 fi
 if [ "$1" = info ]; then
   if [ "$3" = --formula ]; then echo '{"formulae":[{"versions":{"stable":"2.0.0"}}]}'
@@ -136,9 +141,7 @@ elif [ "$1" = update ]; then
 elif [ "$1" = --prefix ]; then echo "$TEST_PREFIX"
 elif [ "$2" = --cask ]; then
   if [ "$1" = upgrade ] && [ -f "$TEST_PREFIX/cask-recorded" ]; then exit 0; fi
-  if [ "$FAIL_STEP" = cask-node-linkage ]; then
-    /bin/ln -sfn "$TEST_PREFIX/Cellar/llhttp/9.5" "$TEST_PREFIX/opt/llhttp"
-  fi
+  if [ "${TEST_NODE_PHASE:-}" = cask ]; then change_node; fi
   touch "$TEST_PREFIX/cask-recorded"
   # Homebrew's uninstall: unload both labels, try an AppleScript quit (which a launchd job is
   # never allowed to send), trash both plists, then install and let postflight rewrite them.
@@ -236,7 +239,7 @@ else echo com.apple.quarantine; fi
     command(
         keg / "release-verify-signatures.sh",
         """
-if [ "$1" = --homebrew-node ]; then exit 0; fi
+if [ "$1" = --homebrew-node ]; then echo 'Homebrew Node: absent'; exit 0; fi
 echo signatures >> "$TEST_LOG"
 echo "signatures-ppid $PPID" >> "$TEST_LOG"
 if ! /usr/bin/ruby -e 'exit(File.open(ARGV[0]).flock(File::LOCK_EX | File::LOCK_NB) ? 1 : 0)' "$BRAINBAR_UPDATE_ROOT/update-custody.lock"; then
@@ -333,26 +336,70 @@ fi
 
 
 @pytest.mark.parametrize(
-    ("before", "step", "outcome"),
+    ("before", "phase", "change", "legacy", "gate_failure", "outcome", "detail"),
     [
-        ("9.4", "node-linkage", "recovery-required"),
-        ("9.4", "cask-node-linkage", "failed"),
-        ("9.5", "", "failed"),
-        ("9.4", "", "success"),
-        (None, "", "success"),
+        pytest.param("9.4", "formula", "broken", False, "", "failed", "stopped working", id="formula-break"),
+        pytest.param("9.4", "cask", "broken", False, "", "failed", "stopped working", id="cask-break"),
+        pytest.param("9.4", "formula", "lost", False, "", "failed", "disappeared", id="formula-loss"),
+        pytest.param("9.4", "cask", "lost", False, "", "failed", "disappeared", id="cask-loss"),
+        pytest.param("9.5", "formula", "lost", False, "", "failed", "disappeared", id="already-broken-then-lost"),
+        pytest.param("9.5", "", "", False, "", "success", "already failed", id="already-broken"),
+        pytest.param("9.5", "formula", "repaired", False, "", "success", "now works", id="already-broken-then-fixed"),
+        pytest.param(
+            "9.5", "", "", True, "", "success", "unmeasured. After the update: broken", id="first-rollout-broken"
+        ),
+        pytest.param(
+            "9.4", "", "", True, "", "success", "unmeasured. After the update: healthy", id="first-rollout-healthy"
+        ),
+        pytest.param("9.4", "", "", False, "", "success", "After the update: healthy", id="healthy"),
+        pytest.param(None, "", "", False, "", "success", "After the update: absent", id="absent"),
+        pytest.param(
+            "9.4",
+            "formula",
+            "broken",
+            False,
+            "signatures",
+            "recovery-required",
+            "Step signatures failed",
+            id="signature-failure",
+        ),
+        pytest.param(
+            "9.4",
+            "formula",
+            "broken",
+            False,
+            "consolidate",
+            "recovery-required",
+            "Step consolidate failed",
+            id="consolidation-failure",
+        ),
+        pytest.param(
+            "9.4", "formula", "broken", False, "activate", "failed", "Step activate failed", id="activation-failure"
+        ),
     ],
 )
-def test_homebrew_node_health_gates_update(install, tmp_path, before, step, outcome):
+def test_homebrew_node_health_gates_update(
+    install, tmp_path, before, phase, change, legacy, gate_failure, outcome, detail
+):
     from tests.test_release_verify_signatures import SCRIPT as VERIFIER
-    from tests.test_release_verify_signatures import _loadable_stdlib_extension
+    from tests.test_release_verify_signatures import _loadable_stdlib_extension, _write_fake_codesign
 
-    for version in ("1.0.0", "2.0.0"):
+    verifier, helper = VERIFIER.read_bytes(), SCRIPT.read_bytes()
+    if wheel := os.environ.get("BRAINBAR_UPDATE_WHEEL"):
+        with zipfile.ZipFile(wheel) as archive:
+            verifier = archive.read("brainlayer/launchd/release-verify-signatures.sh")
+            helper = archive.read("brainlayer/launchd/brainbar-update.sh")
+    versions = ("2.0.0",) if legacy else ("1.0.0", "2.0.0")
+    for version in versions:
         keg = tmp_path / "Cellar/brainlayer" / version
         venv = keg / "libexec/venv"
         (venv / "bin").mkdir(parents=True)
         (venv / "bin/python").symlink_to(sys.executable)
         shutil.copy(_loadable_stdlib_extension(), venv / "fixture.so")
-        shutil.copy(VERIFIER, keg / "lib/brainlayer/launchd/release-verify-signatures.sh")
+        (keg / "lib/brainlayer/launchd/release-verify-signatures.sh").write_bytes(verifier)
+    # Use the packaged helper's handoff path to verify that the current observation survives the exec.
+    next_script = tmp_path / "Cellar/brainlayer/2.0.0/lib/brainlayer/launchd/brainbar-update.sh"
+    next_script.write_bytes(helper if helper != SCRIPT.read_bytes() else helper + b"\n# fixture handoff\n")
 
     node = tmp_path / "bin/node"
     if before is not None:
@@ -371,27 +418,31 @@ def test_homebrew_node_health_gates_update(install, tmp_path, before, step, outc
         )
         node.chmod(0o755)
 
-    result, log, root, app = install(step, BRAINLAYER_CODESIGN_BIN=str(tmp_path / "bin/codesign"))
+    codesign = _write_fake_codesign(
+        tmp_path / "fake-codesign", "fixture.so" if gate_failure == "signatures" else "none"
+    )
+    result, log, root, app = install(
+        gate_failure, TEST_NODE_PHASE=phase, TEST_NODE_CHANGE=change, BRAINLAYER_CODESIGN_BIN=str(codesign)
+    )
 
-    assert (root / "update-state").read_text().splitlines()[1] == outcome, result.stdout + result.stderr
-    if outcome == "success":
-        assert result.returncode == 0 and (app / "identity").read_text().strip() == "new"
-        assert ("Homebrew Node: absent" if before is None else "v26.14.0") in result.stdout
+    state = (root / "update-state").read_text()
+    assert state.splitlines()[1] == outcome, result.stdout + result.stderr + state
+    assert detail in state
+    assert (result.returncode == 0) == (outcome == "success")
+    assert (app / "identity").read_text().strip() == ("old" if gate_failure else "new")
+    if gate_failure:
+        assert "Homebrew Node" not in state
+        assert ("reinstall --cask" in log) == (gate_failure == "activate")
         return
-
-    assert result.returncode != 0 and (app / "identity").read_text().strip() == "old"
-    assert "Library not loaded: libllhttp.9.4.dylib" in result.stderr
-    if step == "cask-node-linkage":
-        assert "reinstall --cask" in log
-        assert log.splitlines().count("activate") == 1  # Only the restored app is activated.
-        assert "Homebrew Node failed after the cask install" in (root / "update-state").read_text()
-        return
-    assert "consolidate" not in log and "reinstall --cask" not in log and "activate" not in log
-    if step == "node-linkage":
-        assert "v26.14.0" in result.stdout
-        assert "upgrade --formula" in log and "invalid: 0" in result.stdout
-    else:
-        assert "upgrade --formula" not in log and "bootout" not in log
+    assert log.index("upgrade --formula") < log.index("consolidate") < log.index("reinstall --cask")
+    assert log.splitlines().count("activate") == 1
+    assert "invalid: 0" in result.stdout
+    assert (root / "last-backup").is_file()
+    assert not (root / "last-failed").exists()
+    if before is None:
+        assert "Homebrew Node: absent" in result.stdout
+    elif change == "broken" or before == "9.5":
+        assert "Library not loaded: libllhttp.9.4.dylib" in result.stderr
 
 
 @pytest.mark.parametrize("step", ["formula", "formula-missing-plists"])

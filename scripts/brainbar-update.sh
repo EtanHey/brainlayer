@@ -311,6 +311,18 @@ verify_unchanged_keg() {
   current=$(keg_identity "$PREFIX/opt/brainlayer") && [ "$current" = "$OLD_KEG_ID" ] || return 1
   [ -f "$OLD_VERIFIER" ] && bash "$OLD_VERIFIER" "$OLD_KEG"
 }
+sample_homebrew_node() {
+  local phase=$1 verifier=$2 keg=$3 output rc=0
+  output=$(bash "$verifier" --homebrew-node "$keg") || rc=$?
+  case "$rc:$output" in
+    '0:Homebrew Node: absent') NODE_SAMPLE=absent ;;
+    '0:Homebrew Node: '*) NODE_SAMPLE=healthy ;;
+    1:*) NODE_SAMPLE=broken ;;
+    *) NODE_SAMPLE=unmeasured ;;
+  esac
+  if [ -n "$output" ]; then printf '%s\n' "$output"; fi
+  printf 'Homebrew Node %s the update: %s\n' "$phase" "$NODE_SAMPLE"
+}
 # A failed plist restore cannot be fixed by re-activation; say exactly how to put them back.
 restore_or_recover() {
   restore_agents && return 0
@@ -392,7 +404,7 @@ finish() {
       fi
     elif [ "$STOPPED" = 1 ]; then
       if [ "$MUTATED" = 1 ] && [ "$CONSOLIDATED" = 0 ] && ! verify_unchanged_keg; then
-        state recovery-required "${FAILURE:-Step $STEP failed after stopping BrainBar.} Verify the installed keg and finish service consolidation before running: $CLI brainbar activate --verify --timeout 90"
+        state recovery-required "Step $STEP failed after stopping BrainBar. Verify the installed keg and finish service consolidation before running: $CLI brainbar activate --verify --timeout 90"
         cleanup
         exit "$rc"
       fi
@@ -454,6 +466,7 @@ fi
 PREFIX=$(brew --prefix)
 CLI="$PREFIX/bin/brainlayer"
 K="$PREFIX/Cellar/brainlayer/$V"
+NODE_BEFORE=unmeasured
 if [ "$HANDOFF" = 0 ]; then
   [ -w "$(dirname "$APP")" ] || { FAILURE="Homebrew needs permission. Run: brew upgrade --formula etanhey/layers/brainlayer; brew reinstall --cask etanhey/layers/brainbar"; echo "$FAILURE" >&2; exit 1; }
   pin
@@ -464,14 +477,11 @@ if [ "$HANDOFF" = 0 ]; then
   case "$OLD_KEG" in "$CELLAR/"*) ;; *) exit 1 ;; esac
   OLD_VERIFIER=$(find "$OLD_KEG" -path '*/brainlayer/launchd/release-verify-signatures.sh' -print -quit)
   if [ -n "$OLD_VERIFIER" ] && grep -qx '# brainlayer-homebrew-node-check: 1' "$OLD_VERIFIER"; then
-    echo 'Checking Homebrew Node before the formula upgrade.'
-    if ! bash "$OLD_VERIFIER" --homebrew-node "$OLD_KEG"; then
-      FAILURE="Homebrew Node failed before the formula upgrade. See update.log."
-      exit 1
-    fi
+    sample_homebrew_node before "$OLD_VERIFIER" "$OLD_KEG"
+    NODE_BEFORE=$NODE_SAMPLE
     preflight
   else
-    echo 'Homebrew Node baseline unavailable in the current keg.'
+    echo 'Homebrew Node before the update: unmeasured (current keg has no Node probe).'
   fi
   # Capture the old plists before stopping jobs or letting Homebrew mutate them.
   mkdir -p "$FORMULA_SAVED"
@@ -493,6 +503,9 @@ if [ "$HANDOFF" = 0 ]; then
   brew upgrade --formula etanhey/layers/brainlayer </dev/null
 else
   STOPPED=${BRAINBAR_UPDATE_QUIESCED:-0}
+  case "${BRAINBAR_UPDATE_NODE_BEFORE:-}" in
+    absent|broken|healthy) NODE_BEFORE=$BRAINBAR_UPDATE_NODE_BEFORE ;;
+  esac
   if [ -d "$FORMULA_SAVED" ]; then SAVED="$FORMULA_SAVED"; fi
   STEP=formula
   MUTATED=1
@@ -502,15 +515,12 @@ INSTALL=$(find "$K" -path '*/brainlayer/launchd/install.sh' -print -quit)
 # The app copied its helper from the OLD keg; the rest of the update runs the new release's steps.
 NEXT="$(dirname "$INSTALL")/brainbar-update.sh"
 if [ "$HANDOFF" = 0 ] && [ -f "$NEXT" ] && ! cmp -s "$NEXT" "$0" && grep -qx '# brainbar-update-handoff: 1' "$NEXT"; then
+  export BRAINBAR_UPDATE_NODE_BEFORE="$NODE_BEFORE"
   exec /bin/bash "$NEXT" --custody-held --handoff "$V" "$OP"
 fi
 STEP=signatures
 state "$STEP"
 bash "$(dirname "$INSTALL")/release-verify-signatures.sh" "$K"
-if ! bash "$(dirname "$INSTALL")/release-verify-signatures.sh" --homebrew-node "$K"; then
-  FAILURE="Homebrew Node failed after the formula upgrade. See update.log."
-  exit 1
-fi
 # Consolidation verifies that the new supervisor has live continuous jobs.
 # Only the exact keg that just passed signatures may start those jobs early.
 verified=$(keg_identity "$K")
@@ -547,10 +557,6 @@ restore_agents
 STEP=approval
 state "$STEP" "$ROLLBACK_DETAIL"
 approve
-if ! bash "$(dirname "$INSTALL")/release-verify-signatures.sh" --homebrew-node "$K"; then
-  FAILURE="Homebrew Node failed after the cask install. See update.log."
-  exit 1
-fi
 # One activation, after Homebrew has returned and both plists are in place.
 STEP=activate
 state "$STEP" "$ROLLBACK_DETAIL"
@@ -561,14 +567,31 @@ state "$STEP" "$ROLLBACK_DETAIL"
 # Activation and version checks passed. Retention failures must leave the new app running.
 BACKUP=""
 STOPPED=0
+# Both Homebrew steps are finished and the new app is healthy. A Node regression
+# can withhold release success without triggering the BrainBar rollback.
+sample_homebrew_node after "$(dirname "$INSTALL")/release-verify-signatures.sh" "$K"
+NODE_DETAIL="Homebrew Node before the update: $NODE_BEFORE. After the update: $NODE_SAMPLE."
+case "$NODE_BEFORE:$NODE_SAMPLE" in
+  healthy:broken)
+    FAILURE="BrainBar is running. Homebrew Node stopped working during the update. Restore a compatible Homebrew Node. See update.log." ;;
+  healthy:absent|broken:absent)
+    FAILURE="BrainBar is running. Homebrew Node disappeared during the update. Restore the previous Homebrew Node installation. See update.log." ;;
+  broken:broken)
+    NODE_DETAIL="Homebrew Node already failed before the update and still fails. See update.log." ;;
+  broken:healthy)
+    NODE_DETAIL="Homebrew Node already failed before the update and now works." ;;
+  unmeasured:*)
+    NODE_DETAIL="The Homebrew Node baseline was unmeasured. After the update: $NODE_SAMPLE. See update.log." ;;
+esac
 RETAINED="$ARCHIVE"
 if ! archive_copy "$STAGED" "$ARCHIVE"; then
   RETAINED="${STAGED%/*}"
   echo "Could not archive $STAGED; retained the staged copy" >&2
 fi
-state success
+if [ -z "$FAILURE" ]; then state success "$NODE_DETAIL"; fi
 retain_copy "$ROOT/last-backup" backup "$RETAINED" || echo "Could not finish retention for $RETAINED" >&2
 if [ "$RETAINED" = "$ARCHIVE" ]; then
   prune_bundle_copy "${STAGED%/*}" "$STAGED" || true
 fi
 rm -f "$SAVED"/*.plist && rmdir "$SAVED" || echo "Could not prune $SAVED" >&2
+[ -z "$FAILURE" ]

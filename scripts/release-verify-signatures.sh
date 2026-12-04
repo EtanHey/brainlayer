@@ -56,7 +56,8 @@ import sys
 
 keg = Path(sys.argv[1])
 if keg.parent.name != "brainlayer" or keg.parent.parent.name != "Cellar":
-    sys.exit(f"ERROR: cannot determine the Homebrew prefix from BrainLayer keg: {keg}")
+    print(f"ERROR: cannot determine the Homebrew prefix from BrainLayer keg: {keg}", file=sys.stderr)
+    sys.exit(2)
 prefix = keg.parents[2]
 # Check the linked Homebrew command first, then the opt path for an unlinked Node keg.
 node = prefix / "bin/node"
