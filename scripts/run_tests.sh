@@ -20,18 +20,6 @@ changed_files_seen=0
 # Empty when the changed set was established; otherwise the reason it could not be.
 changed_files_scope_error=""
 
-default_prepush_cache_dir() {
-  local git_dir
-  git_dir="$(git -C "$ROOT_DIR" rev-parse --git-path brainlayer-prepush-cache 2>/dev/null || true)"
-  if [ -n "$git_dir" ]; then
-    printf '%s\n' "$git_dir"
-  else
-    printf '%s\n' "$ROOT_DIR/.git/brainlayer-prepush-cache"
-  fi
-}
-
-BRAINLAYER_PREPUSH_CACHE_DIR="${BRAINLAYER_PREPUSH_CACHE_DIR:-$(default_prepush_cache_dir)}"
-
 REAL_DB_TEST_FILES=(
   "test_vector_store.py"
   "test_engine.py"
@@ -86,20 +74,6 @@ collect_regression_shell_tests() {
   fi
 
   find "$TEST_ROOT" -type f -path "*/regression/*.sh" | sort
-}
-
-prepush_tree_hash() {
-  if [ -n "${BRAINLAYER_PREPUSH_TREE_HASH:-}" ]; then
-    printf '%s\n' "$BRAINLAYER_PREPUSH_TREE_HASH"
-    return 0
-  fi
-  git rev-parse HEAD^{tree} 2>/dev/null || true
-}
-
-prepush_cache_file() {
-  local tree_hash="$1"
-  mkdir -p "$BRAINLAYER_PREPUSH_CACHE_DIR"
-  printf '%s/%s.full.ok\n' "$BRAINLAYER_PREPUSH_CACHE_DIR" "$tree_hash"
 }
 
 # Returns the changed paths on stdout and a MEANINGFUL exit code: non-zero says "this script could
@@ -693,10 +667,20 @@ map_changed_files_to_pytests() {
           mapped=1
         fi
         ;;
+      scripts/ci/full_suite_receipt.py)
+        test_path="$TEST_ROOT/test_full_suite_receipt.py"
+        if [ -f "$test_path" ]; then
+          append_unique "$test_path"
+          mapped=1
+        fi
+        ;;
       scripts/run_tests.sh|scripts/ci/run_with_deadline.py|.githooks/pre-push)
         test_path="$TEST_ROOT/test_run_tests_script.py"
         if [ -f "$test_path" ]; then
           append_unique "$test_path"
+          if [ -f "$TEST_ROOT/test_full_suite_receipt.py" ]; then
+            append_unique "$TEST_ROOT/test_full_suite_receipt.py"
+          fi
           mapped=1
         fi
         ;;
@@ -727,19 +711,7 @@ run_pytest() {
   fi
 }
 
-cd "$ROOT_DIR"
-
-prepush_cache_path=""
-if [ "$BRAINLAYER_PREPUSH" = "1" ] && [ "$BRAINLAYER_PREPUSH_SCOPE" = "full" ]; then
-  tree_hash="$(prepush_tree_hash)"
-  if [ -n "$tree_hash" ]; then
-    prepush_cache_path="$(prepush_cache_file "$tree_hash")"
-    if [ -f "$prepush_cache_path" ]; then
-      echo "SKIP: pre-push tree hash $tree_hash already passed"
-      exit 0
-    fi
-  fi
-fi
+cd "$ROOT_DIR" || exit 1
 
 isolated_pytest_files=()
 while IFS= read -r test_file; do
@@ -848,8 +820,25 @@ if [ "$BRAINLAYER_PREPUSH" = "1" ] && [ "${#pytest_unit_cmd[@]}" -gt 0 ]; then
   done
 fi
 
+receipt_pending=""
 if [ "${#pytest_unit_cmd[@]}" -gt 0 ]; then
-  run_step "pytest unit suite" "${pytest_unit_cmd[@]}"
+  if [ "$full_unit_suite" = "1" ] && [ "$BRAINLAYER_PREPUSH" = "1" ] && [ -f "$ROOT_DIR/scripts/ci/full_suite_receipt.py" ]; then
+    # Only the full unit invocation is reusable. Registration, isolated, Bun,
+    # shell and the hook's release checks run on every invocation.
+    receipt_pending="$(mktemp "${TMPDIR:-/tmp}/brainlayer-suite.XXXXXXXX")" || exit 1
+    trap 'rm -f "$receipt_pending"' EXIT
+    receipt_tool() {
+      local helper="$ROOT_DIR/scripts/ci/full_suite_receipt.py"
+      if [ "$BRAINLAYER_USE_UV" = "1" ] && command -v uv >/dev/null 2>&1; then
+        uv run --extra dev python "$helper" --root "$ROOT_DIR" --mark "$UNIT_MARK_EXPR" --pending "$receipt_pending" "$@"
+      else
+        python3 "$helper" --root "$ROOT_DIR" --mark "$UNIT_MARK_EXPR" --pending "$receipt_pending" "$@"
+      fi
+    }
+    run_step "pytest unit suite" receipt_tool -- pytest --timeout=300 --timeout-method=thread "${pytest_unit_cmd[@]:1}"
+  else
+    run_step "pytest unit suite" "${pytest_unit_cmd[@]}"
+  fi
 fi
 run_step \
   "pytest MCP tool registration" \
@@ -903,8 +892,8 @@ if [ "$exit_status" -ne 0 ]; then
   echo "BrainLayer test gate failed."
 else
   echo "BrainLayer test gate passed."
-  if [ -n "$prepush_cache_path" ]; then
-    date -u +"%Y-%m-%dT%H:%M:%SZ" > "$prepush_cache_path"
+  if [ -n "$receipt_pending" ]; then
+    receipt_tool --finalize
   fi
 fi
 

@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Reuse only a successful equivalent local full pytest invocation.
+
+Receipts are local capabilities: HMAC-authenticated with an owner-only key outside
+all checkouts. CI never reads or writes them. A miss always executes the command.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import importlib.metadata
+import importlib.util
+import json
+import os
+import platform
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+MAX_AGE_S = 24 * 60 * 60
+
+
+def encoded(value: object) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+
+
+def git(root: Path, *args: str) -> str:
+    return subprocess.check_output(["git", "-C", str(root), *args], text=True, stderr=subprocess.DEVNULL).strip()
+
+
+def private(path: Path, *, directory: bool = False) -> None:
+    info = path.lstat()
+    kind = stat.S_ISDIR if directory else stat.S_ISREG
+    if not kind(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("receipt path is not owner-only")
+
+
+def key_for(common: str) -> bytes:
+    directory = Path.home() / ".cache" / "brainlayer" / "suite-keys"
+    directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+    private(directory, directory=True)
+    path = directory / hashlib.sha256(common.encode()).hexdigest()
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(os.urandom(32))
+    private(path)
+    key = path.read_bytes()
+    if len(key) != 32:
+        raise ValueError("invalid receipt key")
+    return key
+
+
+def context(root: Path, command: list[str], mark: str) -> tuple[dict, Path, bytes]:
+    if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
+        raise ValueError("CI evidence is outside local trust context")
+    # A caller's alternate test root, tree name or pytest selectors are not proof
+    # of the committed full suite. Keep running those normally, without caching.
+    if os.environ.get("BRAINLAYER_PREPUSH_TREE_HASH"):
+        raise ValueError("caller-supplied tree is not provenance")
+    if Path(os.environ.get("BRAINLAYER_TEST_ROOT", root / "tests")).resolve() != root / "tests":
+        raise ValueError("alternate test root")
+    if any(os.environ.get(name) for name in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTEST_DISABLE_PLUGIN_AUTOLOAD")):
+        raise ValueError("pytest environment overrides")
+    if git(root, "status", "--porcelain", "--untracked-files=normal"):
+        raise ValueError("checkout is dirty")
+    source = root / "src/brainlayer/__init__.py"
+    if source.exists():
+        spec = importlib.util.find_spec("brainlayer")
+        if spec is None or spec.origin is None or Path(spec.origin).resolve() != source:
+            raise ValueError("Python does not resolve BrainLayer from this checkout")
+    tree = git(root, "rev-parse", "HEAD^{tree}")
+    common = git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    cache = Path(os.environ.get("BRAINLAYER_PREPUSH_CACHE_DIR", str(Path(common) / "brainlayer-full-suite-v1")))
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private(cache, directory=True)
+    executable = Path(shutil.which(command[0]) or command[0]).resolve(strict=True)
+    launcher = executable.read_bytes()
+    if not launcher.startswith(b"#!"):
+        raise ValueError("pytest interpreter is not identifiable")
+    interpreter = shlex.split(launcher.splitlines()[0][2:].decode())
+    if interpreter[:1] == ["/usr/bin/env"]:
+        interpreter = interpreter[1:]
+        if interpreter:
+            interpreter[0] = shutil.which(interpreter[0]) or interpreter[0]
+    if len(interpreter) != 1 or Path(interpreter[0]).parent != Path(sys.executable).parent:
+        raise ValueError("pytest and receipt Python environments differ")
+    # Include the exact command (markers/exclusions), interpreter, installed
+    # distributions and executable bytes. Paths within a checkout normalize so
+    # a detached worktree can consume the same suite, on this machine only.
+    packages = sorted([dist.metadata["Name"], dist.version] for dist in importlib.metadata.distributions())
+    operational = {
+        "PWD",
+        "OLDPWD",
+        "SHLVL",
+        "_",
+        "PYTEST_CURRENT_TEST",
+        "BRAINLAYER_PREPUSH_SCOPE",
+        "BRAINLAYER_PREPUSH_TAG",
+        "BRAINLAYER_PREPUSH_SELECT_BUDGET",
+        "BRAINLAYER_PREPUSH_RELEASE_BUDGET",
+        "BRAINLAYER_PREPUSH_CACHE_DIR",
+        "BRAINLAYER_TEST_ROOT",
+        "BRAINLAYER_RELEASE_SHA",
+        "BRAINLAYER_RELEASE_WORKTREE",
+        # heavy-suite.py injects a new PID/run identity for every admission;
+        # these identify the queue owner, not the selected test behavior.
+        "GOLEMS_HEAVY_SUITE_HELD",
+        "GOLEMS_HEAVY_SUITE_ID",
+        "GOLEMS_HEAVY_RUN_ID",
+    }
+    environment = {
+        name: value.replace(str(root), "{root}")
+        for name, value in os.environ.items()
+        if name not in operational and not name.startswith("BRAINLAYER_CHANGED_FILES")
+    }
+    identity = {
+        "schema": 1,
+        "tree": tree,
+        "suite": "run_tests.sh/full-unit",
+        "command": [arg.replace(str(root), "{root}") for arg in command],
+        "mark": mark,
+        "python": sys.version,
+        "packages": packages,
+        "executable_sha256": hashlib.sha256(launcher.replace(str(root).encode(), b"{root}")).hexdigest(),
+        # Never persist environment values (which may contain credentials).
+        "environment_sha256": hashlib.sha256(encoded(environment)).hexdigest(),
+        "platform": list(platform.uname()),
+        "trust": "local-owner",
+        "repository": common,
+    }
+    return identity, cache / (hashlib.sha256(encoded(identity)).hexdigest() + ".json"), key_for(common)
+
+
+def reusable(path: Path, identity: dict, key: bytes) -> bool:
+    try:
+        private(path)
+        receipt = json.loads(path.read_text())
+        payload = receipt["payload"]
+        if not hmac.compare_digest(receipt["mac"], hmac.digest(key, encoded(payload), "sha256").hex()):
+            return False
+        age = time.time() - payload["completed_at"]
+        return payload["identity"] == identity and payload["result"] == "passed" and 0 <= age <= MAX_AGE_S
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def publish(path: Path, identity: dict, key: bytes) -> None:
+    payload = {"identity": identity, "result": "passed", "completed_at": time.time()}
+    receipt = {"payload": payload, "mac": hmac.digest(key, encoded(payload), "sha256").hex()}
+    fd, temporary = tempfile.mkstemp(prefix=".pending-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(encoded(receipt))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def run(root: Path, command: list[str], mark: str, pending: Path) -> int:
+    candidate = None
+    try:
+        candidate = context(root, command, mark)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"full-suite receipt: unavailable ({exc}); executing suite", flush=True)
+    if candidate and reusable(candidate[1], candidate[0], candidate[2]):
+        print(f"REUSE: proven local full pytest suite for tree {candidate[0]['tree']} ({candidate[1]})", flush=True)
+        return 0
+    result = subprocess.run(command, cwd=root).returncode
+    if result == 0 and candidate:
+        try:
+            # A test, concurrent edit, environment or dependency change during
+            # the run invalidates publication. Failed/interrupted runs never get here.
+            after = context(root, command, mark)
+            if after[0] == candidate[0]:
+                # This is not a reusable receipt. The shell runner promotes it
+                # only after registration, isolated, Bun and shell gates pass.
+                publish(pending, candidate[0], candidate[2])
+            else:
+                print("full-suite receipt: provenance changed; not recorded", flush=True)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            print(f"full-suite receipt: not recorded ({exc})", flush=True)
+    return result if result >= 0 else 128 - result
+
+
+def finalize(root: Path, mark: str, pending: Path) -> None:
+    try:
+        if not pending.stat().st_size:
+            return  # Cache hit, unavailable context, or failed unit invocation.
+        private(pending)
+        identity = json.loads(pending.read_text())["payload"]["identity"]
+        command = [arg.replace("{root}", str(root)) for arg in identity["command"]]
+        current, destination, key = context(root, command, mark)
+        if reusable(pending, current, key):
+            publish(destination, current, key)
+            print(f"full-suite receipt: recorded {destination}", flush=True)
+        else:
+            print("full-suite receipt: pending provenance invalid; not recorded", flush=True)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        print(f"full-suite receipt: not recorded ({exc})", flush=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--mark", required=True)
+    parser.add_argument("--pending", type=Path, required=True)
+    parser.add_argument("--finalize", action="store_true")
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if args.finalize:
+        finalize(args.root.resolve(), args.mark, args.pending)
+        return 0
+    command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    if not command:
+        parser.error("pytest command required")
+    return run(args.root.resolve(), command, args.mark, args.pending)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
