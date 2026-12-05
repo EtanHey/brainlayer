@@ -775,7 +775,7 @@ final class BrainBarMenuInvariantTests: XCTestCase {
             return [value, "1 hour old", "2 hours old", "23 hours old"] + hours + days
         case "over": return [value, "", " in over a minute", " in over 2 minutes", " in over an hour", " in over 2 hours", " in over 3 hours"]
         case "thing": return ["new conversations", "search", "backups", "upkeep"]
-        case "provider": return ["Claude", "Codex", "Cursor", "Antigravity", "cursor", "Gemini"]  // R1.11 (A7)
+        case "provider": return ["Claude", "Codex", "Grok Build", "Antigravity", "cursor", "Gemini"]  // R1.11 (A7)
         case "two": return ["new conversations and backups", "new conversations and search", "search and backups"]
         case "fine": return ["Saving", "Search", "Backups", "Upkeep", "Saving and saving"]
         case "fines": return ["Saving and search", "Saving, search and backups", "Saving, search, backups and upkeep", "Search, backups and upkeep",
@@ -999,7 +999,7 @@ final class BrainBarMenuInvariantTests: XCTestCase {
         ("Catching up on new conversations", "saving"), ("Nightly check-up failed", "upkeep"),
         // R1.11: each title names its thing (CHANGES-R1.11 § 1).
         ("Reading new conversations", "saving"), ("Some new conversations", "saving"), ("Some conversation files", "saving"),
-        ("Claude’s sessions", "saving"), ("Codex’s sessions", "saving"), ("Cursor’s sessions", "saving"), ("Antigravity’s sessions", "saving"),
+        ("Claude’s sessions", "saving"), ("Codex’s sessions", "saving"), ("Grok Build’s sessions", "saving"), ("Antigravity’s sessions", "saving"),
         ("Saves are ", "saving"), ("Agents can’t search memory", "search"), ("Search failed a check", "search"),
         ("The local copy", "backups"), ("The Google Drive copy", "backups"), ("The conversations copy", "backups"),
         ("Not enough room for the next backup", "backups"), ("Room for backups", "backups"),
@@ -1175,7 +1175,7 @@ final class BrainBarMenuInvariantTests: XCTestCase {
         var lagSpan: String? { c.lagEpisodeStart.flatMap { BrainBarMenuInvariantTests.spanWords(c.now.timeIntervalSince($0)) } }
         /// A7: a provider named by `growth_not_indexed:` on a red or amber `ingest` check's context, or as a fresh watcher alert.
         var providers: [String] {
-            let names = ["claude": "Claude", "codex": "Codex", "cursor": "Cursor", "gemini": "Antigravity"]
+            let names = ["claude": "Claude", "codex": "Codex", "cursor": "Grok Build", "gemini": "Antigravity"]
             let codes = named("ingest").filter { $0.state == .red || $0.state == .amber }.flatMap { $0.contextCodes ?? [] }
             let alerts = c.watcher.map { $0.readable && $0.fresh ? $0.alertReasons : [] } ?? []
             return (codes + alerts).compactMap { $0.hasPrefix("growth_not_indexed:") ? names[String($0.dropFirst(19))] : nil }

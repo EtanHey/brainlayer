@@ -48,9 +48,14 @@ def test_full_execution():
     with p.open("a") as stream:
         stream.write("full\\n")
     if os.environ.get("SUITE_EVENTS"):
+        release_path = os.environ["SUITE_RELEASE"]
+        if os.environ.get("SUITE_RELEASE_FIRST") and len(p.read_text().splitlines()) == 1:
+            release_path = os.environ["SUITE_RELEASE_FIRST"]
+        if os.environ.get("SUITE_UNIT_PID"):
+            Path(os.environ["SUITE_UNIT_PID"]).write_text(str(os.getpid()))
         with open(os.environ["SUITE_EVENTS"], "w") as events:
             events.write("unit\\n")
-        with open(os.environ["SUITE_RELEASE"], "rb", buffering=0) as release:
+        with open(release_path, "rb", buffering=0) as release:
             assert release.read(1) == b"x"
     if os.environ.get("SUITE_EXECUTABLE"):
         import sys

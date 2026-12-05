@@ -135,7 +135,7 @@ extension BrainBarMenuPresenter {
             for name in (codes + alerts).compactMap(provider) where !names.contains(name) { names.append(name) }
             return names
         }
-        static let providerNames = ["claude": "Claude", "codex": "Codex", "cursor": "Cursor", "gemini": "Antigravity"]
+        static let providerNames = Dictionary(uniqueKeysWithValues: AgentFamily.allCases.map { ($0.rawValue, NDProvider.name($0)) })
         /// C2, C3: Drive is signed in, so a late Drive copy is not a Reconnect.
         static func driveSignedIn(_ c: Capture) -> Bool {
             let drive = c.verdict?.checks.filter { $0.name == "drive_auth" } ?? []
@@ -949,7 +949,7 @@ extension BrainBarMenuPresenter {
         static let agentsOtherMacNeedsT3 = "Other Mac: needs T3 Code."
         static let otherMacName = "Other Mac"
         static let thisMacName = "This Mac"
-        /// "MacBook Pro, this Mac: Claude 2 running, Codex none running, Cursor none running, Antigravity none running."
+        /// "MacBook Pro, this Mac: Claude 2 running, Codex none running, Grok Build none running, Antigravity none running."
         static func agentsRunning(mac: String, isThisMac: Bool, _ running: [AgentFamily: Int]?) -> String {
             let who = isThisMac ? "\(mac), \(thisMac)" : mac
             guard let running else { return "\(who): \(notReachable)." }
