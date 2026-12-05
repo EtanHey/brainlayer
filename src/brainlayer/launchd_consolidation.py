@@ -142,7 +142,31 @@ def migrate(*, home, **options):
                 runtime = LaunchdRuntime(options["domain"], options["run"], clock=options.get("clock", time))
                 with schedule_idle(home, control):
                     recover_schedule(home, runtime, receipt, raw, journal)
-        return _migrate(home=home, **options)
+        result = _migrate(home=home, **options)
+        from .job_schedules import SCHEDULES, dispatch_installed, initial_rows
+
+        if result["phase"] == "migrated" and not result.get("restart_fallback") and not dispatch_installed(result):
+            from .launcher_policy_reconcile import dispatch_launcher
+
+            template = options["templates"] / f"{NEW[1]}.plist"
+            if result["keg"] == options["keg"] and dispatch_launcher(plistlib.loads(read_owned(template))):
+                result = _migrate(home=home, **options)
+        if result["phase"] == "migrated" and not result.get("restart_fallback") and dispatch_installed(result):
+            if SCHEDULES not in result:
+                from datetime import UTC, datetime
+
+                raw = read_owned(receipt)
+                if json.loads(raw) != result:
+                    raise RuntimeError("schedule migration preimage changed")
+                result = result | {SCHEDULES: initial_rows(result, datetime.now(UTC))}
+                update(
+                    receipt,
+                    raw,
+                    json.dumps(result).encode(),
+                    migration_archive(home / "Library/LaunchAgents", result),
+                    write_file,
+                )
+        return result
 
 
 def revert(home, journal, domain, run, **options):
@@ -211,6 +235,14 @@ def _migrate(
         prepared = {label: bytes.fromhex(previous["published_files"][f"{label}.plist"]) for label in NEW}
     else:
         prepared = _prepare_launchers(previous, templates, home, python, env_file, schedule=schedule)
+        if previous and previous.get("phase") == "migrated" and previous["keg"] != keg:
+            from .launcher_policy_reconcile import dispatch_launcher
+
+            before = bytes.fromhex(previous["published_files"][f"{NEW[1]}.plist"])
+            if not dispatch_launcher(plistlib.loads(before)) and dispatch_launcher(plistlib.loads(prepared[NEW[1]])):
+                # Complete the keg handoff first. A failed restart must leave a legacy
+                # calendar that its restored binary understands.
+                prepared[NEW[1]] = before
         launcher_env = plistlib.loads(prepared[NEW[0]])["EnvironmentVariables"]
         if not _legacy_configured(launcher_env, env_file, contents=read_owned(env_file).decode()):
             raise RuntimeError("new daemon is configured OFF; refusing handoff")
@@ -817,7 +849,7 @@ def _migrate(
     )
     if schedule is not None:
         journal[SETTING] = schedule
-    for key in (SCHEDULE_CHANGED, SCHEDULE_HISTORY):
+    for key in (SCHEDULE_CHANGED, SCHEDULE_HISTORY, "job_schedules_v2", "independent_schedules"):
         if schedule_journal is not None and key in schedule_journal:
             journal[key] = schedule_journal[key]
     initial_receipt = json.dumps(journal).encode()

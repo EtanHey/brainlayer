@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 from .launcher_policy_reconcile import validate_calendar_interval
 
 
-def loaded_calendar(text):
+def loaded_calendar(text, *, dispatcher=None):
     """Return a single daily trigger or None for a loaded, trigger-free agent."""
     lines = text.splitlines()
     if (
@@ -18,6 +18,11 @@ def loaded_calendar(text):
         or not any(line.startswith("\tstate = ") for line in lines)
     ):
         raise RuntimeError("The loaded maintenance schedule could not be read.")
+    if dispatcher and "\trun interval = 60 seconds" in lines:
+        lines.remove("\trun interval = 60 seconds")
+        periodic = True
+    else:
+        periodic = False
     if any(
         line.startswith(("\trun interval = ", "\tsockets = ", "\tendpoints = "))
         or line.startswith("\tproperties = ")
@@ -26,9 +31,19 @@ def loaded_calendar(text):
     ):
         raise ValueError("Maintenance has an activation trigger that Schedule cannot edit.")
     body = _calendar_trigger(lines)
-    if body is None:
-        return None
-    return _descriptor_time(body)
+    daily = None if body is None else _descriptor_time(body)
+    if dispatcher:
+        # Confirm the loaded command and its actual --state-dir, even when
+        # the database trigger is Off and the shared minute tick remains.
+        try:
+            start = lines.index("\targuments = {") + 1
+            end = lines.index("\t}", start)
+            args = [line.removeprefix("\t\t") for line in lines[start:end]]
+        except ValueError:
+            args = []
+        if not periodic or args[-len(dispatcher) :] != dispatcher:
+            raise ValueError("Launchd does not report the installed per-job dispatcher.")
+    return daily
 
 
 def _calendar_trigger(lines):

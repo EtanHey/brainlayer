@@ -182,7 +182,11 @@ class MaintenanceConfig:
     )
     repo_root: Path = field(default_factory=lambda: Path(os.environ.get("BRAINLAYER_REPO_ROOT", Path.cwd())))
     now_fn: Callable[[], dt.datetime] = field(default_factory=lambda: lambda: dt.datetime.now().astimezone())
-    quiet_window_start_hour: int = 4
+    quiet_window_start_hour: int = field(
+        default_factory=lambda: (
+            int(os.environ.get("BRAINLAYER_JOB_WINDOW_HOUR", "4")) if os.environ.get("BRAINLAYER_CALENDAR_STEP") else 4
+        )
+    )
     quiet_window_duration_minutes: int = 120
     idle_sample_seconds: float = 5.0
     recent_write_grace_seconds: float = 180.0

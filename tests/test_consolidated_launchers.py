@@ -26,7 +26,7 @@ def test_consolidated_launcher_template(name, command, tmp_path):
     else:
         assert plist["StartCalendarInterval"] == {"Hour": 14, "Minute": 0}
         assert not plist.get("KeepAlive") and not plist.get("RunAtLoad")
-        assert "StartInterval" not in plist
+        assert plist["StartInterval"] == 60 and argv[-1] == "--dispatch-schedules"
         assert argv[argv.index("--state-dir") + 1].endswith("/supervisor/calendar")
         assert argv[argv.index("--lib-dir") + 1] == "__HOME__/.local/lib/brainlayer"
     # Round-trip renderer substitutes a scratch HOME and an explicit keg path,

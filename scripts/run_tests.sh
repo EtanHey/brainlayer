@@ -231,7 +231,11 @@ map_changed_files_to_pytests() {
           mapped=1
         fi
         ;;
-      src/brainlayer/cli_schedule.py|src/brainlayer/launchd_calendar.py)
+      src/brainlayer/cli_schedule.py|src/brainlayer/launchd_calendar.py|src/brainlayer/job_schedule_api.py|src/brainlayer/job_schedules.py)
+        if [ -f "$TEST_ROOT/test_job_schedules.py" ]; then
+          append_unique "$TEST_ROOT/test_job_schedules.py"
+          mapped=1
+        fi
         test_path="$TEST_ROOT/test_backup_schedule.py"
         if [ -f "$test_path" ]; then
           append_unique "$test_path"

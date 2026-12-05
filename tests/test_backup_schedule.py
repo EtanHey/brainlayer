@@ -36,6 +36,7 @@ class CalendarLaunchctl(Launchctl):
         super().__init__()
         self.calendar = self.path = self.running_pid = None
         self.interval = None
+        self.dispatcher = []
 
     def __call__(self, argv):
         result = super().__call__(argv)
@@ -46,6 +47,7 @@ class CalendarLaunchctl(Launchctl):
             if document["Label"] == MAINTENANCE:
                 self.path = path
                 self.calendar = document.get("StartCalendarInterval")
+                self.dispatcher = document["ProgramArguments"] if "StartInterval" in document else []
         if action == "print" and target == TARGET and result.returncode == 0:
             entries = self.calendar if isinstance(self.calendar, list) else [self.calendar] if self.calendar else []
             lines = [f"{target} = {{", f"\tpath = {self.path}", "\tstate = not running"]
@@ -65,6 +67,9 @@ class CalendarLaunchctl(Launchctl):
                         ]
                     )
                 lines.append("\t}")
+            if self.dispatcher:
+                lines += ["\targuments = {", *("\t\t" + arg for arg in self.dispatcher), "\t}"]
+                lines.append("\trun interval = 60 seconds")
             if self.interval:
                 lines.append(f"\trun interval = {self.interval} seconds")
             lines.extend(["\tproperties = inferred program", "}"])
@@ -621,7 +626,7 @@ def test_next_occurrence_uses_local_offset_across_dst():
     assert next_occurrence(dt.time(1, 30), now).isoformat() == "2026-11-01T01:30:00-05:00"
 
 
-def _disposable_transport(configured_path, native, domain, label, scratch):
+def _disposable_transport(configured_path, native, domain, label, scratch, prepare=None):
     fake = CalendarLaunchctl()
     target = f"{domain}/{label}"
 
@@ -637,8 +642,14 @@ def _disposable_transport(configured_path, native, domain, label, scratch):
             document = plistlib.loads(Path(argv[3]).read_bytes())
             if document["Label"] == MAINTENANCE:
                 inert = {"Label": label, "ProgramArguments": ["/usr/bin/true"]}
+                if "StartInterval" in document:
+                    inert["StartInterval"] = document["StartInterval"]
+                    args = document["ProgramArguments"]
+                    inert["ProgramArguments"].extend(args[args.index("-m") :])
                 if "StartCalendarInterval" in document:
                     inert["StartCalendarInterval"] = document["StartCalendarInterval"]
+                if prepare is not None:
+                    inert.update(prepare(document))
                 scratch.write_bytes(plistlib.dumps(inert))
                 return native(action, domain, str(scratch))
         return fake(argv)

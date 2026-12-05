@@ -33,12 +33,36 @@ def _validate_launcher_calendar(launcher):
         validate_calendar_interval(launcher[CALENDAR_KEY])
 
 
+DISPATCH_OPTION = "--dispatch-schedules"
+DISPATCH_INTERVAL = 60
+
+
+def dispatch_launcher(document):
+    args = document.get("ProgramArguments", [])
+    return (
+        document.get("Label") == "com.brainlayer.maintenance"
+        and isinstance(args, list)
+        and "maintenance-calendar" in args
+        and args[-1:] == [DISPATCH_OPTION]
+        and type(document.get("StartInterval")) is int
+        and document["StartInterval"] == DISPATCH_INTERVAL
+    )
+
+
 def _allowed_keys(label, before, after, inactive_calendar):
     required = RECONCILABLE_KEYS.get(label, frozenset())
     if inactive_calendar and label in RECONCILABLE_KEYS and CALENDAR_KEY not in before and CALENDAR_KEY not in after:
         required = frozenset()
     if not required <= before.keys() or not required <= after.keys():
         raise ValueError("launcher configuration changed; explicit replan required")
+    # Only this exact addition can convert an owned legacy calendar to a dispatcher.
+    if (
+        dispatch_launcher(after)
+        and "StartInterval" not in before
+        and after["ProgramArguments"][:-1] == before.get("ProgramArguments")
+        and DISPATCH_OPTION not in before["ProgramArguments"]
+    ):
+        return POLICY_KEYS | required | {"StartInterval", "ProgramArguments"}
     return POLICY_KEYS | required
 
 
