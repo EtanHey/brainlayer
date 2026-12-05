@@ -51,12 +51,14 @@ struct NDDashed: View {
 
 // MARK: V1 waveform
 
-/// w435: the window draws TWO charts on one time axis. The upper chart (56 pt) holds saves by agents as bars, on one
-/// scale with the reads by agents the section draws as a line; the lower chart (44 pt), 10 pt below it, holds session
-/// lines ingested, on their own scale. Each chart has its own baseline at its foot, its bars grow up from it, and the
-/// window names each chart's full-height count. Before w435 both hung off one shared line on two scales, so 26 session
-/// lines drew far shorter than 3 saves (Etan, 1.6.20, 08:54). The dropdown (`.menu`) keeps the mirrored sparkline:
-/// saves above one 1 pt line, session lines below. A zero bucket draws nothing.
+/// w487: the window draws ONE chart on ONE scale. Every bucket stands two bars on one baseline, saves by agents then
+/// session lines ingested, and the section draws reads by agents as a line on that same scale, so a taller mark always
+/// means a bigger number, whichever series it belongs to. The gutter names the full height's count once, for all three.
+/// History: before w435 both bar series hung off one shared line on two scales, so 26 session lines drew far shorter
+/// than 3 saves (Etan, 1.6.20, 08:54); w435 split them into two stacked charts, each on its own scale, so a full-height
+/// 34 in the upper chart stood 56 pt tall beside a full-height 344 in the lower one at 44 pt (Etan, 1.6.23 review, R5).
+/// The dropdown (`.menu`) keeps the mirrored sparkline: saves above one 1 pt line, session lines below. A zero bucket
+/// draws nothing.
 ///
 /// Review B1: two layers. The baseline (or the dashed unknown) and the now tick are static, across the whole plot. The
 /// bars are a moving strip clipped to the plot: on a one-bucket shift the data arrives with its outgoing bucket, and in
@@ -90,10 +92,13 @@ struct NDWaveform: View {
         .accessibilityHidden(true)
     }
 
-    /// R1 geometry (§ 3.1): the window's 6 pt bars, the dropdown's 3 pt bars, each centred in its pitch.
+    /// w487: the window's bucket is a pair of 4 pt bars 1 pt apart (saves, then session lines), 9 pt in all; the
+    /// dropdown's is one 3 pt column. Each is centred in its pitch; `bar` is the whole group's width.
+    static let heroBar: CGFloat = 4
+    static let heroPairGap: CGFloat = 1
     static func layout(width: CGFloat, count: Int, size: Size) -> (bar: CGFloat, gap: CGFloat) {
         let pitch = width / CGFloat(max(count, 1))
-        let bar = min(size == .hero ? 6 : 3, pitch)
+        let bar = min(size == .hero ? 2 * heroBar + heroPairGap : 3, pitch)
         return (bar, pitch - bar)
     }
 
@@ -102,11 +107,10 @@ struct NDWaveform: View {
         min(corner, height / 2, width / 2)
     }
 
-    /// The tallest bar each series can draw: saves (window 56 pt, dropdown 10), session lines (44 pt, dropdown 6).
-    static func extents(_ size: Size) -> (saves: CGFloat, lines: CGFloat) { size == .hero ? (56, 44) : (10, 6) }
-
-    /// w435: the space between the window's two charts: from the upper chart's baseline to the lower chart's full height.
-    static let chartGap: CGFloat = 10
+    /// The tallest bar each series can draw. The window's one chart gives every series the same 111 pt (w487); the
+    /// dropdown keeps saves 10 pt above its line and session lines 6 pt below.
+    static func extents(_ size: Size) -> (saves: CGFloat, lines: CGFloat) { size == .hero ? (heroExtent, heroExtent) : (10, 6) }
+    static let heroExtent: CGFloat = 111
 
     /// The plot's height and, for the dropdown's mirrored sparkline, its line's centre (the 8 pt under the window's plot
     /// hold the now tick).
@@ -116,15 +120,15 @@ struct NDWaveform: View {
         return (h, up + (h >= 100 ? 1 : 0.5))
     }
 
-    /// w435: where the bars stand. The static layer draws `baselines` (the same rects before, during and after a shift).
+    /// Where the bars stand. The static layer draws `baselines` (the same rects before, during and after a shift).
     struct Charts: Equatable {
-        /// The y saves (and reads by agents) rise from: the top of the upper chart's baseline.
+        /// The y saves (and reads by agents) rise from: the top of the baseline.
         let savesFoot: CGFloat
-        /// The y session lines grow from: the top of the lower chart's baseline when they grow up (the window), the
-        /// bottom of the shared line when they hang down (the dropdown).
+        /// The y session lines grow from: the same baseline's top in the window (w487), the bottom of the shared line
+        /// when they hang down (the dropdown).
         let linesFoot: CGFloat
         let linesGrowUp: Bool
-        /// 1 pt each: the window's two (upper, lower), the dropdown's one shared line.
+        /// 1 pt: the window's one baseline, or the dropdown's one shared line.
         let baselines: [CGRect]
     }
 
@@ -134,36 +138,33 @@ struct NDWaveform: View {
             let line = CGRect(x: 0, y: cy - 0.5, width: canvas.width, height: 1)
             return Charts(savesFoot: line.minY, linesFoot: line.maxY, linesGrowUp: false, baselines: [line])
         }
-        // Upper chart 0–56, its baseline 56–57; the 10 pt gap; lower chart 67–111, its baseline 111–112.
-        let (saves, lines) = extents(.hero)
-        let upper = CGRect(x: 0, y: saves, width: canvas.width, height: 1)
-        let lower = CGRect(x: 0, y: upper.maxY + chartGap + lines, width: canvas.width, height: 1)
-        return Charts(savesFoot: upper.minY, linesFoot: lower.minY, linesGrowUp: true, baselines: [upper, lower])
+        // w487: one chart, 0–111, its baseline 111–112; every series grows up from it.
+        let line = CGRect(x: 0, y: heroExtent, width: canvas.width, height: 1)
+        return Charts(savesFoot: line.minY, linesFoot: line.minY, linesGrowUp: true, baselines: [line])
     }
 
-    /// The upper chart's full-height y: where its tallest bar ends and its scale line is drawn.
-    static func savesTop(_ canvas: CGSize, nowTick: Bool, size: Size = .hero) -> CGFloat {
+    /// The chart's full-height y: where its tallest mark ends and its scale line is drawn.
+    static func chartTop(_ canvas: CGSize, nowTick: Bool, size: Size = .hero) -> CGFloat {
         charts(canvas, nowTick: nowTick, size: size).savesFoot - extents(size).saves
     }
 
-    /// The lower chart's full-height y in the window (in the dropdown, the foot of the lowest possible bar).
-    static func linesTop(_ canvas: CGSize, nowTick: Bool, size: Size = .hero) -> CGFloat {
-        let c = charts(canvas, nowTick: nowTick, size: size)
-        return c.linesGrowUp ? c.linesFoot - extents(size).lines : c.linesFoot + extents(size).lines
-    }
+    /// w487: the count the window's chart's full height stands for, for ALL three series: the largest bucket of saves,
+    /// of session lines or of reads by agents, so one save, one session line and one read draw the same height and a
+    /// larger count is never drawn shorter. The outgoing bucket counts, so no mark changes height as it leaves.
+    static func sharedScale(_ wave: NDWave) -> Int { max(wave.savesPeak, wave.readsPeak, wave.agentReadsPeak ?? 0) }
 
-    /// w315: the count the upper chart's full height stands for. Saves and reads by agents share it, so one save and one
-    /// read draw the same height. The dropdown draws no reads-by-agents line, so there saves scale alone. The
-    /// outgoing bucket counts, so no bar changes height as it leaves.
+    /// The count a saved bar's full height stands for: the shared scale in the window; saves alone in the dropdown,
+    /// whose mirrored sparkline draws no reads-by-agents line and carries no number.
     static func savesScale(_ wave: NDWave, size: Size = .hero) -> Int {
-        size == .hero ? max(wave.savesPeak, wave.agentReadsPeak ?? 0) : wave.savesPeak
+        size == .hero ? sharedScale(wave) : wave.savesPeak
     }
 
-    /// w315: the count the lower chart's full height stands for: session lines ingested, scaled apart from the upper one.
-    static func linesScale(_ wave: NDWave) -> Int { wave.readsPeak }
+    /// The count a session-lines bar's full height stands for: the shared scale in the window; lines alone in the
+    /// dropdown.
+    static func linesScale(_ wave: NDWave, size: Size = .hero) -> Int { size == .hero ? sharedScale(wave) : wave.readsPeak }
 
     /// w315: the smallest height a non-zero count draws, so one save among hundreds stays visible: 2 pt in the window
-    /// (4 % of the upper chart, 5 % of the lower), 1.5 pt in the dropdown. It only lifts a bar that would draw thinner.
+    /// (under 2 % of its chart), 1.5 pt in the dropdown. It only lifts a bar that would draw thinner.
     static func minVisible(_ size: Size) -> CGFloat { size == .hero ? 2 : 1.5 }
 
     /// w315: the one rule from a count to a height. Linear in the chart's scale, zero for zero, at least `minVisible`
@@ -173,31 +174,39 @@ struct NDWaveform: View {
         return min(extent, max(minVisible, CGFloat(value) / CGFloat(peak) * extent))
     }
 
-    /// The saved bar's height for a bucket, exactly as the strip draws it (on the upper chart's shared scale).
+    /// The saved bar's height for a bucket, exactly as the strip draws it (on the window's shared scale).
     static func savedHeight(_ wave: NDWave, saves: Int, size: Size) -> CGFloat {
         scaledHeight(saves, peak: savesScale(wave, size: size), extent: extents(size).saves, minVisible: minVisible(size))
     }
 
-    /// The session-lines bar's height for a bucket, exactly as the strip draws it (on the lower chart's scale).
+    /// The session-lines bar's height for a bucket, exactly as the strip draws it (on the window's shared scale).
     static func readHeight(_ wave: NDWave, reads: Int, size: Size) -> CGFloat {
-        scaledHeight(reads, peak: linesScale(wave), extent: extents(size).lines, minVisible: minVisible(size))
+        scaledHeight(reads, peak: linesScale(wave, size: size), extent: extents(size).lines, minVisible: minVisible(size))
     }
 
-    /// w435: a bucket's two bars as the strip draws them at a left x: the saved bar standing on the upper baseline, the
-    /// session-lines bar standing on the lower one (the dropdown: hanging from its shared line). Zero counts give nil.
+    /// A bucket's two bars as the strip draws them, from the bucket's left x and its group `width`. The window (w487):
+    /// side by side on the one baseline, saves on the left, session lines on the right. The dropdown: one column, saves
+    /// above its shared line, session lines hanging below it. Zero counts give nil.
     static func barRects(_ wave: NDWave, bucket: NDWave.Bucket, x: CGFloat, width: CGFloat, charts c: Charts,
                          size: Size) -> (saves: CGRect?, lines: CGRect?) {
         let sh = savedHeight(wave, saves: bucket.saves, size: size)
         let lh = readHeight(wave, reads: bucket.reads, size: size)
-        return (bucket.saves > 0 ? CGRect(x: x, y: c.savesFoot - sh, width: width, height: sh) : nil,
-                bucket.reads > 0 ? CGRect(x: x, y: c.linesGrowUp ? c.linesFoot - lh : c.linesFoot, width: width, height: lh) : nil)
+        let pair = size == .hero
+        let bar = pair ? max(0, (width - heroPairGap) / 2) : width
+        let linesX = pair ? x + bar + heroPairGap : x
+        return (bucket.saves > 0 ? CGRect(x: x, y: c.savesFoot - sh, width: bar, height: sh) : nil,
+                bucket.reads > 0 ? CGRect(x: linesX, y: c.linesGrowUp ? c.linesFoot - lh : c.linesFoot, width: bar, height: lh) : nil)
     }
 
-    /// R1.6 item 9: the top of a column's saved bar in the upper chart (its baseline when it saved nothing), in the
-    /// canvas's coordinates.
+    /// R1.6 item 9 / w487: the top of a column's tallest mark (its saved bar, its session-lines bar or its reads-by-agents
+    /// point; the baseline when all are zero), in the canvas's coordinates, so the readout never sits on a taller mark.
     static func columnTop(_ wave: NDWave, index: Int, canvas: CGSize, nowTick: Bool, size: Size) -> CGFloat {
-        let saves = index >= 0 && index < wave.saves.count ? wave.saves[index] : 0
-        return charts(canvas, nowTick: nowTick, size: size).savesFoot - savedHeight(wave, saves: saves, size: size)
+        func at(_ values: [Int]?) -> Int { values.flatMap { index >= 0 && index < $0.count ? $0[index] : nil } ?? 0 }
+        let saves = savedHeight(wave, saves: at(wave.saves), size: size)
+        let lines = size == .hero ? readHeight(wave, reads: at(wave.reads), size: size) : 0
+        let calls = size == .hero ? scaledHeight(at(wave.agentReads), peak: sharedScale(wave), extent: extents(size).saves,
+                                                 minVisible: minVisible(size)) : 0
+        return charts(canvas, nowTick: nowTick, size: size).savesFoot - max(saves, lines, calls)
     }
 
     /// R1.6 item 6: the x where the hatch starts, on whole points.
@@ -294,8 +303,8 @@ struct NDWaveStrip: View, Animatable {
         let charts = NDWaveform.charts(canvas, nowTick: nowTick, size: size)
         let (bw, gap) = NDWaveform.layout(width: canvas.width, count: wave.count, size: size)
         let offset = NDWaveform.offset(target: target, phase: phase, pitch: bw + gap)
-        // w315: each chart on its scale (`savesScale`, `linesScale`); the outgoing bucket counts, so no bar changes height
-        // as it leaves.
+        // w487: every bar on the one shared scale (`sharedScale`; the dropdown keeps its own); the outgoing bucket counts,
+        // so no bar changes height as it leaves.
         let corner: CGFloat = size == .hero ? 2 : 1
         let first = offset > 0 && wave.outgoing != nil ? -1 : 0
         let cut = noDataFrom.map { NDWaveform.noDataX($0, width: canvas.width) }
@@ -309,7 +318,7 @@ struct NDWaveStrip: View, Animatable {
             let bars = NDWaveform.barRects(wave, bucket: b, x: x, width: bw, charts: charts, size: size)
             for (rect, color) in [(bars.saves, palette.saves), (bars.lines, palette.reads)] {
                 guard let rect else { continue }
-                let radius = NDWaveform.barRadius(height: rect.height, width: bw, pill: false, corner: corner)
+                let radius = NDWaveform.barRadius(height: rect.height, width: rect.width, pill: false, corner: corner)
                 ctx.fill(Path(roundedRect: rect, cornerRadius: radius), with: .color(color.opacity(alpha)))
             }
         }

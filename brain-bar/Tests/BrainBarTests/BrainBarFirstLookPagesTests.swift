@@ -36,9 +36,9 @@ import XCTest
         let next = NDWave(saves: [7, 3], reads: [31, 4], endsAt: end.addingTimeInterval(60))
         let shifting = next.linked(after: before, minutes: 2)
 
+        // w487: one shared scale; the leaving 43 session lines still set it while they slide out.
         let ticks = NDActivitySection.scaleTicks(shifting)
-        XCTAssertEqual(ticks.first { $0.chart == .top }?.count, 17)
-        XCTAssertEqual(ticks.first { $0.chart == .bottom }?.count, 43)
+        XCTAssertEqual(ticks.map(\.count), [43, 0])
     }
 
     private func find<T>(_ type: T.Type, in value: Any) -> T? {
