@@ -38,6 +38,64 @@ final class BrainBarPageTabInkTests: XCTestCase {
         }
     }
 
+    func testOnScreenEndTabsFitInsideTheCapsuleAndTakeHits() throws {
+        guard let directory = ProcessInfo.processInfo.environment["BRAINBAR_W489_CAPTURE"] else {
+            throw XCTSkip("set BRAINBAR_W489_CAPTURE=<dir> to capture the window on screen")
+        }
+        guard #available(macOS 26.0, *) else { throw XCTSkip("the toolbar's glass capsule exists on macOS 26 and later") }
+        let url = URL(fileURLWithPath: directory, isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        for appearance in [NSAppearance.Name.darkAqua, .aqua] {
+            let suffix = appearance == .darkAqua ? "dark" : "light"
+            let store = NDStore(fixture: BrainBarDesignFixture.inputs(.calm), page: .backups)
+            let (window, toolbar) = TabInk.makeWindow(store: store, appearance: appearance, content: true)
+            window.setFrameOrigin(NSPoint(x: 160, y: 160))
+            window.makeKeyAndOrderFront(nil)
+            defer { window.orderOut(nil); window.close(); withExtendedLifetime(toolbar) {} }
+            pump(1)
+
+            let middle = url.appendingPathComponent("selected-\(suffix)-backups.png")
+            try Self.capture(window, to: middle)
+            let reference = try TabInk(png: middle)
+            let capsule = try XCTUnwrap(reference.capsule, "\(suffix): no toolbar capsule around the tabs")
+            let scale = CGFloat(reference.width) / window.frame.width
+            let y = window.frame.height - CGFloat(capsule.minY + capsule.maxY) / (2 * scale)
+            let frame = try XCTUnwrap(window.contentView?.superview)
+            let pageItem = try XCTUnwrap(toolbar.toolbar.items.first { $0.itemIdentifier == NDToolbar.pages })
+            let pageHost = try XCTUnwrap(pageItem.view)
+            let control = try XCTUnwrap(Self.segmentedControl(in: pageHost))
+            let segments = try XCTUnwrap(control.cell?.accessibilityChildren() as? [NSAccessibilityElement])
+            XCTAssertEqual(segments.count, NDPage.allCases.count)
+
+            var shots = [NDPage.backups: reference]
+            for page in [NDPage.overview, .jobs] {
+                let index = try XCTUnwrap(NDPage.allCases.firstIndex(of: page))
+                let x = page == .overview ? CGFloat(capsule.minX) / scale + 4 : CGFloat(capsule.maxX) / scale - 4
+                let point = NSPoint(x: x, y: y)
+                let hit = frame.hitTest(frame.superview?.convert(point, from: nil) ?? point)
+                let hitControl = hit === control || hit?.isDescendant(of: control) == true
+                let screenX = window.convertPoint(toScreen: point).x
+                let matchingSegments = segments.indices.filter {
+                    let frame = segments[$0].accessibilityFrame()
+                    return frame.minX <= screenX && screenX < frame.maxX
+                }
+                XCTAssertTrue(hitControl, "\(suffix): AppKit must hit the segmented control 4 pt inside \(page.title)")
+                XCTAssertEqual(matchingSegments, [index], "\(suffix): AppKit segment at \(point) must be \(page.title)")
+                print("[tab-edge-hit] \(suffix) \(page.title) at \(point) target=\(String(describing: hit)) segments=\(matchingSegments)")
+
+                store.tabs.jump(to: index)
+                pump(0.6)
+                XCTAssertEqual(control.selectedSegment, index)
+                let file = url.appendingPathComponent("selected-\(suffix)-\(page.rawValue).png")
+                try Self.capture(window, to: file)
+                shots[page] = try TabInk(png: file)
+            }
+            try check(appearance: appearance, label: "end tab", measuresSelection: true, selectionInsetTolerance: 2) { page in
+                try XCTUnwrap(shots[page])
+            }
+        }
+    }
+
     /// Writes 2× stills of the real window (on screen, captured by window id, never the screen) and checks them like
     /// the offscreen draw: only with `BRAINBAR_W360_CAPTURE=<dir>`, on a Mac whose session may capture windows.
     func testTheWindowOnScreenMeasuresTheSameAndWritesTheVisualProof() throws {
@@ -157,6 +215,7 @@ final class BrainBarPageTabInkTests: XCTestCase {
     // MARK: The checks
 
     private func check(appearance: NSAppearance.Name, label: String, measuresSelection: Bool,
+                       selectionInsetTolerance: Int = BrainBarPageTabInkTests.tolerance,
                        shot: (NDPage) throws -> TabInk) throws {
         let name = "\(label) \(appearance == .darkAqua ? "dark" : "light")"
         // On screen, select the middle tab so both outer labels are plain ink.
@@ -194,8 +253,10 @@ final class BrainBarPageTabInkTests: XCTestCase {
             let top = selection.minY - capsule.minY
             let bottom = capsule.maxY - selection.maxY
             print("[tab-inset] \(name) \(page.title) capsule=\(capsule) selection=\(selection) inset side/top/bottom px=\(side)/\(top)/\(bottom)")
+            XCTAssertGreaterThan(min(side, top, bottom), 0, "\(name) \(page.title): glass must sit inside the capsule rim")
             XCTAssertLessThanOrEqual(abs(top - bottom), Self.tolerance, "\(name) \(page.title): top \(top) px, bottom \(bottom) px")
-            XCTAssertLessThanOrEqual(abs(side - top), Self.tolerance, "\(name) \(page.title): side \(side) px, top \(top) px")
+            XCTAssertLessThanOrEqual(max(abs(side - top), abs(side - bottom)), selectionInsetTolerance,
+                                     "\(name) \(page.title): side \(side) px, top \(top) px, bottom \(bottom) px")
         }
     }
 
