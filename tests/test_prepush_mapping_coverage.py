@@ -18,7 +18,8 @@ def _clean_git_env():
 
 def unmapped(paths):
     # Execute the production mapper, stopping before the runner starts any gates.
-    definitions = (ROOT / "scripts/run_tests.sh").read_text().split('\ncd "$ROOT_DIR"\n')[0]
+    definitions, boundary, _ = (ROOT / "scripts/run_tests.sh").read_text().partition('\ncd "$ROOT_DIR"')
+    assert boundary, "Runner execution boundary missing; refusing to evaluate the gate body"
     definitions = "\n".join(
         "ROOT_DIR=" + shlex.quote(str(ROOT)) if line.startswith("ROOT_DIR=") else line
         for line in definitions.splitlines()

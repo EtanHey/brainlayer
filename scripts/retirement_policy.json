@@ -676,6 +676,16 @@
         "target": "import subprocess"
       }
     },
+    "1cbbc19e5279c2c498cd9afd07d4fc5e13be4c07df31c9da8fd0e7bdd148f61d": {
+      "non_cloud_purpose": "Handle a local subprocess failure while checking or recording suite receipt provenance.",
+      "site": {
+        "call_sha256": "cc683a58fabd9cf77fdd68bfe74e2a582706ccd4edb71e3d47fa4b6254b91911",
+        "kind": "callable_reference",
+        "owner": "<module>.run",
+        "path": "scripts/ci/full_suite_receipt.py",
+        "target": "subprocess.SubprocessError"
+      }
+    },
     "1cf690498a742b66473f8913b206b260cee34775f4c75d7be2ed179cab21fcd1": {
       "non_cloud_purpose": "Owner-only AF_UNIX supervisor JSON status/pause/resume/restart control with UID/path validation; no TCP/MCP/cloud/model send.",
       "site": {
@@ -1504,6 +1514,16 @@
         "target": "import subprocess"
       }
     },
+    "376e1e447b948af93565783b0fe82796ed802a0f09be4c18806a63a490454736": {
+      "non_cloud_purpose": "Read locally installed distribution metadata for the suite execution fingerprint.",
+      "site": {
+        "call_sha256": "19cad813dd36e7d2d28e34158c09f15d31fc9763ab13c9e42e639b952e3b32f6",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "scripts/ci/full_suite_receipt.py",
+        "target": "import importlib.metadata"
+      }
+    },
     "3776506f391a3f811f52930fd25529201b33919de166e11fe9eb6f331998805c": {
       "non_cloud_purpose": "Retained module dependency binding: scripts/cleanup_stale_mcp.py <module>",
       "site": {
@@ -1602,6 +1622,16 @@
         "owner": "<module>._source_matches",
         "path": "src/brainlayer/readonly_snapshot.py",
         "target": "ctypes.addressof"
+      }
+    },
+    "3ab0e85cfc7124e68f8377a228ec120dbeba83d272e7cb8a47bd8e19ed71a67c": {
+      "non_cloud_purpose": "Query local Git status, tree identity and common directory for the checkout being tested.",
+      "site": {
+        "call_sha256": "1875d0c5170eaaa2734273d825d435a6b96fb70c068bc992e074dfcd4905a888",
+        "kind": "child_process",
+        "owner": "<module>.git",
+        "path": "scripts/ci/full_suite_receipt.py",
+        "target": "subprocess.check_output"
       }
     },
     "3b1ef3bc7d845a1c69ffd7f38b372442d4d221bb30e2140da7eace267966bd2e": {
@@ -2612,6 +2642,16 @@
         "target": "subprocess.TimeoutExpired"
       }
     },
+    "5fc5e1d7a5a141166c91a8ad35abd4a38fddf823f50eff4d667d8d377157163d": {
+      "non_cloud_purpose": "Resolve the BrainLayer module on the selected interpreter path when determining receipt eligibility.",
+      "site": {
+        "call_sha256": "96ab556604bcb96de5759c83d1961be90dfc1905fa6fb92402217ea6dc30c1a0",
+        "kind": "transport_call",
+        "owner": "<module>.verify_checkout",
+        "path": "scripts/ci/full_suite_receipt.py",
+        "target": "importlib.util.find_spec"
+      }
+    },
     "60300f756e30ea5cb7b4db67806afb6ffb534797de3a4bff89e23635d13bef3b": {
       "non_cloud_purpose": "Local AF_UNIX peer UID query via libc getpeereid or SO_PEERCRED; no network/cloud endpoint.",
       "site": {
@@ -2682,6 +2722,16 @@
         "target": "socket.socket"
       }
     },
+    "61cc6150fdbe3ca09bd8f1f5ae0546d44c1970f517163284c305f6730e5e3fa2": {
+      "non_cloud_purpose": "Locate the local BrainLayer module to bind suite receipts to the checkout that pytest imports.",
+      "site": {
+        "call_sha256": "866a97c0a29d398dc2bf8a74409548dccd9bb5221f4bf0f58ad1a37ef83e5260",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "scripts/ci/full_suite_receipt.py",
+        "target": "import importlib.util"
+      }
+    },
     "61e2cb81cdab2bbd22805c2f39cb6c86c4c11472f7635e2e5fc9029f2c3cb4f5": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: scripts/sprint_gate.py <module>.working_tree_provenance",
       "site": {
@@ -2700,6 +2750,16 @@
         "owner": "<module>._git_head_sha",
         "path": "src/brainlayer/maintenance.py",
         "target": "subprocess.run"
+      }
+    },
+    "6233ed921ba288ad9ef51957c6c544f1e6f56d93009e344c1d3a8bfce4be9480": {
+      "non_cloud_purpose": "Transfer the receipt lease to the local Bash pre-push runner with the selected Python interpreter.",
+      "site": {
+        "call_sha256": "694c1156fbbb9bd9dd02c903ca7a3da5574689d8ea275f0bf6a6fc9c5589b8b7",
+        "kind": "child_process",
+        "owner": "<module>.enter_gate",
+        "path": "scripts/ci/full_suite_receipt.py",
+        "target": "os.execv"
       }
     },
     "62fbaece3793c13e51d03b18e1cc23af7a77d3a71193fe5234582a828ffcad51": {
@@ -2770,6 +2830,16 @@
         "owner": "<module>.backup_upload_thread_policy",
         "path": "src/brainlayer/supervisor_child.py",
         "target": "ctypes.c_int"
+      }
+    },
+    "658946d291112fb1ab370a73913c0dea60b0bb3c5eeb164f0a7a0a57add9eeb1": {
+      "non_cloud_purpose": "Handle a local subprocess failure while checking or recording suite receipt provenance.",
+      "site": {
+        "call_sha256": "cc683a58fabd9cf77fdd68bfe74e2a582706ccd4edb71e3d47fa4b6254b91911",
+        "kind": "callable_reference",
+        "owner": "<module>.enter_gate",
+        "path": "scripts/ci/full_suite_receipt.py",
+        "target": "subprocess.SubprocessError"
       }
     },
     "65b50f41df46124c85d1ba93a33e64e845927e9d62b571eaae05f5f8f937f2f4": {
@@ -6870,6 +6940,16 @@
         "target": "subprocess.check_output"
       }
     },
+    "f0340cc53fdd2ae5d9a45dfa75aee1eaed5adb7a9cc96440de0553933b7d05d6": {
+      "non_cloud_purpose": "Execute the requested local unit suite and propagate its return code before recording a passing receipt.",
+      "site": {
+        "call_sha256": "35fa87017f5aaac9abde8b62c26420969677349d58d7713e921d99817b100d43",
+        "kind": "child_process",
+        "owner": "<module>.run",
+        "path": "scripts/ci/full_suite_receipt.py",
+        "target": "subprocess.run"
+      }
+    },
     "f057e3cc75673bfb05d58c9b1b381c16787856c989d5b99a22ab3c3b082167bb": {
       "non_cloud_purpose": "Read-only evaluation observations, not a model generation API",
       "site": {
@@ -6960,6 +7040,16 @@
         "target": "from urllib.parse import quote"
       }
     },
+    "f1bb5d6e260b6c981688b44602f6c20ecec379ce5ac1fce17651a13f3c5ef79e": {
+      "non_cloud_purpose": "Run the local Git provenance queries and pytest command and handle process failures during receipt coordination.",
+      "site": {
+        "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "scripts/ci/full_suite_receipt.py",
+        "target": "import subprocess"
+      }
+    },
     "f1ceb6932bf2c6da98ab76b44cc84f053aefa186260c217811a345306f03a495": {
       "non_cloud_purpose": "Read-only evaluation observations, not a model generation API",
       "site": {
@@ -7027,6 +7117,16 @@
         "kind": "callable_reference",
         "owner": "<module>.run",
         "path": "scripts/brainbar_no_enrichment_ratchet.py",
+        "target": "subprocess.SubprocessError"
+      }
+    },
+    "f372b67923f13b6bedaa514949e9befef49218e9fc6899ec335c66415c59c7bd": {
+      "non_cloud_purpose": "Handle a local subprocess failure while checking or recording suite receipt provenance.",
+      "site": {
+        "call_sha256": "cc683a58fabd9cf77fdd68bfe74e2a582706ccd4edb71e3d47fa4b6254b91911",
+        "kind": "callable_reference",
+        "owner": "<module>.finalize",
+        "path": "scripts/ci/full_suite_receipt.py",
         "target": "subprocess.SubprocessError"
       }
     },
@@ -7296,6 +7396,16 @@
         "body_sha256": "1894168298f47563bb47c74859867da43642f11bae3b5944d92c15ed6a85ffe7",
         "kind": "non_python_source",
         "path": "brain-bar/Sources/BrainBar/BrainBusClient.swift"
+      }
+    },
+    "fea4f57ca8829a0dc72db6754d2c59b85a91a40b66349b757981516b5f59a713": {
+      "non_cloud_purpose": "Enumerate installed package names and versions to fingerprint the local Python environment.",
+      "site": {
+        "call_sha256": "a8480b12de3c0e1afb51f2cf63d32e3a80dccdf55bd55e3c6852d669222ef5d6",
+        "kind": "transport_call",
+        "owner": "<module>.context",
+        "path": "scripts/ci/full_suite_receipt.py",
+        "target": "importlib.metadata.distributions"
       }
     },
     "fef7ec01932cf5184a47e49d3d8430e0848fa37550a1b1149b5b1e922d5a9f8e": {
