@@ -126,6 +126,28 @@ def test_declared_optional_dependency_does_not_require_loading_its_model(tmp_pat
     assert "tests/test_cut.py" in gate.sweep_dependencies(tmp_path)
 
 
+@pytest.mark.parametrize("declared", [True, False])
+def test_drive_client_import_requires_its_declared_distribution(tmp_path, monkeypatch, declared):
+    gate = load_gate()
+    monkeypatch.setattr(gate, "external_module", lambda name: name == "pytest")
+    (tmp_path / "tests").mkdir()
+    sweep = "tests/test_cut.py"
+    (tmp_path / sweep).write_text("""\
+import pytest
+from googleapiclient.discovery import build
+@pytest.mark.crash_sweep
+def test_cut(): pass
+""")
+    dependencies = '["google-api-python-client>=2.0"]' if declared else "[]"
+    (tmp_path / "pyproject.toml").write_text(f"[project]\ndependencies = {dependencies}\n")
+
+    if declared:
+        assert gate.required("pull_request", [sweep], [], root=tmp_path)
+    else:
+        with pytest.raises(RuntimeError, match=r"Unresolved import 'googleapiclient\.discovery'"):
+            gate.sweep_dependencies(tmp_path)
+
+
 def test_external_resolution_does_not_execute_package_initializers(tmp_path, monkeypatch):
     gate = load_gate()
     package = tmp_path / "external_fixture_package"

@@ -19,7 +19,7 @@ from functools import partial
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
-from . import maintenance_control
+from . import maintenance_control, supervisor_jobs
 from .backup_daily import (
     BACKUP_CALENDAR_DEADLINE_ENV,
     BACKUP_INVOCATION_ENV,
@@ -47,7 +47,7 @@ from .supervisor_guard import (
 from .supervisor_jobs import TRANSCRIPT_RECOVERY_EXIT_TIMEOUT, TRANSCRIPT_RECOVERY_RUN_TIMEOUT
 
 LOG = logging.getLogger(__name__)
-CALENDAR_SHUTDOWN_TIMEOUT = 15
+CALENDAR_SHUTDOWN_TIMEOUT = supervisor_jobs.CALENDAR_SHUTDOWN_TIMEOUT
 
 NAMES = tuple(
     "index,backup-daily,maintenance-nightly,jsonl-backup,p0-counter,wal-checkpoint,maintenance-weekly,decay,repair-fts,backup-snapshot".split(
@@ -1567,7 +1567,7 @@ def _progress_record(directory, **event):
 
 # How long after the calendar's configured start retries stay paused: 03:15 + 2h45m was the old fixed 06:00 (#1928).
 # Kept at EOF so no line anchored in formal/backup-verdict/coverage.json moves.
-CALENDAR_RESERVATION = dt.timedelta(hours=2, minutes=45)
+CALENDAR_RESERVATION = supervisor_jobs.CALENDAR_RESERVATION
 
 
 def _snapshot_upload_dependency(step, steps, results):
