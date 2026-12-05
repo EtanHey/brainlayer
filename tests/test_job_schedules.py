@@ -726,14 +726,9 @@ def test_recovered_upload_tracks_original_occurrence_after_database_time_edit(in
 
     monkeypatch.setattr(calendar, "_execute_step", execute)
     plan = calendar.calendar_steps(sys.executable, "fixture", home, now.date())
-    assert (
-        asyncio.run(
-            calendar.run_calendar(
-                plan, directory, home / "logs", per_job=True, upload_recovery=True, now_fn=lambda: now
-            )
-        )
-        == (0 if same_artifact else 1)
-    )
+    assert asyncio.run(
+        calendar.run_calendar(plan, directory, home / "logs", per_job=True, upload_recovery=True, now_fn=lambda: now)
+    ) == (0 if same_artifact else 1)
     assert attempts == [snapshot.name]
     event = job_schedules.ledger(directory)["backup-daily"]
     assert event["due_at"] == due.isoformat()

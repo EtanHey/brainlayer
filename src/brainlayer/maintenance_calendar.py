@@ -1526,7 +1526,9 @@ async def run_calendar(
                                         ended = now_fn()
                                         if step.name == "index":
                                             if code == 75:
-                                                reason = await _blocking(_index_deferral_reason, index_log, index_offset)
+                                                reason = await _blocking(
+                                                    _index_deferral_reason, index_log, index_offset
+                                                )
                                             # Only attribute the miss to indexing when its measured interval
                                             # crossed this day's window end. Backup delays get a generic reason.
                                             window_end = started.replace(hour=6, minute=0, second=0, microsecond=0)
