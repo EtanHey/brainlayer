@@ -57,7 +57,7 @@ enum NDPipelineLayout {
         if faulted { return faultRingOuter }
         let icon = NDProvider.icon(family), half = iconSize / 2
         let box = CGRect(x: -half, y: -half, width: iconSize, height: iconSize)
-        let ink = NDSVGPath.path(icon.path, viewBox: icon.viewBox, in: box).boundingRect
+        let ink = icon.shape(in: box).boundingRect
         return ink.isEmpty ? half : -ink.minX
     }
 
@@ -315,7 +315,7 @@ enum NDPipelineLayout {
         var outer: CGRect
         /// R2 item 2: the body scrolls only when the screen made it shorter than its content.
         var scrolls = false
-        enum ClearanceException: Equatable { case topRowBelowBothSidesBlocked }
+        enum ClearanceException: Equatable { case topRowBelowBothSidesBlocked, agentsGridOverQueueWords }
         var clearanceException: ClearanceException?
     }
 
@@ -550,6 +550,18 @@ enum NDPipelineLayout {
                               heightAtWidth: (CGFloat) -> CGFloat) -> Panel {
         let normal = panelSide(s, hasAction: false).width
         let height = heightAtWidth(normal)
+        if s == .agents, state.agentsSource == .t3, state.macs.contains(where: { $0.running != nil }) {
+            // Keep both provider columns inside the window. The linked-Mac panel may cover
+            // Save queue's words while open. The station's circle still counts as an obstacle.
+            let width: CGFloat = 240
+            var gridWords = displayedWords
+            gridWords[.queue] = []
+            if var below = panelCandidate(s, edge: .bottom, state: state, actions: [], height: heightAtWidth(width),
+                                           width: width, displayedWords: gridWords) {
+                below.clearanceException = .agentsGridOverQueueWords
+                return below
+            }
+        }
         if s == .memory {
             let leftWords = [.jobs, .queue].flatMap { panelWords($0, state: state, displayedWords: displayedWords) }.map(\.maxX)
             let rightWords = panelWords(.weekly, state: state, displayedWords: displayedWords).map(\.minX)

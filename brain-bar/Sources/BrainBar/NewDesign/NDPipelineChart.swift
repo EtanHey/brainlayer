@@ -458,7 +458,7 @@ struct NDPipelineChart: View {
             let color = agentIconColor(family, state: state)
             let icon = NDProvider.icon(family)
             let rect = CGRect(x: c.x - L.iconSize / 2, y: c.y - L.iconSize / 2, width: L.iconSize, height: L.iconSize)
-            let shape = NDSVGPath.path(icon.path, viewBox: icon.viewBox, in: rect)
+            let shape = icon.shape(in: rect)
             if family == .gemini, agentTone(family, state: state) == .harness {
                 drawAntigravityColours(ctx, shape: shape, in: rect)
             } else {
@@ -586,7 +586,7 @@ struct NDPipelineChart: View {
         put(ctx, text(L.name(station), size: 13, color: m.nameRed ? ND.redText : ND.t1, weight: m.nameRed ? .semibold : .regular),
             x: p.x, baseline: p.y + 29, size: 13, anchor: .middle)
         if let status = state.status[station] {
-            // A status can carry its own severity on a calm station: Read's "Cursor not read" (R1.4 change 3).
+            // A status can carry its own severity on a calm station: Read's "Grok Build not read" (R1.4 change 3).
             let tone = statusTone(status, state: state, marks: m)
             put(ctx, text(status.text, size: 11, color: statusColor(tone, state: state), weight: tone == .fine ? .regular : .semibold, mono: true),
                 x: p.x, baseline: L.statusTop(station) + 10, size: 11, anchor: .middle)
@@ -1005,13 +1005,14 @@ struct NDStationPopover: View {
     let station: NDStation
 
     struct Line: Identifiable, Equatable {
-        var id: String { label }
+        var id: String { provider?.rawValue ?? label }
         var label: String
         var value: String
         var tone: NDModel.Tone = .fine
         /// #1899 R1 (N1): a value that reports nothing going on ("none running", "not known") reads as body text, so the
         /// running harnesses carry the weight.
         var quiet = false
+        var provider: AgentFamily? = nil
     }
 
     /// What a panel says (R1.5 change 2): its mark, title, lines (the first in `t1` under a fault), rows and action.
@@ -1031,7 +1032,8 @@ struct NDStationPopover: View {
     /// counts, or nil when T3 could not reach it ("not reachable", one quiet line).
     struct Mac: Identifiable, Equatable {
         struct Count: Identifiable, Equatable {
-            var id: String { label }
+            var id: AgentFamily { provider }
+            let provider: AgentFamily
             var label: String
             var running: Int
         }
@@ -1049,7 +1051,9 @@ struct NDStationPopover: View {
             let fallback = mac.isThisMac ? Say.thisMacName : Say.otherMacName
             let name = mac.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? fallback : mac.name
             let counts = mac.running.map { running in
-                NDPipelineLayout.agentRows.map { family, _ in Mac.Count(label: NDProvider.name(family), running: max(0, running[family] ?? 0)) }
+                NDPipelineLayout.agentRows.map { family, _ in
+                    Mac.Count(provider: family, label: NDProvider.name(family), running: max(0, running[family] ?? 0))
+                }
             }
             return Mac(id: mac.id, name: name, isThisMac: mac.isThisMac, counts: counts,
                        spoken: Say.agentsRunning(mac: name, isThisMac: mac.isThisMac, mac.running))
@@ -1172,7 +1176,7 @@ struct NDStationPopover: View {
             // w307: each harness and how many of its agents run now ("none running" at 0), in the column's order.
             return NDPipelineLayout.agentRows.map { family, _ in
                 let running = i.agents.agents.first { $0.family == family }?.running
-                return Line(label: NDProvider.name(family), value: Say.runningCount(running), quiet: (running ?? 0) == 0)
+                return Line(label: NDProvider.name(family), value: Say.runningCount(running), quiet: (running ?? 0) == 0, provider: family)
             }
         case .queue:
             return i.savesWaiting == 0 ? [Line(label: Say.waitingRow, value: Say.noneWord)] : []

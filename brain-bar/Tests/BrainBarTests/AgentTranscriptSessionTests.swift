@@ -1,7 +1,7 @@
 import XCTest
 @testable import BrainBar
 
-/// Etan, 2026-11-08: Details read "8 sessions · 8 Claude · 0 Codex · 0 Gemini · 0 Cursor" while
+/// Etan, 2026-11-08: Details read "8 sessions · 8 Claude · 0 Codex · 0 Gemini · 0 Grok Build" while
 /// 11 Codex threads were writing. The row counted `ps` sessions only, and every T3 Code / Codex
 /// app thread runs inside one shared `codex app-server`, which is rightly not a session. A
 /// session's transcript is its per-session trace, so the row now also counts sessions with a
@@ -76,7 +76,7 @@ final class AgentTranscriptSessionTests: XCTestCase {
 
         let activity = monitor.sample()
 
-        XCTAssertEqual(activity.runtimeRowText, "6 sessions · 1 Claude · 2 Codex · 1 Gemini · 2 Cursor")
+        XCTAssertEqual(activity.runtimeRowText, "6 sessions · 1 Claude · 2 Codex · 1 Gemini · 2 Grok Build")
     }
 
     /// Codex review round 1: transcript FILES were counted, not sessions. A Claude session
@@ -138,7 +138,7 @@ final class AgentTranscriptSessionTests: XCTestCase {
 
         let merged = processes.merging(transcriptSessions: [.claude: 6, .codex: 11])
 
-        XCTAssertEqual(merged.runtimeRowText, "20 sessions · 8 Claude · 11 Codex · 0 Gemini · 1 Cursor")
+        XCTAssertEqual(merged.runtimeRowText, "20 sessions · 8 Claude · 11 Codex · 0 Gemini · 1 Grok Build")
     }
 
     func test_cache_rescans_only_after_its_ttl() {

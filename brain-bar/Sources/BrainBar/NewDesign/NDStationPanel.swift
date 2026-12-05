@@ -88,7 +88,7 @@ struct NDStationPanelBody: View {
         VStack(spacing: 0) {
             ForEach(model.rows) { line in
                 HStack {
-                    Text(line.label).font(NDType.panelBody).foregroundStyle(ND.t2).fixedSize(horizontal: false, vertical: true)
+                    readoutLabel(line.label, provider: line.provider)
                     Spacer(minLength: line.value.isEmpty ? 0 : 12)
                     if !line.value.isEmpty {
                         Text(line.value).font(line.quiet ? NDType.panelBody : NDType.panelValue)
@@ -101,8 +101,26 @@ struct NDStationPanelBody: View {
         }
     }
 
+    @ViewBuilder private func readoutLabel(_ label: String, provider: AgentFamily?) -> some View {
+        let text = Text(label).font(NDType.panelBody).foregroundStyle(ND.t2).fixedSize(horizontal: false, vertical: true)
+        if let provider {
+            let icon = NDProvider.icon(provider)
+            HStack(spacing: 4) {
+                Canvas { context, size in
+                    let shape = icon.shape(in: CGRect(origin: .zero, size: size))
+                    context.fill(shape, with: .color(ND.t2), style: FillStyle(eoFill: icon.evenOdd))
+                }
+                .frame(width: 12, height: 12)
+                .accessibilityHidden(true)
+                text
+            }
+        } else {
+            text
+        }
+    }
+
     /// w356: each Mac T3 knows, this Mac first: its name (with "this Mac" after it, quiet), then the four harnesses two to a
-    /// row, each with its running count beside it ("Claude 2", "Cursor 0"); one quiet "not reachable" line when T3 could not
+    /// row, each with its running count beside it ("Claude 2", "Grok Build 0"); one quiet "not reachable" line when T3 could not
     /// reach it. The two-by-two grid is what makes two busy Macs fit the room under Save queue (about 200 by 180 pt) with no
     /// scroll; a stack of four rows per Mac was 50 pt too tall. VoiceOver reads one sentence per Mac.
     private var macBlocks: some View {
@@ -119,7 +137,7 @@ struct NDStationPanelBody: View {
                             HStack(spacing: Self.macColumnGap) {
                                 ForEach(counts[start..<min(start + 2, counts.count)]) { count in
                                     HStack(spacing: 0) {
-                                        Text(count.label).font(NDType.panelBody).foregroundStyle(ND.t2).lineLimit(1)
+                                        readoutLabel(count.label, provider: count.provider).lineLimit(1)
                                         Spacer(minLength: 6)
                                         Text("\(count.running)").font(count.running > 0 ? NDType.panelValue : NDType.panelBody.monospacedDigit())
                                             .foregroundStyle(count.running > 0 ? ND.t1 : ND.t2)
