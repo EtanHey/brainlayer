@@ -40,6 +40,18 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.24] - 2026-12-05
+
+### BrainBar's tabs, Activity chart and agents read cleanly, and scheduled M4 backups run first
+
+- The Activity chart draws saves, session lines and reads on one scale with one labelled axis, so a taller mark always means a bigger number (#1968).
+- The tab strip's empty padding at both ends is trimmed to match the gap between tabs on macOS 26 and later (#1969).
+- Pressing on the tab strip, dragging and letting go lands on the tab under the pointer in one motion, including past the end of the strip. Only one highlight shows at a time, and hovering another tab no longer shows a second pill (#1971).
+- The "Your agents" popover shows each provider's logo, as the pipeline strip does, and names the Cursor provider "Grok Build" (#1970).
+- The scheduled M4 database snapshot runs before indexing, and a deferred snapshot is retried the same day (#1965).
+- A Homebrew update that breaks Node no longer stops BrainBar; the update receipt reports the failure while the verified BrainBar keeps running (#1960).
+- Equivalent local pre-push runs share one passing full-suite result, and two timing checks tolerate slow runners (#1964, #1963).
+
 ## [1.6.23] - 2026-12-04
 
 ### BrainBar tracks swipe progress and BrainLayer makes backup schedules editable
