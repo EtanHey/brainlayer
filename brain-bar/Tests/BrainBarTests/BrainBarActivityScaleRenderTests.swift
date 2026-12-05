@@ -2,11 +2,9 @@ import XCTest
 import SwiftUI
 @testable import BrainBar
 
-/// w315: the Activity chart's heights read honestly. The before renders committed under
-/// `brain-bar/docs/ui-renders/2026-11-28-activity-scale/` came from round 0 of this file, which used only API on main.
-/// Since round 2 the per-case verification block (from the `R2 (Cursor C3)` comment down to the end of its
-/// `if let calls` check, including `let wave` and `let expected`) calls branch-only API (`scaleTicks`, `minVisible`,
-/// `upPeak`, `agentReadY`; w435 renamed them `extents`, `savesScale` and `charts`), so this file no longer compiles on main; re-rendering a "before" needs that whole block removed.
+/// w315: the Activity chart's heights read honestly. w487: one chart, one scale for all three series; the
+/// `owner-34-344-*` cases are Etan's 1.6.23 shape (34 saves beside 344 session lines in one bucket). Renders go to
+/// `BRAINBAR_ACTIVITY_SCALE_PROOF_DIR`; the w487 before/after set is committed under `docs/evidence/w487/`.
 final class BrainBarActivityScaleRenderTests: XCTestCase {
     enum Case: String, CaseIterable {
         /// The owner's moment: one save, one read by an agent and three session lines in one bucket (index 40), with
@@ -16,25 +14,42 @@ final class BrainBarActivityScaleRenderTests: XCTestCase {
         case sharedUp = "shared-up"
         /// The busy 24 h fixture (calm, its 24 h wave).
         case busyDay = "busy-24h"
+        /// w487, Etan's 1.6.23 shape: 34 saves beside 344 session lines in one bucket, at 1 h and at 24 h.
+        case owner344Hour = "owner-34-344-1h"
+        case owner344Day = "owner-34-344-24h"
 
-        var range: NDRange { self == .busyDay ? .day : .hour }
+        var range: NDRange { self == .busyDay || self == .owner344Day ? .day : .hour }
         var hover: Int { self == .busyDay ? 48 : 40 }
 
-        /// R2 (Cursor C3): each half's expected cue: (count, set by reads by agents) above, count below.
-        var expectedUp: (count: Int, byReads: Bool) {
+        /// w487: the one axis's full-height count: the largest bucket of any series.
+        var expectedScale: Int {
             switch self {
-            case .ownerCase: (1, false)  // a 1-1 tie between saves and reads is the saves'
-            case .sharedUp: (8, true)
-            case .busyDay: (288, true)
+            case .ownerCase, .sharedUp: 30
+            case .busyDay: 1_511
+            case .owner344Hour, .owner344Day: 344
             }
         }
-        var expectedDown: Int { self == .busyDay ? 1_511 : 30 }
     }
 
     @MainActor
     static func inputs(_ c: Case) -> NDInputs {
         var inputs = BrainBarDesignFixture.inputs(.calm)
         guard c != .busyDay else { return inputs }
+        if c == .owner344Hour || c == .owner344Day {
+            // A quiet range with one busy bucket: 34 saves and 344 session lines at the hovered column, smaller traffic
+            // elsewhere, reads by agents at most 12.
+            var saves = Array(repeating: 0, count: 60), lines = saves, calls = saves
+            for index in 0..<60 {
+                lines[index] = 20 + (index * 37) % 140
+                if index.isMultiple(of: 4) { saves[index] = 2 + index % 9 }
+                if index % 6 == 1 { calls[index] = 3 + index % 10 }
+            }
+            saves[40] = 34; lines[40] = 344
+            let end = inputs.heroWaves[c.range]?.endsAt
+            inputs.heroWaves[c.range] = NDWave(saves: saves, reads: lines, agentReads: calls, agentReadsPeakPerMinute: calls.max(),
+                                               readable: true, endsAt: end)
+            return inputs
+        }
         let end = inputs.heroWaves[.hour]?.endsAt
         var saves = Array(repeating: 0, count: 60), lines = saves, calls = saves
         for index in 0..<60 {
@@ -49,13 +64,14 @@ final class BrainBarActivityScaleRenderTests: XCTestCase {
         return inputs
     }
 
-    /// Fails on main: one save drew as tall as eight reads by agents (each series to its own maximum).
+    /// One save draws one thirtieth of the chart when session lines reach 30, and eight reads by agents stand as high as
+    /// eight session lines: every series on the one scale.
     @MainActor
-    func testOneSaveDrawsOneEighthOfTheUpHalfWhenReadsByAgentsReachEight() throws {
+    func testOneSaveDrawsOneThirtiethWhenSessionLinesReachThirty() throws {
         let wave = try XCTUnwrap(Self.inputs(.sharedUp).heroWaves[.hour])
         XCTAssertEqual(wave.savesPeak, 1)
         XCTAssertEqual(wave.agentReads?.max(), 8)
-        XCTAssertEqual(NDWaveform.savedHeight(wave, saves: 1, size: .hero), NDWaveform.extents(.hero).saves / 8, accuracy: 0.001)
+        XCTAssertEqual(NDWaveform.savedHeight(wave, saves: 1, size: .hero), NDWaveform.extents(.hero).saves / 30, accuracy: 0.001)
     }
 
     /// Before and after renders, dark and light, at rest and with the case's column hovered.
@@ -65,26 +81,28 @@ final class BrainBarActivityScaleRenderTests: XCTestCase {
         NSApplication.shared.setActivationPolicy(.prohibited)
         let output = ProcessInfo.processInfo.environment["BRAINBAR_ACTIVITY_SCALE_PROOF_DIR"]
         let canvas = NDActivitySection.canvas
-        // w435: each chart on its own baseline (upper foot 56, lower foot 111), no longer one mirrored line at 63.
+        // w487: one chart on one baseline (foot 111).
         let charts = NDWaveform.charts(canvas, nowTick: true, size: .hero)
         let axis = charts.baselines[0].midY
-        let (up, down) = NDWaveform.extents(.hero)
+        let up = NDWaveform.extents(.hero).saves
         for c in Case.allCases {
             let store = NDStore(fixture: Self.inputs(c), page: .overview)
             store.range = c.range
             // R2 (Cursor C3): the wave actually hosted below carries the expected cues and heights.
             let wave = try XCTUnwrap(store.inputs.heroWaves[c.range], c.rawValue)
             XCTAssertEqual(NDActivitySection.scaleTicks(wave),
-                           [.init(chart: .top, count: c.expectedUp.count, y: charts.savesFoot - up, setByAgentReads: c.expectedUp.byReads),
-                            .init(chart: .bottom, count: c.expectedDown, y: charts.linesFoot - down)], c.rawValue)
-            let saves = wave.saves[c.hover]
-            let expected = saves == 0 ? 0 : max(NDWaveform.minVisible(.hero), CGFloat(saves) / CGFloat(c.expectedUp.count) * up)
-            XCTAssertEqual(NDWaveform.savedHeight(wave, saves: saves, size: .hero), expected, accuracy: 0.001, c.rawValue)
+                           [.init(count: c.expectedScale, y: charts.savesFoot - up), .init(count: 0, y: axis)], c.rawValue)
+            func height(_ n: Int) -> CGFloat { n == 0 ? 0 : max(NDWaveform.minVisible(.hero), CGFloat(n) / CGFloat(c.expectedScale) * up) }
+            let saves = wave.saves[c.hover], lines = wave.reads[c.hover], calls = wave.agentReads?[c.hover] ?? 0
+            XCTAssertEqual(NDWaveform.savedHeight(wave, saves: saves, size: .hero), height(saves), accuracy: 0.001, c.rawValue)
+            XCTAssertEqual(NDWaveform.readHeight(wave, reads: lines, size: .hero), height(lines), accuracy: 0.001, c.rawValue)
             XCTAssertEqual(NDWaveform.columnTop(wave, index: c.hover, canvas: canvas, nowTick: true, size: .hero),
-                           charts.savesFoot - expected, accuracy: 0.001, "\(c.rawValue): the readout sits on the drawn bar")
-            if let calls = wave.agentReads, calls[c.hover] == saves {
-                XCTAssertEqual(axis - NDActivitySection.agentReadY(count: calls[c.hover], peak: NDWaveform.savesScale(wave), canvas: canvas),
-                               expected, accuracy: 0.001, "\(c.rawValue): equal save and agent-read counts have equal heights in the upper chart")
+                           charts.savesFoot - max(height(saves), height(lines), height(calls)), accuracy: 0.001,
+                           "\(c.rawValue): the readout sits on the column's tallest mark")
+            XCTAssertEqual(axis - NDActivitySection.agentReadY(count: calls, peak: NDWaveform.sharedScale(wave), canvas: canvas),
+                           height(calls), accuracy: 0.001, "\(c.rawValue): reads by agents on the same scale")
+            if c == .owner344Hour || c == .owner344Day {
+                XCTAssertGreaterThan(height(344), height(34), "\(c.rawValue): 344 stands taller than 34")
             }
             for (name, appearance) in NDRenderHarness.appearances {
                 for (mode, hover) in [("rest", nil), ("hover", c.hover)] as [(String, Int?)] {

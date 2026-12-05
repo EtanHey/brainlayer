@@ -1057,12 +1057,14 @@ final class BrainBarNewDesignBackupHistoryTests: XCTestCase {
         XCTAssertFalse(keepingUnits(report).contains(" "))
     }
 
-    /// R1 § 3.1: 6 pt bars with 2 pt corners in the window, 3 pt bars with 1 pt in the dropdown; never more than half a bar.
+    /// R1 § 3.1 / w487: a pair of 4 pt bars (9 pt with their 1 pt gap) with 2 pt corners in the window, 3 pt bars with
+    /// 1 pt in the dropdown; never more than half a bar.
     func testShortHeroBarsAreNotBeads() {
-        XCTAssertEqual(NDWaveform.barRadius(height: 40, width: 6, pill: false, corner: 2), 2)
-        XCTAssertEqual(NDWaveform.barRadius(height: 2, width: 6, pill: false, corner: 2), 1, "a 2 pt bar is not a bead")
+        XCTAssertEqual(NDWaveform.barRadius(height: 40, width: NDWaveform.heroBar, pill: false, corner: 2), 2)
+        XCTAssertEqual(NDWaveform.barRadius(height: 2, width: NDWaveform.heroBar, pill: false, corner: 2), 1, "a 2 pt bar is not a bead")
         XCTAssertEqual(NDWaveform.barRadius(height: 9, width: 3, pill: false, corner: 1), 1)
-        XCTAssertEqual(NDWaveform.layout(width: 800, count: 60, size: .hero).bar, 6)
+        XCTAssertEqual(NDWaveform.heroBar, 4)
+        XCTAssertEqual(NDWaveform.layout(width: 800, count: 60, size: .hero).bar, 9)
         XCTAssertEqual(NDWaveform.layout(width: 128, count: 24, size: .menu).bar, 3)
     }
 
