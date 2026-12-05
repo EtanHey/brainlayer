@@ -5,8 +5,8 @@
   "calendar_progress_sync_note": "2026-11-24: 01d9d998 adds an off-loop progress journal observation before child execution. It neither closes an attempt nor changes heartbeat, custody, abandonment, completion or terminal-summary transitions. Existing journal readers ignore this event. Model/projection actions are unchanged. 2026-11-24 lead fix round 28eefc5c: a failed progress write is logged and never fails the step (_progress_record, appended at EOF; no anchor moved; still no modeled transition).",
   "sources": {
     "src/brainlayer/maintenance_calendar.py": {
-      "sha": "00ca59b19c7919689209164e0fba700d3e13d06d",
-      "sha256": "80b856a640697f69abc1a9f71713cde56c23fff2675b56a2775c8cb0f08dbdc9"
+      "sha": "860fb04136c272ce8b8fc813ce5f5583d1f6d2bc",
+      "sha256": "bde38b0c2c1a49ea4d77c022d82002d8e14a2a80fbc161f98a7b84016e9b8f60"
     },
     "src/brainlayer/supervisor_guard.py": {
       "sha": "75604be8",
@@ -20,44 +20,44 @@
   "actions": {
     "CalendarGuard": {
       "Init": [
-        "src/brainlayer/maintenance_calendar.py:703-721",
+        "src/brainlayer/maintenance_calendar.py:704-722",
         "src/brainlayer/supervisor_guard.py:145-175"
       ],
       "BeginOperation": [
-        "src/brainlayer/maintenance_calendar.py:558-566"
+        "src/brainlayer/maintenance_calendar.py:559-567"
       ],
       "CompleteOperation": [
-        "src/brainlayer/maintenance_calendar.py:544-569",
-        "src/brainlayer/maintenance_calendar.py:721-728",
-        "src/brainlayer/maintenance_calendar.py:759-769",
-        "src/brainlayer/maintenance_calendar.py:448-454",
-        "src/brainlayer/maintenance_calendar.py:519",
-        "src/brainlayer/maintenance_calendar.py:920-946"
+        "src/brainlayer/maintenance_calendar.py:545-570",
+        "src/brainlayer/maintenance_calendar.py:722-729",
+        "src/brainlayer/maintenance_calendar.py:760-770",
+        "src/brainlayer/maintenance_calendar.py:449-455",
+        "src/brainlayer/maintenance_calendar.py:520",
+        "src/brainlayer/maintenance_calendar.py:921-947"
       ],
       "LaunchGuard": [
-        "src/brainlayer/maintenance_calendar.py:749-757",
+        "src/brainlayer/maintenance_calendar.py:750-758",
         "src/brainlayer/supervisor_guard.py:340-414"
       ],
       "Spawn": [
-        "src/brainlayer/maintenance_calendar.py:438-448",
+        "src/brainlayer/maintenance_calendar.py:439-449",
         "src/brainlayer/supervisor_guard.py:416-441"
       ],
       "WriteRegistration": [
-        "src/brainlayer/maintenance_calendar.py:456-457"
+        "src/brainlayer/maintenance_calendar.py:457-458"
       ],
       "ReadRegistration": [
         "src/brainlayer/supervisor_guard.py:296-314"
       ],
       "ReleaseGate": [
-        "src/brainlayer/maintenance_calendar.py:458",
+        "src/brainlayer/maintenance_calendar.py:459",
         "src/brainlayer/supervisor_child.py:31-38"
       ],
       "FinishChild": [
-        "src/brainlayer/maintenance_calendar.py:466-484",
+        "src/brainlayer/maintenance_calendar.py:467-485",
         "src/brainlayer/supervisor_guard.py:111-132"
       ],
       "Quiesce": [
-        "src/brainlayer/maintenance_calendar.py:895-907",
+        "src/brainlayer/maintenance_calendar.py:896-908",
         "src/brainlayer/supervisor_guard.py:305-309"
       ],
       "GuardEOF": [
@@ -69,17 +69,17 @@
         "src/brainlayer/supervisor_guard.py:87-108"
       ],
       "Close": [
-        "src/brainlayer/maintenance_calendar.py:940-948",
+        "src/brainlayer/maintenance_calendar.py:941-949",
         "src/brainlayer/supervisor_guard.py:172-175"
       ],
       "EnvironmentKill": [
-        "src/brainlayer/maintenance_calendar.py:467-469",
+        "src/brainlayer/maintenance_calendar.py:468-470",
         "src/brainlayer/supervisor_guard.py:136",
         "src/brainlayer/supervisor_guard.py:298"
       ],
       "Tick": [
-        "src/brainlayer/maintenance_calendar.py:377-406",
-        "src/brainlayer/maintenance_calendar.py:466-470",
+        "src/brainlayer/maintenance_calendar.py:378-407",
+        "src/brainlayer/maintenance_calendar.py:467-471",
         "src/brainlayer/supervisor_guard.py:251-276",
         "src/brainlayer/supervisor_guard.py:302-309"
       ],
@@ -90,52 +90,52 @@
     },
     "CalendarJournal": {
       "Init": [
-        "src/brainlayer/maintenance_calendar.py:115-124"
+        "src/brainlayer/maintenance_calendar.py:116-125"
       ],
       "Runner": [
-        "src/brainlayer/maintenance_calendar.py:758-769"
+        "src/brainlayer/maintenance_calendar.py:759-770"
       ],
       "Spawn": [
-        "src/brainlayer/maintenance_calendar.py:448-454"
+        "src/brainlayer/maintenance_calendar.py:449-455"
       ],
       "Finish": [
-        "src/brainlayer/maintenance_calendar.py:513-519"
+        "src/brainlayer/maintenance_calendar.py:514-520"
       ],
       "Summary": [
-        "src/brainlayer/maintenance_calendar.py:920-933"
+        "src/brainlayer/maintenance_calendar.py:921-934"
       ],
       "CrashRunner": [
-        "src/brainlayer/maintenance_calendar.py:115-124",
+        "src/brainlayer/maintenance_calendar.py:116-125",
         "src/brainlayer/supervisor_guard.py:136",
         "src/brainlayer/supervisor_guard.py:271-276"
       ],
       "SecondPending": [
-        "src/brainlayer/maintenance_calendar.py:184-190"
+        "src/brainlayer/maintenance_calendar.py:185-191"
       ],
       "AcquireNext": [
-        "src/brainlayer/maintenance_calendar.py:655-662"
+        "src/brainlayer/maintenance_calendar.py:656-663"
       ],
       "RecoverGroups": [
-        "src/brainlayer/maintenance_calendar.py:721",
+        "src/brainlayer/maintenance_calendar.py:722",
         "src/brainlayer/supervisor_guard.py:206-220"
       ],
       "ReadLine": [
-        "src/brainlayer/maintenance_calendar.py:177-210"
+        "src/brainlayer/maintenance_calendar.py:178-211"
       ],
       "PublishAbandoned": [
-        "src/brainlayer/maintenance_calendar.py:228-270"
+        "src/brainlayer/maintenance_calendar.py:229-271"
       ],
       "AbandonSummary": [
-        "src/brainlayer/maintenance_calendar.py:271-281"
+        "src/brainlayer/maintenance_calendar.py:272-282"
       ],
       "InterruptPublication": [
-        "src/brainlayer/maintenance_calendar.py:266-281"
+        "src/brainlayer/maintenance_calendar.py:267-282"
       ],
       "ScanDone": [
-        "src/brainlayer/maintenance_calendar.py:211-227"
+        "src/brainlayer/maintenance_calendar.py:212-228"
       ],
       "RunNext": [
-        "src/brainlayer/maintenance_calendar.py:728-754"
+        "src/brainlayer/maintenance_calendar.py:729-755"
       ]
     }
   },
@@ -168,11 +168,11 @@
   },
   "properties": {
     "TerminalRecordUnique": [
-      "src/brainlayer/maintenance_calendar.py:266",
-      "src/brainlayer/maintenance_calendar.py:271-281"
+      "src/brainlayer/maintenance_calendar.py:267",
+      "src/brainlayer/maintenance_calendar.py:272-282"
     ],
     "ParentDeathAfterReceipt": [
-      "src/brainlayer/maintenance_calendar.py:456-458",
+      "src/brainlayer/maintenance_calendar.py:457-459",
       "src/brainlayer/supervisor_guard.py:296-314"
     ]
   },
@@ -187,5 +187,6 @@
   "sync_note": "Re-pinned at main 5a24d4b9 (2026-11-05, lead): CalendarGuard now models the supervisor_guard stall-grace extensions (ab3e525e..07e98435; MaxExtensions 3, cap, heartbeat reset; NoPrematureTimeout/GraceWithinCap) in b8f47957. maintenance_calendar.py now skips the summary only when recovery failed before the runner started (runner_started_at None): outside CalendarJournal.Summary's started-run scope, not a violation. supervisor_child.py gained only Darwin thread-priority/QoS and I/O-policy measurement helpers (#1597 S3, #1612 S28): telemetry, no guard transition; its mapped range shifted and was not re-audited.",
   "procfs_exit_note": "2026-11-23: guard source re-pinned at f9af18c8 for start_time treating Linux procfs read ESRCH as absent, alongside ENOENT. Model unchanged: process disappearance is already an environment fault and reap abstracts ESRCH. Existing numeric guard pointers predate this pin; use named functions. Deterministic read-seam regression fails on base and passes on fix, preserving permission errors. Full checker cannot complete: --prepare-only already rejects maintenance_calendar.py checkout drift on base ce9086e9; this checker has no --require-sync option. Other source pins remain untouched; no TLC-pass claim.",
   "backup_lock_note": "2026-12-01: calendar snapshot/upload selection and a run-local successful-snapshot dependency change only which steps are attempted; custody, registration, heartbeat, child reap and journal/summary algorithms are unchanged. No existing calendar line was shifted by this change. The calendar source fingerprint was already stale on base 3a950d2c6, as documented by procfs_exit_note; historical model pins are preserved rather than claiming a full current-source resync. --prepare-only still refuses checkout drift; no TLC-pass claim.",
-  "backup_lock_r2_note": "2026-12-01 #1934 B1: re-read the mapped receipt/weekly and calendar guard/journal action bodies. Snapshot work now ends before the first configured calendar start plus CALENDAR_RESERVATION after now, including out-of-pause retries and midnight-spanning reservations. Missing start defers with a warning. This only changes wall-clock admission, below the models; successful receipt facts, upload dependency, weekly advancement, guard/custody and journal ordering are unchanged. No model/property change. Source code is pinned to 00ca59b19c7919689209164e0fba700d3e13d06d. Existing source line numbers did not move; helper appended at EOF. This supersedes the prior backup_lock_note decision to retain the stale calendar fingerprint. Numeric action pointers remain historical as already documented; current named bodies were re-read. The checker still derives its matrix and scratch mutation from historical sync_sha, not from this new source pin. Separate facts/journal probes execute the current pinned calendar source; no current-source composed refinement claim."
+  "backup_lock_r2_note": "2026-12-01 #1934 B1: re-read the mapped receipt/weekly and calendar guard/journal action bodies. Snapshot work now ends before the first configured calendar start plus CALENDAR_RESERVATION after now, including out-of-pause retries and midnight-spanning reservations. Missing start defers with a warning. This only changes wall-clock admission, below the models; successful receipt facts, upload dependency, weekly advancement, guard/custody and journal ordering are unchanged. No model/property change. Source code is pinned to 00ca59b19c7919689209164e0fba700d3e13d06d. Existing source line numbers did not move; helper appended at EOF. This supersedes the prior backup_lock_note decision to retain the stale calendar fingerprint. Numeric action pointers remain historical as already documented; current named bodies were re-read. The checker still derives its matrix and scratch mutation from historical sync_sha, not from this new source pin. Separate facts/journal probes execute the current pinned calendar source; no current-source composed refinement claim.",
+  "backup_priority_note": "2026-12-04: Dated snapshot retry shares the existing calendar and recovery admission locks. No-op recovery launches no guard or group. An admitted retry keeps runner, group cleanup, finish and summary ordering. Dated reconciliation and missed-day delivery are outside the historical TLC matrix and are verified by isolated runner fixtures."
 }

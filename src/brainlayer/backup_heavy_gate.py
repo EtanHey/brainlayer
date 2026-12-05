@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import fcntl
 import math
 import os
@@ -15,6 +16,8 @@ import time
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+
+from . import backup_priority as priority
 
 
 class BackupGateDeferred(RuntimeError):
@@ -71,6 +74,10 @@ def _pressure_reason(swap_limit: float, load_limit: float) -> str | None:
     return None
 
 
+def _uses_reclaimable_capacity() -> bool:
+    return sys.platform == "darwin"
+
+
 def _disk_reason(host: str, failed_proofs: set[tuple] | None = None, *, deadline: float | None = None) -> str | None:
     """Measure first; prove and reclaim dated raws only when that could admit, then measure again.
 
@@ -104,15 +111,16 @@ def _disk_reason(host: str, failed_proofs: set[tuple] | None = None, *, deadline
         volume_path = staging
         while not volume_path.exists():
             volume_path = volume_path.parent
+        use_reclaimable = _uses_reclaimable_capacity()
 
         def measure() -> tuple[list[tuple[Path, int]], int, int, int, int]:
             reserves = backup._clone_growth_reserves(staging, 0)
             allocation = peak + sum(size for _, size in reserves)
             required = allocation + math.ceil(floor_gib * 1024**3)
-            space = backup.disk_space.measure_disk_space(volume_path, include_available=sys.platform == "darwin")
+            space = backup.disk_space.measure_disk_space(volume_path, include_available=use_reclaimable)
             free = space.free_now_bytes
-            available = space.available_bytes if sys.platform == "darwin" else free
-            raw_required = allocation if sys.platform == "darwin" else 0
+            available = space.available_bytes if use_reclaimable else free
+            raw_required = allocation if use_reclaimable else 0
             return reserves, required, raw_required, free, available
 
         reserves, required, raw_required, free, available = measure()
@@ -335,12 +343,17 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
     pressure_window_end = started + window
     expires = deadline if deadline is not None else float("inf")
     last_reason = "pressure admission window elapsed"
-    owned = False
+    owned_fd = None
+    owner = None
     admitted = False
     waited = False
     previous = {}
     failed_proofs: set[tuple] = set()  # Raw/archive identities whose reclaim proof failed this gate run.
     reservation = _M1Reservation(lock, job_key) if host == "m1" and not upload else None
+    due = os.environ.get(priority.OCCURRENCE_ENV) if job_key == "backup-snapshot" and host == "m4" else None
+    lane_busy = f"{'upload' if upload else 'heavy'} lock held by another lane (never cleared by backup)"
+    if due:
+        retry = min(retry, 15)
 
     def stopped(signum, _frame):
         raise SystemExit(128 + signum)
@@ -349,6 +362,8 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
         for signum in (signal.SIGTERM, signal.SIGINT):
             previous[signum] = signal.signal(signum, stopped)
         while True:
+            if due:
+                _check_scheduled_due(due)
             if time.monotonic() >= expires:
                 hours = (time.monotonic() - started) / 3600
                 raise BackupGateDeferred(
@@ -357,7 +372,10 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                 )
             past_window = time.monotonic() >= pressure_window_end
             # Pressure first: the disk check may prove and reclaim raws, which is heavy I/O.
-            reason = reservation.check() if reservation is not None else None
+            if due and os.path.lexists(lock):
+                reason = lane_busy  # Avoid disk-reclaim work while the foreign holder is still running.
+            else:
+                reason = reservation.check() if reservation is not None else None
             reason = (
                 reason
                 or (None if upload or past_window else _pressure_reason(swap_limit, load_limit))
@@ -369,15 +387,17 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
             if reason is None and reservation is not None:
                 reason = reservation.check()  # A foreign slot may have appeared during a probe.
             if reason is None:
+                mask = signal.pthread_sigmask(signal.SIG_BLOCK, previous)
                 try:
-                    lock.mkdir()
-                except FileExistsError:
-                    reason = f"{'upload' if upload else 'heavy'} lock held by another lane (never cleared by backup)"
-                    if reservation is not None:
-                        reason = reservation.check(publish=True) or reason
-                else:
-                    owned = True
-                    _publish_backup_owner(lock, job_key)
+                    try:
+                        owned_fd, owner = _acquire_backup_lock(lock, job_key)
+                    except FileExistsError:
+                        reason = lane_busy
+                finally:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+                if reason is not None and reservation is not None:
+                    reason = reservation.check(publish=True) or reason
+                if owned_fd is not None:
                     reason = reservation.check() if reservation is not None else None
                     reason = (
                         reason
@@ -385,6 +405,8 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                         or _disk_reason(host, failed_proofs, deadline=deadline)
                         or (_upload_staging_reason() if upload else None)
                     )
+                    if due:
+                        _check_scheduled_due(due)
                     if reason is None and time.monotonic() < expires:
                         if reservation is not None:
                             reservation.release()
@@ -399,8 +421,12 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                         return
                     if reason is None:
                         reason = "calendar admission deadline elapsed during resource probe"
-                    _release_backup_lock(lock, reservation)
-                    owned = False
+                    try:
+                        _release_backup_lock(lock, owned_fd, owner)
+                    finally:
+                        owned_fd, owner = None, None
+                        if reservation is not None:
+                            reservation.release()
             report(
                 job_key,
                 f"backup waiting behind the heavy-work gate since {since}: {reason}",
@@ -414,12 +440,12 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
             time.sleep(min(retry, max(0, wake_at - time.monotonic())))
     finally:
         try:
-            if owned:
+            if owned_fd is not None:
                 try:
                     if admitted:
                         _log(log, "released")
                 finally:
-                    _release_backup_lock(lock, reservation)
+                    _release_backup_lock(lock, owned_fd, owner)
         finally:
             try:
                 if reservation is not None:
@@ -429,24 +455,80 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                     signal.signal(signum, handler)
 
 
-def _publish_backup_owner(lock: Path, job_key: str) -> None:
-    """Publish the fleet-readable owner only after mkdir grants us custody."""
+def _check_scheduled_due(due: str) -> None:
+    try:
+        expected = datetime.fromisoformat(due)
+        daily, _ = priority.schedule(Path.home())
+    except (OSError, ValueError, RuntimeError, AttributeError, TypeError, KeyError) as exc:
+        raise BackupGateDeferred("The scheduled snapshot could not revalidate its occurrence") from exc
+    now = datetime.now()
+    if expected.date() != now.date() or daily != expected.time() or now < expected:
+        raise BackupGateDeferred("The scheduled snapshot occurrence moved, was disabled, or expired")
+
+
+def _publish_backup_owner(directory: int, job_key: str) -> os.stat_result:
+    """Publish the fleet-readable owner in a directory already held by descriptor."""
     content = (
         f"lane=brainlayer-backup job={job_key} pid={os.getpid()} start={datetime.now().astimezone().isoformat()}\n"
     )
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=lock, prefix=".owner-", delete=False) as stream:
-        temporary = Path(stream.name)
+    fd = os.open(".owner", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
         try:
             stream.write(content)
             stream.flush()
-            os.replace(temporary, lock / "owner")
+            identity = os.fstat(fd)
+            os.link(".owner", "owner", src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
         finally:
-            temporary.unlink(missing_ok=True)
+            try:
+                os.unlink(".owner", dir_fd=directory)
+            except FileNotFoundError:
+                pass
+    return identity
 
 
-def _release_backup_lock(lock: Path, reservation: _M1Reservation | None) -> None:
-    # A resource bounce is no longer waiting on a foreign heavy lock.
-    if reservation is not None:
-        reservation.release()
-    (lock / "owner").unlink(missing_ok=True)
-    lock.rmdir()
+def _rename_lock_exclusive(source: Path, destination: Path) -> None:
+    """Atomically claim the name without replacing even an empty competing directory."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    old, new = os.fsencode(source), os.fsencode(destination)
+    # Host-policy probes can simulate another platform. Match the running kernel's ABI.
+    if os.uname().sysname == "Darwin":
+        rename_excl = 0x4
+        result = libc.renamex_np(old, new, rename_excl)
+    else:
+        at_fdcwd, rename_noreplace = -100, 1
+        result = libc.renameat2(at_fdcwd, old, at_fdcwd, new, rename_noreplace)
+    if result:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), destination)
+
+
+def _acquire_backup_lock(lock: Path, job_key: str) -> tuple[int, os.stat_result]:
+    # Acquire the descriptor and write the owner before exposing the fleet lock name.
+    # An open/owner failure leaves only a private temporary directory to clean up.
+    staged = Path(tempfile.mkdtemp(dir=lock.parent, prefix=f".{lock.name}-"))
+    try:
+        fd = os.open(staged, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except BaseException:
+        staged.rmdir()  # Do not require a spare descriptor to clean up an EMFILE failure.
+        raise
+    owner = None
+    try:
+        owner = _publish_backup_owner(fd, job_key)
+        _rename_lock_exclusive(staged, lock)
+    except BaseException:
+        _release_backup_lock(staged, fd, owner)
+        raise
+    return fd, owner
+
+
+def _release_backup_lock(lock: Path, directory: int, owner: os.stat_result | None) -> None:
+    try:
+        if not os.path.samestat(os.fstat(directory), lock.lstat()):
+            raise RuntimeError("Backup lock directory changed; refusing release")
+        if owner is not None:
+            if not os.path.samestat(owner, os.stat("owner", dir_fd=directory, follow_symlinks=False)):
+                raise RuntimeError("Backup lock owner changed; refusing release")
+            os.unlink("owner", dir_fd=directory)
+        lock.rmdir()
+    finally:
+        os.close(directory)

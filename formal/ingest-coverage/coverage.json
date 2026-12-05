@@ -11,7 +11,7 @@
   "sources": [
     {
       "path": "src/brainlayer/health_verdict.py",
-      "sha256": "e7c01b2edbe84876ac97941c7705138e24d5aa4d44951824b79776905c7cf089"
+      "sha256": "796b92981dc2f712f2be0b92396cbca5c71d2a8c1b15a80c541f574b91208b4a"
     },
     {
       "path": "src/brainlayer/health_facts.py",

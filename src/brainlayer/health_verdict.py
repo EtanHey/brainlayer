@@ -910,6 +910,7 @@ class BackupFacts:
     drive: tuple[datetime, str] | None  # (receipt time, drive_event) of the newest Drive outcome
     integrity: Any
     snapshot_local_removed: bool = False
+    local_archive: tuple[str, datetime] | None = None
 
     def facts_kwargs(self) -> dict[str, Any]:
         """Authoritative backup observations for the policy, after a successful receipt read."""
@@ -979,6 +980,7 @@ def backup_facts(receipts: Iterable[Mapping[str, Any]], *, as_of: datetime | Non
         offsite_verified_at=max(offsite.values(), default=None),
         drive=drive,
         integrity=integrity[1] if integrity else UNOBSERVED,
+        local_archive=max(local.items(), key=lambda item: item[1], default=None),
     )
 
 
