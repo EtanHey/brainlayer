@@ -2631,6 +2631,8 @@ def test_run_backup_appends_result_to_file_log(tmp_path, monkeypatch):
     assert logged["attempt_reclamation"] == "degraded"
     assert logged["writer_probe_error"] == "RuntimeError: missing writer timestamp"
     assert logged["attempted_at"].endswith("+00:00")
+    recorded_at = datetime.fromisoformat(logged.pop("recorded_at"))
+    assert recorded_at >= datetime.fromisoformat(logged["attempted_at"])
     assert logged == result
 
 
@@ -2745,6 +2747,8 @@ def test_run_backup_uses_env_log_path_without_explicit_log_path(tmp_path, monkey
     ]
     assert len(lines) == 2
     logged = json.loads(lines[-1])
+    recorded_at = datetime.fromisoformat(logged.pop("recorded_at"))
+    assert recorded_at >= datetime.fromisoformat(logged["attempted_at"])
     assert logged == result
     assert logged["backup_log_provenance"] == "pytest"
 

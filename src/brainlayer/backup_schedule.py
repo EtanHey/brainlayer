@@ -15,6 +15,8 @@ LABEL = "com.brainlayer.maintenance"
 PLIST = f"{LABEL}.plist"
 SETTING = "backup_schedule"
 PENDING = "backup_schedule_pending"
+SCHEDULE_CHANGED = "backup_schedule_changed_at"
+SCHEDULE_HISTORY = "backup_schedule_history"
 
 
 class ScheduleError(RuntimeError):
@@ -35,6 +37,33 @@ def read_setting(journal):
         raise ScheduleError("The saved maintenance schedule is invalid.")
     parse_time(setting["time"])
     return setting
+
+
+def read_schedule_history(journal) -> tuple[tuple[dt.date, dt.time | None], ...]:
+    rows = journal.get(SCHEDULE_HISTORY, [])
+    if not isinstance(rows, list):
+        raise ScheduleError("Invalid maintenance schedule history.")
+    revisions = []
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"date", "time"}:
+            raise ScheduleError("Invalid maintenance schedule revision.")
+        day = dt.date.fromisoformat(row["date"])
+        if revisions and day <= revisions[-1][0]:
+            raise ScheduleError("Maintenance schedule revisions are out of order.")
+        revisions.append((day, parse_time(row["time"]) if row["time"] is not None else None))
+    return tuple(revisions)
+
+
+def _record_schedule_revision(journal, before, after, now):
+    revisions = dict(read_schedule_history(journal))
+    if not revisions and SCHEDULE_CHANGED in journal:
+        previous = dt.datetime.fromisoformat(journal[SCHEDULE_CHANGED]).astimezone().date()
+        revisions[previous] = before
+    revisions[now.astimezone().date()] = after
+    return [
+        {"date": day.isoformat(), "time": daily.isoformat(timespec="minutes") if daily is not None else None}
+        for day, daily in sorted(revisions.items())
+    ]
 
 
 def apply_setting(raw, setting):
@@ -422,6 +451,11 @@ def _set_locked(home, runtime, receipt, expected, journal, time, off, on, defaul
                 archive_replace(path, old, new, archive, write_launch_agent)
                 runtime.bootstrap(path)
             job = _confirmed_job(home, runtime, committed, settings)
+            if target != daily:
+                changed = dt.datetime.now(dt.UTC)
+                committed[SCHEDULE_CHANGED] = changed.isoformat()
+                committed[SCHEDULE_HISTORY] = _record_schedule_revision(journal, daily, target, changed)
+                committed_bytes = json.dumps(committed).encode()
             archive_replace(receipt, pending_bytes, committed_bytes, archive, write_new_file)
             return job
         except BaseException as failure:

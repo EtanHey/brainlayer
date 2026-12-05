@@ -12,6 +12,13 @@ from brainlayer import backup_daily as backup
 REAL_LIST_DRIVE_BACKUP_FILES = backup._list_drive_backup_files
 
 
+def _assert_logged_result(path, result):
+    receipt = json.loads(path.read_text().splitlines()[-1])
+    recorded_at = dt.datetime.fromisoformat(receipt.pop("recorded_at"))
+    assert recorded_at >= dt.datetime.fromisoformat(result["attempted_at"])
+    assert receipt == result
+
+
 @pytest.mark.parametrize("platform,brand", [("linux", "Apple M4"), ("darwin", "Apple M3 Pro")])
 def test_unknown_host_keeps_everything_and_alerts(removal_lane, monkeypatch, platform, brand):
     from brainlayer import backup_heavy_gate, job_alerts
@@ -26,7 +33,7 @@ def test_unknown_host_keeps_everything_and_alerts(removal_lane, monkeypatch, pla
     assert len(list(removal_lane["staging_dir"].glob("*.db.zst"))) == 3
     assert "Unknown backup retention host" in result["retention_error"]
     assert "Unknown backup retention host" in job_alerts.active_alerts(alerts)["backup-retention"]
-    assert json.loads(removal_lane["log_path"].read_text().splitlines()[-1]) == result
+    _assert_logged_result(removal_lane["log_path"], result)
 
 
 def test_unreadable_pin_keeps_everything_and_alerts(removal_lane, monkeypatch):
@@ -40,7 +47,7 @@ def test_unreadable_pin_keeps_everything_and_alerts(removal_lane, monkeypatch):
     assert len(list(removal_lane["staging_dir"].glob("*.db.zst"))) == 3
     assert result["local_retention_inventory"] == "unmeasurable"
     assert "weekly pin" in job_alerts.active_alerts(alerts)["backup-retention"]
-    assert json.loads(removal_lane["log_path"].read_text().splitlines()[-1]) == result
+    _assert_logged_result(removal_lane["log_path"], result)
 
 
 def test_run_backup_retention_service_has_no_write_authority(removal_lane, monkeypatch):
@@ -232,7 +239,7 @@ def test_end_sweep_is_persisted_in_final_receipt(removal_lane, monkeypatch):
     result = backup.run_backup(**removal_lane)
     assert result["local_gzip_retention_deleted"] == ["2026-10-21.db.zst"]
     assert not (removal_lane["staging_dir"] / "2026-10-21.db.zst").exists()
-    assert json.loads(removal_lane["log_path"].read_text().splitlines()[-1]) == result
+    _assert_logged_result(removal_lane["log_path"], result)
 
 
 def test_post_upload_inventory_failure_is_persisted_without_masking_success(removal_lane, monkeypatch):
@@ -250,7 +257,7 @@ def test_post_upload_inventory_failure_is_persisted_without_masking_success(remo
     result = backup.run_backup(**removal_lane)
     assert result["uploaded"] and result["verified"] and "error" not in result
     assert result["retention_error_type"] == "OSError"
-    assert json.loads(removal_lane["log_path"].read_text().splitlines()[-1]) == result
+    _assert_logged_result(removal_lane["log_path"], result)
     assert "backup-retention" in job_alerts.active_alerts(alerts)
     listing.assert_called_once()
 

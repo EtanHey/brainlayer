@@ -11,7 +11,15 @@ import time
 import uuid
 from pathlib import Path
 
-from .backup_schedule import PENDING, SETTING, read_setting, recover_schedule, schedule_idle
+from .backup_schedule import (
+    PENDING,
+    SCHEDULE_CHANGED,
+    SCHEDULE_HISTORY,
+    SETTING,
+    read_setting,
+    recover_schedule,
+    schedule_idle,
+)
 from .component_jobs import _legacy_configured
 from .consolidation_plan import (
     NEW,
@@ -809,6 +817,9 @@ def _migrate(
     )
     if schedule is not None:
         journal[SETTING] = schedule
+    for key in (SCHEDULE_CHANGED, SCHEDULE_HISTORY):
+        if schedule_journal is not None and key in schedule_journal:
+            journal[key] = schedule_journal[key]
     initial_receipt = json.dumps(journal).encode()
     known_receipts.add(initial_receipt)
     if retry is None:

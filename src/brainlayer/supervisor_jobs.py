@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import datetime as dt
 import json
 import math
 import os
@@ -23,6 +24,8 @@ from .supervisor_adapters import ALIASES
 TRANSCRIPT_RECOVERY_RUN_TIMEOUT = 7500
 TRANSCRIPT_RECOVERY_EXIT_TIMEOUT = 60
 UPLOAD_RECOVERY_TIMEOUT = 3690
+CALENDAR_RESERVATION = dt.timedelta(hours=2, minutes=45)
+CALENDAR_SHUTDOWN_TIMEOUT = 15
 _BACKGROUND_JOB_POLICY = dict(Nice=10, ProcessType="Background", LowPriorityIO=True)
 RESOURCE_POLICY_KEYS = ("SoftResourceLimits", "Nice", "LowPriorityIO", "ProcessType")
 
@@ -281,6 +284,17 @@ def _add_backup_recovery(components, path):
         run_timeout=UPLOAD_RECOVERY_TIMEOUT + 120,
         stdout=logs / "database-upload-recovery.out.log",
         stderr=logs / "database-upload-recovery.err.log",
+    )
+    upload = components["database-upload-recovery"]
+    components["database-snapshot-recovery"] = replace(
+        upload,
+        argv=tuple("--recover-snapshot" if arg == "--recover-upload" else arg for arg in upload.argv),
+        interval=300,
+        # The snapshot itself uses the calendar's bounded work deadline. Keep the
+        # supervisor backstop long enough to reap the group after an in-flight attempt.
+        run_timeout=CALENDAR_RESERVATION.total_seconds() + 2 * CALENDAR_SHUTDOWN_TIMEOUT + upload.exit_timeout,
+        stdout=logs / "database-snapshot-recovery.out.log",
+        stderr=logs / "database-snapshot-recovery.err.log",
     )
 
 

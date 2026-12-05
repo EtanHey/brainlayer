@@ -391,6 +391,9 @@ def _append_json_log(path: Path, payload: dict[str, Any]) -> None:
         fcntl.flock(handle, fcntl.LOCK_EX)
         with path.open("rb") as reader:
             prefix = _receipt_append_prefix(handle.fileno(), reader.fileno())
+        if payload.get("snapshot_created_at"):
+            # Completion evidence must not be backdated to the start of a long-running upload.
+            payload["recorded_at"] = dt.datetime.now(dt.UTC).isoformat()
         handle.write(prefix + json.dumps(payload, sort_keys=True) + "\n")
         handle.flush()
         os.fsync(handle.fileno())  # Persist before close releases the lock shared with log_cap.
@@ -430,7 +433,7 @@ BRAINBAR_SNAPSHOT_BUSY_MESSAGE = "A BrainBar backup snapshot is already in progr
 # #1413 structured busy contract: the rejection's JSON-RPC `error.data` carries this code. An
 # intermediary that re-wraps it as a tool result may carry it in the result, structuredContent
 # or _meta; older BrainBars send only the message, which stays recognised (legacy).
-BRAINBAR_ERROR_CODE_KEY = "brainlayer_error_code"
+BRAINBAR_ERROR_CODE_FIELD = "brainlayer_error_code"
 BRAINBAR_SNAPSHOT_BUSY_CODE = "backup_snapshot_busy"
 
 
@@ -477,7 +480,7 @@ def _is_brainbar_snapshot_busy(response: dict[str, Any]) -> bool:
     error = response.get("error")
     if isinstance(error, dict):
         data = error.get("data")
-        if isinstance(data, dict) and data.get(BRAINBAR_ERROR_CODE_KEY) == BRAINBAR_SNAPSHOT_BUSY_CODE:
+        if isinstance(data, dict) and data.get(BRAINBAR_ERROR_CODE_FIELD) == BRAINBAR_SNAPSHOT_BUSY_CODE:
             return True
         message = error.get("message")
         if isinstance(message, str) and BRAINBAR_SNAPSHOT_BUSY_MESSAGE in message:
@@ -486,7 +489,7 @@ def _is_brainbar_snapshot_busy(response: dict[str, Any]) -> bool:
     if not isinstance(result, dict):
         return False
     for carrier in (result, result.get("structuredContent"), result.get("_meta")):
-        if isinstance(carrier, dict) and carrier.get(BRAINBAR_ERROR_CODE_KEY) == BRAINBAR_SNAPSHOT_BUSY_CODE:
+        if isinstance(carrier, dict) and carrier.get(BRAINBAR_ERROR_CODE_FIELD) == BRAINBAR_SNAPSHOT_BUSY_CODE:
             return True
     content = result.get("content")
     if result.get("isError") and isinstance(content, list):
@@ -3520,6 +3523,19 @@ def _snapshot_created_time(receipt: Mapping[str, Any]) -> dt.datetime | None:
         return None
 
 
+def read_dated_backup_receipts(db_path: Path) -> list[tuple[dt.datetime, dict[str, Any]]]:
+    """Strictly read real receipts with an exact snapshot time for this database, in journal order."""
+    db = str(db_path)
+    log = _backup_log_path(None, db_path=db_path)
+    dated = []
+    for receipt in _read_backup_receipts(log, strict=True):
+        if receipt.get("backup_log_provenance") != "real" or receipt.get("db") != db:
+            continue
+        if receipt.get("snapshot_created_at") and (created := _snapshot_created_time(receipt)) is not None:
+            dated.append((created, receipt))
+    return dated
+
+
 def _resume_fresh_enough(receipt: Mapping[str, Any], now: dt.datetime) -> bool:
     created = _snapshot_created_time(receipt)
     hours = _configured_positive_number(BACKUP_RESUME_MAX_AGE_HOURS_ENV, 36)
@@ -3618,6 +3634,30 @@ def _local_snapshot_intact(receipt: Mapping[str, Any], *, cache_identity: bool =
         )
     except (OSError, KeyError, TypeError, ValueError):
         return False
+
+
+def verify_dated_local_archive(
+    receipt: Mapping[str, Any], staging: Path, *, cached: dict | None = None
+) -> tuple[Path, tuple[int, ...]] | None:
+    """Verify the receipt against its archive and return the identity checked by the writer."""
+    from .backup_priority import archive_identity
+
+    try:
+        path = Path(receipt["snapshot"])
+        if path.parent.resolve() != staging.resolve():
+            return None
+        identity = archive_identity(path)
+        if identity is None:
+            return None
+        if isinstance(cached, dict) and cached.get("path") == str(path) and cached.get("identity") == list(identity):
+            artifact = cached.get("artifact")
+            if isinstance(artifact, dict) and isinstance(artifact.get("sha256"), str) and len(artifact["sha256"]) == 64:
+                return (path, identity) if artifact == receipt.get("local_artifact") else None
+        if _local_snapshot_intact(receipt, cache_identity=True) and archive_identity(path) == identity:
+            return path, identity
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    return None
 
 
 def _recent_local_verified_backup(
@@ -5413,6 +5453,7 @@ def main(argv: list[str] | None = None) -> int:
     if _env_flag_enabled(BACKUP_SUPERVISED_CHILD_ENV):
         return _run_backup_process(timeout_seconds)
     from .backup_heavy_gate import BackupGateDeferred, backup_heavy_gate, expected_phase_seconds
+    from .backup_priority import OCCURRENCE_ENV, RECOVERY_ENV
     from .job_alerts import report
 
     key = "backup-snapshot" if snapshot_phase else "backup-daily"
@@ -5429,6 +5470,9 @@ def main(argv: list[str] | None = None) -> int:
             if deadline is not None
             else admission_started + timeout_seconds - minimum_work
         )
+        if snapshot_phase and os.environ.get(OCCURRENCE_ENV) and os.environ.get(RECOVERY_ENV) == "1":
+            # The next supervisor tick retries under the same dated reservation.
+            admission_deadline = min(admission_deadline, admission_started + 15)
         with backup_heavy_gate(deadline=admission_deadline, job_key=key):
             timeout_seconds -= math.floor(time.monotonic() - admission_started)
             code = _supervise_backup_process(

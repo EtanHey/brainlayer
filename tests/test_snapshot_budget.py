@@ -177,8 +177,9 @@ def test_tiny_window_keeps_the_full_reserve_and_defers_when_work_cannot_fit(db_o
     "start,at,expected",
     [
         (dt.time(14), dt.time(14), 9869),
-        (dt.time(14), dt.time(17, 30), 28800),
-        (dt.time(14), dt.time(16, 45), 28800),
+        # A retry outside the window still cannot spend more than one reservation.
+        (dt.time(14), dt.time(17, 30), 9869),
+        (dt.time(14), dt.time(16, 45), 9869),
         (dt.time(23), dt.time(23, 30), 8069),
         (dt.time(23), dt.time(0, 30), 4469),
     ],
