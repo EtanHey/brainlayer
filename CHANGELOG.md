@@ -45,7 +45,7 @@
 ### BrainBar's tabs, Activity chart and agents read cleanly, and scheduled M4 backups run first
 
 - The Activity chart draws saves, session lines and reads on one scale with one labelled axis, so a taller mark always means a bigger number (#1968).
-- The tab strip's empty padding at both ends is trimmed to match the gap between tabs on macOS 26 and later (#1969).
+- On macOS 26 and later, the tab strip's empty padding at both ends is trimmed so it no longer exceeds the gap between tabs (#1969).
 - Pressing on the tab strip, dragging and letting go lands on the tab under the pointer in one motion, including past the end of the strip. Only one highlight shows at a time, and hovering another tab no longer shows a second pill (#1971).
 - The "Your agents" popover shows each provider's logo, as the pipeline strip does, and names the Cursor provider "Grok Build" (#1970).
 - The scheduled M4 database snapshot runs before indexing, and a deferred snapshot is retried the same day (#1965).
