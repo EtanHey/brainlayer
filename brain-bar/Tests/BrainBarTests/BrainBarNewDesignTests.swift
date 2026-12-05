@@ -3322,7 +3322,8 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
             .deletingLastPathComponent().appendingPathComponent("Sources/BrainBar/NewDesign/NDStationPanel.swift"), encoding: .utf8)
         XCTAssertTrue(source.contains("Text(keepingUnits(line)).font(NDType.panelBody).foregroundStyle(ND.t2)"))
         // #1899 R1 (N1): a quiet value ("none running", "not known") reads as body text; every other value stays semibold.
-        XCTAssertTrue(source.contains("Text(line.label).font(NDType.panelBody)")
+        XCTAssertTrue(source.contains("readoutLabel(line.label, provider: line.provider)")
+                      && source.contains("Text(label).font(NDType.panelBody).foregroundStyle(ND.t2)")
                       && source.contains("Text(line.value).font(line.quiet ? NDType.panelBody : NDType.panelValue)"))
         // Two of the deck's sentences run to three lines at 12 pt on their own: Read's explanation and the first sentence
         // of Drive's. Holding them to two needs shorter sentences in the deck (reported, not rewritten here).

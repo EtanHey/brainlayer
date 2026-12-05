@@ -138,7 +138,7 @@ struct NDStationPanelBody: View {
                                 ForEach(counts[start..<min(start + 2, counts.count)]) { count in
                                     HStack(spacing: 0) {
                                         readoutLabel(count.label, provider: count.provider).lineLimit(1)
-                                        Spacer(minLength: 3)
+                                        Spacer(minLength: 6)
                                         Text("\(count.running)").font(count.running > 0 ? NDType.panelValue : NDType.panelBody.monospacedDigit())
                                             .foregroundStyle(count.running > 0 ? ND.t1 : ND.t2)
                                     }
@@ -159,7 +159,7 @@ struct NDStationPanelBody: View {
 
     /// w356: between one Mac and the next, and between a row's two harnesses.
     static let macGap: CGFloat = 8
-    static let macColumnGap: CGFloat = 6
+    static let macColumnGap: CGFloat = 16
 
     /// w303 review: a label set on two lines, broken at the space that makes the longer line shortest (13 pt Medium), so
     /// "Copy a report for your agent" reads "Copy a report / for your agent" rather than leaving "your agent" alone.

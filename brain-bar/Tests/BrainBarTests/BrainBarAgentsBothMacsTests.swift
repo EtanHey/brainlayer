@@ -21,13 +21,17 @@ final class BrainBarAgentsBothMacsTests: XCTestCase {
         return MacAgents(id: thisMac ? "local" : "env-\(name)", name: name, isThisMac: thisMac, running: full)
     }
 
-    /// The four states the PR's renders show, keyed by their render name.
+    /// The popover's render fixtures, keyed by capture name.
     static let states: [(String, T3AgentSnapshot?)] = [
         ("one-mac-busy", T3AgentSnapshot(macs: [mac("MacBook Pro", thisMac: true, [.claude: 2]),
                                                 mac("Local\u{2019}s MacBook Pro", thisMac: false, [:])], source: .t3, takenAt: takenAt)),
         ("both-busy", T3AgentSnapshot(macs: [mac("MacBook Pro", thisMac: true, [.claude: 2, .cursor: 1]),
                                              mac("Local\u{2019}s MacBook Pro", thisMac: false, [.codex: 5, .claude: 1, .gemini: 1])],
                                       source: .t3, takenAt: takenAt)),
+        ("both-two-digit", T3AgentSnapshot(macs: [
+            mac("Etan’s MacBook Pro", thisMac: true, [.claude: 24, .codex: 18, .cursor: 32, .gemini: 16]),
+            mac("Office MacBook Pro", thisMac: false, [.claude: 12, .codex: 26, .cursor: 14, .gemini: 28]),
+        ], source: .t3, takenAt: takenAt)),
         ("other-unreachable", T3AgentSnapshot(macs: [mac("MacBook Pro", thisMac: true, [.claude: 2, .codex: 1]),
                                                      mac("Local\u{2019}s MacBook Pro", thisMac: false, nil)], source: .t3, takenAt: takenAt)),
         ("processes-only", T3AgentSnapshot(macs: [], source: .processesOnly(reason: "T3 Code is not running"), takenAt: takenAt)),
@@ -204,6 +208,29 @@ final class BrainBarAgentsBothMacsTests: XCTestCase {
     }
 
     // MARK: the room under Save queue
+
+    func testBothMacsHaveRoomForTwoDigitCountsAndFullProviderNames() throws {
+        let snapshot = try snapshot("both-two-digit")
+        let store = Self.store(snapshot)
+        let chart = NDPipelineChart(state: store.r1.pipeline, memories: store.model.memories, items: store.r1.stationItems,
+                                    backupProgress: store.inputs.backupProgress)
+        let content = AnyView(NDStationPopover(store: store, station: .agents))
+        let panel = chart.panel(.agents, content: content)
+        let gap = NDStationPanelBody.macColumnGap
+        XCTAssertGreaterThanOrEqual(gap, 12)
+        let column = (panel.body.width - 28 - gap) / 2
+        for mac in model(snapshot).macs {
+            let counts = try XCTUnwrap(mac.counts)
+            XCTAssertEqual(counts.count, 4)
+            for count in counts {
+                XCTAssertTrue((10...99).contains(count.running))
+                let label = L.textWidth(count.label, size: NDType.panelBodySize)
+                let value = L.textWidth(String(count.running), size: NDType.panelBodySize, weight: .semibold)
+                // The logo slot, its label gap, and the space before the count all consume column width.
+                XCTAssertGreaterThanOrEqual(column, 12 + 4 + label + 6 + value, "\(mac.name): \(count.label)")
+            }
+        }
+    }
 
     func testEveryStateFitsItsPanelWithNoScroll() throws {
         for (name, snapshot) in Self.states + [("no-t3-source", nil)] {
