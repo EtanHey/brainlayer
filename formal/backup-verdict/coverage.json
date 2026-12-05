@@ -22,12 +22,12 @@
       "sha256": "8a0e28890dbdee4e569146b057a8c7f2078a50a078c34aa0069f403ae4f8045a"
     },
     "src/brainlayer/maintenance.py": {
-      "sha": "5882de81",
-      "sha256": "4b624f51ae2047026dda8599329337a4b8022da375c46c54f428849abecc1587"
+      "sha": "d18d3d59139477dd0065891f8e5f5e0bac2e0614",
+      "sha256": "87b162d0e5c73682466d0834bed3750d9afd11ff08acab8d7a583a34c6d8f691"
     },
     "src/brainlayer/maintenance_calendar.py": {
-      "sha": "860fb04136c272ce8b8fc813ce5f5583d1f6d2bc: Calendar imports identical timing constants from supervisor policy. All mapped source spans are unchanged.",
-      "sha256": "bde38b0c2c1a49ea4d77c022d82002d8e14a2a80fbc161f98a7b84016e9b8f60"
+      "sha": "d18d3d59139477dd0065891f8e5f5e0bac2e0614",
+      "sha256": "5e76aba44111cacf30f165d41d4f6625c9fa0157b6a2be71e35512d1c079e655"
     },
     "src/brainlayer/job_alerts.py": {
       "sha": "40f6e6da (atomic opt-in reason refresh)",
@@ -217,5 +217,6 @@
   "drive_config_retention_merge_note": "2026-11-23 (lead): merge #1859 head b2d15b32 (local retention incl. main through #1869) into #1862. Only this pin file conflicted; sources merged without conflict; shared source pins re-pinned to the merged bytes; all notes from both sides kept. No model change on either side.",
   "backup_lock_r2_note": "2026-12-01 #1934 B1: re-read the mapped receipt/weekly and calendar guard/journal action bodies. Snapshot work now ends before the first configured calendar start plus CALENDAR_RESERVATION after now, including out-of-pause retries and midnight-spanning reservations. Missing start defers with a warning. This only changes wall-clock admission, below the models; successful receipt facts, upload dependency, weekly advancement, guard/custody and journal ordering are unchanged. No model/property change. Source code is pinned to 00ca59b19c7919689209164e0fba700d3e13d06d. Existing source line numbers did not move; helper appended at EOF.",
   "watcher_activity_note": "PR #1942: PipeVerdict consumes the observed work heartbeat, grace and evidence hold; IngestCoverage models the producer distinction between activity-only snapshots, confirmed progress and completion. Backup receipt, removal and VACUUM transitions are unchanged.",
-  "dated_m4_occurrence_note": "2026-12-04: The receipt timestamps support the calendar's new day-close observer, which the verdict model does not cover. Calendar ordering, same-day retry, and missed-day inbox idempotence are exercised separately through isolated processes. TakeSnapshot, Upload, RemoveAfterUpload, and WeeklyRun retain their receipt and weekly-result conditions. 2026-12-05: A later closed occurrence with dated Drive proof retires the current missed-day warning. The dated inbox history and the receipt and weekly-result conditions are unchanged."
+  "dated_m4_occurrence_note": "2026-12-04: The receipt timestamps support the calendar's new day-close observer, which the verdict model does not cover. Calendar ordering, same-day retry, and missed-day inbox idempotence are exercised separately through isolated processes. TakeSnapshot, Upload, RemoveAfterUpload, and WeeklyRun retain their receipt and weekly-result conditions. 2026-12-05: A later closed occurrence with dated Drive proof retires the current missed-day warning. The dated inbox history and the receipt and weekly-result conditions are unchanged.",
+  "independent_schedule_note": "Each due occurrence enters the existing guarded child and bounded writer-hold protocol. A dispatcher tick and its local occurrence ledger confer no snapshot or offsite proof. The weekly VACUUM still requires verified local evidence. The legacy three-step weekly marker is distinct from per-job occurrence completion. These models cover guard and backup facts; independent selection, stale Saves, retries and weekly rollover are covered by the scheduler regressions."
 }
