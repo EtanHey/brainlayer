@@ -5,8 +5,8 @@
   "calendar_progress_sync_note": "2026-11-24: 01d9d998 adds an off-loop progress journal observation before child execution. It neither closes an attempt nor changes heartbeat, custody, abandonment, completion or terminal-summary transitions. Existing journal readers ignore this event. Model/projection actions are unchanged. 2026-11-24 lead fix round 28eefc5c: a failed progress write is logged and never fails the step (_progress_record, appended at EOF; no anchor moved; still no modeled transition).",
   "sources": {
     "src/brainlayer/maintenance_calendar.py": {
-      "sha": "a322f113ee5d9bbcacf1af5630e6cc35f384e151",
-      "sha256": "c681bd524f1fd63859ea68931c5c7e9e547445bfa586c71d92ccba0712677246"
+      "sha": "e70601181836ed566261da447b631fcc441d5560",
+      "sha256": "23c2cdba210ae1ae5dcbfcffba5e95b01ff63b9a4e26972fc0d23feb26bd909a"
     },
     "src/brainlayer/supervisor_guard.py": {
       "sha": "75604be8",
@@ -20,44 +20,44 @@
   "actions": {
     "CalendarGuard": {
       "Init": [
-        "src/brainlayer/maintenance_calendar.py:703-721",
+        "src/brainlayer/maintenance_calendar.py:704-722",
         "src/brainlayer/supervisor_guard.py:145-175"
       ],
       "BeginOperation": [
-        "src/brainlayer/maintenance_calendar.py:558-566"
+        "src/brainlayer/maintenance_calendar.py:559-567"
       ],
       "CompleteOperation": [
-        "src/brainlayer/maintenance_calendar.py:544-569",
-        "src/brainlayer/maintenance_calendar.py:721-728",
-        "src/brainlayer/maintenance_calendar.py:759-769",
-        "src/brainlayer/maintenance_calendar.py:448-454",
-        "src/brainlayer/maintenance_calendar.py:519",
-        "src/brainlayer/maintenance_calendar.py:920-946"
+        "src/brainlayer/maintenance_calendar.py:545-570",
+        "src/brainlayer/maintenance_calendar.py:722-729",
+        "src/brainlayer/maintenance_calendar.py:760-770",
+        "src/brainlayer/maintenance_calendar.py:449-455",
+        "src/brainlayer/maintenance_calendar.py:520",
+        "src/brainlayer/maintenance_calendar.py:921-947"
       ],
       "LaunchGuard": [
-        "src/brainlayer/maintenance_calendar.py:749-757",
+        "src/brainlayer/maintenance_calendar.py:750-758",
         "src/brainlayer/supervisor_guard.py:340-414"
       ],
       "Spawn": [
-        "src/brainlayer/maintenance_calendar.py:438-448",
+        "src/brainlayer/maintenance_calendar.py:439-449",
         "src/brainlayer/supervisor_guard.py:416-441"
       ],
       "WriteRegistration": [
-        "src/brainlayer/maintenance_calendar.py:456-457"
+        "src/brainlayer/maintenance_calendar.py:457-458"
       ],
       "ReadRegistration": [
         "src/brainlayer/supervisor_guard.py:296-314"
       ],
       "ReleaseGate": [
-        "src/brainlayer/maintenance_calendar.py:458",
+        "src/brainlayer/maintenance_calendar.py:459",
         "src/brainlayer/supervisor_child.py:31-38"
       ],
       "FinishChild": [
-        "src/brainlayer/maintenance_calendar.py:466-484",
+        "src/brainlayer/maintenance_calendar.py:467-485",
         "src/brainlayer/supervisor_guard.py:111-132"
       ],
       "Quiesce": [
-        "src/brainlayer/maintenance_calendar.py:895-907",
+        "src/brainlayer/maintenance_calendar.py:896-908",
         "src/brainlayer/supervisor_guard.py:305-309"
       ],
       "GuardEOF": [
@@ -69,17 +69,17 @@
         "src/brainlayer/supervisor_guard.py:87-108"
       ],
       "Close": [
-        "src/brainlayer/maintenance_calendar.py:940-948",
+        "src/brainlayer/maintenance_calendar.py:941-949",
         "src/brainlayer/supervisor_guard.py:172-175"
       ],
       "EnvironmentKill": [
-        "src/brainlayer/maintenance_calendar.py:467-469",
+        "src/brainlayer/maintenance_calendar.py:468-470",
         "src/brainlayer/supervisor_guard.py:136",
         "src/brainlayer/supervisor_guard.py:298"
       ],
       "Tick": [
-        "src/brainlayer/maintenance_calendar.py:377-406",
-        "src/brainlayer/maintenance_calendar.py:466-470",
+        "src/brainlayer/maintenance_calendar.py:378-407",
+        "src/brainlayer/maintenance_calendar.py:467-471",
         "src/brainlayer/supervisor_guard.py:251-276",
         "src/brainlayer/supervisor_guard.py:302-309"
       ],
@@ -90,52 +90,52 @@
     },
     "CalendarJournal": {
       "Init": [
-        "src/brainlayer/maintenance_calendar.py:115-124"
+        "src/brainlayer/maintenance_calendar.py:116-125"
       ],
       "Runner": [
-        "src/brainlayer/maintenance_calendar.py:758-769"
+        "src/brainlayer/maintenance_calendar.py:759-770"
       ],
       "Spawn": [
-        "src/brainlayer/maintenance_calendar.py:448-454"
+        "src/brainlayer/maintenance_calendar.py:449-455"
       ],
       "Finish": [
-        "src/brainlayer/maintenance_calendar.py:513-519"
+        "src/brainlayer/maintenance_calendar.py:514-520"
       ],
       "Summary": [
-        "src/brainlayer/maintenance_calendar.py:920-933"
+        "src/brainlayer/maintenance_calendar.py:921-934"
       ],
       "CrashRunner": [
-        "src/brainlayer/maintenance_calendar.py:115-124",
+        "src/brainlayer/maintenance_calendar.py:116-125",
         "src/brainlayer/supervisor_guard.py:136",
         "src/brainlayer/supervisor_guard.py:271-276"
       ],
       "SecondPending": [
-        "src/brainlayer/maintenance_calendar.py:184-190"
+        "src/brainlayer/maintenance_calendar.py:185-191"
       ],
       "AcquireNext": [
-        "src/brainlayer/maintenance_calendar.py:655-662"
+        "src/brainlayer/maintenance_calendar.py:656-663"
       ],
       "RecoverGroups": [
-        "src/brainlayer/maintenance_calendar.py:721",
+        "src/brainlayer/maintenance_calendar.py:722",
         "src/brainlayer/supervisor_guard.py:206-220"
       ],
       "ReadLine": [
-        "src/brainlayer/maintenance_calendar.py:177-210"
+        "src/brainlayer/maintenance_calendar.py:178-211"
       ],
       "PublishAbandoned": [
-        "src/brainlayer/maintenance_calendar.py:228-270"
+        "src/brainlayer/maintenance_calendar.py:229-271"
       ],
       "AbandonSummary": [
-        "src/brainlayer/maintenance_calendar.py:271-281"
+        "src/brainlayer/maintenance_calendar.py:272-282"
       ],
       "InterruptPublication": [
-        "src/brainlayer/maintenance_calendar.py:266-281"
+        "src/brainlayer/maintenance_calendar.py:267-282"
       ],
       "ScanDone": [
-        "src/brainlayer/maintenance_calendar.py:211-227"
+        "src/brainlayer/maintenance_calendar.py:212-228"
       ],
       "RunNext": [
-        "src/brainlayer/maintenance_calendar.py:728-754"
+        "src/brainlayer/maintenance_calendar.py:729-755"
       ]
     }
   },
@@ -168,11 +168,11 @@
   },
   "properties": {
     "TerminalRecordUnique": [
-      "src/brainlayer/maintenance_calendar.py:266",
-      "src/brainlayer/maintenance_calendar.py:271-281"
+      "src/brainlayer/maintenance_calendar.py:267",
+      "src/brainlayer/maintenance_calendar.py:272-282"
     ],
     "ParentDeathAfterReceipt": [
-      "src/brainlayer/maintenance_calendar.py:456-458",
+      "src/brainlayer/maintenance_calendar.py:457-459",
       "src/brainlayer/supervisor_guard.py:296-314"
     ]
   },

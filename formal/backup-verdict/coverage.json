@@ -10,24 +10,24 @@
   "schedule_reservation_note": "At 35685593a the saved wall time controls admission for explicit retries and snapshot budgets. Reading it under custody can shorten a reservation or defer a snapshot with no usable time. CalendarPlan.select still schedules a snapshot before maintenance and upload. Exit 75 remains deferred, an incomplete snapshot withholds upload, and last_weekly advances only on three successful steps. Receipt verification and verdict transitions keep their existing model.",
   "sources": {
     "src/brainlayer/health_verdict.py": {
-      "sha": "#1942 hosted follow-up extracts watcher verdict and census helpers",
-      "sha256": "e7c01b2edbe84876ac97941c7705138e24d5aa4d44951824b79776905c7cf089"
+      "sha": "e70601181836ed566261da447b631fcc441d5560: Expose the surviving local archive key and time from the existing receipt fold. Modeled verdict facts and revocation conditions are identical.",
+      "sha256": "796b92981dc2f712f2be0b92396cbca5c71d2a8c1b15a80c541f574b91208b4a"
     },
     "src/brainlayer/backup_daily.py": {
-      "sha": "2026-12-05 #1965 review follow-up: A strict, database-scoped reader exposes already-dated receipts to occurrence reconciliation. Existing parser, receipt writer and modeled proof transitions retain their implementation.",
-      "sha256": "83d518eb9294cca7dcce6c77e99f2e004c9a87f821e34292a1bf821d4de96638"
+      "sha": "e70601181836ed566261da447b631fcc441d5560: Dated local proofs cache verified archive identity. The strict reader and proof-before-removal gates retain their receipt conditions.",
+      "sha256": "2a3a425df9db5974b3e40685cd9635954813d5301f8bbfe6cc7a1da5759c9f0b"
     },
     "src/brainlayer/backup_heavy_gate.py": {
-      "sha": "2026-12-04 M4 backup occurrence: Dated M4 attempts revalidate the scheduled occurrence at admission. Identity-checked releases preserve foreign locks. Gate deferral still adds no receipt proof.",
-      "sha256": "bb7ba65e7a684ebdefcb8bd033f4170e3268e96aaf736687f76cde91598ce66c"
+      "sha": "e70601181836ed566261da447b631fcc441d5560: Publish an owned directory with an exclusive rename after acquiring its descriptor. Admission still does not emit snapshot proof.",
+      "sha256": "644846c5bb026028493c9724f58964eec90a200e5a11f2eab970f1e4c5bd111c"
     },
     "src/brainlayer/maintenance.py": {
       "sha": "5882de81",
       "sha256": "4b624f51ae2047026dda8599329337a4b8022da375c46c54f428849abecc1587"
     },
     "src/brainlayer/maintenance_calendar.py": {
-      "sha": "2026-12-04 M4 backup occurrence: Automatic M4 snapshots run first and resume from durable dated proof. Recovery uses the existing group custody. Exit 75 still defers, and weekly advancement still requires all three weekly success results.",
-      "sha256": "c681bd524f1fd63859ea68931c5c7e9e547445bfa586c71d92ccba0712677246"
+      "sha": "e70601181836ed566261da447b631fcc441d5560: Bound the recovery snapshot to one calendar reservation before adding supervisor cleanup time. Weekly completion still needs all three successes.",
+      "sha256": "23c2cdba210ae1ae5dcbfcffba5e95b01ff63b9a4e26972fc0d23feb26bd909a"
     },
     "src/brainlayer/job_alerts.py": {
       "sha": "40f6e6da (atomic opt-in reason refresh)",

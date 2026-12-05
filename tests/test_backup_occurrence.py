@@ -391,6 +391,20 @@ def test_unreadable_rollover_cannot_keep_cached_drive_proof(deployment, keep_arc
         assert "Snapshot unconfirmed. Drive verification unconfirmed." in reason
 
 
+def test_missing_journal_does_not_keep_changed_local_archive_as_proof(deployment):
+    from brainlayer import backup_occurrence as work
+
+    home, state, alerts, _, log, db = deployment
+    archive = receipt(log, db, clock(6))
+    assert work.reconcile(state, clock(14))["snapshot_created_at"]
+    log.unlink()
+    archive.write_bytes(b"!" * archive.stat().st_size)
+    assert run_probe(home, clock(15)).returncode == 75
+    assert work.reconcile(state, clock(15))["snapshot_created_at"] is None
+    work.reconcile(state, clock(0, 1, day=DAY + dt.timedelta(days=1)))
+    assert "Snapshot unconfirmed" in json.loads(alerts.read_text())["backup-missed-day"]
+
+
 def test_rollover_skips_unattended_off_dates_and_keeps_enabled_misses(deployment):
     from brainlayer import backup_occurrence as work
 

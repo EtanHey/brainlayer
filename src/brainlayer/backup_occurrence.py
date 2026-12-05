@@ -109,18 +109,29 @@ def _unconfirmed_receipts(occurrence: dict) -> dict:
     }
 
 
+def _without_dated_receipts(occurrence: dict, *, closed: bool) -> dict:
+    if occurrence["snapshot_created_at"] is None:
+        return occurrence
+    if closed:
+        return _unconfirmed_receipts(occurrence)
+    if priority.archive_proof_present(occurrence.get("local_archive")):
+        return occurrence
+    return occurrence | {
+        "snapshot_created_at": occurrence.get("offsite_snapshot_created_at"),
+        "local_archive": None,
+    }
+
+
 def _refresh_proof(occurrence: dict, now: dt.datetime, *, closed: bool = False) -> dict:
     db = resolve_db_path()
     occurrence = _bind_database(occurrence, priority.database_identity(db))
     try:
         receipts = backup.read_dated_backup_receipts(db)
     except FileNotFoundError:
-        if closed and occurrence["offsite_verified"]:
-            return _unconfirmed_receipts(occurrence)
-        return occurrence
+        return _without_dated_receipts(occurrence, closed=closed)
     dated, archives = _proof_receipts(receipts, occurrence, now, closed=closed)
     if not dated:
-        return occurrence
+        return _without_dated_receipts(occurrence, closed=closed)
     proof = backup_facts(dated)
     return occurrence | {
         "snapshot_created_at": proof.local_verified_at.isoformat() if proof.local_verified_at else None,
