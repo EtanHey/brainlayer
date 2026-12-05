@@ -343,6 +343,34 @@ def test_existing_inbox_row_must_sync_before_outbox_clears(deployment, monkeypat
     assert inbox.read_text().count("[brainlayer-backup-missed") == 1
 
 
+def test_warning_write_failure_keeps_outbox_after_successful_inbox_delivery(deployment, monkeypatch):
+    from brainlayer import backup_occurrence as work
+
+    _, state, alerts, inbox, _, _ = deployment
+    work.reconcile(state, clock(14))
+    next_day = clock(0, 1, day=DAY + dt.timedelta(days=1))
+    outbox = state / "backup-missed-delivery.json"
+
+    def fail_alert_write(key, reason, *, replace_reason):
+        assert key == "backup-missed-day" and reason.startswith("2026-12-04 database backup missed.")
+        assert replace_reason
+        raise OSError("Synthetic warning write failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(work, "report", fail_alert_write)
+        work.reconcile(state, next_day)
+    pending = json.loads(outbox.read_text())
+    assert list(pending) == ["2026-12-04"]
+    assert not alerts.exists()
+    delivered = inbox.read_text()
+    assert delivered.count("[brainlayer-backup-missed") == 1
+
+    work.reconcile(state, next_day)
+    assert json.loads(alerts.read_text()) == {"backup-missed-day": pending["2026-12-04"]}
+    assert json.loads(outbox.read_text()) == {}
+    assert inbox.read_text() == delivered
+
+
 @pytest.mark.parametrize("interrupt", [False, True])
 def test_inbox_short_writes_and_trailing_partial_row(tmp_path, monkeypatch, interrupt):
     from brainlayer import backup_occurrence as work

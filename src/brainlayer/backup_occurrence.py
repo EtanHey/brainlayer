@@ -187,19 +187,23 @@ def _missed_message(occurrence: dict) -> str:
     return f"{day}{MISSED_LABEL}{details}"
 
 
-def _deliver_missed(path: Path, pending: dict[str, str], verified_through: str) -> None:
-    if not pending and not verified_through:
-        return
+def _reconcile_missed_warning(pending: dict[str, str], verified_through: str) -> None:
+    # Late inbox deliveries keep their history without reopening a recovered warning.
     newest = max((day for day in pending if day > verified_through), default="")
     current = active_alerts().get(ALERT, "")
     current_day, label, _ = current.partition(MISSED_LABEL)
-    # Late inbox deliveries keep their history without reopening a recovered warning.
+    if newest and current < pending[newest]:
+        report(ALERT, pending[newest], replace_reason=True)
+    elif not newest and label and current_day < verified_through:
+        report(ALERT, None)
+
+
+def _deliver_missed(path: Path, pending: dict[str, str], verified_through: str) -> None:
+    if not pending and not verified_through:
+        return
     visible = True
     try:
-        if newest and current < pending[newest]:
-            report(ALERT, pending[newest], replace_reason=True)
-        elif not newest and label and current_day < verified_through:
-            report(ALERT, None)
+        _reconcile_missed_warning(pending, verified_through)
     except OSError as exc:
         LOG.warning("Missed backup BrainBar update deferred: %s", type(exc).__name__)
         visible = False
