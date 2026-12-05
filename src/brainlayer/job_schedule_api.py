@@ -83,13 +83,17 @@ def _changed(name, row, *, time, on, off, weekday, default, revision):
     if weekday is not None and (name not in jobs.WEEKLY or str(weekday) not in tuple("1234567")):
         raise RequestError("invalid_request", "Choose an ISO weekday from 1 to 7 for a weekly job.")
     if default:
-        values = backup._shipped_setting() | dict(source="default", weekday=7 if name in jobs.WEEKLY else None)
+        values = jobs.inherited_setting(name, backup._shipped_setting(), local_now()) | dict(
+            source="default", weekday=7 if name in jobs.WEEKLY else None
+        )
     else:
         values = dict(
             time=time if time is not None else row["time"],
             weekday=int(weekday) if weekday is not None else row["weekday"],
             enabled=(not off) if on or off else row["enabled"],
         )
+        if name in jobs.HELD_STEPS:
+            values["legacy_quiet_window"] = False
         if all(row[k] == value for k, value in values.items()):
             return row
         values["source"] = "setting"

@@ -341,7 +341,15 @@ backup's daily calendar trigger. Sleep or writer contention can delay a job. The
 `due_at`, `execution_state` and `last_attempt` fields report due work and dispatch outcomes.
 Database backup requires a verified local snapshot before upload.
 
-Consolidation copies the previous shared time and enabled state to each job. The unversioned
+Consolidation preserves the work the shared trigger could run. The nightly check-up, weekly clean,
+and word-search repair inherit the old writer quiet window. A shared 14:00 trigger leaves those
+three rows Off at 14:00. An enabled pre-04:00 trigger gives them a 04:00 start. A shared 05:20
+trigger keeps them On at 05:20, with holds ending by 05:50. A legacy Off setting keeps every
+row Off and retains its saved time. The remaining jobs inherit the shared time and switch.
+
+For those three rows, `legacy_quiet_window` is true until an explicit per-job Save. For example,
+turning one On at 14:00 authorizes a bounded daytime writer hold for that row. Resetting the row
+to its shipped default restores the inherited quiet-window policy. The unversioned
 `schedule list` and `schedule set backup` retain the 1.6.23 contract while the schedule is
 shared. After an independent edit, the aggregate is read-only. A stale Save returns the
 current row and exits 1. Review its saved fields before submitting another edit.

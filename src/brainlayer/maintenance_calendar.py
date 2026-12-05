@@ -994,7 +994,7 @@ async def _finish_step(*args, **kwargs):
     return await _blocking(finish, *args, **kwargs)
 
 
-HELD_STEPS = frozenset({"maintenance-nightly", "maintenance-weekly", "repair-fts"})
+HELD_STEPS = job_schedules.HELD_STEPS
 MAINTENANCE_STEPS = frozenset({"maintenance-nightly", "maintenance-weekly"})
 
 
@@ -1347,6 +1347,7 @@ async def run_calendar(
         if client is not None:
             env["BRAINLAYER_SUPERVISOR_SOCKET"] = str(client.path)
         env.pop("BRAINLAYER_BACKUP_SUPERVISED_CHILD", None)
+        env.pop("BRAINLAYER_JOB_WINDOW_HOUR", None)
         env.pop(BACKUP_INVOCATION_ENV, None)
         env.pop(MAINTENANCE_RUN_ID_ENV, None)  # Never let an inherited id stand for this run.
         for step in steps:
@@ -1364,7 +1365,7 @@ async def run_calendar(
                 job_due = dt.datetime.fromisoformat(entries[job_id]["due_at"])
             if job_due:
                 schedule_env = {"BRAINLAYER_JOB_DUE_AT": job_due.isoformat()}
-                if step.name in HELD_STEPS:
+                if step.name in HELD_STEPS and not rows[job_id]["legacy_quiet_window"]:
                     schedule_env["BRAINLAYER_JOB_WINDOW_HOUR"] = str(now_fn().hour)
                 step = replace(step, env=step.env | schedule_env)
             if (
@@ -1451,7 +1452,15 @@ async def run_calendar(
                         code, missed = (143, False) if stop.is_set() else (75, True)
                         if missed:
                             reason = "index-overran-window" if index_overran_window else "quiet-window-missed"
-                    elif not job_due and step.name in HELD_STEPS and maintenance_control.hold_budget(now_fn()) <= 0:
+                    elif (
+                        step.name in HELD_STEPS
+                        and "BRAINLAYER_JOB_WINDOW_HOUR" not in step.env
+                        and (
+                            not job_schedules.legacy_hold_eligible(rows[job_id], now_fn())
+                            if job_due
+                            else maintenance_control.hold_budget(now_fn()) <= 0
+                        )
+                    ):
                         code, reason = 75, "maintenance-window"  # Outside the window, or no bounded hold fits.
                     else:
                         child_env = (

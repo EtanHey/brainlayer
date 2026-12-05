@@ -102,8 +102,7 @@ def test_conditional_saves_and_failed_reload_return_committed_row(installed):
     assert job_schedule_api.list_jobs(home, runtime)["code"] == "unavailable"
 
 
-@pytest.mark.parametrize("setting", ["default", "custom", "off"])
-def test_upgrade_legacy_aggregate_once_then_preserve_distinct_rows(setup, job_app_host, monkeypatch, tmp_path, setting):
+def upgrade_shared(setup, monkeypatch, tmp_path, wall, *, off=False):
     home = setup[0]
     old_root = tmp_path / "old"
     templates = old_root / "scripts/launchd"
@@ -118,22 +117,106 @@ def test_upgrade_legacy_aggregate_once_then_preserve_distinct_rows(setup, job_ap
         patch.setattr(installation, "ROOT", old_root)
         old = installation.invoke(setup, runner, keg="old")
     assert job_schedules.SCHEDULES not in old
-    if setting != "default":
-        assert legacy.set_time(home, runner, time="16:30")["status"] == "ok"
-        if setting == "off":
-            assert legacy.set_time(home, runner, off=True)["status"] == "ok"
+    if wall:
+        assert legacy.set_time(home, runner, time=wall)["status"] == "ok"
+    if off:
+        assert legacy.set_time(home, runner, off=True)["status"] == "ok"
     installation.invoke(setup, runner, keg="new")
-    runtime = LaunchdRuntime(DOMAIN, runner)
+    return runner, LaunchdRuntime(DOMAIN, runner)
+
+
+@pytest.mark.parametrize(
+    ("wall", "off"), [(None, False), ("16:30", False), ("16:30", True), ("05:20", False), ("02:15", False)]
+)
+def test_upgrade_legacy_aggregate_once_then_preserve_distinct_rows(
+    setup, job_app_host, monkeypatch, tmp_path, wall, off
+):
+    home = setup[0]
+    runner, runtime = upgrade_shared(setup, monkeypatch, tmp_path, wall, off=off)
     rows = indexed(job_schedule_api.list_jobs(home, runtime))
+    held = {"maintenance-nightly", "maintenance-weekly", "repair-fts"}
     for name in job_schedules.JOBS:
-        assert rows[name]["time"] == ("14:00" if setting == "default" else "16:30")
-        assert rows[name]["enabled"] == (setting != "off")
-        assert rows[name]["source"] == ("default" if setting == "default" else "setting")
+        expected_time = wall or "14:00"
+        enabled = not off
+        if name in held and enabled:
+            expected_time = max("04:00", expected_time)
+            enabled = expected_time < "05:50"
+        assert rows[name]["time"] == expected_time
+        assert rows[name]["enabled"] == enabled
+        assert bool(rows[name]["next_run"]) == enabled
+        assert rows[name]["source"] == ("setting" if wall else "default")
     saved = change(home, runtime, "jsonl-backup", rows["jsonl-backup"], off=True, time="21:00")
     assert saved["status"] == "ok"
     for keg in ("new", "next"):
         installation.invoke(setup, runner, keg=keg)
         assert indexed(job_schedule_api.list_jobs(home, runtime)) == rows | {"jsonl-backup": saved["job"]}
+
+
+@pytest.mark.parametrize(
+    ("wall", "hour", "minute", "explicit", "expected_budget"),
+    [
+        (None, 14, 0, False, None),
+        ("05:20", 5, 25, False, 1500),
+        ("05:20", 14, 0, False, None),
+        (None, 14, 0, True, 3600),
+    ],
+)
+def test_upgraded_writer_holds_require_an_eligible_window(
+    setup, job_app_host, monkeypatch, tmp_path, wall, hour, minute, explicit, expected_budget
+):
+    from brainlayer import maintenance_calendar as calendar
+
+    home = setup[0]
+    _, runtime = upgrade_shared(setup, monkeypatch, tmp_path, wall)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("BRAINLAYER_DB", str(home / "scratch.db"))
+    monkeypatch.setenv("BRAINLAYER_JOB_ALERT_PATH", str(home / "alerts.json"))
+    monkeypatch.setenv("BRAINLAYER_MAINTENANCE_HOLD_MAX_S", "3600")
+    # An inherited ambient value must never turn a shared schedule into a daytime lease.
+    monkeypatch.setenv("BRAINLAYER_JOB_WINDOW_HOUR", "14")
+    sunday = dt.datetime.now().astimezone() + dt.timedelta(days=7)
+    now = (sunday + dt.timedelta(days=7 - sunday.isoweekday())).replace(
+        hour=hour, minute=minute, second=0, microsecond=0
+    )
+    rows = indexed(job_schedule_api.list_jobs(home, runtime))
+    held = {"maintenance-nightly", "maintenance-weekly", "repair-fts"}
+    if explicit:
+        for name in held:
+            assert change(home, runtime, name, rows[name], on=True)["status"] == "ok"
+    # Isolate writer-hold admission from backup admission; the DB reservation has a separate dispatch test.
+    assert change(home, runtime, "backup-daily", rows["backup-daily"], off=True)["status"] == "ok"
+    directory = job_schedules.directory_for(home)
+    plan = calendar.calendar_steps(sys.executable, "fixture", home, now.date())
+    client = SimpleNamespace(
+        path=home / "socket", aliases={}, request=lambda *_a, **_k: {}, _disabled=lambda *_a, **_k: set()
+    )
+    monkeypatch.setattr(calendar.maintenance_control, "control_client", lambda: client)
+    budgets = {}
+
+    async def execute(step, env, **kwargs):
+        if step.name in held:
+            deadline = float(env["BRAINLAYER_MAINTENANCE_HOLD_DEADLINE"])
+            budgets[step.name] = deadline - calendar.maintenance_control.hold_clock()
+        # Keep the weekly result from satisfying the nightly row; exercise both holds.
+        return 75 if step.name == "maintenance-weekly" else 0
+
+    monkeypatch.setattr(calendar, "_execute_step", execute)
+    assert asyncio.run(calendar.run_calendar(plan, directory, home / "logs", per_job=True, now_fn=lambda: now)) == 0
+    if expected_budget is None:
+        assert budgets == {}
+    else:
+        assert set(budgets) == held
+        assert all(abs(budget - expected_budget) < 5 for budget in budgets.values()), budgets
+
+
+def test_inherited_weekly_catchup_observes_next_shared_trigger_and_hold_deadline():
+    row = dict(weekday=7, time="05:20", enabled=True, effective_at="2026-12-01T00:00:00Z", legacy_quiet_window=True)
+    rows = {"maintenance-weekly": row}
+    monday = dt.datetime(2026, 12, 7, tzinfo=dt.UTC)
+    assert job_schedules.due_jobs(rows, {}, monday.replace(hour=5)) == {}
+    sunday_due = (monday - dt.timedelta(days=1)).replace(hour=5, minute=20)
+    assert job_schedules.due_jobs(rows, {}, monday.replace(hour=5, minute=25)) == {"maintenance-weekly": sunday_due}
+    assert job_schedules.due_jobs(rows, {}, monday.replace(hour=5, minute=50)) == {}
 
 
 def test_weekly_next_occurrence_rolls_week_and_tracks_zone():

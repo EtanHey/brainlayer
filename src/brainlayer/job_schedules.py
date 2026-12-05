@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .backup_schedule import PLIST, ScheduleError, _shipped_setting, parse_time, read_setting
 from .launcher_policy_reconcile import dispatch_launcher
+from .maintenance_control import DEFAULT_WINDOW, hold_budget
 
 SCHEDULES = "job_schedules_v2"
 DATABASE = "backup-daily"
@@ -22,10 +23,23 @@ JOBS = {
     "index": "Index sessions",
     "p0-counter": "Count P0 items",
 }
+HELD_STEPS = frozenset({"maintenance-nightly", "maintenance-weekly", "repair-fts"})
 WEEKLY = {"maintenance-weekly", "decay", "repair-fts"}
 RESIDENT = {"watch": "Read", "hotlane": "Keep search ready", "drain": "Save queue"}
 INTERNAL = {"index", "p0-counter"}
 INDEPENDENT_REASON = "Jobs have independent schedules. Use the updated Jobs page to change them."
+
+
+def inherited_setting(name, setting, now):
+    """Map a shared launcher trigger to the work that could actually acquire a writer hold."""
+    if name not in HELD_STEPS:
+        return setting
+    values = setting | {"legacy_quiet_window": True}
+    if values["enabled"]:
+        start = max(parse_time(values["time"]), dt.time(DEFAULT_WINDOW[0]))
+        values["time"] = start.strftime("%H:%M")
+        values["enabled"] = hold_budget(dt.datetime.combine(now.date(), start, now.tzinfo)) > 0
+    return values
 
 
 def initial_rows(journal, now):
@@ -33,7 +47,7 @@ def initial_rows(journal, now):
     defaults = setting or _shipped_setting()
     return {
         name: dict(
-            **defaults,
+            **inherited_setting(name, defaults, now),
             weekday=7 if name in WEEKLY else None,
             source="setting" if setting else "default",
             revision=uuid.uuid4().hex,
@@ -60,6 +74,7 @@ def records(journal):
         day = row["weekday"]
         if (
             type(row["enabled"]) is not bool
+            or (name in HELD_STEPS and type(row["legacy_quiet_window"]) is not bool)
             or (name in WEEKLY and (type(day) is not int or not 1 <= day <= 7))
             or (name not in WEEKLY and day is not None)
             or row["source"] not in {"setting", "default"}
@@ -115,12 +130,19 @@ def ledger(directory):
     return entries
 
 
+def legacy_hold_eligible(row, now):
+    # A missed weekly run could catch up at a later daily shared trigger inside the quiet window.
+    return now.time() >= parse_time(row["time"]) and hold_budget(now) > 0
+
+
 def due_jobs(rows, entries, now):
     due = {}
     for name, row in rows.items():
         date = occurrence(row, now, future=False)
         # Database custody and its dated proof never borrow a different day's occurrence.
         if date is None or (name == DATABASE and date.date() != now.date()):
+            continue
+        if row.get("legacy_quiet_window") and not legacy_hold_eligible(row, now):
             continue
         last = entries.get(name)
         if last and dt.date.fromisoformat(last["due_at"][:10]) >= date.date():
@@ -247,6 +269,7 @@ def scheduled_row(name, row, now, entries, due):
         execution_state=state,
         due_at=due[name].isoformat() if name in due else None,
         last_attempt=last or None,
+        **({"legacy_quiet_window": row["legacy_quiet_window"]} if name in HELD_STEPS else {}),
     )
 
 
