@@ -1,10 +1,65 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 import XCTest
 @testable import BrainBar
 
 @MainActor
 final class BrainBarNativeTabSelectionTests: XCTestCase {
+    func testNativeDragReleaseOnTargetDoesNotStartAnotherSelectionAnimation() throws {
+        for (path, press, target) in [([1], 0, 1), ([1, 2], 0, 2), ([2, 1], 1, 1)] {
+            try checkPointerRelease(path: path, press: press, target: target) { control, pager in
+                XCTAssertFalse(pager.needsFrames, "AppKit is already animating the release")
+                XCTAssertNil(visibleLens(in: control), "Only the native highlight is visible after mouse-up")
+            }
+        }
+    }
+
+    func testNativeDragReleasePastEitherEndSelectsTheNearestTab() throws {
+        try checkPointerRelease(path: [1, 2, 3], target: 2) { _, _ in }
+        try checkPointerRelease(path: [1, 0, -1], start: 2, target: 0) { _, _ in }
+    }
+
+    func testHoverAfterNativeDragKeepsOnlyTheNativeSelection() throws {
+        try checkPointerRelease(path: [1], target: 1) { control, pager in
+            let point = try pointerPoint(for: 2, in: control)
+            control.mouseMoved(with: try pointerEvent(.mouseMoved, point: point, in: control))
+            XCTAssertNil(visibleLens(in: control), "Hover cannot reveal the pager's swipe lens")
+            XCTAssertEqual(control.selectedSegment, 1)
+            XCTAssertEqual(pager.shownSelection, 1)
+        }
+    }
+
+    func testToolbarRebuildDoesNotRestoreAnUnselectedTabRollover() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("Requires the system glass toolbar") }
+        let (window, toolbar) = TabInk.makeWindow(store: fixture(), appearance: .darkAqua, content: false)
+        defer { window.close(); withExtendedLifetime(toolbar) {} }
+        let titlebar = try XCTUnwrap(window.contentView?.superview)
+        BrainBarPageTabInkTests.applyUpdates(titlebar)
+        let toolbarTabs = try XCTUnwrap(toolbar.toolbar.items.first { $0.itemIdentifier == NDToolbar.pages }?.view)
+        let control = try control(in: toolbarTabs, named: "Pages")
+
+        control.updateTrackingAreas()
+
+        XCTAssertTrue(control.trackingAreas.allSatisfy { $0.userInfo?["item"] == nil },
+                      "A titlebar rebuild cannot create a second pill on an unselected tab")
+    }
+
+    func testNativeClickStillUsesThePagerSpring() throws {
+        guard #available(macOS 27.0, *) else { throw XCTSkip("Requires AppKit's glass press tracking") }
+        let store = fixture()
+        let host = HiddenHost(NDPageTabs(store: store), size: NSSize(width: 390, height: 80))
+        defer { host.window.close() }
+        let control = try control(in: host.view, named: "Pages")
+        store.tabs.isLive = { true }
+
+        try trackPointer(on: control, press: 1, path: [], release: 1)
+
+        XCTAssertEqual(store.tabs.selection, 1)
+        XCTAssertEqual(store.tabs.phase, .settling)
+        XCTAssertNotNil(visibleLens(in: control))
+    }
+
     func testNativeSelectionThroughSwipesAndActions() throws {
         let store = fixture()
         let attached = HiddenHost(NDPageTabs(store: store), size: NSSize(width: 390, height: 80))
@@ -369,6 +424,73 @@ final class BrainBarNativeTabSelectionTests: XCTestCase {
 
     private func visibleLens(in control: NSSegmentedControl) -> NSView? {
         control.subviews.first { $0.identifier?.rawValue == "GlassTabMotionLens" && !$0.isHidden }
+    }
+
+    private func checkPointerRelease(path: [Int], start: Int = 0, press: Int? = nil, target: Int,
+                                     check: (NSSegmentedControl, GlassTabPager) throws -> Void) throws {
+        guard #available(macOS 27.0, *) else { throw XCTSkip("Requires AppKit's glass press-and-drag tracking") }
+        let store = fixture()
+        store.tabs.jump(to: start)
+        let host = HiddenHost(NDPageTabs(store: store), size: NSSize(width: 390, height: 80))
+        defer { host.window.close() }
+        let control = try control(in: host.view, named: "Pages")
+        let pager = store.tabs
+        pager.isLive = { true }
+        XCTAssertEqual(control.selectedSegment, start)
+
+        var nativeSelections: [Int] = []
+        var requestedFrames = 0
+        pager.onNeedsFrames = { if $0 { requestedFrames += 1 } }
+        let releaseFrames = pager.presentationChanges.sink { nativeSelections.append(control.selectedSegment) }
+        defer { releaseFrames.cancel() }
+
+        try trackPointer(on: control, press: press ?? start, path: path, release: XCTUnwrap(path.last))
+        try check(control, pager)
+        XCTAssertEqual(pager.selection, target)
+        XCTAssertEqual(pager.progress, Double(target), "The page adopts the native release immediately")
+        XCTAssertEqual(control.selectedSegment, target, "The native selection stays on the release tab")
+        let release = CACurrentMediaTime()
+        for frame in 1...60 {
+            pager.tick(at: release + Double(frame) / 120)
+            nativeSelections.append(control.selectedSegment)
+        }
+        host.layout()
+        XCTAssertEqual(requestedFrames, 0, "No pager spring after native mouse-up")
+        XCTAssertEqual(Set(nativeSelections), [target], "Every frame keeps the native release selection")
+        XCTAssertEqual(control.selectedSegment, target, "A SwiftUI update preserves the release selection")
+        XCTAssertNil(visibleLens(in: control))
+    }
+
+    private func trackPointer(on control: NSSegmentedControl, press: Int, path: [Int], release: Int) throws {
+        let down = try pointerEvent(.leftMouseDown, point: pointerPoint(for: press, in: control), in: control)
+        let drags = try path.map { index in
+            try pointerEvent(.leftMouseDragged, point: pointerPoint(for: index, in: control), in: control)
+        }
+        let up = try pointerEvent(.leftMouseUp, point: pointerPoint(for: release, in: control), in: control)
+        // Feed AppKit's own cell tracking loop without posting anything to the desktop session.
+        for event in drags + [up] { NSApplication.shared.postEvent(event, atStart: false) }
+        control.mouseDown(with: down)
+        XCTAssertEqual(control.window?.currentEvent?.type, .leftMouseUp, "AppKit consumed the queued release")
+        XCTAssertEqual(control.window?.currentEvent?.locationInWindow, up.locationInWindow,
+                       "AppKit consumed this gesture's mouse-up")
+    }
+
+    private func pointerPoint(for index: Int, in control: NSSegmentedControl) throws -> NSPoint {
+        let window = try XCTUnwrap(control.window)
+        let children = try XCTUnwrap(control.cell?.accessibilityChildren() as? [NSAccessibilityElement])
+        let frames = children.map { window.convertFromScreen($0.accessibilityFrame()) }
+        XCTAssertEqual(frames.count, control.segmentCount)
+        if frames.indices.contains(index) { return NSPoint(x: frames[index].midX, y: frames[index].midY) }
+        let bounds = control.convert(control.bounds, to: nil)
+        return NSPoint(x: index < 0 ? bounds.minX - 12 : bounds.maxX + 12, y: bounds.midY)
+    }
+
+    private func pointerEvent(_ type: NSEvent.EventType, point: NSPoint, in control: NSSegmentedControl) throws -> NSEvent {
+        let window = try XCTUnwrap(control.window)
+        return try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                                               timestamp: CACurrentMediaTime(), windowNumber: window.windowNumber,
+                                               context: nil, eventNumber: 0, clickCount: 1,
+                                               pressure: type == .leftMouseUp ? 0 : 1))
     }
 
     private func simulatePointerTracking(_ control: NSSegmentedControl, check: (String) -> Void) throws {
