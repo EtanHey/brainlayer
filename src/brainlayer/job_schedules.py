@@ -6,7 +6,7 @@ import os
 import uuid
 from pathlib import Path
 
-from .backup_schedule import PLIST, ScheduleError, _shipped_setting, parse_time, read_setting
+from .backup_schedule import PLIST, ScheduleError, parse_time, read_setting, shipped_setting
 from .launcher_policy_reconcile import dispatch_launcher
 from .maintenance_control import DEFAULT_WINDOW, hold_budget
 
@@ -44,7 +44,7 @@ def inherited_setting(name, setting, now):
 
 def initial_rows(journal, now):
     setting = read_setting(journal)
-    defaults = setting or _shipped_setting()
+    defaults = setting or shipped_setting()
     return {
         name: dict(
             **inherited_setting(name, defaults, now),
@@ -83,7 +83,7 @@ def records(journal):
             or dt.datetime.fromisoformat(row["effective_at"]).tzinfo is None
         ):
             raise ScheduleError("The installed job schedule is invalid.")
-    expected = read_setting(journal) or _shipped_setting()
+    expected = read_setting(journal) or shipped_setting()
     if any(rows[DATABASE][k] != v for k, v in expected.items()):
         raise ScheduleError("The database reservation differs from the dispatch record.")
     return rows
@@ -145,14 +145,17 @@ def due_jobs(rows, entries, now):
         if row.get("legacy_quiet_window") and not legacy_hold_eligible(row, now):
             continue
         last = entries.get(name)
-        if last and dt.date.fromisoformat(last["due_at"][:10]) >= date.date():
-            if (
+        if (
+            last
+            and dt.date.fromisoformat(last["due_at"][:10]) >= date.date()
+            and (
                 last.get("upload_pending")
                 or last.get("snapshot_pending")
                 or last["state"] != "deferred"
                 or last["due_at"] != date.isoformat()
-            ):
-                continue
+            )
+        ):
+            continue
         due[name] = date
     return due
 
@@ -213,29 +216,6 @@ def overlaps_database_slot(row, now, maximum_seconds):
     return (
         next_due is not None and next_due.timestamp() - now.timestamp() <= maximum_seconds + LEAD_TIME.total_seconds()
     )
-
-
-def verified_upload(due, now):
-    """An upload subprocess can exit cleanly with nothing pending. Require today's actual proof."""
-    from .backup_daily import read_dated_backup_receipts
-    from .backup_occurrence import _recorded_by
-    from .health_verdict import backup_facts
-    from .paths import resolve_db_path
-
-    try:
-        dated = read_dated_backup_receipts(resolve_db_path())
-    except FileNotFoundError:
-        return False
-    closed = due.date() < now.date()
-    cutoff = dt.datetime.combine(due.date() + dt.timedelta(days=1), dt.time(), tzinfo=due.tzinfo) if closed else now
-    receipts = [
-        row
-        for created, row in dated
-        if created.astimezone(due.tzinfo).date() == due.date()
-        and created <= now
-        and _recorded_by(row, cutoff, closed=closed)
-    ]
-    return backup_facts(receipts, as_of=now).offsite_verified_at is not None
 
 
 def scheduled_row(name, row, now, entries, due):

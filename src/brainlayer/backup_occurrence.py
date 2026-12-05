@@ -49,6 +49,24 @@ def _recorded_by(row: dict, cutoff: dt.datetime, *, closed: bool) -> bool:
     return recorded < cutoff if closed else recorded <= cutoff
 
 
+def verified_upload(due, now):
+    """An upload subprocess can exit cleanly with nothing pending. Require today's actual proof."""
+    try:
+        dated = backup.read_dated_backup_receipts(resolve_db_path())
+    except FileNotFoundError:
+        return False
+    closed = due.date() < now.date()
+    cutoff = dt.datetime.combine(due.date() + dt.timedelta(days=1), dt.time(), tzinfo=due.tzinfo) if closed else now
+    receipts = [
+        row
+        for created, row in dated
+        if created.astimezone(due.tzinfo).date() == due.date()
+        and created <= now
+        and _recorded_by(row, cutoff, closed=closed)
+    ]
+    return backup_facts(receipts, as_of=now).offsite_verified_at is not None
+
+
 def _proof_receipts(
     receipts: list[tuple[dt.datetime, dict]], occurrence: dict, now: dt.datetime, *, closed: bool
 ) -> tuple[list[dict], dict[tuple[str, dt.datetime], dict]]:

@@ -151,21 +151,25 @@ def migrate(*, home, **options):
             template = options["templates"] / f"{NEW[1]}.plist"
             if result["keg"] == options["keg"] and dispatch_launcher(plistlib.loads(read_owned(template))):
                 result = _migrate(home=home, **options)
-        if result["phase"] == "migrated" and not result.get("restart_fallback") and dispatch_installed(result):
-            if SCHEDULES not in result:
-                from datetime import UTC, datetime
+        if (
+            result["phase"] == "migrated"
+            and not result.get("restart_fallback")
+            and dispatch_installed(result)
+            and SCHEDULES not in result
+        ):
+            from datetime import UTC, datetime
 
-                raw = read_owned(receipt)
-                if json.loads(raw) != result:
-                    raise RuntimeError("schedule migration preimage changed")
-                result = result | {SCHEDULES: initial_rows(result, datetime.now(UTC))}
-                update(
-                    receipt,
-                    raw,
-                    json.dumps(result).encode(),
-                    migration_archive(home / "Library/LaunchAgents", result),
-                    write_file,
-                )
+            raw = read_owned(receipt)
+            if json.loads(raw) != result:
+                raise RuntimeError("schedule migration preimage changed")
+            result = result | {SCHEDULES: initial_rows(result, datetime.now(UTC))}
+            update(
+                receipt,
+                raw,
+                json.dumps(result).encode(),
+                migration_archive(home / "Library/LaunchAgents", result),
+                write_file,
+            )
         return result
 
 

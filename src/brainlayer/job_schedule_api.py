@@ -28,7 +28,7 @@ def error(code, reason, **fields):
 
 def measured(home, runtime):
     receipt, raw, journal = backup.read_journal(home)
-    active = backup._current(home, runtime, journal)
+    active = backup.current_schedule(home, runtime, journal)
     if not active["editable"]:
         raise RequestError("unavailable", active["reason"])
     rows = jobs.records(journal)
@@ -83,7 +83,7 @@ def _changed(name, row, *, time, on, off, weekday, default, revision):
     if weekday is not None and (name not in jobs.WEEKLY or str(weekday) not in tuple("1234567")):
         raise RequestError("invalid_request", "Choose an ISO weekday from 1 to 7 for a weekly job.")
     if default:
-        values = jobs.inherited_setting(name, backup._shipped_setting(), local_now()) | dict(
+        values = jobs.inherited_setting(name, backup.shipped_setting(), local_now()) | dict(
             source="default", weekday=7 if name in jobs.WEEKLY else None
         )
     else:
@@ -127,7 +127,7 @@ def _save(home, runtime, name, control, options):
         # Keep the DB reservation readable throughout a sibling save. A single
         # atomic journal replacement changes only the dispatch record.
         committed = json.dumps(journal | {jobs.SCHEDULES: rows, "independent_schedules": True}).encode()
-        archive = backup._archive(home, journal)
+        archive = backup.schedule_archive(home, journal)
         with backup.schedule_idle(home, control):
             try:
                 archive_replace(receipt, raw, committed, archive, write_new_file)
@@ -140,7 +140,7 @@ def _save(home, runtime, name, control, options):
                     archive_replace(receipt, committed, raw, archive, write_new_file)
                 raise
     database = rows[jobs.DATABASE]
-    backup._set_locked(
+    backup.set_schedule_locked(
         home,
         runtime,
         receipt,

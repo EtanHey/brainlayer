@@ -93,7 +93,7 @@ def test_conditional_saves_and_failed_reload_return_committed_row(installed):
     replies = [f.result() for f in futures]
     assert sorted(r["status"] for r in replies) == ["error", "ok"]
     assert replies[0]["job"] == replies[1]["job"]
-    assert next(r for r in replies if r["status"] == "error")["code"] == "stale_revision"
+    assert [r["code"] for r in replies if r["status"] == "error"] == ["stale_revision"]
     runner.fail = legacy.MAINTENANCE
     failed = change(home, runtime, "backup-daily", before["backup-daily"], time="16:30", off=True)
     assert failed["status"] == "error" and failed["job"] == before["backup-daily"]

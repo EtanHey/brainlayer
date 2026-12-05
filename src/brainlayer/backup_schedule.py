@@ -83,7 +83,7 @@ def schedule_templates():
     return (package / "launchd" / PLIST, package.parents[1] / "scripts/launchd" / PLIST)
 
 
-def _shipped_setting():
+def shipped_setting():
     try:
         template = next(path for path in schedule_templates() if path.is_file())
         entry = plistlib.loads(template.read_bytes())[CALENDAR_KEY]
@@ -112,7 +112,7 @@ def read_journal(home):
     return path, raw, document
 
 
-def _archive(home, journal):
+def schedule_archive(home, journal):
     from .migration_custody import migration_archive
 
     try:
@@ -205,7 +205,7 @@ def _dispatch_path(path):
 
     try:
         document = plistlib.loads(read_owned(path))
-    except (ValueError, TypeError, AttributeError, ExpatError, plistlib.InvalidFileException):
+    except (ValueError, TypeError, AttributeError, ExpatError):
         raise ScheduleError("The installed maintenance plist could not be decoded.") from None
     if not isinstance(document, dict):
         raise ScheduleError("The installed maintenance plist is invalid.")
@@ -272,7 +272,7 @@ def _editability_reason(home, journal, daily):
     return reason
 
 
-def _current(home, runtime, journal):
+def current_schedule(home, runtime, journal):
     from .launchd_calendar import local_now, next_occurrence
 
     setting = read_setting(journal)
@@ -350,7 +350,7 @@ def recover_schedule(home, runtime, receipt, expected, journal):
     previous = {key: value for key, value in journal.items() if key != PENDING} | {"phase": "migrated"}
     requested = read_setting({SETTING: journal[PENDING]})
     path, old, daily = _definition(home, previous)
-    archive = _archive(home, previous)
+    archive = schedule_archive(home, previous)
     recover_staging(receipt, archive, destinations=(path,))
     new = apply_setting(old, requested)
     current = read_owned(path)
@@ -385,7 +385,7 @@ def list_schedule(home, runtime):
 def _legacy_job(home, runtime, journal):
     from .job_schedules import INDEPENDENT_REASON
 
-    current = _current(home, runtime, journal)
+    current = current_schedule(home, runtime, journal)
     if journal.get("independent_schedules"):
         return current | dict(time=None, next_run=None, editable=False, reason=INDEPENDENT_REASON)
     return current
@@ -393,7 +393,7 @@ def _legacy_job(home, runtime, journal):
 
 def _requested_setting(current_time, time, off, default):
     if default:
-        return _shipped_setting()
+        return shipped_setting()
     return {"time": time if time is not None else current_time, "enabled": not off}
 
 
@@ -436,24 +436,24 @@ def _recover_write(home, runtime, receipt, archive, expected, committed_bytes, p
 
 
 def _confirmed_job(home, runtime, committed, settings):
-    job = _current(home, runtime, committed)
+    job = current_schedule(home, runtime, committed)
     observed = {"time": job["time"], "enabled": job["enabled"]}
     if not job["editable"] or observed != settings:
         raise ScheduleError("Launchd did not report the expected maintenance schedule.")
     return job
 
 
-def _set_locked(home, runtime, receipt, expected, journal, time, off, on, default, *, updated_rows=None):
+def set_schedule_locked(home, runtime, receipt, expected, journal, time, off, on, default, *, updated_rows=None):
     from .consolidation_plan import read_owned
     from .migration_custody import write_launch_agent, write_new_file
     from .migration_journal import archive_replace
 
-    current = _current(home, runtime, journal)
+    current = current_schedule(home, runtime, journal)
     if not current["editable"]:
         raise ScheduleError(current["reason"])
     settings = _requested_setting(current["time"], time, off, default)
     path, old, daily = _definition(home, journal)
-    archive = _archive(home, journal)
+    archive = schedule_archive(home, journal)
     saved = parse_time(settings["time"])
     target = saved if settings["enabled"] else None
     new = apply_setting(old, settings) if target != daily else old
@@ -530,7 +530,7 @@ def set_schedule(home, runtime, job_id, *, time=None, off=False, on=False, defau
                     from .job_schedules import INDEPENDENT_REASON
 
                     raise ScheduleError(INDEPENDENT_REASON)
-                job = _set_locked(home, runtime, receipt, expected, journal, time, off, on, default)
+                job = set_schedule_locked(home, runtime, receipt, expected, journal, time, off, on, default)
                 return {"status": "ok", "job": job}
         except (OSError, RuntimeError, ValueError, TypeError, KeyError) as failure:
             try:

@@ -3,6 +3,7 @@
 import asyncio
 import datetime as dt
 import fcntl
+import functools
 import json
 import logging
 import math
@@ -15,11 +16,10 @@ import uuid
 from contextlib import ExitStack, asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from functools import partial
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
-from . import job_schedules, maintenance_control, supervisor_jobs
+from . import backup_occurrence, job_schedules, maintenance_control, supervisor_jobs
 from .backup_daily import (
     BACKUP_CALENDAR_DEADLINE_ENV,
     BACKUP_INVOCATION_ENV,
@@ -979,7 +979,7 @@ async def _drain(worker):
 async def _blocking(operation, *args, **kwargs):
     label = getattr(operation, "__qualname__", type(operation).__name__)
     began = time.monotonic()
-    worker = asyncio.get_running_loop().run_in_executor(None, partial(operation, *args, **kwargs))
+    worker = asyncio.get_running_loop().run_in_executor(None, functools.partial(operation, *args, **kwargs))
     operations = _calendar_operations.get()
     if operations is not None:
         operations[worker] = CalendarOperation(label, began)
@@ -1274,8 +1274,6 @@ async def run_calendar(
             raise ValueError("unknown calendar state")
         await _blocking(_recover_abandoned, directory, state, steps, today=now_fn().date())
         if dated_snapshot:
-            from . import backup_occurrence
-
             now = now_fn()
             occurrence = await _blocking(backup_occurrence.reconcile, directory, now)
             if snapshot_recovery:
@@ -1551,7 +1549,7 @@ async def run_calendar(
             if per_job and step.name == job_schedules.DATABASE and code == 0 and not stopped:
                 if upload_recovery and job_schedules.recovery_due(rows, entries, job_schedules.DATABASE, now_fn()):
                     job_due = dt.datetime.fromisoformat(entries[job_schedules.DATABASE]["due_at"])
-                if job_due and not await _blocking(job_schedules.verified_upload, job_due, now_fn()):
+                if job_due and not await _blocking(backup_occurrence.verified_upload, job_due, now_fn()):
                     code, reason = 75, "dated-upload-unconfirmed"
             if code not in (0, 75) and not stopped:
                 results[step.name] = "failed"  # Retain the child failure even if completion is cancelled.
