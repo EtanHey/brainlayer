@@ -75,7 +75,7 @@ final class BrainBarNewDesignR111Tests: XCTestCase {
             Row(id: "A6", c: with(["ingest": .red]) { $0.watcher = .init(alertReasons: ["file_ingestion_failure"]) },
                 title: Say.unreadFiles.text, line: Say.unreadFilesLine.text, action: .copyReport, agent: true, needs: true),
             Row(id: "A7", c: with([:], Check(name: "ingest", state: .red, note: "", contextCodes: ["growth_not_indexed:cursor"])),
-                title: "Cursor’s sessions aren’t being read", line: Say.providerUnreadLine.text, action: .copyReport, agent: true, needs: true),
+                title: "Grok Build’s sessions aren’t being read", line: Say.providerUnreadLine.text, action: .copyReport, agent: true, needs: true),
             Row(id: "B1", c: with([:], Check(name: "stores", state: .red, ageS: 7200, note: "")),
                 title: Say.savesStuck.text, line: "The oldest has waited 2\(nb)h and isn’t in memory yet.", action: .copyReport, agent: true, needs: true),
             Row(id: "B2", c: with([:], Check(name: "stores", state: .amber, ageS: 720, note: "")),

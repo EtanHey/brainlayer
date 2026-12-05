@@ -97,7 +97,7 @@ final class BrainBarAgentsBothMacsTests: XCTestCase {
         XCTAssertEqual(m.rows, [], "no single-Mac rows beside the Macs")
         XCTAssertEqual(m.macs.map(\.name), ["MacBook Pro", "Local\u{2019}s MacBook Pro"])
         XCTAssertEqual(m.macs.map(\.isThisMac), [true, false])
-        XCTAssertEqual(m.macs[1].counts?.map(\.label), ["Claude", "Codex", "Cursor", "Antigravity"])
+        XCTAssertEqual(m.macs[1].counts?.map(\.label), ["Claude", "Codex", "Grok Build", "Antigravity"])
         XCTAssertEqual(m.macs[1].counts?.map(\.running), [1, 5, 0, 1])
     }
 
@@ -112,7 +112,7 @@ final class BrainBarAgentsBothMacsTests: XCTestCase {
         let m = model(try snapshot("processes-only"))
         XCTAssertEqual(m.macs, [])
         XCTAssertEqual(m.lines, [Say.agentsPanelThisMacLine, Say.agentsOtherMacNeedsT3])
-        XCTAssertEqual(m.rows.map(\.label), ["Claude", "Codex", "Cursor", "Antigravity"])
+        XCTAssertEqual(m.rows.map(\.label), ["Claude", "Codex", "Grok Build", "Antigravity"])
         XCTAssertEqual(m.rows.map(\.value), ["5 running", "3 running", "none running", "none running"])
     }
 
@@ -125,10 +125,77 @@ final class BrainBarAgentsBothMacsTests: XCTestCase {
 
     func testVoiceOverReadsOneSentencePerMac() {
         XCTAssertEqual(Say.agentsRunning(mac: "MacBook Pro", isThisMac: true, [.claude: 2, .codex: 0, .cursor: 0, .gemini: 0]),
-                       "MacBook Pro, this Mac: Claude 2 running, Codex none running, Cursor none running, Antigravity none running.")
+                       "MacBook Pro, this Mac: Claude 2 running, Codex none running, Grok Build none running, Antigravity none running.")
         XCTAssertEqual(Say.agentsRunning(mac: "Local\u{2019}s MacBook Pro", isThisMac: false, [.codex: 5]),
-                       "Local\u{2019}s MacBook Pro: Claude none running, Codex 5 running, Cursor none running, Antigravity none running.")
+                       "Local\u{2019}s MacBook Pro: Claude none running, Codex 5 running, Grok Build none running, Antigravity none running.")
         XCTAssertEqual(Say.agentsRunning(mac: "MacBook Pro", isThisMac: true, nil), "MacBook Pro, this Mac: not reachable.")
+    }
+
+    func testGrokBuildIsNamedInBothPopoverModesAndVoiceOver() throws {
+        let t3 = model(try snapshot("both-busy"))
+        XCTAssertEqual(t3.macs.first?.counts?[2].label, "Grok Build")
+        XCTAssertTrue(t3.macs.first?.spoken.contains("Grok Build 1 running") == true)
+        XCTAssertEqual(model(try snapshot("processes-only")).rows[2].label, "Grok Build")
+        let pipeline = Self.store(try snapshot("both-busy")).r1.pipeline
+        XCTAssertEqual(NDPipelineChart.providerLabel(.cursor, state: pipeline), "Grok Build, 1 agent running")
+        XCTAssertEqual(AgentFamily.cursor.rawValue, "cursor")
+    }
+
+    func testEachPopoverProviderDrawsItsPipelineLogo() throws {
+        let t3 = model(try snapshot("both-busy"))
+        let local = model(try snapshot("processes-only"))
+        for (index, (family, _)) in L.agentRows.enumerated() {
+            // Hide the provider text so only the artwork can match the strip silhouette.
+            var perMac = t3
+            var mac = try XCTUnwrap(t3.macs.first)
+            var count = try XCTUnwrap(mac.counts?[index])
+            count.label = ""
+            mac.counts = [count]
+            perMac.macs = [mac]
+
+            var processes = local
+            var row = local.rows[index]
+            row.label = ""
+            processes.rows = [row]
+
+            for (name, original) in [("linked Mac", perMac), ("local processes", processes)] {
+                var panel = original
+                panel.lines = []
+                panel.title = ""
+                let view = NDStationPanelBody(model: panel)
+                    .frame(width: 300, height: 100, alignment: .topLeading)
+                    .background(Color.white)
+                    .environment(\.colorScheme, .light)
+                let rep = try NDRenderHarness.host(view, size: NSSize(width: 300, height: 100), appearance: .aqua)
+                XCTAssertTrue(Self.containsLogo(family, in: rep), "\(name): missing \(family) pipeline logo")
+            }
+        }
+    }
+
+    private static func containsLogo(_ family: AgentFamily, in rep: NSBitmapImageRep) -> Bool {
+        // Compare the actual 2x ink pattern at the panel's leading inset to the strip's vector path.
+        let icon = NDProvider.icon(family)
+        let pixels = 24
+        let shape = NDSVGPath.path(icon.path, viewBox: icon.viewBox, in: CGRect(x: 0, y: 0, width: pixels, height: pixels))
+        let mask = (0..<pixels).flatMap { y in
+            (0..<pixels).map { x in shape.contains(CGPoint(x: Double(x) + 0.5, y: Double(y) + 0.5), eoFill: icon.evenOdd) }
+        }
+        for x in 27...29 {
+            let ink = (0..<rep.pixelsHigh).flatMap { y in
+                (0..<pixels).map { dx in
+                    guard let color = rep.colorAt(x: x + dx, y: y)?.usingColorSpace(.sRGB) else { return false }
+                    return color.alphaComponent > 0.9 && color.redComponent < 0.65
+                }
+            }
+            for y in 0...(rep.pixelsHigh - pixels) {
+                let candidate = ink[(y * pixels)..<((y + pixels) * pixels)]
+                let pairs = zip(mask, candidate)
+                let common = pairs.count { $0.0 && $0.1 }
+                let combined = pairs.count { $0.0 || $0.1 }
+                if Double(common) > Double(combined) * 0.8 { return true }
+            }
+        }
+        return false
     }
 
     func testAMacWithNoNameStillReadsAsAMac() {

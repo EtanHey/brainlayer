@@ -57,7 +57,7 @@ enum NDPipelineLayout {
         if faulted { return faultRingOuter }
         let icon = NDProvider.icon(family), half = iconSize / 2
         let box = CGRect(x: -half, y: -half, width: iconSize, height: iconSize)
-        let ink = NDSVGPath.path(icon.path, viewBox: icon.viewBox, in: box).boundingRect
+        let ink = icon.shape(in: box).boundingRect
         return ink.isEmpty ? half : -ink.minX
     }
 

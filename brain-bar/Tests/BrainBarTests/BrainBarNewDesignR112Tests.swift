@@ -62,7 +62,7 @@ final class BrainBarNewDesignR112Tests: XCTestCase {
             ("nightly", Fixture.inputs(.nightlyFailing), "Nightly check-up failed 3 nights", .jobs, "failed 3 nights"),
             ("weekly", weeklyFailing, "Weekly clean failed 2 weeks", .weekly, "failed 2 weeks"),
             ("saves", Fixture.inputs(.savesStuck), "Saves are stuck", .queue, "stuck 2\u{00A0}h"),
-            ("agent", Fixture.inputs(.agentNotRead), "Cursor\u{2019}s sessions aren\u{2019}t being read", .read, "Cursor not read"),
+            ("agent", Fixture.inputs(.agentNotRead), "Grok Build\u{2019}s sessions aren\u{2019}t being read", .read, "Grok Build not read"),
         ]
         for (id, inputs, sentence, station, tail) in cases {
             let m = NDModel.make(inputs), r1 = NDR1.make(inputs, m)
@@ -150,7 +150,7 @@ final class BrainBarNewDesignR112Tests: XCTestCase {
     /// E4: a missing agent's status reads red like every fault status; Read gets no ring and no badge.
     func testE4AMissingAgentsStatusIsRed() {
         let p = r1(.agentNotRead).pipeline
-        XCTAssertEqual(p.status[.read]?.text, "Cursor not read")
+        XCTAssertEqual(p.status[.read]?.text, "Grok Build not read")
         XCTAssertEqual(p.status[.read]?.severity, .red)
         XCTAssertFalse(p.faults.contains(.read), "no ring, no badge on Read (L41)")
         XCTAssertFalse(p.agentFaults.isEmpty, "the provider's icon keeps the fault")

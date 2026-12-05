@@ -1245,7 +1245,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
         XCTAssertEqual(agent.agentFaults, [.cursor: .red])
         XCTAssertEqual(agent.treatment(.agents), .fault)
         XCTAssertTrue(NDPipe.allCases.allSatisfy { agent.look($0) == .flowing }, "an agent's fault is its icon, no pipe changes")
-        XCTAssertEqual(agent.status[.read], .init(text: Say.providerNotRead("Cursor"), severity: .red), "R1.12 (E4): red, like every fault status")
+        XCTAssertEqual(agent.status[.read], .init(text: Say.providerNotRead("Grok Build"), severity: .red), "R1.12 (E4): red, like every fault status")
 
         for name in [Fixture.Name.driveSignedOut, .reconnectWaiting] {
             let drive = pipeline(name)
@@ -1995,7 +1995,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
     /// R1.4 changes 1 to 3, L34, L38: four provider icons named for their providers; the fault lands on exactly the
     /// provider a check names, and on none in every other fixture.
     func testProviderIconsAreNamedAndOnlyTheNamedOneFaults() throws {
-        XCTAssertEqual(NDPipelineLayout.agentRows.map { NDProvider.name($0.0) }, ["Claude", "Codex", "Cursor", "Antigravity"])
+        XCTAssertEqual(NDPipelineLayout.agentRows.map { NDProvider.name($0.0) }, ["Claude", "Codex", "Grok Build", "Antigravity"])
         let chart = try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent("Sources/BrainBar/NewDesign/NDPipelineChart.swift"), encoding: .utf8)
         let providers = try XCTUnwrap(chart.components(separatedBy: "ForEach(NDPipelineLayout.agentRows").last?.components(separatedBy: ".position(c)").first)
@@ -2053,7 +2053,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
         let i = Fixture.inputs(.calm)
         // w307: the group's panel lists the four providers as its rows, each with its running count.
         XCTAssertEqual(NDStationPopover.lines(.agents, i, pipeline(.calm)), [Say.agentsPanelLine])
-        XCTAssertEqual(NDStationPopover.rows(.agents, i, NDModel.make(i)).map(\.label), ["Claude", "Codex", "Cursor", "Antigravity"])
+        XCTAssertEqual(NDStationPopover.rows(.agents, i, NDModel.make(i)).map(\.label), ["Claude", "Codex", "Grok Build", "Antigravity"])
     }
 
     func testSessionsAndSavesWordsAreInTheirStationHovers() {
@@ -2608,7 +2608,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
     func testAFailingProviderIconOpensItsFaultPanel() throws {
         let store = NDStore(fixture: Fixture.inputs(.agentNotRead), page: .overview)
         let fault = NDStationPopover.model(.agents, item: store.r1.stationItems[.agents], store.inputs, store.model, store.r1.pipeline)
-        XCTAssertEqual(fault.title, Say.agentNotRead("Cursor"))
+        XCTAssertEqual(fault.title, Say.agentNotRead("Grok Build"))
         XCTAssertEqual(fault.action?.kind, .copyReport)
         let calm = NDStore(fixture: Fixture.inputs(.calm), page: .overview)
         let explain = NDStationPopover.model(.agents, item: calm.r1.stationItems[.agents], calm.inputs, calm.model, calm.r1.pipeline)
@@ -2945,7 +2945,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
         let stuck = NDR1.make(Fixture.inputs(.savesStuck), NDModel.make(Fixture.inputs(.savesStuck)))
         XCTAssertEqual(stuck.problemRows.map(\.words), ["Saves are stuck"])
         let agent = NDR1.make(Fixture.inputs(.agentNotRead), NDModel.make(Fixture.inputs(.agentNotRead)))
-        XCTAssertEqual(agent.problemRows.map(\.words), ["Cursor\u{2019}s sessions aren\u{2019}t being read"])
+        XCTAssertEqual(agent.problemRows.map(\.words), ["Grok Build\u{2019}s sessions aren\u{2019}t being read"])
     }
 
     /// R1.10 A 4 (L51): with one problem the headline is "1 thing needs you" and the row names the problem; the two never

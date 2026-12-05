@@ -57,7 +57,7 @@ import XCTest
     func testVoiceOverReadsEachHarnessWithItsCount() {
         let state = NDPipelineState.make(inputs(mixed))
         XCTAssertEqual(AgentFamily.allCases.map { NDPipelineChart.providerLabel($0, state: state) },
-                       ["Claude, 7 agents running", "Codex, 2 agents running", "Cursor, no agents running", "Antigravity, 1 agent running"])
+                       ["Claude, 7 agents running", "Codex, 2 agents running", "Grok Build, no agents running", "Antigravity, 1 agent running"])
         let unknown = NDPipelineState.make(inputs(unmeasured))
         XCTAssertEqual(NDPipelineChart.providerLabel(.codex, state: unknown), "Codex, running agents not known")
     }
@@ -65,7 +65,7 @@ import XCTest
     func testTheHoverPanelListsEveryHarnessWithItsCount() {
         let i = inputs(mixed)
         let rows = NDStationPopover.rows(.agents, i, NDModel.make(i))
-        XCTAssertEqual(rows.map(\.label), ["Claude", "Codex", "Cursor", "Antigravity"])
+        XCTAssertEqual(rows.map(\.label), ["Claude", "Codex", "Grok Build", "Antigravity"])
         XCTAssertEqual(rows.map(\.value), ["7 running", "2 running", "none running", "1 running"])
         // #1899 R1 (N1): idle and unknown rows are quiet (t2 regular); running ones keep the value style.
         XCTAssertEqual(rows.map(\.quiet), [false, false, true, false])
