@@ -65,17 +65,20 @@ def test_new_settings_has_no_design_choice_or_switch_back_caption():
     assert "You can switch back at any time." not in sentences
 
 
-def test_each_activity_chart_carries_its_own_scale_in_the_gutter():
-    # w435: two charts, each with its own scale and name in the gutter, not one legend scale per mirrored half.
+def test_activity_chart_has_one_labelled_axis_for_all_three_series():
+    # w487 (Phase 20, owner's review of 1.6.23): a taller mark means a bigger number, so the two-chart, two-scale
+    # gutter of w435 is gone. One axis: the full-height count at the top, named for "all three", and 0 at the baseline.
     source = (ROOT / "NewDesign/NDWindow.swift").read_text()
-    gutter = source.split("ForEach(Self.scaleTicks(wave, known: known), id: \\.chart) { tick in", 1)[1]
+    gutter = source.split("ForEach(Self.scaleTicks(wave, known: known), id: \\.count) { tick in", 1)[1]
     gutter = gutter.split(".transaction", 1)[0]
-    assert "Text(Self.scaleLabel(tick.count, unit: unit))" in gutter
+    assert "Text(Self.tickLabel(tick, unit: unit))" in gutter
     assert ".frame(width: Self.gutter - 6, alignment: .leading)" in gutter
     assert ".position(x: (Self.gutter - 6) / 2, y: tick.y)" in gutter
-    assert "Self.chartName(chart)" in source
-    # w435 round 2 (QA BB-4): the shared upper scale's name says both series, in every range.
-    assert "[(Say.saved, .saved), (Say.chartNameSeparator, .separator), (Say.readWord, .agentRead)]" in source
+    assert "Text(Say.activityAxisName)" in gutter
+    assert "Self.chartName(" not in source
+    assert "NDWaveform.sharedScale(wave)" in source
+    sentences = (ROOT / "BrainBarMenuSentences.swift").read_text()
+    assert 'static let activityAxisName = "all three"' in sentences
 
 
 def test_old_design_preferences_cannot_select_another_design():
