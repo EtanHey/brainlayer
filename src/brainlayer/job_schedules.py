@@ -42,10 +42,10 @@ def inherited_setting(name, setting, now):
     return values
 
 
-def initial_rows(journal, now):
+def initial_rows(journal, now, *, legacy_calendar=None):
     setting = read_setting(journal)
     defaults = setting or shipped_setting()
-    return {
+    rows = {
         name: dict(
             **inherited_setting(name, defaults, now),
             weekday=7 if name in WEEKLY else None,
@@ -55,6 +55,20 @@ def initial_rows(journal, now):
         )
         for name in JOBS
     }
+    if legacy_calendar is not None:
+        from .consolidation_plan import read_owned
+
+        try:
+            marker = json.loads(read_owned(legacy_calendar / "state.json")).get("last_weekly")
+        except FileNotFoundError:
+            marker = None
+        sunday = now.date() - dt.timedelta(days=(now.weekday() + 1) % 7)
+        if marker is not None and dt.date.fromisoformat(marker) >= sunday:
+            sunday = dt.date.fromisoformat(marker) + dt.timedelta(weeks=1)
+        effective = dt.datetime.combine(sunday, dt.time(), now.tzinfo)
+        for name in WEEKLY:
+            rows[name]["effective_at"] = effective.isoformat()
+    return rows
 
 
 def dispatch_installed(journal):
@@ -166,6 +180,10 @@ def mark(directory, entries, name, due, status, reason=None, *, upload_pending=F
     from .supervisor_guard import start_time
 
     entries[name] = {"due_at": due.isoformat(), "state": status, "reason": reason}
+    if name == DATABASE:
+        from .backup_priority import database_identity
+
+        entries[name]["database"] = database_identity()
     if snapshot_pending:
         entries[name]["snapshot_pending"] = True
     if upload_pending:
@@ -311,7 +329,7 @@ def recovery_due(rows, entries, name, now):
     last = entries.get(name, {})
     return (
         due is not None
-        and due.date() == now.date()
+        and (name == "jsonl-backup" or due.date() == now.date())
         and last.get("due_at") == due.isoformat()
         and last.get("state") in {"failed", "deferred", "stopped", "running"}
     )

@@ -1348,6 +1348,17 @@ async def run_calendar(
         env.pop("BRAINLAYER_JOB_WINDOW_HOUR", None)
         env.pop(BACKUP_INVOCATION_ENV, None)
         env.pop(MAINTENANCE_RUN_ID_ENV, None)  # Never let an inherited id stand for this run.
+
+        def reserved_for_database(job_id, step):
+            if not per_job or job_id == job_schedules.DATABASE:
+                return False
+            current = now_fn()
+            db = rows[job_schedules.DATABASE]
+            return job_schedules.overlaps_database_slot(db, current, step.timeout + shutdown_timeout) or (
+                (not dispatch or job_schedules.DATABASE not in due)
+                and job_schedules.DATABASE in job_schedules.due_jobs({job_schedules.DATABASE: db}, entries, current)
+            )
+
         for step in steps:
             active_step = step.name
             if stop.is_set():
@@ -1416,20 +1427,7 @@ async def run_calendar(
                     code = 0
                 elif tracked and occurrence is None:
                     code, reason = 75, "snapshot-not-due"
-                elif (
-                    per_job
-                    and job_id != job_schedules.DATABASE
-                    and (
-                        job_schedules.overlaps_database_slot(
-                            rows[job_schedules.DATABASE], now_fn(), step.timeout + shutdown_timeout
-                        )
-                        or (not dispatch or job_schedules.DATABASE not in due)
-                        and job_schedules.DATABASE
-                        in job_schedules.due_jobs(
-                            {job_schedules.DATABASE: rows[job_schedules.DATABASE]}, entries, now_fn()
-                        )
-                    )
-                ):
+                elif reserved_for_database(job_id, step):
                     code, reason = 75, "database-reservation"
                 elif client is None or _snapshot_upload_dependency(step, steps, results):
                     code, reason = 75, "supervisor-status-unavailable" if client is None else "snapshot-incomplete"
@@ -1446,6 +1444,8 @@ async def run_calendar(
                         states, include_paused=failed_recovery
                     ) or "com.brainlayer.maintenance" in client._disabled(states, include_paused=failed_recovery):
                         code, reason = 75, "disabled"
+                    elif reserved_for_database(job_id, step):
+                        code, reason = 75, "database-reservation"
                     elif not job_due and not await _window(directory, step, now_fn, sleep_fn, stop):
                         code, missed = (143, False) if stop.is_set() else (75, True)
                         if missed:
@@ -1501,33 +1501,36 @@ async def run_calendar(
                                         step_started_at=time.time(),
                                         results=dict(results),
                                     )
-                                    if job_due:
-                                        # Claim before spawn. A vanished child may have effected the change.
-                                        await _blocking(
-                                            job_schedules.mark, directory, entries, job_id, job_due, "running"
+                                    if reserved_for_database(job_id, step):
+                                        code, reason = 75, "database-reservation"
+                                    else:
+                                        if job_due:
+                                            # Claim before spawn. A vanished child may have effected the change.
+                                            await _blocking(
+                                                job_schedules.mark, directory, entries, job_id, job_due, "running"
+                                            )
+                                        code = await _execute_step(
+                                            step,
+                                            held_env,
+                                            directory=directory,
+                                            logs=logs,
+                                            custody=custody,
+                                            guard=guard,
+                                            stop=stop,
+                                            guard_timeout=guard_timeout,
+                                            shutdown_timeout=shutdown_timeout,
+                                            deadline=float(held_env["BRAINLAYER_MAINTENANCE_HOLD_DEADLINE"])
+                                            if "BRAINLAYER_MAINTENANCE_HOLD_DEADLINE" in held_env
+                                            else None,
                                         )
-                                    code = await _execute_step(
-                                        step,
-                                        held_env,
-                                        directory=directory,
-                                        logs=logs,
-                                        custody=custody,
-                                        guard=guard,
-                                        stop=stop,
-                                        guard_timeout=guard_timeout,
-                                        shutdown_timeout=shutdown_timeout,
-                                        deadline=float(held_env["BRAINLAYER_MAINTENANCE_HOLD_DEADLINE"])
-                                        if "BRAINLAYER_MAINTENANCE_HOLD_DEADLINE" in held_env
-                                        else None,
-                                    )
-                                    ended = now_fn()
-                                    if step.name == "index":
-                                        if code == 75:
-                                            reason = await _blocking(_index_deferral_reason, index_log, index_offset)
-                                        # Only attribute the miss to indexing when its measured interval
-                                        # crossed this day's window end. Backup delays get a generic reason.
-                                        window_end = started.replace(hour=6, minute=0, second=0, microsecond=0)
-                                        index_overran_window = started < window_end <= ended
+                                        ended = now_fn()
+                                        if step.name == "index":
+                                            if code == 75:
+                                                reason = await _blocking(_index_deferral_reason, index_log, index_offset)
+                                            # Only attribute the miss to indexing when its measured interval
+                                            # crossed this day's window end. Backup delays get a generic reason.
+                                            window_end = started.replace(hour=6, minute=0, second=0, microsecond=0)
+                                            index_overran_window = started < window_end <= ended
                         except maintenance_control.HoldWindowClosed:
                             code, reason = 75, "maintenance-window"
                         except HoldBusy as exc:
@@ -1547,9 +1550,18 @@ async def run_calendar(
                 if not confirmed and code == 0:
                     code, reason = 75, "snapshot-receipt-unconfirmed"
             if per_job and step.name == job_schedules.DATABASE and code == 0 and not stopped:
-                if upload_recovery and job_schedules.recovery_due(rows, entries, job_schedules.DATABASE, now_fn()):
-                    job_due = dt.datetime.fromisoformat(entries[job_schedules.DATABASE]["due_at"])
-                if job_due and not await _blocking(backup_occurrence.verified_upload, job_due, now_fn()):
+                if upload_recovery:
+                    from .maintenance_upload_recovery import UPLOAD_TARGET_ENV
+
+                    job_due, verified = await _blocking(
+                        backup_occurrence.recovered_upload_proof,
+                        entries.get(job_schedules.DATABASE),
+                        now_fn(),
+                        step.env.get(UPLOAD_TARGET_ENV),
+                    )
+                else:
+                    verified = job_due and await _blocking(backup_occurrence.verified_upload, job_due, now_fn())
+                if job_due and not verified:
                     code, reason = 75, "dated-upload-unconfirmed"
             if code not in (0, 75) and not stopped:
                 results[step.name] = "failed"  # Retain the child failure even if completion is cancelled.

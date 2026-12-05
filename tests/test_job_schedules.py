@@ -102,7 +102,7 @@ def test_conditional_saves_and_failed_reload_return_committed_row(installed):
     assert job_schedule_api.list_jobs(home, runtime)["code"] == "unavailable"
 
 
-def upgrade_shared(setup, monkeypatch, tmp_path, wall, *, off=False):
+def upgrade_shared(setup, monkeypatch, tmp_path, wall, *, off=False, last_weekly=None):
     home = setup[0]
     old_root = tmp_path / "old"
     templates = old_root / "scripts/launchd"
@@ -121,6 +121,10 @@ def upgrade_shared(setup, monkeypatch, tmp_path, wall, *, off=False):
         assert legacy.set_time(home, runner, time=wall)["status"] == "ok"
     if off:
         assert legacy.set_time(home, runner, off=True)["status"] == "ok"
+    if last_weekly is not None:
+        directory = job_schedules.directory_for(home)
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (directory / "state.json").write_text(json.dumps({"last_weekly": last_weekly}))
     installation.invoke(setup, runner, keg="new")
     return runner, LaunchdRuntime(DOMAIN, runner)
 
@@ -467,7 +471,8 @@ def test_snapshot_precedes_upload_and_timer_never_proves_backup(installed, monke
     assert entry["state"] == "deferred" and entry["reason"] == "dated-upload-unconfirmed" and entry["upload_pending"]
 
 
-def test_retry_follows_failed_sessions_even_after_other_jobs_ran(installed, monkeypatch):
+@pytest.mark.parametrize("after_midnight", [False, True])
+def test_retry_follows_failed_sessions_even_after_other_jobs_ran(installed, monkeypatch, after_midnight):
     from brainlayer import maintenance_calendar as calendar
 
     home, runner = installed
@@ -484,6 +489,8 @@ def test_retry_follows_failed_sessions_even_after_other_jobs_ran(installed, monk
     directory.mkdir(exist_ok=True, parents=True)
     job_schedules.mark(directory, {}, "jsonl-backup", now.replace(hour=9), "failed")
     calendar.record(directory, event="runner", kind="nightly", scheduled_date=now.date().isoformat(), steps=["decay"])
+    if after_midnight:
+        now = (now + dt.timedelta(days=1)).replace(hour=1)
     assert calendar._schedule_recovery_selection(directory, now, True)["steps"] == ["jsonl-backup"]
     monkeypatch.setenv("BRAINLAYER_JOB_ALERT_PATH", str(home / "alerts.json"))
     monkeypatch.setattr(
@@ -501,6 +508,12 @@ def test_retry_follows_failed_sessions_even_after_other_jobs_ran(installed, monk
     options = dict(per_job=True, failed_recovery=True, now_fn=lambda: now, recovery_result=reply)
     assert asyncio.run(calendar.run_calendar(plan, directory, home / "logs", recovery_status=True, **options)) == 0
     assert reply["status"] == "ready" and not (home / "retried").exists()
+    if after_midnight:
+        options = dict(per_job=True, transcript_recovery=True, now_fn=lambda: now)
+        with monkeypatch.context() as fresh:
+            fresh.setattr(calendar, "_transcripts_fresh", lambda _now: True)
+            assert asyncio.run(calendar.run_calendar(plan, directory, home / "logs", **options)) == 0
+            assert not (home / "retried").exists()
     assert asyncio.run(calendar.run_calendar(plan, directory, home / "logs", **options)) == 0
     assert (home / "retried").read_text().splitlines() == ["jsonl-backup"]
     assert job_schedules.ledger(directory)["jsonl-backup"]["state"] == "ok"
@@ -560,3 +573,169 @@ def test_primary_snapshot_waits_for_its_dedicated_retry(tmp_path):
     assert not job_schedules.due_jobs(rows, entries, now + dt.timedelta(minutes=1))
     assert job_schedules.recovery_due(rows, entries, "backup-daily", now + dt.timedelta(hours=1))
     assert job_schedules.due_jobs(rows, entries, now + dt.timedelta(days=1))
+
+
+def test_database_save_reports_commit_if_live_readback_fails(installed, monkeypatch):
+    home, runner = installed
+    runtime = LaunchdRuntime(DOMAIN, runner)
+    row = indexed(job_schedule_api.list_jobs(home, runtime))["backup-daily"]
+    real = job_schedules.ledger
+    calls = 0
+
+    def ledger(directory):
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise OSError("fixture readback failed")
+        return real(directory)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(job_schedules, "ledger", ledger)
+        result = change(home, runtime, "backup-daily", row, time="13:00")
+    saved = indexed(job_schedule_api.list_jobs(home, runtime))["backup-daily"]
+    assert saved["time"] == "13:00" and saved["revision"] != row["revision"]
+    assert result["status"] == "error" and result["code"] == "unavailable"
+    assert result["committed"] and "saved" in result["reason"]
+
+
+def test_status_retry_crossing_database_reservation_defers_before_spawn(installed, monkeypatch):
+    from dataclasses import replace
+
+    from brainlayer import maintenance_calendar as calendar
+
+    home, runner = installed
+    runtime = LaunchdRuntime(DOMAIN, runner)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("BRAINLAYER_JOB_ALERT_PATH", str(home / "alerts.json"))
+    assert legacy.set_time(home, runner, off=True)["status"] == "ok"
+    rows = indexed(job_schedule_api.list_jobs(home, runtime))
+    for name, wall in (("backup-daily", "14:00"), ("jsonl-backup", "01:00")):
+        assert change(home, runtime, name, rows[name], time=wall, on=True)["status"] == "ok"
+    due = (job_schedule_api.local_now() + dt.timedelta(days=1)).replace(hour=14, minute=0, second=0, microsecond=0)
+    now = due - backup_priority.LEAD_TIME - dt.timedelta(seconds=64)
+    plan = calendar.calendar_steps(sys.executable, "fixture", home, due.date())
+    plan = replace(plan, candidates=tuple(replace(step, timeout=60) for step in plan.candidates))
+    real_status = calendar._supervisor_status
+
+    async def delayed_status(*args, **kwargs):
+        nonlocal now
+        if kwargs.get("step") == "jsonl-backup":
+            now += dt.timedelta(seconds=14)
+        return await real_status(*args, **kwargs)
+
+    client = SimpleNamespace(path=home / "socket", request=lambda: {}, _disabled=lambda *_a, **_k: set())
+    monkeypatch.setattr(calendar.maintenance_control, "control_client", lambda: client)
+    monkeypatch.setattr(calendar, "_supervisor_status", delayed_status)
+    spawns = []
+
+    async def execute(step, env, **kwargs):
+        spawns.append(step.name)
+        return 0
+
+    monkeypatch.setattr(calendar, "_execute_step", execute)
+    directory = job_schedules.directory_for(home)
+    assert (
+        asyncio.run(
+            calendar.run_calendar(plan, directory, home / "logs", per_job=True, shutdown_timeout=2, now_fn=lambda: now)
+        )
+        == 0
+    )
+    assert spawns == []
+    assert job_schedules.ledger(directory)["jsonl-backup"]["reason"] == "database-reservation"
+
+
+@pytest.mark.parametrize("completed", [False, True])
+def test_midweek_upgrade_uses_legacy_weekly_completion(setup, job_app_host, monkeypatch, tmp_path, completed):
+    from brainlayer import launchd_calendar
+
+    home = setup[0]
+    now = dt.datetime(2027, 1, 4, 5, 25, tzinfo=dt.UTC)
+    monkeypatch.setattr(launchd_calendar, "local_now", lambda: now)
+
+    class MigrationClock(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz is not None else now.replace(tzinfo=None)
+
+    monkeypatch.setattr(dt, "datetime", MigrationClock)
+    upgrade_shared(setup, monkeypatch, tmp_path, "05:20", last_weekly="2027-01-03" if completed else "2026-12-27")
+    _, _, journal = job_schedule_api.backup.read_journal(home)
+    rows = job_schedules.records(journal)
+    due = job_schedules.due_jobs(rows, {}, now)
+    assert set(job_schedules.WEEKLY).intersection(due) == (set() if completed else job_schedules.WEEKLY)
+    if not completed:
+        assert all(due[name].date().isoformat() == "2027-01-03" for name in job_schedules.WEEKLY)
+    late = job_schedules.due_jobs(rows, {}, now.replace(hour=14))
+    assert not {"maintenance-weekly", "repair-fts"}.intersection(late)
+
+
+@pytest.mark.parametrize("same_artifact", [True, False])
+def test_recovered_upload_tracks_original_occurrence_after_database_time_edit(installed, monkeypatch, same_artifact):
+    from brainlayer import backup_daily
+    from brainlayer import maintenance_calendar as calendar
+
+    home, runner = installed
+    runtime = LaunchdRuntime(DOMAIN, runner)
+    now = (job_schedule_api.local_now() + dt.timedelta(days=1)).replace(hour=16, minute=0, second=0, microsecond=0)
+    due = now.replace(hour=14)
+    directory = job_schedules.directory_for(home)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    db = home / "fixture.db"
+    snapshot = home / "snapshot.db.zst"
+    snapshot.write_bytes(b"fixture")
+    log = home / "backup.jsonl"
+    for name, value in {
+        "HOME": home,
+        "BRAINLAYER_DB": db,
+        "BRAINLAYER_JOB_ALERT_PATH": home / "alerts.json",
+        "BRAINLAYER_MACHINE_ID": "test-machine",
+        "BRAINLAYER_BACKUP_LOG_PATH": log,
+        "BRAINLAYER_BACKUP_LOG_PROVENANCE": "real",
+        "BRAINLAYER_BACKUP_STAGING_DIR": home,
+    }.items():
+        monkeypatch.setenv(name, str(value))
+    job_schedules.mark(directory, {}, "backup-daily", due, "deferred", "dated-upload-unconfirmed", upload_pending=True)
+    row = indexed(job_schedule_api.list_jobs(home, runtime))["backup-daily"]
+    assert change(home, runtime, "backup-daily", row, time="13:00")["status"] == "ok"
+    receipt = dict(
+        db=str(db),
+        snapshot=str(snapshot),
+        machine_id="test-machine",
+        drive_folder="/".join(backup_daily.default_drive_folder_parts("test-machine")),
+        snapshot_created_at=due.isoformat(),
+        attempted_at=due.isoformat(),
+        local_verified=True,
+        local_artifact=backup_daily._upload_identity(snapshot),
+        backup_log_provenance="real",
+        uploaded=False,
+        verified=False,
+    )
+    log.write_text(json.dumps(receipt) + "\n")
+    client = SimpleNamespace(path=home / "socket", request=lambda: {}, _disabled=lambda *_a, **_k: set())
+    monkeypatch.setattr(calendar.maintenance_control, "control_client", lambda: client)
+    attempts = []
+
+    async def execute(step, env, **kwargs):
+        attempts.append(env["BRAINLAYER_BACKUP_UPLOAD_SNAPSHOT"])
+        with log.open("a") as f:
+            proof = receipt | dict(uploaded=True, verified=True, attempted_at=now.isoformat())
+            if not same_artifact:
+                proof["snapshot"] = str(home / "different.db.zst")
+            f.write(json.dumps(proof) + "\n")
+        return 0
+
+    monkeypatch.setattr(calendar, "_execute_step", execute)
+    plan = calendar.calendar_steps(sys.executable, "fixture", home, now.date())
+    assert (
+        asyncio.run(
+            calendar.run_calendar(
+                plan, directory, home / "logs", per_job=True, upload_recovery=True, now_fn=lambda: now
+            )
+        )
+        == (0 if same_artifact else 1)
+    )
+    assert attempts == [snapshot.name]
+    event = job_schedules.ledger(directory)["backup-daily"]
+    assert event["due_at"] == due.isoformat()
+    assert event["state"] == ("ok" if same_artifact else "deferred")
+    assert bool(event.get("upload_pending")) != same_artifact

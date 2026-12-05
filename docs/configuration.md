@@ -353,6 +353,8 @@ to its shipped default restores the inherited quiet-window policy. The unversion
 `schedule list` and `schedule set backup` retain the 1.6.23 contract while the schedule is
 shared. After an independent edit, the aggregate is read-only. A stale Save returns the
 current row and exits 1. Review its saved fields before submitting another edit.
+If the database schedule commits and the subsequent execution-state read fails, v2 returns
+`code=unavailable`, `committed=true` and a refresh instruction. Reload Jobs before editing again.
 
 BrainLayer includes launchd plist templates for automated operation:
 

@@ -135,7 +135,8 @@ def migrate(*, home, **options):
     with migration_lock(home) as control:
         receipt, *destinations = publication_paths(home)
         recover_staging(receipt, control, destinations=destinations)
-        if os.path.lexists(receipt):
+        existing_install = os.path.lexists(receipt)
+        if existing_install:
             raw = read_owned(receipt)
             journal = json.loads(raw)
             if PENDING in journal:
@@ -157,12 +158,14 @@ def migrate(*, home, **options):
             and dispatch_installed(result)
             and SCHEDULES not in result
         ):
-            from datetime import UTC, datetime
+            from .job_schedules import directory_for
+            from .launchd_calendar import local_now
 
             raw = read_owned(receipt)
             if json.loads(raw) != result:
                 raise RuntimeError("schedule migration preimage changed")
-            result = result | {SCHEDULES: initial_rows(result, datetime.now(UTC))}
+            old_calendar = directory_for(home) if existing_install else None
+            result = result | {SCHEDULES: initial_rows(result, local_now(), legacy_calendar=old_calendar)}
             update(
                 receipt,
                 raw,

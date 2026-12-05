@@ -49,22 +49,42 @@ def _recorded_by(row: dict, cutoff: dt.datetime, *, closed: bool) -> bool:
     return recorded < cutoff if closed else recorded <= cutoff
 
 
-def verified_upload(due, now):
-    """An upload subprocess can exit cleanly with nothing pending. Require today's actual proof."""
+def _upload_receipts(due, now, snapshot_path=None):
     try:
         dated = backup.read_dated_backup_receipts(resolve_db_path())
     except FileNotFoundError:
-        return False
+        return []
     closed = due.date() < now.date()
     cutoff = dt.datetime.combine(due.date() + dt.timedelta(days=1), dt.time(), tzinfo=due.tzinfo) if closed else now
-    receipts = [
+    return [
         row
         for created, row in dated
         if created.astimezone(due.tzinfo).date() == due.date()
+        and (snapshot_path is None or row.get("snapshot") == str(snapshot_path))
         and created <= now
         and _recorded_by(row, cutoff, closed=closed)
     ]
-    return backup_facts(receipts, as_of=now).offsite_verified_at is not None
+
+
+def verified_upload(due, now):
+    """An upload subprocess can exit cleanly with nothing pending. Require dated Drive proof."""
+    return backup_facts(_upload_receipts(due, now), as_of=now).offsite_verified_at is not None
+
+
+def recovered_upload_proof(entry, now, target):
+    """Bind dedicated Drive recovery to the admitted DB and local date, even after a time edit."""
+    if not entry or not target or entry.get("database") != priority.database_identity():
+        return None, False
+    if not entry.get("upload_pending") and entry.get("state") != "running":
+        return None, False
+    due = dt.datetime.fromisoformat(entry["due_at"])
+    if due.astimezone(now.tzinfo).date() != now.date():
+        return None, False
+    staging = Path(os.environ.get("BRAINLAYER_BACKUP_STAGING_DIR", str(backup.DEFAULT_STAGING_DIR))).expanduser()
+    receipts = _upload_receipts(due, now, staging.resolve() / target)
+    if not receipts:
+        return None, False
+    return due, backup_facts(receipts, as_of=now).offsite_verified_at is not None
 
 
 def _proof_receipts(

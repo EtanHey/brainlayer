@@ -14,9 +14,10 @@ from .migration_journal import archive_replace, recover_staging
 
 
 class RequestError(backup.ScheduleError):
-    def __init__(self, code, reason):
+    def __init__(self, code, reason, *, committed=False):
         super().__init__(reason)
         self.code = code
+        self.committed = committed
 
 
 ERRORS = (OSError, RuntimeError, ValueError, KeyError, TypeError)
@@ -152,9 +153,14 @@ def _save(home, runtime, name, control, options):
         database["source"] == "default",
         updated_rows=rows,
     )
-    _, _, saved, view = measured(home, runtime)
-    if saved[jobs.SCHEDULES] != rows:
-        raise RequestError("apply_failed", "Could not verify the committed dispatch record.")
+    try:
+        _, _, saved, view = measured(home, runtime)
+        if saved[jobs.SCHEDULES] != rows:
+            raise backup.ScheduleError("Dispatch record changed after commit.")
+    except ERRORS as exc:
+        raise RequestError(
+            "unavailable", "The database schedule was saved. Refresh Jobs to read its current state.", committed=True
+        ) from exc
     return view[name]
 
 
@@ -175,4 +181,6 @@ def save_job(home, runtime, name, **options):
             reason = str(exc) if isinstance(exc, backup.ScheduleError) else "The job schedule could not be saved."
             if isinstance(exc, BlockingIOError) or "busy" in str(exc).lower() or "after maintenance finishes" in reason:
                 code, reason = "busy", "Try again after maintenance finishes."
+            if isinstance(exc, RequestError) and exc.committed:
+                return error(exc.code, str(exc), job=row, committed=True)
             return error(code, reason, job=row)
