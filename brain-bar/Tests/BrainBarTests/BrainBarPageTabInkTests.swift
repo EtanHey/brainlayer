@@ -10,9 +10,9 @@ import XCTest
 ///
 /// Two sources, one set of measurements (`TabInk`):
 /// - Offscreen (always, macOS 26+): the app's window configuration drawn with `cacheDisplay`. AppKit draws a toolbar
-///   segmented control's capsule, rim and labels there, though not the glass inside it: the selection comes out about
-///   the fill's own colour, so its inset is measured on screen only. A bar that draws its own pill inside a toolbar
-///   item has no system capsule there at all.
+///   segmented control's capsule and rim there. Its selected segment can omit the label, so the offscreen shot
+///   clears the selection to measure the three labels on the same native layout. Selection inset is measured on
+///   screen. A bar that draws its own pill inside a toolbar item has no system capsule there at all.
 /// - On screen (`BRAINBAR_W360_CAPTURE=<dir>`): the same window ordered in and captured by window id, glass included.
 ///   Adds the selection's inset, and writes swipe frames. The xctest host cannot become the active app, so its toolbar
 ///   draws the system control in the inactive (dimmed) style; the geometry measured is the same. The PR's stills of the
@@ -28,6 +28,70 @@ final class BrainBarPageTabInkTests: XCTestCase {
             try check(appearance: appearance, label: "offscreen", measuresSelection: false) { page in
                 let store = NDStore(fixture: BrainBarDesignFixture.inputs(.calm), page: page)
                 return try TabInk.offscreen(store: store, appearance: appearance)
+            }
+            if ProcessInfo.processInfo.environment["BRAINBAR_W360_DUMP"] != nil {
+                try check(appearance: appearance, label: "offscreen 390 pt", measuresSelection: false) { page in
+                    let store = NDStore(fixture: BrainBarDesignFixture.inputs(.calm), page: page)
+                    return try TabInk.offscreen(store: store, appearance: appearance, width: 390)
+                }
+            }
+        }
+    }
+
+    func testOnScreenEndTabsFitInsideTheCapsuleAndTakeHits() throws {
+        guard let directory = ProcessInfo.processInfo.environment["BRAINBAR_W489_CAPTURE"] else {
+            throw XCTSkip("set BRAINBAR_W489_CAPTURE=<dir> to capture the window on screen")
+        }
+        guard #available(macOS 26.0, *) else { throw XCTSkip("the toolbar's glass capsule exists on macOS 26 and later") }
+        let url = URL(fileURLWithPath: directory, isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        for appearance in [NSAppearance.Name.darkAqua, .aqua] {
+            let suffix = appearance == .darkAqua ? "dark" : "light"
+            let store = NDStore(fixture: BrainBarDesignFixture.inputs(.calm), page: .backups)
+            let (window, toolbar) = TabInk.makeWindow(store: store, appearance: appearance, content: true)
+            window.setFrameOrigin(NSPoint(x: 160, y: 160))
+            window.makeKeyAndOrderFront(nil)
+            defer { window.orderOut(nil); window.close(); withExtendedLifetime(toolbar) {} }
+            pump(1)
+
+            let middle = url.appendingPathComponent("selected-\(suffix)-backups.png")
+            try Self.capture(window, to: middle)
+            let reference = try TabInk(png: middle)
+            let capsule = try XCTUnwrap(reference.capsule, "\(suffix): no toolbar capsule around the tabs")
+            let scale = CGFloat(reference.width) / window.frame.width
+            let y = window.frame.height - CGFloat(capsule.minY + capsule.maxY) / (2 * scale)
+            let frame = try XCTUnwrap(window.contentView?.superview)
+            let pageItem = try XCTUnwrap(toolbar.toolbar.items.first { $0.itemIdentifier == NDToolbar.pages })
+            let pageHost = try XCTUnwrap(pageItem.view)
+            let control = try XCTUnwrap(Self.segmentedControl(in: pageHost))
+            let segments = try XCTUnwrap(control.cell?.accessibilityChildren() as? [NSAccessibilityElement])
+            XCTAssertEqual(segments.count, NDPage.allCases.count)
+
+            var shots = [NDPage.backups: reference]
+            for page in [NDPage.overview, .jobs] {
+                let index = try XCTUnwrap(NDPage.allCases.firstIndex(of: page))
+                let x = page == .overview ? CGFloat(capsule.minX) / scale + 4 : CGFloat(capsule.maxX) / scale - 4
+                let point = NSPoint(x: x, y: y)
+                let hit = frame.hitTest(frame.superview?.convert(point, from: nil) ?? point)
+                let hitControl = hit === control || hit?.isDescendant(of: control) == true
+                let screenX = window.convertPoint(toScreen: point).x
+                let matchingSegments = segments.indices.filter {
+                    let frame = segments[$0].accessibilityFrame()
+                    return frame.minX <= screenX && screenX < frame.maxX
+                }
+                XCTAssertTrue(hitControl, "\(suffix): AppKit must hit the segmented control 4 pt inside \(page.title)")
+                XCTAssertEqual(matchingSegments, [index], "\(suffix): AppKit segment at \(point) must be \(page.title)")
+                print("[tab-edge-hit] \(suffix) \(page.title) at \(point) target=\(String(describing: hit)) segments=\(matchingSegments)")
+
+                store.tabs.jump(to: index)
+                pump(0.6)
+                XCTAssertEqual(control.selectedSegment, index)
+                let file = url.appendingPathComponent("selected-\(suffix)-\(page.rawValue).png")
+                try Self.capture(window, to: file)
+                shots[page] = try TabInk(png: file)
+            }
+            try check(appearance: appearance, label: "end tab", measuresSelection: true, selectionInsetTolerance: 2) { page in
+                try XCTUnwrap(shots[page])
             }
         }
     }
@@ -151,15 +215,27 @@ final class BrainBarPageTabInkTests: XCTestCase {
     // MARK: The checks
 
     private func check(appearance: NSAppearance.Name, label: String, measuresSelection: Bool,
+                       selectionInsetTolerance: Int = BrainBarPageTabInkTests.tolerance,
                        shot: (NDPage) throws -> TabInk) throws {
         let name = "\(label) \(appearance == .darkAqua ? "dark" : "light")"
-        // The selection on the middle tab, so both outer labels are plain ink.
+        // On screen, select the middle tab so both outer labels are plain ink.
         let middle = try shot(.backups)
         let capsule = try XCTUnwrap(middle.capsule, "\(name): no toolbar capsule around the tabs")
-        let ink = try XCTUnwrap(middle.labelInk(), "\(name): no label ink inside the capsule")
-        let leading = ink.first - capsule.minX
-        let trailing = capsule.maxX - ink.last
-        print("[tab-ink] \(name) capsule=\(capsule) ink x=\(ink.first)...\(ink.last) gap before Overview/after Jobs px=\(leading)/\(trailing)")
+        let ink = middle.labelInkColumns()
+        let first = try XCTUnwrap(ink.first, "\(name): no label ink inside the capsule")
+        let last = try XCTUnwrap(ink.last, "\(name): no label ink inside the capsule")
+        let leading = first - capsule.minX - 1
+        let trailing = capsule.maxX - last - 1
+        if !measuresSelection {
+            // These three fixture labels have smaller gaps within their ink than between tabs.
+            let gaps = zip(ink, ink.dropFirst()).map { left, right in right - left - 1 }.sorted(by: >)
+            let interTabGap = try XCTUnwrap(gaps.dropFirst().first, "\(name): missing second tab gap")
+            print("[tab-ink] \(name) capsule=\(capsule) ends px=\(leading)/\(trailing) inter-tab gaps px=\(gaps.prefix(2))")
+            XCTAssertLessThanOrEqual(leading, interTabGap, "\(name): leading padding exceeds the narrower tab gap")
+            XCTAssertLessThanOrEqual(trailing, interTabGap, "\(name): trailing padding exceeds the narrower tab gap")
+        } else {
+            print("[tab-ink] \(name) capsule=\(capsule) ends px=\(leading)/\(trailing)")
+        }
         XCTAssertLessThanOrEqual(abs(leading - trailing), Self.tolerance,
                                  "\(name): \(leading) px before Overview, \(trailing) px after Jobs")
         // One material: down an unselected end, past the rim, the capsule's surface is the only one; a track drawn
@@ -177,8 +253,10 @@ final class BrainBarPageTabInkTests: XCTestCase {
             let top = selection.minY - capsule.minY
             let bottom = capsule.maxY - selection.maxY
             print("[tab-inset] \(name) \(page.title) capsule=\(capsule) selection=\(selection) inset side/top/bottom px=\(side)/\(top)/\(bottom)")
+            XCTAssertGreaterThan(min(side, top, bottom), 0, "\(name) \(page.title): glass must sit inside the capsule rim")
             XCTAssertLessThanOrEqual(abs(top - bottom), Self.tolerance, "\(name) \(page.title): top \(top) px, bottom \(bottom) px")
-            XCTAssertLessThanOrEqual(abs(side - top), Self.tolerance, "\(name) \(page.title): side \(side) px, top \(top) px")
+            XCTAssertLessThanOrEqual(max(abs(side - top), abs(side - bottom)), selectionInsetTolerance,
+                                     "\(name) \(page.title): side \(side) px, top \(top) px, bottom \(bottom) px")
         }
     }
 
@@ -216,8 +294,9 @@ struct TabInk {
 
     /// The window as the app configures it (`BrainBarDashboardPanelController`): unified toolbar holding `NDToolbar`'s
     /// centred tabs, transparent title bar, full-size content. The toolbar holds its delegate weakly: keep both.
-    static func makeWindow(store: NDStore, appearance: NSAppearance.Name, content: Bool) -> (NSWindow, NDToolbar) {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: NDGrid.windowWidth, height: 320),
+    static func makeWindow(store: NDStore, appearance: NSAppearance.Name, content: Bool,
+                           width: CGFloat = NDGrid.windowWidth) -> (NSWindow, NDToolbar) {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: 320),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -232,18 +311,20 @@ struct TabInk {
         window.toolbar = toolbar.toolbar
         window.toolbarStyle = .unified
         window.titlebarSeparatorStyle = .none
-        window.setContentSize(NSSize(width: NDGrid.windowWidth, height: content ? 560 : 320))
+        window.setContentSize(NSSize(width: width, height: content ? 560 : 320))
         return (window, toolbar)
     }
 
     /// The window offscreen, its title bar drawn with `cacheDisplay` at 2×.
-    static func offscreen(store: NDStore, appearance: NSAppearance.Name) throws -> TabInk {
-        let (window, toolbar) = makeWindow(store: store, appearance: appearance, content: false)
+    static func offscreen(store: NDStore, appearance: NSAppearance.Name, width: CGFloat = NDGrid.windowWidth) throws -> TabInk {
+        let (window, toolbar) = makeWindow(store: store, appearance: appearance, content: false, width: width)
         defer { window.close(); withExtendedLifetime(toolbar) {} }
         let frame = try XCTUnwrap(window.contentView?.superview)
         frame.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.3))
         frame.layoutSubtreeIfNeeded()
+        let tabs = try XCTUnwrap(BrainBarPageTabInkTests.segmentedControl(in: frame), "no native toolbar tabs")
+        tabs.selectedSegment = -1
         let band = NSRect(x: 0, y: frame.bounds.height - NDGrid.titleBar, width: frame.bounds.width, height: NDGrid.titleBar)
         func bitmap() throws -> NSBitmapImageRep {
             let rep = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(band.width * 2),
@@ -269,7 +350,8 @@ struct TabInk {
         if let dump = ProcessInfo.processInfo.environment["BRAINBAR_W360_DUMP"] {
             let url = URL(fileURLWithPath: dump, isDirectory: true)
             try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-            let name = "offscreen-\(store.page.rawValue)-\(appearance == .darkAqua ? "dark" : "light").png"
+            let widthSuffix = width == NDGrid.windowWidth ? "" : "-\(Int(width))"
+            let name = "offscreen-\(store.page.rawValue)-\(appearance == .darkAqua ? "dark" : "light")\(widthSuffix).png"
             try? rep.representation(using: .png, properties: [:])?.write(to: url.appendingPathComponent(name))
         }
         return TabInk(rep: rep, rows: rep.pixelsHigh)
@@ -338,16 +420,15 @@ struct TabInk {
         return counts.values.max { $0.0 < $1.0 }?.1
     }
 
-    /// The outermost columns of label ink: pixels in the capsule's middle third far from its fill (labels differ from it
+    /// The columns of label ink: pixels in the capsule's middle third far from its fill (labels differ from it
     /// by 0.25 and more, even the secondary ones; the rim, the glass and the selection's fill by under 0.1).
-    func labelInk() -> (first: Int, last: Int)? {
-        guard let capsule, let fill else { return nil }
+    func labelInkColumns() -> [Int] {
+        guard let capsule, let fill else { return [] }
         let third = (capsule.maxY - capsule.minY) / 3
         let rows = (capsule.minY + third)...(capsule.maxY - third)
         func ink(_ x: Int) -> Bool { rows.contains { Self.distance(rgb(x, $0), fill) > 0.18 } }
         let columns = (capsule.minX + 4)...(capsule.maxX - 4)
-        guard let first = columns.first(where: ink), let last = columns.reversed().first(where: ink) else { return nil }
-        return (first, last)
+        return columns.filter(ink)
     }
 
     /// The selected segment at the capsule's leading or trailing end. Its top and bottom come from the column two
