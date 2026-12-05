@@ -1,17 +1,26 @@
 # BrainBar tab drag release evidence
 
-The candidate leaves one highlight on the release tab in the delivered frames. An off-end release lands on Jobs. The native glass lens still changes abruptly to the resting pill on that release, so this draft leaves the glass continuity requirement open.
+The candidate leaves one visible highlight on the release tab. Releasing past the strip lands on Jobs, and hovering another tab adds no pill. The one open item is the off-end release transition. The lens changes directly into the resting pill between consecutive frames.
 
 | Take | Installed BrainBar 1.6.23 | Candidate |
 | --- | --- | --- |
-| T1. Hold on Backups, release | The pill returns to Overview, then slides toward Backups. Two shapes overlap. | The lens contracts on Backups. The delivered frames show one shape. There is a gap in fresh captures at mouse-up. An accessibility query sampled both old and new elements as selected once during the handoff. |
-| T2. Release past Jobs | The lens returns across Backups to Overview. | Jobs stays selected. The glass lens at +67 ms gives way to the resting pill at +75 ms. These are consecutive frames. |
-| T3. Hover Jobs with Backups selected | A second pill appears on Jobs. | The Backups pill remains the only highlight in the hover samples. |
-| T4. Drag Backups to Overview | A flat pill returns to Backups, then overlaps the Overview pill. | One lens contracts over Overview. All 84 callback opportunities in the release window were captured. |
+| T1. Hold on Backups, release | The pill returns to Overview, then slides toward Backups. Two shapes overlap. | The retake shows one lens on Backups at −7.409 ms, +0.924 ms and during the contraction that follows. It never returns to Overview. The original after take had a 208 ms gap across mouse-up and was replaced. |
+| T2. Release past Jobs | The lens returns across Backups to Overview. | Jobs stays selected. The glass lens at +71.724 ms gives way to the resting pill at +80.058 ms. These are consecutive frames 34–35. The first recording showed the same cut at about +67 to +75 ms. |
+| T3. Hover Jobs with Backups selected | A second pill appears on Jobs. | The Backups pill remains the only highlight through the hover samples. |
+| T4. Drag Backups to Overview | A flat pill returns to Backups, then overlaps the Overview pill. | One lens contracts over Overview. |
 
-The tabs use the system glass toolbar on macOS 27.0. The candidate was a separate debug fixture. Its SwiftPM executable reported SDK 14.0 in the Mach-O header, so the capture copy advertised SDK 26.2 to match the installed app's AppKit compatibility mode. The installed binary stayed running.
+## Coverage
 
-The display reported 120 Hz. The image writer dropped no frames. ScreenCaptureKit marked some callbacks idle and skipped some callback opportunities. The native-rate sheets retain every fresh frame in the three release windows and show 100 ms hover samples. The annotated frame table covers the hover-entry window too. The comparison GIFs hold the last decoded image between samples.
+T1 and T2 are the first qualifying complete retake of each gesture. The timings include the frames bracketing the window from −200 to +500 ms. Each clip comes from one ScreenCaptureKit stream. The T1 and T2 retakes wiggled the screen cursor vertically by a few points with Core Graphics calls that generate no mouse events. This kept the WindowServer capture active through the hold and rest without changing the horizontal tab target or adding input to the fixture. The comparison GIFs hold the latest decoded image between samples.
+
+| Candidate take | Complete frames in window | Coverage |
+| --- | ---: | --- |
+| T1 retake 1 | 84 | Every 120 Hz callback. The 86 frames including brackets span −207.409 to +500.924 ms, with a maximum decoded gap of 8.334 ms. |
+| T2 retake 1 | 84 | Every 120 Hz callback. The 86 frames including brackets span −203.276 to +505.058 ms, with a maximum decoded gap of 8.334 ms. |
+| T3 original | 25 | First 1.5 s of hover. ScreenCaptureKit recorded 109 idle callbacks and skipped 46 callback opportunities. The strip samples the hover every 100 ms. |
+| T4 original | 84 | Every 120 Hz callback in the release window, with a maximum gap of 8.334 ms. |
+
+The bounded experiment passed the focused tests and captured 84 complete frames in the T2 release window, from −204.131 to +504.202 ms including the brackets. Clamping the coordinates passed to the native cell during tracking and mouse-up retained the rim longer, but the lens still dropped directly from its expanded width at +104.202 ms to a much narrower pill at +112.535 ms. The published source keeps the original handoff. [Consecutive transition frames](t2-tracking-clamp.png) · [All retake measurements](generated/retake-coverage.tsv)
 
 - [T1 before](before-t1.png) · [T1 after](after-t1.png) · [comparison](compare-t1.gif)
 - [T2 before](before-t2.png) · [T2 after](after-t2.png) · [comparison](compare-t2.gif)
@@ -19,6 +28,8 @@ The display reported 120 Hz. The image writer dropped no frames. ScreenCaptureKi
 - [T4 before](before-t4.png) · [T4 after](after-t4.png) · [comparison](compare-t4.gif)
 - [Candidate frame annotations](generated/release-frames.tsv) · [Before callback cadence](generated/before-cadence.json) · [After callback cadence](generated/after-cadence.json)
 
+The tabs use the system glass toolbar on macOS 27.0. The retained candidate was a separate debug fixture and the installed 1.6.23 binary stayed running. Its SwiftPM executable reported SDK 14.0 in the Mach-O header, so the capture copy advertised SDK 26.2 to match the installed app's AppKit compatibility mode. The retakes use the very same capture executable as the original after recordings.
+
 The offscreen [dark](after-dark.png) and [light](after-light.png) renders match their [dark](before-dark.png) and [light](before-light.png) baselines pixel for pixel. The requested light-mode live take still used the system's dark appearance. The dark live takes are the interaction evidence.
 
-The three original pointer tests failed with 32 assertions at base `30211972b`. The focused candidate suite executed 64 tests with two opt-in skips and zero failures. Moving the clamp before AppKit's tracking-end callback also passed the tests but left the same abrupt off-end appearance, so the draft retains the simpler release handoff. [Red receipt](generated/red-on-main.txt) · [Candidate XCTest receipt](generated/candidate-tests.txt)
+The three original pointer tests failed with 32 assertions at base `30211972b`. The focused suite for the retained candidate executed 64 tests with two opt-in skips and zero failures. [Red receipt](generated/red-on-main.txt) · [Candidate XCTest receipt](generated/candidate-tests.txt)
