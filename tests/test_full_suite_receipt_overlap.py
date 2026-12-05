@@ -271,20 +271,28 @@ def test_failed_producer_releases_waiter(lane, runners):
 
 
 def test_dead_gate_does_not_leave_child_holding_lease(lane, runners):
+    orphan_release = lane[0].parent / "orphan-release"
+    os.mkfifo(orphan_release)
+    runners.fds.append(os.open(orphan_release, os.O_RDWR | os.O_NONBLOCK))
+    orphan_pid = lane[0].parent / "orphan-pid"
+    # Keep both callers' environments identical so they contend for one lease.
+    runners.env.update(SUITE_RELEASE_FIRST=str(orphan_release), SUITE_UNIT_PID=str(orphan_pid))
     producer = runners.start()
     runners.unit()
+    unit_pid = int(orphan_pid.read_text())
     runners.start()
     assert runners.overlap() == "wait"
     # Kill just the gate owner. Its blocked real pytest is still alive; it must
     # not retain fd 9 or prevent the surviving waiter from becoming producer.
     producer.kill()
     runners.unit()
+    os.kill(unit_pid, 0)  # The survivor entered while the orphan is still alive.
     assert not receipts(lane)
-    # The waiter already acquired the released lease. Reap the original orphan
-    # before releasing the shared test latch so it cannot consume that byte.
-    os.killpg(producer.pid, signal.SIGKILL)
+    # Only the survivor reads this latch. Group termination is asynchronous and
+    # cannot safely stop an orphan from consuming a shared release token.
     runners.release()
     assert runners.finish() == [-signal.SIGKILL, 0], runners.output
+    os.kill(unit_pid, 0)  # Keep the orphan blocked until fixture teardown.
     assert calls(lane) == ["full", "full"]
     assert len(receipts(lane)) == 1
 
