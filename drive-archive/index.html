@@ -1,0 +1,1232 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Persistent memory for AI agents — search, think, recall across every conversation">
+      
+      
+      
+        <link rel="canonical" href="https://etanhey.github.io/brainlayer/drive-archive/">
+      
+      
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/logo.svg">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+    
+    
+      
+        <title>brainlayer drive-archive: archive a folder to Brain Drive - BrainLayer</title>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+    
+    
+      <link rel="stylesheet" href="../stylesheets/extra.css">
+    
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="slate" data-md-color-primary="custom" data-md-color-accent="custom">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#brainlayer-drive-archive-archive-a-folder-to-brain-drive" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href=".." title="BrainLayer" class="md-header__button md-logo" aria-label="BrainLayer" data-md-component="logo">
+      
+  <img src="../assets/logo.svg" alt="logo">
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            BrainLayer
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              brainlayer drive-archive: archive a folder to Brain Drive
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+    
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+        <div class="md-search__suggest" data-md-component="search-suggest"></div>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/EtanHey/brainlayer" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M173.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6m-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3m44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9M252.8 8C114.1 8 8 113.3 8 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C436.2 457.8 504 362.9 504 252 504 113.3 391.5 8 252.8 8M105.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1m-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7m32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1m-11.4-14.7c-1.6 1-1.6 3.6 0 5.9s4.3 3.3 5.6 2.3c1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2"/></svg>
+  </div>
+  <div class="md-source__repository">
+    EtanHey/brainlayer
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href=".." title="BrainLayer" class="md-nav__button md-logo" aria-label="BrainLayer" data-md-component="logo">
+      
+  <img src="../assets/logo.svg" alt="logo">
+
+    </a>
+    BrainLayer
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/EtanHey/brainlayer" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M173.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6m-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3m44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9M252.8 8C114.1 8 8 113.3 8 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C436.2 457.8 504 362.9 504 252 504 113.3 391.5 8 252.8 8M105.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1m-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7m32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1m-11.4-14.7c-1.6 1-1.6 3.6 0 5.9s4.3 3.3 5.6 2.3c1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2"/></svg>
+  </div>
+  <div class="md-source__repository">
+    EtanHey/brainlayer
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href=".." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_2" >
+        
+          
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Getting Started
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_2">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Getting Started
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../quickstart/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Quick Start
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_3" >
+        
+          
+          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Reference
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_3">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Reference
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../mcp-tools/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    MCP Tools
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../architecture/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Architecture
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../enrichment/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Retired Enrichment
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../kg-spec/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    KG Specification
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_4" >
+        
+          
+          <label class="md-nav__link" for="__nav_4" id="__nav_4_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Guides
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_4">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Guides
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../data-locations/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Data Locations
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../enrichment-runbook/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Retired Enrichment Runbook
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../local-models-guide/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Local Models
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../mcp-config/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    MCP Config
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_5" >
+        
+          
+          <label class="md-nav__link" for="__nav_5" id="__nav_5_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Decisions
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Decisions
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0000-template/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR Template
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0001-sqlite-vec-over-dedicated-vector-db/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0001: sqlite-vec
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0002-reciprocal-rank-fusion-for-hybrid-search/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0002: RRF Hybrid Search
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../roadmap/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Roadmap
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../contributing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Contributing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#what-is-never-archived-or-removed" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What is never archived or removed
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-each-step-guarantees" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What each step guarantees
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#ledger" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Ledger
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="brainlayer-drive-archive-archive-a-folder-to-brain-drive"><code>brainlayer drive-archive</code>: archive a folder to Brain Drive</h1>
+<p>A thin wrapper over the backup uploader (<code>backup_daily.upload_file_to_drive_raw</code>) for moving
+old evidence folders to Brain Drive and removing the local copy only after a live check.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>brainlayer<span class="w"> </span>drive-archive<span class="w"> </span>pack<span class="w"> </span>~/Gits/&lt;repo&gt;/docs.local/&lt;folder&gt;<span class="w">             </span><span class="c1"># -&gt; &lt;folder&gt;.tar.zst beside it</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>brainlayer<span class="w"> </span>drive-archive<span class="w"> </span>upload<span class="w"> </span>~/Gits/&lt;repo&gt;/docs.local/&lt;folder&gt;.tar.zst<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="w">  </span>--folder<span class="w"> </span><span class="s2">"Brain Drive/06_ARCHIVE/&lt;name&gt;"</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>brainlayer<span class="w"> </span>drive-archive<span class="w"> </span>verify<span class="w"> </span>~/Gits/&lt;repo&gt;/docs.local/&lt;folder&gt;.tar.zst
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>brainlayer<span class="w"> </span>drive-archive<span class="w"> </span>finalize<span class="w"> </span>~/Gits/&lt;repo&gt;/docs.local/&lt;folder&gt;<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="w">  </span>--archive<span class="w"> </span>~/Gits/&lt;repo&gt;/docs.local/&lt;folder&gt;.tar.zst
+</code></pre></div>
+<p>Every subcommand takes <code>--json</code>: stdout then carries exactly one result object, and every
+progress, retry and diagnostic line (including the backup uploader's) goes to stderr.</p>
+<p>Exit codes: 0 = ok; 2 = refused (a safety rule stopped this step before its destructive part);
+1 = <code>finalize</code> PARTIAL (see below), or an operational error (stdout still carries one
+<code>{"status": "failed", ...}</code> object under <code>--json</code>; no traceback is printed).</p>
+<p>On a refusal, <code>pack</code>, <code>upload</code> and <code>finalize</code> write a <code>refused</code> ledger row; <code>verify</code> writes a
+<code>failed</code> row (a verification that does not match is a failed check). Work an earlier step already
+finished, such as an upload checkpoint, stays as it was. The one rollback is <code>pack</code>'s own: when
+pack refuses or fails part-way, it removes the outputs this attempt published, and only while each
+is still the file it published (an output another process replaced is left alone and recorded as
+<code>rollback_kept_replaced</code>). A rollback problem is recorded as <code>rollback_errors</code> beside the original
+error, which is the error that is raised.</p>
+<p>Error text in the ledger and on the terminal is allowlisted: the exception type, then for an
+<code>OSError</code> its errno name and the OS's text, otherwise only plain words and small numbers. Paths,
+URLs, <code>key=value</code> pairs, dotted tokens and the word after <code>Bearer</code>/<code>token</code>/<code>Authorization</code> are
+replaced by <code>[redacted]</code>, so credentials and upload session URLs never reach either.</p>
+<h2 id="what-is-never-archived-or-removed">What is never archived or removed</h2>
+<p>Added 30 Nov 2026 after M4 archive pass 2 removed two kinds of files that were still needed. A folder
+untouched for 14 days is not the same as an unused one.</p>
+<ul>
+<li><strong>orchestrator drive-offload's hold rules, called and never copied.</strong> <code>pack</code> and <code>finalize</code> run
+  <code>holds()</code> from the orchestrator checkout's <code>scripts/drive-offload/planner.mjs</code> through <code>node</code>
+  (<code>BRAINLAYER_DRIVE_ARCHIVE_HOLDS_PLANNER</code> names the planner and <code>BRAINLAYER_DRIVE_ARCHIVE_NODE</code>
+  names node). Set <code>BRAINLAYER_DRIVE_ARCHIVE_HOLDS_PROTECT</code> to the protect-prefix file the offload
+  runs use; it has no built-in default. That one list holds <code>docs.local/huddle</code>, <code>~/.t3</code>, the protect
+  prefixes, credential names and directories, credential-shaped content, and symlinks.</li>
+<li>If the folder itself is held, both steps refuse.</li>
+<li>A held entry is never packed, uploaded or removed. It stays in place, and the manifest and the
+    stub list it with its reason.</li>
+<li>finalize asks again, because the rules may have changed since pack.</li>
+<li>If <code>node</code> or the planner is missing, or the run fails, both steps refuse.</li>
+<li><strong>Live references.</strong> Before finalize removes anything, it searches for the folder's path in
+  <code>~/.golems</code>, <code>~/.config</code>, <code>~/Library/LaunchAgents</code>, <code>~/.claude</code> and <code>~/.codex</code>, and in the
+  tracked files of every <code>~/Gits</code> checkout and linked worktree (<code>git worktree list -z</code>).</li>
+<li><strong>What it reads:</strong> text files, whole, at any size. It skips transcript folders, append-only
+    logs (<code>.jsonl</code>, <code>.ndjson</code>, <code>.log</code>), and binary files (a NUL byte in the first 8 KiB, which is
+    drive-offload's own inspector rule: SQLite history and state, images, caches).</li>
+<li><strong>How long it takes:</strong> measured on the M4 home (426 checkouts, about 620k files), one scan
+    took about 8.5 minutes.</li>
+<li><strong>Spellings that count:</strong> any spelling containing the path relative to <code>~/Gits</code> (absolute,
+    <code>~/</code>, <code>$HOME/</code>, or bare <code>repo/docs.local/...</code>), and in the owning repo's own checkouts also
+    <code>docs.local/...</code>. Each is searched raw, JSON-unescaped (surrogate pairs included), %-decoded
+    and with shell line continuations joined, in NFC. On a case-insensitive volume (the APFS
+    default), any letter case counts, with full Unicode case folding. A symlink there that points
+    into the folder counts too.</li>
+<li><strong>The pre-filter:</strong> a file is decoded only if it holds the folder name and <code>docs.local</code> in some
+    spelling the decoder handles (literal, <code>%HH</code>, <code>\u00HH</code>, any case, split by a line
+    continuation). Identical content across checkouts is searched once.</li>
+<li><strong>Which entry it names:</strong> a path may hold spaces, commas, quotes or even newlines, so the text
+    after the folder runs to a NUL. It names every manifest entry it can be read as, not just the
+    longest. A directory the text only passes through on the way to a deeper entry is not named
+    itself.</li>
+<li><strong>Known limits, with the backstop:</strong> a binary store (a SQLite-backed app setting) is not
+    parsed; and in a tracked file, a line continuation that splits the folder name itself is not
+    pre-selected (git grep is line-based). A local file is only ever removed after its Drive copy
+    is verified, so a missed reference means a restore from Drive, not a loss.</li>
+<li><strong>A named file stays in place</strong> and is listed in the stub. It is still in the archive. A named
+    directory keeps everything under it, empty directories included.</li>
+<li><strong>A reference to the folder itself refuses</strong> before any change.</li>
+<li><strong>The scan is all or nothing:</strong> an unreadable directory or a failed git command refuses.</li>
+<li><strong>Processes with files open:</strong> that is the exclusive-access check's job.</li>
+<li><strong>A resumed finalize</strong> asks drive-offload about entries already in its quarantine too: the
+    original path decides the name rules, the quarantined bytes the content rule. A held entry is
+    moved back, never deleted.</li>
+<li>drive-archive's own secret-name patterns (below) still apply as an extra, stricter filter, until
+  the fleet picks one of the two tools.</li>
+</ul>
+<h2 id="what-each-step-guarantees">What each step guarantees</h2>
+<ul>
+<li><strong>pack</strong> writes a deterministic <code>tar.zst</code> (sorted entries, uid/gid zeroed; symlinks are held
+  by drive-offload's rules, so they stay in place and are not packed), a <code>.listing.txt</code> and a <code>.sha256</code> beside the folder, never in the system temp. Names
+  like <code>*.env</code>, <code>*key*</code>, <code>*token*</code>, <code>*secret*</code>, <code>config.local.json</code> and <code>*PAGE-ANSWERS*</code> are
+  excluded (with their subtree) and recorded. It refuses unless free-now space is at least the
+  folder size + 25 GiB, and refuses if anything changed in the last 14 days unless
+  <code>--allow-recent</code> is given. It never overwrites an existing archive, listing or <code>.sha256</code>; if
+  any step fails, the outputs this attempt published are removed again. Pack also writes a
+  <strong>source manifest</strong> (<code>~/.local/share/brainlayer/drive-archive/manifests/</code>, its sha256 in the
+  pack ledger row): for every archived entry its path, kind, size, mtime, ctime, inode, link
+  target, and for files the sha256 of exactly the bytes that went into the tar. A file that
+  changes while it is being read fails the pack.</li>
+<li><strong>upload</strong> needs the root segment (<code>Brain Drive</code>) to exist exactly once and creates missing
+  deeper folders under it. It refuses a same-name file already in the folder (reading every
+  result page), checked again before any round that starts a fresh session, including after
+  an expired one. If the archive changes during a round, success is not recorded; the returned
+  Drive id is kept in the state file for reconciliation. One upload runs
+  at a time (<code>~/.local/share/brainlayer/drive-archive/upload.lock</code>, not the fleet heavy lock).
+  The resumable session URL and progress are saved after each chunk in a <code>0600</code> state file, so a
+  re-run of the same, unchanged file resumes. Network cuts are retried inside the uploader
+  (30 stall attempts over 20 minutes), and a stall that outlasts that budget pauses and resumes
+  the same session (6 rounds by default). The access token is reloaded every 40 minutes.</li>
+<li><strong>verify</strong> reads the file live (<code>files.get</code>): name, size and md5 must equal the local file
+  (md5 is cached by file identity), it must not be trashed, and its parent must be the folder.</li>
+<li><strong>finalize</strong> refuses unless the folder is a real (not symlinked) directory under
+  <code>~/Gits/*/docs.local/</code>, is not a protected name (<code>handoffs</code>, <code>collab</code>, <code>plans</code>, <code>briefs</code>,
+  <code>reports</code>, <code>scratch</code>, <code>grokbot</code>, <code>shadow-orc-2</code>, <code>from-worktrees</code>), has pack and upload ledger
+  rows and a source manifest whose sha256 matches, is the same directory (inode) that was packed,
+  is unchanged since pack, and still has its <code>.listing.txt</code>. It opens the folder once
+  (<code>O_DIRECTORY|O_NOFOLLOW</code>) and does every stub write and removal relative to that handle. It
+  then runs verify live in the same process and requires the verified archive sha256 to equal
+  the pack record. Before and after the live request, the path must still be that same
+  directory, not a symlink.</li>
+<li><strong>Stubs never replace a file.</strong> It creates <code>&lt;folder&gt;/ARCHIVED.md</code> (Drive folder and file id,
+    size, sha256, md5, dates, restore steps) and <code>ARCHIVED.listing.txt</code> (a copy of the pack
+    listing) with <code>O_CREAT|O_EXCL|O_NOFOLLOW</code> relative to the pinned folder. If either name is
+    already taken (a file that arrived during the live check), that file is left byte for byte,
+    the stub goes to a unique <code>ARCHIVED.&lt;hex&gt;.md</code> / <code>ARCHIVED.&lt;hex&gt;.listing.txt</code>, and the run ends
+    PARTIAL. A stub is rewritten later only through a descriptor proven to be the inode this
+    attempt created.</li>
+<li><strong>Exclusive access first.</strong> Before anything is removed, <code>lsof -w -t +D &lt;folder&gt;</code> must show no
+    other process holding a file under the folder open or using it as its working directory. A
+    holder, a missing <code>lsof</code>, a timeout or any lsof diagnostic preserves everything (PARTIAL, with
+    <code>preserved_reason</code>).</li>
+<li><strong>Quarantine, re-verify, then unlink.</strong> Each manifest file or link whose identity still matches
+    (inode, size, mtime, ctime; link target for links) is moved (<code>renameat</code> between directory
+    descriptors) into a private <code>.drive-archive-quarantine-&lt;hex&gt;</code> directory inside the folder.
+    Exclusive access is checked again; then each quarantined entry is re-opened <code>O_NOFOLLOW</code>,
+    fstat-checked against the manifest (inode, size, mtime; <code>rename</code> changes ctime on APFS, so
+    ctime is compared before the move and across the hash) and re-hashed from that descriptor, and
+    only then unlinked. Bytes that change during the unlink itself are written back from the still
+    open descriptor. On any mismatch the entry goes back to its original name if that name is free
+    (a hard link, which never replaces), otherwise it stays in quarantine; either way PARTIAL.</li>
+<li>A directory is removed only when empty. Anything not in the manifest stays: excluded
+    secret-like files, sockets/FIFOs pack skipped, and files created after pack.</li>
+<li><strong>Resumable.</strong> Before its first change in the folder, finalize writes a cleanup intent
+    (<code>~/.local/share/brainlayer/drive-archive/cleanups/</code>: manifest and its sha256, archive and its
+    sha256, listing path, Drive id, folder inode, stub and quarantine identities). While a run is
+    under way the stub says <strong>IN PROGRESS</strong>. If a run stops part-way (an unlink fails, the process
+    dies), running the same <code>finalize</code> again re-verifies Drive live and resumes: entries already
+    removed or already quarantined are accepted, every remaining entry is re-checked one by one,
+    and anything unexpected stays. The intent is removed when a run ends ok.</li>
+<li>What stays outside these guarantees: a process that opens a file only after the second
+    exclusive-access check, by finding the private quarantine path, and writes through that
+    descriptor after the unlink. Nothing else can reach a quarantined entry.</li>
+<li><strong>PARTIAL:</strong> if an archived entry changed after pack, an entry that was never archived
+  appeared, or exclusive access was not established, those entries stay, the stub lists them under
+  <em>Still here</em>, the local archive, <code>.sha256</code> and listing are kept, the ledger row has
+  <code>status: partial</code>, <code>still_here</code> and <code>preserved_reason</code>, and the CLI exits 1. Nothing is ever
+  deleted silently.</li>
+</ul>
+<p>Nothing here trashes, moves, renames or updates a Drive file.</p>
+<h2 id="ledger">Ledger</h2>
+<p>Each step, including refusals, appends one row to
+<code>~/.local/share/brainlayer/drive-archive/ledger.jsonl</code> with <code>step</code>, <code>status</code>, <code>local_path</code>,
+<code>archive</code>, <code>bytes</code>, <code>sha256</code>, <code>md5</code>, <code>drive_folder</code>, <code>drive_folder_id</code>, <code>drive_id</code>,
+<code>uploaded_at</code>, <code>verified_at</code> and <code>removed_at</code>. Session URLs and credentials are never written to
+the ledger. New state directories (<code>uploads/</code>, <code>manifests/</code>, <code>cleanups/</code>, and the state directory
+itself) are fsynced into their parents when they are created.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+  <div class="ecosystem-links">
+    <a href="https://brainlayer.etanheyman.com">BrainLayer</a>
+    <span class="sep">/</span>
+    <a href="https://voicelayer.etanheyman.com">VoiceLayer</a>
+    <span class="sep">/</span>
+    <a href="https://cmuxlayer.etanheyman.com">cmuxLayer</a>
+    <span class="sep">/</span>
+    <a href="https://github.com/EtanHey">Golems</a>
+  </div>
+  
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.sections", "navigation.expand", "navigation.top", "content.code.copy", "search.suggest", "search.highlight"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+    
+    
+  
+      <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  <script>
+    // Inject back-to-site link into the header, after the title
+    (function() {
+      var title = document.querySelector('.md-header__title');
+      if (!title) return;
+      var link = document.createElement('a');
+      link.href = 'https://brainlayer.etanheyman.com';
+      link.className = 'header-back';
+      link.innerHTML = '&larr; Site';
+      title.after(link);
+    })();
+  </script>
+
+  </body>
+</html>
