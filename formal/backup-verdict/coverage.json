@@ -14,8 +14,8 @@
       "sha256": "796b92981dc2f712f2be0b92396cbca5c71d2a8c1b15a80c541f574b91208b4a"
     },
     "src/brainlayer/backup_daily.py": {
-      "sha": "e70601181836ed566261da447b631fcc441d5560: Dated local proofs cache verified archive identity. The strict reader and proof-before-removal gates retain their receipt conditions.",
-      "sha256": "2a3a425df9db5974b3e40685cd9635954813d5301f8bbfe6cc7a1da5759c9f0b"
+      "sha": "afadcc70e3554fca7be564f721eb515fb4884950 follow-up: Name the BrainBar JSON-RPC error-code field accurately. The wire field, receipt conditions and proof-before-removal gates are unchanged.",
+      "sha256": "d8d0073194e2cf856fbd899382d022361f9a1a7f561fbdedeb349d5653844d80"
     },
     "src/brainlayer/backup_heavy_gate.py": {
       "sha": "983624392b45d0c75351c1fa2b6ff17be6bd7b37 follow-up: Use the actual kernel ABI for exclusive native lock claims. Receipt conditions and lock ownership semantics are unchanged.",

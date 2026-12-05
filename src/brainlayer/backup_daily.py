@@ -433,7 +433,7 @@ BRAINBAR_SNAPSHOT_BUSY_MESSAGE = "A BrainBar backup snapshot is already in progr
 # #1413 structured busy contract: the rejection's JSON-RPC `error.data` carries this code. An
 # intermediary that re-wraps it as a tool result may carry it in the result, structuredContent
 # or _meta; older BrainBars send only the message, which stays recognised (legacy).
-BRAINBAR_ERROR_CODE_KEY = "brainlayer_error_code"
+BRAINBAR_ERROR_CODE_FIELD = "brainlayer_error_code"
 BRAINBAR_SNAPSHOT_BUSY_CODE = "backup_snapshot_busy"
 
 
@@ -480,7 +480,7 @@ def _is_brainbar_snapshot_busy(response: dict[str, Any]) -> bool:
     error = response.get("error")
     if isinstance(error, dict):
         data = error.get("data")
-        if isinstance(data, dict) and data.get(BRAINBAR_ERROR_CODE_KEY) == BRAINBAR_SNAPSHOT_BUSY_CODE:
+        if isinstance(data, dict) and data.get(BRAINBAR_ERROR_CODE_FIELD) == BRAINBAR_SNAPSHOT_BUSY_CODE:
             return True
         message = error.get("message")
         if isinstance(message, str) and BRAINBAR_SNAPSHOT_BUSY_MESSAGE in message:
@@ -489,7 +489,7 @@ def _is_brainbar_snapshot_busy(response: dict[str, Any]) -> bool:
     if not isinstance(result, dict):
         return False
     for carrier in (result, result.get("structuredContent"), result.get("_meta")):
-        if isinstance(carrier, dict) and carrier.get(BRAINBAR_ERROR_CODE_KEY) == BRAINBAR_SNAPSHOT_BUSY_CODE:
+        if isinstance(carrier, dict) and carrier.get(BRAINBAR_ERROR_CODE_FIELD) == BRAINBAR_SNAPSHOT_BUSY_CODE:
             return True
     content = result.get("content")
     if result.get("isError") and isinstance(content, list):
