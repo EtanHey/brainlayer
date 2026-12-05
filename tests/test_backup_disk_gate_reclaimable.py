@@ -28,7 +28,7 @@ def capacity(tmp_path, monkeypatch):
     monkeypatch.delenv("BRAINLAYER_BACKUP_HEAVY_HOST_FREE_GIB", raising=False)
     monkeypatch.delenv("BRAINLAYER_BACKUP_HEAVY_LOCK_PATH", raising=False)
     monkeypatch.delenv("BRAINLAYER_BACKUP_UPLOAD_LOCK_PATH", raising=False)
-    monkeypatch.setattr(gate.sys, "platform", "darwin")
+    monkeypatch.setattr(gate, "_uses_reclaimable_capacity", lambda: True)
     monkeypatch.setattr(backup, "get_db_path", lambda: tmp_path / "source.db")
     monkeypatch.setattr(backup, "_should_run_full_verify", lambda _: False)
     monkeypatch.setattr(backup, "_database_logical_size_bytes", lambda _: GIB)
@@ -60,6 +60,15 @@ def test_reclaimable_space_satisfies_host_floor(capacity):
     assert space.probes == [True]
 
 
+def test_darwin_capacity_model_keeps_linux_lock_platform(request, monkeypatch):
+    monkeypatch.setattr(gate, "sys", SimpleNamespace(platform="linux"))
+    _, space = request.getfixturevalue("capacity")
+
+    assert gate._disk_reason("m4") is None
+    assert space.probes == [True]
+    assert gate.sys.platform == "linux"
+
+
 def test_purgeable_never_waives_peak_plus_raw_floor(capacity):
     _, space = capacity
     space.free = 18
@@ -71,7 +80,7 @@ def test_purgeable_never_waives_peak_plus_raw_floor(capacity):
 
 def test_non_macos_keeps_free_now_admission(capacity, monkeypatch):
     _, space = capacity
-    monkeypatch.setattr(gate.sys, "platform", "linux")
+    monkeypatch.setattr(gate, "_uses_reclaimable_capacity", lambda: False)
     assert gate._disk_reason("m4") is not None
     assert space.probes == [False]
 

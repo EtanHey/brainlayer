@@ -74,6 +74,10 @@ def _pressure_reason(swap_limit: float, load_limit: float) -> str | None:
     return None
 
 
+def _uses_reclaimable_capacity() -> bool:
+    return sys.platform == "darwin"
+
+
 def _disk_reason(host: str, failed_proofs: set[tuple] | None = None, *, deadline: float | None = None) -> str | None:
     """Measure first; prove and reclaim dated raws only when that could admit, then measure again.
 
@@ -107,15 +111,16 @@ def _disk_reason(host: str, failed_proofs: set[tuple] | None = None, *, deadline
         volume_path = staging
         while not volume_path.exists():
             volume_path = volume_path.parent
+        use_reclaimable = _uses_reclaimable_capacity()
 
         def measure() -> tuple[list[tuple[Path, int]], int, int, int, int]:
             reserves = backup._clone_growth_reserves(staging, 0)
             allocation = peak + sum(size for _, size in reserves)
             required = allocation + math.ceil(floor_gib * 1024**3)
-            space = backup.disk_space.measure_disk_space(volume_path, include_available=sys.platform == "darwin")
+            space = backup.disk_space.measure_disk_space(volume_path, include_available=use_reclaimable)
             free = space.free_now_bytes
-            available = space.available_bytes if sys.platform == "darwin" else free
-            raw_required = allocation if sys.platform == "darwin" else 0
+            available = space.available_bytes if use_reclaimable else free
+            raw_required = allocation if use_reclaimable else 0
             return reserves, required, raw_required, free, available
 
         reserves, required, raw_required, free, available = measure()

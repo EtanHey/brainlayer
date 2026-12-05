@@ -18,16 +18,16 @@
       "sha256": "2a3a425df9db5974b3e40685cd9635954813d5301f8bbfe6cc7a1da5759c9f0b"
     },
     "src/brainlayer/backup_heavy_gate.py": {
-      "sha": "e70601181836ed566261da447b631fcc441d5560: Publish an owned directory with an exclusive rename after acquiring its descriptor. Admission still does not emit snapshot proof.",
-      "sha256": "644846c5bb026028493c9724f58964eec90a200e5a11f2eab970f1e4c5bd111c"
+      "sha": "4a9e879d9a97bb5aa99072f21da1b8c9434eac98 follow-up: Give reclaimable disk capacity its own fixture seam. Native exclusive lock custody and receipt conditions are unchanged.",
+      "sha256": "b353eb28c07396682093e243f87a315c0cad0f2d354ac044857c768013b99aff"
     },
     "src/brainlayer/maintenance.py": {
       "sha": "5882de81",
       "sha256": "4b624f51ae2047026dda8599329337a4b8022da375c46c54f428849abecc1587"
     },
     "src/brainlayer/maintenance_calendar.py": {
-      "sha": "e70601181836ed566261da447b631fcc441d5560: Bound the recovery snapshot to one calendar reservation before adding supervisor cleanup time. Weekly completion still needs all three successes.",
-      "sha256": "23c2cdba210ae1ae5dcbfcffba5e95b01ff63b9a4e26972fc0d23feb26bd909a"
+      "sha": "860fb04136c272ce8b8fc813ce5f5583d1f6d2bc: Calendar imports identical timing constants from supervisor policy. All mapped source spans are unchanged.",
+      "sha256": "bde38b0c2c1a49ea4d77c022d82002d8e14a2a80fbc161f98a7b84016e9b8f60"
     },
     "src/brainlayer/job_alerts.py": {
       "sha": "40f6e6da (atomic opt-in reason refresh)",

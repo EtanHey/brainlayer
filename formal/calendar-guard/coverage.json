@@ -5,8 +5,8 @@
   "calendar_progress_sync_note": "2026-11-24: 01d9d998 adds an off-loop progress journal observation before child execution. It neither closes an attempt nor changes heartbeat, custody, abandonment, completion or terminal-summary transitions. Existing journal readers ignore this event. Model/projection actions are unchanged. 2026-11-24 lead fix round 28eefc5c: a failed progress write is logged and never fails the step (_progress_record, appended at EOF; no anchor moved; still no modeled transition).",
   "sources": {
     "src/brainlayer/maintenance_calendar.py": {
-      "sha": "e70601181836ed566261da447b631fcc441d5560",
-      "sha256": "23c2cdba210ae1ae5dcbfcffba5e95b01ff63b9a4e26972fc0d23feb26bd909a"
+      "sha": "860fb04136c272ce8b8fc813ce5f5583d1f6d2bc",
+      "sha256": "bde38b0c2c1a49ea4d77c022d82002d8e14a2a80fbc161f98a7b84016e9b8f60"
     },
     "src/brainlayer/supervisor_guard.py": {
       "sha": "75604be8",
