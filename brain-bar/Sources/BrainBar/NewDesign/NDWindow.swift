@@ -72,6 +72,9 @@ struct NDFooter: View {
 /// The window's unified toolbar: only the centred tabs (the memory count moved into the Memory hub, § 2.3).
 @MainActor final class NDToolbar: NSObject, NSToolbarDelegate {
     static let pages = NSToolbarItem.Identifier("brainbar.nd.pages")
+    // At 2×, a 14 pt trim reduced the leading label gap from 67 to 39 px.
+    // The selected glass then had 23 px at the side and 10 px vertically, requiring another (23 - 10) / 2 = 6.5 pt.
+    private static let pageTabEndTrim: CGFloat = 20.5
     let toolbar: NSToolbar
     private let store: NDStore
 
@@ -97,7 +100,14 @@ struct NDFooter: View {
                  willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
         guard id == Self.pages else { return nil }
         let item = NSToolbarItem(itemIdentifier: id)
-        item.view = NSHostingView(rootView: NDPageTabs(store: store).fixedSize().environment(\.ndPalette, .window))
+        // The extra-large toolbar capsule adds room outside the native control's segment spacing.
+        // Tighten the toolbar item around the control while keeping the segment widths.
+        let endPadding: CGFloat = if #available(macOS 26.0, *) { -Self.pageTabEndTrim } else { 0 }
+        let tabs = NDPageTabs(store: store)
+            .padding(.horizontal, endPadding)
+            .fixedSize()
+            .environment(\.ndPalette, .window)
+        item.view = NSHostingView(rootView: tabs)
         item.label = "Pages"
         return item
     }
