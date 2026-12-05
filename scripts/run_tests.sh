@@ -13,24 +13,13 @@ UNIT_MARK_EXPR="${BRAINLAYER_PYTEST_MARK_EXPR:-not integration and not live and 
 BRAINLAYER_PREPUSH="${BRAINLAYER_PREPUSH:-0}"
 BRAINLAYER_PREPUSH_SCOPE="${BRAINLAYER_PREPUSH_SCOPE:-full}"
 exit_status=0
+receipt_lock_held=0
 declare -a targeted_pytest_files=()
 declare -a unmapped_changed_files=()
 changed_source_unmapped=0
 changed_files_seen=0
 # Empty when the changed set was established; otherwise the reason it could not be.
 changed_files_scope_error=""
-
-default_prepush_cache_dir() {
-  local git_dir
-  git_dir="$(git -C "$ROOT_DIR" rev-parse --git-path brainlayer-prepush-cache 2>/dev/null || true)"
-  if [ -n "$git_dir" ]; then
-    printf '%s\n' "$git_dir"
-  else
-    printf '%s\n' "$ROOT_DIR/.git/brainlayer-prepush-cache"
-  fi
-}
-
-BRAINLAYER_PREPUSH_CACHE_DIR="${BRAINLAYER_PREPUSH_CACHE_DIR:-$(default_prepush_cache_dir)}"
 
 REAL_DB_TEST_FILES=(
   "test_vector_store.py"
@@ -42,7 +31,13 @@ run_step() {
   shift
 
   echo "==> $label"
-  "$@"
+  if [ "$receipt_lock_held" = "1" ]; then
+    # A function redirection can save fd 9 on another descriptor while Bash
+    # waits. Close it permanently in a subshell before starting any test/helper.
+    ( exec 9>&-; "$@" )
+  else
+    "$@"
+  fi
   local rc=$?
   exit_status=$(( exit_status | rc ))
 
@@ -86,20 +81,6 @@ collect_regression_shell_tests() {
   fi
 
   find "$TEST_ROOT" -type f -path "*/regression/*.sh" | sort
-}
-
-prepush_tree_hash() {
-  if [ -n "${BRAINLAYER_PREPUSH_TREE_HASH:-}" ]; then
-    printf '%s\n' "$BRAINLAYER_PREPUSH_TREE_HASH"
-    return 0
-  fi
-  git rev-parse HEAD^{tree} 2>/dev/null || true
-}
-
-prepush_cache_file() {
-  local tree_hash="$1"
-  mkdir -p "$BRAINLAYER_PREPUSH_CACHE_DIR"
-  printf '%s/%s.full.ok\n' "$BRAINLAYER_PREPUSH_CACHE_DIR" "$tree_hash"
 }
 
 # Returns the changed paths on stdout and a MEANINGFUL exit code: non-zero says "this script could
@@ -693,10 +674,24 @@ map_changed_files_to_pytests() {
           mapped=1
         fi
         ;;
+      scripts/ci/full_suite_receipt.py)
+        test_path="$TEST_ROOT/test_full_suite_receipt.py"
+        if [ -f "$test_path" ] && [ -f "$TEST_ROOT/test_full_suite_receipt_overlap.py" ]; then
+          append_unique "$test_path"
+          append_unique "$TEST_ROOT/test_full_suite_receipt_overlap.py"
+          mapped=1
+        fi
+        ;;
       scripts/run_tests.sh|scripts/ci/run_with_deadline.py|.githooks/pre-push)
         test_path="$TEST_ROOT/test_run_tests_script.py"
         if [ -f "$test_path" ]; then
           append_unique "$test_path"
+          if [ -f "$TEST_ROOT/test_full_suite_receipt.py" ]; then
+            append_unique "$TEST_ROOT/test_full_suite_receipt.py"
+          fi
+          if [ -f "$TEST_ROOT/test_full_suite_receipt_overlap.py" ]; then
+            append_unique "$TEST_ROOT/test_full_suite_receipt_overlap.py"
+          fi
           mapped=1
         fi
         ;;
@@ -707,7 +702,7 @@ map_changed_files_to_pytests() {
         # test_release_tag_contains.py must escalate, never narrow to nothing. Mapping it to
         # zero targets and still printing "test gate passed" is the same unchecked-claim
         # fail-open the gate exists to close, one level up.
-        .github/workflows/*.yml|.github/workflows/*.yaml|src/brainlayer/*.py|scripts/launchd/install.sh|scripts/hotlane_brainbar_daemon.py|scripts/kg_rebuild.py|scripts/release_tag_contains.py|scripts/check_stray_apps.py|scripts/harness_probe_contract.py|scripts/harness_probe.py|scripts/harness_probe_native.py|scripts/harness_probe_t3.py|scripts/harness_probe_aqua.py)
+        .github/workflows/*.yml|.github/workflows/*.yaml|src/brainlayer/*.py|scripts/ci/full_suite_receipt.py|scripts/launchd/install.sh|scripts/hotlane_brainbar_daemon.py|scripts/kg_rebuild.py|scripts/release_tag_contains.py|scripts/check_stray_apps.py|scripts/harness_probe_contract.py|scripts/harness_probe.py|scripts/harness_probe_native.py|scripts/harness_probe_t3.py|scripts/harness_probe_aqua.py)
           changed_source_unmapped=1
           unmapped_changed_files+=("$changed")
           ;;
@@ -727,19 +722,7 @@ run_pytest() {
   fi
 }
 
-cd "$ROOT_DIR"
-
-prepush_cache_path=""
-if [ "$BRAINLAYER_PREPUSH" = "1" ] && [ "$BRAINLAYER_PREPUSH_SCOPE" = "full" ]; then
-  tree_hash="$(prepush_tree_hash)"
-  if [ -n "$tree_hash" ]; then
-    prepush_cache_path="$(prepush_cache_file "$tree_hash")"
-    if [ -f "$prepush_cache_path" ]; then
-      echo "SKIP: pre-push tree hash $tree_hash already passed"
-      exit 0
-    fi
-  fi
-fi
+cd "$ROOT_DIR" || exit 1
 
 isolated_pytest_files=()
 while IFS= read -r test_file; do
@@ -848,8 +831,39 @@ if [ "$BRAINLAYER_PREPUSH" = "1" ] && [ "${#pytest_unit_cmd[@]}" -gt 0 ]; then
   done
 fi
 
+receipt_pending=""
 if [ "${#pytest_unit_cmd[@]}" -gt 0 ]; then
-  run_step "pytest unit suite" "${pytest_unit_cmd[@]}"
+  if [ "$full_unit_suite" = "1" ] && [ "$BRAINLAYER_PREPUSH" = "1" ] && [ -f "$ROOT_DIR/scripts/ci/full_suite_receipt.py" ]; then
+    # Only the full unit invocation is reusable. Registration, isolated, Bun,
+    # shell and the hook's release checks run on every invocation.
+    receipt_python=(python3)
+    if [ "$BRAINLAYER_USE_UV" = "1" ] && command -v uv >/dev/null 2>&1; then
+      receipt_python=(uv run --extra dev python)
+    fi
+    helper="$ROOT_DIR/scripts/ci/full_suite_receipt.py"
+    if [ "${2:-}" != "--receipt-gate" ]; then
+      # The heavy-slot helper and selected deadline are already outside us.
+      # Re-enter only this runner; never acquire another heavy slot/deadline.
+      exec "${receipt_python[@]}" "$helper" --root "$ROOT_DIR" --mark "$UNIT_MARK_EXPR" --gate -- \
+        pytest --timeout=300 --timeout-method=thread "${pytest_unit_cmd[@]:1}"
+    fi
+    # uv prepared the environment before coordination. Reuse that exact Python
+    # for receipt helpers; recursively invoking uv would rewrite PATH again.
+    receipt_python=("${4:-python3}")
+    if [ "${3:-uncacheable}" != "uncacheable" ]; then
+      receipt_lock_held=1
+    fi
+    receipt_pending="$(mktemp "${TMPDIR:-/tmp}/brainlayer-suite.XXXXXXXX")" || exit 1
+    trap 'rm -f "$receipt_pending"' EXIT
+    receipt_tool() {
+      "${receipt_python[@]}" "$helper" --root "$ROOT_DIR" --mark "$UNIT_MARK_EXPR" \
+        --pending "$receipt_pending" --expected "${receipt_expected:-uncacheable}" "$@"
+    }
+    receipt_expected="${3:-uncacheable}"
+    run_step "pytest unit suite" receipt_tool -- pytest --timeout=300 --timeout-method=thread "${pytest_unit_cmd[@]:1}"
+  else
+    run_step "pytest unit suite" "${pytest_unit_cmd[@]}"
+  fi
 fi
 run_step \
   "pytest MCP tool registration" \
@@ -903,8 +917,8 @@ if [ "$exit_status" -ne 0 ]; then
   echo "BrainLayer test gate failed."
 else
   echo "BrainLayer test gate passed."
-  if [ -n "$prepush_cache_path" ]; then
-    date -u +"%Y-%m-%dT%H:%M:%SZ" > "$prepush_cache_path"
+  if [ -n "$receipt_pending" ]; then
+    ( exec 9>&-; receipt_tool --finalize )
   fi
 fi
 
