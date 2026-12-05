@@ -739,3 +739,45 @@ def test_recovered_upload_tracks_original_occurrence_after_database_time_edit(in
     assert event["due_at"] == due.isoformat()
     assert event["state"] == ("ok" if same_artifact else "deferred")
     assert bool(event.get("upload_pending")) != same_artifact
+
+
+@pytest.mark.parametrize("mode", ["shared", "first-independent-save", "independent"])
+def test_unconfirmed_database_recovery_reports_working_retry(installed, monkeypatch, mode):
+    from brainlayer import backup_schedule
+
+    home, runner = installed
+    runtime = LaunchdRuntime(DOMAIN, runner)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(cli_schedule, "_schedule_runtime", lambda: runtime)
+    rows = indexed(job_schedule_api.list_jobs(home, runtime))
+    if mode == "independent":
+        assert change(home, runtime, "jsonl-backup", rows["jsonl-backup"], time="10:00")["status"] == "ok"
+    if mode == "shared":
+        args = ["schedule", "set", "backup"]
+    else:
+        args = ["schedule", "set", "backup-daily", "--schema", "2", "--if-revision", rows["backup-daily"]["revision"]]
+    args.extend(["--time", "16:30", "--json"])
+
+    def prevent_rollback(*args):
+        raise OSError("rollback unavailable")
+
+    runner.fail = legacy.MAINTENANCE
+    with monkeypatch.context() as patch:
+        patch.setattr(backup_schedule, "recover_schedule", prevent_rollback)
+        failure = CliRunner().invoke(app, args)
+    assert failure.exit_code == 1
+    reason = json.loads(failure.stdout)["reason"]
+    assert "recovery could not be confirmed" in reason
+    assert backup_schedule.PENDING in backup_schedule.read_journal(home)[2]
+    if mode == "shared":
+        assert "brainlayer schedule set backup with the intended option" in reason
+    else:
+        assert "brainlayer schedule set backup-daily --schema 2" in reason and "--if-revision" in reason
+        listing = job_schedule_api.list_jobs(home, runtime)
+        assert listing["code"] == "unavailable" and "backup-daily --schema 2" in listing["reason"]
+    retry = CliRunner().invoke(app, args)
+    assert retry.exit_code == 0, retry.stdout
+    assert json.loads(retry.stdout)["job"]["time"] == "16:30"
+    assert backup_schedule.PENDING not in backup_schedule.read_journal(home)[2]
+    if mode != "shared":
+        assert legacy.set_time(home, runner, time="18:00")["status"] == "error"

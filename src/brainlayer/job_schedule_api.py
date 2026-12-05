@@ -29,6 +29,10 @@ def error(code, reason, **fields):
 
 def measured(home, runtime):
     receipt, raw, journal = backup.read_journal(home)
+    if backup.PENDING in journal and jobs.SCHEDULES in journal:
+        raise RequestError(
+            "unavailable", f"An interrupted database schedule change needs recovery. {backup.INDEPENDENT_RECOVERY}"
+        )
     active = backup.current_schedule(home, runtime, journal)
     if not active["editable"]:
         raise RequestError("unavailable", active["reason"])

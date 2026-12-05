@@ -15,6 +15,11 @@ LABEL = "com.brainlayer.maintenance"
 PLIST = f"{LABEL}.plist"
 SETTING = "backup_schedule"
 PENDING = "backup_schedule_pending"
+INDEPENDENT_RECOVERY = (
+    "Retry brainlayer schedule set backup-daily --schema 2 with the intended options "
+    "and the original --if-revision value. If the revision is stale, "
+    "review brainlayer schedule list --schema 2 --json before making another change."
+)
 SCHEDULE_CHANGED = "backup_schedule_changed_at"
 SCHEDULE_HISTORY = "backup_schedule_history"
 
@@ -496,10 +501,15 @@ def set_schedule_locked(home, runtime, receipt, expected, journal, time, off, on
                     home, runtime, receipt, archive, expected, committed_bytes, pending, pending_bytes
                 )
             except Exception:
-                raise ScheduleError(
-                    "Maintenance schedule recovery could not be confirmed. "
-                    "Check brainlayer schedule list --json and retry brainlayer schedule set backup with the intended option."
-                ) from failure
+                guidance = (
+                    INDEPENDENT_RECOVERY
+                    if updated_rows is not None
+                    else (
+                        "Check brainlayer schedule list --json and retry brainlayer schedule set backup "
+                        "with the intended option."
+                    )
+                )
+                raise ScheduleError(f"Maintenance schedule recovery could not be confirmed. {guidance}") from failure
             if committed_on_disk and isinstance(failure, Exception):
                 return _confirmed_job(home, runtime, committed, settings)
             raise
