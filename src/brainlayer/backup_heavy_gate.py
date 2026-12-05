@@ -490,7 +490,8 @@ def _rename_lock_exclusive(source: Path, destination: Path) -> None:
     """Atomically claim the name without replacing even an empty competing directory."""
     libc = ctypes.CDLL(None, use_errno=True)
     old, new = os.fsencode(source), os.fsencode(destination)
-    if sys.platform == "darwin":
+    # Host-policy probes can simulate another platform. Match the running kernel's ABI.
+    if os.uname().sysname == "Darwin":
         rename_excl = 0x4
         result = libc.renamex_np(old, new, rename_excl)
     else:

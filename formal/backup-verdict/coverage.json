@@ -18,8 +18,8 @@
       "sha256": "2a3a425df9db5974b3e40685cd9635954813d5301f8bbfe6cc7a1da5759c9f0b"
     },
     "src/brainlayer/backup_heavy_gate.py": {
-      "sha": "4a9e879d9a97bb5aa99072f21da1b8c9434eac98 follow-up: Give reclaimable disk capacity its own fixture seam. Native exclusive lock custody and receipt conditions are unchanged.",
-      "sha256": "b353eb28c07396682093e243f87a315c0cad0f2d354ac044857c768013b99aff"
+      "sha": "983624392b45d0c75351c1fa2b6ff17be6bd7b37 follow-up: Use the actual kernel ABI for exclusive native lock claims. Receipt conditions and lock ownership semantics are unchanged.",
+      "sha256": "8a0e28890dbdee4e569146b057a8c7f2078a50a078c34aa0069f403ae4f8045a"
     },
     "src/brainlayer/maintenance.py": {
       "sha": "5882de81",
@@ -217,5 +217,5 @@
   "drive_config_retention_merge_note": "2026-11-23 (lead): merge #1859 head b2d15b32 (local retention incl. main through #1869) into #1862. Only this pin file conflicted; sources merged without conflict; shared source pins re-pinned to the merged bytes; all notes from both sides kept. No model change on either side.",
   "backup_lock_r2_note": "2026-12-01 #1934 B1: re-read the mapped receipt/weekly and calendar guard/journal action bodies. Snapshot work now ends before the first configured calendar start plus CALENDAR_RESERVATION after now, including out-of-pause retries and midnight-spanning reservations. Missing start defers with a warning. This only changes wall-clock admission, below the models; successful receipt facts, upload dependency, weekly advancement, guard/custody and journal ordering are unchanged. No model/property change. Source code is pinned to 00ca59b19c7919689209164e0fba700d3e13d06d. Existing source line numbers did not move; helper appended at EOF.",
   "watcher_activity_note": "PR #1942: PipeVerdict consumes the observed work heartbeat, grace and evidence hold; IngestCoverage models the producer distinction between activity-only snapshots, confirmed progress and completion. Backup receipt, removal and VACUUM transitions are unchanged.",
-  "dated_m4_occurrence_note": "2026-12-04: The receipt timestamps support the calendar's new day-close observer, which the verdict model does not cover. Calendar ordering, same-day retry, and missed-day inbox idempotence are exercised separately through isolated processes. TakeSnapshot, Upload, RemoveAfterUpload, and WeeklyRun retain their receipt and weekly-result conditions."
+  "dated_m4_occurrence_note": "2026-12-04: The receipt timestamps support the calendar's new day-close observer, which the verdict model does not cover. Calendar ordering, same-day retry, and missed-day inbox idempotence are exercised separately through isolated processes. TakeSnapshot, Upload, RemoveAfterUpload, and WeeklyRun retain their receipt and weekly-result conditions. 2026-12-05: A later closed occurrence with dated Drive proof retires the current missed-day warning. The dated inbox history and the receipt and weekly-result conditions are unchanged."
 }

@@ -594,6 +594,122 @@ def test_legacy_drive_proof_observed_before_midnight_survives_rollover(deploymen
     assert not alerts.exists() or "backup-missed-day" not in json.loads(alerts.read_text())
 
 
+@pytest.mark.parametrize("inbox_deferred", [False, True])
+def test_verified_day_retires_prior_warning_and_keeps_dated_inbox(deployment, inbox_deferred):
+    from brainlayer import backup_occurrence as work
+    from brainlayer.job_alerts import report
+
+    _, calendar, alerts, inbox, log, db = deployment
+    recovery_day = DAY + dt.timedelta(days=1)
+    work.reconcile(calendar, clock(14))
+    original_inbox = inbox
+    if inbox_deferred:
+        inbox = inbox.rename(inbox.with_name("inbox-unavailable.md"))
+    work.reconcile(calendar, clock(0, 1, day=recovery_day))
+    reason = json.loads(alerts.read_text())["backup-missed-day"]
+    assert reason.startswith("2026-12-04 database backup missed.")
+    report("unrelated-job", "An unrelated issue")
+
+    receipt(log, db, clock(6, day=recovery_day), verified=True)
+    assert work.reconcile(calendar, clock(14, day=recovery_day))["offsite_verified"]
+    assert json.loads(alerts.read_text())["backup-missed-day"] == reason
+
+    after_recovery = clock(0, 1, day=recovery_day + dt.timedelta(days=1))
+    work.reconcile(calendar, after_recovery)
+    assert json.loads(alerts.read_text()) == {"unrelated-job": "An unrelated issue"}
+    if inbox_deferred:
+        inbox.rename(original_inbox)
+    for _ in range(2):
+        work.reconcile(calendar, after_recovery)
+    assert json.loads(alerts.read_text()) == {"unrelated-job": "An unrelated issue"}
+    assert original_inbox.read_text().splitlines() == [
+        "# Isolated inbox",
+        f"- [brainlayer-backup-missed m4-fixture 2026-12-04] {reason}",
+    ]
+    subsequent_day = after_recovery + dt.timedelta(days=1)
+    work.reconcile(calendar, subsequent_day)
+    assert json.loads(alerts.read_text())["backup-missed-day"].startswith("2026-12-06 database backup missed.")
+    assert original_inbox.read_text().count("[brainlayer-backup-missed") == 2
+
+
+def test_recovery_is_retried_after_brainbar_alert_write_failure(deployment, monkeypatch):
+    from brainlayer import backup_occurrence as work
+
+    _, calendar, alerts, inbox, log, db = deployment
+    recovery_day = DAY + dt.timedelta(days=1)
+    work.reconcile(calendar, clock(14))
+    work.reconcile(calendar, clock(0, 1, day=recovery_day))
+    receipt(log, db, clock(6, day=recovery_day), verified=True)
+    after_recovery = clock(0, 1, day=recovery_day + dt.timedelta(days=1))
+
+    def fail_clear(key, reason):
+        assert key == "backup-missed-day" and reason is None
+        raise OSError("Alert write interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(work, "report", fail_clear)
+        work.reconcile(calendar, after_recovery)
+    assert json.loads(alerts.read_text())["backup-missed-day"].startswith("2026-12-04 database backup missed.")
+    work.reconcile(calendar, after_recovery)
+    assert json.loads(alerts.read_text()) == {}
+    assert inbox.read_text().count("[brainlayer-backup-missed") == 1
+
+
+def test_verified_close_survives_interruption_before_cursor_advances(deployment, monkeypatch):
+    from brainlayer import backup_occurrence as work
+
+    _, calendar, alerts, inbox, log, db = deployment
+    recovery_day = DAY + dt.timedelta(days=1)
+    work.reconcile(calendar, clock(14))
+    work.reconcile(calendar, clock(0, 1, day=recovery_day))
+    receipt(log, db, clock(6, day=recovery_day), verified=True)
+    after_recovery = clock(0, 1, day=recovery_day + dt.timedelta(days=1))
+
+    def interrupt_advance(directory, occurrence):
+        assert occurrence["due"].startswith("2026-12-06")
+        raise OSError("Calendar cursor write interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(work, "_save", interrupt_advance)
+        with pytest.raises(OSError, match="Calendar cursor write interrupted"):
+            work.reconcile(calendar, after_recovery)
+    log.rename(log.with_suffix(".rotated"))
+    work.reconcile(calendar, after_recovery)
+    assert json.loads(alerts.read_text()) == {}
+    assert inbox.read_text().count("[brainlayer-backup-missed") == 1
+
+
+@pytest.mark.parametrize("recovery", ["failed", "snapshot-only", "revoked", "unreadable"])
+def test_incomplete_recovery_keeps_warning_active(deployment, recovery):
+    from brainlayer import backup_occurrence as work
+
+    _, calendar, alerts, inbox, log, db = deployment
+    recovery_day = DAY + dt.timedelta(days=1)
+    work.reconcile(calendar, clock(14))
+    work.reconcile(calendar, clock(0, 1, day=recovery_day))
+    verified = recovery in {"revoked", "unreadable"}
+    if recovery != "failed":
+        receipt(log, db, clock(6, day=recovery_day), verified=verified)
+    observed = work.reconcile(calendar, clock(14, day=recovery_day))
+    assert observed["offsite_verified"] is verified
+    if recovery == "failed":
+        assert not work.finish_snapshot(calendar, observed, clock(16, day=recovery_day), 1, None)
+    elif recovery == "revoked":
+        mismatch = json.loads(log.read_text()) | {
+            "recorded_at": clock(16, day=recovery_day).isoformat(),
+            "drive_md5_match": False,
+        }
+        with log.open("a") as output:
+            output.write(json.dumps(mismatch) + "\n")
+    elif recovery == "unreadable":
+        log.write_text("damaged receipt journal\n")
+
+    assert json.loads(alerts.read_text())["backup-missed-day"].startswith("2026-12-04 database backup missed.")
+    work.reconcile(calendar, clock(0, 1, day=recovery_day + dt.timedelta(days=1)))
+    assert json.loads(alerts.read_text())["backup-missed-day"].startswith("2026-12-05 database backup missed.")
+    assert inbox.read_text().count("[brainlayer-backup-missed") == 2
+
+
 def test_inbox_retries_without_blocking_today_or_duplicating_brainbar(deployment):
     from brainlayer import backup_occurrence as work
 

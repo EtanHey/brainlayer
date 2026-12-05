@@ -115,16 +115,20 @@ def test_descriptor_open_failure_does_not_strand_heavy_slot(admission, monkeypat
         assert (lock / "owner").is_file()
 
 
-def test_native_claim_does_not_replace_empty_foreign_lock(tmp_path):
+@pytest.mark.parametrize("policy_platform", ["darwin", "linux"])
+def test_native_claim_does_not_replace_empty_foreign_lock(tmp_path, monkeypatch, policy_platform):
     lock = tmp_path / "lock"
     lock.mkdir()
     foreign = lock.stat()
-    with pytest.raises(FileExistsError):
+    with monkeypatch.context() as patch, pytest.raises(FileExistsError):
+        patch.setattr(gate.sys, "platform", policy_platform)
         gate._acquire_backup_lock(lock, "backup-snapshot")
     assert os.path.samestat(foreign, lock.stat())
     assert list(tmp_path.iterdir()) == [lock]
     lock.rmdir()
-    directory, owner = gate._acquire_backup_lock(lock, "backup-snapshot")
+    with monkeypatch.context() as patch:
+        patch.setattr(gate.sys, "platform", policy_platform)
+        directory, owner = gate._acquire_backup_lock(lock, "backup-snapshot")
     assert os.path.samestat(os.fstat(directory), lock.stat())
     gate._release_backup_lock(lock, directory, owner)
     assert not lock.exists()

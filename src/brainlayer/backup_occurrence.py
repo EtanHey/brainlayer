@@ -21,6 +21,7 @@ from .paths import resolve_db_path
 LOG = logging.getLogger(__name__)
 INBOX_ENV = "BRAINLAYER_BACKUP_MISSED_INBOX"
 ALERT = "backup-missed-day"
+MISSED_LABEL = " database backup missed. "
 NO_ATTEMPT = "No scheduled snapshot attempt completed"
 
 
@@ -183,23 +184,27 @@ def _missed_message(occurrence: dict) -> str:
         details = f"Snapshot verified (captured {captured}). Drive verification was not confirmed by midnight."
     else:
         details = f"{occurrence['cause']}. Snapshot unconfirmed. Drive verification unconfirmed."
-    return f"{day} database backup missed. {details}"
+    return f"{day}{MISSED_LABEL}{details}"
 
 
-def _deliver_missed(path: Path, pending: dict[str, str]) -> None:
+def _deliver_missed(path: Path, pending: dict[str, str], verified_through: str) -> None:
+    if not pending and not verified_through:
+        return
+    newest = max((day for day in pending if day > verified_through), default="")
+    current = active_alerts().get(ALERT, "")
+    current_day, label, _ = current.partition(MISSED_LABEL)
+    # Late inbox deliveries keep their history without reopening a recovered warning.
+    visible = True
+    try:
+        if newest and current < pending[newest]:
+            report(ALERT, pending[newest], replace_reason=True)
+        elif not newest and label and current_day < verified_through:
+            report(ALERT, None)
+    except OSError as exc:
+        LOG.warning("Missed backup BrainBar update deferred: %s", type(exc).__name__)
+        visible = False
     if not pending:
         return
-    newest = pending[max(pending)]
-    current = active_alerts().get(ALERT, "")
-    # The single BrainBar row shows the most recent episode, even if an older
-    # inbox delivery is retried after the newest one already landed.
-    visible = True
-    if current < newest:
-        try:
-            report(ALERT, newest, replace_reason=True)
-        except OSError as exc:
-            LOG.warning("Missed backup BrainBar delivery deferred: %s", type(exc).__name__)
-            visible = False
     env_file = Path(os.environ.get("BRAINLAYER_ENV_FILE", get_user_env_path()))
     try:
         inbox = os.environ.get(INBOX_ENV) or configured_brainlayer_env_value(INBOX_ENV, env_file)
@@ -232,6 +237,14 @@ def _read_outbox(outbox: Path) -> dict[str, str]:
     return pending
 
 
+def _read_verified_through(path: Path, database: str) -> str:
+    try:
+        proof = priority.read_backup_state(path)
+    except FileNotFoundError:
+        return ""
+    return dt.date.fromisoformat(proof["date"]).isoformat() if proof["database"] == database else ""
+
+
 def _for_day(day: dt.date, daily: dt.time | None) -> dict:
     occurrence = _new(dt.datetime.combine(day, daily if daily is not None else dt.time()))
     if daily is None:
@@ -243,15 +256,17 @@ def _time_on_day(day: dt.date, revisions: tuple, fallback: dt.time | None) -> dt
     return next((daily for effective, daily in reversed(revisions) if effective <= day), fallback)
 
 
-def _close_day(outbox: Path, pending: dict[str, str], occurrence: dict, now: dt.datetime, day: dt.date) -> None:
+def _close_day(outbox: Path, pending: dict[str, str], occurrence: dict, now: dt.datetime, day: dt.date) -> bool:
     try:
         closed = _refresh_proof(occurrence, now, closed=True)
     except (OSError, backup.BackupReceiptUnreadableError):
         closed = _unconfirmed_receipts(occurrence)
-    if not closed["offsite_verified"]:
-        pending.setdefault(day.isoformat(), _missed_message(closed))
-        _atomic_write(outbox, pending)
-        sync_directory(outbox.parent)
+    if closed["offsite_verified"]:
+        return True
+    pending.setdefault(day.isoformat(), _missed_message(closed))
+    _atomic_write(outbox, pending)
+    sync_directory(outbox.parent)
+    return False
 
 
 def _roll_over(
@@ -260,10 +275,13 @@ def _roll_over(
     occurrence: dict,
     now: dt.datetime,
     revisions: tuple[tuple[dt.date, dt.time | None], ...],
-) -> dict:
-    if not occurrence:
-        return occurrence
+) -> tuple[dict, str]:
     directory = outbox.parent
+    recovery = directory / "backup-verified-close.json"
+    database = priority.database_identity()
+    verified_through = _read_verified_through(recovery, database)
+    if not occurrence:
+        return occurrence, verified_through
     due = dt.datetime.fromisoformat(occurrence["due"])
     while due.date() < now.date():
         day = due.date()
@@ -272,14 +290,18 @@ def _roll_over(
         if daily != saved:
             occurrence = _for_day(day, daily)
             _save(directory, occurrence)
-        if daily is not None:
-            _close_day(outbox, pending, occurrence, now, day)
+        day_key = day.isoformat()
+        should_close = daily is not None and day_key != verified_through
+        if should_close and _close_day(outbox, pending, occurrence, now, day) and day_key > verified_through:
+            verified_through = day_key
+            _atomic_write(recovery, {"date": verified_through, "database": database})
+            sync_directory(directory)
         next_day = day + dt.timedelta(days=1)
         occurrence = _for_day(next_day, _time_on_day(next_day, revisions, daily))
-        # Advance only after the closed day's alert has entered the durable outbox.
+        # Advance only after the day's miss or verified recovery is durable.
         _save(directory, occurrence)
         due = dt.datetime.fromisoformat(occurrence["due"])
-    return occurrence
+    return occurrence, verified_through
 
 
 def _schedule_today(directory: Path, occurrence: dict, now: dt.datetime, daily: dt.time | None) -> dict | None:
@@ -310,8 +332,8 @@ def reconcile(directory: Path, now: dt.datetime) -> dict | None:
         revisions = ((changed_at.astimezone().date(), daily),)
     outbox = directory / "backup-missed-delivery.json"
     pending = _read_outbox(outbox)
-    occurrence = _roll_over(outbox, pending, occurrence, now, revisions)
-    _deliver_missed(outbox, pending)
+    occurrence, verified_through = _roll_over(outbox, pending, occurrence, now, revisions)
+    _deliver_missed(outbox, pending, verified_through)
     return _schedule_today(directory, occurrence, now, daily)
 
 
