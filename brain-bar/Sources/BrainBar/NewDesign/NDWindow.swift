@@ -97,7 +97,11 @@ struct NDFooter: View {
                  willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
         guard id == Self.pages else { return nil }
         let item = NSToolbarItem(itemIdentifier: id)
-        item.view = NSHostingView(rootView: NDPageTabs(store: store).fixedSize().environment(\.ndPalette, .window))
+        // The extra-large toolbar capsule adds room outside the native control's segment spacing.
+        // Tighten the toolbar item around the control while keeping the segment widths.
+        let glassInset: CGFloat = if #available(macOS 26.0, *) { -14 } else { 0 }
+        let tabs = NDPageTabs(store: store).padding(.horizontal, glassInset).fixedSize().environment(\.ndPalette, .window)
+        item.view = NSHostingView(rootView: tabs)
         item.label = "Pages"
         return item
     }
