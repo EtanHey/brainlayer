@@ -26,8 +26,8 @@
       "sha256": "87b162d0e5c73682466d0834bed3750d9afd11ff08acab8d7a583a34c6d8f691"
     },
     "src/brainlayer/maintenance_calendar.py": {
-      "sha": "2a03a0092f864765fa081fb70c77bf0d461429b9",
-      "sha256": "d3635eea34c765b52e4ce400274983a2d8c35684bd023f1117427e38adb9e886"
+      "sha": "aa750e4cf82987600de1e78a3bb6bfa4d1885b85",
+      "sha256": "a0fc4d494dc50ae91009006147a1653516ee12abd0ceb8602bdf0682a237be91"
     },
     "src/brainlayer/job_alerts.py": {
       "sha": "40f6e6da (atomic opt-in reason refresh)",
@@ -218,5 +218,5 @@
   "backup_lock_r2_note": "2026-12-01 #1934 B1: re-read the mapped receipt/weekly and calendar guard/journal action bodies. Snapshot work now ends before the first configured calendar start plus CALENDAR_RESERVATION after now, including out-of-pause retries and midnight-spanning reservations. Missing start defers with a warning. This only changes wall-clock admission, below the models; successful receipt facts, upload dependency, weekly advancement, guard/custody and journal ordering are unchanged. No model/property change. Source code is pinned to 00ca59b19c7919689209164e0fba700d3e13d06d. Existing source line numbers did not move; helper appended at EOF.",
   "watcher_activity_note": "PR #1942: PipeVerdict consumes the observed work heartbeat, grace and evidence hold; IngestCoverage models the producer distinction between activity-only snapshots, confirmed progress and completion. Backup receipt, removal and VACUUM transitions are unchanged.",
   "dated_m4_occurrence_note": "2026-12-04: The receipt timestamps support the calendar's new day-close observer, which the verdict model does not cover. Calendar ordering, same-day retry, and missed-day inbox idempotence are exercised separately through isolated processes. TakeSnapshot, Upload, RemoveAfterUpload, and WeeklyRun retain their receipt and weekly-result conditions. 2026-12-05: A later closed occurrence with dated Drive proof retires the current missed-day warning. The dated inbox history and the receipt and weekly-result conditions are unchanged.",
-  "independent_schedule_note": "Each due occurrence enters the existing guarded child and bounded writer-hold protocol. A dispatcher tick and its local occurrence ledger confer no snapshot or offsite proof. The weekly VACUUM still requires verified local evidence. The legacy three-step weekly marker is distinct from per-job occurrence completion. These models cover guard and backup facts; independent selection, stale Saves, retries and weekly rollover are covered by the scheduler regressions. Inherited writer windows narrow dispatch admission; guard custody, dated backup proof and snapshot-before-upload ordering are unchanged."
+  "independent_schedule_note": "Each due occurrence enters the existing guarded child and bounded writer-hold protocol. A dispatcher tick and its local occurrence ledger confer no snapshot or offsite proof. The weekly VACUUM still requires verified local evidence. The legacy three-step weekly marker is distinct from per-job occurrence completion. These models cover guard and backup facts; independent selection, stale Saves, retries and weekly rollover are covered by the scheduler regressions. Inherited writer windows narrow dispatch admission; guard custody, dated backup proof and snapshot-before-upload ordering are unchanged. The dated upload helper moved to backup_occurrence with identical receipt selection and time boundaries."
 }
