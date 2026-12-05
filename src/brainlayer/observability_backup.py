@@ -489,12 +489,24 @@ def build_backups_section(
             if isinstance(command_stderr, str):
                 command_stderr = command_stderr.encode("utf-8")
             launchd_text = (command_stdout + command_stderr).decode("utf-8", errors="replace")
-            if schedule_error and exit_code == 0 and observed_label in launchd_text:
-                receipt = verified_off_receipt(Path.home(), launchd_text)
-                if receipt is not None:
-                    extra_inputs.append(record_input(receipt, status="read", rows_or_bytes=None))
-                    schedule_off = True
-                    schedule_error = None
+            if observed_label == "com.brainlayer.maintenance" and exit_code == 0 and observed_label in launchd_text:
+                from xml.parsers.expat import ExpatError
+
+                from .job_schedules import observed_session_setting
+
+                try:
+                    session = observed_session_setting(Path.home(), launchd_text)
+                except (OSError, ValueError, RuntimeError, KeyError, TypeError, ExpatError):
+                    schedule_error = schedule_error or "maintenance_schedule_unavailable: dispatch record differs"
+                else:
+                    if session is not None:
+                        receipt, enabled = session
+                        schedule_error, schedule_off = None, not enabled
+                        extra_inputs.append(record_input(receipt, status="read", rows_or_bytes=None))
+                    elif schedule_error and (receipt := verified_off_receipt(Path.home(), launchd_text)) is not None:
+                        extra_inputs.append(record_input(receipt, status="read", rows_or_bytes=None))
+                        schedule_off = True
+                        schedule_error = None
             if exit_code == 113 and "Could not find service" in launchd_text:
                 launchd_status, launchd_not_loaded = "read", True
             elif exit_code == 0 and observed_label in launchd_text:

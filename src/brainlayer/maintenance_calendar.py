@@ -3,6 +3,7 @@
 import asyncio
 import datetime as dt
 import fcntl
+import functools
 import json
 import logging
 import math
@@ -15,11 +16,10 @@ import uuid
 from contextlib import ExitStack, asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from functools import partial
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
-from . import maintenance_control, supervisor_jobs
+from . import backup_occurrence, job_schedules, maintenance_control, supervisor_jobs
 from .backup_daily import (
     BACKUP_CALENDAR_DEADLINE_ENV,
     BACKUP_INVOCATION_ENV,
@@ -33,6 +33,7 @@ from .config import configured_brainlayer_env_value, get_user_env_path
 from .drive_credentials import _atomic_write
 from .index_budget import CALENDAR_INDEX_UNWIND_S, calendar_index_budget_s
 from .job_alerts import active_alerts, report
+from .launchd_calendar import local_now
 from .maintenance_control import MAINTENANCE_RUN_ID_ENV, MaintenanceHold
 from .supervisor_guard import (
     MAX_STALL_GRACE_S,
@@ -256,8 +257,15 @@ def _plan_calendar_start(lib_dir):
         return None
 
 
-def _retry_window(plan, steps, now, guard_timeout, shutdown_timeout):
-    start = plan.current_start() if isinstance(plan, CalendarPlan) else _configured_calendar_start()
+def _retry_window(plan, steps, now, guard_timeout, shutdown_timeout, per_job=False):
+    if per_job:
+        from .backup_priority import schedule
+
+        start, _ = schedule(Path.home())
+        if start is None:
+            return False, {}, ""
+    else:
+        start = plan.current_start() if isinstance(plan, CalendarPlan) else _configured_calendar_start()
     if start is None:
         raise ValueError("Nightly calendar start is unavailable")
     duration = sum(step.timeout for step in steps) + guard_timeout + MAX_STALL_GRACE_S + 2 * shutdown_timeout
@@ -313,13 +321,33 @@ def _probe_calendar_custody(directory):
     return True
 
 
-async def _failed_recovery_admission(plan, directory, now, guard_timeout, shutdown_timeout, reply, upload=False):
+def _schedule_recovery_selection(directory, now, per_job):
+    if not per_job:
+        return failed_recovery_selection(directory)
+    rows, entries, _ = job_schedules.dispatch_inputs(Path.home(), directory, now)
+    failures, retry, deferred = [], [], []
+    for name in entries:
+        if not job_schedules.recovery_due(rows, entries, name, now):
+            continue
+        last = entries[name]
+        failures.append(dict(step=name, reason=_recovery_failure_reason(last | {"status": last["state"]})))
+        if name in DAYTIME_RECOVERY_STEPS:
+            retry.append(name)
+        else:
+            next_due = job_schedules.occurrence(rows[name], now, future=True)
+            deferred.append(dict(step=name, reason="This job follows its own schedule.", next_run=next_due.isoformat()))
+    return dict(scheduled_date=now.date().isoformat(), failures=failures, steps=retry, deferred=deferred)
+
+
+async def _failed_recovery_admission(
+    plan, directory, now, guard_timeout, shutdown_timeout, reply, upload=False, per_job=False
+):
     reservation = None
     if upload:
         from .maintenance_upload_recovery import pending_upload_step
 
         step, reservation, reason = await _blocking(pending_upload_step, plan, directory)
-        history = await _blocking(failed_recovery_selection, directory)
+        history = await _blocking(_schedule_recovery_selection, directory, now, per_job)
         selection = dict(
             steps=[step.name] if step else [], scheduled_date=history["scheduled_date"] or now.date().isoformat()
         )
@@ -328,13 +356,13 @@ async def _failed_recovery_admission(plan, directory, now, guard_timeout, shutdo
             reply.update(selection, status="nothing-to-retry", reason=reason)
             return ()
     else:
-        selection = await _blocking(failed_recovery_selection, directory)
+        selection = await _blocking(_schedule_recovery_selection, directory, now, per_job)
     reply.update(selection)
     candidates = plan.candidates if isinstance(plan, CalendarPlan) else plan
     steps = (step,) if upload else tuple(step for step in candidates if step.name in selection["steps"])
     if {step.name for step in steps} != set(selection["steps"]):
         raise ValueError("Recovery plan is missing a selected step")
-    blocked, window, reason = await _blocking(_retry_window, plan, steps, now, guard_timeout, shutdown_timeout)
+    blocked, window, reason = await _blocking(_retry_window, plan, steps, now, guard_timeout, shutdown_timeout, per_job)
     reply.update(window)
     if blocked:
         reply.update(status="refused", reason=reason)
@@ -363,21 +391,23 @@ async def _failed_recovery_admission(plan, directory, now, guard_timeout, shutdo
     return steps
 
 
-async def _failed_recovery_probe(plan, directory, now, guard_timeout, shutdown_timeout, reply):
+async def _failed_recovery_probe(plan, directory, now, guard_timeout, shutdown_timeout, reply, per_job=False):
     try:
         free = await _blocking(_probe_calendar_custody, directory)
         # All try-locks are released before reading history or contacting the supervisor.
         if not free:
             try:
                 # Display-only while busy: the live run may be mid-write, so a torn line is not damage.
-                reply.update(await _blocking(failed_recovery_selection, directory))
+                reply.update(await _blocking(_schedule_recovery_selection, directory, now, per_job))
             except (OSError, ValueError, KeyError, TypeError):
                 pass
             reply.update(
                 status="refused", reason="Maintenance is running right now. Try again when it finishes.", steps=[]
             )
         else:
-            await _failed_recovery_admission(plan, directory, now, guard_timeout, shutdown_timeout, reply)
+            await _failed_recovery_admission(
+                plan, directory, now, guard_timeout, shutdown_timeout, reply, per_job=per_job
+            )
         return 0
     except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
         reply.update(status="refused", reason=recovery_refusal_reason(exc), steps=[])
@@ -493,7 +523,7 @@ def _abandonment_alerts(event):
         KEYS[name]: f"BrainLayer calendar {event['scheduled_date']} abandoned during "
         f"{event['step'] or 'startup'}; {detail}; retries at next scheduled run"
         for name in names
-        if name in KEYS
+        if name in KEYS and name not in event.get("resolved_steps", ())
     }
 
 
@@ -505,10 +535,16 @@ def _abandonment_notice(directory, key, reason):
         _scan_record(directory, event="alert-error", key=key, error=type(exc).__name__)
 
 
-def _retire_incomplete(directory, state, steps):
+def _retire_incomplete(directory, state, steps, *, partial=False):
     event = state.get("incomplete_run")
     if not event:
         return
+    if partial:
+        resolved = set(event.get("resolved_steps", ())).union(steps)
+        if set(event["incomplete_steps"] or [event["step"]]) - resolved:
+            event["resolved_steps"] = sorted(resolved.intersection(event["incomplete_steps"]))
+            _atomic_write(directory / "state.json", state)
+            return
     selected_keys = {KEYS.get(name) for name in steps}
     alerts = active_alerts()
     for key, reason in _abandonment_alerts(event).items():
@@ -565,7 +601,7 @@ def _recover_abandoned(directory, state, plan, today=None):
         kind = runner.get("kind", "nightly")
         terminal = latest["terminal"]
         if terminal:
-            if terminal.get("complete") and state.get("incomplete_run"):
+            if terminal.get("complete") and state.get("incomplete_run") and not runner.get("per_job"):
                 _retire_incomplete(directory, state, runner["steps"])
             elif state.get("incomplete_run"):
                 for key, reason in _abandonment_alerts(state["incomplete_run"]).items():
@@ -814,6 +850,8 @@ async def _execute_step(
                 if step.name in MAINTENANCE_STEPS and env.get(MAINTENANCE_RUN_ID_ENV)
                 else {}
             )
+            if "BRAINLAYER_JOB_DUE_AT" in step.env:
+                identity["due_at"] = step.env["BRAINLAYER_JOB_DUE_AT"]
             record(directory, event="spawn", step=step.name, pid=child.pid, start_time=birth, **identity)
 
         await _blocking(prepare)
@@ -887,6 +925,8 @@ def finish(
         ).items()
         if value is not None
     }
+    if "BRAINLAYER_JOB_DUE_AT" in step.env:
+        detail["due_at"] = step.env["BRAINLAYER_JOB_DUE_AT"]
     record(directory, event="finished", step=step.name, status=status, returncode=code, **detail)
     key = KEYS.get(step.name)
     notice = None
@@ -939,7 +979,7 @@ async def _drain(worker):
 async def _blocking(operation, *args, **kwargs):
     label = getattr(operation, "__qualname__", type(operation).__name__)
     began = time.monotonic()
-    worker = asyncio.get_running_loop().run_in_executor(None, partial(operation, *args, **kwargs))
+    worker = asyncio.get_running_loop().run_in_executor(None, functools.partial(operation, *args, **kwargs))
     operations = _calendar_operations.get()
     if operations is not None:
         operations[worker] = CalendarOperation(label, began)
@@ -954,7 +994,7 @@ async def _finish_step(*args, **kwargs):
     return await _blocking(finish, *args, **kwargs)
 
 
-HELD_STEPS = frozenset({"maintenance-nightly", "maintenance-weekly", "repair-fts"})
+HELD_STEPS = job_schedules.HELD_STEPS
 MAINTENANCE_STEPS = frozenset({"maintenance-nightly", "maintenance-weekly"})
 
 
@@ -967,7 +1007,10 @@ async def step_hold(client, guard, env, step, now_fn=None):
     if step.name not in HELD_STEPS:
         yield env
         return
-    hold = MaintenanceHold(client, now_fn=now_fn)  # Calendar holds are always window-bound.
+    if "BRAINLAYER_JOB_WINDOW_HOUR" in env:
+        hold = MaintenanceHold(client, now_fn=now_fn, window=(int(env["BRAINLAYER_JOB_WINDOW_HOUR"]), 120))
+    else:
+        hold = MaintenanceHold(client, now_fn=now_fn)
     try:
         inherited = os.environ.get("BRAINLAYER_MAINTENANCE_FD") is not None
         try:
@@ -1115,12 +1158,13 @@ async def run_calendar(
     operation_timeout=120,
     install_signals=False,
     scheduled_date=None,
-    now_fn=lambda: dt.datetime.now().astimezone(),
+    now_fn=local_now,
     sleep_fn=asyncio.sleep,
     defer_after=3,
     transcript_recovery=False,
     failed_recovery=False,
     upload_recovery=False,
+    per_job=False,
     snapshot_schedule=False,
     snapshot_recovery=False,
     recovery_status=False,
@@ -1138,8 +1182,16 @@ async def run_calendar(
     ):
         raise ValueError("invalid calendar timing")
     date = steps.scheduled_date if isinstance(steps, CalendarPlan) else scheduled_date or local_backup_date(now_fn())
+    dispatch = per_job and not (transcript_recovery or failed_recovery or snapshot_recovery)
+    if dispatch:
+        # Read again under custody before selecting any child.
+        _, _, due = await _blocking(job_schedules.dispatch_inputs, Path.home(), directory, now_fn())
+        if not due:
+            return 0
     if failed_recovery and recovery_status:
-        return await _failed_recovery_probe(steps, directory, now_fn(), guard_timeout, shutdown_timeout, reply)
+        return await _failed_recovery_probe(
+            steps, directory, now_fn(), guard_timeout, shutdown_timeout, reply, per_job=per_job
+        )
     operations = {}
     token = _calendar_operations.set(operations)
     try:
@@ -1147,7 +1199,7 @@ async def run_calendar(
             steps,
             directory,
             date,
-            transcript_recovery or failed_recovery or snapshot_recovery,
+            dispatch or transcript_recovery or failed_recovery or snapshot_recovery,
             guard_timeout,
             shutdown_timeout,
             sleep_fn,
@@ -1159,7 +1211,7 @@ async def run_calendar(
         if failed_recovery:
             try:
                 # Display-only snapshot while busy; never use it to admit or launch work.
-                reply.update(await _blocking(failed_recovery_selection, directory))
+                reply.update(await _blocking(_schedule_recovery_selection, directory, now_fn(), per_job))
             except (OSError, ValueError, KeyError, TypeError):
                 pass
             reply.update(
@@ -1176,19 +1228,42 @@ async def run_calendar(
     manual_failed = 0
     runner_started_at = None
     # Recovery owes only its selected steps; a nightly owes its plan even if startup fails.
-    expected_steps = () if recovery else (steps.candidates if planned else steps)
+    expected_steps = () if recovery or dispatch else (steps.candidates if planned else steps)
     dated_snapshot = snapshot_schedule or snapshot_recovery
     occurrence = None
     loop = asyncio.get_running_loop()
     try:
         await _blocking(custody.recover, min(1, shutdown_timeout / 2))
+        entries, due, retry_name = {}, {}, None
+        if per_job:
+            now = now_fn()
+            rows, entries, due = await _blocking(job_schedules.dispatch_inputs, Path.home(), directory, now)
+            if dispatch and not due:
+                return 0
+            if dispatch and job_schedules.DATABASE not in due:
+                dated_snapshot = False
+            if transcript_recovery:
+                retry_name = "jsonl-backup"
+                if not job_schedules.recovery_due(rows, entries, retry_name, now):
+                    return 0
+            if upload_recovery and not rows[job_schedules.DATABASE]["enabled"]:
+                return 0
         if failed_recovery:
             plan = steps
             steps = await _failed_recovery_admission(
-                plan, directory, now_fn(), guard_timeout, shutdown_timeout, reply, upload=upload_recovery
+                plan,
+                directory,
+                now_fn(),
+                guard_timeout,
+                shutdown_timeout,
+                reply,
+                upload=upload_recovery,
+                per_job=per_job,
             )
             if reply["status"] != "ready":
                 return 0
+            if per_job and not upload_recovery:
+                retry_name = "jsonl-backup"
             expected_steps = steps
             date = dt.date.fromisoformat(reply["scheduled_date"])
         state_path = directory / "state.json"
@@ -1199,8 +1274,6 @@ async def run_calendar(
             raise ValueError("unknown calendar state")
         await _blocking(_recover_abandoned, directory, state, steps, today=now_fn().date())
         if dated_snapshot:
-            from . import backup_occurrence
-
             now = now_fn()
             occurrence = await _blocking(backup_occurrence.reconcile, directory, now)
             if snapshot_recovery:
@@ -1222,6 +1295,8 @@ async def run_calendar(
             if occurrence is None or occurrence["snapshot_created_at"]:
                 return 0
             steps = tuple(step for step in steps.candidates if step.name == "backup-snapshot")
+        elif dispatch:
+            steps = job_schedules.selected_steps(plan, due)
         elif planned and not failed_recovery:
             marker = dt.date.fromisoformat(state["last_weekly"]) if state.get("last_weekly") else None
             steps = steps.select(marker)
@@ -1230,7 +1305,7 @@ async def run_calendar(
                 steps.sort(key=lambda step: step.name != "backup-snapshot")
         steps = tuple(steps)
         expected_steps = steps
-        weekly_substitution = planned and any(step.name == "maintenance-weekly" for step in steps)
+        weekly_substitution = planned and not dispatch and any(step.name == "maintenance-weekly" for step in steps)
         index_overran_window = False
         await _blocking(logs.mkdir, parents=True, exist_ok=True)
 
@@ -1252,6 +1327,7 @@ async def run_calendar(
             guard=guard.pid,
             guard_start_time=start_time(guard.pid),
             steps=[step.name for step in steps],
+            **({"per_job": True} if dispatch else {}),
             ts=runner_started_at,
             scheduled_date=date.isoformat(),
         )
@@ -1269,8 +1345,20 @@ async def run_calendar(
         if client is not None:
             env["BRAINLAYER_SUPERVISOR_SOCKET"] = str(client.path)
         env.pop("BRAINLAYER_BACKUP_SUPERVISED_CHILD", None)
+        env.pop("BRAINLAYER_JOB_WINDOW_HOUR", None)
         env.pop(BACKUP_INVOCATION_ENV, None)
         env.pop(MAINTENANCE_RUN_ID_ENV, None)  # Never let an inherited id stand for this run.
+
+        def reserved_for_database(job_id, step):
+            if not per_job or job_id == job_schedules.DATABASE:
+                return False
+            current = now_fn()
+            db = rows[job_schedules.DATABASE]
+            return job_schedules.overlaps_database_slot(db, current, step.timeout + shutdown_timeout) or (
+                (not dispatch or job_schedules.DATABASE not in due)
+                and job_schedules.DATABASE in job_schedules.due_jobs({job_schedules.DATABASE: db}, entries, current)
+            )
+
         for step in steps:
             active_step = step.name
             if stop.is_set():
@@ -1280,12 +1368,33 @@ async def run_calendar(
             code, missed, reason, step_failed = 1, False, None, False
             invocation = uuid.uuid4().hex if step.name == "backup-daily" else None
             run_id = uuid.uuid4().hex if step.name in MAINTENANCE_STEPS else None
+            job_id = job_schedules.DATABASE if step.name == "backup-snapshot" else step.name
+            job_due = due.get(job_id) if dispatch else None
+            if retry_name and retry_name == job_id:
+                job_due = dt.datetime.fromisoformat(entries[job_id]["due_at"])
+            if job_due:
+                schedule_env = {"BRAINLAYER_JOB_DUE_AT": job_due.isoformat()}
+                if step.name in HELD_STEPS and not rows[job_id]["legacy_quiet_window"]:
+                    schedule_env["BRAINLAYER_JOB_WINDOW_HOUR"] = str(now_fn().hour)
+                step = replace(step, env=step.env | schedule_env)
+            if (
+                dispatch
+                and step.name == "maintenance-nightly"
+                and results.get("maintenance-weekly") == "ok"
+                and due["maintenance-weekly"].date() == job_due.date()
+            ):
+                # Both occurrences were due before the successful full check began.
+                results[step.name] = await _finish_step(
+                    directory, state, step, 0, job_due.date(), defer_after, reason="satisfied-by-weekly"
+                )
+                await _blocking(job_schedules.mark, directory, entries, job_id, job_due, "ok", "satisfied-by-weekly")
+                continue
             tracked = dated_snapshot and step.name == "backup-snapshot"
             reused = tracked and occurrence is not None and occurrence["snapshot_created_at"] is not None
             try:
                 if failed_recovery:
                     blocked, window, window_reason = await _blocking(
-                        _retry_window, plan, steps, now_fn(), guard_timeout, shutdown_timeout
+                        _retry_window, plan, steps, now_fn(), guard_timeout, shutdown_timeout, per_job
                     )
                     reply.update(window)
                     if blocked:
@@ -1318,6 +1427,8 @@ async def run_calendar(
                     code = 0
                 elif tracked and occurrence is None:
                     code, reason = 75, "snapshot-not-due"
+                elif reserved_for_database(job_id, step):
+                    code, reason = 75, "database-reservation"
                 elif client is None or _snapshot_upload_dependency(step, steps, results):
                     code, reason = 75, "supervisor-status-unavailable" if client is None else "snapshot-incomplete"
                 elif bounded is None:
@@ -1333,11 +1444,21 @@ async def run_calendar(
                         states, include_paused=failed_recovery
                     ) or "com.brainlayer.maintenance" in client._disabled(states, include_paused=failed_recovery):
                         code, reason = 75, "disabled"
-                    elif not await _window(directory, step, now_fn, sleep_fn, stop):
+                    elif reserved_for_database(job_id, step):
+                        code, reason = 75, "database-reservation"
+                    elif not job_due and not await _window(directory, step, now_fn, sleep_fn, stop):
                         code, missed = (143, False) if stop.is_set() else (75, True)
                         if missed:
                             reason = "index-overran-window" if index_overran_window else "quiet-window-missed"
-                    elif step.name in HELD_STEPS and maintenance_control.hold_budget(now_fn()) <= 0:
+                    elif (
+                        step.name in HELD_STEPS
+                        and "BRAINLAYER_JOB_WINDOW_HOUR" not in step.env
+                        and (
+                            not job_schedules.legacy_hold_eligible(rows[job_id], now_fn())
+                            if job_due
+                            else maintenance_control.hold_budget(now_fn()) <= 0
+                        )
+                    ):
                         code, reason = 75, "maintenance-window"  # Outside the window, or no bounded hold fits.
                     else:
                         child_env = (
@@ -1380,28 +1501,38 @@ async def run_calendar(
                                         step_started_at=time.time(),
                                         results=dict(results),
                                     )
-                                    code = await _execute_step(
-                                        step,
-                                        held_env,
-                                        directory=directory,
-                                        logs=logs,
-                                        custody=custody,
-                                        guard=guard,
-                                        stop=stop,
-                                        guard_timeout=guard_timeout,
-                                        shutdown_timeout=shutdown_timeout,
-                                        deadline=float(held_env["BRAINLAYER_MAINTENANCE_HOLD_DEADLINE"])
-                                        if "BRAINLAYER_MAINTENANCE_HOLD_DEADLINE" in held_env
-                                        else None,
-                                    )
-                                    ended = now_fn()
-                                    if step.name == "index":
-                                        if code == 75:
-                                            reason = await _blocking(_index_deferral_reason, index_log, index_offset)
-                                        # Only attribute the miss to indexing when its measured interval
-                                        # crossed this day's window end. Backup delays get a generic reason.
-                                        window_end = started.replace(hour=6, minute=0, second=0, microsecond=0)
-                                        index_overran_window = started < window_end <= ended
+                                    if reserved_for_database(job_id, step):
+                                        code, reason = 75, "database-reservation"
+                                    else:
+                                        if job_due:
+                                            # Claim before spawn. A vanished child may have effected the change.
+                                            await _blocking(
+                                                job_schedules.mark, directory, entries, job_id, job_due, "running"
+                                            )
+                                        code = await _execute_step(
+                                            step,
+                                            held_env,
+                                            directory=directory,
+                                            logs=logs,
+                                            custody=custody,
+                                            guard=guard,
+                                            stop=stop,
+                                            guard_timeout=guard_timeout,
+                                            shutdown_timeout=shutdown_timeout,
+                                            deadline=float(held_env["BRAINLAYER_MAINTENANCE_HOLD_DEADLINE"])
+                                            if "BRAINLAYER_MAINTENANCE_HOLD_DEADLINE" in held_env
+                                            else None,
+                                        )
+                                        ended = now_fn()
+                                        if step.name == "index":
+                                            if code == 75:
+                                                reason = await _blocking(
+                                                    _index_deferral_reason, index_log, index_offset
+                                                )
+                                            # Only attribute the miss to indexing when its measured interval
+                                            # crossed this day's window end. Backup delays get a generic reason.
+                                            window_end = started.replace(hour=6, minute=0, second=0, microsecond=0)
+                                            index_overran_window = started < window_end <= ended
                         except maintenance_control.HoldWindowClosed:
                             code, reason = 75, "maintenance-window"
                         except HoldBusy as exc:
@@ -1420,6 +1551,20 @@ async def run_calendar(
                 )
                 if not confirmed and code == 0:
                     code, reason = 75, "snapshot-receipt-unconfirmed"
+            if per_job and step.name == job_schedules.DATABASE and code == 0 and not stopped:
+                if upload_recovery:
+                    from .maintenance_upload_recovery import UPLOAD_TARGET_ENV
+
+                    job_due, verified = await _blocking(
+                        backup_occurrence.recovered_upload_proof,
+                        entries.get(job_schedules.DATABASE),
+                        now_fn(),
+                        step.env.get(UPLOAD_TARGET_ENV),
+                    )
+                else:
+                    verified = job_due and await _blocking(backup_occurrence.verified_upload, job_due, now_fn())
+                if job_due and not verified:
+                    code, reason = 75, "dated-upload-unconfirmed"
             if code not in (0, 75) and not stopped:
                 results[step.name] = "failed"  # Retain the child failure even if completion is cancelled.
             results[step.name] = await _finish_step(
@@ -1438,6 +1583,29 @@ async def run_calendar(
                 maintenance_run_id=run_id,
                 preserve_abandonment_alerts=(transcript_recovery or failed_recovery) and not upload_recovery,
             )
+            if job_due and step.name != "backup-snapshot":
+                # #1965 owns bounded same-day retries on the primary host. A one-minute
+                # dispatcher wake cannot start a second full snapshot admission.
+                tracked_snapshot_failed = dated_snapshot and results.get("backup-snapshot") in {
+                    "failed",
+                    "deferred",
+                    "stopped",
+                }
+                await _blocking(
+                    job_schedules.mark,
+                    directory,
+                    entries,
+                    job_id,
+                    job_due,
+                    results[step.name],
+                    reason,
+                    snapshot_pending=(tracked_snapshot_failed and job_id == job_schedules.DATABASE),
+                    upload_pending=(
+                        job_id == job_schedules.DATABASE
+                        and code != 0
+                        and (upload_recovery or results.get("backup-snapshot") == "ok")
+                    ),
+                )
         active_step = None
         plan_complete = bool(steps) and not stop.is_set() and len(results) == len(steps)
         if all(results.get(n) == "ok" for n in ("maintenance-weekly", "decay", "repair-fts")):
@@ -1522,7 +1690,7 @@ async def run_calendar(
             raise
         finally:
             try:
-                if not (failed_recovery or snapshot_recovery) or runner_started_at is not None:
+                if not (per_job or failed_recovery or snapshot_recovery) or runner_started_at is not None:
                     await _blocking(
                         record,
                         directory,
@@ -1539,7 +1707,16 @@ async def run_calendar(
                     )
                 if kind == "nightly" and plan_complete and not runner_failed:
                     try:
-                        await _blocking(_retire_incomplete, directory, state, [step.name for step in steps])
+                        if dispatch:
+                            await _blocking(
+                                _retire_incomplete,
+                                directory,
+                                state,
+                                [name for name, outcome in results.items() if outcome == "ok"],
+                                partial=True,
+                            )
+                        else:
+                            await _blocking(_retire_incomplete, directory, state, [step.name for step in steps])
                     except OSError as exc:
                         LOG.warning("abandonment state retirement failed: %s", type(exc).__name__)
                         await _blocking(_scan_record, directory, event="abandon-scan-error", error=type(exc).__name__)

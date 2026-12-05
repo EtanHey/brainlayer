@@ -322,19 +322,39 @@ VoiceLayer exports, which read only the packaged dictionary.
 
 ## Scheduled Tasks (macOS)
 
-On a consolidated installation, `com.brainlayer.maintenance` runs maintenance and backups
-daily at 14:00 local time. Inspect or change its schedule with the BrainLayer CLI.
+On a consolidated installation, `brainlayer schedule list --schema 2 --json` returns each
+job's saved local time, On/Off state, cadence, ISO weekday, next occurrence and revision.
+Jobs and Backups share the `backup-daily` and `jsonl-backup` records. Weekly jobs default to
+Sunday. The scheduler manages the daily index and P0 counter. Watch, hotlane and drain run
+continuously. The separate 15-minute WAL safety probe continues when the planned tidy is Off.
 
-| Command | Result |
-|---------|--------|
-| `brainlayer schedule list --json` | Show the loaded calendar and its next local run. |
-| `brainlayer schedule set backup --time 16:30 --json` | Enable the schedule at 16:30 local time. |
-| `brainlayer schedule set backup --off --json` | Stop automatic runs and remember the last time. |
-| `brainlayer schedule set backup --on --json` | Resume automatic runs at the saved time. |
-| `brainlayer schedule set backup --default --json` | Clear the override and restore the shipped schedule. |
+Save one row using its last measured revision. A time-only edit preserves On/Off. Off keeps
+the time and weekday. Use `--default` with the revision to reset one row.
 
-Install and consolidation retain the saved schedule. Schedule changes require idle maintenance
-and a single daily trigger. An operator-disabled job remains under launchd control.
+```sh
+brainlayer schedule set jsonl-backup --schema 2 --time 18:45 --on --if-revision "$revision" --json
+brainlayer schedule set maintenance-weekly --schema 2 --weekday 7 --time 04:10 --off --if-revision "$weekly_revision" --json
+```
+
+The maintenance LaunchAgent checks for due work every minute and retains the database
+backup's daily calendar trigger. Sleep or writer contention can delay a job. The
+`due_at`, `execution_state` and `last_attempt` fields report due work and dispatch outcomes.
+Database backup requires a verified local snapshot before upload.
+
+Consolidation preserves the work the shared trigger could run. The nightly check-up, weekly clean,
+and word-search repair inherit the old writer quiet window. A shared 14:00 trigger leaves those
+three rows Off at 14:00. An enabled pre-04:00 trigger gives them a 04:00 start. A shared 05:20
+trigger keeps them On at 05:20, with holds ending by 05:50. A legacy Off setting keeps every
+row Off and retains its saved time. The remaining jobs inherit the shared time and switch.
+
+For those three rows, `legacy_quiet_window` is true until an explicit per-job Save. For example,
+turning one On at 14:00 authorizes a bounded daytime writer hold for that row. Resetting the row
+to its shipped default restores the inherited quiet-window policy. The unversioned
+`schedule list` and `schedule set backup` retain the 1.6.23 contract while the schedule is
+shared. After an independent edit, the aggregate is read-only. A stale Save returns the
+current row and exits 1. Review its saved fields before submitting another edit.
+If the database schedule commits and the subsequent execution-state read fails, v2 returns
+`code=unavailable`, `committed=true` and a refresh instruction. Reload Jobs before editing again.
 
 BrainLayer includes launchd plist templates for automated operation:
 

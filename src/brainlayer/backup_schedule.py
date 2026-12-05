@@ -9,12 +9,17 @@ from contextlib import contextmanager
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
-from .launcher_policy_reconcile import CALENDAR_KEY, validate_calendar_interval
+from .launcher_policy_reconcile import CALENDAR_KEY, dispatch_launcher, validate_calendar_interval
 
 LABEL = "com.brainlayer.maintenance"
 PLIST = f"{LABEL}.plist"
 SETTING = "backup_schedule"
 PENDING = "backup_schedule_pending"
+INDEPENDENT_RECOVERY = (
+    "Retry brainlayer schedule set backup-daily --schema 2 with the intended options "
+    "and the original --if-revision value. If the revision is stale, "
+    "review brainlayer schedule list --schema 2 --json before making another change."
+)
 SCHEDULE_CHANGED = "backup_schedule_changed_at"
 SCHEDULE_HISTORY = "backup_schedule_history"
 
@@ -83,7 +88,7 @@ def schedule_templates():
     return (package / "launchd" / PLIST, package.parents[1] / "scripts/launchd" / PLIST)
 
 
-def _shipped_setting():
+def shipped_setting():
     try:
         template = next(path for path in schedule_templates() if path.is_file())
         entry = plistlib.loads(template.read_bytes())[CALENDAR_KEY]
@@ -112,7 +117,7 @@ def read_journal(home):
     return path, raw, document
 
 
-def _archive(home, journal):
+def schedule_archive(home, journal):
     from .migration_custody import migration_archive
 
     try:
@@ -140,9 +145,8 @@ def _definition_time(document, setting):
     if (
         document.get("Label") != LABEL
         or any(document.get(key) for key in ("RunAtLoad", "KeepAlive", "StartOnMount", "Disabled"))
-        or set(document).intersection(
-            {"StartInterval", "WatchPaths", "QueueDirectories", "LaunchEvents", "Sockets", "MachServices"}
-        )
+        or ("StartInterval" in document and not dispatch_launcher(document))
+        or set(document).intersection({"WatchPaths", "QueueDirectories", "LaunchEvents", "Sockets", "MachServices"})
     ):
         raise ScheduleError("The maintenance definition has unsupported activation settings.")
     if CALENDAR_KEY not in document and setting and not setting["enabled"]:
@@ -167,7 +171,10 @@ def verified_off_receipt(home, loaded_report):
 
     try:
         path = home / "Library/LaunchAgents" / PLIST
-        if f"\tpath = {path}" not in loaded_report.splitlines() or loaded_calendar(loaded_report) is not None:
+        if (
+            f"\tpath = {path}" not in loaded_report.splitlines()
+            or loaded_calendar(loaded_report, dispatcher=_dispatch_path(path)) is not None
+        ):
             return None
         receipt, _, journal = read_journal(home)
         if journal.get("phase") != "migrated" or PENDING in journal:
@@ -198,6 +205,21 @@ def _loaded_report(runtime, path):
     return result.stdout
 
 
+def _dispatch_path(path):
+    from .consolidation_plan import read_owned
+
+    try:
+        document = plistlib.loads(read_owned(path))
+    except (ValueError, TypeError, AttributeError, ExpatError):
+        raise ScheduleError("The installed maintenance plist could not be decoded.") from None
+    if not isinstance(document, dict):
+        raise ScheduleError("The installed maintenance plist is invalid.")
+    if dispatch_launcher(document):
+        args = document["ProgramArguments"]
+        return args[args.index("-m") :]
+    return None
+
+
 def _observe(runtime, path):
     from .launchd_calendar import loaded_calendar
 
@@ -209,7 +231,7 @@ def _observe(runtime, path):
         raise ScheduleError("Launchd reports maintenance as both loaded and disabled.")
     if report is None:
         raise ScheduleError("Launchd does not have the maintenance job loaded.")
-    return True, loaded_calendar(report)
+    return True, loaded_calendar(report, dispatcher=_dispatch_path(path))
 
 
 def _job(setting=None, *, enabled=True, daily=None, next_run=None, reason=""):
@@ -255,7 +277,7 @@ def _editability_reason(home, journal, daily):
     return reason
 
 
-def _current(home, runtime, journal):
+def current_schedule(home, runtime, journal):
     from .launchd_calendar import local_now, next_occurrence
 
     setting = read_setting(journal)
@@ -333,7 +355,7 @@ def recover_schedule(home, runtime, receipt, expected, journal):
     previous = {key: value for key, value in journal.items() if key != PENDING} | {"phase": "migrated"}
     requested = read_setting({SETTING: journal[PENDING]})
     path, old, daily = _definition(home, previous)
-    archive = _archive(home, previous)
+    archive = schedule_archive(home, previous)
     recover_staging(receipt, archive, destinations=(path,))
     new = apply_setting(old, requested)
     current = read_owned(path)
@@ -362,12 +384,21 @@ def list_schedule(home, runtime):
 
     with installer_lock(home, blocking=True):
         _, _, journal = read_journal(home)
-        return {"schema": 1, "jobs": [_current(home, runtime, journal)]}
+        return {"schema": 1, "jobs": [_legacy_job(home, runtime, journal)]}
+
+
+def _legacy_job(home, runtime, journal):
+    from .job_schedules import INDEPENDENT_REASON
+
+    current = current_schedule(home, runtime, journal)
+    if journal.get("independent_schedules"):
+        return current | dict(time=None, next_run=None, editable=False, reason=INDEPENDENT_REASON)
+    return current
 
 
 def _requested_setting(current_time, time, off, default):
     if default:
-        return _shipped_setting()
+        return shipped_setting()
     return {"time": time if time is not None else current_time, "enabled": not off}
 
 
@@ -410,30 +441,36 @@ def _recover_write(home, runtime, receipt, archive, expected, committed_bytes, p
 
 
 def _confirmed_job(home, runtime, committed, settings):
-    job = _current(home, runtime, committed)
+    job = current_schedule(home, runtime, committed)
     observed = {"time": job["time"], "enabled": job["enabled"]}
     if not job["editable"] or observed != settings:
         raise ScheduleError("Launchd did not report the expected maintenance schedule.")
     return job
 
 
-def _set_locked(home, runtime, receipt, expected, journal, time, off, on, default):
+def set_schedule_locked(home, runtime, receipt, expected, journal, time, off, on, default, *, updated_rows=None):
     from .consolidation_plan import read_owned
     from .migration_custody import write_launch_agent, write_new_file
     from .migration_journal import archive_replace
 
-    current = _current(home, runtime, journal)
+    current = current_schedule(home, runtime, journal)
     if not current["editable"]:
         raise ScheduleError(current["reason"])
     settings = _requested_setting(current["time"], time, off, default)
     path, old, daily = _definition(home, journal)
-    archive = _archive(home, journal)
+    archive = schedule_archive(home, journal)
     saved = parse_time(settings["time"])
     target = saved if settings["enabled"] else None
     new = apply_setting(old, settings) if target != daily else old
     if read_owned(path) != old:
         raise ScheduleError("The maintenance plist changed before the schedule could be saved.")
     committed = _updated_journal(journal, new, settings, default=default, preserve_source=on and current["enabled"])
+    from .job_schedules import SCHEDULES, initial_rows
+
+    if updated_rows is not None:
+        committed.update({SCHEDULES: updated_rows, "independent_schedules": True})
+    elif SCHEDULES in journal and committed != journal:
+        committed[SCHEDULES] = initial_rows(committed, dt.datetime.now(dt.UTC))
     pending = journal | {"phase": "migrating", PENDING: settings}
     pending_bytes = json.dumps(pending).encode()
     committed_bytes = json.dumps(committed).encode()
@@ -464,10 +501,15 @@ def _set_locked(home, runtime, receipt, expected, journal, time, off, on, defaul
                     home, runtime, receipt, archive, expected, committed_bytes, pending, pending_bytes
                 )
             except Exception:
-                raise ScheduleError(
-                    "Maintenance schedule recovery could not be confirmed. "
-                    "Check brainlayer schedule list --json and retry brainlayer schedule set backup with the intended option."
-                ) from failure
+                guidance = (
+                    INDEPENDENT_RECOVERY
+                    if updated_rows is not None
+                    else (
+                        "Check brainlayer schedule list --json and retry brainlayer schedule set backup "
+                        "with the intended option."
+                    )
+                )
+                raise ScheduleError(f"Maintenance schedule recovery could not be confirmed. {guidance}") from failure
             if committed_on_disk and isinstance(failure, Exception):
                 return _confirmed_job(home, runtime, committed, settings)
             raise
@@ -494,11 +536,15 @@ def set_schedule(home, runtime, job_id, *, time=None, off=False, on=False, defau
                     with schedule_idle(home, control):
                         recover_schedule(home, runtime, receipt, expected, journal)
                     receipt, expected, journal = read_journal(home)
-                job = _set_locked(home, runtime, receipt, expected, journal, time, off, on, default)
+                if journal.get("independent_schedules"):
+                    from .job_schedules import INDEPENDENT_REASON
+
+                    raise ScheduleError(INDEPENDENT_REASON)
+                job = set_schedule_locked(home, runtime, receipt, expected, journal, time, off, on, default)
                 return {"status": "ok", "job": job}
         except (OSError, RuntimeError, ValueError, TypeError, KeyError) as failure:
             try:
-                job = _current(home, runtime, read_journal(home)[2])
+                job = _legacy_job(home, runtime, read_journal(home)[2])
             except (OSError, RuntimeError, ValueError, TypeError, KeyError):
                 job = _job(reason="The current maintenance schedule could not be verified.")
             reason = (

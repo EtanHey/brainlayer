@@ -121,7 +121,12 @@ def _validate_consolidated_launcher(plist, label):
             raise ValueError(f"invalid consolidated launch behavior: {label}. {failure}") from failure
         valid = interval == {"Hour": 14, "Minute": 0}
         valid = valid and not plist.get("KeepAlive") and not plist.get("RunAtLoad")
-        valid = valid and "StartInterval" not in plist
+        from .launcher_policy_reconcile import DISPATCH_OPTION, dispatch_launcher
+
+        valid = valid and (
+            dispatch_launcher(plist)
+            or ("StartInterval" not in plist and DISPATCH_OPTION not in plist["ProgramArguments"])
+        )
     if not valid:
         raise ValueError(f"invalid consolidated launch behavior: {label}")
 

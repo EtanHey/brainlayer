@@ -546,7 +546,7 @@ def test_maintenance_schedule_change_is_a_reconcilable_transition():
     [
         (DAEMON, {"StartCalendarInterval": NEW_SCHEDULE}),
         (MAINTENANCE, {"StartCalendarInterval": OLD_SCHEDULE, "ProgramArguments": ["/foreign/command"]}),
-        (MAINTENANCE, {"StartCalendarInterval": OLD_SCHEDULE, "StartInterval": 60}),
+        (MAINTENANCE, {"StartCalendarInterval": OLD_SCHEDULE, "StartInterval": 61}),
     ],
     ids=["schedule-on-daemon", "schedule-plus-program-on-maintenance", "schedule-plus-interval-on-maintenance"],
 )

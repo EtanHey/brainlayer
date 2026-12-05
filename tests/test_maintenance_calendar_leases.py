@@ -9,7 +9,7 @@ import threading
 
 import pytest
 
-from brainlayer.maintenance_calendar import Step, run_calendar
+from brainlayer.maintenance_calendar import Step, _probe_calendar_custody, run_calendar
 from brainlayer.supervisor_guard import start_time
 from tests.calendar_watch_readiness import wait_for_calendar_watch
 from tests.test_maintenance_control import control, native  # noqa: F401
@@ -113,9 +113,12 @@ raise SystemExit(asyncio.run(run_calendar([Step('maintenance-nightly',(sys.execu
         if death == "both":
             eventually(lambda: start_time(guard_record["guard"]) is None, timeout=30)
             os.kill(step, 0)
-            # Cleanup still reaps the writer, but a killed run must be reported as failed.
-            assert asyncio.run(run_calendar([], path / "calendar", path / "logs")) == 1
+            # The guard inherited the custody lock. A missing process identity alone
+            # does not establish that cleanup can acquire it; a busy invocation returns 0.
+            eventually(lambda: _probe_calendar_custody(path / "calendar"), timeout=30)
+            result = asyncio.run(run_calendar([], path / "calendar", path / "logs"))
             recovered = [json.loads(line) for line in (path / "calendar" / "runs.jsonl").read_text().splitlines()]
+            assert result == 1, recovered
             assert len([row for row in recovered if row["event"] == "abandoned"]) == 1
             assert recovered[-1]["failed"] == 1
 
