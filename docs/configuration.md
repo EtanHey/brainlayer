@@ -360,13 +360,31 @@ it does not edit the installed default. macOS admission counts reclaimable capac
 while retaining a separate free-now peak plus 2 GiB check. Upload-only admission
 uses its private lock and disk check without the shared heavy slot or load/swap check.
 
-Weekly calendar runs use index → `backup-snapshot` → full maintenance → JSONL backup,
-counters, checkpoint, decay and FTS checks → `backup-daily` in upload-only mode. Snapshot and upload use the existing
-calendar process-group supervisor sequentially; the upload keeps the existing job/history/log name; no detached worker is created. Nightly runs retain
-maintenance first and DB upload last. `BRAINLAYER_BACKUP_PHASE=snapshot` writes a durable local
+The automatic M4 calendar starts with `backup-snapshot`, then indexes and runs the other
+maintenance steps. Other calendar runs start with indexing. The calendar ends with
+`backup-daily` in upload-only mode. Both phases use the calendar process-group supervisor.
+`BRAINLAYER_BACKUP_PHASE=snapshot` writes a durable local
 receipt after raw SQLite checks and archive verification; `upload` drains retained snapshots
 newest first from those same bytes, preserving resumable sessions and retrying completed-session
 verification. The default `all` phase keeps the combined daily command.
+
+Five minutes before the configured M4 backup, Golems withholds its primary heavy-work slot from
+new jobs. The current holder finishes its child and releases its lock normally. The reservation
+ends when the calendar confirms a snapshot for that local date or the day closes. A schedule
+change takes effect when the change commits. The upload retains its separate lock. The installed
+probe is `python -I -m brainlayer.backup_priority --check` with the keg interpreter. Exit 0 means
+the slot is open, 75 means reserved, and 2 means the schedule or proof is unavailable.
+
+The resident supervisor checks for an outstanding snapshot every five minutes. A deferred
+snapshot stays eligible until midnight. A retry can reuse a verified snapshot captured earlier
+that same local date. The calendar records the capture time and tracks Drive verification
+separately. If Drive verification is still unconfirmed at midnight, the next reconciliation
+publishes the missed date and available evidence through BrainBar job alerts.
+
+Set `BRAINLAYER_BACKUP_MISSED_INBOX` in the deployment's private BrainLayer env file to also
+append a dated line to its existing, owner-controlled fleet inbox. Use an absolute path.
+With the setting unset, BrainBar receives the alert. The writer retries unavailable inbox
+delivery and suppresses duplicate lines for the same machine and date.
 
 On a staging filesystem that passes the macOS hole-punch probe, every raw snapshot must pass
 full `integrity_check` and sentinel validation before compression. Compression hashes the raw

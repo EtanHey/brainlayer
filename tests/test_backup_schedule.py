@@ -132,6 +132,7 @@ def test_install_and_consolidate_keep_the_saved_1630_schedule(setup, job_app_hos
 
 
 def test_reconsolidating_after_revert_retains_the_disabled_schedule(revert_setup):
+    from brainlayer.backup_schedule import read_journal, read_schedule_history
     from tests.test_launchd_revert import revert
 
     setup = revert_setup
@@ -143,9 +144,11 @@ def test_reconsolidating_after_revert_retains_the_disabled_schedule(revert_setup
     assert result["status"] == "ok"
     off = result["job"]
     assert (off["enabled"], off["time"], off["source"]) == (False, "16:30", "setting")
+    history = read_schedule_history(read_journal(home)[2])
     assert revert(setup, runner)["phase"] == "reverted"
     assert invoke(setup, runner)["phase"] == "migrated"
     assert current(home, runner) == off
+    assert read_schedule_history(read_journal(home)[2]) == history
 
 
 def test_saved_time_survives_a_keg_upgrade(setup, job_app_host, monkeypatch):
@@ -378,6 +381,7 @@ def test_bootstrap_failure_restores_receipt_plist_and_loaded_calendar(installed)
     assert failure["job"]["time"] == "16:30"
     assert runner.calendar == SCHEDULE
     assert [path.read_bytes() for path in paths] == before
+    assert [revision["time"] for revision in json.loads(before[1])["backup_schedule_history"]] == ["16:30"]
 
 
 def test_failed_launchd_readback_restores_loaded_calendar(installed):
@@ -396,6 +400,37 @@ def test_failed_launchd_readback_restores_loaded_calendar(installed):
     assert failure["status"] == "error"
     assert failure["job"]["time"] == "16:30"
     assert runner.calendar == SCHEDULE
+
+
+def test_schedule_history_records_only_committed_effective_dates(installed, monkeypatch):
+    from brainlayer import backup_schedule
+
+    home, runner = installed
+    today = dt.date(2026, 12, 4)
+    wall = [dt.datetime.combine(today, dt.time(12)).astimezone()]
+
+    class FrozenDateTime(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return wall[0].astimezone(tz) if tz is not None else wall[0].replace(tzinfo=None)
+
+    monkeypatch.setattr(backup_schedule.dt, "datetime", FrozenDateTime)
+    assert set_time(home, runner, time="16:30")["status"] == "ok"
+    wall[0] += dt.timedelta(days=1)
+    assert set_time(home, runner, off=True)["status"] == "ok"
+    saved_off = backup_schedule.read_journal(home)[1]
+    wall[0] += dt.timedelta(days=1)
+    runner.fail = MAINTENANCE
+    assert set_time(home, runner, time="17:30")["status"] == "error"
+    assert backup_schedule.read_journal(home)[1] == saved_off
+    wall[0] += dt.timedelta(days=1)
+    assert set_time(home, runner, time="17:45")["status"] == "ok"
+    _, _, saved = backup_schedule.read_journal(home)
+    assert backup_schedule.read_schedule_history(saved) == (
+        (today, dt.time(16, 30)),
+        (today + dt.timedelta(days=1), None),
+        (today + dt.timedelta(days=3), dt.time(17, 45)),
+    )
 
 
 @pytest.mark.parametrize("retry_sync_fails", [False, True])

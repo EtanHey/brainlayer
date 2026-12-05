@@ -238,6 +238,13 @@ map_changed_files_to_pytests() {
           mapped=1
         fi
         ;;
+      src/brainlayer/backup_priority.py|src/brainlayer/backup_occurrence.py)
+        test_path="$TEST_ROOT/test_backup_occurrence.py"
+        if [ -f "$test_path" ]; then
+          append_unique "$test_path"
+          mapped=1
+        fi
+        ;;
       src/brainlayer/brainbar_update_custody.py)
         test_path="$TEST_ROOT/test_brainbar_auto_activation.py"
         if [ -f "$test_path" ]; then
@@ -493,7 +500,7 @@ map_changed_files_to_pytests() {
         elif [ "$changed" = "src/brainlayer/ingest/t3_bookmark.py" ]; then
           idx_tests=(test_t3_ingest_bookmark.py test_ingest_t3.py)
         elif [ "$changed" = "src/brainlayer/maintenance_calendar.py" ]; then
-          idx_tests=(test_maintenance_calendar.py test_maintenance_calendar_leases.py test_index_calendar_custody.py test_index_calendar_deferrals.py)
+          idx_tests=(test_maintenance_calendar.py test_maintenance_calendar_leases.py test_index_calendar_custody.py test_index_calendar_deferrals.py test_backup_occurrence.py)
         else
           idx_tests=(test_source_class.py test_ingest_t3.py test_t3_ingest_deferred_embedding.py test_context_pipeline.py test_index_empty_content.py test_index_checkpoint_boundary.py test_index_checkpoint_durability.py test_index_completion.py test_cli_index_calendar.py test_cli_index_writers.py test_index_convergence.py)
         fi

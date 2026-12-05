@@ -198,6 +198,16 @@
         "target": "importlib.util.resolve_name"
       }
     },
+    "0b58153991511fc019cb36de2910a78ebc06eee12928b93539814388b6a572aa": {
+      "non_cloud_purpose": "Load the standard-library FFI for the local backup lock no-replace rename on Darwin and Linux. It introduces no remote service or model transport.",
+      "site": {
+        "call_sha256": "669c8db7bfb9b4e64a7aa5f9239cbd229a5c460f228936e83d225f5ab2176b82",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/backup_heavy_gate.py",
+        "target": "import ctypes"
+      }
+    },
     "0c654e2294ed2d641f58f0c5af693badb1b7490cb29c6460d5fb42945b5eac3c": {
       "non_cloud_purpose": "Private retirement guard/probe: capture original callables or blocked controls, local package metadata, and synthetic SQLite only; no candidate send admitted. Site: scripts/retirement_probe.py <module>.controls requests.Session().send.",
       "site": {
@@ -356,6 +366,16 @@
         "owner": "<module>.arm",
         "path": "scripts/retirement_guard.py",
         "target": "importlib.import_module"
+      }
+    },
+    "10724f9270c60f73511b7145a90f3e28110b64d0cd0fc1d6e1fbc7e2d1ff4ced": {
+      "non_cloud_purpose": "Resolve the current process libc symbols for atomic no-replace publication of the backup directory. Only filesystem paths and native rename flags are passed.",
+      "site": {
+        "call_sha256": "fd2e5768445f456ee386121be506cc6f812ec53016700424fc3cbf65351ee7d7",
+        "kind": "dynamic_code_or_import",
+        "owner": "<module>._rename_lock_exclusive",
+        "path": "src/brainlayer/backup_heavy_gate.py",
+        "target": "ctypes.CDLL"
       }
     },
     "1145d01dadd4a02262ac80b6f95bdeb2808dfeeb2662f7580ee1dc317bc0fe4c": {
@@ -2380,6 +2400,16 @@
         "owner": "<module>.launch_guard",
         "path": "src/brainlayer/supervisor_guard.py",
         "target": "subprocess.Popen"
+      }
+    },
+    "544e44b5d1bdc63f4d4b8a0a5e0cbdf4a17271054f6d277aca4af0471ba20cd7": {
+      "non_cloud_purpose": "Read errno after the local native rename and map it to Python OSError so an occupied backup slot follows normal contention handling.",
+      "site": {
+        "call_sha256": "b037058c64dab853f827856d2585d3484b629d9cd4ba21b222a5a772db393c35",
+        "kind": "transport_call",
+        "owner": "<module>._rename_lock_exclusive",
+        "path": "src/brainlayer/backup_heavy_gate.py",
+        "target": "ctypes.get_errno"
       }
     },
     "5458c970b5e99f03bcd3f851c87aa71123936dc84cc307204f04c2572467f7ea": {
