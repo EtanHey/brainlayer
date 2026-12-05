@@ -16,6 +16,7 @@ import SwiftUI
 // 4. No layout shift: the segments size to their labels (`.fit`); a selection never re-lays out a label.
 // 5. Interruptible: a new gesture or click retargets from the presented position, carrying velocity.
 // 6. Reduce Motion: the content cross-fades.
+// 7. Dragging on the control: AppKit tracks and releases; the page jumps to the released tab.
 
 /// The one spring every settle uses: critically damped (damping ratio 1.0), response 0.30 s, velocity carried in.
 /// Solved exactly per step, so the result does not depend on the frame rate.
@@ -545,9 +546,17 @@ struct GlassTabSegments: View {
 
 /// AppKit owns hit testing, labels, focus and the capsule. The pager supplies the lens only while moving.
 final class GlassTabSegmentedControl: NSSegmentedControl {
-    /// What a pick (click, press-drag release, Space, arrow keys, VoiceOver) does.
+    override class var cellClass: AnyClass? {
+        get { GlassTabTrackingCell.self }
+        set {}
+    }
+
+    /// What a click, keyboard or accessibility pick does.
     var pick: ((Int) -> Void)?
     private weak var pager: GlassTabPager?
+    private var pointerDown = false
+    fileprivate var pointerDragged = false
+    private var clickSelection: Int?
     private var presentation: AnyCancellable?
     private var lens: NSView?
     private var lensEndpoints: [CGRect] = []
@@ -626,6 +635,12 @@ final class GlassTabSegmentedControl: NSSegmentedControl {
         guard self.pager !== pager else { return }
         self.pager = pager
         presentation = pager?.presentationChanges.sink { [weak self] in self?.updateLens() }
+        // AppKit draws an unselected tab's rollover as a second filled capsule. Page tabs
+        // use one capsule for selection. Standalone controls keep their usual rollover.
+        if let cell = cell as? GlassTabTrackingCell, GlassTabTrackingCell.rolloverGateInstalled {
+            cell.suppressesRollover = pager != nil
+            updateTrackingAreas()
+        }
         if pager == nil {
             lens?.isHidden = true
         } else {
@@ -669,10 +684,8 @@ final class GlassTabSegmentedControl: NSSegmentedControl {
     /// The hit frames include the padding between the native pills. The extra-large toolbar style has a 4 pt
     /// vertical inset and wider outer padding than the large style (measured from both appearances).
     private func readLensEndpoints() -> [CGRect] {
-        guard let window, let segments = cell?.accessibilityChildren() as? [NSAccessibilityElement],
-              segments.count == segmentCount else { return [] }
-        let frames = segments.map { convert(window.convertFromScreen($0.accessibilityFrame()), from: nil) }
-        guard frames.allSatisfy({ !$0.isEmpty }) else { return [] }
+        let frames = segmentFrames()
+        guard !frames.isEmpty else { return [] }
         let rtl = frames.count > 1 && frames[0].midX > frames[1].midX
         let extraLarge: Bool
         if #available(macOS 26.0, *) { extraLarge = controlSize == .extraLarge } else { extraLarge = false }
@@ -687,7 +700,7 @@ final class GlassTabSegmentedControl: NSSegmentedControl {
     }
 
     private func updateLens() {
-        guard let pager else { return }
+        guard let pager, !pointerDown else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
@@ -831,9 +844,58 @@ final class GlassTabSegmentedControl: NSSegmentedControl {
         }
     }
 
+    override func mouseDown(with event: NSEvent) {
+        guard let pager, isEnabled else { super.mouseDown(with: event); return }
+        // AppKit tracks synchronously, including its mouse-up action. Hold off SwiftUI/layout updates
+        // that could put the pager's old selection (or its swipe lens) back during the native press.
+        pointerDown = true
+        pointerDragged = false
+        clickSelection = nil
+        if selectedSegment < 0 { showNativeSelection(pager.shownSelection) }
+        lens?.isHidden = true
+        defer {
+            pointerDown = false
+            updateLens()
+        }
+        super.mouseDown(with: event)
+        guard self.pager === pager else { return }
+        if pointerDragged {
+            guard window?.currentEvent?.type == .leftMouseUp, selectedSegment >= 0 else { return }
+            pager.jump(to: selectedSegment)
+        } else if let clickSelection {
+            pick?(clickSelection)
+        }
+    }
+
+    fileprivate func resolvePointerRelease() {
+        guard pointerDown, pointerDragged, let up = window?.currentEvent, up.type == .leftMouseUp else { return }
+        let x = convert(up.locationInWindow, from: nil).x
+        // AppKit can keep its last tracked segment when mouse-up is outside or comes before its next drag sample.
+        // Resolve the release while the native cell still owns the gesture, before it sends its pick action.
+        if let index = segment(nearest: x) { showNativeSelection(index) }
+    }
+
+    private func segmentFrames() -> [CGRect] {
+        guard let window, let segments = cell?.accessibilityChildren() as? [NSAccessibilityElement],
+              segments.count == segmentCount else { return [] }
+        let frames = segments.map { convert(window.convertFromScreen($0.accessibilityFrame()), from: nil) }
+        return frames.allSatisfy { !$0.isEmpty } ? frames : []
+    }
+
+    private func segment(nearest x: CGFloat) -> Int? {
+        let frames = segmentFrames()
+        if let hit = frames.firstIndex(where: { x >= $0.minX && x < $0.maxX }) { return hit }
+        func distance(_ frame: CGRect) -> CGFloat { max(frame.minX - x, x - frame.maxX, 0) }
+        return frames.indices.min { distance(frames[$0]) < distance(frames[$1]) }
+    }
+
     @objc private func picked(_ sender: NSSegmentedControl) {
         guard selectedSegment >= 0 else { return }
-        pick?(selectedSegment)
+        if pointerDown {
+            clickSelection = selectedSegment
+        } else {
+            pick?(selectedSegment)
+        }
     }
 
     /// The gap between an icon and the title under it (VoiceBar 2.4.8: 3 pt).
@@ -866,6 +928,44 @@ final class GlassTabSegmentedControl: NSSegmentedControl {
         image.isTemplate = true
         image.accessibilityDescription = title
         return image
+    }
+}
+
+/// Resolve releases inside AppKit's tracking loop, with AppKit still drawing and tracking the cell.
+private final class GlassTabTrackingCell: NSSegmentedCell {
+    var suppressesRollover = false
+
+    /// AppKit can rearm rollover during a tracking-area rebuild. Use the guarded cell-only
+    /// hook from #1924. If the selector or signature changes, AppKit keeps its system rollover.
+    static let rolloverGateInstalled: Bool = {
+        let selector = NSSelectorFromString("_needsRolloverTrackingWithPerSegmentTracking:")
+        guard let method = class_getInstanceMethod(NSSegmentedCell.self, selector),
+              let encoding = method_getTypeEncoding(method),
+              String(cString: encoding) == "B24@0:8^B16"
+        else { return false }
+        typealias NeedsTracking = @convention(c) (AnyObject, Selector, UnsafeMutableRawPointer?) -> Bool
+        let original = unsafeBitCast(method_getImplementation(method), to: NeedsTracking.self)
+        let needsTracking: @convention(block) (GlassTabTrackingCell, UnsafeMutableRawPointer?) -> Bool = { cell, perSegment in
+            guard cell.suppressesRollover else { return original(cell, selector, perSegment) }
+            perSegment?.storeBytes(of: false, as: Bool.self)
+            return false
+        }
+        let implementation = imp_implementationWithBlock(needsTracking)
+        if class_addMethod(GlassTabTrackingCell.self, selector, implementation, encoding) { return true }
+        imp_removeBlock(implementation)
+        return false
+    }()
+
+    override func continueTracking(last: NSPoint, current: NSPoint, in controlView: NSView) -> Bool {
+        if NSApp.currentEvent?.type == .leftMouseDragged {
+            (controlView as? GlassTabSegmentedControl)?.pointerDragged = true
+        }
+        return super.continueTracking(last: last, current: current, in: controlView)
+    }
+
+    override func stopTracking(last: NSPoint, current: NSPoint, in controlView: NSView, mouseIsUp: Bool) {
+        super.stopTracking(last: last, current: current, in: controlView, mouseIsUp: mouseIsUp)
+        if mouseIsUp { (controlView as? GlassTabSegmentedControl)?.resolvePointerRelease() }
     }
 }
 
