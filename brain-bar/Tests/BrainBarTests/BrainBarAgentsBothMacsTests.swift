@@ -209,6 +209,15 @@ final class BrainBarAgentsBothMacsTests: XCTestCase {
 
     // MARK: the room under Save queue
 
+    func testTwoDigitMacGridStaysWithinTheWindowInset() throws {
+        let store = Self.store(try snapshot("both-two-digit"))
+        let chart = NDPipelineChart(state: store.r1.pipeline, memories: store.model.memories, items: store.r1.stationItems,
+                                    backupProgress: store.inputs.backupProgress)
+        let content = AnyView(NDStationPopover(store: store, station: .agents))
+        let panel = chart.panel(.agents, content: content)
+        XCTAssertGreaterThanOrEqual(panel.outer.minX, L.windowInside.minX)
+    }
+
     func testBothMacsHaveRoomForTwoDigitCountsAndFullProviderNames() throws {
         let snapshot = try snapshot("both-two-digit")
         let store = Self.store(snapshot)
@@ -241,11 +250,16 @@ final class BrainBarAgentsBothMacsTests: XCTestCase {
             let content = AnyView(NDStationPopover(store: store, station: .agents))
             let panel = chart.panel(.agents, content: content)
             let context = "\(name) edge=\(panel.edge) body=\(panel.body)"
+            XCTAssertGreaterThanOrEqual(panel.outer.minX, L.windowInside.minX, context)
             XCTAssertFalse(panel.scrolls, "\(context): no new scroll")
             let measured = NDStationPopover.measure(content, width: panel.body.width).height
             XCTAssertGreaterThanOrEqual(panel.body.height + 0.01, measured, "\(context): holds all of its content")
             for other in NDStation.allCases where other != .agents {
                 XCTAssertFalse(panel.body.intersects(L.circle(other)), "\(context): covers \(other)")
+                if other == .queue, panel.clearanceException == .agentsGridOverQueueWords {
+                    XCTAssertEqual(state.agentsSource, .t3, context)
+                    continue
+                }
                 for rect in L.labelRects(other, state) {
                     XCTAssertFalse(panel.outer.intersects(rect), "\(context): covers \(other)'s words \(rect)")
                 }

@@ -315,7 +315,7 @@ enum NDPipelineLayout {
         var outer: CGRect
         /// R2 item 2: the body scrolls only when the screen made it shorter than its content.
         var scrolls = false
-        enum ClearanceException: Equatable { case topRowBelowBothSidesBlocked }
+        enum ClearanceException: Equatable { case topRowBelowBothSidesBlocked, agentsGridOverQueueWords }
         var clearanceException: ClearanceException?
     }
 
@@ -443,21 +443,21 @@ enum NDPipelineLayout {
     static func panelCandidate(_ s: NDStation, edge: Edge, state: NDPipelineState, actions: Set<NDStation>,
                                height: CGFloat, actionWidths: [NDStation: CGFloat] = [:],
                                width overrideWidth: CGFloat? = nil, allowsInteriorOverlap: Bool = false,
-                               displayedWords: [NDStation: [CGRect]] = [:], leadingLimit: CGFloat = windowInside.minX) -> Panel? {
+                               displayedWords: [NDStation: [CGRect]] = [:]) -> Panel? {
         let own = circle(s), width = overrideWidth ?? panelSide(s, hasAction: actions.contains(s)).width
         let words = panelWords(s, state: state, displayedWords: displayedWords)
         let anchor = words.reduce(own) { $0.union($1) }
         let horizontal = edge == .top || edge == .bottom
         let (tip, body) = panelTipAndBody(s, edge: edge, own: own, anchor: anchor, width: width, height: height)
         let ceiling = panelCeiling(s)
-        let low = horizontal ? max(leadingLimit, tip.x - width + arrowInset) : max(ceiling, tip.y - height + arrowInset)
+        let low = horizontal ? max(windowInside.minX, tip.x - width + arrowInset) : max(ceiling, tip.y - height + arrowInset)
         let rightLimit = copyPanels.contains(s) ? cardsRightEdge : windowInside.maxX
         let high = horizontal ? min(rightLimit - width, tip.x - arrowInset) : min(footerTop - 4 - height, tip.y - arrowInset)
         guard low <= high else { return nil }
         let arrowBox = panelArrowBox(edge: edge, tip: tip, body: body)
         let obstacles = panelObstacles(s, state: state, actions: actions, actionWidths: actionWidths, interior: true, displayedWords: displayedWords)
         let bodyObstacles = panelBodyObstacles(s, interior: true)
-        let desired = horizontal ? max(body.minX, windowInside.minX) : body.minY
+        let desired = horizontal ? body.minX : body.minY
         // A copy panel either clears an axis word or holds all of it.
         let wholeOrNone = copyPanels.contains(s) ? activityAxisWords : []
         let positions = panelPositions(desired: desired, low: low, high: high, horizontal: horizontal, size: body.size,
@@ -466,7 +466,7 @@ enum NDPipelineLayout {
             var placed = body
             if horizontal { placed.origin.x = position } else { placed.origin.y = position }
             let outer = placed.union(arrowBox)
-            let limits = PanelLimits(minX: leadingLimit, maxX: min(windowInside.maxX, rightLimit), minY: ceiling, maxY: footerTop - 4)
+            let limits = PanelLimits(minX: windowInside.minX, maxX: min(windowInside.maxX, rightLimit), minY: ceiling, maxY: footerTop - 4)
             guard panelIsClear(placed, outer: outer, limits: limits, obstacles: obstacles, bodyObstacles: bodyObstacles,
                                wholeOrNone: wholeOrNone) else { continue }
             return Panel(edge: edge, anchor: anchor, tip: tip, body: placed, outer: outer,
@@ -551,11 +551,14 @@ enum NDPipelineLayout {
         let normal = panelSide(s, hasAction: false).width
         let height = heightAtWidth(normal)
         if s == .agents, state.agentsSource == .t3, state.macs.contains(where: { $0.running != nil }) {
-            // Two full provider columns with two-digit counts need 240 pt. Let the native popover
-            // hang left as needed to preserve clearance around Save queue.
+            // Keep both provider columns inside the window. The linked-Mac panel may cover
+            // Save queue's words while open. The station's circle still counts as an obstacle.
             let width: CGFloat = 240
-            if let below = panelCandidate(s, edge: .bottom, state: state, actions: [], height: heightAtWidth(width),
-                                          width: width, displayedWords: displayedWords, leadingLimit: windowInside.minX - 48) {
+            var gridWords = displayedWords
+            gridWords[.queue] = []
+            if var below = panelCandidate(s, edge: .bottom, state: state, actions: [], height: heightAtWidth(width),
+                                           width: width, displayedWords: gridWords) {
+                below.clearanceException = .agentsGridOverQueueWords
                 return below
             }
         }
