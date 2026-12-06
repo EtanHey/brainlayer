@@ -40,6 +40,13 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.25] - 2026-12-06
+
+### Schedule BrainLayer jobs individually in BrainBar and the CLI
+
+- In BrainBar Jobs, set each scheduled job's time and On/Off state and save it independently. Each row explains what its job does and shows the next run from the saved schedule. Always-running jobs explain why they have no schedule, and Backups describes what it backs up (#1975).
+- Use `brainlayer schedule list --schema 2` and `brainlayer schedule set --schema 2` for per-job schedules, including weekday where supported. Saves can check the row's revision with `--if-revision`. The shared schema 1 schedule remains available to older clients and becomes read-only once job schedules differ (#1973).
+
 ## [1.6.24] - 2026-12-05
 
 ### BrainBar's tabs, Activity chart and agents read cleanly, and scheduled M4 backups run first
