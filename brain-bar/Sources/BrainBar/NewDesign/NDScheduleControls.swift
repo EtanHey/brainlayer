@@ -32,6 +32,7 @@ enum NDScheduleText {
         if row.job.isWeekly {
             let format = DateFormatter()
             format.locale = Locale(identifier: "en_US_POSIX")
+            format.calendar = Calendar(identifier: .gregorian)
             format.timeZone = timeZone
             format.dateFormat = "EEE d MMM"
             return format.string(from: next)
@@ -52,8 +53,8 @@ enum NDScheduleText {
 struct NDScheduleRowDetails: View {
     let model: BrainBarScheduleModel
     let row: BrainBarScheduleModel.Row
-    var purpose: String? = nil
-    var safeguard: BrainBarScheduleSafeguard? = nil
+    var purpose: String?
+    var safeguard: BrainBarScheduleSafeguard?
 
     private static let clock: Calendar = {
         var calendar = Calendar(identifier: .gregorian)

@@ -168,6 +168,7 @@ struct NDBackupsPage: View {
                                 if let schedule = editor(for: lane.id) {
                                     NDScheduleRowDetails(model: store.schedule, row: schedule)
                                         .padding(.leading, Self.symbolColumn)
+                                        .background(schedule.error == nil ? Color.clear : ND.card)
                                 }
                                 if lane.id == "backup_offsite" {
                                     if let sentence = store.inputs.backupWaitingSentence {
@@ -397,8 +398,8 @@ struct NDBackupsPage: View {
     ) -> (next: Date?, detail: String?, nextText: String?) {
         guard let schedule else { return (fallbackNext, nil, nil) }
         let next = schedule.nextRun
-        let detail = schedule.isSaving ? nil : schedule.job.enabled == false ? Say.off : next.map {
-            Say.nextRunAt(NDR1.hhmm($0, capture))
+        let detail = schedule.isSaving ? nil : schedule.job.enabled == false ? Say.off : next.map { date in
+            Say.nextRunAt(NDR1.hhmm(date, capture))
         }
         return (next, detail, NDScheduleText.nextRun(schedule, now: capture.now, timeZone: capture.timeZone))
     }

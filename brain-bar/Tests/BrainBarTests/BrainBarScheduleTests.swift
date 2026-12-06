@@ -19,7 +19,7 @@ final class BrainBarScheduleTests: XCTestCase {
         model.editTime(id: "jsonl-backup", time: .init(hour: 16, minute: 30))
         XCTAssertEqual(runner.commands, [["schedule", "list", "--schema", "2", "--json"]])
         await model.save(id: "jsonl-backup")?.value
-        XCTAssertEqual(runner.commands.dropFirst().map { $0 }, [
+        XCTAssertEqual(Array(runner.commands.dropFirst()), [
             ["schedule", "set", "jsonl-backup", "--schema", "2", "--time", "16:30", "--if-revision", "example-2", "--json"],
         ])
         XCTAssertEqual(model.row(id: "jsonl-backup")?.time?.wireValue, "16:31")

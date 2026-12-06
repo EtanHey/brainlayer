@@ -5,7 +5,12 @@ import XCTest
 @MainActor
 final class BrainBarScheduleBehaviorTests: XCTestCase {
     nonisolated private static let unavailable = BrainLayerCLIResult(terminationStatus: 1, stdout: """
-    {"schema":2,"status":"error","code":"unavailable","reason":"The independent scheduler is unavailable."}
+    {
+      "schema": 2,
+      "status": "error",
+      "code": "unavailable",
+      "reason": "The independent scheduler is unavailable."
+    }
     """)
 
     func testWeeklySaveSendsFinalDraftAndHidesNextRunUntilReadback() async throws {
@@ -67,6 +72,9 @@ final class BrainBarScheduleBehaviorTests: XCTestCase {
         XCTAssertFalse(row.canSave)
         XCTAssertNil(model.save(id: id))
         XCTAssertEqual(runner.commands.filter { $0.contains("set") }.count, 1)
+        await model.load(now: .distantFuture)
+        XCTAssertEqual(model.row(id: id)?.job.revision, "example-2")
+        XCTAssertNil(model.row(id: id)?.error)
     }
 
     func testFailedSaveWithoutReadbackDoesNotClaimOffOrRetry() async throws {
@@ -90,6 +98,9 @@ final class BrainBarScheduleBehaviorTests: XCTestCase {
         XCTAssertEqual(next(row), "—")
         XCTAssertNil(model.save(id: id))
         XCTAssertEqual(runner.commands.filter { $0.contains("set") }.count, 1)
+        await model.load()
+        XCTAssertTrue(try XCTUnwrap(model.row(id: id)).showsControls)
+        XCTAssertNil(model.row(id: id)?.error)
     }
 
     func testListRefreshDoesNotRebaseAnUnsentRevision() async throws {
@@ -128,6 +139,82 @@ final class BrainBarScheduleBehaviorTests: XCTestCase {
         store.page = .jobs
         XCTAssertEqual(store.scheduleForLane(.backupDaily)?.enabled, true)
         XCTAssertEqual(runner.commands, [BrainBarScheduleModel.listArguments])
+    }
+
+    func testTwoRowsCanSaveConcurrentlyAndKeepTheirOwnReadback() async throws {
+        let fixture = try ScheduleFixture()
+        let databaseReply = try fixture.reply(id: "backup-daily", patch: ["time": "17:01", "revision": "database-saved"])
+        let sessionsGate = ScheduleReplyGate()
+        let databaseGate = ScheduleReplyGate()
+        let runner = ScheduleRunner { args in
+            switch args.dropFirst(2).first {
+            case "jsonl-backup":
+                return sessionsGate.hold(.init(terminationStatus: 0, stdout: fixture.save))
+            case "backup-daily":
+                return databaseGate.hold(.init(terminationStatus: 0, stdout: databaseReply))
+            default:
+                return .init(terminationStatus: 0, stdout: fixture.list)
+            }
+        }
+        let model = BrainBarScheduleModel(runner: runner)
+        await model.load()
+        let sessions = "jsonl-backup", database = "backup-daily"
+        model.editTime(id: sessions, time: .init(hour: 16, minute: 30))
+        model.editTime(id: database, time: .init(hour: 17, minute: 0))
+        let saveSessions = try XCTUnwrap(model.save(id: sessions))
+        defer { sessionsGate.release.signal() }
+        let saveDatabase = try XCTUnwrap(model.save(id: database))
+        defer { databaseGate.release.signal() }
+
+        let sessionsStarted = await sessionsGate.hasStarted()
+        let databaseStarted = await databaseGate.hasStarted()
+        XCTAssertTrue(sessionsStarted && databaseStarted)
+        XCTAssertTrue(try XCTUnwrap(model.row(id: sessions)).isSaving)
+        XCTAssertTrue(try XCTUnwrap(model.row(id: database)).isSaving)
+
+        databaseGate.release.signal()
+        await saveDatabase.value
+        XCTAssertTrue(try XCTUnwrap(model.row(id: sessions)).isSaving)
+        XCTAssertEqual(model.row(id: database)?.time?.wireValue, "17:01")
+        XCTAssertFalse(model.needsLoad(now: .distantFuture))
+
+        sessionsGate.release.signal()
+        await saveSessions.value
+        XCTAssertEqual(model.row(id: sessions)?.time?.wireValue, "16:31")
+        XCTAssertEqual(model.row(id: database)?.time?.wireValue, "17:01")
+        XCTAssertTrue(model.needsLoad(now: .distantFuture))
+        XCTAssertEqual(runner.commands.count, 3)
+    }
+
+    func testLeavingPageKeepsAnInFlightSaveAndDiscardsOtherDrafts() async throws {
+        let fixture = try ScheduleFixture()
+        let gate = ScheduleReplyGate()
+        let runner = ScheduleRunner { args in
+            if args.contains("list") { return .init(terminationStatus: 0, stdout: fixture.list) }
+            return gate.hold(.init(terminationStatus: 1, stdout: fixture.stale))
+        }
+        let store = NDStore(fixture: BrainBarDesignFixture.inputs(.calm), page: .jobs, scheduleRunner: runner)
+        await store.schedule.load()
+        let id = "jsonl-backup"
+        store.schedule.editTime(id: id, time: .init(hour: 16, minute: 30))
+        store.schedule.editTime(id: "backup-daily", time: .init(hour: 17, minute: 0))
+        let save = try XCTUnwrap(store.schedule.save(id: id))
+        defer { gate.release.signal() }
+        let started = await gate.hasStarted()
+        XCTAssertTrue(started)
+
+        store.page = .backups
+        XCTAssertTrue(try XCTUnwrap(store.scheduleForLane(.jsonlBackup)).isSaving)
+        XCTAssertEqual(store.scheduleForLane(.backupDaily)?.time?.wireValue, "16:30")
+        gate.release.signal()
+        await save.value
+        XCTAssertEqual(store.scheduleForLane(.jsonlBackup)?.time?.wireValue, "19:20")
+        XCTAssertNotNil(store.scheduleForLane(.jsonlBackup)?.error)
+
+        store.page = .jobs
+        XCTAssertNil(store.scheduleForLane(.jsonlBackup)?.error)
+        XCTAssertEqual(store.scheduleForLane(.jsonlBackup)?.time?.wireValue, "19:20")
+        XCTAssertEqual(runner.commands.count, 2)
     }
 
     func testReturningToSavedValuesClearsTheDraft() async throws {
@@ -298,6 +385,25 @@ final class BrainBarScheduleBehaviorTests: XCTestCase {
         }
     }
 
+    func testRenderBackupsScheduleErrorStills() async throws {
+        guard let output = ProcessInfo.processInfo.environment["BRAINBAR_SCHEDULE_RENDER_DIR"] else {
+            throw XCTSkip("Set BRAINBAR_SCHEDULE_RENDER_DIR for the offscreen stills.")
+        }
+        let fixture = try ScheduleFixture()
+        let runner = ScheduleRunner { args in
+            if args.contains("list") { return .init(terminationStatus: 0, stdout: fixture.list) }
+            return .init(terminationStatus: 1, stdout: fixture.stale)
+        }
+        let store = NDStore(fixture: try renderInputs(), page: .backups, scheduleRunner: runner)
+        await store.schedule.load()
+        store.schedule.editTime(id: "jsonl-backup", time: .init(hour: 16, minute: 30))
+        await store.schedule.save(id: "jsonl-backup")?.value
+        XCTAssertNotNil(store.scheduleForLane(.jsonlBackup)?.error)
+        let directory = URL(fileURLWithPath: output, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try BrainBarRenderHarness.renderSchedulePage(store, page: .backups, state: "stale", in: directory)
+    }
+
     func testLiveWorktreeCLIResponseDecodes() async throws {
         guard let path = ProcessInfo.processInfo.environment["BRAINBAR_SCHEDULE_LIVE_REPLY"],
               let value = ProcessInfo.processInfo.environment["BRAINBAR_SCHEDULE_LIVE_STATUS"],
@@ -337,8 +443,8 @@ final class BrainBarScheduleBehaviorTests: XCTestCase {
         if case var .read(lanes) = inputs.backupHistory {
             let logs: [WritableKeyPath<NDBackupLanes, [NDAttempt]?>] = [\.local, \.drive, \.conversations, \.integrity]
             for log in logs {
-                lanes[keyPath: log] = lanes[keyPath: log]?.map {
-                    .init(at: $0.at.addingTimeInterval(offset), ok: $0.ok, isErrorEvent: $0.isErrorEvent)
+                lanes[keyPath: log] = lanes[keyPath: log]?.map { attempt in
+                    .init(at: attempt.at.addingTimeInterval(offset), ok: attempt.ok, isErrorEvent: attempt.isErrorEvent)
                 }
             }
             inputs.backupHistory = .read(lanes)

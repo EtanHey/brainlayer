@@ -179,7 +179,8 @@ final class BrainBarScheduleModel: ObservableObject {
                     let draft = previousRow?.draft.flatMap { draft in
                         job.editorValues.map { $0 != draft.values } == true ? draft : nil
                     }
-                    return Row(job: job, draft: draft, error: previousRow?.error)
+                    let error = previousRow?.job.revision == job.revision ? previousRow?.error : nil
+                    return Row(job: job, draft: draft, error: error)
                 }
                 legacy = nil
                 safeguard = list.safeguards?.first { $0.id == "wal-checkpoint-fallback" && $0.intervalSeconds > 0 }
@@ -190,7 +191,7 @@ final class BrainBarScheduleModel: ObservableObject {
                 rows = []
                 legacy = nil
                 safeguard = nil
-                listError = Self.failure(result, action: "read schedules")
+                listError = Self.reason(list.reason, fallback: "Couldn’t read schedules.")
                 return
             }
             if Self.refusesV2(result) {
@@ -225,8 +226,12 @@ final class BrainBarScheduleModel: ObservableObject {
     }
 
     func discardEdits() {
-        for index in rows.indices where !rows[index].isSaving && rows[index].draft != nil {
-            rows[index].draft = nil
+        for index in rows.indices where !rows[index].isSaving {
+            var row = rows[index]
+            guard row.draft != nil || row.error != nil else { continue }
+            row.draft = nil
+            row.error = nil
+            rows[index] = row
         }
     }
 
@@ -297,6 +302,7 @@ final class BrainBarScheduleModel: ObservableObject {
         let status: Status
         let jobs: [ListedJob]?
         let safeguards: [BrainBarScheduleSafeguard]?
+        let reason: String?
     }
 
     private struct ListedJob: Decodable {
@@ -360,7 +366,11 @@ final class BrainBarScheduleModel: ObservableObject {
         return try? decoder.decode(type, from: Data(output.utf8))
     }
 
-    private static func run(_ runner: any BrainLayerCLIRunning, _ arguments: [String]) async -> BrainLayerCLIResult? {
-        await Task.detached(priority: .utility) { runner.run(arguments, timeout: timeout) }.value
+    nonisolated private static func run(_ runner: any BrainLayerCLIRunning, _ arguments: [String]) async -> BrainLayerCLIResult? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                continuation.resume(returning: runner.run(arguments, timeout: timeout))
+            }
+        }
     }
 }
