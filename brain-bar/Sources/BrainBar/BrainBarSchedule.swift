@@ -16,7 +16,7 @@ struct BrainBarScheduleTime: Decodable, Equatable, Sendable {
     init(from decoder: Decoder) throws {
         let value = try decoder.singleValueContainer()
         let text = try value.decode(String.self)
-        let parts = text.split(separator: ":")
+        let parts = text.split(separator: ":", omittingEmptySubsequences: false)
         guard parts.count == 2, parts.allSatisfy({ part in
             part.utf8.count == 2 && part.utf8.allSatisfy { (48...57).contains($0) }
         }),
@@ -28,98 +28,134 @@ struct BrainBarScheduleTime: Decodable, Equatable, Sendable {
     }
 }
 
+/// IDs of the ten user-facing rows. The same CLI also reports jobs managed by the scheduler.
+enum BrainBarScheduleID: String, Sendable {
+    case backupDaily = "backup-daily"
+    case jsonlBackup = "jsonl-backup"
+    case maintenanceNightly = "maintenance-nightly"
+    case maintenanceWeekly = "maintenance-weekly"
+    case decay
+    case repairFTS = "repair-fts"
+    case walCheckpoint = "wal-checkpoint"
+    case watch, hotlane, drain
+}
+
 struct BrainBarScheduleJob: Decodable, Equatable, Sendable {
     let id: String
-    let label: String
     let title: String
-    let enabled: Bool
+    let cadence: String
+    let weekday: Int?
+    let time: BrainBarScheduleTime?
+    let enabled: Bool?
+    let nextRun: Date?
+    let revision: String?
+    let editable: Bool
+    let reason: String
+    let executionState: String?
+
+    var isResident: Bool { cadence == "always-running" }
+    var isWeekly: Bool { cadence == "weekly" }
+
+    var editorValues: BrainBarScheduleModel.Values? {
+        guard editable, let revision, !revision.isEmpty, let time, let enabled else { return nil }
+        switch (cadence, weekday) {
+        case ("daily", nil):
+            return .init(time: time, weekday: nil, enabled: enabled)
+        case ("weekly", let day?) where (1...7).contains(day):
+            return .init(time: time, weekday: day, enabled: enabled)
+        default:
+            return nil
+        }
+    }
+
+    func withoutReadback(reason: String) -> Self {
+        .init(id: id, title: title, cadence: cadence, weekday: nil, time: nil, enabled: nil, nextRun: nil,
+              revision: nil, editable: false, reason: reason, executionState: nil)
+    }
+}
+
+struct BrainBarLegacySchedule: Decodable, Equatable, Identifiable {
+    let id: String
+    let enabled: Bool?
     let time: BrainBarScheduleTime?
     let nextRun: Date?
-    let editable: Bool
+    let reason: String
+}
+
+struct BrainBarScheduleSafeguard: Decodable, Equatable {
+    let id: String
+    let intervalSeconds: Int
     let reason: String
 }
 
 @MainActor
 final class BrainBarScheduleModel: ObservableObject {
-    enum Change: Equatable, Sendable {
-        case time(BrainBarScheduleTime)
-        case enabled(Bool)
+    struct Values: Equatable, Sendable {
+        var time: BrainBarScheduleTime
+        var weekday: Int?
+        var enabled: Bool
+    }
+
+    struct Draft: Equatable {
+        let revision: String
+        let original: Values
+        var values: Values
 
         var arguments: [String] {
-            switch self {
-            case let .time(value): ["--time", value.wireValue]
-            case let .enabled(on): [on ? "--on" : "--off"]
-            }
-        }
-
-        var isTime: Bool {
-            if case .time = self { return true }
-            return false
+            var arguments: [String] = []
+            if values.time != original.time { arguments += ["--time", values.time.wireValue] }
+            if let day = values.weekday, day != original.weekday { arguments += ["--weekday", String(day)] }
+            if values.enabled != original.enabled { arguments.append(values.enabled ? "--on" : "--off") }
+            return arguments
         }
     }
 
     struct Row: Equatable, Identifiable {
         var job: BrainBarScheduleJob
-        /// Unsent edits in the order they were made, at most one per control: the CLI takes one flag per write.
-        var pending: [Change] = []
-        var inFlight: Change?
-        /// Each control's own save error, keyed by `Change.isTime`. One control's failure or success never replaces or
-        /// clears the other's, so a time that never saved stays reported after the switch saves.
-        var errors: [Bool: String] = [:]
-        var error: String? {
-            let reasons = [errors[true], errors[false]].compactMap { $0 }
-            guard let first = reasons.first else { return nil }
-            return reasons.count == 2 && reasons[1] != first ? first + " " + reasons[1] : first
-        }
+        var draft: Draft?
+        var isSaving = false
+        var error: String?
 
         var id: String { job.id }
-        var showsControls: Bool { job.editable && job.time != nil }
-        var isWriting: Bool { inFlight != nil }
-        var isSaving: Bool { !pending.isEmpty || isWriting }
+        var showsControls: Bool { job.editorValues != nil }
+        var canSave: Bool {
+            guard !isSaving, let saved = job.editorValues, let draft else { return false }
+            return draft.values != saved
+        }
+        var time: BrainBarScheduleTime? { draft?.values.time ?? job.time }
+        var weekday: Int? { draft?.values.weekday ?? job.weekday }
+        var enabled: Bool? { draft?.values.enabled ?? job.enabled }
+        var nextRun: Date? { !isSaving && job.enabled == true ? job.nextRun : nil }
         var readOnlyReason: String? {
             showsControls ? nil : BrainBarScheduleModel.reason(job.reason, fallback: "Schedule time is unavailable.")
         }
-        /// Each control shows its own newest unconfirmed value, so a pending switch never hides the time being saved
-        /// and a pending time never hides the switch being saved. A time save turns the job on, but the switch stays
-        /// as confirmed until the CLI says so.
-        private var unconfirmed: [Change] { [inFlight].compactMap { $0 } + pending }
-        var time: BrainBarScheduleTime? {
-            for case let .time(value) in unconfirmed.reversed() { return value }
-            return job.time
-        }
-        var enabled: Bool {
-            for case let .enabled(on) in unconfirmed.reversed() { return on }
-            return job.enabled
-        }
-        var nextRun: Date? { enabled ? job.nextRun : nil }
     }
 
     @Published private(set) var rows: [Row] = []
+    @Published private(set) var legacy: [BrainBarLegacySchedule]?
+    @Published private(set) var safeguard: BrainBarScheduleSafeguard?
     @Published private(set) var listError: String?
-    private(set) var isUnsupported = false
 
     private let runner: (any BrainLayerCLIRunning)?
-    private let debounce: Duration
     private var lastListAttempt: Date?
     private var isListing = false
-    private var editGeneration = 0
-    private var saves: [String: Task<Void, Never>] = [:]
+    private var writeGeneration = 0
+    var readsSchedules: Bool { runner != nil }
 
-    static let listArguments = ["schedule", "list", "--json"]
+    static let listArguments = ["schedule", "list", "--schema", "2", "--json"]
+    static let legacyArguments = ["schedule", "list", "--json"]
     nonisolated private static let timeout: TimeInterval = 20
-    // The Jobs page's timestamps must roll over after a scheduled run, even when the window stays open.
     private static let listInterval: TimeInterval = 60
 
-    init(runner: (any BrainLayerCLIRunning)?, debounce: Duration = .milliseconds(600)) {
+    init(runner: (any BrainLayerCLIRunning)?) {
         self.runner = runner
-        self.debounce = debounce
     }
 
     func row(id: String) -> Row? { rows.first { $0.id == id } }
-    func row(label: String) -> Row? { rows.first { $0.job.label == label } }
+    func row(id: BrainBarScheduleID) -> Row? { row(id: id.rawValue) }
 
     func needsLoad(now: Date) -> Bool {
-        runner != nil && !isUnsupported && !isListing && saves.isEmpty
+        runner != nil && !isListing && !rows.contains(where: \.isSaving)
             && lastListAttempt.map { now.timeIntervalSince($0) >= Self.listInterval } != false
     }
 
@@ -127,120 +163,176 @@ final class BrainBarScheduleModel: ObservableObject {
         guard let runner, needsLoad(now: now) else { return }
         isListing = true
         lastListAttempt = now
-        let generation = editGeneration
+        let generation = writeGeneration
         defer { isListing = false }
 
         let result = await Self.run(runner, Self.listArguments)
-        guard generation == editGeneration else { return }
-        if let result, result.terminationStatus != 0, !result.timedOut, result.updateBlock == nil,
-           result.stderr.replacingOccurrences(of: #"\x1B\[[0-?]*[ -/]*[@-~]"#, with: "", options: .regularExpression)
-            .contains("No such command 'schedule'") {
-            // The process can report this only on the command-capability probe. Keep the 1.6.22 UI.
-            isUnsupported = true
-            rows = []
-            listError = nil
-            return
+        guard generation == writeGeneration else { return }
+        if let result, !result.timedOut, result.updateBlock == nil {
+            let list = Self.decode(ListReply.self, result.stdout)
+            if result.terminationStatus == 0,
+               let list, list.schema == 2, list.status == .ok,
+               let jobs = list.jobs?.compactMap(\.job), Set(jobs.map(\.id)).count == jobs.count {
+                let previous = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+                rows = jobs.map { job in
+                    let previousRow = previous[job.id]
+                    let draft = previousRow?.draft.flatMap { draft in
+                        job.editorValues.map { $0 != draft.values } == true ? draft : nil
+                    }
+                    return Row(job: job, draft: draft, error: previousRow?.error)
+                }
+                legacy = nil
+                safeguard = list.safeguards?.first { $0.id == "wal-checkpoint-fallback" && $0.intervalSeconds > 0 }
+                listError = nil
+                return
+            }
+            if result.terminationStatus == 1, let list, list.schema == 2, list.status == .error {
+                rows = []
+                legacy = nil
+                safeguard = nil
+                listError = Self.failure(result, action: "read schedules")
+                return
+            }
+            if Self.refusesV2(result) {
+                let legacyResult = await Self.run(runner, Self.legacyArguments)
+                guard generation == writeGeneration else { return }
+                if let legacyResult, !legacyResult.timedOut, legacyResult.updateBlock == nil,
+                   let list = Self.decode(LegacyList.self, legacyResult.stdout), list.schema == 1 {
+                    rows = []
+                    legacy = list.jobs
+                    safeguard = nil
+                    listError = nil
+                    return
+                }
+                listError = Self.failure(legacyResult, action: "read schedules")
+                return
+            }
         }
-
-        guard let result, result.terminationStatus == 0, !result.timedOut, result.updateBlock == nil,
-              let list = Self.decode(ListReply.self, result.stdout), list.schema == 1,
-              Set(list.jobs.map(\.id)).count == list.jobs.count else {
-            listError = Self.failure(result, action: "read schedules")
-            return
-        }
-        let previous = rows
-        rows = list.jobs.map { job in
-            let old = previous.first { $0.id == job.id }
-            return Row(job: job, errors: old?.errors ?? [:])
-        }
-        listError = nil
+        listError = Self.failure(result, action: "read schedules")
     }
 
     func editTime(id: String, time: BrainBarScheduleTime) {
-        guard let row = row(id: id), row.time != time else { return }
-        queue(id: id, change: .time(time), delay: debounce)
+        edit(id: id) { $0.time = time }
     }
 
     func setEnabled(id: String, enabled: Bool) {
-        guard let row = row(id: id), row.enabled != enabled else { return }
-        queue(id: id, change: .enabled(enabled), delay: .zero)
+        edit(id: id) { $0.enabled = enabled }
     }
 
-    func waitForSave(id: String) async {
-        await saves[id]?.value
+    func setWeekday(id: String, weekday: Int) {
+        guard (1...7).contains(weekday), row(id: id)?.job.isWeekly == true else { return }
+        edit(id: id) { $0.weekday = weekday }
     }
 
-    private func queue(id: String, change: Change, delay: Duration) {
-        guard runner != nil,
-              let index = rows.firstIndex(where: { $0.id == id }), rows[index].showsControls else { return }
-        editGeneration += 1
-        var row = rows[index]
-        // A new edit dismisses its own control's error; the other control's error stays until that control saves.
-        row.errors[change.isTime] = nil
-        row.pending.removeAll { $0.isTime == change.isTime }
-        row.pending.append(change)
-        rows[index] = row
-        guard !row.isWriting else { return }
-
-        saves[id]?.cancel()
-        saves[id] = Task { [weak self] in
-            if delay > .zero {
-                do { try await Task.sleep(for: delay) }
-                catch { return }
-            }
-            guard !Task.isCancelled else { return }
-            await self?.save(id: id)
+    func discardEdits() {
+        for index in rows.indices where !rows[index].isSaving && rows[index].draft != nil {
+            rows[index].draft = nil
         }
     }
 
-    private func save(id: String) async {
-        guard let runner, let index = rows.firstIndex(where: { $0.id == id }) else { return }
+    private func edit(id: String, _ update: (inout Values) -> Void) {
+        guard let index = rows.firstIndex(where: { $0.id == id }),
+              !rows[index].isSaving, let original = rows[index].job.editorValues,
+              let revision = rows[index].job.revision else { return }
         var row = rows[index]
-        while !row.pending.isEmpty, row.showsControls {
-            let change = row.pending.removeFirst()
-            row.inFlight = change
-            rows[index] = row
-
-            let result = await Self.run(runner, ["schedule", "set", id] + change.arguments + ["--json"])
-            row = rows[index]
-            let reply = result.flatMap { Self.decode(SetReply.self, $0.stdout) }
-            let readback = reply?.job.flatMap { $0.id == id && $0.label == row.job.label ? $0 : nil }
-            var failure: String?
-            if let result, !result.timedOut, result.updateBlock == nil, let reply {
-                switch (result.terminationStatus, reply.status, readback) {
-                case (0, .ok, let job?):
-                    row.job = job
-                case (1, .error, let job):
-                    if let job { row.job = job }
-                    failure = Self.reason(reply.reason, fallback: "Couldn’t save this schedule.")
-                default:
-                    failure = Self.failure(result, action: "save this schedule")
-                }
-            } else {
-                failure = Self.failure(result, action: "save this schedule")
-            }
-            // Each write settles only its own control's error: a successful Off keeps a failed time's reason shown.
-            row.errors[change.isTime] = failure
-        }
-        row.pending = []
-        row.inFlight = nil
-        saves[id] = nil
+        var draft = row.draft ?? Draft(revision: revision, original: original, values: original)
+        let previous = draft.values
+        update(&draft.values)
+        guard draft.values != previous else { return }
+        row.draft = draft.values == draft.original ? nil : draft
+        row.error = nil
         rows[index] = row
     }
+
+    @discardableResult
+    func save(id: String) -> Task<Void, Never>? {
+        guard let runner, let index = rows.firstIndex(where: { $0.id == id }),
+              rows[index].canSave, let draft = rows[index].draft else { return nil }
+        writeGeneration += 1
+        rows[index].isSaving = true
+        rows[index].error = nil
+        let arguments = ["schedule", "set", id, "--schema", "2"] + draft.arguments
+            + ["--if-revision", draft.revision, "--json"]
+        return Task {
+            let result = await Self.run(runner, arguments)
+            finishSave(id: id, index: index, result: result)
+        }
+    }
+
+    private func finishSave(id: String, index: Int, result: BrainLayerCLIResult?) {
+        // Lists cannot replace these rows while a save is in flight.
+        var row = rows[index]
+        row.draft = nil
+        row.isSaving = false
+        let fallback = Self.failure(result, action: "save this schedule")
+        if let result, !result.timedOut, result.updateBlock == nil,
+           let reply = Self.decode(SetReply.self, result.stdout), reply.schema == 2 {
+            let readback = reply.job.flatMap { $0.id == id ? $0 : nil }
+            switch (result.terminationStatus, reply.status, readback) {
+            case (0, .ok, let job?):
+                row.job = job
+            case (1, .error, let job):
+                let failure = Self.reason(reply.reason, fallback: fallback)
+                row.job = job ?? row.job.withoutReadback(reason: failure)
+                row.error = failure
+            default:
+                row.job = row.job.withoutReadback(reason: fallback)
+                row.error = fallback
+            }
+        } else {
+            row.job = row.job.withoutReadback(reason: fallback)
+            row.error = fallback
+        }
+        rows[index] = row
+        if row.job.enabled == nil {
+            // Probe on the next normal refresh following an unverified write.
+            lastListAttempt = nil
+        }
+    }
+
+    private enum Status: String, Decodable { case ok, error }
 
     private struct ListReply: Decodable {
         let schema: Int
-        let jobs: [BrainBarScheduleJob]
+        let status: Status
+        let jobs: [ListedJob]?
+        let safeguards: [BrainBarScheduleSafeguard]?
+    }
+
+    private struct ListedJob: Decodable {
+        private enum Keys: String, CodingKey { case id }
+        let job: BrainBarScheduleJob?
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: Keys.self)
+            let id = try fields.decode(String.self, forKey: .id)
+            // Skip unknown rows before reading any fields specific to today's UI.
+            job = BrainBarScheduleID(rawValue: id) == nil ? nil : try BrainBarScheduleJob(from: decoder)
+        }
     }
 
     private struct SetReply: Decodable {
-        enum Status: String, Decodable { case ok, error }
+        let schema: Int
         let status: Status
         let job: BrainBarScheduleJob?
         let reason: String?
     }
 
-    nonisolated private static func reason(_ value: String?, fallback: String) -> String {
+    private struct LegacyList: Decodable {
+        let schema: Int
+        let jobs: [BrainBarLegacySchedule]
+    }
+
+    private static func refusesV2(_ result: BrainLayerCLIResult) -> Bool {
+        if result.terminationStatus == 0 {
+            return Self.decode(LegacyList.self, result.stdout)?.schema == 1
+        }
+        let stderr = result.stderr.replacingOccurrences(of: #"\x1B\[[0-?]*[ -/]*[@-~]"#, with: "",
+                                                      options: .regularExpression)
+        return stderr.contains("No such option: --schema") || stderr.contains("Unsupported schedule schema")
+    }
+
+    nonisolated static func reason(_ value: String?, fallback: String) -> String {
         let text = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !text.isEmpty else { return fallback }
         return String(SecretScrubber.scrub(text).text.prefix(300))

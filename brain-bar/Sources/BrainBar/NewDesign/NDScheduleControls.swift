@@ -2,18 +2,58 @@ import SwiftUI
 
 private typealias Say = BrainBarMenuPresenter.SurfaceSay
 
-extension BrainBarScheduleModel.Row {
-    func nextRunText(now: Date) -> String {
-        if !enabled { return "Off" }
-        guard let nextRun else { return NDModel.Number.unknown.value }
-        return Say.inAge(NDFormat.ageText(max(0, nextRun.timeIntervalSince(now))))
+enum NDScheduleText {
+    static let weekdays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    static let unknown = "—"
+
+    static func saved(_ job: BrainBarScheduleJob) -> String {
+        if job.isResident { return "Always running" }
+        let cadence = job.time.flatMap { time -> String? in
+            switch job.cadence {
+            case "daily": return "Daily at \(time.wireValue)"
+            case "weekly":
+                guard let day = job.weekday, (1...7).contains(day) else { return nil }
+                return "\(weekdays[day - 1]) \(time.wireValue)"
+            default: return nil
+            }
+        }
+        let status = switch job.enabled {
+        case true?: "On"
+        case false?: "Off"
+        case nil: "Schedule unknown"
+        }
+        return [status, cadence].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    static func nextRun(_ row: BrainBarScheduleModel.Row, now: Date, timeZone: TimeZone) -> String {
+        if row.isSaving { return unknown }
+        if row.job.enabled == false { return "Off" }
+        guard let next = row.nextRun else { return unknown }
+        if row.job.isWeekly {
+            let format = DateFormatter()
+            format.locale = Locale(identifier: "en_US_POSIX")
+            format.timeZone = timeZone
+            format.dateFormat = "EEE d MMM"
+            return format.string(from: next)
+        }
+        return Say.inAge(NDFormat.ageText(max(0, next.timeIntervalSince(now))))
+    }
+
+    static func legacy(_ job: BrainBarLegacySchedule) -> String {
+        if job.enabled == false {
+            return job.time.map { "Off · Daily at \($0.wireValue)" } ?? "Off"
+        }
+        guard job.enabled == true, let time = job.time else { return "Schedule unknown" }
+        return "On · Daily at \(time.wireValue)"
     }
 }
 
-struct NDScheduleTimeControl: View {
+/// An editor belongs to the row whose saved schedule it displays.
+struct NDScheduleRowDetails: View {
     let model: BrainBarScheduleModel
     let row: BrainBarScheduleModel.Row
-    static let column: CGFloat = 182
+    var purpose: String? = nil
+    var safeguard: BrainBarScheduleSafeguard? = nil
 
     private static let clock: Calendar = {
         var calendar = Calendar(identifier: .gregorian)
@@ -22,61 +62,93 @@ struct NDScheduleTimeControl: View {
     }()
 
     var body: some View {
-        HStack(spacing: 8) {
-            if row.isSaving {
-                HStack(spacing: 4) {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .accessibilityHidden(true)
-                    Text("Saving…").font(NDType.caption).foregroundStyle(ND.t2)
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    if let purpose {
+                        Text(purpose).font(NDType.caption).foregroundStyle(ND.t2)
+                    }
+                    Text(NDScheduleText.saved(row.job))
+                        .font(NDType.caption).foregroundStyle(ND.t2)
                 }
-                .fixedSize()
+                Spacer(minLength: 12)
+                if row.showsControls, let time = row.time, let enabled = row.enabled {
+                    controls(time: time, enabled: enabled)
+                }
             }
-            Spacer(minLength: 0)
-            if let time = row.time {
-                DatePicker("Backup time, \(row.job.title)", selection: selection(time), displayedComponents: .hourAndMinute)
-                    .labelsHidden()
-                    .datePickerStyle(.stepperField)
-                    .environment(\.calendar, Self.clock)
-                    .environment(\.timeZone, Self.clock.timeZone)
-                    .controlSize(.small)
-                    .fixedSize()
+            if let reason = row.error ?? row.readOnlyReason {
+                NDScheduleNote(reason: reason, isError: row.error != nil)
+            }
+            if row.job.executionState == "delayed" {
+                NDScheduleNote(reason: "Run delayed")
+            }
+            if let safeguard {
+                let seconds = safeguard.intervalSeconds
+                let interval = seconds.isMultiple(of: 60) ? "\(seconds / 60) minutes" : "\(seconds) seconds"
+                NDScheduleNote(reason: "Safety check every \(interval).")
+                    .help(BrainBarScheduleModel.reason(safeguard.reason, fallback: ""))
             }
         }
-        .frame(width: Self.column)
+        .padding(.bottom, 6)
     }
 
-    private func selection(_ time: BrainBarScheduleTime) -> Binding<Date> {
-        // A DatePicker needs a date. Use a fixed UTC day so a local DST gap can't change the hour being edited.
+    private func controls(time: BrainBarScheduleTime, enabled: Bool) -> some View {
+        HStack(spacing: 8) {
+            if let day = row.weekday {
+                Picker("\(row.job.title) weekday", selection: Binding(
+                    get: { model.row(id: row.id)?.weekday ?? day },
+                    set: { model.setWeekday(id: row.id, weekday: $0) }
+                )) {
+                    ForEach(NDScheduleText.weekdays.indices, id: \.self) { index in
+                        Text(NDScheduleText.weekdays[index]).tag(index + 1)
+                    }
+                }
+                .labelsHidden()
+                .fixedSize()
+                .disabled(row.isSaving)
+            }
+            DatePicker("\(row.job.title) time", selection: timeSelection(time), displayedComponents: .hourAndMinute)
+                .labelsHidden()
+                .datePickerStyle(.stepperField)
+                .environment(\.calendar, Self.clock)
+                .environment(\.timeZone, Self.clock.timeZone)
+                .fixedSize()
+                .disabled(row.isSaving)
+            Toggle("\(row.job.title) on", isOn: Binding(
+                get: { model.row(id: row.id)?.enabled ?? enabled },
+                set: { model.setEnabled(id: row.id, enabled: $0) }
+            ))
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .tint(ND.switchOn)
+            .disabled(row.isSaving)
+            Button {
+                model.save(id: row.id)
+            } label: {
+                Text(row.isSaving ? "Saving…" : "Save")
+                    .frame(minWidth: 51)
+            }
+            .buttonStyle(.bordered)
+            .accessibilityLabel(row.isSaving ? "Saving \(row.job.title)" : "Save \(row.job.title)")
+            .disabled(!row.canSave)
+        }
+        .controlSize(.small)
+    }
+
+    private func timeSelection(_ time: BrainBarScheduleTime) -> Binding<Date> {
+        // A fixed UTC day lets the picker edit wall-clock times even during a local daylight-saving gap.
         Binding(
             get: {
                 let current = model.row(id: row.id)?.time ?? time
                 return Date(timeIntervalSince1970: Double(current.hour * 3600 + current.minute * 60))
             },
             set: { date in
-                let components = Self.clock.dateComponents([.hour, .minute], from: date)
-                if let hour = components.hour, let minute = components.minute {
+                let time = Self.clock.dateComponents([.hour, .minute], from: date)
+                if let hour = time.hour, let minute = time.minute {
                     model.editTime(id: row.id, time: .init(hour: hour, minute: minute))
                 }
             }
         )
-    }
-}
-
-struct NDScheduleToggle: View {
-    let model: BrainBarScheduleModel
-    let row: BrainBarScheduleModel.Row
-
-    var body: some View {
-        Toggle("Backup on, \(row.job.title)", isOn: Binding(
-            get: { model.row(id: row.id)?.enabled ?? row.enabled },
-            set: { model.setEnabled(id: row.id, enabled: $0) }
-        ))
-        .labelsHidden()
-        .toggleStyle(.switch)
-        .controlSize(.small)
-        .tint(ND.switchOn)
-        .help(row.enabled ? Say.turnOff(row.job.title) : Say.turnOn(row.job.title))
     }
 }
 
@@ -88,36 +160,31 @@ struct NDScheduleNote: View {
         Text(reason).font(NDType.caption).foregroundStyle(isError ? ND.redText : ND.t2)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.bottom, 4)
     }
 }
 
-/// A schedule with no history lane of its own, such as the consolidated maintenance calendar.
-struct NDScheduleSummaryRow: View {
+struct NDScheduleStatus: View {
     let model: BrainBarScheduleModel
-    let row: BrainBarScheduleModel.Row
     let capture: BrainBarMenuCapture
 
     var body: some View {
-        let next = row.nextRunText(now: capture.now)
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                Text(row.job.title).font(NDType.body).foregroundStyle(ND.t1)
-                Spacer(minLength: 0)
-                Text(row.enabled ? "Next run \(next)" : next).font(NDType.number).foregroundStyle(ND.t2)
-                    .accessibilityLabel("Next run")
-                    .accessibilityValue(next)
-                    .help(row.nextRun.map { Say.nextRunAt(NDR1.hhmm($0, capture)) } ?? "")
-                if row.showsControls {
-                    NDScheduleTimeControl(model: model, row: row)
-                    NDScheduleToggle(model: model, row: row)
-                        .frame(width: NDJobsPage.switchColumn, alignment: .trailing)
+        if let error = model.listError {
+            NDScheduleNote(reason: error, isError: true).padding(.top, 6)
+        } else if let legacy = model.legacy {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Legacy schedule").font(NDType.bodyStrong).foregroundStyle(ND.t1)
+                ForEach(legacy) { job in
+                    let next = job.enabled == true ? job.nextRun : nil
+                    Text([NDScheduleText.legacy(job), next.map { Say.nextRunAt(NDR1.hhmm($0, capture)) }]
+                        .compactMap { $0 }.joined(separator: " · "))
+                        .font(NDType.caption).foregroundStyle(ND.t2)
+                    if !job.reason.isEmpty {
+                        NDScheduleNote(reason: BrainBarScheduleModel.reason(job.reason, fallback: ""))
+                    }
                 }
+                NDScheduleNote(reason: "Update BrainLayer to change each job’s schedule.")
             }
-            .frame(minHeight: NDGrid.row)
-            if let reason = row.error ?? row.readOnlyReason {
-                NDScheduleNote(reason: reason, isError: row.error != nil)
-            }
+            .padding(.top, 6)
         }
     }
 }

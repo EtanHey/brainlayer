@@ -10,7 +10,6 @@ import SwiftUI
     @Published private(set) var model: NDModel
     let schedule: BrainBarScheduleModel
     private var scheduleObservation: AnyCancellable?
-    private static let maintenanceCalendarLabel = "com.brainlayer.maintenance"
     /// What round 1 of the design draws (pipeline, headline items, dropdown rows, footer), from the same inputs.
     var r1: NDR1 { NDR1.make(inputs, model) }
     /// The Activity range. The switch (`NDRangeControl`, the system's segmented control) sets it as the pick lands in
@@ -40,6 +39,7 @@ import SwiftUI
             // A change made anywhere else (a menu item, a test) moves the tabs and pages too; one made by the tabs is
             // already their selection.
             tabs.follow(NDPage.allCases.firstIndex(of: page) ?? 0)
+            schedule.discardEdits()
             requestScheduleRead(now: Date())
             // A window refit (a per-page height under L17) waits for the pill and pages to come to rest: while two pages share the window
             // mid-swipe or mid-settle, nothing but the pages and the pill moves (tab-swipe spec 4; the QA judge saw the
@@ -131,6 +131,7 @@ import SwiftUI
         guard active != windowActive else { return }
         windowActive = active
         if !active {
+            schedule.discardEdits()
             historyTask?.cancel(); historyTask = nil
             historyGeneration += 1
         }
@@ -206,11 +207,11 @@ import SwiftUI
     /// A store that holds one invented moment and reads nothing (headless renders, tests, capture mode).
     init(fixture: NDInputs, page: NDPage = .overview, runtime: BrainBarRuntime? = nil,
          workspace: any BrainBarWorkspaceActing = NDStore.inertWorkspace,
-         scheduleRunner: (any BrainLayerCLIRunning)? = nil, scheduleDebounce: Duration = .milliseconds(600)) {
+         scheduleRunner: (any BrainLayerCLIRunning)? = nil) {
         self.runtime = runtime
         self.workspace = workspace
         isFixture = true
-        schedule = BrainBarScheduleModel(runner: scheduleRunner, debounce: scheduleDebounce)
+        schedule = BrainBarScheduleModel(runner: scheduleRunner)
         inputs = fixture
         model = NDModel.make(fixture)
         self.page = page
@@ -233,20 +234,22 @@ import SwiftUI
         Task { await schedule.load(now: now) }
     }
 
-    func ownSchedule(for job: BrainLayerLaunchdJob) -> BrainBarScheduleModel.Row? {
-        schedule.row(label: job.launchdLabel)
-    }
-
     func scheduleForLane(_ job: BrainLayerLaunchdJob) -> BrainBarScheduleModel.Row? {
-        if let own = ownSchedule(for: job) { return own }
-        guard !job.isContinuous else { return nil }
-        return schedule.row(label: Self.maintenanceCalendarLabel)
-    }
-
-    var backupScheduleRows: [BrainBarScheduleModel.Row] {
-        let labels = [Self.maintenanceCalendarLabel, BrainLayerLaunchdJob.backupDaily.launchdLabel,
-                      BrainLayerLaunchdJob.jsonlBackup.launchdLabel]
-        return schedule.rows.filter { labels.contains($0.job.label) }
+        let id: BrainBarScheduleID
+        switch job {
+        case .backupDaily: id = .backupDaily
+        case .jsonlBackup: id = .jsonlBackup
+        case .maintenanceNightly: id = .maintenanceNightly
+        case .maintenanceWeekly: id = .maintenanceWeekly
+        case .decay: id = .decay
+        case .repairFTS: id = .repairFTS
+        case .walCheckpoint: id = .walCheckpoint
+        case .watch: id = .watch
+        case .hotlane: id = .hotlane
+        case .drain: id = .drain
+        case .index: return nil
+        }
+        return schedule.row(id: id)
     }
 
     private func connectTabs() {
@@ -631,12 +634,6 @@ import SwiftUI
         let board = pasteboard()
         board.clearContents()
         inputs.copyReportFailed = !board.setString(report, forType: .string)
-    }
-
-    func setJob(_ job: BrainLayerLaunchdJob, enabled: Bool) {
-        guard !isFixture, let model = runtime?.jobsModel else { return }
-        model.setJob(job, enabled: enabled)
-        refresh()
     }
 
     func revealLocalCopy() {
