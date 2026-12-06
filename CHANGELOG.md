@@ -45,7 +45,7 @@
 ### Schedule BrainLayer jobs individually in BrainBar and the CLI
 
 - In BrainBar Jobs, set each scheduled job's time and On/Off state and save it independently. Each row explains what its job does and shows the next run from the saved schedule. Always-running jobs explain why they have no schedule, and Backups describes what it backs up (#1975).
-- Use `brainlayer schedule list --schema 2` and `brainlayer schedule set --schema 2` for per-job schedules, including weekday where supported. Saves can check the row's revision with `--if-revision`. The shared schema 1 schedule remains available to older clients and becomes read-only once job schedules differ (#1973).
+- Use `brainlayer schedule list --schema 2` and `brainlayer schedule set --schema 2` for per-job schedules, including the weekday for weekly jobs. Every schema 2 save must pass the row's current revision with `--if-revision`; a save without one is refused. The shared schema 1 schedule stays available to older clients until the first schema 2 save; after that it is read-only, even if the job times later match again (#1973).
 
 ## [1.6.24] - 2026-12-05
 
