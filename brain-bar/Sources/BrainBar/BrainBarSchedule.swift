@@ -98,14 +98,13 @@ final class BrainBarScheduleModel: ObservableObject {
 
     struct Draft: Equatable {
         let revision: String
-        let original: Values
         var values: Values
 
-        var arguments: [String] {
+        func arguments(comparedTo saved: Values) -> [String] {
             var arguments: [String] = []
-            if values.time != original.time { arguments += ["--time", values.time.wireValue] }
-            if let day = values.weekday, day != original.weekday { arguments += ["--weekday", String(day)] }
-            if values.enabled != original.enabled { arguments.append(values.enabled ? "--on" : "--off") }
+            if values.time != saved.time { arguments += ["--time", values.time.wireValue] }
+            if let day = values.weekday, day != saved.weekday { arguments += ["--weekday", String(day)] }
+            if values.enabled != saved.enabled { arguments.append(values.enabled ? "--on" : "--off") }
             return arguments
         }
     }
@@ -240,11 +239,11 @@ final class BrainBarScheduleModel: ObservableObject {
               !rows[index].isSaving, let original = rows[index].job.editorValues,
               let revision = rows[index].job.revision else { return }
         var row = rows[index]
-        var draft = row.draft ?? Draft(revision: revision, original: original, values: original)
+        var draft = row.draft ?? Draft(revision: revision, values: original)
         let previous = draft.values
         update(&draft.values)
         guard draft.values != previous else { return }
-        row.draft = draft.values == draft.original ? nil : draft
+        row.draft = draft.values == original ? nil : draft
         row.error = nil
         rows[index] = row
     }
@@ -252,11 +251,12 @@ final class BrainBarScheduleModel: ObservableObject {
     @discardableResult
     func save(id: String) -> Task<Void, Never>? {
         guard let runner, let index = rows.firstIndex(where: { $0.id == id }),
-              rows[index].canSave, let draft = rows[index].draft else { return nil }
+              rows[index].canSave, let saved = rows[index].job.editorValues,
+              let draft = rows[index].draft else { return nil }
         writeGeneration += 1
         rows[index].isSaving = true
         rows[index].error = nil
-        let arguments = ["schedule", "set", id, "--schema", "2"] + draft.arguments
+        let arguments = ["schedule", "set", id, "--schema", "2"] + draft.arguments(comparedTo: saved)
             + ["--if-revision", draft.revision, "--json"]
         return Task {
             let result = await Self.run(runner, arguments)

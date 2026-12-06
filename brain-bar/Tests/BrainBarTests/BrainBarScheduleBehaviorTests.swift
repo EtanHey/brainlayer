@@ -16,7 +16,7 @@ final class BrainBarScheduleBehaviorTests: XCTestCase {
     func testWeeklySaveSendsFinalDraftAndHidesNextRunUntilReadback() async throws {
         let fixture = try ScheduleFixture()
         let saved = try fixture.reply(id: "maintenance-weekly", patch: [
-            "weekday": 1, "time": "19:15", "next_run": NSNull(), "enabled": false,
+            "weekday": 1, "time": "19:15", "next_run": NSNull(), "enabled": false, "revision": "example-12",
         ])
         let gate = ScheduleReplyGate()
         let runner = ScheduleRunner { args in
@@ -51,6 +51,7 @@ final class BrainBarScheduleBehaviorTests: XCTestCase {
         await save.value
         let off = try XCTUnwrap(model.row(id: id))
         XCTAssertEqual(NDScheduleText.saved(off.job), "Off · Monday 19:15")
+        XCTAssertEqual(off.job.revision, "example-12")
         XCTAssertEqual(next(off), "Off")
     }
 
@@ -124,6 +125,42 @@ final class BrainBarScheduleBehaviorTests: XCTestCase {
         await model.save(id: id)?.value
         XCTAssertEqual(runner.commands.last,
                        ["schedule", "set", id, "--schema", "2", "--time", "16:30", "--if-revision", "example-2", "--json"])
+    }
+
+    func testSelectingOldTimeAfterRefreshKeepsDraftAndReportsConflict() async throws {
+        let fixture = try ScheduleFixture()
+        let id = "jsonl-backup"
+        let initial = try fixture.list(updating: id, patch: ["time": "16:30"])
+        let refreshed = try fixture.list(updating: id, patch: ["time": "18:00", "revision": "example-11"])
+        let stale = fixture.stale.replacingOccurrences(of: "19:20", with: "18:00")
+        let command = ["schedule", "set", id, "--schema", "2", "--time", "16:30", "--if-revision", "example-2", "--json"]
+        let listCommand = BrainBarScheduleModel.listArguments
+        let useRefreshed = DispatchSemaphore(value: 0)
+        let runner = ScheduleRunner { args in
+            if args == command { return .init(terminationStatus: 1, stdout: stale) }
+            guard args == listCommand else { return nil }
+            let list = useRefreshed.wait(timeout: .now()) == .success ? refreshed : initial
+            return .init(terminationStatus: 0, stdout: list)
+        }
+        let model = BrainBarScheduleModel(runner: runner)
+        let now = Date()
+        await model.load(now: now)
+        XCTAssertEqual(model.row(id: id)?.time?.wireValue, "16:30")
+        model.editTime(id: id, time: .init(hour: 17, minute: 0))
+        useRefreshed.signal()
+        await model.load(now: now.addingTimeInterval(61))
+        XCTAssertEqual(model.row(id: id)?.job.time?.wireValue, "18:00")
+        XCTAssertEqual(model.row(id: id)?.time?.wireValue, "17:00")
+
+        model.editTime(id: id, time: .init(hour: 16, minute: 30))
+        XCTAssertEqual(model.row(id: id)?.time?.wireValue, "16:30")
+        XCTAssertTrue(try XCTUnwrap(model.row(id: id)).canSave)
+        let save = try XCTUnwrap(model.save(id: id))
+        await save.value
+
+        XCTAssertEqual(runner.commands, [listCommand, listCommand, command])
+        XCTAssertEqual(model.row(id: id)?.time?.wireValue, "18:00")
+        XCTAssertEqual(model.row(id: id)?.error, "This schedule changed. Review the saved values before saving again.")
     }
 
     func testLeavingEitherPageDropsUnsentEdits() async throws {
@@ -316,12 +353,21 @@ final class BrainBarScheduleBehaviorTests: XCTestCase {
 
     func testBackupCopyAndJobPurposesContainNoFixedCadence() {
         typealias Say = BrainBarMenuPresenter.SurfaceSay
+        let clock = #"\b\d{1,2}:\d{2}\b"#
+        let cadence = #"\b(?:every|nightly|daily|weekly|night)\b"#
+        let example = "Runs every night at 9:30"
+        XCTAssertNotNil(example.range(of: clock, options: .regularExpression))
+        XCTAssertNotNil(example.range(of: cadence, options: [.regularExpression, .caseInsensitive]))
         XCTAssertTrue(Say.backupsDetail.lowercased().contains("a copy of your memory database"))
         XCTAssertTrue(Say.backupsDetail.contains("your chat sessions"))
-        let copy = Say.jobHelp.values.sorted() + [Say.backupsDetail, Say.laneDrive, Say.laneConversations, Say.laneCheckHelp]
+        let purposes = Say.jobHelp.values.sorted()
+        for purpose in purposes {
+            XCTAssertNil(purpose.range(of: cadence, options: [.regularExpression, .caseInsensitive]), purpose)
+        }
+        let copy = purposes + [Say.backupsDetail, Say.laneDrive, Say.laneConversations, Say.laneCheckHelp]
         for line in copy {
             XCTAssertFalse(line.localizedCaseInsensitiveContains("snapshot"), line)
-            XCTAssertNil(line.range(of: #"\b\d{2}:\d{2}\b"#, options: .regularExpression), line)
+            XCTAssertNil(line.range(of: clock, options: .regularExpression), line)
         }
     }
 
