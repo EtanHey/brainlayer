@@ -85,7 +85,7 @@ struct NDScheduleRowDetails: View {
             if let safeguard {
                 let seconds = safeguard.intervalSeconds
                 let interval = seconds.isMultiple(of: 60) ? "\(seconds / 60) minutes" : "\(seconds) seconds"
-                NDScheduleNote(reason: "Safety check every \(interval).")
+                NDScheduleNote(reason: Say.scheduleSafetyCheck(every: interval))
                     .help(BrainBarScheduleModel.reason(safeguard.reason, fallback: ""))
             }
         }
@@ -182,7 +182,7 @@ struct NDScheduleStatus: View {
                         NDScheduleNote(reason: BrainBarScheduleModel.reason(job.reason, fallback: ""))
                     }
                 }
-                NDScheduleNote(reason: "Update BrainLayer to change each job’s schedule.")
+                NDScheduleNote(reason: Say.legacyScheduleUpdate)
             }
             .padding(.top, 6)
         }

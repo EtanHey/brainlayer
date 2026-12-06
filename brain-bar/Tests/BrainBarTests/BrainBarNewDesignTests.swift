@@ -2803,7 +2803,7 @@ final class BrainBarNewDesignWordsTests: XCTestCase {
     func testR16JobsSwitchesShowTheirState() throws {
         XCTAssertEqual(NDColor.switchOn, NSColor.controlAccentColor)
         let source = try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().appendingPathComponent("Sources/BrainBar/NewDesign/NDPages.swift"), encoding: .utf8)
+            .deletingLastPathComponent().appendingPathComponent("Sources/BrainBar/NewDesign/NDScheduleControls.swift"), encoding: .utf8)
         XCTAssertTrue(source.contains(".toggleStyle(.switch)") && source.contains(".tint(ND.switchOn)"))
     }
 

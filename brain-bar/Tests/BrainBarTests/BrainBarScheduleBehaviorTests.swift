@@ -208,18 +208,17 @@ final class BrainBarScheduleBehaviorTests: XCTestCase {
 
     func testStructuredV2UnavailableRemovesEditorsWithoutFallingBackToV1() async throws {
         let fixture = try ScheduleFixture()
-        let available = DispatchSemaphore(value: 1)
+        let schedulerBecameUnavailable = DispatchSemaphore(value: 0)
         let runner = ScheduleRunner { _ in
-            if available.wait(timeout: .now()) == .success {
-                return .init(terminationStatus: 0, stdout: fixture.list)
-            }
-            return Self.unavailable
+            if schedulerBecameUnavailable.wait(timeout: .now()) == .success { return Self.unavailable }
+            return .init(terminationStatus: 0, stdout: fixture.list)
         }
         let model = BrainBarScheduleModel(runner: runner)
         let now = Date()
         await model.load(now: now)
         XCTAssertTrue(try XCTUnwrap(model.row(id: .backupDaily)).showsControls)
         model.setEnabled(id: "backup-daily", enabled: false)
+        schedulerBecameUnavailable.signal()
         await model.load(now: now.addingTimeInterval(61))
         XCTAssertEqual(model.listError, "The independent scheduler is unavailable.")
         XCTAssertTrue(model.rows.isEmpty)
@@ -329,6 +328,7 @@ final class BrainBarScheduleBehaviorTests: XCTestCase {
         let offset = now.timeIntervalSince(inputs.capture.now)
         inputs.capture.now = now
         inputs.capture.timeZone = try XCTUnwrap(TimeZone(identifier: "Asia/Jerusalem"))
+        inputs.newestLocalCopyAt = inputs.newestLocalCopyAt?.addingTimeInterval(offset)
         inputs.jobs = inputs.jobs?.map { original in
             var job = original
             job.lastRun = job.lastRun?.addingTimeInterval(offset)
@@ -358,8 +358,10 @@ private struct ScheduleReplyGate: Sendable {
     let release = DispatchSemaphore(value: 0)
 
     func hasStarted() async -> Bool {
-        await Task.detached { started.wait(timeout: .now() + 5) == .success }.value
+        await Task.detached { waitForStart() }.value
     }
+
+    private func waitForStart() -> Bool { started.wait(timeout: .now() + 5) == .success }
 
     func hold(_ response: BrainLayerCLIResult) -> BrainLayerCLIResult {
         started.signal()

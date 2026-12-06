@@ -800,6 +800,8 @@ extension BrainBarMenuPresenter {
 
         // Jobs
         static let jobsDetail = "The services and scheduled jobs that keep memory searchable and backed up."
+        static let legacyScheduleUpdate = "Update BrainLayer to change each job’s schedule."
+        static func scheduleSafetyCheck(every interval: String) -> String { "Safety check every \(interval)." }
         static let ran = "ran"
         static let runsAllTheTime = "runs all the time"
         static let everyFewMinutes = "every few minutes"
