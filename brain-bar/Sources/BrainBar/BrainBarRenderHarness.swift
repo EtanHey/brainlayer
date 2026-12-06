@@ -7,6 +7,19 @@ import Vision
 
 @MainActor
 enum BrainBarRenderHarness {
+    static func renderSchedulePage(_ store: NDStore, page: NDPage, state: String, in directory: URL) throws {
+        let body = page == .jobs ? AnyView(NDJobsPage(store: store)) : AnyView(NDBackupsPage(store: store))
+        let size = NSSize(width: NDGrid.windowWidth, height: NDPageHeight.content(store, page: page) + 2 * NDGrid.pageTop)
+        let view = body.padding(.horizontal, NDGrid.pageSide).padding(.vertical, NDGrid.pageTop)
+            .frame(width: size.width, height: size.height, alignment: .topLeading)
+            .background(ND.bg)
+            .environment(\.ndPalette, .window)
+        for (theme, appearance) in NDRenderHarness.appearances {
+            let name = "\(page.rawValue)-\(state)-\(theme)"
+            try NDRenderHarness.write(NDRenderHarness.host(view, size: size, appearance: appearance), name: name, in: directory)
+        }
+    }
+
     static func renderMenuCoherenceDashboard(_ snapshot: BrainBarStatusSnapshot,
                                             result: ObservabilityReadResult, now: Date,
                                             directory: URL, name: String, width: CGFloat, calendar: Calendar,

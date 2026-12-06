@@ -1,5 +1,6 @@
 """Declarative layout contracts; no hosting view, window, logs or database."""
 
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1] / "brain-bar/Sources/BrainBar"
@@ -106,10 +107,16 @@ def test_activity_header_stays_22_points_and_scale_leaves_the_legend():
 def test_queue_and_storage_help_does_not_promise_a_fixed_cadence():
     source = (ROOT / "BrainBarMenuSentences.swift").read_text()
     help_rows = source.split("static let jobHelp:", 1)[1].split("// Station popovers", 1)[0]
-    assert "Every few minutes." not in help_rows
+    for job in ("drain", "walCheckpoint"):
+        purpose = re.search(rf'"{job}": "([^"]+)"', help_rows)
+        assert purpose is not None
+        assert not re.search(r"\b(?:every|daily|nightly|weekly)\b|\d{1,2}:\d{2}", purpose[1], re.I)
     pages = (ROOT / "NewDesign/NDPages.swift").read_text()
-    assert ".help(Self.jobHelp(input," in pages
-    assert "input?.runsFrequently" in pages.split("static func jobHelp(", 1)[1]
+    assert "let purpose = Say.jobHelp[lane.job.rawValue]" in pages
+    assert 'help: store.schedule.readsSchedules ? purpose ?? "" : Self.jobHelp(input,' in pages
+    assert ".help(help)" in pages
+    observed_help = pages.split("static func jobHelp(", 1)[1].split("return purpose +", 1)[0]
+    assert "if input?.runsFrequently == true {\n            cadence = Say.runsEveryFewMinutes" in observed_help
 
 
 def test_scale_wording_uses_slash_with_bucket_units():

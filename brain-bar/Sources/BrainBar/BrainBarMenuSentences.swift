@@ -678,7 +678,6 @@ extension BrainBarMenuPresenter {
         static func turnOn(_ job: String) -> String { "Turn on \(job)" }
         /// Review polish 5 (lead's copy ruling L7, approved): the Jobs switch column's header, and an always-running job's
         /// state in place of "always on".
-        static let onHeader = "On"
         static let running = "running"
         /// Lead's ruling L5/L7 (approved): the Agents column's caption. It counts every memory attributed to an agent family
         /// in 24 h (observability emitters), the same noun as the title bar's count, not saves.
@@ -774,7 +773,7 @@ extension BrainBarMenuPresenter {
         static func lastCheckWas(_ age: String) -> String { "The last check was \(age) ago, so this may be out of date." }
 
         // Backups
-        static let backupsDetail = "Copies of your memory, on this Mac and in Google Drive."
+        static let backupsDetail = "A copy of your memory database and your chat sessions."
         static let copied = "copied"
         static let nextRun = "next run"
         static let lateLine = "a copy older than this line is late"
@@ -789,7 +788,7 @@ extension BrainBarMenuPresenter {
         static let laneConversations = "Sessions in Google Drive"  // R1.12 (I 1)
         /// R1.12 (E1, I 5): the row checks the local COPY (`local_integrity`); the nightly check-up checks memory itself.
         static let laneCheck = "Local copy check"
-        static let laneCheckHelp = "Checks that last night\u{2019}s local copy opens and is complete. The nightly check-up checks memory itself."
+        static let laneCheckHelp = "Checks that the latest local copy opens and is complete. The nightly check-up checks memory itself."
         static let passed = "passed"
         static let signedIn = "Signed in"
         static let signedOutValue = "Signed out"
@@ -800,7 +799,9 @@ extension BrainBarMenuPresenter {
         static let enough = "Enough", tight = "Tight", full = "Full"
 
         // Jobs
-        static let jobsDetail = "The scheduled work that keeps memory read, searchable and backed up."
+        static let jobsDetail = "The services and scheduled jobs that keep memory searchable and backed up."
+        static let legacyScheduleUpdate = "Update BrainLayer to change each job’s schedule."
+        static func scheduleSafetyCheck(every interval: String) -> String { "Safety check every \(interval)." }
         static let ran = "ran"
         static let runsAllTheTime = "runs all the time"
         static let everyFewMinutes = "every few minutes"
@@ -829,12 +830,12 @@ extension BrainBarMenuPresenter {
             "hotlane": "Keeps search by meaning loaded.",
             "drain": "Writes saves that had to wait.",
             "walCheckpoint": "Folds the write log into the database.",
-            "backupDaily": "Copies memory to this Mac, then to Google Drive. Nightly at 03:15.",
-            "jsonlBackup": "Copies your agents\u{2019} conversations to Google Drive. Nightly.",
-            "maintenanceNightly": "Checks memory can still save, and tidies the log. Nightly at 04:00.",
-            "maintenanceWeekly": "Compacts the database. Sundays at 04:00.",
+            "backupDaily": "Saves a copy of your memory database on this Mac, then in Google Drive.",
+            "jsonlBackup": "Copies your chat sessions to Google Drive.",
+            "maintenanceNightly": "Checks that memory can still save and tidies the log.",
+            "maintenanceWeekly": "Compacts the database.",
             "decay": "Lowers the weight of memories nobody uses.",
-            "repairFTS": "Rebuilds the word index. Weekly.",
+            "repairFTS": "Rebuilds the word index.",
         ]
 
         // Station popovers

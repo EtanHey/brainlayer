@@ -114,7 +114,7 @@ final class BrainBarNewDesignR112Tests: XCTestCase {
         let store = NDStore(fixture: Fixture.inputs(.nightlyFailing), page: .backups)
         let lane = NDBackupsPage(store: store).lanes(store.model).first { $0.id == "integrity" }
         XCTAssertEqual(lane?.name, "Local copy check")
-        XCTAssertTrue(lane?.help?.hasPrefix("Checks that last night\u{2019}s local copy opens and is complete.") == true)
+        XCTAssertTrue(lane?.help?.hasPrefix("Checks that the latest local copy opens and is complete.") == true)
         XCTAssertTrue(store.model.areas.flatMap(\.rows).contains { $0.name == "Local copy check" })
     }
 
