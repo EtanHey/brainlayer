@@ -69,6 +69,7 @@ DEFAULT_MAX_DURATION_SECONDS = 45.0
 # Kept in sync with MCPRouter.defaultHybridSearchBudget by a cross-language test.
 HYBRID_SEARCH_BUDGET_SECONDS = 6.0
 CANARY_FALLBACK_AND_MARGIN_SECONDS = 4.0
+DEFAULT_SOCKET_TIMEOUT_SECONDS = HYBRID_SEARCH_BUDGET_SECONDS + CANARY_FALLBACK_AND_MARGIN_SECONDS
 DEFAULT_JSONL_BACKUP_LOG_PATH = Path("~/.local/share/brainlayer/logs/jsonl-backup.log").expanduser()
 DEFAULT_JSONL_BACKUP_MAX_AGE_SECONDS = 36 * 60 * 60
 DEFAULT_JSONL_BACKUP_ABSENCE_ALERT_NIGHTS = 2
@@ -204,7 +205,7 @@ class HealthCheckConfig:
     missing_embedding_max_pages: int = 16
     missing_embedding_instruction_limit: int = 100_000
     heal: bool = False
-    socket_timeout_seconds: float = HYBRID_SEARCH_BUDGET_SECONDS + CANARY_FALLBACK_AND_MARGIN_SECONDS
+    socket_timeout_seconds: float = DEFAULT_SOCKET_TIMEOUT_SECONDS
     agent_home: Path | None = None  # None: Path.home(); where the known-agent census looks
     max_stalled_ticks: int = 2
     heal_min_consecutive_failures: int = field(
@@ -1064,20 +1065,20 @@ def _apply_heals_with_custody(
                     # A deliberate hold is not a failed heal; retain the pre-tick budget.
                     heal_failures[key] = previous_failures.get(key, 0)
                     continue
-                if canary_failed:
-                    # Under memory pressure a restart drops every in-flight request and forces a cold
-                    # ~2.7 GB helper reload, live daemon or not. An unreadable level keeps the restart.
-                    level, unreadable = _memory_pressure_level(command_runner)
-                    heal_context = {"memory_pressure_level": level, "ping_ok": daemon_answers}
-                    if level is not None and level >= HEAL_BACKOFF_MEMORY_PRESSURE_LEVEL:
-                        action = f"heal_backoff:{label}:{issue_code}:pressure={level}"
-                        _record_heal_hold(result, action, {"_type": "heal_backoff", **hold, **heal_context, **details})
-                        heal_failures[key] = previous_failures.get(key, 0)
-                        continue
-                    if level is None:
-                        unavailable = f"heal_pressure_unavailable:{label}:{issue_code}:{unreadable}"
-                        if unavailable not in result.actions:
-                            result.actions.append(unavailable)
+            if canary_failed:
+                # Under memory pressure a restart drops every in-flight request and forces a cold
+                # ~2.7 GB helper reload, live daemon or not. An unreadable level keeps the restart.
+                level, unreadable = _memory_pressure_level(command_runner)
+                heal_context = {"memory_pressure_level": level, "ping_ok": daemon_answers}
+                if level is not None and level >= HEAL_BACKOFF_MEMORY_PRESSURE_LEVEL:
+                    action = f"heal_backoff:{label}:{issue_code}:pressure={level}"
+                    _record_heal_hold(result, action, {"_type": "heal_backoff", **hold, **heal_context, **details})
+                    heal_failures[key] = previous_failures.get(key, 0)
+                    continue
+                if level is None:
+                    unavailable = f"heal_pressure_unavailable:{label}:{issue_code}:{unreadable}"
+                    if unavailable not in result.actions:
+                        result.actions.append(unavailable)
         if consecutive_failures >= breaker_limit:
             if issue_code in bootstrap_issue_codes:
                 action = _bootstrap_if_absent(label, plist_path, command_runner)
@@ -1129,11 +1130,12 @@ def _apply_heals_with_custody(
                         **details,
                     }
                 )
+                context_fields = "".join(f"{name}={value} " for name, value in heal_context.items())
                 _log_health_event(
                     f"heal:{issue_code}",
                     f"heal action label={label} issue={issue_code} "
                     f"consecutive_failures={consecutive_failures} action={action}; "
-                    f"{_heal_notification_message(action, issue_code, details)}",
+                    f"{context_fields}{_heal_notification_message(action, issue_code, details)}",
                     timestamp=result.checked_at,
                 )
     return heal_failures, tripped
