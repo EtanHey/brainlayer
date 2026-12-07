@@ -224,14 +224,40 @@ def test_darwin_pressure_probe_failure_is_closed(monkeypatch, value):
     assert "memory pressure level unavailable" in gate._pressure_reason(2, 12)
 
 
-def test_darwin_pressure_sysctl_failure_is_closed(monkeypatch):
+@pytest.mark.parametrize(
+    "failure",
+    [subprocess.TimeoutExpired("sysctl", 5), subprocess.CalledProcessError(1, ["sysctl"]), FileNotFoundError("sysctl")],
+)
+def test_darwin_pressure_sysctl_failure_is_closed(monkeypatch, failure):
     monkeypatch.setattr(gate.sys, "platform", "darwin")
 
     def unavailable(key):
-        raise subprocess.TimeoutExpired("sysctl", 5)
+        raise failure
 
     monkeypatch.setattr(gate, "_sysctl", unavailable)
-    assert "memory pressure level unavailable (TimeoutExpired)" == gate._pressure_reason(2, 12)
+    assert f"memory pressure level unavailable ({type(failure).__name__})" == gate._pressure_reason(2, 12)
+
+
+@pytest.mark.parametrize(
+    ("memory_limit", "load_limit", "expected"),
+    [
+        (2.5, 12.5, "memory pressure level 4 (under 2.5), load 3.00 (under 12.5)"),
+        (1e-5, 1e6, "memory pressure level 4 (under 1e-05), load 3.00 (under 1e+06)"),
+    ],
+)
+def test_darwin_pressure_limit_format_matches_menu_contract(monkeypatch, memory_limit, load_limit, expected):
+    monkeypatch.setattr(gate, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(gate, "_sysctl", lambda key: "4")
+    monkeypatch.setattr(gate.os, "getloadavg", lambda: (3, 0, 0))
+    assert gate._pressure_reason(memory_limit, load_limit) == expected
+
+
+@pytest.mark.parametrize("load", [float("nan"), float("inf")])
+def test_nonfinite_pressure_measurement_reason_names_memory(monkeypatch, load):
+    monkeypatch.setattr(gate, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(gate, "_sysctl", lambda key: "1")
+    monkeypatch.setattr(gate.os, "getloadavg", lambda: (load, 0, 0))
+    assert gate._pressure_reason(2, 12) == "non-finite memory/load measurement"
 
 
 @pytest.mark.parametrize(
@@ -254,9 +280,11 @@ def test_darwin_pressure_admission_uses_kernel_level(admission, monkeypatch, lev
     monkeypatch.setattr(gate.os, "getloadavg", lambda: (load, 0, 0))
     monkeypatch.setattr(gate, "_pressure_reason", REAL_PRESSURE_REASON)
     if closed:
-        with pytest.raises(gate.BackupGateDeferred, match=f"memory pressure level {level} .*load {load}"):
-            with gate.backup_heavy_gate(deadline=15):
-                pytest.fail("kernel pressure or load was ignored")
+        with (
+            pytest.raises(gate.BackupGateDeferred, match=f"memory pressure level {level} .*load {load}"),
+            gate.backup_heavy_gate(deadline=15),
+        ):
+            pytest.fail("kernel pressure or load was ignored")
         assert clock[0] == 15
     else:
         with gate.backup_heavy_gate(deadline=15):
@@ -282,7 +310,7 @@ def test_pressure_window_ends_runs_under_lock_and_clears_alert_on_admission(admi
     assert not job_alerts.active_alerts()
     assert not (path / "lock").exists()
     assert "running past window" in (path / "heavy.log").read_text()
-    assert "ignoring swap/load: swap too high" in (path / "heavy.log").read_text()
+    assert "ignoring pressure/load: swap too high" in (path / "heavy.log").read_text()
 
 
 @pytest.fixture
@@ -317,9 +345,11 @@ def test_dated_recovery_pressure_window_starts_at_due(dated_admission, age, admi
     path, clock, wall, due = dated_admission
     wall[0] = due + timedelta(seconds=age)
     if admitted_at is None:
-        with pytest.raises(gate.BackupGateDeferred, match="remaining phase window exhausted"):
-            with gate.backup_heavy_gate(deadline=15, job_key="backup-snapshot"):
-                pytest.fail("recent due occurrence bypassed pressure")
+        with (
+            pytest.raises(gate.BackupGateDeferred, match="remaining phase window exhausted"),
+            gate.backup_heavy_gate(deadline=15, job_key="backup-snapshot"),
+        ):
+            pytest.fail("recent due occurrence bypassed pressure")
         assert clock[0] == 15
         assert "running past window" not in (path / "heavy.log").read_text()
     else:
@@ -327,7 +357,7 @@ def test_dated_recovery_pressure_window_starts_at_due(dated_admission, age, admi
             assert clock[0] == admitted_at
             assert (path / "lock").is_dir()
         log = (path / "heavy.log").read_text()
-        assert "running past window after 21600s; ignoring swap/load" in log
+        assert "running past window after 21600s; ignoring pressure/load" in log
         assert "window measured from due time" in log
     assert not (path / "lock").exists()
 
@@ -341,9 +371,11 @@ def test_dated_past_window_preserves_disk_and_lane_custody(dated_admission, monk
         (path / "lock" / "owner").write_text("foreign lane")
     else:
         monkeypatch.setattr(gate, "_disk_reason", lambda *a, **kw: "disk floor")
-    with pytest.raises(gate.BackupGateDeferred, match="remaining phase window exhausted"):
-        with gate.backup_heavy_gate(deadline=15, job_key="backup-snapshot"):
-            pytest.fail("past-window admission bypassed disk or foreign custody")
+    with (
+        pytest.raises(gate.BackupGateDeferred, match="remaining phase window exhausted"),
+        gate.backup_heavy_gate(deadline=15, job_key="backup-snapshot"),
+    ):
+        pytest.fail("past-window admission bypassed disk or foreign custody")
     assert clock[0] == 15
     assert "running past window" not in (path / "heavy.log").read_text()
     if blocker == "lock":

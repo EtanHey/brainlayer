@@ -32,6 +32,11 @@ import XCTest
         let cases = [
             ("heavy lock held by another lane (never cleared by backup)", "another heavy job is running"),
             ("swap 2.50 GiB (under 2), load 12.50 (under 12)", "this Mac is busy"),
+            ("memory pressure level 2 (under 2), load 7.40 (under 12)", "this Mac is busy"),
+            ("memory pressure level 4 (under 2), load 3.00 (under 12)", "this Mac is busy"),
+            ("memory pressure level 4 (under 2.5), load 3.00 (under 12.5)", "this Mac is busy"),
+            ("memory pressure level 4 (under 1e-05), load 3.00 (under 1e+06)", "this Mac is busy"),
+            ("memory pressure level unavailable (CalledProcessError)", "memory pressure level unavailable (CalledProcessError)"),
             ("calendar admission deadline elapsed during resource probe", "the backup window closed"),
             ("storage pool says: retry after inspection", "storage pool says: retry after inspection"),
         ]

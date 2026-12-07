@@ -61,6 +61,9 @@ enum BrainBarBackupWaiting: Equatable, Sendable {
             if cause.wholeMatch(of: /swap [0-9.]+ GiB \(under [0-9.]+\), load [0-9.]+ \(under [0-9.]+\)/) != nil {
                 return "this Mac is busy"
             }
+            if cause.wholeMatch(of: /memory pressure level [0-9]+ \(under [0-9]+(?:\.[0-9]+)?(?:e[+-][0-9]+)?\), load [0-9]+\.[0-9]{2} \(under [0-9]+(?:\.[0-9]+)?(?:e[+-][0-9]+)?\)/) != nil {
+                return "this Mac is busy"
+            }
             return cause
         }
     }

@@ -70,7 +70,7 @@ def _pressure_reason(memory_limit: float, load_limit: float) -> str | None:
             memory_reason = f"swap {memory:.2f} GiB (under {memory_limit:g})"
         load = os.getloadavg()[0]
         if not math.isfinite(memory) or not math.isfinite(load):
-            return "non-finite swap/load measurement"
+            return "non-finite memory/load measurement"
         if memory >= memory_limit or load >= load_limit:
             return f"{memory_reason}, load {load:.2f} (under {load_limit:g})"
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
@@ -427,7 +427,8 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                         if past_window:
                             origin = f" (window measured from due time {due})" if due else ""
                             _log(
-                                log, f"running past window after {window:g}s; ignoring swap/load: {last_reason}{origin}"
+                                log,
+                                f"running past window after {window:g}s; ignoring pressure/load: {last_reason}{origin}",
                             )
                         if waited:
                             # Clear only the wait alert this gate raised; an older one waits for the backup's end.
