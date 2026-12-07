@@ -411,6 +411,7 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                     reason = reservation.check(publish=True) or reason
                 if owned_fd is not None:
                     reason = reservation.check() if reservation is not None else None
+                    past_window = time.monotonic() >= pressure_window_end
                     reason = (
                         reason
                         or (None if upload or past_window else _pressure_reason(memory_limit, load_limit))

@@ -362,6 +362,48 @@ def test_dated_recovery_pressure_window_starts_at_due(dated_admission, age, admi
     assert not (path / "lock").exists()
 
 
+@pytest.mark.parametrize(("window_remaining", "admitted"), [(10, True), (20, False)])
+def test_dated_recovery_rechecks_pressure_window_under_lock(dated_admission, monkeypatch, window_remaining, admitted):
+    path, clock, wall, due = dated_admission
+    wall[0] = due + timedelta(seconds=21600 - window_remaining)
+    pressure_probes, disk_custody = [], []
+
+    def sysctl(key):
+        assert key == "kern.memorystatus_vm_pressure_level"
+        pressure_probes.append(clock[0])
+        if len(pressure_probes) == 1:
+            return "1"
+        clock[0] += 5  # A later sysctl can spend the remainder of a recovery's 15-second admission.
+        return "2"
+
+    def disk(host, failed_proofs=None, *, deadline=None):
+        assert deadline == 15
+        disk_custody.append((path / "lock").exists())
+        if len(disk_custody) == 1:
+            clock[0] += 11  # Cross the pressure deadline during the pre-lock disk work.
+        return None
+
+    monkeypatch.setattr(gate, "_sysctl", sysctl)
+    monkeypatch.setattr(gate.os, "getloadavg", lambda: (5, 0, 0))
+    monkeypatch.setattr(gate, "_disk_reason", disk)
+    if admitted:
+        with gate.backup_heavy_gate(deadline=15, job_key="backup-snapshot"):
+            assert clock[0] == 11
+            assert (path / "lock").is_dir()
+        assert pressure_probes == [0]
+        assert disk_custody == [False, True]  # Expiry still requires a disk recheck under custody.
+        assert "ignoring pressure/load" in (path / "heavy.log").read_text()
+    else:
+        with (
+            pytest.raises(gate.BackupGateDeferred, match="remaining phase window exhausted"),
+            gate.backup_heavy_gate(deadline=15, job_key="backup-snapshot"),
+        ):
+            pytest.fail("pressure was ignored before the window expired")
+        assert clock[0] == 16
+        assert pressure_probes == [0, 11]
+    assert not (path / "lock").exists()
+
+
 @pytest.mark.parametrize("blocker", ["disk", "lock"])
 def test_dated_past_window_preserves_disk_and_lane_custody(dated_admission, monkeypatch, blocker):
     path, clock, wall, due = dated_admission
