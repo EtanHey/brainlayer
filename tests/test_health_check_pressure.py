@@ -310,19 +310,85 @@ def test_canary_failure_on_a_calm_mac_still_restarts_the_daemon(tmp_path, monkey
     assert not [action for action in result.actions if action.startswith("heal_backoff:")]
 
 
-def test_timeout_with_live_ping_only_recycles_the_helper_even_under_pressure(tmp_path, monkeypatch):
+@pytest.mark.parametrize("level", [2, 4])
+def test_canary_heal_timeout_with_live_ping_holds_helper_under_pressure(tmp_path, monkeypatch, level):
     commands = []
     result, _ = _heal_once(
         tmp_path,
         monkeypatch,
         canary=_timed_out,
         ping_ok=True,
-        runner=_gate_runner(commands, pressure=4, child=HELPER),
+        runner=_gate_runner(commands, pressure=level, child=HELPER),
     )
-    assert "recycle_helper:456" in result.actions
+    assert f"heal_backoff:{DAEMON}:brain_search_canary_failed:pressure={level}" in result.actions
+    assert "recycle_helper:456" not in result.actions
+    assert not any(args[0] == "kill" for args in commands)
     assert not _daemon_kickstarts(commands)
-    assert not [action for action in result.actions if action.startswith("heal_backoff:")]
-    assert not _sysctl_reads(commands)
+    assert len(_sysctl_reads(commands)) == 1
+
+
+@pytest.mark.parametrize("ping_ok", [True, False])
+def test_canary_heal_calm_timeout_logs_pressure_and_ping(tmp_path, monkeypatch, ping_ok):
+    from io import StringIO
+
+    commands = []
+    log = StringIO()
+    with health.health_event_logging(log):
+        result, _ = _heal_once(
+            tmp_path,
+            monkeypatch,
+            canary=_timed_out,
+            ping_ok=ping_ok,
+            runner=_gate_runner(commands, pressure=1, child=HELPER),
+        )
+    expected = "recycle_helper:456" if ping_ok else f"kickstart:{DAEMON}"
+    assert expected in result.actions
+    assert len(_sysctl_reads(commands)) == 1
+    if ping_ok:
+        assert not _daemon_kickstarts(commands)
+    else:
+        assert not any(args[0] == "kill" for args in commands)
+    [line] = [line for line in log.getvalue().splitlines() if f"heal action label={DAEMON}" in line]
+    assert "memory_pressure_level=1" in line
+    assert f"ping_ok={ping_ok}" in line
+
+
+def test_canary_heal_cli_default_reaches_ping_with_ten_second_budget(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from brainlayer.cli import app
+
+    db = tmp_path / "brain.db"
+    _make_db(db, total=3, vector_rows=3)
+    monkeypatch.setenv(health.HEAL_MIN_CONSECUTIVE_FAILURES_ENV, "1")
+    budgets = []
+    commands = []
+
+    def ping(path, request, budget):
+        assert request["method"] == "ping"
+        budgets.append(budget)
+        return {"id": 2, "result": {}}
+
+    monkeypatch.setattr(health, "_brainbar_request", ping)
+    monkeypatch.setattr(health, "_emit_heal_event", lambda _: None)
+    run = health.run_health_check
+
+    def injected_run(config):
+        return run(
+            config,
+            ps_output_fn=_ps_output_stub(""),
+            socket_request_fn=_timed_out,
+            command_runner=_gate_runner(commands, pressure=1, child=HELPER),
+            now_fn=_clock_at(25),
+        )
+
+    monkeypatch.setattr(health, "run_health_check", injected_run)
+    result = CliRunner().invoke(
+        app, ["health-check", "--db", str(db), "--state-path", str(tmp_path / "state"), "--heal", "--json"]
+    )
+    assert result.exit_code == 1, result.output
+    assert "recycle_helper:456" in json.loads(result.stdout)["actions"]
+    assert budgets == [health.HYBRID_SEARCH_BUDGET_SECONDS + health.CANARY_FALLBACK_AND_MARGIN_SECONDS]
 
 
 @pytest.mark.parametrize(
@@ -334,13 +400,19 @@ def test_timeout_with_live_ping_only_recycles_the_helper_even_under_pressure(tmp
     ],
     ids=["raises", "nonzero", "garbage"],
 )
-def test_unreadable_pressure_fails_open_to_todays_restart_and_says_so(tmp_path, monkeypatch, pressure, reason):
+@pytest.mark.parametrize("ping_ok", [True, False])
+def test_unreadable_pressure_keeps_recovery_and_says_so(tmp_path, monkeypatch, pressure, reason, ping_ok):
     commands = []
     result, _ = _heal_once(
-        tmp_path, monkeypatch, canary=_timed_out, ping_ok=False, runner=_gate_runner(commands, pressure=pressure)
+        tmp_path,
+        monkeypatch,
+        canary=_timed_out,
+        ping_ok=ping_ok,
+        runner=_gate_runner(commands, pressure=pressure, child=HELPER),
     )
-    assert f"kickstart:{DAEMON}" in result.actions
-    assert len(_daemon_kickstarts(commands)) == 1
+    expected = "recycle_helper:456" if ping_ok else f"kickstart:{DAEMON}"
+    assert expected in result.actions
+    assert len(_daemon_kickstarts(commands)) == (0 if ping_ok else 1)
     assert f"heal_pressure_unavailable:{DAEMON}:brain_search_canary_failed:{reason}" in result.actions
 
 

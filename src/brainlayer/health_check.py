@@ -1065,20 +1065,20 @@ def _apply_heals_with_custody(
                     # A deliberate hold is not a failed heal; retain the pre-tick budget.
                     heal_failures[key] = previous_failures.get(key, 0)
                     continue
-                if canary_failed:
-                    # Under memory pressure a restart drops every in-flight request and forces a cold
-                    # ~2.7 GB helper reload, live daemon or not. An unreadable level keeps the restart.
-                    level, unreadable = _memory_pressure_level(command_runner)
-                    heal_context = {"memory_pressure_level": level, "ping_ok": daemon_answers}
-                    if level is not None and level >= HEAL_BACKOFF_MEMORY_PRESSURE_LEVEL:
-                        action = f"heal_backoff:{label}:{issue_code}:pressure={level}"
-                        _record_heal_hold(result, action, {"_type": "heal_backoff", **hold, **heal_context, **details})
-                        heal_failures[key] = previous_failures.get(key, 0)
-                        continue
-                    if level is None:
-                        unavailable = f"heal_pressure_unavailable:{label}:{issue_code}:{unreadable}"
-                        if unavailable not in result.actions:
-                            result.actions.append(unavailable)
+            if canary_failed:
+                # Under memory pressure a restart drops every in-flight request and forces a cold
+                # ~2.7 GB helper reload, live daemon or not. An unreadable level keeps the restart.
+                level, unreadable = _memory_pressure_level(command_runner)
+                heal_context = {"memory_pressure_level": level, "ping_ok": daemon_answers}
+                if level is not None and level >= HEAL_BACKOFF_MEMORY_PRESSURE_LEVEL:
+                    action = f"heal_backoff:{label}:{issue_code}:pressure={level}"
+                    _record_heal_hold(result, action, {"_type": "heal_backoff", **hold, **heal_context, **details})
+                    heal_failures[key] = previous_failures.get(key, 0)
+                    continue
+                if level is None:
+                    unavailable = f"heal_pressure_unavailable:{label}:{issue_code}:{unreadable}"
+                    if unavailable not in result.actions:
+                        result.actions.append(unavailable)
         if consecutive_failures >= breaker_limit:
             if issue_code in bootstrap_issue_codes:
                 action = _bootstrap_if_absent(label, plist_path, command_runner)
@@ -1130,11 +1130,12 @@ def _apply_heals_with_custody(
                         **details,
                     }
                 )
+                context_fields = "".join(f"{name}={value} " for name, value in heal_context.items())
                 _log_health_event(
                     f"heal:{issue_code}",
                     f"heal action label={label} issue={issue_code} "
                     f"consecutive_failures={consecutive_failures} action={action}; "
-                    f"{_heal_notification_message(action, issue_code, details)}",
+                    f"{context_fields}{_heal_notification_message(action, issue_code, details)}",
                     timestamp=result.checked_at,
                 )
     return heal_failures, tripped

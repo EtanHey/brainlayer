@@ -68,15 +68,19 @@ With `--heal`, the check uses `launchctl kickstart -k` for cheap recovery:
   the comparison. An unavailable current count cannot itself trigger that heal.
 - `com.brainlayer.brainbar-daemon` when the BrainBar MCP canary fails retrieval or transport,
   unless one of these holds:
-  - The canary timed out and the daemon answers `ping`: only the hybrid search helper is
-    recycled (`recycle_helper:<pid>`).
   - `kern.memorystatus_vm_pressure_level` is 2 or more, whether or not the daemon answers `ping`:
-    the check records `heal_backoff:<label>:brain_search_canary_failed:pressure=<n>` (the heal event
-    carries `ping_ok`). A restart under pressure drops every in-flight request and forces a cold
-    helper reload without curing the overload.
+    the check holds both daemon kickstarts and helper recycling, recording
+    `heal_backoff:<label>:brain_search_canary_failed:pressure=<n>` (the heal event carries `ping_ok`).
+    A restart under pressure drops every in-flight request and forces a cold helper reload
+    without curing the overload.
+  - Otherwise, if the canary timed out and the daemon answers `ping`, only the hybrid search
+    helper is recycled (`recycle_helper:<pid>`).
 
   When the level cannot be read, the kickstart runs as before, after a
   `heal_pressure_unavailable:<label>:brain_search_canary_failed:<reason>` action.
+  The same unreadable-level policy permits helper recycling. Local canary-heal action logs
+  include `memory_pressure_level` and `ping_ok`; ping uses the same socket timeout as the canary.
+  The kernel level measures current pressure, so allocated swap alone does not trigger this hold.
 
 Before a kickstart, the check reads the launchd process state. Processes in an
 uninterruptible `U`/`D` state are not kickstarted repeatedly; the check records a
