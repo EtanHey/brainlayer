@@ -69,6 +69,7 @@ DEFAULT_MAX_DURATION_SECONDS = 45.0
 # Kept in sync with MCPRouter.defaultHybridSearchBudget by a cross-language test.
 HYBRID_SEARCH_BUDGET_SECONDS = 6.0
 CANARY_FALLBACK_AND_MARGIN_SECONDS = 4.0
+DEFAULT_SOCKET_TIMEOUT_SECONDS = HYBRID_SEARCH_BUDGET_SECONDS + CANARY_FALLBACK_AND_MARGIN_SECONDS
 DEFAULT_JSONL_BACKUP_LOG_PATH = Path("~/.local/share/brainlayer/logs/jsonl-backup.log").expanduser()
 DEFAULT_JSONL_BACKUP_MAX_AGE_SECONDS = 36 * 60 * 60
 DEFAULT_JSONL_BACKUP_ABSENCE_ALERT_NIGHTS = 2
@@ -204,7 +205,7 @@ class HealthCheckConfig:
     missing_embedding_max_pages: int = 16
     missing_embedding_instruction_limit: int = 100_000
     heal: bool = False
-    socket_timeout_seconds: float = HYBRID_SEARCH_BUDGET_SECONDS + CANARY_FALLBACK_AND_MARGIN_SECONDS
+    socket_timeout_seconds: float = DEFAULT_SOCKET_TIMEOUT_SECONDS
     agent_home: Path | None = None  # None: Path.home(); where the known-agent census looks
     max_stalled_ticks: int = 2
     heal_min_consecutive_failures: int = field(

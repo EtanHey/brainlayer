@@ -33,6 +33,7 @@ from rich.table import Table
 
 from .. import __version__
 from ..config import DEFAULT_REALTIME_ENRICH_SINCE_HOURS
+from ..health_check import DEFAULT_SOCKET_TIMEOUT_SECONDS
 from ..paths import get_db_path
 from ..retired_services import RETIRED_ENRICHMENT_LABELS
 
@@ -1474,10 +1475,10 @@ def health_check_command(
         help="Number of unchanged missing-vector checks before alerting.",
     ),
     socket_timeout_seconds: float = typer.Option(
-        5.0,
+        DEFAULT_SOCKET_TIMEOUT_SECONDS,
         "--socket-timeout",
         min=0.5,
-        help="Seconds to wait for the BrainBar socket canary.",
+        help="Seconds to wait for the BrainBar socket canary (default: hybrid search budget plus fallback margin).",
     ),
     heal: bool = typer.Option(False, "--heal/--no-heal", help="Kickstart launchd services for cheap self-heals."),
     watch_label: str = typer.Option("com.brainlayer.watch", "--watch-label", help="watch launchd label."),

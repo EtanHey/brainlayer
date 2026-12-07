@@ -8,6 +8,9 @@ The scheduled LaunchAgent is `scripts/launchd/com.brainlayer.health-check.plist`
 brainlayer health-check --json --heal
 ```
 
+The socket canary defaults to 10 seconds: BrainBar's 6-second hybrid search budget
+plus 4 seconds for fallback and margin. Override with `--socket-timeout` (minimum 0.5 seconds).
+
 ## Checks
 
 - Hotlane BrainBar embedding daemon is running.
