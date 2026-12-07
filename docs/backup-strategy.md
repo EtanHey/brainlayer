@@ -169,7 +169,12 @@ Free-now must independently cover the phase peak, clone reserves and a 2 GiB raw
 floor; purgeable capacity cannot satisfy that check. Other platforms continue to
 use free-now for admission. A refusal names both available and free-now capacity.
 
-Snapshot and `all` phases take the shared heavy slot and check load/swap. Upload
+Snapshot and `all` phases take the shared heavy slot and check memory pressure
+and load. On macOS, the memory check uses `kern.memorystatus_vm_pressure_level`
+(1 normal, 2 warning, 4 critical), refusing at level 2 by default. Allocated swap
+can stay high after pressure ends, so macOS does not use swap usage for admission.
+An unreadable or invalid kernel level refuses admission with a reason. Other
+platforms retain the swap-usage check. Upload
 takes only a private upload lock, so one upload can run while builds hold the heavy
 slots; it still passes disk admission using the upload verification peak. The
 staging lock continues to serialize filesystem changes across all phases. Upload
@@ -177,13 +182,20 @@ admission probes it non-blocking and defers with `staging busy` while another ph
 holds it. Upload custody logs default beside the private upload lock, separate from
 the fleet heavy-slot log (`BRAINLAYER_BACKUP_UPLOAD_LOG_PATH` overrides this path).
 
+For a dated M4 snapshot, the pressure window starts at the occurrence's due time.
+A recovery retry after due time plus six hours ignores memory pressure and load immediately,
+even with a short admission deadline. Disk and lock checks, occurrence validation,
+and the admission deadline still apply. Runs without a dated occurrence measure
+the window from their own gate start.
+
 | Environment variable | Default / meaning |
 | --- | --- |
 | `BRAINLAYER_BACKUP_HEAVY_HOST_FREE_GIB` | 40 on M4, 0 on M1; nonnegative host reserve |
 | `BRAINLAYER_BACKUP_HEAVY_HOST` | Detected host; optional `m1` or `m4` |
 | `BRAINLAYER_BACKUP_HEAVY_LOAD` | 12; load must be below this for heavy phases |
-| `BRAINLAYER_BACKUP_HEAVY_SWAP_GIB` | 9; swap usage must be below this for heavy phases |
-| `BRAINLAYER_BACKUP_HEAVY_WINDOW_SECONDS` | 21600; after this, heavy phases waive load/swap, never disk or locks |
+| `BRAINLAYER_BACKUP_HEAVY_PRESSURE_LEVEL` | 2; macOS kernel memory-pressure level must be below this for heavy phases |
+| `BRAINLAYER_BACKUP_HEAVY_SWAP_GIB` | 9; on other platforms, swap usage must be below this for heavy phases |
+| `BRAINLAYER_BACKUP_HEAVY_WINDOW_SECONDS` | 21600; after this, heavy phases waive memory pressure/load, never disk or locks |
 | `BRAINLAYER_BACKUP_HEAVY_RETRY_SECONDS` | 600; admission retry interval |
 | `BRAINLAYER_BACKUP_HEAVY_EXPECTED_SNAPSHOT_SECONDS` | 2400; reserved phase runtime |
 | `BRAINLAYER_BACKUP_HEAVY_EXPECTED_UPLOAD_SECONDS` | 1800; reserved phase runtime |

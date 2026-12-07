@@ -54,21 +54,25 @@ def _host(*, strict: bool = False) -> str:
     return "m4"
 
 
-def _pressure_reason(swap_limit: float, load_limit: float) -> str | None:
+def _pressure_reason(memory_limit: float, load_limit: float) -> str | None:
     try:
         if sys.platform == "darwin":
-            match = re.search(r"used\s*=\s*([\d.]+)([KMGT])", _sysctl("vm.swapusage"))
-            if match is None:
-                return "swap usage unavailable"
-            swap_gib = float(match[1]) * 1024 ** ("KMGT".index(match[2]) - 2)
+            try:
+                memory = int(_sysctl("kern.memorystatus_vm_pressure_level").strip())
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                return f"memory pressure level unavailable ({type(exc).__name__})"
+            if memory not in {1, 2, 4}:
+                return "memory pressure level unavailable (unexpected value)"
+            memory_reason = f"memory pressure level {memory} (under {memory_limit:g})"
         else:
             values = dict(line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines())
-            swap_gib = (int(values["SwapTotal"].split()[0]) - int(values["SwapFree"].split()[0])) / 1024**2
+            memory = (int(values["SwapTotal"].split()[0]) - int(values["SwapFree"].split()[0])) / 1024**2
+            memory_reason = f"swap {memory:.2f} GiB (under {memory_limit:g})"
         load = os.getloadavg()[0]
-        if not math.isfinite(swap_gib) or not math.isfinite(load):
-            return "non-finite swap/load measurement"
-        if swap_gib >= swap_limit or load >= load_limit:
-            return f"swap {swap_gib:.2f} GiB (under {swap_limit:g}), load {load:.2f} (under {load_limit:g})"
+        if not math.isfinite(memory) or not math.isfinite(load):
+            return "non-finite memory/load measurement"
+        if memory >= memory_limit or load >= load_limit:
+            return f"{memory_reason}, load {load:.2f} (under {load_limit:g})"
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         return f"resource probe unavailable: {type(exc).__name__}"
     return None
@@ -336,10 +340,13 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
     )
     window = _number("WINDOW_SECONDS", 6 * 3600)
     retry = _number("RETRY_SECONDS", 600)
-    swap_limit = _number("SWAP_GIB", 9) if not upload else 0
+    memory_limit = (
+        (_number("PRESSURE_LEVEL", 2) if sys.platform == "darwin" else _number("SWAP_GIB", 9)) if not upload else 0
+    )
     load_limit = _number("LOAD", 12) if not upload else 0
     started = time.monotonic()
-    since = datetime.now().astimezone().isoformat(timespec="seconds")
+    wall_started = datetime.now()
+    since = wall_started.astimezone().isoformat(timespec="seconds")
     pressure_window_end = started + window
     expires = deadline if deadline is not None else float("inf")
     last_reason = "pressure admission window elapsed"
@@ -354,6 +361,11 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
     lane_busy = f"{'upload' if upload else 'heavy'} lock held by another lane (never cleared by backup)"
     if due:
         retry = min(retry, 15)
+        scheduled_due = _check_scheduled_due(due)
+        # Retries share the occurrence's window; wall-clock changes after this
+        # conversion cannot restart or extend its monotonic pressure deadline.
+        remaining = window + (scheduled_due - wall_started).total_seconds()
+        pressure_window_end = started + min(window, max(0, remaining))
 
     def stopped(signum, _frame):
         raise SystemExit(128 + signum)
@@ -378,7 +390,7 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                 reason = reservation.check() if reservation is not None else None
             reason = (
                 reason
-                or (None if upload or past_window else _pressure_reason(swap_limit, load_limit))
+                or (None if upload or past_window else _pressure_reason(memory_limit, load_limit))
                 or _disk_reason(host, failed_proofs, deadline=deadline)
                 or (_upload_staging_reason() if upload else None)
             )
@@ -399,9 +411,10 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                     reason = reservation.check(publish=True) or reason
                 if owned_fd is not None:
                     reason = reservation.check() if reservation is not None else None
+                    past_window = time.monotonic() >= pressure_window_end
                     reason = (
                         reason
-                        or (None if upload or past_window else _pressure_reason(swap_limit, load_limit))
+                        or (None if upload or past_window else _pressure_reason(memory_limit, load_limit))
                         or _disk_reason(host, failed_proofs, deadline=deadline)
                         or (_upload_staging_reason() if upload else None)
                     )
@@ -413,7 +426,11 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                         admitted = True
                         _log(log, "took")
                         if past_window:
-                            _log(log, f"running past window after {window:g}s; ignoring swap/load: {last_reason}")
+                            origin = f" (window measured from due time {due})" if due else ""
+                            _log(
+                                log,
+                                f"running past window after {window:g}s; ignoring pressure/load: {last_reason}{origin}",
+                            )
                         if waited:
                             # Clear only the wait alert this gate raised; an older one waits for the backup's end.
                             report(job_key, None)
@@ -455,7 +472,7 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                     signal.signal(signum, handler)
 
 
-def _check_scheduled_due(due: str) -> None:
+def _check_scheduled_due(due: str) -> datetime:
     try:
         expected = datetime.fromisoformat(due)
         daily, _ = priority.schedule(Path.home())
@@ -464,6 +481,7 @@ def _check_scheduled_due(due: str) -> None:
     now = datetime.now()
     if expected.date() != now.date() or daily != expected.time() or now < expected:
         raise BackupGateDeferred("The scheduled snapshot occurrence moved, was disabled, or expired")
+    return expected
 
 
 def _publish_backup_owner(directory: int, job_key: str) -> os.stat_result:
