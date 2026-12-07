@@ -175,10 +175,15 @@ final class BrainBarScheduleModel: ObservableObject {
                 let previous = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
                 rows = jobs.map { job in
                     let previousRow = previous[job.id]
+                    // Resolve an unverified save when its values arrive or editing becomes unavailable.
+                    let probingSave = previousRow?.job.revision == nil
+                        && previousRow?.draft != nil && previousRow?.error != nil
                     let draft = previousRow?.draft.flatMap { draft in
-                        job.editorValues.map { $0 != draft.values } == true ? draft : nil
+                        return job.editorValues.map { $0 != draft.values } == true ? draft : nil
                     }
-                    let error = previousRow?.job.revision == job.revision ? previousRow?.error : nil
+                    let error = probingSave
+                        ? (draft == nil ? nil : previousRow?.error)
+                        : (previousRow?.job.revision == job.revision ? previousRow?.error : nil)
                     return Row(job: job, draft: draft, error: error)
                 }
                 legacy = nil
@@ -267,7 +272,6 @@ final class BrainBarScheduleModel: ObservableObject {
     private func finishSave(id: String, index: Int, result: BrainLayerCLIResult?) {
         // Lists cannot replace these rows while a save is in flight.
         var row = rows[index]
-        row.draft = nil
         row.isSaving = false
         let fallback = Self.failure(result, action: "save this schedule")
         if let result, !result.timedOut, result.updateBlock == nil,
@@ -276,7 +280,9 @@ final class BrainBarScheduleModel: ObservableObject {
             switch (result.terminationStatus, reply.status, readback) {
             case (0, .ok, let job?):
                 row.job = job
+                row.draft = nil
             case (1, .error, let job):
+                if let job, job.revision != row.draft?.revision { row.draft = nil }
                 let failure = Self.reason(reply.reason, fallback: fallback)
                 row.job = job ?? row.job.withoutReadback(reason: failure)
                 row.error = failure
