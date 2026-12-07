@@ -121,8 +121,9 @@ final class BrainBarScheduleBehaviorTests: XCTestCase {
         let busy = try ScheduleFixture.encode(reply)
         let command = ["schedule", "set", id, "--schema", "2", "--time", "16:30",
                        "--if-revision", "example-2", "--json"]
+        let list = BrainBarScheduleModel.listArguments
         let runner = ScheduleRunner { args in
-            if args == BrainBarScheduleModel.listArguments { return .init(terminationStatus: 0, stdout: fixture.list) }
+            if args == list { return .init(terminationStatus: 0, stdout: fixture.list) }
             return args == command ? .init(terminationStatus: 1, stdout: busy) : nil
         }
         let model = BrainBarScheduleModel(runner: runner)
@@ -150,14 +151,17 @@ final class BrainBarScheduleBehaviorTests: XCTestCase {
             let afterSave = DispatchSemaphore(value: 0)
             let command = ["schedule", "set", id, "--schema", "2", "--time", "19:15", "--weekday", "1", "--off",
                            "--if-revision", "example-4", "--json"]
+            let retryCommand = ["schedule", "set", id, "--schema", "2", "--off",
+                                "--if-revision", "example-4", "--json"]
+            let list = BrainBarScheduleModel.listArguments
             let runner = ScheduleRunner { args in
-                if args == command {
+                if args == command || args == retryCommand {
                     afterSave.signal()
                     return .init(terminationStatus: 1, stdout: "", timedOut: true)
                 }
-                guard args == BrainBarScheduleModel.listArguments else { return nil }
-                let list = afterSave.wait(timeout: .now()) == .success ? reloaded : fixture.list
-                return .init(terminationStatus: 0, stdout: list)
+                guard args == list else { return nil }
+                let reply = afterSave.wait(timeout: .now()) == .success ? reloaded : fixture.list
+                return .init(terminationStatus: 0, stdout: reply)
             }
             let model = BrainBarScheduleModel(runner: runner)
             await model.load()
@@ -176,6 +180,7 @@ final class BrainBarScheduleBehaviorTests: XCTestCase {
             XCTAssertEqual(row.time?.wireValue, "19:15")
             XCTAssertEqual(row.weekday, 1)
             XCTAssertEqual(row.enabled, false)
+            XCTAssertEqual(runner.commands, [list, command, list])
             if landed {
                 XCTAssertNil(row.draft)
                 XCTAssertNil(row.error)
@@ -185,12 +190,50 @@ final class BrainBarScheduleBehaviorTests: XCTestCase {
                 XCTAssertEqual(row.draft?.revision, "example-4")
                 XCTAssertEqual(row.error, uncertain.error)
                 XCTAssertTrue(row.canSave)
+                let retry = try XCTUnwrap(model.save(id: id))
+                await retry.value
+                XCTAssertEqual(runner.commands, [list, command, list, retryCommand])
                 model.discardEdits()
                 XCTAssertNil(model.row(id: id)?.draft)
                 XCTAssertNil(model.row(id: id)?.error)
             }
-            XCTAssertEqual(runner.commands, [BrainBarScheduleModel.listArguments, command, BrainBarScheduleModel.listArguments])
         }
+    }
+
+    func testTimedOutSaveReloadingReadOnlyJobShowsItsReason() async throws {
+        let fixture = try ScheduleFixture()
+        let id = "jsonl-backup"
+        let reloaded = try fixture.list(updating: id, patch: [
+            "editable": false, "reason": "This schedule is managed elsewhere.",
+        ])
+        let afterSave = DispatchSemaphore(value: 0)
+        let list = BrainBarScheduleModel.listArguments
+        let command = ["schedule", "set", id, "--schema", "2", "--off",
+                       "--if-revision", "example-2", "--json"]
+        let runner = ScheduleRunner { args in
+            if args == command {
+                afterSave.signal()
+                return .init(terminationStatus: 1, stdout: "", timedOut: true)
+            }
+            guard args == list else { return nil }
+            let reply = afterSave.wait(timeout: .now()) == .success ? reloaded : fixture.list
+            return .init(terminationStatus: 0, stdout: reply)
+        }
+        let model = BrainBarScheduleModel(runner: runner)
+        await model.load()
+        model.setEnabled(id: id, enabled: false)
+        await model.save(id: id)?.value
+        XCTAssertNotNil(model.row(id: id)?.draft)
+        XCTAssertNotNil(model.row(id: id)?.error)
+        await model.load()
+        let row = try XCTUnwrap(model.row(id: id))
+        XCTAssertNil(row.draft)
+        XCTAssertNil(row.error)
+        XCTAssertFalse(row.showsControls)
+        XCTAssertFalse(row.canSave)
+        XCTAssertEqual(row.readOnlyReason, "This schedule is managed elsewhere.")
+        XCTAssertNil(model.save(id: id))
+        XCTAssertEqual(runner.commands, [list, command, list])
     }
 
     func testListRefreshDoesNotRebaseAnUnsentRevision() async throws {

@@ -175,11 +175,10 @@ final class BrainBarScheduleModel: ObservableObject {
                 let previous = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
                 rows = jobs.map { job in
                     let previousRow = previous[job.id]
-                    // A missing readback stays uncertain until every attempted value is observed.
+                    // Resolve an unverified save when its values arrive or editing becomes unavailable.
                     let probingSave = previousRow?.job.revision == nil
                         && previousRow?.draft != nil && previousRow?.error != nil
                     let draft = previousRow?.draft.flatMap { draft in
-                        if probingSave { return job.editorValues == draft.values ? nil : draft }
                         return job.editorValues.map { $0 != draft.values } == true ? draft : nil
                     }
                     let error = probingSave
