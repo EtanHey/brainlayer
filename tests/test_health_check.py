@@ -5,7 +5,7 @@ import pytest
 import brainlayer.health_check as health_check
 
 
-@pytest.mark.parametrize("timeout", [None, 0.4, 0.5, 12.5])
+@pytest.mark.parametrize("timeout", [None, 0.4, 0.5, 3, 12.5])
 def test_cli_canary_timeout_default_and_override(tmp_path, monkeypatch, timeout):
     from types import SimpleNamespace
 

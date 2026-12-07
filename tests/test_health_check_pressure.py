@@ -106,11 +106,9 @@ def test_revalidation_changes_never_signal(change, monkeypatch):
 
 
 def test_slow_alive_ping_uses_canary_budget_and_only_recycles_helper(tmp_path, monkeypatch):
-    import json
     import socket
     import threading
     import time
-    from pathlib import Path
 
     db = tmp_path / "brain.db"
     _make_db(db, total=3, vector_rows=3)
