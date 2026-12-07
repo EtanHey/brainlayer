@@ -40,6 +40,13 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.26] - 2026-12-07
+
+### Keep slow BrainBar searches alive and admit overdue M4 backups
+
+- The health-check canary and its heal ping use the intended 10-second default, covering the 6-second hybrid search budget plus 4 seconds of margin. Memory pressure holds both helper recycling and daemon restarts, and local heal logs record the pressure level and ping outcome (#1977).
+- Dated M4 backup retries measure their six-hour pressure window from the scheduled due time, so same-day retries past that window can run while disk and lock checks still apply. On macOS, backup admission uses the kernel memory-pressure level instead of retained swap usage; BrainBar describes that wait as “this Mac is busy.” Non-macOS swap gating is unchanged (#1978).
+
 ## [1.6.25] - 2026-12-06
 
 ### Schedule BrainLayer jobs individually in BrainBar and the CLI
