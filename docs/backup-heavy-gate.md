@@ -11,8 +11,12 @@ detection selects M1 for Apple M1, otherwise M4. Each acquisition/release writes
 Each owned lock contains an atomically published `owner` file in the fleet format:
 `lane=brainlayer-backup job=<job_key> pid=<pid> start=<ISO8601>`. Release removes
 that file before removing the directory, including SIGTERM/SIGINT unwinding.
-Swap must be **under 9 GiB**, one-minute load **under 12** on both hosts for
-snapshot/all. Upload-only skips load/swap checks and fleet reservations, taking
+On macOS, `kern.memorystatus_vm_pressure_level` must be **under 2** by default
+(1 normal, 2 warning, 4 critical). Unreadable or unexpected levels fail closed
+with a reason. Allocated swap is ignored because it can remain high after pressure
+ends. Other platforms keep the swap limit of **under 9 GiB**.
+One-minute load must stay **under 12** on both hosts for snapshot/all.
+Upload-only skips memory-pressure/load checks and fleet reservations, taking
 the private `~/.brainlayer-backup-upload.lock` and its own log instead.
 All phases require capacity for the phase peak plus a host
 reserve: **40 GiB on M4, zero extra on M1**. macOS counts available capacity
@@ -71,7 +75,11 @@ SIGKILL/power loss can leave a reservation for the stale-slot rule to handle.
 M4 neither reads nor writes `.next`.
 
 For snapshot/all, the parent retries every ten minutes within a six-hour pressure window, logging
-each reason. At the end of that window it runs despite swap/load pressure, but
+each reason. A dated M4 snapshot measures that window from its occurrence's due
+time, so a recovery retry after due plus six hours can admit immediately. Dated
+snapshots retry admission at most every 15 seconds; recovery admission itself
+remains bounded to 15 seconds. Runs without a dated occurrence measure the window
+from their own gate start. At the end of that window it runs despite memory pressure/load, but
 still waits for and takes the host lock. It logs that it is running past the
 window and the last deferral reason. This prevents pressure alone from causing
 a missed nightly backup. **The disk reserve is never waived**: a disk shortage
@@ -119,9 +127,10 @@ reserve which also accepts zero):
 | `BRAINLAYER_BACKUP_HEAVY_LOG_PATH` | `~/.<host>-heavy.log`; snapshot/all only |
 | `BRAINLAYER_BACKUP_UPLOAD_LOCK_PATH` | `~/.brainlayer-backup-upload.lock`; upload-only private custody |
 | `BRAINLAYER_BACKUP_UPLOAD_LOG_PATH` | Upload lock path with `.log` suffix; never defaults to the fleet heavy log |
-| `BRAINLAYER_BACKUP_HEAVY_WINDOW_SECONDS` | 21600 |
+| `BRAINLAYER_BACKUP_HEAVY_WINDOW_SECONDS` | 21600; from due time for dated M4 snapshots, otherwise gate start |
 | `BRAINLAYER_BACKUP_HEAVY_RETRY_SECONDS` | 600 |
-| `BRAINLAYER_BACKUP_HEAVY_SWAP_GIB` | 9 |
+| `BRAINLAYER_BACKUP_HEAVY_PRESSURE_LEVEL` | 2; macOS kernel memory-pressure level |
+| `BRAINLAYER_BACKUP_HEAVY_SWAP_GIB` | 9; other platforms only |
 | `BRAINLAYER_BACKUP_HEAVY_LOAD` | 12 |
 | `BRAINLAYER_BACKUP_HEAVY_HOST_FREE_GIB` | 40 on M4, 0 on M1; extra reserve above peak |
 | `BRAINLAYER_BACKUP_HEAVY_EXPECTED_SNAPSHOT_SECONDS` | 2400 |
