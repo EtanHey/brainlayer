@@ -1473,11 +1473,11 @@ def health_check_command(
         min=1,
         help="Number of unchanged missing-vector checks before alerting.",
     ),
-    socket_timeout_seconds: float = typer.Option(
-        5.0,
+    socket_timeout_seconds: Optional[float] = typer.Option(
+        None,
         "--socket-timeout",
         min=0.5,
-        help="Seconds to wait for the BrainBar socket canary.",
+        help="Seconds to wait for the BrainBar socket canary (default: 10 s, hybrid search budget plus fallback margin).",
     ),
     heal: bool = typer.Option(False, "--heal/--no-heal", help="Kickstart launchd services for cheap self-heals."),
     watch_label: str = typer.Option("com.brainlayer.watch", "--watch-label", help="watch launchd label."),
@@ -1541,7 +1541,12 @@ def health_check_command(
 ) -> None:
     """Run the lightweight BrainLayer stability health-check."""
     from ..badge_state import badge_state_path as resolve_badge_state_path
-    from ..health_check import HealthCheckConfig, health_event_logging, run_health_check
+    from ..health_check import (
+        DEFAULT_SOCKET_TIMEOUT_SECONDS,
+        HealthCheckConfig,
+        health_event_logging,
+        run_health_check,
+    )
 
     resolved_db_path = db or get_db_path()
 
@@ -1573,7 +1578,9 @@ def health_check_command(
                 offsets_path=offsets_path.expanduser(),
                 watcher_health_path=watcher_health_path.expanduser(),
                 heal=heal,
-                socket_timeout_seconds=socket_timeout_seconds,
+                socket_timeout_seconds=(
+                    DEFAULT_SOCKET_TIMEOUT_SECONDS if socket_timeout_seconds is None else socket_timeout_seconds
+                ),
                 max_stalled_ticks=max_stalled_ticks,
             )
         )
