@@ -27,16 +27,10 @@
           "isSecret": false
         }
       ],
-      "runtimeArguments": [
-        {
-          "type": "named",
-          "name": "--from"
-        }
-      ],
       "packageArguments": [
         {
           "type": "positional",
-          "value": "brainlayer-mcp-stdio-bridge"
+          "value": "mcp-stdio-bridge"
         }
       ]
     }

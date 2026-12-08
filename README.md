@@ -37,8 +37,8 @@ brainlayer-mcp-stdio-bridge
 ```
 
 The bridge forwards MCP stdio to BrainBar; `pip install` does not install or start
-BrainBar. Registry clients can launch the same entry point with
-`uvx --from brainlayer==<version> brainlayer-mcp-stdio-bridge`.
+BrainBar. Registry clients launch the package's `brainlayer` console script with
+the fixed `mcp-stdio-bridge` subcommand: `uvx brainlayer==<version> mcp-stdio-bridge`.
 Set `BRAINLAYER_MCP_SOCKET` only when BrainBar uses a different socket.
 
 The configs below use the stable Homebrew bridge path. On Intel, replace
