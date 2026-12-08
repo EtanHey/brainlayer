@@ -40,6 +40,13 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.27] - 2026-12-09
+
+### Keep failed schedule edits and identify BrainLayer to MCP clients
+
+- A failed BrainBar schedule Save keeps the user's edit and shows the error, including when saving an On/Off change (#1979).
+- MCP `initialize` identifies BrainLayer with its title, description, website, purple SVG icon and release version, while preserving the `brainbar` server name and both backup status fields. The registry manifest carries valid package arguments and socket configuration; `brainlayer mcp-stdio-bridge` launches the existing bridge, and the README carries the PyPI ownership marker for a later MCP registry publication (#1981).
+
 ## [1.6.26] - 2026-12-07
 
 ### Keep slow BrainBar searches alive and admit overdue M4 backups
