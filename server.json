@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.etanhey/brainlayer",
   "title": "BrainLayer",
-  "description": "Persistent local memory for AI agents \u2014 semantic search, knowledge graph, and 16 BrainBar MCP tools with ToolAnnotations over SQLite.",
+  "description": "Persistent local memory: semantic search, knowledge graph, SQLite, and 16 BrainBar MCP tools.",
   "version": "1.6.26",
   "websiteUrl": "https://brainlayer.etanheyman.com",
   "repository": {
@@ -15,17 +15,38 @@
       "registryBaseUrl": "https://pypi.org",
       "identifier": "brainlayer",
       "version": "1.6.26",
-      "runtimeHint": "pipx",
+      "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
       },
       "environmentVariables": [
         {
-          "name": "BRAINLAYER_DB",
-          "description": "Path to SQLite database file (default: ~/.local/share/brainlayer/brainlayer.db)",
+          "name": "BRAINLAYER_MCP_SOCKET",
+          "description": "BrainBar Unix socket path (default: /tmp/brainbar.sock); BrainBar must already be running.",
           "isRequired": false,
           "isSecret": false
         }
+      ],
+      "runtimeArguments": [
+        {
+          "type": "named",
+          "name": "--from"
+        }
+      ],
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "brainlayer-mcp-stdio-bridge"
+        }
+      ]
+    }
+  ],
+  "icons": [
+    {
+      "src": "https://brainlayer.etanheyman.com/logos/brainlayer.svg",
+      "mimeType": "image/svg+xml",
+      "sizes": [
+        "any"
       ]
     }
   ]
