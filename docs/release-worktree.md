@@ -1,5 +1,15 @@
 # Release worktrees
 
+Before cutting the release commit, synchronize all release metadata from your worker checkout:
+
+```bash
+python3 scripts/bump_release_version.py 1.6.27
+```
+
+This updates `pyproject.toml`, the Python package version, BrainBar's bundle short
+version, and both registry manifest versions together. Review and commit those edits;
+the version check still rejects mismatched metadata before publication.
+
 Use the tracked runner instead of a fresh repository clone for a local release step:
 
 ```bash

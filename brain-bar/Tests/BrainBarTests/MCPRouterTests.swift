@@ -151,6 +151,27 @@ final class MCPRouterTests: XCTestCase {
         XCTAssertEqual((experimental?["claude/channel"] as? [String: Any])?.isEmpty, true)
     }
 
+    func testInitializeReturnsBrainLayerIdentity() throws {
+        let router = MCPRouter(profile: "full", backupWriterStartedAtUnix: 1_234.5,
+                               serverVersion: "9.8.7")
+        let response = router.handle(["jsonrpc": "2.0", "id": 1, "method": "initialize"])
+        let result = try XCTUnwrap(response["result"] as? [String: Any])
+        let info = try XCTUnwrap(result["serverInfo"] as? [String: Any])
+        XCTAssertEqual(info["name"] as? String, "brainbar")
+        XCTAssertEqual(info["version"] as? String, "9.8.7")
+        XCTAssertEqual(info["title"] as? String, "BrainLayer")
+        XCTAssertEqual(info["description"] as? String,
+                       "Persistent local memory: semantic search, knowledge graph, SQLite, and 16 BrainBar MCP tools.")
+        XCTAssertEqual(info["websiteUrl"] as? String, "https://brainlayer.etanheyman.com")
+        let icons = try XCTUnwrap(info["icons"] as? [[String: Any]])
+        XCTAssertEqual(icons.count, 1)
+        XCTAssertEqual(icons.first?["src"] as? String, "https://brainlayer.etanheyman.com/logos/brainlayer.svg")
+        XCTAssertEqual(icons.first?["mimeType"] as? String, "image/svg+xml")
+        XCTAssertEqual(icons.first?["sizes"] as? [String], ["any"])
+        XCTAssertEqual(info["backupWriterStartedAtUnix"] as? Double, 1_234.5)
+        XCTAssertEqual(info["backupSnapshotInProgress"] as? Bool, false)
+    }
+
     func testResourcesListReturnsNoPreloadedResources() throws {
         let tempDB = brainBarTestTemporaryPath() + "brainbar-resources-\(UUID().uuidString).db"
         defer { removeBrainBarTestDatabase(tempDB) }

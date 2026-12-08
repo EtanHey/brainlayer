@@ -185,6 +185,14 @@ def _root_callback(
     """Configure global BrainLayer CLI options."""
 
 
+@app.command("mcp-stdio-bridge")
+def mcp_stdio_bridge_command() -> None:
+    """Forward MCP stdio to the running BrainBar Unix socket."""
+    from ..mcp_stdio_bridge import main
+
+    main()
+
+
 def _index_max_runtime_s() -> float:
     try:
         value = float(os.environ.get("BRAINLAYER_INDEX_MAX_RUNTIME_S", _DEFAULT_INDEX_MAX_RUNTIME_S))

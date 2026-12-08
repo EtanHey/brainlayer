@@ -1,5 +1,7 @@
 # BrainLayer
 
+<!-- mcp-name: io.github.etanhey/brainlayer -->
+
 > Your AI has amnesia. BrainLayer fixes that.
 
 [![PyPI](https://img.shields.io/pypi/v/brainlayer.svg)](https://pypi.org/project/brainlayer/)
@@ -27,7 +29,19 @@ BrainLayer gives any MCP-compatible AI agent persistent memory across conversati
 pip install brainlayer
 ```
 
-MCP examples require the Homebrew BrainLayer bridge. On Intel, replace
+The PyPI package includes `brainlayer-mcp-stdio-bridge`. With BrainBar installed
+and running on macOS (owning `/tmp/brainbar.sock`), run it from your Python environment:
+
+```bash
+brainlayer-mcp-stdio-bridge
+```
+
+The bridge forwards MCP stdio to BrainBar; `pip install` does not install or start
+BrainBar. Registry clients launch the package's `brainlayer` console script with
+the fixed `mcp-stdio-bridge` subcommand: `uvx brainlayer==<version> mcp-stdio-bridge`.
+Set `BRAINLAYER_MCP_SOCKET` only when BrainBar uses a different socket.
+
+The configs below use the stable Homebrew bridge path. On Intel, replace
 `/opt/homebrew/opt/brainlayer` with `/usr/local/opt/brainlayer`.
 
 Add to your MCP config (`~/.claude.json` for Claude Code):

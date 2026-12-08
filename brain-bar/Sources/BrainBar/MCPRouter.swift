@@ -276,6 +276,8 @@ final class MCPRouter: @unchecked Sendable {
         "tags": (maxItems: 100, itemMaxLength: 128)
     ]
 
+    private let serverVersion: String
+
     init(
         profile: String? = nil,
         hybridSearchClient: HybridSearchClientProtocol? = nil,
@@ -285,8 +287,10 @@ final class MCPRouter: @unchecked Sendable {
         pendingStoreDrainQueue: DispatchQueue? = nil,
         onPendingStoresFlushed: (@Sendable ([BrainDatabase.FlushedPendingStore]) -> Void)? = nil,
         backupWriterStartedAtUnix: TimeInterval = Date().timeIntervalSince1970,
-        receiptStore: BrainBarOperationReceipts = BrainBarOperationReceipts()
+        receiptStore: BrainBarOperationReceipts = BrainBarOperationReceipts(),
+        serverVersion: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
     ) {
+        self.serverVersion = serverVersion
         self.toolProfile = Self.resolveToolProfile(profile)
         self.hybridSearchExecutor = hybridSearchExecutor
         self.hybridSearchClient = hybridSearchClient
@@ -673,7 +677,15 @@ final class MCPRouter: @unchecked Sendable {
                 ],
                 "serverInfo": [
                     "name": "brainbar",
-                    "version": "1.0.0",
+                    "version": serverVersion,
+                    "title": "BrainLayer",
+                    "description": "Persistent local memory: semantic search, knowledge graph, SQLite, and 16 BrainBar MCP tools.",
+                    "websiteUrl": "https://brainlayer.etanheyman.com",
+                    "icons": [[
+                        "src": "https://brainlayer.etanheyman.com/logos/brainlayer.svg",
+                        "mimeType": "image/svg+xml",
+                        "sizes": ["any"],
+                    ]],
                     "backupWriterStartedAtUnix": backupWriterStartedAtUnix,
                     "backupSnapshotInProgress": backupSnapshotInProgress,
                 ] as [String: Any]
