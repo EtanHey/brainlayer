@@ -44,7 +44,7 @@
 
 ### Keep failed schedule edits and identify BrainLayer to MCP clients
 
-- A failed BrainBar schedule Save keeps the user's edit and shows the error, including when saving an On/Off change (#1979).
+- A failed BrainBar schedule Save keeps the user's edit and shows the error, including when saving an On/Off change (#1979). If another client changed the schedule first, the Save reports the conflict and shows the newer schedule instead of the edit.
 - MCP `initialize` identifies BrainLayer with its title, description, website, purple SVG icon and release version, while preserving the `brainbar` server name and both backup status fields. The registry manifest carries valid package arguments and socket configuration; `brainlayer mcp-stdio-bridge` launches the existing bridge, and the README carries the PyPI ownership marker for a later MCP registry publication (#1981).
 
 ## [1.6.26] - 2026-12-07
