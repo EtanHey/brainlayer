@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import importlib
 import importlib.util
 import math
@@ -9,6 +10,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 from typing import NamedTuple
@@ -23,6 +25,86 @@ def _cli_stats_p95_budget_seconds() -> float:
     # Shared-runner failures reached 0.91 s; allow scheduling headroom in CI.
     # Keep the local performance guard strict and CI bounded (no auto-scaling).
     return 1.500 if os.environ.get("CI") else 0.200
+
+
+def _cli_stats_p95_seconds(invoke: Callable[[], None]) -> float:
+    durations: list[float] = []
+    was_enabled = gc.isenabled()
+    # Measure dispatch/rendering, not collection of the preceding suite's heap.
+    gc.collect()
+    gc.disable()
+    try:
+        for _ in range(10):
+            start = time.perf_counter()
+            invoke()
+            durations.append(time.perf_counter() - start)
+    finally:
+        if was_enabled:
+            gc.enable()
+    return sorted(durations)[math.ceil(len(durations) * 0.95) - 1]
+
+
+def test_cli_stats_p95_excludes_collections_with_large_gen2_heap() -> None:
+    was_enabled = gc.isenabled()
+    thresholds = gc.get_threshold()
+    heap = [[] for _ in range(1_000_000)]
+    gc.collect()
+    collections = {0: 0, 1: 0, 2: 0}
+    in_timed_call = False
+
+    def observe(phase: str, info: dict[str, int]) -> None:
+        if phase == "start" and in_timed_call:
+            collections[info["generation"]] += 1
+
+    def allocate() -> None:
+        nonlocal in_timed_call
+        in_timed_call = True
+        try:
+            heap.extend([] for _ in range(100_000))
+        finally:
+            in_timed_call = False
+
+    gc.callbacks.append(observe)
+    try:
+        gc.enable()
+        gc.set_threshold(50, 1, 1)
+        _cli_stats_p95_seconds(allocate)
+        assert collections == {0: 0, 1: 0, 2: 0}, f"GC collections inside timed calls: {collections}"
+    finally:
+        gc.callbacks.remove(observe)
+        gc.set_threshold(*thresholds)
+        if was_enabled:
+            gc.enable()
+        else:
+            gc.disable()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("fails", [True, False])
+def test_cli_stats_p95_restores_gc_state(enabled: bool, fails: bool) -> None:
+    was_enabled = gc.isenabled()
+    try:
+        if enabled:
+            gc.enable()
+        else:
+            gc.disable()
+
+        def invoke() -> None:
+            assert not gc.isenabled()
+            if fails:
+                raise RuntimeError("dispatch failed")
+
+        if fails:
+            with pytest.raises(RuntimeError, match="dispatch failed"):
+                _cli_stats_p95_seconds(invoke)
+        else:
+            _cli_stats_p95_seconds(invoke)
+        assert gc.isenabled() is enabled
+    finally:
+        if was_enabled:
+            gc.enable()
+        else:
+            gc.disable()
 
 
 def test_cli_stats_p95_budget_is_strict_locally(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -468,14 +550,11 @@ def test_cli_stats_p95_under_200ms_with_direct_readonly_store(monkeypatch: pytes
     assert warmup.exit_code == 0, warmup.output
     calls.clear()
 
-    durations: list[float] = []
-    for _ in range(10):
-        start = time.perf_counter()
+    def invoke_stats() -> None:
         result = runner.invoke(app, ["stats"])
-        durations.append(time.perf_counter() - start)
         assert result.exit_code == 0, result.output
 
-    p95 = sorted(durations)[math.ceil(len(durations) * 0.95) - 1]
+    p95 = _cli_stats_p95_seconds(invoke_stats)
     budget = _cli_stats_p95_budget_seconds()
     assert p95 < budget, f"CLI stats p95 {p95:.3f}s exceeds {budget:.3f}s budget"
     assert calls == [db_path] * 10
