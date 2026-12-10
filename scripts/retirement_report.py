@@ -9,6 +9,9 @@ from pathlib import Path
 from scripts.retirement_source import EXTENSIONS, ROOTS
 
 SCOPE = "no cloud model call reachable anywhere"
+# httpx is a declared dev-extra dependency (pyproject.toml), so a dev install without it is broken
+# coverage, never a legitimate absence. Keep in sync with retirement_probe.REQUIRED_HTTPX_STATES.
+REQUIRED_HTTPX_STATES = {"default": {"blocked", "absent"}, "dev": {"blocked"}}
 
 
 def need(condition, reason):
@@ -113,14 +116,15 @@ def validate(report, expected_sha, now=None):
             "installed file checks incomplete",
         )
         # requests is a product dependency, so it is always installed and must be refused. httpx is
-        # not declared: a profile without it records "absent" (measured by a failed armed import),
-        # which removes exactly its two send-layer controls and nothing else.
+        # declared only by the dev extra: the dev profile must refuse it, and only the default
+        # profile may record it "absent" (measured by a failed armed import), which removes
+        # exactly its two send-layer controls and nothing else.
         transports = profile["transports"]
         need(
             isinstance(transports, dict)
             and set(transports) == {"requests", "httpx"}
             and transports["requests"] == "blocked"
-            and transports["httpx"] in {"blocked", "absent"},
+            and transports["httpx"] in REQUIRED_HTTPX_STATES[profile["profile"]],
             "transport control matrix invalid",
         )
         httpx_blocked = transports["httpx"] == "blocked"

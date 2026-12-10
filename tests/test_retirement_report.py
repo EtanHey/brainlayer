@@ -1,5 +1,6 @@
 """Stale, incomplete and tampered receipts must never give a green row."""
 
+import ast
 import hashlib
 import json
 import subprocess
@@ -223,3 +224,35 @@ def test_report_without_transport_matrix_fails():
     del report["profiles"][1]["transports"]
     with pytest.raises(KeyError):
         validate(report, SHA, NOW)
+
+
+@pytest.mark.parametrize("profiles", [(1,), (0, 1)], ids=["dev-absent", "both-absent"])
+def test_dev_profile_cannot_report_its_declared_httpx_absent(profiles):
+    # httpx is a dev-extra dependency, so a dev install without it dropped mandatory coverage.
+    report = valid()
+    for index in profiles:
+        httpx_absent(report["profiles"][index])
+    with pytest.raises(ValueError, match="transport control matrix invalid"):
+        validate(report, SHA, NOW)
+
+
+def test_httpx_requirement_tracks_the_dev_extra_and_the_probe():
+    import tomllib
+
+    from scripts import retirement_report
+
+    extras = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text())["project"]
+    declared = {
+        profile: any(spec.split(">")[0].split("=")[0].split("<")[0].strip() == "httpx" for spec in specs)
+        for profile, specs in (("default", extras["dependencies"]), ("dev", extras["optional-dependencies"]["dev"]))
+    }
+    assert declared == {"default": False, "dev": True}
+    for profile, is_declared in declared.items():
+        assert ("absent" in retirement_report.REQUIRED_HTTPX_STATES[profile]) is not is_declared
+    probe = ast.parse((Path(__file__).resolve().parents[1] / "scripts/retirement_probe.py").read_text())
+    (mirrored,) = [
+        ast.literal_eval(node.value)
+        for node in probe.body
+        if isinstance(node, ast.Assign) and [t.id for t in node.targets] == ["REQUIRED_HTTPX_STATES"]
+    ]
+    assert mirrored == retirement_report.REQUIRED_HTTPX_STATES

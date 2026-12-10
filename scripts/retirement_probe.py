@@ -17,6 +17,9 @@ from pathlib import Path
 
 import sitecustomize as guard
 
+# httpx is declared only by the dev extra; mirrors retirement_report.REQUIRED_HTTPX_STATES.
+REQUIRED_HTTPX_STATES = {"default": {"blocked", "absent"}, "dev": {"blocked"}}
+
 
 def require(condition, message):
     if not condition:
@@ -165,6 +168,10 @@ def run(config):
     require(verified > 0 and modules, "Empty installed package inventory")
     positive_count, transports = controls()
     require(transports["requests"] == "blocked", "requests is a product dependency and must be refused")
+    require(
+        transports["httpx"] in REQUIRED_HTTPX_STATES[config["profile"]],
+        "httpx is a declared dependency of this profile and must be refused, not absent",
+    )
     require(positive_count == expected_controls(transports), "Incomplete guard controls")
     for module in sorted(set(modules)):
         loaded = importlib.import_module(module)
