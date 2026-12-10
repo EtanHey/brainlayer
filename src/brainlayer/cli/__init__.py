@@ -214,6 +214,15 @@ def _calendar_index_budget_s(now: datetime | None = None) -> float:
     return min(budget, custody_budget)
 
 
+class _CheckpointIdentityChanged(Exception):
+    """The checkpoint parsed cleanly but belongs to a different database identity.
+
+    Not a ValueError on purpose: a mismatch is an expected replay (a replaced database, a
+    legacy sidecar after a reboot, a no-birth-time platform after a device change), never an
+    "unreadable" checkpoint. Real corruption keeps that warning.
+    """
+
+
 class _CalendarIndexCheckpoint:
     """Durable input offsets plus a separate, visible per-pass convergence record."""
 
@@ -225,8 +234,8 @@ class _CalendarIndexCheckpoint:
         identity = hashlib.sha256(f"{db.resolve()}\0{source.resolve()}\0{project}".encode()).hexdigest()[:16]
         self.path = db.parent / f"index-checkpoint-{identity}.json"
         self.backlog_path = db.parent / f"index-backlog-{identity}.json"
-        stat = db.stat()
-        self.database = [stat.st_dev, stat.st_ino]
+        self._db_stat = db.stat()
+        self.database = self.database_identity(self._db_stat)
         self.files, self.current, self.catalog, self.hashes = {}, {}, {}, {}
         self.previous, self.failures = {}, {}
         self.pass_consumed = self.pass_completed = 0
@@ -243,10 +252,11 @@ class _CalendarIndexCheckpoint:
                     or not isinstance(saved.get("files"), dict)
                 ):
                     raise ValueError("invalid checkpoint shape")
-                if saved.get("database") != self.database:
-                    raise ValueError("checkpoint database identity changed")
+                if not self.same_database(saved.get("database")):
+                    raise _CheckpointIdentityChanged()
                 if saved["version"] == 2:
                     for entry in saved["files"].values():
+                        self.drop_device(entry)
                         if (
                             not isinstance(entry, dict)
                             or type(entry.get("next_chunk")) is not int
@@ -258,6 +268,8 @@ class _CalendarIndexCheckpoint:
                     self.files = saved["files"]
             except FileNotFoundError:
                 pass
+            except _CheckpointIdentityChanged:
+                rprint("[yellow]Index checkpoint is for a different database identity; replay required[/]")
             except (OSError, ValueError, TypeError) as exc:
                 rprint(f"[yellow]Warning: unreadable index checkpoint; replay required ({type(exc).__name__})[/]")
             try:
@@ -269,6 +281,7 @@ class _CalendarIndexCheckpoint:
                 ):
                     raise ValueError("invalid backlog history")
                 for item in previous["catalog"].values():
+                    self.drop_device(item)
                     if (
                         not isinstance(item, dict)
                         or (item.get("signature") is not None and not self.valid_signature(item["signature"]))
@@ -276,6 +289,7 @@ class _CalendarIndexCheckpoint:
                     ):
                         raise ValueError("invalid inventory entry")
                 for failure in previous["failures"].values():
+                    self.drop_device(failure)
                     if (
                         not isinstance(failure, dict)
                         or type(failure.get("count")) is not int
@@ -294,7 +308,7 @@ class _CalendarIndexCheckpoint:
                 ):
                     raise ValueError("invalid best backlog")
                 if (
-                    previous.get("database") == self.database
+                    self.same_database(previous.get("database"))
                     and previous.get("pipeline_version") == self.pipeline_version
                 ):
                     self.previous = previous
@@ -313,6 +327,49 @@ class _CalendarIndexCheckpoint:
         self.checkpoint_write_failed = False
 
     @staticmethod
+    def database_identity(stat) -> dict | list[int]:
+        """Identity that survives a reboot and still tells two database files apart.
+
+        ``st_dev`` is assigned when a volume mounts, so on macOS it changes on every reboot;
+        keying on it discarded all resume state and re-embedded the corpus after each one.
+        The inode plus the file's birth time is stable across reboots, and a different
+        database (a restored copy, another volume at the same path) differs in at least
+        one of them even when an inode number is reused. Without a usable (positive) birth
+        time, fall back to ``[st_dev, st_ino]``: not reboot-stable, but never wrong.
+        """
+        birth = getattr(stat, "st_birthtime", None)
+        if isinstance(birth, (int, float)) and math.isfinite(birth):
+            birth_us = round(birth * 1_000_000)
+            if birth_us > 0:
+                return dict(inode=stat.st_ino, birth_us=birth_us)
+        return [stat.st_dev, stat.st_ino]
+
+    def same_database(self, saved) -> bool:
+        """Exact identity match only; anything else replays.
+
+        A legacy ``[st_dev, st_ino]`` sidecar (pre-2026-12-10 releases) is trusted only on
+        the same device, exactly as those releases did. After a reboot it replays one last
+        time; there is no content-based migration (parked after #1989 review r2).
+        """
+        if isinstance(saved, dict):
+            return (
+                set(saved) == {"inode", "birth_us"}
+                and type(saved["birth_us"]) is int
+                and saved["birth_us"] > 0
+                and saved == self.database
+            )
+        legacy = [self._db_stat.st_dev, self._db_stat.st_ino]
+        return isinstance(saved, list) and all(type(part) is int for part in saved) and saved == legacy
+
+    @staticmethod
+    def drop_device(entry) -> None:
+        # Older sidecars carried st_dev as a 4th signature element. It is stripped only once
+        # the sidecar's DB identity has matched; a legacy identity matches only on the same
+        # device, so the stripped value equalled today's device anyway.
+        if isinstance(entry, dict) and isinstance(entry.get("signature"), list) and len(entry["signature"]) == 4:
+            entry["signature"] = entry["signature"][:3]
+
+    @staticmethod
     def valid_signature(value) -> bool:
         # Persisted state is untrusted: reject corrupt prefix lengths before reads
         # and scalar types before append comparisons, then recover by replaying.
@@ -327,8 +384,13 @@ class _CalendarIndexCheckpoint:
 
     @staticmethod
     def signature(path: Path) -> list[int]:
+        # No st_dev: it changes on every macOS reboot, and keeping it would make every file
+        # look new after one. What still guards file identity: a file is skipped as done only
+        # when its resolved path, inode, size and mtime_ns all match exactly; an appended
+        # file keeps its offset only with the same inode, a newline boundary and a matching
+        # sha256 of the previously indexed prefix (`entry`). Anything else replays the file.
         stat = path.stat()
-        return [stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_dev]
+        return [stat.st_ino, stat.st_size, stat.st_mtime_ns]
 
     def fingerprint(self, path: Path, size: int) -> str:
         key = (str(path), tuple(self.signature(path)), size)
@@ -352,12 +414,11 @@ class _CalendarIndexCheckpoint:
         if saved.get("signature") == signature:
             return saved
         old = saved.get("signature", [])
-        # Only a verified same-inode/device, newline-terminated prefix may retain offsets.
+        # Only a verified same-inode, newline-terminated prefix may retain offsets.
         if (
             saved.get("pipeline_version") == self.pipeline_version
-            and len(old) == 4
+            and len(old) == 3
             and old[0] == signature[0]
-            and old[3] == signature[3]
             and signature[1] >= old[1]
             and saved.get("prefix_sha256")
             and saved.get("line_boundary")
@@ -430,9 +491,8 @@ class _CalendarIndexCheckpoint:
         if prior == signature:
             return True
         return (
-            len(prior) == 4
+            len(prior) == 3
             and prior[0] == signature[0]
-            and prior[3] == signature[3]
             and signature[1] >= prior[1]
             and bool(old.get("prefix_sha256"))
             and old["prefix_sha256"] == self.fingerprint(path, prior[1])
