@@ -855,19 +855,27 @@ pointing at its socket, and removes it on exit if it still points there. `brainl
 drain and the hotlane encode through it (`embed_passages` / `embed_query` requests, float32
 little-endian base64 vectors), so they hold no model of their own. The vectors are
 byte-identical to an in-process encode on the same device. `BRAINLAYER_EMBED_SERVICE=0`
-turns routing off for a process.
+turns routing off for a process. The client only talks to a socket (and pointer) owned by the
+current user and not writable by group or others, and it rejects any response whose vectors are
+not the model's dimension, contain a non-finite value or are all zero; a rejected response takes
+the fallback below and is never stored.
 
 When the service cannot be reached, the client encodes in-process behind a cross-process
 advisory lock (`$XDG_CACHE_HOME/brainlayer/embed-fallback.lock`), so at most one fallback copy
 exists per Mac. It logs `embed service unavailable (...)` at WARNING (rate-limited to one line
 a minute with a suppressed count), retries the service every 5 seconds, and releases the
-weights `BRAINLAYER_EMBED_FALLBACK_LINGER_S` after its last batch (default 30 seconds).
+weights `BRAINLAYER_EMBED_FALLBACK_LINGER_S` after its last batch (default 30 seconds). The lock is
+held for the whole in-process encode. A passage fallback encodes on the device the service uses
+for passages (MPS when available), whatever device the caller asked for, so stored vectors do not
+depend on whether the helper was up.
 
 The helper keeps two tiers of the same fp32 bge-large weights. Idle, it holds a CPU copy whose
 safetensors pages are file-backed (~0.4 GB footprint). The first query after idle is answered
 on CPU (~110-170 ms), and the helper then loads the MPS copy between connections. The MPS copy
 serves queries and every passage batch until `BRAINLAYER_HYBRID_IDLE_UNLOAD_S` (default 300
-seconds) passes with no use, and then it is released. The health-check canary
+seconds) passes with no use, and then it is released. After a process's first load, every reload
+reads the local model cache only and never the network; if that fails, the helper keeps serving
+on the CPU tier, logs a warning and retries the promotion after 300 seconds. The health-check canary
 (`agentopology`, one result, no filters) always runs a real encode on whichever tier is resident,
 and it never promotes or resets the idle clock. A canary that falls back to FTS because the
 embed failed is reported as `brain_search_canary_embed_failed`. Tier changes are logged to the

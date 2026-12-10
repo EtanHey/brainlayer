@@ -676,16 +676,6 @@
         "target": "subprocess.TimeoutExpired"
       }
     },
-    "1c1f4a22eff10fa4758b66a5e4e579284d57a06d4050db766cb13ef6e974d67d": {
-      "non_cloud_purpose": "Local measurement script: runs the macOS footprint tool (-p, its own pid) to read memory; no network, no model endpoint. Site: scripts/embed_unload_latency.py <module>.footprint_mb subprocess.run.",
-      "site": {
-        "call_sha256": "ce213dc38b4e040ebde06949c3e2ad2a8d183dceb80c9900d306910d0a7c89c2",
-        "kind": "child_process",
-        "owner": "<module>.footprint_mb",
-        "path": "scripts/embed_unload_latency.py",
-        "target": "subprocess.run"
-      }
-    },
     "1c4c4f4694589f8c906d6620e3f3f917950dc2a348bebb8fad74e82b39e13c54": {
       "non_cloud_purpose": "Existing local command/type metadata: Git, process inspection, launchctl, backup supervision or installed helper; no cloud model subprocess. Site: scripts/cleanup_stale_mcp.py <module>.parent_has_active_session subprocess.SubprocessError.",
       "site": {
@@ -6888,6 +6878,16 @@
         "owner": "<module>.native_id",
         "path": "scripts/harness_probe_t3.py",
         "target": "sqlite3.connect"
+      }
+    },
+    "ea3cbe84ff24dcca1786ba995ba3edb62eb4002c5c159c1f489ea1f4e5c412a1": {
+      "non_cloud_purpose": "Local measurement script: runs macOS /usr/bin/footprint -p on its own pid to read memory; no network, no model endpoint. Site: scripts/embed_unload_latency.py <module>.footprint_mb subprocess.run.",
+      "site": {
+        "call_sha256": "6af5c9f2674246e8e05af08c9809ca6fc3a09d2b0e6f2ac2ba9343b868cffdd7",
+        "kind": "child_process",
+        "owner": "<module>.footprint_mb",
+        "path": "scripts/embed_unload_latency.py",
+        "target": "subprocess.run"
       }
     },
     "ea840c08afedc3200fe4da9589754b6775e48a559481aaf32932ce03737e36fb": {

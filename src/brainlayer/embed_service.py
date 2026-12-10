@@ -24,8 +24,10 @@ import base64
 import fcntl
 import json
 import logging
+import math
 import os
 import socket
+import stat
 import sys
 import threading
 import time
@@ -109,20 +111,60 @@ def encode_vectors(vectors: List[List[float]]) -> dict:
     }
 
 
-def decode_vectors(response: dict, expected: int) -> List[List[float]]:
+def _expected_dim() -> int:
+    from .embeddings import EMBEDDING_DIM
+
+    return EMBEDDING_DIM
+
+
+def decode_vectors(response: dict, expected: int, dim: int | None = None) -> List[List[float]]:
+    """Decode and validate a service response; anything off raises EmbedServiceUnavailable.
+
+    A rejected response takes the caller's fallback path, so a wrong or foreign endpoint can never
+    have its vectors stored: the dimension must be the model's, and every value finite with a
+    nonzero norm.
+    """
+    want_dim = _expected_dim() if dim is None else dim
     if response.get("encoding") != VECTOR_ENCODING:
         raise EmbedServiceUnavailable(f"unexpected vector encoding {response.get('encoding')!r}")
-    dim, count = response.get("dim"), response.get("count")
-    if count != expected or not isinstance(dim, int) or dim <= 0:
-        raise EmbedServiceUnavailable(f"service returned {count} vectors (dim {dim}) for {expected} inputs")
+    got_dim, count = response.get("dim"), response.get("count")
+    if count != expected or got_dim != want_dim:
+        raise EmbedServiceUnavailable(
+            f"service returned {count} vectors (dim {got_dim}) for {expected} inputs (want dim {want_dim})"
+        )
     flat = array("f")
-    flat.frombytes(base64.b64decode(response.get("vectors") or ""))
+    try:
+        flat.frombytes(base64.b64decode(response.get("vectors") or "", validate=True))
+    except (ValueError, TypeError):
+        raise EmbedServiceUnavailable("vector payload is not valid base64 float32") from None
     if sys.byteorder != "little":
         flat.byteswap()
-    if len(flat) != dim * count:
+    if len(flat) != want_dim * count:
         raise EmbedServiceUnavailable("vector payload length mismatch")
     values = flat.tolist()
-    return [values[i * dim : (i + 1) * dim] for i in range(count)]
+    vectors = [values[i * want_dim : (i + 1) * want_dim] for i in range(count)]
+    for vector in vectors:
+        if not all(math.isfinite(value) for value in vector):
+            raise EmbedServiceUnavailable("service returned a non-finite vector")
+        if not any(vector):
+            raise EmbedServiceUnavailable("service returned a zero vector")
+    return vectors
+
+
+def _check_owned_socket(path: str) -> None:
+    """Refuse an endpoint this user does not own, that others can write, or that is not a socket."""
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        raise EmbedServiceUnavailable("embed service socket is missing") from None
+    except OSError as exc:
+        raise EmbedServiceUnavailable(f"stat {type(exc).__name__}") from None
+    if not stat.S_ISSOCK(info.st_mode):
+        raise EmbedServiceUnavailable("embed service endpoint is not a socket")
+    if info.st_uid != os.getuid():
+        raise EmbedServiceUnavailable(f"embed service socket is owned by uid {info.st_uid}, not {os.getuid()}")
+    if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise EmbedServiceUnavailable("embed service socket is group- or other-writable")
 
 
 class EmbedServiceClient:
@@ -146,13 +188,20 @@ class EmbedServiceClient:
     def _target(self) -> str:
         pointer = self.pointer
         try:
-            target = os.readlink(pointer)
+            link = os.lstat(pointer)
         except FileNotFoundError:
             raise EmbedServiceUnavailable(f"no embed service pointer at {pointer}") from None
-        except OSError:
+        except OSError as exc:
+            raise EmbedServiceUnavailable(f"pointer {type(exc).__name__}") from None
+        if link.st_uid != os.getuid():
+            raise EmbedServiceUnavailable(f"embed service pointer is owned by uid {link.st_uid}, not {os.getuid()}")
+        if stat.S_ISLNK(link.st_mode):
+            target = os.readlink(pointer)
+            if not os.path.isabs(target):
+                target = os.path.join(os.path.dirname(os.fspath(pointer)), target)
+        else:
             target = os.fspath(pointer)  # not a symlink: the socket itself
-        if not os.path.isabs(target):
-            target = os.path.join(os.path.dirname(os.fspath(pointer)), target)
+        _check_owned_socket(target)
         return target
 
     def request(self, payload: dict) -> dict:
@@ -305,9 +354,12 @@ class _FallbackGuard:
         waited_logged = False
         next_retry = time.monotonic() + 5.0
         while True:
+            # Taking (or finding) the flock and encoding are ONE critical section: releasing the
+            # mutex in between let a linger expiry or a service-back release() drop the flock
+            # while this thread went on to encode, so a second process could load a second copy.
             with self._mutex:
                 if self._fd is not None or self._try_flock():
-                    break
+                    return self._encode_locked(model, local_fn, reason, what)
             if not waited_logged:
                 LOGGER.warning(
                     "embed service unavailable (%s); waiting for the per-Mac fallback lock %s held by pid %s",
@@ -323,21 +375,23 @@ class _FallbackGuard:
                 except EmbedServiceUnavailable:
                     pass
             time.sleep(0.5)
-        with self._mutex:
-            if self._timer is not None:
-                self._timer.cancel()
-                self._timer = None
-            if self._model is not None and self._model is not model:
-                self._release_model_locked()
-            if self._model is None:
-                self._model = model
-                self._loaded_by_guard = not model.loaded
-            self._log(reason, what)
-            try:
-                return local_fn()
-            finally:
-                self._last_use = time.monotonic()
-                self._arm_timer_locked()
+
+    def _encode_locked(self, model: "EmbeddingModel", local_fn: Callable[[], T], reason: str, what: str) -> T:
+        """Encode in-process. Caller holds the mutex AND the flock for the whole call."""
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        if self._model is not None and self._model is not model:
+            self._release_model_locked()
+        if self._model is None:
+            self._model = model
+            self._loaded_by_guard = not model.loaded
+        self._log(reason, what)
+        try:
+            return local_fn()
+        finally:
+            self._last_use = time.monotonic()
+            self._arm_timer_locked()
 
     def _arm_timer_locked(self) -> None:
         timer = threading.Timer(self.linger_s, self._linger_expired)
@@ -393,6 +447,8 @@ class RoutedEmbeddingModel:
         self.guard = guard or _GUARD
         self.model_name = local.model_name
         self.device = local.device
+        self._passage_model: Optional["EmbeddingModel"] = None
+        self._passage_lock = threading.Lock()
 
     def __getattr__(self, name: str):
         # Only reached for attributes not set in __init__ (_load_model, loaded, unload, ...), so
@@ -401,11 +457,37 @@ class RoutedEmbeddingModel:
             raise AttributeError(name)
         return getattr(self.local, name)
 
-    def _call(self, service_fn: Callable[[], T], local_fn: Callable[[], T], what: str) -> T:
+    def passage_model(self) -> "EmbeddingModel":
+        """The in-process model for a passage fallback, on the device the service encodes passages on.
+
+        Stored vectors must not depend on whether the helper was up: the helper encodes every
+        passage batch on its active tier (``default_device()``: MPS when available), so a fallback
+        does too, even for a caller that asked for CPU queries (the hotlane's ``device="cpu"``).
+        The device is resolved only on a fallback, because ``default_device()`` imports torch.
+        """
+        from . import embeddings
+
+        with self._passage_lock:
+            if self._passage_model is None:
+                device = embeddings.default_device()
+                if self.local.device in (None, device):
+                    self._passage_model = self.local
+                else:
+                    self._passage_model = embeddings.EmbeddingModel(self.local.model_name, device=device)
+            return self._passage_model
+
+    def _call(
+        self,
+        service_fn: Callable[[], T],
+        local_fn: Callable[["EmbeddingModel"], T],
+        what: str,
+        model_fn: Callable[[], "EmbeddingModel"] | None = None,
+    ) -> T:
         try:
             result = service_fn()
         except EmbedServiceUnavailable as exc:
-            return self.guard.run(self.local, local_fn, service_fn, str(exc), what)
+            model = (model_fn or (lambda: self.local))()
+            return self.guard.run(model, lambda: local_fn(model), service_fn, str(exc), what)
         if self.guard.held:
             self.guard.release()  # the service is back: drop the fallback copy now
         return result
@@ -419,7 +501,7 @@ class RoutedEmbeddingModel:
     def embed_query(self, query: str) -> List[float]:
         return self._call(
             lambda: self.client.embed_query(query),
-            lambda: self.local.embed_query(query),
+            lambda model: model.embed_query(query),
             "embedding a query",
         )
 
@@ -431,8 +513,9 @@ class RoutedEmbeddingModel:
         inputs = [embedding_input(text) for text in texts]
         return self._call(
             lambda: self._service_passages(inputs),
-            lambda: self.local.embed_texts(texts, batch_size),
+            lambda model: model.embed_texts(texts, batch_size),
             f"embedding {len(texts)} passages",
+            self.passage_model,
         )
 
     def embed_chunks(
@@ -482,9 +565,10 @@ class RoutedEmbeddingModel:
         remaining = chunks[start:]
         total = len(chunks)
         progress = (lambda done, _total: on_progress(start + done, total)) if on_progress else None
+        model = self.passage_model()
 
         def local_fn():
-            return self.local.embed_chunks(remaining, batch_size, progress, on_timing=on_timing, on_phase=on_phase)
+            return model.embed_chunks(remaining, batch_size, progress, on_timing=on_timing, on_phase=on_phase)
 
         def retry_service():
             from .embeddings import EmbeddedChunk, embedding_input
@@ -493,7 +577,7 @@ class RoutedEmbeddingModel:
             vectors = self._service_passages(inputs)
             return [EmbeddedChunk(chunk=c, embedding=v) for c, v in zip(remaining, vectors)]
 
-        return self.guard.run(self.local, local_fn, retry_service, str(exc), f"embedding {len(remaining)} chunks")
+        return self.guard.run(model, local_fn, retry_service, str(exc), f"embedding {len(remaining)} chunks")
 
 
 _ROUTERS: dict[int, RoutedEmbeddingModel] = {}

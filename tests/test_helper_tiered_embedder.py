@@ -268,7 +268,7 @@ def test_reloads_read_the_local_cache_only(monkeypatch):
     assert calls == [("cpu", False), ("mps", True), ("mps", True)]
 
 
-def test_local_only_reload_falls_back_when_the_cache_is_gone(monkeypatch):
+def test_local_only_reload_fails_fast_when_the_cache_is_gone(monkeypatch):
     import sentence_transformers
 
     calls = []
@@ -283,5 +283,6 @@ def test_local_only_reload_falls_back_when_the_cache_is_gone(monkeypatch):
     monkeypatch.setattr(sentence_transformers, "SentenceTransformer", FakeST)
     monkeypatch.setattr(embeddings, "_loaded_model_names", {embeddings.DEFAULT_MODEL})
     model = embeddings.EmbeddingModel(device="cpu")
-    model._load_model()
-    assert calls == [True, False] and model.loaded
+    with pytest.raises(embeddings.LocalReloadUnavailable):
+        model._load_model()
+    assert calls == [True] and not model.loaded  # no second, network-reaching attempt

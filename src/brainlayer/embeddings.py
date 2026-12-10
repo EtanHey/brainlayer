@@ -50,8 +50,9 @@ DEFAULT_MPS_MEMORY_CAP_GB = 4.0
 _mps_cap_lock = threading.Lock()
 _mps_cap_applied = False
 # Model names this process has loaded once. A reload (idle tiers release and reload weights
-# every few minutes) reads the local cache only: a Hub metadata round-trip on each reload
-# measured 1.6 s instead of ~0.4 s and would block the helper's serial accept loop.
+# every few minutes) reads the local cache only and never retries over the network: a Hub
+# metadata round-trip on each reload measured 1.6 s instead of ~0.4 s on the helper's serial
+# accept loop, and a stalled one would hold every request past its deadline.
 _loaded_model_names: set[str] = set()
 
 
@@ -153,20 +154,31 @@ class EmbeddedChunk:
     embedding: List[float]
 
 
+class LocalReloadUnavailable(RuntimeError):
+    """A reload could not be served from the local cache; no network attempt was made."""
+
+
 def _construct_sentence_transformer(factory, model_name: str, device: str):
-    """Build the model; after this process's first load of ``model_name``, from the local cache."""
-    if model_name in _loaded_model_names:
-        try:
-            model = factory(model_name, device=device, local_files_only=True)
-        except (TypeError, OSError, ValueError) as exc:
-            # TypeError: a sentence-transformers without local_files_only; OSError/ValueError:
-            # the cache entry went missing. Either way the normal load still works.
-            logger.info("Local-only reload of %s unavailable (%s); loading normally", model_name, type(exc).__name__)
-            model = factory(model_name, device=device)
-    else:
+    """Build the model; after this process's first load of ``model_name``, from the local cache ONLY.
+
+    A reload never falls back to the network. The helper reloads on its serial accept loop
+    (promotion), where a cache miss plus a stalled Hub request would hold every search past its
+    deadline; failing fast lets the caller stay on the tier it has and say so.
+    """
+    if model_name not in _loaded_model_names:
         model = factory(model_name, device=device)
-    _loaded_model_names.add(model_name)
-    return model
+        _loaded_model_names.add(model_name)
+        return model
+    try:
+        return factory(model_name, device=device, local_files_only=True)
+    except TypeError as exc:
+        raise LocalReloadUnavailable(
+            f"sentence-transformers cannot reload {model_name} local-only (no local_files_only): {exc}"
+        ) from None
+    except (OSError, ValueError) as exc:
+        raise LocalReloadUnavailable(
+            f"local cache cannot serve a reload of {model_name}: {type(exc).__name__}"
+        ) from None
 
 
 class EmbeddingModel:

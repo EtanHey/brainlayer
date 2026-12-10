@@ -28,7 +28,9 @@ import time
 
 def footprint_mb() -> float | None:
     try:
-        out = subprocess.run(["footprint", "-p", str(os.getpid())], capture_output=True, text=True, timeout=30).stdout
+        out = subprocess.run(
+            ["/usr/bin/footprint", "-p", str(os.getpid())], capture_output=True, text=True, timeout=30, check=False
+        ).stdout
     except (OSError, subprocess.TimeoutExpired):
         return None
     match = re.search(r"Footprint:\s*([0-9.]+)\s*(KB|MB|GB)", out)

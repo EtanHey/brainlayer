@@ -114,6 +114,7 @@ def _recycle_on_wedge(info: dict[str, Any]) -> None:
 
 
 _DEFAULT_IDLE_UNLOAD_SECONDS = 300.0
+_PROMOTE_RETRY_BACKOFF_S = 300.0
 
 
 class TieredEmbedder:
@@ -154,6 +155,7 @@ class TieredEmbedder:
         self._clock = clock
         self._lock = threading.RLock()
         self._promote_pending = False
+        self._promote_retry_at = 0.0
         self._last_active_use = clock()
         self.serving_canary = False
 
@@ -192,14 +194,32 @@ class TieredEmbedder:
             return embedded
 
     def promote_if_pending(self) -> bool:
+        """Load the active tier between connections; on failure stay on the idle tier, loudly.
+
+        This runs on the serial accept loop, outside any request deadline, so it must be bounded:
+        a reload is local-cache-only (``embeddings._construct_sentence_transformer``) and never
+        touches the network, and a failed promotion is retried only after a back-off, not on the
+        next query.
+        """
         with self._lock:
             if not self._promote_pending:
                 return False
             self._promote_pending = False
-            if self.active.loaded:
+            if self.active.loaded or self._clock() < self._promote_retry_at:
                 return False
             started = time.monotonic()
-            self.active._load_model()
+            try:
+                self.active._load_model()
+            except Exception as exc:
+                self._promote_retry_at = self._clock() + _PROMOTE_RETRY_BACKOFF_S
+                LOGGER.warning(
+                    "hybrid helper could not promote its embedder (%s: %s); serving on the idle tier, "
+                    "next attempt in %.0f s",
+                    type(exc).__name__,
+                    exc,
+                    _PROMOTE_RETRY_BACKOFF_S,
+                )
+                return False
             self._last_active_use = self._clock()
             LOGGER.info(
                 "hybrid helper promoted embedder to its active tier in %.0f ms", (time.monotonic() - started) * 1000

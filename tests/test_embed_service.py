@@ -33,7 +33,7 @@ from brainlayer.embed_service import (
 )
 
 
-def _vector(text: str, dim: int = 8) -> list[float]:
+def _vector(text: str, dim: int = embeddings.EMBEDDING_DIM) -> list[float]:
     # Deterministic float32-representable values derived from the text.
     seed = sum(text.encode()) % 997
     return [float(((seed + i * 37) % 1000) - 500) / 1024.0 for i in range(dim)]
