@@ -80,7 +80,7 @@ def _number(value: object) -> float | None:
 def _entry_for(state: dict, job_key: str, occurrence: str, now: float) -> tuple[dict | None, dict]:
     """(previous row, row to count into). A corrupt row for this occurrence is repaired, never fatal."""
     entry = state.get(job_key)
-    if not isinstance(entry, dict) or entry.get("occurrence") != occurrence:
+    if not isinstance(entry, dict) or entry.get("occurrence") != occurrence or _wait_idle(entry, now):
         fresh = {"occurrence": occurrence, "first_deferred_at": now, "count": 0, "escalated_at": None}
         return (entry if isinstance(entry, dict) else None), fresh
     first, escalated, count = (
@@ -117,9 +117,26 @@ def thresholds() -> tuple[int, float]:
     return count, hours
 
 
-def occurrence_id(job_key: str, phase: str, due: str | None, started: datetime) -> str:
-    """The calendar's dated occurrence when it names one, else this local day."""
-    return f"{job_key}:{phase}:{due or started.date().isoformat()}"
+UNDATED = "wait"
+
+
+def occurrence_id(job_key: str, phase: str, due: str | None) -> str:
+    """The calendar's dated occurrence when it names one, else the job's one undated deferral wait.
+
+    An undated wait carries no day: local midnight is not the wait ending. It ends on admission,
+    or once nothing has deferred for the alarm's own hours window (`_wait_idle`).
+    """
+    return f"{job_key}:{phase}:{due or UNDATED}"
+
+
+def _wait_idle(entry: dict, now: float) -> bool:
+    """An undated wait nobody has deferred for as long as the hours threshold is over."""
+    if not str(entry.get("occurrence", "")).endswith(f":{UNDATED}"):
+        return False
+    last = _number(entry.get("last_deferred_at"))
+    if last is None:
+        last = _number(entry.get("first_deferred_at"))
+    return last is not None and now - last >= thresholds()[1] * 3600
 
 
 def _wall() -> float:
@@ -232,17 +249,21 @@ def clear(job_key: str) -> bool:
         return job_alerts.report(alert_key(job_key), None)
 
 
-def _occurrence_ended(occurrence: object, now: datetime) -> bool:
+def _occurrence_ended(entry: dict, now: datetime) -> bool:
     """True once nothing is left to wait for: the dated occurrence is past, moved or disabled.
 
     An occurrence the calendar dated is revalidated against the live schedule; one that cannot be
-    revalidated (an unreadable schedule) is kept, never guessed away. A day-keyed one ends with
-    its day. An unparseable key cannot describe a current wait.
+    revalidated (an unreadable schedule) is kept, never guessed away. An undated wait ends when it
+    goes idle; a day-keyed row written before undated waits existed ends with its day. An
+    unparseable key cannot describe a current wait.
     """
+    occurrence = entry.get("occurrence")
     parts = occurrence.split(":", 2) if isinstance(occurrence, str) else []
     if len(parts) != 3:
         return True
     token = parts[2]
+    if token == UNDATED:
+        return _wait_idle(entry, now.timestamp())
     if "T" not in token:
         try:
             return datetime.fromisoformat(token).date() < now.date()
@@ -280,7 +301,7 @@ def sweep(*, alert_file: Path | None = None, now: datetime | None = None) -> lis
             raise RuntimeError(message)  # The health check reports it as a warning issue.
         live = set()
         for job_key, entry in list(state.items()):
-            if isinstance(entry, dict) and not _occurrence_ended(entry.get("occurrence"), now):
+            if isinstance(entry, dict) and not _occurrence_ended(entry, now):
                 live.add(job_key)
                 continue
             state.pop(job_key)

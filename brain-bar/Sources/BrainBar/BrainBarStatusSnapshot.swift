@@ -32,6 +32,7 @@ struct BrainBarStatusIssue: Equatable, Sendable, Identifiable {
     var isOld = false
     /// Every job alert folded into this issue by grouping, with the severity it had on its own.
     var groupedAlertSeverities: [String: Severity] = [:]
+    var isBackupDeferralAlarm: Bool { alertKey.map(BrainBarStatusSnapshot.isBackupDeferralAlarm(key:)) ?? false }
 }
 
 struct BrainBarStatusInputs: Sendable {
@@ -108,6 +109,9 @@ struct BrainBarStatusSnapshot: Equatable, Sendable {
     static func isBackupDeferralAlarm(key: String) -> Bool {
         key.hasPrefix("backup") && key.hasSuffix("-deferral-alarm")
     }
+    /// A live deferral alarm asks for action: where a producer verdict owns the dot (fresh or stale), the alarm
+    /// renders it red, since the verdict has no deferral check. Without a verdict, the attention row already does.
+    var liveBackupDeferralAlarm: Bool { attention.contains { $0.isBackupDeferralAlarm && !$0.isOld } }
     /// Known advisory health-check codes.
     static let neutralBadgeCodes: Set<String> = ["queue_backed_up", "missing_embeddings_scan_incomplete"]
     static let requiredCalendarJobs: [BrainLayerLaunchdJob] = [.index, .backupDaily, .jsonlBackup, .maintenanceNightly, .maintenanceWeekly]
@@ -115,7 +119,8 @@ struct BrainBarStatusSnapshot: Equatable, Sendable {
     var verdict: BrainBarStatusVerdict {
         .init(attention: attention.filter { !$0.isOld }.map(\.text),
               notices: notices.filter { !$0.isOld }.map(\.text), oldNotices: issues.filter(\.isOld).map(\.text), isChecking: isChecking,
-              dotOverride: healthVerdict?.renderedDot ?? staleHealthVerdict?.staleRenderedDot
+              dotOverride: healthVerdict.map { liveBackupDeferralAlarm ? .red : $0.renderedDot }
+                ?? staleHealthVerdict.map { liveBackupDeferralAlarm ? .red : $0.staleRenderedDot }
                 ?? (wakeStatusUnconfirmed ? (attention.contains { !$0.isOld } ? .red : .amber) : nil),
               healthVerdictIsStale: staleHealthVerdict != nil, wakeCatchUpPending: wakeCatchUpPending, backupRunFailures: issues.flatMap { issue in
                   issue.backupRunDetails.sorted { $0.key.rawValue < $1.key.rawValue }.map { .init(target: $0.key, text: $0.value) }
@@ -576,7 +581,12 @@ struct BrainBarStatusSnapshot: Equatable, Sendable {
         var issues = backupNotices + otherIssues
         if let verdict = inputs.badge?.healthVerdict {
             let fresh = verdict.isFresh(now: now, sleepHistory: inputs.sleepHistory)
-            issues = issues.map { issue in var detail = issue; detail.severity = .notice; return detail }
+            // The verdict has no deferral check, so a live deferral alarm keeps .attention through the downgrade.
+            issues = issues.map { issue in
+                var detail = issue
+                if !issue.isBackupDeferralAlarm { detail.severity = .notice }
+                return detail
+            }
             let checks = verdict.checks.filter { $0.state != .green && (fresh || verdict.dot == .red) }.map { check in
                 let component: BrainBarStatusIssue.Component = switch check.name {
                 case "backup_local", "backup_offsite", "disk": .backups

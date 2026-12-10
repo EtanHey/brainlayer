@@ -380,7 +380,7 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
 
     # Persisted across processes: each calendar retry of one occurrence adds to the same count.
     occurrence = occurrence_id(
-        job_key, os.environ.get("BRAINLAYER_BACKUP_PHASE", "all"), os.environ.get(priority.OCCURRENCE_ENV), wall_started
+        job_key, os.environ.get("BRAINLAYER_BACKUP_PHASE", "all"), os.environ.get(priority.OCCURRENCE_ENV)
     )
     if due:
         retry = min(retry, 15)

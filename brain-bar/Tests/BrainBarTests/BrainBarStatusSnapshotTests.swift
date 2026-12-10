@@ -250,6 +250,36 @@ final class BrainBarStatusSnapshotTests: XCTestCase {
         XCTAssertFalse(BrainBarStatusSnapshot.isBackupDeferralAlarm(key: "backup-missed-day"))
     }
 
+    /// The installed case: a fresh producer verdict owns the dot and downgrades every legacy row, and
+    /// it has no deferral check. A live deferral alarm still asks for action through that override.
+    func testBackupDeferralAlarmOutranksAGreenHealthVerdict() {
+        var inputs = Self.healthy()
+        inputs.badge?.healthVerdict = .init(dot: .green, checks: BrainBarMenuPresenter.known.map {
+            .init(name: $0, state: .green, note: "Measured check", blind: false)
+        }, notes: [], evaluatedAt: inputs.now)
+        let waiting = "backup waiting behind the heavy-work gate since 2026-10-26T15:55:00+02:00: heavy lock held"
+        inputs.jobAlerts = BrainBarJobAlerts(active: ["backup-snapshot": waiting])
+        let quiet = BrainBarStatusSnapshot.derive(inputs)
+        XCTAssertNotNil(quiet.healthVerdict, "the verdict must be fresh for this case")
+        XCTAssertEqual(quiet.verdict.dot, .green, "a waiting line alone stays green under a green verdict")
+        XCTAssertFalse(quiet.needsAttention)
+
+        let alarm = "Backup alarm: the database snapshot has deferred 144 times over 12.0 h behind the heavy-work "
+            + "gate since 2026-10-26T03:55:00+02:00; last cause: heavy lock held"
+        inputs.jobAlerts = BrainBarJobAlerts(active: ["backup-snapshot": waiting, "backup-snapshot-deferral-alarm": alarm])
+        let snapshot = BrainBarStatusSnapshot.derive(inputs)
+        XCTAssertEqual(snapshot.attention.map(\.text), [alarm], "the alarm keeps .attention through the verdict downgrade")
+        XCTAssertEqual(snapshot.verdict.dot, .red, "a live deferral alarm lights the dot over a green verdict")
+        XCTAssertEqual(snapshot.dashboardStatus.tone, .amber)
+        XCTAssertEqual(snapshot.dashboardStatus.headline, "1 thing needs you")
+        XCTAssertEqual(BrainBarStatusPopoverController.statusLineTitle(for: snapshot.verdict), "1 thing needs you")
+
+        inputs.badge?.healthVerdict = .init(dot: .amber, checks: [], notes: [], evaluatedAt: inputs.now.addingTimeInterval(-7_200))
+        let stale = BrainBarStatusSnapshot.derive(inputs)
+        XCTAssertNotNil(stale.staleHealthVerdict, "a two-hour-old verdict is stale")
+        XCTAssertEqual(stale.verdict.dot, .red, "a stale amber verdict does not hide the alarm either")
+    }
+
     func testStaleTranscriptCopyWithFreshDatabaseIsADot() {
         var inputs = Self.healthy()
         inputs.backups = .measured(Self.backups(transcripts: Self.hoursAgo(37)))

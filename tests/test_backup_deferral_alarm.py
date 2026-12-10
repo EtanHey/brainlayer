@@ -215,11 +215,11 @@ def test_escalation_failure_never_blocks_admission(lane, monkeypatch, capsys):
 
 
 def test_occurrence_prefers_the_calendar_due_time():
-    started = datetime(2026, 12, 9, 23, 59)
-    assert escalation.occurrence_id(JOB, "snapshot", "2026-12-09T14:00:00+02:00", started) == (
+    assert escalation.occurrence_id(JOB, "snapshot", "2026-12-09T14:00:00+02:00") == (
         "backup-snapshot:snapshot:2026-12-09T14:00:00+02:00"
     )
-    assert escalation.occurrence_id("backup-daily", "upload", None, started) == "backup-daily:upload:2026-12-09"
+    # Undated: one wait per job and phase, never a local day (see the midnight tests below).
+    assert escalation.occurrence_id("backup-daily", "upload", None) == "backup-daily:upload:wait"
 
 
 # --- review round 1 (#1987) ------------------------------------------------------------------
@@ -280,7 +280,7 @@ def test_orphan_alarm_without_a_state_row_is_swept(lane):
 
 def test_corrupt_state_row_never_aborts_the_gate_and_keeps_a_readable_first_time(lane, caplog):
     """R1-3: a matching row missing first_deferred_at was a KeyError that escaped the gate."""
-    occurrence = escalation.occurrence_id(JOB, "all", None, datetime.now())
+    occurrence = escalation.occurrence_id(JOB, "all", None)
     state = lane.path / "escalation.json"
     state.write_text(json.dumps({JOB: {"occurrence": occurrence, "count": 2, "escalated_at": None}}))
     _hold_lock(lane)
@@ -288,9 +288,10 @@ def test_corrupt_state_row_never_aborts_the_gate_and_keeps_a_readable_first_time
     assert _state(lane)[JOB]["count"] == 5  # The readable count is kept; first_deferred_at restarts now.
     assert _state(lane)[JOB]["first_deferred_at"] == pytest.approx(lane.wall[0] - 25)
     assert "backup deferral state row for backup-snapshot is corrupt" in caplog.text
-    state.write_text(json.dumps({JOB: {"occurrence": occurrence, "first_deferred_at": 1234.5, "count": "x"}}))
+    first = lane.wall[0] - 3600  # Recent: an undated wait idle past the hours window starts afresh.
+    state.write_text(json.dumps({JOB: {"occurrence": occurrence, "first_deferred_at": first, "count": "x"}}))
     _run_gate_until_deadline(lane)
-    assert _state(lane)[JOB]["first_deferred_at"] == 1234.5  # Readable, so never dropped.
+    assert _state(lane)[JOB]["first_deferred_at"] == first  # Readable, so never dropped.
     assert _state(lane)[JOB]["count"] == 3
 
 
@@ -360,3 +361,55 @@ def test_inbox_block_is_bounded_in_utf8_bytes(lane):
     assert escalation.post_to_orc("m4", JOB, entry) is True
     added = lane.inbox.read_bytes().split(b"older line\n", 1)[1]
     assert len(added) <= escalation.BLOCK_LIMIT and added.strip(b"\n").count(b"\n") == 1
+
+
+def _local_wall(lane, monkeypatch, start: datetime):
+    """One injected clock for the gate's start time, the escalation clock and the sweep."""
+    lane.wall[0] = start.timestamp()
+
+    class Wall(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromtimestamp(lane.wall[0], tz)
+
+    monkeypatch.setattr(gate, "datetime", Wall)
+    return lambda: datetime.fromtimestamp(lane.wall[0])
+
+
+def test_an_undated_wait_keeps_one_clock_across_local_midnight(lane, monkeypatch):
+    """CodeRabbit r4878309276: deferrals from 23:00 to 05:00 are one wait and reach the 6 h alarm."""
+    now = _local_wall(lane, monkeypatch, datetime(2026, 12, 10, 23, 0))
+    _hold_lock(lane)
+    stop = datetime(2026, 12, 11, 5, 0, 30).timestamp()
+    while lane.wall[0] < stop:
+        _run_gate_until_deadline(lane)  # 3 deferrals in 25 s, then the next retry 10 min later.
+        escalation.sweep(now=now())  # The health tick runs between retries, across midnight too.
+        lane.wall[0] += 600 - 25
+    entry = _state(lane)[JOB]
+    assert entry["first_deferred_at"] == datetime(2026, 12, 10, 23, 0).timestamp()
+    assert entry["count"] == 3 * 37
+    reason = job_alerts.active_alerts()[KEY]
+    assert reason.startswith("Backup alarm: the database backup has deferred ")
+    assert " over 6.0 h " in reason
+    assert len(lane.alarms) == 1 and _orc_blocks(lane) == 1
+
+
+def test_an_alarm_raised_before_midnight_survives_the_sweep_after_it(lane, monkeypatch):
+    """CodeRabbit r4878309276: the local day changing is not the wait ending."""
+    monkeypatch.setenv(escalation.COUNT_ENV, "4")
+    now = _local_wall(lane, monkeypatch, datetime(2026, 12, 10, 23, 40))
+    _hold_lock(lane)
+    _run_gate_until_deadline(lane)
+    lane.wall[0] = datetime(2026, 12, 10, 23, 50).timestamp()
+    _run_gate_until_deadline(lane)
+    assert KEY in job_alerts.active_alerts()
+    lane.wall[0] = datetime(2026, 12, 11, 0, 10).timestamp()
+    assert escalation.sweep(now=now()) == []
+    assert KEY in job_alerts.active_alerts()
+    _run_gate_until_deadline(lane)  # The same wait after midnight: same clock, no second alarm.
+    assert _state(lane)[JOB]["first_deferred_at"] == datetime(2026, 12, 10, 23, 40).timestamp()
+    assert len(lane.alarms) == 1
+    # A wait nobody has deferred for as long as the alarm window is over: the sweep clears it.
+    lane.wall[0] = datetime(2026, 12, 11, 6, 11).timestamp()
+    assert escalation.sweep(now=now()) == [KEY]
+    assert KEY not in job_alerts.active_alerts()
