@@ -28,6 +28,7 @@ from .drain_liveness import (
     STALLED_CODE,
     check_drain_liveness,
 )
+from .embed_service import HEALTH_CANARY_QUERY
 from .job_lifecycle_health import _escalations as job_escalations
 from .job_lifecycle_health import installed_opt_path, scan_job_lifecycle
 from .launchd_primitive import (
@@ -51,7 +52,8 @@ from .watcher import default_watch_roots
 
 DEFAULT_SOCKET_PATH = Path("/tmp/brainbar.sock")
 DEFAULT_STATE_PATH = Path("~/.local/share/brainlayer/health-check-state.json").expanduser()
-DEFAULT_CANARY_QUERY = "agentopology"
+# One constant: the BrainBar helper recognises the canary by this query (embed_service).
+DEFAULT_CANARY_QUERY = HEALTH_CANARY_QUERY
 DEFAULT_HOTLANE_LABEL = "com.brainlayer.hotlane-brainbar"
 DEFAULT_BRAINBAR_DAEMON_LABEL = "com.brainlayer.brainbar-daemon"
 DEFAULT_WATCH_LABEL = "com.brainlayer.watch"
@@ -894,6 +896,24 @@ def _canary_text(response: Any) -> tuple[bool, str]:
     if result.get("isError"):
         return False, text or "BrainBar returned isError=true"
     return True, text
+
+
+_EMBED_FAILURE_NOTICE = re.compile(r"Search mode: FTS fallback \((embed_error:[A-Za-z0-9_.]+)\)")
+
+
+def _canary_embed_failure(text: str, result: Any = None) -> str | None:
+    """`embed_error:<Class>` when the hybrid path answered without a query vector, else None.
+
+    Timeouts and a busy embedder are not model failures and do not count. The helper reports the
+    reason in structuredContent; BrainBar also prints it as a notice in the text.
+    """
+    structured = result.get("structuredContent") if isinstance(result, dict) else None
+    if isinstance(structured, dict) and structured.get("search_mode") == "fts_fallback":
+        reason = structured.get("fallback_reason")
+        if isinstance(reason, str) and reason.startswith("embed_error"):
+            return reason
+    match = _EMBED_FAILURE_NOTICE.search(text or "")
+    return match.group(1) if match else None
 
 
 def _canary_count(text: str, result: Any = None) -> int | None:
@@ -1899,7 +1919,20 @@ def _run_health_check_locked(
     try:
         response = socket_request_fn(config.socket_path, config.canary_query, config.socket_timeout_seconds)
         canary_success, text = _canary_text(response)
-        if canary_success:
+        embed_failure = _canary_embed_failure(text, response.get("result")) if canary_success else None
+        if embed_failure:
+            # The helper answered, but only lexically: its embedding model could not encode.
+            # Loud (search check red) but not healed: restarting BrainBar cannot fix a model.
+            result.canary_latency_seconds = max(0.0, monotonic_fn() - canary_started)
+            result.canary_result_count = _canary_count(text, response.get("result"))
+            result.canary_ok = False
+            result.canary_status = "embed_failed"
+            add_issue(
+                "brain_search_canary_embed_failed",
+                "critical",
+                f"BrainBar brain_search canary ran without vectors: {embed_failure}",
+            )
+        elif canary_success:
             result.canary_latency_seconds = max(0.0, monotonic_fn() - canary_started)
             result.canary_result_count = _canary_count(text, response.get("result"))
             result.canary_ok = True

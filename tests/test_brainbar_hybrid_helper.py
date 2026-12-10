@@ -8,13 +8,15 @@ from pathlib import Path
 import pytest
 from mcp.types import CallToolResult, TextContent
 
-from brainlayer.brainbar_hybrid_helper import HybridSearchHelper
+from brainlayer.brainbar_hybrid_helper import HybridSearchHelper, TieredEmbedder
 
 
 def test_warm_preloads_embedding_without_running_hybrid_search(monkeypatch, tmp_path):
     calls = []
 
     class FakeModel:
+        loaded = False
+
         def embed_query(self, text):
             calls.append(("embed_query", text))
             return [0.1, 0.2, 0.3]
@@ -24,10 +26,13 @@ def test_warm_preloads_embedding_without_running_hybrid_search(monkeypatch, tmp_
             calls.append(("hybrid_search", kwargs))
             raise AssertionError("warmup must not run a full hybrid search")
 
-    monkeypatch.setattr("brainlayer.mcp._shared._get_embedding_model", lambda: FakeModel())
     monkeypatch.setattr("brainlayer.mcp._shared._get_search_vector_store", lambda: FakeStore())
 
-    helper = HybridSearchHelper(socket_path=tmp_path / "helper.sock", db_path=tmp_path / "test.db")
+    helper = HybridSearchHelper(
+        socket_path=tmp_path / "helper.sock",
+        db_path=tmp_path / "test.db",
+        embedder_factory=lambda idle_s: TieredEmbedder(idle_s, active=FakeModel(), idle=FakeModel()),
+    )
     helper.warm()
 
     assert calls == [("embed_query", "brainbar hybrid helper warmup")]
@@ -80,6 +85,8 @@ def test_warm_does_not_sleep_for_hybrid_search_retries(monkeypatch, tmp_path):
     calls = []
 
     class FakeModel:
+        loaded = False
+
         def embed_query(self, text):
             calls.append(("embed_query", text))
             return [0.1, 0.2, 0.3]
@@ -89,10 +96,13 @@ def test_warm_does_not_sleep_for_hybrid_search_retries(monkeypatch, tmp_path):
             calls.append(kwargs)
             raise AssertionError("warmup must not retry a full hybrid search")
 
-    monkeypatch.setattr("brainlayer.mcp._shared._get_embedding_model", lambda: FakeModel())
     monkeypatch.setattr("brainlayer.mcp._shared._get_search_vector_store", lambda: FakeStore())
 
-    helper = HybridSearchHelper(socket_path=tmp_path / "helper.sock", db_path=tmp_path / "test.db")
+    helper = HybridSearchHelper(
+        socket_path=tmp_path / "helper.sock",
+        db_path=tmp_path / "test.db",
+        embedder_factory=lambda idle_s: TieredEmbedder(idle_s, active=FakeModel(), idle=FakeModel()),
+    )
     helper.warm()
 
     assert calls == [("embed_query", "brainbar hybrid helper warmup")]
