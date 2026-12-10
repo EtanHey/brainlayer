@@ -60,7 +60,7 @@ def test_footprint_helper_on_mps():
     assert fp["footprint_lifetime_peak_mb"] == 3140.0
     assert fp["ioaccel_graphics_mb"] == 2057.0
     # The plain "IOAccelerator" row (64 KB) must not be read as the graphics row.
-    assert msb.embedder_signal(fp["ioaccel_graphics_mb"], []) == "mps"
+    assert msb.embedder_evidence(fp["ioaccel_graphics_mb"], []) == "metal=2057MB"
 
 
 def test_footprint_hotlane_on_cpu():
@@ -69,7 +69,7 @@ def test_footprint_hotlane_on_cpu():
     assert fp["ioaccel_graphics_mb"] < msb.MPS_EMBEDDER_MB
     # CPU weights live in clean file-backed pages, outside phys_footprint.
     assert fp["mapped_file_clean_mb"] == 1178.0
-    assert msb.embedder_signal(fp["ioaccel_graphics_mb"], []) is None
+    assert msb.embedder_evidence(fp["ioaccel_graphics_mb"], []) is None
 
 
 def test_footprint_empty_output_means_process_gone():
@@ -90,10 +90,10 @@ def test_lsof_hotlane():
     assert out["unix_sockets"] == []  # a connected client end has no path
     assert out["tcp_listen"] == ["127.0.0.1:52000"]  # the ESTABLISHED socket is not a listener
     assert len(out["model_maps"]) == 2
-    sizes = {p: (1_340_000_000 if p.endswith("ae7") else 700_000) for p in out["model_maps"]}
-    assert msb.embedder_signal(0.0, out["model_maps"], file_size=sizes.get) == "mmap"
-    small_only = [p for p in out["model_maps"] if p.endswith("tokenizer")]
-    assert msb.embedder_signal(0.0, small_only, file_size=sizes.get) is None
+    weights = {p: 1_340_000_000 for p in out["model_maps"] if p.endswith("ae7")}
+    assert msb.embedder_evidence(0.0, out["model_maps"], weights_size=weights.get) == "weights_mmap=1.2GB"
+    tokenizer_only = [p for p in out["model_maps"] if p.endswith("tokenizer")]
+    assert msb.embedder_evidence(0.0, tokenizer_only, weights_size=weights.get) is None
 
 
 def test_lsof_helper_socket():
@@ -103,10 +103,36 @@ def test_lsof_helper_socket():
     assert out["model_maps"] == []
 
 
-def test_vanished_weights_path_still_counts():
-    assert (
-        msb.embedder_signal(None, ["/gone/models--BAAI--bge-large-en-v1.5/blobs/x"], file_size=lambda p: None) == "mmap"
-    )
+def _hf_cache(tmp_path, weights_bytes=150 * 1024 * 1024):
+    """A real HF cache layout: snapshot links -> blobs; weights blob is a sparse file."""
+    root = tmp_path / "hub" / "models--BAAI--bge-large-en-v1.5"
+    (root / "blobs").mkdir(parents=True)
+    snap = root / "snapshots" / "rev1"
+    snap.mkdir(parents=True)
+    weights = root / "blobs" / "aaa"
+    with open(weights, "wb") as handle:
+        handle.truncate(weights_bytes)
+    tokenizer = root / "blobs" / "bbb"
+    with open(tokenizer, "wb") as handle:
+        handle.truncate(weights_bytes)  # big, but not weights
+    (snap / "model.safetensors").symlink_to("../../blobs/aaa")
+    (snap / "tokenizer.json").symlink_to("../../blobs/bbb")
+    return weights, tokenizer
+
+
+def test_weights_size_counts_only_the_weights_blob(tmp_path):
+    weights, tokenizer = _hf_cache(tmp_path)
+    assert msb._weights_size(str(weights)) == 150 * 1024 * 1024
+    assert msb._weights_size(str(tokenizer)) is None  # tokenizer blob, however large
+    assert msb.embedder_evidence(0.0, [str(tokenizer)]) is None
+    assert msb.embedder_evidence(0.0, [str(weights)]) == "weights_mmap=0.1GB"
+
+
+def test_vanished_weights_path_does_not_count(tmp_path):
+    weights, _tokenizer = _hf_cache(tmp_path)
+    weights.unlink()
+    assert msb._weights_size(str(weights)) is None
+    assert msb.embedder_evidence(None, [str(weights)]) is None
 
 
 def test_vm_stat_compressor_gb():
@@ -138,7 +164,7 @@ def test_classify_first_kind_and_executable_check():
     assert msb.classify({"hotlane": [94521]}, ps_rows) == {}
 
 
-def _proc(pid, kind, fp, cmprs, embedder=None, mapped=0.0):
+def _proc(pid, kind, fp, cmprs, evidence=None, mapped=0.0, errors=()):
     return {
         "pid": pid,
         "ppid": 1,
@@ -153,74 +179,217 @@ def _proc(pid, kind, fp, cmprs, embedder=None, mapped=0.0):
         "compressed_mb": cmprs,
         "ioaccel_graphics_mb": 0.0,
         "mapped_file_clean_mb": mapped,
-        "embedder": embedder,
+        "embedder_evidence": evidence,
+        "embedder_unknown": False,
+        "probe_errors": list(errors),
     }
 
 
 def test_totals_and_table():
     procs = [
-        _proc(1, "hybrid-helper", 2778.0, 555.0, "mps"),
-        _proc(2, "hotlane", 1077.0, 521.0, "mmap", 1188.0),
-        _proc(3, "other-brainlayer", 30.0, None),
+        _proc(1, "hybrid-helper", 2778.0, 555.0, "metal=2057MB"),
+        _proc(2, "hotlane", 1077.0, 521.0, "weights_mmap=1.2GB", 1188.0),
+        _proc(3, "other-brainlayer", 30.0, 2.0),
     ]
     totals = msb.totals(procs)
     assert totals["footprint_mb"] == 3885.0
-    assert totals["compressed_mb"] == 1076.0
+    assert totals["compressed_mb"] == 1078.0
     assert totals["mapped_file_clean_mb"] == 1188.0
     assert totals["other_brainlayer_mb"] == 30.0
-    assert totals["embedder_copies"] == 2
+    assert totals["embedder_copies_likely"] == 2
     assert totals["embedder_pids"] == [1, 2]
+    assert totals["partial"] is False and totals["unknown_rows"] == 0
     report = {
         "host": "mac",
         "timestamp": "t",
         "pressure_level": 1,
         "system_compressor_gb": 9.69,
         "processes": procs,
+        "exited_pids": [],
         "totals": totals,
     }
-    table = msb.render_table(report)
-    last = table.splitlines()[-1]
-    assert (
-        "embedder_copies=2" in last and "system_compressor_gb=9.69" in last and "brainlayer_footprint_mb=3885" in last
-    )
+    last = msb.render_table(report).splitlines()[-1]
+    assert "brainlayer_footprint_mb=3885 " in last
+    assert "embedder_copies_likely=2 " in last
+    assert "embedder_evidence=1:metal=2057MB,2:weights_mmap=1.2GB" in last
+    assert "system_compressor_gb=9.69" in last and "unknown_rows=0 exited=0" in last
 
 
-def test_watch_tracks_peaks_and_late_pids(monkeypatch):
-    snaps = iter(
+# ---- probe failures (review round 1, BLOCKING 2) ----------------------------
+
+HELPER_LSOF = "p93070\nfcwd\ntDIR\nn/\n"
+
+
+class FakeRunner:
+    """Answers probes from canned outputs; `fail` names probes that return nothing."""
+
+    def __init__(self, fail=(), top_pids=(93070, 35052)):
+        self.fail = set(fail)
+        self.top_pids = top_pids
+
+    def __call__(self, argv):
+        tool = argv[0]
+        if tool in self.fail or any((tool, arg) in self.fail for arg in argv):
+            return (1, "")
+        if tool == "pgrep":
+            return (0, {"brainbar_hybrid_helper": "93070\n", "hotlane_brainbar_daemon": "35052\n"}.get(argv[-1], ""))
+        if tool == "ps":
+            return (0, "93070 91045 01-04:49:58 Python\n35052 90503 10:34:36 Python\n")
+        if tool == "top":
+            rows = "".join("%d  100M 50M\n" % pid for pid in self.top_pids)
+            return (0, "Processes: 2 total\n\nPID    MEM   CMPRS\n" + rows)
+        if tool == "footprint":
+            name = "footprint_helper_mps.txt" if argv[-1] == "93070" else "footprint_hotlane_cpu.txt"
+            return (0, fixture(name))
+        if tool == "lsof":
+            return (0, HELPER_LSOF if argv[2] == "93070" else fixture("lsof_hotlane.txt"))
+        if tool == "vm_stat":
+            return (0, fixture("vm_stat.txt"))
+        if tool == "sysctl":
+            return (0, "1\n")
+        raise AssertionError(argv)
+
+
+def _sample(runner, alive=lambda pid: True):
+    return msb.sample(run=runner, pid_alive=alive, weights_size=lambda p: 1_340_000_000 if p.endswith("ae7") else None)
+
+
+def test_sample_all_probes_ok():
+    snap = _sample(FakeRunner())
+    assert [p["pid"] for p in snap["processes"]] == [35052, 93070]
+    assert snap["totals"]["partial"] is False
+    assert snap["totals"]["embedder_copies_likely"] == 2
+    assert snap["exited_pids"] == []
+
+
+def test_footprint_failure_on_live_pid_keeps_row_and_marks_partial():
+    snap = _sample(FakeRunner(fail={("footprint", "35052")}))
+    rows = {p["pid"]: p for p in snap["processes"]}
+    assert 35052 in rows, "a live pid whose probe failed must not vanish from the totals"
+    assert rows[35052]["footprint_mb"] is None
+    assert "footprint" in rows[35052]["probe_errors"]
+    t = snap["totals"]
+    assert t["footprint_partial"] is True and t["partial"] is True and t["unknown_rows"] == 1
+    assert t["footprint_mb"] == 2778.0  # only the known row
+    last = msb.render_table(snap).splitlines()[-1]
+    assert "brainlayer_footprint_mb=2778+ " in last and "unknown_rows=1" in last
+
+
+def test_footprint_failure_on_exited_pid_drops_it_and_says_so():
+    snap = _sample(FakeRunner(fail={("footprint", "35052")}), alive=lambda pid: pid != 35052)
+    assert [p["pid"] for p in snap["processes"]] == [93070]
+    assert snap["exited_pids"] == [35052]
+    assert snap["totals"]["partial"] is False
+    assert "exited=1" in msb.render_table(snap).splitlines()[-1]
+
+
+def test_missing_top_row_is_unknown_compressed_not_zero():
+    snap = _sample(FakeRunner(top_pids=(93070,)))
+    rows = {p["pid"]: p for p in snap["processes"]}
+    assert rows[35052]["compressed_mb"] is None and "top" in rows[35052]["probe_errors"]
+    assert snap["totals"]["compressed_partial"] is True
+    assert "compressed_mb=50+ " in msb.render_table(snap).splitlines()[-1]
+
+
+def test_lsof_failure_without_metal_makes_embedder_count_a_lower_bound():
+    snap = _sample(FakeRunner(fail={("lsof", "35052")}))
+    rows = {p["pid"]: p for p in snap["processes"]}
+    assert rows[35052]["embedder_evidence"] is None and rows[35052]["embedder_unknown"] is True
+    assert snap["totals"]["embedder_copies_partial"] is True
+    assert "embedder_copies_likely=1+ " in msb.render_table(snap).splitlines()[-1]
+
+
+# ---- watch scheduling (review round 1, BLOCKING 1) ---------------------------
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        assert seconds >= 0
+        self.now += seconds
+
+
+def _snap(procs, comp, ts):
+    return {
+        "host": "mac",
+        "timestamp": ts,
+        "pressure_level": 1,
+        "system_compressor_gb": comp,
+        "processes": procs,
+        "exited_pids": [],
+        "totals": msb.totals(procs),
+    }
+
+
+def test_watch_covers_the_whole_window_when_samples_are_slow():
+    """15 s window, 10 s interval, 6 s per sample: the old loop returned after one
+    sample at 6 s and missed a pid that appears late in the window."""
+    clock = FakeClock()
+    starts = []
+
+    def slow_sampler():
+        starts.append(clock.now)
+        clock.now += 6.0
+        procs = [_proc(1, "hybrid-helper", 2700.0, 500.0, "metal=2057MB")]
+        if clock.now > 12:
+            procs.append(_proc(7, "index", 3700.0, 400.0, "metal=3089MB"))
+        return _snap(procs, 9.0 + clock.now / 10, "t%.0f" % clock.now)
+
+    report = msb.watch(15.0, 10.0, sampler=slow_sampler, clock=clock, sleep=clock.sleep)
+    assert starts == [0.0, 10.0, 16.0]
+    assert starts[-1] >= 15.0, "the final sample must start at or after the deadline"
+    assert 7 in [p["pid"] for p in report["processes"]]
+    assert report["totals"]["embedder_copies_likely_max"] == 2
+
+
+def test_watch_samples_on_absolute_deadlines():
+    clock = FakeClock()
+    starts = []
+
+    def quick_sampler():
+        starts.append(clock.now)
+        clock.now += 1.0
+        return _snap([_proc(1, "hybrid-helper", 2700.0, 500.0)], 9.0, "t")
+
+    msb.watch(30.0, 10.0, sampler=quick_sampler, clock=clock, sleep=clock.sleep)
+    assert starts == [0.0, 10.0, 20.0, 30.0]  # no drift from sample duration
+
+
+def test_watch_tracks_peaks_and_late_pids():
+    clock = FakeClock()
+    seq = iter(
         [
-            {"processes": [_proc(1, "hybrid-helper", 2700.0, 500.0, "mps")], "comp": 9.0},
-            {
-                "processes": [_proc(1, "hybrid-helper", 2600.0, 600.0, "mps"), _proc(7, "index", 3700.0, 400.0, "mps")],
-                "comp": 11.5,
-            },
-            {"processes": [_proc(1, "hybrid-helper", 2650.0, 550.0, "mps")], "comp": 10.0},
+            ([_proc(1, "hybrid-helper", 2700.0, 500.0, "metal=2057MB")], 9.0),
+            (
+                [
+                    _proc(1, "hybrid-helper", 2600.0, 600.0, "metal=2057MB"),
+                    _proc(7, "index", 3700.0, 400.0, "metal=3089MB"),
+                ],
+                11.5,
+            ),
+            ([_proc(1, "hybrid-helper", 2650.0, 550.0, "metal=2057MB")], 10.0),
         ]
     )
 
-    def fake_sample():
-        snap = next(snaps)
-        procs = snap["processes"]
-        return {
-            "host": "mac",
-            "timestamp": "t%d" % len(procs),
-            "pressure_level": 1,
-            "system_compressor_gb": snap["comp"],
-            "processes": procs,
-            "totals": msb.totals(procs),
-        }
+    def sampler():
+        item = next(seq, None)
+        assert item is not None, "watch took more samples than the window allows"
+        procs, comp = item
+        return _snap(procs, comp, "t%d" % len(procs))
 
-    clock = iter([0.0, 1.0, 2.0, 3.0, 4.0, 5.0])
-    monkeypatch.setattr(msb, "sample", fake_sample)
-    monkeypatch.setattr(msb.time, "time", lambda: next(clock))
-    monkeypatch.setattr(msb.time, "sleep", lambda s: None)
-    report = msb.watch(window_s=3.0, interval_s=1.0)
+    report = msb.watch(window_s=2.0, interval_s=1.0, sampler=sampler, clock=clock, sleep=clock.sleep)
     assert report["sample_count"] == 3
     by_pid = {p["pid"]: p for p in report["processes"]}
     assert by_pid[1]["footprint_peak_mb"] == 2700.0
     assert by_pid[1]["compressed_peak_mb"] == 600.0
     assert by_pid[7]["kind"] == "index"  # appeared mid-window, still counted
     assert report["totals"]["peak_footprint_mb"] == 6300.0
-    assert report["totals"]["embedder_copies_max"] == 2
+    assert report["totals"]["embedder_copies_likely_max"] == 2
     assert report["totals"]["embedder_pids_seen"] == [1, 7]
     assert report["system_compressor_gb"] == {"start": 9.0, "peak": 11.5, "end": 10.0}
     assert "system_compressor_gb=start:9.00,peak:11.50,end:10.00" in msb.render_table(report)
@@ -260,8 +429,8 @@ def test_fixtures_carry_no_real_home_path():
     ],
 )
 def test_patterns_match_service_command_shapes(argv, kind):
-    first = next(k for k, pattern, _comm in msb.KINDS if re.search(pattern, argv))
-    assert first == kind
+    hits = [k for k, pattern, _comm in msb.KINDS if re.search(pattern, argv)]
+    assert hits and hits[0] == kind
 
 
 @pytest.mark.parametrize(

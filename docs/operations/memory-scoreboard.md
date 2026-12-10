@@ -25,12 +25,26 @@ window of 15 to 30 minutes usually covers one index pass. A pid that appears mid
 One row per BrainLayer process: pid, ppid, kind, elapsed time, `phys_footprint` (`fp_mb`, or
 `peak_mb` over a watch window), its lifetime peak, the compressed part (`top`), the Metal
 `IOAccelerator (graphics)` size, `map_mb` (clean file-backed pages, which `phys_footprint` does
-not count), whether it holds an embedder copy, its working folder and its listening sockets.
+not count), the evidence that it likely holds an embedder copy, any failed probes, its working
+folder and its listening sockets.
 
-The `TOTAL` line carries the BrainLayer footprint and compressed sums, `embedder_copies` with
-their pids, `other_brainlayer_mb`, the system compressor size in GB (`vm_stat` "Pages occupied
-by compressor" x page size; start, peak and end in `--watch`), and
-`kern.memorystatus_vm_pressure_level` (1 normal, 2 warning, 4 critical).
+The `TOTAL` line carries the BrainLayer footprint and compressed sums, `embedder_copies_likely`
+with each pid's evidence, `other_brainlayer_mb`, the system compressor size in GB (`vm_stat`
+"Pages occupied by compressor" x page size; start, peak and end in `--watch`),
+`kern.memorystatus_vm_pressure_level` (1 normal, 2 warning, 4 critical), `unknown_rows` and
+`exited`.
+
+## When a probe fails
+
+A total is never quietly short. If `footprint`, `top` or `lsof` fails for a process that is
+still alive, its row stays with `-` for the unknown values and the failed probe named under
+`probe_errors`; every total that row could change gets a trailing `+` (a lower bound, for example
+`brainlayer_footprint_mb=7764+`), and JSON carries `"partial": true`. A process that exited
+between discovery and measurement is dropped and counted in `exited` (`exited_pids` in JSON).
+
+`--watch` samples on absolute deadlines (start, start + interval, ...) and stops only after a
+sample that started at or after the end of the window, so a slow sample cannot cut the window
+short.
 
 ## How processes are found
 
@@ -44,9 +58,16 @@ separately so it can be discounted).
 
 ## Embedder copies
 
-A process holds a resident `BAAI/bge-large-en-v1.5` copy when either its Metal category is at
-least 512 MB (the model on MPS) or it memory-maps the model's weights blob of at least 100 MB
-(the model on CPU, safetensors mmap). Checked against the live M4 on 2026-12-10: the hybrid
-helper and the index pass showed 2057 MB and 3089 MB of Metal and no mapped weights; the
-hotlane showed no Metal and the 1.3 GB weights blob mapped. A CPU copy's weights sit mostly in
-clean file-backed pages, so its `fp_mb` understates it; read `map_mb` beside it.
+`embedder_copies_likely` is a heuristic, not proof of identity or residency. A process counts
+when its Metal category is at least 512 MB (evidence `metal=<MB>`, assumed to be the model on
+MPS) or it memory-maps the `BAAI/bge-large-en-v1.5` weights file, at least 100 MB (evidence
+`weights_mmap=<GB>`, the model on CPU). Only the weights file counts: lsof names the HF cache
+blob, so a blob counts only when a snapshot link named `model.safetensors`, `pytorch_model.bin`
+or `model.onnx` points at it. A tokenizer blob never counts, and neither does a path that no
+longer exists. If a row's probes failed and no evidence was found, the count gets a trailing
+`+`.
+
+Checked against the live M4 on 2026-12-10: the hybrid helper and the index pass showed 2057 MB
+and 3089 MB of Metal and no mapped weights; the hotlane showed no Metal and the 1.3 GB
+`model.safetensors` blob mapped. A CPU copy's weights sit mostly in clean file-backed pages, so
+its `fp_mb` understates it; read `map_mb` beside it.
