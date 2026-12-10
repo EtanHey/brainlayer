@@ -68,15 +68,12 @@ def first_pass_stops_at_64(source, db, chunks, clock, monkeypatch):
     assert next(iter(checkpoint(db).values()))["next_chunk"] == 64
 
 
-@pytest.mark.parametrize("sidecars", ["current", "legacy"])
-def test_reboot_resumes_instead_of_replaying(calendar_fixture, monkeypatch, sidecars):
+def test_reboot_resumes_instead_of_replaying(calendar_fixture, monkeypatch):
     source, db, chunks, clock = calendar_fixture
     monkeypatch.setattr(adapter, "embed_chunks", synthetic_vectors)
     with monkeypatch.context() as capped:
         cap_after_commit(capped, clock)
         first_pass_stops_at_64(source, db, chunks, clock, monkeypatch)
-    if sidecars == "legacy":
-        legacy_format(db)
 
     embedded = []
 
@@ -96,6 +93,25 @@ def test_reboot_resumes_instead_of_replaying(calendar_fixture, monkeypatch, side
     # The backlog history survived too, so this pass's delta is measured against 66, not 130.
     assert "backlog_before_chunks=66" in result.output.replace("\n", ""), result.output
     assert next(iter(checkpoint(db).values()))["done"] is True
+    readback(db, chunks)
+
+
+def test_legacy_sidecar_after_a_reboot_replays_one_last_time(calendar_fixture, monkeypatch):
+    """A pre-fix [st_dev, st_ino] sidecar on a new device is never trusted (review r2 of #1989).
+
+    Each Mac replays once after install; from then on the sidecar carries {inode, birth_us}.
+    """
+    source, db, chunks, clock = calendar_fixture
+    monkeypatch.setattr(adapter, "embed_chunks", synthetic_vectors)
+    with monkeypatch.context() as capped:
+        cap_after_commit(capped, clock)
+        first_pass_stops_at_64(source, db, chunks, clock, monkeypatch)
+    legacy_format(db)
+    reboot(monkeypatch)
+    result = rerun(source, clock)
+    assert result.exit_code == 0 and "replay required" in result.output, result.output
+    _, state = checkpoint_state(db)
+    assert set(state["database"]) == {"inode", "birth_us"}
     readback(db, chunks)
 
 
@@ -136,37 +152,10 @@ def test_different_database_replays(calendar_fixture, monkeypatch, changed):
     assert "replay required" in result.output, result.output
 
 
-def test_legacy_sidecar_claiming_progress_this_database_lacks_replays(calendar_fixture, monkeypatch):
-    """Same inode, new device number, but the progress is not in this DB: never inherit it.
-
-    Round 1 of #1989 accepted a legacy [st_dev, st_ino] identity on the inode alone, so a
-    different database that reused the inode would skip every source the sidecar called done.
-    """
-    source, db, chunks, clock = capped_first_pass(calendar_fixture, monkeypatch)
-    other = source / "b.jsonl"
-    other.write_text("{}\n")
-    sidecar, state = checkpoint_state(db)
-    entry = dict(next(iter(state["files"].values())))
-    stat = os.stat(other)
-    entry.update(signature=[stat.st_ino, stat.st_size, stat.st_mtime_ns], next_chunk=130, done=True)
-    state["files"][str(other.resolve())] = entry
-    sidecar.write_text(json.dumps(state))
-    legacy_format(db)
-
-    reboot(monkeypatch)
-    result = rerun(source, clock)
-    assert "replay required" in result.output, result.output
-
-
-def test_legacy_sidecar_on_the_same_mount_needs_no_probe(calendar_fixture, monkeypatch):
+def test_legacy_sidecar_on_the_same_device_resumes_and_migrates(calendar_fixture, monkeypatch):
     """No reboot: [st_dev, st_ino] still matches, exactly as the old release trusted it."""
     source, db, chunks, clock = capped_first_pass(calendar_fixture, monkeypatch)
     legacy_format(db)
-
-    def no_probe(self, files):
-        raise AssertionError("same-mount legacy identity must not need the content probe")
-
-    monkeypatch.setattr(cli._CalendarIndexCheckpoint, "legacy_progress_present", no_probe)
     result = rerun(source, clock)
     assert result.exit_code == 0 and "replay required" not in result.output, result.output
     assert next(iter(checkpoint(db).values()))["done"] is True
@@ -174,8 +163,99 @@ def test_legacy_sidecar_on_the_same_mount_needs_no_probe(calendar_fixture, monke
     assert set(state["database"]) == {"inode", "birth_us"}  # migrated to the new identity
 
 
-def test_platform_without_birth_time_keeps_the_device_number():
-    class NoBirth:
+@pytest.mark.parametrize("birth", [None, 0, 0.0, -5.0, float("nan")])
+def test_without_a_positive_birth_time_identity_falls_back_to_device_and_inode(birth):
+    class Stat:
         st_dev, st_ino = 7, 11
 
-    assert cli._CalendarIndexCheckpoint.database_identity(NoBirth()) == {"device": 7, "inode": 11}
+    if birth is not None:
+        Stat.st_birthtime = birth
+    assert cli._CalendarIndexCheckpoint.database_identity(Stat()) == [7, 11]
+
+
+# --- Review r2 of #1989: three ways a different database inherited progress at dad94ef5. ---
+# Each builds a sidecar by hand next to a tiny DB and checks whether the checkpoint kept the
+# saved progress (resume) or dropped it (replay). At dad94ef5 all three resumed.
+
+
+def tiny_db(tmp_path, ids):
+    import apsw
+
+    db = tmp_path / "tiny.db"
+    conn = apsw.Connection(str(db))
+    conn.execute("CREATE TABLE chunks (id TEXT PRIMARY KEY)")
+    conn.executemany("INSERT INTO chunks (id) VALUES (?)", [(i,) for i in ids])
+    conn.close()
+    return db
+
+
+def sidecar_for(db, source, database, entries):
+    identity = cli.hashlib.sha256(f"{db.resolve()}\0{source.resolve()}\0None".encode()).hexdigest()[:16]
+    (db.parent / f"index-checkpoint-{identity}.json").write_text(
+        json.dumps(dict(version=2, database=database, files=entries))
+    )
+
+
+def entry_for(path, next_chunk, done):
+    stat = os.stat(path)
+    return dict(
+        pipeline_version="x",
+        signature=[stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_dev],
+        next_chunk=next_chunk,
+        done=done,
+    )
+
+
+def resumed(db, source):
+    return bool(cli._CalendarIndexCheckpoint(db, source, None, False).files)
+
+
+@pytest.fixture
+def tiny_source(tmp_path):
+    source = tmp_path / "projects"
+    source.mkdir()
+    (source / "a.jsonl").write_text("{}\n")
+    return source
+
+
+def test_r2_legacy_partial_progress_on_a_new_device_replays(tmp_path, tiny_source):
+    """Claimed next_chunk=64 but the DB holds only position 0."""
+    a = tiny_source / "a.jsonl"
+    db = tiny_db(tmp_path, [f"{a}:0"])
+    stat = os.stat(db)
+    sidecar_for(db, tiny_source, [stat.st_dev + 2, stat.st_ino], {str(a.resolve()): entry_for(a, 64, False)})
+    assert not resumed(db, tiny_source)
+
+
+def test_r2_legacy_progress_proven_only_by_another_source_replays(tmp_path, tiny_source):
+    """The id range for a.jsonl also matches `a.jsonl:other.jsonl:0`."""
+    a = tiny_source / "a.jsonl"
+    db = tiny_db(tmp_path, [f"{a}:other.jsonl:0"])
+    stat = os.stat(db)
+    sidecar_for(db, tiny_source, [stat.st_dev + 2, stat.st_ino], {str(a.resolve()): entry_for(a, 1, True)})
+    assert not resumed(db, tiny_source)
+
+
+def test_r2_zero_birth_time_is_not_an_identity(tmp_path, tiny_source, monkeypatch):
+    """Equal inode + zero birth time on another device must not look like the same DB."""
+    a = tiny_source / "a.jsonl"
+    db = tiny_db(tmp_path, [f"{a}:0"])
+    stat = os.stat(db)
+    sidecar_for(db, tiny_source, {"inode": stat.st_ino, "birth_us": 0}, {str(a.resolve()): entry_for(a, 1, True)})
+
+    class ZeroBirth(_RebootedStat):
+        st_birthtime = 0.0
+
+    real_stat = os.stat
+    monkeypatch.setattr(os, "stat", lambda *a, **kw: ZeroBirth(real_stat(*a, **kw)))
+    assert not resumed(db, tiny_source)
+
+
+def test_same_database_with_new_identity_resumes_after_reboot(tmp_path, tiny_source, monkeypatch):
+    a = tiny_source / "a.jsonl"
+    db = tiny_db(tmp_path, [f"{a}:0"])
+    stat = os.stat(db)
+    identity = {"inode": stat.st_ino, "birth_us": round(stat.st_birthtime * 1_000_000)}
+    sidecar_for(db, tiny_source, identity, {str(a.resolve()): entry_for(a, 1, True)})
+    reboot(monkeypatch)
+    assert resumed(db, tiny_source)

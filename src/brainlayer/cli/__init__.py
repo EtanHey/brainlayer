@@ -225,10 +225,8 @@ class _CalendarIndexCheckpoint:
         identity = hashlib.sha256(f"{db.resolve()}\0{source.resolve()}\0{project}".encode()).hexdigest()[:16]
         self.path = db.parent / f"index-checkpoint-{identity}.json"
         self.backlog_path = db.parent / f"index-backlog-{identity}.json"
-        self.db, self.source = db, source
         self._db_stat = db.stat()
         self.database = self.database_identity(self._db_stat)
-        self._verified_legacy = None
         self.files, self.current, self.catalog, self.hashes = {}, {}, {}, {}
         self.previous, self.failures = {}, {}
         self.pass_consumed = self.pass_completed = 0
@@ -245,7 +243,7 @@ class _CalendarIndexCheckpoint:
                     or not isinstance(saved.get("files"), dict)
                 ):
                     raise ValueError("invalid checkpoint shape")
-                if not self.same_database(saved.get("database"), saved.get("files")):
+                if not self.same_database(saved.get("database")):
                     raise ValueError("checkpoint database identity changed")
                 if saved["version"] == 2:
                     for entry in saved["files"].values():
@@ -299,7 +297,7 @@ class _CalendarIndexCheckpoint:
                 ):
                     raise ValueError("invalid best backlog")
                 if (
-                    self.same_history_database(previous.get("database"))
+                    self.same_database(previous.get("database"))
                     and previous.get("pipeline_version") == self.pipeline_version
                 ):
                     self.previous = previous
@@ -318,99 +316,45 @@ class _CalendarIndexCheckpoint:
         self.checkpoint_write_failed = False
 
     @staticmethod
-    def database_identity(stat) -> dict:
+    def database_identity(stat) -> dict | list[int]:
         """Identity that survives a reboot and still tells two database files apart.
 
         ``st_dev`` is assigned when a volume mounts, so on macOS it changes on every reboot;
         keying on it discarded all resume state and re-embedded the corpus after each one.
         The inode plus the file's birth time is stable across reboots, and a different
         database (a restored copy, another volume at the same path) differs in at least
-        one of them even when an inode number is reused. Platforms without a birth time
-        keep the device number, which is stable there for a fixed block device.
+        one of them even when an inode number is reused. Without a usable (positive) birth
+        time, fall back to ``[st_dev, st_ino]``: not reboot-stable, but never wrong.
         """
         birth = getattr(stat, "st_birthtime", None)
         if isinstance(birth, (int, float)) and math.isfinite(birth):
-            return dict(inode=stat.st_ino, birth_us=round(birth * 1_000_000))
-        return dict(device=stat.st_dev, inode=stat.st_ino)
+            birth_us = round(birth * 1_000_000)
+            if birth_us > 0:
+                return dict(inode=stat.st_ino, birth_us=birth_us)
+        return [stat.st_dev, stat.st_ino]
 
-    def same_database(self, saved, files=None) -> bool:
-        if isinstance(saved, dict):
-            return saved == self.database
-        if not (isinstance(saved, list) and len(saved) == 2 and all(type(part) is int for part in saved)):
-            return False
-        # Releases before 2026-12-10 stored [st_dev, st_ino]. Same mount: that is exactly
-        # the identity those releases trusted. Same inode on a new device number (a reboot,
-        # or a different database that reuses the inode) is accepted only when this
-        # database holds rows for every source the checkpoint claims progress on.
-        device, inode = saved
-        if inode != self._db_stat.st_ino:
-            return False
-        if device == self._db_stat.st_dev or self.legacy_progress_present(files):
-            self._verified_legacy = saved
-            return True
-        return False
+    def same_database(self, saved) -> bool:
+        """Exact identity match only; anything else replays.
 
-    def same_history_database(self, saved) -> bool:
-        if isinstance(saved, dict):
-            return saved == self.database
-        if saved is not None and saved == self._verified_legacy:
-            return True
-        return isinstance(saved, list) and saved == [self._db_stat.st_dev, self._db_stat.st_ino]
-
-    def legacy_progress_present(self, files) -> bool:
-        """Read-only proof that a legacy checkpoint's progress lives in THIS database.
-
-        Every entry with ``next_chunk > 0`` would skip chunks, so each one must have at least
-        one row whose id carries its ``<source_file>:`` prefix, live in ``chunks`` or merged
-        away into ``chunk_id_alias``. Both lookups are primary-key range scans. Any miss or
-        any error answers no, which replays (the old, safe behaviour).
+        A legacy ``[st_dev, st_ino]`` sidecar (pre-2026-12-10 releases) is trusted only on
+        the same device, exactly as those releases did. After a reboot it replays one last
+        time; there is no content-based migration (parked after #1989 review r2).
         """
-        if not isinstance(files, dict):
-            return False
-        claimed = [
-            key
-            for key, entry in files.items()
-            if isinstance(entry, dict) and type(entry.get("next_chunk")) is int and entry["next_chunk"] > 0
-        ]
-        if not claimed:
-            return True
-        try:
-            import apsw
-
-            resolved_source, given_source = str(self.source.resolve()), str(self.source)
-            conn = apsw.Connection(str(self.db), flags=apsw.SQLITE_OPEN_READONLY)
-            try:
-                id_columns = [
-                    (table, column)
-                    for table, column in (("chunks", "id"), ("chunk_id_alias", "old_chunk_id"))
-                    if conn.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
-                    ).fetchone()
-                ]
-                for key in claimed:
-                    # Rows carry the path as discovered; keys are resolved. Try both spellings.
-                    spellings = {key}
-                    if key.startswith(resolved_source + os.sep):
-                        spellings.add(given_source + key[len(resolved_source) :])
-                    if not any(
-                        conn.execute(
-                            f"SELECT 1 FROM {table} WHERE {column} >= ? AND {column} < ? LIMIT 1",
-                            (spelling + ":", spelling + ";"),
-                        ).fetchone()
-                        for spelling in spellings
-                        for table, column in id_columns
-                    ):
-                        return False
-            finally:
-                conn.close()
-        except Exception:
-            return False
-        return True
+        if isinstance(saved, dict):
+            return (
+                set(saved) == {"inode", "birth_us"}
+                and type(saved["birth_us"]) is int
+                and saved["birth_us"] > 0
+                and saved == self.database
+            )
+        legacy = [self._db_stat.st_dev, self._db_stat.st_ino]
+        return isinstance(saved, list) and all(type(part) is int for part in saved) and saved == legacy
 
     @staticmethod
     def drop_device(entry) -> None:
-        # Older sidecars carried st_dev as a 4th signature element. Strip it on load so an
-        # upgrade or a reboot resumes instead of replaying; nothing below compares devices.
+        # Older sidecars carried st_dev as a 4th signature element. It is stripped only once
+        # the sidecar's DB identity has matched; a legacy identity matches only on the same
+        # device, so the stripped value equalled today's device anyway.
         if isinstance(entry, dict) and isinstance(entry.get("signature"), list) and len(entry["signature"]) == 4:
             entry["signature"] = entry["signature"][:3]
 
@@ -429,6 +373,11 @@ class _CalendarIndexCheckpoint:
 
     @staticmethod
     def signature(path: Path) -> list[int]:
+        # No st_dev: it changes on every macOS reboot, and keeping it would make every file
+        # look new after one. What still guards file identity: a file is skipped as done only
+        # when its resolved path, inode, size and mtime_ns all match exactly; an appended
+        # file keeps its offset only with the same inode, a newline boundary and a matching
+        # sha256 of the previously indexed prefix (`entry`). Anything else replays the file.
         stat = path.stat()
         return [stat.st_ino, stat.st_size, stat.st_mtime_ns]
 
