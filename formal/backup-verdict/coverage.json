@@ -34,8 +34,8 @@
       "sha256": "04e9630b97221b4fe40725804465612496a8cb9552048d018379b209d72971c1"
     },
     "src/brainlayer/health_facts.py": {
-      "sha": "#1942 R1 watcher activity and unfinished poll age",
-      "sha256": "e9dd46828927f2ea10275ea82790f7c564216a7124e9f33f3096774401531bdb"
+      "sha": "#1986: one CHECK_FOR_CODE row (brain_search_canary_embed_failed -> search) at line 86; every mapped range below it is byte-identical shifted +1 (refs stay at their recorded commits); search is a free class-level dot in DotTable, so no model change",
+      "sha256": "a6f3b3a7534965f56ae567412b888cd56dc7274ab26ecf6dd09f634b5f9ad983"
     },
     "src/brainlayer/backup_sleep.py": {
       "sha": "887b6fd4932ac8d863fa997479e7bc25fd79bf31 (clock routing and note coalescing R1)",

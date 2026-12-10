@@ -8,8 +8,10 @@
 # instead of stalling on the startup critical path (fix/mcp-lazy-connect).
 from __future__ import annotations
 
+import gc
 import logging
 import os
+import threading
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, List, Optional
@@ -37,6 +39,91 @@ BGE_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
 # test that is not marked `embedding_model`, and it is inherited by subprocesses, so a spawned
 # script cannot quietly load a 2.5 GB model that the in-process guards would have refused.
 FORBID_MODEL_LOAD_ENV = "BRAINLAYER_FORBID_EMBEDDING_MODEL"
+
+# MPS discipline. The caching allocator keeps every activation buffer it hands out until memory
+# pressure crosses its low watermark (1.4x the device's recommended working set by default), so a
+# long index pass ratchets the process up by gigabytes. The cap below is a hard per-process ceiling,
+# applied once before the first MPS allocation; a batch that would cross it is split and retried
+# instead of failing. empty_cache() after every passage batch returns the cached buffers.
+MPS_MEMORY_CAP_ENV = "BRAINLAYER_MPS_MEMORY_CAP_GB"
+DEFAULT_MPS_MEMORY_CAP_GB = 4.0
+_mps_cap_lock = threading.Lock()
+_mps_cap_applied = False
+# Model names this process has loaded once. A reload (idle tiers release and reload weights
+# every few minutes) reads the local cache only and never retries over the network: a Hub
+# metadata round-trip on each reload measured 1.6 s instead of ~0.4 s on the helper's serial
+# accept loop, and a stalled one would hold every request past its deadline.
+_loaded_model_names: set[str] = set()
+
+
+def _mps_memory_cap_bytes() -> int | None:
+    """Configured MPS ceiling in bytes; None (no cap) for `0` or a negative value."""
+    raw = os.environ.get(MPS_MEMORY_CAP_ENV)
+    try:
+        value = float(raw) if raw else DEFAULT_MPS_MEMORY_CAP_GB
+    except ValueError:
+        logger.warning("%s=%r is not a number; using %.1f", MPS_MEMORY_CAP_ENV, raw, DEFAULT_MPS_MEMORY_CAP_GB)
+        value = DEFAULT_MPS_MEMORY_CAP_GB
+    if not value > 0 or value == float("inf"):
+        return None
+    return int(value * 1024**3)
+
+
+def apply_mps_memory_cap(torch_module=None) -> float | None:
+    """Set the per-process MPS ceiling once, before the first MPS allocation.
+
+    Returns the fraction applied, or None when no cap applies (cap disabled, or the torch build
+    lacks the API). Only the first call in a process acts.
+    """
+    global _mps_cap_applied
+    with _mps_cap_lock:
+        if _mps_cap_applied:
+            return None
+        _mps_cap_applied = True
+        cap = _mps_memory_cap_bytes()
+        if cap is None:
+            logger.info("MPS memory cap disabled (%s)", MPS_MEMORY_CAP_ENV)
+            return None
+        if torch_module is None:
+            import torch as torch_module
+        mps = getattr(torch_module, "mps", None)
+        recommended = getattr(mps, "recommended_max_memory", None)
+        set_fraction = getattr(mps, "set_per_process_memory_fraction", None)
+        if recommended is None or set_fraction is None:
+            logger.warning("MPS memory cap unavailable in this torch build")
+            return None
+        total = int(recommended())
+        if total <= 0:
+            return None
+        fraction = min(1.0, cap / total)
+        set_fraction(fraction)
+        logger.info(
+            "MPS memory cap %.2f GiB (fraction %.3f of %.2f GiB recommended)",
+            cap / 1024**3,
+            fraction,
+            total / 1024**3,
+        )
+        return fraction
+
+
+def default_device() -> str:
+    """`mps` when this torch build can use the GPU, else `cpu` (imports torch)."""
+    import torch
+
+    return "mps" if torch.backends.mps.is_available() else "cpu"
+
+
+def _is_mps_oom(exc: BaseException) -> bool:
+    return "MPS backend out of memory" in str(exc)
+
+
+def _empty_mps_cache() -> None:
+    try:
+        import torch
+
+        torch.mps.empty_cache()
+    except Exception as exc:  # cache hygiene never fails an encode
+        logger.debug("torch.mps.empty_cache failed: %s", type(exc).__name__)
 
 
 def embedding_input(content: str) -> str:
@@ -67,13 +154,64 @@ class EmbeddedChunk:
     embedding: List[float]
 
 
+class LocalReloadUnavailable(RuntimeError):
+    """A reload could not be served from the local cache; no network attempt was made."""
+
+
+def _construct_sentence_transformer(factory, model_name: str, device: str):
+    """Build the model; after this process's first load of ``model_name``, from the local cache ONLY.
+
+    A reload never falls back to the network. The helper reloads on its serial accept loop
+    (promotion), where a cache miss plus a stalled Hub request would hold every search past its
+    deadline; failing fast lets the caller stay on the tier it has and say so.
+    """
+    if model_name not in _loaded_model_names:
+        model = factory(model_name, device=device)
+        _loaded_model_names.add(model_name)
+        return model
+    try:
+        return factory(model_name, device=device, local_files_only=True)
+    except TypeError as exc:
+        raise LocalReloadUnavailable(
+            f"sentence-transformers cannot reload {model_name} local-only (no local_files_only): {exc}"
+        ) from None
+    except (OSError, ValueError) as exc:
+        raise LocalReloadUnavailable(
+            f"local cache cannot serve a reload of {model_name}: {type(exc).__name__}"
+        ) from None
+
+
 class EmbeddingModel:
     """Sentence-transformers embedding model."""
+
+    # Class default so instances built without __init__ (test doubles) still read it.
+    _resolved_device: str | None = None
 
     def __init__(self, model_name: str = DEFAULT_MODEL, *, device: str | None = None):
         self.model_name = model_name
         self.device = device
         self._model: Optional[SentenceTransformer] = None
+        self._resolved_device: str | None = None
+
+    @property
+    def loaded(self) -> bool:
+        return self._model is not None
+
+    def unload(self) -> bool:
+        """Release the weights and the MPS cache; the next encode reloads them.
+
+        torch stays imported, so a reload reads the weights back from the OS page cache.
+        Returns True when weights were resident.
+        """
+        if self._model is None:
+            return False
+        device = self._resolved_device
+        self._model = None
+        gc.collect()
+        if device == "mps":
+            _empty_mps_cache()
+        logger.info("Released embedding model weights: %s device=%s", self.model_name, device)
+        return True
 
     def _load_model(self) -> SentenceTransformer:
         """Load model on first use.
@@ -87,14 +225,42 @@ class EmbeddingModel:
 
             from sentence_transformers import SentenceTransformer
 
-            device = self.device
-            if device is None:
-                import torch
-
-                device = "mps" if torch.backends.mps.is_available() else "cpu"
+            device = self.device or default_device()
+            if device == "mps":
+                apply_mps_memory_cap()
             logger.info("Loading embedding model: %s device=%s", self.model_name, device)
-            self._model = SentenceTransformer(self.model_name, device=device)
+            self._model = _construct_sentence_transformer(SentenceTransformer, self.model_name, device)
+            self._resolved_device = device
         return self._model
+
+    @property
+    def resolved_device(self) -> str | None:
+        """The device the resident weights live on (None until loaded once)."""
+        return self._resolved_device
+
+    def _encode_passages(self, model: SentenceTransformer, texts: List[str], batch_size: int):
+        """encode() for passage batches: MPS cache returned after; a batch over the cap is split."""
+        try:
+            return model.encode(texts, batch_size=batch_size, convert_to_numpy=True, show_progress_bar=False)
+        except RuntimeError as exc:
+            if self._resolved_device != "mps" or not _is_mps_oom(exc) or len(texts) <= 1:
+                raise
+            _empty_mps_cache()
+            half = len(texts) // 2
+            logger.warning(
+                "MPS memory cap reached encoding %d passages; retrying as %d + %d",
+                len(texts),
+                half,
+                len(texts) - half,
+            )
+            import numpy as np
+
+            first = self._encode_passages(model, texts[:half], max(1, min(batch_size, half)))
+            second = self._encode_passages(model, texts[half:], max(1, min(batch_size, len(texts) - half)))
+            return np.concatenate([first, second])
+        finally:
+            if self._resolved_device == "mps":
+                _empty_mps_cache()
 
     def embed_chunks(
         self,
@@ -132,9 +298,7 @@ class EmbeddingModel:
                     on_phase("encode")
                 started = time.perf_counter()
                 try:
-                    embeddings = model.encode(
-                        batch_texts, batch_size=batch_size, convert_to_numpy=True, show_progress_bar=False
-                    )
+                    embeddings = self._encode_passages(model, batch_texts, batch_size)
                 finally:
                     if on_timing:
                         on_timing("encode_ms", (time.perf_counter() - started) * 1000)
@@ -156,12 +320,11 @@ class EmbeddingModel:
 
     def embed_query(self, query: str) -> List[float]:
         """Generate embedding for search query with BGE prefix."""
-        model = self._load_model()
-
         # Cap degenerate query inputs; model handles token truncation internally
         if len(query) > MAX_QUERY_CHARS:
             query = query[:MAX_QUERY_CHARS]
         query = embedding_input(query)
+        model = self._load_model()
 
         # BGE models need query prefix for optimal retrieval
         prefixed_query = f"{BGE_QUERY_PREFIX}{query}"
@@ -179,12 +342,7 @@ class EmbeddingModel:
 
         model = self._load_model()
         try:
-            embeddings = model.encode(
-                [embedding_input(text) for text in texts],
-                batch_size=batch_size,
-                convert_to_numpy=True,
-                show_progress_bar=False,
-            )
+            embeddings = self._encode_passages(model, [embedding_input(text) for text in texts], batch_size)
             return [embedding.tolist() for embedding in embeddings]
         except Exception as e:
             raise RuntimeError(f"Failed to embed text batch: {e}") from e
@@ -193,13 +351,34 @@ class EmbeddingModel:
 # Global model instances, keyed by model and requested device.
 _embedding_models: dict[tuple[str, str | None], EmbeddingModel] = {}
 
+# The BrainBar hybrid helper IS the per-Mac embed service. It calls serve_embeddings_locally() so
+# its own get_embedding_model() returns the in-process model instead of routing to itself.
+_serve_locally = False
 
-def get_embedding_model(model_name: str = DEFAULT_MODEL, *, device: str | None = None) -> EmbeddingModel:
-    """Get global embedding model instance."""
+
+def serve_embeddings_locally() -> None:
+    global _serve_locally
+    _serve_locally = True
+
+
+def get_embedding_model(model_name: str = DEFAULT_MODEL, *, device: str | None = None):
+    """Get the process's embedding model.
+
+    Outside the BrainBar helper this returns a router with the same encode API: encodes go to the
+    per-Mac embed service (the helper) and fall back to one lock-serialized in-process copy only
+    while the service is unreachable (``brainlayer.embed_service``).
+    """
     key = (model_name, device)
     if key not in _embedding_models:
         _embedding_models[key] = EmbeddingModel(model_name, device=device)
-    return _embedding_models[key]
+    local = _embedding_models[key]
+    if _serve_locally:
+        return local
+    from . import embed_service
+
+    if not embed_service.routing_enabled(model_name):
+        return local
+    return embed_service.routed_model(local)
 
 
 def embed_chunks(
