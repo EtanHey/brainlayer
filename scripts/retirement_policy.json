@@ -3350,14 +3350,6 @@
         "target": "subprocess.run"
       }
     },
-    "6f58e527ef4085d39ddd66b16b2f29c6b02ce8d930a4e6b42577d998def01177": {
-      "non_cloud_purpose": "Exact native/shell/dashboard source binding from R7 baseline; changed bytes require classification and review",
-      "site": {
-        "body_sha256": "1894168298f47563bb47c74859867da43642f11bae3b5944d92c15ed6a85ffe7",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBarDaemon/BrainBusClient.swift"
-      }
-    },
     "6f9e4a98af6f5066a1a7c3d934021074e0a7f3c3bc5a57262bb52e1e089c3fee": {
       "non_cloud_purpose": "Drive backup resumable session creation and network timeout classification under a bounded recovery budget; no model API.",
       "site": {
@@ -3714,6 +3706,14 @@
         "owner": "<module>.record_injection_event",
         "path": "hooks/brainlayer-prompt-search.py",
         "target": "sqlite3.connect"
+      }
+    },
+    "7e4bd38b4136ffaf52ba9d352de74fb062a96d42fcac9102f4f7b06e06d9cd17": {
+      "non_cloud_purpose": "BrainBar's client for its own local BrainBus over the owner-only Unix socket (/tmp/brainbar.sock): reads newline JSON events. The change only adds an autorelease pool per read so each line's JSON temporaries are freed; no remote service or model transport.",
+      "site": {
+        "body_sha256": "112bab294be22a83bbd5ba3cdb0b9ab3a899b1b5cb6647584c02d44fd2870fa3",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBar/BrainBusClient.swift"
       }
     },
     "7e58ce817a1799a81c60eaea3c80e6dc62ab4de220dfa6468345916831f1f7c5": {
@@ -6000,6 +6000,14 @@
         "target": "subprocess.SubprocessError"
       }
     },
+    "c4d647bfe050e21f282ac53192d7f2e3113155c8a473a572173cb46230e1b364": {
+      "non_cloud_purpose": "Symlink to BrainBar/BrainBusClient.swift for the daemon target: the same local BrainBus client over the owner-only Unix socket, with an autorelease pool per read; no remote service or model transport.",
+      "site": {
+        "body_sha256": "112bab294be22a83bbd5ba3cdb0b9ab3a899b1b5cb6647584c02d44fd2870fa3",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBarDaemon/BrainBusClient.swift"
+      }
+    },
     "c55344aac21699ba19a9f0fea59efdeb28b5e96455edf00c9fb7b95f2c745386": {
       "non_cloud_purpose": "Read only local kernel boot identity: Darwin libc sysctlbyname kern.boottime (timeval buffer), or Linux boot_id file. No subprocess/network/model sender.",
       "site": {
@@ -7628,14 +7636,6 @@
         "owner": "<module>",
         "path": "src/brainlayer/disk_space.py",
         "target": "import subprocess"
-      }
-    },
-    "fe0f775b20760e1870a27084d094aa11b341dab7559daeafc770dbcf30eb95a7": {
-      "non_cloud_purpose": "Exact native/shell/dashboard source binding from R7 baseline; changed bytes require classification and review",
-      "site": {
-        "body_sha256": "1894168298f47563bb47c74859867da43642f11bae3b5944d92c15ed6a85ffe7",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBar/BrainBusClient.swift"
       }
     },
     "fea4f57ca8829a0dc72db6754d2c59b85a91a40b66349b757981516b5f59a713": {

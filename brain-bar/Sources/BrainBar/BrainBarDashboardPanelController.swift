@@ -271,6 +271,9 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
         window.onClose = { [weak self] in
             guard let self else { return }
             self.activationPolicy?.windowClosed(self.window)
+#if BRAINBAR_UI
+            self.scheduleContentRelease()
+#endif
         }
         BrainBarSettingsActions.installOpenHandler { [weak self] in
             self?.showSettings()
@@ -281,13 +284,17 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
     }
 
 #if BRAINBAR_UI
-    /// Installs the app's only window content once. Old design preferences are ignored.
+    /// Installs the window's content: at launch, and again on the first show after a close released it. Old design
+    /// preferences are ignored. Everything that must survive a close (page, shown page, tabs) lives in `NDStore`.
     private func installWindowContent() {
         guard newContent == nil else { return }
-        let content = NSHostingController(rootView: NDWindowRoot(store: newDesignStore))
+        let content = NSHostingController(rootView: NDWindowRoot(store: newDesignStore, page: newDesignStore.shownPage))
         content.sizingOptions = []
+        // The same size as the content it replaces, so assigning it never resizes the window.
+        content.view.frame = NSRect(origin: .zero, size: window.contentRect(forFrameRect: window.frame).size)
         newContent = content
         window.contentViewController = content
+        guard window.toolbar == nil else { return }
         // One unified 52 pt row: traffic lights, the centred pages control and the count (review fix 1). The toolbar
         // first, then the minimums. With the unified toolbar AppKit holds the frame minimum up to 20 pt above
         // 560 pt (measured 780 × 580 in a headless test); the page scrolls under the toolbar below its content.
@@ -316,6 +323,32 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
             }
         }
         if window.isVisible { newDesignStore.setWindowActive(true) }
+    }
+
+    /// Memory audit 10 Dec 2026: the window is kept across closes (`isReleasedWhenClosed = false`), and so was its
+    /// SwiftUI tree with its layers, IOSurfaces and visible-only observers. After a close, the tree is swapped for a
+    /// same-size empty view; `show()` rebuilds it before the window is ordered front, so no empty frame is ever drawn
+    /// (open to first layout, optimized test build: ~85 ms rebuilt vs ~45 ms for the kept tree). The swap runs on a later
+    /// main-actor turn, never inside AppKit's close sequence (or under the control whose action closed the window), and
+    /// a window reopened by then keeps its tree.
+    private func scheduleContentRelease() {
+        // A main-actor task, so `self` is never sent across isolation (Swift 6.2 on CI rejects the dispatch closure).
+        Task { @MainActor [weak self] in self?.releaseWindowContent() }
+    }
+
+    private func releaseWindowContent() {
+        guard !window.isVisible, let content = newContent else { return }
+        finishPageResizeNow()
+        // A station panel left open at close is a child window of this one, owned by the chart's `NDPanelPresenter`,
+        // which goes with the tree; detached here, it can never come back on the next open with nothing driving it.
+        for child in window.childWindows ?? [] {
+            window.removeChildWindow(child)
+            child.orderOut(nil)
+        }
+        let placeholder = NSViewController()
+        placeholder.view = NSView(frame: NSRect(origin: .zero, size: content.view.frame.size))
+        newContent = nil
+        window.contentViewController = placeholder
     }
 
     private var currentMinSize: NSSize { NDGrid.windowMinimum }
@@ -491,6 +524,8 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
     func show(anchoredTo anchorView: NSView? = nil) {
         Task { [driveAuth] in await driveAuth.refreshIfStale() }
 #if BRAINBAR_UI
+        // A close released the content; rebuild it before anything is laid out or ordered front.
+        installWindowContent()
         newDesignStore.setWindowActive(true)
 #endif
         if panelState.selectedTab == .settings { panelState.settingsActivationRevision += 1 }
