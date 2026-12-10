@@ -275,8 +275,25 @@ class FakeRunner:
         raise AssertionError(argv)
 
 
-def _sample(runner, alive=lambda pid: True):
-    return msb.sample(run=runner, pid_alive=alive, weights_size=lambda p: 1_340_000_000 if p.endswith("ae7") else None)
+TEST_SELF_PID = 1  # never one of FakeRunner's canned pids
+
+
+def _sample(runner, alive=lambda pid: True, self_pid=TEST_SELF_PID):
+    return msb.sample(
+        run=runner,
+        pid_alive=alive,
+        weights_size=lambda p: 1_340_000_000 if p.endswith("ae7") else None,
+        self_pid=self_pid,
+    )
+
+
+def test_sample_is_independent_of_the_test_runner_pid(monkeypatch):
+    monkeypatch.setattr(msb.os, "getpid", lambda: 35052)  # pytest worker collides with a canned pid
+    assert [p["pid"] for p in _sample(FakeRunner())["processes"]] == [35052, 93070]
+
+
+def test_production_self_filter_is_kept():
+    assert [p["pid"] for p in _sample(FakeRunner(), self_pid=35052)["processes"]] == [93070]
 
 
 def test_sample_all_probes_ok():
@@ -361,6 +378,15 @@ def test_ps_missing_a_live_pid_marks_report_partial():
     assert gone["discovery_errors"] == []  # an exited pid is not a probe failure
 
 
+def test_exit_between_pgrep_and_ps_is_reported():
+    ps_one = (0, "93070 91045 01-04:49:58 Python\n")
+    gone = _sample(FakeRunner(override={"ps": ps_one}), alive=lambda pid: pid != 35052)
+    assert gone["exited_pids"] == [35052]
+    assert gone["exited_unclassified_pids"] == [35052]
+    assert gone["discovery_errors"] == []
+    assert "exited=1 " in msb.render_table(gone).splitlines()[-1]
+
+
 def test_pgrep_pattern_is_never_read_as_an_option():
     """`-m brainlayer.maintenance` passed bare made macOS pgrep exit 2, so the
     maintenance-job kind never matched (found live by the round-2 check)."""
@@ -379,6 +405,14 @@ def test_lsof_nonzero_exit_counts_even_with_a_cwd_line():
     assert "lsof" in rows[35052]["probe_errors"]
     assert rows[35052]["embedder_unknown"] is True
     assert "embedder_copies_likely=1+ " in msb.render_table(snap).splitlines()[-1]
+
+
+def test_embedder_uncertainty_makes_the_report_partial():
+    snap = _sample(FakeRunner(fail={("lsof", "35052")}))
+    t = snap["totals"]
+    assert t["embedder_copies_partial"] is True
+    assert t["footprint_partial"] is False and t["compressed_partial"] is False  # field flags unchanged
+    assert t["partial"] is True
 
 
 def test_other_brainlayer_total_keeps_its_partial_flag():
@@ -452,6 +486,62 @@ def test_watch_samples_on_absolute_deadlines():
     assert starts == [0.0, 10.0, 20.0, 30.0]  # no drift from sample duration
 
 
+def _unknown(pid):
+    row = _proc(pid, "hotlane", 900.0, 300.0)
+    row["embedder_unknown"] = True
+    row["probe_errors"] = ["lsof"]
+    return row
+
+
+def _run_watch(rows_per_sample):
+    clock = FakeClock()
+    seq = iter(rows_per_sample)
+
+    def sampler():
+        rows = next(seq, None)
+        assert rows is not None, "watch took more samples than the window allows"
+        return _snap(rows, 9.0, "t")
+
+    return msb.watch(float(len(rows_per_sample) - 1), 1.0, sampler=sampler, clock=clock, sleep=clock.sleep)
+
+
+def test_watch_keeps_embedder_uncertainty_in_either_sample_order():
+    plain = _proc(2, "hotlane", 900.0, 300.0)
+    for order in ([[plain], [_unknown(2)]], [[_unknown(2)], [plain]]):
+        row = _run_watch(order)["processes"][0]
+        assert row["embedder_unknown"] is True, order
+    evidence = _proc(2, "hotlane", 900.0, 300.0, "weights_mmap=1.2GB")
+    assert _run_watch([[_unknown(2)], [evidence]])["processes"][0]["embedder_unknown"] is False
+
+
+def test_watch_returns_to_the_absolute_grid_after_a_slow_sample():
+    """interval 10, first sample ends at 25: samples at 0, 25, then back on the
+    grid at 30 and 40 (the old scheduler went 0, 25, 35, 40)."""
+    clock = FakeClock()
+    starts = []
+
+    def sampler():
+        starts.append(clock.now)
+        clock.now += 25.0 if not starts[:-1] else 1.0
+        return _snap([_proc(1, "hybrid-helper", 2700.0, 500.0)], 9.0, "t")
+
+    msb.watch(40.0, 10.0, sampler=sampler, clock=clock, sleep=clock.sleep)
+    assert starts == [0.0, 25.0, 30.0, 40.0]
+
+
+def test_watch_reports_other_brainlayer_at_the_peak_sample():
+    report = _run_watch(
+        [
+            [_proc(1, "hybrid-helper", 2700.0, 500.0), _proc(5, "other-brainlayer", 40.0, 1.0)],
+            [_proc(1, "hybrid-helper", 2900.0, 500.0), _proc(5, "other-brainlayer", 70.0, 1.0)],
+            [_proc(1, "hybrid-helper", 2600.0, 500.0), _proc(5, "other-brainlayer", 90.0, 1.0)],
+        ]
+    )
+    assert report["totals"]["peak_footprint_mb"] == 2970.0
+    assert report["totals"]["other_brainlayer_mb_at_peak"] == 70.0
+    assert "other_brainlayer_mb_at_peak=70 " in msb.render_table(report).splitlines()[-1]
+
+
 def test_watch_tracks_peaks_and_late_pids():
     clock = FakeClock()
     seq = iter(
@@ -496,10 +586,15 @@ def test_script_never_reads_command_lines():
     assert re.search(r'"ps", "-o", "pid=,ppid=,etime=,ucomm="', code)
 
 
+SYNTHETIC_HOMES = {"/home/u/"}  # the only home path the fixtures may carry
+
+
 def test_fixtures_carry_no_real_home_path():
-    home = str(Path.home())
+    """Checks content, not pytest's (temporary) HOME, so a capture from any
+    account is caught."""
     for path in FIXTURES.iterdir():
-        assert home not in path.read_text(), path.name
+        homes = set(re.findall(r"/(?:Users|home)/[^/\s]+/", path.read_text()))
+        assert homes <= SYNTHETIC_HOMES, (path.name, homes - SYNTHETIC_HOMES)
 
 
 @pytest.mark.parametrize(
@@ -526,15 +621,16 @@ def test_patterns_match_service_command_shapes(argv, kind):
 
 
 @pytest.mark.parametrize(
-    "argv",
+    ("argv", "comm", "pattern_hits"),
     [
-        "zsh -c grep -n backup-daily scripts/launchd/com.brainlayer.backup-daily.plist",
-        "rg 'brainlayer index' docs",
+        # The backup pattern is anchored to the installed script path, so a grep never matches it.
+        ("zsh -c grep -n backup-daily scripts/launchd/com.brainlayer.backup-daily.plist", "zsh", []),
+        # This one does match the index pattern; only the executable check stops it.
+        ("rg 'brainlayer index --dry-run' docs", "rg", ["index"]),
     ],
 )
-def test_patterns_skip_shells_that_only_mention_a_service(argv):
+def test_patterns_skip_shells_that_only_mention_a_service(argv, comm, pattern_hits):
     hits = [k for k, pattern, _comm in msb.KINDS if k != "other-brainlayer" and re.search(pattern, argv)]
-    assert hits in ([], ["index"])  # an rg mentioning "brainlayer index" is stopped by the executable check
-    if hits:
-        ps_rows = {1: {"ppid": 0, "elapsed": "0:01", "elapsed_s": 1, "comm": "rg"}}
-        assert msb.classify({"index": [1]}, ps_rows) == {}
+    assert hits == pattern_hits
+    ps_rows = {1: {"ppid": 0, "elapsed": "0:01", "elapsed_s": 1, "comm": comm}}
+    assert msb.classify({kind: [1] for kind in hits}, ps_rows) == {}

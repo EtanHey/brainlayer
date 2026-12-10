@@ -347,15 +347,19 @@ DiscoveryErrors = List[Dict[str, object]]
 
 
 def discover(
-    run: Runner = _run_status, pid_alive: Callable[[int], bool] = _pid_alive
-) -> Tuple[Dict[int, str], Dict[int, Dict[str, object]], DiscoveryErrors]:
+    run: Runner = _run_status,
+    pid_alive: Callable[[int], bool] = _pid_alive,
+    self_pid: Optional[int] = None,
+) -> Tuple[Dict[int, str], Dict[int, Dict[str, object]], DiscoveryErrors, List[int]]:
     """Find BrainLayer pids. A failed discovery probe is recorded, never read as
     "no processes": pgrep exit 1 means no match; any other nonzero exit, or a
     pgrep that could not run, is an error. ps is in error when it could not run
-    or a discovered pid that is still alive is missing from its rows."""
+    or a discovered pid that is still alive is missing from its rows. A pid that
+    pgrep found and that exited before ps is returned as vanished (it was never
+    classified, so it may not have been a BrainLayer process)."""
     matches: Dict[str, List[int]] = {}
     errors: DiscoveryErrors = []
-    me = os.getpid()
+    me = os.getpid() if self_pid is None else self_pid
     for kind, pattern, _comm in KINDS:
         code, out = run(["pgrep", "-f", "--", pattern])
         if code not in (0, 1):
@@ -364,24 +368,27 @@ def discover(
         matches[kind] = [p for p in pids if p != me]
     all_pids = sorted({p for pids in matches.values() for p in pids})
     if not all_pids:
-        return {}, {}, errors
+        return {}, {}, errors, []
     code, out = run(["ps", "-o", "pid=,ppid=,etime=,ucomm=", "-p", ",".join(str(p) for p in all_pids)])
     ps_rows = parse_ps(out)
-    missing = [pid for pid in all_pids if pid not in ps_rows and pid_alive(pid)]
+    absent = [pid for pid in all_pids if pid not in ps_rows]
+    missing = [pid for pid in absent if pid_alive(pid)]
+    vanished = [pid for pid in absent if pid not in missing]
     if code is None or missing:
         errors.append({"probe": "ps", "code": code, "missing_live_pids": len(missing)})
-    return classify(matches, ps_rows), ps_rows, errors
+    return classify(matches, ps_rows), ps_rows, errors, vanished
 
 
 def sample(
     run: Runner = _run_status,
     pid_alive: Callable[[int], bool] = _pid_alive,
     weights_size: Callable[[str], Optional[int]] = _weights_size,
+    self_pid: Optional[int] = None,
 ) -> Dict[str, object]:
     """One snapshot. A probe that fails for a live pid keeps the row with nulls and
     a ``probe_errors`` entry, and the totals say they are partial; only a pid that
     is gone is dropped, and it is listed in ``exited_pids``."""
-    kinds, ps_rows, discovery_errors = discover(run, pid_alive)
+    kinds, ps_rows, discovery_errors, vanished = discover(run, pid_alive, self_pid)
     pids = sorted(kinds)
     top_rows: Dict[int, Dict[str, Optional[float]]] = {}
     if pids:
@@ -436,7 +443,10 @@ def sample(
         "pressure_level": _pressure(run),
         "system_compressor_gb": _r2(parse_vm_stat(run(["vm_stat"])[1])),
         "processes": procs,
-        "exited_pids": exited,
+        # Exits after classification, plus pgrep matches gone before ps (never
+        # classified; also listed alone in exited_unclassified_pids).
+        "exited_pids": sorted(exited + vanished),
+        "exited_unclassified_pids": vanished,
         "discovery_errors": discovery_errors,
         "totals": totals(procs, discovery_errors),
     }
@@ -471,6 +481,7 @@ def totals(procs: List[Dict[str, object]], discovery_errors: Optional[DiscoveryE
     compressed, compressed_partial = _sum_known(procs, "compressed_mb")
     mapped, mapped_partial = _sum_known(procs, "mapped_file_clean_mb")
     other, other_partial = _sum_known([p for p in procs if p["kind"] == "other-brainlayer"], "footprint_mb")
+    embedder_partial = missed or any(p.get("embedder_unknown") for p in procs)
     footprint_partial = footprint_partial or missed
     compressed_partial = compressed_partial or missed
     mapped_partial = mapped_partial or missed
@@ -485,12 +496,12 @@ def totals(procs: List[Dict[str, object]], discovery_errors: Optional[DiscoveryE
         "other_brainlayer_mb": other,
         "other_brainlayer_partial": other_partial,
         "embedder_copies_likely": len(embedders),
-        "embedder_copies_partial": missed or any(p.get("embedder_unknown") for p in procs),
+        "embedder_copies_partial": embedder_partial,
         "embedder_pids": [p["pid"] for p in embedders],
         "embedder_evidence": {str(p["pid"]): p["embedder_evidence"] for p in embedders},
         "unknown_rows": sum(1 for p in procs if p.get("probe_errors")),
         "discovery_errors": len(discovery_errors or []),
-        "partial": footprint_partial or compressed_partial or mapped_partial or other_partial,
+        "partial": footprint_partial or compressed_partial or mapped_partial or other_partial or embedder_partial,
         "process_count": len(procs),
     }
 
@@ -511,12 +522,14 @@ def watch(
 
     Sampling stops only after a sample that STARTED at or after the window's
     deadline, so the window is always covered to its end, however long a sample
-    takes. Reports per-process and simultaneous-total peaks.
+    takes. After a slow sample that overran one or more slots, the next sample
+    starts at once and the one after it is back on the grid (interval 10, a
+    first sample ending at 25 -> samples at 0, 25, 30, 40, ...). Reports per-process and simultaneous-total peaks.
     """
     take = sampler or sample
     start = clock()
     deadline = start + window_s
-    next_at = start
+    slot = 0
     samples: List[Dict[str, object]] = []
     peaks: Dict[int, Dict[str, object]] = {}
     exited: List[int] = []
@@ -544,7 +557,8 @@ def watch(
                 for key in ("ioaccel_graphics_mb", "mapped_file_clean_mb"):
                     seen[key] = _peak(seen.get(key), proc.get(key))
                 seen["embedder_evidence"] = seen.get("embedder_evidence") or proc.get("embedder_evidence")
-                seen["embedder_unknown"] = bool(seen.get("embedder_unknown")) and not seen["embedder_evidence"]
+                unknown = bool(seen.get("embedder_unknown")) or bool(proc.get("embedder_unknown"))
+                seen["embedder_unknown"] = unknown and not seen["embedder_evidence"]
                 for err in proc.get("probe_errors") or []:
                     if err not in seen["probe_errors"]:
                         seen["probe_errors"].append(err)
@@ -552,7 +566,14 @@ def watch(
         if began >= deadline:
             break
         now = clock()
-        next_at = min(max(next_at + interval_s, now), deadline)
+        slot += 1
+        next_at = start + slot * interval_s
+        if next_at < now:
+            # Missed slots: sample once now, then go back to the grid
+            # (start + k * interval), not to now + interval.
+            slot = int((now - start) // interval_s)
+            next_at = now
+        next_at = min(next_at, deadline)
         if next_at > now:
             sleep(next_at - now)
     peak_snap = max(samples, key=lambda s: float(s["totals"]["footprint_mb"] or 0))  # type: ignore[index]
@@ -579,6 +600,8 @@ def watch(
         "totals": {
             "peak_footprint_mb": peak_snap["totals"]["footprint_mb"],  # type: ignore[index]
             "peak_at": peak_snap["timestamp"],
+            "other_brainlayer_mb_at_peak": peak_snap["totals"]["other_brainlayer_mb"],  # type: ignore[index]
+            "other_brainlayer_partial_at_peak": peak_snap["totals"]["other_brainlayer_partial"],  # type: ignore[index]
             "peak_compressed_mb": _max_or_none(t["compressed_mb"] for t in sample_totals),  # type: ignore[index]
             "peak_mapped_file_clean_mb": _max_or_none(t["mapped_file_clean_mb"] for t in sample_totals),  # type: ignore[index]
             "embedder_copies_likely_max": max(int(t["embedder_copies_likely"]) for t in sample_totals),  # type: ignore[index]
@@ -673,7 +696,7 @@ def totals_line(report: Dict[str, object]) -> str:
     if report.get("mode") == "watch":
         comp = report["system_compressor_gb"]  # type: ignore[assignment]
         return (
-            "TOTAL host=%s window=%ss samples=%s %s..%s peak_footprint_mb=%s (at %s) "
+            "TOTAL host=%s window=%ss samples=%s %s..%s peak_footprint_mb=%s (at %s) other_brainlayer_mb_at_peak=%s "
             "peak_compressed_mb=%s peak_mapped_file_mb=%s embedder_copies_likely_max=%s embedder_pids_seen=%s "
             "system_compressor_gb=start:%s,peak:%s,end:%s pressure_max=%s unknown_rows=%s exited=%s discovery_errors=%s"
             % (
@@ -684,6 +707,7 @@ def totals_line(report: Dict[str, object]) -> str:
                 report["end_timestamp"],
                 _mb(t["peak_footprint_mb"], t["partial"]),  # type: ignore[index]
                 t["peak_at"],  # type: ignore[index]
+                _mb(t["other_brainlayer_mb_at_peak"], t["other_brainlayer_partial_at_peak"]),  # type: ignore[index]
                 _mb(t["peak_compressed_mb"], t["partial"]),  # type: ignore[index]
                 _mb(t["peak_mapped_file_clean_mb"], t["partial"]),  # type: ignore[index]
                 _mb(t["embedder_copies_likely_max"], t["embedder_copies_partial"]),  # type: ignore[index]
