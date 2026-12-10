@@ -12,6 +12,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from brainlayer import backup_daily, jsonl_backup
 from brainlayer.backup_daily import _backup_log_path
+from brainlayer.backup_deferral_alarm import is_alarm_key as is_deferral_alarm_key
 from brainlayer.backup_retention_invariant import inspect_jsonl_retention_invariant
 from brainlayer.backup_schedule import verified_off_receipt
 from brainlayer.health_check import (
@@ -605,9 +606,12 @@ def build_backups_section(
             for key, reason in job_alerts.items()
         )
         if not (reclaim_failure and generic_db_alerts):
-            # Keep the dated missed-day explanation on the Backups card when
-            # a transient job alert is also active.
-            error_type = "job_alert:" + (job_alerts.get("backup-missed-day") or next(iter(job_alerts.values())))
+            # A live deferral alarm outranks everything (it is about now); then keep the dated
+            # missed-day explanation on the Backups card when a transient job alert is also active.
+            alarm = next((job_alerts[key] for key in sorted(job_alerts) if is_deferral_alarm_key(key)), None)
+            error_type = "job_alert:" + (
+                alarm or job_alerts.get("backup-missed-day") or next(iter(job_alerts.values()))
+            )
         alert_input = record_input(resolved_alert_path, status="read", rows_or_bytes=None)
         inputs.append(alert_input)
         if alert_input.get("status") == "future":

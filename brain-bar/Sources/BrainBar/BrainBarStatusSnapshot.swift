@@ -104,6 +104,10 @@ struct BrainBarStatusSnapshot: Equatable, Sendable {
     /// Job alerts whose key itself reports a recovery or a deferral, never an active failure.
     /// Active incidents remain visible until their producer clears them.
     static let informationalAlertKeys: Set<String> = ["fleet-watchdog-hold", "brainbar-activation-brew"]
+    /// `<backup job>-deferral-alarm`: the escalation `backup_deferral_alarm.alert_key` writes.
+    static func isBackupDeferralAlarm(key: String) -> Bool {
+        key.hasPrefix("backup") && key.hasSuffix("-deferral-alarm")
+    }
     /// Known advisory health-check codes.
     static let neutralBadgeCodes: Set<String> = ["queue_backed_up", "missing_embeddings_scan_incomplete"]
     static let requiredCalendarJobs: [BrainLayerLaunchdJob] = [.index, .backupDaily, .jsonlBackup, .maintenanceNightly, .maintenanceWeekly]
@@ -438,6 +442,14 @@ struct BrainBarStatusSnapshot: Equatable, Sendable {
                                           ?? "next retry time unavailable"), jobs: job.map { [$0] } ?? [],
                                   alertKey: key, alertReason: reason))
             case let .backup(job):
+                if isBackupDeferralAlarm(key: key) {
+                    // A backup still deferring past its escalation threshold is the one job alert that
+                    // lights the dot: it is about now, not a past run (`backup_deferral_alarm`). It
+                    // stands as its own issue so a quiet run notice can never absorb its severity.
+                    builder.add(.init(id: "alert.\(key)", component: .backups, severity: .attention, text: reason,
+                                      jobs: [.backupDaily], alertKey: key, alertReason: reason))
+                    continue
+                }
                 // One failed run is one issue: the alert joins its job's run issue (Show log keeps its key).
                 var text = reason
                 // Only the generic alert takes the measured sentence; a distinct live diagnosis stays as is.

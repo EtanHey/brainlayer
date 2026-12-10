@@ -356,6 +356,27 @@ def test_missed_backup_explanation_remains_visible_with_a_transient_alert(tmp_pa
     assert result["error_type"] == "job_alert:" + missed
 
 
+def test_live_deferral_alarm_outranks_the_waiting_line_and_a_missed_day(tmp_path):
+    alerts = tmp_path / "alerts.json"
+    missed = "2026-12-08 database backup missed. Snapshot unconfirmed. Drive verification unconfirmed."
+    alarm = "Backup alarm: the database snapshot has deferred 72 times over 6.0 h behind the heavy-work gate"
+    alerts.write_text(
+        json.dumps(
+            {
+                "backup-snapshot": "backup waiting behind the heavy-work gate since 2026-12-09T15:20:55+02:00: x",
+                "backup-missed-day": missed,
+                "backup-snapshot-deferral-alarm": alarm,
+            }
+        )
+    )
+    env = {**_env("healthy-dev"), "BRAINLAYER_JOB_ALERT_PATH": str(alerts), "BRAINLAYER_DB": str(tmp_path / "db")}
+
+    def record(path, **kwargs):
+        return {"path": str(path), "status": kwargs.get("status", "read")}
+
+    assert build_backups_section(env=env, record_input=record, now=NOW)["error_type"] == "job_alert:" + alarm
+
+
 def test_usable_expiring_consent_does_not_force_backup_error(tmp_path, monkeypatch):
     from types import SimpleNamespace
 

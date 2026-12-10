@@ -406,6 +406,8 @@ def isolate_backup_daily_log(monkeypatch, tmp_path):
     """Keep backup_daily tests and subprocesses from appending to the production heartbeat log."""
     monkeypatch.setenv("BRAINLAYER_BACKUP_LOG_PATH", str(tmp_path / "pytest-backup-daily.log"))
     monkeypatch.setenv("BRAINLAYER_BACKUP_LOG_PROVENANCE", "pytest")
+    # The deferral alarm appends to orc's real inbox by default; tests never reach it.
+    monkeypatch.setenv("BRAINLAYER_BACKUP_ALARM_INBOX", str(tmp_path / "pytest-orc-inbox.md"))
 
 
 @pytest.fixture(autouse=True)

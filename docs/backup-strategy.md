@@ -204,6 +204,19 @@ the window from their own gate start.
 | `BRAINLAYER_BACKUP_UPLOAD_LOCK_PATH` | `~/.brainlayer-backup-upload.lock`; upload only |
 | `BRAINLAYER_BACKUP_HEAVY_LOG_PATH` | `~/.<host>-heavy.log`; heavy-phase admission log |
 | `BRAINLAYER_BACKUP_UPLOAD_LOG_PATH` | Private upload lock path with `.log` suffix; upload admission log |
+| `BRAINLAYER_BACKUP_DEFERRAL_ALARM_COUNT` | 144; deferrals of one occurrence before the escalation alarm |
+| `BRAINLAYER_BACKUP_DEFERRAL_ALARM_HOURS` | 6; hours since an occurrence's first deferral before the escalation alarm |
+| `BRAINLAYER_BACKUP_DEFERRAL_STATE_PATH` | `backup-deferral-escalation.json` beside `job-alerts.json`; per-job count and first-deferral time |
+| `BRAINLAYER_BACKUP_ALARM_INBOX` | Unset; the fleet inbox path, set per Mac in the process env or `brainlayer.env` (each Mac has its own inbox file); unset or empty sends no inbox line |
+
+**Deferral escalation.** Each gate deferral is counted against its occurrence (the calendar's
+dated due time, else the local day) in a state file, so calendar retries in fresh processes add to
+one count. At the count or the hours threshold, whichever comes first, the gate raises one alarm:
+a `<job>-deferral-alarm` job alert that BrainBar shows as a dot (the quiet "Backup waiting" line
+never does), `BRAINLAYER_ALARM BACKUP_DEFERRAL_ESCALATED` on stderr and telemetry, and one
+`### brainlayer-backup -> @orc` block appended to an existing inbox (a missing inbox is logged; the
+alarm stands). Admission, a new occurrence, or the scheduled occurrence ending clears it. The
+upload phase uses the same gate, so a deferred Drive upload escalates the same way.
 
 Apply a floor override to one invocation, without changing installed defaults:
 

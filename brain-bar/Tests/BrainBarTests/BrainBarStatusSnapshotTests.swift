@@ -229,6 +229,27 @@ final class BrainBarStatusSnapshotTests: XCTestCase {
         XCTAssertEqual(value.backups.badge, .attention)
     }
 
+    /// 7-10 Dec 2026: 879 deferrals showed only as a quiet "Backup waiting" line. The escalated
+    /// alarm (`backup_deferral_alarm`) is the one job alert that lights the dot everywhere.
+    func testBackupDeferralAlarmIsADotWhileTheWaitingLineIsNot() {
+        var inputs = Self.healthy()
+        let waiting = "backup waiting behind the heavy-work gate since 2026-10-26T15:55:00+02:00: "
+            + "heavy lock held by another lane (never cleared by backup)"
+        inputs.jobAlerts = BrainBarJobAlerts(active: ["backup-snapshot": waiting])
+        Self.assertAgree(inputs, dot: false, "quiet waiting line")
+
+        let alarm = "Backup alarm: the database snapshot has deferred 72 times over 6.0 h behind the heavy-work "
+            + "gate since 2026-10-26T09:55:00+02:00; last cause: heavy lock held by another lane (never cleared by backup)"
+        inputs.jobAlerts = BrainBarJobAlerts(active: ["backup-snapshot": waiting, "backup-snapshot-deferral-alarm": alarm])
+        let (snapshot, value) = Self.assertAgree(inputs, dot: true, "deferral alarm")
+        XCTAssertEqual(value.dashboardItems, [alarm])
+        XCTAssertEqual(value.backups.badge, .attention)
+        let issue = try? XCTUnwrap(snapshot.issues.first { $0.alertKey == "backup-snapshot-deferral-alarm" })
+        XCTAssertEqual(issue?.severity, .attention)
+        XCTAssertTrue(BrainBarStatusSnapshot.isBackupDeferralAlarm(key: "backup-daily-deferral-alarm"))
+        XCTAssertFalse(BrainBarStatusSnapshot.isBackupDeferralAlarm(key: "backup-missed-day"))
+    }
+
     func testStaleTranscriptCopyWithFreshDatabaseIsADot() {
         var inputs = Self.healthy()
         inputs.backups = .measured(Self.backups(transcripts: Self.hoursAgo(37)))
