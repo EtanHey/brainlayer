@@ -1,0 +1,579 @@
+#!/usr/bin/env python3
+"""BrainLayer memory scoreboard: how much memory BrainLayer holds on this Mac.
+
+Stdlib only, Python 3.9+, no ``brainlayer`` import, read-only. It runs the same
+way on either Mac, including over ssh with the script on stdin::
+
+    python3 scripts/memory_scoreboard.py                  # snapshot table
+    python3 scripts/memory_scoreboard.py --json           # snapshot JSON
+    python3 scripts/memory_scoreboard.py --watch 600 --interval 10
+    ssh m1 'python3 -' < scripts/memory_scoreboard.py
+    ssh m1 'python3 - --watch 600 --interval 10' < scripts/memory_scoreboard.py
+
+Processes are found with ``pgrep -f <pattern>`` (pids only). The kind comes
+from which pattern matched. The script never reads or prints a command line:
+``ps`` is asked only for pid, ppid, elapsed time and the short executable name.
+
+Per process: ``footprint -p`` (phys_footprint, its lifetime peak, the
+IOAccelerator category), ``top -l 1 -stats pid,mem,cmprs`` (compressed part),
+``lsof -p`` (working folder, owned unix sockets, TCP listen ports, and whether
+the bge-large weights file is memory-mapped).
+
+An embedder copy is a process that holds a resident ``BAAI/bge-large-en-v1.5``:
+either a Metal (``IOAccelerator (graphics)``) category of at least
+``MPS_EMBEDDER_MB`` (the model on MPS), or a memory-mapped bge-large weights
+file (the model on CPU, safetensors mmap). Validated on 2026-12-10 against the
+live M4: the hybrid helper and the index pass showed 2057 MB / 3089 MB Metal
+and no mapped weights; the hotlane showed no Metal and the 1.3 GB weights blob
+mapped. A CPU copy's weights sit mostly in clean file-backed pages, which
+``phys_footprint`` does not count, so ``map_mb`` (footprint's clean
+"mapped file" size) is printed beside it.
+
+Every run also prints the SYSTEM compressor size (``vm_stat`` "Pages occupied
+by compressor" x page size, GB) next to BrainLayer's own compressed sum; in
+``--watch`` mode at start, peak and end of the window.
+
+``other_brainlayer_mb`` is any other python process whose arguments mention
+brainlayer (an ad-hoc CLI run, a test run in a checkout). It is inside the
+total and printed separately so a reader can discount it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from typing import Callable, Dict, List, Optional, Tuple
+
+# (kind, pgrep -f pattern, allowed short executable name regex). Order matters:
+# the first kind whose pattern matches a pid owns it. The executable-name check
+# keeps shells and agent CLIs whose arguments merely mention a pattern out.
+PYTHON_COMM = r"(?i)^python"
+KINDS: List[Tuple[str, str, str]] = [
+    ("hybrid-helper", r"brainbar_hybrid_helper", PYTHON_COMM),
+    ("hotlane", r"hotlane_brainbar_daemon", PYTHON_COMM),
+    ("index", r"brainlayer index( |$)", PYTHON_COMM),
+    ("watch", r"brainlayer watch( |$)", PYTHON_COMM),
+    ("drain", r"brainlayer drain( |$)", PYTHON_COMM),
+    (
+        "maintenance-supervisor",
+        r"brainlayer daemon( |$)|brainlayer maintenance-calendar( |$)|brainlayer\.supervisor",
+        PYTHON_COMM,
+    ),
+    ("t3-ingest", r"brainlayer ingest-t3( |$)", PYTHON_COMM),
+    (
+        "maintenance-job",
+        r"-m brainlayer\.(maintenance|log_cap)( |$)|throughput-watchdog"
+        r"|brainlayer (observability|health-check|decay|t3-audit|p0-counter|repair-fts|wal-checkpoint)( |$)",
+        PYTHON_COMM,
+    ),
+    (
+        "backup",
+        r"lib/brainlayer/(backup-daily|jsonl-backup)\.sh|-m brainlayer\.(backup_daily|jsonl_backup)( |$)",
+        r"(?i)^(python|bash)",
+    ),
+    ("brainbar-daemon", r"BrainBar\.app/Contents/MacOS/BrainBarDaemon", r"^BrainBarDaemon"),
+    ("brainbar-gui", r"BrainBar\.app/Contents/MacOS/BrainBar( |$)", r"^BrainBar$"),
+    ("mcp-bridge", r"brainlayer-mcp-stdio-bridge", PYTHON_COMM),
+    ("other-brainlayer", r"brainlayer", PYTHON_COMM),
+]
+
+MPS_EMBEDDER_MB = 512.0
+MODEL_DIR_MARKER = "models--BAAI--bge-large-en-v1.5"
+MODEL_WEIGHTS_MIN_BYTES = 100 * 1024 * 1024
+HOME = os.path.expanduser("~")
+
+_UNIT_MB = {
+    "B": 1.0 / (1024 * 1024),
+    "K": 1.0 / 1024,
+    "KB": 1.0 / 1024,
+    "M": 1.0,
+    "MB": 1.0,
+    "G": 1024.0,
+    "GB": 1024.0,
+    "T": 1024.0 * 1024,
+    "TB": 1024.0 * 1024,
+}
+
+
+def _run(argv: List[str], timeout: float = 30.0) -> str:
+    try:
+        proc = subprocess.run(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            universal_newlines=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return proc.stdout or ""
+
+
+def size_to_mb(text: str) -> Optional[float]:
+    """'2747 MB', '8928 KB', '0 B', '475M', '1.2G', '986K+' -> MB."""
+    match = re.match(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGT]?B?)[+-]?\s*$", text.strip())
+    if not match:
+        return None
+    unit = match.group(2) or "B"
+    return float(match.group(1)) * _UNIT_MB[unit]
+
+
+def parse_elapsed(etime: str) -> Optional[int]:
+    """ps etime '[[dd-]hh:]mm:ss' -> seconds."""
+    etime = etime.strip()
+    match = re.match(r"^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$", etime)
+    if not match:
+        return None
+    days, hours, minutes, seconds = (int(g) if g else 0 for g in match.groups())
+    return ((days * 24 + hours) * 60 + minutes) * 60 + seconds
+
+
+def parse_footprint(text: str) -> Dict[str, Optional[float]]:
+    """Parse `footprint -p PID` summary output."""
+    out: Dict[str, Optional[float]] = {
+        "footprint_mb": None,
+        "footprint_lifetime_peak_mb": None,
+        "ioaccel_graphics_mb": 0.0,
+        "mapped_file_clean_mb": 0.0,
+    }
+    for line in text.splitlines():
+        stripped = line.strip()
+        match = re.match(r"^phys_footprint:\s*(.+)$", stripped)
+        if match:
+            out["footprint_mb"] = size_to_mb(match.group(1))
+            continue
+        match = re.match(r"^phys_footprint_peak:\s*(.+)$", stripped)
+        if match:
+            out["footprint_lifetime_peak_mb"] = size_to_mb(match.group(1))
+            continue
+        if out["footprint_mb"] is None:
+            match = re.search(r"Footprint:\s*([0-9.]+ [KMGT]?B)", stripped)
+            if match:
+                out["footprint_mb"] = size_to_mb(match.group(1))
+                continue
+        match = re.match(
+            r"^([0-9.]+ [KMGT]?B)\s+([0-9.]+ [KMGT]?B)\s+[0-9.]+ [KMGT]?B\s+\d+\s+(.+)$",
+            stripped,
+        )
+        if match and match.group(3) == "IOAccelerator (graphics)":
+            out["ioaccel_graphics_mb"] = size_to_mb(match.group(1))
+        elif match and match.group(3) == "mapped file":
+            # Clean file-backed pages (e.g. CPU safetensors weights). Not in phys_footprint.
+            out["mapped_file_clean_mb"] = size_to_mb(match.group(2))
+    return out
+
+
+def parse_vm_stat(text: str) -> Optional[float]:
+    """`vm_stat` -> system compressor size in GB ("Pages occupied by compressor" x page size)."""
+    page = re.search(r"page size of (\d+) bytes", text)
+    occupied = re.search(r"^Pages occupied by compressor:\s*(\d+)\.?\s*$", text, re.MULTILINE)
+    if not page or not occupied:
+        return None
+    return int(occupied.group(1)) * int(page.group(1)) / (1024.0**3)
+
+
+def parse_top(text: str) -> Dict[int, Dict[str, Optional[float]]]:
+    """Parse `top -l 1 -stats pid,mem,cmprs` rows -> {pid: {mem_mb, compressed_mb}}."""
+    rows: Dict[int, Dict[str, Optional[float]]] = {}
+    in_table = False
+    for line in text.splitlines():
+        parts = line.split()
+        if parts[:3] == ["PID", "MEM", "CMPRS"]:
+            in_table = True
+            continue
+        if not in_table or len(parts) < 3 or not parts[0].isdigit():
+            continue
+        rows[int(parts[0])] = {"mem_mb": size_to_mb(parts[1]), "compressed_mb": size_to_mb(parts[2])}
+    return rows
+
+
+def parse_lsof(text: str) -> Dict[str, object]:
+    """Parse `lsof -p PID -P -n -FftnT` field output.
+
+    Returns the working folder, owned unix socket paths, TCP listen addresses
+    and memory-mapped (``txt``) paths under the bge-large model folder.
+    """
+    cwd: Optional[str] = None
+    unix: set = set()
+    listen: set = set()
+    model_maps: set = set()
+    fd = ftype = name = None
+    tcp_listen = False
+
+    def flush() -> None:
+        nonlocal cwd
+        if fd is None or name is None:
+            return
+        if fd == "cwd":
+            cwd = name
+        elif ftype == "unix" and name.startswith("/"):
+            unix.add(name)
+        elif ftype in ("IPv4", "IPv6") and tcp_listen:
+            listen.add(name)
+        elif fd == "txt" and MODEL_DIR_MARKER in name:
+            model_maps.add(name)
+
+    for line in text.splitlines():
+        if not line:
+            continue
+        tag, value = line[0], line[1:]
+        if tag in ("p", "f"):
+            flush()
+            fd = value if tag == "f" else None
+            ftype = name = None
+            tcp_listen = False
+        elif tag == "t":
+            ftype = value
+        elif tag == "n":
+            name = value
+        elif tag == "T" and value == "ST=LISTEN":
+            tcp_listen = True
+    flush()
+    return {
+        "cwd": cwd,
+        "unix_sockets": sorted(unix),
+        "tcp_listen": sorted(listen),
+        "model_maps": sorted(model_maps),
+    }
+
+
+def parse_ps(text: str) -> Dict[int, Dict[str, object]]:
+    """Parse `ps -o pid=,ppid=,etime=,ucomm=` rows."""
+    rows: Dict[int, Dict[str, object]] = {}
+    for line in text.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) < 4 or not parts[0].isdigit():
+            continue
+        rows[int(parts[0])] = {
+            "ppid": int(parts[1]) if parts[1].isdigit() else None,
+            "elapsed": parts[2],
+            "elapsed_s": parse_elapsed(parts[2]),
+            "comm": parts[3].strip(),
+        }
+    return rows
+
+
+def classify(matches: Dict[str, List[int]], ps_rows: Dict[int, Dict[str, object]]) -> Dict[int, str]:
+    """Assign each pid the first kind whose pattern matched it and whose executable fits."""
+    owned: Dict[int, str] = {}
+    for kind, _pattern, comm_re in KINDS:
+        for pid in matches.get(kind, []):
+            if pid in owned or pid not in ps_rows:
+                continue
+            if re.search(comm_re, str(ps_rows[pid]["comm"])):
+                owned[pid] = kind
+    return owned
+
+
+def _file_size(path: str) -> Optional[int]:
+    try:
+        return os.stat(path).st_size
+    except OSError:
+        return None
+
+
+def embedder_signal(
+    ioaccel_mb: Optional[float],
+    model_maps: List[str],
+    file_size: Callable[[str], Optional[int]] = _file_size,
+) -> Optional[str]:
+    """Why this process counts as holding a resident bge-large copy, or None."""
+    if ioaccel_mb is not None and ioaccel_mb >= MPS_EMBEDDER_MB:
+        return "mps"
+    for path in model_maps:
+        size = file_size(path)
+        # A vanished path (size None) is still a live mapping of the weights.
+        if size is None or size >= MODEL_WEIGHTS_MIN_BYTES:
+            return "mmap"
+    return None
+
+
+def short_path(path: Optional[str]) -> Optional[str]:
+    if path and (path == HOME or path.startswith(HOME + os.sep)):
+        return "~" + path[len(HOME) :]
+    return path
+
+
+def discover() -> Tuple[Dict[int, str], Dict[int, Dict[str, object]]]:
+    matches: Dict[str, List[int]] = {}
+    me = os.getpid()
+    for kind, pattern, _comm in KINDS:
+        pids = [int(p) for p in _run(["pgrep", "-f", pattern]).split() if p.isdigit()]
+        matches[kind] = [p for p in pids if p != me]
+    all_pids = sorted({p for pids in matches.values() for p in pids})
+    if not all_pids:
+        return {}, {}
+    ps_rows = parse_ps(_run(["ps", "-o", "pid=,ppid=,etime=,ucomm=", "-p", ",".join(str(p) for p in all_pids)]))
+    return classify(matches, ps_rows), ps_rows
+
+
+def sample() -> Dict[str, object]:
+    kinds, ps_rows = discover()
+    pids = sorted(kinds)
+    top_rows: Dict[int, Dict[str, Optional[float]]] = {}
+    if pids:
+        argv = ["top", "-l", "1", "-stats", "pid,mem,cmprs"]
+        for pid in pids:
+            argv += ["-pid", str(pid)]
+        top_rows = parse_top(_run(argv))
+    procs: List[Dict[str, object]] = []
+    for pid in pids:
+        fp = parse_footprint(_run(["footprint", "-p", str(pid)]))
+        if fp["footprint_mb"] is None:
+            continue  # exited between discovery and measurement
+        lsof = parse_lsof(_run(["lsof", "-p", str(pid), "-P", "-n", "-FftnT"]))
+        signal = embedder_signal(fp["ioaccel_graphics_mb"], lsof["model_maps"])  # type: ignore[arg-type]
+        row = ps_rows[pid]
+        procs.append(
+            {
+                "pid": pid,
+                "ppid": row["ppid"],
+                "kind": kinds[pid],
+                "elapsed": row["elapsed"],
+                "elapsed_s": row["elapsed_s"],
+                "cwd": short_path(lsof["cwd"]),  # type: ignore[arg-type]
+                "unix_sockets": [short_path(s) for s in lsof["unix_sockets"]],  # type: ignore[union-attr]
+                "tcp_listen": lsof["tcp_listen"],
+                "footprint_mb": _r(fp["footprint_mb"]),
+                "footprint_lifetime_peak_mb": _r(fp["footprint_lifetime_peak_mb"]),
+                "compressed_mb": _r(top_rows.get(pid, {}).get("compressed_mb")),
+                "ioaccel_graphics_mb": _r(fp["ioaccel_graphics_mb"]),
+                "mapped_file_clean_mb": _r(fp["mapped_file_clean_mb"]),
+                "embedder": signal,
+            }
+        )
+    return {
+        "host": socket.gethostname().split(".")[0],
+        "timestamp": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+        "pressure_level": _pressure(),
+        "system_compressor_gb": _r2(parse_vm_stat(_run(["vm_stat"]))),
+        "processes": procs,
+        "totals": totals(procs),
+    }
+
+
+def _r(value: Optional[float]) -> Optional[float]:
+    return None if value is None else round(value, 1)
+
+
+def _r2(value: Optional[float]) -> Optional[float]:
+    return None if value is None else round(value, 2)
+
+
+def _pressure() -> Optional[int]:
+    text = _run(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"]).strip()
+    return int(text) if text.isdigit() else None
+
+
+def totals(procs: List[Dict[str, object]]) -> Dict[str, object]:
+    embedders = [p for p in procs if p.get("embedder")]
+    return {
+        "footprint_mb": _r(sum(float(p["footprint_mb"] or 0) for p in procs)),
+        "compressed_mb": _r(sum(float(p["compressed_mb"] or 0) for p in procs)),
+        "mapped_file_clean_mb": _r(sum(float(p.get("mapped_file_clean_mb") or 0) for p in procs)),
+        "other_brainlayer_mb": _r(sum(float(p["footprint_mb"] or 0) for p in procs if p["kind"] == "other-brainlayer")),
+        "embedder_copies": len(embedders),
+        "embedder_pids": [p["pid"] for p in embedders],
+        "process_count": len(procs),
+    }
+
+
+def watch(window_s: float, interval_s: float) -> Dict[str, object]:
+    """Sample repeatedly; report per-process and simultaneous-total peaks over the window."""
+    start = time.time()
+    samples: List[Dict[str, object]] = []
+    peaks: Dict[int, Dict[str, object]] = {}
+    while True:
+        snap = sample()
+        samples.append(snap)
+        for proc in snap["processes"]:  # type: ignore[union-attr]
+            pid = proc["pid"]
+            seen = peaks.get(pid)
+            if seen is None:
+                seen = dict(proc)
+                seen["first_seen"] = snap["timestamp"]
+                seen["footprint_peak_mb"] = proc["footprint_mb"]
+                seen["compressed_peak_mb"] = proc["compressed_mb"]
+                seen["embedder_seen"] = proc["embedder"]
+                peaks[pid] = seen
+            else:
+                seen["footprint_peak_mb"] = max(float(seen["footprint_peak_mb"] or 0), float(proc["footprint_mb"] or 0))
+                seen["compressed_peak_mb"] = max(
+                    float(seen["compressed_peak_mb"] or 0), float(proc["compressed_mb"] or 0)
+                )
+                seen["footprint_lifetime_peak_mb"] = proc["footprint_lifetime_peak_mb"]
+                for key in ("ioaccel_graphics_mb", "mapped_file_clean_mb"):
+                    seen[key] = max(float(seen.get(key) or 0), float(proc.get(key) or 0))
+                seen["embedder_seen"] = seen["embedder_seen"] or proc["embedder"]
+            seen["last_seen"] = snap["timestamp"]
+        if time.time() - start + interval_s > window_s:
+            break
+        time.sleep(interval_s)
+    peak_snap = max(samples, key=lambda s: float(s["totals"]["footprint_mb"] or 0))  # type: ignore[index]
+    procs = [peaks[pid] for pid in sorted(peaks)]
+    last = samples[-1]
+    return {
+        "mode": "watch",
+        "host": last["host"],
+        "timestamp": samples[0]["timestamp"],
+        "end_timestamp": last["timestamp"],
+        "window_s": window_s,
+        "interval_s": interval_s,
+        "sample_count": len(samples),
+        "pressure_level": last["pressure_level"],
+        "pressure_level_max": max((s["pressure_level"] or 0) for s in samples),
+        "system_compressor_gb": {
+            "start": samples[0]["system_compressor_gb"],
+            "peak": _max_or_none(s["system_compressor_gb"] for s in samples),
+            "end": last["system_compressor_gb"],
+        },
+        "processes": procs,
+        "totals": {
+            "peak_footprint_mb": peak_snap["totals"]["footprint_mb"],  # type: ignore[index]
+            "peak_at": peak_snap["timestamp"],
+            "peak_compressed_mb": max(float(s["totals"]["compressed_mb"] or 0) for s in samples),  # type: ignore[index]
+            "peak_mapped_file_clean_mb": max(float(s["totals"]["mapped_file_clean_mb"] or 0) for s in samples),  # type: ignore[index]
+            "embedder_copies_max": max(int(s["totals"]["embedder_copies"]) for s in samples),  # type: ignore[index]
+            "embedder_pids_seen": [p["pid"] for p in procs if p.get("embedder_seen")],
+            "sum_of_process_peaks_mb": _r(sum(float(p["footprint_peak_mb"] or 0) for p in procs)),
+            "process_count_seen": len(procs),
+        },
+    }
+
+
+def _max_or_none(values) -> Optional[float]:  # type: ignore[no-untyped-def]
+    present = [v for v in values if v is not None]
+    return max(present) if present else None
+
+
+def _fmt(value: object) -> str:
+    if value is None:
+        return "-"
+    if isinstance(value, float):
+        return "%.0f" % value
+    return str(value)
+
+
+def render_table(report: Dict[str, object]) -> str:
+    is_watch = report.get("mode") == "watch"
+    fp_key = "footprint_peak_mb" if is_watch else "footprint_mb"
+    cm_key = "compressed_peak_mb" if is_watch else "compressed_mb"
+    emb_key = "embedder_seen" if is_watch else "embedder"
+    header = [
+        "pid",
+        "ppid",
+        "kind",
+        "elapsed",
+        "peak_mb" if is_watch else "fp_mb",
+        "life_peak_mb",
+        "cmprs_mb",
+        "metal_mb",
+        "map_mb",
+        "embedder",
+        "cwd",
+        "sockets/ports",
+    ]
+    rows = [header]
+    for p in report["processes"]:  # type: ignore[union-attr]
+        sockets = list(p.get("unix_sockets") or []) + list(p.get("tcp_listen") or [])
+        rows.append(
+            [
+                _fmt(p["pid"]),
+                _fmt(p["ppid"]),
+                _fmt(p["kind"]),
+                _fmt(p["elapsed"]),
+                _fmt(p[fp_key]),
+                _fmt(p["footprint_lifetime_peak_mb"]),
+                _fmt(p[cm_key]),
+                _fmt(p["ioaccel_graphics_mb"]),
+                _fmt(p.get("mapped_file_clean_mb")),
+                _fmt(p[emb_key]),
+                _fmt(p["cwd"]),
+                ",".join(sockets) or "-",
+            ]
+        )
+    widths = [max(len(r[i]) for r in rows) for i in range(len(header) - 1)]
+    lines = []
+    for r in rows:
+        lines.append("  ".join(r[i].ljust(widths[i]) for i in range(len(widths))) + "  " + r[-1])
+    lines.append(totals_line(report))
+    return "\n".join(lines)
+
+
+def _gb(value: object) -> str:
+    return "-" if value is None else "%.2f" % float(value)  # type: ignore[arg-type]
+
+
+def totals_line(report: Dict[str, object]) -> str:
+    t = report["totals"]  # type: ignore[assignment]
+    if report.get("mode") == "watch":
+        comp = report["system_compressor_gb"]  # type: ignore[assignment]
+        return (
+            "TOTAL host=%s window=%ss samples=%s %s..%s peak_footprint_mb=%s (at %s) "
+            "peak_compressed_mb=%s peak_mapped_file_mb=%s embedder_copies_max=%s embedder_pids_seen=%s "
+            "system_compressor_gb=start:%s,peak:%s,end:%s pressure_max=%s"
+            % (
+                report["host"],
+                _fmt(report["window_s"]),
+                report["sample_count"],
+                report["timestamp"],
+                report["end_timestamp"],
+                _fmt(t["peak_footprint_mb"]),  # type: ignore[index]
+                t["peak_at"],  # type: ignore[index]
+                _fmt(t["peak_compressed_mb"]),  # type: ignore[index]
+                _fmt(t["peak_mapped_file_clean_mb"]),  # type: ignore[index]
+                t["embedder_copies_max"],  # type: ignore[index]
+                ",".join(str(p) for p in t["embedder_pids_seen"]) or "-",  # type: ignore[index]
+                _gb(comp["start"]),  # type: ignore[index]
+                _gb(comp["peak"]),  # type: ignore[index]
+                _gb(comp["end"]),  # type: ignore[index]
+                report["pressure_level_max"],
+            )
+        )
+    return (
+        "TOTAL host=%s ts=%s brainlayer_footprint_mb=%s compressed_mb=%s mapped_file_mb=%s "
+        "other_brainlayer_mb=%s embedder_copies=%s embedder_pids=%s system_compressor_gb=%s pressure=%s"
+        % (
+            report["host"],
+            report["timestamp"],
+            _fmt(t["footprint_mb"]),  # type: ignore[index]
+            _fmt(t["compressed_mb"]),  # type: ignore[index]
+            _fmt(t["mapped_file_clean_mb"]),  # type: ignore[index]
+            _fmt(t["other_brainlayer_mb"]),  # type: ignore[index]
+            t["embedder_copies"],  # type: ignore[index]
+            ",".join(str(p) for p in t["embedder_pids"]) or "-",  # type: ignore[index]
+            _gb(report["system_compressor_gb"]),
+            _fmt(report["pressure_level"]),
+        )
+    )
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="memory_scoreboard.py",
+        description="Read-only BrainLayer memory scoreboard for this Mac (stdlib only, Python 3.9+).",
+        epilog="Over ssh: ssh m1 'python3 - --watch 600 --interval 10' < scripts/memory_scoreboard.py",
+    )
+    parser.add_argument("--watch", type=float, metavar="SECONDS", help="sample for SECONDS and report peaks")
+    parser.add_argument("--interval", type=float, default=5.0, metavar="N", help="seconds between samples (default 5)")
+    parser.add_argument("--json", action="store_true", help="machine-readable JSON instead of the table")
+    args = parser.parse_args(argv)
+    if args.watch is not None and (args.watch <= 0 or args.interval <= 0):
+        parser.error("--watch and --interval must be positive")
+    report = watch(args.watch, args.interval) if args.watch else sample()
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(render_table(report))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
