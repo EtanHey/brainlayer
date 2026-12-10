@@ -343,17 +343,34 @@ def short_path(path: Optional[str]) -> Optional[str]:
     return path
 
 
-def discover(run: Runner = _run_status) -> Tuple[Dict[int, str], Dict[int, Dict[str, object]]]:
+DiscoveryErrors = List[Dict[str, object]]
+
+
+def discover(
+    run: Runner = _run_status, pid_alive: Callable[[int], bool] = _pid_alive
+) -> Tuple[Dict[int, str], Dict[int, Dict[str, object]], DiscoveryErrors]:
+    """Find BrainLayer pids. A failed discovery probe is recorded, never read as
+    "no processes": pgrep exit 1 means no match; any other nonzero exit, or a
+    pgrep that could not run, is an error. ps is in error when it could not run
+    or a discovered pid that is still alive is missing from its rows."""
     matches: Dict[str, List[int]] = {}
+    errors: DiscoveryErrors = []
     me = os.getpid()
     for kind, pattern, _comm in KINDS:
-        pids = [int(p) for p in run(["pgrep", "-f", pattern])[1].split() if p.isdigit()]
+        code, out = run(["pgrep", "-f", "--", pattern])
+        if code not in (0, 1):
+            errors.append({"probe": "pgrep", "kind": kind, "code": code})
+        pids = [int(p) for p in out.split() if p.isdigit()]
         matches[kind] = [p for p in pids if p != me]
     all_pids = sorted({p for pids in matches.values() for p in pids})
     if not all_pids:
-        return {}, {}
-    ps_rows = parse_ps(run(["ps", "-o", "pid=,ppid=,etime=,ucomm=", "-p", ",".join(str(p) for p in all_pids)])[1])
-    return classify(matches, ps_rows), ps_rows
+        return {}, {}, errors
+    code, out = run(["ps", "-o", "pid=,ppid=,etime=,ucomm=", "-p", ",".join(str(p) for p in all_pids)])
+    ps_rows = parse_ps(out)
+    missing = [pid for pid in all_pids if pid not in ps_rows and pid_alive(pid)]
+    if code is None or missing:
+        errors.append({"probe": "ps", "code": code, "missing_live_pids": len(missing)})
+    return classify(matches, ps_rows), ps_rows, errors
 
 
 def sample(
@@ -364,7 +381,7 @@ def sample(
     """One snapshot. A probe that fails for a live pid keeps the row with nulls and
     a ``probe_errors`` entry, and the totals say they are partial; only a pid that
     is gone is dropped, and it is listed in ``exited_pids``."""
-    kinds, ps_rows = discover(run)
+    kinds, ps_rows, discovery_errors = discover(run, pid_alive)
     pids = sorted(kinds)
     top_rows: Dict[int, Dict[str, Optional[float]]] = {}
     if pids:
@@ -385,7 +402,7 @@ def sample(
             fp = {key: None for key in fp}
         lsof_code, lsof_out = run(["lsof", "-p", str(pid), "-P", "-n", "-FftnT"])
         lsof = parse_lsof(lsof_out)
-        if lsof["cwd"] is None:
+        if lsof_code != 0 or lsof["cwd"] is None:
             errors.append("lsof")
         compressed = top_rows.get(pid, {}).get("compressed_mb")
         if compressed is None:
@@ -420,7 +437,8 @@ def sample(
         "system_compressor_gb": _r2(parse_vm_stat(run(["vm_stat"])[1])),
         "processes": procs,
         "exited_pids": exited,
-        "totals": totals(procs),
+        "discovery_errors": discovery_errors,
+        "totals": totals(procs, discovery_errors),
     }
 
 
@@ -444,12 +462,19 @@ def _sum_known(procs: List[Dict[str, object]], key: str) -> Tuple[Optional[float
     return _r(sum(known)), len(known) < len(values)
 
 
-def totals(procs: List[Dict[str, object]]) -> Dict[str, object]:
+def totals(procs: List[Dict[str, object]], discovery_errors: Optional[DiscoveryErrors] = None) -> Dict[str, object]:
+    """Sums over known values. A failed discovery probe means processes may be
+    missing altogether, so every total is then a lower bound."""
+    missed = bool(discovery_errors)
     embedders = [p for p in procs if p.get("embedder_evidence")]
     footprint, footprint_partial = _sum_known(procs, "footprint_mb")
     compressed, compressed_partial = _sum_known(procs, "compressed_mb")
     mapped, mapped_partial = _sum_known(procs, "mapped_file_clean_mb")
-    other, _ = _sum_known([p for p in procs if p["kind"] == "other-brainlayer"], "footprint_mb")
+    other, other_partial = _sum_known([p for p in procs if p["kind"] == "other-brainlayer"], "footprint_mb")
+    footprint_partial = footprint_partial or missed
+    compressed_partial = compressed_partial or missed
+    mapped_partial = mapped_partial or missed
+    other_partial = other_partial or missed
     return {
         "footprint_mb": footprint,
         "footprint_partial": footprint_partial,
@@ -458,12 +483,14 @@ def totals(procs: List[Dict[str, object]]) -> Dict[str, object]:
         "mapped_file_clean_mb": mapped,
         "mapped_file_partial": mapped_partial,
         "other_brainlayer_mb": other,
+        "other_brainlayer_partial": other_partial,
         "embedder_copies_likely": len(embedders),
-        "embedder_copies_partial": any(p.get("embedder_unknown") for p in procs),
+        "embedder_copies_partial": missed or any(p.get("embedder_unknown") for p in procs),
         "embedder_pids": [p["pid"] for p in embedders],
         "embedder_evidence": {str(p["pid"]): p["embedder_evidence"] for p in embedders},
         "unknown_rows": sum(1 for p in procs if p.get("probe_errors")),
-        "partial": footprint_partial or compressed_partial or mapped_partial,
+        "discovery_errors": len(discovery_errors or []),
+        "partial": footprint_partial or compressed_partial or mapped_partial or other_partial,
         "process_count": len(procs),
     }
 
@@ -559,6 +586,7 @@ def watch(
             "embedder_copies_partial": any(t["embedder_copies_partial"] for t in sample_totals),  # type: ignore[index]
             "sum_of_process_peaks_mb": _r(sum(float(p["footprint_peak_mb"] or 0) for p in procs)),
             "unknown_rows": sum(1 for p in procs if p.get("probe_errors")),
+            "discovery_errors": sum(int(t.get("discovery_errors") or 0) for t in sample_totals),  # type: ignore[union-attr]
             "partial": any(t["partial"] for t in sample_totals),  # type: ignore[index]
             "process_count_seen": len(procs),
         },
@@ -647,7 +675,7 @@ def totals_line(report: Dict[str, object]) -> str:
         return (
             "TOTAL host=%s window=%ss samples=%s %s..%s peak_footprint_mb=%s (at %s) "
             "peak_compressed_mb=%s peak_mapped_file_mb=%s embedder_copies_likely_max=%s embedder_pids_seen=%s "
-            "system_compressor_gb=start:%s,peak:%s,end:%s pressure_max=%s unknown_rows=%s exited=%s"
+            "system_compressor_gb=start:%s,peak:%s,end:%s pressure_max=%s unknown_rows=%s exited=%s discovery_errors=%s"
             % (
                 report["host"],
                 _fmt(report["window_s"]),
@@ -666,26 +694,28 @@ def totals_line(report: Dict[str, object]) -> str:
                 _fmt(report["pressure_level_max"]),
                 t["unknown_rows"],  # type: ignore[index]
                 len(exited),  # type: ignore[arg-type]
+                t["discovery_errors"],  # type: ignore[index]
             )
         )
     evidence = t["embedder_evidence"]  # type: ignore[index]
     return (
         "TOTAL host=%s ts=%s brainlayer_footprint_mb=%s compressed_mb=%s mapped_file_mb=%s "
         "other_brainlayer_mb=%s embedder_copies_likely=%s embedder_evidence=%s system_compressor_gb=%s "
-        "pressure=%s unknown_rows=%s exited=%s"
+        "pressure=%s unknown_rows=%s exited=%s discovery_errors=%s"
         % (
             report["host"],
             report["timestamp"],
             _mb(t["footprint_mb"], t["footprint_partial"]),  # type: ignore[index]
             _mb(t["compressed_mb"], t["compressed_partial"]),  # type: ignore[index]
             _mb(t["mapped_file_clean_mb"], t["mapped_file_partial"]),  # type: ignore[index]
-            _fmt(t["other_brainlayer_mb"]),  # type: ignore[index]
+            _mb(t["other_brainlayer_mb"], t["other_brainlayer_partial"]),  # type: ignore[index]
             _mb(t["embedder_copies_likely"], t["embedder_copies_partial"]),  # type: ignore[index]
             ",".join("%s:%s" % kv for kv in evidence.items()) or "-",  # type: ignore[union-attr]
             _gb(report["system_compressor_gb"]),
             _fmt(report["pressure_level"]),
             t["unknown_rows"],  # type: ignore[index]
             len(exited),  # type: ignore[arg-type]
+            t["discovery_errors"],  # type: ignore[index]
         )
     )
 

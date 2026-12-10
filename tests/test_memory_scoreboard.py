@@ -221,28 +221,53 @@ HELPER_LSOF = "p93070\nfcwd\ntDIR\nn/\n"
 
 
 class FakeRunner:
-    """Answers probes from canned outputs; `fail` names probes that return nothing."""
+    """Answers probes from canned outputs.
 
-    def __init__(self, fail=(), top_pids=(93070, 35052)):
+    `fail` names probes that exit 1 with no output (a tool, or (tool, arg));
+    `override` maps the same keys to an exact (exit code, stdout).
+    """
+
+    def __init__(self, fail=(), top_pids=(93070, 35052), override=None, other_pid=None):
         self.fail = set(fail)
         self.top_pids = top_pids
+        self.override = dict(override or {})
+        self.other_pid = other_pid
+        self.calls = []
+
+    def _forced(self, tool, argv):
+        for key in [tool] + [(tool, arg) for arg in argv]:
+            if key in self.override:
+                return self.override[key]
+            if key in self.fail:
+                return (1, "")
+        return None
 
     def __call__(self, argv):
+        self.calls.append(list(argv))
         tool = argv[0]
-        if tool in self.fail or any((tool, arg) in self.fail for arg in argv):
-            return (1, "")
+        forced = self._forced(tool, argv)
+        if forced is not None:
+            return forced
         if tool == "pgrep":
-            return (0, {"brainbar_hybrid_helper": "93070\n", "hotlane_brainbar_daemon": "35052\n"}.get(argv[-1], ""))
+            found = {"brainbar_hybrid_helper": "93070\n", "hotlane_brainbar_daemon": "35052\n"}
+            if self.other_pid:
+                found["brainlayer"] = "%d\n" % self.other_pid
+            out = found.get(argv[-1], "")
+            return (0 if out else 1, out)
         if tool == "ps":
-            return (0, "93070 91045 01-04:49:58 Python\n35052 90503 10:34:36 Python\n")
+            rows = "93070 91045 01-04:49:58 Python\n35052 90503 10:34:36 Python\n"
+            if self.other_pid:
+                rows += "%d 1 00:30 python3.13\n" % self.other_pid
+            return (0, rows)
         if tool == "top":
-            rows = "".join("%d  100M 50M\n" % pid for pid in self.top_pids)
+            pids = list(self.top_pids) + ([self.other_pid] if self.other_pid else [])
+            rows = "".join("%d  100M 50M\n" % pid for pid in pids)
             return (0, "Processes: 2 total\n\nPID    MEM   CMPRS\n" + rows)
         if tool == "footprint":
-            name = "footprint_helper_mps.txt" if argv[-1] == "93070" else "footprint_hotlane_cpu.txt"
+            name = "footprint_hotlane_cpu.txt" if argv[-1] == "35052" else "footprint_helper_mps.txt"
             return (0, fixture(name))
         if tool == "lsof":
-            return (0, HELPER_LSOF if argv[2] == "93070" else fixture("lsof_hotlane.txt"))
+            return (0, fixture("lsof_hotlane.txt") if argv[2] == "35052" else HELPER_LSOF)
         if tool == "vm_stat":
             return (0, fixture("vm_stat.txt"))
         if tool == "sysctl":
@@ -297,6 +322,73 @@ def test_lsof_failure_without_metal_makes_embedder_count_a_lower_bound():
     assert rows[35052]["embedder_evidence"] is None and rows[35052]["embedder_unknown"] is True
     assert snap["totals"]["embedder_copies_partial"] is True
     assert "embedder_copies_likely=1+ " in msb.render_table(snap).splitlines()[-1]
+
+
+# ---- discovery and partial marking (review round 2) --------------------------
+
+
+def test_pgrep_error_is_not_read_as_no_processes():
+    """pgrep exit 2 (bad pattern) or a pgrep that could not run used to yield
+    complete-looking totals with the processes silently missing."""
+    for code in (2, None):
+        snap = _sample(FakeRunner(override={("pgrep", "hotlane_brainbar_daemon"): (code, "")}))
+        assert snap["discovery_errors"] == [{"probe": "pgrep", "kind": "hotlane", "code": code}]
+        t = snap["totals"]
+        assert t["partial"] is True and t["footprint_partial"] is True and t["embedder_copies_partial"] is True
+        last = msb.render_table(snap).splitlines()[-1]
+        assert "brainlayer_footprint_mb=2778+ " in last and "discovery_errors=1" in last
+
+
+def test_pgrep_no_match_is_not_an_error():
+    snap = _sample(FakeRunner())
+    assert snap["discovery_errors"] == []
+    assert "discovery_errors=0" in msb.render_table(snap).splitlines()[-1]
+
+
+def test_ps_failure_marks_report_partial():
+    snap = _sample(FakeRunner(override={"ps": (None, "")}))
+    assert snap["processes"] == []
+    assert snap["discovery_errors"][0]["probe"] == "ps"
+    last = msb.render_table(snap).splitlines()[-1]
+    assert "brainlayer_footprint_mb=0+ " in last and "embedder_copies_likely=0+ " in last
+
+
+def test_ps_missing_a_live_pid_marks_report_partial():
+    ps_one = (0, "93070 91045 01-04:49:58 Python\n")
+    snap = _sample(FakeRunner(override={"ps": ps_one}))
+    assert snap["discovery_errors"] == [{"probe": "ps", "code": 0, "missing_live_pids": 1}]
+    gone = _sample(FakeRunner(override={"ps": ps_one}), alive=lambda pid: pid != 35052)
+    assert gone["discovery_errors"] == []  # an exited pid is not a probe failure
+
+
+def test_pgrep_pattern_is_never_read_as_an_option():
+    """`-m brainlayer.maintenance` passed bare made macOS pgrep exit 2, so the
+    maintenance-job kind never matched (found live by the round-2 check)."""
+    runner = FakeRunner()
+    _sample(runner)
+    pgreps = [c for c in runner.calls if c[0] == "pgrep"]
+    assert len(pgreps) == len(msb.KINDS)
+    assert all(c[:3] == ["pgrep", "-f", "--"] for c in pgreps)
+    assert any(c[3].startswith("-") for c in pgreps)
+
+
+def test_lsof_nonzero_exit_counts_even_with_a_cwd_line():
+    partial_lsof = (1, "p35052\nfcwd\ntDIR\nn/\n")  # cwd emitted, then lsof failed
+    snap = _sample(FakeRunner(override={("lsof", "35052"): partial_lsof}))
+    rows = {p["pid"]: p for p in snap["processes"]}
+    assert "lsof" in rows[35052]["probe_errors"]
+    assert rows[35052]["embedder_unknown"] is True
+    assert "embedder_copies_likely=1+ " in msb.render_table(snap).splitlines()[-1]
+
+
+def test_other_brainlayer_total_keeps_its_partial_flag():
+    snap = _sample(FakeRunner(other_pid=4680, fail={("footprint", "4680")}))
+    t = snap["totals"]
+    assert t["other_brainlayer_partial"] is True and t["other_brainlayer_mb"] == 0.0
+    assert "other_brainlayer_mb=0+ " in msb.render_table(snap).splitlines()[-1]
+    ok = _sample(FakeRunner(other_pid=4680))
+    assert ok["totals"]["other_brainlayer_partial"] is False
+    assert "other_brainlayer_mb=2778 " in msb.render_table(ok).splitlines()[-1]
 
 
 # ---- watch scheduling (review round 1, BLOCKING 1) ---------------------------

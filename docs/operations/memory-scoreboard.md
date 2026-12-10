@@ -31,8 +31,8 @@ folder and its listening sockets.
 The `TOTAL` line carries the BrainLayer footprint and compressed sums, `embedder_copies_likely`
 with each pid's evidence, `other_brainlayer_mb`, the system compressor size in GB (`vm_stat`
 "Pages occupied by compressor" x page size; start, peak and end in `--watch`),
-`kern.memorystatus_vm_pressure_level` (1 normal, 2 warning, 4 critical), `unknown_rows` and
-`exited`.
+`kern.memorystatus_vm_pressure_level` (1 normal, 2 warning, 4 critical), `unknown_rows`,
+`exited` and `discovery_errors`.
 
 ## When a probe fails
 
@@ -41,6 +41,12 @@ still alive, its row stays with `-` for the unknown values and the failed probe 
 `probe_errors`; every total that row could change gets a trailing `+` (a lower bound, for example
 `brainlayer_footprint_mb=7764+`), and JSON carries `"partial": true`. A process that exited
 between discovery and measurement is dropped and counted in `exited` (`exited_pids` in JSON).
+
+Discovery failures count too. `pgrep` exit 1 means no match; any other exit, or a `pgrep` that
+could not run, is recorded under `discovery_errors` (kind and exit code), and so is a `ps` that
+could not run or that left out a pid that is still alive. Processes may then be missing
+altogether, so every total in that report gets a `+`. Patterns go to `pgrep -f --` so one that
+starts with `-` is never read as an option.
 
 `--watch` samples on absolute deadlines (start, start + interval, ...) and stops only after a
 sample that started at or after the end of the window, so a slow sample cannot cut the window
