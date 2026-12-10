@@ -77,6 +77,18 @@ struct BrainBarStatusVerdict: Equatable, Sendable {
     }
 }
 
+enum BrainBarOnePageStatusTone: Sendable, Equatable {
+    case green
+    case amber
+    case neutral
+}
+
+struct BrainBarOnePageStatus: Sendable, Equatable {
+    let headline: String
+    let reason: String?
+    let tone: BrainBarOnePageStatusTone
+}
+
 struct BrainBarBackupRunFailure: Equatable, Sendable {
     enum Target: String, Sendable { case database, transcripts }
     let target: Target

@@ -116,9 +116,7 @@ final class BrainBarDashboardPanelState: ObservableObject {
     @Published var headerHeight: CGFloat = 0
     @Published var selectedTab: BrainBarTab = .dashboard
     @Published var settingsActivationRevision = 0
-#if BRAINBAR_UI
     let settingsNavigation = BrainBarSettingsNavigation()
-#endif
 #if DEBUG
     var renderedSummaryTileHeights: [String: CGFloat] = [:]
     var renderedCardSizes: [String: CGSize] = [:]
@@ -137,7 +135,6 @@ final class BrainBarDashboardPanelState: ObservableObject {
 
     func disclosureAnimationDidComplete() {}
 
-#if BRAINBAR_UI
     /// The sidebar row that is selected: Dashboard, or the settings page on show (#963).
     var sidebarSelection: BrainBarSidebarItem {
         selectedTab == .dashboard ? .dashboard : BrainBarSidebarItem(section: settingsNavigation.selected)
@@ -151,7 +148,6 @@ final class BrainBarDashboardPanelState: ObservableObject {
             selectedTab = .dashboard
         }
     }
-#endif
 }
 
 /// The one BrainBar window (#963, vNext D5): a real, titled window that stays open until it is
@@ -215,7 +211,6 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
     private let driveAuth: BrainBarDriveAuthModel
     private var hasPlacedWindow = false
     private var isClosingWindow = false
-#if BRAINBAR_UI
     private var newContent: NSHostingController<NDWindowRoot>?
     private let runtimeForDesign: BrainBarRuntime
     private let workspaceForDesign: any BrainBarWorkspaceActing
@@ -229,7 +224,6 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
         store.windowActivationPolicy = activationPolicy
         return store
     }()
-#endif
     /// Only used to place the very first window below the menu-bar icon.
     weak var statusItemButton: NSView?
 
@@ -240,25 +234,10 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
         frameStore: BrainBarWindowFrameStore = BrainBarWindowFrameStore(key: frameDefaultsKey),
         screenFrames: @escaping () -> [NSRect] = { NSScreen.screens.map(\.visibleFrame) }
     ) {
-#if BRAINBAR_UI
         let hostingController = NSViewController()
         hostingController.view = NSView(frame: NSRect(origin: .zero, size: Self.defaultSize))
-#else
-        let hostingController = NSHostingController(
-            rootView: BrainBarWindowRootView(workspace: workspace, runtime: runtime, managesWindowFrame: false, panelState: panelState)
-                .frame(minWidth: Self.minSize.width)
-                .frame(maxWidth: .infinity)
-        )
-        hostingController.sizingOptions = []
-        hostingController.view.frame = NSRect(origin: .zero, size: Self.defaultSize)
-        hostingController.view.autoresizingMask = [.width, .height]
-
-#endif
-
-#if BRAINBAR_UI
         runtimeForDesign = runtime
         workspaceForDesign = workspace
-#endif
         self.driveAuth = runtime.driveAuth
         self.frameStore = frameStore
         self.screenFrames = screenFrames
@@ -275,12 +254,9 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
         BrainBarSettingsActions.installOpenHandler { [weak self] in
             self?.showSettings()
         }
-#if BRAINBAR_UI
         installWindowContent()
-#endif
     }
 
-#if BRAINBAR_UI
     /// Installs the app's only window content once. Old design preferences are ignored.
     private func installWindowContent() {
         guard newContent == nil else { return }
@@ -477,7 +453,6 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
         newDesignStore.page = page
         show()
     }
-#endif
 
     /// The hotkey and `brainbar://toggle`: open the window, or close it when it is open.
     func toggle(anchoredTo anchorView: NSView? = nil) {
@@ -490,27 +465,21 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
 
     func show(anchoredTo anchorView: NSView? = nil) {
         Task { [driveAuth] in await driveAuth.refreshIfStale() }
-#if BRAINBAR_UI
         newDesignStore.setWindowActive(true)
-#endif
         if panelState.selectedTab == .settings { panelState.settingsActivationRevision += 1 }
         if !hasPlacedWindow || isClosingWindow {
             placeWindow(near: anchorView ?? statusItemButton)
             hasPlacedWindow = true
         }
-#if BRAINBAR_UI
         fitPage(newDesignStore.page)
-#endif
         activationPolicy?.windowOpened(window)
         if window.isMiniaturized { window.deminiaturize(nil) }
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
-#if BRAINBAR_UI
         Self.clearInitialFocus(window)
         // SwiftUI may hand focus on after the window becomes key; clear it again on the next turn.
         Task { @MainActor [weak window] in if let window { Self.clearInitialFocus(window) } }
-#endif
         isClosingWindow = false
     }
 
@@ -525,24 +494,13 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
     }
 
     func showDashboard() {
-#if BRAINBAR_UI
         showPage(.overview)
-#else
-        panelState.selectedTab = .dashboard
-        show()
-#endif
     }
 
     func showSettings() {
-#if BRAINBAR_UI
         NDSettingsWindowController.show(store: newDesignStore, activationPolicy: activationPolicy)
-#else
-        panelState.selectedTab = .settings
-        show()
-#endif
     }
 
-#if BRAINBAR_UI
     func showSettings(section: BrainBarSettingsSection) {
         switch section {
         case .jobs: showPage(.jobs)
@@ -558,27 +516,17 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
         case .toggle: toggle()
         }
     }
-#endif
 
     /// The first time: the last saved frame, fitted to the current screens, else below the
     /// menu-bar icon, else centred. Afterwards the window keeps wherever the user left it.
     private func placeWindow(near anchorView: NSView?) {
-#if BRAINBAR_UI
         let restorationMinimum = currentMinSize
-#else
-        let restorationMinimum = Self.minSize
-#endif
         if let saved = frameStore.persistedFrame(),
            let restored = Self.restoredFrame(saved, minSize: restorationMinimum, visibleFrames: screenFrames()) {
             window.setFrame(restored, display: false)
-#if BRAINBAR_UI
             fitPage(newDesignStore.page)
-#endif
             return
         }
-#if !BRAINBAR_UI
-        window.setContentSize(Self.defaultSize)
-#endif
         if let anchorView, let anchorWindow = anchorView.window,
            let screen = anchorWindow.screen ?? NSScreen.screens.first {
             let anchorRect = anchorWindow.convertToScreen(anchorView.convert(anchorView.bounds, to: nil))
@@ -600,31 +548,23 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) { prepareForClose() }
 
     func prepareForClose() {
-#if BRAINBAR_UI
         // F04: closing the window stops the hero and backup-history reads and cancels one in flight.
         if hasNewDesignStore { newDesignStore.setWindowActive(false) }
-#endif
         persistFrame()
         // Policy changes and teardown can move a closed window. Keep the last user frame.
         isClosingWindow = true
     }
 
-#if BRAINBAR_UI
     func windowDidChangeScreen(_ notification: Notification) {
         pageFitObserver?.schedule()
     }
-#endif
 
     /// A real window resizes on both axes, down to the size the dashboard needs.
     func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
-#if BRAINBAR_UI
         // L17 / NDWindowSizing: the new design's window is the fitted size; the delegate holds it even if AppKit's layout clears the
         // content limits (it keeps one pair of size limits, and the toolbar's own layout can reset it).
         if let fitted = fittedFrameSize { return fitted }
         let minimum = currentMinSize
-#else
-        let minimum = Self.minSize
-#endif
         return NSSize(width: max(frameSize.width, minimum.width), height: max(frameSize.height, minimum.height))
     }
 
@@ -642,11 +582,9 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
 
     var selectedTabForTesting: BrainBarTab { panelState.selectedTab }
 
-#if BRAINBAR_UI
     var selectedSettingsSectionForTesting: BrainBarSettingsSection { panelState.settingsNavigation.selected }
     var sidebarSelectionForTesting: BrainBarSidebarItem { panelState.sidebarSelection }
     func selectSidebarItemForTesting(_ item: BrainBarSidebarItem) { panelState.select(item) }
-#endif
 
     private static func makeWindow(contentViewController: NSViewController) -> BrainBarMainWindow {
         let window = BrainBarMainWindow(
