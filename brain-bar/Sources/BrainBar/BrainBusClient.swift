@@ -148,16 +148,23 @@ private final class BrainBusClientRun: @unchecked Sendable {
         }
     }
 
+    /// One connection lives for days, and BrainBar's own bus sends a health tick every 5 s. Foundation's JSON
+    /// round trip in `drainLines` autoreleases its reader, writer and a 4 KB buffer per line, so each read gets
+    /// its own pool: the pool in `start()` only drains when the connection ends (memory audit, 10 Dec 2026:
+    /// 23,729 lines, ~110 MB, held by the M4 BrainBar after 33 h).
     private func readEvents(fd: Int32) {
         var buffer = Data()
         var readBuffer = [UInt8](repeating: 0, count: 8192)
-        while !isCancelled {
-            let count = read(fd, &readBuffer, readBuffer.count)
-            if count > 0 {
-                buffer.append(contentsOf: readBuffer[0..<count])
-                drainLines(from: &buffer)
-            } else {
-                break
+        var open = true
+        while open, !isCancelled {
+            autoreleasepool {
+                let count = read(fd, &readBuffer, readBuffer.count)
+                if count > 0 {
+                    buffer.append(contentsOf: readBuffer[0..<count])
+                    drainLines(from: &buffer)
+                } else {
+                    open = false
+                }
             }
         }
     }
