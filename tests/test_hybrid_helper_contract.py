@@ -33,14 +33,25 @@ def test_brainbar_hybrid_helper_ndjson_contract_accepts_documented_brain_search_
     sitecustomize_dir.mkdir()
     (sitecustomize_dir / "sitecustomize.py").write_text(
         """
+import brainlayer.embeddings as embeddings
 import brainlayer.mcp._shared as shared
 import brainlayer.mcp.search_handler as search_handler
 from mcp.types import TextContent
 
 
 class FakeModel:
+    loaded = False
+
+    def __init__(self, *args, **kwargs):
+        self.model_name = "fake"
+
     def embed_query(self, query):
         return [0.01] * 1024
+
+
+# The helper builds its tiered embedder from brainlayer.embeddings (it runs as __main__).
+embeddings.EmbeddingModel = FakeModel
+embeddings.default_device = lambda: "cpu"
 
 
 class FakeCursor:
@@ -78,7 +89,6 @@ class FakeStore:
         }
 
 
-shared._get_embedding_model = lambda: FakeModel()
 shared._get_search_vector_store = lambda: FakeStore()
 
 

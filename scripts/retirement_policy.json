@@ -140,6 +140,16 @@
         "target": "self.client.request"
       }
     },
+    "0870cee1242ff69b43e2ebfdf8df3ab79cad1a414500e217dcdedc00172f6028": {
+      "non_cloud_purpose": "Local measurement script: runs the macOS footprint tool (-p, its own pid) to read memory; no network, no model endpoint. Site: scripts/embed_unload_latency.py <module>.footprint_mb subprocess.TimeoutExpired.",
+      "site": {
+        "call_sha256": "1b7cb65a24712b797899490ddf718930caed0e6c3b88de8205b76493ee49027d",
+        "kind": "callable_reference",
+        "owner": "<module>.footprint_mb",
+        "path": "scripts/embed_unload_latency.py",
+        "target": "subprocess.TimeoutExpired"
+      }
+    },
     "08812b9decf92405afe35f186f6b49f065c4ea36a62a40b64e46440bada87c3b": {
       "non_cloud_purpose": "Retained Drive/OAuth backup and local backup supervision, not a model API",
       "site": {
@@ -944,6 +954,16 @@
         "owner": "<module>.authorize",
         "path": "src/brainlayer/drive_credentials.py",
         "target": "socket.timeout"
+      }
+    },
+    "22da12c6798b337dbd33573f36a7198100f50340fc510bc2ba2621c0ca09ee53": {
+      "non_cloud_purpose": "AF_UNIX client of the local BrainBar hybrid helper's embed service (one embedder per Mac); connects only to the socket the helper's embed.sock pointer names beside the local database; not an Internet model endpoint. Site: src/brainlayer/embed_service.py <module>.EmbedServiceClient.request socket.socket().settimeout.",
+      "site": {
+        "call_sha256": "aa9c7e39b7fa8cc5ae4fef04c0d16a6a24169becaf46b7febc5275eecd985cce",
+        "kind": "transport_call",
+        "owner": "<module>.EmbedServiceClient.request",
+        "path": "src/brainlayer/embed_service.py",
+        "target": "socket.socket().settimeout"
       }
     },
     "234a5dd806d9af5dc395a5dba902d19ddaca3b9997a9055c373ef9cda02a913a": {
@@ -2412,6 +2432,16 @@
         "target": "import subprocess"
       }
     },
+    "53f077b4c9313b8684ae22e1d8380931029f1f4c2d716ea86bae4eed86af130e": {
+      "non_cloud_purpose": "AF_UNIX client of the local BrainBar hybrid helper's embed service (one embedder per Mac); connects only to the socket the helper's embed.sock pointer names beside the local database; not an Internet model endpoint. Site: src/brainlayer/embed_service.py <module>.EmbedServiceClient.embed_query self.request.",
+      "site": {
+        "call_sha256": "ecae12164f570c893901a607e2b92dfee3ff02b950a99f340b5f30f2aa208191",
+        "kind": "generic_send",
+        "owner": "<module>.EmbedServiceClient.embed_query",
+        "path": "src/brainlayer/embed_service.py",
+        "target": "self.request"
+      }
+    },
     "53f4cb7d0723c0ee96c1620ca43f183c40cb5ccb0251a5e05c09022f087f5a25": {
       "non_cloud_purpose": "Local inherited anonymous Unix socketpair and SCM_RIGHTS writer-lease transfer to the guardian; private acknowledgement and process-group custody, no TCP, public socket or cloud/model sender. The same watchdog now also inherits a pre-opened owner-only bounded diagnostic descriptor; still no model API.",
       "site": {
@@ -3122,6 +3152,16 @@
         "target": "socket.socket().close"
       }
     },
+    "6bebe3dfada722e68951f9e8476f5080ddd3d3532950be2c3ea65d05c9509274": {
+      "non_cloud_purpose": "AF_UNIX client of the local BrainBar hybrid helper's embed service (one embedder per Mac); connects only to the socket the helper's embed.sock pointer names beside the local database; not an Internet model endpoint. Site: src/brainlayer/embed_service.py <module>.EmbedServiceClient.request socket.socket().sendall.",
+      "site": {
+        "call_sha256": "9cf10845e18e0cdaf00ce4f75f550aaccf98d77394f2f48d5d6d4b61f815b2b2",
+        "kind": "generic_send",
+        "owner": "<module>.EmbedServiceClient.request",
+        "path": "src/brainlayer/embed_service.py",
+        "target": "socket.socket().sendall"
+      }
+    },
     "6c1eda9f9d1cb09d1decab47577371ceb462bcc646133aca8db3f391977c7e06": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/brainbar_hybrid_helper.py <module>.HybridSearchHelper._handle_connection",
       "site": {
@@ -3330,6 +3370,16 @@
         "target": "self.send"
       }
     },
+    "70c47ae3aef1f73184f2240e22f866cf2d9051f2cbd234cf516f11847604d1b6": {
+      "non_cloud_purpose": "AF_UNIX client of the local BrainBar hybrid helper's embed service (one embedder per Mac); connects only to the socket the helper's embed.sock pointer names beside the local database; not an Internet model endpoint. Site: src/brainlayer/embed_service.py <module>.EmbedServiceClient.request socket.socket().connect.",
+      "site": {
+        "call_sha256": "c9ffe37e2bd770635a81105dd327b22585967b6e64a5656bd199b1122951c361",
+        "kind": "generic_send",
+        "owner": "<module>.EmbedServiceClient.request",
+        "path": "src/brainlayer/embed_service.py",
+        "target": "socket.socket().connect"
+      }
+    },
     "70dcf37790eb4d67348add2269c6c27bd00e4bf683b628752f003734060fe5f1": {
       "non_cloud_purpose": "Owner-only local supervisor component status through the existing validated AF_UNIX client; no MCP, TCP, cloud or model sender. Component CLI retains legacy launchd evidence until archival.",
       "site": {
@@ -3388,6 +3438,16 @@
         "owner": "<module>._default_command_runner",
         "path": "src/brainlayer/health_check.py",
         "target": "subprocess.CompletedProcess"
+      }
+    },
+    "733f9ebb9e9a64e0b82e47432ccb4bb12718f467b800411d9bf38c5b336b3ff9": {
+      "non_cloud_purpose": "AF_UNIX client of the local BrainBar hybrid helper's embed service (one embedder per Mac); connects only to the socket the helper's embed.sock pointer names beside the local database; not an Internet model endpoint. Site: src/brainlayer/embed_service.py <module>.EmbedServiceClient.request socket.socket().recv.",
+      "site": {
+        "call_sha256": "e686ee67c994d2d52605484cc3bb1c6688aeedbb2288002d23fd0d5fee4c7746",
+        "kind": "transport_call",
+        "owner": "<module>.EmbedServiceClient.request",
+        "path": "src/brainlayer/embed_service.py",
+        "target": "socket.socket().recv"
       }
     },
     "73717f2feb870c6d5be7c6282a3febeec03159fad39ebe58348266b634f4b37f": {
@@ -4532,6 +4592,16 @@
         "target": "from urllib.parse import urlsplit"
       }
     },
+    "9c224d73548e702e5b05e9cb06bda9bfa57b6c65a23d78be528ffdbbd6c7b987": {
+      "non_cloud_purpose": "AF_UNIX client of the local BrainBar hybrid helper's embed service (one embedder per Mac); connects only to the socket the helper's embed.sock pointer names beside the local database; not an Internet model endpoint. Site: src/brainlayer/embed_service.py <module> import socket.",
+      "site": {
+        "call_sha256": "9df267ed6eef4f61eaaffaebdf9ac9fe93bcf6d1aab9647b1fd045430624c91e",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/embed_service.py",
+        "target": "import socket"
+      }
+    },
     "9c307fa89e68026c119bc8f2f716968653e6e22550f11af0a71b3fbe5b774cbe": {
       "non_cloud_purpose": "Owner-only AF_UNIX supervisor JSON status/pause/resume/restart control with UID/path validation; no TCP/MCP/cloud/model send.",
       "site": {
@@ -4750,6 +4820,16 @@
         "owner": "<module>._staging_snapshots_may_exist",
         "path": "src/brainlayer/backup_daily.py",
         "target": "subprocess.run"
+      }
+    },
+    "a4655cb4b71cdd70ff1edd74e225649e8677d252c56a552ad9f526e19d058785": {
+      "non_cloud_purpose": "AF_UNIX client of the local BrainBar hybrid helper's embed service (one embedder per Mac); connects only to the socket the helper's embed.sock pointer names beside the local database; not an Internet model endpoint. Site: src/brainlayer/embed_service.py <module>.EmbedServiceClient.request socket.socket().settimeout.",
+      "site": {
+        "call_sha256": "e5ea3fcba23d92a7189b2a6640b3c5073d2ab4d3a7a5284ed815b473cc996071",
+        "kind": "transport_call",
+        "owner": "<module>.EmbedServiceClient.request",
+        "path": "src/brainlayer/embed_service.py",
+        "target": "socket.socket().settimeout"
       }
     },
     "a5071046c464e0617a34b0c3cb5dc4d8a715363e6f57e8fd8b7e58c08bf82ed8": {
@@ -5150,6 +5230,16 @@
         "target": "import subprocess"
       }
     },
+    "b001604148751b3d5326b02b52a7a7eb8d30f58f38924156d420124cb9769caf": {
+      "non_cloud_purpose": "AF_UNIX client of the local BrainBar hybrid helper's embed service (one embedder per Mac); connects only to the socket the helper's embed.sock pointer names beside the local database; not an Internet model endpoint. Site: src/brainlayer/embed_service.py <module>.EmbedServiceClient.request socket.socket.",
+      "site": {
+        "call_sha256": "30305b95b691736882fade0c8f51cbfc591af0793d1a915d2582c4cc3234ab5a",
+        "kind": "transport_call",
+        "owner": "<module>.EmbedServiceClient.request",
+        "path": "src/brainlayer/embed_service.py",
+        "target": "socket.socket"
+      }
+    },
     "b01f941f773c592d9c51561ca7deb43c5c18d73a127815c50e8195030b26c29d": {
       "non_cloud_purpose": "Retained module dependency binding: src/brainlayer/config.py <module>",
       "site": {
@@ -5188,6 +5278,16 @@
         "owner": "<module>._sqlite_pragma_check",
         "path": "src/brainlayer/backup_daily.py",
         "target": "sqlite3.connect"
+      }
+    },
+    "b0e101077c8bb5e4f7bb2fba70f961c401097e039172714ae15081db73b805bf": {
+      "non_cloud_purpose": "Local measurement script: runs the macOS footprint tool (-p, its own pid) to read memory; no network, no model endpoint. Site: scripts/embed_unload_latency.py <module> import subprocess.",
+      "site": {
+        "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "scripts/embed_unload_latency.py",
+        "target": "import subprocess"
       }
     },
     "b15ef19c256fb21cc55d124d50e9501f785e99df0abe31780b9723135b3e67a1": {
@@ -6558,6 +6658,16 @@
         "target": "ssl.SSLEOFError"
       }
     },
+    "e06c05512c22b1798294495a2782ce0ce2d54ac01ed055c2c8097ed8f4caf4cd": {
+      "non_cloud_purpose": "AF_UNIX client of the local BrainBar hybrid helper's embed service (one embedder per Mac); connects only to the socket the helper's embed.sock pointer names beside the local database; not an Internet model endpoint. Site: src/brainlayer/embed_service.py <module>.EmbedServiceClient.embed_passages self.request.",
+      "site": {
+        "call_sha256": "92f7224e1f7b6f3927fead9305fd2a3bb299d22f686d9e2cf3cef6f2d55c93a4",
+        "kind": "generic_send",
+        "owner": "<module>.EmbedServiceClient.embed_passages",
+        "path": "src/brainlayer/embed_service.py",
+        "target": "self.request"
+      }
+    },
     "e0968b43d42fe7f9a9958c30d3d9c7282e47f3a289849596b7f732bcd3b01266": {
       "non_cloud_purpose": "Health relay stores the local kern.waketime timeval buffer size in ctypes.c_size_t for sysctlbyname; no network, model or sender.",
       "site": {
@@ -6646,6 +6756,16 @@
         "owner": "<module>",
         "path": "scripts/memory_scoreboard.py",
         "target": "import subprocess"
+      }
+    },
+    "e28ba710c76f385c24e087f7982fb912122e413c00125a509bfb89bc371cc9db": {
+      "non_cloud_purpose": "AF_UNIX client of the local BrainBar hybrid helper's embed service (one embedder per Mac); connects only to the socket the helper's embed.sock pointer names beside the local database; not an Internet model endpoint. Site: src/brainlayer/embed_service.py <module>.EmbedServiceClient.request socket.socket().close.",
+      "site": {
+        "call_sha256": "7a31d80d280ced7fa4b94f1ba00a3d1706c280e19be6ad3f43f0fb5ab5d50cc0",
+        "kind": "transport_call",
+        "owner": "<module>.EmbedServiceClient.request",
+        "path": "src/brainlayer/embed_service.py",
+        "target": "socket.socket().close"
       }
     },
     "e2a7bbd586f16c7d99adea5508a3faef436e9c7c769e91fd81aeabfead58ada2": {
@@ -6846,6 +6966,16 @@
         "owner": "<module>.native_id",
         "path": "scripts/harness_probe_t3.py",
         "target": "sqlite3.connect"
+      }
+    },
+    "ea3cbe84ff24dcca1786ba995ba3edb62eb4002c5c159c1f489ea1f4e5c412a1": {
+      "non_cloud_purpose": "Local measurement script: runs macOS /usr/bin/footprint -p on its own pid to read memory; no network, no model endpoint. Site: scripts/embed_unload_latency.py <module>.footprint_mb subprocess.run.",
+      "site": {
+        "call_sha256": "6af5c9f2674246e8e05af08c9809ca6fc3a09d2b0e6f2ac2ba9343b868cffdd7",
+        "kind": "child_process",
+        "owner": "<module>.footprint_mb",
+        "path": "scripts/embed_unload_latency.py",
+        "target": "subprocess.run"
       }
     },
     "ea840c08afedc3200fe4da9589754b6775e48a559481aaf32932ce03737e36fb": {
