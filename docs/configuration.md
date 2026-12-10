@@ -828,8 +828,10 @@ See [Backup Strategy](backup-strategy.md#database-drive-backup-rule-read-only) f
 ### Hybrid helper keep-warm
 
 `BRAINLAYER_HYBRID_KEEP_WARM_S` sets the idle keep-warm interval (default 60 seconds,
-jittered by 10%). The serial helper embeds a tiny query and reads one vector by cached primary key
-between client connections. It never runs a tick concurrently with a request.
+jittered by 10%). The serial helper reads one vector by cached primary key between client
+connections. It never runs a tick concurrently with a request. The tick no longer embeds a
+query: pinging the model every minute held the MPS weights (~2.4 GB) resident forever, which
+the idle tiers below replace.
 `BRAINLAYER_HYBRID_KEEP_WARM_DEADLINE_S` bounds each tick (default 10 seconds);
 a wedged tick exits with code 75 so BrainBar can respawn the helper. Tick failures are
 logged; successful ticks record CPU and wall time in memory without logging.
@@ -844,3 +846,34 @@ Both settings require finite positive seconds; invalid values use the defaults.
 On a search-canary timeout, health-check healing pings the daemon with the same configured
 socket timeout as the canary, allowing for a busy serial request queue. A responsive daemon
 keeps its connections while only its identified hybrid-helper child is recycled.
+
+### One embedder per Mac (hybrid helper embed service)
+
+The BrainBar hybrid helper is the Mac's one embedding service. After it listens, it publishes
+a symlink `embed.sock` beside the resolved database (override with `BRAINLAYER_EMBED_SOCKET`)
+pointing at its socket, and removes it on exit if it still points there. `brainlayer index`,
+drain and the hotlane encode through it (`embed_passages` / `embed_query` requests, float32
+little-endian base64 vectors), so they hold no model of their own. The vectors are
+byte-identical to an in-process encode on the same device. `BRAINLAYER_EMBED_SERVICE=0`
+turns routing off for a process.
+
+When the service cannot be reached, the client encodes in-process behind a cross-process
+advisory lock (`$XDG_CACHE_HOME/brainlayer/embed-fallback.lock`), so at most one fallback copy
+exists per Mac. It logs `embed service unavailable (...)` at WARNING (rate-limited to one line
+a minute with a suppressed count), retries the service every 5 seconds, and releases the
+weights `BRAINLAYER_EMBED_FALLBACK_LINGER_S` after its last batch (default 30 seconds).
+
+The helper keeps two tiers of the same fp32 bge-large weights. Idle, it holds a CPU copy whose
+safetensors pages are file-backed (~0.4 GB footprint). The first query after idle is answered
+on CPU (~110-170 ms), and the helper then loads the MPS copy between connections. The MPS copy
+serves queries and every passage batch until `BRAINLAYER_HYBRID_IDLE_UNLOAD_S` (default 300
+seconds) passes with no use, and then it is released. The health-check canary
+(`agentopology`, one result, no filters) always runs a real encode on whichever tier is resident,
+and it never promotes or resets the idle clock. A canary that falls back to FTS because the
+embed failed is reported as `brain_search_canary_embed_failed`. Tier changes are logged to the
+helper's stderr, which BrainBar inherits.
+
+`BRAINLAYER_MPS_MEMORY_CAP_GB` (default 4) is applied before the first MPS allocation as a
+fraction of the recommended working set. A batch that hits the cap is split in half and retried,
+and the MPS cache is emptied after every batch. `0` disables the cap.
+

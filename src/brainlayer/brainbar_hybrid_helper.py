@@ -113,6 +113,111 @@ def _recycle_on_wedge(info: dict[str, Any]) -> None:
     os._exit(_REQUEST_DEADLINE_EXIT_CODE)
 
 
+_DEFAULT_IDLE_UNLOAD_SECONDS = 300.0
+
+
+class TieredEmbedder:
+    """The helper's single embedder: MPS weights while active, a CPU copy while idle.
+
+    Measured 10 Dec 2026 (scripts/embed_unload_latency.py): resident MPS weights cost ~2.0 GB of
+    driver memory (footprint ~2.45 GB on the M1, ~2.6 GB on the M4); re-creating them after an
+    unload takes 337-447 ms. A CPU copy reads its weights through a mmap of the safetensors file,
+    which stays clean, file-backed memory (footprint ~400 MB, the same as fully unloaded), and
+    answers a first query in 111-167 ms. So the helper idles on the CPU copy, promotes to MPS in
+    the accept-loop gap after a real query, and drops the MPS weights after `idle_unload_s`.
+
+    Passage batches always run on the active (MPS) model, so every stored vector stays
+    MPS-made. The health canary encodes on whichever tier is resident and neither promotes nor
+    resets the idle clock. All state changes happen under one lock: search_handler encodes on an
+    executor thread while the accept loop promotes and demotes.
+    """
+
+    def __init__(
+        self,
+        idle_unload_s: float,
+        active: Any | None = None,
+        idle: Any | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        if active is None or idle is None:
+            from brainlayer import embeddings
+
+            if embeddings.default_device() == "mps":
+                active = active or embeddings.EmbeddingModel(device="mps")
+                idle = idle or embeddings.EmbeddingModel(device="cpu")
+            else:  # no MPS: one CPU model, nothing to tier
+                active = idle = active or idle or embeddings.EmbeddingModel(device="cpu")
+        self.active = active
+        self.idle = idle
+        self.model_name = getattr(active, "model_name", None)
+        self.idle_unload_s = idle_unload_s
+        self._clock = clock
+        self._lock = threading.RLock()
+        self._promote_pending = False
+        self._last_active_use = clock()
+        self.serving_canary = False
+
+    @property
+    def tier(self) -> str:
+        return "active" if self.active.loaded else "idle"
+
+    def warm(self) -> None:
+        self.idle.embed_query("brainbar hybrid helper warmup")
+
+    def embed_query(self, query: str) -> list[float]:
+        with self._lock:
+            canary = self.serving_canary
+            if self.active.loaded:
+                vector = self.active.embed_query(query)
+                if not canary:
+                    self._last_active_use = self._clock()
+                return vector
+            vector = self.idle.embed_query(query)
+            if not canary and self.active is not self.idle:
+                self._promote_pending = True
+            return vector
+
+    def embed_texts(self, texts: list[str], batch_size: int = 64) -> list[list[float]]:
+        with self._lock:
+            self._promote_pending = False
+            vectors = self.active.embed_texts(texts, batch_size)
+            self._last_active_use = self._clock()
+            return vectors
+
+    def embed_chunks(self, chunks, batch_size: int = 32, on_progress=None, **kwargs):
+        with self._lock:
+            self._promote_pending = False
+            embedded = self.active.embed_chunks(chunks, batch_size, on_progress, **kwargs)
+            self._last_active_use = self._clock()
+            return embedded
+
+    def promote_if_pending(self) -> bool:
+        with self._lock:
+            if not self._promote_pending:
+                return False
+            self._promote_pending = False
+            if self.active.loaded:
+                return False
+            started = time.monotonic()
+            self.active._load_model()
+            self._last_active_use = self._clock()
+            LOGGER.info(
+                "hybrid helper promoted embedder to its active tier in %.0f ms", (time.monotonic() - started) * 1000
+            )
+            return True
+
+    def demote_if_idle(self) -> bool:
+        with self._lock:
+            if self.active is self.idle or not self.active.loaded:
+                return False
+            idle_for = self._clock() - self._last_active_use
+            if idle_for < self.idle_unload_s:
+                return False
+            self.active.unload()
+            LOGGER.info("hybrid helper released active embedder weights after %.0f s idle", idle_for)
+            return True
+
+
 def _json_safe(value: Any) -> Any:
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
@@ -132,9 +237,16 @@ class HybridSearchHelper:
         db_path: Path,
         request_deadline_seconds: float | None = None,
         on_deadline_expired: Callable[[dict[str, Any]], None] = _recycle_on_wedge,
+        embedder_factory: Callable[[float], Any] | None = None,
     ):
         self.socket_path = socket_path
         self.db_path = db_path
+        self.idle_unload_seconds = _positive_env_seconds(
+            "BRAINLAYER_HYBRID_IDLE_UNLOAD_S", _DEFAULT_IDLE_UNLOAD_SECONDS
+        )
+        self._embedder_factory = embedder_factory or (lambda idle_s: TieredEmbedder(idle_s))
+        self._embedder: Any | None = None
+        self._published_pointer: Path | None = None
         self.request_deadline_seconds = (
             _request_deadline_default() if request_deadline_seconds is None else float(request_deadline_seconds)
         )
@@ -186,9 +298,11 @@ class HybridSearchHelper:
             LOGGER.warning("hybrid helper keep-warm backoff unavailable: %s", type(exc).__name__)
 
     def _keep_warm_tick(self) -> None:
-        from brainlayer.mcp._shared import _get_embedding_model, _get_search_vector_store
+        # Warms a sample of vector pages only. The model is deliberately NOT pinged: a 60 s
+        # embed kept ~2 GB of MPS weights resident around the clock. The embedder now idles on
+        # a CPU copy and is promoted on demand (TieredEmbedder).
+        from brainlayer.mcp._shared import _get_search_vector_store
 
-        _get_embedding_model().embed_query("warm")
         store = _get_search_vector_store()
         self._touch_vector_sample(store)
 
@@ -285,9 +399,12 @@ class HybridSearchHelper:
     def warm(self) -> None:
         self._warm_called = True
         os.environ["BRAINLAYER_DB"] = os.fspath(self.db_path)
-        from brainlayer.mcp._shared import _get_embedding_model, _get_search_vector_store
+        import brainlayer.mcp._shared as shared
+        from brainlayer.embeddings import serve_embeddings_locally
 
-        store = _get_search_vector_store()
+        # This process IS the per-Mac embed service: never route its own encodes to itself.
+        serve_embeddings_locally()
+        store = shared._get_search_vector_store()
         search_profile.emit(
             "search.helper",
             "startup_warm_state",
@@ -295,11 +412,53 @@ class HybridSearchHelper:
             binary_index_available=bool(getattr(store, "_binary_index_available", False)),
             binary_knn_mmap_size=self._store_mmap_size(store),
         )
-        model = _get_embedding_model()
-        warmup_query = "brainbar hybrid helper warmup"
-        model.embed_query(warmup_query)
+        self._embedder = self._embedder_factory(self.idle_unload_seconds)
+        # search_handler reaches the model through _shared; hand it the tiered embedder.
+        shared._embedding_model = self._embedder
+        self._embedder.warm()
         self._ready = True
         self._next_keep_warm = self._keep_warm_at()
+
+    def _idle_tick(self) -> None:
+        """Accept-loop gap work, never concurrent with a request on this thread."""
+        if self._embedder is not None:
+            try:
+                self._embedder.promote_if_pending()
+                self._embedder.demote_if_idle()
+            except Exception as exc:
+                LOGGER.warning("hybrid helper embedder tier change failed: %s", type(exc).__name__)
+        self._keep_warm_if_due()
+
+    def _publish_embed_pointer(self) -> None:
+        """Point <db dir>/embed.sock (or BRAINLAYER_EMBED_SOCKET) at this helper's socket."""
+        from brainlayer.embed_service import service_pointer_path
+
+        try:
+            pointer = service_pointer_path(self.db_path)
+            target = os.path.abspath(os.fspath(self.socket_path))
+            if os.path.abspath(os.fspath(pointer)) == target:
+                return
+            temporary = pointer.with_name(f".{pointer.name}.{os.getpid()}.tmp")
+            try:
+                temporary.unlink()
+            except FileNotFoundError:
+                pass
+            os.symlink(target, temporary)
+            os.replace(temporary, pointer)
+            self._published_pointer = pointer
+            LOGGER.info("hybrid helper embed service published at %s", pointer)
+        except OSError as exc:
+            LOGGER.warning("hybrid helper could not publish its embed service pointer: %s", type(exc).__name__)
+
+    def _retract_embed_pointer(self) -> None:
+        pointer, self._published_pointer = self._published_pointer, None
+        if pointer is None:
+            return
+        try:
+            if os.readlink(pointer) == os.path.abspath(os.fspath(self.socket_path)):
+                pointer.unlink()
+        except OSError:
+            pass
 
     def serve_forever(self) -> None:
         if self.socket_path.exists():
@@ -312,12 +471,13 @@ class HybridSearchHelper:
             os.chmod(self.socket_path, 0o600)
             server.listen(16)
             server.settimeout(_ACCEPT_TIMEOUT_SECONDS)
+            self._publish_embed_pointer()
 
             while not self._stopped:
                 try:
                     conn, _ = server.accept()
                 except TimeoutError:
-                    self._keep_warm_if_due()
+                    self._idle_tick()
                     continue
                 except OSError:
                     if self._stopped:
@@ -330,6 +490,7 @@ class HybridSearchHelper:
                     except OSError:
                         continue
         finally:
+            self._retract_embed_pointer()
             server.close()
             try:
                 self.socket_path.unlink()
@@ -387,6 +548,8 @@ class HybridSearchHelper:
     def _handle_request(self, request: dict[str, Any]) -> dict[str, Any]:
         if request.get("method") == "status":
             return {"ok": True, "ready": self._ready}
+        if request.get("method") in ("embed_passages", "embed_query"):
+            return self._handle_embed(request)
         if request.get("method") != "brain_search":
             raise ValueError(f"unsupported method: {request.get('method')}")
         arguments = request.get("arguments") or {}
@@ -402,7 +565,48 @@ class HybridSearchHelper:
             response["isError"] = True
         return response
 
+    def _handle_embed(self, request: dict[str, Any]) -> dict[str, Any]:
+        from brainlayer.embed_service import MAX_SERVICE_TEXTS, encode_vectors
+
+        if self._embedder is None:
+            raise RuntimeError("embedder not warmed")
+        if request["method"] == "embed_query":
+            query = request.get("query")
+            if not isinstance(query, str):
+                raise ValueError("query must be a string")
+            return {"ok": True, **encode_vectors([self._embedder.embed_query(query)])}
+        texts = request.get("texts")
+        if not isinstance(texts, list) or not texts or len(texts) > MAX_SERVICE_TEXTS:
+            raise ValueError("texts must be a non-empty list within the service bound")
+        if not all(isinstance(text, str) for text in texts):
+            raise ValueError("texts must be strings")
+        batch_size = request.get("batch_size", 16)
+        if type(batch_size) is not int or not 1 <= batch_size <= MAX_SERVICE_TEXTS:
+            raise ValueError("batch_size out of range")
+        return {"ok": True, **encode_vectors(self._embedder.embed_texts(texts, batch_size))}
+
+    @staticmethod
+    def _is_health_canary(arguments: dict[str, Any]) -> bool:
+        from brainlayer.embed_service import HEALTH_CANARY_QUERY
+
+        return (
+            arguments.get("query") == HEALTH_CANARY_QUERY
+            and arguments.get("num_results") == 1
+            and not arguments.get("project")
+            and not arguments.get("tag")
+        )
+
     async def _search(self, arguments: dict[str, Any]) -> tuple[str, dict[str, Any] | None, bool]:
+        canary = self._embedder is not None and self._is_health_canary(arguments)
+        if canary:
+            self._embedder.serving_canary = True
+        try:
+            return await self._search_inner(arguments)
+        finally:
+            if canary:
+                self._embedder.serving_canary = False
+
+    async def _search_inner(self, arguments: dict[str, Any]) -> tuple[str, dict[str, Any] | None, bool]:
         from brainlayer.mcp.search_handler import _brain_search
 
         query_id = self._accepted_profile_query_id(arguments.get("_profile_query_id"))
@@ -479,6 +683,28 @@ class HybridSearchHelper:
             return None
 
 
+_EMBEDDER_LOGGERS = ("brainlayer.embeddings", "brainlayer.embed_service")
+
+
+def _configure_embedder_logging() -> None:
+    """Send tier changes, loads and releases to stderr, which BrainBar inherits.
+
+    Without a handler Python drops INFO, so a promotion or an idle release would be silent. Only
+    these loggers are raised: none of their INFO lines carries query or memory text, while the
+    search path's loggers stay at their defaults.
+    """
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    for name in (LOGGER.name, *_EMBEDDER_LOGGERS):
+        target = logging.getLogger(name)
+        if any(getattr(existing, "_brainlayer_helper", False) for existing in target.handlers):
+            continue
+        handler._brainlayer_helper = True  # type: ignore[attr-defined]
+        target.addHandler(handler)
+        target.setLevel(logging.INFO)
+        target.propagate = False
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="BrainBar persistent hybrid search helper")
     parser.add_argument("--socket-path", required=True)
@@ -507,6 +733,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     install_parent_death_watcher()
+    _configure_embedder_logging()
 
     args = parse_args(argv)
     if args.db_path:
