@@ -1,0 +1,13 @@
+p93070
+fcwd
+tDIR
+n/
+ftxt
+tREG
+n/opt/homebrew/bin/python3.13
+f4
+tunix
+n/tmp/brainbar-hybrid-91045.sock
+f5
+tunix
+n->0xdeadbeef
