@@ -298,3 +298,65 @@ def test_conftest_isolates_every_backup_alarm_path(tmp_path):
     """R1-4: no test can count into, or append to, a configured production file."""
     assert escalation.state_path() == tmp_path / "pytest-backup-deferral-state.json"
     assert escalation.inbox_path().is_relative_to(tmp_path)
+
+
+# --- review round 2 (#1987) ------------------------------------------------------------------
+
+
+def test_sweep_never_erases_an_alarm_a_gate_raised_while_it_ran(lane, monkeypatch):
+    """R2-1: a latch forces a gate escalation between sweep's decision and its clear."""
+    import threading
+
+    monkeypatch.setenv(escalation.COUNT_ENV, "1")
+    escalation.record_deferral(JOB, "backup-snapshot:all:2026-12-08", "lock held", host="m4")
+    real_report = job_alerts.report
+    gate_done = threading.Event()
+    racer = []
+
+    def latched(key, reason, **kwargs):
+        if reason is None and not racer:  # Sweep's clear: let a gate escalate a new occurrence first.
+            racer.append(
+                threading.Thread(
+                    target=lambda: (
+                        escalation.record_deferral(JOB, "backup-snapshot:all:2026-12-10", "lock held", host="m4"),
+                        gate_done.set(),
+                    )
+                )
+            )
+            racer[0].start()
+            gate_done.wait(1.0)  # Under the shared lock the gate cannot get in until sweep is done.
+        return real_report(key, reason, **kwargs)
+
+    monkeypatch.setattr(job_alerts, "report", latched)
+    escalation.sweep(now=datetime(2026, 12, 10, 9, 0))
+    racer[0].join(5)
+    assert gate_done.is_set()
+    assert _state(lane)[JOB]["occurrence"] == "backup-snapshot:all:2026-12-10"
+    assert _state(lane)[JOB]["escalated_at"] is not None
+    assert KEY in job_alerts.active_alerts()  # Escalated and visible: never silently erased.
+
+
+def test_unreadable_state_clears_nothing_and_says_so(lane, monkeypatch, caplog):
+    """R2-2: malformed state is unknown, not empty; a live alarm is not an orphan."""
+    monkeypatch.setenv(escalation.COUNT_ENV, "1")
+    escalation.record_deferral(JOB, "backup-snapshot:all:2026-12-10", "lock held", host="m4")
+    (lane.path / "escalation.json").write_text("{not json")
+    with pytest.raises(RuntimeError, match="backup deferral state unreadable"):
+        escalation.sweep(now=datetime(2026, 12, 10, 9, 0))
+    assert KEY in job_alerts.active_alerts()
+    assert (lane.path / "escalation.json").read_text() == "{not json"
+    assert "backup deferral state unreadable" in caplog.text
+
+
+def test_inbox_block_is_bounded_in_utf8_bytes(lane):
+    """R2-3: 1 KiB is bytes on disk; an emoji-heavy reason must not pass a character count."""
+    entry = {"occurrence": "backup-snapshot:snapshot:2026-12-09", "first_deferred_at": lane.wall[0], "count": 7}
+    entry["last_reason"] = "🔥💾" * 400
+    block = escalation.orc_block("m4", JOB, entry)
+    assert len(block.encode("utf-8")) <= escalation.BLOCK_LIMIT
+    assert block.strip("\n").count("\n") == 1
+    block.encode("utf-8").decode("utf-8")  # Cut on a codepoint boundary.
+    entry["last_reason"] = "🔥" * 5000 + "\n### forged"
+    assert escalation.post_to_orc("m4", JOB, entry) is True
+    added = lane.inbox.read_bytes().split(b"older line\n", 1)[1]
+    assert len(added) <= escalation.BLOCK_LIMIT and added.strip(b"\n").count(b"\n") == 1

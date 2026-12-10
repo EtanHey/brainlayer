@@ -330,6 +330,27 @@ def test_health_tick_clears_a_backup_deferral_alarm_whose_occurrence_ended(tmp_p
     assert json.loads(backup_deferral_alarm.state_path().read_text()) == {}
 
 
+def test_health_tick_keeps_alarms_and_warns_when_deferral_state_is_unreadable(tmp_path):
+    """#1987 R2-2: malformed state is unknown, never "no rows": nothing is cleared, and it is said."""
+    from brainlayer import backup_deferral_alarm
+
+    now = datetime(2026, 12, 10, 9, tzinfo=UTC)
+    config, watcher, drain, backup = _idle_machine(tmp_path, now, None)
+    key = "backup-snapshot-deferral-alarm"
+    config.job_alert_path.write_text(json.dumps({key: "Backup alarm: the database snapshot has deferred 144 times"}))
+    backup_deferral_alarm.state_path().write_text("{not json")
+    watcher.write_text(json.dumps({"updated_at": now.isoformat(), "poll_count": 100, **IDLE_WATCHER_STALL_FIELDS}))
+    drain.write_text(json.dumps({"updated_at": now.isoformat(), "drain_cycles": 100, "drained_total": 0}))
+    backup.write_text(
+        json.dumps({"attempted_at": now.isoformat(), "status": "no-op", "verified": True, "message": "covered"}) + "\n"
+    )
+    result = _idle_tick(config, now, None)
+    assert key in json.loads(config.job_alert_path.read_text())
+    codes = {issue.code: issue.severity for issue in result.issues}
+    assert codes["backup_deferral_alarm_sweep_failed"] == "warning"
+    assert f"job_alert_{key}" in codes
+
+
 def _write_writer_pidfile(pidfile_dir: Path, db_path: Path, *, pid: int, start_time: str | None = None) -> Path:
     pidfile_dir.mkdir(parents=True, exist_ok=True)
     lines = [str(pid)]

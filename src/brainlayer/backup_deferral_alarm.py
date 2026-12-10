@@ -138,18 +138,26 @@ def _locked(path: Path):
         os.close(fd)
 
 
-def _read(path: Path) -> dict:
+def _read_known(path: Path) -> dict | None:
+    """The state, {} when there is none yet, or None when it exists but cannot be read."""
     import json
 
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _read(path: Path) -> dict:
+    state = _read_known(path)
+    if state is None:
         # Unknown history restarts the count; it never suppresses a later alarm.
-        LOG.warning("backup deferral state unreadable (%s); counting this occurrence afresh", type(exc).__name__)
+        LOG.warning("backup deferral state unreadable; counting this occurrence afresh")
         return {}
-    return value if isinstance(value, dict) else {}
+    return state
 
 
 def _write(path: Path, state: dict) -> None:
@@ -262,8 +270,14 @@ def sweep(*, alert_file: Path | None = None, now: datetime | None = None) -> lis
     now = now or datetime.now()
     path = state_path(alert_file)
     cleared = []
+    # Read, decide and clear under the one lock `record_deferral` escalates under: a gate cannot
+    # raise a new occurrence's alarm between this decision and its clear.
     with _locked(path):
-        state = _read(path)
+        state = _read_known(path)
+        if state is None:
+            message = f"backup deferral state unreadable at {path}; no alarm cleared"
+            LOG.warning(message)
+            raise RuntimeError(message)  # The health check reports it as a warning issue.
         live = set()
         for job_key, entry in list(state.items()):
             if isinstance(entry, dict) and not _occurrence_ended(entry.get("occurrence"), now):
@@ -276,9 +290,9 @@ def sweep(*, alert_file: Path | None = None, now: datetime | None = None) -> lis
                 cleared.append(key)
         if cleared:
             _write(path, state)
-    for key in cleared:
-        if job_alerts.report(key, None, path=alert_file):
-            LOG.warning("backup deferral alarm %s cleared: its occurrence ended without a gate run", key)
+        for key in cleared:
+            if job_alerts.report(key, None, path=alert_file):
+                LOG.warning("backup deferral alarm %s cleared: its occurrence ended without a gate run", key)
     return cleared
 
 
@@ -297,6 +311,14 @@ def inbox_path() -> Path | None:
     return Path(configured).expanduser() if configured else None
 
 
+def _bytes_capped(text: str, limit: int) -> str:
+    """At most `limit` UTF-8 bytes, cut on a codepoint boundary, with an ellipsis when cut."""
+    encoded = text.encode()
+    if len(encoded) <= limit:
+        return text
+    return encoded[: limit - len("…".encode())].decode(errors="ignore") + "…"
+
+
 def orc_block(host: str, job_key: str, entry: dict) -> str:
     """Exactly a header line and one body line: no field can add a line or grow it unbounded."""
     stamp = datetime.now().astimezone().strftime("%Y-%m-%d %a %H:%M %Z")
@@ -307,9 +329,9 @@ def orc_block(host: str, job_key: str, entry: dict) -> str:
         f"occurrence={_field(entry['occurrence'])} since={_field(since)} deferrals={_field(entry['count'])} "
         f"last_reason={_field(entry['last_reason'], REASON_LIMIT)}"
     )
-    line = _field(line, BLOCK_LIMIT - len(header) - 3)
+    line = _bytes_capped(line, BLOCK_LIMIT - len(header.encode()) - 3)
     block = f"\n{header}\n{line}\n"
-    if block.strip("\n").count("\n") != 1 or len(block) > BLOCK_LIMIT:  # Unreachable by construction.
+    if block.strip("\n").count("\n") != 1 or len(block.encode()) > BLOCK_LIMIT:  # Unreachable by construction.
         raise ValueError("orc inbox block must be exactly two bounded lines")
     return block
 
