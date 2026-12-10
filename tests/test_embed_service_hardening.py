@@ -308,3 +308,29 @@ def test_promotion_with_a_cache_miss_never_blocks_on_the_network(monkeypatch):
     # Still serving on the idle tier, and no retry on the very next query.
     assert tiered.embed_query("second") == _vector("q:second") and tiered.tier == "idle"
     assert tiered.promote_if_pending() is False and network_calls == []
+
+
+def test_pointer_unlinked_between_lstat_and_readlink_takes_the_fallback(tmp_path, monkeypatch):
+    """Round 2: a helper shutting down unlinks its pointer after the client's lstat; embed still answers."""
+    server = _CannedServer(_response([_vector("x")]))
+    pointer = tmp_path / "embed.sock"
+    pointer.symlink_to(server.path)
+    real_lstat = os.lstat
+
+    def lstat_then_shutdown(path, *args, **kwargs):
+        info = real_lstat(path, *args, **kwargs)
+        if Path(path) == pointer:
+            pointer.unlink()  # the helper's _retract_embed_pointer lands right here
+        return info
+
+    monkeypatch.setattr(os, "lstat", lstat_then_shutdown)
+    local = FakeModel("local")
+    router = RoutedEmbeddingModel(
+        local, client=EmbedServiceClient(pointer), guard=_FallbackGuard(tmp_path / "lock", linger_s=60)
+    )
+    try:
+        vector = router.embed_query("q")
+    finally:
+        router.guard.release()
+        server.close()
+    assert vector == _vector("q:q") and local.calls == [("query", "q")] and server.connections == 0

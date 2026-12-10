@@ -196,7 +196,10 @@ class EmbedServiceClient:
         if link.st_uid != os.getuid():
             raise EmbedServiceUnavailable(f"embed service pointer is owned by uid {link.st_uid}, not {os.getuid()}")
         if stat.S_ISLNK(link.st_mode):
-            target = os.readlink(pointer)
+            try:
+                target = os.readlink(pointer)
+            except OSError as exc:  # unlinked by a helper shutting down after the lstat above
+                raise EmbedServiceUnavailable(f"pointer {type(exc).__name__}") from None
             if not os.path.isabs(target):
                 target = os.path.join(os.path.dirname(os.fspath(pointer)), target)
         else:
@@ -209,7 +212,10 @@ class EmbedServiceClient:
         if len(data) > MAX_REQUEST_BYTES + 100_000:
             raise ValueError("embed request exceeds the helper's line limit")
         target = self._target()
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        except OSError as exc:
+            raise EmbedServiceUnavailable(f"socket {type(exc).__name__}") from None
         try:
             sock.settimeout(self.connect_timeout)
             try:
