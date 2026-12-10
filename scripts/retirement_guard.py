@@ -8,10 +8,14 @@ import os
 import socket
 import sqlite3
 import subprocess
+import sys
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 ARMED = False
+# Transport module -> "blocked" (send layer patched) or "absent" (not importable at arm time).
+# An absent module cannot send; if it becomes importable later it is patched on first import.
+TRANSPORTS = {}
 FORBIDDEN = (
     "google.genai",
     "google.generativeai",
@@ -33,6 +37,42 @@ FORBIDDEN = (
 
 class Attempt(RuntimeError):
     pass
+
+
+async def _refuse_async(*args, **kwargs):
+    refuse("async_http_send")
+
+
+def _refuse_sync(*args, **kwargs):
+    refuse("http_send")
+
+
+TRANSPORT_PATCHES = {
+    "requests": ((("Session", "send"), _refuse_sync),),
+    "httpx": (
+        (("Client", "send"), _refuse_sync),
+        (("HTTPTransport", "handle_request"), _refuse_sync),
+        (("AsyncClient", "send"), _refuse_async),
+        (("AsyncHTTPTransport", "handle_async_request"), _refuse_async),
+    ),
+}
+
+
+def patch_transport(module_name, module):
+    for (class_name, method), replacement in TRANSPORT_PATCHES[module_name]:
+        setattr(getattr(module, class_name), method, replacement)
+    TRANSPORTS[module_name] = "blocked"
+
+
+def patch_late_transports():
+    for module_name, state in list(TRANSPORTS.items()):
+        module = sys.modules.get(module_name)
+        if state != "absent" or module is None:
+            continue
+        # A nested import sees the module half-initialized; patch once its body has run.
+        if getattr(getattr(module, "__spec__", None), "_initializing", False):
+            continue
+        patch_transport(module_name, module)
 
 
 def refuse(kind):
@@ -70,11 +110,15 @@ def arm():
         check_import(resolved)
         for item in fromlist or ():
             check_import(resolved + "." + item)
-        return original_import(name, globals, locals, fromlist, level)
+        module = original_import(name, globals, locals, fromlist, level)
+        patch_late_transports()
+        return module
 
     def guarded_dynamic(name, package=None):
         check_import(importlib.util.resolve_name(name, package))
-        return original_dynamic(name, package)
+        module = original_dynamic(name, package)
+        patch_late_transports()
+        return module
 
     builtins.__import__, importlib.import_module = guarded_import, guarded_dynamic
     for method in ("connect", "connect_ex", "send", "sendall", "sendto"):
@@ -122,20 +166,11 @@ def arm():
 
     apsw.Connection = FixtureConnection
     # Patches at the send layer also catch pre-bound transports before DNS/connect.
-    for module_name, classes in (
-        ("requests", (("Session", "send"),)),
-        ("httpx", (("Client", "send"), ("HTTPTransport", "handle_request"))),
-    ):
-        module = original_dynamic(module_name)
-        for class_name, method in classes:
-            setattr(getattr(module, class_name), method, lambda *a, **k: refuse("http_send"))
-    httpx = original_dynamic("httpx")
-
-    async def async_send(*args, **kwargs):
-        refuse("async_http_send")
-
-    httpx.AsyncClient.send = async_send
-    httpx.AsyncHTTPTransport.handle_async_request = async_send
+    for module_name in TRANSPORT_PATCHES:
+        if importlib.util.find_spec(module_name) is None:
+            TRANSPORTS[module_name] = "absent"
+        else:
+            patch_transport(module_name, original_dynamic(module_name))
     ARMED = True
 
 

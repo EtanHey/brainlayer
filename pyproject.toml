@@ -76,6 +76,7 @@ telemetry = [
 ]
 dev = [
     "deepchecks>=0.19.1",
+    "httpx>=0.27",  # Tests only: the retirement guards prove an installed httpx is refused
     "numpy<2",
     "pytest>=7.3.0",
     "pytest-asyncio>=0.21.0",
