@@ -317,6 +317,28 @@ def forbid_suite_process_renice():
 
 
 @pytest.fixture(autouse=True)
+def reset_loaded_embedding_model_names():
+    """Give every test a process that has loaded no embedding model yet.
+
+    ``brainlayer.embeddings._loaded_model_names`` makes a process's second load of a model
+    local-cache-only. Left to leak, one test's fake load turned the NEXT test's first load into a
+    ``local_files_only`` reload (#1986 CI, test_embedding_device). Reached through the module
+    attribute, and only when the module is already imported, so this fixture never imports it.
+    A test may swap a stub into ``sys.modules`` (test_eval_framework does), so a module without
+    the set is left alone.
+    """
+
+    def _clear() -> None:
+        loaded = getattr(sys.modules.get("brainlayer.embeddings"), "_loaded_model_names", None)
+        if isinstance(loaded, set):
+            loaded.clear()
+
+    _clear()
+    yield
+    _clear()
+
+
+@pytest.fixture(autouse=True)
 def disable_live_gemini_for_unit_tests(monkeypatch, request):
     """Keep unit tests from making live Gemini calls through local shell env."""
     if request.node.get_closest_marker("live"):

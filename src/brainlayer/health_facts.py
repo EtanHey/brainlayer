@@ -83,6 +83,7 @@ CHECK_FOR_CODE = {
         "stores",
     ),
     "brain_search_canary_failed": "search",
+    "brain_search_canary_embed_failed": "search",
     **dict.fromkeys(
         (
             "jsonl_backup_attempt_missing",
