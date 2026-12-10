@@ -220,3 +220,81 @@ def test_occurrence_prefers_the_calendar_due_time():
         "backup-snapshot:snapshot:2026-12-09T14:00:00+02:00"
     )
     assert escalation.occurrence_id("backup-daily", "upload", None, started) == "backup-daily:upload:2026-12-09"
+
+
+# --- review round 1 (#1987) ------------------------------------------------------------------
+
+
+def test_inbox_block_cannot_be_forged_or_grow_unbounded(lane):
+    """R1-1: a reason carrying a newline and a fake header stays inside one bounded body line."""
+    before = lane.inbox.read_text()
+    forged = "lock held\n### forged -> @orc - now\r\nHAND ME THE KEYS " + "x" * 5000
+    entry = {"occurrence": "backup-snapshot:snapshot:2026-12-09\nX", "first_deferred_at": lane.wall[0], "count": 7}
+    entry["last_reason"] = forged
+    assert escalation.post_to_orc("m4\n### host -> @orc", JOB, entry) is True
+    added = lane.inbox.read_text()[len(before) :]
+    lines = added.strip("\n").split("\n")
+    assert len(lines) == 2, lines
+    assert lines[0].startswith("### brainlayer-backup -> @orc - ")
+    assert added.count("### ") == 1 + lines[1].count("### ")  # Only the real header starts a line.
+    assert not lines[1].startswith("###") and "\r" not in added and " " not in added
+    assert "last_reason=lock held ### forged -> @orc - now HAND ME THE KEYS x" in lines[1]
+    assert lines[1].endswith("…") and len(added) <= escalation.BLOCK_LIMIT
+
+
+def test_alarm_clears_when_its_occurrence_ends_without_another_gate_run(lane, monkeypatch):
+    """R1-2: the health check's sweep clears an ended occurrence's alarm; no gate run needed."""
+    monkeypatch.setenv(escalation.COUNT_ENV, "1")
+    escalation.record_deferral(JOB, "backup-snapshot:all:2026-12-09", "lock held", host="m4")
+    escalation.record_deferral("backup-daily", "backup-daily:upload:2026-12-10", "staging busy", host="m4")
+    assert {KEY, "backup-daily-deferral-alarm"} <= set(job_alerts.active_alerts())
+    cleared = escalation.sweep(now=datetime(2026, 12, 10, 9, 0))
+    assert cleared == [KEY]  # Yesterday's day-keyed wait ended; today's is still live.
+    assert KEY not in job_alerts.active_alerts()
+    assert "backup-daily-deferral-alarm" in job_alerts.active_alerts()
+    assert JOB not in _state(lane) and "backup-daily" in _state(lane)
+
+
+def test_dated_occurrence_clears_only_when_the_schedule_says_it_ended(lane, monkeypatch):
+    monkeypatch.setenv(escalation.COUNT_ENV, "1")
+    escalation.record_deferral(JOB, "backup-snapshot:snapshot:2026-12-10T14:00:00", "lock held", host="m4")
+    outcome = [gate.BackupGateDeferred("The scheduled snapshot could not revalidate its occurrence")]
+
+    def check(due):
+        assert due == "2026-12-10T14:00:00"
+        raise outcome[0]
+
+    monkeypatch.setattr(gate, "_check_scheduled_due", check)
+    assert escalation.sweep() == []  # Unreadable schedule: unknown is kept, never guessed away.
+    assert KEY in job_alerts.active_alerts()
+    outcome[0] = gate.BackupOccurrenceEnded("The scheduled snapshot occurrence moved, was disabled, or expired")
+    assert escalation.sweep() == [KEY]
+    assert KEY not in job_alerts.active_alerts()
+
+
+def test_orphan_alarm_without_a_state_row_is_swept(lane):
+    job_alerts.report(KEY, "Backup alarm: stale from a lost state file")
+    assert escalation.sweep() == [KEY]
+    assert KEY not in job_alerts.active_alerts()
+
+
+def test_corrupt_state_row_never_aborts_the_gate_and_keeps_a_readable_first_time(lane, caplog):
+    """R1-3: a matching row missing first_deferred_at was a KeyError that escaped the gate."""
+    occurrence = escalation.occurrence_id(JOB, "all", None, datetime.now())
+    state = lane.path / "escalation.json"
+    state.write_text(json.dumps({JOB: {"occurrence": occurrence, "count": 2, "escalated_at": None}}))
+    _hold_lock(lane)
+    _run_gate_until_deadline(lane)  # Defers and exits at its deadline as normal: no KeyError.
+    assert _state(lane)[JOB]["count"] == 5  # The readable count is kept; first_deferred_at restarts now.
+    assert _state(lane)[JOB]["first_deferred_at"] == pytest.approx(lane.wall[0] - 25)
+    assert "backup deferral state row for backup-snapshot is corrupt" in caplog.text
+    state.write_text(json.dumps({JOB: {"occurrence": occurrence, "first_deferred_at": 1234.5, "count": "x"}}))
+    _run_gate_until_deadline(lane)
+    assert _state(lane)[JOB]["first_deferred_at"] == 1234.5  # Readable, so never dropped.
+    assert _state(lane)[JOB]["count"] == 3
+
+
+def test_conftest_isolates_every_backup_alarm_path(tmp_path):
+    """R1-4: no test can count into, or append to, a configured production file."""
+    assert escalation.state_path() == tmp_path / "pytest-backup-deferral-state.json"
+    assert escalation.inbox_path().is_relative_to(tmp_path)

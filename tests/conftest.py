@@ -408,6 +408,8 @@ def isolate_backup_daily_log(monkeypatch, tmp_path):
     monkeypatch.setenv("BRAINLAYER_BACKUP_LOG_PROVENANCE", "pytest")
     # The deferral alarm appends to orc's real inbox by default; tests never reach it.
     monkeypatch.setenv("BRAINLAYER_BACKUP_ALARM_INBOX", str(tmp_path / "pytest-orc-inbox.md"))
+    # An inherited state path would let gate tests count into a configured production file.
+    monkeypatch.setenv("BRAINLAYER_BACKUP_DEFERRAL_STATE_PATH", str(tmp_path / "pytest-backup-deferral-state.json"))
 
 
 @pytest.fixture(autouse=True)

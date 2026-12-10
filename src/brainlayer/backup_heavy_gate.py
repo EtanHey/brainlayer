@@ -35,7 +35,7 @@ def _escalation(action: str, *args, **kwargs) -> None:
 
     try:
         getattr(backup_deferral_alarm, action)(*args, **kwargs)
-    except (OSError, ValueError, RuntimeError) as exc:
+    except Exception as exc:  # Any bookkeeping bug: logged loudly, never an aborted gate.
         message = f"backup deferral escalation {action} failed: {type(exc).__name__}: {exc}"
         print(f"brainlayer {message}", file=sys.stderr, flush=True)
         logging.getLogger(__name__).warning(message)

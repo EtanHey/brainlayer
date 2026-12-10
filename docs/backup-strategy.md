@@ -215,7 +215,10 @@ one count. At the count or the hours threshold, whichever comes first, the gate 
 a `<job>-deferral-alarm` job alert that BrainBar shows as a dot (the quiet "Backup waiting" line
 never does), `BRAINLAYER_ALARM BACKUP_DEFERRAL_ESCALATED` on stderr and telemetry, and one
 `### brainlayer-backup -> @orc` block appended to an existing inbox (a missing inbox is logged; the
-alarm stands). Admission, a new occurrence, or the scheduled occurrence ending clears it. The
+alarm stands). Admission, a new occurrence, or the scheduled occurrence ending clears it; the
+health check also sweeps every tick, so an alarm whose occurrence ended (day over, schedule moved
+or disabled) clears even when no later gate run happens. Inbox fields are single-line and capped
+(reason 300 characters, block 1 KiB). The
 upload phase uses the same gate, so a deferred Drive upload escalates the same way.
 
 Apply a floor override to one invocation, without changing installed defaults:

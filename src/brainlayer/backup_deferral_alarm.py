@@ -19,6 +19,7 @@ import logging
 import math
 import os
 import platform
+import re
 import stat
 import time
 from contextlib import contextmanager
@@ -51,11 +52,61 @@ def is_alarm_key(key: str) -> bool:
     return key.startswith("backup") and key.endswith(ALARM_SUFFIX)
 
 
-def state_path() -> Path:
+def state_path(alert_file: Path | None = None) -> Path:
     configured = os.environ.get(STATE_ENV)
     if configured:
         return Path(configured).expanduser()
-    return job_alerts.alert_path().with_name("backup-deferral-escalation.json")
+    return (alert_file or job_alerts.alert_path()).with_name("backup-deferral-escalation.json")
+
+
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f  ]+")
+FIELD_LIMIT = 120
+REASON_LIMIT = 300
+BLOCK_LIMIT = 1024
+
+
+def _field(value: object, limit: int = FIELD_LIMIT) -> str:
+    """One line, bounded: every control or line-separator run becomes a single space."""
+    text = " ".join(_CONTROL.sub(" ", str(value)).split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def _entry_for(state: dict, job_key: str, occurrence: str, now: float) -> tuple[dict | None, dict]:
+    """(previous row, row to count into). A corrupt row for this occurrence is repaired, never fatal."""
+    entry = state.get(job_key)
+    if not isinstance(entry, dict) or entry.get("occurrence") != occurrence:
+        fresh = {"occurrence": occurrence, "first_deferred_at": now, "count": 0, "escalated_at": None}
+        return (entry if isinstance(entry, dict) else None), fresh
+    first, escalated, count = (
+        _number(entry.get("first_deferred_at")),
+        entry.get("escalated_at"),
+        entry.get("count"),
+    )
+    valid_count = isinstance(count, int) and not isinstance(count, bool) and count >= 0
+    valid_escalated = escalated is None or _number(escalated) is not None
+    if first is not None and valid_count and valid_escalated:
+        return None, entry
+    LOG.warning(
+        "backup deferral state row for %s is corrupt (first_deferred_at=%r count=%r escalated_at=%r); "
+        "keeping what is readable and counting afresh",
+        job_key,
+        entry.get("first_deferred_at"),
+        count,
+        escalated,
+    )
+    repaired = {
+        "occurrence": occurrence,
+        "first_deferred_at": first if first is not None else now,
+        "count": count if valid_count else 0,
+        "escalated_at": escalated if valid_escalated else None,
+    }
+    return None, repaired
 
 
 def thresholds() -> tuple[int, float]:
@@ -117,7 +168,7 @@ def _message(job_key: str, phase: str, entry: dict, now: float) -> str:
     label = PHASE_LABELS.get(phase, f"{job_key} backup")
     return (
         f"Backup alarm: the {label} has deferred {entry['count']} times over {hours:.1f} h behind the "
-        f"heavy-work gate since {since}; last cause: {entry['last_reason']}"
+        f"heavy-work gate since {since}; last cause: {_field(entry['last_reason'], REASON_LIMIT)}"
     )
 
 
@@ -128,13 +179,11 @@ def record_deferral(job_key: str, occurrence: str, reason: str, *, host: str) ->
     phase = occurrence.split(":", 2)[1]
     with _locked(path):
         state = _read(path)
-        entry = state.get(job_key)
         now = _wall()
-        if not isinstance(entry, dict) or entry.get("occurrence") != occurrence:
-            if isinstance(entry, dict) and entry.get("escalated_at") is not None:
-                job_alerts.report(alert_key(job_key), None)  # The old occurrence ended unrun.
-            entry = {"occurrence": occurrence, "first_deferred_at": now, "count": 0, "escalated_at": None}
-        entry["count"] = int(entry.get("count", 0)) + 1
+        previous, entry = _entry_for(state, job_key, occurrence, now)
+        if previous is not None and previous.get("escalated_at") is not None:
+            job_alerts.report(alert_key(job_key), None)  # The old occurrence ended unrun.
+        entry["count"] += 1
         entry["last_reason"] = reason
         entry["last_deferred_at"] = now
         fire = entry.get("escalated_at") is None and (
@@ -175,6 +224,64 @@ def clear(job_key: str) -> bool:
         return job_alerts.report(alert_key(job_key), None)
 
 
+def _occurrence_ended(occurrence: object, now: datetime) -> bool:
+    """True once nothing is left to wait for: the dated occurrence is past, moved or disabled.
+
+    An occurrence the calendar dated is revalidated against the live schedule; one that cannot be
+    revalidated (an unreadable schedule) is kept, never guessed away. A day-keyed one ends with
+    its day. An unparseable key cannot describe a current wait.
+    """
+    parts = occurrence.split(":", 2) if isinstance(occurrence, str) else []
+    if len(parts) != 3:
+        return True
+    token = parts[2]
+    if "T" not in token:
+        try:
+            return datetime.fromisoformat(token).date() < now.date()
+        except ValueError:
+            return True
+    from . import backup_heavy_gate as gate
+
+    try:
+        gate._check_scheduled_due(token)
+    except gate.BackupOccurrenceEnded:
+        return True
+    except gate.BackupGateDeferred:
+        return False
+    return False
+
+
+def sweep(*, alert_file: Path | None = None, now: datetime | None = None) -> list[str]:
+    """Clear alarms whose occurrence ended without another gate run; return the cleared keys.
+
+    The health check calls this every tick, so an alarm never outlives its occurrence just
+    because no later gate process came along to clear it (the schedule was disabled, the day
+    ended, the calendar stopped retrying). An alarm with no state row at all is cleared too:
+    nothing shows it is current.
+    """
+    now = now or datetime.now()
+    path = state_path(alert_file)
+    cleared = []
+    with _locked(path):
+        state = _read(path)
+        live = set()
+        for job_key, entry in list(state.items()):
+            if isinstance(entry, dict) and not _occurrence_ended(entry.get("occurrence"), now):
+                live.add(job_key)
+                continue
+            state.pop(job_key)
+            cleared.append(alert_key(job_key))
+        for key in job_alerts.active_alerts(alert_file):
+            if is_alarm_key(key) and key.removesuffix(ALARM_SUFFIX) not in live and key not in cleared:
+                cleared.append(key)
+        if cleared:
+            _write(path, state)
+    for key in cleared:
+        if job_alerts.report(key, None, path=alert_file):
+            LOG.warning("backup deferral alarm %s cleared: its occurrence ended without a gate run", key)
+    return cleared
+
+
 def inbox_path() -> Path | None:
     """The process environment, else the BrainLayer env file (per Mac); empty disables delivery.
 
@@ -190,6 +297,23 @@ def inbox_path() -> Path | None:
     return Path(configured).expanduser() if configured else None
 
 
+def orc_block(host: str, job_key: str, entry: dict) -> str:
+    """Exactly a header line and one body line: no field can add a line or grow it unbounded."""
+    stamp = datetime.now().astimezone().strftime("%Y-%m-%d %a %H:%M %Z")
+    since = _local(entry["first_deferred_at"]).isoformat(timespec="seconds")
+    header = f"### brainlayer-backup -> @orc - {_field(stamp)}"
+    line = (
+        f"BACKUP ALARM host={_field(host)} ({_field(platform.node())}) job={_field(job_key)} "
+        f"occurrence={_field(entry['occurrence'])} since={_field(since)} deferrals={_field(entry['count'])} "
+        f"last_reason={_field(entry['last_reason'], REASON_LIMIT)}"
+    )
+    line = _field(line, BLOCK_LIMIT - len(header) - 3)
+    block = f"\n{header}\n{line}\n"
+    if block.strip("\n").count("\n") != 1 or len(block) > BLOCK_LIMIT:  # Unreachable by construction.
+        raise ValueError("orc inbox block must be exactly two bounded lines")
+    return block
+
+
 def post_to_orc(host: str, job_key: str, entry: dict) -> bool:
     """Append one `@orc` block to an existing inbox; never create, truncate or rewrite it.
 
@@ -203,13 +327,7 @@ def post_to_orc(host: str, job_key: str, entry: dict) -> bool:
     if path is None:
         LOG.warning("backup deferral alarm: %s is not set on host %s; no orc inbox line", INBOX_ENV, host)
         return False
-    stamp = datetime.now().astimezone().strftime("%Y-%m-%d %a %H:%M %Z")
-    since = _local(entry["first_deferred_at"]).isoformat(timespec="seconds")
-    body = (
-        f"\n### brainlayer-backup -> @orc - {stamp}\n"
-        f"BACKUP ALARM host={host} ({platform.node()}) job={job_key} occurrence={entry['occurrence']} "
-        f"since={since} deferrals={entry['count']} last_reason={entry['last_reason']}\n"
-    ).encode()
+    body = orc_block(host, job_key, entry).encode()
     try:
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
