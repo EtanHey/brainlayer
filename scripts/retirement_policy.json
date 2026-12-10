@@ -160,6 +160,16 @@
         "target": "ctypes.sizeof"
       }
     },
+    "095bab5af2414fbd826f2d1f9eb70a98e25f9c870c0bfcc4a50d41e4dc32e685": {
+      "non_cloud_purpose": "Private retirement guard/probe: capture original callables or blocked controls, local package metadata, and synthetic SQLite only; no candidate send admitted. Site: scripts/retirement_guard.py <module>.arm importlib.util.find_spec (local spec lookup records an uninstalled transport as absent instead of importing it; no send).",
+      "site": {
+        "call_sha256": "49d2ec7e97e36aee52aa9e5c1d1c94904dae23c316efd3cc32a384153bf297f2",
+        "kind": "transport_call",
+        "owner": "<module>.arm",
+        "path": "scripts/retirement_guard.py",
+        "target": "importlib.util.find_spec"
+      }
+    },
     "0aa9c0a1ef873504b2828ebecd0b9949f33eeca1399c78bdfb5804eae68de048": {
       "non_cloud_purpose": "Resolve a stable local macOS LocalHostName via pinned /usr/sbin/scutil, with portable CI fallback; no network or model endpoint.",
       "site": {
@@ -5330,6 +5340,16 @@
         "target": "socket.socket()"
       }
     },
+    "b60e6fb43cb9fe6e24d91ce373948cc9f381b9b810e7938e9c9c93ea97f39663": {
+      "non_cloud_purpose": "Private retirement guard/probe: capture original callables or blocked controls, local package metadata, and synthetic SQLite only; no candidate send admitted. Site: scripts/retirement_probe.py <module>.controls importlib.import_module (armed import of a transport reported absent must raise ModuleNotFoundError; no send).",
+      "site": {
+        "call_sha256": "53a92599ebb917734de90eb4c10c21aac5b85696dc62adb8e77d15b95c845e18",
+        "kind": "dynamic_code_or_import",
+        "owner": "<module>.controls",
+        "path": "scripts/retirement_probe.py",
+        "target": "importlib.import_module"
+      }
+    },
     "b61530563b3442fc0ca7ad06d6d4fffb44b4a4cecbada58ccff0b3f30cdf8a02": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/kg_judge.py <module>._read_repo_evidence",
       "site": {
@@ -6688,6 +6708,16 @@
         "owner": "<module>._icloud_item_state",
         "path": "src/brainlayer/jsonl_backup.py",
         "target": "subprocess.run"
+      }
+    },
+    "e7ba7406a538686459d6b5a058b2cfe6058729f7f2775a276ef51f7876f5c999": {
+      "non_cloud_purpose": "Private retirement guard/probe: capture original callables or blocked controls, local package metadata, and synthetic SQLite only; no candidate send admitted. Site: scripts/retirement_probe.py <module>.controls importlib.util.find_spec (local spec lookup confirms a transport reported absent is not importable; no send).",
+      "site": {
+        "call_sha256": "ca487f0cf60ba58f70f48bff428a624feb63c97b5a0f2383b90553a4b3f30c98",
+        "kind": "transport_call",
+        "owner": "<module>.controls",
+        "path": "scripts/retirement_probe.py",
+        "target": "importlib.util.find_spec"
       }
     },
     "e7ffc8074bdc27c60298bc17b754b873149da3186dae6396cf7f20d72dbc880d": {

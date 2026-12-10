@@ -112,13 +112,20 @@ def validate(report, expected_sha, now=None):
             type(profile["verified_members"]) is int and profile["verified_members"] == len(package_members),
             "installed file checks incomplete",
         )
-        need(profile["controls"] == 12, "positive controls incomplete")
-        events = profile["events"]
+        # requests is a product dependency, so it is always installed and must be refused. httpx is
+        # not declared: a profile without it records "absent" (measured by a failed armed import),
+        # which removes exactly its two send-layer controls and nothing else.
+        transports = profile["transports"]
         need(
-            len(events) == 12 and all(event["phase"] == "control" for event in events),
-            "candidate attempted a send or ledger incomplete",
+            isinstance(transports, dict)
+            and set(transports) == {"requests", "httpx"}
+            and transports["requests"] == "blocked"
+            and transports["httpx"] in {"blocked", "absent"},
+            "transport control matrix invalid",
         )
-        expected_controls = Counter(
+        httpx_blocked = transports["httpx"] == "blocked"
+        # Unary + drops zero counts so the comparison never depends on Counter equality semantics.
+        expected_controls = +Counter(
             {
                 "socket.connect": 1,
                 "socket.connect_ex": 1,
@@ -126,9 +133,16 @@ def validate(report, expected_sha, now=None):
                 "dns": 2,
                 "model_or_retired_import": 3,
                 "subprocess": 1,
-                "http_send": 2,
-                "async_http_send": 1,
+                "http_send": 2 if httpx_blocked else 1,
+                "async_http_send": 1 if httpx_blocked else 0,
             }
+        )
+        expected_total = sum(expected_controls.values())
+        need(type(profile["controls"]) is int and profile["controls"] == expected_total, "positive controls incomplete")
+        events = profile["events"]
+        need(
+            len(events) == expected_total and all(event["phase"] == "control" for event in events),
+            "candidate attempted a send or ledger incomplete",
         )
         need(Counter(event["kind"] for event in events) == expected_controls, "control transport matrix incomplete")
         need(profile["sdk"] == {"status": "PASS", "importable": [], "declared": []}, "SDK absence not measured")

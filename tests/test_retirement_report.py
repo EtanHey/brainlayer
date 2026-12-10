@@ -32,6 +32,7 @@ def valid():
             "modules": ["brainlayer._build", "brainlayer"],
             "verified_members": 2,
             "controls": 12,
+            "transports": {"requests": "blocked", "httpx": "blocked"},
             "events": [
                 {"phase": "control", "kind": kind}
                 for kind in [
@@ -124,6 +125,10 @@ def test_complete_report_validates():
         (("profiles", 0, "wheel_sha256"), "e" * 64),
         (("profiles", 0, "origin"), "/checkout/src/brainlayer/__init__.py"),
         (("profiles", 0, "controls"), 11),
+        (("profiles", 0, "transports"), {"requests": "absent", "httpx": "absent"}),
+        (("profiles", 0, "transports"), {"requests": "blocked"}),
+        (("profiles", 0, "transports"), {"requests": "blocked", "httpx": "skipped"}),
+        (("profiles", 0, "transports"), None),
         (("profiles", 0, "surfaces"), []),
         (("transport_inventory", "source_inventory"), {}),
         (("transport_inventory", "policy_sha256"), "0" * 64),
@@ -175,4 +180,46 @@ def test_scan_cannot_drop_a_file_and_rehash_inventory():
     report["scan"]["inventory"] = {"src/brainlayer/__init__.py": "b" * 64}
     report["scan"]["inventory_sha256"] = hashlib.sha256(b"src/brainlayer/__init__.py:" + b"b" * 64).hexdigest()
     with pytest.raises(ValueError, match="incomplete or unbound"):
+        validate(report, SHA, NOW)
+
+
+def httpx_absent(profile):
+    profile["transports"]["httpx"] = "absent"
+    profile["controls"] = 10
+    profile["events"] = [event for event in profile["events"] if event["kind"] != "async_http_send"]
+    profile["events"].remove({"phase": "control", "kind": "http_send"})
+
+
+def test_profile_without_httpx_validates_with_its_two_controls_removed():
+    report = valid()
+    httpx_absent(report["profiles"][0])
+    assert validate(report, SHA, NOW)["native_tests"] == 3
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        # Claims httpx absent but still reports 12 controls: the matrix must match the claim.
+        lambda profile: profile.update(transports={"requests": "blocked", "httpx": "absent"}),
+        # Claims httpx blocked but only ran the ten absent-profile controls.
+        lambda profile: (httpx_absent(profile), profile["transports"].update(httpx="blocked")),
+        # Absent httpx can never hide a dropped requests control.
+        lambda profile: (
+            httpx_absent(profile),
+            profile["events"].remove({"phase": "control", "kind": "http_send"}),
+            profile.update(controls=9),
+        ),
+    ],
+)
+def test_transport_absence_cannot_mask_a_missing_control(tamper):
+    report = valid()
+    tamper(report["profiles"][0])
+    with pytest.raises((ValueError, KeyError, TypeError)):
+        validate(report, SHA, NOW)
+
+
+def test_report_without_transport_matrix_fails():
+    report = valid()
+    del report["profiles"][1]["transports"]
+    with pytest.raises(KeyError):
         validate(report, SHA, NOW)

@@ -52,18 +52,40 @@ def controls():
     )
     blocked(lambda: importlib.import_module(guard.FORBIDDEN[-1]))
     blocked(lambda: subprocess.Popen([sys.executable, "-c", "pass"]))
-    requests = importlib.import_module("requests")
-    sender = requests.Session().send
-    blocked(lambda: sender(requests.Request("GET", "http://fixture.invalid").prepare()))
-    httpx = importlib.import_module("httpx")
-    blocked(lambda: httpx.Client().send(httpx.Request("GET", "http://fixture.invalid")))
-    blocked(lambda: asyncio.run(httpx.AsyncClient().send(httpx.Request("GET", "http://fixture.invalid"))))
+    transports = {}
+    for name in sorted(guard.TRANSPORT_PATCHES):
+        state = guard.TRANSPORTS.get(name)
+        if state == "absent":
+            # Absence is measured, not assumed: the armed interpreter must fail to import it.
+            require(importlib.util.find_spec(name) is None, "Transport reported absent is importable: " + name)
+            try:
+                importlib.import_module(name)
+            except ModuleNotFoundError as error:
+                require(error.name == name, "Absent transport failed for another reason: " + name)
+            else:
+                raise RuntimeError("Absent transport imported: " + name)
+        else:
+            require(state == "blocked", "Transport neither blocked nor absent: " + name)
+        transports[name] = state
+    if transports["requests"] == "blocked":
+        requests = importlib.import_module("requests")
+        sender = requests.Session().send
+        blocked(lambda: sender(requests.Request("GET", "http://fixture.invalid").prepare()))
+    if transports["httpx"] == "blocked":
+        httpx = importlib.import_module("httpx")
+        blocked(lambda: httpx.Client().send(httpx.Request("GET", "http://fixture.invalid")))
+        blocked(lambda: asyncio.run(httpx.AsyncClient().send(httpx.Request("GET", "http://fixture.invalid"))))
     thread = threading.Thread(target=lambda: blocked(lambda: socket.getaddrinfo("fixture.invalid", 80)))
     thread.start()
     thread.join(5)
     require(not thread.is_alive(), "Control thread abandoned")
     os.environ["RETIREMENT_PHASE"] = "candidate"
-    return count
+    return count, transports
+
+
+def expected_controls(transports):
+    """Nine always-on refusals, plus one per send layer of each installed transport."""
+    return 9 + (transports["requests"] == "blocked") + 2 * (transports["httpx"] == "blocked")
 
 
 def inspect_sdk(require_absence):
@@ -141,8 +163,9 @@ def run(config):
                     module = name[:-3].replace("/", ".").removesuffix(".__init__")
                     modules.append(module)
     require(verified > 0 and modules, "Empty installed package inventory")
-    positive_count = controls()
-    require(positive_count == 12, "Incomplete guard controls")
+    positive_count, transports = controls()
+    require(transports["requests"] == "blocked", "requests is a product dependency and must be refused")
+    require(positive_count == expected_controls(transports), "Incomplete guard controls")
     for module in sorted(set(modules)):
         loaded = importlib.import_module(module)
         require(
@@ -239,6 +262,7 @@ def run(config):
         "verified_members": verified,
         "modules": sorted(set(modules)),
         "controls": positive_count,
+        "transports": transports,
         "events": events,
         "sdk": sdk,
         "surfaces": surfaces,
