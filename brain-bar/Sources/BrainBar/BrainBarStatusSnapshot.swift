@@ -116,12 +116,27 @@ struct BrainBarStatusSnapshot: Equatable, Sendable {
     static let neutralBadgeCodes: Set<String> = ["queue_backed_up", "missing_embeddings_scan_incomplete"]
     static let requiredCalendarJobs: [BrainLayerLaunchdJob] = [.index, .backupDaily, .jsonlBackup, .maintenanceNightly, .maintenanceWeekly]
 
+    /// The dot a producer verdict or an unconfirmed wake imposes; nil leaves it to the attention rows.
+    /// Explicit bindings, not an `Optional.map` + `??` chain: with that chain, CI's Swift 6.2.4 rendered the
+    /// unconfirmed-wake case green while 6.4.2 rendered it amber (#1987, BrainBarWakeRefreshTests, run 48654057805).
+    var dotOverride: BrainBarRenderedDot? {
+        if let fresh: BrainBarHealthVerdict = healthVerdict {
+            let dot: BrainBarRenderedDot = liveBackupDeferralAlarm ? .red : fresh.renderedDot
+            return dot
+        }
+        if let stale: BrainBarHealthVerdict = staleHealthVerdict {
+            let dot: BrainBarRenderedDot = liveBackupDeferralAlarm ? .red : stale.staleRenderedDot
+            return dot
+        }
+        guard wakeStatusUnconfirmed else { return nil }
+        let dot: BrainBarRenderedDot = attention.contains { !$0.isOld } ? .red : .amber
+        return dot
+    }
+
     var verdict: BrainBarStatusVerdict {
         .init(attention: attention.filter { !$0.isOld }.map(\.text),
               notices: notices.filter { !$0.isOld }.map(\.text), oldNotices: issues.filter(\.isOld).map(\.text), isChecking: isChecking,
-              dotOverride: healthVerdict.map { liveBackupDeferralAlarm ? .red : $0.renderedDot }
-                ?? staleHealthVerdict.map { liveBackupDeferralAlarm ? .red : $0.staleRenderedDot }
-                ?? (wakeStatusUnconfirmed ? (attention.contains { !$0.isOld } ? .red : .amber) : nil),
+              dotOverride: dotOverride,
               healthVerdictIsStale: staleHealthVerdict != nil, wakeCatchUpPending: wakeCatchUpPending, backupRunFailures: issues.flatMap { issue in
                   issue.backupRunDetails.sorted { $0.key.rawValue < $1.key.rawValue }.map { .init(target: $0.key, text: $0.value) }
               })
