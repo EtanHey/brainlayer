@@ -225,10 +225,10 @@ class _CalendarIndexCheckpoint:
         identity = hashlib.sha256(f"{db.resolve()}\0{source.resolve()}\0{project}".encode()).hexdigest()[:16]
         self.path = db.parent / f"index-checkpoint-{identity}.json"
         self.backlog_path = db.parent / f"index-backlog-{identity}.json"
-        # Identity is the inode alone. ``st_dev`` is assigned when a volume mounts and
-        # changes on every macOS reboot, which used to discard all resume state and
-        # re-embed the whole corpus on the first pass after a reboot.
-        self.database = [db.stat().st_ino]
+        self.db, self.source = db, source
+        self._db_stat = db.stat()
+        self.database = self.database_identity(self._db_stat)
+        self._verified_legacy = None
         self.files, self.current, self.catalog, self.hashes = {}, {}, {}, {}
         self.previous, self.failures = {}, {}
         self.pass_consumed = self.pass_completed = 0
@@ -245,7 +245,7 @@ class _CalendarIndexCheckpoint:
                     or not isinstance(saved.get("files"), dict)
                 ):
                     raise ValueError("invalid checkpoint shape")
-                if not self.same_database(saved.get("database")):
+                if not self.same_database(saved.get("database"), saved.get("files")):
                     raise ValueError("checkpoint database identity changed")
                 if saved["version"] == 2:
                     for entry in saved["files"].values():
@@ -299,7 +299,7 @@ class _CalendarIndexCheckpoint:
                 ):
                     raise ValueError("invalid best backlog")
                 if (
-                    self.same_database(previous.get("database"))
+                    self.same_history_database(previous.get("database"))
                     and previous.get("pipeline_version") == self.pipeline_version
                 ):
                     self.previous = previous
@@ -317,14 +317,95 @@ class _CalendarIndexCheckpoint:
         _atomic_write(self.path, dict(version=2, database=self.database, files=self.files))
         self.checkpoint_write_failed = False
 
-    def same_database(self, saved) -> bool:
-        # Releases before this one stored [st_dev, st_ino]; only the inode is compared.
-        return (
-            isinstance(saved, list)
-            and len(saved) in {1, 2}
-            and all(type(part) is int for part in saved)
-            and saved[-1] == self.database[0]
-        )
+    @staticmethod
+    def database_identity(stat) -> dict:
+        """Identity that survives a reboot and still tells two database files apart.
+
+        ``st_dev`` is assigned when a volume mounts, so on macOS it changes on every reboot;
+        keying on it discarded all resume state and re-embedded the corpus after each one.
+        The inode plus the file's birth time is stable across reboots, and a different
+        database (a restored copy, another volume at the same path) differs in at least
+        one of them even when an inode number is reused. Platforms without a birth time
+        keep the device number, which is stable there for a fixed block device.
+        """
+        birth = getattr(stat, "st_birthtime", None)
+        if isinstance(birth, (int, float)) and math.isfinite(birth):
+            return dict(inode=stat.st_ino, birth_us=round(birth * 1_000_000))
+        return dict(device=stat.st_dev, inode=stat.st_ino)
+
+    def same_database(self, saved, files=None) -> bool:
+        if isinstance(saved, dict):
+            return saved == self.database
+        if not (isinstance(saved, list) and len(saved) == 2 and all(type(part) is int for part in saved)):
+            return False
+        # Releases before 2026-12-10 stored [st_dev, st_ino]. Same mount: that is exactly
+        # the identity those releases trusted. Same inode on a new device number (a reboot,
+        # or a different database that reuses the inode) is accepted only when this
+        # database holds rows for every source the checkpoint claims progress on.
+        device, inode = saved
+        if inode != self._db_stat.st_ino:
+            return False
+        if device == self._db_stat.st_dev or self.legacy_progress_present(files):
+            self._verified_legacy = saved
+            return True
+        return False
+
+    def same_history_database(self, saved) -> bool:
+        if isinstance(saved, dict):
+            return saved == self.database
+        if saved is not None and saved == self._verified_legacy:
+            return True
+        return isinstance(saved, list) and saved == [self._db_stat.st_dev, self._db_stat.st_ino]
+
+    def legacy_progress_present(self, files) -> bool:
+        """Read-only proof that a legacy checkpoint's progress lives in THIS database.
+
+        Every entry with ``next_chunk > 0`` would skip chunks, so each one must have at least
+        one row whose id carries its ``<source_file>:`` prefix, live in ``chunks`` or merged
+        away into ``chunk_id_alias``. Both lookups are primary-key range scans. Any miss or
+        any error answers no, which replays (the old, safe behaviour).
+        """
+        if not isinstance(files, dict):
+            return False
+        claimed = [
+            key
+            for key, entry in files.items()
+            if isinstance(entry, dict) and type(entry.get("next_chunk")) is int and entry["next_chunk"] > 0
+        ]
+        if not claimed:
+            return True
+        try:
+            import apsw
+
+            resolved_source, given_source = str(self.source.resolve()), str(self.source)
+            conn = apsw.Connection(str(self.db), flags=apsw.SQLITE_OPEN_READONLY)
+            try:
+                id_columns = [
+                    (table, column)
+                    for table, column in (("chunks", "id"), ("chunk_id_alias", "old_chunk_id"))
+                    if conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+                    ).fetchone()
+                ]
+                for key in claimed:
+                    # Rows carry the path as discovered; keys are resolved. Try both spellings.
+                    spellings = {key}
+                    if key.startswith(resolved_source + os.sep):
+                        spellings.add(given_source + key[len(resolved_source) :])
+                    if not any(
+                        conn.execute(
+                            f"SELECT 1 FROM {table} WHERE {column} >= ? AND {column} < ? LIMIT 1",
+                            (spelling + ":", spelling + ";"),
+                        ).fetchone()
+                        for spelling in spellings
+                        for table, column in id_columns
+                    ):
+                        return False
+            finally:
+                conn.close()
+        except Exception:
+            return False
+        return True
 
     @staticmethod
     def drop_device(entry) -> None:

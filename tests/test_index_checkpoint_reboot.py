@@ -99,18 +99,83 @@ def test_reboot_resumes_instead_of_replaying(calendar_fixture, monkeypatch, side
     readback(db, chunks)
 
 
-def test_replaced_database_still_replays(calendar_fixture, monkeypatch):
-    """Dropping st_dev must not weaken the guard it shared: a DB with a new inode replays."""
+def checkpoint_state(db):
+    sidecar = next(db.parent.glob("index-checkpoint-*.json"))
+    return sidecar, json.loads(sidecar.read_text())
+
+
+def rerun(source, clock):
+    clock[0] = 100.0
+    return CliRunner().invoke(cli.app, ["index", str(source)])
+
+
+def capped_first_pass(calendar_fixture, monkeypatch):
     source, db, chunks, clock = calendar_fixture
     monkeypatch.setattr(adapter, "embed_chunks", synthetic_vectors)
     with monkeypatch.context() as capped:
         cap_after_commit(capped, clock)
         first_pass_stops_at_64(source, db, chunks, clock, monkeypatch)
-    sidecar = next(db.parent.glob("index-checkpoint-*.json"))
-    state = json.loads(sidecar.read_text())
-    state["database"] = [os.stat(db).st_ino + 1]
-    sidecar.write_text(json.dumps(state))
+    return source, db, chunks, clock
 
-    clock[0] = 100.0
-    result = CliRunner().invoke(cli.app, ["index", str(source)])
+
+def test_identity_is_inode_plus_birth_time(calendar_fixture, monkeypatch):
+    source, db, chunks, clock = capped_first_pass(calendar_fixture, monkeypatch)
+    _, state = checkpoint_state(db)
+    stat = os.stat(db)
+    assert state["database"] == {"inode": stat.st_ino, "birth_us": round(stat.st_birthtime * 1_000_000)}
+
+
+@pytest.mark.parametrize("changed", ["inode", "birth_us"])
+def test_different_database_replays(calendar_fixture, monkeypatch, changed):
+    """A restored copy or another volume at the same path: a new inode OR a new birth time."""
+    source, db, chunks, clock = capped_first_pass(calendar_fixture, monkeypatch)
+    sidecar, state = checkpoint_state(db)
+    state["database"][changed] += 1
+    sidecar.write_text(json.dumps(state))
+    result = rerun(source, clock)
     assert "replay required" in result.output, result.output
+
+
+def test_legacy_sidecar_claiming_progress_this_database_lacks_replays(calendar_fixture, monkeypatch):
+    """Same inode, new device number, but the progress is not in this DB: never inherit it.
+
+    Round 1 of #1989 accepted a legacy [st_dev, st_ino] identity on the inode alone, so a
+    different database that reused the inode would skip every source the sidecar called done.
+    """
+    source, db, chunks, clock = capped_first_pass(calendar_fixture, monkeypatch)
+    other = source / "b.jsonl"
+    other.write_text("{}\n")
+    sidecar, state = checkpoint_state(db)
+    entry = dict(next(iter(state["files"].values())))
+    stat = os.stat(other)
+    entry.update(signature=[stat.st_ino, stat.st_size, stat.st_mtime_ns], next_chunk=130, done=True)
+    state["files"][str(other.resolve())] = entry
+    sidecar.write_text(json.dumps(state))
+    legacy_format(db)
+
+    reboot(monkeypatch)
+    result = rerun(source, clock)
+    assert "replay required" in result.output, result.output
+
+
+def test_legacy_sidecar_on_the_same_mount_needs_no_probe(calendar_fixture, monkeypatch):
+    """No reboot: [st_dev, st_ino] still matches, exactly as the old release trusted it."""
+    source, db, chunks, clock = capped_first_pass(calendar_fixture, monkeypatch)
+    legacy_format(db)
+
+    def no_probe(self, files):
+        raise AssertionError("same-mount legacy identity must not need the content probe")
+
+    monkeypatch.setattr(cli._CalendarIndexCheckpoint, "legacy_progress_present", no_probe)
+    result = rerun(source, clock)
+    assert result.exit_code == 0 and "replay required" not in result.output, result.output
+    assert next(iter(checkpoint(db).values()))["done"] is True
+    _, state = checkpoint_state(db)
+    assert set(state["database"]) == {"inode", "birth_us"}  # migrated to the new identity
+
+
+def test_platform_without_birth_time_keeps_the_device_number():
+    class NoBirth:
+        st_dev, st_ino = 7, 11
+
+    assert cli._CalendarIndexCheckpoint.database_identity(NoBirth()) == {"device": 7, "inode": 11}
