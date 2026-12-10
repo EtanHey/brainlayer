@@ -214,6 +214,15 @@ def _calendar_index_budget_s(now: datetime | None = None) -> float:
     return min(budget, custody_budget)
 
 
+class _CheckpointIdentityChanged(Exception):
+    """The checkpoint parsed cleanly but belongs to a different database identity.
+
+    Not a ValueError on purpose: a mismatch is an expected replay (a replaced database, a
+    legacy sidecar after a reboot, a no-birth-time platform after a device change), never an
+    "unreadable" checkpoint. Real corruption keeps that warning.
+    """
+
+
 class _CalendarIndexCheckpoint:
     """Durable input offsets plus a separate, visible per-pass convergence record."""
 
@@ -244,7 +253,7 @@ class _CalendarIndexCheckpoint:
                 ):
                     raise ValueError("invalid checkpoint shape")
                 if not self.same_database(saved.get("database")):
-                    raise ValueError("checkpoint database identity changed")
+                    raise _CheckpointIdentityChanged()
                 if saved["version"] == 2:
                     for entry in saved["files"].values():
                         self.drop_device(entry)
@@ -259,6 +268,8 @@ class _CalendarIndexCheckpoint:
                     self.files = saved["files"]
             except FileNotFoundError:
                 pass
+            except _CheckpointIdentityChanged:
+                rprint("[yellow]Index checkpoint is for a different database identity; replay required[/]")
             except (OSError, ValueError, TypeError) as exc:
                 rprint(f"[yellow]Warning: unreadable index checkpoint; replay required ({type(exc).__name__})[/]")
             try:

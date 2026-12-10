@@ -21,17 +21,30 @@ from tests.test_index_completion import calendar_fixture as calendar_fixture
 from tests.test_index_completion import readback
 
 DEV_SHIFT = 2  # the M1's real reboot moved st_dev 16777234 -> 16777232
+# A stable stand-in birth time for platforms whose stat has none (Linux), so the macOS shape
+# can be exercised everywhere. Identity also carries the inode, so one value for all is fine.
+STAND_IN_BIRTH = 1_700_000_000.25
 
 
-class _RebootedStat:
-    """A stat result identical to the real one except for a remounted ``st_dev``."""
+class _PlatformStat:
+    """The real stat result with a controllable device number and birth-time shape.
 
-    def __init__(self, real):
-        self._real = real
+    ``birth`` is ``"present"`` (macOS: the real st_birthtime, or a stand-in where the OS has
+    none), ``"absent"`` (Linux: no st_birthtime attribute) or ``"zero"``.
+    """
+
+    def __init__(self, real, shift, birth):
+        self._real, self._shift, self._birth = real, shift, birth
 
     def __getattr__(self, name):
         if name == "st_dev":
-            return self._real.st_dev + DEV_SHIFT
+            return self._real.st_dev + self._shift
+        if name == "st_birthtime":
+            if self._birth == "absent":
+                raise AttributeError(name)
+            if self._birth == "zero":
+                return 0.0
+            return getattr(self._real, "st_birthtime", STAND_IN_BIRTH)
         return getattr(self._real, name)
 
     def __getitem__(self, index):
@@ -41,9 +54,35 @@ class _RebootedStat:
         return len(self._real)
 
 
-def reboot(monkeypatch):
-    real_stat = os.stat
-    monkeypatch.setattr(os, "stat", lambda *a, **kw: _RebootedStat(real_stat(*a, **kw)))
+class Platform:
+    def __init__(self, monkeypatch, birth):
+        self.birth, self.shift = birth, 0
+        real_stat = os.stat
+        monkeypatch.setattr(os, "stat", lambda *a, **kw: _PlatformStat(real_stat(*a, **kw), self.shift, self.birth))
+
+    @property
+    def has_birth_time(self):
+        return self.birth == "present"
+
+    def reboot(self):
+        self.shift = DEV_SHIFT
+
+    def identity(self, db):
+        stat = os.stat(db)
+        if self.has_birth_time:
+            return {"inode": stat.st_ino, "birth_us": round(stat.st_birthtime * 1_000_000)}
+        return [stat.st_dev, stat.st_ino]
+
+
+@pytest.fixture(params=["present", "absent"], ids=["birthtime", "no_birthtime"])
+def platform(request, monkeypatch):
+    """Both stat shapes run on every OS: the split is explicit, never a skip."""
+    return Platform(monkeypatch, request.param)
+
+
+@pytest.fixture
+def mac(monkeypatch):
+    return Platform(monkeypatch, "present")
 
 
 def legacy_format(db):
@@ -68,7 +107,12 @@ def first_pass_stops_at_64(source, db, chunks, clock, monkeypatch):
     assert next(iter(checkpoint(db).values()))["next_chunk"] == 64
 
 
-def test_reboot_resumes_instead_of_replaying(calendar_fixture, monkeypatch):
+def test_reboot_resumes_where_birth_time_exists_and_replays_cleanly_where_not(calendar_fixture, monkeypatch, platform):
+    """macOS: a reboot changes st_dev only, and {inode, birth_us} keeps the checkpoint.
+
+    Without a birth time the identity is [st_dev, st_ino] by design, so a changed device
+    replays -- but as a clean identity change, never as an "unreadable" checkpoint we wrote.
+    """
     source, db, chunks, clock = calendar_fixture
     monkeypatch.setattr(adapter, "embed_chunks", synthetic_vectors)
     with monkeypatch.context() as capped:
@@ -82,21 +126,26 @@ def test_reboot_resumes_instead_of_replaying(calendar_fixture, monkeypatch):
         return synthetic_vectors(batch, **kw)
 
     monkeypatch.setattr(adapter, "embed_chunks", counting_vectors)
-    reboot(monkeypatch)
+    platform.reboot()
     clock[0] = 100.0
     result = CliRunner().invoke(cli.app, ["index", str(source)])
 
     assert result.exit_code == 0, result.output
-    assert "replay required" not in result.output, result.output
-    # Only the 66 chunks past the checkpoint are embedded; the first 64 are not redone.
-    assert len(embedded) == 66, f"re-embedded {len(embedded)} chunks after a reboot"
-    # The backlog history survived too, so this pass's delta is measured against 66, not 130.
-    assert "backlog_before_chunks=66" in result.output.replace("\n", ""), result.output
+    assert "unreadable" not in result.output, result.output
+    if platform.has_birth_time:
+        assert "replay required" not in result.output, result.output
+        # Only the 66 chunks past the checkpoint are embedded; the first 64 are not redone.
+        assert len(embedded) == 66, f"re-embedded {len(embedded)} chunks after a reboot"
+        # The backlog history survived too, so the delta is measured against 66, not 130.
+        assert "backlog_before_chunks=66" in result.output.replace("\n", ""), result.output
+    else:
+        assert "different database identity; replay required" in result.output, result.output
+        assert len(embedded) == 130
     assert next(iter(checkpoint(db).values()))["done"] is True
     readback(db, chunks)
 
 
-def test_legacy_sidecar_after_a_reboot_replays_one_last_time(calendar_fixture, monkeypatch):
+def test_legacy_sidecar_after_a_reboot_replays_one_last_time(calendar_fixture, monkeypatch, platform):
     """A pre-fix [st_dev, st_ino] sidecar on a new device is never trusted (review r2 of #1989).
 
     Each Mac replays once after install; from then on the sidecar carries {inode, birth_us}.
@@ -107,11 +156,12 @@ def test_legacy_sidecar_after_a_reboot_replays_one_last_time(calendar_fixture, m
         cap_after_commit(capped, clock)
         first_pass_stops_at_64(source, db, chunks, clock, monkeypatch)
     legacy_format(db)
-    reboot(monkeypatch)
+    platform.reboot()
     result = rerun(source, clock)
-    assert result.exit_code == 0 and "replay required" in result.output, result.output
+    assert result.exit_code == 0 and "different database identity; replay required" in result.output, result.output
+    assert "unreadable" not in result.output, result.output
     _, state = checkpoint_state(db)
-    assert set(state["database"]) == {"inode", "birth_us"}
+    assert state["database"] == platform.identity(db)
     readback(db, chunks)
 
 
@@ -134,25 +184,44 @@ def capped_first_pass(calendar_fixture, monkeypatch):
     return source, db, chunks, clock
 
 
-def test_identity_is_inode_plus_birth_time(calendar_fixture, monkeypatch):
+def test_identity_is_inode_plus_birth_time_or_device_and_inode(calendar_fixture, monkeypatch, platform):
     source, db, chunks, clock = capped_first_pass(calendar_fixture, monkeypatch)
     _, state = checkpoint_state(db)
-    stat = os.stat(db)
-    assert state["database"] == {"inode": stat.st_ino, "birth_us": round(stat.st_birthtime * 1_000_000)}
+    assert state["database"] == platform.identity(db)
+    assert isinstance(state["database"], dict) is platform.has_birth_time
 
 
 @pytest.mark.parametrize("changed", ["inode", "birth_us"])
-def test_different_database_replays(calendar_fixture, monkeypatch, changed):
+def test_different_database_replays(calendar_fixture, monkeypatch, mac, changed):
     """A restored copy or another volume at the same path: a new inode OR a new birth time."""
     source, db, chunks, clock = capped_first_pass(calendar_fixture, monkeypatch)
     sidecar, state = checkpoint_state(db)
     state["database"][changed] += 1
     sidecar.write_text(json.dumps(state))
     result = rerun(source, clock)
-    assert "replay required" in result.output, result.output
+    assert "different database identity; replay required" in result.output, result.output
 
 
-def test_legacy_sidecar_on_the_same_device_resumes_and_migrates(calendar_fixture, monkeypatch):
+def test_different_database_replays_without_birth_time(calendar_fixture, monkeypatch):
+    Platform(monkeypatch, "absent")
+    source, db, chunks, clock = capped_first_pass(calendar_fixture, monkeypatch)
+    sidecar, state = checkpoint_state(db)
+    state["database"][1] += 1  # [st_dev, st_ino]: a different inode
+    sidecar.write_text(json.dumps(state))
+    result = rerun(source, clock)
+    assert "different database identity; replay required" in result.output, result.output
+
+
+def test_a_corrupt_checkpoint_is_still_reported_unreadable(calendar_fixture, monkeypatch):
+    """The identity message must not swallow real corruption."""
+    source, db, chunks, clock = capped_first_pass(calendar_fixture, monkeypatch)
+    sidecar, _ = checkpoint_state(db)
+    sidecar.write_text("{not json")
+    result = rerun(source, clock)
+    assert "unreadable index checkpoint; replay required" in result.output, result.output
+
+
+def test_legacy_sidecar_on_the_same_device_resumes_and_migrates(calendar_fixture, monkeypatch, platform):
     """No reboot: [st_dev, st_ino] still matches, exactly as the old release trusted it."""
     source, db, chunks, clock = capped_first_pass(calendar_fixture, monkeypatch)
     legacy_format(db)
@@ -160,7 +229,7 @@ def test_legacy_sidecar_on_the_same_device_resumes_and_migrates(calendar_fixture
     assert result.exit_code == 0 and "replay required" not in result.output, result.output
     assert next(iter(checkpoint(db).values()))["done"] is True
     _, state = checkpoint_state(db)
-    assert set(state["database"]) == {"inode", "birth_us"}  # migrated to the new identity
+    assert state["database"] == platform.identity(db)  # migrated to this platform's identity
 
 
 @pytest.mark.parametrize("birth", [None, 0, 0.0, -5.0, float("nan")])
@@ -242,20 +311,14 @@ def test_r2_zero_birth_time_is_not_an_identity(tmp_path, tiny_source, monkeypatc
     db = tiny_db(tmp_path, [f"{a}:0"])
     stat = os.stat(db)
     sidecar_for(db, tiny_source, {"inode": stat.st_ino, "birth_us": 0}, {str(a.resolve()): entry_for(a, 1, True)})
-
-    class ZeroBirth(_RebootedStat):
-        st_birthtime = 0.0
-
-    real_stat = os.stat
-    monkeypatch.setattr(os, "stat", lambda *a, **kw: ZeroBirth(real_stat(*a, **kw)))
+    zero = Platform(monkeypatch, "zero")
+    zero.reboot()
     assert not resumed(db, tiny_source)
 
 
-def test_same_database_with_new_identity_resumes_after_reboot(tmp_path, tiny_source, monkeypatch):
+def test_same_database_with_new_identity_resumes_after_reboot(tmp_path, tiny_source, mac):
     a = tiny_source / "a.jsonl"
     db = tiny_db(tmp_path, [f"{a}:0"])
-    stat = os.stat(db)
-    identity = {"inode": stat.st_ino, "birth_us": round(stat.st_birthtime * 1_000_000)}
-    sidecar_for(db, tiny_source, identity, {str(a.resolve()): entry_for(a, 1, True)})
-    reboot(monkeypatch)
+    sidecar_for(db, tiny_source, mac.identity(db), {str(a.resolve()): entry_for(a, 1, True)})
+    mac.reboot()
     assert resumed(db, tiny_source)
