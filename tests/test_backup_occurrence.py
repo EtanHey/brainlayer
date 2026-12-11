@@ -1162,3 +1162,12 @@ def test_drive_late_clock_uses_the_earliest_snapshot_seen_before_the_first_recon
     assert dt.datetime.fromisoformat(occurrence["snapshot_created_at"]) == clock(16)
     assert dt.datetime.fromisoformat(occurrence["drive_wait_since"]) == clock(14, 30)
     assert "captured 2026-12-04T14:30:00" in _active(alerts)["backup-drive-late"]
+
+
+def test_unrepresentable_drive_late_threshold_falls_back_without_breaking_reconcile(deployment, monkeypatch):
+    """CodeRabbit #1991: a threshold timedelta cannot hold must not raise out of the calendar's reconcile."""
+    work, calendar, alerts, _, _ = _late_day(deployment)
+    monkeypatch.setenv("BRAINLAYER_BACKUP_DRIVE_LATE_HOURS", "1e300")
+    assert work.drive_late_hours() == 6.0
+    work.reconcile(calendar, clock(20, 30))
+    assert _active(alerts)["backup-drive-late"].endswith("unconfirmed 6 h later.")

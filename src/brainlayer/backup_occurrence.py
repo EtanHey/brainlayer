@@ -434,12 +434,17 @@ def drive_late_hours() -> float:
         return DEFAULT_DRIVE_LATE_HOURS
     try:
         hours = float(raw)
-    except ValueError:
-        hours = -1.0
-    if not hours > 0 or hours == float("inf"):
+        # Also representable as a timedelta: 1e300 parses as a float but overflows the comparison.
+        valid = hours > 0 and dt.timedelta(hours=hours) > dt.timedelta(0)
+    except (ValueError, OverflowError):
+        valid = False
+    if not valid:
         # A bad setting must not stop the calendar run that owns the snapshot.
         LOG.warning(
-            "%s=%r is not a positive number of hours; using %s", DRIVE_LATE_HOURS_ENV, raw, DEFAULT_DRIVE_LATE_HOURS
+            "%s=%r is not a usable positive number of hours; using %s",
+            DRIVE_LATE_HOURS_ENV,
+            raw,
+            DEFAULT_DRIVE_LATE_HOURS,
         )
         return DEFAULT_DRIVE_LATE_HOURS
     return hours
