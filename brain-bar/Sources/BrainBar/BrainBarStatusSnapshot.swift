@@ -32,6 +32,7 @@ struct BrainBarStatusIssue: Equatable, Sendable, Identifiable {
     var isOld = false
     /// Every job alert folded into this issue by grouping, with the severity it had on its own.
     var groupedAlertSeverities: [String: Severity] = [:]
+    var isBackupDeferralAlarm: Bool { alertKey.map(BrainBarStatusSnapshot.isBackupDeferralAlarm(key:)) ?? false }
 }
 
 struct BrainBarStatusInputs: Sendable {
@@ -104,15 +105,38 @@ struct BrainBarStatusSnapshot: Equatable, Sendable {
     /// Job alerts whose key itself reports a recovery or a deferral, never an active failure.
     /// Active incidents remain visible until their producer clears them.
     static let informationalAlertKeys: Set<String> = ["fleet-watchdog-hold", "brainbar-activation-brew"]
+    /// `<backup job>-deferral-alarm`: the escalation `backup_deferral_alarm.alert_key` writes.
+    static func isBackupDeferralAlarm(key: String) -> Bool {
+        key.hasPrefix("backup") && key.hasSuffix("-deferral-alarm")
+    }
+    /// A live deferral alarm asks for action: where a producer verdict owns the dot (fresh or stale), the alarm
+    /// renders it red, since the verdict has no deferral check. Without a verdict, the attention row already does.
+    var liveBackupDeferralAlarm: Bool { attention.contains { $0.isBackupDeferralAlarm && !$0.isOld } }
     /// Known advisory health-check codes.
     static let neutralBadgeCodes: Set<String> = ["queue_backed_up", "missing_embeddings_scan_incomplete"]
     static let requiredCalendarJobs: [BrainLayerLaunchdJob] = [.index, .backupDaily, .jsonlBackup, .maintenanceNightly, .maintenanceWeekly]
 
+    /// The dot a producer verdict or an unconfirmed wake imposes; nil leaves it to the attention rows.
+    /// Explicit bindings, not an `Optional.map` + `??` chain: with that chain, CI's Swift 6.2.4 rendered the
+    /// unconfirmed-wake case green while 6.4.2 rendered it amber (#1987, BrainBarWakeRefreshTests, run 48654057805).
+    var dotOverride: BrainBarRenderedDot? {
+        if let fresh: BrainBarHealthVerdict = healthVerdict {
+            let dot: BrainBarRenderedDot = liveBackupDeferralAlarm ? .red : fresh.renderedDot
+            return dot
+        }
+        if let stale: BrainBarHealthVerdict = staleHealthVerdict {
+            let dot: BrainBarRenderedDot = liveBackupDeferralAlarm ? .red : stale.staleRenderedDot
+            return dot
+        }
+        guard wakeStatusUnconfirmed else { return nil }
+        let dot: BrainBarRenderedDot = attention.contains { !$0.isOld } ? .red : .amber
+        return dot
+    }
+
     var verdict: BrainBarStatusVerdict {
         .init(attention: attention.filter { !$0.isOld }.map(\.text),
               notices: notices.filter { !$0.isOld }.map(\.text), oldNotices: issues.filter(\.isOld).map(\.text), isChecking: isChecking,
-              dotOverride: healthVerdict?.renderedDot ?? staleHealthVerdict?.staleRenderedDot
-                ?? (wakeStatusUnconfirmed ? (attention.contains { !$0.isOld } ? .red : .amber) : nil),
+              dotOverride: dotOverride,
               healthVerdictIsStale: staleHealthVerdict != nil, wakeCatchUpPending: wakeCatchUpPending, backupRunFailures: issues.flatMap { issue in
                   issue.backupRunDetails.sorted { $0.key.rawValue < $1.key.rawValue }.map { .init(target: $0.key, text: $0.value) }
               })
@@ -438,6 +462,14 @@ struct BrainBarStatusSnapshot: Equatable, Sendable {
                                           ?? "next retry time unavailable"), jobs: job.map { [$0] } ?? [],
                                   alertKey: key, alertReason: reason))
             case let .backup(job):
+                if isBackupDeferralAlarm(key: key) {
+                    // A backup still deferring past its escalation threshold is the one job alert that
+                    // lights the dot: it is about now, not a past run (`backup_deferral_alarm`). It
+                    // stands as its own issue so a quiet run notice can never absorb its severity.
+                    builder.add(.init(id: "alert.\(key)", component: .backups, severity: .attention, text: reason,
+                                      jobs: [.backupDaily], alertKey: key, alertReason: reason))
+                    continue
+                }
                 // One failed run is one issue: the alert joins its job's run issue (Show log keeps its key).
                 var text = reason
                 // Only the generic alert takes the measured sentence; a distinct live diagnosis stays as is.
@@ -564,7 +596,12 @@ struct BrainBarStatusSnapshot: Equatable, Sendable {
         var issues = backupNotices + otherIssues
         if let verdict = inputs.badge?.healthVerdict {
             let fresh = verdict.isFresh(now: now, sleepHistory: inputs.sleepHistory)
-            issues = issues.map { issue in var detail = issue; detail.severity = .notice; return detail }
+            // The verdict has no deferral check, so a live deferral alarm keeps .attention through the downgrade.
+            issues = issues.map { issue in
+                var detail = issue
+                if !issue.isBackupDeferralAlarm { detail.severity = .notice }
+                return detail
+            }
             let checks = verdict.checks.filter { $0.state != .green && (fresh || verdict.dot == .red) }.map { check in
                 let component: BrainBarStatusIssue.Component = switch check.name {
                 case "backup_local", "backup_offsite", "disk": .backups

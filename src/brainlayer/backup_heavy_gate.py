@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import fcntl
+import logging
 import math
 import os
 import re
@@ -22,6 +23,22 @@ from . import backup_priority as priority
 
 class BackupGateDeferred(RuntimeError):
     pass
+
+
+class BackupOccurrenceEnded(BackupGateDeferred):
+    """The scheduled occurrence moved, was disabled or expired: nothing is left to wait for."""
+
+
+def _escalation(action: str, *args, **kwargs) -> None:
+    """Escalation bookkeeping never blocks admission, and its failure is never silent."""
+    from . import backup_deferral_alarm
+
+    try:
+        getattr(backup_deferral_alarm, action)(*args, **kwargs)
+    except Exception as exc:  # Any bookkeeping bug: logged loudly, never an aborted gate.
+        message = f"backup deferral escalation {action} failed: {type(exc).__name__}: {exc}"
+        print(f"brainlayer {message}", file=sys.stderr, flush=True)
+        logging.getLogger(__name__).warning(message)
 
 
 def _number(name: str, default: float) -> float:
@@ -359,9 +376,15 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
     reservation = _M1Reservation(lock, job_key) if host == "m1" and not upload else None
     due = os.environ.get(priority.OCCURRENCE_ENV) if job_key == "backup-snapshot" and host == "m4" else None
     lane_busy = f"{'upload' if upload else 'heavy'} lock held by another lane (never cleared by backup)"
+    from .backup_deferral_alarm import occurrence_id
+
+    # Persisted across processes: each calendar retry of one occurrence adds to the same count.
+    occurrence = occurrence_id(
+        job_key, os.environ.get("BRAINLAYER_BACKUP_PHASE", "all"), os.environ.get(priority.OCCURRENCE_ENV)
+    )
     if due:
         retry = min(retry, 15)
-        scheduled_due = _check_scheduled_due(due)
+        scheduled_due = _check_scheduled_due_or_clear(due, job_key)
         # Retries share the occurrence's window; wall-clock changes after this
         # conversion cannot restart or extend its monotonic pressure deadline.
         remaining = window + (scheduled_due - wall_started).total_seconds()
@@ -375,7 +398,7 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
             previous[signum] = signal.signal(signum, stopped)
         while True:
             if due:
-                _check_scheduled_due(due)
+                _check_scheduled_due_or_clear(due, job_key)
             if time.monotonic() >= expires:
                 hours = (time.monotonic() - started) / 3600
                 raise BackupGateDeferred(
@@ -419,7 +442,7 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                         or (_upload_staging_reason() if upload else None)
                     )
                     if due:
-                        _check_scheduled_due(due)
+                        _check_scheduled_due_or_clear(due, job_key)
                     if reason is None and time.monotonic() < expires:
                         if reservation is not None:
                             reservation.release()
@@ -434,6 +457,8 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                         if waited:
                             # Clear only the wait alert this gate raised; an older one waits for the backup's end.
                             report(job_key, None)
+                        # Admission ends the occurrence's wait, whichever process escalated it.
+                        _escalation("clear", job_key)
                         yield
                         return
                     if reason is None:
@@ -451,6 +476,7 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
             )
             waited = True
             last_reason = reason
+            _escalation("record_deferral", job_key, occurrence, reason, host=host)
             _log(log, f"deferred: {reason}; retry in {retry:g}s")
             print(f"brainlayer backup deferred: {reason}", flush=True)
             wake_at = expires if past_window else min(expires, pressure_window_end)
@@ -480,8 +506,16 @@ def _check_scheduled_due(due: str) -> datetime:
         raise BackupGateDeferred("The scheduled snapshot could not revalidate its occurrence") from exc
     now = datetime.now()
     if expected.date() != now.date() or daily != expected.time() or now < expected:
-        raise BackupGateDeferred("The scheduled snapshot occurrence moved, was disabled, or expired")
+        raise BackupOccurrenceEnded("The scheduled snapshot occurrence moved, was disabled, or expired")
     return expected
+
+
+def _check_scheduled_due_or_clear(due: str, job_key: str) -> datetime:
+    try:
+        return _check_scheduled_due(due)
+    except BackupOccurrenceEnded:
+        _escalation("clear", job_key)  # The occurrence ended unrun; the missed-day check owns it now.
+        raise
 
 
 def _publish_backup_owner(directory: int, job_key: str) -> os.stat_result:

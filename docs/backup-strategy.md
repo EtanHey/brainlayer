@@ -204,6 +204,25 @@ the window from their own gate start.
 | `BRAINLAYER_BACKUP_UPLOAD_LOCK_PATH` | `~/.brainlayer-backup-upload.lock`; upload only |
 | `BRAINLAYER_BACKUP_HEAVY_LOG_PATH` | `~/.<host>-heavy.log`; heavy-phase admission log |
 | `BRAINLAYER_BACKUP_UPLOAD_LOG_PATH` | Private upload lock path with `.log` suffix; upload admission log |
+| `BRAINLAYER_BACKUP_DEFERRAL_ALARM_COUNT` | 144; deferrals of one occurrence before the escalation alarm |
+| `BRAINLAYER_BACKUP_DEFERRAL_ALARM_HOURS` | 6; hours since an occurrence's first deferral before the escalation alarm |
+| `BRAINLAYER_BACKUP_DEFERRAL_STATE_PATH` | `backup-deferral-escalation.json` beside `job-alerts.json`; per-job count and first-deferral time |
+| `BRAINLAYER_BACKUP_ALARM_INBOX` | Unset; the fleet inbox path, set per Mac in the process env or `brainlayer.env` (each Mac has its own inbox file); unset or empty sends no inbox line |
+
+**Deferral escalation.** Each gate deferral is counted against its occurrence (the calendar's
+dated due time, else one undated wait per job and phase) in a state file, so calendar retries in
+fresh processes add to one count. An undated wait has no day in its key: it runs across local
+midnight until admission, and ends only once nothing has deferred for the hours threshold. At the
+count or the hours threshold, whichever comes first, the gate raises one alarm: a
+`<job>-deferral-alarm` job alert that BrainBar shows as a red dot, even when the producer health
+verdict is green or stale (the verdict has no deferral check; the quiet "Backup waiting" line never
+lights it), `BRAINLAYER_ALARM BACKUP_DEFERRAL_ESCALATED` on stderr and telemetry, and one
+`### brainlayer-backup -> @orc` block appended to an existing inbox (a missing inbox is logged; the
+alarm stands). Admission, a new occurrence, or the occurrence ending clears it; the health check
+also sweeps every tick, so an alarm whose occurrence ended (an undated wait gone idle, a schedule
+moved or disabled) clears even when no later gate run happens. Inbox fields are single-line and capped
+(reason 300 characters, block 1 KiB). The
+upload phase uses the same gate, so a deferred Drive upload escalates the same way.
 
 Apply a floor override to one invocation, without changing installed defaults:
 

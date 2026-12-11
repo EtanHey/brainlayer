@@ -1668,6 +1668,15 @@ def _run_health_check_locked(
             ):
                 add_issue("watchdog_hold_recovery_failed", "critical", "fleet-watchdog hold recovery failed")
 
+    # A backup deferral alarm whose occurrence ended without another gate run clears here, each
+    # tick, so BrainBar's next read of the alert file no longer shows it.
+    from .backup_deferral_alarm import sweep as sweep_backup_deferral_alarms
+
+    try:
+        sweep_backup_deferral_alarms(alert_file=config.job_alert_path)
+    except Exception as exc:  # Never let alarm bookkeeping stop the health check; say so.
+        add_issue("backup_deferral_alarm_sweep_failed", "warning", f"{type(exc).__name__}: {exc}")
+
     for job, reason in active_alerts(config.job_alert_path).items():
         # Job failures are history, not state: a note that can never light the dot by itself.
         add_issue(f"job_alert_{job}", "warning", reason)
