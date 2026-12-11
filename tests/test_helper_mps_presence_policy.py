@@ -1,0 +1,263 @@
+"""The helper's MPS copy follows the person at the keyboard (orc ruling, 11 Dec 2026).
+
+On a Mac nobody is using (no HID input for BRAINLAYER_HYBRID_MPS_PRESENT_IDLE_S, or a headless Mac)
+the helper keeps its embedder on the CPU tier: no promotion, queries and passage batches encode on
+CPU, and an MPS copy that is already loaded is released at the next accept-loop gap. With someone
+present, the 10 Dec tiering is unchanged. The idle-time source is injected: no real ioreg here.
+"""
+
+from __future__ import annotations
+
+import logging
+from types import SimpleNamespace
+
+import pytest
+
+from brainlayer import brainbar_hybrid_helper as helper_module
+from brainlayer import embed_service
+from brainlayer.brainbar_hybrid_helper import (
+    HybridSearchHelper,
+    MpsPresencePolicy,
+    TieredEmbedder,
+    UserIdleProbe,
+)
+from tests.test_embed_service import FakeModel
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+class Idle:
+    """Injected user-idle source; seconds since the last HID input, or None when unreadable."""
+
+    def __init__(self, seconds):
+        self.seconds = seconds
+
+    def __call__(self):
+        return self.seconds
+
+
+def _tiers(user_idle_s, mode="auto", present_idle_s=600.0, idle_unload_s=300.0):
+    clock = Clock()
+    source = Idle(user_idle_s)
+    policy = MpsPresencePolicy(mode=mode, present_idle_s=present_idle_s, user_idle_s=source)
+    active, idle = FakeModel("active"), FakeModel("idle")
+    tiers = TieredEmbedder(idle_unload_s, active=active, idle=idle, clock=clock, presence=policy)
+    return tiers, active, idle, clock, source
+
+
+# --- away: CPU only ---------------------------------------------------------------------------
+
+
+def test_away_query_runs_on_cpu_and_never_promotes():
+    tiers, active, idle, _clock, _src = _tiers(user_idle_s=3600)
+    tiers.warm()
+    tiers.embed_query("question while nobody is here")
+    assert idle.calls[-1] == ("query", "question while nobody is here")
+    assert tiers.promote_if_pending() is False
+    assert not active.loaded and active.loads == 0
+
+
+def test_away_passage_batches_run_on_cpu():
+    tiers, active, idle, _clock, _src = _tiers(user_idle_s=3600)
+    vectors = tiers.embed_texts(["stored passage"], 16)
+    assert idle.calls[-1] == ("texts", ["stored passage"])
+    assert vectors == idle.embed_texts(["stored passage"])
+    tiers.embed_chunks([SimpleNamespace(content="chunk text")])
+    assert idle.calls[-1] == ("chunks", ["chunk text"])
+    assert not active.loaded and active.loads == 0, "no MPS copy is loaded for an away batch"
+
+
+def test_away_releases_a_loaded_mps_copy_at_the_next_gap():
+    tiers, active, idle, clock, src = _tiers(user_idle_s=5)
+    tiers.embed_query("present question")
+    assert tiers.promote_if_pending() is True and active.loaded
+
+    src.seconds = 601  # the person walked away
+    clock.now += 1  # far inside the 300 s idle-unload window
+    tiers.embed_query("query in the gap before release")
+    assert idle.calls[-1] == ("query", "query in the gap before release"), "away queries skip the MPS copy"
+    assert tiers.demote_if_idle() is True
+    assert not active.loaded and active.unloads == 1
+
+
+def test_unreadable_idle_time_counts_as_away_and_logs_once(caplog):
+    tiers, active, idle, _clock, _src = _tiers(user_idle_s=None)
+    with caplog.at_level(logging.WARNING, logger=helper_module.LOGGER.name):
+        tiers.embed_query("q1")
+        tiers.embed_texts(["p"], 16)
+        tiers.embed_query("q2")
+        assert tiers.promote_if_pending() is False
+    assert not active.loaded
+    assert idle.calls[-1] == ("query", "q2")
+    unreadable = [r for r in caplog.records if "user idle time" in r.getMessage()]
+    assert len(unreadable) == 1
+
+
+def test_raising_idle_source_counts_as_away():
+    def broken():
+        raise OSError("ioreg missing")
+
+    policy = MpsPresencePolicy(mode="auto", present_idle_s=600, user_idle_s=broken)
+    assert policy.mps_allowed() is False
+
+
+# --- present: today's path --------------------------------------------------------------------
+
+
+def test_present_keeps_todays_promote_batch_and_idle_unload():
+    tiers, active, idle, clock, _src = _tiers(user_idle_s=30)
+    tiers.warm()
+    tiers.embed_query("first")
+    assert idle.calls[-1] == ("query", "first")
+    assert tiers.promote_if_pending() is True and active.loaded
+    tiers.embed_texts(["passage"], 16)
+    assert active.calls[-1] == ("texts", ["passage"])
+    clock.now += 299
+    assert tiers.demote_if_idle() is False
+    clock.now += 2
+    assert tiers.demote_if_idle() is True
+
+
+def test_returning_user_gets_promotion_again():
+    tiers, active, _idle, _clock, src = _tiers(user_idle_s=3600)
+    tiers.embed_query("away")
+    assert tiers.promote_if_pending() is False
+    src.seconds = 2
+    tiers.embed_query("back at the keyboard")
+    assert tiers.promote_if_pending() is True and active.loaded
+
+
+def test_canary_still_never_promotes_when_present():
+    tiers, active, idle, _clock, _src = _tiers(user_idle_s=1)
+    tiers.serving_canary = True
+    tiers.embed_query(embed_service.HEALTH_CANARY_QUERY)
+    tiers.serving_canary = False
+    assert idle.calls[-1] == ("query", embed_service.HEALTH_CANARY_QUERY)
+    assert tiers.promote_if_pending() is False and not active.loaded
+
+
+# --- override env -----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "user_idle_s", "allowed"),
+    [
+        ("always", 99999, True),
+        ("always", None, True),
+        ("never", 0, False),
+        ("auto", 10, True),
+        ("auto", 700, False),
+        ("AUTO", 10, True),
+        ("bogus", 10, True),  # unknown value -> auto
+        ("bogus", 700, False),
+        (None, 10, True),  # unset -> auto
+        (None, 700, False),
+    ],
+)
+def test_policy_env_override(monkeypatch, raw, user_idle_s, allowed):
+    if raw is None:
+        monkeypatch.delenv("BRAINLAYER_HYBRID_MPS_POLICY", raising=False)
+    else:
+        monkeypatch.setenv("BRAINLAYER_HYBRID_MPS_POLICY", raw)
+    monkeypatch.delenv("BRAINLAYER_HYBRID_MPS_PRESENT_IDLE_S", raising=False)
+    policy = MpsPresencePolicy.from_env(user_idle_s=Idle(user_idle_s))
+    assert policy.present_idle_s == 600.0
+    assert policy.mps_allowed() is allowed
+
+
+def test_never_mode_does_not_read_idle_time():
+    def must_not_run():
+        raise AssertionError("never mode must not probe")
+
+    assert MpsPresencePolicy(mode="never", present_idle_s=600, user_idle_s=must_not_run).mps_allowed() is False
+    assert MpsPresencePolicy(mode="always", present_idle_s=600, user_idle_s=must_not_run).mps_allowed() is True
+
+
+def test_present_idle_threshold_env(monkeypatch):
+    monkeypatch.setenv("BRAINLAYER_HYBRID_MPS_PRESENT_IDLE_S", "120")
+    monkeypatch.delenv("BRAINLAYER_HYBRID_MPS_POLICY", raising=False)
+    assert MpsPresencePolicy.from_env(user_idle_s=Idle(119)).mps_allowed() is True
+    assert MpsPresencePolicy.from_env(user_idle_s=Idle(120)).mps_allowed() is False
+
+
+def test_always_mode_is_todays_behaviour_even_when_away():
+    tiers, active, _idle, _clock, _src = _tiers(user_idle_s=99999, mode="always")
+    tiers.embed_texts(["p"], 16)
+    assert active.loaded and active.calls[-1] == ("texts", ["p"])
+
+
+def test_tiered_embedder_without_a_policy_keeps_todays_behaviour():
+    active, idle = FakeModel("active"), FakeModel("idle")
+    tiers = TieredEmbedder(300, active=active, idle=idle, clock=Clock())
+    tiers.embed_texts(["p"], 16)
+    assert active.calls[-1] == ("texts", ["p"])
+
+
+# --- the probe --------------------------------------------------------------------------------
+
+
+def test_probe_caches_and_never_reads_inside_the_ttl():
+    reads = []
+    clock = Clock()
+
+    def reader():
+        reads.append(clock.now)
+        return 42.0
+
+    probe = UserIdleProbe(reader=reader, ttl_s=5.0, clock=clock, background=False)
+    assert probe() == 42.0
+    clock.now += 4
+    assert probe() == 42.0 + 4, "the cached reading ages with the clock"
+    assert len(reads) == 1
+    clock.now += 2
+    probe()
+    assert len(reads) == 2
+
+
+def test_probe_unreadable_returns_none():
+    probe = UserIdleProbe(reader=lambda: None, ttl_s=5.0, clock=Clock(), background=False)
+    assert probe() is None
+
+
+def test_probe_background_refresh_never_blocks_the_caller():
+    import threading
+
+    gate = threading.Event()
+    clock = Clock()
+    values = iter([10.0, 20.0])
+
+    def reader():
+        value = next(values)
+        if value == 20.0:
+            gate.wait(5)
+        return value
+
+    probe = UserIdleProbe(reader=reader, ttl_s=5.0, clock=clock, background=True)
+    probe.refresh()  # synchronous first reading (helper warm-up)
+    clock.now += 6
+    assert probe() == pytest.approx(16.0), "stale: returns the aged last reading, refresh runs off-thread"
+    gate.set()
+    probe.join_refresh(5)
+    assert probe() == pytest.approx(20.0)
+
+
+def test_parse_hid_idle_time():
+    sample = '    | |   "HIDIdleTime" = 17771157411708\n    | |   "Other" = 1\n'
+    assert helper_module._parse_hid_idle_seconds(sample) == pytest.approx(17771.157411708)
+    assert helper_module._parse_hid_idle_seconds("no such key") is None
+
+
+def test_default_helper_factory_wires_the_presence_policy(tmp_path, monkeypatch):
+    monkeypatch.setenv("BRAINLAYER_HYBRID_MPS_POLICY", "never")
+    helper = HybridSearchHelper(tmp_path / "h.sock", tmp_path / "db")
+    assert helper._embedder_factory == helper._default_embedder_factory
+    built = helper._default_embedder_factory(300, active=FakeModel("active"), idle=FakeModel("idle"))
+    assert isinstance(built.presence, MpsPresencePolicy) and built.presence.mode == "never"
+    built.embed_texts(["p"], 16)
+    assert not built.active.loaded
