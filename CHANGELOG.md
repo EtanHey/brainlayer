@@ -40,6 +40,17 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.28] - 2026-12-11
+
+### Halve BrainLayer's memory: one embedder per Mac, leak fixes, a memory scoreboard
+
+- Each Mac keeps one embedding model: the BrainBar search helper serves embeddings for the other BrainLayer processes, holds a CPU copy when idle, and releases its MPS copy after `BRAINLAYER_HYBRID_IDLE_UNLOAD_S` (300 s) without use (#1986). A manual `brainlayer reembed-backfill` run still loads its own model while it runs.
+- BrainBar no longer holds every BrainBus line in memory, and frees a closed window's views (#1988).
+- `scripts/memory_scoreboard.py` reports BrainLayer processes' memory, read-only, on either Mac; failed probes mark totals partial instead of reading as zero (#1984).
+- A backup that keeps deferring behind the heavy-work gate raises one alarm (#1987).
+- The calendar index survives a reboot instead of re-embedding everything (#1989). A checkpoint written by an older release still replays once after this upgrade, and a system without file birth times replays when its device identity changes.
+- The retirement guard keeps working when httpx is not installed (#1985).
+
 ## [1.6.27] - 2026-12-09
 
 ### Keep failed schedule edits and identify BrainLayer to MCP clients
