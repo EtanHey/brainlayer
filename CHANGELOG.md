@@ -40,6 +40,14 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.29] - 2026-12-11
+
+### Keep the search helper on CPU while nobody is at the Mac, and warn when the Drive backup is late
+
+- The BrainBar search helper loads its MPS copy of the embedding model only while someone is using the Mac (#1992). After `BRAINLAYER_HYBRID_MPS_PRESENT_IDLE_S` (default 600 s) with no keyboard or mouse input, or when the idle time cannot be read, queries and batches run on the CPU copy and a loaded MPS copy is released. On an unattended Mac the helper therefore embeds and indexes on CPU (the in-process passage fallback, used only when the helper is unavailable, still encodes on MPS when available): the M1's daily 14:00 index pass commits about 5,000-6,000 chunks instead of about 10,000, so its backlog shrinks more slowly. `BRAINLAYER_HYBRID_MPS_POLICY=always` restores the 1.6.28 behaviour; `never` keeps the helper on CPU.
+- When today's local backup is verified and its Drive copy is still unverified after `BRAINLAYER_BACKUP_DRIVE_LATE_HOURS` (default 6), BrainBar shows one amber `backup-drive-late` notice; it clears when Drive verifies or hands off to the midnight missed-day warning (#1991).
+- Changed from 1.6.28: an unreadable `job-alerts.json` (a read error, invalid JSON, or JSON that is not an object) is no longer replaced at midnight by a file holding only the missed-day alert (which lost every other alert in it). That file is left byte-identical, a warning names it, and the missed day stays queued until a tick finds the file readable (#1991). A valid object with one damaged entry (for example `{"other-job": 1}`) is not protected: the next alert write still drops that entry.
+
 ## [1.6.28] - 2026-12-11
 
 ### Halve BrainLayer's memory: one embedder per Mac, leak fixes, a memory scoreboard

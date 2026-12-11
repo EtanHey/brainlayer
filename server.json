@@ -3,7 +3,7 @@
   "name": "io.github.etanhey/brainlayer",
   "title": "BrainLayer",
   "description": "Persistent local memory: semantic search, knowledge graph, SQLite, and 16 BrainBar MCP tools.",
-  "version": "1.6.28",
+  "version": "1.6.29",
   "websiteUrl": "https://brainlayer.etanheyman.com",
   "repository": {
     "url": "https://github.com/EtanHey/brainlayer",
@@ -14,7 +14,7 @@
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "brainlayer",
-      "version": "1.6.28",
+      "version": "1.6.29",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
