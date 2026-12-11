@@ -171,12 +171,19 @@ def test_policy_env_override(monkeypatch, raw, user_idle_s, allowed):
     assert policy.mps_allowed() is allowed
 
 
-def test_never_mode_does_not_read_idle_time():
-    def must_not_run():
-        raise AssertionError("never mode must not probe")
+def test_never_and_always_modes_do_not_read_idle_time():
+    # Count calls instead of raising: mps_allowed() treats a raising source as "unreadable", so an
+    # exception here would be swallowed and the test could never fail.
+    for mode, expected in (("never", False), ("always", True)):
+        calls = []
 
-    assert MpsPresencePolicy(mode="never", present_idle_s=600, user_idle_s=must_not_run).mps_allowed() is False
-    assert MpsPresencePolicy(mode="always", present_idle_s=600, user_idle_s=must_not_run).mps_allowed() is True
+        def counting_source():
+            calls.append(mode)
+            return 0.0
+
+        policy = MpsPresencePolicy(mode=mode, present_idle_s=600, user_idle_s=counting_source)
+        assert policy.mps_allowed() is expected
+        assert calls == [], f"{mode} mode must not read the idle time"
 
 
 def test_present_idle_threshold_env(monkeypatch):
@@ -283,6 +290,7 @@ def test_away_release_runs_between_continuous_requests_through_the_real_serve_lo
     import json
     import socket
     import threading
+    import time
 
     # No accept-timeout gap can occur during this test: only the between-requests path can release.
     monkeypatch.setattr(helper_module, "_ACCEPT_TIMEOUT_SECONDS", 30.0)
@@ -329,14 +337,24 @@ def test_away_release_runs_between_continuous_requests_through_the_real_serve_lo
     server = threading.Thread(target=helper.serve_forever, daemon=True)
     server.start()
 
-    def call(payload):
-        for _ in range(200):
-            if sock_path.exists():
-                break
-            threading.Event().wait(0.01)
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+    def connect():
+        # The socket path exists after bind() but before listen(), so a connect can be refused
+        # briefly at startup: retry until a bounded deadline, then fail loudly.
+        deadline = time.monotonic() + 5.0
+        while True:
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             client.settimeout(5)
-            client.connect(str(sock_path))
+            try:
+                client.connect(str(sock_path))
+                return client
+            except (FileNotFoundError, ConnectionRefusedError):
+                client.close()
+                if time.monotonic() >= deadline:
+                    raise
+                threading.Event().wait(0.01)
+
+    def call(payload):
+        with connect() as client:
             client.sendall(json.dumps(payload).encode() + b"\n")
             data = b""
             while not data.endswith(b"\n"):
@@ -366,8 +384,12 @@ def test_away_release_runs_between_continuous_requests_through_the_real_serve_lo
         assert reads == [5, 3600], "requests read only the cached presence, never the system probe"
     finally:
         helper.stop()
+        # Wake the 30 s accept so the loop sees the stop. No reply is expected: a stopping loop may
+        # close this connection unanswered, so read nothing back.
         try:
-            call({"method": "status"})  # wake the 30 s accept so the loop sees the stop
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as waker:
+                waker.settimeout(1)
+                waker.connect(str(sock_path))
         except OSError:
             pass
         server.join(timeout=5)
