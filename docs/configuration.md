@@ -890,9 +890,13 @@ loaded MPS copy is released at the next gap between connections. A headless Mac 
 unattended. If the idle time cannot be read, the helper treats the Mac as unattended and logs a
 warning once. `BRAINLAYER_HYBRID_MPS_POLICY` overrides this: `auto` (default), `always` (the MPS
 behaviour above regardless of presence) or `never` (CPU only). Passage vectors made on the CPU
-copy are stored like MPS-made ones: on 3,000 real chunks the two agreed to a minimum cosine of
-0.99999999996, and 60 real queries returned the same top-10 set from either index (measured on
-an M1 Pro, 11 Dec 2026). A passage fallback still encodes on MPS when available.
+copy are stored like MPS-made ones. Measured on an M1 Pro on 11 Dec 2026, on the shipped path:
+3,000 real chunks were written once on CPU and once on MPS through `embed_chunks` and
+`VectorStore.upsert_chunks` into separate DB copies (float and binary vector tables). The stored
+vectors agreed to a minimum cosine of 0.99999999996. Then 60 real prompts went through the helper's
+`brain_search` path (binary KNN candidates, float rerank, FTS fusion), each in a warmed process.
+Every prompt returned the same top 10 in the same order, both for an MPS query against either
+index and for all-CPU against all-MPS. A passage fallback still encodes on MPS when available.
 
 `BRAINLAYER_MPS_MEMORY_CAP_GB` (default 4) is applied before the first MPS allocation as a
 fraction of the recommended working set. A batch that hits the cap is split in half and retried,
