@@ -48,7 +48,7 @@
 - BrainBar no longer holds every BrainBus line in memory, and frees a closed window's views (#1988).
 - `scripts/memory_scoreboard.py` reports BrainLayer processes' memory, read-only, on either Mac; failed probes mark totals partial instead of reading as zero (#1984).
 - A backup that keeps deferring behind the heavy-work gate raises one alarm (#1987).
-- A reboot no longer makes the calendar index re-embed everything (#1989).
+- The calendar index survives a reboot instead of re-embedding everything (#1989). A checkpoint written by an older release still replays once after this upgrade, and a system without file birth times replays when its device identity changes.
 - The retirement guard keeps working when httpx is not installed (#1985).
 
 ## [1.6.27] - 2026-12-09
