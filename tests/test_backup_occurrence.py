@@ -955,3 +955,219 @@ def test_calendar_retries_after_gate_exhaustion_with_no_snapshot(deployment, mon
     assert phases.count("backup-snapshot") == 2
     assert not lock.exists()
     assert run_probe(home, when[0]).returncode == 0
+
+
+# --- Drive-late alarm: local snapshot verified, Drive still unverified after the threshold ---
+
+
+def _active(alerts):
+    from brainlayer.job_alerts import active_alerts
+
+    return active_alerts(alerts)
+
+
+def _late_day(deployment, captured=None):
+    from brainlayer import backup_occurrence as work
+
+    _, calendar, alerts, _, log, db = deployment
+    assert work.reconcile(calendar, clock(14))["snapshot_created_at"] is None
+    receipt(log, db, captured or clock(14, 30))
+    assert work.reconcile(calendar, clock(14, 35))["snapshot_created_at"]
+    return work, calendar, alerts, log, db
+
+
+def test_drive_late_alarm_fires_at_six_hours_not_before(deployment):
+    work, calendar, alerts, _, _ = _late_day(deployment)
+    work.reconcile(calendar, clock(20, 29))
+    assert "backup-drive-late" not in _active(alerts)
+    work.reconcile(calendar, clock(20, 30))
+    reason = _active(alerts)["backup-drive-late"]
+    assert reason.startswith(
+        "2026-12-04 database backup: Drive copy late. Snapshot verified (captured 2026-12-04T14:30:00"
+    )
+    assert reason.endswith("Drive verification still unconfirmed 6 h later.")
+    assert "backup-missed-day" not in _active(alerts)
+
+
+def test_drive_late_alarm_clears_when_drive_verifies(deployment):
+    work, calendar, alerts, log, db = _late_day(deployment)
+    work.reconcile(calendar, clock(20, 30))
+    assert "backup-drive-late" in _active(alerts)
+    receipt(log, db, clock(14, 30), verified=True, recorded=clock(21))
+    assert work.reconcile(calendar, clock(21, 5))["offsite_verified"]
+    assert "backup-drive-late" not in _active(alerts)
+    work.reconcile(calendar, clock(0, 1, day=DAY + dt.timedelta(days=1)))
+    assert "backup-missed-day" not in _active(alerts)
+
+
+def test_drive_late_alarm_hands_off_to_missed_day_at_midnight(deployment):
+    work, calendar, alerts, _, _ = _late_day(deployment)
+    work.reconcile(calendar, clock(20, 30))
+    assert "backup-drive-late" in _active(alerts)
+    for minute in (1, 6):  # A second tick after midnight raises nothing new either.
+        assert work.reconcile(calendar, clock(0, minute, day=DAY + dt.timedelta(days=1))) is None
+        active = _active(alerts)
+        assert "backup-drive-late" not in active
+        assert "Drive verification was not confirmed by midnight" in active["backup-missed-day"]
+
+
+def test_drive_late_clock_survives_reruns_and_a_second_snapshot(deployment):
+    work, calendar, alerts, log, db = _late_day(deployment)
+    occurrence = json.loads((calendar / "backup-occurrence.json").read_text())
+    assert dt.datetime.fromisoformat(occurrence["drive_wait_since"]) == clock(14, 30)
+    receipt(log, db, clock(18), name="second.db.zst")  # A later snapshot must not restart the clock.
+    for minute in (0, 15, 29):
+        work.reconcile(calendar, clock(20, minute))
+    assert "backup-drive-late" not in _active(alerts)
+    work.reconcile(calendar, clock(20, 30))
+    reason = _active(alerts)["backup-drive-late"]
+    assert "captured 2026-12-04T14:30:00" in reason
+    before = alerts.read_text()
+    work.reconcile(calendar, clock(21))
+    assert _active(alerts)["backup-drive-late"] == reason
+    assert json.loads(alerts.read_text()) == json.loads(before)
+
+
+def test_drive_late_clock_restarts_with_the_next_occurrence(deployment):
+    work, calendar, alerts, log, db = _late_day(deployment)
+    work.reconcile(calendar, clock(20, 30))
+    next_day = DAY + dt.timedelta(days=1)
+    receipt(log, db, clock(14, 30, day=next_day))
+    work.reconcile(calendar, clock(14, 35, day=next_day))
+    occurrence = json.loads((calendar / "backup-occurrence.json").read_text())
+    assert dt.datetime.fromisoformat(occurrence["drive_wait_since"]) == clock(14, 30, day=next_day)
+    work.reconcile(calendar, clock(20, 29, day=next_day))
+    assert "backup-drive-late" not in _active(alerts)
+    work.reconcile(calendar, clock(20, 30, day=next_day))
+    assert _active(alerts)["backup-drive-late"].startswith("2026-12-05 ")
+
+
+def test_unreadable_alert_file_raises_and_clears_nothing(deployment, caplog):
+    work, calendar, alerts, _, _ = _late_day(deployment)
+    alerts.write_text("{damaged")
+    with caplog.at_level("WARNING", logger="brainlayer.backup_occurrence"):
+        work.reconcile(calendar, clock(20, 30))
+    assert alerts.read_text() == "{damaged"
+    assert "missed-day and Drive-late alarms neither raised nor cleared" in caplog.text
+
+
+def test_unreadable_occurrence_keeps_a_live_drive_late_alarm(deployment):
+    work, calendar, alerts, _, _ = _late_day(deployment)
+    work.reconcile(calendar, clock(20, 30))
+    reason = _active(alerts)["backup-drive-late"]
+    (calendar / "backup-occurrence.json").write_text("{damaged")
+    with pytest.raises(ValueError):
+        work.reconcile(calendar, clock(0, 1, day=DAY + dt.timedelta(days=1)))
+    assert _active(alerts)["backup-drive-late"] == reason
+
+
+def test_drive_late_threshold_setting(deployment, monkeypatch):
+    monkeypatch.setenv("BRAINLAYER_BACKUP_DRIVE_LATE_HOURS", "1.5")
+    work, calendar, alerts, _, _ = _late_day(deployment)
+    work.reconcile(calendar, clock(15, 59))
+    assert "backup-drive-late" not in _active(alerts)
+    work.reconcile(calendar, clock(16))
+    assert _active(alerts)["backup-drive-late"].endswith("unconfirmed 1.5 h later.")
+    for bad in ("0", "-2", "nan", "inf", "soon"):
+        monkeypatch.setenv("BRAINLAYER_BACKUP_DRIVE_LATE_HOURS", bad)
+        assert work.drive_late_hours() == 6.0
+
+
+def test_drive_late_inbox_line_only_when_configured_and_once(deployment, monkeypatch, tmp_path):
+    missed_inbox = deployment[3]
+    missed_before = missed_inbox.read_text()
+    orc = tmp_path / "orc.md"
+    orc.write_text("# orc\n")
+    monkeypatch.delenv("BRAINLAYER_BACKUP_ALARM_INBOX", raising=False)
+    work, calendar, alerts, _, _ = _late_day(deployment)
+    work.reconcile(calendar, clock(20, 30))
+    assert "backup-drive-late" in _active(alerts)
+    assert orc.read_text() == "# orc\n" and missed_inbox.read_text() == missed_before
+
+    from brainlayer.job_alerts import report
+
+    report("backup-drive-late", None, path=alerts)
+    monkeypatch.setenv("BRAINLAYER_BACKUP_ALARM_INBOX", str(orc))
+    for minute in (31, 40, 50):
+        work.reconcile(calendar, clock(20, minute))
+    lines = orc.read_text().splitlines()
+    assert lines[0] == "# orc" and len(lines) == 4 and lines[1] == ""
+    assert lines[2].startswith("### brainlayer-backup -> @orc - ")
+    assert lines[3].startswith("BACKUP DRIVE LATE host=m4-fixture ")
+    assert "occurrence=2026-12-04T14:00:00 2026-12-04 database backup: Drive copy late." in lines[3]
+    assert missed_inbox.read_text() == missed_before
+
+
+def test_failed_missed_day_publication_keeps_the_drive_late_alarm(deployment, monkeypatch):
+    """Codex r1 #1: at midnight the day hands over to its missed-day warning, never to nothing."""
+    work, calendar, alerts, _, _ = _late_day(deployment)
+    work.reconcile(calendar, clock(20, 30))
+    late = _active(alerts)["backup-drive-late"]
+    real_report = work.report
+
+    def missed_write_fails(key, *args, **kwargs):
+        if key == "backup-missed-day":
+            raise OSError("injected missed-day write failure")
+        return real_report(key, *args, **kwargs)
+
+    monkeypatch.setattr(work, "report", missed_write_fails)
+    after_midnight = clock(0, 1, day=DAY + dt.timedelta(days=1))
+    work.reconcile(calendar, after_midnight)
+    assert _active(alerts) == {"backup-drive-late": late}
+    assert "2026-12-04" in json.loads((calendar / "backup-missed-delivery.json").read_text())
+
+    monkeypatch.setattr(work, "report", real_report)
+    work.reconcile(calendar, clock(0, 6, day=DAY + dt.timedelta(days=1)))
+    active = _active(alerts)
+    assert "backup-drive-late" not in active
+    assert active["backup-missed-day"].startswith("2026-12-04 database backup missed.")
+
+
+def test_damaged_alert_file_is_left_byte_identical_at_midnight(deployment, caplog):
+    """Codex r1 #2: neither the missed-day nor the Drive-late step may rewrite a damaged alert file."""
+    work, calendar, alerts, _, _ = _late_day(deployment)
+    work.reconcile(calendar, clock(20, 30))
+    alerts.write_text("{damaged")
+    after_midnight = clock(0, 1, day=DAY + dt.timedelta(days=1))
+    with caplog.at_level("WARNING", logger="brainlayer.backup_occurrence"):
+        work.reconcile(calendar, after_midnight)
+    assert alerts.read_text() == "{damaged"
+    assert "Job-alert file unreadable" in caplog.text
+    # The missed day stays owed and is published once the file is readable again.
+    assert "2026-12-04" in json.loads((calendar / "backup-missed-delivery.json").read_text())
+    alerts.unlink()
+    work.reconcile(calendar, clock(0, 6, day=DAY + dt.timedelta(days=1)))
+    assert _active(alerts)["backup-missed-day"].startswith("2026-12-04 database backup missed.")
+
+
+def test_drive_late_clock_uses_the_earliest_snapshot_seen_before_the_first_reconcile(deployment):
+    """Codex r1 #3: two snapshots before any reconcile; the clock starts at the first, even though the
+    second overwrote the same dated archive."""
+    from brainlayer import backup_occurrence as work
+
+    _, calendar, alerts, _, log, db = deployment
+    snapshot = receipt(log, db, clock(14, 30))
+    snapshot.write_bytes(b"newer archive bytes")  # 16:00 rewrites the dated archive name.
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    second = rows[0] | {
+        "snapshot_created_at": clock(16).isoformat(),
+        "attempted_at": clock(16).isoformat(),
+        "recorded_at": clock(16).isoformat(),
+        "local_artifact": rows[0]["local_artifact"]
+        | {"size": snapshot.stat().st_size, "sha256": hashlib.sha256(snapshot.read_bytes()).hexdigest()},
+    }
+    with log.open("a") as stream:
+        stream.write(json.dumps(second) + "\n")
+    occurrence = work.reconcile(calendar, clock(20, 30))
+    assert dt.datetime.fromisoformat(occurrence["snapshot_created_at"]) == clock(16)
+    assert dt.datetime.fromisoformat(occurrence["drive_wait_since"]) == clock(14, 30)
+    assert "captured 2026-12-04T14:30:00" in _active(alerts)["backup-drive-late"]
+
+
+def test_unrepresentable_drive_late_threshold_falls_back_without_breaking_reconcile(deployment, monkeypatch):
+    """CodeRabbit #1991: a threshold timedelta cannot hold must not raise out of the calendar's reconcile."""
+    work, calendar, alerts, _, _ = _late_day(deployment)
+    monkeypatch.setenv("BRAINLAYER_BACKUP_DRIVE_LATE_HOURS", "1e300")
+    assert work.drive_late_hours() == 6.0
+    work.reconcile(calendar, clock(20, 30))
+    assert _active(alerts)["backup-drive-late"].endswith("unconfirmed 6 h later.")
