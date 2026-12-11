@@ -44,7 +44,7 @@
 
 ### Halve BrainLayer's memory: one embedder per Mac, leak fixes, a memory scoreboard
 
-- Each Mac keeps one embedding model: the BrainBar search helper serves embeddings for the other BrainLayer processes, holds a CPU copy when idle, and releases its MPS copy after `BRAINLAYER_HYBRID_IDLE_UNLOAD_S` (300 s) without use (#1986).
+- Each Mac keeps one embedding model: the BrainBar search helper serves embeddings for the other BrainLayer processes, holds a CPU copy when idle, and releases its MPS copy after `BRAINLAYER_HYBRID_IDLE_UNLOAD_S` (300 s) without use (#1986). A manual `brainlayer reembed-backfill` run still loads its own model while it runs.
 - BrainBar no longer holds every BrainBus line in memory, and frees a closed window's views (#1988).
 - `scripts/memory_scoreboard.py` reports BrainLayer processes' memory, read-only, on either Mac; failed probes mark totals partial instead of reading as zero (#1984).
 - A backup that keeps deferring behind the heavy-work gate raises one alarm (#1987).
