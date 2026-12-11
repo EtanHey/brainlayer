@@ -1056,6 +1056,16 @@
         "target": "self.request"
       }
     },
+    "266f98770568f617cc6fdda426005d08f6aff10d9b62ba419dd6b248e6f6876f": {
+      "non_cloud_purpose": "Read-only local user-idle probe: runs /usr/sbin/ioreg -c IOHIDSystem (fixed argv, 1 s timeout) to read HIDIdleTime, including its subprocess import and exception metadata. No network or model sender.",
+      "site": {
+        "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
+        "kind": "import_binding",
+        "owner": "<module>._read_hid_idle_seconds",
+        "path": "src/brainlayer/brainbar_hybrid_helper.py",
+        "target": "import subprocess"
+      }
+    },
     "281f82b981848c9bbb935fd8ccb18f9f2399321e0e375097dc949c1f44f8044e": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/chunk_origin_wipe.py <module>.wipe_legacy_model_chunk_origins",
       "site": {
@@ -3836,6 +3846,16 @@
         "target": "subprocess.TimeoutExpired"
       }
     },
+    "82db402cf6446f81b99691807fc72c108175b08928d7a6b4481fc970b0a79ba6": {
+      "non_cloud_purpose": "Read-only local user-idle probe: runs /usr/sbin/ioreg -c IOHIDSystem (fixed argv, 1 s timeout) to read HIDIdleTime, including its subprocess import and exception metadata. No network or model sender.",
+      "site": {
+        "call_sha256": "9ff74ee11f075d374d56e0a833470c3bbaa49a1b0112113d210f97a04a77073c",
+        "kind": "child_process",
+        "owner": "<module>._read_hid_idle_seconds",
+        "path": "src/brainlayer/brainbar_hybrid_helper.py",
+        "target": "subprocess.run"
+      }
+    },
     "837ee23c48881860478e8eba3c32f0d355e453611a742f9b559903f3d3eefa58": {
       "non_cloud_purpose": "Stdlib-only best-effort Darwin current-process thread scheduling observation: resolve symbols from the current process with ctypes.CDLL(None), read QoS, thread ID and curpri via libSystem APIs, and build ctypes structs and pointers; no library path, model, cloud or network sender.",
       "site": {
@@ -5928,6 +5948,16 @@
         "owner": "<module>",
         "path": "scripts/retirement_guard.py",
         "target": "import importlib.util"
+      }
+    },
+    "c2118e88d721af506fd90add0234c62518f4c5a9cd73de1850d4527f24aa3378": {
+      "non_cloud_purpose": "Read-only local user-idle probe: runs /usr/sbin/ioreg -c IOHIDSystem (fixed argv, 1 s timeout) to read HIDIdleTime, including its subprocess import and exception metadata. No network or model sender.",
+      "site": {
+        "call_sha256": "cc683a58fabd9cf77fdd68bfe74e2a582706ccd4edb71e3d47fa4b6254b91911",
+        "kind": "callable_reference",
+        "owner": "<module>._read_hid_idle_seconds",
+        "path": "src/brainlayer/brainbar_hybrid_helper.py",
+        "target": "subprocess.SubprocessError"
       }
     },
     "c31de91e6059990d189c7d48d35d4d3162747cdb88977cdc06605b3db5784ff2": {
