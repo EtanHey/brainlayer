@@ -607,10 +607,14 @@ def build_backups_section(
         )
         if not (reclaim_failure and generic_db_alerts):
             # A live deferral alarm outranks everything (it is about now); then keep the dated
-            # missed-day explanation on the Backups card when a transient job alert is also active.
+            # missed-day explanation, then today's Drive-late warning, on the Backups card when a
+            # transient job alert is also active.
             alarm = next((job_alerts[key] for key in sorted(job_alerts) if is_deferral_alarm_key(key)), None)
             error_type = "job_alert:" + (
-                alarm or job_alerts.get("backup-missed-day") or next(iter(job_alerts.values()))
+                alarm
+                or job_alerts.get("backup-missed-day")
+                or job_alerts.get("backup-drive-late")
+                or next(iter(job_alerts.values()))
             )
         alert_input = record_input(resolved_alert_path, status="read", rows_or_bytes=None)
         inputs.append(alert_input)

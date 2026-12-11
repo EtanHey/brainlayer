@@ -207,6 +207,7 @@ the window from their own gate start.
 | `BRAINLAYER_BACKUP_DEFERRAL_ALARM_COUNT` | 144; deferrals of one occurrence before the escalation alarm |
 | `BRAINLAYER_BACKUP_DEFERRAL_ALARM_HOURS` | 6; hours since an occurrence's first deferral before the escalation alarm |
 | `BRAINLAYER_BACKUP_DEFERRAL_STATE_PATH` | `backup-deferral-escalation.json` beside `job-alerts.json`; per-job count and first-deferral time |
+| `BRAINLAYER_BACKUP_DRIVE_LATE_HOURS` | 6; hours after the day's first verified local snapshot before the Drive-late warning; an invalid value logs a warning and uses 6 |
 | `BRAINLAYER_BACKUP_ALARM_INBOX` | Unset; the fleet inbox path, set per Mac in the process env or `brainlayer.env` (each Mac has its own inbox file); unset or empty sends no inbox line |
 
 **Deferral escalation.** Each gate deferral is counted against its occurrence (the calendar's
@@ -223,6 +224,19 @@ also sweeps every tick, so an alarm whose occurrence ended (an undated wait gone
 moved or disabled) clears even when no later gate run happens. Inbox fields are single-line and capped
 (reason 300 characters, block 1 KiB). The
 upload phase uses the same gate, so a deferred Drive upload escalates the same way.
+
+**Drive-late warning.** A Drive copy can be late without any gate deferral (queued behind the
+nightly steps, a slow upload). The occurrence reconciler, which the M4 runs every 5 minutes through
+`database-snapshot-recovery` and at the start of each scheduled run, raises one `backup-drive-late`
+job alert once today's occurrence has a verified local snapshot and no verified Drive copy for
+`BRAINLAYER_BACKUP_DRIVE_LATE_HOURS`. Its clock is `drive_wait_since` in the occurrence file: the
+day's first verified local snapshot, so a restarted process or a second snapshot never restarts it.
+BrainBar shows it as an amber notice (the local copy is safe; the dot stays red only for deferral
+alarms). Drive verification clears it, and so does the day ending: at midnight the missed-day check
+takes over, so one day never carries both. A damaged job-alert file raises and clears nothing and is
+logged. With `BRAINLAYER_BACKUP_ALARM_INBOX` set, the raise appends one
+`BACKUP DRIVE LATE` block per occurrence. A nightly run holds the calendar for at most its 2 h 45 m
+reservation, so the warning can arrive up to that much after the threshold.
 
 Apply a floor override to one invocation, without changing installed defaults:
 
