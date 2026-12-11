@@ -1,0 +1,4 @@
+source	take	attempt	max_decoded_gap_ms	bracketing_frames	first_s	last_s	cursor_mode	status
+published	T1	01	8.334	86	-0.207409	+0.500924	warp	pass
+published	T2	01	8.334	86	-0.203276	+0.505058	warp	pass
+experiment	T2	01	8.334	86	-0.204131	+0.504202	warp	pass
