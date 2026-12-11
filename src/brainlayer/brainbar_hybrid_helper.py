@@ -116,6 +116,159 @@ def _recycle_on_wedge(info: dict[str, Any]) -> None:
 _DEFAULT_IDLE_UNLOAD_SECONDS = 300.0
 _PROMOTE_RETRY_BACKOFF_S = 300.0
 
+# Residency follows the machine (orc ruling, 11 Dec 2026). With no HID input for this long, the
+# helper treats the Mac as unattended and keeps its embedder on the CPU tier. 600 s is twice the
+# 300 s idle-unload window, so a person who pauses to read or think between searches keeps the
+# MPS copy they already paid to load, while a Mac left alone (or headless, whose HIDIdleTime only
+# grows) drops it within ten minutes. It also matches macOS's default display-sleep timer.
+_DEFAULT_MPS_PRESENT_IDLE_SECONDS = 600.0
+_MPS_POLICIES = ("auto", "always", "never")
+_USER_IDLE_TTL_SECONDS = 5.0
+_IOREG_TIMEOUT_SECONDS = 1.0
+_HID_IDLE_RE = re.compile(r'"HIDIdleTime"\s*=\s*(\d+)')
+
+
+def _float_or_none(raw: str) -> float | None:
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
+def _parse_hid_idle_seconds(ioreg_output: str) -> float | None:
+    match = _HID_IDLE_RE.search(ioreg_output)
+    return int(match.group(1)) / 1e9 if match else None
+
+
+def _read_hid_idle_seconds() -> float | None:
+    """Seconds since the last keyboard/mouse/trackpad input, from IOHIDSystem (ns), or None."""
+    import subprocess
+
+    try:
+        result = subprocess.run(
+            ["/usr/sbin/ioreg", "-c", "IOHIDSystem", "-d", "4"],
+            capture_output=True,
+            text=True,
+            timeout=_IOREG_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    return _parse_hid_idle_seconds(result.stdout)
+
+
+class UserIdleProbe:
+    """Cached system user-idle time that never blocks a request.
+
+    A reading is reused for ``ttl_s`` and aged by the clock in between. Once it is stale, the
+    next call starts one background refresh and returns the aged last reading at once. The first
+    reading is taken synchronously (``refresh``) at helper warm-up, outside any request.
+    ``None`` means unreadable.
+    """
+
+    def __init__(
+        self,
+        reader: Callable[[], float | None] = _read_hid_idle_seconds,
+        ttl_s: float = _USER_IDLE_TTL_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+        background: bool = True,
+    ):
+        self._reader = reader
+        self._ttl_s = ttl_s
+        self._clock = clock
+        self._background = background
+        self._lock = threading.Lock()
+        self._value: float | None = None
+        self._read_at: float | None = None
+        self._refresh_thread: threading.Thread | None = None
+
+    def refresh(self) -> None:
+        try:
+            value = self._reader()
+        except Exception:
+            value = None
+        with self._lock:
+            self._value = value
+            self._read_at = self._clock()
+
+    def join_refresh(self, timeout: float) -> None:
+        thread = self._refresh_thread
+        if thread is not None:
+            thread.join(timeout)
+
+    def __call__(self) -> float | None:
+        with self._lock:
+            read_at = self._read_at
+            stale = read_at is None or self._clock() - read_at >= self._ttl_s
+            refresh_now = stale and (not self._background or read_at is None)
+            if stale and not refresh_now and (self._refresh_thread is None or not self._refresh_thread.is_alive()):
+                self._refresh_thread = threading.Thread(target=self.refresh, name="brainlayer-user-idle", daemon=True)
+                self._refresh_thread.start()
+        if refresh_now:
+            self.refresh()
+        with self._lock:
+            read_at, value = self._read_at, self._value
+        if value is None or read_at is None:
+            return None
+        return value + max(0.0, self._clock() - read_at)
+
+
+class MpsPresencePolicy:
+    """Decides whether the helper may hold an MPS copy: only while someone is at the keyboard.
+
+    ``auto`` (default) allows MPS while the system user-idle time is under ``present_idle_s``;
+    an unreadable idle time counts as away and is logged once. ``always`` is the 10 Dec
+    behaviour; ``never`` keeps the embedder on CPU.
+    """
+
+    def __init__(self, mode: str, present_idle_s: float, user_idle_s: Callable[[], float | None]):
+        self.mode = mode if mode in _MPS_POLICIES else "auto"
+        self.present_idle_s = present_idle_s
+        self._user_idle_s = user_idle_s
+        self._unreadable_logged = False
+
+    @classmethod
+    def from_env(cls, user_idle_s: Callable[[], float | None] | None = None) -> MpsPresencePolicy:
+        raw = (os.environ.get("BRAINLAYER_HYBRID_MPS_POLICY") or "auto").strip().lower()
+        if raw not in _MPS_POLICIES:
+            LOGGER.warning("BRAINLAYER_HYBRID_MPS_POLICY=%r is not one of %s; using auto", raw, _MPS_POLICIES)
+            raw = "auto"
+        present_idle_s = _positive_env_seconds(
+            "BRAINLAYER_HYBRID_MPS_PRESENT_IDLE_S", _DEFAULT_MPS_PRESENT_IDLE_SECONDS
+        )
+        raw_threshold = os.environ.get("BRAINLAYER_HYBRID_MPS_PRESENT_IDLE_S")
+        if raw_threshold is not None and present_idle_s != _float_or_none(raw_threshold):
+            LOGGER.warning(
+                "BRAINLAYER_HYBRID_MPS_PRESENT_IDLE_S=%r is not a positive number of seconds; using %.0f",
+                raw_threshold,
+                present_idle_s,
+            )
+        return cls(raw, present_idle_s, user_idle_s if user_idle_s is not None else UserIdleProbe())
+
+    def refresh(self) -> None:
+        refresh = getattr(self._user_idle_s, "refresh", None)
+        if self.mode == "auto" and callable(refresh):
+            refresh()
+
+    def mps_allowed(self) -> bool:
+        if self.mode != "auto":
+            return self.mode == "always"
+        try:
+            idle_s = self._user_idle_s()
+        except Exception:
+            idle_s = None
+        if idle_s is None:
+            if not self._unreadable_logged:
+                self._unreadable_logged = True
+                LOGGER.warning(
+                    "hybrid helper cannot read the system user idle time; treating the Mac as unattended "
+                    "and keeping the embedder on CPU"
+                )
+            return False
+        return idle_s < self.present_idle_s
+
 
 class TieredEmbedder:
     """The helper's single embedder: MPS weights while active, a CPU copy while idle.
@@ -127,8 +280,11 @@ class TieredEmbedder:
     answers a first query in 111-167 ms. So the helper idles on the CPU copy, promotes to MPS in
     the accept-loop gap after a real query, and drops the MPS weights after `idle_unload_s`.
 
-    Passage batches always run on the active (MPS) model, so every stored vector stays
-    MPS-made. The health canary encodes on whichever tier is resident and neither promotes nor
+    ``presence`` (an ``MpsPresencePolicy``) gates the MPS tier on someone being at the keyboard.
+    While it says no, queries and passage batches encode on the CPU tier, nothing promotes, and a
+    loaded MPS copy is released at the next accept-loop gap, so CPU-made passage vectors are
+    stored (measured against MPS-made ones on real chunks before this shipped). Without a policy,
+    or while it says yes, passage batches run on the active (MPS) model. The health canary encodes on whichever tier is resident and neither promotes nor
     resets the idle clock. All state changes happen under one lock: search_handler encodes on an
     executor thread while the accept loop promotes and demotes.
     """
@@ -139,6 +295,7 @@ class TieredEmbedder:
         active: Any | None = None,
         idle: Any | None = None,
         clock: Callable[[], float] = time.monotonic,
+        presence: MpsPresencePolicy | None = None,
     ):
         if active is None or idle is None:
             from brainlayer import embeddings
@@ -158,17 +315,25 @@ class TieredEmbedder:
         self._promote_retry_at = 0.0
         self._last_active_use = clock()
         self.serving_canary = False
+        self.presence = presence
+
+    def _mps_allowed(self) -> bool:
+        return self.active is self.idle or self.presence is None or self.presence.mps_allowed()
 
     @property
     def tier(self) -> str:
         return "active" if self.active.loaded else "idle"
 
     def warm(self) -> None:
+        if self.presence is not None:
+            self.presence.refresh()
         self.idle.embed_query("brainbar hybrid helper warmup")
 
     def embed_query(self, query: str) -> list[float]:
         with self._lock:
             canary = self.serving_canary
+            if not self._mps_allowed():
+                return self.idle.embed_query(query)
             if self.active.loaded:
                 vector = self.active.embed_query(query)
                 if not canary:
@@ -182,6 +347,8 @@ class TieredEmbedder:
     def embed_texts(self, texts: list[str], batch_size: int = 64) -> list[list[float]]:
         with self._lock:
             self._promote_pending = False
+            if not self._mps_allowed():
+                return self.idle.embed_texts(texts, batch_size)
             vectors = self.active.embed_texts(texts, batch_size)
             self._last_active_use = self._clock()
             return vectors
@@ -189,6 +356,8 @@ class TieredEmbedder:
     def embed_chunks(self, chunks, batch_size: int = 32, on_progress=None, **kwargs):
         with self._lock:
             self._promote_pending = False
+            if not self._mps_allowed():
+                return self.idle.embed_chunks(chunks, batch_size, on_progress, **kwargs)
             embedded = self.active.embed_chunks(chunks, batch_size, on_progress, **kwargs)
             self._last_active_use = self._clock()
             return embedded
@@ -205,7 +374,7 @@ class TieredEmbedder:
             if not self._promote_pending:
                 return False
             self._promote_pending = False
-            if self.active.loaded or self._clock() < self._promote_retry_at:
+            if self.active.loaded or self._clock() < self._promote_retry_at or not self._mps_allowed():
                 return False
             started = time.monotonic()
             try:
@@ -226,10 +395,26 @@ class TieredEmbedder:
             )
             return True
 
+    def release_if_away(self) -> bool:
+        """Drop a loaded MPS copy once nobody is at the keyboard, using the cached presence reading.
+
+        Called between completed requests as well as in the accept-timeout gap: an index pass keeps
+        the accept loop busy, so waiting for a gap would hold the MPS copy for the whole pass. It
+        takes the embedder lock, so it never runs while a request is encoding.
+        """
+        with self._lock:
+            if self.active is self.idle or not self.active.loaded or self._mps_allowed():
+                return False
+            self.active.unload()
+            LOGGER.info("hybrid helper released active embedder weights: nobody is at the keyboard")
+            return True
+
     def demote_if_idle(self) -> bool:
         with self._lock:
             if self.active is self.idle or not self.active.loaded:
                 return False
+            if self.release_if_away():
+                return True
             idle_for = self._clock() - self._last_active_use
             if idle_for < self.idle_unload_s:
                 return False
@@ -264,7 +449,7 @@ class HybridSearchHelper:
         self.idle_unload_seconds = _positive_env_seconds(
             "BRAINLAYER_HYBRID_IDLE_UNLOAD_S", _DEFAULT_IDLE_UNLOAD_SECONDS
         )
-        self._embedder_factory = embedder_factory or (lambda idle_s: TieredEmbedder(idle_s))
+        self._embedder_factory = embedder_factory or self._default_embedder_factory
         self._embedder: Any | None = None
         self._published_pointer: Path | None = None
         self.request_deadline_seconds = (
@@ -294,6 +479,10 @@ class HybridSearchHelper:
         except (OSError, ValueError, TypeError, KeyError):
             pass
         self._next_keep_warm = self._keep_warm_at()
+
+    @staticmethod
+    def _default_embedder_factory(idle_s: float, **models: Any) -> TieredEmbedder:
+        return TieredEmbedder(idle_s, presence=MpsPresencePolicy.from_env(), **models)
 
     def _keep_warm_at(self) -> float:
         return max(
@@ -449,6 +638,16 @@ class HybridSearchHelper:
                 LOGGER.warning("hybrid helper embedder tier change failed: %s", type(exc).__name__)
         self._keep_warm_if_due()
 
+    def _between_requests(self) -> None:
+        """After a completed connection, on the serial accept loop: release MPS if the user left."""
+        release = getattr(self._embedder, "release_if_away", None)
+        if release is None:
+            return
+        try:
+            release()
+        except Exception as exc:
+            LOGGER.warning("hybrid helper embedder release failed: %s", type(exc).__name__)
+
     def _publish_embed_pointer(self) -> None:
         """Point <db dir>/embed.sock (or BRAINLAYER_EMBED_SOCKET) at this helper's socket."""
         from brainlayer.embed_service import service_pointer_path
@@ -508,7 +707,8 @@ class HybridSearchHelper:
                     try:
                         self._handle_connection(conn)
                     except OSError:
-                        continue
+                        pass
+                self._between_requests()
         finally:
             self._retract_embed_pointer()
             server.close()

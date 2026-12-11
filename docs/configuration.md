@@ -881,6 +881,23 @@ and it never promotes or resets the idle clock. A canary that falls back to FTS 
 embed failed is reported as `brain_search_canary_embed_failed`. Tier changes are logged to the
 helper's stderr, which BrainBar inherits.
 
+The MPS copy is only for a Mac someone is using. The helper reads the system user-idle time
+(`HIDIdleTime` from `ioreg -c IOHIDSystem`, cached for 5 seconds and refreshed off the request
+path). Once there has been no keyboard, mouse or trackpad input for
+`BRAINLAYER_HYBRID_MPS_PRESENT_IDLE_S` (default 600 seconds, twice the idle-unload window), the Mac
+counts as unattended: nothing promotes, queries and passage batches encode on the CPU copy, and a
+loaded MPS copy is released at the next gap between connections. A headless Mac is always
+unattended. If the idle time cannot be read, the helper treats the Mac as unattended and logs a
+warning once. `BRAINLAYER_HYBRID_MPS_POLICY` overrides this: `auto` (default), `always` (the MPS
+behaviour above regardless of presence) or `never` (CPU only). Passage vectors made on the CPU
+copy are stored like MPS-made ones. Measured on an M1 Pro on 11 Dec 2026, on the shipped path:
+3,000 real chunks were written once on CPU and once on MPS through `embed_chunks` and
+`VectorStore.upsert_chunks` into separate DB copies (float and binary vector tables). The stored
+vectors agreed to a minimum cosine of 0.99999999996. Then 60 real prompts went through the helper's
+`brain_search` path (binary KNN candidates, float rerank, FTS fusion), each in a warmed process.
+Every prompt returned the same top 10 in the same order, both for an MPS query against either
+index and for all-CPU against all-MPS. A passage fallback still encodes on MPS when available.
+
 `BRAINLAYER_MPS_MEMORY_CAP_GB` (default 4) is applied before the first MPS allocation as a
 fraction of the recommended working set. A batch that hits the cap is split in half and retried,
 and the MPS cache is emptied after every batch. `0` disables the cap.
