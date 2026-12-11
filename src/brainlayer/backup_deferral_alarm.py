@@ -65,7 +65,7 @@ REASON_LIMIT = 300
 BLOCK_LIMIT = 1024
 
 
-def _field(value: object, limit: int = FIELD_LIMIT) -> str:
+def one_line(value: object, limit: int = FIELD_LIMIT) -> str:
     """One line, bounded: every control or line-separator run becomes a single space."""
     text = " ".join(_CONTROL.sub(" ", str(value)).split())
     return text if len(text) <= limit else text[: limit - 1] + "…"
@@ -193,7 +193,7 @@ def _message(job_key: str, phase: str, entry: dict, now: float) -> str:
     label = PHASE_LABELS.get(phase, f"{job_key} backup")
     return (
         f"Backup alarm: the {label} has deferred {entry['count']} times over {hours:.1f} h behind the "
-        f"heavy-work gate since {since}; last cause: {_field(entry['last_reason'], REASON_LIMIT)}"
+        f"heavy-work gate since {since}; last cause: {one_line(entry['last_reason'], REASON_LIMIT)}"
     )
 
 
@@ -344,11 +344,11 @@ def orc_block(host: str, job_key: str, entry: dict) -> str:
     """Exactly a header line and one body line: no field can add a line or grow it unbounded."""
     stamp = datetime.now().astimezone().strftime("%Y-%m-%d %a %H:%M %Z")
     since = _local(entry["first_deferred_at"]).isoformat(timespec="seconds")
-    header = f"### brainlayer-backup -> @orc - {_field(stamp)}"
+    header = f"### brainlayer-backup -> @orc - {one_line(stamp)}"
     line = (
-        f"BACKUP ALARM host={_field(host)} ({_field(platform.node())}) job={_field(job_key)} "
-        f"occurrence={_field(entry['occurrence'])} since={_field(since)} deferrals={_field(entry['count'])} "
-        f"last_reason={_field(entry['last_reason'], REASON_LIMIT)}"
+        f"BACKUP ALARM host={one_line(host)} ({one_line(platform.node())}) job={one_line(job_key)} "
+        f"occurrence={one_line(entry['occurrence'])} since={one_line(since)} deferrals={one_line(entry['count'])} "
+        f"last_reason={one_line(entry['last_reason'], REASON_LIMIT)}"
     )
     return two_line_block(header, line)
 

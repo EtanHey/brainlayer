@@ -1048,7 +1048,7 @@ def test_unreadable_alert_file_raises_and_clears_nothing(deployment, caplog):
     with caplog.at_level("WARNING", logger="brainlayer.backup_occurrence"):
         work.reconcile(calendar, clock(20, 30))
     assert alerts.read_text() == "{damaged"
-    assert "Drive-late alarm neither raised nor cleared" in caplog.text
+    assert "missed-day and Drive-late alarms neither raised nor cleared" in caplog.text
 
 
 def test_unreadable_occurrence_keeps_a_live_drive_late_alarm(deployment):
@@ -1096,3 +1096,69 @@ def test_drive_late_inbox_line_only_when_configured_and_once(deployment, monkeyp
     assert lines[3].startswith("BACKUP DRIVE LATE host=m4-fixture ")
     assert "occurrence=2026-12-04T14:00:00 2026-12-04 database backup: Drive copy late." in lines[3]
     assert missed_inbox.read_text() == missed_before
+
+
+def test_failed_missed_day_publication_keeps_the_drive_late_alarm(deployment, monkeypatch):
+    """Codex r1 #1: at midnight the day hands over to its missed-day warning, never to nothing."""
+    work, calendar, alerts, _, _ = _late_day(deployment)
+    work.reconcile(calendar, clock(20, 30))
+    late = _active(alerts)["backup-drive-late"]
+    real_report = work.report
+
+    def missed_write_fails(key, *args, **kwargs):
+        if key == "backup-missed-day":
+            raise OSError("injected missed-day write failure")
+        return real_report(key, *args, **kwargs)
+
+    monkeypatch.setattr(work, "report", missed_write_fails)
+    after_midnight = clock(0, 1, day=DAY + dt.timedelta(days=1))
+    work.reconcile(calendar, after_midnight)
+    assert _active(alerts) == {"backup-drive-late": late}
+    assert "2026-12-04" in json.loads((calendar / "backup-missed-delivery.json").read_text())
+
+    monkeypatch.setattr(work, "report", real_report)
+    work.reconcile(calendar, clock(0, 6, day=DAY + dt.timedelta(days=1)))
+    active = _active(alerts)
+    assert "backup-drive-late" not in active
+    assert active["backup-missed-day"].startswith("2026-12-04 database backup missed.")
+
+
+def test_damaged_alert_file_is_left_byte_identical_at_midnight(deployment, caplog):
+    """Codex r1 #2: neither the missed-day nor the Drive-late step may rewrite a damaged alert file."""
+    work, calendar, alerts, _, _ = _late_day(deployment)
+    work.reconcile(calendar, clock(20, 30))
+    alerts.write_text("{damaged")
+    after_midnight = clock(0, 1, day=DAY + dt.timedelta(days=1))
+    with caplog.at_level("WARNING", logger="brainlayer.backup_occurrence"):
+        work.reconcile(calendar, after_midnight)
+    assert alerts.read_text() == "{damaged"
+    assert "Job-alert file unreadable" in caplog.text
+    # The missed day stays owed and is published once the file is readable again.
+    assert "2026-12-04" in json.loads((calendar / "backup-missed-delivery.json").read_text())
+    alerts.unlink()
+    work.reconcile(calendar, clock(0, 6, day=DAY + dt.timedelta(days=1)))
+    assert _active(alerts)["backup-missed-day"].startswith("2026-12-04 database backup missed.")
+
+
+def test_drive_late_clock_uses_the_earliest_snapshot_seen_before_the_first_reconcile(deployment):
+    """Codex r1 #3: two snapshots before any reconcile; the clock starts at the first, even though the
+    second overwrote the same dated archive."""
+    from brainlayer import backup_occurrence as work
+
+    _, calendar, alerts, _, log, db = deployment
+    snapshot = receipt(log, db, clock(14, 30))
+    snapshot.write_bytes(b"newer archive bytes")  # 16:00 rewrites the dated archive name.
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    second = rows[0] | {
+        "snapshot_created_at": clock(16).isoformat(),
+        "attempted_at": clock(16).isoformat(),
+        "recorded_at": clock(16).isoformat(),
+        "local_artifact": rows[0]["local_artifact"]
+        | {"size": snapshot.stat().st_size, "sha256": hashlib.sha256(snapshot.read_bytes()).hexdigest()},
+    }
+    with log.open("a") as stream:
+        stream.write(json.dumps(second) + "\n")
+    occurrence = work.reconcile(calendar, clock(20, 30))
+    assert dt.datetime.fromisoformat(occurrence["snapshot_created_at"]) == clock(16)
+    assert dt.datetime.fromisoformat(occurrence["drive_wait_since"]) == clock(14, 30)
+    assert "captured 2026-12-04T14:30:00" in _active(alerts)["backup-drive-late"]

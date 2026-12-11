@@ -96,12 +96,15 @@ def recovered_upload_proof(entry, now, target):
 
 def _proof_receipts(
     receipts: list[tuple[dt.datetime, dict]], occurrence: dict, now: dt.datetime, *, closed: bool
-) -> tuple[list[dict], dict[tuple[str, dt.datetime], dict]]:
+) -> tuple[list[dict], dict[tuple[str, dt.datetime], dict], dt.datetime | None]:
     day = dt.datetime.fromisoformat(occurrence["due"]).date()
     cutoff = dt.datetime.combine(day + dt.timedelta(days=1), dt.time()).astimezone(dt.UTC) if closed else now
     staging = Path(os.environ.get("BRAINLAYER_BACKUP_STAGING_DIR", str(backup.DEFAULT_STAGING_DIR))).expanduser()
     dated = []
     archives = {}
+    # Snapshot archives are named by local date, so a later same-day snapshot replaces the earlier
+    # file; the receipt row is what still dates the first verified local copy.
+    earliest = None
     cached = occurrence.get("archive_checks", {})
     for created, row in receipts:
         if backup.local_backup_date(created) != day:
@@ -111,6 +114,7 @@ def _proof_receipts(
         if not _recorded_by(row, cutoff, closed=closed):
             continue
         if row.get("local_verified") is True:
+            earliest = created if earliest is None else min(earliest, created)
             path_name = row.get("snapshot")
             proof = cached.get(path_name) if isinstance(cached, dict) and isinstance(path_name, str) else None
             if (local := backup.verify_dated_local_archive(row, staging, cached=proof)) is None:
@@ -124,7 +128,7 @@ def _proof_receipts(
                     "artifact": row["local_artifact"],
                 }
         dated.append(row)
-    return dated, archives
+    return dated, archives, earliest
 
 
 def _bind_database(occurrence: dict, database: str) -> dict:
@@ -176,17 +180,18 @@ def _refresh_proof(occurrence: dict, now: dt.datetime, *, closed: bool = False) 
         receipts = backup.read_dated_backup_receipts(db)
     except FileNotFoundError:
         return _without_dated_receipts(occurrence, closed=closed)
-    dated, archives = _proof_receipts(receipts, occurrence, now, closed=closed)
+    dated, archives, earliest = _proof_receipts(receipts, occurrence, now, closed=closed)
     if not dated:
         return _without_dated_receipts(occurrence, closed=closed)
     proof = backup_facts(dated)
-    return occurrence | {
+    refreshed = occurrence | {
         "snapshot_created_at": proof.local_verified_at.isoformat() if proof.local_verified_at else None,
         "offsite_verified": proof.offsite_verified_at is not None,
         "offsite_snapshot_created_at": proof.offsite_verified_at.isoformat() if proof.offsite_verified_at else None,
         "local_archive": archives.get(proof.local_archive),
         "archive_checks": {path: archive for (path, _), archive in archives.items()},
     }
+    return _note_drive_wait(refreshed, earliest)
 
 
 def _append_once(path: Path, marker: bytes, body: bytes) -> None:
@@ -244,17 +249,21 @@ def _reconcile_missed_warning(pending: dict[str, str], verified_through: str) ->
         report(ALERT, None)
 
 
-def _deliver_missed(path: Path, pending: dict[str, str], verified_through: str) -> None:
+def _deliver_missed(
+    path: Path, pending: dict[str, str], verified_through: str, *, alerts_readable: bool = True
+) -> set[str]:
+    """Publish missed days; return the days still owed (kept in the outbox for a later tick)."""
     if not pending and not verified_through:
-        return
-    visible = True
-    try:
-        _reconcile_missed_warning(pending, verified_through)
-    except OSError as exc:
-        LOG.warning("Missed backup BrainBar update deferred: %s", type(exc).__name__)
-        visible = False
+        return set()
+    visible = alerts_readable
+    if alerts_readable:
+        try:
+            _reconcile_missed_warning(pending, verified_through)
+        except OSError as exc:
+            LOG.warning("Missed backup BrainBar update deferred: %s", type(exc).__name__)
+            visible = False
     if not pending:
-        return
+        return set()
     env_file = Path(os.environ.get("BRAINLAYER_ENV_FILE", get_user_env_path()))
     try:
         inbox = os.environ.get(INBOX_ENV) or configured_brainlayer_env_value(INBOX_ENV, env_file)
@@ -265,10 +274,12 @@ def _deliver_missed(path: Path, pending: dict[str, str], verified_through: str) 
                 _append_once(Path(inbox).expanduser(), marker, message.encode())
     except (OSError, ValueError, RuntimeError) as exc:
         LOG.warning("Missed backup inbox delivery deferred: %s", type(exc).__name__)
-        return
-    if visible:
-        _atomic_write(path, {})
-        sync_directory(path.parent)
+        return set(pending)
+    if not visible:
+        return set(pending)
+    _atomic_write(path, {})
+    sync_directory(path.parent)
+    return set()
 
 
 def _new(due: dt.datetime) -> dict:
@@ -366,7 +377,7 @@ def _schedule_today(directory: Path, occurrence: dict, now: dt.datetime, daily: 
     if occurrence.get("disabled") or occurrence.get("due") != due.isoformat():
         occurrence = _new(due)
     if wall >= due:
-        occurrence = _note_drive_wait(_refresh_proof(occurrence, now))
+        occurrence = _refresh_proof(occurrence, now)
     if occurrence != priority.read_occurrence(directory):
         _save(directory, occurrence)
     return occurrence if wall >= due else None
@@ -383,22 +394,38 @@ def reconcile(directory: Path, now: dt.datetime) -> dict | None:
     outbox = directory / "backup-missed-delivery.json"
     pending = _read_outbox(outbox)
     occurrence, verified_through = _roll_over(outbox, pending, occurrence, now, revisions)
-    _deliver_missed(outbox, pending, verified_through)
+    # `active_alerts` reads a damaged job-alert file as empty and `report` would then replace it, so
+    # neither alert step may touch it: the missed day stays queued in the outbox for a later tick.
+    alerts_readable = not _alerts_unreadable()
+    if not alerts_readable:
+        LOG.warning(
+            "Job-alert file unreadable at %s; missed-day and Drive-late alarms neither raised nor cleared",
+            alert_path(),
+        )
+    owed = _deliver_missed(outbox, pending, verified_through, alerts_readable=alerts_readable)
     today = _schedule_today(directory, occurrence, now, daily)
-    # After the missed-day delivery: a closed day's warning is visible before its Drive-late one clears.
-    _reconcile_drive_late(today, now)
+    if alerts_readable:
+        # After the missed-day delivery: a closed day's warning is visible before its Drive-late one clears.
+        _reconcile_drive_late(today, now, owed)
     return today
 
 
-def _note_drive_wait(occurrence: dict) -> dict:
-    """Start the Drive-late clock at the occurrence's earliest verified local snapshot; never move it later."""
+def _note_drive_wait(occurrence: dict, earliest: dt.datetime | None) -> dict:
+    """Start the Drive-late clock at the occurrence's earliest verified local snapshot; never move it later.
+
+    `earliest` is the first receipt that recorded a verified local copy for the day, even one whose
+    archive a later same-day snapshot replaced; the saved clock only ever moves earlier.
+    """
     snapshot = occurrence.get("snapshot_created_at")
     if not snapshot or occurrence["offsite_verified"]:
         return occurrence
-    since = occurrence.get("drive_wait_since")
-    if since and dt.datetime.fromisoformat(since) <= dt.datetime.fromisoformat(snapshot):
-        return occurrence
-    return occurrence | {"drive_wait_since": snapshot}
+    candidates = [dt.datetime.fromisoformat(snapshot)]
+    if earliest is not None:
+        candidates.append(earliest)
+    if since := occurrence.get("drive_wait_since"):
+        candidates.append(dt.datetime.fromisoformat(since))
+    start = min(candidates).isoformat()
+    return occurrence if start == since else occurrence | {"drive_wait_since": start}
 
 
 def drive_late_hours() -> float:
@@ -449,15 +476,24 @@ def _alerts_unreadable() -> bool:
         return True
 
 
-def _reconcile_drive_late(occurrence: dict | None, now: dt.datetime) -> None:
-    """Raise one Drive-late warning per occurrence; clear it once Drive verifies or the day is over."""
-    if _alerts_unreadable():
-        LOG.warning("Job-alert file unreadable at %s; Drive-late alarm neither raised nor cleared", alert_path())
-        return
+def _reconcile_drive_late(occurrence: dict | None, now: dt.datetime, owed: set[str]) -> None:
+    """Raise one Drive-late warning per occurrence; clear it once Drive verifies or the day is over.
+
+    A closed day hands over to its missed-day warning, never to nothing: while that day's miss is
+    still owed (in the outbox) and no missed-day warning for it or a later day is showing, the
+    Drive-late warning stays. The caller has already checked that the job-alert file is readable.
+    """
     message = _drive_late_message(occurrence, now)
-    current = active_alerts().get(DRIVE_LATE_ALERT)
+    alerts = active_alerts()
+    current = alerts.get(DRIVE_LATE_ALERT)
     if message == current:
         return
+    if message is None and current:
+        day = current.partition(DRIVE_LATE_LABEL)[0]
+        missed_day, label, _ = alerts.get(ALERT, "").partition(MISSED_LABEL)
+        if day < now.date().isoformat() and day in owed and not (label and missed_day >= day):
+            LOG.warning("Drive-late alarm for %s kept: its missed-day warning is not visible yet", day)
+            return
     try:
         report(DRIVE_LATE_ALERT, message, replace_reason=True)
     except OSError as exc:
@@ -484,10 +520,10 @@ def _post_drive_late(occurrence: dict, message: str) -> None:
 
     def block() -> str:
         stamp = dt.datetime.now().astimezone().strftime("%Y-%m-%d %a %H:%M %Z")
-        header = f"### brainlayer-backup -> @orc - {deferral._field(stamp)}"
+        header = f"### brainlayer-backup -> @orc - {deferral.one_line(stamp)}"
         line = (
-            f"BACKUP DRIVE LATE host={deferral._field(host)} ({deferral._field(platform.node())}) "
-            f"occurrence={deferral._field(occurrence['due'])} {deferral._field(message, deferral.REASON_LIMIT)}"
+            f"BACKUP DRIVE LATE host={deferral.one_line(host)} ({deferral.one_line(platform.node())}) "
+            f"occurrence={deferral.one_line(occurrence['due'])} {deferral.one_line(message, deferral.REASON_LIMIT)}"
         )
         return deferral.two_line_block(header, line)
 
