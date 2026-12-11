@@ -14,7 +14,7 @@ from . import backup_priority as priority
 from .config import configured_brainlayer_env_value, get_user_env_path
 from .drive_credentials import _atomic_write
 from .health_verdict import backup_facts
-from .job_alerts import active_alerts, report
+from .job_alerts import active_alerts, alert_path, report
 from .migration_journal import sync_directory
 from .paths import resolve_db_path
 
@@ -23,6 +23,13 @@ INBOX_ENV = "BRAINLAYER_BACKUP_MISSED_INBOX"
 ALERT = "backup-missed-day"
 MISSED_LABEL = " database backup missed. "
 NO_ATTEMPT = "No scheduled snapshot attempt completed"
+# Same-day warning for a verified local snapshot whose Drive copy has not verified yet. The clock
+# is the occurrence's own `drive_wait_since` (its first verified local snapshot), so a restarted
+# process or a second snapshot never restarts it; midnight hands the day to `ALERT`.
+DRIVE_LATE_ALERT = "backup-drive-late"
+DRIVE_LATE_LABEL = " database backup: Drive copy late. "
+DRIVE_LATE_HOURS_ENV = "BRAINLAYER_BACKUP_DRIVE_LATE_HOURS"
+DEFAULT_DRIVE_LATE_HOURS = 6.0
 
 
 def _save(directory: Path, occurrence: dict) -> None:
@@ -131,6 +138,7 @@ def _bind_database(occurrence: dict, database: str) -> dict:
         "offsite_snapshot_created_at": None,
         "local_archive": None,
         "archive_checks": {},
+        "drive_wait_since": None,
     }
 
 
@@ -358,7 +366,7 @@ def _schedule_today(directory: Path, occurrence: dict, now: dt.datetime, daily: 
     if occurrence.get("disabled") or occurrence.get("due") != due.isoformat():
         occurrence = _new(due)
     if wall >= due:
-        occurrence = _refresh_proof(occurrence, now)
+        occurrence = _note_drive_wait(_refresh_proof(occurrence, now))
     if occurrence != priority.read_occurrence(directory):
         _save(directory, occurrence)
     return occurrence if wall >= due else None
@@ -376,7 +384,114 @@ def reconcile(directory: Path, now: dt.datetime) -> dict | None:
     pending = _read_outbox(outbox)
     occurrence, verified_through = _roll_over(outbox, pending, occurrence, now, revisions)
     _deliver_missed(outbox, pending, verified_through)
-    return _schedule_today(directory, occurrence, now, daily)
+    today = _schedule_today(directory, occurrence, now, daily)
+    # After the missed-day delivery: a closed day's warning is visible before its Drive-late one clears.
+    _reconcile_drive_late(today, now)
+    return today
+
+
+def _note_drive_wait(occurrence: dict) -> dict:
+    """Start the Drive-late clock at the occurrence's earliest verified local snapshot; never move it later."""
+    snapshot = occurrence.get("snapshot_created_at")
+    if not snapshot or occurrence["offsite_verified"]:
+        return occurrence
+    since = occurrence.get("drive_wait_since")
+    if since and dt.datetime.fromisoformat(since) <= dt.datetime.fromisoformat(snapshot):
+        return occurrence
+    return occurrence | {"drive_wait_since": snapshot}
+
+
+def drive_late_hours() -> float:
+    raw = os.environ.get(DRIVE_LATE_HOURS_ENV)
+    if raw is None:
+        return DEFAULT_DRIVE_LATE_HOURS
+    try:
+        hours = float(raw)
+    except ValueError:
+        hours = -1.0
+    if not hours > 0 or hours == float("inf"):
+        # A bad setting must not stop the calendar run that owns the snapshot.
+        LOG.warning(
+            "%s=%r is not a positive number of hours; using %s", DRIVE_LATE_HOURS_ENV, raw, DEFAULT_DRIVE_LATE_HOURS
+        )
+        return DEFAULT_DRIVE_LATE_HOURS
+    return hours
+
+
+def _drive_late_message(occurrence: dict, now: dt.datetime) -> str | None:
+    if not occurrence or occurrence["offsite_verified"] or not occurrence.get("snapshot_created_at"):
+        return None
+    since = occurrence.get("drive_wait_since")
+    if not since:
+        return None
+    hours = drive_late_hours()
+    started = dt.datetime.fromisoformat(since)
+    if now - started < dt.timedelta(hours=hours):
+        return None
+    day = dt.datetime.fromisoformat(occurrence["due"]).date()
+    captured = started.astimezone().isoformat(timespec="seconds")
+    return (
+        f"{day}{DRIVE_LATE_LABEL}Snapshot verified (captured {captured}); "
+        f"Drive verification still unconfirmed {hours:g} h later."
+    )
+
+
+def _alerts_unreadable() -> bool:
+    """`active_alerts` reads a damaged file as empty; that must not look like 'no alarm showing'."""
+    import json
+
+    path = alert_path()
+    try:
+        return not isinstance(json.loads(path.read_text(encoding="utf-8")), dict)
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True
+
+
+def _reconcile_drive_late(occurrence: dict | None, now: dt.datetime) -> None:
+    """Raise one Drive-late warning per occurrence; clear it once Drive verifies or the day is over."""
+    if _alerts_unreadable():
+        LOG.warning("Job-alert file unreadable at %s; Drive-late alarm neither raised nor cleared", alert_path())
+        return
+    message = _drive_late_message(occurrence, now)
+    current = active_alerts().get(DRIVE_LATE_ALERT)
+    if message == current:
+        return
+    try:
+        report(DRIVE_LATE_ALERT, message, replace_reason=True)
+    except OSError as exc:
+        LOG.warning("Drive-late BrainBar update deferred: %s", type(exc).__name__)
+        return
+    if message is None:
+        LOG.info("Drive-late alarm cleared: %s", current)
+        return
+    LOG.warning("Drive-late alarm raised: %s", message)
+    if current is None or current.partition(DRIVE_LATE_LABEL)[0] != message.partition(DRIVE_LATE_LABEL)[0]:
+        _post_drive_late(occurrence, message)
+
+
+def _post_drive_late(occurrence: dict, message: str) -> None:
+    """One inbox line per occurrence, only where `BRAINLAYER_BACKUP_ALARM_INBOX` is configured."""
+    import platform
+
+    from . import backup_deferral_alarm as deferral
+
+    try:
+        host = backup.resolve_machine_id()
+    except (OSError, ValueError, RuntimeError) as exc:
+        host = f"unknown ({type(exc).__name__})"
+
+    def block() -> str:
+        stamp = dt.datetime.now().astimezone().strftime("%Y-%m-%d %a %H:%M %Z")
+        header = f"### brainlayer-backup -> @orc - {deferral._field(stamp)}"
+        line = (
+            f"BACKUP DRIVE LATE host={deferral._field(host)} ({deferral._field(platform.node())}) "
+            f"occurrence={deferral._field(occurrence['due'])} {deferral._field(message, deferral.REASON_LIMIT)}"
+        )
+        return deferral.two_line_block(header, line)
+
+    deferral.append_orc_block(block, host=host, label="backup Drive-late alarm")
 
 
 def finish_snapshot(directory: Path, occurrence: dict, now: dt.datetime, code: int, reason: str | None) -> bool:

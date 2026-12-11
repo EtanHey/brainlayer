@@ -350,11 +350,7 @@ def orc_block(host: str, job_key: str, entry: dict) -> str:
         f"occurrence={_field(entry['occurrence'])} since={_field(since)} deferrals={_field(entry['count'])} "
         f"last_reason={_field(entry['last_reason'], REASON_LIMIT)}"
     )
-    line = _bytes_capped(line, BLOCK_LIMIT - len(header.encode()) - 3)
-    block = f"\n{header}\n{line}\n"
-    if block.strip("\n").count("\n") != 1 or len(block.encode()) > BLOCK_LIMIT:  # Unreachable by construction.
-        raise ValueError("orc inbox block must be exactly two bounded lines")
-    return block
+    return two_line_block(header, line)
 
 
 def post_to_orc(host: str, job_key: str, entry: dict) -> bool:
@@ -362,15 +358,29 @@ def post_to_orc(host: str, job_key: str, entry: dict) -> bool:
 
     Fail soft: a missing or unsafe inbox is logged and the alarm already raised stands.
     """
+    return append_orc_block(lambda: orc_block(host, job_key, entry), host=host, label="backup deferral alarm")
+
+
+def two_line_block(header: str, line: str) -> str:
+    """A header and one body line, bounded: no field can add a line or grow it past BLOCK_LIMIT."""
+    line = _bytes_capped(line, BLOCK_LIMIT - len(header.encode()) - 3)
+    block = f"\n{header}\n{line}\n"
+    if block.strip("\n").count("\n") != 1 or len(block.encode()) > BLOCK_LIMIT:  # Unreachable by construction.
+        raise ValueError("orc inbox block must be exactly two bounded lines")
+    return block
+
+
+def append_orc_block(build, *, host: str, label: str) -> bool:
+    """Append `build()` to the configured inbox (`INBOX_ENV`); never a default path. Fail soft."""
     try:
         path = inbox_path()
     except RuntimeError as exc:  # An unreadable env file; the alarm already raised stands.
-        LOG.warning("backup deferral alarm: orc inbox setting unreadable: %s", exc)
+        LOG.warning("%s: orc inbox setting unreadable: %s", label, exc)
         return False
     if path is None:
-        LOG.warning("backup deferral alarm: %s is not set on host %s; no orc inbox line", INBOX_ENV, host)
+        LOG.warning("%s: %s is not set on host %s; no orc inbox line", label, INBOX_ENV, host)
         return False
-    body = orc_block(host, job_key, entry).encode()
+    body = build().encode()
     try:
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
@@ -384,6 +394,6 @@ def post_to_orc(host: str, job_key: str, entry: dict) -> bool:
         finally:
             os.close(fd)
     except OSError as exc:
-        LOG.warning("backup deferral alarm: orc inbox delivery failed (%s): %s", type(exc).__name__, path)
+        LOG.warning("%s: orc inbox delivery failed (%s): %s", label, type(exc).__name__, path)
         return False
     return True

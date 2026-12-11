@@ -356,6 +356,26 @@ def test_missed_backup_explanation_remains_visible_with_a_transient_alert(tmp_pa
     assert result["error_type"] == "job_alert:" + missed
 
 
+def test_drive_late_warning_outranks_a_transient_alert_but_not_a_missed_day(tmp_path):
+    alerts = tmp_path / "alerts.json"
+    late = (
+        "2026-12-09 database backup: Drive copy late. Snapshot verified (captured 2026-12-09T14:30:00+02:00); "
+        "Drive verification still unconfirmed 6 h later."
+    )
+    missed = "2026-12-08 database backup missed. Snapshot unconfirmed. Drive verification unconfirmed."
+    env = {**_env("healthy-dev"), "BRAINLAYER_JOB_ALERT_PATH": str(alerts), "BRAINLAYER_DB": str(tmp_path / "db")}
+
+    def record(path, **kwargs):
+        return {"path": str(path), "status": kwargs.get("status", "read")}
+
+    alerts.write_text(json.dumps({"backup-daily": "Database backup waiting", "backup-drive-late": late}))
+    assert build_backups_section(env=env, record_input=record, now=NOW)["error_type"] == "job_alert:" + late
+    alerts.write_text(
+        json.dumps({"backup-daily": "Database backup waiting", "backup-drive-late": late, "backup-missed-day": missed})
+    )
+    assert build_backups_section(env=env, record_input=record, now=NOW)["error_type"] == "job_alert:" + missed
+
+
 def test_live_deferral_alarm_outranks_the_waiting_line_and_a_missed_day(tmp_path):
     alerts = tmp_path / "alerts.json"
     missed = "2026-12-08 database backup missed. Snapshot unconfirmed. Drive verification unconfirmed."
