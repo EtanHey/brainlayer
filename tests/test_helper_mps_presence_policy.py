@@ -261,3 +261,125 @@ def test_default_helper_factory_wires_the_presence_policy(tmp_path, monkeypatch)
     assert isinstance(built.presence, MpsPresencePolicy) and built.presence.mode == "never"
     built.embed_texts(["p"], 16)
     assert not built.active.loaded
+
+
+# --- Codex r1 on #1992: the away release must not wait for an accept-timeout gap -------------
+
+
+def _short_socket_path():
+    import tempfile
+    import uuid
+    from pathlib import Path
+
+    return Path(tempfile.gettempdir()) / f"bl-mps-{uuid.uuid4().hex[:8]}.sock"
+
+
+def test_away_release_runs_between_continuous_requests_through_the_real_serve_loop(tmp_path, monkeypatch):
+    """An index pass sends passages back to back, so the accept loop never times out.
+
+    With MPS loaded and the user gone, the copy must still be released between two completed
+    requests (never while one holds the embedder), using only the cached presence reading.
+    """
+    import json
+    import socket
+    import threading
+
+    # No accept-timeout gap can occur during this test: only the between-requests path can release.
+    monkeypatch.setattr(helper_module, "_ACCEPT_TIMEOUT_SECONDS", 30.0)
+
+    in_request = threading.Event()
+    unloads_during_request = []
+
+    class Model(FakeModel):
+        def embed_texts(self, texts, batch_size=64):
+            in_request.set()
+            try:
+                return super().embed_texts(texts, batch_size)
+            finally:
+                in_request.clear()
+
+        def unload(self):
+            unloads_during_request.append(in_request.is_set())
+            return super().unload()
+
+    source = Idle(5)
+    reads = []
+
+    def reader():
+        reads.append(source.seconds)
+        return source.seconds
+
+    # A real probe whose cache never goes stale here: every request must use the cached reading.
+    probe = UserIdleProbe(reader=reader, ttl_s=1e9, clock=Clock(), background=False)
+    policy = MpsPresencePolicy(mode="auto", present_idle_s=600, user_idle_s=probe)
+    active, idle = Model("active"), Model("idle")
+    tiers = TieredEmbedder(300, active=active, idle=idle, clock=Clock(), presence=policy)
+
+    sock_path = _short_socket_path()
+    helper = HybridSearchHelper(sock_path, tmp_path / "brain.db")
+
+    def warm():
+        tiers.warm()  # takes the first presence reading, outside any request
+        helper._embedder = tiers
+        helper._ready = True
+
+    helper.warm = warm  # type: ignore[method-assign]
+    helper._keep_warm_if_due = lambda: None  # type: ignore[method-assign]
+    helper._publish_embed_pointer = lambda: None  # type: ignore[method-assign]
+    server = threading.Thread(target=helper.serve_forever, daemon=True)
+    server.start()
+
+    def call(payload):
+        for _ in range(200):
+            if sock_path.exists():
+                break
+            threading.Event().wait(0.01)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(5)
+            client.connect(str(sock_path))
+            client.sendall(json.dumps(payload).encode() + b"\n")
+            data = b""
+            while not data.endswith(b"\n"):
+                chunk = client.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+        return json.loads(data)
+
+    try:
+        # Present: a passage batch loads the MPS copy (today's path).
+        assert call({"method": "embed_passages", "texts": ["present"], "batch_size": 16})["ok"]
+        assert active.loaded
+
+        # The person leaves; an index pass keeps the helper busy with back-to-back batches.
+        source.seconds = 3600
+        probe.refresh()  # stands in for the probe's background refresh
+        for i in range(20):
+            response = call({"method": "embed_passages", "texts": [f"away {i}"], "batch_size": 16})
+            assert response["ok"] and response["count"] == 1
+        assert idle.calls[-1] == ("texts", ["away 19"]), "away batches encode on the CPU tier"
+        assert not active.loaded, "the MPS copy must be released between continuous requests"
+        assert active.unloads == 1
+        assert unloads_during_request == [False], "never released while a request holds the embedder"
+        status = call({"method": "status"})
+        assert status == {"ok": True, "ready": True}
+        assert reads == [5, 3600], "requests read only the cached presence, never the system probe"
+    finally:
+        helper.stop()
+        try:
+            call({"method": "status"})  # wake the 30 s accept so the loop sees the stop
+        except OSError:
+            pass
+        server.join(timeout=5)
+        assert not server.is_alive()
+
+
+def test_invalid_present_idle_env_warns_and_uses_the_default(monkeypatch, caplog):
+    monkeypatch.delenv("BRAINLAYER_HYBRID_MPS_POLICY", raising=False)
+    for bad in ("soon", "-5", "0", "nan"):
+        monkeypatch.setenv("BRAINLAYER_HYBRID_MPS_PRESENT_IDLE_S", bad)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger=helper_module.LOGGER.name):
+            policy = MpsPresencePolicy.from_env(user_idle_s=Idle(10))
+        assert policy.present_idle_s == 600.0
+        assert any("BRAINLAYER_HYBRID_MPS_PRESENT_IDLE_S" in r.getMessage() for r in caplog.records), bad

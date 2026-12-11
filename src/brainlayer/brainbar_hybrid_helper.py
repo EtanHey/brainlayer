@@ -128,6 +128,13 @@ _IOREG_TIMEOUT_SECONDS = 1.0
 _HID_IDLE_RE = re.compile(r'"HIDIdleTime"\s*=\s*(\d+)')
 
 
+def _float_or_none(raw: str) -> float | None:
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
 def _parse_hid_idle_seconds(ioreg_output: str) -> float | None:
     match = _HID_IDLE_RE.search(ioreg_output)
     return int(match.group(1)) / 1e9 if match else None
@@ -231,6 +238,13 @@ class MpsPresencePolicy:
         present_idle_s = _positive_env_seconds(
             "BRAINLAYER_HYBRID_MPS_PRESENT_IDLE_S", _DEFAULT_MPS_PRESENT_IDLE_SECONDS
         )
+        raw_threshold = os.environ.get("BRAINLAYER_HYBRID_MPS_PRESENT_IDLE_S")
+        if raw_threshold is not None and present_idle_s != _float_or_none(raw_threshold):
+            LOGGER.warning(
+                "BRAINLAYER_HYBRID_MPS_PRESENT_IDLE_S=%r is not a positive number of seconds; using %.0f",
+                raw_threshold,
+                present_idle_s,
+            )
         return cls(raw, present_idle_s, user_idle_s if user_idle_s is not None else UserIdleProbe())
 
     def refresh(self) -> None:
@@ -381,13 +395,25 @@ class TieredEmbedder:
             )
             return True
 
+    def release_if_away(self) -> bool:
+        """Drop a loaded MPS copy once nobody is at the keyboard, using the cached presence reading.
+
+        Called between completed requests as well as in the accept-timeout gap: an index pass keeps
+        the accept loop busy, so waiting for a gap would hold the MPS copy for the whole pass. It
+        takes the embedder lock, so it never runs while a request is encoding.
+        """
+        with self._lock:
+            if self.active is self.idle or not self.active.loaded or self._mps_allowed():
+                return False
+            self.active.unload()
+            LOGGER.info("hybrid helper released active embedder weights: nobody is at the keyboard")
+            return True
+
     def demote_if_idle(self) -> bool:
         with self._lock:
             if self.active is self.idle or not self.active.loaded:
                 return False
-            if not self._mps_allowed():
-                self.active.unload()
-                LOGGER.info("hybrid helper released active embedder weights: nobody is at the keyboard")
+            if self.release_if_away():
                 return True
             idle_for = self._clock() - self._last_active_use
             if idle_for < self.idle_unload_s:
@@ -612,6 +638,16 @@ class HybridSearchHelper:
                 LOGGER.warning("hybrid helper embedder tier change failed: %s", type(exc).__name__)
         self._keep_warm_if_due()
 
+    def _between_requests(self) -> None:
+        """After a completed connection, on the serial accept loop: release MPS if the user left."""
+        release = getattr(self._embedder, "release_if_away", None)
+        if release is None:
+            return
+        try:
+            release()
+        except Exception as exc:
+            LOGGER.warning("hybrid helper embedder release failed: %s", type(exc).__name__)
+
     def _publish_embed_pointer(self) -> None:
         """Point <db dir>/embed.sock (or BRAINLAYER_EMBED_SOCKET) at this helper's socket."""
         from brainlayer.embed_service import service_pointer_path
@@ -671,7 +707,8 @@ class HybridSearchHelper:
                     try:
                         self._handle_connection(conn)
                     except OSError:
-                        continue
+                        pass
+                self._between_requests()
         finally:
             self._retract_embed_pointer()
             server.close()
