@@ -119,7 +119,7 @@ function colorize(text: string) {
     return parts.map((part, i) => {
       if (part.match(/^score:/))
         return (
-          <span key={i} className="text-[#8B5CF6] font-medium">
+          <span key={i} className="text-[#ad91ff] font-medium">
             {part}
           </span>
         );
@@ -327,7 +327,7 @@ export function SearchExamples() {
               <span>{"  ⎇ main | 🔧 3"}</span>
               <span>284,291 tokens</span>
             </div>
-            <div className="flex items-center justify-between pb-2 text-[10px] opacity-60">
+            <div className="flex items-center justify-between pb-2 text-[10px]">
               <span>{"  🤖 Opus 4.6 (1M context)"}</span>
             </div>
           </div>

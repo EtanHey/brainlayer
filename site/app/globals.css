@@ -8,7 +8,7 @@
   --color-border-hover: #38383f;
   --color-text: #fafaf9;
   --color-text-secondary: #a8a29e;
-  --color-text-dim: #6b6660;
+  --color-text-dim: #928b84;
   --color-accent: #d4956a;
   --color-accent-bright: #e8b090;
   --color-accent-subtle: rgba(212, 149, 106, 0.08);
@@ -23,6 +23,13 @@
 html {
   scroll-behavior: smooth;
   overflow-x: hidden;
+}
+
+/* Keep focused links and controls clear of the fixed navigation. */
+:where(a, button, [tabindex]):focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 3px;
+  scroll-margin-top: 5rem;
 }
 
 /* Hero stagger animation — CSS keyframes for reliable SSR */
@@ -86,12 +93,12 @@ body::before {
 .dt-tool { color: var(--color-accent); font-weight: 500; }
 .dt-str { color: #e8b090; }
 .dt-num { color: var(--color-teal); }
-.dt-dim { color: #4a4a52; }
+.dt-dim { color: var(--color-text-dim); }
 .dt-key { color: #a8d8a8; }
 .dt-body { color: var(--color-text-secondary); }
-.dt-border { color: #333338; }
+.dt-border { color: var(--color-text-dim); }
 .dt-tag {
-  color: #8B5CF6;
+  color: #ad91ff;
   background: rgba(139,92,246,0.1);
   padding: 1px 6px;
   border-radius: 3px;

@@ -346,7 +346,7 @@ export function Terminal() {
               <span>{"  ⎇ main | 🔧 7"}</span>
               <span>284,291 tokens</span>
             </div>
-            <div className="flex items-center justify-between pb-2 text-[10px] opacity-60">
+            <div className="flex items-center justify-between pb-2 text-[10px]">
               <span>{"  🤖 Opus 4.6 (1M context)"}</span>
             </div>
           </div>
