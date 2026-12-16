@@ -58,7 +58,7 @@ export function Nav() {
           </a>
           <Link
             href="/docs"
-            className="hidden text-sm text-text-secondary transition-colors hover:text-text sm:inline focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none rounded"
+            className="text-sm text-text-secondary transition-colors hover:text-text focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none rounded"
           >
             Docs
           </Link>
