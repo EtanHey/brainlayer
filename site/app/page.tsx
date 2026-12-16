@@ -16,25 +16,27 @@ export default function Home() {
   return (
     <>
       <Nav />
-      <Hero />
-      <Comparison />
-      <Divider />
-      <Terminal />
-      <Divider />
-      <SearchExamples />
-      <Divider />
-      <div className="section-tinted">
-        <ProblemSolution />
-      </div>
-      <Divider />
-      <Tools />
-      <Divider />
-      <div className="section-tinted">
-        <Integrations />
-      </div>
-      <Divider />
-      <PipelineDemo />
-      <Cta />
+      <main>
+        <Hero />
+        <Comparison />
+        <Divider />
+        <Terminal />
+        <Divider />
+        <SearchExamples />
+        <Divider />
+        <div className="section-tinted">
+          <ProblemSolution />
+        </div>
+        <Divider />
+        <Tools />
+        <Divider />
+        <div className="section-tinted">
+          <Integrations />
+        </div>
+        <Divider />
+        <PipelineDemo />
+        <Cta />
+      </main>
       <Footer />
     </>
   );
