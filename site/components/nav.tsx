@@ -84,7 +84,7 @@ export function Nav() {
             href="https://etanheyman.com"
             className="hidden items-center gap-1 rounded-full border border-border px-2.5 py-1 text-[11px] text-text-dim transition-colors hover:border-border-hover hover:text-text-secondary sm:inline-flex focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none"
           >
-            Golems
+            Portfolio
           </a>
         </div>
       </div>
