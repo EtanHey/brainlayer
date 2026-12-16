@@ -1,7 +1,7 @@
 "use client";
 
 import { useRef, useEffect, useCallback } from "react";
-import { motion, useInView } from "framer-motion";
+import { useInView } from "framer-motion";
 import { PUBLIC_SITE_STATS } from "@/lib/public-stats";
 
 /* ── Graph data ─────────────────────────────────────────────── */
@@ -97,7 +97,7 @@ export function PipelineDemo() {
 
     const cancelled = () => cancelledRef.current;
     const guardSleep = async (ms: number) => {
-      await sleep(ms);
+      if (!reducedMotion) await sleep(ms);
       if (cancelled()) throw new Error("cancelled");
     };
 
@@ -118,6 +118,10 @@ export function PipelineDemo() {
       const span = document.createElement("span");
       span.className = "dt-line dt-user";
       terminal.appendChild(span);
+      if (reducedMotion) {
+        span.textContent = text;
+        return;
+      }
       const cursor = '<span class="dt-cursor"></span>';
       for (let i = 0; i <= text.length; i++) {
         if (cancelled()) throw new Error("cancelled");
@@ -186,6 +190,7 @@ export function PipelineDemo() {
     }
 
     function highlightNode(id: string) {
+      if (reducedMotion) return;
       const node = document.getElementById("node-" + id);
       if (!node) return;
       const orig = node.getAttribute("fill")!;
@@ -579,12 +584,9 @@ export function PipelineDemo() {
           tools, zero configuration.
         </p>
 
-        <motion.div
-          className="relative mx-auto max-w-[920px] overflow-hidden rounded-2xl border border-white/[0.06] bg-[#0c0c0e] shadow-[0_0_80px_rgba(212,149,106,0.04)]"
-          initial={{ opacity: 0, y: 24 }}
-          whileInView={{ opacity: 1, y: 0 }}
-          viewport={{ once: true, margin: "-40px" }}
-          transition={{ duration: 0.8, ease: "easeOut" }}
+        <div
+          data-in-view={isInView}
+          className="demo-frame relative mx-auto max-w-[920px] overflow-hidden rounded-2xl border border-white/[0.06] bg-[#0c0c0e] shadow-[0_0_80px_rgba(212,149,106,0.04)]"
         >
           {/* Title bar */}
           <div className="flex items-center gap-[7px] border-b border-white/[0.05] bg-white/[0.03] px-[18px] py-3.5">
@@ -667,7 +669,7 @@ export function PipelineDemo() {
               </span>
             </span>
           </div>
-        </motion.div>
+        </div>
       </div>
     </section>
   );

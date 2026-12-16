@@ -261,13 +261,10 @@ export function SearchExamples() {
           clean — same box-drawing format in Claude Code and BrainBar.
         </p>
 
-        <motion.div
+        <div
+          data-in-view={isInView}
           ref={ref}
-          className="relative mx-auto max-w-[820px] overflow-hidden rounded-2xl border border-white/[0.06] bg-[#0c0c0e] shadow-[0_0_80px_rgba(212,149,106,0.04)]"
-          initial={{ opacity: 1, y: 24 }}
-          whileInView={{ opacity: 1, y: 0 }}
-          viewport={{ once: true, margin: "-40px" }}
-          transition={{ duration: 0.8, ease: "easeOut" }}
+          className="demo-frame relative mx-auto max-w-[820px] overflow-hidden rounded-2xl border border-white/[0.06] bg-[#0c0c0e] shadow-[0_0_80px_rgba(212,149,106,0.04)]"
         >
           {/* Title bar */}
           <div className="flex items-center gap-[7px] border-b border-white/[0.05] bg-white/[0.03] px-[18px] py-3.5">
@@ -333,7 +330,7 @@ export function SearchExamples() {
               <span>{"  🤖 Opus 4.6 (1M context)"}</span>
             </div>
           </div>
-        </motion.div>
+        </div>
       </div>
     </section>
   );

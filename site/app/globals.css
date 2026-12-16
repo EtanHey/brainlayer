@@ -52,6 +52,14 @@ html {
 .hero-fade-d3 { animation-delay: 0.3s; }
 .hero-fade-d4 { animation-delay: 0.4s; }
 
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  .hero-fade { opacity: 1; animation: none; }
+  .animate-pulse { animation: none; }
+  .demo-terminal .dt-cursor, svg .kg-pulse { animation: none; }
+  svg .kg-node, svg .kg-edge, svg .kg-label { transition: none; }
+}
+
 body {
   background: var(--color-bg);
   color: var(--color-text);
@@ -88,6 +96,21 @@ body::before {
   max-width: 800px;
   height: 1px;
   background: linear-gradient(90deg, transparent, rgba(212,149,106,0.12), transparent);
+}
+
+/* Both demos use their existing viewport observer for the panel entrance. */
+@media (prefers-reduced-motion: no-preference) {
+  .demo-frame {
+    transition: transform 0.8s ease-out, opacity 0.8s ease-out;
+  }
+
+  .demo-frame[data-in-view="false"] {
+    transform: translateY(24px);
+  }
+
+  #demo .demo-frame[data-in-view="false"] {
+    opacity: 0;
+  }
 }
 
 /* ── Pipeline demo terminal ────────────────────────────────── */
