@@ -30,7 +30,7 @@ const steps = [
 
 export function Integrations() {
   return (
-    <section id="setup" className="py-20 text-center">
+    <section className="py-20 text-center">
       <div className="mx-auto max-w-[960px] px-6">
         <div className="mb-3 text-[11px] font-medium uppercase tracking-[0.12em] text-accent">
           Works with
@@ -67,7 +67,7 @@ export function Integrations() {
           ))}
         </motion.div>
 
-        <div className="mb-3 text-[11px] font-medium uppercase tracking-[0.12em] text-accent">
+        <div id="setup" className="mb-3 scroll-mt-24 text-[11px] font-medium uppercase tracking-[0.12em] text-accent">
           Getting started
         </div>
         <h2 className="mb-12 font-display text-[clamp(26px,3.5vw,36px)] font-semibold leading-tight tracking-tight text-balance">
