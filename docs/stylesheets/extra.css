@@ -31,9 +31,8 @@
 
 /* ─── Header ─── */
 [data-md-color-scheme="slate"] .md-header {
-  background-color: rgba(9, 9, 11, 0.85);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  /* Backdrop filtering here confines Material’s fixed search panel to the header. */
+  background-color: var(--md-default-bg-color);
   border-bottom: 1px solid #222228;
 }
 
