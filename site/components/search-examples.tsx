@@ -263,7 +263,6 @@ export function SearchExamples() {
 
         <motion.div
           ref={ref}
-          aria-label="Terminal showing compact BrainLayer search"
           className="relative mx-auto max-w-[820px] overflow-hidden rounded-2xl border border-white/[0.06] bg-[#0c0c0e] shadow-[0_0_80px_rgba(212,149,106,0.04)]"
           initial={{ opacity: 1, y: 24 }}
           whileInView={{ opacity: 1, y: 0 }}
@@ -291,6 +290,9 @@ export function SearchExamples() {
 
           {/* Body — fixed height with internal scroll */}
           <div
+            role="region"
+            aria-label="Example search output"
+            tabIndex={0}
             className="px-[22px] pt-5 pb-4 font-mono text-[13px] leading-[1.85] h-[340px] overflow-y-auto whitespace-pre-wrap"
             style={{
               scrollbarWidth: "thin",

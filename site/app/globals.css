@@ -32,6 +32,11 @@ html {
   scroll-margin-top: 5rem;
 }
 
+/* Keep all four edges inside the terminal's clipped frame. */
+#examples [role="region"]:focus-visible {
+  outline-offset: -3px;
+}
+
 /* Hero stagger animation — CSS keyframes for reliable SSR */
 @keyframes fadeUp {
   from { opacity: 0; transform: translateY(16px); }
