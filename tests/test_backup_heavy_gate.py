@@ -1041,3 +1041,83 @@ def test_m1_post_lock_bounce_releases_waiting_slot(admission, monkeypatch):
         assert clock[0] == 20
         assert lock.is_dir()
         assert not next_slot.exists()
+
+
+@pytest.mark.parametrize("phase", ["snapshot", "all"])
+def test_m4_second_slot(dated_admission, monkeypatch, phase):
+    path, clock, _, _ = dated_admission
+    monkeypatch.delenv("BRAINLAYER_BACKUP_HEAVY_LOCK_PATH")
+    monkeypatch.setenv("BRAINLAYER_BACKUP_PHASE", phase)
+    monkeypatch.setattr(gate, "_pressure_reason", lambda *args: None)
+    first, second = path / ".m4-heavy.lock", path / ".m4-heavy-2.lock"
+    first.mkdir()
+    foreign = "pid=2147483647\ncmd=private\n"
+    (first / "owner").write_text(foreign)
+    key = "backup-snapshot" if phase == "snapshot" else "backup-daily"
+    with gate.backup_heavy_gate(deadline=15, job_key=key):
+        assert clock[0] == 0
+        assert f"pid={os.getpid()} " in (second / "owner").read_text()
+    assert not second.exists()
+    assert (first / "owner").read_text() == foreign
+
+
+@pytest.mark.parametrize("race", [False, True])
+def test_m4_both_held(dated_admission, monkeypatch, race):
+    path, clock, _, _ = dated_admission
+    monkeypatch.delenv("BRAINLAYER_BACKUP_HEAVY_LOCK_PATH")
+    monkeypatch.setattr(gate, "_pressure_reason", lambda *args: None)
+    first, second = path / ".m4-heavy.lock", path / ".m4-heavy-2.lock"
+    first.mkdir()
+    (first / "owner").write_text("pid=2147483647\ncmd=private\n")
+    if race:
+        acquire = gate._acquire_backup_lock
+
+        def competing_lane(lock, job):
+            if lock == second:
+                second.mkdir()
+            return acquire(lock, job)
+
+        monkeypatch.setattr(gate, "_acquire_backup_lock", competing_lane)
+    else:
+        second.mkdir()
+    with pytest.raises(gate.BackupGateDeferred, match="lock held by another lane") as exc:
+        with gate.backup_heavy_gate(deadline=15, job_key="backup-snapshot"):
+            pytest.fail("both slots are held")
+    assert clock[0] == 15
+    assert ".m4-heavy.lock: pid=2147483647 not running" in str(exc.value)
+    assert ".m4-heavy-2.lock: holder unknown" in str(exc.value)
+    assert "private" not in (path / "heavy.log").read_text()
+    assert (first / "owner").is_file() and second.is_dir()
+
+
+def test_m4_holder_requires_matching_birth_token(dated_admission, monkeypatch):
+    from brainlayer import supervisor_guard
+
+    path, *_ = dated_admission
+    owner = path / "owner"
+    owner.write_text(f"lane=brainlayer-backup job=backup-daily pid={os.getpid()} start=now\n")
+    assert gate._holder_status(path) == "holder unknown"
+    owner.write_text(f"pid={os.getpid()}\npid_start=v2:darwin:123.000004\ncmd=private\n")
+    monkeypatch.setattr(supervisor_guard, "start_time", lambda pid: "123:4")
+    assert gate._holder_status(path) == f"pid={os.getpid()} running"
+    monkeypatch.setattr(supervisor_guard, "start_time", lambda pid: "123:5")
+    assert "not running (pid reused)" in gate._holder_status(path)
+    owner.unlink()
+    owner.symlink_to(path / "missing")
+    assert gate._holder_status(path) == "holder unknown"
+
+
+@pytest.mark.parametrize("host", ["m1", "m4"])
+def test_m1_default_and_m4_override_stay_single_slot(admission, monkeypatch, host):
+    path, clock = admission
+    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", host)
+    if host == "m1":
+        monkeypatch.delenv("BRAINLAYER_BACKUP_HEAVY_LOCK_PATH")
+    else:
+        monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_LOCK_PATH", str(path / ".m4-heavy.lock"))
+    lock = path / f".{host}-heavy.lock"
+    lock.mkdir()
+    with pytest.raises(gate.BackupGateDeferred):
+        with gate.backup_heavy_gate(deadline=15):
+            pytest.fail("single slot is held")
+    assert clock[0] == 15 and lock.is_dir()
