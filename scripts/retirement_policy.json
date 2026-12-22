@@ -298,6 +298,16 @@
         "target": "subprocess.run"
       }
     },
+    "0e60b07fb0313ac03d90f966ff427d8e12623d5a4b2c2ee53880edb3b67cbf91": {
+      "non_cloud_purpose": "Launch the installed local MCP stdio bridge or the test fixture for search timing.",
+      "site": {
+        "call_sha256": "e9b17bbe1f025b164d63b013ad33e0e756d16d7226f497f9de7e243202410fd3",
+        "kind": "child_process",
+        "owner": "<module>.run",
+        "path": "scripts/search_latency_bench.py",
+        "target": "subprocess.Popen"
+      }
+    },
     "0e8c13e6830758247d49a3f3c1336f20000b2a1d2e5c2c95f5c12619d07c412c": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/cli/__init__.py <module>._run_launchctl",
       "site": {
@@ -416,6 +426,16 @@
         "owner": "<module>._ReadOnlyPromotionStore.__init__",
         "path": "src/brainlayer/kg_promotion.py",
         "target": "sqlite3.connect"
+      }
+    },
+    "118bcff5d00055911c45c0c1d4e4b5041d2df005012c4c9a42c85be469d23a24": {
+      "non_cloud_purpose": "Bound shutdown of the local benchmark bridge.",
+      "site": {
+        "call_sha256": "1b7cb65a24712b797899490ddf718930caed0e6c3b88de8205b76493ee49027d",
+        "kind": "callable_reference",
+        "owner": "<module>.run",
+        "path": "scripts/search_latency_bench.py",
+        "target": "subprocess.TimeoutExpired"
       }
     },
     "12ab97afccad3102bd0767c66e327c217703543c9c08924b540b85ed9bc6179f": {
@@ -2442,6 +2462,16 @@
         "target": "import subprocess"
       }
     },
+    "53c2f4ad0206f8369dda69db381b56f5b683f5926e0ddc5749c74ccbf53d1a7f": {
+      "non_cloud_purpose": "Handle missing or timed out local machine probes.",
+      "site": {
+        "call_sha256": "cc683a58fabd9cf77fdd68bfe74e2a582706ccd4edb71e3d47fa4b6254b91911",
+        "kind": "callable_reference",
+        "owner": "<module>.probe",
+        "path": "scripts/search_latency_bench.py",
+        "target": "subprocess.SubprocessError"
+      }
+    },
     "53f077b4c9313b8684ae22e1d8380931029f1f4c2d716ea86bae4eed86af130e": {
       "non_cloud_purpose": "AF_UNIX client of the local BrainBar hybrid helper's embed service (one embedder per Mac); connects only to the socket the helper's embed.sock pointer names beside the local database; not an Internet model endpoint. Site: src/brainlayer/embed_service.py <module>.EmbedServiceClient.embed_query self.request.",
       "site": {
@@ -3052,6 +3082,16 @@
         "target": "socket.socket().close"
       }
     },
+    "686e326cb72b7a0396d73eced1e9a8c7a1dbcbc172764bd8c2479e9df87be271": {
+      "non_cloud_purpose": "Write MCP JSON-RPC frames to the local bridge stdin for the search benchmark.",
+      "site": {
+        "call_sha256": "9870044aac1c71d6f52fcf4e80262c914fbcd7583f995e3de6800b602848a884",
+        "kind": "generic_send",
+        "owner": "<module>.run.call",
+        "path": "scripts/search_latency_bench.py",
+        "target": "send"
+      }
+    },
     "687f8f47f3150084c6ca1964ec8c253ee8b3ceae827e9d9b3b5b3b9d1766b4c2": {
       "non_cloud_purpose": "Owner-only local supervisor recovery, bounded to three seconds: token-checked pause restoration only after exclusive writer lease acquisition; subprocess only reads launchctl operator disabled state. No cloud or model sender.",
       "site": {
@@ -3550,6 +3590,16 @@
         "target": "send"
       }
     },
+    "74ab38be54f2edf9fbb3bb7e88159dd3d97411d8f339878e12528a9d5dd86aa2": {
+      "non_cloud_purpose": "Read chip and HID idle time with local sysctl and ioreg.",
+      "site": {
+        "call_sha256": "3e485e816f6bde0b2bdb86a0134a852d7226d70a40d79f24b68b1361fd82d07d",
+        "kind": "child_process",
+        "owner": "<module>.probe",
+        "path": "scripts/search_latency_bench.py",
+        "target": "subprocess.run"
+      }
+    },
     "750675453d5c685f8414e64001a01bc484af5584e61d45354dff7fb8d3941e1b": {
       "non_cloud_purpose": "Local cask recovery and identity verification only: bounded launchctl, ps/lsof vnode inspection, or supervised installed activation CLI; no cloud/enrichment sender. src/brainlayer/brainbar_activation.py subprocess.run",
       "site": {
@@ -3676,6 +3726,16 @@
         "owner": "<module>._process_identity",
         "path": "hooks/session-cleanup.py",
         "target": "ctypes.get_errno"
+      }
+    },
+    "7c233e955f9ee428132247f8cd2a14fa540383762612bdab4d578052f751905f": {
+      "non_cloud_purpose": "Local search latency bridge and machine metadata probes.",
+      "site": {
+        "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "scripts/search_latency_bench.py",
+        "target": "import subprocess"
       }
     },
     "7c3ff0adfec5698545c844ad23041186b0ad63c6ce2e9968a36f3a99ee162c68": {
@@ -4700,6 +4760,16 @@
         "owner": "<module>.control_client",
         "path": "src/brainlayer/maintenance_control.py",
         "target": "subprocess.run"
+      }
+    },
+    "9e8c07ea86b61ca12b96d0d4321dd29ace05512edba0296809885f94b1f8b60a": {
+      "non_cloud_purpose": "Write MCP JSON-RPC frames to the local bridge stdin for the search benchmark.",
+      "site": {
+        "call_sha256": "a1cb62090c3797c58bc50008044684f13d28ca94f8d9478c0f69a46639cd59ce",
+        "kind": "generic_send",
+        "owner": "<module>.run",
+        "path": "scripts/search_latency_bench.py",
+        "target": "send"
       }
     },
     "9ec66c6483975a5d55243ef673bb058efdcafac97dcb9907606eeaaca8c79451": {
