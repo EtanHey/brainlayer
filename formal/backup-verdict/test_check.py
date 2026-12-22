@@ -391,3 +391,26 @@ def test_embedding_daemon_evidence_reaches_evaluate_only_for_1686_observations()
     assert ops[2]["facts"]["embedding_stalled_since"] == ["none"]  # progress on a shrinking queue
     assert ops[3]["facts"]["embedding_activity"][1].startswith("Embedding paused by machine load")
     assert "embedding_activity" not in ops[4]["facts"]
+
+
+def _ci_filter(name: str) -> set[str]:
+    """The paths-filter globs CI uses to decide whether the backup-verdict job runs."""
+    lines = (checker.REPO / ".github" / "workflows" / "ci.yml").read_text().splitlines()
+    start = next(i for i, line in enumerate(lines) if line.strip() == f"{name}:")
+    indent = len(lines[start]) - len(lines[start].lstrip())
+    globs = set()
+    for line in lines[start + 1 :]:
+        if line.strip() and len(line) - len(line.lstrip()) <= indent:
+            break
+        if line.strip().startswith("- "):
+            globs.add(line.strip()[2:].strip("'\""))
+    return globs
+
+
+def test_every_pinned_source_triggers_the_ci_job():
+    """A change to a pinned source alone must run --require-sync, or a stale pin ships unseen."""
+    import json
+
+    pinned = set(json.loads((HERE / "coverage.json").read_text())["sources"]) | set(checker.COVERED)
+    missing = sorted(pinned - _ci_filter("backup_verdict_tla"))
+    assert not missing, f"add to the backup_verdict_tla filter in .github/workflows/ci.yml: {missing}"
