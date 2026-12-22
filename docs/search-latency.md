@@ -8,13 +8,18 @@ One initialized stdio bridge serves 50 sequential questions per pass. Use
 a nonzero exit and partial JSON, preserving completed rows. Machine probes
 and cleanup have separate short timeouts.
 
-Read `summary.helper.e2e` for the headline. It measures the request through
+Check `headline.status` before using `summary.helper.e2e` as the headline. It measures the request through
 reply decoding, excluding initialization and the first query of the run
 (reported as `first`). Each route and available stage has nearest-rank p50,
 p95, max and sample count. Empty answers, errors, degraded searches and each
-local reason stay out of the headline. Cache hits count as helper answers
-and carry a flag in rows. Missing stages contribute no sample. Servers such
-as 1.6.29 still give end-to-end measurements. Missing build identity stays
+local reason stay out of the headline. Only known uncached answers qualify.
+`summary.helper_cached` reports cache hits separately. On repeated passes or
+back-to-back runs the cache may serve most questions. The table shows both
+counts and suppresses the helper row below 20 uncached answers, when
+nearest-rank p95 necessarily equals the maximum. JSON keeps the descriptive
+statistics and marks the headline "too few uncached answers". Missing stages
+contribute no sample. Servers such as 1.6.29 still give end-to-end measurements
+under `helper_unknown_cache`. Missing build identity stays
 unknown or null. Initialization does not expose the chunk count or current
 embedder device. A stats call can open a writable store, so the bench skips it.
 
@@ -35,16 +40,20 @@ MCP serialization). Omitted stages were unavailable or skipped.
 | h | Other helper work, including cache lookup, retries and event loop teardown |
 | g | Entity detection, SQL facts and local KG section |
 | p | Helper and router formatting |
-| u | Unattributed router time including local fallback search |
+| l | Local database search on fallback |
+| u | Unattributed router time |
 
 The optional c=1 flag marks a hybrid result cache hit and is excluded from
-the sum. Embedding may already have run. Timings belong to the current call.
+the sum. The o=1 flag is also excluded. It warns that helper stages exceeded
+the helper total before clamping, at microsecond precision. The bench keeps
+these flags as `cached` and `overlap` on individual rows. Embedding may already have run. Timings belong to the current call.
 Aggregate timers are excluded to avoid counting nested work twice. Child
 intervals are capped at the parent after rounding. Background work continuing
 after a timeout contributes only the foreground wait. Detailed JSON logging
 still requires BRAINLAYER_SEARCH_PROFILE=1.
 
-A compact example adds 102 UTF-8 bytes, including the comma. Actual size
+Encoding the full example reply with MCPFraming adds 102 UTF-8 bytes
+including the comma (measured against the same reply without ms). Actual size
 varies with stage presence and digits. The raw JSON compaction ladder is
 for tools/list. Clients may expose result metadata to the model.
 

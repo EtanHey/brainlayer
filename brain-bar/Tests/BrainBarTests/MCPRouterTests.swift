@@ -593,7 +593,7 @@ final class MCPRouterTests: XCTestCase {
         XCTAssertEqual(helper.requests.first?["detail"] as? String, "compact")
         XCTAssertNotNil(result["structuredContent"])
         let route = try XCTUnwrap(result["_meta"] as? [String: Any])
-        XCTAssertNotNil(route["ms"] as? [String: Double])
+        XCTAssertNotNil(route["ms"] as? [String: Decimal])
         XCTAssertEqual(route["s"] as? String, "h")
         XCTAssertNil((result["structuredContent"] as? [String: Any])?["query"])
         XCTAssertNil(result["isError"], "Hybrid helper metadata must not overwrite reserved MCP result keys.")
@@ -745,7 +745,7 @@ final class MCPRouterTests: XCTestCase {
         XCTAssertTrue(text.contains("fallback-fts"), "Compact results retain canonical chunk IDs")
         XCTAssertNil(result["structuredContent"])
         let route = try XCTUnwrap(result["_meta"] as? [String: Any])
-        XCTAssertNotNil(route["ms"] as? [String: Double])
+        XCTAssertNotNil(route["ms"] as? [String: Decimal])
         XCTAssertEqual(route["s"] as? String, "l")
         XCTAssertEqual(route["why"] as? String, "helper_error")
     }

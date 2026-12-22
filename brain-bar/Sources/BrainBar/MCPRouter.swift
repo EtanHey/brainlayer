@@ -935,6 +935,7 @@ final class MCPRouter: @unchecked Sendable {
         }
 
         func searchViaBrainBarDatabase(reason: String) throws -> (text: String, metadata: [String: Any]) {
+            let localStart = SearchProfileLogger.now()
             let results = try db.search(
                 query: query,
                 limit: limit,
@@ -946,6 +947,7 @@ final class MCPRouter: @unchecked Sendable {
                 unreadOnly: unreadOnly,
                 includeHiddenSourceClasses: includeHiddenSourceClasses
             )
+            timing.localMS = SearchProfileLogger.durationMS(since: localStart)
             let start = SearchProfileLogger.now()
             defer { timing.formatMS = SearchProfileLogger.durationMS(since: start) }
             let typedResults = results.map(SearchResult.init(payload:))

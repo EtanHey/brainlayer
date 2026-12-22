@@ -1250,18 +1250,17 @@ async def _brain_search_dispatch(
     if has_active_filters:
         detected_entities = []
     else:
-        with search_profile.measure("kg"):
-            with _vector_store_checkout() as store:
-                detected_entities = _detect_entities(query, store)
+        with search_profile.measure("kg"), _vector_store_checkout() as store:
+            detected_entities = _detect_entities(query, store)
+
     if detected_entities:
         entity_name = detected_entities[0]["name"]
 
         # Path 1: Pure SQL KG facts (no embedding model needed, always runs)
-        with search_profile.measure("kg"):
-            with _vector_store_checkout() as store:
-                fact_items = _kg_facts_sql(
-                    store, entity_name, include_checkpoints=include_checkpoints, include_audit=include_audit
-                )
+        with search_profile.measure("kg"), _vector_store_checkout() as store:
+            fact_items = _kg_facts_sql(
+                store, entity_name, include_checkpoints=include_checkpoints, include_audit=include_audit
+            )
 
         # Path 2: Try full hybrid search (embedding + vector + KG)
         structured_results = []

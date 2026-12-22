@@ -12,6 +12,7 @@ from pathlib import Path
 
 BRIDGE = "/opt/homebrew/opt/brainlayer/bin/brainlayer-mcp-stdio-bridge"
 QUESTIONS = json.loads(Path(__file__).with_name("search_latency_questions.json").read_text())
+MIN_HEADLINE = 20  # Below this, nearest-rank p95 always selects the maximum.
 REASONS = {
     "empty_results",
     "helper_busy",
@@ -82,7 +83,7 @@ def classify(reply):
     stages = {
         k: v
         for k, v in meta.get("ms", {}).items()
-        if len(k) == 1 and k in "wekvfrhgputc" and type(v) in (int, float) and math.isfinite(v) and v >= 0
+        if len(k) == 1 and k in "wekvfrhgplutco" and type(v) in (int, float) and math.isfinite(v) and v >= 0
     }
     return route, empty, stages
 
@@ -156,10 +157,25 @@ def run(passes, timeout, limit, command):
             reply = call(seq, "tools/call", params)
             elapsed = round((time.monotonic() - start) * 1000, 3)
             route, empty, ms = classify(reply)
-            cached = ms.pop("c", 0) == 1
-            rows.append({"id": current, "route": route, "empty": empty, "cached": cached, "ms": {"e2e": elapsed, **ms}})
+            cached = ms.pop("c", 0) == 1 if "t" in ms or "c" in ms else None
+            overlap = ms.pop("o", 0) == 1
+            if route == "helper":
+                if cached is None:
+                    route = "helper_unknown_cache"
+                elif cached:
+                    route = "helper_cached"
+            rows.append(
+                {
+                    "id": current,
+                    "route": route,
+                    "empty": empty,
+                    "cached": cached,
+                    "overlap": overlap,
+                    "ms": {"e2e": elapsed, **ms},
+                }
+            )
         report["partial"] = False
-    except (TimeoutError, OSError, EOFError, ValueError, KeyError, TypeError, AttributeError) as exc:
+    except (OSError, EOFError, ValueError, KeyError, TypeError, AttributeError) as exc:
         report.update(stop=type(exc).__name__, stopped_at=current)
     finally:
         signal.signal(signal.SIGALRM, previous)
@@ -180,7 +196,22 @@ def run(passes, timeout, limit, command):
         empty=sum(row["empty"] for row in rows),
         stages="available" if any("t" in row["ms"] for row in rows) else "unavailable",
     )
+    report["headline"] = headline(report["summary"])
     return report
+
+
+def headline(summary):
+    def count(route):
+        return summary.get(route, {}).get("e2e", {}).get("n", 0)
+
+    n = count("helper")
+    return {
+        "status": "available" if n >= MIN_HEADLINE else "too few uncached answers",
+        "uncached": n,
+        "cached": count("helper_cached"),
+        "unknown_cache": count("helper_unknown_cache"),
+        "minimum": MIN_HEADLINE,
+    }
 
 
 def main():
@@ -193,8 +224,16 @@ def main():
         parser.error("positive passes and finite positive seconds required")
     report = run(args.passes, args.timeout, args.limit, [BRIDGE])
     print(json.dumps(report))
+    head = report["headline"]
+    print(
+        f"Headline: {head['status']} (uncached {head['uncached']}, minimum {head['minimum']}, "
+        f"cached {head['cached']}, unknown cache {head['unknown_cache']})",
+        file=sys.stderr,
+    )
     print("post-first route   n   p50   p95   max (ms)", file=sys.stderr)
     for route, group in report["summary"].items():
+        if route == "helper" and head["uncached"] < MIN_HEADLINE:
+            continue
         print(route, *(group["e2e"][key] for key in ("n", "p50", "p95", "max")), file=sys.stderr)
     print(
         "stages",

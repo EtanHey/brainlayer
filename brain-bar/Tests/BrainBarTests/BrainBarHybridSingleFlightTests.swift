@@ -82,14 +82,41 @@ final class BrainBarHybridSingleFlightTests: XCTestCase {
             "params": ["name": "brain_search", "arguments": ["query": "fixture"]]])
         XCTAssertEqual(executor.submissions, 2, "Actual completion releases admission")
     }
-}
 
-extension BrainBarHybridSingleFlightTests {
+    func testTimingBytesInEncodedReply() throws {
+        let timing = SearchTiming()
+        timing.waitMS = 120.6
+        timing.helper = ["t": 118.5, "e": 23.4, "k": 33.1, "v": 4.2, "f": 12.3, "r": 18.2]
+        timing.kgMS = 0.1
+        timing.formatMS = 2.2
+        func reply(_ meta: [String: Any]) throws -> Data {
+            try MCPFraming.encodeJSONResponse(["jsonrpc": "2.0", "id": 1, "result": [
+                "content": [["type": "text", "text": "hit"]], "_meta": meta
+            ]])
+        }
+        let encoded = try reply(["s": "h", "ms": timing.wire(totalMS: 123.4)])
+        let json = String(decoding: encoded, as: UTF8.self)
+        XCTAssertNil(json.range(of: #"\.\d{2}"#, options: .regularExpression), json)
+        XCTAssertEqual(encoded.count - (try reply(["s": "h"])).count, 102)
+    }
+
+    func testHelperOverlapIsFlaggedBeforeClamping() throws {
+        let timing = SearchTiming()
+        timing.waitMS = 4
+        timing.helper = ["t": 3, "e": 2, "k": 1.01]
+        timing.localMS = 1.2
+        let ms = timing.wire(totalMS: 6)
+        XCTAssertEqual(ms["o"], 1)
+        XCTAssertEqual(ms["l"], 1.2)
+        XCTAssertEqual(ms["u"], 0.8)
+        try checkTiming(["ms": ms])
+    }
+
     private func checkTiming(_ route: [String: Any]) throws {
-        let ms = try XCTUnwrap(route["ms"] as? [String: Double])
+        let ms = try XCTUnwrap(route["ms"] as? [String: Decimal])
         let total = try XCTUnwrap(ms["t"])
-        let sum = ms.filter { !["t", "c"].contains($0.key) }.values.reduce(0, +)
-        XCTAssertEqual(sum, total, accuracy: 0.001)
+        let sum = ms.filter { !["t", "c", "o"].contains($0.key) }.values.reduce(0, +)
+        XCTAssertEqual(sum, total)
         XCTAssertTrue(ms.values.allSatisfy { $0 >= 0 })
         for key in ["w", "g", "p", "u"] { XCTAssertNotNil(ms[key]) }
     }
@@ -120,8 +147,9 @@ extension BrainBarHybridSingleFlightTests {
             XCTAssertEqual(route["s"] as? String, reason == nil ? "h" : "l")
             XCTAssertEqual(route["why"] as? String, reason)
             try checkTiming(route)
-            let ms = try XCTUnwrap(route["ms"] as? [String: Double])
+            let ms = try XCTUnwrap(route["ms"] as? [String: Decimal])
             XCTAssertNil(ms["private"])
+            XCTAssertEqual(ms["l"] != nil, reason != nil)
             if reason == nil {
                 XCTAssertEqual(ms["c"], 1)
                 XCTAssertEqual(ms["e"], 0.5)
@@ -129,9 +157,7 @@ extension BrainBarHybridSingleFlightTests {
             if reason == "empty_results" { XCTAssertGreaterThan(try XCTUnwrap(ms["w"]), 0) }
         }
     }
-}
 
-extension BrainBarHybridSingleFlightTests {
     private final class PairedClient: HybridSearchClientProtocol, @unchecked Sendable {
         let entered = DispatchSemaphore(value: 0)
         let release = DispatchSemaphore(value: 0)
@@ -160,7 +186,7 @@ extension BrainBarHybridSingleFlightTests {
                     "params": ["name": "brain_search", "arguments": ["query": query]]])
                 let result = reply["result"] as? [String: Any]
                 let route = result?["_meta"] as? [String: Any]
-                let ms = route?["ms"] as? [String: Double]
+                let ms = route?["ms"] as? [String: Decimal]
                 XCTAssertNotNil(ms)
                 XCTAssertEqual(ms?["c"] == 1, query == "cached")
             }

@@ -179,3 +179,32 @@ def test_search_profile_emit_stringifies_non_json_fields(monkeypatch, caplog):
     events = _profile_events(caplog)
     assert len(events) == 1
     assert events[0]["details"] == "{'values': {1, 2}}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("detail", ["compact", "full"])
+async def test_search_records_format(monkeypatch, detail):
+    monkeypatch.setattr("brainlayer.mcp.search_handler._get_vector_store", FakeSearchStore)
+    monkeypatch.setattr("brainlayer.mcp.search_handler._get_embedding_model", FakeEmbeddingModel)
+    monkeypatch.setattr("brainlayer.mcp.search_handler._expanded_fts_query", lambda *args, **kwargs: None)
+    with search_profile.collect() as stages:
+        _, data = await _search(query="auth refactor", project="brainlayer", source="all", detail=detail)
+    assert data["total"] == 1
+    assert "p" in stages
+
+
+@pytest.mark.asyncio
+async def test_entity_search_records_embed_kg_format(monkeypatch):
+    class EntityStore(FakeSearchStore):
+        def kg_hybrid_search(self, **kwargs):
+            return {"chunks": self.hybrid_search()}
+
+    monkeypatch.setattr("brainlayer.mcp.search_handler._get_vector_store", EntityStore)
+    monkeypatch.setattr("brainlayer.mcp.search_handler._get_embedding_model", FakeEmbeddingModel)
+    monkeypatch.setattr("brainlayer.mcp.search_handler._detect_entities", lambda *_: [{"name": "fixture"}])
+    monkeypatch.setattr("brainlayer.mcp.search_handler._expanded_fts_query", lambda *_: None)
+    monkeypatch.setattr("brainlayer.mcp.search_handler._kg_facts_sql", lambda *args, **kwargs: [])
+    with search_profile.collect() as stages:
+        _, data = await _brain_search(query="fixture", source="all", detail="compact")
+    assert data["entity"] == "fixture" and data["total"] == 1
+    assert stages.keys() >= {"e", "g", "p"}
