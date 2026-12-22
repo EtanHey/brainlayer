@@ -1377,3 +1377,21 @@ class TestHybridSearch:
 
         assert ids[0] == "lexical-only", ids
         assert "dup-secondary" not in ids, ids
+
+
+def test_profile_preserves_order_and_does_not_cache_timings(store):
+    from brainlayer import search_profile
+
+    embedding = _embed("fixture")
+    for i in range(3):
+        _insert_chunk(store, chunk_id=f"row-{i}", content=f"fixture {i}", embedding=embedding)
+    args = dict(query_embedding=embedding, query_text="fixture", n_results=3)
+    expected = store.hybrid_search(**args)
+    assert len(expected["ids"][0]) == 3
+    _hybrid_cache.clear()
+    with search_profile.collect() as cold:
+        assert store.hybrid_search(**args) == expected
+    with search_profile.collect() as cached:
+        assert store.hybrid_search(**args) == expected
+    assert {"k", "f", "r"} <= cold.keys()
+    assert cached == {"c": 1}

@@ -83,3 +83,48 @@ private extension Double {
         return (self * divisor).rounded() / divisor
     }
 }
+
+/// Request-local. Only the calling router touches this, even after a worker times out.
+final class SearchTiming {
+    var waitMS = 0.0
+    var kgMS = 0.0
+    var formatMS = 0.0
+    var helper: [String: Any] = [:]
+
+    func waiting<T>(_ body: () throws -> T) rethrows -> T {
+        let start = SearchProfileLogger.now()
+        defer { waitMS = SearchProfileLogger.durationMS(since: start) }
+        return try body()
+    }
+
+    func wire(totalMS: Double) -> [String: Double] {
+        // Allocate in tenths, bounded by each parent interval. Never trust a
+        // helper duration (or convert it to Int before checking its range).
+        func ticks(_ value: Double) -> Int {
+            guard value.isFinite, value >= 0, value < 1e12 else { return 0 }
+            return Int((value * 10).rounded())
+        }
+        func reported(_ key: String) -> Int {
+            ticks((helper[key] as? NSNumber)?.doubleValue ?? 0)
+        }
+        let total = ticks(totalMS)
+        let wait = min(total, ticks(waitMS))
+        let inner = min(wait, reported("t"))
+        var remaining = inner
+        var values = ["t": total, "w": wait - inner]
+        for key in ["e", "k", "v", "f", "r", "g", "p"] where helper[key] != nil {
+            let part = min(remaining, reported(key))
+            values[key] = part
+            remaining -= part
+        }
+        if helper["t"] != nil { values["h"] = remaining }
+        let kg = min(total - wait, ticks(kgMS))
+        let format = min(total - wait - kg, ticks(formatMS))
+        values["g", default: 0] += kg
+        values["p", default: 0] += format
+        values["u"] = total - wait - kg - format
+        var result = values.mapValues { Double($0) / 10 }
+        if (helper["c"] as? NSNumber)?.doubleValue == 1 { result["c"] = 1 }
+        return result
+    }
+}

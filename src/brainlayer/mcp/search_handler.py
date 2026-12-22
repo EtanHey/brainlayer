@@ -1250,16 +1250,18 @@ async def _brain_search_dispatch(
     if has_active_filters:
         detected_entities = []
     else:
-        with _vector_store_checkout() as store:
-            detected_entities = _detect_entities(query, store)
+        with search_profile.measure("kg"):
+            with _vector_store_checkout() as store:
+                detected_entities = _detect_entities(query, store)
     if detected_entities:
         entity_name = detected_entities[0]["name"]
 
         # Path 1: Pure SQL KG facts (no embedding model needed, always runs)
-        with _vector_store_checkout() as store:
-            fact_items = _kg_facts_sql(
-                store, entity_name, include_checkpoints=include_checkpoints, include_audit=include_audit
-            )
+        with search_profile.measure("kg"):
+            with _vector_store_checkout() as store:
+                fact_items = _kg_facts_sql(
+                    store, entity_name, include_checkpoints=include_checkpoints, include_audit=include_audit
+                )
 
         # Path 2: Try full hybrid search (embedding + vector + KG)
         structured_results = []
@@ -1287,8 +1289,9 @@ async def _brain_search_dispatch(
         try:
             normalized_project = _normalize_project_name(project)
             loop = asyncio.get_running_loop()
-            model = _get_embedding_model()
-            query_embedding = await loop.run_in_executor(None, model.embed_query, query)
+            with search_profile.measure("embed"):
+                model = _get_embedding_model()
+                query_embedding = await loop.run_in_executor(None, model.embed_query, query)
             kg_n_results = _origin_candidate_count(num_results) if order == "origin" else num_results
 
             with _vector_store_checkout() as store:
@@ -1385,7 +1388,8 @@ async def _brain_search_dispatch(
             if kg_degraded:
                 structured["kg_degraded"] = True
                 structured["kg_degrade_reason"] = kg_degrade_reason
-            formatted_text = format_kg_search(entity_name, structured_results, fact_items, query)
+            with search_profile.measure("format"):
+                formatted_text = format_kg_search(entity_name, structured_results, fact_items, query)
             if order == "origin":
                 formatted_text += f"\n{_ORIGIN_ORDER_LABEL}"
             if kg_degraded:
@@ -2129,18 +2133,20 @@ async def _search(
             if order == "origin":
                 structured["order"] = order
                 structured["order_scope"] = _ORIGIN_ORDER_SCOPE
-            formatted_text = format_search_results(
-                query,
-                structured_results,
-                len(structured_results),
-                order=order if order == "origin" else None,
-            )
+            with search_profile.measure("format"):
+                formatted_text = format_search_results(
+                    query,
+                    structured_results,
+                    len(structured_results),
+                    order=order if order == "origin" else None,
+                )
             if search_mode == "fts_fallback":
                 formatted_text = (
                     f"{formatted_text}\n\nSearch mode: FTS fallback ({fallback_reason}); vector embedding was skipped."
                 )
             return ([TextContent(type="text", text=formatted_text)], structured)
 
+        format_started = search_profile.now()
         output_parts = [f"## Search Results for: {query}\n"]
         if search_mode == "fts_fallback":
             output_parts.append(f"Search mode: FTS fallback ({fallback_reason}); vector embedding was skipped.")
@@ -2226,6 +2232,7 @@ async def _search(
         if order == "origin":
             structured["order"] = order
             structured["order_scope"] = _ORIGIN_ORDER_SCOPE
+        search_profile.emit(profile_scope, "format", profile_query_id, search_profile.dur_ms(format_started))
         return ([TextContent(type="text", text="\n".join(output_parts))], structured)
 
     except Exception as e:
