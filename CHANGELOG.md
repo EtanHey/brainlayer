@@ -40,6 +40,12 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.30] - 2026-12-22
+
+### Fixed
+- A job that died on December 19 left the first M4 slot locked, so the daily backup deferred on December 20 and 21. On an Apple M4 (or with `BRAINLAYER_BACKUP_HEAVY_HOST=m4`) and the default locks, the backup now tries the second slot when the first is held. It still defers if both are held and never reclaims either lock. BrainBar now says when a stopped job still holds a slot; the backup log names each slot and what is known about its holder (#1994).
+- A queued upload that finds its snapshot already verified on Drive now finishes successfully without reporting “Database backup failed”. CI now runs the backup model check when any pinned backup source changes (#1995).
+
 ## [1.6.29] - 2026-12-11
 
 ### Keep the search helper on CPU while nobody is at the Mac, and warn when the Drive backup is late

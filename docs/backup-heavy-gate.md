@@ -5,15 +5,22 @@ and the maintenance calendar invoke `brainlayer.backup_daily`. Its parent waits
 for admission before spawning the supervised backup child. Parent custody covers
 the entire phase; the child also serializes staging work with `.backup.lock`.
 
-Snapshot/all admission uses atomic `mkdir ~/.m4-heavy.lock` or `~/.m1-heavy.lock`. CPU-brand
-detection selects M1 for Apple M1, otherwise M4. Each acquisition/release writes
-`brainlayer backup_daily took HH:MM` / `released HH:MM` to the host's heavy log.
-On an M4, snapshot/all admission takes `~/.m4-heavy-2.lock` when the first slot is
-held, and defers only when both are held. The deferral names each slot's holder and
-says when that process is gone; neither slot is ever reclaimed. The second slot needs
-an Apple M4 CPU brand or an explicit `BRAINLAYER_BACKUP_HEAVY_HOST=m4`. Any other
-CPU or platform still uses `~/.m4-heavy.lock` alone. If the CPU brand cannot be read,
-admission defers, because the gate cannot tell which host lock to take.
+Snapshot/all admission uses atomic `mkdir`. By default, M1 uses `~/.m1-heavy.lock`
+and other hosts use `~/.m4-heavy.lock`. If the initial CPU brand probe fails,
+admission defers. A second, stricter probe enables `~/.m4-heavy-2.lock` only for
+Apple M4. If that probe fails, only the first slot is available.
+`BRAINLAYER_BACKUP_HEAVY_HOST=m4` skips both probes and enables both default
+slots. Setting `BRAINLAYER_BACKUP_HEAVY_LOCK_PATH` limits admission to that one path.
+
+With both slots enabled, the backup tries the second when the first is held.
+Lock contention defers an attempt only when both tries fail. Memory pressure,
+load, disk space or the deadline can still defer it with a free slot.
+When both are held, the log names each slot, its holder when known, and whether it is
+gone when that can be determined; a missing owner file leaves the holder unknown.
+BrainBar shows a short summary instead. With one slot, no holder is named.
+
+The backup never reclaims another job's lock. Each acquisition and release writes
+`brainlayer backup_daily took HH:MM` or `released HH:MM` to the host's heavy log.
 
 Each owned lock contains an atomically published `owner` file in the fleet format:
 `lane=brainlayer-backup job=<job_key> pid=<pid> start=<ISO8601>`. Release removes
