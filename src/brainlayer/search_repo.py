@@ -1990,6 +1990,7 @@ class SearchMixin:
                 _hybrid_cache.move_to_end(cache_key)  # LRU touch
                 cached_clone = _clone_hybrid_result(cached_result)
                 self._queue_retrieval_strengthening(cached_clone["ids"][0])
+                search_profile.cache_hit()
                 return cached_clone
             else:
                 del _hybrid_cache[cache_key]
@@ -2269,6 +2270,7 @@ class SearchMixin:
             fts_timeout_ms=fts_timeout_ms,
         )
 
+        rank_started = search_profile.now()
         # Build FTS rank map
         fts_ranks = {}
         trigram_ranks = {}
@@ -2648,6 +2650,7 @@ class SearchMixin:
             "distances": [distances],
         }
 
+        search_profile.emit(profile_scope, "rank", profile_query_id, search_profile.dur_ms(rank_started))
         self._queue_retrieval_strengthening(ids)
 
         # ── Cache store ──────────────────────────────────────────────────────

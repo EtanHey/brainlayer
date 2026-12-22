@@ -678,6 +678,7 @@ final class MCPRouter: @unchecked Sendable {
                 "serverInfo": [
                     "name": "brainbar",
                     "version": serverVersion,
+                    "gitCommit": Bundle.main.object(forInfoDictionaryKey: "GitCommit") as? String ?? "unknown",
                     "title": "BrainLayer",
                     "description": "Persistent local memory: semantic search, knowledge graph, SQLite, and 16 BrainBar MCP tools.",
                     "websiteUrl": "https://brainlayer.etanheyman.com",
@@ -747,9 +748,14 @@ final class MCPRouter: @unchecked Sendable {
         // Dispatch to handler
         do {
             try Self.validate(arguments: arguments, for: toolName)
+            // NSNumber(1) also casts to Bool. Only a JSON boolean opts in.
+            let meta = params["_meta"] as? [String: Any]
+            let flag = meta?["brainlayer/timing"] as? NSNumber
+            let includeTiming = flag.map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } ?? false
             let output = try dispatchTool(
                 name: toolName,
                 arguments: arguments,
+                includeTiming: includeTiming,
                 session: session,
                 deferStoreForBackup: deferStoreForBackup
             )
@@ -824,12 +830,13 @@ final class MCPRouter: @unchecked Sendable {
     private func dispatchTool(
         name: String,
         arguments: [String: Any],
+        includeTiming: Bool,
         session: PaletteSession,
         deferStoreForBackup: Bool = false
     ) throws -> ToolOutput {
         switch name {
         case "brain_search":
-            return try handleBrainSearch(arguments)
+            return try handleBrainSearch(arguments, includeTiming: includeTiming)
         case "brain_store":
             return try handleBrainStore(arguments, session: session, deferForBackup: deferStoreForBackup)
         case "brain_get_person":
@@ -867,7 +874,7 @@ final class MCPRouter: @unchecked Sendable {
 
     // MARK: - Tool Handlers
 
-    private func handleBrainSearch(_ args: [String: Any]) throws -> ToolOutput {
+    private func handleBrainSearch(_ args: [String: Any], includeTiming: Bool) throws -> ToolOutput {
         let profileStartedAt = SearchProfileLogger.now()
         // This router is the trusted boundary: the profile id is always its own.
         // A client `_profile_query_id` is ignored, never echoed, forwarded or logged;
@@ -913,7 +920,10 @@ final class MCPRouter: @unchecked Sendable {
             durMS: SearchProfileLogger.durationMS(since: profileStartedAt)
         )
 
+        let timing = SearchTiming()
         func localKGSection() -> String {
+            let start = SearchProfileLogger.now()
+            defer { timing.kgMS = SearchProfileLogger.durationMS(since: start) }
             guard args["include_kg"] as? Bool == true else { return "" }
             let hasActiveFilters = project != nil || sourceCountsAsFilter || tag != nil || subscriberID != nil || importanceMin != nil
             if hasActiveFilters {
@@ -931,6 +941,7 @@ final class MCPRouter: @unchecked Sendable {
         }
 
         func searchViaBrainBarDatabase(reason: String) throws -> (text: String, metadata: [String: Any]) {
+            let localStart = SearchProfileLogger.now()
             let results = try db.search(
                 query: query,
                 limit: limit,
@@ -942,6 +953,9 @@ final class MCPRouter: @unchecked Sendable {
                 unreadOnly: unreadOnly,
                 includeHiddenSourceClasses: includeHiddenSourceClasses
             )
+            timing.localMS = SearchProfileLogger.durationMS(since: localStart)
+            let start = SearchProfileLogger.now()
+            defer { timing.formatMS = SearchProfileLogger.durationMS(since: start) }
             let typedResults = results.map(SearchResult.init(payload:))
             return (
                 TextFormatter.formatSearchResults(
@@ -960,17 +974,20 @@ final class MCPRouter: @unchecked Sendable {
         let kgSection: String
         if hybridSearchClient != nil, subscriberID == nil, !unreadOnly, !includeHiddenSourceClasses {
             do {
-                let response = try hybridSearchWithinBudget(arguments: hybridSearchArguments(
-                    query: query,
-                    limit: limit,
-                    project: project,
-                    source: source,
-                    tag: tag,
-                    importanceMin: importanceMin,
-                    detail: args["detail"] as? String,
-                    profileQueryID: profileQueryID
-                ))
+                let response = try timing.waiting {
+                    try hybridSearchWithinBudget(arguments: hybridSearchArguments(
+                        query: query,
+                        limit: limit,
+                        project: project,
+                        source: source,
+                        tag: tag,
+                        importanceMin: importanceMin,
+                        detail: args["detail"] as? String,
+                        profileQueryID: profileQueryID
+                    ))
+                }
                 if let response {
+                    timing.helper = response.metadata["ms"] as? [String: Any] ?? [:]
                     if hybridSearchResponseIsEmpty(response) {
                         NSLog("[BrainBar] Hybrid search helper returned empty results, falling back to BrainBar database search")
                         let fallback = try searchViaBrainBarDatabase(reason: "empty_results")
@@ -978,6 +995,7 @@ final class MCPRouter: @unchecked Sendable {
                         metadata = fallback.metadata
                         kgSection = localKGSection()
                     } else {
+                        let start = SearchProfileLogger.now()
                         if args["detail"] as? String != "full",
                            let structured = response.metadata["structuredContent"] as? [String: Any],
                            let results = structured["results"] as? [[String: Any]] {
@@ -991,6 +1009,7 @@ final class MCPRouter: @unchecked Sendable {
                             textSection = hybridFullText(response, includeKG: args["include_kg"] as? Bool == true)
                             kgSection = ""
                         }
+                        timing.formatMS = SearchProfileLogger.durationMS(since: start) - timing.kgMS
                         metadata = sanitizedHybridMetadata(response.metadata)
                     }
                 } else {
@@ -1026,11 +1045,13 @@ final class MCPRouter: @unchecked Sendable {
             kgSection = localKGSection()
         }
 
-        // KG section goes before the <brain_search> envelope
-        if kgSection.isEmpty {
-            return ToolOutput(text: textSection, metadata: metadata)
-        }
-        return ToolOutput(text: kgSection + "\n\n" + textSection, metadata: metadata)
+        let text = kgSection.isEmpty ? textSection : kgSection + "\n\n" + textSection
+        guard includeTiming else { return ToolOutput(text: text, metadata: metadata) }
+        var output = metadata
+        var route = metadata["_meta"] as? [String: Any] ?? [:]
+        route["ms"] = timing.wire(totalMS: SearchProfileLogger.durationMS(since: profileStartedAt))
+        output["_meta"] = route
+        return ToolOutput(text: text, metadata: output)
     }
 
     private func hybridSearchResponseIsEmpty(_ response: HybridSearchResponse) -> Bool {

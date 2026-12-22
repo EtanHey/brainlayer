@@ -7,11 +7,59 @@ import logging
 import os
 import time
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any
 
 logger = logging.getLogger(__name__)
 _RESERVED_FIELDS = {"ts", "scope", "step", "query_id", "dur_ms"}
+
+
+_stages: ContextVar[dict[str, float] | None] = ContextVar("search_stages", default=None)
+_KEYS = {
+    "embed": "e",
+    "binary_knn": "k",
+    "float_search": "k",
+    "float_rerank": "v",
+    "fts_merge": "f",
+    "rank": "r",
+    "kg": "g",
+    "format": "p",
+}
+
+
+@contextmanager
+def collect():
+    """Collect leaf stages only. The request owns the dict, including across asyncio.run."""
+    stages = {}
+    token = _stages.set(stages)
+    try:
+        yield stages
+    finally:
+        _stages.reset(token)
+
+
+def cache_hit() -> None:
+    stages = _stages.get()
+    if stages is not None:
+        stages["c"] = 1
+
+
+@contextmanager
+def measure(step: str):
+    start = now()
+    try:
+        yield
+    finally:
+        _record(step, dur_ms(start))
+
+
+def _record(step: str, elapsed: float | None) -> None:
+    stages = _stages.get()
+    key = _KEYS.get(step)
+    if stages is not None and key and elapsed is not None:
+        stages[key] = stages.get(key, 0.0) + elapsed
 
 
 def enabled() -> bool:
@@ -31,6 +79,7 @@ def dur_ms(started_at: float) -> float:
 
 
 def emit(scope: str, step: str, query_id: str | None = None, dur_ms: float | None = None, **fields: Any) -> None:
+    _record(step, dur_ms)
     if not enabled():
         return
 

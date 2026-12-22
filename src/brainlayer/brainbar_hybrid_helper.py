@@ -776,8 +776,11 @@ class HybridSearchHelper:
         if not isinstance(arguments, dict):
             raise ValueError("arguments must be an object")
 
-        text, structured, is_error = asyncio.run(self._search(arguments))
-        metadata: dict[str, Any] = {}
+        start = search_profile.now()
+        with search_profile.collect() as stages:
+            text, structured, is_error = asyncio.run(self._search(arguments))
+        stages["t"] = search_profile.dur_ms(start)
+        metadata: dict[str, Any] = {"ms": stages}
         if structured is not None:
             metadata["structuredContent"] = structured
         response: dict[str, Any] = {"ok": True, "text": text, "metadata": metadata}
