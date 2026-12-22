@@ -13,10 +13,12 @@ Apple M4. If that probe fails, only the first slot is available.
 slots. Setting `BRAINLAYER_BACKUP_HEAVY_LOCK_PATH` limits admission to that one path.
 
 With both slots enabled, the backup tries the second when the first is held.
-Lock contention defers the backup only when both are held. Memory pressure,
+Lock contention defers an attempt only when both tries fail. Memory pressure,
 load, disk space or the deadline can still defer it with a free slot.
-The wait message reports each holder when known and whether its process is gone
-when that can be determined. A missing owner file can leave the holder unknown.
+When both are held, the log names each slot, its holder when known, and whether it is
+gone when that can be determined; a missing owner file leaves the holder unknown.
+BrainBar shows a short summary instead. With one slot, no holder is named.
+
 The backup never reclaims another job's lock. Each acquisition and release writes
 `brainlayer backup_daily took HH:MM` or `released HH:MM` to the host's heavy log.
 
