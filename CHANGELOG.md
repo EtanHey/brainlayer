@@ -40,6 +40,15 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.31] - 2026-12-22
+
+### Added
+- BrainBar measures each stage of every search. Clients receive timings in `result._meta.ms` only when they set `params._meta["brainlayer/timing"]` to JSON `true`. All other search replies stay unchanged.
+- `initialize` now reports the app's build commit in `serverInfo.gitCommit`.
+- [The search benchmark](scripts/search_latency_bench.py) runs 50 fixed questions through the installed client. See [Measuring BrainBar search latency](docs/search-latency.md) for instructions and how to read the results.
+
+This release measures search latency. It does not make search faster.
+
 ## [1.6.30] - 2026-12-22
 
 ### Fixed
