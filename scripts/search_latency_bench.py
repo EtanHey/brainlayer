@@ -161,7 +161,7 @@ def run(passes, timeout, limit, command):
             reply = call(seq, "tools/call", params)
             elapsed = round((time.monotonic() - start) * 1000, 3)
             route, empty, ms = classify(reply)
-            cached = ms.pop("c", 0) == 1 if "t" in ms or "c" in ms else None
+            cached = ms.pop("c", 0) == 1 if "h" in ms or "c" in ms else None
             overlap = ms.pop("o", 0) == 1
             if route == "helper":
                 if cached is None:

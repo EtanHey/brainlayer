@@ -22,7 +22,10 @@ for line in sys.stdin:
         assert ready and msg["params"]["name"]=="brain_search"
         if mode=="stall" and i==2: time.sleep(10)
         meta={"s":"h"}
-        if mode!="old": meta["ms"]={"t":i,"e":1,"c":int(i<=10 or i>50 or mode=="warm"),"private":42}
+        if mode=="router_only": meta["ms"]={"t":i}
+        elif mode!="old":
+            meta["ms"]={"t":i,"h":0,"e":1,"private":42}
+            if i<=10 or i>50 or mode=="warm": meta["ms"]["c"]=1
         if i in (3,4): meta.update(s="l",why="helper_busy" if i==3 else "empty_results")
         result={"_meta":meta,"content":[{"text":"private - 0 of 0 shown" if i==4 else "private"}]}
         if i==5: result={"isError":True}
@@ -52,6 +55,12 @@ def test_latency_groups(monkeypatch):
     assert groups["helper_busy"]["t"]["n"] == groups["empty_results"]["t"]["n"] == 1
     assert groups["embed_fallback"]["t"]["n"] == 1
     assert "private" not in json.dumps(report)
+
+
+def test_router_total_without_helper_timing():
+    report = bench.run(1, 2, 5, [sys.executable, "-c", FAKE, "router_only"])
+    assert report["headline"]["uncached"] == 0
+    assert report["summary"]["helper_unknown_cache"]["t"]["n"] == 45
 
 
 def test_old_bridge():

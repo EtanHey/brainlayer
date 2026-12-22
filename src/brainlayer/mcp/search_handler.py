@@ -1,6 +1,7 @@
 """Search and recall MCP handlers."""
 
 import asyncio
+import contextvars
 import glob
 import json
 import math
@@ -2465,6 +2466,7 @@ async def _think(
         with _vector_store_checkout() as store:
             result = await loop.run_in_executor(
                 None,
+                contextvars.copy_context().run,
                 lambda: think(
                     context=context,
                     store=store,
@@ -2515,6 +2517,7 @@ async def _recall(
         with _vector_store_checkout() as store:
             result = await loop.run_in_executor(
                 None,
+                contextvars.copy_context().run,
                 lambda: recall(
                     store=store,
                     embed_fn=_embed,
