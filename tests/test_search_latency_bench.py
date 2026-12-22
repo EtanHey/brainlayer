@@ -18,6 +18,7 @@ for line in sys.stdin:
     if not i:
         result={"serverInfo":{"version":"1.6.29","gitCommit":"abc123"}}
     else:
+        assert msg["params"]["_meta"] == {"brainlayer/timing": True}
         assert ready and msg["params"]["name"]=="brain_search"
         if mode=="stall" and i==2: time.sleep(10)
         meta={"s":"h"}

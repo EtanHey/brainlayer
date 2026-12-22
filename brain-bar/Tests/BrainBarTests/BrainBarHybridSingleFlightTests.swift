@@ -67,7 +67,7 @@ final class BrainBarHybridSingleFlightTests: XCTestCase {
         router.setDatabases(write: db, read: db)
         for id in 1...3 {
             let response = router.handle(["jsonrpc": "2.0", "id": id, "method": "tools/call",
-                "params": ["name": "brain_search", "arguments": ["query": "fixture"]]])
+                "params": ["name": "brain_search", "_meta": ["brainlayer/timing": true], "arguments": ["query": "fixture"]]])
             XCTAssertTrue(String(describing: response).contains("Search mode: BrainBar database fallback"))
             let result = try XCTUnwrap(response["result"] as? [String: Any])
             let route = try XCTUnwrap(result["_meta"] as? [String: Any])
@@ -79,7 +79,7 @@ final class BrainBarHybridSingleFlightTests: XCTestCase {
         XCTAssertEqual(executor.submissions, 1, "Timeout must not admit another blocked worker")
         executor.drain()
         _ = router.handle(["jsonrpc": "2.0", "id": 4, "method": "tools/call",
-            "params": ["name": "brain_search", "arguments": ["query": "fixture"]]])
+            "params": ["name": "brain_search", "_meta": ["brainlayer/timing": true], "arguments": ["query": "fixture"]]])
         XCTAssertEqual(executor.submissions, 2, "Actual completion releases admission")
     }
 
@@ -97,6 +97,7 @@ final class BrainBarHybridSingleFlightTests: XCTestCase {
         let encoded = try reply(["s": "h", "ms": timing.wire(totalMS: 123.4)])
         let json = String(decoding: encoded, as: UTF8.self)
         XCTAssertNil(json.range(of: #"\.\d{2}"#, options: .regularExpression), json)
+        XCTAssertEqual(try reply(["s": "h"]).count, 94)
         XCTAssertEqual(encoded.count - (try reply(["s": "h"])).count, 102)
     }
 
@@ -121,6 +122,39 @@ final class BrainBarHybridSingleFlightTests: XCTestCase {
         for key in ["w", "g", "p", "u"] { XCTAssertNotNil(ms[key]) }
     }
 
+    func testSearchTimingRequiresExplicitBooleanOnBothRoutes() throws {
+        let path = brainBarTestTemporaryPath() + "opt-in-\(UUID().uuidString).db"
+        defer { removeBrainBarTestDatabase(path) }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let helper = RecordingHybridSearchClient(response: .init(text: "hit", metadata: [:]))
+        for local in [false, true] {
+            let router = MCPRouter(profile: "full", hybridSearchClient: local ? nil : helper)
+            router.setDatabases(write: db, read: db)
+            var baseline: Data?
+            let cases: [(String, Bool)] = [("{}", false), (#"{"brainlayer/timing":false}"#, false),
+                (#"{"brainlayer/timing":1}"#, false),
+                (#"{"brainlayer/timing":"true"}"#, false), (#"{"brainlayer/timing":null}"#, false),
+                (#"{"brainlayer/timing":true,"private":"discard"}"#, true)]
+            for (value, requested) in cases {
+                var params: [String: Any] = ["name": "brain_search", "arguments": ["query": "fixture"]]
+                if value != "{}" { params["_meta"] = try JSONSerialization.jsonObject(with: Data(value.utf8)) }
+                let reply = router.handle(["jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params])
+                var result = try XCTUnwrap(reply["result"] as? [String: Any])
+                var route = try XCTUnwrap(result["_meta"] as? [String: Any])
+                if requested {
+                    try checkTiming(route)
+                    route.removeValue(forKey: "ms")
+                }
+                XCTAssertEqual(route as? [String: String], local ? ["s": "l", "why": "helper_not_eligible"] : ["s": "h"])
+                result["_meta"] = route
+                let bytes = try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])
+                if let baseline { XCTAssertEqual(bytes, baseline) } else { baseline = bytes }
+            }
+        }
+        XCTAssertTrue(helper.requests.allSatisfy { $0["_meta"] == nil })
+    }
+
     func testTimingOnHelperAndLocalRoutes() throws {
         let path = brainBarTestTemporaryPath() + "timing-\(UUID().uuidString).db"
         defer { removeBrainBarTestDatabase(path) }
@@ -141,7 +175,7 @@ final class BrainBarHybridSingleFlightTests: XCTestCase {
             let router = MCPRouter(profile: "full", hybridSearchClient: client)
             router.setDatabases(write: db, read: db)
             let response = router.handle(["jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                "params": ["name": "brain_search", "arguments": ["query": "fixture"]]])
+                "params": ["name": "brain_search", "_meta": ["brainlayer/timing": true], "arguments": ["query": "fixture"]]])
             let result = try XCTUnwrap(response["result"] as? [String: Any])
             let route = try XCTUnwrap(result["_meta"] as? [String: Any])
             XCTAssertEqual(route["s"] as? String, reason == nil ? "h" : "l")
@@ -183,7 +217,7 @@ final class BrainBarHybridSingleFlightTests: XCTestCase {
             DispatchQueue.global().async {
                 defer { done.fulfill() }
                 let reply = router.handle(["jsonrpc": "2.0", "id": query, "method": "tools/call",
-                    "params": ["name": "brain_search", "arguments": ["query": query]]])
+                    "params": ["name": "brain_search", "_meta": ["brainlayer/timing": true], "arguments": ["query": query]]])
                 let result = reply["result"] as? [String: Any]
                 let route = result?["_meta"] as? [String: Any]
                 let ms = route?["ms"] as? [String: Decimal]

@@ -152,7 +152,11 @@ def run(passes, timeout, limit, command):
             question = QUESTIONS[(seq - 1) % len(QUESTIONS)]
             current = question["id"]
             print(seq, current, file=sys.stderr, flush=True)
-            params = {"name": "brain_search", "arguments": {k: v for k, v in question.items() if k != "id"}}
+            params = {
+                "name": "brain_search",
+                "_meta": {"brainlayer/timing": True},
+                "arguments": {k: v for k, v in question.items() if k != "id"},
+            }
             start = time.monotonic()
             reply = call(seq, "tools/call", params)
             elapsed = round((time.monotonic() - start) * 1000, 3)

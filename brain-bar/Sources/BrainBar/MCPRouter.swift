@@ -748,9 +748,14 @@ final class MCPRouter: @unchecked Sendable {
         // Dispatch to handler
         do {
             try Self.validate(arguments: arguments, for: toolName)
+            // NSNumber(1) also casts to Bool. Only a JSON boolean opts in.
+            let meta = params["_meta"] as? [String: Any]
+            let flag = meta?["brainlayer/timing"] as? NSNumber
+            let includeTiming = flag.map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } ?? false
             let output = try dispatchTool(
                 name: toolName,
                 arguments: arguments,
+                includeTiming: includeTiming,
                 session: session,
                 deferStoreForBackup: deferStoreForBackup
             )
@@ -825,12 +830,13 @@ final class MCPRouter: @unchecked Sendable {
     private func dispatchTool(
         name: String,
         arguments: [String: Any],
+        includeTiming: Bool,
         session: PaletteSession,
         deferStoreForBackup: Bool = false
     ) throws -> ToolOutput {
         switch name {
         case "brain_search":
-            return try handleBrainSearch(arguments)
+            return try handleBrainSearch(arguments, includeTiming: includeTiming)
         case "brain_store":
             return try handleBrainStore(arguments, session: session, deferForBackup: deferStoreForBackup)
         case "brain_get_person":
@@ -868,7 +874,7 @@ final class MCPRouter: @unchecked Sendable {
 
     // MARK: - Tool Handlers
 
-    private func handleBrainSearch(_ args: [String: Any]) throws -> ToolOutput {
+    private func handleBrainSearch(_ args: [String: Any], includeTiming: Bool) throws -> ToolOutput {
         let profileStartedAt = SearchProfileLogger.now()
         // This router is the trusted boundary: the profile id is always its own.
         // A client `_profile_query_id` is ignored, never echoed, forwarded or logged;
@@ -1040,6 +1046,7 @@ final class MCPRouter: @unchecked Sendable {
         }
 
         let text = kgSection.isEmpty ? textSection : kgSection + "\n\n" + textSection
+        guard includeTiming else { return ToolOutput(text: text, metadata: metadata) }
         var output = metadata
         var route = metadata["_meta"] as? [String: Any] ?? [:]
         route["ms"] = timing.wire(totalMS: SearchProfileLogger.durationMS(since: profileStartedAt))

@@ -563,6 +563,7 @@ final class MCPRouterTests: XCTestCase {
             "id": 17,
             "method": "tools/call",
             "params": [
+                "_meta": ["brainlayer/timing": true],
                 "name": "brain_search",
                 "arguments": [
                     "query": "techgym speakers workshop",
@@ -731,6 +732,7 @@ final class MCPRouterTests: XCTestCase {
             "id": 177,
             "method": "tools/call",
             "params": [
+                "_meta": ["brainlayer/timing": true],
                 "name": "brain_search",
                 "arguments": ["query": "fallback", "num_results": 3]
             ] as [String: Any]

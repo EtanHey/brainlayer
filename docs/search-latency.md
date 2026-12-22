@@ -25,6 +25,18 @@ embedder device. A stats call can open a writable store, so the bench skips it.
 
 ## Reading result._meta.ms
 
+BrainBar measures every search. The bench requests timings on every
+`tools/call` by setting `params._meta["brainlayer/timing"]` to JSON `true`.
+For example, send these params:
+
+```json
+{"name":"brain_search","arguments":{"query":"fixture"},"_meta":{"brainlayer/timing":true}}
+```
+
+Only boolean true opts in. Otherwise the reply costs zero extra bytes and
+keeps exactly `{"s":"h"}` or `{"s":"l","why":"…"}` in `result._meta`.
+The flag is outside tool arguments. Servers ignoring it yield `stages: unavailable`.
+
 The existing s and why fields retain their meanings. Times are milliseconds
 rounded to tenths. Add the following fields to get t (router elapsed before
 MCP serialization). Omitted stages were unavailable or skipped.
