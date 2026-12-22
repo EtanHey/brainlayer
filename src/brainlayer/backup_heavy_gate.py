@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 
@@ -396,8 +396,10 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
         else Path(os.environ.get("BRAINLAYER_BACKUP_HEAVY_LOCK_PATH", str(Path.home() / f".{host}-heavy.lock")))
     )
     slots = (lock,)
-    if host == "m4" and not upload and "BRAINLAYER_BACKUP_HEAVY_LOCK_PATH" not in os.environ:
-        slots = (lock, lock.with_name(".m4-heavy-2.lock"))
+    if not upload and "BRAINLAYER_BACKUP_HEAVY_LOCK_PATH" not in os.environ:
+        with suppress(ValueError, OSError, subprocess.SubprocessError):  # Unidentified hosts keep one slot.
+            if _host(strict=True) == "m4":
+                slots = (lock, lock.with_name(".m4-heavy-2.lock"))
     log = (
         Path(os.environ.get("BRAINLAYER_BACKUP_UPLOAD_LOG_PATH", str(lock.with_suffix(".log"))))
         if upload

@@ -1061,6 +1061,18 @@ def test_m4_second_slot(dated_admission, monkeypatch, phase):
     assert (first / "owner").read_text() == foreign
 
 
+@pytest.mark.parametrize("brand", ["Apple M3 Max", "Intel(R) Core(TM) i7"])
+def test_unidentified_host_keeps_one_slot(dated_admission, monkeypatch, brand):
+    path, _, _, _ = dated_admission
+    monkeypatch.delenv("BRAINLAYER_BACKUP_HEAVY_LOCK_PATH")
+    monkeypatch.delenv("BRAINLAYER_BACKUP_HEAVY_HOST")
+    monkeypatch.setattr(gate, "_sysctl", lambda key: brand)
+    monkeypatch.setattr(gate, "_pressure_reason", lambda *args: None)
+    (path / ".m4-heavy.lock").mkdir()
+    with pytest.raises(gate.BackupGateDeferred), gate.backup_heavy_gate(deadline=15, job_key="backup-snapshot"):
+        pytest.fail("only a real M4 has a second slot")
+
+
 @pytest.mark.parametrize("race", [False, True])
 def test_m4_both_held(dated_admission, monkeypatch, race):
     path, clock, _, _ = dated_admission
