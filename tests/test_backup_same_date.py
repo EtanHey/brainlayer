@@ -57,6 +57,41 @@ def same_date(tmp_path, monkeypatch, local_clock):
     return SimpleNamespace(db=db, staging=staging, archive=archive, log=log, receipt=receipt, now=now, probes=probes)
 
 
+@pytest.mark.parametrize("case", ["verified", "no-pin", "missing", "changed", "mismatch", "unverified", "foreign"])
+def test_selected_upload_after_queue_wait(same_date, monkeypatch, case):
+    from brainlayer.observability_backup import _daily_snapshot
+
+    lane = same_date
+    pending = dict(lane.receipt, uploaded=False, verified=False, drive_file=None)
+    backup._append_json_log(lane.log, pending)
+    monkeypatch.setenv("BRAINLAYER_BACKUP_UPLOAD_SNAPSHOT", lane.archive.name)
+    monkeypatch.delenv("BRAINLAYER_BACKUP_UPLOAD_SHA256", raising=False)
+    if case != "no-pin":
+        sha = "0" * 64 if case == "mismatch" else pending["local_artifact"]["sha256"]
+        monkeypatch.setenv("BRAINLAYER_BACKUP_UPLOAD_SHA256", sha)
+
+    # Another uploader finishes between selection and admission, possibly removing the archive.
+    if case not in {"missing", "changed"}:
+        receipt = dict(lane.receipt, verified=case != "unverified")
+        if case == "foreign":
+            receipt["machine_id"] = "other-machine"
+        backup._append_json_log(lane.log, receipt)
+    if case == "changed":
+        lane.archive.write_bytes(b"replacement")
+    else:
+        lane.archive.unlink()
+    before = lane.log.read_bytes()
+    args = dict(db_path=lane.db, staging_dir=lane.staging, log_path=lane.log, phase="upload")
+    if case in {"verified", "no-pin"}:
+        assert backup.run_backup(**args)["upload_state"] == "nothing_pending"
+        assert lane.log.read_bytes() == before
+        snapshot, error, _ = _daily_snapshot(backup._read_backup_receipts(lane.log))
+        assert snapshot["verified"] and snapshot["destination"] == lane.archive.name and error is None
+    else:
+        with pytest.raises(RuntimeError, match="Selected recovery snapshot is no longer pending or intact"):
+            backup.run_backup(**args)
+
+
 @pytest.mark.parametrize("phase", ["snapshot", "all", "upload"])
 @pytest.mark.parametrize("revocation", ["verification_error", "drive_md5_match"])
 @pytest.mark.parametrize("later", [False, True], ids=["on-proof", "later-receipt"])

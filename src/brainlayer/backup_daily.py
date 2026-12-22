@@ -4149,14 +4149,26 @@ def _local_upload_receipt(
     ):
         if any(receipt.get(k) != context.get(k) for k in ("db", "machine_id", "drive_folder", "backup_log_provenance")):
             continue
-        if receipt.get("local_verified") is not True:
-            continue
         path = Path(receipt["snapshot"])
         if path.parent.resolve() != staging_dir.resolve() or (
             snapshot_names is not None and path.name not in snapshot_names
         ):
             continue
         if receipt.get("uploaded") is True and receipt.get("verified") is True:
+            # A selected recovery may have waited behind the uploader that finished it.
+            # Batch scans still skip completed snapshots and look for pending work.
+            expected_sha = os.environ.get("BRAINLAYER_BACKUP_UPLOAD_SHA256")
+            artifact = receipt.get("local_artifact")
+            if (
+                isinstance(snapshot_name, str)
+                and (not expected_sha or (isinstance(artifact, dict) and artifact.get("sha256") == expected_sha))
+                and "error_type" not in receipt
+                and not receipt.get("verification_error")
+                and receipt.get("drive_md5_match") is not False
+            ):
+                return receipt
+            continue
+        if receipt.get("local_verified") is not True:
             continue
         if not _local_snapshot_intact(receipt):
             invalid = f"Local snapshot missing or changed: {path.name}; upload abandoned"
@@ -4675,19 +4687,16 @@ def run_backup(
             now = dt.datetime.fromisoformat(result["attempted_at"])
             if created and local_backup_date(created) == local_backup_date(now) and _local_snapshot_intact(local):
                 return reuse(local)
-        if (
-            phase == "upload"
-            and local is not None
-            and (expected_sha := os.environ.get("BRAINLAYER_BACKUP_UPLOAD_SHA256"))
-        ):
-            if local["local_artifact"]["sha256"] != expected_sha:
+        if phase == "upload":
+            expected_sha = os.environ.get("BRAINLAYER_BACKUP_UPLOAD_SHA256")
+            if local is None or (local.get("uploaded") is True and local.get("verified") is True):
+                if local is None and os.environ.get("BRAINLAYER_BACKUP_UPLOAD_SNAPSHOT"):
+                    raise RuntimeError("Selected recovery snapshot is no longer pending or intact")
+                nothing_pending = True
+                result["upload_state"] = "nothing_pending"
+                return result
+            if expected_sha and local["local_artifact"]["sha256"] != expected_sha:
                 raise RuntimeError("Selected recovery snapshot identity changed")
-        if phase == "upload" and local is None:
-            if os.environ.get("BRAINLAYER_BACKUP_UPLOAD_SNAPSHOT"):
-                raise RuntimeError("Selected recovery snapshot is no longer pending or intact")
-            nothing_pending = True
-            result["upload_state"] = "nothing_pending"
-            return result
         stalled = _stalled_uploads(resolved_log_path, result, Path(staging_dir)) if upload else []
         candidate = None
         for r in stalled:
