@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 
@@ -330,6 +330,51 @@ class _M1Reservation:
             pass
 
 
+def _holder_status(lock: Path) -> str:
+    """Best-effort diagnostics only. A stale identity never grants custody."""
+    from . import supervisor_guard
+
+    unknown = "holder unknown"
+    try:
+        directory = os.open(lock, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fd = os.open("owner", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return unknown
+                data = os.read(fd, 4097)
+            finally:
+                os.close(fd)
+        finally:
+            os.close(directory)
+        if len(data) > 4096:
+            return unknown
+        lines = data.decode().splitlines()
+        if len(lines) == 1 and lines[0].startswith("lane=brainlayer-backup "):
+            lines = lines[0].split()
+        records = [line for line in lines if line.startswith("pid=")]
+        if len(records) != 1 or not re.fullmatch(r"pid=[1-9][0-9]{0,9}", records[0]):
+            return unknown
+        pid = int(records[0][4:])
+        if pid > 2**31 - 1:
+            return unknown
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return f"pid={pid} not running"
+        tokens = [line for line in lines if line.startswith("pid_start=")]
+        if len(tokens) != 1 or sys.platform != "darwin":
+            return unknown
+        match = re.fullmatch(r"pid_start=v2:darwin:([0-9]+)\.([0-9]{6})", tokens[0])
+        if not match or not (current := supervisor_guard.start_time(pid)):
+            return unknown
+        if current != f"{match[1]}:{int(match[2])}":
+            return f"recorded holder pid={pid} not running (pid reused)"
+        return f"pid={pid} running"
+    except (OSError, ValueError, RuntimeError):
+        return unknown
+
+
 @contextmanager
 def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-daily"):
     """Wait before spawning the heavy child, retaining custody until it is reaped.
@@ -350,6 +395,11 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
         if upload
         else Path(os.environ.get("BRAINLAYER_BACKUP_HEAVY_LOCK_PATH", str(Path.home() / f".{host}-heavy.lock")))
     )
+    slots = (lock,)
+    if not upload and "BRAINLAYER_BACKUP_HEAVY_LOCK_PATH" not in os.environ:
+        with suppress(ValueError, OSError, subprocess.SubprocessError):  # Unidentified hosts keep one slot.
+            if _host(strict=True) == "m4":
+                slots = (lock, lock.with_name(".m4-heavy-2.lock"))
     log = (
         Path(os.environ.get("BRAINLAYER_BACKUP_UPLOAD_LOG_PATH", str(lock.with_suffix(".log"))))
         if upload
@@ -376,6 +426,12 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
     reservation = _M1Reservation(lock, job_key) if host == "m1" and not upload else None
     due = os.environ.get(priority.OCCURRENCE_ENV) if job_key == "backup-snapshot" and host == "m4" else None
     lane_busy = f"{'upload' if upload else 'heavy'} lock held by another lane (never cleared by backup)"
+
+    def busy_reason() -> str:
+        if len(slots) == 1:
+            return lane_busy
+        return lane_busy + ": " + ", ".join(f"{slot.name}: {_holder_status(slot)}" for slot in slots)
+
     from .backup_deferral_alarm import occurrence_id
 
     # Persisted across processes: each calendar retry of one occurrence adds to the same count.
@@ -407,8 +463,8 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                 )
             past_window = time.monotonic() >= pressure_window_end
             # Pressure first: the disk check may prove and reclaim raws, which is heavy I/O.
-            if due and os.path.lexists(lock):
-                reason = lane_busy  # Avoid disk-reclaim work while the foreign holder is still running.
+            if due and all(os.path.lexists(slot) for slot in slots):
+                reason = busy_reason()  # Avoid disk reclaim while all slots are held.
             else:
                 reason = reservation.check() if reservation is not None else None
             reason = (
@@ -424,12 +480,16 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
             if reason is None:
                 mask = signal.pthread_sigmask(signal.SIG_BLOCK, previous)
                 try:
-                    try:
-                        owned_fd, owner = _acquire_backup_lock(lock, job_key)
-                    except FileExistsError:
-                        reason = lane_busy
+                    for lock in slots:
+                        try:
+                            owned_fd, owner = _acquire_backup_lock(lock, job_key)
+                            break
+                        except FileExistsError:
+                            continue
                 finally:
                     signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+                if owned_fd is None:
+                    reason = busy_reason()
                 if reason is not None and reservation is not None:
                     reason = reservation.check(publish=True) or reason
                 if owned_fd is not None:

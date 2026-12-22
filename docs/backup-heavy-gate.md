@@ -8,6 +8,13 @@ the entire phase; the child also serializes staging work with `.backup.lock`.
 Snapshot/all admission uses atomic `mkdir ~/.m4-heavy.lock` or `~/.m1-heavy.lock`. CPU-brand
 detection selects M1 for Apple M1, otherwise M4. Each acquisition/release writes
 `brainlayer backup_daily took HH:MM` / `released HH:MM` to the host's heavy log.
+On an M4, snapshot/all admission takes `~/.m4-heavy-2.lock` when the first slot is
+held, and defers only when both are held. The deferral names each slot's holder and
+says when that process is gone; neither slot is ever reclaimed. The second slot needs
+an Apple M4 CPU brand or an explicit `BRAINLAYER_BACKUP_HEAVY_HOST=m4`. Any other
+CPU or platform still uses `~/.m4-heavy.lock` alone. If the CPU brand cannot be read,
+admission defers, because the gate cannot tell which host lock to take.
+
 Each owned lock contains an atomically published `owner` file in the fleet format:
 `lane=brainlayer-backup job=<job_key> pid=<pid> start=<ISO8601>`. Release removes
 that file before removing the directory, including SIGTERM/SIGINT unwinding.
@@ -122,8 +129,8 @@ reserve which also accepts zero):
 
 | Environment variable | Default |
 | --- | --- |
-| `BRAINLAYER_BACKUP_HEAVY_HOST` | CPU detection; override `m1` or `m4` |
-| `BRAINLAYER_BACKUP_HEAVY_LOCK_PATH` | `~/.<host>-heavy.lock` |
+| `BRAINLAYER_BACKUP_HEAVY_HOST` | CPU detection; `m1` or `m4` replaces it, and `m4` also enables the second slot |
+| `BRAINLAYER_BACKUP_HEAVY_LOCK_PATH` | `~/.<host>-heavy.lock`; setting it leaves only that one slot |
 | `BRAINLAYER_BACKUP_HEAVY_LOG_PATH` | `~/.<host>-heavy.log`; snapshot/all only |
 | `BRAINLAYER_BACKUP_UPLOAD_LOCK_PATH` | `~/.brainlayer-backup-upload.lock`; upload-only private custody |
 | `BRAINLAYER_BACKUP_UPLOAD_LOG_PATH` | Upload lock path with `.log` suffix; never defaults to the fleet heavy log |

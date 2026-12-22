@@ -29,8 +29,22 @@ import XCTest
     }
 
     func testOtherGateReasonsReadInPlainWords() throws {
+        let lock = "heavy lock held by another lane (never cleared by backup)"
+        let slots = lock + ": .m4-heavy.lock: "
+        let second = ", .m4-heavy-2.lock: "
+        let reused = "recorded holder pid=2147483647 not running (pid reused)"
+        let long = slots + reused + second + reused
+        XCTAssertTrue(try XCTUnwrap(DriveAuthJSON.sanitized(long)).hasSuffix("…"))
+        let busy = "another heavy job is running"
+        let stopped = "a stopped job still holds a heavy slot"
         let cases = [
-            ("heavy lock held by another lane (never cleared by backup)", "another heavy job is running"),
+            (lock, busy),
+            (slots + "holder unknown" + second + "holder unknown", busy),
+            (slots + "pid=12 running" + second + "pid=34 not running", stopped),
+            (slots + reused + second + "holder unknown", stopped),
+            (long, stopped),
+            (slots + "pid=12 running" + second + "holder unk…", busy),
+            (lock + ": unrelated", lock + ": unrelated"),
             ("swap 2.50 GiB (under 2), load 12.50 (under 12)", "this Mac is busy"),
             ("memory pressure level 2 (under 2), load 7.40 (under 12)", "this Mac is busy"),
             ("memory pressure level 4 (under 2), load 3.00 (under 12)", "this Mac is busy"),
