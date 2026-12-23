@@ -1050,6 +1050,15 @@ final class MCPRouter: @unchecked Sendable {
         var output = metadata
         var route = metadata["_meta"] as? [String: Any] ?? [:]
         route["ms"] = timing.wire(totalMS: SearchProfileLogger.durationMS(since: profileStartedAt))
+        // Keep observations separate from the additive durations. Never forward arbitrary helper fields.
+        if let device = timing.helper["device"] as? String, ["cpu", "mps"].contains(device) {
+            route["d"] = device
+        }
+        if let presence = timing.helper["presence"] as? String, ["present", "away"].contains(presence) {
+            route["i"] = presence
+        }
+        if let retry = timing.helper["retry"] as? Int, (0...1).contains(retry) { route["b"] = retry }
+        if timing.helper["ftsInterrupted"] as? Int == 1 { route["x"] = 1 }
         output["_meta"] = route
         return ToolOutput(text: text, metadata: output)
     }

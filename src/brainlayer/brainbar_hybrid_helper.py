@@ -260,6 +260,7 @@ class MpsPresencePolicy:
         except Exception:
             idle_s = None
         if idle_s is None:
+            search_profile.observation("presence", None)
             if not self._unreadable_logged:
                 self._unreadable_logged = True
                 LOGGER.warning(
@@ -267,7 +268,9 @@ class MpsPresencePolicy:
                     "and keeping the embedder on CPU"
                 )
             return False
-        return idle_s < self.present_idle_s
+        present = idle_s < self.present_idle_s
+        search_profile.observation("presence", "present" if present else "away")
+        return present
 
 
 class TieredEmbedder:
@@ -332,16 +335,17 @@ class TieredEmbedder:
     def embed_query(self, query: str) -> list[float]:
         with self._lock:
             canary = self.serving_canary
-            if not self._mps_allowed():
-                return self.idle.embed_query(query)
-            if self.active.loaded:
-                vector = self.active.embed_query(query)
-                if not canary:
+            allowed = self._mps_allowed()
+            use_active = allowed and self.active.loaded
+            model = self.active if use_active else self.idle
+            vector = model.embed_query(query)
+            if allowed and not canary:
+                if use_active:
                     self._last_active_use = self._clock()
-                return vector
-            vector = self.idle.embed_query(query)
-            if not canary and self.active is not self.idle:
-                self._promote_pending = True
+                elif self.active is not self.idle:
+                    self._promote_pending = True
+            device = getattr(model, "resolved_device", None)
+            search_profile.observation("device", device if device in ("cpu", "mps") else None)
             return vector
 
     def embed_texts(self, texts: list[str], batch_size: int = 64) -> list[list[float]]:

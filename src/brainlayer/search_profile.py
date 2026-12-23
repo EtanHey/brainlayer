@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 _RESERVED_FIELDS = {"ts", "scope", "step", "query_id", "dur_ms"}
 
 
-_stages: ContextVar[dict[str, float] | None] = ContextVar("search_stages", default=None)
+_stages: ContextVar[dict[str, float | str | None] | None] = ContextVar("search_stages", default=None)
 _KEYS = {
     "embed": "e",
     "binary_knn": "k",
@@ -40,6 +40,20 @@ def collect():
         _stages.reset(token)
 
 
+def observation(name: str, value: int | str | None) -> None:
+    """Request-local helper diagnostics, never included in duration sums."""
+    stages = _stages.get()
+    if stages is not None:
+        # An empty KG pass can fall through to general search in the same request.
+        if name == "retry" and stages.get(name) == 1:
+            return
+        # A single label must describe every encode. None stays unknown even
+        # if the final pass succeeds, and is omitted by the router.
+        if name in ("device", "presence") and name in stages and stages[name] != value:
+            value = None
+        stages[name] = value
+
+
 def cache_hit() -> None:
     stages = _stages.get()
     if stages is not None:
@@ -59,7 +73,7 @@ def _record(step: str, elapsed: float | None) -> None:
     stages = _stages.get()
     key = _KEYS.get(step)
     if stages is not None and key and elapsed is not None:
-        stages[key] = stages.get(key, 0.0) + elapsed
+        stages[key] = float(stages.get(key) or 0.0) + elapsed
 
 
 def enabled() -> bool:
