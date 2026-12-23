@@ -2111,7 +2111,7 @@ class SearchMixin:
         fts_query = fts_query_override or _escape_fts5_query(query_text)
         fts_results = []
         trigram_fts_results = []
-        opening_interrupted = False
+        opening_incomplete = False
         fts_timeout_ms = _BRAINBAR_HELPER_FTS_BUDGET_MS if brainbar_helper_fast_profile else None
         fts_started = search_profile.now()
         if fts_query:
@@ -2231,17 +2231,16 @@ class SearchMixin:
                 table_name: str,
                 deadline: float | None = None,
                 *,
-                match: str = fts_query,
-                limit: int = candidate_fetch_count,
-                opening_content_type: str | None = None,
+                opening_match: str | None = None,
             ) -> list[tuple] | None:
-                """Return None on interruption, distinct from a completed query with no hits."""
-                params = [match, *fts_filter_params]
+                """None means incomplete, distinct from a completed query with no hits."""
+                is_opening = opening_match is not None
+                params = [opening_match if is_opening else fts_query, *fts_filter_params]
                 type_clause = ""
-                if opening_content_type:
+                if is_opening and content_type_filter:
                     type_clause = "AND c.content_type = ?"
-                    params.append(opening_content_type)
-                params.append(limit)
+                    params.append(content_type_filter)
+                params.append(1 if is_opening else candidate_fetch_count)
                 query_sql = f"""
                     SELECT f.chunk_id, f.rank,
                            c.content, c.metadata, c.source_file, c.project,
@@ -2258,6 +2257,8 @@ class SearchMixin:
                     LIMIT ?
                 """
                 progress_setter = _set_fts_progress_handler(deadline) if deadline is not None else None
+                if is_opening and progress_setter is None:
+                    return None  # Never start an optional scan without a working deadline.
                 try:
                     return list(cursor.execute(query_sql, params))
                 except apsw.InterruptError:
@@ -2276,25 +2277,26 @@ class SearchMixin:
 
             primary_deadline = _fts_deadline()
             fts_results = _fetch_fts_rows("chunks_fts", primary_deadline) or []
-            # Length normalization can bury a verbatim opening below shorter OR
-            # hits, even beyond the candidate cutoff. Reserve one lexical slot
-            # using the same filters and only the primary query's remaining time.
+            # BM25 can bury an exact opening even when every short hit matches
+            # every term. Reserve one slot on crowded interactive searches.
+            # The helper shares its primary deadline. In-process warm search
+            # bounds only this probe, leaving its ordinary fetches unchanged.
             if (
-                primary_deadline is not None
+                (brainbar_helper_fast_profile or warm_rrf)
                 and fts_query_override is None
-                and " OR " in fts_query
                 and len(fts_results) > n_results
-                and time.monotonic() < primary_deadline
+                and (primary_deadline is None or time.monotonic() < primary_deadline)
             ):
+                opening_deadline = primary_deadline
+                if opening_deadline is None:
+                    opening_deadline = time.monotonic() + _BRAINBAR_HELPER_FTS_BUDGET_MS / 1000.0
                 phrase = query_text.replace('"', "")
                 opening = _fetch_fts_rows(
                     "chunks_fts",
-                    primary_deadline,
-                    match=f'content : ^"{phrase}"',
-                    limit=1,
-                    opening_content_type=content_type_filter,
+                    opening_deadline,
+                    opening_match=f'content : ^"{phrase}"',
                 )
-                opening_interrupted = opening is None
+                opening_incomplete = opening is None
                 if opening and (not content_type_filter or opening[0][6] == content_type_filter):
                     other_hits = [row for row in fts_results if row[0] != opening[0][0]]
                     fts_results = opening + other_hits[: candidate_fetch_count - 1]
@@ -2701,7 +2703,7 @@ class SearchMixin:
         # request may repeat the search work to get a complete ranking.
         reader_state_after_search = self._reader_cache_state()
         if (
-            not opening_interrupted
+            not opening_incomplete
             and reader_state_before_search is not None
             and reader_state_after_search == reader_state_before_search
         ):

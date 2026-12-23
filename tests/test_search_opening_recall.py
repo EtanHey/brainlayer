@@ -1,4 +1,4 @@
-"""Opening-word recall on the interactive helper's bounded hybrid path."""
+"""Opening-word recall on the helper and in-process interactive search paths."""
 
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -26,15 +26,93 @@ def store(tmp_path):
         db.close()
 
 
-def _ranked(store, query=OPENING, embedding=None, **kwargs):
+def _ranked(store, query=OPENING, embedding=None, *, fast=True, **kwargs):
     return store.hybrid_search(
         query_embedding=embedding,
         query_text=query,
         n_results=10,
-        brainbar_helper_fast_profile=True,
+        brainbar_helper_fast_profile=fast,
         warm_rrf=True,
         **kwargs,
     )["ids"][0]
+
+
+def _fts_ids(store, match):
+    sql = "SELECT chunk_id FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY rank LIMIT 60"
+    return [row[0] for row in store.conn.execute(sql, (match,))]
+
+
+@pytest.mark.parametrize("query", ["red", "red blue", "red blue green"])
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("fast", [True, False])
+def test_short_opening_beyond_candidate_limit(store, query, shared, fast):
+    target = store_memory(store, None, "red blue green" + " background" * 300, "note")["id"]
+    for i in range(55):
+        prefix = "red blue green" if shared else ("preface red blue green" if i % 2 else "green blue red")
+        store_memory(store, None, f"{prefix} row{i} lot{i} plot{i} marker{i}", "note")
+
+    match = _escape_fts5_query(query)
+    primary = _fts_ids(store, match)
+    assert len(primary) == 56 and primary[55] == target
+    openings = _fts_ids(store, f'content : ^"{query}"')
+    if shared:
+        # All 56 notes have the requested opening. Only the best phrase hit gets a slot.
+        assert len(openings) == 56 and openings[0] != target
+    else:
+        assert openings == [target]
+    ordinary = _ranked(store, query, fast=fast, fts_query_override=match)
+    assert ordinary == primary[:10]
+    remaining = [cid for cid in ordinary if cid != openings[0]]
+    assert _ranked(store, query, fast=fast) == [openings[0], *remaining[:9]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["in_process", "content_type", "helper_unavailable"])
+async def test_dispatch_recovers_eligible_opening_in_process(store, monkeypatch, route):
+    target = _crowded_opening(store, 55)
+    content_type = "note" if route == "content_type" else None
+    if content_type:
+        wrong = store_memory(store, None, OPENING + " short alternative", "idea")["id"]
+        assert _fts_ids(store, f'content : ^"{OPENING}"') == [wrong, target]
+    assert _fts_ids(store, _escape_fts5_query(OPENING)).index(target) >= 50
+    assert store._trigram_fts_available
+    attempts = []
+    calls = []
+    hybrid = store.hybrid_search
+
+    def unavailable(sock, *_args, **_kwargs):
+        attempts.append(sock)
+        raise ConnectionRefusedError
+
+    def deferred(_query):
+        raise RuntimeError("deferred")
+
+    def record_search(**kwargs):
+        calls.append((kwargs["brainbar_helper_fast_profile"], kwargs["warm_rrf"], kwargs["content_type_filter"]))
+        return hybrid(**kwargs)
+
+    monkeypatch.setattr(store, "hybrid_search", record_search)
+    monkeypatch.setattr("brainlayer.scoping.resolve_project_scope", lambda: None)
+    monkeypatch.setattr(search_handler, "_get_vector_store", lambda: store)
+    monkeypatch.setattr(search_handler, "_get_embedding_model", lambda: SimpleNamespace(embed_query=deferred))
+    monkeypatch.setattr(search_handler, "_helper_route_enabled", lambda: True)
+    monkeypatch.setattr(search_handler, "_warm_helper_socket_candidates", lambda: ["synthetic"])
+    monkeypatch.setattr(search_handler, "_forward_to_helper", unavailable)
+    _, result = await search_handler._brain_search(
+        query=OPENING,
+        consumer="orchestrator",
+        num_results=10,
+        content_type=content_type,
+        allow_helper_route=route != "in_process",
+    )
+    assert attempts == (["synthetic"] if route == "helper_unavailable" else [])
+    assert calls == [(False, True, content_type)]
+    assert result["search_mode"] == "fts_fallback"
+    ids = [row["chunk_id"] for row in result["results"]]
+    if content_type:
+        assert ids == [target]
+    else:
+        assert len(ids) == len(set(ids)) == 10 and target in ids
 
 
 @pytest.mark.asyncio
@@ -142,7 +220,7 @@ def test_opening_filters_type_before_selecting_one_shared_prefix(store):
     assert _ranked(store, source_filter="manual", content_type_filter="note") == [target]
 
 
-def _trace_fts(store, monkeypatch, *, primary_seconds=0.0, interrupt_or=False, opening_error=None):
+def _trace_fts(store, monkeypatch, *, primary_seconds=0.0, interrupt_or=False, opening_error=None, can_bound=True):
     """Advance a fake clock when the primary handler clears. Keep real SQLite searches."""
     reader = store._get_read_conn()
     trace = SimpleNamespace(now=0.0, calls=[], checks=[])
@@ -168,36 +246,60 @@ def _trace_fts(store, monkeypatch, *, primary_seconds=0.0, interrupt_or=False, o
         cursor = reader.cursor()
         cursor.setexectrace(record_query)
         return SimpleNamespace(
-            execute=cursor.execute, get_connection=lambda: SimpleNamespace(set_progress_handler=register)
+            execute=cursor.execute,
+            get_connection=lambda: SimpleNamespace(set_progress_handler=register if can_bound else None),
         )
 
     monkeypatch.setattr(store, "_read_cursor", read_cursor)
     return trace
 
 
+@pytest.mark.parametrize("fast", [True, False])
 @pytest.mark.parametrize(
     ("error", "profiled"), [(apsw.InterruptError, True), (apsw.SQLError, True), (apsw.InterruptError, False)]
 )
-def test_interrupted_opening_keeps_order_but_does_not_cache_fallback(store, monkeypatch, error, profiled):
+def test_interrupted_opening_keeps_order_but_does_not_cache_fallback(store, monkeypatch, error, profiled, fast):
     target = _crowded_opening(store, 11)
-    original = _ranked(store, fts_query_override=_escape_fts5_query(OPENING))
+    original = _ranked(store, fast=fast, fts_query_override=_escape_fts5_query(OPENING))
     assert len(original) == 10 and target not in original
     trace = _trace_fts(store, monkeypatch, opening_error=error)
     attempt = [("primary", 50), ("primary", 1)]
     with search_profile.collect() if profiled else nullcontext() as first:
-        assert _ranked(store) == original
+        assert _ranked(store, fast=fast) == original
     if profiled:
         assert first["ftsInterrupted"] == 1
     assert trace.calls == attempt
 
     promoted = [target, *original[:9]]
     with search_profile.collect() as second:
-        assert _ranked(store) == promoted
+        assert _ranked(store, fast=fast) == promoted
     assert "ftsInterrupted" not in second and "c" not in second
     assert trace.calls == attempt * 2
     with search_profile.collect() as third:
-        assert _ranked(store) == promoted
+        assert _ranked(store, fast=fast) == promoted
     assert third["c"] == 1 and trace.calls == attempt * 2
+
+
+def test_only_optional_lookup_has_a_deadline_in_process(store, monkeypatch):
+    target = _crowded_opening(store, 11)
+    trace = _trace_fts(store, monkeypatch)
+    assert _ranked(store, fast=False, include_operational=True)[0] == target
+    assert trace.calls == [("primary", 50), ("primary", 1), ("operational", 50)]
+    assert len(trace.checks) == 1
+    trace.now = 0.049
+    assert trace.checks[0]() == 0
+    trace.now = 0.050
+    assert trace.checks[0]() == 1
+
+
+@pytest.mark.parametrize("fast", [True, False])
+def test_missing_progress_handler_never_starts_unbounded_opening(store, monkeypatch, fast):
+    target = _crowded_opening(store, 11)
+    original = _ranked(store, fast=fast, fts_query_override=_escape_fts5_query(OPENING))
+    assert target not in original
+    trace = _trace_fts(store, monkeypatch, can_bound=False)
+    assert _ranked(store, fast=fast) == original
+    assert trace.calls == [("primary", 50)]
 
 
 def test_completed_empty_opening_lookup_is_cacheable(store, monkeypatch):
@@ -214,12 +316,13 @@ def test_completed_empty_opening_lookup_is_cacheable(store, monkeypatch):
 
 
 @pytest.mark.parametrize("count", [9, 10])
-def test_no_opening_lookup_when_primary_fits(store, monkeypatch, count):
+@pytest.mark.parametrize("fast", [True, False])
+def test_no_opening_lookup_when_primary_fits(store, monkeypatch, count, fast):
     target = _crowded_opening(store, count - 1)
-    original = _ranked(store, fts_query_override=_escape_fts5_query(OPENING))
+    original = _ranked(store, fast=fast, fts_query_override=_escape_fts5_query(OPENING))
     assert len(original) == count and original[-1] == target
     trace = _trace_fts(store, monkeypatch)
-    assert _ranked(store) == original
+    assert _ranked(store, fast=fast) == original
     assert trace.calls == [("primary", 50)]
 
 
