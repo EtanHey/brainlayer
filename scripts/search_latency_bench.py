@@ -17,6 +17,7 @@ BRIDGE = "/opt/homebrew/opt/brainlayer/bin/brainlayer-mcp-stdio-bridge"
 WORKLOAD = Path(__file__).with_name("search_latency_questions.json").read_bytes()
 QUESTIONS = json.loads(WORKLOAD)
 MIN_HEADLINE = 20  # Below this, nearest-rank p95 always selects the maximum.
+_EMPTY_ENVELOPE = re.compile(r'## Search results for ".*" - 0 of 0 shown\n\nNo results found\.')
 REASONS = {
     "empty_results",
     "helper_busy",
@@ -81,16 +82,23 @@ def classify(reply):
     result = reply.get("result") or {}
     meta = result.get("_meta") or {}
     data = result.get("structuredContent") or {}
+    content = result.get("content", [])
+    text = content[0].get("text", "").strip() if len(content) == 1 else ""
     empty = (
         data.get("total") == 0
         or data.get("results") == []
-        or any(
-            " - 0 of 0 shown" in item.get("text", "") or item.get("text", "").strip() == "No results found."
-            for item in result.get("content", [])
+        or text == "No results found."
+        or _EMPTY_ENVELOPE.fullmatch(text) is not None
+        # Count legacy one-line local misses, but never certify them as controls.
+        or (
+            not data
+            and meta.get("s") == "l"
+            and meta.get("why") == "empty_results"
+            and re.fullmatch(r"[^\r\n]+ - 0 of 0 shown", text) is not None
         )
         or (
             (not data or "results" in data)
-            and not any(item.get("text", "").strip() for item in result.get("content", []))
+            and not any(item.get("text", "").strip() for item in content)
             and "error" not in reply
             and not result.get("isError")
         )
@@ -143,7 +151,7 @@ def answer_count(result, question_id):
     if len(content) != 1 or content[0].get("type") != "text":
         return None
     text = content[0].get("text", "")
-    if re.fullmatch(r'## Search results for ".*" - 0 of 0 shown\n\nNo results found\.', text):
+    if _EMPTY_ENVELOPE.fullmatch(text):
         return 0
     if result.get("_meta", {}).get("s") == "l":
         header = re.match(r'^## ".*" (\d+)/(\d+)\n', text)

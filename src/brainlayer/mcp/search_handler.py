@@ -1961,7 +1961,10 @@ async def _search(
 
             try:
                 try:
-                    embed_future = loop.run_in_executor(None, contextvars.copy_context().run, embed_query_guarded)
+                    # copy_context is shallow. Give the worker its own profile
+                    # so it cannot write into a fallback after a timeout.
+                    with search_profile.collect() as encode_stages:
+                        embed_future = loop.run_in_executor(None, contextvars.copy_context().run, embed_query_guarded)
                 except Exception:
                     release_embed_lock_once()
                     raise
@@ -1996,6 +1999,10 @@ async def _search(
                 )
             else:
                 search_profile.emit(profile_scope, "embed", profile_query_id, search_profile.dur_ms(embed_started))
+                if query_embedding is not None:
+                    for key in ("device", "presence"):
+                        if key in encode_stages:
+                            search_profile.observation(key, encode_stages[key])
 
         if source == "all":
             source_filter = None

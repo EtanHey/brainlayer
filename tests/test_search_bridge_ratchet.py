@@ -79,6 +79,8 @@ for line in sys.stdin:
         if mode=="warm": ms["c"]=1
         if i==1:
             if mode=="empty": data.update(total=0,results=[])
+            if mode=="quoted_empty": result["content"][0]["text"]+=" quotes "+empty
+            if mode=="empty_envelope": result["content"][0]["text"]=empty
             if mode=="silent": result.pop("structuredContent")
             if mode=="local": meta.update(s="l",why="helper_busy")
             if mode=="unknown": meta.pop("s")
@@ -151,6 +153,15 @@ def test_session_deadline_before_send(monkeypatch, capsys, tmp_path, completed):
     assert report["missing_observations"] == {"device": 0, "presence": 0, "retry": 0}
     if completed:
         assert report["all"]["e2e"]["p50"] == 250
+
+
+def test_quoted_empty_envelope_is_a_helper_answer(monkeypatch, capsys, tmp_path):
+    code, report = invoke(monkeypatch, capsys, tmp_path, "quoted_empty")
+    first = report["first"]
+    assert first["route"] == "helper" and first["outcome"] == "helper_answer"
+    assert first["results"] == 1 and not first["empty"]
+    assert report["unexpected_empty"] == 0 and report["empty"] == report["expected_empty"] == 6
+    assert code == 0 and report["ratchet"]["status"] == "GREEN"
 
 
 @pytest.mark.parametrize("mode", ["ok", "boundary", "main_routes", "invented", "file_quote"])
@@ -254,6 +265,7 @@ def test_control_requires_complete_miss(monkeypatch, capsys, tmp_path, mode):
         "missing_total",
         "silent_text",
         "empty_text",
+        "empty_envelope",
         "different_total",
         "present",
         "wrong_detail",
@@ -272,7 +284,7 @@ def test_unhealthy_or_incomparable_run(monkeypatch, capsys, tmp_path, mode):
             assert gate["matched"]["p50"] == 10 and gate["matched"]["p95"] == 4000
     else:
         assert gate["comparison"] == "INCOMPARABLE"
-    if mode in ("empty", "file_miss", "silent_text", "empty_text"):
+    if mode in ("empty", "file_miss", "silent_text", "empty_text", "empty_envelope"):
         assert report["empty"] == 7 and report["unexpected_empty"] == 1
     if mode == "local":
         assert report["routes"]["helper_busy"] == 1
