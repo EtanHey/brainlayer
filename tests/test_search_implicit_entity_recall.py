@@ -1,5 +1,6 @@
 """An implicit entity card must preserve ordinary ranked notes."""
 
+import asyncio
 from unittest.mock import Mock
 
 import apsw
@@ -162,6 +163,163 @@ def seed_card(store):
     store.upsert_entity("person-z", "person", "Zinnia Quill")
     store.upsert_entity("org-g", "organization", "Greenhouse Guild")
     store.add_relation("employment", "person-z", "org-g", "works_at")
+
+
+def fail_optional_read(store, monkeypatch, sql_fragment, *, after=0):
+    """Fault only the selected SQL statement, leaving retrieval on the real store."""
+    read_cursor = store._read_cursor
+    calls = []
+
+    def faulty_cursor():
+        cursor = read_cursor()
+
+        def execute(sql, *args, **kwargs):
+            if sql_fragment in sql:
+                calls.append(sql_fragment)
+                if len(calls) > after:
+                    raise apsw.SQLError("fixture-error-detail")
+            return cursor.execute(sql, *args, **kwargs)
+
+        return Mock(wraps=cursor, execute=execute)
+
+    monkeypatch.setattr(store, "_read_cursor", faulty_cursor)
+    return calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("detail", ["compact", "full"])
+@pytest.mark.parametrize("card", [False, True])
+async def test_session_read_failure_preserves_page(store, monkeypatch, detail, card):
+    monkeypatch.delenv("AXIOM_TOKEN", raising=False)
+    store.upsert_chunks(
+        [
+            chunk(NOTE, f"{QUERY} requires a blue glass prism."),
+            chunk(OTHER, "Zinnia Quill maintains the irrigation schedule."),
+            {**chunk("foreign", f"{QUERY} outside scope."), "project": "other"},
+        ],
+        [VECTOR, [0.8, 0.6] + [0.0] * 1022, VECTOR],
+    )
+    if card:
+        seed_card(store)
+        store.link_entity_chunk("person-z", OTHER)
+    args = dict(query=QUERY, project="orchard", consumer="worker", detail=detail, allow_helper_route=False)
+    original, baseline = await search_handler._brain_search(**args)
+    assert [row["chunk_id"] for row in baseline["results"]] == [NOTE, OTHER]
+    assert "session_enrichment_degraded" not in baseline
+    store.upsert_session_enrichment({"session_id": NOTE, "session_summary": "partial enrichment"})
+    calls = fail_optional_read(store, monkeypatch, "FROM session_enrichments WHERE", after=1)
+    ranked = Mock(wraps=store.hybrid_search)
+    monkeypatch.setattr(store, "hybrid_search", ranked)
+
+    content, data = await search_handler._brain_search(**args)
+    ranked.assert_called_once()
+    assert len(calls) == 2
+    assert data["total"] == 2 and data["results"] == baseline["results"]
+    assert data["degraded"] and data["session_enrichment_degraded"]
+    assert data["search_mode"] == "hybrid" and "fallback_reason" not in data and "kg_degraded" not in data
+    assert content[0].text == original[0].text + "\n⚠ Session context unavailable."
+    assert "fixture-error-detail" not in str(data)
+    if card:
+        assert data["facts"][0]["target"] == "Greenhouse Guild"
+        if detail == "full":
+            assert data["results"][1]["entity"] == "Zinnia Quill"
+
+
+@pytest.mark.asyncio
+async def test_session_enrichment_cancellation_propagates(store, monkeypatch):
+    store.upsert_chunks([chunk(NOTE, QUERY)], [VECTOR])
+    monkeypatch.setattr(store, "enrich_results_with_session_context", Mock(side_effect=asyncio.CancelledError))
+    with pytest.raises(asyncio.CancelledError):
+        await search_handler._brain_search(query=QUERY, project="orchard", allow_helper_route=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("linked", [False, True])
+@pytest.mark.parametrize("fallback", [False, True])
+async def test_fact_read_failure_is_not_a_clean_miss(store, monkeypatch, linked, fallback):
+    store.upsert_chunks([chunk(NOTE, f"{QUERY} requires a blue glass prism.")], [VECTOR])
+    store.upsert_entity("person-z", "person", "Zinnia Quill")
+    if linked:
+        store.link_entity_chunk("person-z", NOTE)
+    args = dict(query=QUERY, project="orchard", detail="full", allow_helper_route=False)
+    report = Mock()
+    monkeypatch.setattr(search_handler, "_report_kg_degrade", report)
+    clean, baseline = await search_handler._brain_search(**args)
+    assert ("entity" in baseline) == linked
+    assert "kg_degraded" not in baseline and "kg_degrade_reason" not in baseline
+    assert "KG search degraded" not in clean[0].text
+    report.assert_not_called()
+
+    calls = fail_optional_read(store, monkeypatch, "FROM kg_relations r")
+    if fallback:
+        monkeypatch.setattr(
+            search_handler, "_get_embedding_model", lambda: Mock(embed_query=Mock(side_effect=TimeoutError))
+        )
+    ranked = Mock(wraps=store.hybrid_search)
+    monkeypatch.setattr(store, "hybrid_search", ranked)
+    content, data = await search_handler._brain_search(**args)
+    ranked.assert_called_once()
+    assert len(calls) == 1
+    assert [row["chunk_id"] for row in data["results"]] == [NOTE]
+    assert ("entity" in data) == linked
+    assert data["kg_degraded"] and data["kg_degrade_reason"] == "facts_unavailable"
+    assert content[0].text.count("KG search degraded") == 1 and "blue glass prism" in content[0].text
+    assert "fixture-error-detail" not in content[0].text + str(data)
+    report.assert_called_once_with("facts_unavailable", "Zinnia Quill", QUERY)
+    if linked:
+        assert data["facts"] == [] and data["results"][0]["entity"] == "Zinnia Quill"
+    if fallback:
+        assert data["search_mode"] == "fts_fallback" and data["fallback_reason"] == "embed_timeout"
+        assert content[0].text.count("FTS fallback") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("facts", [False, True])
+async def test_link_read_failure_keeps_notes(store, monkeypatch, facts):
+    store.upsert_chunks([chunk(NOTE, f"{QUERY} requires a blue glass prism.")], [VECTOR])
+    if facts:
+        seed_card(store)
+    else:
+        store.upsert_entity("person-z", "person", "Zinnia Quill")
+    store.link_entity_chunk("person-z", NOTE)
+    report = Mock()
+    monkeypatch.setattr(search_handler, "_report_kg_degrade", report)
+    calls = fail_optional_read(store, monkeypatch, "SELECT chunk_id FROM kg_entity_chunks WHERE entity_id")
+    content, data = await search_handler._brain_search(
+        query=QUERY, project="orchard", detail="full", allow_helper_route=False
+    )
+    assert len(calls) == 1 and [row["chunk_id"] for row in data["results"]] == [NOTE]
+    assert ("entity" in data) == facts and "entity" not in data["results"][0]
+    assert data["kg_degraded"] and data["kg_degrade_reason"] == "SQLError"
+    assert content[0].text.count("KG search degraded") == 1 and "blue glass prism" in content[0].text
+    assert "fixture-error-detail" not in content[0].text + str(data)
+    report.assert_called_once()
+
+
+def test_helper_preserves_simultaneous_optional_failures_and_fallback(store, tmp_path, monkeypatch):
+    store.upsert_chunks([chunk(NOTE, f"{QUERY} requires a blue glass prism.")], [VECTOR])
+    seed_card(store)
+    model = Mock()
+    model.embed_query.side_effect = TimeoutError()
+    monkeypatch.setattr(search_handler, "_get_embedding_model", lambda: model)
+    report = Mock()
+    monkeypatch.setattr(search_handler, "_report_kg_degrade", report)
+    fail_optional_read(store, monkeypatch, "FROM kg_relations r")
+    fail_optional_read(store, monkeypatch, "SELECT chunk_id FROM kg_entity_chunks WHERE entity_id")
+    fail_optional_read(store, monkeypatch, "FROM session_enrichments WHERE")
+    helper = HybridSearchHelper(socket_path=tmp_path / "unused.sock", db_path=store.db_path)
+    response = helper._handle_request({"method": "brain_search", "arguments": {"query": QUERY, "project": "orchard"}})
+    assert response["ok"] and not response.get("isError")
+    data = response["metadata"]["structuredContent"]
+    assert [item["chunk_id"] for item in data["results"]] == [NOTE]
+    assert data["search_mode"] == "fts_fallback" and data["fallback_reason"] == "embed_timeout"
+    assert data["session_enrichment_degraded"] and data["kg_degraded"]
+    assert data["kg_degrade_reason"] == "facts_and_links_unavailable"
+    for warning in ("Session context unavailable", "KG search degraded", "FTS fallback"):
+        assert response["text"].count(warning) == 1
+    assert "fixture-error-detail" not in str(response)
+    model.embed_query.assert_called_once_with(QUERY)
+    report.assert_called_once()
 
 
 @pytest.mark.parametrize("detail", ["compact", "full"])

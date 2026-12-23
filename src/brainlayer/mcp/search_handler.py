@@ -694,16 +694,18 @@ def _kg_facts_sql(
     entity_id: str | None = None,
     include_checkpoints: bool = False,
     include_audit: bool = False,
-) -> list[dict]:
+) -> list[dict] | None:
     """Pure SQL KG fact lookup — no embeddings, no vector search.
 
     Returns typed relations for an entity, excluding co_occurs_with noise.
-    This always works even when the embedding model isn't loaded.
+    For a detected ID, None means the lookup failed and [] means no facts.
+    Legacy name-only callers always receive a list.
     """
+    by_name = entity_id is None
     try:
         cursor = store._read_cursor()
         # Distinct entities can share a display name. Only resolve name-only callers.
-        if entity_id is None:
+        if by_name:
             row = list(
                 cursor.execute(
                     "SELECT id FROM kg_entities WHERE LOWER(name) = LOWER(?) LIMIT 1",
@@ -787,9 +789,11 @@ def _kg_facts_sql(
                 }
             )
         return result
-    except Exception as e:
-        logger.warning("SQL KG lookup failed for %s: %s", entity_name, e)
-        return []
+    except Exception as exc:
+        if by_name:
+            logger.warning("SQL KG lookup failed: %s", type(exc).__name__)
+            return []
+        return None  # The implicit route reports the failure once, even without a card.
 
 
 async def _brain_search(
@@ -1302,7 +1306,7 @@ async def _brain_search_dispatch(
 class _EntityCard:
     entity_id: str
     name: str
-    facts: list[dict]
+    facts: list[dict] | None  # None indicates a failed fact read, distinct from zero matches.
 
     def visible_links(self, results: list[dict]) -> set[str]:
         """Only a link to a visible note can support a card without facts."""
@@ -1337,9 +1341,10 @@ class _EntityCard:
                 return _error_result(f"Search error (query='{query[:50]}...'): {error}")
             structured.update(kg_degraded=True, kg_degrade_reason=reason)
 
-        structured.update(entity=self.name, facts=self.facts)
+        facts = self.facts or []
+        structured.update(entity=self.name, facts=facts)
         with search_profile.measure("format"):
-            text = format_kg_search(self.name, structured["results"], self.facts, query, detail=detail)
+            text = format_kg_search(self.name, structured["results"], facts, query, detail=detail)
         if order == "origin":
             structured.update(order=order, order_scope=_ORIGIN_ORDER_SCOPE)
             text += f"\n{_ORIGIN_ORDER_LABEL}"
@@ -1349,7 +1354,13 @@ class _EntityCard:
                 text += " — showing SQL-only results" if self.facts else " — skipping second hybrid search"
         if fallback := structured.get("fallback_reason"):
             text += f"\nSearch mode: FTS fallback ({fallback}); vector embedding was skipped."
-        return ([TextContent(type="text", text=text)], structured)
+        return _ranked_response(text, structured)
+
+
+def _ranked_response(text: str, structured: dict):
+    if structured.get("session_enrichment_degraded"):
+        text += "\n⚠ Session context unavailable."
+    return ([TextContent(type="text", text=text)], structured)
 
 
 def _report_kg_degrade(reason: str, entity_name: str, query: str) -> None:
@@ -1809,17 +1820,22 @@ async def _search(
 ):
     """Execute a hybrid search query (semantic + keyword via RRF). Retries on BusyError."""
     fallback_reason = None
+    session_enrichment_degraded = False
 
     def finish(text: str, structured: dict):
+        if session_enrichment_degraded:
+            structured.update(degraded=True, session_enrichment_degraded=True)
         if card:
             linked = set()
+            reason = "facts_unavailable" if card.facts is None else None
             try:
                 if not card.facts or detail == "full":
                     linked = card.visible_links(structured["results"])
             except apsw.Error as exc:
-                reason = type(exc).__name__
+                reason = "facts_and_links_unavailable" if card.facts is None else type(exc).__name__
+            if reason:
                 structured.update(kg_degraded=True, kg_degrade_reason=reason)
-                if not card.facts:
+                if not card.facts and not linked:
                     _report_kg_degrade(reason, card.name, query)
                     text += f"\n⚠ KG search degraded — reason={reason}"
             if detail == "full":
@@ -1828,7 +1844,7 @@ async def _search(
                         item["entity"] = card.name
             if card.facts or linked:
                 return card.render(structured, detail, order)
-        return ([TextContent(type="text", text=text)], structured)
+        return _ranked_response(text, structured)
 
     try:
         # Backward compat: old 'format' kwarg overrides 'detail'
@@ -2040,8 +2056,15 @@ async def _search(
                 text = f"No results found. Search mode: FTS fallback ({fallback_reason}); vector embedding was skipped."
             return finish(text, empty)
 
-        with _vector_store_checkout() as store:
-            results = store.enrich_results_with_session_context(results)
+        # Enrichment writes metadata in place. Publish it only after every read succeeds.
+        try:
+            with _vector_store_checkout() as store:
+                enriched = dict(results, metadatas=[[meta.copy() for meta in results["metadatas"][0]]])
+                enriched = store.enrich_results_with_session_context(enriched)
+        except apsw.Error:
+            session_enrichment_degraded = True
+        else:
+            results = enriched
         if order == "origin":
             results = _sort_hybrid_results_by_origin(results, num_results)
 
