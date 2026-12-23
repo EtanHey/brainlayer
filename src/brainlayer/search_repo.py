@@ -2199,7 +2199,10 @@ class SearchMixin:
             provenance_class_expr = _optional_chunk_expr(self, "provenance_class", "c")
             superseded_by_expr = _optional_chunk_expr(self, "superseded_by", "c")
 
-            def _set_fts_progress_handler(timeout_ms: float):
+            def _fts_deadline() -> float | None:
+                return time.monotonic() + fts_timeout_ms / 1000.0 if fts_timeout_ms is not None else None
+
+            def _set_fts_progress_handler(deadline: float):
                 connection = None
                 for accessor_name in ("get_connection", "getconnection", "connection"):
                     accessor = getattr(cursor, accessor_name, None)
@@ -2217,16 +2220,20 @@ class SearchMixin:
                 if setter is None:
                     return None
 
-                deadline = time.monotonic() + (timeout_ms / 1000.0)
-
                 def _progress() -> int:
                     return 1 if time.monotonic() >= deadline else 0
 
                 setter(_progress, 1000)
                 return setter
 
-            def _fetch_fts_rows(table_name: str, timeout_ms: float | None = None) -> list[tuple]:
-                params = [fts_query, *fts_filter_params, candidate_fetch_count]
+            def _fetch_fts_rows(
+                table_name: str,
+                deadline: float | None = None,
+                *,
+                match: str = fts_query,
+                limit: int = candidate_fetch_count,
+            ) -> list[tuple]:
+                params = [match, *fts_filter_params, limit]
                 query_sql = f"""
                     SELECT f.chunk_id, f.rank,
                            c.content, c.metadata, c.source_file, c.project,
@@ -2242,16 +2249,16 @@ class SearchMixin:
                     ORDER BY f.rank
                     LIMIT ?
                 """
-                progress_setter = _set_fts_progress_handler(timeout_ms) if timeout_ms is not None else None
+                progress_setter = _set_fts_progress_handler(deadline) if deadline is not None else None
                 try:
                     return list(cursor.execute(query_sql, params))
                 except apsw.InterruptError:
-                    if timeout_ms is not None:
+                    if deadline is not None:
                         search_profile.observation("ftsInterrupted", 1)
                         return []
                     raise
                 except apsw.Error as exc:
-                    if timeout_ms is not None and "interrupted" in str(exc).lower():
+                    if deadline is not None and "interrupted" in str(exc).lower():
                         search_profile.observation("ftsInterrupted", 1)
                         return []
                     raise
@@ -2259,9 +2266,25 @@ class SearchMixin:
                     if progress_setter is not None:
                         progress_setter(None, 0)
 
-            fts_results = _fetch_fts_rows("chunks_fts", timeout_ms=fts_timeout_ms)
+            primary_deadline = _fts_deadline()
+            fts_results = _fetch_fts_rows("chunks_fts", primary_deadline)
+            # Length normalization can bury a verbatim opening below shorter OR
+            # hits, even beyond the candidate cutoff. Reserve one lexical slot
+            # using the same filters and only the primary query's remaining time.
+            if (
+                primary_deadline is not None
+                and fts_query_override is None
+                and " OR " in fts_query
+                and len(fts_results) > n_results
+                and time.monotonic() < primary_deadline
+            ):
+                phrase = query_text.replace('"', "")
+                opening = _fetch_fts_rows("chunks_fts", primary_deadline, match=f'content : ^"{phrase}"', limit=1)
+                if opening and (not content_type_filter or opening[0][6] == content_type_filter):
+                    other_hits = [row for row in fts_results if row[0] != opening[0][0]]
+                    fts_results = opening + other_hits[: candidate_fetch_count - 1]
             if include_operational:
-                fts_results.extend(_fetch_fts_rows("chunks_fts_operational", timeout_ms=fts_timeout_ms))
+                fts_results.extend(_fetch_fts_rows("chunks_fts_operational", _fts_deadline()))
             if getattr(self, "_trigram_fts_available", False) and not brainbar_helper_fast_profile and not warm_rrf:
                 trigram_fts_results = _fetch_fts_rows("chunks_fts_trigram")
         search_profile.emit(
