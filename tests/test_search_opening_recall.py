@@ -1,5 +1,6 @@
 """Opening-word recall on the interactive helper's bounded hybrid path."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import apsw
@@ -110,33 +111,6 @@ def test_opening_is_a_literal_content_prefix_not_an_interior_phrase(store):
     assert _ranked(store, query) == [target, *original[:9]]
 
 
-def test_interrupted_opening_keeps_primary_results_and_reports_fallback(store):
-    for i in range(12):
-        store_memory(store, None, f"lantern orchard meadow row{i} plot{i} sample{i}", "note")
-    limits = []
-
-    def interrupt_second_lookup(_cursor, sql, bindings):
-        if "WHERE chunks_fts MATCH" in sql:
-            limits.append(bindings[-1])
-            if len(limits) == 2:
-                raise apsw.InterruptError("interrupted")
-        return True
-
-    original = _ranked(store, fts_query_override=_escape_fts5_query(OPENING))
-    reader = store._get_read_conn()
-    reader.setexectrace(interrupt_second_lookup)
-    try:
-        with search_profile.collect() as stages:
-            assert _ranked(store) == original
-        assert stages["ftsInterrupted"] == 1
-        with search_profile.collect() as cached:
-            assert _ranked(store) == original
-        assert cached["c"] == 1
-        assert limits == [50, 1]
-    finally:
-        reader.setexectrace(None)
-
-
 def _crowded_opening(store, count):
     words = OPENING.split()
     for i in range(count):
@@ -157,7 +131,18 @@ def test_wrong_opening_type_cannot_evict_last_eligible_candidate(store):
     assert _ranked(store, content_type_filter="idea") == [eligible]
 
 
-def _trace_fts(store, monkeypatch, *, primary_seconds=0.0, interrupt_or=False):
+def test_opening_filters_type_before_selecting_one_shared_prefix(store):
+    target = _crowded_opening(store, 50)
+    wrong_type = store_memory(store, None, OPENING + " short alternative", "idea")["id"]
+    sql = "SELECT chunk_id FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY rank LIMIT 52"
+    ids = [row[0] for row in store.conn.execute(sql, (_escape_fts5_query(OPENING),))]
+    assert len(ids) == 52 and ids.index(target) >= 50
+    phrase = f'content : ^"{OPENING}"'
+    assert [row[0] for row in store.conn.execute(sql, (phrase,))] == [wrong_type, target]
+    assert _ranked(store, source_filter="manual", content_type_filter="note") == [target]
+
+
+def _trace_fts(store, monkeypatch, *, primary_seconds=0.0, interrupt_or=False, opening_error=None):
     """Advance a fake clock when the primary handler clears. Keep real SQLite searches."""
     reader = store._get_read_conn()
     trace = SimpleNamespace(now=0.0, calls=[], checks=[])
@@ -175,6 +160,8 @@ def _trace_fts(store, monkeypatch, *, primary_seconds=0.0, interrupt_or=False):
             trace.calls.append(("operational" if "chunks_fts_operational" in sql else "primary", bindings[-1]))
             if interrupt_or and " OR " in bindings[0]:
                 raise apsw.InterruptError("interrupted")
+            if opening_error and len(trace.calls) == 2 and bindings[-1] == 1:
+                raise opening_error("interrupted")
         return True
 
     def read_cursor():
@@ -186,6 +173,44 @@ def _trace_fts(store, monkeypatch, *, primary_seconds=0.0, interrupt_or=False):
 
     monkeypatch.setattr(store, "_read_cursor", read_cursor)
     return trace
+
+
+@pytest.mark.parametrize(
+    ("error", "profiled"), [(apsw.InterruptError, True), (apsw.SQLError, True), (apsw.InterruptError, False)]
+)
+def test_interrupted_opening_keeps_order_but_does_not_cache_fallback(store, monkeypatch, error, profiled):
+    target = _crowded_opening(store, 11)
+    original = _ranked(store, fts_query_override=_escape_fts5_query(OPENING))
+    assert len(original) == 10 and target not in original
+    trace = _trace_fts(store, monkeypatch, opening_error=error)
+    attempt = [("primary", 50), ("primary", 1)]
+    with search_profile.collect() if profiled else nullcontext() as first:
+        assert _ranked(store) == original
+    if profiled:
+        assert first["ftsInterrupted"] == 1
+    assert trace.calls == attempt
+
+    promoted = [target, *original[:9]]
+    with search_profile.collect() as second:
+        assert _ranked(store) == promoted
+    assert "ftsInterrupted" not in second and "c" not in second
+    assert trace.calls == attempt * 2
+    with search_profile.collect() as third:
+        assert _ranked(store) == promoted
+    assert third["c"] == 1 and trace.calls == attempt * 2
+
+
+def test_completed_empty_opening_lookup_is_cacheable(store, monkeypatch):
+    _crowded_opening(store, 11)
+    query = " ".join(reversed(OPENING.split()))
+    original = _ranked(store, query, fts_query_override=_escape_fts5_query(query))
+    trace = _trace_fts(store, monkeypatch)
+    with search_profile.collect() as first:
+        assert _ranked(store, query) == original
+    assert "ftsInterrupted" not in first
+    with search_profile.collect() as second:
+        assert _ranked(store, query) == original
+    assert second["c"] == 1 and trace.calls == [("primary", 50), ("primary", 1)]
 
 
 @pytest.mark.parametrize("count", [9, 10])

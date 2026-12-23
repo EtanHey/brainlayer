@@ -2111,6 +2111,7 @@ class SearchMixin:
         fts_query = fts_query_override or _escape_fts5_query(query_text)
         fts_results = []
         trigram_fts_results = []
+        opening_interrupted = False
         fts_timeout_ms = _BRAINBAR_HELPER_FTS_BUDGET_MS if brainbar_helper_fast_profile else None
         fts_started = search_profile.now()
         if fts_query:
@@ -2232,8 +2233,15 @@ class SearchMixin:
                 *,
                 match: str = fts_query,
                 limit: int = candidate_fetch_count,
-            ) -> list[tuple]:
-                params = [match, *fts_filter_params, limit]
+                opening_content_type: str | None = None,
+            ) -> list[tuple] | None:
+                """Return None on interruption, distinct from a completed query with no hits."""
+                params = [match, *fts_filter_params]
+                type_clause = ""
+                if opening_content_type:
+                    type_clause = "AND c.content_type = ?"
+                    params.append(opening_content_type)
+                params.append(limit)
                 query_sql = f"""
                     SELECT f.chunk_id, f.rank,
                            c.content, c.metadata, c.source_file, c.project,
@@ -2245,7 +2253,7 @@ class SearchMixin:
                     FROM {table_name} f
                     JOIN chunks c ON f.chunk_id = c.id
                     {entity_join}
-                    WHERE {table_name} MATCH ? {" ".join(fts_extra)}
+                    WHERE {table_name} MATCH ? {" ".join(fts_extra)} {type_clause}
                     ORDER BY f.rank
                     LIMIT ?
                 """
@@ -2255,19 +2263,19 @@ class SearchMixin:
                 except apsw.InterruptError:
                     if deadline is not None:
                         search_profile.observation("ftsInterrupted", 1)
-                        return []
+                        return None
                     raise
                 except apsw.Error as exc:
                     if deadline is not None and "interrupted" in str(exc).lower():
                         search_profile.observation("ftsInterrupted", 1)
-                        return []
+                        return None
                     raise
                 finally:
                     if progress_setter is not None:
                         progress_setter(None, 0)
 
             primary_deadline = _fts_deadline()
-            fts_results = _fetch_fts_rows("chunks_fts", primary_deadline)
+            fts_results = _fetch_fts_rows("chunks_fts", primary_deadline) or []
             # Length normalization can bury a verbatim opening below shorter OR
             # hits, even beyond the candidate cutoff. Reserve one lexical slot
             # using the same filters and only the primary query's remaining time.
@@ -2279,14 +2287,21 @@ class SearchMixin:
                 and time.monotonic() < primary_deadline
             ):
                 phrase = query_text.replace('"', "")
-                opening = _fetch_fts_rows("chunks_fts", primary_deadline, match=f'content : ^"{phrase}"', limit=1)
+                opening = _fetch_fts_rows(
+                    "chunks_fts",
+                    primary_deadline,
+                    match=f'content : ^"{phrase}"',
+                    limit=1,
+                    opening_content_type=content_type_filter,
+                )
+                opening_interrupted = opening is None
                 if opening and (not content_type_filter or opening[0][6] == content_type_filter):
                     other_hits = [row for row in fts_results if row[0] != opening[0][0]]
                     fts_results = opening + other_hits[: candidate_fetch_count - 1]
             if include_operational:
-                fts_results.extend(_fetch_fts_rows("chunks_fts_operational", _fts_deadline()))
+                fts_results.extend(_fetch_fts_rows("chunks_fts_operational", _fts_deadline()) or [])
             if getattr(self, "_trigram_fts_available", False) and not brainbar_helper_fast_profile and not warm_rrf:
-                trigram_fts_results = _fetch_fts_rows("chunks_fts_trigram")
+                trigram_fts_results = _fetch_fts_rows("chunks_fts_trigram") or []
         search_profile.emit(
             profile_scope,
             "fts_merge",
@@ -2682,8 +2697,14 @@ class SearchMixin:
         self._queue_retrieval_strengthening(ids)
 
         # ── Cache store ──────────────────────────────────────────────────────
+        # Serve the original ranking on an interrupted opening lookup. A later
+        # request may repeat the search work to get a complete ranking.
         reader_state_after_search = self._reader_cache_state()
-        if reader_state_before_search is not None and reader_state_after_search == reader_state_before_search:
+        if (
+            not opening_interrupted
+            and reader_state_before_search is not None
+            and reader_state_after_search == reader_state_before_search
+        ):
             _hybrid_cache[cache_key] = (
                 _clone_hybrid_result(result),
                 time.monotonic(),
