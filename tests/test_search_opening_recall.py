@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import apsw
 import pytest
 
-from brainlayer import search_profile
+from brainlayer import search_profile, search_repo
 from brainlayer._helpers import _escape_fts5_query
 from brainlayer.mcp import search_handler
 from brainlayer.scoping import ConsumerScope
@@ -135,3 +135,111 @@ def test_interrupted_opening_keeps_primary_results_and_reports_fallback(store):
         assert limits == [50, 1]
     finally:
         reader.setexectrace(None)
+
+
+def _crowded_opening(store, count):
+    words = OPENING.split()
+    for i in range(count):
+        missing = i % len(words)
+        partial = " ".join(words[:missing] + words[missing + 1 :])
+        store_memory(store, None, f"{partial} row{i} lot{i} group{i} plot{i} marker{i}", "decision")
+    return store_memory(store, None, OPENING + " background" * 300, "note")["id"]
+
+
+def test_wrong_opening_type_cannot_evict_last_eligible_candidate(store):
+    target = _crowded_opening(store, 49)
+    eligible = store_memory(store, None, "compass willow granite silver meadow harbor" + " field" * 15, "idea")["id"]
+    query = _escape_fts5_query(OPENING)
+    sql = "SELECT chunk_id FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY rank LIMIT 51"
+    ids = [row[0] for row in store.conn.execute(sql, (query,))]
+    assert ids[49:] == [eligible, target]
+    assert _ranked(store, content_type_filter="note") == [target]
+    assert _ranked(store, content_type_filter="idea") == [eligible]
+
+
+def _trace_fts(store, monkeypatch, *, primary_seconds=0.0, interrupt_or=False):
+    """Advance a fake clock when the primary handler clears. Keep real SQLite searches."""
+    reader = store._get_read_conn()
+    trace = SimpleNamespace(now=0.0, calls=[], checks=[])
+    monkeypatch.setattr(search_repo, "time", SimpleNamespace(monotonic=lambda: trace.now, time=search_repo.time.time))
+
+    def register(check, interval):
+        if check is not None:
+            trace.checks.append(check)
+        elif len(trace.checks) == 1:
+            trace.now = primary_seconds
+        reader.set_progress_handler(check, interval)
+
+    def record_query(_cursor, sql, bindings):
+        if "WHERE chunks_fts" in sql:
+            trace.calls.append(("operational" if "chunks_fts_operational" in sql else "primary", bindings[-1]))
+            if interrupt_or and " OR " in bindings[0]:
+                raise apsw.InterruptError("interrupted")
+        return True
+
+    def read_cursor():
+        cursor = reader.cursor()
+        cursor.setexectrace(record_query)
+        return SimpleNamespace(
+            execute=cursor.execute, get_connection=lambda: SimpleNamespace(set_progress_handler=register)
+        )
+
+    monkeypatch.setattr(store, "_read_cursor", read_cursor)
+    return trace
+
+
+@pytest.mark.parametrize("count", [9, 10])
+def test_no_opening_lookup_when_primary_fits(store, monkeypatch, count):
+    target = _crowded_opening(store, count - 1)
+    original = _ranked(store, fts_query_override=_escape_fts5_query(OPENING))
+    assert len(original) == count and original[-1] == target
+    trace = _trace_fts(store, monkeypatch)
+    assert _ranked(store) == original
+    assert trace.calls == [("primary", 50)]
+
+
+def test_exhausted_primary_budget_skips_opening_without_losing_hits(store, monkeypatch):
+    target = _crowded_opening(store, 11)
+    original = _ranked(store, fts_query_override=_escape_fts5_query(OPENING))
+    assert len(original) == 10 and target not in original
+    trace = _trace_fts(store, monkeypatch, primary_seconds=0.050)
+    with search_profile.collect() as stages:
+        assert _ranked(store) == original
+    assert trace.calls == [("primary", 50)]
+    assert "ftsInterrupted" not in stages
+
+
+def test_interrupted_primary_has_no_automatic_recovery_but_all_words_match(store, monkeypatch):
+    target = _crowded_opening(store, 11)
+    trace = _trace_fts(store, monkeypatch, interrupt_or=True)
+    with search_profile.collect() as stages:
+        assert _ranked(store) == []
+    assert stages["ftsInterrupted"] == 1
+    assert trace.calls == [("primary", 50)]
+    with search_profile.collect() as control:
+        assert _ranked(store, fts_query_override=_escape_fts5_query(OPENING, match_mode="and")) == [target]
+    assert "ftsInterrupted" not in control
+    assert trace.calls == [("primary", 50), ("primary", 50)]
+
+
+def test_operational_hits_follow_opening_with_independent_deadline(store, monkeypatch):
+    target = _crowded_opening(store, 11)
+    partial = store_memory(store, None, "compass willow granite silver meadow harbor", "note")["id"]
+    operational = store_memory(store, None, "heartbeat amber lantern", "note")["id"]
+    assert _ranked(store, content_type_filter="note", fts_query_override=_escape_fts5_query(OPENING)) == [
+        partial,
+        target,
+    ]
+    assert _ranked(store, content_type_filter="note") == [target, partial]
+    trace = _trace_fts(store, monkeypatch, primary_seconds=0.040)
+    assert _ranked(store, content_type_filter="note", include_operational=True) == [target, partial, operational]
+    assert trace.calls == [("primary", 50), ("primary", 1), ("operational", 50)]
+    # Primary and opening expire together at 50 ms. Operational gets 40 + 50 ms.
+    trace.now = 0.049
+    assert [check() for check in trace.checks] == [0, 0, 0]
+    trace.now = 0.050
+    assert [check() for check in trace.checks] == [1, 1, 0]
+    trace.now = 0.089
+    assert trace.checks[-1]() == 0
+    trace.now = 0.091
+    assert trace.checks[-1]() == 1
