@@ -110,9 +110,13 @@ def classify(reply):
         route = reason if reason in REASONS else "other_local"
     elif meta.get("s") != "h" or "why" in meta:
         route = "unknown"
-    elif data.get("search_mode") == "fts_fallback" or data.get("degraded") or data.get("fallback_reason"):
+    elif data.get("search_mode") == "fts_fallback" or data.get("fallback_reason"):
         reason = data.get("fallback_reason", "").partition(":")[0]
         route = reason if reason in {"embed_busy", "embed_timeout", "embed_error"} else "embed_fallback"
+    elif data.get("session_enrichment_degraded"):
+        route = "session_enrichment_degraded"
+    elif data.get("degraded"):
+        route = "embed_fallback"
     elif data.get("kg_degraded") or data.get("kg_degrade_reason"):
         reason = data.get("kg_degrade_reason")
         route = "kg_" + reason if reason in {"embedding_or_model", "sqlite_vec_knn"} else "kg_degraded"

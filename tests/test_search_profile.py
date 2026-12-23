@@ -198,15 +198,11 @@ async def test_search_records_format(monkeypatch, detail):
 
 @pytest.mark.asyncio
 async def test_entity_search_records_embed_kg_format(monkeypatch):
-    class EntityStore(FakeSearchStore):
-        def kg_hybrid_search(self, **kwargs):
-            return {"chunks": self.hybrid_search()}
-
-    monkeypatch.setattr("brainlayer.mcp.search_handler._get_vector_store", EntityStore)
+    monkeypatch.setattr("brainlayer.mcp.search_handler._get_vector_store", FakeSearchStore)
     monkeypatch.setattr("brainlayer.mcp.search_handler._get_embedding_model", FakeEmbeddingModel)
-    monkeypatch.setattr("brainlayer.mcp.search_handler._detect_entities", lambda *_: [{"name": "fixture"}])
+    monkeypatch.setattr("brainlayer.mcp.search_handler._detect_entities", lambda *_: [{"id": "e1", "name": "fixture"}])
     monkeypatch.setattr("brainlayer.mcp.search_handler._expanded_fts_query", lambda *_: None)
-    monkeypatch.setattr("brainlayer.mcp.search_handler._kg_facts_sql", lambda *args, **kwargs: [])
+    monkeypatch.setattr("brainlayer.mcp.search_handler._kg_facts_sql", lambda *args, **kwargs: [{"source": "fixture"}])
     with search_profile.collect() as stages:
         _, data = await _brain_search(query="fixture", source="all", detail="compact")
     assert data["entity"] == "fixture" and data["total"] == 1

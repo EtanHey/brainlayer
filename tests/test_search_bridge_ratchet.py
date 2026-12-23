@@ -88,6 +88,7 @@ for line in sys.stdin:
             if mode=="device": meta.pop("d")
             if mode=="error": result.update(isError=True)
             if mode=="fallback": data.update(search_mode="fts_fallback",fallback_reason="embed_timeout")
+            if mode=="session": data.update(degraded=True,session_enrichment_degraded=True)
             if mode=="kg": data.update(kg_degraded=True)
             if mode=="interrupt": meta["x"]=1
             if mode=="overlap": ms["o"]=1
@@ -248,6 +249,7 @@ def test_control_requires_complete_miss(monkeypatch, capsys, tmp_path, mode):
         "device",
         "error",
         "fallback",
+        "session",
         "kg",
         "interrupt",
         "wrong_sha",
@@ -288,3 +290,5 @@ def test_unhealthy_or_incomparable_run(monkeypatch, capsys, tmp_path, mode):
         assert report["empty"] == 7 and report["unexpected_empty"] == 1
     if mode == "local":
         assert report["routes"]["helper_busy"] == 1
+    if mode == "session":
+        assert report["routes"]["session_enrichment_degraded"] == 1
