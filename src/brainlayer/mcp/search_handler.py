@@ -691,6 +691,7 @@ def _kg_facts_sql(
     store: Any,
     entity_name: str,
     *,
+    entity_id: str | None = None,
     include_checkpoints: bool = False,
     include_audit: bool = False,
 ) -> list[dict]:
@@ -701,17 +702,17 @@ def _kg_facts_sql(
     """
     try:
         cursor = store._read_cursor()
-        # Find entity ID
-        row = list(
-            cursor.execute(
-                "SELECT id FROM kg_entities WHERE LOWER(name) = LOWER(?) LIMIT 1",
-                (entity_name,),
+        # Distinct entities can share a display name. Only resolve name-only callers.
+        if entity_id is None:
+            row = list(
+                cursor.execute(
+                    "SELECT id FROM kg_entities WHERE LOWER(name) = LOWER(?) LIMIT 1",
+                    (entity_name,),
+                )
             )
-        )
-        if not row:
-            return []
-
-        entity_id = row[0][0]
+            if not row:
+                return []
+            entity_id = row[0][0]
 
         source_chunk_join = ""
         checkpoint_filter = ""
@@ -1258,7 +1259,11 @@ async def _brain_search_dispatch(
         entity = detected_entities[0]
         with search_profile.measure("kg"), _vector_store_checkout() as store:
             facts = _kg_facts_sql(
-                store, entity["name"], include_checkpoints=include_checkpoints, include_audit=include_audit
+                store,
+                entity["name"],
+                entity_id=entity["id"],
+                include_checkpoints=include_checkpoints,
+                include_audit=include_audit,
             )
         card = _EntityCard(entity["id"], entity["name"], facts)
 

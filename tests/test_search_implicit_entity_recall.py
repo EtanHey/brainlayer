@@ -107,6 +107,42 @@ async def test_implicit_entity_recall(store, project, card):
 
 
 @pytest.mark.asyncio
+async def test_implicit_facts_and_links_use_same_detected_id(store, monkeypatch):
+    query = "syntheticviolet"
+    model = Mock()
+    model.embed_query.return_value = VECTOR.copy()
+    monkeypatch.setattr(search_handler, "_get_embedding_model", lambda: model)
+    store.upsert_chunks(
+        [chunk(NOTE, "The syntheticviolet calibration guide."), chunk(OTHER, "Irrigation schedule for the garden.")],
+        [VECTOR, [0.8, 0.6] + [0.0] * 1022],
+    )
+    args = dict(query=query, project="orchard", consumer="worker", detail="full", allow_helper_route=False)
+    _, baseline = await search_handler._brain_search(**args)
+    ranked_ids = [row["chunk_id"] for row in baseline["results"]]
+    assert ranked_ids == [NOTE, OTHER]
+
+    # Only the project's metadata matches the query. Its display name is shared.
+    store.upsert_entity("person-a", "person", "Zinnia")
+    store.upsert_entity("project-b", "project", "Zinnia", metadata={"keyword": query})
+    store.upsert_entity("org-a", "organization", "Amber Guild")
+    store.upsert_entity("org-b", "organization", "Violet Guild")
+    store.add_relation("job", "person-a", "org-a", "works_at")
+    store.add_relation("sponsor", "project-b", "org-b", "funded_by")
+    store.link_entity_chunk("person-a", NOTE)
+    store.link_entity_chunk("project-b", OTHER)
+    assert search_handler._detect_entities(query, store)[0]["id"] == "project-b"
+
+    model.reset_mock()
+    content, data = await search_handler._brain_search(**args)
+    model.embed_query.assert_called_once_with(query)
+    assert data["entity"] == "Zinnia"
+    assert [row["chunk_id"] for row in data["results"]] == ranked_ids
+    assert [row.get("entity") for row in data["results"]] == [None, "Zinnia"]
+    assert [fact["target"] for fact in data["facts"]] == ["Violet Guild"]
+    assert "Violet Guild" in content[0].text and "Amber Guild" not in content[0].text
+
+
+@pytest.mark.asyncio
 async def test_empty_store_is_a_genuine_miss(store):
     reply, ids = await search()
     assert "entity" not in reply and ids == []
