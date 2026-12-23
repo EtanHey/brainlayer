@@ -249,7 +249,7 @@ They never contribute to duration sums.
 | x | A time-limited full-text lookup was interrupted (1), even if semantic results survived |
 
 An unavailable device, presence decision or binary retry observation stays
-unknown. In 1.6.32, recognizing an entity in an unfiltered question adds
+unknown. In 1.6.32, recognizing a known entity adds
 card details to the ranked search. It no longer starts a separate search
 for notes about that entity. Durations add across passes. A later pass
 cannot clear an earlier retry.
