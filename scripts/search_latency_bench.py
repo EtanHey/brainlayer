@@ -277,11 +277,14 @@ def run(passes, timeout, limit, command):
         child.stdin.flush()
 
     def call(seq, method, params):
+        nonlocal attempted
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError
         signal.setitimer(signal.ITIMER_REAL, min(timeout, remaining))
         try:
+            if method == "tools/call":
+                attempted = seq
             send(method, params, seq)
             for line in child.stdout:
                 msg = json.loads(line)
@@ -318,7 +321,6 @@ def run(passes, timeout, limit, command):
                 "_meta": {"brainlayer/timing": True},
                 "arguments": {k: v for k, v in question.items() if k != "id"},
             }
-            attempted = seq
             start = time.monotonic()
             reply = call(seq, "tools/call", params)
             elapsed = round((time.monotonic() - start) * 1000, 3)

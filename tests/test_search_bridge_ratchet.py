@@ -20,6 +20,9 @@ for line in sys.stdin:
         ready=True
         continue
     i=request["id"]
+    if mode=="deadline":
+        with open(sys.argv[0]+".received","a") as log:
+            print(i,file=log)
     if i==0:
         result={"serverInfo":{"gitCommit":"a"*40, "version":"1.6.31"}}
     else:
@@ -107,6 +110,8 @@ def invoke(monkeypatch, capsys, tmp_path, mode):
     argv = ["bench", "--ratchet", ("b" if mode == "wrong_sha" else "a") * 40]
     if mode == "timeout":
         argv.extend(["--timeout", "0.5"])
+    if mode == "deadline":
+        argv.extend(["--limit", "60"])
     monkeypatch.setattr(sys, "argv", argv)
     if mode == "workload":
         monkeypatch.setattr(bench, "QUESTIONS", list(reversed(bench.QUESTIONS)))
@@ -123,6 +128,29 @@ def invoke(monkeypatch, capsys, tmp_path, mode):
     captured = capsys.readouterr()
     assert "private" not in captured.out + captured.err
     return code, json.loads(captured.out)
+
+
+@pytest.mark.parametrize("completed", [0, 44], ids=["after-initialize", "before-first-control"])
+def test_session_deadline_before_send(monkeypatch, capsys, tmp_path, completed):
+    # Session start, initialize, then start/admission/reply for each successful search.
+    clock = iter([0, 0] + [t for i in range(completed) for t in (i, i + 0.125, i + 0.25)])
+    monkeypatch.setattr(bench, "time", SimpleNamespace(monotonic=lambda: next(clock, 60)))
+    code, report = invoke(monkeypatch, capsys, tmp_path, "deadline")
+
+    received = (tmp_path / "bridge.received").read_text().splitlines()
+    assert received == [str(i) for i in range(completed + 1)]  # RPC 0 is initialization.
+    assert code == 1 and report["partial"] and report["errors"] == 1
+    assert report["stop"] == "TimeoutError" and report["stopped_at"] == bench.QUESTIONS[completed]["id"]
+    assert report["ratchet"]["status"] == "RED" and report["ratchet"]["comparison"] == "INCOMPARABLE"
+    assert report["attempted"] == len(report["rows"]) == completed
+    assert report["unattempted"] == 50 - completed
+    assert "failed_attempt" not in report
+    assert report["routes"] == ({"helper": completed} if completed else {})
+    assert report["invalid_controls"] == report["expected_empty"] == 0
+    assert report["missing_stages"] == dict.fromkeys(bench.REQUIRED, 0)
+    assert report["missing_observations"] == {"device": 0, "presence": 0, "retry": 0}
+    if completed:
+        assert report["all"]["e2e"]["p50"] == 250
 
 
 @pytest.mark.parametrize("mode", ["ok", "boundary", "main_routes", "invented", "file_quote"])
