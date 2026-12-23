@@ -40,6 +40,14 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.32] - 2026-12-23
+
+### Fixed
+- When an unfiltered search recognizes a person or project in your question, BrainLayer now shows the entity card alongside the ranked notes. Previously, the card could replace those notes. (#2000)
+
+### Changed
+- The [search benchmark](scripts/search_latency_bench.py) distinguishes verified misses from answers found by a local fallback. The [latency guide](docs/search-latency.md) includes the 23 December runs on 1.6.31. (#1999)
+
 ## [1.6.31] - 2026-12-22
 
 ### Added

@@ -86,7 +86,7 @@ nonempty recoveries after helper misses. Inspect row outcomes and
 can exit zero after receiving degraded replies. Only the ratchet enforces
 the comparison and health checks.
 
-## Installed main measurement
+## Installed 1.6.31 measurement
 
 On 23 December 2026, each Mac completed one 50-question run through the
 installed 1.6.31 stdio bridge. SHA-256 checks verified that both ran the
@@ -249,8 +249,10 @@ They never contribute to duration sums.
 | x | A time-limited full-text lookup was interrupted (1), even if semantic results survived |
 
 An unavailable device, presence decision or binary retry observation stays
-unknown. Durations add across passes, including an empty entity lookup
-followed by general search. A later pass cannot clear an earlier retry.
+unknown. In 1.6.32, recognizing an entity in an unfiltered question adds
+card details to the ranked search. It no longer starts a separate search
+for notes about that entity. Durations add across passes. A later pass
+cannot clear an earlier retry.
 Without a completed binary pass, `b` is absent. Device and presence labels
 require consistent observations across encodes. A policy that never reads
 idle time cannot supply a presence decision.
