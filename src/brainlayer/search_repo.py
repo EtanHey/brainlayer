@@ -1758,6 +1758,7 @@ class SearchMixin:
                 ORDER BY v.distance
                 """
         results = list(cursor.execute(query, params))
+        retried = False
         source_class_filter_active = bool(getattr(self, "_has_source_class", False))
         if len(results) < n_results and (not brainbar_helper_fast_profile or source_class_filter_active):
             retry_k = self._effective_knn_k(
@@ -1770,6 +1771,8 @@ class SearchMixin:
             )
             if retry_k > effective_k:
                 results = list(cursor.execute(query, [query_bytes, retry_k] + filter_params))
+                retried = True
+        search_profile.observation("retry", int(retried))
         results = results[:n_results]
 
         ids = []
@@ -2244,10 +2247,12 @@ class SearchMixin:
                     return list(cursor.execute(query_sql, params))
                 except apsw.InterruptError:
                     if timeout_ms is not None:
+                        search_profile.observation("ftsInterrupted", 1)
                         return []
                     raise
                 except apsw.Error as exc:
                     if timeout_ms is not None and "interrupted" in str(exc).lower():
+                        search_profile.observation("ftsInterrupted", 1)
                         return []
                     raise
                 finally:

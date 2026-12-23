@@ -1291,7 +1291,9 @@ async def _brain_search_dispatch(
             loop = asyncio.get_running_loop()
             with search_profile.measure("embed"):
                 model = _get_embedding_model()
-                query_embedding = await loop.run_in_executor(None, model.embed_query, query)
+                query_embedding = await loop.run_in_executor(
+                    None, contextvars.copy_context().run, model.embed_query, query
+                )
             kg_n_results = _origin_candidate_count(num_results) if order == "origin" else num_results
 
             with _vector_store_checkout() as store:
@@ -1959,7 +1961,7 @@ async def _search(
 
             try:
                 try:
-                    embed_future = loop.run_in_executor(None, embed_query_guarded)
+                    embed_future = loop.run_in_executor(None, contextvars.copy_context().run, embed_query_guarded)
                 except Exception:
                     release_embed_lock_once()
                     raise
@@ -2459,7 +2461,8 @@ async def _think(
         loop = asyncio.get_running_loop()
 
         def _embed(text: str) -> list[float]:
-            return model.embed_query(text)
+            with search_profile.measure("embed"):
+                return model.embed_query(text)
 
         normalized_project = _normalize_project_name(project)
         prefilter_project = _prefilter_project_for_consumer_scope(normalized_project, consumer_scope)
@@ -2512,7 +2515,8 @@ async def _recall(
         loop = asyncio.get_running_loop()
 
         def _embed(text: str) -> list[float]:
-            return model.embed_query(text)
+            with search_profile.measure("embed"):
+                return model.embed_query(text)
 
         with _vector_store_checkout() as store:
             result = await loop.run_in_executor(

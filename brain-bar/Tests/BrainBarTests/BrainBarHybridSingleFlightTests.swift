@@ -155,6 +155,33 @@ final class BrainBarHybridSingleFlightTests: XCTestCase {
         XCTAssertTrue(helper.requests.allSatisfy { $0["_meta"] == nil })
     }
 
+    func testSearchObservationsAreOptInAndAllowlisted() throws {
+        let path = brainBarTestTemporaryPath() + "observations-\(UUID().uuidString).db"
+        defer { removeBrainBarTestDatabase(path) }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        func route(_ observations: [String: Any], requested: Bool) throws -> [String: Any] {
+            let client = RecordingHybridSearchClient(response: .init(text: "hit", metadata: ["ms": observations]))
+            let router = MCPRouter(profile: "full", hybridSearchClient: client)
+            router.setDatabases(write: db, read: db)
+            let reply = router.handle(["jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": ["name": "brain_search", "_meta": ["brainlayer/timing": requested],
+                           "arguments": ["query": "fixture"]]])
+            let result = try XCTUnwrap(reply["result"] as? [String: Any])
+            return try XCTUnwrap(result["_meta"] as? [String: Any])
+        }
+        let observations: [String: Any] = ["device": "cpu", "presence": "present", "retry": 1, "ftsInterrupted": 1]
+        XCTAssertEqual(try route(observations, requested: false) as? [String: String], ["s": "h"])
+        let timed = try route(observations, requested: true)
+        try checkTiming(timed)
+        XCTAssertEqual(timed["d"] as? String, "cpu")
+        XCTAssertEqual(timed["i"] as? String, "present")
+        XCTAssertEqual(timed["b"] as? Int, 1)
+        XCTAssertEqual(timed["x"] as? Int, 1)
+        let invalid = try route(["device": "private", "presence": "private", "retry": -1, "ftsInterrupted": "private"], requested: true)
+        XCTAssertEqual(Set(invalid.keys), ["s", "ms"])
+    }
+
     func testTimingOnHelperAndLocalRoutes() throws {
         let path = brainBarTestTemporaryPath() + "timing-\(UUID().uuidString).db"
         defer { removeBrainBarTestDatabase(path) }
