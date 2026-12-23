@@ -88,18 +88,20 @@ the comparison and health checks.
 
 ## Installed main measurement
 
-Both runs used the installed 1.6.31 stdio bridge and reported server revision
-`572a4297cb5b2c63e97f55e930f5288e2a21c08b`. The M4 Max app, keg and release
-matched main on 23 December 2026. The M1 Pro run from 22 December is a
-historical reference. Its keg and ordered workload IDs matched, but it lacks
-independent script and workload hashes. The machines have different stores.
-Neither receipt identifies the encoder device.
+On 23 December 2026, each Mac completed one 50-question run through the
+installed 1.6.31 stdio bridge. SHA-256 checks verified that both ran the
+same unchanged benchmark script and workload from main. On each Mac, the
+app's `GitCommit`, the keg's `BUILD_SHA` and the bridge's server revision
+matched `572a4297cb5b2c63e97f55e930f5288e2a21c08b`.
 
-| Accounting | M4 Max · 23 Dec | M1 Pro · 22 Dec |
+The machines used different stores and had different idle times. Neither run
+identified the encoder device. The endpoint readings alone cannot establish
+which device served a request.
+
+| Accounting | M4 Max | M1 Pro |
 | --- | ---: | ---: |
 | Completed / attempted | 50 / 50 | 50 / 50 |
-| All calls, p50 / p95 (ms) | 3,268.876 / 5,127.343 | 405.354 / 705.396 |
-| First helper call, separate (ms) | 3,592.386 | 465.496 |
+| First helper call, separate (ms) | 3,592.386 | 903.688 |
 | Eligible uncached helper answers after first | 40 | 41 |
 | Local lookups after helper misses | 9 | 8 |
 | Of those, nonempty local answers | 3 | 1 |
@@ -107,30 +109,30 @@ Neither receipt identifies the encoder device.
 | Of those, absent-tag controls | 6 | 6 |
 | Other empties | 0 | 1 |
 | Reported cache hits / errors | 0 / 0 | 0 / 0 |
-| HID idle at start / end (seconds, rounded) | 11,816 / 11,963 | 35,641 / 35,666 |
+| HID idle at start / end (seconds, rounded) | 11,816 / 11,963 | 185 / 211 |
 
 Each stage shows nearest-rank p50 / p95 in milliseconds, calculated independently.
 Sample counts follow the column headings unless shown in parentheses. Eligible
 columns exclude the first call and all local routes. Only the M4 cohort sets
-the ratchet. The M1 reference provides stage aggregates for eligible calls only.
+the ratchet.
 
-| Stage | M4 all (50) | M4 eligible (40) | M1 eligible (41) |
-| --- | ---: | ---: | ---: |
-| End to end | 3,268.876 / 5,127.343 | 3,268.876 / 3,522.567 | 396.588 / 679.528 |
-| Router total (t) | 3,265.5 / 5,126.1 | 3,265.5 / 3,502.6 | 395.9 / 678.3 |
-| Helper wait (w) | 0.4 / 2.3 | 0.4 / 1.4 | 0.4 / 0.7 |
-| Embedding (e) | 112.8 / 176.1 (49) | 120.7 / 212.3 (39) | 108.7 / 126.2 (40) |
-| Vector search (k) | 2,477.7 / 3,015.8 | 2,865.4 / 2,964.1 | 153 / 490.2 |
-| Float rerank (v) | 75.1 / 161.4 | 82.8 / 161.4 | 23.1 / 33.5 |
-| Full-text merge (f) | 50.8 / 113.6 | 55.4 / 113.6 | 6.9 / 50.2 |
-| Ranking (r) | 21.1 / 88.1 | 23.1 / 88.1 | 9.4 / 32 |
-| Other helper work (h) | 79.6 / 142.9 | 75.9 / 128.1 | 65.4 / 71 |
-| Knowledge graph (g) | 3.3 / 23.7 | 3.5 / 14.9 | 0.3 / 0.7 |
-| Formatting (p) | 0.3 / 0.4 | 0.3 / 0.4 | 0.4 / 0.4 |
-| Local lookup (l) | 19.4 / 7,267.2 (9) | — (0) | — (0) |
-| Unattributed (u) | 0 / 0.1 | 0 / 0.1 | 0 / 0.1 |
+| Stage | M4 all (50) | M4 eligible (40) | M1 all (50) | M1 eligible (41) |
+| --- | ---: | ---: | ---: | ---: |
+| End to end | 3,268.876 / 5,127.343 | 3,268.876 / 3,522.567 | 426.894 / 903.688 | 405.281 / 659.809 |
+| Router total (t) | 3,265.5 / 5,126.1 | 3,265.5 / 3,502.6 | 426.5 / 902.3 | 404.8 / 659 |
+| Helper wait (w) | 0.4 / 2.3 | 0.4 / 1.4 | 0.4 / 14.2 | 0.4 / 14.2 |
+| Embedding (e) | 112.8 / 176.1 (49) | 120.7 / 212.3 (39) | 31.8 / 197.4 (49) | 31.9 / 190.7 (40) |
+| Vector search (k) | 2,477.7 / 3,015.8 | 2,865.4 / 2,964.1 | 163.6 / 508.6 | 161.5 / 508.6 |
+| Float rerank (v) | 75.1 / 161.4 | 82.8 / 161.4 | 40 / 137.8 | 50.2 / 123.9 |
+| Full-text merge (f) | 50.8 / 113.6 | 55.4 / 113.6 | 11.2 / 50.3 | 13.6 / 50.3 |
+| Ranking (r) | 21.1 / 88.1 | 23.1 / 88.1 | 8.6 / 59.6 | 9.8 / 59.6 |
+| Other helper work (h) | 79.6 / 142.9 | 75.9 / 128.1 | 63.9 / 73.4 | 63.7 / 71.4 |
+| Knowledge graph (g) | 3.3 / 23.7 | 3.5 / 14.9 | 0.2 / 0.7 | 0.3 / 0.7 |
+| Formatting (p) | 0.3 / 0.4 | 0.3 / 0.4 | 0.4 / 0.4 | 0.4 / 0.4 |
+| Local lookup (l) | 19.4 / 7,267.2 (9) | — (0) | 8.1 / 1,323 (8) | — (0) |
+| Unattributed (u) | 0 / 0.1 | 0 / 0.1 | 0 / 0.1 | 0 / 0.1 |
 
-All 40 matched calls reported both k and v, consistent with binary KNN
+All 40 eligible M4 calls reported both k and v, consistent with binary KNN
 followed by float reranking. Eleven code and Hebrew questions spent under
 one second in k. Their median k was 686.7 ms, compared with 2,886.9 ms for
 the other 29. Median v was 51.0 and 87.2 ms respectively. A filtered binary
@@ -139,18 +141,22 @@ did not report retries, candidate counts or per-request device and presence.
 Run order and question type remain confounded. The timing data alone cannot
 identify which requests retried or explain the difference.
 
-Both runs lack one eligible embedding time. On the M4 it was the file route.
+Each run lacks one eligible embedding time on the file route.
 The receipts also lack per-request result counts and interruption flags.
 The six control empties on each machine are observations only. Neither run
 can certify the misses under the new evidence rules or pass the health check.
 
 ### Retrieval quality
 
-The separate installed M4 agada run on 23 December recorded 11 empty answers
-among 67 original questions. Five of those empties accounted for 12 relevant
-pairs. The standard set excludes 12 low-power questions, leaving 55.
-The July 2026 report has only aggregates. Its build, search route and provenance
-rules are unknown, so individual regressions and placebo rates cannot be compared.
+The separate installed M4 agada run on 23 December used 67 original questions.
+All 67 prepared inputs matched July 2026, including wording, filters, labels
+and low-power designations. The recovered July rankings show that **recall@5
+fell from 46% to 14% on the same 25 questions with positive labels**.
+December returned 11 empty replies across all 67 questions. Five of those
+questions had known positives, accounting for 12 relevant question–chunk pairs.
+
+The standard set excludes 12 low-power questions, leaving 55. A relevant pair
+links a question to a chunk with a label of at least 2.
 
 | Standard metric (55 questions) | Installed M4 | July |
 | --- | ---: | ---: |
@@ -169,6 +175,20 @@ is 25/55. The positive-only view uses the same 52 pairs.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Standard, all retained | 55 | 5.45% | 6.36% | 6.36% | 9.39% |
 | At least one relevant label | 25 | 12.00% | 14.00% | 14.00% | 20.67% |
+
+Of the 40 relevant pairs in July's top 50 on the standard set, December
+retained eight and gained none. Increasing the December limit to 100 with
+the same arguments recovered **none of the 32 missing pairs**.
+
+| December reply | Standard questions | July pairs at 50 | December pairs at 50 | Missing at 50 | Recovered at 100 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Empty | 10 | 12 | 0 | 12 | 0 |
+| Nonempty entity card | 27 | 17 | 2 | 15 | 0 |
+| Nonempty hybrid | 18 | 11 | 6 | 5 | 0 |
+
+These groups describe the December replies. July's build, executed arguments,
+routing, corpus state and provenance rules remain unverified. The rankings
+cannot explain the losses or establish comparable placebo rates.
 
 Across all 67 questions, the M4 held all 73 labelled chunks, including all
 23 relevant chunks in the vector index. The M1 held none of the 73, giving
