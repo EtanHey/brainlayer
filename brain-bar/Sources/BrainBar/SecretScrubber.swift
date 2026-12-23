@@ -122,6 +122,12 @@ enum SecretScrubber {
             + "(?<value>\(valueChar){24,})\\k<quote>"
         return try! NSRegularExpression(pattern: pattern)
     }()
+    nonisolated(unsafe) private static let stableName = try! NSRegularExpression(
+        pattern: #"^[a-z]{2,}([-_])[a-z]{2,}(?:\1[a-z]{2,})+(?:-[0-9]{4}-[0-9]{2}-[0-9]{2})?$"#
+    )
+    nonisolated(unsafe) private static let namespacedID = try! NSRegularExpression(
+        pattern: #"^[a-z]+:[A-Za-z]{2,}(?:[0-9][A-Za-z]+)?:[0-9]+$"#
+    )
     nonisolated(unsafe) private static let tokenPattern = try! NSRegularExpression(
         pattern: withPythonWordBoundaries(#"\b[A-Za-z0-9_./+=:-]{24,}\b"#)
     )
@@ -250,8 +256,11 @@ enum SecretScrubber {
             // A quoted label always resumes at its value (#960 round 1): the old
             // rule never matched it, so it could start its own match inside.
             position = quoted ? valueRange.location : match.range.location + match.range.length
-            // Escaped JSON also carries colon-delimited IDs.
-            if match.range(withName: "quote").length == 2, value.contains(":") { continue }
+            // Limit identifier shapes to their metadata fields, regardless of quoting.
+            let label = slice.substring(with: match.range(withName: "label"))
+            let range = NSRange(location: 0, length: (value as NSString).length)
+            if label == "stable_key", stableName.firstMatch(in: value, range: range) != nil { continue }
+            if label == "key", namespacedID.firstMatch(in: value, range: range) != nil { continue }
             if index.overlaps(valueStart, valueEnd) || isJoinKeyLike(value)
                 || looksLikePathOrURL(value) || !isHighEntropy(value) {
                 if !quoted, looksLikePathOrURL(value) {

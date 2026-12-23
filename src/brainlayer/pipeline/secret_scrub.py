@@ -101,6 +101,8 @@ _SECRET_LABEL_RE = re.compile(
     r"(?P=quote)",
     re.IGNORECASE,
 )
+_STABLE_NAME_RE = re.compile(r"[a-z]{2,}([-_])[a-z]{2,}(?:\1[a-z]{2,})+(?:-[0-9]{4}-[0-9]{2}-[0-9]{2})?")
+_NAMESPACED_ID_RE = re.compile(r"[a-z]+:[A-Za-z]{2,}(?:[0-9][A-Za-z]+)?:[0-9]+")
 _TOKEN_RE = re.compile(r"\b[A-Za-z0-9_./+=:-]{24,}\b")
 _HEX_RE = re.compile(r"\b[0-9a-fA-F]{16,}\b")
 _UUID_RE = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
@@ -192,8 +194,11 @@ def _assignment_redactions(text: str, existing: list[SecretRedaction], *, offset
             pos = match.start("value")
         else:
             pos = match.end()
-        # Escaped JSON also carries namespaced IDs such as "project:build:12345".
-        if len(match.group("quote")) == 2 and ":" in value:
+        # Only these metadata fields carry slugs or namespaced IDs. Punctuation
+        # alone cannot distinguish an identifier from a credential.
+        if match["label"] == "stable_key" and _STABLE_NAME_RE.fullmatch(value):
+            continue
+        if match["label"] == "key" and _NAMESPACED_ID_RE.fullmatch(value):
             continue
         if _is_rejected_assignment(value, value_start, value_end, existing_index):
             if not match.group("label_quote") and _looks_like_path_or_url(value):
