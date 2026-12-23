@@ -95,14 +95,14 @@ _SECRET_LABEL_RE = re.compile(
     r"(?<![A-Za-z0-9_.-])"
     rf"(?=[A-Za-z0-9_.-]*?{_LABEL_KEYWORD})"
     r"(?P<label>[A-Za-z0-9_.-]*[A-Za-z0-9_])"
-    r"""(?P<label_quote>(?:\\?["'])?)\s*[=:]\s*"""
-    r"""(?P<quote>(?:\\?["'])?)"""
+    r"""(?P<label_quote>(?:\\*["'])?)\s*[=:]\s*"""
+    r"""(?P<quote>(?:\\*["'])?)"""
     rf"(?P<value>[A-Za-z0-9_./+=:-]{{{MIN_ENTROPY_TOKEN_LENGTH},}})"
     r"(?P=quote)",
     re.IGNORECASE,
 )
 _STABLE_NAME_RE = re.compile(r"[a-z]{2,}([-_])[a-z]{2,}(?:\1[a-z]{2,})+(?:-[0-9]{4}-[0-9]{2}-[0-9]{2})?")
-_NAMESPACED_ID_RE = re.compile(r"[a-z]+:[A-Za-z]{2,}(?:[0-9][A-Za-z]+)?:[0-9]+")
+_NAMESPACED_ID_RE = re.compile(r"[a-z]+:(?=[A-Za-z0-9]{1,16}:)[A-Za-z]{2,}(?:[0-9][A-Za-z]+)?:[0-9]+")
 _TOKEN_RE = re.compile(r"\b[A-Za-z0-9_./+=:-]{24,}\b")
 _HEX_RE = re.compile(r"\b[0-9a-fA-F]{16,}\b")
 _UUID_RE = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
@@ -123,8 +123,10 @@ def scrub_secrets(text: str, *, providers: frozenset[str] | None = None) -> Secr
     if providers is not None:
         spans = [span for span in spans if span.provider in providers]
     else:
+        # Earlier windows may have only part of an assignment. Only providers take precedence.
+        provider_spans = spans.copy()
         for start, end in windows:
-            spans.extend(_assignment_redactions(text[start:end], spans, offset=start))
+            spans.extend(_assignment_redactions(text[start:end], provider_spans, offset=start))
     # A window may end mid-token. Prefer the complete match from the next window.
     spans = _without_overlaps(sorted(spans, key=lambda item: (item.start, -item.end)))
 

@@ -117,8 +117,8 @@ enum SecretScrubber {
         let keywords = ["key", "token", "secret", "password", "api", "auth", "access"]
             .map(pythonCaseless).joined(separator: "|")
         let pattern = "(?<!\(labelChar))(?=\(labelChar)*?(?:\(keywords)))"
-            + "(?<label>\(labelChar)*\(labelEndChar))" + #"(?<labelquote>(?:\\?["'])?)"#
-            + "\(pythonWhitespace)*[=:]\(pythonWhitespace)*" + #"(?<quote>(?:\\?["'])?)"#
+            + "(?<label>\(labelChar)*\(labelEndChar))" + #"(?<labelquote>(?:\\*["'])?)"#
+            + "\(pythonWhitespace)*[=:]\(pythonWhitespace)*" + #"(?<quote>(?:\\*["'])?)"#
             + "(?<value>\(valueChar){24,})\\k<quote>"
         return try! NSRegularExpression(pattern: pattern)
     }()
@@ -126,7 +126,7 @@ enum SecretScrubber {
         pattern: #"^[a-z]{2,}([-_])[a-z]{2,}(?:\1[a-z]{2,})+(?:-[0-9]{4}-[0-9]{2}-[0-9]{2})?$"#
     )
     nonisolated(unsafe) private static let namespacedID = try! NSRegularExpression(
-        pattern: #"^[a-z]+:[A-Za-z]{2,}(?:[0-9][A-Za-z]+)?:[0-9]+$"#
+        pattern: #"^[a-z]+:(?=[A-Za-z0-9]{1,16}:)[A-Za-z]{2,}(?:[0-9][A-Za-z]+)?:[0-9]+$"#
     )
     nonisolated(unsafe) private static let tokenPattern = try! NSRegularExpression(
         pattern: withPythonWordBoundaries(#"\b[A-Za-z0-9_./+=:-]{24,}\b"#)
@@ -157,9 +157,11 @@ enum SecretScrubber {
                 }
             }
         }
+        // Earlier windows may have only part of an assignment. Only providers take precedence.
+        let providerSpans = spans
         for window in windows {
             let slice = full.substring(with: NSRange(location: window.start, length: window.end - window.start)) as NSString
-            for span in assignmentSpans(in: slice, offset: window.start, existing: spans) {
+            for span in assignmentSpans(in: slice, offset: window.start, existing: providerSpans) {
                 spans.append(Span(start: span.start, end: span.end, provider: span.provider, order: order))
                 order += 1
             }

@@ -16,6 +16,105 @@
       "expected_quarantine_count": 3
     },
     {
+      "name": "escaped-assignment-depth-2",
+      "input": "\\\\\"api_key\\\\\": \\\\\"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQR\\\\\"",
+      "expected_text": "\\\\\"api_key\\\\\": \\\\\"[REDACTED:assignment]\\\\\"",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "escaped-assignment-depth-3",
+      "input": "\\\\\\\"api_key\\\\\\\": \\\\\\\"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQR\\\\\\\"",
+      "expected_text": "\\\\\\\"api_key\\\\\\\": \\\\\\\"[REDACTED:assignment]\\\\\\\"",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "escaped-assignment-depth-4",
+      "input": "\\\\\\\\\"api_key\\\\\\\\\": \\\\\\\\\"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQR\\\\\\\\\"",
+      "expected_text": "\\\\\\\\\"api_key\\\\\\\\\": \\\\\\\\\"[REDACTED:assignment]\\\\\\\\\"",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "assignment-window-24",
+      "input": "{{x*131039}} api_key=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQR",
+      "expected_text": "{{x*131039}} api_key=[REDACTED:assignment]",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "assignment-window-30",
+      "input": "{{x*131033}} api_key=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQR",
+      "expected_text": "{{x*131033}} api_key=[REDACTED:assignment]",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "assignment-window-43",
+      "input": "{{x*131020}} api_key=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQR",
+      "expected_text": "{{x*131020}} api_key=[REDACTED:assignment]",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "assignment-window-nested-quoted",
+      "input": "{{x*131016}} \"cache_key\": \"part:token=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQR\"",
+      "expected_text": "{{x*131016}} \"cache_key\": \"[REDACTED:assignment]\"",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "assignment-window-nested-quoted-path",
+      "input": "{{x*131014}} \"cache_key\": \"/tmp/x:token=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQR\"",
+      "expected_text": "{{x*131014}} \"cache_key\": \"/tmp/x:token=[REDACTED:assignment]\"",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "assignment-window-nested-bare-path",
+      "input": "{{x*131020}} api_key=/tmp/x:token=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQR",
+      "expected_text": "{{x*131020}} api_key=/tmp/x:token=[REDACTED:assignment]",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "namespaced-key-long",
+      "input": "key=\"svc:abcdefghijklmnopqrstuvwxyz:7\"",
+      "expected_text": "key=\"[REDACTED:assignment]\"",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "namespaced-key-limit",
+      "input": "key=\"service:abcdefgh7ijklmnop:1234\"",
+      "expected_text": "key=\"[REDACTED:assignment]\"",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
       "name": "assignment-punctuation",
       "input": "stable_key=0123456789-abcdefghij_KLMNOPQRST {\"stable_key\": \"0123456789-abcdefghij_KLMNOPQRST\"} \"{\\\"stable_key\\\": \\\"0123456789-abcdefghij_KLMNOPQRST\\\"}\" stable_key=abcde-fghij_klmno-pqrst_uvwxyz {\"stable_key\": \"abcde-fghij_klmno-pqrst_uvwxyz\"} \"{\\\"stable_key\\\": \\\"abcde-fghij_klmno-pqrst_uvwxyz\\\"}\"",
       "expected_text": "stable_key=[REDACTED:assignment] {\"stable_key\": \"[REDACTED:assignment]\"} \"{\\\"stable_key\\\": \\\"[REDACTED:assignment]\\\"}\" stable_key=[REDACTED:assignment] {\"stable_key\": \"[REDACTED:assignment]\"} \"{\\\"stable_key\\\": \\\"[REDACTED:assignment]\\\"}\"",

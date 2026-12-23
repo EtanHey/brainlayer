@@ -116,6 +116,23 @@ final class SecretScrubberGoldenTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(started), 2.0)
     }
 
+    func testEscapedLabelRunsAreFast() {
+        let units = [
+            ("hyphens", "key-"), ("slashes", "\\"), ("quotes", "\\\""),
+            ("labels", "key\\\""), ("separators", "k_key\\\": "),
+            ("end-slash", "key\\"), ("three-slashes", "k_key" + String(repeating: "\\", count: 3)),
+        ]
+        let size = 128 * 1024
+        for (name, unit) in units {
+            let text = String(String(repeating: unit, count: size / unit.count + 1).prefix(size))
+            let started = Date()
+            _ = SecretScrubber.scrub(text)
+            let elapsed = Date().timeIntervalSince(started)
+            print("128 KiB scrub \(name) \(elapsed) seconds")
+            XCTAssertLessThan(elapsed, 2.0, name)
+        }
+    }
+
     func testThousandsOfFindingsAreFast() {
         let value = "aB3dE5gH7jK9mN1pQ2rS4tU6vW8xY0zC"
         let line = "\"api_key\":\"\(value)\","
