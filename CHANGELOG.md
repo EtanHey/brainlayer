@@ -40,6 +40,14 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.32] - 2026-12-23
+
+### Fixed
+- When a search names a known entity, the notes now come from the normal ranked search instead of a separate entity-only search. The entity card, when requested, is added beside them instead of replacing them. (#2000)
+
+### Changed
+- The [search benchmark](scripts/search_latency_bench.py) distinguishes verified misses from answers found by a local fallback. The [latency guide](docs/search-latency.md) includes the 23 December runs on 1.6.31. (#1999)
+
 ## [1.6.31] - 2026-12-22
 
 ### Added
