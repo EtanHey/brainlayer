@@ -60,6 +60,7 @@ enum SecretScrubber {
         ("groq", #"\bgsk_[A-Za-z0-9]{40,}\b"#),
         ("tailscale", #"\btskey-[a-z]+-[A-Za-z0-9]{6,}-[A-Za-z0-9]{16,}\b"#),
         ("vercel", #"\bvc[kpi]_[A-Za-z0-9]{20,}\b"#),
+        ("notion", #"\b(?:ntn_|secret_)[A-Za-z0-9]{32,}\b"#),
     ]
 
     static var providerNames: [String] { providerPatternSources.map(\.0) }
@@ -111,13 +112,13 @@ enum SecretScrubber {
 
     // _SECRET_LABEL_RE, post #960: the label is one whole run of label characters
     // that contains a keyword and ends on a word character; an optional quote after
-    // it accepts JSON / dict keys.
+    // it accepts JSON / dict keys, including quotes escaped inside a JSON string.
     nonisolated(unsafe) private static let labelPattern: NSRegularExpression = {
         let keywords = ["key", "token", "secret", "password", "api", "auth", "access"]
             .map(pythonCaseless).joined(separator: "|")
         let pattern = "(?<!\(labelChar))(?=\(labelChar)*?(?:\(keywords)))"
-            + "(?<label>\(labelChar)*\(labelEndChar))(?<labelquote>[\"']?)"
-            + "\(pythonWhitespace)*[=:]\(pythonWhitespace)*(?<quote>[\"']?)"
+            + "(?<label>\(labelChar)*\(labelEndChar))" + #"(?<labelquote>(?:\\?["'])?)"#
+            + "\(pythonWhitespace)*[=:]\(pythonWhitespace)*" + #"(?<quote>(?:\\?["'])?)"#
             + "(?<value>\(valueChar){24,})\\k<quote>"
         return try! NSRegularExpression(pattern: pattern)
     }()
@@ -249,6 +250,8 @@ enum SecretScrubber {
             // A quoted label always resumes at its value (#960 round 1): the old
             // rule never matched it, so it could start its own match inside.
             position = quoted ? valueRange.location : match.range.location + match.range.length
+            // Escaped JSON also carries colon-delimited IDs.
+            if match.range(withName: "quote").length == 2, value.contains(":") { continue }
             if index.overlaps(valueStart, valueEnd) || isJoinKeyLike(value)
                 || looksLikePathOrURL(value) || !isHighEntropy(value) {
                 if !quoted, looksLikePathOrURL(value) {
@@ -287,11 +290,12 @@ enum SecretScrubber {
         return out
     }
 
-    /// Spans sorted by (start, end, insertion order); keep the first of any
+    /// Prefer a complete match over one cut short by a window at the same start.
+    /// Spans sorted by (start, -end, insertion order); keep the first of any
     /// overlapping group. No span is empty, so "overlaps a kept span" is exactly
     /// "starts before the furthest kept end" (same argument as #961).
     private static func withoutOverlaps(_ spans: [Span]) -> [Span] {
-        let sorted = spans.sorted { ($0.start, $0.end, $0.order) < ($1.start, $1.end, $1.order) }
+        let sorted = spans.sorted { ($0.start, -$0.end, $0.order) < ($1.start, -$1.end, $1.order) }
         var kept: [Span] = []
         var furthestEnd = -1
         for span in sorted where span.start >= furthestEnd {

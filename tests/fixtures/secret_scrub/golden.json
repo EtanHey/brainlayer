@@ -2,6 +2,34 @@
   "_comment": "Shared golden fixture for the secret scrubber. Asserted by tests/test_secret_scrub_golden.py (Python) and brain-bar/Tests/BrainBarTests/SecretScrubberGoldenTests.swift (Swift) so the two implementations cannot drift. Every token here is synthetic: zeros or an alphabet walk. Any run of 16+ identical characters is written {{c*N}} and expanded by both harnesses before use, so no token-shaped literal is committed (GitHub push protection rightly blocks even all-zero ones). The file is ASCII-escaped so invisible characters (ZWJ, U+001C, combining marks) stay visible in review. Regenerate only together with a deliberate rule change in BOTH implementations.",
   "cases": [
     {
+      "name": "notion-across-window",
+      "input": "{{x*131031}} ntn_{{0*46}}",
+      "expected_text": "{{x*131031}} [REDACTED:notion]",
+      "expected_providers": [
+        "notion"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "notion",
+      "input": "ntn_{{0*46}} secret_{{a*43}}",
+      "expected_text": "[REDACTED:notion] [REDACTED:notion]",
+      "expected_providers": [
+        "notion",
+        "notion"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "escaped-assignment",
+      "input": "\"{\\\"SERVICE_TOKEN\\\": \\\"0123456789abcdefghijKLMNOPQRST\\\"}\"",
+      "expected_text": "\"{\\\"SERVICE_TOKEN\\\": \\\"[REDACTED:assignment]\\\"}\"",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
       "name": "anthropic",
       "input": "key sk-ant-api03-{{0*40}} end",
       "expected_text": "key [REDACTED:anthropic] end",

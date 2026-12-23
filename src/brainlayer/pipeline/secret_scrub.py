@@ -79,6 +79,7 @@ _PROVIDER_PATTERNS = (
     # tskey-<kind>-<key id>-<secret>, kind in auth/api/client/webhook/scim.
     _ProviderPattern("tailscale", re.compile(r"\btskey-[a-z]+-[A-Za-z0-9]{6,}-[A-Za-z0-9]{16,}\b")),
     _ProviderPattern("vercel", re.compile(r"\bvc[kpi]_[A-Za-z0-9]{20,}\b")),
+    _ProviderPattern("notion", re.compile(r"\b(?:ntn_|secret_)[A-Za-z0-9]{32,}\b")),
 )
 
 _LABEL_KEYWORD = r"(?:key|token|secret|password|api|auth|access)"
@@ -89,13 +90,13 @@ _LABEL_KEYWORD = r"(?:key|token|secret|password|api|auth|access)"
 # the keyword and went roughly cubic on long hyphen-joined text: 4 KB of
 # "key-" took ~20 s, and a 128 KB scan window could stall ingest for hours.
 # The label still ends on a word character, as the old \b required. The
-# optional quote after it accepts JSON / dict keys ("api_key": "...").
+# optional quotes may be escaped when the assignment is inside a JSON string.
 _SECRET_LABEL_RE = re.compile(
     r"(?<![A-Za-z0-9_.-])"
     rf"(?=[A-Za-z0-9_.-]*?{_LABEL_KEYWORD})"
     r"(?P<label>[A-Za-z0-9_.-]*[A-Za-z0-9_])"
-    r"(?P<label_quote>[\"']?)\s*[=:]\s*"
-    r"(?P<quote>[\"']?)"
+    r"""(?P<label_quote>(?:\\?["'])?)\s*[=:]\s*"""
+    r"""(?P<quote>(?:\\?["'])?)"""
     rf"(?P<value>[A-Za-z0-9_./+=:-]{{{MIN_ENTROPY_TOKEN_LENGTH},}})"
     r"(?P=quote)",
     re.IGNORECASE,
@@ -122,7 +123,8 @@ def scrub_secrets(text: str, *, providers: frozenset[str] | None = None) -> Secr
     else:
         for start, end in windows:
             spans.extend(_assignment_redactions(text[start:end], spans, offset=start))
-    spans = _without_overlaps(sorted(spans, key=lambda item: (item.start, item.end)))
+    # A window may end mid-token. Prefer the complete match from the next window.
+    spans = _without_overlaps(sorted(spans, key=lambda item: (item.start, -item.end)))
 
     scrubbed = _apply_redactions(text, spans) if spans else text
     if providers is not None:
@@ -190,6 +192,9 @@ def _assignment_redactions(text: str, existing: list[SecretRedaction], *, offset
             pos = match.start("value")
         else:
             pos = match.end()
+        # Escaped JSON also carries namespaced IDs such as "project:build:12345".
+        if len(match.group("quote")) == 2 and ":" in value:
+            continue
         if _is_rejected_assignment(value, value_start, value_end, existing_index):
             if not match.group("label_quote") and _looks_like_path_or_url(value):
                 # Same for a rejected path ("api_key=/tmp/x:token=<secret>"):
@@ -240,7 +245,7 @@ def _quarantine_unlabeled_entropy(
     return quarantined
 
 
-# Both de-overlap passes take spans sorted by (start, end) and keep the first of
+# Both de-overlap passes take spans sorted by start and keep the first of
 # any overlapping group. Every kept span starts at or before the current one, so
 # the current span overlaps some kept span exactly when it starts before the
 # furthest kept end. That holds because no span is empty: every pattern has a
