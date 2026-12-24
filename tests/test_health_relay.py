@@ -34,7 +34,7 @@ def relay(monkeypatch):
 
     # Isolate delivery/dedup mechanics from observation confirmation. The real gate
     # is exercised across separate run() calls in test_health_relay_wake.py.
-    def confirmed(issues, state, measured):
+    def confirmed(issues, state, *_):
         state["warnings"] = []
         return issues
 
@@ -53,6 +53,9 @@ def env(tmp_path):
         "inbox": str(inbox),
         "state_dir": str(tmp_path / "state"),
         "hosts": [{"id": "m4-max", "label": "M4 Max", "transport": "local", "dir": str(data)}],
+        # Delivery mechanics only. The shipped timers are covered by test_health_relay_lifecycle.py.
+        "repeat_seconds": 0,
+        "flap_seconds": 0,
     }
     path = tmp_path / "relay.json"
     path.write_text(json.dumps(config))
@@ -380,6 +383,7 @@ def test_carrier_is_stdlib_only():
     imported = {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
     imported |= {n.module.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
     allowed = {"__future__", "argparse", "fcntl", "inspect", "json", "os", "re", "stat", "subprocess", "sys"}
+    allowed |= {"hashlib", "ssl", "threading", "urllib"}  # the wake POST
     assert imported <= allowed | {"time", "datetime", "pathlib", "selectors", "shlex", "math", "ctypes"}
     for forbidden in ("sqlite", "apsw", "launchctl", "--heal", "osascript", "drive", "token"):
         assert forbidden not in SCRIPT.read_text().lower()
@@ -476,7 +480,7 @@ def test_deep_source_is_corrupt_preserves_incidents_and_delivers_pending(relay, 
 def test_run_helper_rejects_ack_without_a_complete_alert(relay, env, monkeypatch):
     _alerts(env, {"backup-daily": "x"})
 
-    def drop_events(cfg, state, path):
+    def drop_events(cfg, state, path, *_):
         state["outbox"] = []
         relay._save_state(path, state)
 
@@ -529,6 +533,7 @@ def test_state_loss_refuses_bootstrap_until_explicit_new_epoch(relay, env, monke
     assert _status(env) == {
         "ts": _status(env)["ts"],
         "error": "state-missing",
+        "wake_error": None,
         "pending": None,
         "hosts": {},
         "warnings": {},

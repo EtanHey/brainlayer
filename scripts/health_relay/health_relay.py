@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Independent BrainLayer health relay: per-host evidence -> primary inbox + optional escalation.
+"""Independent BrainLayer health relay: per-host evidence -> primary inbox, escalation inbox, webhook.
 
 Runs from its own LaunchAgent on the inbox's Mac, outside the BrainLayer supervisor, so it still
 observes when that supervisor is dead. Remote hosts are read over an existing SSH alias with a
-fixed reader program on stdin. Stdlib only: it never imports BrainLayer, opens a database, reads
-credentials, heals, or runs a producer. It reads job-alerts, the badge, watcher health, the
+fixed reader program on stdin. Stdlib only: it never imports BrainLayer, opens a database, heals,
+or runs a producer. The one secret it reads is the optional wake URL, which it never prints. It reads job-alerts, the badge, watcher health, the
 supervisor job manifest and the pause sentinel, and nothing else.
 
 Delivery is at-least-once with whole-line dedup. Pending events are persisted before any append.
@@ -12,12 +12,16 @@ Every attempt appends one self-contained record in a single write, so no record 
 bytes before it: other inbox writers do not take `relay.lock`, and may append at any moment. An
 event is acknowledged only when, after an inbox fsync in the same run, the inbox holds its exact
 BLOCKED line and its marker as whole lines. Torn fragments are left in place and never counted.
+
+The wake webhook cannot be read back, so it is at-least-once without dedup: a POST is retried on
+the next tick until a 2xx answer has been saved. One that timed out may have arrived.
 """
 
 from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import inspect
 import json
 import math
@@ -25,11 +29,17 @@ import os
 import re
 import selectors
 import shlex
+import ssl
+import stat
 import subprocess
 import sys
+import threading
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 SAFE_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 SAFE_LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,31}$")
@@ -54,17 +64,57 @@ READ_STATES = ("ok", "absent", "unreadable", "oversize", "corrupt")
 HEALTH_LABEL, WATCH_LABEL = "com.brainlayer.health-check", "com.brainlayer.watch"
 MAX_SOURCE_BYTES, MAX_OUTPUT_BYTES, MAX_DELIVER_PER_RUN, MAX_CLOSED = 262144, 2097152, 32, 128
 CLOCK_SKEW_SECONDS = 300
-WAKE_GAP_SECONDS = 900  # Three times the LaunchAgent's 300-second StartInterval.
+# How long the relay may go without a reading before old readings stop counting. The LaunchAgent
+# runs every 120 s; this stays at 900 s so a loaded Mac that delays a few runs can still confirm.
+WAKE_GAP_SECONDS = 900
 PRIMARY_INBOX_ERRORS = frozenset(("inbox-unavailable", "inbox-unreadable", "inbox-append-failed", "inbox-ack-missing"))
-# Real outages only; backup-protection alerts stay in the primary collab (orc, 2026-10-30).
+# What is forwarded beyond the primary inbox unless a destination lists its own `issues`.
+# The owner's order of 2026-12-24 replaced the narrow list of 2026-10-30. `job-alert:backup-snapshot`
+# stays out: it fires on every ordinary wait.
 ESCALATION_ISSUES = (
     "host-unreachable",
     "health-stale",
     "watcher-stale",
+    "badge:outcome-.*",
+    "badge:brain-search-canary-failed",
+    "source-[a-z]+:badge",
     "job-alert:mcp-transport",
     "job-alert:brainbar-activation",
-    "badge:brain-search-canary-failed",
-    "source-missing:badge",
+    "job-alert:backup-daily",
+    "job-alert:backup-snapshot-deferral-alarm",
+    "job-alert:jsonl-backup",
+)
+FORWARD_AFTER_SECONDS = 300
+WAKE_TIMEOUT_SECONDS = 20
+SYSTEM_CA_FILE = "/etc/ssl/cert.pem"
+# Destination -> the state key holding what it is still owed.
+OUTBOXES = {"primary": "outbox", "escalation": "escalation_outbox", "wake": "wake_outbox"}
+KINDS = ("blocked", "still", "cleared")
+# One plain sentence per issue class, after "<label>: ". First full match wins.
+SENTENCES = (
+    ("host-unreachable", "this Mac does not answer, so its health is unknown"),
+    ("health-stale", "the health check has stopped reporting, so new faults would not be seen"),
+    ("watcher-stale", "the program that saves conversations has stopped reporting"),
+    ("badge:outcome-ingest", "new conversations are not catching up"),
+    ("badge:outcome-embedding", "new memories cannot be found by meaning yet, and the backlog is not moving"),
+    ("badge:outcome-stores", "memories that agents store are not being saved in time"),
+    ("badge:outcome-search|badge:brain-search-canary-failed", "memory search is failing"),
+    ("badge:outcome-backup-local", "there is no good recent copy of the memory database on this Mac"),
+    ("badge:outcome-backup-offsite", "there is no good recent copy of the memory database off this Mac"),
+    ("badge:outcome-transcripts|job-alert:jsonl-backup", "conversation files are not being backed up"),
+    ("badge:outcome-[a-z]+-auth", "the backup kept off this Mac needs a new sign-in"),
+    ("badge:outcome-integrity", "the memory database may be damaged"),
+    ("badge:outcome-disk", "there is not enough free disk space for the next backup"),
+    ("badge:outcome-monitor", "the health check itself is not working properly"),
+    ("job-alert:mcp-transport", "agents cannot reach their memory"),
+    ("job-alert:brainbar-activation", "BrainBar did not start after an update"),
+    ("job-alert:backup-daily", "the daily database backup failed"),
+    ("job-alert:backup-snapshot", "a database backup had to wait"),
+    ("job-alert:backup-snapshot-deferral-alarm", "the database backup has been put off for too long"),
+    ("source-[a-z]+:badge", "the health check's result cannot be read, so faults would not be seen"),
+    ("source-.*", "one of the health files cannot be read"),
+    ("badge:.*", "BrainBar reports a critical fault"),
+    ("job-alert:.*", "a background job reports a fault"),
 )
 DEFAULTS = {
     "first_run_grace_seconds": 900,
@@ -72,6 +122,8 @@ DEFAULTS = {
     "watcher_max_age_seconds": 600,
     "unreachable_after": 3,
     "ssh_timeout_seconds": 45,
+    "repeat_seconds": 7200,  # 0 turns repeats off
+    "flap_seconds": 1800,
 }
 
 
@@ -139,33 +191,34 @@ def _match(pattern, value) -> str:
     return value
 
 
+def _forwarding(item, target: str) -> dict:
+    """Validate one optional destination: where it goes, after how long, and for which issues."""
+    if not isinstance(item, dict) or target not in item:
+        raise RelayError("config-invalid")
+    after = item.get("after_seconds", FORWARD_AFTER_SECONDS)
+    patterns = item.get("issues", list(ESCALATION_ISSUES))
+    if (
+        type(after) is not int
+        or not 0 <= after <= 2**31 - 1
+        or not isinstance(patterns, list)
+        or not all(isinstance(p, str) for p in patterns)
+    ):
+        raise RelayError("config-invalid")
+    try:
+        return {target: _abs(item[target]), "after_seconds": after, "issues": [re.compile(p) for p in patterns]}
+    except re.error:
+        raise RelayError("config-invalid") from None
+
+
 def load_config(path: Path) -> dict:
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
     cfg = {key: raw.get(key, default) for key, default in DEFAULTS.items()}
     if any(type(value) is not int or not 0 <= value <= 2**31 - 1 for value in cfg.values()):
         raise RelayError("config-invalid")
     cfg.update(inbox=_abs(raw["inbox"]), state_dir=_abs(raw["state_dir"]), hosts=[])
-    if "escalation" in raw:
-        escalation = raw["escalation"]
-        if not isinstance(escalation, dict) or "inbox" not in escalation:
-            raise RelayError("config-invalid")
-        after = escalation.get("after_seconds", 1800)
-        patterns = escalation.get("issues", list(ESCALATION_ISSUES))
-        if (
-            type(after) is not int
-            or not 0 <= after <= 2**31 - 1
-            or not isinstance(patterns, list)
-            or not all(isinstance(p, str) for p in patterns)
-        ):
-            raise RelayError("config-invalid")
-        try:
-            cfg["escalation"] = {
-                "inbox": _abs(escalation["inbox"]),
-                "after_seconds": after,
-                "issues": [re.compile(p) for p in patterns],
-            }
-        except re.error:
-            raise RelayError("config-invalid") from None
+    for dest, target in (("escalation", "inbox"), ("wake", "url_file")):
+        if dest in raw:
+            cfg[dest] = _forwarding(raw[dest], target)
     inbox, state_dir = Path(cfg["inbox"]), Path(cfg["state_dir"])
     destinations = [state_dir / name for name in ("state.json", "status.json", "relay.lock")]
     destinations += [_atomic_temp(path) for path in destinations[:2]]
@@ -184,6 +237,8 @@ def load_config(path: Path) -> dict:
             raise RelayError("config-invalid")
         cfg["hosts"].append(host)
     sources = [Path(path) for host in cfg["hosts"] if host["transport"] == "local" for path in host["paths"].values()]
+    if "wake" in cfg:
+        sources.append(Path(cfg["wake"]["url_file"]))
     inboxes = [inbox] + ([Path(cfg["escalation"]["inbox"])] if "escalation" in cfg else [])
     for inbox in inboxes:
         checks = [(p, False) for p in destinations + [p for p in inboxes if p is not inbox]]
@@ -422,8 +477,12 @@ def _source_of(issue: str):
     return {"job-alert": "job-alerts", "badge": "badge", "health-stale": "badge", "watcher-stale": "watcher"}.get(kind)
 
 
-def _confirmed(issues: set, hstate: dict, measured: set) -> set:
-    """Confirm two of three measured readings; unknown evidence never disproves a fault."""
+def _confirmed(issues: set, hstate: dict, measured: set, same_badge: bool = False) -> set:
+    """Confirm two of three measured readings; unknown evidence never disproves a fault.
+
+    The relay runs more often than the health check, so one badge document is read several times.
+    It counts as one reading: otherwise a single bad check would confirm itself.
+    """
     history = hstate.setdefault("readings", {i: [True] for i in hstate.get("candidates", [])})
     latched = set(hstate.get("confirmed_issues", []))
     confirmed = set()
@@ -432,7 +491,8 @@ def _confirmed(issues: set, hstate: dict, measured: set) -> set:
             history.pop(issue, None)
             continue
         readings = history.get(issue, [])
-        if issue in issues or _source_of(issue) in measured:
+        counts = issue in issues or _source_of(issue) in measured
+        if counts and not (same_badge and issue.startswith("badge:")):
             readings = (readings + [issue in issues])[-3:]
         if any(readings):
             history[issue] = readings
@@ -447,16 +507,28 @@ def _confirmed(issues: set, hstate: dict, measured: set) -> set:
     return confirmed
 
 
-def _observe(host: dict, cfg: dict, hstate: dict, clock: float, epoch: str) -> list:
-    """Advance one host's episodes; return newly opened events."""
+def _badge_stamp(snap: dict):
+    """When the badge document was written, as text; None when it does not say."""
+    try:
+        stamp = json.loads(snap["sources"]["badge"]["text"])["generated_at"]
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return None
+    return stamp if isinstance(stamp, str) and len(stamp) <= 64 else None
+
+
+def _observe(host: dict, cfg: dict, hstate: dict, clock: float, epoch: str) -> None:
+    """Advance one host's episodes. `_plan` decides what each destination hears about them."""
     hstate.setdefault("first_seen", clock)
     previous = hstate.get("last_observed")
     if previous is None or not 0 <= clock - previous <= WAKE_GAP_SECONDS:
-        hstate.update(candidates=[], readings={}, confirmed_issues=[], unreach=0)
+        hstate.update(candidates=[], readings={}, confirmed_issues=[], unreach=0, badge_stamp=None)
     hstate["last_observed"] = clock
     snap = _snapshot(host, cfg)
-    reached = snap is not None
+    reached, same_badge = snap is not None, False
     if reached:
+        stamp = _badge_stamp(snap)
+        same_badge = stamp is not None and stamp == hstate.get("badge_stamp")
+        hstate["badge_stamp"] = stamp
         hstate["unreach"] = 0
         hstate["woke"] = snap.get("woke")
         # A future first_seen (a clock that ran ahead) grants no grace rather than endless grace.
@@ -468,41 +540,159 @@ def _observe(host: dict, cfg: dict, hstate: dict, clock: float, epoch: str) -> l
         issues = {"host-unreachable"}
         measured, held = set(), set()
     observed = issues
-    issues = _confirmed(observed, hstate, measured | ({None} if reached else set()))
+    issues = _confirmed(observed, hstate, measured | ({None} if reached else set()), same_badge)
     if not reached and hstate["unreach"] < cfg["unreachable_after"]:
         issues.discard("host-unreachable")
         hstate["warnings"] = sorted(set(hstate["warnings"]) | {"host-unreachable"})
     held |= observed - issues
-    episodes, events = hstate.setdefault("episodes", {}), []
+    episodes = hstate.setdefault("episodes", {})
     for issue in sorted(issues):
         episode = episodes.setdefault(issue, {"open": False})
         if not episode["open"]:
             hstate["seq"] = hstate.get("seq", 0) + 1
-            event = _event(host, issue, epoch, hstate["seq"], clock)
             episode.update(
-                open=True, seq=hstate["seq"], opened_at=clock, event_id=event["id"], acknowledged=False, escalated=False
+                open=True,
+                seq=hstate["seq"],
+                opened_at=clock,
+                event_id=_event_id(host["id"], epoch, hstate["seq"], issue),
+                acknowledged=False,
+                escalated=False,
             )
+            episode.setdefault("told", {})
             episode.pop("migrated", None)
-            events.append(event)
     for issue, episode in episodes.items():
         source = _source_of(issue)
         if episode["open"] and issue not in issues | held and (source in measured if source else reached):
-            episode["open"] = False
-    closed = sorted((e["seq"], i) for i, e in episodes.items() if not e["open"])
+            episode.update(open=False, closed_at=clock)
+    hstate["unmeasured"] = sorted(
+        i
+        for i, e in episodes.items()
+        if e["open"] and i not in observed and (not reached or _source_of(i) not in measured)
+    )
+    # An episode some destination has not heard the end of is kept until it has.
+    closed = sorted((e["seq"], i) for i, e in episodes.items() if not e["open"] and not _owes_an_end(e, cfg))
     for _, issue in closed[: max(0, len(closed) - MAX_CLOSED)]:
         del episodes[issue]
-    return events
 
 
-def _event(host: dict, issue: str, epoch: str, seq: int, clock: float, event_id=None) -> dict:
-    event_id = event_id or f"bl-{host['id']}-{epoch}-{seq}-{issue.replace(':', '.')}"
+def _owes_an_end(episode: dict, cfg: dict) -> bool:
+    told = episode.get("told", {})
+    return any(told[dest]["open"] for dest in told if dest == "primary" or dest in cfg)
+
+
+def _event_id(host_id: str, epoch: str, seq: int, issue: str) -> str:
+    return f"bl-{host_id}-{epoch}-{seq}-{issue.replace(':', '.')}"
+
+
+def _sentence(label: str, issue: str, kind: str, event_id: str) -> str:
+    text = next((text for pattern, text in SENTENCES if re.fullmatch(pattern, issue)), "a fault was reported")
+    if kind == "cleared":
+        return f"{label}: this is over: {text}."
+    if kind == "still":
+        return f"{label}, still: {text}. To stop the repeats, add this line to the primary file: ACK {event_id}"
+    return f"{label}: {text}."
+
+
+def _event(host: dict, issue: str, episode: dict, kind: str, clock: float, suffix: str = "") -> dict:
+    """One piece of news for one destination. The machine line is what dedup and watchers rely on."""
+    event_id = episode["event_id"] + suffix
     source = SOURCES.get(_source_of(issue), "transport")
+    word = "CLEARED" if kind == "cleared" else "BLOCKED"
     line = (
-        f"@orc BLOCKED: [BrainLayer {host['label']}] {issue} on host={host['id']}; "
+        f"@orc {word}: [BrainLayer {host['label']}] {issue} on host={host['id']}; "
         f"source={host['id']}:{source}; event={event_id}"
     )
-    stamp = datetime.fromtimestamp(clock, timezone.utc).isoformat(timespec="seconds")
-    return {"id": event_id, "ts": stamp, "line": line}
+    return {
+        "id": event_id,
+        "ts": datetime.fromtimestamp(clock, timezone.utc).isoformat(timespec="seconds"),
+        "line": line,
+        "plain": _sentence(host["label"], issue, kind, episode["event_id"]),
+        "host": host["id"],
+        "issue": issue,
+        "seq": episode["seq"],
+        "kind": kind,
+        "at": clock,
+    }
+
+
+# --- what each destination is due -----------------------------------------------------------
+
+
+def _episode_of(state: dict, event: dict):
+    return state["hosts"].get(event.get("host"), {}).get("episodes", {}).get(event.get("issue"))
+
+
+def _cancel(state: dict, dest: str) -> None:
+    """Drop undelivered news that is no longer true. The primary keeps every opening it is owed."""
+
+    def holds(event):
+        episode = _episode_of(state, event)
+        if dest == "primary" and event.get("kind", "blocked") == "blocked":
+            return True
+        if episode is None:
+            return False
+        if event["kind"] == "cleared":
+            return not episode["open"]
+        return episode["open"] and not episode["acknowledged"]
+
+    key = OUTBOXES[dest]
+    state[key] = [event for event in state[key] if holds(event)]
+
+
+def _since(clock: float, then: float) -> float:
+    """Seconds since `then`. A `then` in the future (the clock was set back) never holds news back."""
+    return clock - then if clock >= then else math.inf
+
+
+def _plan(cfg: dict, state: dict, dest: str, clock: float) -> None:
+    """Queue what a destination is due: an opening, a repeat, or an end.
+
+    `told[dest]` is the last thing that destination is known to have received about an issue.
+    An end waits until the issue has stayed closed for `flap_seconds`, and a new opening waits
+    that long after the last report unless the end was told. So a flapping issue is reported at
+    most once per `flap_seconds`, and the last word on an open one is never "cleared".
+    A repeat says "still", so it also waits for evidence: an unreachable Mac repeats only that.
+    """
+    queue, limits = state[OUTBOXES[dest]], cfg.get(dest)  # The primary has no limits of its own.
+    waiting: dict = {}
+    for event in queue:
+        waiting.setdefault((event.get("host"), event.get("issue")), []).append(event)
+    for host in cfg["hosts"]:
+        hstate = state["hosts"][host["id"]]
+        for issue, episode in sorted(hstate.get("episodes", {}).items()):
+            told, mine = episode.get("told", {}).get(dest), waiting.get((host["id"], issue), [])
+            quiet = episode["acknowledged"] or issue in hstate.get("warnings", [])
+            suffix = "" if dest == "primary" else ".esc"
+            if not episode["open"]:
+                over = _since(clock, episode.get("closed_at", 0)) >= cfg["flap_seconds"]
+                if told and told["open"] and over and not mine:
+                    queue.append(_event(host, issue, episode, "cleared", clock, suffix + ".cleared"))
+            elif told and told["seq"] == episode["seq"]:
+                due = cfg["repeat_seconds"] and _since(clock, told["at"]) >= cfg["repeat_seconds"]
+                if due and not mine and not quiet and issue not in hstate.get("unmeasured", []):
+                    queue.append(_event(host, issue, episode, "still", clock, f"{suffix}.r{told['n'] + 1}"))
+            elif not any(event["seq"] == episode["seq"] for event in mine):
+                last = [event["at"] for event in mine] + ([told["at"]] if told and told["open"] else [])
+                if last and _since(clock, max(last)) < cfg["flap_seconds"]:
+                    continue
+                if limits and (
+                    quiet
+                    or _since(clock, episode["opened_at"]) < limits["after_seconds"]
+                    or not any(p.fullmatch(issue) for p in limits["issues"])
+                ):
+                    continue
+                queue.append(_event(host, issue, episode, "blocked", clock, suffix))
+                if dest == "escalation":
+                    episode["escalated"] = True  # Keeps a rollback to the older relay from resending.
+
+
+def _mark_told(state: dict, dest: str, events: list, clock: float) -> None:
+    for event in events:
+        episode = _episode_of(state, event)
+        if episode is not None:
+            told = episode.setdefault("told", {})
+            repeats = told[dest]["n"] + 1 if event["kind"] == "still" and dest in told else 0
+            told[dest] = {"at": clock, "open": event["kind"] != "cleared", "seq": event["seq"], "n": repeats}
 
 
 class _Locked:
@@ -540,6 +730,7 @@ def _load_state(path: Path, inbox: str, accept_new_epoch: bool, clock=None) -> d
             "outbox": [],
             "escalation_outbox": [],
             "escalation_inbox": None,
+            "wake_outbox": [],
         }
     except (OSError, ValueError, RecursionError):
         raise RelayError("state-corrupt") from None
@@ -559,6 +750,7 @@ def _load_state(path: Path, inbox: str, accept_new_epoch: bool, clock=None) -> d
                     migrated=True,
                 )
         state.update(version=4, escalation_outbox=[], escalation_inbox=None)
+    _adopt(state, time.time() if clock is None else clock)
     try:
         _verify_inbox(state, inbox)
     except RelayError as exc:
@@ -566,6 +758,30 @@ def _load_state(path: Path, inbox: str, accept_new_epoch: bool, clock=None) -> d
             raise
         state.setdefault("verify_floor", {key: host.get("seq", 0) for key, host in state["hosts"].items()})
     return state
+
+
+def _adopt(state: dict, clock: float) -> None:
+    """Fill in what a state written by an older relay does not record; nothing is resent for it.
+
+    Old closed episodes owe nobody an end. Old open ones count as told now, so their repeats
+    start a full `repeat_seconds` from the upgrade instead of all at once.
+    """
+    state.setdefault("wake_outbox", [])
+    for host_id, host in state["hosts"].items():
+        for issue, episode in host.get("episodes", {}).items():
+            pending = {}
+            for dest, suffix in (("primary", ""), ("escalation", ".esc")):
+                ids = {event_id + suffix for event_id in _episode_ids(host_id, issue, episode)}
+                pending[dest] = [event for event in state[OUTBOXES[dest]] if event["id"] in ids]
+                for event in pending[dest]:
+                    if "kind" not in event:
+                        event.update(host=host_id, issue=issue, seq=episode["seq"], kind="blocked", at=clock)
+            if "told" in episode:
+                continue
+            episode["told"] = {}
+            for dest, sent in (("primary", True), ("escalation", episode["escalated"])):
+                if episode["open"] and sent and not pending[dest]:
+                    episode["told"][dest] = {"at": clock, "open": True, "seq": episode["seq"], "n": 0}
 
 
 def _verify_inbox(state: dict, inbox: str) -> None:
@@ -612,17 +828,20 @@ def _validate_state(state) -> None:
         destination = state["escalation_inbox"]
         require(destination is None or (single_line(destination) and os.path.isabs(destination)))
         require(not state["escalation_outbox"] or destination is not None)
+        require(isinstance(state.get("wake_outbox", []), list))
+
+    def moment(value):
+        # An int beyond float range (10**400 is valid JSON) would overflow the clock arithmetic.
+        return type(value) in (int, float) and abs(value) < 1e15 and math.isfinite(value)
+
     require(isinstance(state.get("hosts"), dict) and isinstance(state.get("outbox"), list))
     for host_id, host in state["hosts"].items():
         require(isinstance(host_id, str) and SAFE_ID.fullmatch(host_id))
         require(isinstance(host, dict))
         require(sequence(host.get("seq", 0)))
         require(sequence(host.get("unreach", 0)))
-        first_seen = host.get("first_seen", 0.0)
-        # An int beyond float range (10**400 is valid JSON) would overflow the clock arithmetic.
-        require(type(first_seen) in (int, float) and abs(first_seen) < 1e15 and math.isfinite(first_seen))
-        last = host.get("last_observed", 0)
-        require(type(last) in (int, float) and abs(last) < 1e15 and math.isfinite(last))
+        require(moment(host.get("first_seen", 0.0)) and moment(host.get("last_observed", 0)))
+        require(isinstance(host.get("badge_stamp"), (str, type(None))))
         for key in ("candidates", "warnings", "confirmed_issues"):
             require(isinstance(host.get(key, []), list))
             require(all(isinstance(i, str) and re.fullmatch(r"[a-z0-9._:-]+", i) for i in host.get(key, [])))
@@ -645,8 +864,12 @@ def _validate_state(state) -> None:
             require(isinstance(episode, dict) and type(episode.get("open")) is bool)
             require(sequence(episode.get("seq")) and 0 < episode["seq"] <= host.get("seq", 0))
             if state["version"] == 4:
-                opened = episode.get("opened_at")
-                require(type(opened) in (int, float) and abs(opened) < 1e15 and math.isfinite(opened))
+                require(moment(episode.get("opened_at")) and moment(episode.get("closed_at", 0)))
+                told = episode.get("told", {})
+                require(isinstance(told, dict) and set(told) <= set(OUTBOXES))
+                for last in told.values():
+                    require(isinstance(last, dict) and moment(last.get("at")) and type(last.get("open")) is bool)
+                    require(sequence(last.get("seq")) and sequence(last.get("n")))
                 require(type(episode.get("acknowledged")) is bool and type(episode.get("escalated")) is bool)
                 require(type(episode.get("migrated", False)) is bool)
                 require(single_line(episode.get("event_id")))
@@ -656,10 +879,15 @@ def _validate_state(state) -> None:
         for host_id, floor in state["verify_floor"].items():
             require(isinstance(host_id, str) and SAFE_ID.fullmatch(host_id))
             require(sequence(floor) and floor <= state["hosts"].get(host_id, {}).get("seq", 0))
-    for event in state["outbox"] + (state["escalation_outbox"] if state["version"] == 4 else []):
+    forwarded = state["escalation_outbox"] + state.get("wake_outbox", []) if state["version"] == 4 else []
+    for event in state["outbox"] + forwarded:
         require(isinstance(event, dict))
         require(all(single_line(event.get(key)) for key in ("id", "ts", "line")))
         require(re.fullmatch(r"[a-z0-9][a-z0-9._-]*", event["id"]))
+        require("plain" not in event or single_line(event["plain"]))
+        if "kind" in event:
+            require(event["kind"] in KINDS and sequence(event.get("seq")) and moment(event.get("at")))
+            require(single_line(event.get("host")) and single_line(event.get("issue")))
 
 
 def _atomic_temp(path: Path) -> Path:
@@ -727,7 +955,8 @@ def _owed(lines, event: dict) -> str:
         return ""
     if line in whole or line == tail:
         return f"\n{marker}\n"
-    return f"\n### BrainLayer health relay — {event['ts']} — event={event['id']}\n{line}\n{marker}\n"
+    plain = f"{event['plain']}\n" if "plain" in event else ""  # An older relay's pending event has none.
+    return f"\n### BrainLayer health relay — {event['ts']} — event={event['id']}\n{plain}{line}\n{marker}\n"
 
 
 def _append(inbox: str, records: list) -> None:
@@ -748,8 +977,9 @@ def _append(inbox: str, records: list) -> None:
         os.close(fd)
 
 
-def _deliver(cfg: dict, state: dict, state_path: Path, outbox_key="outbox") -> None:
+def _deliver(cfg: dict, state: dict, state_path: Path, clock: float, dest: str = "primary") -> None:
     """Deliver at most MAX_DELIVER_PER_RUN events; the rest stay pending for the next tick."""
+    outbox_key = OUTBOXES[dest]
     batch = state[outbox_key][:MAX_DELIVER_PER_RUN]
     lines = _lines(_read_inbox(cfg["inbox"]))
     if batch:
@@ -757,6 +987,7 @@ def _deliver(cfg: dict, state: dict, state_path: Path, outbox_key="outbox") -> N
         lines = _lines(_read_inbox(cfg["inbox"]))
     done = {event["id"] for event in batch if not _owed(lines, event)}
     remaining = [event for event in state[outbox_key] if event["id"] not in done]
+    _mark_told(state, dest, [event for event in batch if event["id"] in done], clock)
     _save_state(state_path, {**state, outbox_key: remaining})
     state[outbox_key] = remaining
     if len(done) < len(batch):
@@ -770,66 +1001,162 @@ def _episode_ids(host_id: str, issue: str, episode: dict) -> set:
     return ids
 
 
+def _apply_acks(state: dict) -> None:
+    acknowledged, live = set(state.get("acknowledged_event_ids", [])), set()
+    for host_id, host in state["hosts"].items():
+        for issue, episode in host.get("episodes", {}).items():
+            ids = _episode_ids(host_id, issue, episode)
+            live |= ids
+            if ids & acknowledged:
+                episode["acknowledged"] = True
+    state["acknowledged_event_ids"] = sorted(acknowledged & live)
+
+
 def _escalate(cfg: dict, state: dict, path: Path, clock: float, primary_lines=None) -> None:
     """Lead ACKs and measured recovery cancel undelivered escalations, never primary events."""
     escalation = cfg["escalation"]
     if state["escalation_inbox"] not in (None, escalation["inbox"]):
         raise RelayError("destination-changed")
     state["escalation_inbox"] = escalation["inbox"]
-    acknowledged = set(state.get("acknowledged_event_ids", []))
-    retained = set()
+    if primary_lines is not None:
+        _rebind_migrated(cfg, state, clock, primary_lines)
+    _cancel(state, "escalation")
+    _plan(cfg, state, "escalation", clock)
+    _save_state(path, state)
+    _deliver(escalation, state, path, clock, "escalation")
+
+
+def _rebind_migrated(cfg: dict, state: dict, clock: float, primary_lines: set) -> None:
+    """A v3 state may itself hold v2 episodes; their real IDs are known only from inbox markers."""
     for host in cfg["hosts"]:
         for issue, episode in state["hosts"][host["id"]].get("episodes", {}).items():
-            if _episode_ids(host["id"], issue, episode) & acknowledged:
-                episode["acknowledged"] = True
-            if primary_lines is not None and episode.get("migrated"):
-                # A v3 state may itself have migrated v2 episodes; resolve only after inbox recovery.
-                legacy_id = f"bl-{host['id']}-{episode['seq']}-{issue.replace(':', '.')}"
-                event_id = episode["event_id"]
-                if _marker(event_id) in primary_lines:
-                    episode.pop("migrated")
-                elif _marker(legacy_id) in primary_lines:
-                    pending = next((e for e in state["escalation_outbox"] if e["id"] == event_id + ".esc"), None)
-                    can_rebind = True
-                    if pending and episode["open"] and not episode["acknowledged"]:
-                        lines = _lines(_read_inbox(escalation["inbox"]))
-                        if not _owed(lines, pending):
-                            state["escalation_outbox"].remove(pending)
-                        elif pending["line"] in lines[0] or pending["line"] == lines[1]:
-                            # Finish a started record under its original dedup ID before rebinding.
-                            can_rebind = False
-                        else:
-                            pending.update(
-                                _event(host, issue, state["epoch"], episode["seq"], clock, legacy_id + ".esc"),
-                                ts=pending["ts"],
-                            )
-                    if can_rebind:
-                        episode["event_id"] = legacy_id
-                        episode.pop("migrated")
-            event_id = episode["event_id"]
-            if not episode["open"] or episode["acknowledged"]:
+            if not episode.get("migrated"):
                 continue
-            retained.add(event_id + ".esc")
-            if (
-                not episode["escalated"]
-                and issue not in state["hosts"][host["id"]].get("warnings", [])
-                and clock - episode["opened_at"] >= escalation["after_seconds"]
-                and any(p.fullmatch(issue) for p in escalation["issues"])
-            ):
-                state["escalation_outbox"].append(
-                    _event(host, issue, state["epoch"], episode["seq"], clock, event_id + ".esc")
-                )
-                episode["escalated"] = True
-    state["escalation_outbox"] = [e for e in state["escalation_outbox"] if e["id"] in retained]
-    live_ids = {
-        event_id
-        for host_id, host in state["hosts"].items()
-        for issue, episode in host.get("episodes", {}).items()
-        for event_id in _episode_ids(host_id, issue, episode)
-    }
-    state["acknowledged_event_ids"] = sorted(acknowledged & live_ids)
+            legacy_id = f"bl-{host['id']}-{episode['seq']}-{issue.replace(':', '.')}"
+            event_id = episode["event_id"]
+            if _marker(event_id) in primary_lines:
+                episode.pop("migrated")
+            elif _marker(legacy_id) in primary_lines:
+                pending = next((e for e in state["escalation_outbox"] if e["id"] == event_id + ".esc"), None)
+                rebound = {**episode, "event_id": legacy_id}
+                if pending and episode["open"] and not episode["acknowledged"]:
+                    lines = _lines(_read_inbox(cfg["escalation"]["inbox"]))
+                    if not _owed(lines, pending):
+                        state["escalation_outbox"].remove(pending)
+                        _mark_told(state, "escalation", [pending], clock)
+                    elif pending["line"] in lines[0] or pending["line"] == lines[1]:
+                        # Finish a started record under its original dedup ID before rebinding.
+                        continue
+                    else:
+                        pending.update(_event(host, issue, rebound, "blocked", clock, ".esc"), ts=pending["ts"])
+                episode["event_id"] = legacy_id
+                episode.pop("migrated")
+
+
+# --- the wake webhook -----------------------------------------------------------------------
+
+
+def _wake_url(path: str) -> str:
+    """The URL is a secret: every failure here is a fixed word, never the value or the path."""
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise RelayError("url-file-not-private")
+            url = handle.read(4097).decode("ascii").strip()
+    except (OSError, UnicodeDecodeError):
+        raise RelayError("url-file-unreadable") from None
+    try:
+        parts = urlsplit(url)
+        host, _ = parts.hostname, parts.port
+    except ValueError:
+        raise RelayError("url-invalid") from None
+    loopback = parts.scheme == "http" and host in ("127.0.0.1", "::1", "localhost")
+    if not host or len(url) > 4096 or not re.fullmatch(r"[!-~]+", url) or not (parts.scheme == "https" or loopback):
+        raise RelayError("url-invalid")
+    return url
+
+
+def _tls_context() -> ssl.SSLContext:
+    """Always verifies. A Python that came without certificates uses the ones macOS ships."""
+    context = ssl.create_default_context()
+    if not context.cert_store_stats()["x509_ca"]:
+        try:
+            context.load_verify_locations(SYSTEM_CA_FILE)
+        except OSError:  # includes ssl.SSLError; the POST then fails as wake-certificate
+            pass
+    return context
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A followed redirect would turn the POST into a GET whose 200 proves nothing."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def _post(url: str, body: bytes, key: str) -> None:
+    """Raise unless a 2xx answer arrives within WAKE_TIMEOUT_SECONDS, name lookup included."""
+    request = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "brainlayer-health-relay/1",
+            "Idempotency-Key": key,
+        },
+        method="POST",
+    )
+    outcome = ["timeout"]
+
+    def attempt():
+        try:
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}), _NoRedirect, urllib.request.HTTPSHandler(context=_tls_context())
+            )
+            # Longer than the wait below, so that wait alone decides what is a timeout.
+            with opener.open(request, timeout=WAKE_TIMEOUT_SECONDS + 5):
+                outcome[0] = None
+        except urllib.error.HTTPError as exc:
+            outcome[0] = f"http-{exc.code}"
+        except Exception as exc:  # its message can carry the URL, so only its kind is kept
+            reason = getattr(exc, "reason", exc)
+            outcome[0] = "certificate" if isinstance(reason, ssl.SSLCertVerificationError) else "failed"
+
+    # Socket timeouts bound each read, not the whole exchange; the thread bounds everything.
+    worker = threading.Thread(target=attempt, daemon=True)
+    worker.start()
+    worker.join(WAKE_TIMEOUT_SECONDS)
+    if outcome[0] is not None:
+        raise RelayError(outcome[0])
+
+
+def _wake_body(events: list) -> bytes:
+    hosts: dict = {}
+    for event in events:
+        host = hosts.setdefault(event["host"], {kind: [] for kind in KINDS})
+        host[event["kind"]].append(event["issue"])
+    summary = [
+        {"host": name, **kinds, "counts": {kind: len(issues) for kind, issues in kinds.items()}}
+        for name, kinds in hosts.items()
+    ]
+    return json.dumps({"hosts": summary}).encode()
+
+
+def _wake(cfg: dict, state: dict, path: Path, clock: float) -> None:
+    """Everything due goes in one POST, saved as pending before it is sent."""
+    _cancel(state, "wake")
+    _plan(cfg, state, "wake", clock)
     _save_state(path, state)
-    _deliver(escalation, state, path, "escalation_outbox")
+    url = _wake_url(cfg["wake"]["url_file"])
+    events = state["wake_outbox"]
+    if not events:
+        return
+    ids = "\n".join(sorted(event["id"] for event in events))
+    _post(url, _wake_body(events), hashlib.sha256(ids.encode()).hexdigest())
+    _mark_told(state, "wake", events, clock)
+    state["wake_outbox"] = []
+    _save_state(path, state)
 
 
 def run(config_path: Path, *, clock=time.time, accept_new_epoch=False) -> int:
@@ -839,7 +1166,8 @@ def run(config_path: Path, *, clock=time.time, accept_new_epoch=False) -> int:
         state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, RelayError):
         return 2
-    status, code, state = {"ts": clock(), "error": None, "pending": None, "hosts": {}, "warnings": {}}, 0, None
+    status = {"ts": clock(), "error": None, "wake_error": None, "pending": None, "hosts": {}, "warnings": {}}
+    code, state = 0, None
     try:
         lock = _Locked(state_dir / "relay.lock")
     except OSError:
@@ -854,46 +1182,56 @@ def run(config_path: Path, *, clock=time.time, accept_new_epoch=False) -> int:
             state = _load_state(state_dir / "state.json", cfg["inbox"], accept_new_epoch, clock())
             for host in cfg["hosts"]:
                 hstate = state["hosts"].setdefault(host["id"], {})
-                state["outbox"].extend(_observe(host, cfg, hstate, clock(), state["epoch"]))
+                _observe(host, cfg, hstate, clock(), state["epoch"])
                 status["hosts"][host["id"]] = "unreachable" if hstate.get("unreach") else "reached"
                 if hstate.get("warnings"):
                     status["warnings"][host["id"]] = hstate["warnings"]
                     print(f"WARNING: host={host['id']} unconfirmed={','.join(hstate['warnings'])}", file=sys.stderr)
-            _save_state(state_dir / "state.json", state)
-            primary_error, primary_lines = None, None
+            path = state_dir / "state.json"
+            _apply_acks(state)
+            _cancel(state, "primary")
+            _plan(cfg, state, "primary", clock())
+            _save_state(path, state)
+            errors, primary_lines = [], None
             try:
                 if "verify_floor" in state:
                     # Access may recover within this run; verify before primary delivery.
                     _verify_inbox(state, cfg["inbox"])
-                    _save_state(state_dir / "state.json", state)
-                if "escalation" in cfg:
-                    whole, tail = _lines(_read_inbox(cfg["inbox"]))
-                    primary_lines = whole | {tail}
-                    acknowledged = set(state.get("acknowledged_event_ids", []))
-                    acknowledged.update(
-                        match[1]
-                        for line in primary_lines
-                        if (match := re.fullmatch(r"ACK ([a-z0-9][a-z0-9._-]*)", line))
-                    )
-                    state["acknowledged_event_ids"] = sorted(acknowledged)
-                    _save_state(state_dir / "state.json", state)
-                _deliver(cfg, state, state_dir / "state.json")
+                    _save_state(path, state)
+                whole, tail = _lines(_read_inbox(cfg["inbox"]))
+                primary_lines = whole | {tail}
+                acknowledged = set(state.get("acknowledged_event_ids", []))
+                acknowledged.update(
+                    match[1] for line in primary_lines if (match := re.fullmatch(r"ACK ([a-z0-9][a-z0-9._-]*)", line))
+                )
+                state["acknowledged_event_ids"] = sorted(acknowledged)
+                _apply_acks(state)
+                _cancel(state, "primary")
+                _save_state(path, state)
+                _deliver(cfg, state, path, clock())
             except RelayError as exc:
                 if str(exc) not in PRIMARY_INBOX_ERRORS:
                     raise
-                primary_error, primary_lines = exc, None
-            if "escalation" in cfg:
+                errors.append(str(exc))
+                primary_lines = None
+            for dest, send in (
+                ("escalation", lambda: _escalate(cfg, state, path, clock(), primary_lines)),
+                ("wake", lambda: _wake(cfg, state, path, clock())),
+            ):
+                if dest not in cfg:
+                    continue
                 try:
-                    _escalate(cfg, state, state_dir / "state.json", clock(), primary_lines)
+                    send()
                 except RelayError as exc:
-                    if primary_error is None:
-                        raise RelayError(f"escalation-{exc}") from None
-            if primary_error is not None:
-                raise primary_error
+                    errors.append(f"{dest}-{exc}")
+                    if dest == "wake":
+                        status["wake_error"] = errors[-1]
+            if errors:
+                raise RelayError(errors[0])
         except RelayError as exc:
             status["error"] = str(exc)
             code = 2 if str(exc) == "state-corrupt" else 1
-        status["pending"] = len(state["outbox"]) + len(state["escalation_outbox"]) if state else None
+        status["pending"] = sum(len(state[key]) for key in OUTBOXES.values()) if state else None
         try:
             _write_atomic(state_dir / "status.json", status)
         except OSError:
