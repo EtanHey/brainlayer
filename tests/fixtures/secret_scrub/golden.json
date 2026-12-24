@@ -2208,6 +2208,22 @@
       "expected_quarantine_count": 3
     },
     {
+      "name": "stable-key-name-capital-hump-of-11",
+      "input": "stable_key=review:InformationDesk:checklist stable_key=review:deskInformation:checklist",
+      "expected_text": "stable_key=review:InformationDesk:checklist stable_key=review:deskInformation:checklist",
+      "expected_providers": [],
+      "expected_quarantine_count": 2
+    },
+    {
+      "name": "stable-key-kept-lowercase-hump-of-11",
+      "input": "stable_key=review:informationDesk:checklist",
+      "expected_text": "stable_key=[REDACTED:assignment]",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
       "name": "stable-key-name-sql",
       "input": "stable_key=review:sqlite-watchdog-garden:project-planner {\"stable_key\": \"review:sqlite-watchdog-garden:project-planner\"} \"{\\\"stable_key\\\": \\\"review:sqlite-watchdog-garden:project-planner\\\"}\"",
       "expected_text": "stable_key=review:sqlite-watchdog-garden:project-planner {\"stable_key\": \"review:sqlite-watchdog-garden:project-planner\"} \"{\\\"stable_key\\\": \\\"review:sqlite-watchdog-garden:project-planner\\\"}\"",
