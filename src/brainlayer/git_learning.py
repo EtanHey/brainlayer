@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .number_mask import mask_for_storage
 from .vector_store import VectorStore
 
 CONVENTIONAL_RE = re.compile(
@@ -158,6 +159,8 @@ def learn_git_history(store: VectorStore, repos: list[Path], since: str = "30d")
                 skipped += 1
                 continue
 
+            # Once, so the memory, its search copy and the migration row all agree.
+            commit = {**commit, "message": mask_for_storage(commit["message"])}
             parsed = parse_commit_message(commit["message"])
             importance = 7.0 if parsed.memory_type == "migration" else 5.0
             cursor.execute(

@@ -1039,7 +1039,9 @@ def test_empty_t3_inputs_are_handled_before_embedding_and_budget(tmp_path, monke
         monkeypatch.setattr(
             index_new,
             "scrub_for_storage",
-            lambda text, metadata: ("", metadata) if text == blank else real_scrub(text, metadata),
+            lambda text, metadata, **options: (
+                ("", metadata) if text == blank else real_scrub(text, metadata, **options)
+            ),
         )
     upserted = _spy_upserts(monkeypatch)
     destination = tmp_path / "copy.db"

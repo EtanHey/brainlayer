@@ -787,6 +787,9 @@ final class BrainDatabase: @unchecked Sendable {
         // #655 Part B: the caller's self-reported model. Absent on records queued
         // before this field existed, which replay exactly as they did before.
         let callerModel: String?
+        /// Present once content and tags went through the personal-number mask, so a replay
+        /// does not run it again. Never written while the mask is off.
+        let numbersMasked: Bool?
 
         enum CodingKeys: String, CodingKey {
             case content
@@ -803,6 +806,7 @@ final class BrainDatabase: @unchecked Sendable {
             case secretScrubRedactions = "secret_scrub_redactions"
             case secretScrubQuarantineCount = "secret_scrub_quarantine_count"
             case callerModel = "caller_model"
+            case numbersMasked = "numbers_masked"
         }
 
         init(
@@ -819,7 +823,8 @@ final class BrainDatabase: @unchecked Sendable {
             conversationID: String? = nil,
             secretScrubRedactions: [String]? = nil,
             secretScrubQuarantineCount: Int? = nil,
-            callerModel: String? = nil
+            callerModel: String? = nil,
+            numbersMasked: Bool? = nil
         ) {
             self.content = content
             self.tags = tags
@@ -835,6 +840,7 @@ final class BrainDatabase: @unchecked Sendable {
             self.secretScrubRedactions = secretScrubRedactions
             self.secretScrubQuarantineCount = secretScrubQuarantineCount
             self.callerModel = BrainDatabase.normalizedCallerModel(callerModel)
+            self.numbersMasked = numbersMasked
         }
 
         init(from decoder: Decoder) throws {
@@ -857,6 +863,7 @@ final class BrainDatabase: @unchecked Sendable {
             callerModel = BrainDatabase.normalizedCallerModel(
                 try? container.decodeIfPresent(String.self, forKey: .callerModel)
             )
+            numbersMasked = try? container.decodeIfPresent(Bool.self, forKey: .numbersMasked)
         }
 
         /// This item with content and tags scrubbed and the findings folded in.
@@ -865,7 +872,9 @@ final class BrainDatabase: @unchecked Sendable {
             var metadata: [String: Any] = [:]
             if let secretScrubRedactions { metadata["secret_scrub_redactions"] = secretScrubRedactions }
             if let secretScrubQuarantineCount { metadata["secret_scrub_quarantine_count"] = secretScrubQuarantineCount }
-            let result = SecretScrubber.scrubForStorage(content: content, tags: tags, metadata: metadata)
+            let result = SecretScrubber.scrubForStorage(
+                content: content, tags: tags, metadata: metadata, numbers: numbersMasked != true
+            )
             return PendingStoreItem(
                 content: result.content,
                 tags: result.tags,
@@ -880,7 +889,8 @@ final class BrainDatabase: @unchecked Sendable {
                 conversationID: conversationID,
                 secretScrubRedactions: result.metadata["secret_scrub_redactions"] as? [String],
                 secretScrubQuarantineCount: result.metadata["secret_scrub_quarantine_count"] as? Int,
-                callerModel: callerModel
+                callerModel: callerModel,
+                numbersMasked: numbersMasked == true || PersonalNumberMask.isEnabled ? true : nil
             )
         }
 
@@ -1837,7 +1847,8 @@ final class BrainDatabase: @unchecked Sendable {
         retries: Int = 3,
         busyTimeoutMillis: Int32? = nil,
         verifyContentIntegrity: Bool = false,
-        metadata: [String: Any] = [:]
+        metadata: [String: Any] = [:],
+        numbersMasked: Bool = false
     ) throws -> StoredChunk {
         transactionLock.lock()
         defer { transactionLock.unlock() }
@@ -1848,8 +1859,11 @@ final class BrainDatabase: @unchecked Sendable {
         // Scrub before anything is derived from the text: the row, its FTS copies
         // (filled by triggers from this row), preview_text, and content_hash, so
         // dedup keys on the scrubbed text. Every caller goes through here: MCP,
-        // pending-queue replay, storeAsync and digest.
-        let scrubbed = SecretScrubber.scrubForStorage(content: content, tags: tags, metadata: metadata)
+        // pending-queue replay, storeAsync and digest. Replay and digest mask personal
+        // numbers before this point, so they say so and the mask runs once.
+        let scrubbed = SecretScrubber.scrubForStorage(
+            content: content, tags: tags, metadata: metadata, numbers: !numbersMasked
+        )
         let content = scrubbed.content
         let tags = scrubbed.tags
         let metadata = scrubbed.metadata
@@ -2222,7 +2236,8 @@ final class BrainDatabase: @unchecked Sendable {
                             refreshStatistics: false,
                             retries: retries,
                             busyTimeoutMillis: busyTimeoutMillis,
-                            metadata: item.replayMetadata
+                            metadata: item.replayMetadata,
+                            numbersMasked: item.numbersMasked == true
                         )
                         if stored.outcome.storedNew {
                             DeferredStoreTelemetry.record("committed", dbPath: self.path, queueID: queueID,
@@ -5403,7 +5418,8 @@ final class BrainDatabase: @unchecked Sendable {
             conversationID: item.conversationID,
             secretScrubRedactions: item.secretScrubRedactions,
             secretScrubQuarantineCount: item.secretScrubQuarantineCount,
-            callerModel: item.callerModel
+            callerModel: item.callerModel,
+            numbersMasked: item.numbersMasked
         )
         return try? JSONEncoder().encode(replayItem)
     }
@@ -5769,7 +5785,7 @@ final class BrainDatabase: @unchecked Sendable {
             let scrubbedTags = tags.map { tag -> String in
                 let result = SecretScrubber.scrub(tag)
                 providers.formUnion(result.providers)
-                return result.text
+                return PersonalNumberMask.forStorage(result.text)
             }
             let tagsJSON = try encodeJSON(scrubbedTags)
             let providersJSON = try encodeJSON(providers.sorted())
@@ -7023,8 +7039,8 @@ final class BrainDatabase: @unchecked Sendable {
         // ride into its metadata from here.
         let contentScrub = SecretScrubber.scrub(content)
         let titleScrub = title.map { SecretScrubber.scrub($0) }
-        let content = contentScrub.text
-        let title = titleScrub?.text
+        // Masked as the one text store() receives, so a label ending the title still counts.
+        let (title, content) = PersonalNumberMask.forStorage(title: titleScrub?.text, content: contentScrub.text)
         let digestScrubMetadata = SecretScrubber.mergeScrubMetadata(
             [:],
             providers: Set(contentScrub.providers + (titleScrub?.providers ?? [])),
@@ -7090,7 +7106,8 @@ final class BrainDatabase: @unchecked Sendable {
                 project: project,
                 chunkID: digestChunkID,
                 verifyContentIntegrity: true,
-                metadata: candidateMetadata
+                metadata: candidateMetadata,
+                numbersMasked: true
             )
             guard let integrity = stored.contentIntegrity else {
                 throw DBError.contentIntegrityCheckFailed("verification receipt was not produced")
