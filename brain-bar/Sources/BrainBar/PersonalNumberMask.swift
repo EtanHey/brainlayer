@@ -780,7 +780,7 @@ enum PersonalNumberMask {
     }
 
     /// `<words>` becomes the same word matched case-insensitively the way Python does, `\b`
-    /// and `\s` take Python's meaning.
+    /// and `\s` take Python's meaning. BARE and NOTAFTER stand for syntax that itself holds a `<`.
     private static func compile(_ pattern: String) -> NSRegularExpression {
         var output = ""
         var rest = Substring(pattern)
@@ -792,6 +792,7 @@ enum PersonalNumberMask {
             .replacingOccurrences(of: #"\b"#, with: SecretScrubber.pythonWordBoundary)
             .replacingOccurrences(of: #"\s"#, with: SecretScrubber.pythonWhitespace)
             .replacingOccurrences(of: "BARE", with: "?<bare>")
+            .replacingOccurrences(of: "NOTAFTER", with: "?<!")
         // A constant pattern: a compile failure is a programming error the golden test catches.
         return try! NSRegularExpression(pattern: output)
     }
@@ -808,11 +809,11 @@ enum PersonalNumberMask {
     )
     /// An account named as one of these is a public profile, not a bank account.
     private static let publicSite = compile(
-        #"(?<!\b<bank>[ -])(?<!בנק )\b(?:<github>|<gitlab>|<bitbucket>|<codeberg>|<x>|<twitter>|<mastodon>|<bluesky>"#
+        #"(NOTAFTER\b<bank>[ -])(NOTAFTERבנק )\b(?:<github>|<gitlab>|<bitbucket>|<codeberg>|<x>|<twitter>|<mastodon>|<bluesky>"#
             + #"|<reddit>|<discord>|<telegram>|<facebook>|<instagram>|<linkedin>|<tiktok>|<youtube>|<steam>|<npm>"#
             + #"|<pypi>|<stack> ?<overflow>)(?:\.<com>)?(?:['’]<s>)?(?:\s|-)+(?:<user>(?:\s|-)+)?\z"#
     )
-    private static let yearFirst = compile(#"\A\p{Nd}{4}([ -]?)\p{Nd}{2}\1\p{Nd}{2}\z"#)
+    private static let yearFirst = compile(#"\A(?:19|20)\p{Nd}{2}([ -]?)\p{Nd}{2}\1\p{Nd}{2}\z"#)
     /// A day (year first, or year last with separators), an optional time, and an optional second day.
     private static let calendar: NSRegularExpression = {
         func day(_ group: Int) -> String {

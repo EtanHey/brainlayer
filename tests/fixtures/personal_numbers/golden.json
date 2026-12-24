@@ -370,6 +370,11 @@
       "name": "json words python writes",
       "input": "{\"a\": NaN, \"b\": [Infinity, -Infinity], \"note\": \"passport 123456782\"}",
       "output": "{\"a\": NaN, \"b\": [Infinity, -Infinity], \"note\": \"passport [personal-number]\"}"
+    },
+    {
+      "name": "an old year is not a date, so the ID before a number is masked",
+      "input": "ID 18240101 42",
+      "output": "ID [personal-number] 42"
     }
   ]
 }
