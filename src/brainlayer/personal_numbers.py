@@ -18,6 +18,7 @@ _ACCOUNT = re.compile(
     re.I,
 )
 _BANK = re.compile(r"\b(?:bank|branch)\b|בנק|סניף", re.I)
+_FULL_ACCOUNT = re.compile(r"\d{11}|\d{2}[ -]\d{3}[ -]\d{4,9}")
 _DIRECTION = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 _LEADING_SPACE = re.compile(rf"(?:\s|{_DIRECTION.pattern})*")
 _GAP = re.compile(r"""[\s#:.="'\\/-]*(?:\bis\b[\s#:.="'\\/-]*)?\Z""", re.I)
@@ -109,10 +110,10 @@ def _trailing_id(after: str) -> bool:
     return bool(match and match.start() <= 15 and not re.search(r"[\d.!?。！？]", after[: match.start()]))
 
 
-def _is_personal(digits: str, context: str, before: str, after: str) -> bool:
+def _is_personal(raw: str, digits: str, context: str, before: str, after: str) -> bool:
     if context == "bank":
         return len(digits) != 4 or not 1900 <= int(digits) <= 2099
-    if context == "account" and 6 <= len(digits) <= 10:
+    if context == "account" and (6 <= len(digits) <= 10 or _FULL_ACCOUNT.fullmatch(raw)):
         return True
     if len(digits) == 9 and _luhn(digits):
         return bool(context == "id" or _ID.search(before[-40:]) or _trailing_id(after))
@@ -132,7 +133,7 @@ def _mask_text(text: str, all_numbers: bool, label: str) -> str:
         if not 4 <= len(digits) <= 19:
             return raw
         context = label if match.start() == label_start else _end_label(before)
-        return _MARKER if _is_personal(digits, context, before, after) else raw
+        return _MARKER if _is_personal(raw, digits, context, before, after) else raw
 
     text = _IBAN.sub(_iban, text)
     # Only the first item can use a carried label. Compute the offset once,

@@ -721,6 +721,43 @@ def test_personal_account_limits(tmp_path):
     )
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("account: 12-345-678901", f"account: {PERSONAL}"),
+        ("acct 12-345-678901", f"acct {PERSONAL}"),
+        ("my account is 12-345-678901", f"my account is {PERSONAL}"),
+        ("Account 12 345 678901", f"Account {PERSONAL}"),
+        ("account: 12345678901", f"account: {PERSONAL}"),
+        ('{"account":"12-345-678901"}', {"account": PERSONAL}),
+        ('{"bank":{"account":"12-345-678901"}}', {"bank": {"account": PERSONAL}}),
+    ],
+)
+def test_personal_full_account(tmp_path, text, expected):
+    result = _filtered(tmp_path, text)
+    assert (json.loads(result) if isinstance(expected, dict) else result) == expected
+    assert _filtered(tmp_path, result) == result
+
+
+def test_personal_full_account_boundaries(tmp_path):
+    data = [{"account": "12-345-" + "6" * size} for size in range(4, 10)]
+    data.append({"acct": 12345678901})
+    result = _filtered(tmp_path, json.dumps(data))
+    assert json.loads(result) == [{"account": PERSONAL}] * 6 + [{"acct": PERSONAL}]
+    assert _filtered(tmp_path, result) == result
+
+
+def test_personal_full_account_controls(tmp_path):
+    text = (
+        "account: 123456789012\naccount: 1700000000000\naccount_id: 12345678901\n"
+        "accountId: 12345678901\nacct_12345678901\naccounts: 12345678901\n"
+        "login account 12345678901\naccount for 2024\n"
+        "acct 123-45-678901\naccount: 12-345-6789012345\n"
+        '{"account_id":12345678901,"accountId":"12-345-678901","account":123456789012}'
+    )
+    assert _filtered(tmp_path, text) == text
+
+
 def test_personal_database_and_cloud_ids(tmp_path):
     number = _checked("31" * 4)
     cloud = int("87" * 6)
