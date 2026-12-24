@@ -111,15 +111,15 @@ def enabled() -> bool:
     return effective_setting()[0]
 
 
-def mask_labelled_numbers(text: str, *, kept_fields: frozenset[str] = frozenset()) -> str:
+def mask_labelled_numbers(text: str, *, kept_fields: frozenset[str] = frozenset(), tags: bool = False) -> str:
     """Mask labelled ID and bank account numbers, whatever the setting says.
 
-    JSON values under ``kept_fields`` are left alone; PersonalNumberFilter says which.
+    PersonalNumberFilter says what ``kept_fields`` and ``tags`` do to a JSON document.
     """
     if not _FOUR_DIGITS.search(text) or not _LABEL_HINT.search(text):
         return text
     # Line by line, like brainlayer-scrub: JSON lines inside prose stay valid JSON.
-    numbers = PersonalNumberFilter(kinds=LABELLED_KINDS, readable_json=True, kept_fields=kept_fields)
+    numbers = PersonalNumberFilter(kinds=LABELLED_KINDS, readable_json=True, kept_fields=kept_fields, tags=tags)
     return "".join(numbers.mask(line) for line in re.findall(r"[^\n]*\n|[^\n]+", text))
 
 
@@ -138,7 +138,20 @@ def mask_metadata_for_storage(value: object) -> object:
     return _mask_value(value, kept_fields=POINTER_FIELDS) if enabled() else value
 
 
-def _mask_value(value: object, **options: frozenset[str]) -> object:
+def mask_tags_for_storage(value: object) -> object:
+    """Mask a tag list, or its JSON, as one list: a label in one tag covers the tag after it."""
+    return _mask_value(value, tags=True) if enabled() else value
+
+
+def mask_enrichment_for_storage(value: object) -> object:
+    """Mask an enrichment document, with its ``tags`` as one tag list."""
+    if not (enabled() and isinstance(value, dict) and "tags" in value):
+        return mask_value_for_storage(value)
+    rest = {key: item for key, item in value.items() if key != "tags"}
+    return {**_mask_value(rest), "tags": _mask_value(value["tags"], tags=True)}
+
+
+def _mask_value(value: object, **options: object) -> object:
     if isinstance(value, str):
         return mask_labelled_numbers(value, **options)
     if isinstance(value, (dict, list, tuple)):

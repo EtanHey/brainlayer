@@ -102,6 +102,22 @@ enum PersonalNumberMask {
         isEnabled ? mask(text) : text
     }
 
+    /// Mask a tag list as one list: a label in one tag covers the first line of the tag after it.
+    /// The number of tags and their order stay.
+    static func forStorage(tags: [String]) -> [String] {
+        guard isEnabled, mayHoldLabelledNumber(tags.joined(separator: "\n")) else { return tags }
+        var label = ""
+        var last: [UInt32] = []
+        return tags.map { tag in
+            let value = codePoints(tag)
+            let masked = Stream.mask(tag: value, label: label, labelText: last)
+            label = fieldLabel(value)
+            if label == "capital-id" { label = "id" }
+            last = value
+            return masked == value ? tag : string(masked)
+        }
+    }
+
     /// Mask the free text of a metadata document and leave its `pointerFields` alone.
     static func forStorage(metadata: [String: Any]) -> [String: Any] {
         guard isEnabled, JSONSerialization.isValidJSONObject(metadata),
@@ -158,6 +174,8 @@ enum PersonalNumberMask {
     struct Stream {
         private let keptFields: Set<String>
         private var label = ""
+        /// The tag that gave `label`, when that was a tag.
+        private var labelText: [UInt32] = []
         /// Each open bracket, and whether it is the list of a kept field.
         private var open: [(bracket: UInt32, kept: Bool)] = []
         private var key = ""
@@ -168,18 +186,34 @@ enum PersonalNumberMask {
         }
 
         mutating func mask(_ text: String) -> String {
+            string(maskLines(text.unicodeScalars.lazy.map(\.value)))
+        }
+
+        /// Mask one tag like a text of its own. Only its first line takes the label of the tag before.
+        static func mask(tag: [UInt32], label: String, labelText: [UInt32]) -> [UInt32] {
+            if label == "id", isDateTag(tag) { return tag }
+            var lines = Stream()
+            lines.label = label
+            lines.labelText = label.isEmpty ? [] : labelText
+            let masked = lines.maskLines(tag)
+            guard tag.contains(newline) else { return masked }
+            // A label and its number can also stand on two lines with words between.
+            var whole = Stream()
+            return whole.maskLine(masked, depth: 1)
+        }
+
+        private mutating func maskLines(_ text: some Sequence<UInt32>) -> CodePoints {
             var output: CodePoints = []
             var line: CodePoints = []
             // Line by line on \n only: JSON lines inside prose stay valid JSON.
-            for scalar in text.unicodeScalars {
-                line.append(scalar.value)
-                if scalar == "\n" {
+            for point in text {
+                line.append(point)
+                if point == newline {
                     output += maskLine(line, depth: 0)
                     line.removeAll(keepingCapacity: true)
                 }
             }
-            if !line.isEmpty { output += maskLine(line, depth: 0) }
-            return string(output)
+            return line.isEmpty ? output : output + maskLine(line, depth: 0)
         }
 
         private mutating func maskLine(_ text: CodePoints, depth: Int) -> CodePoints {
@@ -192,9 +226,16 @@ enum PersonalNumberMask {
                 key = ""
                 recent = []
             }
-            let carried = label
+            let carried = (label: label, text: labelText)
             label = endLabel(text)
-            return maskText(text, label: carried)
+            labelText = []
+            let result = maskText(text, label: carried.label, labelText: carried.text)
+            // The sign of a number alone on its line goes with the number.
+            if first == dash, stripped.count > 1, stripped.dropFirst().allSatisfy(isDigit),
+               strip(result) == [dash] + marker, let sign = result.firstIndex(of: dash) {
+                return Array(result[..<sign] + result[(sign + 1)...])
+            }
+            return result
         }
 
         /// The line with its strings masked, or nil when it is not JSON after all.
@@ -226,6 +267,7 @@ enum PersonalNumberMask {
                 output += masked
             }
             label = ""
+            labelText = []
             if open.isEmpty {
                 key = ""
                 recent = []
@@ -249,16 +291,22 @@ enum PersonalNumberMask {
 
         private func jsonToken(_ raw: CodePoints, depth: Int) -> (String, CodePoints)? {
             if raw.count == 1, punctuation.contains(raw[0]) { return (string(raw), raw) }
-            let context = jsonLabel(recent)
+            var context = jsonLabel(recent)
             if raw[0] == quote {
                 guard let value = decodeJSONString(raw) else { return nil }
                 if isKept { return (fieldLabel(value), raw) }
+                var contextText: CodePoints = []
+                if !labelText.isEmpty, open.isEmpty, recent.isEmpty, !isDateTag(value) {
+                    // A quoted value at the start of a tag takes the label like the bare one.
+                    (context, contextText) = (label, labelText)
+                }
                 let masked: CodePoints
                 if depth == jsonDepth {
-                    masked = maskText(value, label: context)
+                    masked = maskText(value, label: context, labelText: contextText)
                 } else {
                     var nested = Stream(keptFields: keptFields)
                     nested.label = context
+                    nested.labelText = contextText
                     masked = nested.maskLine(value, depth: depth + 1)
                 }
                 return (fieldLabel(value), masked == value ? raw : encodeJSONString(masked, like: raw))
@@ -274,16 +322,47 @@ enum PersonalNumberMask {
 
     // MARK: Labels
 
+    /// Whether a bank word stands shortly before the `site` offset, in the same sentence.
+    private static func hasBankWord(in text: CodePoints, before site: Int, cut: Bool) -> Bool {
+        var start = 0
+        for index in 0..<site where endsSentence(text, at: index) {
+            let lead = Array(text[..<index])
+            // A word that is cut short before the dot may be an abbreviation.
+            if text[index] == dot, matches(abbreviation, lead)
+                || cut && lead.allSatisfy({ isWord($0) || $0 == quote || $0 == gershayim }) { continue }
+            start = index + 1
+        }
+        let sentence = nsString(text[start..<site].filter { !isMark($0) })
+        let words = word.matches(in: sentence as String, range: NSRange(location: 0, length: sentence.length))
+        // When the start of the sentence is missing, a bank word may have been there. After a space the
+        // first word in view is whole. Otherwise it can be the end of the bank word itself.
+        if cut, start == 0, words.count <= wordsBetween + (isSpace(text[0]) ? 0 : 1) { return true }
+        return words.suffix(wordsBetween + 1).contains { matches(bankWord, sentence.substring(with: $0.range)) }
+    }
+
+    /// A dot after a digit or inside a word does not end a sentence.
+    private static func endsSentence(_ text: CodePoints, at index: Int) -> Bool {
+        guard sentenceEnds.contains(text[index]) else { return false }
+        guard text[index] == dot else { return true }
+        return !(index > 0 && isDigit(text[index - 1])) && !(index + 1 < text.count && isWord(text[index + 1]))
+    }
+
     private static func endLabel(_ text: CodePoints) -> String {
+        let cut = text.count >= 64
         let text = text.suffix(64).filter { !isDirection($0) }
         let source = nsString(text)
         let whole = NSRange(location: 0, length: source.length)
         for match in account.matches(in: source as String, range: whole)
         where isGap(source.substring(from: match.range.upperBound)) {
             let before = source.substring(to: match.range.location)
-            if matches(publicSite, before) { continue }
+            let label = NSRange(location: 0, length: match.range.location)
+            if let site = publicSite.firstMatch(in: before, range: label) {
+                let offset = codePoints(source.substring(to: site.range.location)).count
+                guard hasBankWord(in: text, before: offset, cut: cut) else { continue }
+                return "bank"
+            }
             if match.range(withName: "bare").location == NSNotFound
-                || bank.firstMatch(in: source as String, range: whole) != nil {
+                || matches(bank, text) || matches(bank, text.filter({ !isMark($0) })) {
                 return "bank"
             }
             if !matches(login, before) { return "account" }
@@ -341,7 +420,8 @@ enum PersonalNumberMask {
 
     // MARK: Numbers
 
-    private static func maskText(_ text: CodePoints, label: String) -> CodePoints {
+    /// Mask one line. `labelText` is the tag that gave `label`, for a number after a short lead-in.
+    private static func maskText(_ text: CodePoints, label: String, labelText: CodePoints = []) -> CodePoints {
         let labelStart = label.isEmpty ? -1 : text.firstIndex { !isSpace($0) && !isDirection($0) } ?? text.count
         return replacingRuns(text) { start, end in
             let raw = Array(text[start..<end])
@@ -351,7 +431,12 @@ enum PersonalNumberMask {
             let digits = raw.filter(isDigit)
             guard digits.count >= 4 else { return raw }
             let context = start == labelStart ? label : endLabel(before)
-            return maskRun(raw, digits, context, before, after)
+            let masked = maskRun(raw, digits, context, before, after)
+            guard masked == raw, !labelText.isEmpty, start < 64, matches(leadIn, before) else { return masked }
+            // "#" or "no." can stand before the number. Read both tags as one text.
+            let joined = endLabel(Array((labelText + [space] + before).suffix(64)))
+            let carried = joined.isEmpty ? label : joined
+            return carried == "id" && isDateTag(raw) ? raw : maskRun(raw, digits, carried, before, after)
         }
     }
 
@@ -536,6 +621,12 @@ enum PersonalNumberMask {
         return matches(yearFirst, raw) && isDay(number(digits[..<4]), number(digits[4..<6]), number(digits[6...]))
     }
 
+    /// Only a year-first date, with separators. Eight digits together can be an old ID.
+    private static func isDateTag(_ tag: CodePoints) -> Bool {
+        let tag = strip(tag.filter { !isDirection($0) })
+        return tag.count > 4 && (tag[4] == dash || tag[4] == space) && isYearFirstDay(tag)
+    }
+
     private static func isDay(_ year: Int, _ month: Int, _ day: Int) -> Bool {
         guard year >= 1, (1...12).contains(month), day >= 1 else { return false }
         let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
@@ -670,7 +761,7 @@ enum PersonalNumberMask {
     private static let openBrace: UInt32 = 0x7B, closeBrace: UInt32 = 0x7D
     private static let openBracket: UInt32 = 0x5B, closeBracket: UInt32 = 0x5D
     private static let plus: UInt32 = 0x2B, dash: UInt32 = 0x2D, dot: UInt32 = 0x2E, space: UInt32 = 0x20
-    private static let colon: UInt32 = 0x3A, hash: UInt32 = 0x23
+    private static let colon: UInt32 = 0x3A, hash: UInt32 = 0x23, gershayim: UInt32 = 0x5F4
     private static let punctuation = codePoints("[]{}:,")
     private static let sentenceEnds = codePoints(".!?。！？")
     /// Python's json module reads and writes the last three too.
@@ -765,6 +856,14 @@ enum PersonalNumberMask {
         }
     }
 
+    /// Accents and Hebrew vowel points. They are not word characters, so they would split a word.
+    private static func isMark(_ point: UInt32) -> Bool {
+        switch point {
+        case 0x300...0x36F, 0x591...0x5BD, 0x5BF, 0x5C1, 0x5C2, 0x5C4, 0x5C5, 0x5C7: return true
+        default: return false
+        }
+    }
+
     // MARK: Patterns
 
     private static func matches(_ pattern: NSRegularExpression, _ text: CodePoints) -> Bool {
@@ -776,7 +875,7 @@ enum PersonalNumberMask {
     }
 
     /// `<words>` becomes the same word matched case-insensitively the way Python does, `\b`
-    /// and `\s` take Python's meaning. BARE and NOTAFTER stand for syntax that itself holds a `<`.
+    /// and `\s` take Python's meaning. BARE stands for syntax that itself holds a `<`.
     private static func compile(_ pattern: String) -> NSRegularExpression {
         var output = ""
         var rest = Substring(pattern)
@@ -788,7 +887,6 @@ enum PersonalNumberMask {
             .replacingOccurrences(of: #"\b"#, with: SecretScrubber.pythonWordBoundary)
             .replacingOccurrences(of: #"\s"#, with: SecretScrubber.pythonWhitespace)
             .replacingOccurrences(of: "BARE", with: "?<bare>")
-            .replacingOccurrences(of: "NOTAFTER", with: "?<!")
         // A constant pattern: a compile failure is a programming error the golden test catches.
         return try! NSRegularExpression(pattern: output)
     }
@@ -803,12 +901,21 @@ enum PersonalNumberMask {
         #"חשבון(?:\s+בנק)?\b|\b(?:<bank>[ _-]+<account>(?:[ _-]*(?:<number>|<no>))?|<account>[ _-]*(?:<number>|<no>)"#
             + #"|<branch>[ &]+(?:<and> +)?<account>|(BARE<account>|<acct>))\b"#
     )
-    /// An account named as one of these is a public profile, not a bank account.
+    /// An account named as one of these is a public profile, unless a bank word comes shortly before it.
     private static let publicSite = compile(
-        #"(NOTAFTER\b<bank>[ -])(NOTAFTERבנק )\b(?:<github>|<gitlab>|<bitbucket>|<codeberg>|<x>|<twitter>|<mastodon>|<bluesky>"#
+        #"\b(?:<github>|<gitlab>|<bitbucket>|<codeberg>|<x>|<twitter>|<mastodon>|<bluesky>"#
             + #"|<reddit>|<discord>|<telegram>|<facebook>|<instagram>|<linkedin>|<tiktok>|<youtube>|<steam>|<npm>"#
             + #"|<pypi>|<stack> ?<overflow>)(?:\.<com>)?(?:['’]<s>)?(?:\s|-)+(?:<user>(?:\s|-)+)?\z"#
     )
+    /// How many words of the same sentence can stand between the bank word and the site.
+    private static let wordsBetween = 3
+    /// A dot after an initial or one of these short words does not end a sentence.
+    private static let abbreviation = compile(
+        #"(?:\b(?:<ltd>|<no>|<inc>|<co>|<corp>|<st>)|בע["״]מ|\.[\p{L}\p{N}_])\z"#
+    )
+    private static let word = compile(#"[\p{L}\p{N}_]+(?:["'’״׳־.-][\p{L}\p{N}_]+)*"#)
+    /// Hebrew prefixes join the bank word. In English it has to start the word.
+    private static let bankWord = compile(#"(?:\b(?:<bank>|<branch>)|בנק|סניף)(?:['’]?<s>)?(?![\p{L}\p{N}_])"#)
     private static let yearFirst = compile(#"\A(?:19|20)\p{Nd}{2}([ -]?)\p{Nd}{2}\1\p{Nd}{2}\z"#)
     /// A day (year first, or year last with separators), an optional time, and an optional second day.
     private static let calendar: NSRegularExpression = {
@@ -824,6 +931,10 @@ enum PersonalNumberMask {
     private static let login = compile(#"\b<login>\s+\z"#)
     private static let gap = compile(
         #"\A(?:\s|[#:.="'\\/-])*(?:\b<is>\b(?:\s|[#:.="'\\/-])*)?\z"#
+    )
+    /// What can stand in a tag before the number that the tag before it labels.
+    private static let leadIn = compile(
+        #"\A(?:[^\p{L}\p{N}_]*\b(?:<no>|<num>|<number>|<is>|מס|מספר)\b)*[^\p{L}\p{N}_]*\z"#
     )
     private static let fullAccount = compile(#"\A(?:\p{Nd}{11}|\p{Nd}{2}[ -]\p{Nd}{3}[ -]\p{Nd}{4,9})\z"#)
     private static let card = compile(
