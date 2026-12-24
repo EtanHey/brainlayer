@@ -58,7 +58,7 @@
 	<key>ProcessType</key>
 	<string>Standard</string>
 	<key>LowPriorityIO</key>
-	<true/>
+	<false/>
 	<key>SoftResourceLimits</key>
 	<dict>
 		<key>NumberOfFiles</key>

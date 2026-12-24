@@ -26,6 +26,11 @@ TRANSCRIPT_RECOVERY_EXIT_TIMEOUT = 60
 UPLOAD_RECOVERY_TIMEOUT = 3690
 CALENDAR_RESERVATION = dt.timedelta(hours=2, minutes=45)
 CALENDAR_SHUTDOWN_TIMEOUT = 15
+# Background lets macOS starve a process on a busy Mac. A job that can hold the store's write lock
+# then stalls every other writer, so it gives way through Nice only. LowPriorityIO is an explicit
+# False: a missing key would leave an inherited I/O throttle in place.
+# tests/test_store_writer_priority.py lists every job and fails on a writer that is Background.
+STORE_WRITER_POLICY = dict(Nice=10, ProcessType="Standard", LowPriorityIO=False)
 _BACKGROUND_JOB_POLICY = dict(Nice=10, ProcessType="Background", LowPriorityIO=True)
 RESOURCE_POLICY_KEYS = ("SoftResourceLimits", "Nice", "LowPriorityIO", "ProcessType")
 
@@ -193,7 +198,8 @@ def load_components(path: Path, socket_path: Path) -> dict[str, Component]:
             exit_timeout=2,
             stdout=socket_path.with_name("wal-fallback.out.log"),
             stderr=socket_path.with_name("wal-fallback.err.log"),
-            policy=_BACKGROUND_JOB_POLICY.copy() if sys.platform == "darwin" else {},
+            # TRUNCATE holds the write lock while it copies the WAL back.
+            policy=STORE_WRITER_POLICY.copy() if sys.platform == "darwin" else {},
         ),
     )
     components["wal-checkpoint-fallback"].schedule_after(900)

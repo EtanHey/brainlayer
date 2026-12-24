@@ -25,11 +25,13 @@ from .chunk_origin import detect_chunk_origin
 from .chunk_write import canonical_content_hash, insert_canonical_chunk
 from .content_class import classify_content_class
 from .dedupe import (
+    SIMHASH_CACHE_SIZE,
     ensure_dedupe_schema,
     find_duplicate,
     merge_duplicate_chunk,
     merge_existing_chunk_content,
     merge_existing_chunk_seen,
+    simhash64,
 )
 from .ingest_guard import recursive_mcp_output_reason
 from .number_mask import MASKED_FIELDS_KEY, mask_for_storage, mask_value_for_storage, masked_fields
@@ -56,6 +58,7 @@ _DEFAULT_DRAIN_BUSY_TIMEOUT_MS = 30000
 _MAX_APSW_BUSY_TIMEOUT_MS = 2_147_483_647
 _DEFAULT_MAX_EVENTS_PER_TRANSACTION = 5
 _DEFAULT_BURN_MAX_EVENTS_PER_TRANSACTION = 100
+_DEFAULT_MAX_TRANSACTION_MS = 500.0
 _DEFAULT_POST_COMMIT_YIELD_MS = 10.0
 _DEFAULT_MAX_ENRICHMENT_FILES_PER_CYCLE = 16
 _DEFAULT_DRAIN_BUSY_LOG_INTERVAL_SECONDS = 60.0
@@ -184,6 +187,16 @@ def _max_events_per_transaction() -> int:
     return _positive_int_env("BRAINLAYER_DRAIN_MAX_EVENTS_PER_TRANSACTION", _DEFAULT_MAX_EVENTS_PER_TRANSACTION)
 
 
+def _lock_budget_spent(lock_acquired_at: float) -> bool:
+    """True once this transaction has held the store's write lock for its time budget.
+
+    Row caps do not bound time: on a heavily loaded Mac five rows can take minutes. The budget is
+    checked between events, so one event always stays whole and is the longest a hold can overrun.
+    """
+    budget_ms = _nonnegative_float_env("BRAINLAYER_DRAIN_MAX_TRANSACTION_MS", _DEFAULT_MAX_TRANSACTION_MS)
+    return (time.monotonic() - lock_acquired_at) * 1000.0 >= budget_ms
+
+
 def _max_enrichment_files_per_cycle() -> int:
     return _positive_int_env(
         "BRAINLAYER_DRAIN_MAX_ENRICHMENT_FILES_PER_CYCLE",
@@ -210,6 +223,7 @@ class BurnDrainResult:
     files_deleted: int = 0
     failed_files: int = 0
     checkpoints: int = 0
+    deferred_events: int = 0  # Left queued because the transaction's time budget ran out.
 
 
 @dataclass(frozen=True)
@@ -1397,6 +1411,29 @@ def _precompute_event_embeddings(
     return precomputed
 
 
+def _fingerprint_before_lock(events: list[dict[str, Any]]) -> None:
+    """Fill the simhash cache with the text each event will store, outside the write lock.
+
+    The fingerprint is about half of an insert's CPU time. This mirrors the text preparation in
+    ``_apply_store``, ``_apply_hook`` and ``_apply_watcher``; a mismatch only means the apply step
+    computes it again, and an event that cannot be prepared is reported there.
+    """
+    for event in events[:SIMHASH_CACHE_SIZE]:
+        payload = _event_payload(event)
+        kind = payload.get("kind")
+        content = str(payload.get("content") or "").strip()
+        if not content or kind not in {"store_memory", "hook_chunk", "watcher_chunk"}:
+            continue
+        try:
+            if kind != "watcher_chunk":
+                content = scrub_for_storage(content)[0].strip()
+            elif "content" not in (payload.get(MASKED_FIELDS_KEY) or ()):
+                content = mask_for_storage(content)
+            simhash64(content)
+        except Exception as exc:
+            logger.debug("Fingerprint not prepared before the write lock: %s", type(exc).__name__)
+
+
 def _insert_precomputed_embedding(
     conn: apsw.Connection, chunk_id: str, embedding_bytes: bytes, *, content: str
 ) -> None:
@@ -1705,6 +1742,7 @@ def burn_drain_once(
         precomputed_embeddings = encoding_metrics.run("encode", _precompute_event_embeddings, all_events, embed_fn)
         if not _embedding_enabled():
             encoding_metrics.fields["encode_ms"] = 0
+        _fingerprint_before_lock(all_events)
         for schema_attempt in range(2):
             metrics = (
                 encoding_metrics if schema_attempt == 0 else IngestMetrics("drain", queue_telemetry["lane"], all_events)
@@ -1727,14 +1765,22 @@ def burn_drain_once(
                 _ensure_rewind_archive_schema(conn)
                 ensure_dedupe_schema(conn)
                 metrics.run("begin", conn.execute, "BEGIN IMMEDIATE")
+                lock_acquired_at = time.monotonic()
                 prefetched_state = metrics.run("apply", _prefetch_enrichment_state, conn, all_events)
                 fallback_markers_by_path: dict[Path, list[FallbackReplayMarker]] = {}
                 rejected_by_path: dict[Path, list[dict[str, Any]]] = {}
+                deferred_by_path: dict[Path, list[dict[str, Any]]] = {}
                 attempt_applied_events = 0
                 attempt_skipped_verified_stale = 0
                 for path, events in batch:
                     path_fallback_markers: list[FallbackReplayMarker] = []
-                    for event in events:
+                    for index, event in enumerate(events):
+                        # Stop only after some progress, so every transaction shortens the queue.
+                        if (attempt_applied_events or attempt_skipped_verified_stale) and _lock_budget_spent(
+                            lock_acquired_at
+                        ):
+                            deferred_by_path[path] = events[index:]
+                            break
                         if _is_verified_redundant_enrichment(event, prefetched_state):
                             payload = _event_payload(event)
                             metrics.run(
@@ -1778,6 +1824,7 @@ def burn_drain_once(
                 telemetry_span.finish("commit", rows_touched=attempt_applied_events)
                 result.applied_events += attempt_applied_events
                 result.skipped_verified_stale += attempt_skipped_verified_stale
+                result.deferred_events = sum(len(events) for events in deferred_by_path.values())
                 result.checkpoints += metrics.run("checkpoint", _post_commit_checkpoint, conn, db_path, log_path)
                 break
             except Exception as exc:
@@ -1809,11 +1856,12 @@ def burn_drain_once(
         fallback_markers_to_apply: list[FallbackReplayMarker] = []
         for path, events in batch:
             rejected = rejected_by_path.get(path, [])
+            deferred = deferred_by_path.get(path, [])
             if rejected:
                 result.failed_files += 1
-                if len(rejected) == len(events):
-                    continue  # nothing from this file committed; keep its original bytes
-            held_events = paused_events_by_path.get(path, []) + rejected
+            if events and len(rejected) + len(deferred) == len(events):
+                continue  # nothing from this file committed; keep its original bytes
+            held_events = deferred + paused_events_by_path.get(path, []) + rejected
             if held_events:
                 try:
                     _preserve_remaining_events(path, held_events)
@@ -1838,7 +1886,7 @@ def burn_drain_once(
                 log_path,
                 "burn drained="
                 f"{result.applied_events} skipped_verified_stale={result.skipped_verified_stale} "
-                f"files_deleted={result.files_deleted}",
+                f"files_deleted={result.files_deleted} deferred_events={result.deferred_events}",
             )
         return result
     finally:
@@ -1920,6 +1968,7 @@ def drain_once(
             )
             if not _embedding_enabled():
                 encoding_metrics.fields["encode_ms"] = 0
+            _fingerprint_before_lock(events_to_apply)
             for attempt in range(5):
                 conn: apsw.Connection | None = None
                 telemetry_span = None
@@ -1928,6 +1977,7 @@ def drain_once(
                 store_chunk_ids: list[str] = []
                 fallback_markers: list[FallbackReplayMarker] = []
                 failed_events: list[dict[str, Any]] = []
+                deferred_events: list[dict[str, Any]] = []
                 metrics = (
                     encoding_metrics
                     if attempt == 0
@@ -1951,7 +2001,12 @@ def drain_once(
                     _ensure_rewind_archive_schema(conn)
                     ensure_dedupe_schema(conn)
                     metrics.run("begin", conn.execute, "BEGIN IMMEDIATE")
-                    for event in events_to_apply:
+                    lock_acquired_at = time.monotonic()
+                    for index, event in enumerate(events_to_apply):
+                        # Stop only after some progress, so every transaction shortens the queue.
+                        if attempt_drained and _lock_budget_spent(lock_acquired_at):
+                            deferred_events = events_to_apply[index:]
+                            break
                         result = metrics.run("apply", apply_event, conn, event)
                         if result is None:
                             failed_events.append(event)
@@ -1991,14 +2046,15 @@ def drain_once(
                     for chunk_id in collision_ids:
                         _log(log_path, f"WARN: queued chunk_id {chunk_id} collided with existing row, dropped")
                     queue_cleanup_succeeded = True
-                    if failed_events and not (attempt_drained or remaining_events):
+                    unattempted_events = deferred_events + remaining_events
+                    if failed_events and not (attempt_drained or unattempted_events):
                         # All events still need retry and none are waiting behind them.
                         queue_cleanup_succeeded = False
-                    elif remaining_events or failed_events:
+                    elif unattempted_events or failed_events:
                         try:
                             # Read the unattempted tail before retrying a data error. If the
                             # rewrite fails, the committed events can replay idempotently.
-                            _preserve_remaining_events(path, remaining_events + failed_events)
+                            _preserve_remaining_events(path, unattempted_events + failed_events)
                         except OSError as exc:
                             queue_cleanup_succeeded = False
                             _log(
@@ -2012,6 +2068,15 @@ def drain_once(
                     yield_seconds = _post_commit_yield_seconds()
                     if yield_seconds > 0:
                         _sleep(yield_seconds)
+                    if deferred_events:
+                        _log(
+                            log_path,
+                            f"drain released the write lock after {attempt_drained} of {len(events_to_apply)} "
+                            f"events in {path.name}: time budget spent",
+                        )
+                        # End the cycle: the rest of this file goes first in the next one, before
+                        # later files whose events may depend on it.
+                        stop_draining = True
                     if _is_enrichment_queue_file(path) and _has_high_priority_queue_files(queue_dir):
                         stop_draining = True
                     break

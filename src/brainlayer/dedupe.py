@@ -10,6 +10,7 @@ import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -24,6 +25,7 @@ logger = logging.getLogger(__name__)
 
 SIMHASH_BITS = 64
 SIMHASH_THRESHOLD = 3
+SIMHASH_CACHE_SIZE = 256
 SHINGLE_WIDTH = 4
 MIN_SIMHASH_TOKENS = 8
 ALIAS_GRACE_DAYS = 90
@@ -161,8 +163,16 @@ def _weighted_features(content: str, created_at: str | None = None) -> Iterable[
 
 
 def simhash64(content: str, *, created_at: str | None = None) -> int:
+    """Fingerprint one text. ``created_at`` never changes the result, so it is not part of the key."""
+    return _simhash64(content)
+
+
+# One insert needs the same fingerprint twice (duplicate lookup, then the stored row), and the drain
+# computes it before it takes the write lock. A miss only costs CPU time.
+@lru_cache(maxsize=SIMHASH_CACHE_SIZE)
+def _simhash64(content: str) -> int:
     weights = [0.0] * SIMHASH_BITS
-    for feature, weight in _weighted_features(content, created_at):
+    for feature, weight in _weighted_features(content):
         hashed = _stable_u64(feature)
         for bit in range(SIMHASH_BITS):
             if hashed & (1 << bit):

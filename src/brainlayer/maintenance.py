@@ -1118,7 +1118,8 @@ def _run_burn_until_empty(config: MaintenanceConfig, *, max_batches: int = 1000)
         total.files_deleted += batch.files_deleted
         total.failed_files += batch.failed_files
         total.checkpoints += batch.checkpoints
-        if batch.failed_files or batch.files_deleted == 0:
+        total.deferred_events = batch.deferred_events  # What the last batch left, not a sum of retries.
+        if batch.failed_files or (batch.files_deleted == 0 and not batch.deferred_events):
             break
     return total
 

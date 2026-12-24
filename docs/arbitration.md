@@ -11,6 +11,13 @@ BrainLayer uses a single-writer arbitration path for background producers that c
 - The drain daemon opens SQLite with APSW, loads `sqlite-vec`, writes chunks and replays historical metadata updates, and embeds queued `brain_store` chunks into `chunk_vectors`/`chunk_vectors_binary` before removing their queue files.
 - Legacy `pending-stores.jsonl` is migrated by `brainlayer flush`; migration assigns stable chunk IDs so rerunning after a crash is `INSERT OR IGNORE` safe.
 
+## Time under the write lock
+
+- A queue transaction holds the write lock for at most `BRAINLAYER_DRAIN_MAX_TRANSACTION_MS` (default 500) plus the event it is applying when the time runs out. It then commits, and the events it did not reach stay in their queue file and go first in the next cycle. `drain.log` says `time budget spent`.
+- One event is never split, so its own work is the longest possible overrun. The row caps (`BRAINLAYER_DRAIN_MAX_EVENTS_PER_TRANSACTION`, `--max-events-per-transaction`) still apply on top.
+- Embeddings, schema checks and duplicate fingerprints are computed before the lock is taken.
+- A job that can hold the lock is never `ProcessType=Background` or `LowPriorityIO`: on a busy Mac macOS nearly stops such a process, and every other writer waits for it. It gives way through `Nice`. `tests/test_store_writer_priority.py` lists every job and fails on a writer with a policy that can starve it.
+
 ## FTS Repair
 
 - Startup no longer performs large synchronous trigram repairs.
