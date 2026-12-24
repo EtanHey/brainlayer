@@ -1106,6 +1106,12 @@ final class MCPRouter: @unchecked Sendable {
         }
         if let retry = timing.helper["retry"] as? Int, (0...1).contains(retry) { route["b"] = retry }
         if timing.helper["ftsInterrupted"] as? Int == 1 { route["x"] = 1 }
+        // A request can include multiple passes. Never expose the helper's fallback reason.
+        if let fallback = timing.helper["flatFallback"] {
+            if let reason = fallback as? String, !reason.isEmpty { route["f"] = "fallback" }
+        } else if let scan = timing.helper["flat"] as? String, ["load", "reuse"].contains(scan) {
+            route["f"] = scan
+        }
         output["_meta"] = route
         return ToolOutput(text: text, metadata: output)
     }

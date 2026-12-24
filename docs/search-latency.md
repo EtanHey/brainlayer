@@ -86,6 +86,55 @@ nonempty recoveries after helper misses. Inspect row outcomes and
 can exit zero after receiving degraded replies. Only the ratchet enforces
 the comparison and health checks.
 
+## Verifying the flat binary scan
+
+Use the timed bridge replies to check which scan actually ran. Each benchmark
+row records `flat`. The `flat_counts` totals cover every attempted request,
+including the first call and local confirmations of helper misses.
+
+| Value | Evidence |
+| --- | --- |
+| `load` | The helper built the matrix from a pinned SQLite view and used it. |
+| `reuse` | The helper verified an existing matrix and used it again. |
+| `fallback` | At least one pass fell back to native sqlite-vec MATCH. The reason stays in the helper log. |
+| `unknown` | No valid observation arrived. This includes a failed request without a reply. |
+
+Look for a `load` followed by `reuse` on different uncached questions with
+no intervening database changes. A short vector time alone proves neither.
+The scan observation describes the last successful scan unless any pass
+fell back. Multiple passes count once per request. A native fallback can
+still return valid hits, but makes the ratchet comparison `INCOMPARABLE`
+even on a control. The same 40 questions still determine the reported
+latencies.
+
+Read `ratchet.flat_comparison` for a claim about the scan across the whole
+pass. It mirrors `comparison` only when every request reports `load` or
+`reuse`. Otherwise it is `INCOMPARABLE`. Older bridges, result cache hits
+and routes outside the fast helper, such as file recall, can lack this
+observation. The original latency verdict and exit status remain usable
+when evidence is missing. A green latency verdict alone cannot establish
+which scan served those requests.
+
+### Memory and reloads
+
+The fast helper mirrors the default sqlite-vec 0.1.6 or 0.1.9 binary layout
+in one process-wide matrix. Each active row needs 128 vector bytes and an
+8-byte rowid. At 2 million rows that is about 259 MiB. The limits are
+2,621,440 active rows (340 MiB) and 5,242,880 physical slots, including
+holes. These figures cover the matrix only. The distance array and its
+partition copy each need up to 5 MiB. XOR uses blocks of 16,384 rows
+(2 MiB each), with additional block-sized arithmetic temporaries on NumPy
+1.x. Cutoff ties are read in blocks and at most 4,096 winners reach SQL.
+
+The helper pins a read view through candidate selection, metadata lookup
+and any retry. It checks file identity and compares each SQLite data version
+on the connection that issued it. A detected commit, even to unrelated
+data, or an unavailable previous reader requires a full reload. The old
+matrix is released before rebuilding. The vector timer includes that work,
+SQL and the second scan on a retry. A busy scan slot, an unsupported layout,
+an exceeded limit or an unsafe current view uses native MATCH. The helper
+creates no persistent index.
+
 ## Installed 1.6.31 measurement
 
 On 23 December 2026, each Mac completed one 50-question run through the
@@ -240,7 +289,7 @@ MCP serialization). Omitted stages were unavailable or skipped.
 | l | Local database search on fallback |
 | u | Unattributed router time |
 
-With timing enabled, four optional fields sit beside `ms` in `result._meta`.
+With timing enabled, five optional fields sit beside `ms` in `result._meta`.
 They never contribute to duration sums.
 
 | Field | Observation |
@@ -249,6 +298,7 @@ They never contribute to duration sums.
 | i | Presence decision from the automatic policy's idle reading, `present` or `away` |
 | b | Any completed binary pass retried with a larger candidate pool (1), or all completed without retry (0) |
 | x | A time-limited full-text lookup was interrupted (1), even if semantic results survived |
+| f | Binary scan mode, `load`, `reuse` or `fallback`. The separate `ms.f` still measures full-text time. |
 
 An unavailable device, presence decision or binary retry observation stays
 unknown. In 1.6.32, recognizing a known entity adds
