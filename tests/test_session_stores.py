@@ -278,7 +278,7 @@ def test_a_raw_store_whose_log_disappears_halfway_is_not_called_backed_up(home, 
         (".grok/c.db", "passwords"),
     ],
 )
-def test_login_tables_are_cut_out_of_the_copy_and_the_chats_beside_them_are_kept(home, job, tmp_path, store, table):
+def test_login_tables_are_empty_in_the_copy_and_the_chats_beside_them_are_kept(home, job, tmp_path, store, table):
     path = home / store
     add_rows(path, "messages", "a chat")
     add_rows(path, table, *[f"{SECRET}-{number}" for number in range(300)])
@@ -289,6 +289,7 @@ def test_login_tables_are_cut_out_of_the_copy_and_the_chats_beside_them_are_kept
     assert path.read_bytes() == live, "the tool's own store is never changed"
     [content] = job.stored().values()
     assert rows_of(content, "messages", tmp_path) == [("a chat",)]
+    assert rows_of(content, f'"{table}"', tmp_path) == []
     for archive in job.staging.glob("*.tar.gz"):
         assert SECRET.encode() not in gzip.decompress(archive.read_bytes()), "not in a free page either"
     assert job.nightly_rows()[-1]["login_tables_left_out"] == 1
@@ -339,7 +340,7 @@ def test_a_store_whose_login_table_cannot_be_removed_is_held_back_and_named(home
     assert jsonl_backup.main() == 0
 
     assert list(job.stored().values()) == [other.read_bytes()]
-    assert job.nightly_rows()[-1]["left_out"] == {"grok": {"its login tables could not be removed": 1}}
+    assert job.nightly_rows()[-1]["left_out"] == {"grok": {"its logins could not be removed": 1}}
     assert job.coverage()["unchecked"] == {"grok": 1}
 
 
@@ -548,7 +549,7 @@ def test_a_copy_of_an_empty_or_unusual_store_keeps_what_it_has(tmp_path):
     empty = tmp_path / "empty.db"
     empty.touch()
     with session_stores.clean_copy(empty, tmp_path) as copy:
-        assert (copy.size, copy.login_tables) == (0, 0)
+        assert (copy.size, copy.login_tables, copy.login_values) == (0, (), 0)
 
     path = tmp_path / "full.db"
     with closing(sqlite3.connect(path)) as connection:

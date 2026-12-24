@@ -9,6 +9,7 @@ moved, removed or inserted between others.
 from __future__ import annotations
 
 import os
+import re
 from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -303,8 +304,50 @@ def is_private(path: Path) -> bool:
     )
 
 
-def is_pruned(folder: str) -> bool:
-    return folder.lower() in PRUNED_FOLDERS
+_SESSION_FOLDER = re.compile(r"(sessions?|conversations?|chats?|threads?|transcripts?|rollouts?)$", re.IGNORECASE)
+
+
+def names_sessions(folder: str) -> bool:
+    return _SESSION_FOLDER.search(folder) is not None
+
+
+def is_pruned(folders: Sequence[str]) -> bool:
+    """Whether the last of these home-relative folders is skipped because of its name.
+
+    Not when a person can have chosen the name: below a folder of sessions, and in Gemini's ``tmp``, which
+    has one folder per project, named after it.
+    """
+    *above, folder = folders
+    if folder.lower() not in PRUNED_FOLDERS or any(map(names_sessions, above)):
+        return False
+    return not (above and above[-1] == "tmp" and any("gemini" in part.lower() for part in above))
+
+
+def _in_pruned_folder(root: BackupSourceRoot, path: Path) -> bool:
+    folders = path.relative_to(root.home or root.path.parent).parts[:-1]
+    first = len(folders) - len(path.relative_to(root.path).parts) + 2  # The first folder below the root.
+    return any(is_pruned(folders[:end]) for end in range(first, len(folders) + 1))
+
+
+def may_hold(root: BackupSourceRoot, folder: Path) -> bool:
+    """Whether a file the row matches could be in this folder or below it."""
+    if folder == root.path or folder in root.path.parents:
+        return True
+    if root.path not in folder.parents:
+        return False
+    parts = folder.relative_to(root.path).parts
+    for pattern in root.include_globs:
+        above = pattern.split("/")[:-1]
+        for place, part in enumerate(parts):
+            if place >= len(above):
+                break
+            if above[place] == "**":
+                return True
+            if not fnmatch(part, above[place]):
+                break
+        else:
+            return True
+    return False
 
 
 def sqlite_main(path: str) -> str:
@@ -347,6 +390,7 @@ class Skipped:
 
     login_names: Counter[str] = field(default_factory=Counter)
     links_outside: Counter[str] = field(default_factory=Counter)
+    folder_names: Counter[str] = field(default_factory=Counter)  # below one of PRUNED_FOLDERS
     paths: set[str] = field(default_factory=set)
 
     def add(self, kind: Counter[str], tool: str, path: Path, resolved: Path) -> None:
@@ -371,10 +415,12 @@ def iter_source_files(roots: Sequence[Path | BackupSourceRoot], skipped: Skipped
             for path in sorted(base.glob(pattern)):
                 if path in seen_paths:
                     continue
-                if root.added and any(is_pruned(part) for part in path.relative_to(base).parts[:-1]):
-                    continue
                 try:
                     if not path.is_file():
+                        continue
+                    if root.added and _in_pruned_folder(root, path):
+                        seen_paths.add(path)
+                        skipped.folder_names[root.label(path)] += 1
                         continue
                     resolved = path.resolve()
                     store = root.added and path.name.endswith(SQLITE_SUFFIXES)

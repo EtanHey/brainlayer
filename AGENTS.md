@@ -473,8 +473,8 @@ brainlayer search "how did I implement authentication"
 - Transcript backup sources live in ONE table, `src/brainlayer/backup_sources.py`; the job and the coverage
   check both read it. Add a tool by appending a row (row position is `source-N` in every old archive).
   Rows 1 to 12 archive raw files. Later rows archive a clean private copy of each SQLite store
-  (`session_stores.py`): never open another tool's store with SQLite, and one bad file or store is left
-  out alone, by tool name. Files count as backed up only through `backup_sources.archive_holds`.
+  (`session_stores.py`): never open another tool's store with SQLite, empty its login tables but never
+  drop them, and leave one bad file or store out alone, by tool name. Files count as backed up only through `backup_sources.archive_holds`.
   Old files of an added source go up after the nightly run in bounded parts, logged in
   `jsonl-backup-backlog.log`, never in `jsonl-backup.log`, whose last line must stay the nightly row.
 - Session coverage: the job writes `session-coverage.json` beside its state after every run; the health

@@ -163,24 +163,43 @@ folder inside every archive ever made, so rows are never moved, removed or inser
 - **SQLite stores.** The first twelve rows keep their raw files: database, `-wal` and `-shm`, byte for
   byte. Every later row archives one clean file per store instead. The job never opens the tool's own
   file: it copies the database with its log, copies again if either changed meanwhile, checks the copy,
-  removes its login tables and writes what is left into one compact file. To restore, put that file in
+  takes the logins out and writes what is left into one compact file. To restore, put that file in
   the store's place, with no `-wal` or `-shm` beside it. The archive records what the live store looked
   like at that moment, so a store in use is archived every night it changed.
+- **Other files in use.** A run passes over a file written in the last ten minutes, once. The next run
+  takes it, in use or not, so a session that never rests is archived every second night. The copy may end
+  in the middle of a line; the lines before it are whole, and the file goes again once it has grown.
 - T3's provider folder matches any provider that appears there. `.claude-*` and `.codex-*` homes match too.
 - Links are resolved. Two accounts that share one folder are archived once and counted on both lines.
 - **Logins stay out.** The first twelve rows leave out exact login file names only (`LOGIN_FILE_NAMES`).
   A later row also leaves out names that say logins or settings (`PRIVATE_NAMES`, and names made only of
-  login words), and tables whose name has a login word in it, in any case: `AuthTokens`, `api_keys`,
-  `account`. A store whose login tables cannot be removed is held back and named. What names and tables
-  leave out is counted per tool in the check's output, because a conversation can have such a title and
-  a table named `token_usage` is no login. A login typed into a conversation, or kept in a table with
-  another name, is not found.
+  login words). From the copy of a store it takes out two things:
+  - The rows of every table whose name has a login word in it, in any case: `AuthTokens`, `api_keys`,
+    `account`. The empty table stays, because other tables, views and triggers name it. No trigger runs
+    meanwhile. **In a restored store, rows of other tables may point to an account that is no longer
+    there.** Sign in again in the tool.
+  - Login values in the other tables: columns such as `access_token`, `api_key` or `password`, and rows
+    whose key has such a name. Each value becomes `removed-1`, `removed-2` and so on, the same label for
+    the same value. Columns named `tokens` or `token_count`, and all numbers, stay.
+
+  A store whose logins cannot be taken out is held back and named. The check's output counts per tool what
+  this leaves out and names the emptied tables, because a conversation can have such a title and a table
+  named `token_usage` is no login. A login typed into a conversation, inside a JSON text, in a search
+  index, in a computed column or under another name is not found.
 - A link in a later row that leads out of the home folder, or to a folder that only holds logins, is not
   followed. It is counted per tool.
+- **Skipped folders.** A later row skips folders named for packages, caches or examples (`PRUNED_FOLDERS`),
+  but never where a person can have chosen the name: below a folder of sessions, and in Gemini's folder of
+  projects. What it still skips is counted per tool in the check's output.
 - **One bad file never costs another its night.** A file or store that cannot be read, copied or checked
   is left out alone, and the log and the check name its tool, with a count and the reason.
 - A file counts as backed up only when Drive's checksum of its archive was right and the archive is in
   the latest Drive listing. After a wrong checksum the run fails and the files are sent again.
+- **When Drive cannot be listed,** the job relies on nothing it sent before: it builds a full archive, and
+  no old files follow it. So a night with an expired Drive login builds a full archive too. The check may
+  still count by the last listing that worked, and gives its date.
+- **A second run on one date** uses the same archive name. It replaces the first archive only when tonight's
+  listing has that very archive, by id and checksum. Otherwise the first one is moved aside and sent again.
 
 ### Old files of an added source
 
@@ -199,10 +218,14 @@ parts of older files, newest first, T3's provider folders before all others.
 Each part is its own archive (`claude-jsonl-backlog-...`), recorded before the next one starts, with a
 row in `jsonl-backup-backlog.log`. A part that fails changes nothing about the nightly run. If its
 archive was finished, it stays on disk and the next run sends that one first: a local archive without
-proof on Drive is never deleted. While three wait, no new one is made, and the free-disk limit
-above still holds, so the disk they take stays bounded. A part passes over files in use and files that
-cannot be read; the ones behind them move on. A file larger than one part goes alone, with its size in
-the log. Changed stores that do not fit into the nightly archive's one part of store bytes go first. The nightly log row says how many files and bytes were still waiting
+proof on Drive is never deleted. Before it is sent, its files are compared with the checksums written when
+it was made. A part that fails this is renamed to `.tar.gz.failed` and never sent; its files go into
+another part, and the check is red until a person has looked at it and removed it. While three parts wait
+or are set aside, no new one is made, and the free-disk limit above still holds, so the disk they take
+stays bounded. A part passes over files in use and files that cannot be read; the ones behind them move on.
+A file larger than one part goes alone, with its size in the log. The first part of a night starts with
+the old files. The later ones start with the changed stores that do not fit into the nightly archive's one
+part of store bytes, the store with the oldest archive first. The nightly log row says how many files and bytes were still waiting
 (`backlog_remaining_file_count`, `backlog_remaining_bytes`).
 
 ### The coverage check
@@ -217,23 +240,30 @@ The health sweep only reads that file. `brainlayer health-check` prints it.
   - a tool folder holds recent session files that no row matches;
   - a source's newest finished session (untouched for two days) is in no archive;
   - a file or store "could not be checked": it cannot be read, or it is damaged;
-  - a store has had no archive for three nights, also when it is in use every day;
-  - a finished archive has waited three nights for Drive, or three runs in a row moved none of the
-    waiting old files;
+  - a folder that cannot be listed, when a file of a row could be in it or its name says sessions;
+  - a file or store "in no archive for three nights", also when it is in use every night. Old files of an
+    added source that still wait for their part are not in this count;
+  - the last Drive listing that worked is more than three nights old, or there never was one;
+  - a finished archive has waited three nights for Drive, one was set aside because it failed its own
+    check, or three runs in a row moved none of the waiting old files;
   - three nights in a row did not get to the end of a tool's folder;
   - the measurement failed, is older than 54 hours, or is missing although a nightly run is in the log.
     "Not measured yet" exists only before the first such run.
-- A missing or partial measurement never clears a known gap; only one that saw the whole folder does.
+- A known gap is remembered by file. It ends when that file is in a row, has an exception, holds no
+  session after all, or is gone. A missing or partial measurement never clears it.
 - **Said, but not red:** old files still waiting, files the next nights still have to look into (one
-  night looks into 500 files per tool, never-seen ones first), what was left out tonight because it kept
-  changing or found no room, and stores that wait for a decision.
+  night looks into 500 files per tool: half for those that waited longest, half for new ones; a waiting file
+  keeps its place when it grows old), what was left out tonight because it kept changing or found no room,
+  a Drive listing that failed tonight, links out of the home folder, databases that are not plain SQLite,
+  an emptied login table whose name also says chats, and stores that wait for a decision.
 
 The search looks at dot folders in the home folder, `.config`, `.local/share`,
 `Library/Application Support` and T3's provider folder. A file counts as a session when it sits in a
 folder named for sessions, or when its first lines or its table names look like a conversation. A tool
 that keeps sessions in any other shape or place is not found. A store with rows still in its log is read
-through a private copy of at most 2 GiB. A database file that is not SQLite, for example an encrypted
-one, "could not be checked"; if it holds no sessions, give its tool an exception.
+through a private copy of at most 2 GiB. A database file that is not plain SQLite, for example an encrypted
+one, cannot be looked into. In a folder named for sessions it counts as one and is red; anywhere else it is
+a note with the tool's name.
 
 To leave something out, add a `CoverageException` with a reason; one without a reason is refused.
 

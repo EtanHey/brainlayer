@@ -1,4 +1,4 @@
-"""Private copies of other tools' SQLite stores: complete, checked, and without their login tables.
+"""Private copies of other tools' SQLite stores: complete, checked, and without their logins.
 
 A store belongs to a tool that may be writing it right now. BrainLayer never opens such a file with
 SQLite when it has a write-ahead log or an unfinished transaction beside it: it copies the files,
@@ -30,7 +30,7 @@ DAMAGED = "damaged, or not a database"
 CHANGING = "kept changing while it was copied"
 NO_ROOM = "no free disk space for a copy"
 TOO_LARGE = "too large to look into"
-LOGIN = "its login tables could not be removed"
+LOGIN = "its logins could not be removed"
 
 _WAITS = (0.0, 0.1, 0.3, 1.0, 2.0)  # before each attempt, while the tool keeps writing
 _CLONE_BYTES = 64 * 1024 * 1024  # from this size a clone is worth starting a process
@@ -63,6 +63,28 @@ def login_words(words: list[str]) -> set[int]:
         if pair[0] in ("api", "private") and pair[1] in ("key", "keys"):
             found |= {place, place + 1}
     return found
+
+
+# Names of one login value. Not ``tokens`` or ``token_count``: those are usage counts.
+_CREDENTIALS = frozenset(
+    "accesstoken refreshtoken idtoken authtoken bearertoken sessiontoken apikey password clientsecret cookie".split()
+)
+_KEY_COLUMNS = frozenset({"key", "k", "name", "setting"})
+_VALUE_COLUMNS = frozenset({"value", "val", "v", "data"})
+_SHORT_KEY = 128
+
+
+def names_credential(name: str) -> bool:
+    """``access_token``, ``userPassword`` and ``openai-api-key``: the last words are a login value's name."""
+    words = name_words(name)
+    return any("".join(words[-count:]) in _CREDENTIALS for count in (1, 2))
+
+
+def key_names_credential(key: str) -> bool:
+    """The same for the key of a settings row, part by part: ``cursorAuth/accessToken``."""
+    if len(key) > _SHORT_KEY or any(character.isspace() for character in key):
+        return False  # A title or a sentence, not a setting's name.
+    return any(names_credential(part) for part in re.split(r"[/.:]", key))
 
 
 def _parts(store: Path) -> tuple[Path, Path, Path]:
@@ -169,6 +191,7 @@ def _connect(copy: Path) -> sqlite3.Connection:
     connection.execute("PRAGMA trusted_schema=OFF")
     connection.execute("PRAGMA synchronous=OFF")
     connection.execute("PRAGMA ignore_check_constraints=ON")
+    connection.execute("PRAGMA foreign_keys=OFF")
     return connection
 
 
@@ -185,18 +208,94 @@ def has_row(connection: sqlite3.Connection, table: str) -> bool:
     return connection.execute(f"SELECT 1 FROM {quoted(table)} LIMIT 1").fetchone() is not None  # noqa: S608
 
 
-def _drop_login_tables(connection: sqlite3.Connection) -> int:
-    names = [name for name in table_names(connection) if not name.lower().startswith("sqlite_")]
-    login = [name for name in names if login_words(name_words(name))]
+_CONTENT_TABLE = re.compile(r"""\bcontent\s*=\s*(?:"([^"]+)"|'([^']+)'|\[([^]]+)\]|([\w$]+))""", re.IGNORECASE)
+
+
+def _virtual_tables(connection: sqlite3.Connection) -> dict[str, tuple[str, str]]:
+    """{name: (its definition, the table whose text it indexes)}."""
+    found = {}
+    for name, sql in connection.execute("SELECT name, sql FROM sqlite_master WHERE type='table' AND rootpage=0"):
+        content = _CONTENT_TABLE.search(sql)
+        found[name] = sql, next(filter(None, content.groups())).lower() if content else ""
+    return found
+
+
+def _blank_logins(connection: sqlite3.Connection, table: str) -> int:
+    """Replace login values in one table; returns how many rows and columns lost one."""
+    columns = [name for _, name, *_ in connection.execute(f"PRAGMA table_info({quoted(table)})")]
+    logins = {name: "1" for name in columns if names_credential(name)}
+    keys = [name for name in columns if name.lower() in _KEY_COLUMNS]
+    if keys:
+        is_login = " OR ".join(
+            f"(typeof({quoted(key)})='text' AND key_names_login(CAST({quoted(key)} AS BLOB)))" for key in keys
+        )
+        logins = {name: is_login for name in columns if name.lower() in _VALUE_COLUMNS} | logins
+    blanked = 0
+    for name, condition in logins.items():
+        column = quoted(name)
+        column_bytes = f"CAST({column} AS BLOB)"  # Text of another tool need not be valid.
+        blanked += connection.execute(
+            f"UPDATE {quoted(table)} SET {column}=CASE typeof({column}) "  # noqa: S608
+            f"WHEN 'text' THEN removed_login({column_bytes}) ELSE CAST(removed_login({column_bytes}) AS BLOB) END "
+            f"WHERE typeof({column}) IN ('text','blob') AND length({column})>0 AND ({condition})"
+        ).rowcount
+    return blanked
+
+
+def _remove_logins(connection: sqlite3.Connection) -> tuple[list[str], int]:
+    """Empty the login tables and replace login values in the others: (names of the emptied, values replaced).
+
+    The tables stay, because views, triggers and links name them. No trigger runs meanwhile: one on a login
+    table could delete chats. Equal values get one equal label, so a unique column and a link by value
+    hold. A store without a login is left exactly as it is.
+    """
+    labels: dict[object, str] = {}
+    connection.create_function("removed_login", 1, lambda value: labels.setdefault(value, f"removed-{len(labels) + 1}"))
+    connection.create_function(  # The bytes may be UTF-16; the names looked for are plain ASCII.
+        "key_names_login", 1, lambda key: key_names_credential(key.replace(b"\0", b"").decode(errors="replace"))
+    )
     try:
+        connection.execute("BEGIN")
+        virtual = _virtual_tables(connection)
+        names = [name for name in table_names(connection) if not name.lower().startswith("sqlite_")]
+        login = [name for name in names if login_words(name_words(name)) and has_row(connection, name)]
+        triggers = connection.execute("SELECT name, sql FROM sqlite_master WHERE type='trigger'").fetchall()
+        for name, _ in triggers:
+            connection.execute(f"DROP TRIGGER {quoted(name)}")
+        changed = {name.lower() for name in login}
         for name in login:
-            # A full-text table takes its helper tables with it.
-            connection.execute(f"DROP TABLE IF EXISTS {quoted(name)}")
+            if name in virtual:  # Its helper tables keep words of deleted rows, so they go and come back with it.
+                connection.execute(f"DROP TABLE {quoted(name)}")
+        left = table_names(connection)
+        emptied = [name for name in login if name in virtual or name in left]
+        for name in left:
+            if name in login:
+                connection.execute(f"DELETE FROM {quoted(name)}")  # noqa: S608
+        blanked = 0
+        for name in names:
+            if name in left and name not in login and name not in virtual:
+                if replaced := _blank_logins(connection, name):
+                    blanked += replaced
+                    changed.add(name.lower())
+        if not changed:
+            connection.execute("ROLLBACK")
+            return [], 0
+        for name, (sql, content) in virtual.items():
+            if name in login:
+                connection.execute(sql)
+            elif content in changed:  # A search index of a changed table still has the old words.
+                connection.execute(f"INSERT INTO {quoted(name)}({quoted(name)}) VALUES ('rebuild')")  # noqa: S608
+        for name in ("sqlite_stat3", "sqlite_stat4"):  # The query planner's samples of real values.
+            if name in left:
+                connection.execute(f"DELETE FROM {name}")  # noqa: S608
+        for _, sql in triggers:
+            connection.execute(sql)
+        connection.execute("COMMIT")
     except sqlite3.Error as exc:
         if "interrupted" in str(exc):
             raise
         raise LeftOut(LOGIN) from exc
-    return len(login)
+    return emptied, blanked
 
 
 @dataclass(frozen=True)
@@ -205,14 +304,15 @@ class CleanCopy:
     mtime: float  # the live store, as it was when it was copied
     size: int
     live_sha256: str
-    login_tables: int  # left out of the copy
+    login_tables: tuple[str, ...]  # the ones that had rows; empty in the copy
+    login_values: int  # replaced in other tables
 
 
 @contextmanager
 def clean_copy(store: Path, scratch: Path) -> Iterator[CleanCopy]:
-    """The store as one checked file: the log's rows are in it, the login tables and their bytes are not.
+    """The store as one checked file: the log's rows are in it, the logins and their bytes are not.
 
-    ``VACUUM INTO`` writes only live rows into a new file, so nothing of a removed table is left in
+    ``VACUUM INTO`` writes only live rows into a new file, so nothing of a removed login is left in
     free pages. It keeps row ids, the user version and full-text tables.
     """
     with tempfile.TemporaryDirectory(prefix=COPY_PREFIX, dir=scratch) as folder:
@@ -223,11 +323,11 @@ def clean_copy(store: Path, scratch: Path) -> Iterator[CleanCopy]:
             with closing(_connect(raw)) as connection:
                 if connection.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
                     raise LeftOut(DAMAGED)
-                login_tables = _drop_login_tables(connection)
+                login_tables, login_values = _remove_logins(connection)
                 connection.execute("VACUUM INTO ?", (str(clean),))
             for part in _parts(raw):
                 part.unlink(missing_ok=True)
-        yield CleanCopy(clean, mtime, size, digest, login_tables)
+        yield CleanCopy(clean, mtime, size, digest, tuple(login_tables), login_values)
 
 
 @contextmanager

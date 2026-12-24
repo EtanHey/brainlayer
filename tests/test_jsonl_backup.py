@@ -631,7 +631,7 @@ def _state_matches(entry, candidate, surviving_archives=None):
                 archive_md5=uploaded.get("md5Checksum"),
                 digests={**bundle.digests, **bundle.live_digests},
                 archived_at=now if resume is None else resume.stat().st_mtime,
-                login_tables=bundle.login_tables,
+                logins=bundle.logins,
                 # An active source was deliberately omitted from this bootstrap.
                 # Leave the global marker unset so the next run seeds that source.
                 icloud_dir=icloud_dir,
@@ -648,7 +648,7 @@ def _state_matches(entry, candidate, surviving_archives=None):
             archive_md5=uploaded.get("md5Checksum"),
             digests={**bundle.digests, **bundle.live_digests},
             archived_at=now if resume is None else resume.stat().st_mtime,
-            login_tables=bundle.login_tables,
+            logins=bundle.logins,
             # An active source was deliberately omitted from this bootstrap.
             # Leave the global marker unset so the next run seeds that source.
             icloud_dir=icloud_dir,
@@ -1094,12 +1094,14 @@ def test_run_jsonl_backup_uploads_incremental_bundle_verifies_and_enqueues_summa
         "forever_uploaded_file_count",
         "gzip_test",
         "left_out",
+        "left_out_by_folder",
         "left_out_by_name",
         "links_outside_home",
         "local_archive_removed",
         "local_retention_deleted",
         "local_retention_reconciled",
         "login_tables_left_out",
+        "login_values_left_out",
         "md5Checksum",
         "retention",
         "retention_deleted",
@@ -1117,7 +1119,8 @@ def test_run_jsonl_backup_uploads_incremental_bundle_verifies_and_enqueues_summa
     assert result["archive_listing_count"] == 3
     assert result["content_verified_file_count"] == 3
     assert result["skipped_active_count"] == 1
-    assert active.as_posix() not in (tmp_path / "state.json").read_text()
+    recorded = json.loads((tmp_path / "state.json").read_text())
+    assert active.as_posix() not in recorded["files"] and active.as_posix() in recorded["in_use"]
     state = json.loads((tmp_path / "state.json").read_text())
     assert sorted(state["files"]) == sorted(path.as_posix() for path in old_files)
     rows = [json.loads(line) for line in (tmp_path / "jsonl-backup.log").read_text().splitlines()]

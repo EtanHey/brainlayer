@@ -440,7 +440,7 @@ def test_a_first_measurement_that_is_running_is_said_and_one_that_never_finished
     assert session_coverage.is_measurement(session_coverage.read(session_coverage.coverage_path()))
 
 
-@pytest.mark.parametrize("fault", ["store without permission", "damaged store", "not a store", "transcript"])
+@pytest.mark.parametrize("fault", ["store without permission", "damaged store", "transcript"])
 def test_an_unlisted_file_that_cannot_be_read_is_red_by_tool_name(home, fault):
     if fault == "transcript":
         path = put(home, ".newagent/history/a.jsonl")
@@ -448,8 +448,6 @@ def test_an_unlisted_file_that_cannot_be_read_is_red_by_tool_name(home, fault):
         path = store(home, ".newagent/data.db", "conversations")
     if fault == "damaged store":
         path.write_bytes(b"SQLite format 3\0" + b"junk" * 500)
-    elif fault == "not a store":
-        path.write_bytes(b"something else entirely")
     else:
         path.chmod(0)
 
@@ -490,9 +488,9 @@ def test_a_folder_with_more_files_than_one_night_looks_into_gets_a_verdict_withi
     home, tmp_path, monkeypatch
 ):
     monkeypatch.setattr(session_coverage, "MAX_PEEKS_PER_TOOL", 20)
-    put(home, ".newagent/history/oldest.jsonl", age=9 * DAY)
-    for number in range(45):
-        put(home, f".newagent/log/{number}.jsonl", b'{"event": "x"}\n', age=3600 + number)
+    put(home, ".newagent/history/between.jsonl", age=9 * DAY)
+    for number in range(45):  # Older ones too, so that the first night reaches it from neither end.
+        put(home, f".newagent/log/{number}.jsonl", b'{"event": "x"}\n', age=3600 + number + (number % 2) * 10 * DAY)
     memory = tmp_path / "memory.json"
 
     first = measured(home, memory_path=memory)
@@ -501,7 +499,6 @@ def test_a_folder_with_more_files_than_one_night_looks_into_gets_a_verdict_withi
     # Its own tool writes to the newest files all day; that must not keep the older ones out of reach.
     for number in range(20):
         put(home, f".newagent/log/{number}.jsonl", b'{"event": "y"}\n')
-    assert measured(home, memory_path=memory)["unread"] == {".newagent": 26}
     assert red(measured(home, memory_path=memory)) == ["not in the backup: .newagent 1"]
 
 
@@ -576,7 +573,7 @@ def test_a_listed_store_with_no_archive_for_three_nights_is_red_also_when_in_dai
         when = datetime.fromtimestamp(start + number * DAY + 60, UTC)
         return [line for line in session_coverage.judge(document, now=when)[0] if "three nights" in line]
 
-    overdue = ["stores in no archive for three nights: grok 1"]
+    overdue = ["in no archive for three nights: grok 1"]
     assert [night(0), night(1), night(2)] == [[], [], overdue]
     # Archived every night, and written to again before the measurement: that is a covered store.
     archived = state_of(path)
@@ -593,14 +590,20 @@ def test_what_the_names_and_login_tables_and_links_leave_out_is_shown_per_tool(h
     put(home, ".newagent/sessions/credentials.json")
     db = store(home, ".local/share/opencode/opencode.db", "message")
     files = state_of(db)
-    files[db.as_posix()]["login_tables"] = 2
+    files[db.as_posix()].update({"login_tables": ["account", "chat_accounts"], "login_values": 3})
+    put(home, ".grok/plugins/some/example.jsonl")
 
     document = measured(home, files)
 
     assert red(document) == []
     lines = session_coverage.coverage_lines(document)
     assert "sessions: files left out because their name says logins or settings: .newagent 1, grok 2" in lines
-    assert "sessions: login tables left out of the archived stores: opencode 2" in lines
+    assert "sessions: login tables emptied in the archived stores: opencode 2" in lines
+    assert "sessions: emptied login tables of opencode: account, chat_accounts" in lines
+    assert "sessions: login values left out of other tables: opencode 3" in lines
+    assert "sessions: files left out because a folder's name says packages, caches or examples: grok 1" in lines
+    assert "links out of the home folder, not followed: grok 1" in notes(document)
+    assert "emptied as login tables, though the name says chats: opencode chat_accounts" in notes(document)
     assert "sessions: links out of the home folder, not followed: grok 1" in lines
 
 

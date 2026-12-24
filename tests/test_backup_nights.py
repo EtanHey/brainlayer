@@ -157,8 +157,7 @@ def test_six_nights_with_a_busy_store_a_failed_upload_and_a_wrong_checksum_resto
             assert content == path.read_bytes()
     assert rows_of(restored.pop(busy.as_posix()), "messages", tmp_path) == [(f"night {n}",) for n in range(1, 6)]
     assert rows_of(restored[mixed.as_posix()], "messages", tmp_path) == [("a talk",)]
-    with pytest.raises(sqlite3.OperationalError, match="no such table"):
-        rows_of(restored.pop(mixed.as_posix()), "AuthTokens", tmp_path)
+    assert rows_of(restored.pop(mixed.as_posix()), "AuthTokens", tmp_path) == []
     assert restored == {}
     assert SECRET in mixed.read_bytes(), "the tool's own store is not touched"
     assert not [name for name in job.kept if SECRET in b"".join(archived_on_drive(job, name).values())]
