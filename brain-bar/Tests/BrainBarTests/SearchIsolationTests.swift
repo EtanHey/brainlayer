@@ -39,8 +39,8 @@ private final class LineClient {
     private(set) var fd: Int32
     private var buffer = Data()
 
-    init(path: String) throws {
-        fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    init(path: String, socket opened: Int32? = nil) throws {
+        fd = opened ?? socket(AF_UNIX, SOCK_STREAM, 0)
         var address = sockaddr_un()
         address.sun_family = sa_family_t(AF_UNIX)
         withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: path.utf8.prefix($0.count - 1)) }
@@ -56,6 +56,11 @@ private final class LineClient {
     func hangUp() {
         if fd >= 0 { close(fd) }
         fd = -1
+    }
+
+    /// Hangs up, but keeps the descriptor number taken until this client goes away.
+    func hangUp(leaving filler: Int32) {
+        XCTAssertEqual(dup2(filler, fd), fd)
     }
 
     func send(_ id: Int, _ method: String, _ params: [String: Any] = [:]) throws {
@@ -256,18 +261,21 @@ final class SearchIsolationTests: XCTestCase {
             try gone.send(11, "ping")
             XCTAssertEqual(try gone.next()?["id"] as? Int, 11)
             XCTAssertEqual(latch.entered.wait(timeout: .now() + 10), .success)
-            gone.hangUp()
-            XCTAssertEqual(closed.wait(timeout: .now() + 5), .success, "A held search must not delay a disconnect")
-            // Another thread of this process can take the freed number first, so connect again until it comes back.
-            var next = try LineClient(path: socketPath)
-            for attempt in 1...20 {
-                try next.send(2, "initialize")
-                XCTAssertEqual(try next.next()?["id"] as? Int, 2)
-                if accepted.values.last == accepted.values.first || attempt == 20 { break }
-                next.hangUp()
-                XCTAssertEqual(closed.wait(timeout: .now() + 5), .success)
-                next = try LineClient(path: socketPath)
-            }
+            let filler = open("/dev/null", O_RDONLY)
+            defer { close(filler) }
+            // The next client's socket is opened first and the old client's number stays taken, so the
+            // server's old number is the free one. If another thread still gets it first, connect again.
+            var clients = [gone]
+            repeat {
+                let opened = socket(AF_UNIX, SOCK_STREAM, 0)
+                clients[clients.count - 1].hangUp(leaving: filler)
+                XCTAssertEqual(closed.wait(timeout: .now() + 5), .success, "A held search must not delay a disconnect")
+                let client = try LineClient(path: socketPath, socket: opened)
+                clients.append(client)
+                try client.send(2, "initialize")
+                XCTAssertEqual(try client.next()?["id"] as? Int, 2)
+            } while accepted.values.last != accepted.values.first && clients.count < 20
+            let next = clients[clients.count - 1]
             XCTAssertEqual(accepted.values.first, accepted.values.last, "Fixture must reuse the closed descriptor")
 
             latch.release.signal()
