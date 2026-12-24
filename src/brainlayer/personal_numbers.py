@@ -36,7 +36,7 @@ _PUBLIC_SITE = re.compile(
     re.I,
 )
 # Any spacing or punctuation can sit between the two, but not the end of a sentence.
-_BESIDE = r"(?:['’]?s)?[^\w.!?。！？]"
+_BESIDE = r"(?:(?:['’]?s)?[^\w.!?。！？])"
 _BANK_BESIDE = re.compile(rf"(?:bank|branch|בנק|סניף){_BESIDE}+\Z", re.I)
 _CUT_WORD_BESIDE = re.compile(rf"\w*{_BESIDE}*\Z", re.I)
 _FULL_ACCOUNT = re.compile(r"\d{11}|\d{2}[ -]\d{3}[ -]\d{4,9}")

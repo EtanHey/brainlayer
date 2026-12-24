@@ -407,6 +407,11 @@
       "output": "the bank's  X account [personal-number]"
     },
     {
+      "name": "quoted bank word with a possessive beside a site",
+      "input": "the \"bank\"'s X account 1234567",
+      "output": "the \"bank\"'s X account [personal-number]"
+    },
+    {
       "name": "branch before a site",
       "input": "branch  X account 1234567",
       "output": "branch  X account [personal-number]"
