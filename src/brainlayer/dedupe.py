@@ -409,21 +409,52 @@ def find_duplicate(
     if len(normalize_for_dedupe(content).split()) < MIN_SIMHASH_TOKENS:
         return None, fields
 
+    # The planner can prefer the project index over a multi-index OR and
+    # sort an entire project's history. Probe only the covering band indexes.
+    # For a very common band, switch to the installed UTC time index instead.
+    # Keep the normal path below 4 * 4096 rowids. A week can contain far
+    # more rows, so reserve the time scan for bands above this bound.
+    band_queries = [f"SELECT rowid FROM chunks WHERE simhash_band_{i} = ?" for i in range(4)]
+    parsed = _parse_datetime(created_at)
+    window = "1=1"
+    bounds: tuple[str, ...] = ()
+    if parsed and 1 < parsed.year < 9999:
+        monday = parsed.date() - timedelta(days=parsed.weekday())
+        # SQLite may round fractional seconds up across midnight. Include
+        # the upper endpoint and Python-only ISO formats, then check exactly.
+        window = "(datetime(created_at) BETWEEN ? AND ? OR datetime(created_at) IS NULL)"
+        bounds = (f"{monday} 00:00:00", f"{monday + timedelta(days=7)} 00:00:00")
+    use_time = (
+        bounds
+        and any(
+            cursor.execute(query + " LIMIT 1 OFFSET 4096", (band,)).fetchone()
+            for query, band in zip(band_queries, fields.bands, strict=True)
+        )
+        and cursor.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_chunks_observability_time'"
+        ).fetchone()
+    )
+    if use_time:
+        # Separate seeks also work when SQLite declines the OR optimization.
+        index = "chunks INDEXED BY idx_chunks_observability_time"
+        predicate = f"""rowid IN (
+            SELECT rowid FROM {index} WHERE datetime(created_at) BETWEEN ? AND ?
+            UNION ALL SELECT rowid FROM {index} WHERE datetime(created_at) IS NULL
+        ) AND (simhash_band_0 = ? OR simhash_band_1 = ? OR simhash_band_2 = ? OR simhash_band_3 = ?)"""
+    else:
+        predicate = f"{window} AND rowid IN ({' UNION ALL '.join(band_queries)})"
     candidates = cursor.execute(
         f"""
-        SELECT id, simhash, content, created_at FROM chunks
+        SELECT id, simhash, content, created_at FROM chunks NOT INDEXED
         WHERE id != ?
           AND {_active_clause(conn)}
           AND {scope_sql}
           AND simhash IS NOT NULL
-          AND (
-            simhash_band_0 = ? OR simhash_band_1 = ? OR simhash_band_2 = ? OR simhash_band_3 = ?
-          )
+          AND {predicate}
         ORDER BY created_at ASC, id ASC
-        LIMIT 100
         """,
-        (chunk_id, *scope_params, *fields.bands),
-    ).fetchall()
+        (chunk_id, *scope_params, *bounds, *fields.bands),
+    )
     best: DuplicateHit | None = None
     incoming_week = _week_bucket(created_at)
     for candidate_id, candidate_simhash, candidate_content, candidate_created_at in candidates:
