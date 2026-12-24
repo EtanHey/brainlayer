@@ -134,6 +134,25 @@ final class SecretScrubberGoldenTests: XCTestCase {
         }
     }
 
+    func testNamesCodeReferencesAndBotTokensAreFast() {
+        let units = [
+            ("", "stable_key=review:quiet-winter-garden:project-checklist "),
+            ("", "stable_key=abcd1-efgh2-ijkl3-mnop4-qrst5 "),
+            ("stable_key=", "quiet-winter-"),
+            ("", "stable_key=" + String(repeating: "AbcDef", count: 13) + " "),
+            ("api_key=process.env.", "ABCD_"),
+            ("", "0123456789:"),
+            ("", "0123456789:" + String(repeating: "A", count: 36)),
+        ]
+        let size = 256 * 1024
+        for (prefix, unit) in units {
+            let text = String((prefix + String(repeating: unit, count: size / unit.count + 1)).prefix(size))
+            let started = Date()
+            _ = SecretScrubber.scrub(text)
+            XCTAssertLessThan(Date().timeIntervalSince(started), 2.0, unit)
+        }
+    }
+
     func testLongAssignmentsAcrossWindows() {
         let unit = "abcdefghijklmnopqrstuvwxyzABCDEF"
         let value = String(repeating: unit, count: 32_768)

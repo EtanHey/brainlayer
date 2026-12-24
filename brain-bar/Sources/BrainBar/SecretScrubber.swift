@@ -61,6 +61,10 @@ enum SecretScrubber {
         ("tailscale", #"\btskey-[a-z]+-[A-Za-z0-9]{6,}-[A-Za-z0-9]{16,}\b"#),
         ("vercel", #"\bvc[kpi]_[A-Za-z0-9]{20,}\b"#),
         ("notion", #"\b(?:ntn_|secret_)[A-Za-z0-9]{32,}\b"#),
+        // <bot number>:<35 characters>. Request URLs put "bot" right before the number,
+        // and JSON text can put an escaped line break there. A token glued to more
+        // value characters is left to the assignment rule, which masks the whole value.
+        ("telegram_bot", #"(?:(?<![A-Za-z0-9_.+-])|(?<=bot)|(?<=\\[nrt]))[0-9]{8,10}:[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-]|[.:=+]+[A-Za-z0-9_-])"#),
     ]
 
     static var providerNames: [String] { providerPatternSources.map(\.0) }
@@ -126,8 +130,18 @@ enum SecretScrubber {
     }
     private static let labelPattern = makeLabelPattern(ending: #"\k<quote>"#)
     private static let beforeProvider = makeLabelPattern(ending: #"(?:\k<quote>|\z)"#)
-    nonisolated(unsafe) private static let stableName = try! NSRegularExpression(
-        pattern: #"^[a-z]{2,11}([-_])[a-z]{2,11}(?:\1[a-z]{2,11})+(?:-[0-9]{4}-[0-9]{2}-[0-9]{2})?$"#
+    // One word of a readable name: lowercase with an optional short number, a
+    // short number, or camelCase whose humps have at least three letters.
+    nonisolated(unsafe) private static let nameWord = try! NSRegularExpression(
+        pattern: #"^(?:[a-z]{2,16}[0-9]{0,4}|[a-z]?[0-9]{1,4}|[A-Z]?[a-z]{2,10}(?:[A-Z][a-z]{2,10}){0,4})\z"#
+    )
+    nonisolated(unsafe) private static let nameDate = try! NSRegularExpression(
+        pattern: #"-[0-9]{4}-[0-9]{2}-[0-9]{2}\z"#
+    )
+    nonisolated(unsafe) private static let longWord = try! NSRegularExpression(pattern: "^[a-z]{12}")
+    // Code that names a setting instead of holding its value.
+    nonisolated(unsafe) private static let envReference = try! NSRegularExpression(
+        pattern: #"^(?:process|import\.meta)\.env\.[A-Z][A-Z0-9]{0,15}(?:_[A-Z0-9]{1,16})*\z"#
     )
     nonisolated(unsafe) private static let namespacedID = try! NSRegularExpression(
         pattern: #"^[a-z]{1,16}:(?=[A-Za-z0-9]{1,16}:)[A-Za-z]{2,}(?:[0-9][A-Za-z]+)?:[0-9]{1,16}$"#
@@ -286,8 +300,9 @@ enum SecretScrubber {
             // Limit identifier shapes to their metadata fields, regardless of quoting.
             let label = slice.substring(with: match.range(withName: "label"))
             let range = NSRange(location: 0, length: (value as NSString).length)
-            if label == "stable_key", range.length <= 80, stableName.firstMatch(in: value, range: range) != nil { continue }
+            if label == "stable_key", isReadableName(value) { continue }
             if label == "key", namespacedID.firstMatch(in: value, range: range) != nil { continue }
+            if envReference.firstMatch(in: value, range: range) != nil { continue }
             if index.overlaps(valueStart, valueEnd) || isJoinKeyLike(value)
                 || looksLikePathOrURL(value) || !isHighEntropy(value) {
                 if !quoted, looksLikePathOrURL(value) {
@@ -361,6 +376,28 @@ enum SecretScrubber {
         }
         parts.append(text.substring(from: cursor))
         return parts.joined()
+    }
+
+    /// Port of `_is_readable_name`: parts joined by ":", one of "-", "_" or "."
+    /// inside each part, at least three words without a digit, at most two with
+    /// one, and at most one longer than 11 letters.
+    private static func isReadableName(_ value: String) -> Bool {
+        let full = NSRange(location: 0, length: (value as NSString).length)
+        guard full.length <= 80 else { return false }
+        let name = nameDate.stringByReplacingMatches(in: value, range: full, withTemplate: "")
+        var words: [String] = []
+        for part in name.components(separatedBy: ":") {
+            let separators = ["-", "_", "."].filter { part.contains($0) }
+            guard separators.count <= 1 else { return false }
+            words += separators.first.map { part.components(separatedBy: $0) } ?? [part]
+        }
+        func matches(_ pattern: NSRegularExpression, _ word: String) -> Bool {
+            pattern.firstMatch(in: word, range: NSRange(location: 0, length: (word as NSString).length)) != nil
+        }
+        guard words.allSatisfy({ matches(nameWord, $0) }) else { return false }
+        let numbered = words.filter { $0.last?.isNumber == true }.count
+        let longWords = words.filter { matches(longWord, $0) }.count
+        return words.count - numbered >= 3 && numbered <= 2 && longWords <= 1
     }
 
     private static func isJoinKeyLike(_ value: String) -> Bool {

@@ -80,6 +80,16 @@ _PROVIDER_PATTERNS = (
     _ProviderPattern("tailscale", re.compile(r"\btskey-[a-z]+-[A-Za-z0-9]{6,}-[A-Za-z0-9]{16,}\b")),
     _ProviderPattern("vercel", re.compile(r"\bvc[kpi]_[A-Za-z0-9]{20,}\b")),
     _ProviderPattern("notion", re.compile(r"\b(?:ntn_|secret_)[A-Za-z0-9]{32,}\b")),
+    # <bot number>:<35 characters>. Request URLs put "bot" right before the number,
+    # and JSON text can put an escaped line break there. A token glued to more
+    # value characters is left to the assignment rule, which masks the whole value.
+    _ProviderPattern(
+        "telegram_bot",
+        re.compile(
+            r"(?:(?<![A-Za-z0-9_.+-])|(?<=bot)|(?<=\\[nrt]))[0-9]{8,10}:[A-Za-z0-9_-]{35}"
+            r"(?![A-Za-z0-9_-]|[.:=+]+[A-Za-z0-9_-])"
+        ),
+    ),
 )
 
 _LABEL_KEYWORD = r"(?:key|token|secret|password|api|auth|access)"
@@ -103,7 +113,13 @@ _SECRET_LABEL_RE = re.compile(_SECRET_LABEL_PATTERN + r"(?P=quote)", re.IGNORECA
 # A provider can cut a quoted assignment in two. Only a gap ending at a
 # provider may terminate a value without its closing quote.
 _BEFORE_PROVIDER_RE = re.compile(_SECRET_LABEL_PATTERN + r"(?:(?P=quote)|\Z)", re.IGNORECASE)
-_STABLE_NAME_RE = re.compile(r"[a-z]{2,11}([-_])[a-z]{2,11}(?:\1[a-z]{2,11})+(?:-[0-9]{4}-[0-9]{2}-[0-9]{2})?")
+# One word of a readable name: lowercase with an optional short number, a short
+# number, or camelCase whose humps have at least three letters.
+_NAME_WORD_RE = re.compile(r"[a-z]{2,16}[0-9]{0,4}|[a-z]?[0-9]{1,4}|[A-Z]?[a-z]{2,10}(?:[A-Z][a-z]{2,10}){0,4}")
+_NAME_DATE_RE = re.compile(r"-[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
+_LONG_WORD_RE = re.compile(r"[a-z]{12}")
+# Code that names a setting instead of holding its value.
+_ENV_REFERENCE_RE = re.compile(r"(?:process|import\.meta)\.env\.[A-Z][A-Z0-9]{0,15}(?:_[A-Z0-9]{1,16})*")
 _NAMESPACED_ID_RE = re.compile(r"[a-z]{1,16}:(?=[A-Za-z0-9]{1,16}:)[A-Za-z]{2,}(?:[0-9][A-Za-z]+)?:[0-9]{1,16}")
 _TOKEN_RE = re.compile(r"\b[A-Za-z0-9_./+=:-]{24,}\b")
 _HEX_RE = re.compile(r"\b[0-9a-fA-F]{16,}\b")
@@ -218,9 +234,11 @@ def _assignment_redactions(
             pos = match.end()
         # Only these metadata fields carry slugs or namespaced IDs. Punctuation
         # alone cannot distinguish an identifier from a credential.
-        if match["label"] == "stable_key" and len(value) <= 80 and _STABLE_NAME_RE.fullmatch(value):
+        if match["label"] == "stable_key" and _is_readable_name(value):
             continue
         if match["label"] == "key" and _NAMESPACED_ID_RE.fullmatch(value):
+            continue
+        if _ENV_REFERENCE_RE.fullmatch(value):
             continue
         if _is_rejected_assignment(value, value_start, value_end, existing_index):
             if not match.group("label_quote") and _looks_like_path_or_url(value):
@@ -239,6 +257,29 @@ def _assignment_redactions(
             )
         )
     return redactions
+
+
+def _is_readable_name(value: str) -> bool:
+    """Is this words a person can read, such as ``review:quiet-winter-garden:checklist-v2``?
+
+    Parts are joined by ":", and each part uses one of "-", "_" or ".". At least
+    three words carry no digit, at most two carry one, and at most one is longer
+    than 11 letters. A key of mixed letters and digits breaks one of these limits;
+    a value made only of short lowercase chunks does not, and stays readable.
+    """
+    if len(value) > 80:
+        return False
+    words: list[str] = []
+    for part in _NAME_DATE_RE.sub("", value).split(":"):
+        separators = [separator for separator in "-_." if separator in part]
+        if len(separators) > 1:
+            return False
+        words.extend(part.split(separators[0]) if separators else [part])
+    if not all(_NAME_WORD_RE.fullmatch(word) for word in words):
+        return False
+    numbered = sum(word[-1].isdigit() for word in words)
+    long_words = sum(_LONG_WORD_RE.match(word) is not None for word in words)
+    return len(words) - numbered >= 3 and numbered <= 2 and long_words <= 1
 
 
 def _is_rejected_assignment(value: str, start: int, end: int, existing: _SpanIndex) -> bool:
