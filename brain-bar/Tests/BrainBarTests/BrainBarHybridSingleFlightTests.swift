@@ -170,7 +170,8 @@ final class BrainBarHybridSingleFlightTests: XCTestCase {
             let result = try XCTUnwrap(reply["result"] as? [String: Any])
             return try XCTUnwrap(result["_meta"] as? [String: Any])
         }
-        let observations: [String: Any] = ["device": "cpu", "presence": "present", "retry": 1, "ftsInterrupted": 1]
+        let observations: [String: Any] = ["device": "cpu", "presence": "present", "retry": 1,
+                                           "ftsInterrupted": 1, "flat": "load"]
         XCTAssertEqual(try route(observations, requested: false) as? [String: String], ["s": "h"])
         let timed = try route(observations, requested: true)
         try checkTiming(timed)
@@ -178,8 +179,22 @@ final class BrainBarHybridSingleFlightTests: XCTestCase {
         XCTAssertEqual(timed["i"] as? String, "present")
         XCTAssertEqual(timed["b"] as? Int, 1)
         XCTAssertEqual(timed["x"] as? Int, 1)
-        let invalid = try route(["device": "private", "presence": "private", "retry": -1, "ftsInterrupted": "private"], requested: true)
+        XCTAssertEqual(timed["f"] as? String, "load")
+        XCTAssertEqual(try route(["flat": "reuse"], requested: true)["f"] as? String, "reuse")
+        let invalid = try route(["device": "private", "presence": "private", "retry": -1,
+                                 "ftsInterrupted": "private", "flat": "private"], requested: true)
         XCTAssertEqual(Set(invalid.keys), ["s", "ms"])
+        let invalidScans: [[String: Any]] = [["flat": 1], ["flatFallback": ""], ["flat": "load", "flatFallback": false]]
+        for fields in invalidScans {
+            XCTAssertNil(try route(fields, requested: true)["f"])
+        }
+        for fields in [["flatFallback": "private"], ["flat": "reuse", "flatFallback": "private"]] {
+            XCTAssertEqual(try route(fields, requested: false) as? [String: String], ["s": "h"])
+            let fallback = try route(fields, requested: true)
+            try checkTiming(fallback)
+            XCTAssertEqual(Set(fallback.keys), ["s", "ms", "f"])
+            XCTAssertEqual(fallback["f"] as? String, "fallback")
+        }
     }
 
     func testTimingOnHelperAndLocalRoutes() throws {
@@ -192,7 +207,7 @@ final class BrainBarHybridSingleFlightTests: XCTestCase {
         let cached = RecordingHybridSearchClient(response: .init(text: "hit",
             metadata: ["ms": ["t": 1, "e": 0.5, "c": 1, "private": 42]]), delay: 0.005)
         let empty = RecordingHybridSearchClient(response: .init(text: "empty",
-            metadata: ["structuredContent": ["total": 0]]), delay: 0.005)
+            metadata: ["structuredContent": ["total": 0], "ms": ["flat": "reuse"]]), delay: 0.005)
         let cases: [(RecordingHybridSearchClient?, String?)] = [
             (cached, nil), (empty, "empty_results"), (warming, "not_ready"),
             (nil, "helper_not_eligible"), (RecordingHybridSearchClient(), "helper_error"),
@@ -215,7 +230,10 @@ final class BrainBarHybridSingleFlightTests: XCTestCase {
                 XCTAssertEqual(ms["c"], 1)
                 XCTAssertEqual(ms["e"], 0.5)
             }
-            if reason == "empty_results" { XCTAssertGreaterThan(try XCTUnwrap(ms["w"]), 0) }
+            if reason == "empty_results" {
+                XCTAssertGreaterThan(try XCTUnwrap(ms["w"]), 0)
+                XCTAssertEqual(route["f"] as? String, "reuse")
+            }
         }
     }
 

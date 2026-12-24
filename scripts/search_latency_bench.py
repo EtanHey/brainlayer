@@ -38,6 +38,7 @@ BASELINE_P95_MS = 3522.567
 BASELINE_LOCAL_ANSWERS = {"n06", "t01", "t04"}
 ABSENT_TAG_CONTROLS = {"x01", "x02", "x03", "x04", "x05", "x06"}
 REQUIRED = "wekvfrhgput"
+FLAT_STATES = ("load", "reuse", "fallback")
 
 
 def stats(values):
@@ -203,6 +204,8 @@ def measurement(question_id, reply, elapsed):
     device = meta.get("d") if meta.get("d") in ("cpu", "mps") else None
     presence = meta.get("i") if meta.get("i") in ("present", "away") else None
     retry = meta.get("b") if type(meta.get("b")) is int and meta["b"] in (0, 1) else None
+    # This route field is separate from ms.f, the full-text duration.
+    flat = meta.get("f") if meta.get("f") in FLAT_STATES else "unknown"
     overlap = "o" in meta.get("ms", {})
     interrupted = "x" in meta
     observed = (
@@ -252,6 +255,7 @@ def measurement(question_id, reply, elapsed):
         "device": device,
         "presence": presence,
         "retry": retry,
+        "flat": flat,
         "fts_interrupted": interrupted,
         "observed": observed,
         "ms": {"e2e": elapsed, **ms},
@@ -359,8 +363,10 @@ def run(passes, timeout, limit, command):
             child.stdout.close()
     outcomes = Counter(row["outcome"] for row in rows)
     routes = Counter(row["route"] for row in rows)
+    flat = Counter(row["flat"] for row in rows)
     if "failed_attempt" in report:
         routes[report["failed_attempt"]["route"]] += 1
+        flat["unknown"] += 1
         if current in ABSENT_TAG_CONTROLS:
             outcomes["invalid_control"] += 1
     report.update(
@@ -376,6 +382,7 @@ def run(passes, timeout, limit, command):
         attempted=attempted,
         unattempted=report["planned"] - attempted,
         routes=dict(routes),
+        flat_counts={state: flat[state] for state in (*FLAT_STATES, "unknown")},
         all=stage_summary(rows),
         first=rows[0] if rows else None,
         summary=summarize(rows[1:]),
@@ -418,6 +425,8 @@ def ratchet(report, expected_sha):
         problems.append("idle state differs or is unavailable")
     if any(not row["observed"] or row["presence"] != "away" for row in rows):
         problems.append("incomplete or incomparable stage, cache, device, presence or retry evidence")
+    if any(row.get("flat") == "fallback" for row in rows):
+        problems.append("native binary fallback during flat scan comparison")
     if report["expected_empty"] != len(ABSENT_TAG_CONTROLS):
         problems.append("need six verified absent-tag misses")
 
@@ -442,10 +451,14 @@ def ratchet(report, expected_sha):
             problems.append("nonempty local answers after helper misses")
         if comparison == "RED":
             problems.append("matched p50 or p95 above main")
+    # Older bridges can still support the original latency comparison. Never
+    # attribute it to the flat scan without positive evidence for every call.
+    flat_verified = all(row.get("flat") in ("load", "reuse") for row in rows)
     return {
         "name": "M4 bridge search p50/p95",
         "status": "RED" if problems else "GREEN",
         "comparison": comparison,
+        "flat_comparison": comparison if flat_verified else "INCOMPARABLE",
         "health": health,
         "method": "installed stdio bridge, nearest rank ms",
         "problems": problems,
@@ -471,6 +484,8 @@ def main():
         report["ratchet"] = ratchet(report, args.ratchet)
         print(json.dumps(report["ratchet"]), file=sys.stderr)
     print(json.dumps(report))
+    if "flat_counts" in report:
+        print("Binary scan", json.dumps(report["flat_counts"]), file=sys.stderr)
     head = report["headline"]
     print(
         f"Headline: {head['status']} (uncached {head['uncached']}, minimum {head['minimum']}, "
