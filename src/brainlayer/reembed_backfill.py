@@ -32,6 +32,8 @@ HEAVY_ML_PYTHON_MARKERS = (
 
 
 class BatchEmbeddingModel(Protocol):
+    model_name: str
+
     def encode(self, texts: list[str], **kwargs: Any) -> Iterable[Any]:
         """Return one embedding per input text."""
 
@@ -228,7 +230,8 @@ def run_reembed_backfill(
     The run is resumable because each batch is selected with a LEFT JOIN against
     `chunk_vectors`; reruns skip rows that already received vectors.
     """
-    refuse_foreign_model(model_name)
+    # The model that will write is the injected one, whatever `model_name` says.
+    refuse_foreign_model(model_name if model is None else getattr(model, "model_name", "an unnamed model's"))
     store = VectorStore(Path(db_path), readonly=dry_run)
     start = time.monotonic()
     processed = 0

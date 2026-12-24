@@ -19,6 +19,7 @@ except ImportError:
 
 from .embeddings import embedding_input, get_embedding_model
 from .runtime_store import OfflineMigrator, ReadonlyStore, resolve_offline_database_path
+from .vector_repair import matches_model
 
 logger = logging.getLogger(__name__)
 
@@ -112,7 +113,8 @@ def migrate_from_chromadb(sqlite_path: Path) -> bool:
                     }
                     chunks.append(chunk_data)
 
-                    if embedding and len(embedding) == 1024:
+                    # Another model's vectors can have the same length.
+                    if embedding is not None and matches_model(embedding):
                         embeddings_batch.append(embedding)
                     else:
                         embeddings_batch.append(None)

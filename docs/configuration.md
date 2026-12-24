@@ -941,13 +941,22 @@ and the MPS cache is emptied after every batch. `0` disables the cap.
 
 Vector search compares vectors, so every stored vector must come from the indexing model. Another
 model's vectors can have the same length and look valid, but search cannot find those notes. Two
-old one-off scripts could cause this. Both now refuse a BrainLayer store, and so does
-`reembed-backfill --model` with any other model. `reembed-backfill` fills missing vectors only, so
-it does not repair these.
+old one-off scripts could cause this. Both now refuse a BrainLayer store before they change anything
+in it, and so does `reembed-backfill` with any other model. The offline ChromaDB importer embeds
+such vectors again. `reembed-backfill` fills missing vectors only, so it does not repair these.
 
-`brainlayer doctor` warns with `foreign_vectors` when it finds any. The test needs no model: it
-compares each vector with a fixed reference direction. It reads the binary vector table once per
-run: about 260 MB for 2 million notes, 1 to 9 seconds depending on how busy the disk is.
+The test needs no model: it compares each vector with a fixed reference direction.
+
+- **`brainlayer doctor`** is the cheap check. It warns with `foreign_vectors` when BINARY vectors
+  fail the test, and reads only that table: about 260 MB for 2 million notes, 1 to 9 seconds
+  depending on how busy the disk is. It does not see a wrong float vector beside good bits, a pair
+  that does not match, or a missing row. A store without a binary table is not checked.
+- **`brainlayer repair-vectors check`** reads both tables (about 8 GB more) and counts every kind:
+  `foreign_float`, `wrong_binary` (another model's bits, or bits that are not the float vector's),
+  `missing_float` and `missing_binary` (one of the two rows is gone). `bad` is their sum. A note with
+  no vector at all is not counted: that is `reembed-backfill`'s job.
+
+`census` lists what `check` counts, and `run` repairs all of it.
 
 | Step | Command | Writes to the store |
 | --- | --- | --- |
@@ -962,11 +971,25 @@ run: about 260 MB for 2 million notes, 1 to 9 seconds depending on how busy the 
   vectors, no note text.
 - **Stopping is safe.** Each write replaces the float and binary vectors of up to 16 notes
   (`--write-batch`) in one transaction. Run the same command again to continue.
+- **One at a time.** A second `run --apply` or `undo --apply` on the same store is refused. The lock
+  is the small file `<store>.repair-vectors.lock`; leave it in place.
+- **One store.** The file is refused when the store at that path was replaced, or is older than the
+  repair file's last look at it. After restoring a backup, add `--accept-replaced-store`. Not
+  detected: another store written over the same file in place that has seen more writes. The checks
+  on each note still apply there.
+- **Mass change:** `run --apply` refuses when the census lists more than 15% of the store. Pass
+  `--allow-mass-change` if you mean it.
 - **Other writers** get the store between writes (`--pause-ms`, default 50). No lock is held while
   the model runs.
-- **Skipped notes:** a note whose text changed after the census is counted as `changed` and left
-  alone. Make a new census to pick it up. Doctor's own probe notes and notes without text are never
-  listed.
-- **Undo** restores the old vectors byte for byte, but only where the repaired vector is still the
-  stored one.
+- **Skipped notes:** a note whose text or vector changed after the census is counted as `changed`
+  and left alone. Make a new census to pick it up. Archived, superseded and aggregated notes
+  (`inactive`), notes without text and doctor's own probe notes are never repaired.
+- **A text the model cannot embed** is counted as `rejected` and skipped. After 64 in a row the run
+  stops, because then the model is the problem.
+- **Undo** restores the vectors from just before each write, byte for byte, and only where the note is
+  active and its text, both vectors and their rows are still as the run left them. Anything else is
+  counted as `changed`. After a crash, the next `run` or `undo` works out from the store which writes
+  happened. The few it cannot tell from another writer's are counted as `uncertain` and left alone.
+- **Counts:** `run --apply` and `undo --apply` print the rows written per table and the number of bad
+  notes before and after. Each of those two counts is a full `check`.
 - **Memory:** `run --apply` loads its own copy of the model, under `BRAINLAYER_MPS_MEMORY_CAP_GB`.

@@ -925,16 +925,22 @@ def _check_vector_coverage(
 
 
 def _check_vector_model(config: DoctorConfig, result: DoctorResult, snapshot: apsw.Connection | None) -> None:
-    """Every stored vector must come from the indexing model (reads the binary table once)."""
+    """Stored vectors must come from the indexing model. Cheap: reads the binary table only.
+
+    A foreign float vector beside good bits, a mismatched pair or a missing row needs
+    `brainlayer repair-vectors check`. A store without a binary table is not checked here.
+    """
     from .vector_repair import count_foreign_vectors
 
     try:
         with nullcontext(snapshot) if snapshot is not None else closing(_ro_conn(config.db_path)) as conn:
-            result.foreign_vectors = count_foreign_vectors(conn)["foreign"]
+            counts = count_foreign_vectors(conn)
+        result.foreign_vectors = counts["foreign"] if counts else None
         if result.foreign_vectors:
             result.warning(
                 "foreign_vectors",
-                "stored vectors do not match the indexing model; vector search cannot find these notes",
+                "stored binary vectors do not match the indexing model; vector search cannot find these notes "
+                "(`repair-vectors check` also reads the float vectors)",
                 count=result.foreign_vectors,
                 remediation="brainlayer repair-vectors census",
             )

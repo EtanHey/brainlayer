@@ -55,8 +55,13 @@ def main():
     db_path = args.db_path
     batch_size = args.batch_size
 
-    # Connect to DB
-    conn = apsw.Connection(db_path)
+    from brainlayer.vector_repair import refuse_foreign_model, refuse_foreign_store
+
+    if not args.dry_run:
+        refuse_foreign_store(MODEL_NAME, db_path)
+
+    # Connect to an existing DB; a dry run only counts
+    conn = apsw.Connection(db_path, flags=apsw.SQLITE_OPEN_READONLY if args.dry_run else apsw.SQLITE_OPEN_READWRITE)
     conn.enableloadextension(True)
     conn.loadextension(sqlite_vec.loadable_path())
     conn.enableloadextension(False)
@@ -72,8 +77,6 @@ def main():
         logger.info(f"Existing vectors: {vec_count}")
         logger.info(f"Estimated time at 59 texts/sec: {total / 59 / 60:.0f} minutes")
         return
-
-    from brainlayer.vector_repair import refuse_foreign_model
 
     refuse_foreign_model(MODEL_NAME, conn)
     from sentence_transformers import SentenceTransformer

@@ -67,14 +67,18 @@ def quantize_binary(embedding_bytes: bytes) -> bytes:
 
 
 def _open_apsw(db_path: str):
-    """Open DB with APSW + sqlite-vec extension. Falls back to sqlite3 for test DBs."""
+    """Open an existing DB with APSW + sqlite-vec extension. Falls back to sqlite3 for test DBs.
+
+    A real store is refused before the first persistent PRAGMA.
+    """
     try:
         import apsw
         import sqlite_vec
 
-        conn = apsw.Connection(db_path)
+        conn = apsw.Connection(db_path, flags=apsw.SQLITE_OPEN_READWRITE)
         conn.enableloadextension(True)
         conn.loadextension(sqlite_vec.loadable_path())
+        _refuse_real_store(conn)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=10000")
         return conn, "apsw"
@@ -82,6 +86,7 @@ def _open_apsw(db_path: str):
         import sqlite3
 
         conn = sqlite3.connect(db_path)
+        _refuse_real_store(conn)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=10000")
         return conn, "sqlite3"
@@ -184,7 +189,6 @@ def reembed_batch(
 ) -> int:
     """Re-embed chunks in batches, updating DB and checkpointing."""
     conn, backend = _open_apsw(db_path)
-    _refuse_real_store(conn)
     use_vec_quantize = backend == "apsw"  # sqlite-vec available
 
     # WAL checkpoint before bulk work
@@ -278,11 +282,9 @@ def main():
     print(f"  Checkpoint: {checkpoint_path}")
     print(f"  Batch size: {args.batch_size}")
 
-    conn, _ = _open_apsw(db_path)
-    try:
-        _refuse_real_store(conn)
-    finally:
-        conn.close()
+    from brainlayer.vector_repair import refuse_foreign_store
+
+    refuse_foreign_store(MODEL_NAME, db_path)
 
     # Load checkpoint
     state = load_checkpoint(checkpoint_path)
