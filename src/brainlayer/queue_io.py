@@ -32,6 +32,12 @@ class WatcherQueuePublishError(OSError):
     """The watcher batch could not be durably queued; retain its inputs for replay."""
 
 
+class ArchiveCheckpointHeldError(OSError):
+    """An archive reread could not be checked against the store; retain the whole batch for replay."""
+
+    source_file: str | None = None
+
+
 def _safe_source_name(source: str) -> str:
     safe = "".join(char if char.isalnum() or char in {".", "_", "-"} else "_" for char in source)
     return safe.strip("._-") or "queue"
@@ -230,6 +236,7 @@ def _watcher_chunk_event(
     content_class: str | None = None,
     provenance_class: str | None = None,
     source_class: str | None = None,
+    numbers_masked: list[str] | None = None,
 ) -> dict[str, Any]:
     event = {
         "kind": "watcher_chunk",
@@ -254,6 +261,8 @@ def _watcher_chunk_event(
         event["provenance_class"] = provenance_class
     if source_class is not None:
         event["source_class"] = source_class
+    if numbers_masked is not None:
+        event["numbers_masked"] = numbers_masked
     return event
 
 
@@ -275,6 +284,7 @@ def enqueue_watcher_chunk(
     content_class: str | None = None,
     provenance_class: str | None = None,
     source_class: str | None = None,
+    numbers_masked: list[str] | None = None,
     queue_dir: Path | None = None,
 ) -> Path:
     event = _watcher_chunk_event(
@@ -294,6 +304,7 @@ def enqueue_watcher_chunk(
         content_class=content_class,
         provenance_class=provenance_class,
         source_class=source_class,
+        numbers_masked=numbers_masked,
     )
     return enqueue_jsonl(event, source="watcher", queue_dir=queue_dir)
 

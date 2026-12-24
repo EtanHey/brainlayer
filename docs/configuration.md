@@ -672,6 +672,150 @@ During the entire command, SQLite diagnostics log only error codes/classes, incl
 file handlers; the process's normal SQLite callback is restored after stores close.
 Failures retain value-free causal error categories and cleanup notes.
 
+### Mask chosen values in place
+
+`brainlayer mask-at-rest` replaces labelled credentials with `[REDACTED:...]` in the
+store itself, everywhere the same value stands, with or without a label. It is separate
+from `scrub-at-rest`: rows are chosen by value, vectors change too, and it can be undone.
+
+```bash
+brainlayer mask-at-rest prepare --db /path/to/copy.db --plan plan.json --undo-file undo.json
+brainlayer mask-at-rest apply   --db /path/to/copy.db --plan plan.json --undo-file undo.json
+brainlayer mask-at-rest apply   --db /path/to/copy.db --plan plan.json --undo-file undo.json --apply --expect-rows N
+brainlayer mask-at-rest verify  --db /path/to/copy.db --undo-file undo.json
+brainlayer mask-at-rest undo    --db /path/to/copy.db --undo-file undo.json
+brainlayer mask-at-rest undo    --db /path/to/copy.db --undo-file undo.json --apply --expect-rows M
+```
+
+- **prepare** only reads, in short pages, so services can keep running. The plan holds row
+  ids, positions, shapes, counts and keyed hashes, never a value. The key is a separate
+  file, `undo.json.key`, and apply needs it. JSON and URL-encoded forms count as the
+  value, and a longer copy of a value is masked to its end. A value cut off at the very
+  end of a field counts when at least 8 characters are there after the public start that
+  every token of that provider shares (`sk-proj-`, `github_pat_`, the first part of a JWT).
+  A shorter start, or a value cut off elsewhere, is not found.
+- **Blocked rows** are listed by table, column and row id, with the reason: the value is
+  inside an id, masking would break a JSON field, or two entries (JSON keys, tags or
+  names) would become one. Apply then refuses the whole plan. Repair those rows first.
+- **apply** and **undo** report what they would do unless given `--apply`. `N` and `M` are
+  the `expect_rows` of that report: the rows that match now. Any other number at the time
+  of the write refuses. New embeddings are computed before any service stops.
+- **apply** changes, in one transaction, the rows whose text still has the planned hash,
+  with their hashes, search documents, repair copies and both vectors. A chunk, its tags
+  and its search documents change together or are skipped together. SQLite's own samples
+  of the changed tables (`sqlite_stat4`) are cleared. Any other write, a second write to a
+  planned row or a change to another column aborts all of it. `--drop-vectors` removes the
+  vectors of changed chunks instead, for the pending-embed job to fill. A vector stays as
+  it is when the value stands after the start of the text that is embedded.
+- **Rows known only by a number.** A new row can get the number of a deleted one. For every
+  row whose key is made of numbers only, the plan therefore also holds a keyed hash of its
+  other columns, and apply skips and names a row where any of them differs. This goes by the
+  kind of key, so it covers injection events, index-repair copies, chunk history, session
+  enrichments and every other table of that kind. Search documents and tags name their chunk
+  or entity, and that is compared instead. A row that was only updated since prepare is
+  skipped too. Two such tables are updated in normal use: `session_enrichments`, when a
+  session is analysed again, and an internal clock that holds no text to mask.
+- **undo** puts a row back only if it still stands as apply left it. A chunk that was
+  edited, archived, superseded, merged or lost its vectors since is skipped as a whole and
+  named by its id, with what changed. Undo works on the store that apply changed. For a
+  masked store that was put back from a backup, add `--restored-store`.
+- **The undo file holds the old values in readable form.** It is on disk before the
+  commit. If a run is refused after that, the message names the file. Nothing deletes it:
+  delete it and its `.key` yourself once the undo is no longer needed.
+- Plan, key and undo file are mode 0600 and are refused where git could pick them up.
+- **verify** only reads. It searches every text column and SQLite's own samples for the
+  values in the undo file, with two separate matchers, and exits 1 unless neither finds one.
+- **The live store** is refused without `--live-approval "who, when, where"`. With it,
+  apply and undo pass the same gates as `scrub-at-rest` (maintenance lock, backup no older
+  than 24 hours, quiet window, services stopped and resumed) and also hold the backup lock.
+  Apply also refuses while memories still wait in the queue folder.
+
+Limits:
+
+- This removes values from what the store returns, not from every byte on disk: free pages
+  and the search index can still hold old bytes.
+- Source transcripts and existing backups keep the old text, so prepare and apply again
+  after restoring an older backup. A queued memory or a session file that is read again
+  can bring back a copy that has no label beside it.
+- The vector of a renamed entity (`kg_vec_entities`) stays as it was.
+- A value stored as a blob is not read.
+- Two tokens can share more than their public start, as JWTs with the same first fields
+  do. A cut-off copy of one is then masked, and reported by verify, as the other.
+
+Replace a working credential at its provider first.
+
+### Mask labelled personal numbers in stored text
+
+`BRAINLAYER_MASK_PERSONAL_NUMBERS` is off by default. Set it to `labelled` in
+`~/.config/brainlayer/brainlayer.env` to replace labelled ID and bank account numbers with
+`[personal-number]` when new text is stored. Any other value leaves it off. An empty value, `0`,
+`false`, `no` and `off` are quiet; an unknown value logs a warning. A typo never turns it on, because
+a stored number cannot be unmasked.
+
+What stays as it is:
+
+- bare numbers, IBANs, and payment cards, also right after a bank label;
+- calendar dates and times after a bank label, and accounts named as a public site's
+  (`GitHub account 1234567`). A Unix time after a bank label looks like an account and is masked;
+- an ID with a space or hyphen and another number right after it (`ID 123456782 42`). The digits are
+  read as one number, so most of these stay. If the joined digits pass as an ID, both are masked;
+- JSON keys. Only values are masked, because two keys masked to the same text would lose a value;
+- metadata fields that point somewhere, at any depth: ids, paths, links, hashes, project and branch
+  names. `POINTER_FIELDS` in `src/brainlayer/number_mask.py` lists them. One value or a list of values
+  stays; an object under such a field is masked field by field;
+- names that identify something: entity names and aliases, projects, plan names, file names.
+
+**To turn it on**, keep this order. Otherwise a reread can put a full number back into a row that is
+already masked, and text that arrives in between is stored unmasked.
+
+1. Stop the writers: BrainBar, the watcher, the drain and the scheduled jobs. Close coding sessions,
+   because their hooks write too.
+2. Mask the rows that are already stored.
+3. Set `BRAINLAYER_MASK_PERSONAL_NUMBERS=labelled` in the env file.
+4. Start everything again.
+
+The env file wins over the process environment wherever it names the setting, in the Python writers,
+in BrainBar and in jobs started by `brainlayer-env-run.sh`. A file that exists but cannot be read is
+logged, and the process environment decides. A Python process reads the file once and, where the file
+does not name the setting, looks at its own environment at each write. BrainBar decides once, the first
+time it needs the value, and keeps that until it restarts. So restart BrainBar, the watcher and the
+other jobs after a change. `brainlayer doctor` shows the value it reads itself. It also says whether the
+file changed after BrainBar started, even if the file no longer names the setting, or "unknown" when
+the file or the process list cannot be read. It cannot see the environment BrainBar was started with.
+
+The mask runs on the text that the watcher, index, T3 ingest (thread titles too), write queue, digest,
+`brain_store`, hooks, enrichment fields, git memories and knowledge graph descriptions store. It runs
+after the credential scrub and before hashes and dedupe. Facts and links derived from stored rows copy
+what those rows hold.
+
+`tests/fixtures/personal_numbers/writers.json` records whether each file masks what it writes to each
+table. Its test searches the text of `*.py` under `src/brainlayer`, `hooks` and `scripts`, and `*.swift`
+under `brain-bar/Sources/BrainBar`, for `INSERT INTO`, `REPLACE INTO` and `UPDATE ... SET`, in any case and
+with quoted table names, and fails when a count per file and table changes. That is a reminder, not a
+proof for each statement. It does not see SQL assembled from parts, other folders or file types, or an
+existing statement that starts to carry other text.
+
+BrainBar stores memories without Python and has its own copy of the
+rule; both sides assert the same fixtures. JSON stays valid (a masked JSON number becomes a string),
+and the words around a number stay searchable.
+
+If the mask itself fails, the raw text is not stored:
+
+- a compaction chapter is stored with `[summary withheld: the number mask failed]` in place of its
+  summary. Claude Code keeps the summary in the session's own transcript, for as long as that file is
+  kept;
+- the stop hook puts the turn in the local write queue;
+- a prompt telemetry row is dropped;
+- every other writer passes the error to its caller, which still has the text.
+
+The first three log a line without the text. For the last one, logging is up to the caller.
+
+It does not change rows already stored, session files, backups or the prompt route log. With the
+setting on, a reread through the watcher, index, T3 or the queue finds a row that was masked in place
+under its old id. If you turn it on and read a session again before its old rows are masked, the
+unmasked row can stay beside the new one. Two memories that differ only in a masked number merge. The
+Python write queue can hold unmasked text until the drain runs.
+
 ### Filter command output before sharing
 
 Pipe output through `brainlayer-scrub` to apply the existing provider and labelled-secret
@@ -682,7 +826,8 @@ line; non-UTF-8 bytes round-trip unchanged.
 
 The filter also replaces labelled Israeli IDs, recognized payment cards, IBANs and
 labelled bank account numbers with `[personal-number]`. It checks the ID, card and
-IBAN check digits. Use `--all-numbers` for outgoing packets to also mask standalone
+IBAN check digits. A labelled ID with a space and another number after it is read as one number and
+usually stays. Dates and times after a bank label and accounts named as a public site's, such as GitHub, stay. Use `--all-numbers` for outgoing packets to also mask standalone
 runs of seven or more digits, including spaces and hyphens, except year-first dates.
 This option also masks day-first dates and all-digit short commit IDs of at least
 seven digits. Masked numbers inside JSON become strings. A line with just a number
