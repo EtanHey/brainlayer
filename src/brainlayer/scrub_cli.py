@@ -13,6 +13,7 @@ import tempfile
 import tomllib
 from pathlib import Path
 
+from brainlayer.personal_numbers import PersonalNumberFilter
 from brainlayer.pipeline.secret_scrub import (
     MAX_KNOWN_LENGTHS_PER_ANCHOR,
     MAX_KNOWN_VALUE_LENGTH,
@@ -274,7 +275,12 @@ def main() -> int:
     parser.add_argument("--index", action="store_true", help="rebuild the local credential hash index")
     parser.add_argument("--source", action="append", type=Path, help="replace default sources; repeat for each file")
     parser.add_argument("--strict", action="store_true", help="exit 78 without output if the index is unusable")
+    parser.add_argument(
+        "--all-numbers", action="store_true", help="also mask runs of seven or more digits except dates"
+    )
     args = parser.parse_args()
+    if args.index and args.all_numbers:
+        parser.error("--all-numbers is only available in filter mode")
     if args.source and not args.index:
         parser.error("--source requires --index")
     try:
@@ -290,9 +296,11 @@ def main() -> int:
             if args.strict:
                 return 78
             index = KnownValueIndex([])
+        numbers = PersonalNumberFilter(all_numbers=args.all_numbers)
         for line in sys.stdin.buffer:
             text = line.decode("utf-8", "surrogateescape")
             text = redact_with_known_values(text, index)
+            text = numbers.mask(text)
             sys.stdout.buffer.write(text.encode("utf-8", "surrogateescape"))
             sys.stdout.buffer.flush()
         return 0
