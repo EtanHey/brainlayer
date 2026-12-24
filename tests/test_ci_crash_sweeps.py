@@ -52,9 +52,10 @@ def test_ci_separates_sweeps_with_independent_deadlines_without_sampling():
     jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
     unit = next(step["run"] for step in jobs["test"]["steps"] if step.get("name") == "Unit tests")
     args = shlex.split(unit)
-    # Sweeps stay out of the unit job (asserted below). The unit bound rose to 3000s on
-    # 2026-11-21 after #1837's 3.12 suite passed in 2390.11s but hit the 2400s deadline.
-    assert args[args.index("--seconds") + 1] == "3000"
+    # Sweeps stay out of the unit job (asserted below). The unit bound rose to 4200s on
+    # 2026-12-24: the 3.13 suite took 2913s of 3000s on main, and a 3.12 job was killed at 99%.
+    assert args[args.index("--seconds") + 1] == "4200"
+    assert jobs["test"]["timeout-minutes"] * 60 >= 4200 + 600 + 120  # deadline, setup, later gates
     assert args[args.index("-m") + 1] == "not integration and not live and not crash_sweep"
     crash = jobs["crash-sweeps"]
     assert crash["name"] == "crash sweeps" and crash["if"] == "always()"

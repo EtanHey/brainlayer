@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from .chunk_write import canonical_content_hash
+from .number_mask import mask_value_for_storage
 from .pipeline.cloud_scrub import scrub_llm_output
 from .provenance import derive_provenance_class
 from .provenance_autosupersede import auto_supersede
@@ -193,7 +194,7 @@ def _apply_enrichment_impl(
         if enrichment_version:
             update_kwargs["enrichment_version"] = enrichment_version
         store.update_enrichment(**update_kwargs)
-        entities = enrichment.get("entities", [])
+        entities = mask_value_for_storage(enrichment.get("entities", []))
         # AIDEV-NOTE: raw entities persisted to chunks.raw_entities_json staging column;
         # R84b canonicalization pipeline will consume and populate kg_entities downstream.
         if _ensure_raw_entities_json_column(store):

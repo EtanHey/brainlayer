@@ -1161,6 +1161,7 @@ def record_injection_event(
         return
 
     try:
+        from brainlayer.number_mask import mask_for_storage
         from brainlayer.pipeline.secret_scrub import scrub_secrets
     except ImportError:
         return
@@ -1169,6 +1170,11 @@ def record_injection_event(
         prompt = scrub_secrets(prompt).text
     except Exception:
         return  # Best-effort telemetry must fail closed without blocking a prompt.
+    try:
+        prompt = mask_for_storage(prompt)
+    except Exception as exc:
+        print(f"brainlayer-prompt-search: number mask failed ({type(exc).__name__}); event dropped", file=sys.stderr)
+        return
 
     conn = None
     try:

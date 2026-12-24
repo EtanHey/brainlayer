@@ -16,6 +16,7 @@ import re
 import uuid
 from typing import Any, Callable, Dict, List, Optional
 
+from ..number_mask import mask_value_for_storage, masked_fields
 from ..vector_store import VectorStore
 from .batch_extraction import DEFAULT_SEED_ENTITIES, _dedup_entities, process_chunk, store_extraction_result
 from .secret_scrub import merge_scrub_metadata, scrub_for_storage, scrub_nested
@@ -230,6 +231,7 @@ def digest_content(
     if title:
         # The title is stored in metadata, so it is scrubbed too (#962 review N4).
         title, title_found = scrub_nested(title)
+        title = mask_value_for_storage(title)
         scrub_metadata = merge_scrub_metadata({"title": title, **scrub_metadata}, title_found)
 
     # 1. Create chunk with source="digest"
@@ -246,6 +248,7 @@ def digest_content(
             "content_type": "user_message",
             "char_count": len(content),
             "source": "digest",
+            **masked_fields("content", "metadata"),
         }
     ]
     store.upsert_chunks(chunks, [embedding])

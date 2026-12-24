@@ -174,6 +174,9 @@ def guard_shared_git_state():
 # test env here — the single place every pytest path (pre-push gate, CI, dev shell)
 # flows through — so pass/fail cannot depend on the caller's terminal.
 os.environ["NO_COLOR"] = "1"
+# Storage tests compare exact text, so the machine's own setting must not reach them.
+# The env file beats this value; hide_the_machines_number_mask_setting covers that.
+os.environ["BRAINLAYER_MASK_PERSONAL_NUMBERS"] = "off"
 os.environ.pop("FORCE_COLOR", None)
 os.environ.setdefault("TERM", "dumb")
 
@@ -312,6 +315,16 @@ def eval_project() -> str:
 
 
 _SUITE_NICE_GET = os.getpriority  # bound at import, so a test's monkeypatch cannot hide a leak
+
+
+@pytest.fixture(autouse=True)
+def hide_the_machines_number_mask_setting(monkeypatch):
+    """No test reads the owner's env file for the number mask unless it names a file itself."""
+    from brainlayer import number_mask
+
+    monkeypatch.setattr(number_mask, "DEFAULT_ENV_FILE", "/nonexistent/brainlayer.env")
+    # Pytest removes the folder of a passed test, so the next one can reuse its path.
+    number_mask._cached_env_file_setting.cache_clear()
 
 
 @pytest.fixture(autouse=True)

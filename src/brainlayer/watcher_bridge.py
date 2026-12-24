@@ -47,6 +47,7 @@ from .dedupe import (
     normalized_exact_hash,
 )
 from .ingest_guard import recursive_mcp_output_reason
+from .number_mask import mask_for_storage, masked_fields
 from .paths import get_db_path
 from .pipeline.chunk import chunk_content
 from .pipeline.classify import classify_content, classify_thinking
@@ -586,6 +587,7 @@ def create_flush_callback(
                 content_class=content_class,
                 provenance_class=provenance_class,
                 source_class=source_class,
+                **masked_fields("content"),
             )
             if preview_chunks is not None:
                 preview_chunks.append(row)
@@ -717,7 +719,8 @@ def create_flush_callback(
             for chunk in chunks:
                 clean_content = _strip_system_reminders(chunk.content)
                 secret_scrub_result = metrics.run("scrub", scrub_secrets, clean_content)
-                clean_content = secret_scrub_result.text
+                # Before the hash that names the row, so a masked re-read is the same row.
+                clean_content = mask_for_storage(secret_scrub_result.text)
                 content_hash = normalized_exact_hash(clean_content)[:16]
                 file_stem = _session_file_stem(source_file)
                 chunk_id = _realtime_chunk_id(file_stem, project, content_hash)
@@ -933,6 +936,7 @@ def create_flush_callback(
                                     "content_class": content_class,
                                     "provenance_class": provenance_class,
                                     **({"source_class": source_class} if has_source_class else {}),
+                                    **masked_fields("content"),
                                 },
                                 on_conflict="ignore",
                             )
