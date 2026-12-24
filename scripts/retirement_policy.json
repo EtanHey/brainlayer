@@ -132,16 +132,6 @@
         "target": "self.client.request"
       }
     },
-    "071fec1b6de2099480ece7bdc9543b2059b6fc1a3570730a5c814c0fba92774d": {
-      "non_cloud_purpose": "Import used only by the alert relay to read badge files and deliver alerts to the operator's configured webhook; no cloud model.",
-      "site": {
-        "call_sha256": "532ccfe0e99dc9f7dd9a19d39a519260f8bf1f46371d3201bb6e5911bc220869",
-        "kind": "import_binding",
-        "owner": "<module>",
-        "path": "scripts/fleet/alert_relay.py",
-        "target": "import urllib.error"
-      }
-    },
     "0870cee1242ff69b43e2ebfdf8df3ab79cad1a414500e217dcdedc00172f6028": {
       "non_cloud_purpose": "Local measurement script: runs the macOS footprint tool (-p, its own pid) to read memory; no network, no model endpoint. Site: scripts/embed_unload_latency.py <module>.footprint_mb subprocess.TimeoutExpired.",
       "site": {
@@ -982,16 +972,6 @@
         "target": "import socket"
       }
     },
-    "2245541bf19be022ec5a33ca7e0a9f5759c9b077aa9e38492d59a969a4a7229f": {
-      "non_cloud_purpose": "Import used only by the alert relay to read badge files and deliver alerts to the operator's configured webhook; no cloud model.",
-      "site": {
-        "call_sha256": "9df267ed6eef4f61eaaffaebdf9ac9fe93bcf6d1aab9647b1fd045430624c91e",
-        "kind": "import_binding",
-        "owner": "<module>",
-        "path": "scripts/fleet/alert_relay.py",
-        "target": "import socket"
-      }
-    },
     "228591843d94f862262e6ca0ac685d04a4f1af79fcc8acda150e4996d116a375": {
       "non_cloud_purpose": "Existing local hostname metadata or AF_UNIX BrainBar/MCP helper transport; not an Internet model endpoint. Site: src/brainlayer/brainbar_hybrid_helper.py <module>.HybridSearchHelper.serve_forever socket.socket.",
       "site": {
@@ -1780,16 +1760,6 @@
         "target": "subprocess.TimeoutExpired"
       }
     },
-    "3b53135410ebee6485c33a37e9ec3f20c19a9303b33edda52c368807f3b4ce07": {
-      "non_cloud_purpose": "Alert relay POSTs Mac labels, alert codes and counts to the operator's configured webhook; no cloud model and no message text.",
-      "site": {
-        "call_sha256": "0d2d3b27436ab35b29e49343da0c975ee0526b5dc0867cfc70858d5dfc9beaef",
-        "kind": "transport_call",
-        "owner": "<module>.send_webhook",
-        "path": "scripts/fleet/alert_relay.py",
-        "target": "urllib.request.Request"
-      }
-    },
     "3b6a5d2a999ed5b87b5e4dbe944d0d3dc47a6d884bd9b0054d4441201d02ca36": {
       "non_cloud_purpose": "Retained module dependency binding: src/brainlayer/pipeline/git_overlay.py <module>",
       "site": {
@@ -2378,16 +2348,6 @@
         "target": "import subprocess"
       }
     },
-    "4e7090e2584759a77b5641eb2d80e779c8494d25db836aec56c68e6b0a8919c2": {
-      "non_cloud_purpose": "Names an alert delivery failure by type without printing its message; sends nothing itself.",
-      "site": {
-        "call_sha256": "1fc845b5fbc3be381611e91c062891af1b525c537f96d668db690975f4160476",
-        "kind": "callable_reference",
-        "owner": "<module>._reason",
-        "path": "scripts/fleet/alert_relay.py",
-        "target": "urllib.error.URLError"
-      }
-    },
     "4ffd3d0f2e33eb3c2678696f6915b221bcc80a57ba9e5b023bc2dda3115e23a8": {
       "non_cloud_purpose": "Existing local hostname metadata or AF_UNIX BrainBar/MCP helper transport; not an Internet model endpoint. Site: src/brainlayer/mcp_stdio_bridge.py <module>._close_socket socket.socket().",
       "site": {
@@ -2706,16 +2666,6 @@
         "owner": "<module>.service_loaded",
         "path": "src/brainlayer/maintenance_control.py",
         "target": "client.request"
-      }
-    },
-    "5aeac016011a9d969891e6d39fee41102ed4baf93ff3fdcab79d2eb3faa0001b": {
-      "non_cloud_purpose": "Alert relay POSTs Mac labels, alert codes and counts to the operator's configured webhook; no cloud model and no message text.",
-      "site": {
-        "call_sha256": "af2ab803346265cf996447e2d22947705f8c052728b99145db4fdd833343527c",
-        "kind": "transport_call",
-        "owner": "<module>.send_webhook",
-        "path": "scripts/fleet/alert_relay.py",
-        "target": "urllib.request.build_opener"
       }
     },
     "5bbb0cda3cd45afe2ee0c349bd0a3b36d68eb1a26bfeb45c43d8ea124916c439": {
@@ -3236,16 +3186,6 @@
         "owner": "<module>.main",
         "path": "scripts/check_tracked_privacy_exports.py",
         "target": "subprocess.check_output"
-      }
-    },
-    "6aa1015e035793a500b80b494eb3afc978012284065ccd89ea05049d06d26e02": {
-      "non_cloud_purpose": "Alert relay reads another configured Mac's badge-state.json over ssh; no cloud model.",
-      "site": {
-        "call_sha256": "1b7cb65a24712b797899490ddf718930caed0e6c3b88de8205b76493ee49027d",
-        "kind": "callable_reference",
-        "owner": "<module>._read_over_ssh",
-        "path": "scripts/fleet/alert_relay.py",
-        "target": "subprocess.TimeoutExpired"
       }
     },
     "6aa52f7edbcac2bf3f5ed281d76432672218b011e120b0f130e2cd2e21dd984a": {
@@ -3996,16 +3936,6 @@
         "target": "subprocess.run"
       }
     },
-    "837c6a7fe3be3af27f83ea6ae7662ad4382578aecc0395cb81e1ac3b5cdb9166": {
-      "non_cloud_purpose": "Refuses redirects so an alert webhook POST cannot be reported as delivered by mistake; sends nothing itself.",
-      "site": {
-        "call_sha256": "05e198b96d5549db30ce8ffc14d571ec16c243af1f43a56ab54647eb028b975e",
-        "kind": "callable_reference",
-        "owner": "<module>._NoRedirect",
-        "path": "scripts/fleet/alert_relay.py",
-        "target": "urllib.request.HTTPRedirectHandler"
-      }
-    },
     "837ee23c48881860478e8eba3c32f0d355e453611a742f9b559903f3d3eefa58": {
       "non_cloud_purpose": "Stdlib-only best-effort Darwin current-process thread scheduling observation: resolve symbols from the current process with ctypes.CDLL(None), read QoS, thread ID and curpri via libSystem APIs, and build ctypes structs and pointers; no library path, model, cloud or network sender.",
       "site": {
@@ -4694,16 +4624,6 @@
         "target": "importlib.import_module"
       }
     },
-    "9937dad584e54ae92f65fb755cefa35de0dcaa6e8f9e8c18f0004319c3c22e87": {
-      "non_cloud_purpose": "Reads this Mac's boot and wake times with the local sysctl program; no network.",
-      "site": {
-        "call_sha256": "50f7891340ee5ece46916d0560fd79ed12c733a1eae275437214bc84acc8e0eb",
-        "kind": "child_process",
-        "owner": "<module>._this_mac_awake_since",
-        "path": "scripts/fleet/alert_relay.py",
-        "target": "subprocess.run"
-      }
-    },
     "9972e282f5c6760919d7a3239334ddaed6e1848dbbae17d5c5240c267a9fa1f6": {
       "non_cloud_purpose": "Read-only Darwin libproc kernel process birth/parent/UID/executable identity for fail-closed owned-child cleanup; no model API or network transport.",
       "site": {
@@ -4792,16 +4712,6 @@
         "owner": "<module>.controls",
         "path": "scripts/retirement_probe.py",
         "target": "builtins.__import__"
-      }
-    },
-    "9d0046187f06d79ac09763a187f3a24a2a0fc5320274207b253e695f09e8a65f": {
-      "non_cloud_purpose": "Alert relay reads another configured Mac's badge-state.json over ssh; no cloud model.",
-      "site": {
-        "call_sha256": "7f5713b8d6d751665e7bce81528ef749e97d7824b2efbde5c8d191cc417451bf",
-        "kind": "child_process",
-        "owner": "<module>._read_over_ssh",
-        "path": "scripts/fleet/alert_relay.py",
-        "target": "subprocess.Popen"
       }
     },
     "9d16b5a2c61909b494787bcaee7e2d70b3d1f95a24ffba252601b1fe95867b12": {
@@ -5050,16 +4960,6 @@
         "owner": "<module>.read_report",
         "path": "scripts/brainbar_no_enrichment_ratchet.py",
         "target": "subprocess.SubprocessError"
-      }
-    },
-    "a5470fd2c9a9eb50b1caf942f124d82682d3bd952d599f2e5323c41deb2ea9cb": {
-      "non_cloud_purpose": "Install check opens and closes a connection to the operator's configured webhook host; sends no request.",
-      "site": {
-        "call_sha256": "db20b03a1f6aec07b1e035e86a4eafde04c3f71e2b30772c7b656401fead3484",
-        "kind": "transport_call",
-        "owner": "<module>.install_check",
-        "path": "scripts/fleet/alert_relay.py",
-        "target": "ssl.create_default_context"
       }
     },
     "a5a95ab5b2e4445601fb6e909d58d73a65647d3630e6cbf1e152e25a470ac5e5": {
@@ -5840,16 +5740,6 @@
         "target": "urllib.parse.urlsplit"
       }
     },
-    "bab8312536341121fe19fb0a0f42654fa8f8578e14f16318b5ebe0581faefd65": {
-      "non_cloud_purpose": "Reads this Mac's boot and wake times with the local sysctl program; no network.",
-      "site": {
-        "call_sha256": "cc683a58fabd9cf77fdd68bfe74e2a582706ccd4edb71e3d47fa4b6254b91911",
-        "kind": "callable_reference",
-        "owner": "<module>._this_mac_awake_since",
-        "path": "scripts/fleet/alert_relay.py",
-        "target": "subprocess.SubprocessError"
-      }
-    },
     "babf9740737daee42f2494e3dbcdfb9499b1d79581aa96934e29df07545389ab": {
       "non_cloud_purpose": "Existing local command/type metadata: Git, process inspection, launchctl, backup supervision or installed helper; no cloud model subprocess. Site: src/brainlayer/pipeline/git_overlay.py <module>._git_cmd subprocess.TimeoutExpired.",
       "site": {
@@ -6010,16 +5900,6 @@
         "target": "requests.exceptions.ChunkedEncodingError"
       }
     },
-    "bdbba5b19472058f21bf3375043ba2fada8c86ac9b5491082264890dc5e6e0bd": {
-      "non_cloud_purpose": "Import used only by the alert relay to read badge files and deliver alerts to the operator's configured webhook; no cloud model.",
-      "site": {
-        "call_sha256": "d58f4a781306aa988c2a48663bae1b9c9f8057e04c8f1f102adaea8473a930a5",
-        "kind": "import_binding",
-        "owner": "<module>",
-        "path": "scripts/fleet/alert_relay.py",
-        "target": "import ssl"
-      }
-    },
     "bdc0d591f1446f10db50820e0125ce44f106be0547f408158836b6396c39ca1c": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: hooks/brainlayer-session-start.py <module>.main",
       "site": {
@@ -6088,16 +5968,6 @@
         "owner": "<module>._connect",
         "path": "scripts/quarantine_noise.py",
         "target": "sqlite3.connect"
-      }
-    },
-    "be5007ead210a3b248e488fadde70ba2e083d09d99247c47e0069e3e7d459919": {
-      "non_cloud_purpose": "Import used only by the alert relay to read badge files and deliver alerts to the operator's configured webhook; no cloud model.",
-      "site": {
-        "call_sha256": "6e0f76526c6d4c47fb54fd80b1a9075af18e040d8abcba786757ca55a9676c61",
-        "kind": "import_binding",
-        "owner": "<module>",
-        "path": "scripts/fleet/alert_relay.py",
-        "target": "import urllib.request"
       }
     },
     "bed6903be866870ca1217f648d3d1b4b60ea37a5e916c9664536cd4efdbb177a": {
@@ -6346,16 +6216,6 @@
         "owner": "<module>._handle_backup_timeout",
         "path": "src/brainlayer/backup_daily.py",
         "target": "subprocess.TimeoutExpired"
-      }
-    },
-    "c7af3caa95c985eb9f7da06865e6b1d3aac2ca9dabd95b169ad09e343b33ec2d": {
-      "non_cloud_purpose": "Import used only by the alert relay to read badge files and deliver alerts to the operator's configured webhook; no cloud model.",
-      "site": {
-        "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
-        "kind": "import_binding",
-        "owner": "<module>",
-        "path": "scripts/fleet/alert_relay.py",
-        "target": "import subprocess"
       }
     },
     "c7fdd0d8c183be0d0888c0b901685e6babaca0fec219247fe80efa9d7adc93ba": {
@@ -6988,16 +6848,6 @@
         "target": "subprocess.run"
       }
     },
-    "e1ff2f700d806d99c8a51efbccead2fd741873a2189e6c0558e054fe2b70a332": {
-      "non_cloud_purpose": "Install check opens and closes a connection to the operator's configured webhook host; sends no request.",
-      "site": {
-        "call_sha256": "d19a81992a8517011591c95e5de9fe27fb8947f62d33b17683c52440721ccea6",
-        "kind": "generic_send",
-        "owner": "<module>.install_check",
-        "path": "scripts/fleet/alert_relay.py",
-        "target": "socket.create_connection"
-      }
-    },
     "e201ff3b666e0d349fd68547f6139243594c3283c2d792d5267d5d81e53b9dd2": {
       "non_cloud_purpose": "Private retirement build/probe/validation harness; positive controls are blocked before sending",
       "site": {
@@ -7076,16 +6926,6 @@
         "owner": "<module>.run_bridge.start_connect",
         "path": "src/brainlayer/mcp_stdio_bridge.py",
         "target": "socket.socket().setblocking"
-      }
-    },
-    "e39fad2efd86a84f1063b9e3c73fc0333f047a3045bb142a06d5d42aaffc8974": {
-      "non_cloud_purpose": "Alert relay POSTs Mac labels, alert codes and counts to the operator's configured webhook; no cloud model and no message text.",
-      "site": {
-        "call_sha256": "2f268d7a81250d495b32c585700b261e6171af0561e9ac783cd01a565758f544",
-        "kind": "transport_call",
-        "owner": "<module>.send_webhook",
-        "path": "scripts/fleet/alert_relay.py",
-        "target": "urllib.request.ProxyHandler"
       }
     },
     "e3c6d88f831422421bb65a3244a2e0e783d659ea95f73cbee466ee58410d1e14": {
@@ -7608,16 +7448,6 @@
         "target": "import urllib.error"
       }
     },
-    "f245302056f7296b8997efcf2038b9fba3dff4f4ec6cdfaf94900e7386484fe5": {
-      "non_cloud_purpose": "Import used only by the alert relay to read badge files and deliver alerts to the operator's configured webhook; no cloud model.",
-      "site": {
-        "call_sha256": "7f6d2de520ba06bee6c9a0ce4b82e28e111014f95ae8adfe098303d46ce04b21",
-        "kind": "import_binding",
-        "owner": "<module>",
-        "path": "scripts/fleet/alert_relay.py",
-        "target": "from urllib.parse import urlsplit"
-      }
-    },
     "f280daab567b90239f3ba6799c15f1a31f403504ba5b9e47d1b00fb6cca32fb7": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: scripts/sprint_gate.py <module>.working_tree_provenance",
       "site": {
@@ -7918,16 +7748,6 @@
         "target": "import subprocess"
       }
     },
-    "fd970895fa9d9a84d7e4fd2ff559063437308cea1267fb93f7162c6e02fb638f": {
-      "non_cloud_purpose": "Parses the operator's configured webhook URL locally to validate it; sends nothing.",
-      "site": {
-        "call_sha256": "e3747df94bc82161d22ec7bb45831f23a0002318f2e11e0c103df2a2dd0270f9",
-        "kind": "transport_call",
-        "owner": "<module>._webhook_address",
-        "path": "scripts/fleet/alert_relay.py",
-        "target": "urllib.parse.urlsplit"
-      }
-    },
     "fda2fd7c0cebff1d1198621fcfa2494a6cf7b53bc4553e3a08de9f365257d5bb": {
       "non_cloud_purpose": "Catch local sysctl host-probe subprocess errors during local-only retention; keep every archive and raise the existing job alert. Exception type reference only, no subprocess launch or network/model sender.",
       "site": {
@@ -7976,16 +7796,6 @@
         "owner": "<module>.run_bridge",
         "path": "src/brainlayer/mcp_stdio_bridge.py",
         "target": "socket.socket"
-      }
-    },
-    "fef8f74ccb9d3a5a3b9e5d513a28e76d2d27dab0569b91b4d18d9b8f7d8684c6": {
-      "non_cloud_purpose": "Names an alert delivery failure by type without printing its message; sends nothing itself.",
-      "site": {
-        "call_sha256": "fad274277af1d0d15f9e0c4fed0fe097183f737c7f91d3619749f22ed51984d3",
-        "kind": "callable_reference",
-        "owner": "<module>._reason",
-        "path": "scripts/fleet/alert_relay.py",
-        "target": "urllib.error.HTTPError"
       }
     },
     "ff3854eb46455c3b00338247cee676d542a6dc04ac7f20f06cfa6a76f8028499": {

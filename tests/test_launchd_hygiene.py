@@ -1011,7 +1011,6 @@ def _committed_launchagent_paths() -> list[Path]:
     paths = [
         *(REPO_ROOT / "scripts/launchd").glob("*.plist"),
         *(REPO_ROOT / "scripts/health_relay").glob("*.plist"),
-        *(REPO_ROOT / "scripts/fleet").glob("*.plist"),
         *(REPO_ROOT / "launchd").glob("*.plist"),
         *(REPO_ROOT / "brain-bar/bundle").glob("com.brainlayer.*.plist"),
     ]
