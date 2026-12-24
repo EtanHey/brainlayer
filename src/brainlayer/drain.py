@@ -1040,7 +1040,8 @@ def _apply_watcher(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
         logger.warning("Skipping malformed watcher event with empty content")
         return ApplyResult()
     # Events queued before the setting was turned on are masked before dedupe sees them.
-    if "content" not in (event.get(MASKED_FIELDS_KEY) or ()):
+    already_masked = event.get(MASKED_FIELDS_KEY) or ()
+    if "content" not in already_masked:
         content = mask_for_storage(content)
     source_file = event.get("source_file") or "realtime-watcher"
     recursive_reason = recursive_mcp_output_reason(
@@ -1052,7 +1053,10 @@ def _apply_watcher(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
     if recursive_reason:
         logger.warning("Skipping recursive MCP watcher event: %s", recursive_reason)
         return ApplyResult()
+    # A merge copies the incoming tags without the canonical insert, so mask them here.
     tags = event.get("tags")
+    if "tags" not in already_masked:
+        tags = mask_value_for_storage(tags)
     ingested_at = int(time.time())
     metadata = dict(event.get("metadata") or {})
     if event.get("queued_at") is not None:
@@ -1074,7 +1078,7 @@ def _apply_watcher(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
         "tags": json.dumps(tags) if tags else None,
         "content_hash": _content_hash(content),
         "chunk_origin": detect_chunk_origin(content, event.get("chunk_origin")),
-        **masked_fields("content"),
+        **masked_fields("content", "tags"),
     }
     if event.get("source_end_offset") is not None:
         values["source_end_offset"] = int(event["source_end_offset"])
@@ -1201,6 +1205,36 @@ def _apply_hook(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
     return ApplyResult(chunk_id=stored_chunk_id)
 
 
+def _apply_chapter(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
+    """A chapter the postcompact hook could not mask. Failing again keeps it queued."""
+    session_id, summary = event.get("session_id"), event.get("compact_summary")
+    if not session_id or not summary:
+        logger.warning("Skipping malformed chapter event without session_id/compact_summary")
+        return ApplyResult()
+    summary, _ = scrub_for_storage(str(summary))
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS chapters (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            chapter_index INTEGER NOT NULL,
+            compact_summary TEXT NOT NULL,
+            trigger TEXT NOT NULL,
+            created_at TEXT DEFAULT (datetime('now')),
+            UNIQUE(session_id, chapter_index)
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO chapters (session_id, chapter_index, compact_summary, trigger)
+        SELECT ?1, COALESCE(MAX(chapter_index), -1) + 1, ?2, ?3 FROM chapters WHERE session_id = ?1
+        """,
+        (session_id, summary, str(event.get("trigger") or "auto")),
+    )
+    return ApplyResult()
+
+
 def _apply_enrichment(conn: apsw.Connection, event: dict[str, Any]) -> None:
     chunk_id = event.get("chunk_id")
     if not chunk_id:
@@ -1303,6 +1337,8 @@ def _apply_event(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
         return _apply_watcher(conn, event)
     elif kind == "hook_chunk":
         return _apply_hook(conn, event)
+    elif kind == "chapter":
+        return _apply_chapter(conn, event)
     elif kind == "enrichment_update":
         _apply_enrichment(conn, event)
     elif kind == "rewind_archive":

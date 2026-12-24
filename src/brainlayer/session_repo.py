@@ -707,6 +707,8 @@ class SessionMixin:
         if not operations:
             return 0
         cursor = self.conn.cursor()
+        from .number_mask import mask_value_for_storage
+
         now = datetime.now(timezone.utc).isoformat()
         count = 0
         for op in operations:
@@ -722,8 +724,8 @@ class SessionMixin:
                     op["session_id"],
                     op.get("operation_type"),
                     chunk_ids_json,
-                    op.get("summary"),
-                    op.get("outcome"),
+                    mask_value_for_storage(op.get("summary")),
+                    mask_value_for_storage(op.get("outcome")),
                     op.get("started_at"),
                     op.get("ended_at"),
                     op.get("step_count", 0),

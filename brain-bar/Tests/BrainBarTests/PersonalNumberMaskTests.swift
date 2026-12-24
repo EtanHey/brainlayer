@@ -21,17 +21,15 @@ final class PersonalNumberMaskTests: XCTestCase {
     private let id = "123456782"
     private let account = "12345678"
     private let marker = "[personal-number]"
-    private var tempDir: URL!
-    private var dbPath: String!
+    private let tempDir = brainBarTestTemporaryDirectory()
+        .appendingPathComponent("brainbar-numbers-\(UUID().uuidString)", isDirectory: true)
+    private var dbPath: String { tempDir.appendingPathComponent("brainbar.db").path }
 
     private var body: String { "הטופס של דוגמה ת.ז \(id) בלשכה. Bank account \(account) is on file." }
     private var maskedBody: String { "הטופס של דוגמה ת.ז \(marker) בלשכה. Bank account \(marker) is on file." }
 
     override func setUpWithError() throws {
-        tempDir = brainBarTestTemporaryDirectory()
-            .appendingPathComponent("brainbar-numbers-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        dbPath = tempDir.appendingPathComponent("brainbar.db").path
         PersonalNumberMask.enabledForTesting = true
     }
 
@@ -64,13 +62,41 @@ final class PersonalNumberMaskTests: XCTestCase {
         try String(contentsOf: tempDir.appendingPathComponent("pending-stores.jsonl"), encoding: .utf8)
     }
 
-    func testGoldenFixtureMatchesPython() throws {
-        let fixture = URL(fileURLWithPath: #filePath)
+    private func fixture(_ name: String) throws -> Data {
+        try Data(contentsOf: URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent()
-            .appendingPathComponent("tests/fixtures/personal_numbers/golden.json")
-        let cases = try JSONDecoder().decode(GoldenFile.self, from: Data(contentsOf: fixture)).cases
-        XCTAssertGreaterThan(cases.count, 40)
+            .appendingPathComponent("tests/fixtures/personal_numbers/\(name).json"))
+    }
+
+    func testMetadataKeepsTheSamePointersAsPython() throws {
+        let document = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: fixture("pointer_fields")) as? [String: Any]
+        )
+        XCTAssertEqual(try XCTUnwrap(document["fields"] as? [String]), PersonalNumberMask.pointerFields.sorted())
+        for golden in try XCTUnwrap(document["cases"] as? [[String: Any]]) {
+            let masked = PersonalNumberMask.forStorage(metadata: try XCTUnwrap(golden["input"] as? [String: Any]))
+            let expected = try XCTUnwrap(golden["output"] as? [String: Any])
+            XCTAssertEqual(masked as NSDictionary, expected as NSDictionary, "\(golden["name"] ?? "")")
+        }
+    }
+
+    func testStoreMasksFreeTextInMetadataAndKeepsPointers() throws {
+        let db = BrainDatabase(path: dbPath)
+        defer { db.close() }
+        let stored = try db.store(
+            content: "an ordinary note", tags: [], importance: 5, source: "mcp",
+            metadata: ["session_id": "ID \(id)", "note": "ID \(id)"]
+        )
+        let row = try XCTUnwrap(try rows("SELECT metadata FROM chunks WHERE id = '\(stored.chunkID)'").first)
+        let metadata = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(row[0].utf8)) as? [String: Any])
+        XCTAssertEqual(metadata["session_id"] as? String, "ID \(id)")
+        XCTAssertEqual(metadata["note"] as? String, "ID \(marker)")
+    }
+
+    func testGoldenFixtureMatchesPython() throws {
+        let cases = try JSONDecoder().decode(GoldenFile.self, from: fixture("golden")).cases
+        XCTAssertGreaterThan(cases.count, 70)
         for golden in cases {
             // Scalars, not String ==: canonical equivalence would hide a difference.
             let masked = PersonalNumberMask.mask(golden.input)
@@ -79,21 +105,42 @@ final class PersonalNumberMaskTests: XCTestCase {
         }
     }
 
-    func testOnlyLabelledTurnsItOnAndTheEnvironmentBeatsTheFile() {
+    func testOnlyLabelledTurnsItOnAndTheEnvFileBeatsTheEnvironment() throws {
         let home = URL(fileURLWithPath: "/synthetic-home")
         func enabled(_ environment: [String: String], file: String? = nil) -> Bool {
             PersonalNumberMask.isEnabled(environment: environment, home: home) { url in
                 XCTAssertEqual(url.path, "/synthetic-home/.config/brainlayer/brainlayer.env")
-                return file.map { Data($0.utf8) }
+                guard let file else { throw CocoaError(.fileReadNoSuchFile) }
+                return Data(file.utf8)
             }
         }
         let key = PersonalNumberMask.setting
         XCTAssertFalse(enabled([:]))
         XCTAssertTrue(enabled([key: "labelled"]))
         for value in ["", "off", "0", "1", "true", "all", "labeled"] { XCTAssertFalse(enabled([key: value]), value) }
-        XCTAssertTrue(enabled([:], file: "OTHER=1\nexport \(key)=\"labelled\"\n"))
-        XCTAssertFalse(enabled([:], file: "# \(key)=labelled\n"))
-        XCTAssertFalse(enabled([key: "off"], file: "\(key)=labelled\n"))
+        XCTAssertFalse(enabled([key: "labelled"], file: "\(key)=off\n"))
+
+        // The same cases as test_number_mask.py, which also runs them through the real launcher.
+        let document = try XCTUnwrap(JSONSerialization.jsonObject(with: fixture("env_file")) as? [String: Any])
+        let cases = try XCTUnwrap(document["cases"] as? [[String: Any]])
+        XCTAssertGreaterThan(cases.count, 15)
+        for golden in cases {
+            let inherited = golden["inherited"] as? String
+            XCTAssertEqual(
+                enabled(inherited.map { [key: $0] } ?? [:], file: golden["file"] as? String),
+                golden["enabled"] as? Bool, "\(golden["name"] ?? "")"
+            )
+        }
+    }
+
+    func testAnUnreadableEnvFileLeavesTheEnvironmentInCharge() {
+        let home = URL(fileURLWithPath: "/synthetic-home")
+        for (value, expected) in [("labelled", true), ("off", false)] {
+            let enabled = PersonalNumberMask.isEnabled(
+                environment: [PersonalNumberMask.setting: value], home: home
+            ) { _ in throw CocoaError(.fileReadNoPermission) }
+            XCTAssertEqual(enabled, expected, value)
+        }
     }
 
     func testOffStoresAndQueuesTheTextUnchanged() throws {

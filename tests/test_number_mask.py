@@ -4,6 +4,11 @@ import asyncio
 import importlib.util
 import io
 import json
+import logging
+import os
+import re
+import sqlite3
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,7 +16,12 @@ from types import SimpleNamespace
 import pytest
 
 import brainlayer.number_mask as number_mask
-from brainlayer.chunk_write import insert_canonical_chunk, prepare_canonical_insert, scrub_chunk_values
+from brainlayer.chunk_write import (
+    canonical_content_hash,
+    insert_canonical_chunk,
+    prepare_canonical_insert,
+    scrub_chunk_values,
+)
 from brainlayer.dedupe import compute_dedupe_fields, normalized_exact_hash
 from brainlayer.drain import (
     _apply_enrichment,
@@ -30,7 +40,12 @@ from brainlayer.vector_store import VectorStore
 from brainlayer.watcher_bridge import create_flush_callback
 
 ROOT = Path(__file__).resolve().parents[1]
-GOLDEN = json.loads((ROOT / "tests/fixtures/personal_numbers/golden.json").read_text(encoding="utf-8"))["cases"]
+FIXTURES = ROOT / "tests/fixtures/personal_numbers"
+GOLDEN, ENV_FILES = (
+    json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))["cases"] for name in ("golden", "env_file")
+)
+POINTERS = json.loads((FIXTURES / "pointer_fields.json").read_text(encoding="utf-8"))
+WRITERS = json.loads((FIXTURES / "writers.json").read_text(encoding="utf-8"))
 MARK = "[personal-number]"
 ID = "123456782"
 ACCOUNT = "12345678"
@@ -103,6 +118,22 @@ def test_values_keep_their_type_and_stay_json(on):
     assert number_mask.mask_value_for_storage(12345678) == 12345678
 
 
+def test_json_keys_stay_so_no_value_is_lost(on):
+    value = {f"passport {ID}": "a", "passport 000000000": "b", "account_number": ACCOUNT}
+    masked = {**value, "account_number": MARK}
+    assert number_mask.mask_value_for_storage(value) == masked
+    assert json.loads(number_mask.mask_value_for_storage(json.dumps(value, indent=2))) == masked
+
+
+@pytest.mark.parametrize("case", POINTERS["cases"], ids=[case["name"] for case in POINTERS["cases"]])
+def test_metadata_keeps_its_pointers(case, on, store):
+    assert POINTERS["fields"] == sorted(number_mask.POINTER_FIELDS)
+    assert number_mask.mask_metadata_for_storage(case["input"]) == case["output"]
+    assert json.loads(number_mask.mask_metadata_for_storage(json.dumps(case["input"]))) == case["output"]
+    insert_canonical_chunk(store.conn, {"id": "a", "content": "text", "metadata": case["input"]})
+    assert json.loads(store.conn.execute("SELECT metadata FROM chunks").fetchone()[0]) == case["output"]
+
+
 # ── The setting ─────────────────────────────────────────────────────────────
 
 
@@ -121,26 +152,58 @@ def test_off_without_any_setting(monkeypatch, tmp_path):
     assert number_mask.enabled() is False
 
 
+@pytest.mark.parametrize("case", ENV_FILES, ids=[case["name"] for case in ENV_FILES])
+def test_the_env_file_wins_exactly_as_the_launcher_reads_it(case, monkeypatch, tmp_path):
+    """The same cases run in PersonalNumberMaskTests.swift."""
+    env_file = tmp_path / "brainlayer.env"
+    env_file.write_text(case["file"], newline="")
+    inherited = {} if case.get("inherited") is None else {number_mask.SETTING: case["inherited"]}
+    monkeypatch.setenv("BRAINLAYER_ENV_FILE", str(env_file))
+    monkeypatch.delenv(number_mask.SETTING)
+    for name, value in inherited.items():
+        monkeypatch.setenv(name, value)
+    assert number_mask.enabled() is case["enabled"]
+
+    launched = subprocess.run(
+        [ROOT / "scripts/launchd/brainlayer-env-run.sh", "/usr/bin/printenv", number_mask.SETTING],
+        env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin", "BRAINLAYER_ENV_FILE": str(env_file), **inherited},
+        capture_output=True,
+        text=True,
+    )
+    assert number_mask._is_labelled(launched.stdout.removesuffix("\n")) is case["enabled"], launched.stderr
+
+
+def test_an_unreadable_env_file_is_logged_and_leaves_the_environment_in_charge(on, monkeypatch, tmp_path, caplog):
+    monkeypatch.setenv("BRAINLAYER_ENV_FILE", str(tmp_path))
+    with caplog.at_level(logging.WARNING):
+        assert number_mask.effective_setting() == (True, "environment")
+    assert "Could not read the env file" in caplog.text
+
+
 @pytest.mark.parametrize(
-    "text,expected",
+    "file,etime,expected",
     [
-        ("BRAINLAYER_MASK_PERSONAL_NUMBERS=labelled\n", True),
-        ('export BRAINLAYER_MASK_PERSONAL_NUMBERS="labelled"\n', True),
-        ("# BRAINLAYER_MASK_PERSONAL_NUMBERS=labelled\n", False),
-        ("BRAINLAYER_MASK_PERSONAL_NUMBERS=labelled\nBRAINLAYER_MASK_PERSONAL_NUMBERS=off\n", False),
-        ("BRAINLAYER_MASK_PERSONAL_NUMBERS=$(echo labelled)\n", False),
-        ("OTHER=labelled\n", False),
+        ("labelled", "01:00", ("labelled", "env file", False)),
+        ("labelled", "2-03:04:05", ("labelled", "env file", True)),
+        ("off", "03:04:05", ("off", "env file", True)),
+        (None, "03:04:05", ("off", "environment", False)),
     ],
 )
-def test_env_file_is_read_when_the_environment_is_silent(monkeypatch, tmp_path, text, expected):
-    number_mask._cached_env_file_setting.cache_clear()
+def test_doctor_shows_the_setting_and_when_brainbar_is_behind(file, etime, expected, monkeypatch, tmp_path):
+    from brainlayer.doctor import DoctorResult, _check_personal_number_mask
+
     env_file = tmp_path / "brainlayer.env"
-    env_file.write_text(text)
-    monkeypatch.delenv(number_mask.SETTING, raising=False)
+    env_file.write_text("SYNTHETIC_OTHER=kept-out\n" + (f"{number_mask.SETTING}={file}\n" if file else ""))
+    changed = env_file.stat().st_mtime - 600
+    os.utime(env_file, (changed, changed))
     monkeypatch.setenv("BRAINLAYER_ENV_FILE", str(env_file))
-    assert number_mask.enabled() is expected
-    monkeypatch.setenv(number_mask.SETTING, "off")
-    assert number_mask.enabled() is False
+    listing = f"   {etime} /Applications/BrainBar.app/Contents/MacOS/BrainBarDaemon\n 9-00:00:00 /sbin/launchd\n"
+    result = DoctorResult(checked_at="", ok=True, exit_code=0)
+    _check_personal_number_mask(result, lambda _args: SimpleNamespace(returncode=0, stdout=listing))
+    value, source, behind = expected
+    assert result.personal_number_mask == {"value": value, "source": source, "brainbar_restart_needed": behind}
+    assert [issue.code for issue in result.issues] == ["personal_number_mask_restart"] * behind
+    assert "kept-out" not in json.dumps(result.to_dict())
 
 
 # ── Every write path ────────────────────────────────────────────────────────
@@ -225,6 +288,48 @@ def write(writer, store, tmp_path, monkeypatch, text=BODY):
             assert indexer.record_chapter("synthetic", text, "auto") is not None
         finally:
             indexer._db.close()
+    elif writer == "t3-title":
+        from brainlayer.t3_thread_tables import T3ThreadCatalogEntry, plan_t3_thread_rows, write_t3_thread_rows
+
+        entry_ = T3ThreadCatalogEntry("t", "synthetic", text, None, None, None, WHEN, None, None)
+        cursor = store.conn.cursor()
+        write_t3_thread_rows(cursor, plan_t3_thread_rows(cursor, [entry_]))
+    elif writer == "git":
+        from brainlayer import git_learning
+
+        commit = {"commit_hash": "a", "message": text, "author": "x", "committed_at": 1.0, "files": []}
+        monkeypatch.setattr(git_learning, "_iter_commits", lambda _repo, _since: [commit])
+        assert git_learning.learn_git_history(store, [tmp_path])["learned"] == 1
+    elif writer == "entity":
+        for _ in range(2):  # The second one updates the row.
+            store.upsert_entity("p", "person", "Synthetic", metadata={"note": f"passport {ID}"}, description=text)
+        store.upsert_entity("q", "person", "Other")
+        store.add_relation("r", "p", "q", "knows", properties={"note": f"passport {ID}"}, fact=f"passport {ID}")
+        store.link_entity_chunk("p", "e", context=f"passport {ID}")
+    elif writer == "agent":
+        from brainlayer.pipeline import agent_enrichment
+
+        store.upsert_entity("o", "agent", "Other")
+        agent = {"description": text, "relations": [{"target": "Other", "type": "uses", "description": f"ID {ID}"}]}
+        monkeypatch.setattr(agent_enrichment, "load_registry", lambda: {"synthetic": agent})
+        for _ in range(2):
+            agent_enrichment.enrich_agents(str(store.db_path))
+    elif writer == "code":
+        from brainlayer.pipeline.code_intelligence import _upsert_project
+
+        project = {"name": "synthetic", "repo_dir": "/d", "language": "x", "package_manager": "x", "config_file": "x"}
+        stats = dict.fromkeys(["entities_updated", "entities_created", "relations_added", "relations_expired"], 0)
+        conn = sqlite3.connect(store.db_path)
+        for _ in range(2):
+            _upsert_project(conn, {**project, "description": text, "version": f"ID {ID}"}, stats, False, WHEN, WHEN)
+        conn.commit()
+        conn.close()
+    elif writer == "notes":
+        store.set_agent_profile("a", {}, notes=text)
+        store.record_event("e", "archive", reason=text)
+        store.store_operations([{"id": "o", "session_id": "synthetic", "summary": text, "outcome": f"ID {ID}"}])
+    elif writer == "drain-chapter":
+        _apply_event(store.conn, {"kind": "chapter", "session_id": "synthetic", "compact_summary": text})
     else:
         insert_canonical_chunk(store.conn, {"id": "e", "content": "synthetic row"})
         fields = {"summary": text, "tags": [f"passport {ID}"], "key_facts": [text], "resolved_queries": [text]}
@@ -264,6 +369,13 @@ OTHER_WRITERS = [
     "replay-enrichment",
     "session-enrichment",
     "update",
+    "t3-title",
+    "git",
+    "entity",
+    "agent",
+    "code",
+    "notes",
+    "drain-chapter",
 ]
 
 
@@ -279,7 +391,7 @@ def test_every_writer_masks_when_on(writer, on, store, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("writer", CHUNK_WRITERS + OTHER_WRITERS)
 def test_every_writer_keeps_the_text_when_off(writer, store, tmp_path, monkeypatch):
-    def fail(_text):
+    def fail(_text, **_options):
         raise AssertionError("the mask ran while off")
 
     monkeypatch.setattr(number_mask, "mask_labelled_numbers", fail)
@@ -294,16 +406,18 @@ def test_each_path_masks_the_body_once(writer, on, store, tmp_path, monkeypatch)
     seen = []
     real = number_mask.mask_labelled_numbers
 
-    def count(text):
+    def count(text, **options):
         body = text.removeprefix("Assistant: ")
         if body in (BODY, MASKED):
             seen.append(body)
-        return real(text)
+        return real(text, **options)
 
     monkeypatch.setattr(number_mask, "mask_labelled_numbers", count)
     write(writer, store, tmp_path, monkeypatch)
     # Enrichment stores the body in several fields: each is masked once, lists as one JSON value.
-    expected = {"enrichment": 2, "replay-enrichment": 2, "session-enrichment": 2, "drain-enrichment": 0}.get(writer, 1)
+    # The entity, agent and code writers each write twice, and notes writes three rows.
+    many = {"enrichment": 2, "replay-enrichment": 2, "session-enrichment": 2, "drain-enrichment": 0}
+    expected = {**many, "entity": 2, "agent": 2, "code": 2, "notes": 3}.get(writer, 1)
     assert seen == [BODY] * expected
 
 
@@ -330,7 +444,116 @@ def test_an_event_queued_before_the_setting_is_masked_by_the_drain(store, tmp_pa
     assert store.conn.execute("SELECT content FROM chunks").fetchall() == [(MASKED,)]
 
 
+TEXT_WRITE = re.compile(
+    r"\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?(?=\s+\S+[\"\s]+SET\b))"
+    r"\s+(\{?\w+\}?)"
+)
+
+
+def test_every_statement_that_writes_a_table_has_a_decision():
+    """A new writer fails here until writers.json says whether it masks, and why not."""
+    found = {}
+    for folder, pattern in (("src/brainlayer", "*.py"), ("hooks", "*.py"), ("brain-bar/Sources/BrainBar", "*.swift")):
+        for path in sorted((ROOT / folder).rglob(pattern)):
+            for table in TEXT_WRITE.findall(path.read_text(encoding="utf-8")):
+                if not re.fullmatch(WRITERS["search_copies_and_bookkeeping"], table):
+                    key = f"{path.relative_to(ROOT)} {table}"
+                    found[key] = found.get(key, 0) + 1
+    decided = {key: value["statements"] for key, value in WRITERS["decisions"].items()}
+    assert found == decided, "decide whether each new write masks labelled numbers, then record it in writers.json"
+    assert {value["decision"].split(":")[0] for value in WRITERS["decisions"].values()} <= set(WRITERS["meaning"])
+
+
+# ── When the mask fails ─────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def broken(on, monkeypatch):
+    def fail(_text, **_options):
+        raise RuntimeError("synthetic failure")
+
+    monkeypatch.setattr(number_mask, "mask_labelled_numbers", fail)
+
+
+@pytest.mark.parametrize(
+    "writer", [w for w in CHUNK_WRITERS + OTHER_WRITERS if w not in ("stop", "prompt", "postcompact")]
+)
+def test_a_failing_mask_raises_and_stores_nothing(writer, broken, store, tmp_path, monkeypatch):
+    with pytest.raises(RuntimeError, match="synthetic failure"):
+        write(writer, store, tmp_path, monkeypatch)
+    assert not [table for table, value in cells(store.conn) if ID in value or ACCOUNT in value]
+
+
+def test_a_chapter_the_mask_failed_on_waits_for_the_drain(broken, store, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("BRAINLAYER_QUEUE_DIR", str(tmp_path / "queue"))
+    write("postcompact", store, tmp_path, monkeypatch)
+    logged = capsys.readouterr().err
+    assert "number mask failed (RuntimeError)" in logged and ID not in logged and ACCOUNT not in logged
+    (event,) = queue_events(tmp_path / "queue")
+    with pytest.raises(RuntimeError):
+        _apply_event(store.conn, event)
+    assert BODY not in {value for _, value in cells(store.conn)}
+
+    monkeypatch.undo()
+    monkeypatch.setenv(number_mask.SETTING, "labelled")
+    _apply_event(store.conn, event)
+    _apply_event(store.conn, {**event, "compact_summary": "next"})
+    rows = store.conn.execute("SELECT session_id, chapter_index, compact_summary, trigger FROM chapters").fetchall()
+    assert rows == [("synthetic", 0, MASKED, "auto"), ("synthetic", 1, "next", "auto")]
+
+
+def test_a_turn_the_mask_failed_on_waits_for_the_drain(broken, store, tmp_path, monkeypatch, caplog):
+    with caplog.at_level(logging.WARNING):
+        write("stop", store, tmp_path, monkeypatch)
+    assert "RuntimeError" in caplog.text and ID not in caplog.text and ACCOUNT not in caplog.text
+    (event,) = queue_events(tmp_path / "hook-queue")
+    assert BODY in event["content"]
+    assert not list(store.conn.execute("SELECT 1 FROM chunks"))
+
+
+def test_prompt_telemetry_the_mask_failed_on_is_dropped_with_a_line(broken, store, tmp_path, monkeypatch, capsys):
+    write("prompt", store, tmp_path, monkeypatch)
+    logged = capsys.readouterr().err
+    assert "number mask failed (RuntimeError)" in logged and ID not in logged and ACCOUNT not in logged
+    assert not list(store.conn.execute("SELECT 1 FROM injection_events"))
+
+
 # ── Merging, hashes and search ──────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("route", ["same row again", "same text, new id", "changed text"])
+def test_tags_are_masked_on_every_merge_route(route, on, store):
+    event = {"kind": "watcher_chunk", "chunk_id": "a", "content": "A synthetic body.", "created_at": WHEN}
+    again = {"same row again": {}, "same text, new id": {"chunk_id": "b"}, "changed text": {"content": "Another body."}}
+    _apply_event(store.conn, event)
+    _apply_event(store.conn, {**event, **again[route], "tags": [f"passport {ID}"]})
+    assert json.loads(store.conn.execute("SELECT tags FROM chunks").fetchone()[0]) == [f"passport {MARK}"]
+    assert ID not in json.dumps([value for _, value in cells(store.conn)])
+
+
+def test_a_masked_t3_title_is_not_rewritten_on_reread(on, store, tmp_path, monkeypatch):
+    from brainlayer.t3_thread_tables import T3ThreadCatalogEntry, count_changes, plan_t3_thread_rows
+
+    write("t3-title", store, tmp_path, monkeypatch)
+    entry_ = T3ThreadCatalogEntry("t", "synthetic", BODY, None, None, None, WHEN, None, None)
+    cursor = store.conn.cursor()
+    assert count_changes(cursor, plan_t3_thread_rows(cursor, [entry_])) == 0
+
+
+@pytest.mark.parametrize("writer", ["index", "t3", "drain-store", "drain-hook"])
+def test_a_reread_under_the_same_id_keeps_a_row_masked_at_rest(writer, store, tmp_path, monkeypatch):
+    """The at-rest run changes text in place and keeps every id, so a reread finds its own row."""
+    write(writer, store, tmp_path, monkeypatch)
+    ((row_id, content),) = store.conn.execute("SELECT id, content FROM chunks").fetchall()
+    masked = content.replace(ID, MARK).replace(ACCOUNT, MARK)
+    fields = compute_dedupe_fields(masked, WHEN)
+    store.conn.execute(
+        "UPDATE chunks SET content = ?, content_hash = ?, dedupe_hash = ? WHERE id = ?",
+        (masked, canonical_content_hash(masked), fields.dedupe_hash, row_id),
+    )
+    monkeypatch.setenv(number_mask.SETTING, "labelled")
+    write(writer, store, tmp_path, monkeypatch)
+    assert store.conn.execute("SELECT id, content FROM chunks").fetchall() == [(row_id, masked)]
 
 
 @pytest.mark.parametrize("writer", ["watcher", "watcher-queue"])

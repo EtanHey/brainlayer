@@ -1167,9 +1167,14 @@ def record_injection_event(
         return
     try:
         # Scan the complete prompt before truncation can sever a token shape.
-        prompt = mask_for_storage(scrub_secrets(prompt).text)
+        prompt = scrub_secrets(prompt).text
     except Exception:
         return  # Best-effort telemetry must fail closed without blocking a prompt.
+    try:
+        prompt = mask_for_storage(prompt)
+    except Exception as exc:
+        print(f"brainlayer-prompt-search: number mask failed ({type(exc).__name__}); event dropped", file=sys.stderr)
+        return
 
     conn = None
     try:

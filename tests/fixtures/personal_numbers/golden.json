@@ -235,6 +235,141 @@
       "name": "sharp s folds",
       "input": "[\"paßport\", \"123456782\"]",
       "output": "[\"paßport\", \"[personal-number]\"]"
+    },
+    {
+      "name": "card after a bank label stays",
+      "input": "bank account 4111 1111 1111 1111",
+      "output": "bank account 4111 1111 1111 1111"
+    },
+    {
+      "name": "unspaced card after a bank label stays",
+      "input": "account number: 4111111111111111",
+      "output": "account number: 4111111111111111"
+    },
+    {
+      "name": "account beside a kept card",
+      "input": "bank account 12345678 4111 1111 1111 1111",
+      "output": "bank account [personal-number] 4111 1111 1111 1111"
+    },
+    {
+      "name": "date after a bank label stays",
+      "input": "bank account 2026-12-24",
+      "output": "bank account 2026-12-24"
+    },
+    {
+      "name": "compact date after a bank label stays",
+      "input": "bank account 20261224",
+      "output": "bank account 20261224"
+    },
+    {
+      "name": "day first date after a bank label stays",
+      "input": "account number 24-12-2026",
+      "output": "account number 24-12-2026"
+    },
+    {
+      "name": "month first date after a bank label stays",
+      "input": "account 12-24-2026",
+      "output": "account 12-24-2026"
+    },
+    {
+      "name": "date and time after a bank label stay",
+      "input": "Account 2024-01-15 10:00",
+      "output": "Account 2024-01-15 10:00"
+    },
+    {
+      "name": "date and full time after a bank label stay",
+      "input": "Account 2024-01-15 10-30-59",
+      "output": "Account 2024-01-15 10-30-59"
+    },
+    {
+      "name": "two dates after a bank label stay",
+      "input": "account 2024-01-15 - 2024-02-15",
+      "output": "account 2024-01-15 - 2024-02-15"
+    },
+    {
+      "name": "impossible date is an account number",
+      "input": "account 2026-02-31",
+      "output": "account [personal-number]"
+    },
+    {
+      "name": "date after a hebrew bank label stays",
+      "input": "חשבון בנק 24-12-2026",
+      "output": "חשבון בנק 24-12-2026"
+    },
+    {
+      "name": "github account stays",
+      "input": "GitHub account 1234567",
+      "output": "GitHub account 1234567"
+    },
+    {
+      "name": "gitlab account number stays",
+      "input": "gitlab.com account number 1234567",
+      "output": "gitlab.com account number 1234567"
+    },
+    {
+      "name": "x account stays",
+      "input": "my X account: 1234567890",
+      "output": "my X account: 1234567890"
+    },
+    {
+      "name": "public user account stays",
+      "input": "GitHub's user account 1234567",
+      "output": "GitHub's user account 1234567"
+    },
+    {
+      "name": "bank named beside a site is masked",
+      "input": "bank X account 1234567",
+      "output": "bank X account [personal-number]"
+    },
+    {
+      "name": "bank account after a site name",
+      "input": "GitHub pays my bank account 12345678",
+      "output": "GitHub pays my bank account [personal-number]"
+    },
+    {
+      "name": "id then a phone",
+      "input": "ת.ז 123456782 0501234567",
+      "output": "ת.ז [personal-number] 0501234567"
+    },
+    {
+      "name": "id then a short number",
+      "input": "ID 123456782 42",
+      "output": "ID [personal-number] 42"
+    },
+    {
+      "name": "id then a card",
+      "input": "passport 123456782 4111 1111 1111 1111",
+      "output": "passport [personal-number] 4111 1111 1111 1111"
+    },
+    {
+      "name": "eight digit id then a number",
+      "input": "ת.ז 12345674 42",
+      "output": "ת.ז [personal-number] 42"
+    },
+    {
+      "name": "wrong checksum then a number stays",
+      "input": "passport 123456789 42",
+      "output": "passport 123456789 42"
+    },
+    {
+      "name": "json key stays",
+      "input": "{\"passport 123456782\": \"a\", \"passport 000000000\": \"b\"}",
+      "output": "{\"passport 123456782\": \"a\", \"passport 000000000\": \"b\"}"
+    },
+    {
+      "name": "json key stays and its value is masked",
+      "input": "{\"passport 123456782\": \"passport 123456782\"}",
+      "output": "{\"passport 123456782\": \"passport [personal-number]\"}"
+    },
+    {
+      "name": "json key at a line start stays",
+      "input": "{\n\"a\": 1,\n\"passport 123456782\"\n: \"ID 123456782\"\n}",
+      "output": "{\n\"a\": 1,\n\"passport 123456782\"\n: \"ID [personal-number]\"\n}"
+    },
+    {
+      "name": "json words python writes",
+      "input": "{\"a\": NaN, \"b\": [Infinity, -Infinity], \"note\": \"passport 123456782\"}",
+      "output": "{\"a\": NaN, \"b\": [Infinity, -Infinity], \"note\": \"passport [personal-number]\"}"
     }
   ]
 }

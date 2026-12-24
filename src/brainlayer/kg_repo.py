@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from ._helpers import _escape_fts5_query, serialize_f32
+from .number_mask import mask_for_storage, mask_metadata_for_storage
 from .phonetic import phonetic_key, phonetic_tokens
 
 logger = logging.getLogger(__name__)
@@ -268,6 +269,8 @@ class KGMixin:
     ) -> str:
         """Insert or update a KG entity. Returns the entity ID."""
         cursor = self.conn.cursor()
+        metadata = mask_metadata_for_storage(metadata)
+        description = mask_for_storage(description) if description else description
         meta_json = json.dumps(metadata or {})
         update_meta_json = json.dumps(metadata) if metadata is not None else None
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
@@ -394,7 +397,8 @@ class KGMixin:
     ) -> str:
         """Add a relationship between two entities. Returns the relation ID."""
         cursor = self.conn.cursor()
-        props_json = json.dumps(properties or {})
+        props_json = json.dumps(mask_metadata_for_storage(properties or {}))
+        fact = mask_for_storage(fact) if fact else fact
 
         cursor.execute(
             """
@@ -445,6 +449,7 @@ class KGMixin:
     ) -> None:
         """Link an entity to an existing chunk."""
         cursor = self.conn.cursor()
+        context = mask_for_storage(context) if context else context
         cursor.execute(
             """
             INSERT INTO kg_entity_chunks (entity_id, chunk_id, relevance, context, mention_type)

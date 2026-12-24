@@ -13,6 +13,18 @@ enum PersonalNumberMask {
     static let setting = "BRAINLAYER_MASK_PERSONAL_NUMBERS"
     private static let labelled = "labelled"
 
+    /// Metadata fields that point somewhere: ids, paths, links and hashes. They stay as they
+    /// are, at any depth, so a memory still leads back to where it came from. The same list as
+    /// `number_mask.POINTER_FIELDS`; `pointer_fields.json` holds both to it.
+    static let pointerFields: Set<String> = Set("""
+        agent_id branch brainbar_queue_id call_id chunk_id claude_conversation_id codex_native_session_id
+        commit_hash commit_sha commit_shas config_file content_hash conversation_id cwd entity_id
+        fallback_source_path file_path files_changed id id_digest linkedin_url message_id origin_repo_path
+        parents project repo repo_dir session_id sha256 skill_path source_chunk_id source_content_sha256
+        source_file source_path source_uri stanza_id superseded_by supersedes t3_provider_session_id
+        t3_thread_id thread_id url
+        """.split(whereSeparator: \.isWhitespace).map(String.init))
+
     // MARK: Setting
 
 #if DEBUG
@@ -26,7 +38,8 @@ enum PersonalNumberMask {
         let underTest = environment["XCTestConfigurationFilePath"] != nil || NSClassFromString("XCTestCase") != nil
         return isEnabled(environment: environment, home: FileManager.default.homeDirectoryForCurrentUser) { url in
             // A test run must not depend on the machine's own configuration.
-            underTest ? nil : try? Data(contentsOf: url)
+            if underTest { throw CocoaError(.fileReadNoSuchFile) }
+            return try Data(contentsOf: url)
         }
     }()
 
@@ -38,13 +51,18 @@ enum PersonalNumberMask {
     }
 
     /// launchd starts BrainBar without `brainlayer-env-run.sh`, so read the file it would read.
-    static func isEnabled(environment: [String: String], home: URL, readFile: (URL) -> Data?) -> Bool {
+    /// The file wins where it names the setting, because that script exports it over what a job
+    /// inherited.
+    static func isEnabled(environment: [String: String], home: URL, readFile: (URL) throws -> Data) -> Bool {
+        let named = environment["BRAINLAYER_ENV_FILE"].flatMap { $0.isEmpty ? nil : $0 }
+        let path = BrainLayerJobEnvironment.expandTilde(named ?? "~/.config/brainlayer/brainlayer.env", home: home)
         var value = environment[setting]
-        if value == nil {
-            let named = environment["BRAINLAYER_ENV_FILE"].flatMap { $0.isEmpty ? nil : $0 }
-            let path = BrainLayerJobEnvironment.expandTilde(named ?? "~/.config/brainlayer/brainlayer.env", home: home)
-            value = readFile(URL(fileURLWithPath: path))
-                .map { BrainLayerJobEnvironment.envFileValues(String(decoding: $0, as: UTF8.self)) }?[setting]
+        do {
+            value = envFileSetting(try readFile(URL(fileURLWithPath: path))) ?? value
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            // No file is the ordinary default.
+        } catch {
+            NSLog("[BrainBar] Could not read the env file for %@: code %ld", setting, (error as NSError).code)
         }
         let mode = (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if !["", "0", "false", "no", "off", labelled].contains(mode) {
@@ -54,11 +72,51 @@ enum PersonalNumberMask {
         return mode == labelled
     }
 
+    /// The setting's value in the env file, read as `brainlayer-env-run.sh` reads it, or nil when
+    /// the file does not name it.
+    private static func envFileSetting(_ file: Data) -> String? {
+        let blank = CharacterSet(charactersIn: " \t\r\u{0B}\u{0C}")
+        var found: String?
+        for raw in file.split(separator: 0x0A) {
+            var line = String(decoding: raw, as: UTF8.self).trimmingCharacters(in: blank)
+            if line.hasPrefix("export ") { line.removeFirst("export ".count) }
+            guard let equals = line.firstIndex(of: "=") else { continue }
+            var key = String(line[..<equals])
+            while let last = key.unicodeScalars.last, blank.contains(last) { key.unicodeScalars.removeLast() }
+            var value = line[line.index(after: equals)...].trimmingCharacters(in: blank)
+            // The script never runs a command substitution. It keeps the value it already had.
+            guard key == setting, !value.contains("$("), !value.contains("`") else { continue }
+            if value.count >= 2, let mark = value.first, mark == value.last, mark == "\"" || mark == "'" {
+                value = String(value.dropFirst().dropLast())
+            }
+            found = value
+        }
+        return found
+    }
+
     // MARK: Masking
 
     /// The one mask every BrainBar writer uses on text bound for the store.
     static func forStorage(_ text: String) -> String {
         isEnabled ? mask(text) : text
+    }
+
+    /// Mask the free text of a metadata document and leave its `pointerFields` alone.
+    static func forStorage(metadata: [String: Any]) -> [String: Any] {
+        guard isEnabled, JSONSerialization.isValidJSONObject(metadata),
+              let data = try? JSONSerialization.data(withJSONObject: metadata) else { return metadata }
+        let json = String(decoding: data, as: UTF8.self)
+        let masked = maskMetadata(json)
+        guard masked != json else { return metadata }
+        // An empty document rather than the raw one, if masked JSON ever stopped being JSON.
+        return (try? JSONSerialization.jsonObject(with: Data(masked.utf8))) as? [String: Any] ?? [:]
+    }
+
+    /// Mask a metadata document, whatever the setting says.
+    static func maskMetadata(_ json: String) -> String {
+        guard mayHoldLabelledNumber(json) else { return json }
+        var stream = Stream(keptFields: pointerFields)
+        return stream.mask(json)
     }
 
     /// Mask a title and the text under it as one stream. An empty title is left alone.
@@ -93,11 +151,19 @@ enum PersonalNumberMask {
     }
 
     /// One instance per stored field. A plain label carries to the next nonempty line, and
-    /// a JSON document may span lines.
+    /// a JSON document may span lines. JSON keys are left alone, because two keys masked to the
+    /// same text would lose a value, and so are the values under `keptFields`, at any depth.
     struct Stream {
+        private let keptFields: Set<String>
         private var label = ""
-        private var nesting = 0
+        /// Each open bracket, and whether everything inside it is kept.
+        private var open: [(bracket: UInt32, kept: Bool)] = []
+        private var key = ""
         private var recent: [String] = []
+
+        init(keptFields: Set<String> = []) {
+            self.keptFields = keptFields
+        }
 
         mutating func mask(_ text: String) -> String {
             var output: CodePoints = []
@@ -117,10 +183,11 @@ enum PersonalNumberMask {
         private mutating func maskLine(_ text: CodePoints, depth: Int) -> CodePoints {
             let stripped = strip(text)
             guard let first = stripped.first else { return text }
-            if nesting > 0 || first == openBrace || first == openBracket || (depth < jsonDepth && first == quote) {
+            if !open.isEmpty || first == openBrace || first == openBracket || (depth < jsonDepth && first == quote) {
                 if let masked = jsonLine(text, depth: depth) { return masked }
                 // Log prefixes and backslash-escaped fragments are ordinary text.
-                nesting = 0
+                open = []
+                key = ""
                 recent = []
             }
             let carried = label
@@ -141,17 +208,38 @@ enum PersonalNumberMask {
                     continue
                 }
                 if raw[0] == openBrace || raw[0] == openBracket {
-                    nesting += 1
+                    open.append((raw[0], isKept))
                 } else if raw[0] == closeBrace || raw[0] == closeBracket {
-                    nesting = max(0, nesting - 1)
+                    _ = open.popLast()
+                }
+                if raw[0] == quote, isKey(text, end: end) {
+                    guard let name = decodeJSONString(raw) else { return nil }
+                    key = string(name)
+                    recent = recent.suffix(5) + [fieldLabel(name)]
+                    output += raw
+                    continue
                 }
                 guard let (category, masked) = jsonToken(raw, depth: depth) else { return nil }
                 recent = recent.suffix(5) + [category]
                 output += masked
             }
             label = ""
-            if nesting == 0 { recent = [] }
+            if open.isEmpty {
+                key = ""
+                recent = []
+            }
             return output
+        }
+
+        /// The colon can be on the next line, so the place in the object counts as well.
+        private func isKey(_ text: CodePoints, end: Int) -> Bool {
+            if open.last?.bracket == openBrace, let last = recent.last, last == "{" || last == "," { return true }
+            return text[end...].first { !isSpace($0) } == colon
+        }
+
+        private var isKept: Bool {
+            guard let last = open.last else { return keptFields.contains(key) }
+            return last.kept || last.bracket != openBracket && keptFields.contains(key)
         }
 
         private func jsonToken(_ raw: CodePoints, depth: Int) -> (String, CodePoints)? {
@@ -159,16 +247,18 @@ enum PersonalNumberMask {
             let context = jsonLabel(recent)
             if raw[0] == quote {
                 guard let value = decodeJSONString(raw) else { return nil }
+                if isKept { return (fieldLabel(value), raw) }
                 let masked: CodePoints
                 if depth == jsonDepth {
                     masked = maskText(value, label: context)
                 } else {
-                    var nested = Stream()
+                    var nested = Stream(keptFields: keptFields)
                     nested.label = context
                     masked = nested.maskLine(value, depth: depth + 1)
                 }
                 return (fieldLabel(value), masked == value ? raw : encodeJSONString(masked, like: raw))
             }
+            if isKept { return ("", raw) }
             let number = raw[0] == dash ? Array(raw.dropFirst()) : raw
             if number.allSatisfy(isDigit), maskText(number, label: context) == marker {
                 return ("", [quote] + marker + [quote])
@@ -185,14 +275,13 @@ enum PersonalNumberMask {
         let whole = NSRange(location: 0, length: source.length)
         for match in account.matches(in: source as String, range: whole)
         where isGap(source.substring(from: match.range.upperBound)) {
+            let before = source.substring(to: match.range.location)
+            if matches(publicSite, before) { continue }
             if match.range(withName: "bare").location == NSNotFound
                 || bank.firstMatch(in: source as String, range: whole) != nil {
                 return "bank"
             }
-            let before = source.substring(to: match.range.location)
-            if login.firstMatch(in: before, range: NSRange(location: 0, length: (before as NSString).length)) == nil {
-                return "account"
-            }
+            if !matches(login, before) { return "account" }
         }
         for pattern in [identity, capitalID] {
             for match in pattern.matches(in: source as String, range: whole)
@@ -204,7 +293,7 @@ enum PersonalNumberMask {
     }
 
     private static func isGap(_ text: String) -> Bool {
-        gap.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil
+        matches(gap, text)
     }
 
     private static func fieldLabel(_ value: CodePoints) -> String {
@@ -257,8 +346,7 @@ enum PersonalNumberMask {
             let digits = raw.filter(isDigit)
             guard digits.count >= 4 else { return raw }
             let context = start == labelStart ? label : endLabel(before)
-            if isPersonal(raw, digits, context, before, after) { return marker }
-            return digits.count >= 13 ? maskAroundCards(raw, digits, context, before, after) : raw
+            return maskRun(raw, digits, context, before, after)
         }
     }
 
@@ -281,9 +369,8 @@ enum PersonalNumberMask {
         _ raw: CodePoints, _ digits: CodePoints, _ context: String, _ before: CodePoints, _ after: CodePoints
     ) -> Bool {
         guard (4...19).contains(digits.count) else { return false }
-        if context == "bank" {
-            return digits.count != 4 || !(1900...2099).contains(digits.reduce(0) { $0 * 10 + digitValue($1) })
-        }
+        if context == "bank" || context == "account", isCalendar(raw) { return false }
+        if context == "bank" { return digits.count != 4 || !(1900...2099).contains(number(digits)) }
         if context == "account", (6...10).contains(digits.count) || matches(fullAccount, raw) { return true }
         if context == "id", digits.count == 8 { return luhn(digits[...]) }
         guard digits.count == 9, luhn(digits[...]) else { return false }
@@ -302,10 +389,36 @@ enum PersonalNumberMask {
         }
     }
 
-    /// Cards are kept, but a card still separates the numbers on either side of it.
-    private static func maskAroundCards(
+    /// Mask one whole run of digits and separators, or the parts of it that are personal.
+    private static func maskRun(
         _ raw: CodePoints, _ digits: CodePoints, _ context: String, _ before: CodePoints, _ after: CodePoints
     ) -> CodePoints {
+        if digits.count >= 13 {
+            // A kept card wins over the label before it.
+            if matches(card, digits), luhn(digits[...]) { return raw }
+            let spans = cards(raw, digits)
+            if !spans.isEmpty { return maskAroundCards(raw, spans, context, before, after) }
+        }
+        if isPersonal(raw, digits, context, before, after) { return marker }
+        guard let end = leadingID(raw, context, before),
+              let start = raw[end...].firstIndex(where: isDigit) else { return raw }
+        // The number after the ID has no label of its own.
+        let rest = Array(raw[start...])
+        return marker + raw[end..<start] + maskRun(rest, rest.filter(isDigit), "", [], after)
+    }
+
+    /// Where a labelled ID ends when a space and another number follow it.
+    private static func leadingID(_ raw: CodePoints, _ context: String, _ before: CodePoints) -> Int? {
+        guard let blank = raw.firstIndex(of: space) else { return nil }
+        var first = Array(raw[..<blank])
+        while first.last == dash { first.removeLast() }
+        let digits = first.filter(isDigit)
+        guard (8...9).contains(digits.count), !isYearFirstDay(first) else { return nil }
+        // An account label must not turn the first of two numbers into an account.
+        return isPersonal(first, digits, context == "id" ? context : "", before, []) ? first.count : nil
+    }
+
+    private static func cards(_ raw: CodePoints, _ digits: CodePoints) -> [(start: Int, end: Int)] {
         var spans: [(start: Int, end: Int)] = []
         for span in cardSpans(raw, digits) {
             var start = span.start
@@ -315,18 +428,23 @@ enum PersonalNumberMask {
             }
             spans.append((start, span.end))
         }
-        guard !spans.isEmpty else { return raw }
+        return spans
+    }
 
+    /// Cards are kept, but a card still separates the numbers on either side of it.
+    private static func maskAroundCards(
+        _ raw: CodePoints, _ spans: [(start: Int, end: Int)], _ context: String, _ before: CodePoints,
+        _ after: CodePoints
+    ) -> CodePoints {
         func remainder(_ piece: CodePoints, first: Bool, last: Bool) -> CodePoints {
             // Only the outer edges of the run inherit a leading label or a trailing description.
             replacingRuns(piece) { start, end in
                 let value = Array(piece[start..<end])
                 let left = first && start == 0
                 let right = last && end == piece.count
-                let personal = isPersonal(
+                return maskRun(
                     value, value.filter(isDigit), left ? context : "", left ? before : [], right ? after : []
                 )
-                return personal ? marker : value
             }
         }
         var output: CodePoints = []
@@ -394,6 +512,38 @@ enum PersonalNumberMask {
             index = end
         }
         return output
+    }
+
+    private static func number(_ digits: some Sequence<UInt32>) -> Int {
+        digits.reduce(0) { total, digit in total * 10 + digitValue(digit) }
+    }
+
+    /// A real date, with or without a time, or two of them: never an account number.
+    private static func isCalendar(_ raw: CodePoints) -> Bool {
+        guard raw.count <= 48 else { return false }
+        let source = nsString(raw)
+        let whole = NSRange(location: 0, length: source.length)
+        guard let match = calendar.firstMatch(in: source as String, range: whole) else { return false }
+        return [1, 4].allSatisfy { group in
+            let range = match.range(at: group)
+            guard range.location != NSNotFound else { return true }
+            let day = codePoints(source.substring(with: range))
+            guard day[2] == space || day[2] == dash else { return isYearFirstDay(day) }
+            let digits = day.filter(isDigit)
+            let first = number(digits[..<2]), second = number(digits[2..<4]), year = number(digits[4...])
+            return isDay(year, second, first) || isDay(year, first, second)
+        }
+    }
+
+    private static func isYearFirstDay(_ raw: CodePoints) -> Bool {
+        let digits = raw.filter(isDigit)
+        return matches(yearFirst, raw) && isDay(number(digits[..<4]), number(digits[4..<6]), number(digits[6...]))
+    }
+
+    private static func isDay(_ year: Int, _ month: Int, _ day: Int) -> Bool {
+        guard year >= 1, (1...12).contains(month), day >= 1 else { return false }
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+        return day <= [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]
     }
 
     private static func luhn(_ digits: ArraySlice<UInt32>) -> Bool {
@@ -527,7 +677,8 @@ enum PersonalNumberMask {
     private static let colon: UInt32 = 0x3A, hash: UInt32 = 0x23
     private static let punctuation = codePoints("[]{}:,")
     private static let sentenceEnds = codePoints(".!?。！？")
-    private static let jsonWords = ["true", "false", "null"].map(codePoints)
+    /// Python's json module reads and writes the last three too.
+    private static let jsonWords = ["true", "false", "null", "NaN", "Infinity", "-Infinity"].map(codePoints)
     private static let jsonEscapes: [UInt32: UInt32] = [
         0x22: 0x22, 0x5C: 0x5C, 0x2F: 0x2F, 0x62: 0x08, 0x66: 0x0C, 0x6E: 0x0A, 0x72: 0x0D, 0x74: 0x09,
     ]
@@ -621,8 +772,11 @@ enum PersonalNumberMask {
     // MARK: Patterns
 
     private static func matches(_ pattern: NSRegularExpression, _ text: CodePoints) -> Bool {
-        let source = nsString(text)
-        return pattern.firstMatch(in: source as String, range: NSRange(location: 0, length: source.length)) != nil
+        matches(pattern, nsString(text) as String)
+    }
+
+    private static func matches(_ pattern: NSRegularExpression, _ text: String) -> Bool {
+        pattern.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil
     }
 
     /// `<words>` becomes the same word matched case-insensitively the way Python does, `\b`
@@ -652,6 +806,22 @@ enum PersonalNumberMask {
         #"חשבון(?:\s+בנק)?\b|\b(?:<bank>[ _-]+<account>(?:[ _-]*(?:<number>|<no>))?|<account>[ _-]*(?:<number>|<no>)"#
             + #"|<branch>[ &]+(?:<and> +)?<account>|(BARE<account>|<acct>))\b"#
     )
+    /// An account named as one of these is a public profile, not a bank account.
+    private static let publicSite = compile(
+        #"(?<!\b<bank>[ -])(?<!בנק )\b(?:<github>|<gitlab>|<bitbucket>|<codeberg>|<x>|<twitter>|<mastodon>|<bluesky>"#
+            + #"|<reddit>|<discord>|<telegram>|<facebook>|<instagram>|<linkedin>|<tiktok>|<youtube>|<steam>|<npm>"#
+            + #"|<pypi>|<stack> ?<overflow>)(?:\.<com>)?(?:['’]<s>)?(?:\s|-)+(?:<user>(?:\s|-)+)?\z"#
+    )
+    private static let yearFirst = compile(#"\A\p{Nd}{4}([ -]?)\p{Nd}{2}\1\p{Nd}{2}\z"#)
+    /// A day (year first, or year last with separators), an optional time, and an optional second day.
+    private static let calendar: NSRegularExpression = {
+        func day(_ group: Int) -> String {
+            #"(?:19|20)\p{Nd}{2}([ -]?)\p{Nd}{2}\\#(group)\p{Nd}{2}"#
+                + #"|\p{Nd}{2}([ -])\p{Nd}{2}\\#(group + 1)(?:19|20)\p{Nd}{2}"#
+        }
+        let time = #"(?:[ -]*(?:[01]\p{Nd}|2[0-3])(?:[ -]?[0-5]\p{Nd}){0,2})?"#
+        return compile(#"\A(\#(day(2)))\#(time)(?:[ -]+(\#(day(5)))\#(time))?\z"#)
+    }()
     private static let bank = compile(#"\b(?:<bank>|<branch>)\b|בנק|סניף"#)
     private static let login = compile(#"\b<login>\s+\z"#)
     private static let gap = compile(

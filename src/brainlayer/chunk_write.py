@@ -17,7 +17,13 @@ from .agent_provenance import resolve_source_class
 from .chunk_origin import detect_chunk_origin
 from .content_class import classify_content_class, normalize_content_class
 from .dedupe import DedupeFields, compute_dedupe_fields
-from .number_mask import MASKED_FIELDS_KEY, mask_for_storage, mask_value_for_storage, masked_fields
+from .number_mask import (
+    MASKED_FIELDS_KEY,
+    mask_for_storage,
+    mask_metadata_for_storage,
+    mask_value_for_storage,
+    masked_fields,
+)
 
 CANONICAL_INSERT_COLUMNS = frozenset(
     {
@@ -198,7 +204,8 @@ def scrub_chunk_values(values: Mapping[str, Any]) -> dict[str, Any]:
         if key in identity_fields and text != value:
             raise ValueError("chunk identifier requires redaction; refusing to change identity")
         if key in NUMBER_MASK_COLUMNS and key not in numbers_done:
-            text = mask_for_storage(text) if key == "content" else mask_value_for_storage(text)
+            mask = {"content": mask_for_storage, "metadata": mask_metadata_for_storage}.get(key, mask_value_for_storage)
+            text = mask(text)
         clean[key] = json.loads(text) if structured else text
         # Quarantine count describes the body, not keys/derived placeholders.
         findings = merge_scrub_metadata(

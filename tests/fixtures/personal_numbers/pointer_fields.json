@@ -1,0 +1,183 @@
+{
+  "fields": [
+    "agent_id",
+    "brainbar_queue_id",
+    "branch",
+    "call_id",
+    "chunk_id",
+    "claude_conversation_id",
+    "codex_native_session_id",
+    "commit_hash",
+    "commit_sha",
+    "commit_shas",
+    "config_file",
+    "content_hash",
+    "conversation_id",
+    "cwd",
+    "entity_id",
+    "fallback_source_path",
+    "file_path",
+    "files_changed",
+    "id",
+    "id_digest",
+    "linkedin_url",
+    "message_id",
+    "origin_repo_path",
+    "parents",
+    "project",
+    "repo",
+    "repo_dir",
+    "session_id",
+    "sha256",
+    "skill_path",
+    "source_chunk_id",
+    "source_content_sha256",
+    "source_file",
+    "source_path",
+    "source_uri",
+    "stanza_id",
+    "superseded_by",
+    "supersedes",
+    "t3_provider_session_id",
+    "t3_thread_id",
+    "thread_id",
+    "url"
+  ],
+  "cases": [
+    {
+      "name": "every pointer stays and free text is masked",
+      "input": {
+        "agent_id": "passport 123456782",
+        "brainbar_queue_id": "passport 123456782",
+        "branch": "passport 123456782",
+        "call_id": "passport 123456782",
+        "chunk_id": "passport 123456782",
+        "claude_conversation_id": "passport 123456782",
+        "codex_native_session_id": "passport 123456782",
+        "commit_hash": "passport 123456782",
+        "commit_sha": "passport 123456782",
+        "commit_shas": "passport 123456782",
+        "config_file": "passport 123456782",
+        "content_hash": "passport 123456782",
+        "conversation_id": "passport 123456782",
+        "cwd": "passport 123456782",
+        "entity_id": "passport 123456782",
+        "fallback_source_path": "passport 123456782",
+        "file_path": "passport 123456782",
+        "files_changed": "passport 123456782",
+        "id": "passport 123456782",
+        "id_digest": "passport 123456782",
+        "linkedin_url": "passport 123456782",
+        "message_id": "passport 123456782",
+        "origin_repo_path": "passport 123456782",
+        "parents": "passport 123456782",
+        "project": "passport 123456782",
+        "repo": "passport 123456782",
+        "repo_dir": "passport 123456782",
+        "session_id": "passport 123456782",
+        "sha256": "passport 123456782",
+        "skill_path": "passport 123456782",
+        "source_chunk_id": "passport 123456782",
+        "source_content_sha256": "passport 123456782",
+        "source_file": "passport 123456782",
+        "source_path": "passport 123456782",
+        "source_uri": "passport 123456782",
+        "stanza_id": "passport 123456782",
+        "superseded_by": "passport 123456782",
+        "supersedes": "passport 123456782",
+        "t3_provider_session_id": "passport 123456782",
+        "t3_thread_id": "passport 123456782",
+        "thread_id": "passport 123456782",
+        "url": "passport 123456782",
+        "note": "passport 123456782"
+      },
+      "output": {
+        "agent_id": "passport 123456782",
+        "brainbar_queue_id": "passport 123456782",
+        "branch": "passport 123456782",
+        "call_id": "passport 123456782",
+        "chunk_id": "passport 123456782",
+        "claude_conversation_id": "passport 123456782",
+        "codex_native_session_id": "passport 123456782",
+        "commit_hash": "passport 123456782",
+        "commit_sha": "passport 123456782",
+        "commit_shas": "passport 123456782",
+        "config_file": "passport 123456782",
+        "content_hash": "passport 123456782",
+        "conversation_id": "passport 123456782",
+        "cwd": "passport 123456782",
+        "entity_id": "passport 123456782",
+        "fallback_source_path": "passport 123456782",
+        "file_path": "passport 123456782",
+        "files_changed": "passport 123456782",
+        "id": "passport 123456782",
+        "id_digest": "passport 123456782",
+        "linkedin_url": "passport 123456782",
+        "message_id": "passport 123456782",
+        "origin_repo_path": "passport 123456782",
+        "parents": "passport 123456782",
+        "project": "passport 123456782",
+        "repo": "passport 123456782",
+        "repo_dir": "passport 123456782",
+        "session_id": "passport 123456782",
+        "sha256": "passport 123456782",
+        "skill_path": "passport 123456782",
+        "source_chunk_id": "passport 123456782",
+        "source_content_sha256": "passport 123456782",
+        "source_file": "passport 123456782",
+        "source_path": "passport 123456782",
+        "source_uri": "passport 123456782",
+        "stanza_id": "passport 123456782",
+        "superseded_by": "passport 123456782",
+        "supersedes": "passport 123456782",
+        "t3_provider_session_id": "passport 123456782",
+        "t3_thread_id": "passport 123456782",
+        "thread_id": "passport 123456782",
+        "url": "passport 123456782",
+        "note": "passport [personal-number]"
+      }
+    },
+    {
+      "name": "lists and objects under a pointer stay",
+      "input": {
+        "files_changed": [
+          "/d/passport 123456782.md",
+          {
+            "note": "ID 123456782"
+          }
+        ],
+        "notes": [
+          "ID 123456782"
+        ]
+      },
+      "output": {
+        "files_changed": [
+          "/d/passport 123456782.md",
+          {
+            "note": "ID 123456782"
+          }
+        ],
+        "notes": [
+          "ID [personal-number]"
+        ]
+      }
+    },
+    {
+      "name": "pointers inside nested free text objects stay",
+      "input": {
+        "extra": {
+          "session_id": "ID 123456782",
+          "account_number": 12345678,
+          "url": 12345678
+        }
+      },
+      "output": {
+        "extra": {
+          "session_id": "ID 123456782",
+          "account_number": "[personal-number]",
+          "url": 12345678
+        }
+      }
+    }
+  ]
+}

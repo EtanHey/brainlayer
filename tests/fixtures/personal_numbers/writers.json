@@ -1,0 +1,406 @@
+{
+  "about": "Every INSERT, REPLACE and UPDATE in the Python package, the hooks and BrainBar, counted per file and table. A new one fails test_every_statement_that_writes_a_table_has_a_decision until it is decided here.",
+  "meaning": {
+    "masked": "caller text goes through the mask",
+    "derived": "copied from rows that are already stored",
+    "identity": "changing it would break a link",
+    "no text": "holds no free text",
+    "no caller": "nothing calls it",
+    "other database": "not the store"
+  },
+  "search_copies_and_bookkeeping": "chunks_fts\\w*|chunk_vectors\\w*|chunk_fts_rowids|chunk_tags|git_memories_fts|kg_entities_fts|session_enrichments_fts|kg_vec_entities|vec_cluster_centroids|temp|schema_migrations|brainlayer_meta|_brainlayer_bitemporal_clock",
+  "decisions": {
+    "brain-bar/Sources/BrainBar/BrainDatabase.swift brainbar_agents": {
+      "statements": 6,
+      "decision": "identity: names, aliases, paths, ids and plan names must stay equal to what they point at"
+    },
+    "brain-bar/Sources/BrainBar/BrainDatabase.swift brainbar_subscriptions": {
+      "statements": 1,
+      "decision": "identity: names, aliases, paths, ids and plan names must stay equal to what they point at"
+    },
+    "brain-bar/Sources/BrainBar/BrainDatabase.swift chunks": {
+      "statements": 19,
+      "decision": "masked: store, storeAsync, queue replay, digest and updateChunk; insertChunk has no caller"
+    },
+    "brain-bar/Sources/BrainBar/BrainDatabase.swift injection_events": {
+      "statements": 1,
+      "decision": "no caller: recordInjectionEvent"
+    },
+    "brain-bar/Sources/BrainBar/BrainDatabase.swift kg_entities": {
+      "statements": 1,
+      "decision": "no caller: insertEntity"
+    },
+    "brain-bar/Sources/BrainBar/BrainDatabase.swift kg_entity_chunks": {
+      "statements": 1,
+      "decision": "no text: ids and a relevance number"
+    },
+    "brain-bar/Sources/BrainBar/BrainDatabase.swift kg_relations": {
+      "statements": 1,
+      "decision": "no caller: insertRelation"
+    },
+    "hooks/brainbar-postcompact.py chapters": {
+      "statements": 1,
+      "decision": "masked"
+    },
+    "hooks/brainlayer-prompt-search.py injection_events": {
+      "statements": 1,
+      "decision": "masked"
+    },
+    "src/brainlayer/archive_collapse.py chunks": {
+      "statements": 3,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/archive_collapse.py {PREIMAGE_TABLE}": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/bitemporal.py _chunks_history": {
+      "statements": 1,
+      "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
+    },
+    "src/brainlayer/bitemporal.py chunks": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/calibrate.py chunks": {
+      "statements": 5,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/chunk_origin_backfill.py chunks": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/chunk_origin_wipe.py chunks": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/chunk_origin_wipe.py {PREIMAGE_TABLE}": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/chunk_write.py chunks": {
+      "statements": 2,
+      "decision": "masked"
+    },
+    "src/brainlayer/cloud_backfill.py chunks": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/cloud_backfill.py {CHECKPOINT_TABLE}": {
+      "statements": 3,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/clustering.py chunk_clusters": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/clustering.py clustering_runs": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/clustering.py clusters": {
+      "statements": 2,
+      "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
+    },
+    "src/brainlayer/content_hash_repair.py chunks": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/decay_backfill.py chunks": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/decay_job.py chunks": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/dedupe.py chunk_id_alias": {
+      "statements": 2,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/dedupe.py chunks": {
+      "statements": 6,
+      "decision": "masked: the caller masks incoming tags and text before the merge"
+    },
+    "src/brainlayer/dedupe.py dedupe_audit": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/dedupe.py dedupe_resimhash_progress": {
+      "statements": 3,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/dedupe.py kg_entity_chunks": {
+      "statements": 1,
+      "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
+    },
+    "src/brainlayer/dedupe_merge.py chunk_id_alias": {
+      "statements": 3,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/dedupe_merge.py chunks": {
+      "statements": 4,
+      "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
+    },
+    "src/brainlayer/dedupe_merge.py {ALIAS_PREIMAGE_TABLE}": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/dedupe_merge.py {PREIMAGE_TABLE}": {
+      "statements": 3,
+      "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
+    },
+    "src/brainlayer/drain.py chapters": {
+      "statements": 1,
+      "decision": "masked"
+    },
+    "src/brainlayer/drain.py chunks": {
+      "statements": 6,
+      "decision": "masked: content, tags and enrichment text; the other statements set numbers, dates or status"
+    },
+    "src/brainlayer/drain.py kg_entity_chunks": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/drain.py watcher_liveness_events": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/enrichment_replay.py chunks": {
+      "statements": 4,
+      "decision": "masked: raw_entities_json is masked before it is written; the others set hashes and classes"
+    },
+    "src/brainlayer/eval/experiment_store.py exp_chunks": {
+      "statements": 1,
+      "decision": "other database: experiment copies, never the live store"
+    },
+    "src/brainlayer/eval/experiment_store.py exp_index_documents": {
+      "statements": 1,
+      "decision": "other database: experiment copies, never the live store"
+    },
+    "src/brainlayer/eval/experiment_store.py exp_judgments": {
+      "statements": 1,
+      "decision": "other database: experiment copies, never the live store"
+    },
+    "src/brainlayer/eval/experiment_store.py exp_variants": {
+      "statements": 1,
+      "decision": "other database: experiment copies, never the live store"
+    },
+    "src/brainlayer/git_learning.py git_memories": {
+      "statements": 2,
+      "decision": "masked"
+    },
+    "src/brainlayer/git_learning.py migration_events": {
+      "statements": 1,
+      "decision": "masked"
+    },
+    "src/brainlayer/hooks/indexer.py chapters": {
+      "statements": 1,
+      "decision": "masked"
+    },
+    "src/brainlayer/index_completeness.py {PREIMAGE_TABLE}": {
+      "statements": 5,
+      "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
+    },
+    "src/brainlayer/index_completeness.py {table}": {
+      "statements": 2,
+      "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
+    },
+    "src/brainlayer/kg_cleanup.py kg_cleanup_log": {
+      "statements": 3,
+      "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
+    },
+    "src/brainlayer/kg_cleanup.py kg_entities": {
+      "statements": 4,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/kg_cleanup.py kg_entity_aliases": {
+      "statements": 1,
+      "decision": "identity: names, aliases, paths, ids and plan names must stay equal to what they point at"
+    },
+    "src/brainlayer/kg_cleanup.py kg_entity_chunks": {
+      "statements": 2,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/kg_cleanup.py kg_relations": {
+      "statements": 2,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/kg_repo.py entity_facts": {
+      "statements": 5,
+      "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
+    },
+    "src/brainlayer/kg_repo.py kg_entities": {
+      "statements": 4,
+      "decision": "masked: description, metadata, properties, fact and context; entity names and aliases are identities"
+    },
+    "src/brainlayer/kg_repo.py kg_entity_aliases": {
+      "statements": 1,
+      "decision": "identity: names, aliases, paths, ids and plan names must stay equal to what they point at"
+    },
+    "src/brainlayer/kg_repo.py kg_entity_chunks": {
+      "statements": 1,
+      "decision": "masked: description, metadata, properties, fact and context; entity names and aliases are identities"
+    },
+    "src/brainlayer/kg_repo.py kg_relations": {
+      "statements": 2,
+      "decision": "masked: description, metadata, properties, fact and context; entity names and aliases are identities"
+    },
+    "src/brainlayer/pipeline/agent_enrichment.py kg_entities": {
+      "statements": 2,
+      "decision": "masked: description, metadata, properties, fact and context; entity names and aliases are identities"
+    },
+    "src/brainlayer/pipeline/agent_enrichment.py kg_relations": {
+      "statements": 1,
+      "decision": "masked"
+    },
+    "src/brainlayer/pipeline/code_intelligence.py kg_entities": {
+      "statements": 5,
+      "decision": "masked: description, metadata, properties, fact and context; entity names and aliases are identities"
+    },
+    "src/brainlayer/pipeline/code_intelligence.py kg_relations": {
+      "statements": 4,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/pipeline/correction_mining.py correction_pairs": {
+      "statements": 1,
+      "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
+    },
+    "src/brainlayer/pipeline/correction_mining.py kg_entity_aliases": {
+      "statements": 1,
+      "decision": "identity: names, aliases, paths, ids and plan names must stay equal to what they point at"
+    },
+    "src/brainlayer/pipeline/entity_resolution.py kg_entity_aliases": {
+      "statements": 1,
+      "decision": "identity: names, aliases, paths, ids and plan names must stay equal to what they point at"
+    },
+    "src/brainlayer/pipeline/entity_resolution.py kg_entity_chunks": {
+      "statements": 2,
+      "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
+    },
+    "src/brainlayer/pipeline/entity_resolution.py kg_relations": {
+      "statements": 2,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/pipeline/kg_extraction.py kg_entities": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/pipeline/relation_backfill.py kg_relation_backfill": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/pipeline/relation_backfill.py kg_relations": {
+      "statements": 1,
+      "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
+    },
+    "src/brainlayer/pipeline/tag_entity_promotion.py kg_entity_chunks": {
+      "statements": 2,
+      "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
+    },
+    "src/brainlayer/provenance_integration.py chunks": {
+      "statements": 2,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/provenance_integration.py provenance_confirmed_claims": {
+      "statements": 1,
+      "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
+    },
+    "src/brainlayer/provenance_integration.py provenance_pending_user_confirm": {
+      "statements": 1,
+      "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
+    },
+    "src/brainlayer/provenance_integration.py provenance_resolve_queue": {
+      "statements": 3,
+      "decision": "identity: names, aliases, paths, ids and plan names must stay equal to what they point at"
+    },
+    "src/brainlayer/schema_ddl_ledger.py migration_events": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/scrub_at_rest.py {_quote": {
+      "statements": 1,
+      "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
+    },
+    "src/brainlayer/search_repo.py agent_profiles": {
+      "statements": 1,
+      "decision": "masked"
+    },
+    "src/brainlayer/search_repo.py chunks": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/session_repo.py chunks": {
+      "statements": 3,
+      "decision": "masked: content, tags and enrichment text; the other statements set numbers, dates or status"
+    },
+    "src/brainlayer/session_repo.py file_interactions": {
+      "statements": 1,
+      "decision": "identity: names, aliases, paths, ids and plan names must stay equal to what they point at"
+    },
+    "src/brainlayer/session_repo.py operations": {
+      "statements": 1,
+      "decision": "masked"
+    },
+    "src/brainlayer/session_repo.py session_context": {
+      "statements": 4,
+      "decision": "identity: names, aliases, paths, ids and plan names must stay equal to what they point at"
+    },
+    "src/brainlayer/session_repo.py session_enrichments": {
+      "statements": 1,
+      "decision": "masked"
+    },
+    "src/brainlayer/session_repo.py topic_chains": {
+      "statements": 1,
+      "decision": "identity: names, aliases, paths, ids and plan names must stay equal to what they point at"
+    },
+    "src/brainlayer/source_class_migration.py chunks": {
+      "statements": 2,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/source_class_migration.py migration_events": {
+      "statements": 3,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/t3_thread_tables.py t3_thread_sessions": {
+      "statements": 1,
+      "decision": "identity: names, aliases, paths, ids and plan names must stay equal to what they point at"
+    },
+    "src/brainlayer/t3_thread_tables.py t3_threads": {
+      "statements": 1,
+      "decision": "masked"
+    },
+    "src/brainlayer/tag_normalization.py chunks": {
+      "statements": 1,
+      "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
+    },
+    "src/brainlayer/tag_normalization.py tag_tombstones": {
+      "statements": 1,
+      "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
+    },
+    "src/brainlayer/timestamp_iso.py chunks": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/timestamp_iso.py {PREIMAGE_TABLE}": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/vector_store.py chunk_events": {
+      "statements": 1,
+      "decision": "masked"
+    },
+    "src/brainlayer/vector_store.py chunks": {
+      "statements": 14,
+      "decision": "masked: content, tags and enrichment text; the other statements set numbers, dates or status"
+    },
+    "src/brainlayer/vector_store.py entity_type_hierarchy": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "src/brainlayer/vector_store.py health_events": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    }
+  }
+}

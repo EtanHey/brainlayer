@@ -1,7 +1,8 @@
 """Mask labelled ID and bank account numbers in text bound for the store. Off by default.
 
 BRAINLAYER_MASK_PERSONAL_NUMBERS=labelled turns it on. Bare numbers, cards and IBANs are
-kept. Each write path runs it once, after the credential scrub and before any hash.
+kept, and so are JSON keys. Each write path runs it once, after the credential scrub and
+before any hash. A mask that fails raises: a writer never falls back to the raw text.
 BrainBar writes without Python, so PersonalNumberMask.swift ports this file;
 tests/fixtures/personal_numbers/golden.json holds both to the same output.
 """
@@ -25,6 +26,23 @@ LABELLED = "labelled"
 # later step on the same path does not run it again. Never present while the mask is off.
 MASKED_FIELDS_KEY = "numbers_masked"
 
+# Metadata fields that point somewhere. Masking one would cut a memory off from where it came
+# from, so they stay as they are, at any depth, like the outer id and path columns.
+# PersonalNumberMask.swift holds the same list; pointer_fields.json holds both to it.
+POINTER_FIELDS = frozenset(
+    """
+    agent_id branch brainbar_queue_id call_id chunk_id claude_conversation_id codex_native_session_id
+    commit_hash commit_sha commit_shas config_file content_hash conversation_id cwd entity_id
+    fallback_source_path file_path files_changed id id_digest linkedin_url message_id origin_repo_path
+    parents project repo repo_dir session_id sha256 skill_path source_chunk_id source_content_sha256
+    source_file source_path source_uri stanza_id superseded_by supersedes t3_provider_session_id
+    t3_thread_id thread_id url
+    """.split()
+)
+# Read when BRAINLAYER_ENV_FILE is not set.
+DEFAULT_ENV_FILE = "~/.config/brainlayer/brainlayer.env"
+_SPACE = " \t\r\v\f"
+
 # A cheap superset of what the labelled kinds can match. Escaped JSON and direction
 # marks can hide a label from it, and ß folds to ss, so those always get the full pass.
 _FOUR_DIGITS = re.compile(r"\d(?:[ -]*\d){3}")
@@ -34,11 +52,15 @@ _LABEL_HINT = re.compile(
 )
 
 
+def env_file_path() -> str:
+    return os.path.expanduser(os.environ.get("BRAINLAYER_ENV_FILE") or DEFAULT_ENV_FILE)
+
+
 def _env_file_setting(path: str) -> str | None:
     # Hooks do not run under brainlayer-env-run.sh, so read the file it would read, in the
     # same grammar. Importing config instead would resolve every op reference in the file.
     try:
-        lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = Path(path).read_bytes().decode("utf-8", "replace").split("\n")
     except FileNotFoundError:
         return None
     except OSError as error:
@@ -46,9 +68,9 @@ def _env_file_setting(path: str) -> str | None:
         return None
     found = None
     for line in lines:
-        key, separator, value = line.strip().removeprefix("export ").partition("=")
-        value = value.strip()
-        if not separator or key.strip() != SETTING or "$(" in value or "`" in value:
+        key, separator, value = line.strip(_SPACE).removeprefix("export ").partition("=")
+        value = value.strip(_SPACE)
+        if not separator or key.rstrip(_SPACE) != SETTING or "$(" in value or "`" in value:
             continue
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
@@ -68,21 +90,33 @@ def _is_labelled(value: str) -> bool:
     return value == LABELLED
 
 
-def enabled() -> bool:
-    """Whether new text is masked. The env file is read once per process."""
+def effective_setting() -> tuple[bool, str]:
+    """Whether new text is masked, and whether the env file, the environment or neither says so.
+
+    The env file wins where it names the setting, because brainlayer-env-run.sh exports the
+    file over what a job inherited. The file is read once per process.
+    """
+    value = _cached_env_file_setting(env_file_path())
+    if value is not None:
+        return _is_labelled(value), "env file"
     value = os.environ.get(SETTING)
-    if value is None:
-        path = os.environ.get("BRAINLAYER_ENV_FILE") or "~/.config/brainlayer/brainlayer.env"
-        value = _cached_env_file_setting(os.path.expanduser(path))
-    return _is_labelled(value or "")
+    return (False, "default") if value is None else (_is_labelled(value), "environment")
 
 
-def mask_labelled_numbers(text: str) -> str:
-    """Mask labelled ID and bank account numbers, whatever the setting says."""
+def enabled() -> bool:
+    """Whether new text is masked."""
+    return effective_setting()[0]
+
+
+def mask_labelled_numbers(text: str, *, kept_fields: frozenset[str] = frozenset()) -> str:
+    """Mask labelled ID and bank account numbers, whatever the setting says.
+
+    JSON values under ``kept_fields`` are left alone.
+    """
     if not _FOUR_DIGITS.search(text) or not _LABEL_HINT.search(text):
         return text
     # Line by line, like brainlayer-scrub: JSON lines inside prose stay valid JSON.
-    numbers = PersonalNumberFilter(kinds=LABELLED_KINDS, readable_json=True)
+    numbers = PersonalNumberFilter(kinds=LABELLED_KINDS, readable_json=True, kept_fields=kept_fields)
     return "".join(numbers.mask(line) for line in re.findall(r"[^\n]*\n|[^\n]+", text))
 
 
@@ -93,39 +127,22 @@ def mask_for_storage(text: str) -> str:
 
 def mask_value_for_storage(value: object) -> object:
     """Mask a stored field that may be JSON, keeping its type and keeping it valid JSON."""
-    if not enabled():
-        return value
+    return _mask_value(value) if enabled() else value
+
+
+def mask_metadata_for_storage(value: object) -> object:
+    """Mask the free text of a metadata document and leave its POINTER_FIELDS alone."""
+    return _mask_value(value, kept_fields=POINTER_FIELDS) if enabled() else value
+
+
+def _mask_value(value: object, **options: frozenset[str]) -> object:
     if isinstance(value, str):
-        masked = mask_labelled_numbers(value)
-        if masked == value or not _is_json(value) or _is_json(masked):
-            return masked
-        # Python accepts NaN, which the filter reads as prose.
-        return json.dumps(_mask_leaves(json.loads(value)), ensure_ascii=False)
+        return mask_labelled_numbers(value, **options)
     if isinstance(value, (dict, list, tuple)):
         # Mask the whole document, so a key such as "account_number" labels its value.
         encoded = json.dumps(value, ensure_ascii=False)
-        masked = mask_labelled_numbers(encoded)
-        if masked == encoded:
-            return value
-        return json.loads(masked) if _is_json(masked) else _mask_leaves(value)
-    return value
-
-
-def _is_json(text: str) -> bool:
-    try:
-        json.loads(text)
-    except (ValueError, RecursionError):
-        return False
-    return True
-
-
-def _mask_leaves(value: object) -> object:
-    if isinstance(value, str):
-        return mask_labelled_numbers(value)
-    if isinstance(value, dict):
-        return {key: _mask_leaves(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_mask_leaves(item) for item in value]
+        masked = mask_labelled_numbers(encoded, **options)
+        return value if masked == encoded else json.loads(masked)
     return value
 
 

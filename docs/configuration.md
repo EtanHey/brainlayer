@@ -676,22 +676,51 @@ Failures retain value-free causal error categories and cleanup notes.
 
 `BRAINLAYER_MASK_PERSONAL_NUMBERS` is off by default. Set it to `labelled` in
 `~/.config/brainlayer/brainlayer.env` to replace labelled ID and bank account numbers with
-`[personal-number]` when new text is stored. Bare numbers, payment cards and IBANs are kept.
-Any other value leaves it off and logs a warning, because a stored number cannot be unmasked.
-Each process reads the setting once: restart BrainBar, the watcher and the other jobs after a
-change, or they will store text under different rules.
+`[personal-number]` when new text is stored. Any other value leaves it off and logs a warning,
+because a stored number cannot be unmasked.
 
-The mask runs once on every path that stores text: watcher, index, T3 ingest, write queue,
-digest, `brain_store`, hooks and enrichment fields. It runs after the credential scrub and before
-hashes and dedupe, so reading a session again merges with a row that is already masked.
-BrainBar stores memories without Python and has its own copy of the rule; both sides assert
-`tests/fixtures/personal_numbers/golden.json`. JSON stays valid (a masked JSON number becomes a
-string), and the words around a number stay searchable.
+What stays as it is:
 
-It does not change rows already stored, session files or backups. If you turn it on and read a
-session again before its old rows are masked, the unmasked row stays beside the new one. Two
-memories that differ only in a masked number merge. The Python write queue can hold unmasked text
-until the drain runs.
+- bare numbers, IBANs, and payment cards, also right after a bank label;
+- calendar dates and times after a bank label, and accounts named as a public site's
+  (`GitHub account 1234567`). A Unix time after a bank label looks like an account and is masked;
+- JSON keys. Only values are masked, because two keys masked to the same text would lose a value;
+- metadata fields that point somewhere, at any depth: ids, paths, links, hashes, project and branch
+  names. `POINTER_FIELDS` in `src/brainlayer/number_mask.py` lists them;
+- names that identify something: entity names and aliases, projects, plan names, file names.
+
+**To turn it on**, keep this order. Otherwise a reread can put a full number back into a row that is
+already masked, and text that arrives in between is stored unmasked.
+
+1. Stop the writers: BrainBar, the watcher, the drain and the scheduled jobs. Close coding sessions,
+   because their hooks write too.
+2. Mask the rows that are already stored.
+3. Set `BRAINLAYER_MASK_PERSONAL_NUMBERS=labelled` in the env file.
+4. Start everything again.
+
+The env file wins over the process environment wherever it names the setting, in the Python writers,
+in BrainBar and in jobs started by `brainlayer-env-run.sh`. A file that exists but cannot be read is
+logged, and the process environment decides. Each process reads the file once, so restart BrainBar,
+the watcher and the other jobs after a change. `brainlayer doctor` shows the value in effect and says
+when the file changed after BrainBar started.
+
+The mask runs on the text that the watcher, index, T3 ingest (thread titles too), write queue, digest,
+`brain_store`, hooks, enrichment fields, git memories and knowledge graph descriptions store. It runs
+after the credential scrub and before hashes and dedupe. `tests/fixtures/personal_numbers/writers.json`
+lists every statement that writes a table and whether it masks; facts and links derived from stored
+rows copy what those rows hold. BrainBar stores memories without Python and has its own copy of the
+rule; both sides assert the same fixtures. JSON stays valid (a masked JSON number becomes a string),
+and the words around a number stay searchable.
+
+If the mask itself fails, the raw text is not stored. The error reaches the caller, which keeps its
+input, or the text waits in the local write queue; a prompt telemetry row is dropped. Each case logs
+a line without the text.
+
+It does not change rows already stored, session files, backups or the prompt route log. With the
+setting on, a reread through the watcher, index, T3 or the queue finds a row that was masked in place
+under its old id. If you turn it on and read a session again before its old rows are masked, the
+unmasked row can stay beside the new one. Two memories that differ only in a masked number merge. The
+Python write queue can hold unmasked text until the drain runs.
 
 ### Filter command output before sharing
 
@@ -703,7 +732,8 @@ line; non-UTF-8 bytes round-trip unchanged.
 
 The filter also replaces labelled Israeli IDs, recognized payment cards, IBANs and
 labelled bank account numbers with `[personal-number]`. It checks the ID, card and
-IBAN check digits. Use `--all-numbers` for outgoing packets to also mask standalone
+IBAN check digits. A labelled ID is also masked when a space and another number follow it.
+Dates after a bank label and accounts named as a public site's, such as GitHub, stay. Use `--all-numbers` for outgoing packets to also mask standalone
 runs of seven or more digits, including spaces and hyphens, except year-first dates.
 This option also masks day-first dates and all-digit short commit IDs of at least
 seven digits. Masked numbers inside JSON become strings. A line with just a number

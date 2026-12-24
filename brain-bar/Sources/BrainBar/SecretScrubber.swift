@@ -229,7 +229,11 @@ enum SecretScrubber {
         return (
             mask(result.text),
             scrubbedTags,
-            mergeScrubMetadata(metadata, providers: providers, quarantineCount: result.quarantineCount)
+            mergeScrubMetadata(
+                numbers ? PersonalNumberMask.forStorage(metadata: metadata) : metadata,
+                providers: providers,
+                quarantineCount: result.quarantineCount
+            )
         )
     }
 

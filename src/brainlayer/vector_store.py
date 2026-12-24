@@ -63,6 +63,7 @@ from .dedupe import (
 from .embeddings import embedding_input
 from .ingest_guard import reject_recursive_mcp_output
 from .kg_repo import KGMixin
+from .number_mask import mask_for_storage
 from .schema_ddl_ledger import RuntimeDDLAudit, atomic_ddl_step
 from .search_repo import SearchMixin
 from .session_repo import SessionMixin
@@ -3158,7 +3159,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         cursor = self.conn.cursor()
         cursor.execute(
             "INSERT INTO chunk_events (chunk_id, action, by_whom, reason) VALUES (?, ?, ?, ?)",
-            (chunk_id, action, by_whom, reason),
+            (chunk_id, action, by_whom, mask_for_storage(reason) if reason else reason),
         )
         return self.conn.last_insert_rowid()
 

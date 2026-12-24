@@ -39,8 +39,18 @@ def main():
         from brainlayer.number_mask import mask_for_storage
         from brainlayer.pipeline.secret_scrub import scrub_secrets
 
-        compact_summary = mask_for_storage(scrub_secrets(compact_summary).text)
+        compact_summary = scrub_secrets(compact_summary).text
         trigger = scrub_secrets(trigger).text
+        try:
+            compact_summary = mask_for_storage(compact_summary)
+        except Exception as exc:
+            # Never the raw text in the store, and never a lost chapter: the drain retries it.
+            from brainlayer.queue_io import enqueue_jsonl
+
+            print(f"brainbar-postcompact: number mask failed ({type(exc).__name__}); chapter queued", file=sys.stderr)
+            event = {"session_id": session_id, "compact_summary": compact_summary, "trigger": trigger}
+            enqueue_jsonl({"kind": "chapter", **event}, source="postcompact")
+            return
         conn = sqlite3.connect(db_path, timeout=5)
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA busy_timeout = 5000")

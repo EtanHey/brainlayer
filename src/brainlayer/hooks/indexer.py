@@ -168,7 +168,8 @@ class RealtimeIndexer:
     ) -> int | None:
         """Create a chapter boundary from a PostCompact event.
 
-        Returns chapter ID if created, None if failed.
+        Returns chapter ID if created, None if failed. A failing number mask raises,
+        because the caller still holds the summary and can retry.
         """
         if not self._db:
             return None
@@ -180,12 +181,18 @@ class RealtimeIndexer:
         ).fetchone()
         next_index = row[0] if row else 0
 
+        from ..number_mask import mask_for_storage
+
         try:
-            from ..number_mask import mask_for_storage
             from ..pipeline.secret_scrub import scrub_secrets
 
-            compact_summary = mask_for_storage(scrub_secrets(compact_summary).text)
+            compact_summary = scrub_secrets(compact_summary).text
             trigger = scrub_secrets(trigger).text
+        except Exception as exc:
+            logger.warning("Chapter creation failed: %s", exc)
+            return None
+        compact_summary = mask_for_storage(compact_summary)
+        try:
             cursor = self._db.execute(
                 """INSERT INTO chapters (session_id, chapter_index, compact_summary, trigger)
                    VALUES (?, ?, ?, ?)""",

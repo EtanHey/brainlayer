@@ -3,7 +3,7 @@
 ## [Unreleased]
 
 ### Added
-- `BRAINLAYER_MASK_PERSONAL_NUMBERS=labelled` masks labelled ID and bank account numbers when text is stored, in the Python writers and in BrainBar. Off by default; stored text is unchanged until it is set.
+- `BRAINLAYER_MASK_PERSONAL_NUMBERS=labelled` masks labelled ID and bank account numbers when text is stored, in the Python writers and in BrainBar. Off by default; stored text is unchanged until it is set. `brainlayer doctor` shows the value in effect.
 - `brain_expand` MCP tool — expand a chunk_id with N surrounding chunks for full context retrieval
 - Groq enrichment backend support (`GROQ_API_KEY`, `BRAINLAYER_GROQ_URL`, `BRAINLAYER_GROQ_MODEL`)
 - `[style]` optional extra: ChromaDB vector store as alternative backend

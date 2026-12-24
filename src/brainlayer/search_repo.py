@@ -23,6 +23,7 @@ from .chunk_origin import CHUNK_ORIGIN_PRECOMPACT_CHECKPOINT, is_precompact_chec
 from .content_class import DEFAULT_CONTENT_CLASS, normalize_content_class
 from .dedupe import resolve_chunk_id
 from .ingest_guard import recursive_mcp_output_reason
+from .number_mask import mask_for_storage
 from .scoping import ConsumerScope
 from .source_visibility import THINKING_SOURCE_CLASS, hidden_source_class_sql, hidden_source_classes
 
@@ -727,6 +728,7 @@ class SearchMixin:
             raise ValueError("agent_id is required")
         normalized = validate_agent_profile(profile)
         updated_at = time.time()
+        notes = mask_for_storage(notes) if notes else notes
         for attempt in range(3):
             try:
                 self.conn.cursor().execute(
