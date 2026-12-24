@@ -274,12 +274,13 @@ def test_a_drive_that_was_never_listed_is_red_at_once(home):
 # 6. The search never reaches an old file
 
 
-def test_new_files_every_night_never_keep_the_search_from_an_old_one(home, tmp_path, monkeypatch):
+@pytest.mark.parametrize("age", [27, 29.5], ids=["still recent when its turn comes", "over a month old by then"])
+def test_new_files_every_night_never_keep_the_search_from_an_old_one(home, tmp_path, monkeypatch, age):
     monkeypatch.setattr(session_coverage, "MAX_PEEKS_PER_TOOL", 10)
     start, memory = time.time(), tmp_path / "memory.json"
     for number in range(12):  # As old as the transcript, and just as unknown.
-        put(home, f".newagent/early/{number}.jsonl", b'{"event": "x"}\n', age=28 * DAY + number)
-    put(home, ".newagent/history.jsonl", LINE, age=27 * DAY)
+        put(home, f".newagent/early/{number}.jsonl", b'{"event": "x"}\n', age=age * DAY + 1 + number)
+    put(home, ".newagent/history.jsonl", LINE, age=age * DAY)
 
     seen = []
     for number in range(5):

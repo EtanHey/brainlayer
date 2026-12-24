@@ -500,6 +500,10 @@
       "statements": 1,
       "decision": "identity: names, aliases, paths, ids and plan names must stay equal to what they point at"
     },
+    "src/brainlayer/session_stores.py {quoted": {
+      "statements": 2,
+      "decision": "other database: a private copy of another tool's store, on its way into the backup"
+    },
     "src/brainlayer/source_class_migration.py chunks": {
       "statements": 2,
       "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
