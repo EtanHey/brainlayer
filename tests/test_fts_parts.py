@@ -486,6 +486,16 @@ def _check_ranking(fts_parts, db, terms, limit, part_rows, seen, *, check_stops)
         assert all(row[1] >= true_score[row[0]] - 1e-7 for row in partial)
 
 
+@pytest.mark.parametrize("padding, places", [(10, [0, 1]), (600_000, [])])
+def test_ties_between_very_long_notes_are_not_told_apart(padding, places):
+    """Reading 151 long notes with one score took seconds past the clock."""
+    from brainlayer import fts_parts
+
+    rows = [(word, -1.0, f"{word} " + "x" * padding, rowid) for rowid, word in enumerate(["blue", "green"])]
+
+    assert fts_parts._unsure(rows, ["blue", "green"], {"blue": 900, "green": 900}, 20_000) == places
+
+
 def test_ceiling_is_never_below_a_real_score():
     from brainlayer import fts_parts
 

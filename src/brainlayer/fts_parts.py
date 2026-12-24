@@ -38,6 +38,8 @@ _FIRST_SHARE = 4
 _NOISE = 1e-12
 # Scoring one row again counts every word again, so past this many rows one statement is cheaper.
 _MAX_RESCORED = 12
+# Telling a true tie from noise reads whole notes, about 0.1 s for this much text. Past it, ties go unseen.
+_MAX_TIE_TEXT = 1_000_000
 
 Row = tuple
 
@@ -78,6 +80,7 @@ def _unsure(best: list[Row], terms: list[str], sizes: dict[str, int], top_rowid:
     """
     counts = [size for size in sizes.values() if size]
     twins = len(set(counts)) < len(counts) or sum(size > top_rowid / 4 for size in counts) > 1
+    twins = twins and sum(len(str(row[2])) for row in best) <= _MAX_TIE_TEXT
     words = sorted(set(re.findall(r"\w+", " ".join(terms).lower())))
 
     def held(row: Row) -> list[int]:
