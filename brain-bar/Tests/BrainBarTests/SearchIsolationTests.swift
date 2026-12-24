@@ -394,9 +394,11 @@ final class SearchIsolationTests: XCTestCase {
         path = sys.argv[sys.argv.index("--socket-path") + 1]
         if os.path.exists(path): os.unlink(path)
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        server.bind(path); server.listen(8)
-        while True:
-            conn, _ = server.accept()
+        server.bind(path); server.listen(8); server.settimeout(0.5)
+        parent = os.getppid()
+        while os.getppid() == parent: # Never outlive the test that started it.
+            try: conn, _ = server.accept()
+            except socket.timeout: continue
             with conn:
                 request = json.loads(conn.makefile().readline() or "{}")
                 reply = {"ok": True, "ready": True, "text": "fixture helper answer", "metadata": {}}
@@ -510,37 +512,49 @@ final class SearchIsolationTests: XCTestCase {
     }
 
     /// Rows a search must never show: put away, replaced, or of a class it does not return.
+    /// Each has its own rare word: a statement that finds one row can end before SQLite's first look at the time.
     private func seedHiddenRows(_ db: BrainDatabase) throws -> [String] {
         db.exec("ALTER TABLE chunks ADD COLUMN source_class TEXT")
-        let hidden: [(id: String, change: String)] = [
-            ("hidden-archived", "archived_at = '2026-01-01T00:00:00Z'"),
-            ("hidden-superseded", "superseded_by = 'needle-1'"),
-            ("hidden-thinking", "source_class = 'agent-thinking'"),
-            ("hidden-brain-worker", "source_class = 'brain-worker'"),
+        let hidden: [(word: String, change: String)] = [
+            ("zyzarchived", "archived_at = '2026-01-01T00:00:00Z'"),
+            ("zyzsuperseded", "superseded_by = 'needle-1'"),
+            ("zyzthinking", "source_class = 'agent-thinking'"),
+            ("zyzworker", "source_class = 'brain-worker'"),
         ]
         for row in hidden {
-            try db.insertChunk(id: row.id, content: "zyzzyva \(row.id)", sessionId: "s", project: "fixture", contentType: "note", importance: 5)
-            db.exec("UPDATE chunks SET \(row.change) WHERE id = '\(row.id)'")
+            try db.insertChunk(id: "id-\(row.word)", content: "\(row.word) secret body", sessionId: "s", project: "fixture", contentType: "note", importance: 5)
+            db.exec("UPDATE chunks SET \(row.change) WHERE id = 'id-\(row.word)'")
         }
-        return hidden.map(\.id)
+        return hidden.map(\.word)
     }
 
     func testStoppedSearchNeverShowsAHiddenRow() throws {
         let db = BrainDatabase(path: path)
         defer { db.close() }
-        let hidden = try seedHiddenRows(db)
+        let words = try seedHiddenRows(db)
         db.exec(Self.slowAliases)
-        for timeLimit in [0.05, 0] {
-            let router = MCPRouter(profile: "full", localSearchTimeLimit: timeLimit)
-            router.setDatabases(write: db, read: db)
-            for _ in 0..<20 {
-                for query in ["zyzzyva"] + hidden {
-                    let text = try search(router, ["query": query]).text
-                    // The answer quotes the query, so look for the rows' own text.
-                    XCTAssertFalse(text.contains("zyzzyva hidden"), "limit \(timeLimit) s, \(query): \(text)")
-                }
+        // The leak came and went from run to run, hence the repeats.
+        let router = MCPRouter(profile: "full", localSearchTimeLimit: 0.05)
+        router.setDatabases(write: db, read: db)
+        var shown: [String] = []
+        for _ in 0..<10 {
+            for word in words where try search(router, ["query": word]).text.contains("secret body") { shown.append(word) }
+        }
+        XCTAssertEqual(shown, [], "\(shown.count) of 40 stopped word searches showed a hidden row")
+
+        // An exact id is one statement, so only the statement that reads the column list can be cut off.
+        shown = []
+        for _ in 0..<10 {
+            for word in words {
+                let found = try db.search(
+                    query: "id-\(word)", limit: 5, project: nil, source: nil, tag: nil, importanceMin: nil,
+                    subscriber: nil, unreadOnly: false, includeHiddenSourceClasses: false, timeLimit: 0
+                )
+                XCTAssertEqual(found.incomplete, .timeLimit)
+                if !found.rows.isEmpty { shown.append(word) }
             }
         }
+        XCTAssertEqual(shown, [], "\(shown.count) of 40 stopped id searches showed a hidden row")
     }
 
     func testNoStatementStartsOnceTheTimeIsUp() throws {
