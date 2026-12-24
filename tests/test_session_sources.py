@@ -157,9 +157,9 @@ def job(tmp_path, monkeypatch):
     drive.recorded = lambda: {
         path: entry["archive"] for path, entry in json.loads(drive.state.read_text())["files"].items()
     }
-    drive.stored = lambda: {
-        name: content for path in drive.staging.glob("*.tar.gz") for name, content in archived(path).items()
-    }
+    drive.archives = lambda: sorted(drive.staging.glob("*.tar.gz"), key=lambda path: path.stat().st_mtime_ns)
+    # Oldest first, so the newest copy of a file wins; a folder lists its files in any order.
+    drive.stored = lambda: {name: content for path in drive.archives() for name, content in archived(path).items()}
     return drive
 
 
@@ -341,8 +341,7 @@ def test_old_files_go_up_after_the_nightly_files_newest_first_with_t3_before_all
     assert jsonl_backup.main() == 0
 
     nightly, *parts = [
-        {Path(name).name if "source-0" in name else name for name in archived(path)}
-        for path in sorted(job.staging.glob("*.tar.gz"), key=lambda path: path.stat().st_mtime_ns)
+        {Path(name).name if "source-0" in name else name for name in archived(path)} for path in job.archives()
     ]
     # Tonight's run has tonight's file and the newest finished file of each new source, nothing more.
     assert nightly == {
