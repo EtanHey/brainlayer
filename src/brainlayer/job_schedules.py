@@ -238,7 +238,11 @@ def dispatch_inputs(home, directory, now):
     for name in HELD_STEPS.intersection(due):
         last = entries.get(name, {})
         if last.get("due_at") == due[name].isoformat() and last.get("retry_at"):
-            if now.timestamp() < dt.datetime.fromisoformat(last["retry_at"]).timestamp():
+            try:
+                retry = dt.datetime.fromisoformat(last["retry_at"]).timestamp()
+            except (TypeError, ValueError, OverflowError, OSError):
+                continue  # An unreadable optional delay must not block the other jobs.
+            if now.timestamp() < retry:
                 del due[name]
     return rows, entries, due
 

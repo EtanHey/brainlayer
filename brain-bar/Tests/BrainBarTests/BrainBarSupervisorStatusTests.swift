@@ -302,7 +302,11 @@ final class BrainBarSupervisorStatusTests: XCTestCase {
             let observations = Self.supervised(history: BrainBarCalendarHistory.read(directory: directory)).sampleActivity()
             let observation = try XCTUnwrap(observations[job])
             XCTAssertNil(observation.calendarStartedAt)
-            XCTAssertEqual(observation.calendarDeferralVerdict, .deferred("new memories were still being written"))
+            if job == .repairFTS {
+                XCTAssertEqual(observation.calendarDeferralVerdict, .unexplained("no run start is on record"))
+            } else {
+                XCTAssertEqual(observation.calendarDeferralVerdict, .deferred("new memories were still being written"))
+            }
         }
     }
 

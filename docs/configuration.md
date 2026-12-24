@@ -349,12 +349,14 @@ backup's daily calendar trigger. Sleep or writer contention can delay a job. The
 `due_at`, `execution_state` and `last_attempt` fields report due work and dispatch outcomes.
 Database backup requires a verified local snapshot before upload.
 
-Nightly check-up, weekly clean and word-search repair check for queue writes in the last
+The nightly check-up and weekly clean check for queue writes in the last
 three minutes before pausing other jobs and again after the pause. A busy queue can keep
-draining while the job waits. A deferred attempt normally waits nine minutes before retrying.
+draining while the job waits. Word-search repair only counts rows, so it takes the hold
+without waiting for a quiet queue. All three jobs normally wait nine minutes after a
+deferral, including when another job owns the hold.
 The dispatcher records `last_attempt.retry_at` for that occurrence. For inherited schedules
 it can shorten the delay to leave a last chance at 05:48, with at least two minutes between
-attempts. The 05:50 hold cutoff still applies.
+attempts. That last try has only two minutes before the 05:50 hold cutoff.
 
 Consolidation preserves the work the shared trigger could run. The nightly check-up, weekly clean,
 and word-search repair inherit the old writer quiet window. A shared 14:00 trigger leaves those
