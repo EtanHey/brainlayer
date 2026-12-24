@@ -233,9 +233,9 @@ final class MCPRouter: @unchecked Sendable {
         }
     }
 
-    /// The part of an unread search that needs the writable connection. The server looks the
-    /// subscriber up before it hands the search to another queue, and records the delivery after
-    /// the answer is sent.
+    /// The part of an unread search that belongs to the server's request queue. The server looks
+    /// the subscriber up, on the read connection, before it hands the search to another queue, and
+    /// records the delivery, on the writable one, after the answer is sent.
     final class UnreadSearch: @unchecked Sendable {
         let agentID: String
         let subscriber: Result<BrainDatabase.SubscriberRecord?, Error>
@@ -667,7 +667,7 @@ final class MCPRouter: @unchecked Sendable {
     func unreadSearch(arguments: [String: Any]) -> UnreadSearch? {
         guard arguments["unread_only"] as? Bool == true,
               let agentID = (arguments["agent_id"] as? String) ?? (arguments["subscriber_id"] as? String) else { return nil }
-        return UnreadSearch(agentID: agentID, subscriber: Result { try writeDB().subscription(agentID: agentID) })
+        return UnreadSearch(agentID: agentID, subscriber: Result { try readDB().subscriber(agentID: agentID) })
     }
 
     /// Handle a parsed JSON-RPC request and return a response.

@@ -2392,6 +2392,51 @@ final class BrainDatabase: @unchecked Sendable {
         )
     }
 
+    /// The subscriber and its tags from one SELECT, so from one snapshot. It never creates the
+    /// tables, so it works on a read-only connection and never waits for a writer.
+    func subscriber(agentID: String) throws -> SubscriberRecord? {
+        transactionLock.lock()
+        defer { transactionLock.unlock() }
+        guard let db else { throw DBError.notOpen }
+        var stmt: OpaquePointer?
+        let rc = sqlite3_prepare_v2(db, """
+            SELECT a.agent_id, a.generation, a.connection_state, a.last_connected_at, a.disconnected_at,
+                   a.last_delivered_seq, a.last_acked_seq, s.tag
+            FROM brainbar_agents a
+            LEFT JOIN brainbar_subscriptions s ON s.agent_id = a.agent_id
+            WHERE a.agent_id = ?
+            ORDER BY s.tag
+        """, -1, &stmt, nil)
+        guard rc == SQLITE_OK else {
+            // Nobody has subscribed yet on a store without the table. Any other failure is reported:
+            // "no subscriber" means no tag filter and no ack floor.
+            if rc == SQLITE_ERROR, try !tableExists("brainbar_agents") { return nil }
+            throw DBError.prepare(rc)
+        }
+        defer { sqlite3_finalize(stmt) }
+        bindText(agentID, to: stmt, index: 1)
+
+        var record: SubscriberRecord?
+        var tags: [String] = []
+        var stepRC = sqlite3_step(stmt)
+        while stepRC == SQLITE_ROW {
+            if let tag = columnText(stmt, 7) { tags.append(tag) }
+            record = SubscriberRecord(
+                agentID: columnText(stmt, 0) ?? agentID,
+                generation: Int(sqlite3_column_int(stmt, 1)),
+                connectionState: columnText(stmt, 2) ?? "disconnected",
+                tags: tags,
+                lastDeliveredSeq: sqlite3_column_int64(stmt, 5),
+                lastAckedSeq: sqlite3_column_int64(stmt, 6),
+                lastConnectedAt: columnText(stmt, 3),
+                disconnectedAt: columnText(stmt, 4)
+            )
+            stepRC = sqlite3_step(stmt)
+        }
+        guard stepRC == SQLITE_DONE else { throw DBError.step(stepRC) }
+        return record
+    }
+
     func markSubscriberDisconnected(agentID: String) throws {
         try ensureAuxiliarySchema()
         try ensureAgentRow(agentID: agentID)
@@ -2426,9 +2471,10 @@ final class BrainDatabase: @unchecked Sendable {
 
     /// Moves only the delivered mark, and only for the subscription generation the search ran for.
     /// It never changes the connection state, so it cannot bring a disconnected subscriber back.
-    /// The caller is the request queue, so another process's write is waited for briefly, once.
+    /// The caller is the request queue, so another writer, in this process or another one, is waited
+    /// for briefly, once; then this throws SQLITE_BUSY and the mark stays where it was.
     func recordDelivery(agentID: String, generation: Int, seq: Int64) throws {
-        transactionLock.lock()
+        guard transactionLock.lock(before: Date(timeIntervalSinceNow: 0.25)) else { throw DBError.step(SQLITE_BUSY) }
         defer { transactionLock.unlock() }
         guard let db else { throw DBError.notOpen }
         let previousBusyTimeout = queryPragma(db, name: "busy_timeout") ?? "\(openConfiguration.busyTimeoutMillis)"
@@ -3580,8 +3626,15 @@ final class BrainDatabase: @unchecked Sendable {
         """
         var stmt: OpaquePointer?
         let prepareRC = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
-        // SQLITE_ERROR here is a store without the entity tables: it has no aliases.
-        guard prepareRC == SQLITE_OK else { return ([], prepareRC == SQLITE_ERROR ? nil : prepareRC) }
+        guard prepareRC == SQLITE_OK else {
+            // A store without the entity tables has no aliases. Any other failure hides some.
+            do {
+                let tablesExist = try tableExists("kg_entities") && tableExists("kg_entity_aliases")
+                return ([], prepareRC == SQLITE_ERROR && !tablesExist ? nil : prepareRC)
+            } catch {
+                return ([], (error as? DBError)?.sqliteCode ?? prepareRC)
+            }
+        }
         defer { sqlite3_finalize(stmt) }
         bindText(normalized, to: stmt, index: 1)
         bindText(normalized, to: stmt, index: 2)

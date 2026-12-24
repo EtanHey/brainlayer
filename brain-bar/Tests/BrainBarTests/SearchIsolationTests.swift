@@ -116,6 +116,24 @@ private final class BackupGate: @unchecked Sendable {
     }
 }
 
+/// Another process's connection that holds the store's write lock until it is let go.
+private final class OtherWriter {
+    private var handle: OpaquePointer?
+
+    init(path: String, first: String = "") {
+        XCTAssertEqual(sqlite3_open(path, &handle), SQLITE_OK)
+        sqlite3_busy_timeout(handle, 5_000)
+        XCTAssertEqual(sqlite3_exec(handle, first + "BEGIN IMMEDIATE", nil, nil, nil), SQLITE_OK)
+    }
+
+    deinit { release() }
+
+    func release() {
+        sqlite3_close(handle) // Closing rolls the open transaction back.
+        handle = nil
+    }
+}
+
 /// The statements SQLite starts on one connection.
 private final class StatementLog: @unchecked Sendable {
     private let lock = NSLock()
@@ -346,6 +364,94 @@ final class SearchIsolationTests: XCTestCase {
             XCTAssertEqual(try stranger.next()?["id"] as? Int, 6)
             XCTAssertEqual(try reader().lastDeliveredSeq, 0)
             XCTAssertEqual(try reader().connectionState, "connected")
+        }
+    }
+
+    /// Anyone may unsubscribe an agent from a tag. That must not make the caller the agent's owner.
+    func testUnsubscribingAnAgentDoesNotTakeItOver() throws {
+        let latch = StatementLatch(), closed = DispatchSemaphore(value: 0)
+        try withServer(latch: latch, configure: { $0.onClientDescriptorClosed = { _ in closed.signal() } }) {
+            let owner = try LineClient(path: socketPath), stranger = try LineClient(path: socketPath)
+            try owner.call(1, "brain_subscribe", ["agent_id": "reader", "tags": ["alpha", "beta"]])
+            XCTAssertTrue(resultText(try owner.next()).contains("subscribed"))
+
+            try XCTUnwrap(served.value).insertChunk(id: "needle-2", content: "quokka for beta", sessionId: "s", project: "fixture", contentType: "note", importance: 5, tags: #"["beta"]"#)
+            try stranger.call(2, "brain_search", unread)
+            XCTAssertEqual(latch.entered.wait(timeout: .now() + 10), .success)
+            try stranger.call(3, "brain_unsubscribe", ["agent_id": "reader", "tags": ["alpha"]])
+            XCTAssertTrue(resultText(try stranger.next()).contains("unsubscribed"))
+            XCTAssertEqual(try reader().tags, ["beta"], "The stored tags change, as before")
+
+            latch.release.signal()
+            XCTAssertTrue(resultText(try stranger.next(within: 10)).contains("needle-2"))
+            try stranger.send(4, "ping")
+            XCTAssertEqual(try stranger.next()?["id"] as? Int, 4)
+            XCTAssertEqual(try reader().lastDeliveredSeq, 0, "The stranger's answer is not the owner's")
+
+            // The connected owner follows the change: no more pushes for the tag it lost.
+            try stranger.call(5, "brain_store", ["content": "for alpha only", "tags": ["alpha"]])
+            XCTAssertNotNil(try stranger.next())
+            try owner.send(6, "ping")
+            XCTAssertEqual(try owner.next()?["id"] as? Int, 6)
+
+            stranger.hangUp()
+            XCTAssertEqual(closed.wait(timeout: .now() + 5), .success)
+            try owner.send(7, "ping")
+            XCTAssertEqual(try owner.next()?["id"] as? Int, 7)
+            XCTAssertEqual(try reader().connectionState, "connected", "The owner is still here")
+        }
+    }
+
+    func testUnreadSearchIsAdmittedWhileAnotherProcessWrites() throws {
+        let latch = StatementLatch()
+        latch.release.signal() // Nothing to hold here.
+        try withServer(latch: latch) {
+            let client = try LineClient(path: socketPath), other = try LineClient(path: socketPath)
+            try subscribe(client, id: 1)
+            // Without this index, anything that sets up the schema has to write.
+            let writer = OtherWriter(path: path, first: "DROP INDEX idx_kg_alias_lookup;")
+            try client.call(2, "brain_search", unread)
+            XCTAssertTrue(resultText(try client.next(within: 3)).contains("needle-1"), "The unread search waited for the writer")
+            try other.send(3, "initialize")
+            XCTAssertEqual(try other.next(within: 3)?["id"] as? Int, 3, "initialize waited for the writer")
+            writer.release()
+        }
+    }
+
+    func testDeliveredMarkIsSkippedWhenAWriterIsInTheWay() throws {
+        for sameProcess in [true, false] {
+            let latch = StatementLatch(), gate = BackupGate()
+            try withServer(latch: latch) {
+                defer { gate.release.signal() }
+                let client = try LineClient(path: socketPath), other = try LineClient(path: socketPath)
+                try subscribe(client, id: 1)
+                let before = try reader().lastDeliveredSeq
+                try client.call(2, "brain_search", unread)
+                XCTAssertEqual(latch.entered.wait(timeout: .now() + 10), .success)
+
+                var writer: OtherWriter?
+                if sameProcess {
+                    let database = try XCTUnwrap(served.value)
+                    DispatchQueue.global().async { _ = try? database.withSQLiteHandleForTesting { _ in gate.hold() } }
+                    XCTAssertEqual(gate.entered.wait(timeout: .now() + 10), .success)
+                } else {
+                    writer = OtherWriter(path: path)
+                }
+                latch.release.signal()
+                XCTAssertTrue(resultText(try client.next(within: 3)).contains("needle-1"))
+                try other.send(3, "initialize")
+                XCTAssertEqual(try other.next(within: 3)?["id"] as? Int, 3, "initialize waited for the mark, same process: \(sameProcess)")
+
+                gate.release.signal()
+                writer?.release()
+                XCTAssertEqual(try reader().lastDeliveredSeq, before)
+                guard !sameProcess else { return } // The second round must start from an unmoved mark too.
+                try client.call(4, "brain_search", unread)
+                XCTAssertTrue(resultText(try client.next(within: 10)).contains("needle-1"))
+                try client.send(5, "ping")
+                XCTAssertEqual(try client.next()?["id"] as? Int, 5)
+                XCTAssertGreaterThan(try reader().lastDeliveredSeq, before, "The next unread search marks as usual")
+            }
         }
     }
 
@@ -639,6 +745,50 @@ final class SearchIsolationTests: XCTestCase {
         }
         XCTAssertEqual(rc, SQLITE_OK)
         assertPartial(try search(router))
+    }
+
+    func testAliasLookupThatCannotBePreparedIsReported() throws {
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let router = MCPRouter(profile: "full")
+        router.setDatabases(write: db, read: db)
+        db.exec("CREATE TEMP VIEW kg_entities AS SELECT 1 AS id")
+        assertPartial(try search(router))
+    }
+
+    func testStoreWithoutEntityTablesHasNoAliasesAndNoError() throws {
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let router = MCPRouter(profile: "full")
+        router.setDatabases(write: db, read: db)
+        db.exec("DROP TABLE kg_entity_aliases")
+        db.exec("DROP TABLE kg_entities")
+        let whole = try search(router)
+        XCTAssertTrue(whole.text.contains("needle-1"), whole.text)
+        XCTAssertFalse(whole.text.contains("database error"), whole.text)
+        XCTAssertNil((whole.result["_meta"] as? [String: Any])?["cut"])
+        XCTAssertFalse(try db.tableExists("kg_entities"), "The search must not have created the tables")
+    }
+
+    /// "No subscriber" means no tag filter and no ack floor, so only a store without the table may say it.
+    func testSubscriberLookupTellsAMissingTableFromAnUnreadableOne() throws {
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        _ = try db.upsertSubscription(agentID: "reader", tags: ["alpha", "beta"])
+        try db.acknowledge(agentID: "reader", seq: 7)
+        let record = try XCTUnwrap(db.subscriber(agentID: "reader"))
+        XCTAssertEqual(record.tags, ["alpha", "beta"])
+        XCTAssertEqual(record.lastAckedSeq, 7)
+        XCTAssertNil(try db.subscriber(agentID: "nobody"))
+
+        db.exec("CREATE TEMP VIEW brainbar_agents AS SELECT 1 AS unusable")
+        XCTAssertThrowsError(try db.subscriber(agentID: "reader"))
+        db.exec("DROP VIEW temp.brainbar_agents")
+        db.exec("DROP TABLE brainbar_subscriptions")
+        XCTAssertThrowsError(try db.subscriber(agentID: "reader"), "The agent exists, so its tags are unknown, not empty")
+        db.exec("DROP TABLE brainbar_agents")
+        XCTAssertNil(try db.subscriber(agentID: "reader"))
+        XCTAssertFalse(try db.tableExists("brainbar_agents"))
     }
 
     func testFailedLocalSearchIsNotRunASecondTime() throws {

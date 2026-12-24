@@ -800,7 +800,7 @@ final class BrainBarServer: @unchecked Sendable {
                       router.isToolExposed(toolCall.name, session: paletteSession) else {
                     return router.handle(request, session: paletteSession)
                 }
-                return handleUnsubscribeTool(fd: fd, id: request["id"], arguments: toolCall.arguments)
+                return handleUnsubscribeTool(id: request["id"], arguments: toolCall.arguments)
             case "brain_ack":
                 guard let paletteSession,
                       router.isToolExposed(toolCall.name, session: paletteSession) else {
@@ -865,7 +865,8 @@ final class BrainBarServer: @unchecked Sendable {
     }
 
     /// Records what an unread search delivered, if the subscriber still belongs to this connection.
-    /// During a backup the mark is left out: the write would wait on this queue until it ends.
+    /// The mark is left out during a backup, and when another writer is in the way: this queue
+    /// must not wait for either.
     private func recordDelivery(of unread: MCPRouter.UnreadSearch, to fd: Int32) {
         guard unread.deliveredThrough > 0, !backupToolCallInProgress,
               clients[fd]?.agentID == unread.agentID,
@@ -1423,7 +1424,7 @@ final class BrainBarServer: @unchecked Sendable {
         }
     }
 
-    private func handleUnsubscribeTool(fd: Int32, id: Any?, arguments: [String: Any]) -> [String: Any] {
+    private func handleUnsubscribeTool(id: Any?, arguments: [String: Any]) -> [String: Any] {
         guard let agentID = (arguments["agent_id"] as? String) ?? (arguments["subscriber_id"] as? String),
               let database else {
             return toolErrorResponse(id: id, message: "Database not available")
@@ -1432,10 +1433,10 @@ final class BrainBarServer: @unchecked Sendable {
         do {
             let tags = arguments["tags"] as? [String]
             let record = try database.removeSubscription(agentID: agentID, tags: tags)
-            if var client = clients[fd] {
-                client.agentID = agentID
-                client.subscribedTags = Set(record.tags)
-                clients[fd] = client
+            // Anyone may change the stored tags, but only `brain_subscribe` makes a connection the
+            // agent's owner. The owner, if it is connected, gets the new tags whoever asked.
+            for (ownerFD, owner) in Array(clients) where owner.agentID == agentID {
+                clients[ownerFD]?.subscribedTags = Set(record.tags)
             }
             let payload = SubscriptionPayload(
                 status: "unsubscribed",
