@@ -151,7 +151,7 @@ def legacy_hold_eligible(row, now):
 
 def hold_retry_at(row, now):
     """Give the drain three queue-grace periods. Leave room for a late dispatcher tick."""
-    retry = now + dt.timedelta(minutes=9)
+    retry = (now.astimezone(dt.UTC) + dt.timedelta(minutes=9)).astimezone(now.tzinfo)
     if row["legacy_quiet_window"]:
         hour, minutes = DEFAULT_WINDOW
         start = now.replace(hour=hour, minute=0, second=0, microsecond=0)

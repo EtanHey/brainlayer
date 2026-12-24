@@ -4,6 +4,8 @@ import asyncio
 import datetime as dt
 import json
 import os
+from unittest.mock import MagicMock
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -118,6 +120,39 @@ def test_busy_window_reloads_backoff_and_retries_when_quiet(lane, request, monke
     assert [r["status"] for r in runs if r["step"] == name] == ["deferred"] * 12 + ["ok" if quiet_at else "deferred"]
     assert marker.exists() == bool(quiet_at)
     assert len(pauses) == 1 + int(bool(quiet_at))  # One repair, plus nightly only when quiet.
+
+
+@pytest.mark.parametrize("month, day, hour, fold", [(11, 1, 1, 1), (3, 8, 3, 0)])
+def test_retry_across_clock_change(tmp_path, month, day, hour, fold):
+    now = dt.datetime(2026, month, day, 1, 55, tzinfo=ZoneInfo("America/New_York"))
+    retry = jobs.hold_retry_at({"legacy_quiet_window": False}, now)
+    assert retry.timestamp() - now.timestamp() == 540
+    assert (retry.hour, retry.minute, retry.fold) == (hour, 4, fold)
+    name = "maintenance-nightly"
+    jobs.mark(tmp_path, {}, name, now, "deferred", retry_at=retry)
+    stored = dt.datetime.fromisoformat(jobs.ledger(tmp_path)[name]["retry_at"])
+    assert stored.timestamp() == retry.timestamp()
+
+
+@pytest.mark.parametrize("error", ["RuntimeError", "IsADirectoryError"])
+def test_queue_warning_once_per_attempt(tmp_path, monkeypatch, caplog, error):
+    path = tmp_path / "private-settings"
+    if error == "RuntimeError":
+        path.write_text("BRAINLAYER_QUEUE_DIR=private-one\nBRAINLAYER_QUEUE_DIR=private-two\n")
+    else:
+        path.mkdir()
+    monkeypatch.delenv("BRAINLAYER_MAINTENANCE_FD", raising=False)
+    monkeypatch.setattr(calendar, "MaintenanceHold", MagicMock())
+    monkeypatch.setattr(calendar, "guard_lease", MagicMock())
+    env = {"BRAINLAYER_ENV_FILE": str(path)}
+    step = calendar.Step("maintenance-nightly", ("true",), 10)
+
+    async def attempt():
+        async with calendar.step_hold(None, None, env, step):
+            pass
+
+    asyncio.run(attempt())
+    assert caplog.messages == [f"Queue check skipped for BRAINLAYER_QUEUE_DIR ({error})"]
 
 
 def test_late_tick_leaves_one_chance_before_hold_cutoff():

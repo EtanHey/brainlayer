@@ -350,10 +350,11 @@ backup's daily calendar trigger. Sleep or writer contention can delay a job. The
 Database backup requires a verified local snapshot before upload.
 
 The nightly check-up and weekly clean check for queue writes in the last
-three minutes before pausing other jobs and again after the pause. A busy queue can keep
-draining while the job waits. Word-search repair only counts rows, so it takes the hold
-without waiting for a quiet queue. All three jobs normally wait nine minutes after a
-deferral, including when another job owns the hold.
+three minutes before pausing other jobs and again after the pause. If the settings file is
+ambiguous or unreadable, the calendar skips the queue check and the job decides for itself
+whether to proceed. A busy queue can keep draining while the job waits. Word-search repair
+only counts rows, so it takes the hold without waiting for a quiet queue. All three jobs
+normally wait nine minutes after a deferral, including when another job owns the hold.
 The dispatcher records `last_attempt.retry_at` for that occurrence. For inherited schedules
 it can shorten the delay to leave a last chance at 05:48, with at least two minutes between
 attempts. That last try has only two minutes before the 05:50 hold cutoff.

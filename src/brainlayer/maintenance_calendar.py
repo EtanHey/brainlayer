@@ -1007,17 +1007,26 @@ class QueueBusy(RuntimeError):
     """An active queue needs its drain to keep running."""
 
 
-def _check_queue(env, now_fn):
+def _check_queue(env, now_fn, *, warned=False):
+    """Return whether this attempt has already logged a skipped check."""
     # Match the env-run wrapper's file override. No database access or idle sampling here.
     path = Path(env.get("BRAINLAYER_ENV_FILE") or get_user_env_path())
     key = "BRAINLAYER_QUEUE_DIR"
     try:
-        configured = configured_brainlayer_env_value(key, path)
-    except RuntimeError:
-        return  # Leave ambiguous queue settings to the child and continue the plan.
+        # Supply contents so the shared reader does not also log the path and exception.
+        try:
+            contents = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            contents = ""
+        configured = configured_brainlayer_env_value(key, path, contents=contents)
+    except (OSError, UnicodeDecodeError, RuntimeError) as exc:
+        if not warned:
+            LOG.warning("Queue check skipped for %s (%s)", key, type(exc).__name__)
+        return True
     queue = get_queue_dir(override=configured if configured is not None else env.get(key))
     if any(recent_queue_writes(queue.glob("*.jsonl"), now_fn().timestamp())):
         raise QueueBusy
+    return warned
 
 
 @asynccontextmanager
@@ -1028,8 +1037,9 @@ async def step_hold(client, guard, env, step, now_fn=None):
     inherited = os.environ.get("BRAINLAYER_MAINTENANCE_FD") is not None
     # The read-only FTS count needs a hold but can run while the queue is busy.
     check_queue = step.name in MAINTENANCE_STEPS
+    warned = False
     if check_queue and not inherited:  # Always validate an inherited lease.
-        await _blocking(_check_queue, env, now_fn or local_now)
+        warned = await _blocking(_check_queue, env, now_fn or local_now)
     if "BRAINLAYER_JOB_WINDOW_HOUR" in env:
         hold = MaintenanceHold(client, now_fn=now_fn, window=(int(env["BRAINLAYER_JOB_WINDOW_HOUR"]), 120))
     else:
@@ -1048,7 +1058,7 @@ async def step_hold(client, guard, env, step, now_fn=None):
         # A publication can race the pause. Check again before lending the lease to the guard.
         # Maintenance children still sample queue growth and check open writers after quiescence.
         if check_queue:
-            await _blocking(_check_queue, env, now_fn or local_now)
+            await _blocking(_check_queue, env, now_fn or local_now, warned=warned)
         await _blocking(guard_lease, guard, hold.fd)
         yield env | dict(
             BRAINLAYER_MAINTENANCE_FD=str(hold.fd),

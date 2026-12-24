@@ -7,7 +7,7 @@
   "sources": {
     "src/brainlayer/maintenance_calendar.py": {
       "sha": "HEAD",
-      "sha256": "43bb9dea318b8de102603952c27adf3e62b489be05379fe1e72d80c4738ff183"
+      "sha256": "c514ab05d845a07de0da23f0a6c2c748da372f024ae8ff337ee3f351189c9d80"
     },
     "src/brainlayer/supervisor_guard.py": {
       "sha": "75604be8",
