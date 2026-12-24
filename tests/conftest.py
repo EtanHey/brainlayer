@@ -323,6 +323,7 @@ def hide_the_machines_number_mask_setting(monkeypatch):
     from brainlayer import number_mask
 
     monkeypatch.setattr(number_mask, "DEFAULT_ENV_FILE", "/nonexistent/brainlayer.env")
+    monkeypatch.delenv("BRAINLAYER_ENV_FILE", raising=False)
     # Pytest removes the folder of a passed test, so the next one can reuse its path.
     number_mask._cached_env_file_setting.cache_clear()
 
