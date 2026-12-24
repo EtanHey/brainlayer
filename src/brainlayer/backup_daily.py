@@ -5447,10 +5447,19 @@ def main(argv: list[str] | None = None) -> int:
             # Startup so far is charged against the calendar's clock, not added on top of it.
             work = math.floor(deadline - time.monotonic() - SNAPSHOT_RECEIPT_RESERVE_SECONDS)
             if work < 1:
+                from . import backup_overdue
+                from .backup_heavy_gate import _escalation
                 from .job_alerts import report
 
                 report(
                     "backup-snapshot", "Backup deferred: no work budget before calendar deadline", replace_reason=True
+                )
+                _escalation(
+                    "raise_alarm",
+                    "backup-snapshot",
+                    "no work budget before calendar deadline",
+                    keep_cause=True,
+                    module=backup_overdue,
                 )
                 print(
                     "brainlayer backup-snapshot deferred: no positive work budget plus the "
@@ -5461,7 +5470,8 @@ def main(argv: list[str] | None = None) -> int:
             timeout_seconds = min(timeout_seconds, work)
     if _env_flag_enabled(BACKUP_SUPERVISED_CHILD_ENV):
         return _run_backup_process(timeout_seconds)
-    from .backup_heavy_gate import BackupGateDeferred, backup_heavy_gate, expected_phase_seconds
+    from . import backup_overdue
+    from .backup_heavy_gate import BackupGateDeferred, _escalation, backup_heavy_gate, expected_phase_seconds
     from .backup_priority import OCCURRENCE_ENV, RECOVERY_ENV
     from .job_alerts import report
 
@@ -5490,10 +5500,15 @@ def main(argv: list[str] | None = None) -> int:
     except BackupGateDeferred as exc:
         print(str(exc), flush=True)
         report(key, str(exc), replace_reason=True)
+        if os.environ.get("BRAINLAYER_BACKUP_PHASE", "all") != "upload":
+            # A run can end before the gate's first try (no time left in its window): still said.
+            _escalation("raise_alarm", key, str(exc), keep_cause=True, module=backup_overdue)
         return BACKUP_DEFERRED_EXIT_CODE
     except Exception:
         report(key, "Database backup failed; check the backup log")
         raise
+    # The receipt decides, not the exit code: a verified backup can still end in an error.
+    _escalation("clear_if_verified", module=backup_overdue)
     if code != BACKUP_DEFERRED_EXIT_CODE:  # A child's admission deferral is not a failure.
         report(key, None if code == 0 else "Database backup failed; check the backup log")
     return code

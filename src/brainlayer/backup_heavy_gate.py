@@ -29,12 +29,12 @@ class BackupOccurrenceEnded(BackupGateDeferred):
     """The scheduled occurrence moved, was disabled or expired: nothing is left to wait for."""
 
 
-def _escalation(action: str, *args, **kwargs) -> None:
-    """Escalation bookkeeping never blocks admission, and its failure is never silent."""
+def _escalation(action: str, *args, module=None, **kwargs) -> None:
+    """Alarm bookkeeping never blocks admission, and its failure is never silent."""
     from . import backup_deferral_alarm
 
     try:
-        getattr(backup_deferral_alarm, action)(*args, **kwargs)
+        getattr(module or backup_deferral_alarm, action)(*args, **kwargs)
     except Exception as exc:  # Any bookkeeping bug: logged loudly, never an aborted gate.
         message = f"backup deferral escalation {action} failed: {type(exc).__name__}: {exc}"
         print(f"brainlayer {message}", file=sys.stderr, flush=True)
@@ -71,6 +71,15 @@ def _host(*, strict: bool = False) -> str:
     return "m4"
 
 
+# Runnable threads per core at which a backup waits. A fleet Mac at work sits above one per core all
+# day, so one would mean never. At two, a core has on average one more thread queued behind the first.
+LOAD_PER_CORE = 2
+
+
+def _default_load_limit() -> float:
+    return LOAD_PER_CORE * (os.cpu_count() or 6)
+
+
 def _pressure_reason(memory_limit: float, load_limit: float) -> str | None:
     try:
         if sys.platform == "darwin":
@@ -85,7 +94,7 @@ def _pressure_reason(memory_limit: float, load_limit: float) -> str | None:
             values = dict(line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines())
             memory = (int(values["SwapTotal"].split()[0]) - int(values["SwapFree"].split()[0])) / 1024**2
             memory_reason = f"swap {memory:.2f} GiB (under {memory_limit:g})"
-        load = os.getloadavg()[0]
+        load = os.getloadavg()[1]  # The 5-minute average: one spike neither blocks nor admits.
         if not math.isfinite(memory) or not math.isfinite(load):
             return "non-finite memory/load measurement"
         if memory >= memory_limit or load >= load_limit:
@@ -383,6 +392,7 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
     unwind the owned lock; the supervisor temporarily replaces these handlers
     and restores them only after its child has stopped.
     """
+    from . import backup_overdue
     from .job_alerts import report
 
     try:
@@ -410,7 +420,7 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
     memory_limit = (
         (_number("PRESSURE_LEVEL", 2) if sys.platform == "darwin" else _number("SWAP_GIB", 9)) if not upload else 0
     )
-    load_limit = _number("LOAD", 12) if not upload else 0
+    load_limit = _number("LOAD", _default_load_limit()) if not upload else 0
     started = time.monotonic()
     wall_started = datetime.now()
     since = wall_started.astimezone().isoformat(timespec="seconds")
@@ -462,6 +472,9 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                     f"last cause: {last_reason}"
                 )
             past_window = time.monotonic() >= pressure_window_end
+            # Read on every try: the age can cross the limit, or another run can verify a backup.
+            age = None if upload else backup_overdue.read_age()
+            overdue = age is not None and age.overdue
             # Pressure first: the disk check may prove and reclaim raws, which is heavy I/O.
             if due and all(os.path.lexists(slot) for slot in slots):
                 reason = busy_reason()  # Avoid disk reclaim while all slots are held.
@@ -469,7 +482,7 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                 reason = reservation.check() if reservation is not None else None
             reason = (
                 reason
-                or (None if upload or past_window else _pressure_reason(memory_limit, load_limit))
+                or (None if upload or past_window or overdue else _pressure_reason(memory_limit, load_limit))
                 or _disk_reason(host, failed_proofs, deadline=deadline)
                 or (_upload_staging_reason() if upload else None)
             )
@@ -497,7 +510,7 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                     past_window = time.monotonic() >= pressure_window_end
                     reason = (
                         reason
-                        or (None if upload or past_window else _pressure_reason(memory_limit, load_limit))
+                        or (None if upload or past_window or overdue else _pressure_reason(memory_limit, load_limit))
                         or _disk_reason(host, failed_proofs, deadline=deadline)
                         or (_upload_staging_reason() if upload else None)
                     )
@@ -514,6 +527,10 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                                 log,
                                 f"running past window after {window:g}s; ignoring pressure/load: {last_reason}{origin}",
                             )
+                        if overdue:
+                            proof = age.verified_at.isoformat(timespec="seconds") if age.verified_at else age.problem
+                            _log(log, f"running overdue (last verified backup: {proof}); ignoring pressure/load")
+                            _escalation("raise_alarm", job_key, module=backup_overdue)
                         if waited:
                             # Clear only the wait alert this gate raised; an older one waits for the backup's end.
                             report(job_key, None)
@@ -537,9 +554,13 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
             waited = True
             last_reason = reason
             _escalation("record_deferral", job_key, occurrence, reason, host=host)
+            if overdue:
+                _escalation("raise_alarm", job_key, reason, module=backup_overdue)
             _log(log, f"deferred: {reason}; retry in {retry:g}s")
             print(f"brainlayer backup deferred: {reason}", flush=True)
-            wake_at = expires if past_window else min(expires, pressure_window_end)
+            wake_at = expires if past_window or overdue else min(expires, pressure_window_end)
+            if age is not None and not overdue:
+                wake_at = min(wake_at, time.monotonic() + age.seconds_left)
             time.sleep(min(retry, max(0, wake_at - time.monotonic())))
     finally:
         try:

@@ -1676,6 +1676,14 @@ def _run_health_check_locked(
         sweep_backup_deferral_alarms(alert_file=config.job_alert_path)
     except Exception as exc:  # Never let alarm bookkeeping stop the health check; say so.
         add_issue("backup_deferral_alarm_sweep_failed", "warning", f"{type(exc).__name__}: {exc}")
+    from .backup_overdue import clear_if_verified as clear_backup_overdue_alarm
+
+    try:
+        clear_backup_overdue_alarm(
+            alert_file=config.job_alert_path, db_path=config.db_path, log_path=config.backup_log_path
+        )
+    except Exception as exc:
+        add_issue("backup_overdue_alarm_check_failed", "warning", f"{type(exc).__name__}: {exc}")
 
     for job, reason in active_alerts(config.job_alert_path).items():
         # Job failures are history, not state: a note that can never light the dot by itself.

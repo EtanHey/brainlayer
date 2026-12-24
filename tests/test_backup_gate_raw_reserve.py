@@ -14,6 +14,7 @@ import pytest
 
 from brainlayer import backup_daily as backup
 from brainlayer import backup_heavy_gate as gate
+from brainlayer import backup_overdue
 
 
 @pytest.fixture
@@ -115,6 +116,7 @@ def _run_gate(monkeypatch, staging, *, iterations):
     monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_LOG_PATH", str(staging / "heavy.log"))
     monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_RETRY_SECONDS", "10")
     monkeypatch.setenv("BRAINLAYER_JOB_ALERT_PATH", str(staging / "alerts.json"))
+    monkeypatch.setattr(backup_overdue, "read_age", lambda **kwargs: backup_overdue.Age(None, None, 3600))
     with pytest.raises(gate.BackupGateDeferred):
         with gate.backup_heavy_gate(deadline=10 * iterations - 5):
             pytest.fail("admitted")

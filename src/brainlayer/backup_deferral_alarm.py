@@ -41,6 +41,9 @@ DEFAULT_COUNT = 144
 DEFAULT_HOURS = 6.0
 ALARM_CODE = "BACKUP_DEFERRAL_ESCALATED"
 ALARM_SUFFIX = "-deferral-alarm"
+# `backup_overdue`'s alarm. It shares the suffix so BrainBar shows it as red; its life follows the
+# verified backup, never a gate occurrence, so `sweep` leaves it alone.
+OVERDUE_ALERT = "backup-overdue" + ALARM_SUFFIX
 PHASE_LABELS = {"snapshot": "database snapshot", "upload": "Drive upload", "all": "database backup"}
 
 
@@ -153,6 +156,11 @@ def _locked(path: Path):
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
+
+
+def locked_state(alert_file: Path | None = None):
+    """The one lock every backup alarm is raised and cleared under."""
+    return _locked(state_path(alert_file))
 
 
 def _read_known(path: Path) -> dict | None:
@@ -307,6 +315,8 @@ def sweep(*, alert_file: Path | None = None, now: datetime | None = None) -> lis
             state.pop(job_key)
             cleared.append(alert_key(job_key))
         for key in job_alerts.active_alerts(alert_file):
+            if key == OVERDUE_ALERT:
+                continue
             if is_alarm_key(key) and key.removesuffix(ALARM_SUFFIX) not in live and key not in cleared:
                 cleared.append(key)
         if cleared:
