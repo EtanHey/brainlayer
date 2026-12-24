@@ -369,6 +369,20 @@ map_changed_files_to_pytests() {
           fi
         done
         ;;
+      src/brainlayer/flat_binary.py)
+        # Only the helper's fast profile runs the flat scan. These are the suites that call it;
+        # search_repo.py's own list above never does. All must exist, or the full suite runs.
+        flat_tests=(test_flat_binary_search.py test_brainbar_helper_fast_profile.py test_search_observations.py)
+        mapped=1
+        for rel in "${flat_tests[@]}"; do
+          [ -f "$TEST_ROOT/$rel" ] || mapped=0
+        done
+        if [ "$mapped" -eq 1 ]; then
+          for rel in "${flat_tests[@]}"; do
+            append_unique "$TEST_ROOT/$rel"
+          done
+        fi
+        ;;
       src/brainlayer/__main__.py)
         # The package module entrypoint delegates to the Typer app. Its subprocess contract is
         # pinned in test_hook_python.py beside the launchd plist that executes `python -m
