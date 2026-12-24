@@ -2058,6 +2058,7 @@ CLI_ROOT_SUITES = (
     "test_runtime_store.py",
     "test_sandbox_db.py",
     "test_status_truthfulness.py",
+    "test_vector_repair.py",
     "test_watch_backfill_cli.py",
     "test_watch_logging.py",
 )
