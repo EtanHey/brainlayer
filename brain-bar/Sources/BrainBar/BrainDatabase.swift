@@ -1454,7 +1454,8 @@ final class BrainDatabase: @unchecked Sendable {
         defer { sqlite3_finalize(stmt) }
 
         bindText(name, to: stmt, index: 1)
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return false }
+        let stepRC = sqlite3_step(stmt)
+        guard stepRC == SQLITE_ROW else { throw DBError.step(stepRC) }
         return sqlite3_column_int(stmt, 0) > 0
     }
 
@@ -1521,12 +1522,19 @@ final class BrainDatabase: @unchecked Sendable {
 
     /// Stops a connection's running statement once its time is up. SQLite calls the handler on the
     /// searching thread, so nothing can outlive the search or hit the connection's next user.
+    /// It is a cooperative limit: a stretch of work SQLite does not check can still run over it.
     private final class StatementDeadline {
         /// Virtual-machine steps between checks. Measured 2026-12-24 on the 16 GB store: 1000 left
         /// up to 2.0 s between checks, 100 left up to 0.8 s.
         private static let stepsPerCheck: Int32 = 100
         private let uptimeNanoseconds: UInt64
-        private(set) var expired = false
+        private var expired = false
+
+        /// Also true when a statement ended late without SQLite asking.
+        var isOver: Bool {
+            if !expired { expired = DispatchTime.now().uptimeNanoseconds >= uptimeNanoseconds }
+            return expired
+        }
 
         init(seconds: TimeInterval) {
             uptimeNanoseconds = DispatchTime.now().uptimeNanoseconds + UInt64(max(0, seconds) * 1_000_000_000)
@@ -1535,15 +1543,13 @@ final class BrainDatabase: @unchecked Sendable {
         func install(on db: OpaquePointer) {
             sqlite3_progress_handler(db, Self.stepsPerCheck, { context in
                 guard let context else { return 0 }
-                let deadline = Unmanaged<StatementDeadline>.fromOpaque(context).takeUnretainedValue()
-                guard DispatchTime.now().uptimeNanoseconds >= deadline.uptimeNanoseconds else { return 0 }
-                deadline.expired = true
-                return 1
+                return Unmanaged<StatementDeadline>.fromOpaque(context).takeUnretainedValue().isOver ? 1 : 0
             }, Unmanaged.passUnretained(self).toOpaque())
         }
     }
 
-    /// Search with no time limit; an unread search also moves the subscriber's delivery watermark.
+    /// Search with no time limit that throws on any database error; an unread search also moves the
+    /// subscriber's delivery watermark.
     func search(
         query: String,
         limit: Int,
@@ -1571,13 +1577,14 @@ final class BrainDatabase: @unchecked Sendable {
             includeHiddenSourceClasses: includeHiddenSourceClasses,
             timeLimit: nil
         )
+        if case .databaseError(let code) = outcome.incomplete { throw DBError.step(code) }
         if unreadOnly, let subscriberID, outcome.maxRowID > 0 {
             try markDelivered(agentID: subscriberID, seq: outcome.maxRowID)
         }
         return outcome.rows
     }
 
-    /// Search that stops at `timeLimit` seconds and says so. It only reads, so it can run on a
+    /// Search that stops at about `timeLimit` seconds and says so. It only reads, so it can run on a
     /// read-only connection. For an unread search the caller looks up the subscriber and marks
     /// the messages delivered, because both of those need the writable one.
     func search(
@@ -1611,13 +1618,18 @@ final class BrainDatabase: @unchecked Sendable {
                 importanceMin: importanceMin,
                 subscriber: subscriber,
                 unreadOnly: unreadOnly,
-                includeHiddenSourceClasses: includeHiddenSourceClasses
+                includeHiddenSourceClasses: includeHiddenSourceClasses,
+                deadline: deadline
             )
         } catch {
-            // A statement stopped while it was being prepared throws; keep what was already found.
-            guard deadline?.expired == true else { throw error }
+            // Keep what was already found and say why it is not all. With nothing found and time
+            // left, the error itself is the answer.
+            if deadline?.isOver != true {
+                guard !outcome.rows.isEmpty, let code = (error as? DBError)?.sqliteCode else { throw error }
+                outcome.incomplete = .databaseError(code)
+            }
         }
-        if deadline?.expired == true { outcome.incomplete = .timeLimit }
+        if deadline?.isOver == true { outcome.incomplete = .timeLimit }
         return outcome
     }
 
@@ -1631,7 +1643,8 @@ final class BrainDatabase: @unchecked Sendable {
         importanceMin: Double?,
         subscriber: SubscriberRecord?,
         unreadOnly: Bool,
-        includeHiddenSourceClasses: Bool
+        includeHiddenSourceClasses: Bool,
+        deadline: StatementDeadline?
     ) throws {
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -1652,7 +1665,9 @@ final class BrainDatabase: @unchecked Sendable {
             return
         }
 
-        let expandedQueries = expandedSearchQueries(trimmedQuery)
+        let expansion = expandedSearchQueries(trimmedQuery, deadline: deadline)
+        if let code = expansion.failure { outcome.incomplete = .databaseError(code) }
+        let expandedQueries = expansion.variants
         var seenChunkIDs = Set<String>()
 
         func add(_ found: (rows: [[String: Any]], maxRowID: Int64, endCode: Int32)) {
@@ -1662,6 +1677,7 @@ final class BrainDatabase: @unchecked Sendable {
         }
 
         for expandedQuery in expandedQueries {
+            if deadline?.isOver == true { return }
             add(try runFTSSearch(
                 tableName: "chunks_fts",
                 matchQuery: sanitizeFTS5Query(expandedQuery),
@@ -1678,8 +1694,9 @@ final class BrainDatabase: @unchecked Sendable {
             if outcome.rows.count >= limit { break }
         }
 
-        if outcome.rows.count < limit, (try? tableExists("chunks_fts_trigram")) == true {
+        if outcome.rows.count < limit, deadline?.isOver != true, try tableExists("chunks_fts_trigram") {
             for expandedQuery in expandedQueries {
+                if deadline?.isOver == true { return }
                 let trigramQuery = sanitizeTrigramFTS5Query(expandedQuery)
                 guard !trigramQuery.isEmpty else { continue }
                 add(try runFTSSearch(
@@ -2356,7 +2373,12 @@ final class BrainDatabase: @unchecked Sendable {
         defer { sqlite3_finalize(stmt) }
         bindText(agentID, to: stmt, index: 1)
 
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        let stepRC = sqlite3_step(stmt)
+        guard stepRC == SQLITE_ROW else {
+            // "Not subscribed" means no tag filter and no ack floor, so only a finished read may say it.
+            guard stepRC == SQLITE_DONE else { throw DBError.step(stepRC) }
+            return nil
+        }
         let tags = try subscriptionTags(agentID: agentID)
         return SubscriberRecord(
             agentID: columnText(stmt, 0) ?? agentID,
@@ -2400,6 +2422,30 @@ final class BrainDatabase: @unchecked Sendable {
                 bindText(agentID, to: stmt, index: 2)
             }
         )
+    }
+
+    /// Moves only the delivered mark, and only for the subscription generation the search ran for.
+    /// It never changes the connection state, so it cannot bring a disconnected subscriber back.
+    /// The caller is the request queue, so another process's write is waited for briefly, once.
+    func recordDelivery(agentID: String, generation: Int, seq: Int64) throws {
+        transactionLock.lock()
+        defer { transactionLock.unlock() }
+        guard let db else { throw DBError.notOpen }
+        let previousBusyTimeout = queryPragma(db, name: "busy_timeout") ?? "\(openConfiguration.busyTimeoutMillis)"
+        try executeOnHandle(db, sql: "PRAGMA busy_timeout = 250")
+        defer { try? executeOnHandle(db, sql: "PRAGMA busy_timeout = \(previousBusyTimeout)") }
+        try runWriteStatementLocked(
+            on: db,
+            sql: """
+            UPDATE brainbar_agents
+            SET last_delivered_seq = MAX(last_delivered_seq, ?)
+            WHERE agent_id = ? AND generation = ?
+            """
+        ) { stmt in
+            sqlite3_bind_int64(stmt, 1, seq)
+            bindText(agentID, to: stmt, index: 2)
+            sqlite3_bind_int64(stmt, 3, Int64(generation))
+        }
     }
 
     func acknowledge(agentID: String, seq: Int64) throws {
@@ -3176,11 +3222,14 @@ final class BrainDatabase: @unchecked Sendable {
         bindText(agentID, to: stmt, index: 1)
 
         var tags: [String] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        var stepRC = sqlite3_step(stmt)
+        while stepRC == SQLITE_ROW {
             if let tag = columnText(stmt, 0) {
                 tags.append(tag)
             }
+            stepRC = sqlite3_step(stmt)
         }
+        guard stepRC == SQLITE_DONE else { throw DBError.step(stepRC) }
         return tags
     }
 
@@ -3478,21 +3527,29 @@ final class BrainDatabase: @unchecked Sendable {
         return source == "all" ? nil : source
     }
 
-    private func expandedSearchQueries(_ query: String) -> [String] {
+    /// `failure` is the SQLite code of an alias lookup that did not finish; its variants may be missing.
+    private func expandedSearchQueries(
+        _ query: String,
+        deadline: StatementDeadline?
+    ) -> (variants: [String], failure: Int32?) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return [] }
+        guard !trimmed.isEmpty else { return ([], nil) }
 
-        var variants = [trimmed]
+        var variants: [String] = [trimmed]
+        var failure: Int32?
         let tokens = trimmed.split(separator: " ").map(String.init)
         for token in tokens {
-            let replacements = lexicalDefenseReplacements(for: token) + kgAliasReplacements(for: token)
+            if deadline?.isOver == true { break }
+            let aliases = kgAliasReplacements(for: token)
+            failure = failure ?? aliases.failure
+            let replacements: [String] = lexicalDefenseReplacements(for: token) + aliases.names
             for replacement in replacements where replacement != token {
                 variants.append(replaceToken(token, with: replacement, in: trimmed))
             }
         }
 
         var seen = Set<String>()
-        return variants.filter { seen.insert($0.lowercased()).inserted }
+        return (variants.filter { seen.insert($0.lowercased()).inserted }, failure)
     }
 
     private func lexicalDefenseReplacements(for token: String) -> [String] {
@@ -3502,12 +3559,12 @@ final class BrainDatabase: @unchecked Sendable {
         return (Self.lexicalDefenseReplacements[normalized] ?? []) + userLexicalAliases.replacements(for: token)
     }
 
-    private func kgAliasReplacements(for token: String) -> [String] {
+    private func kgAliasReplacements(for token: String) -> (names: [String], failure: Int32?) {
         transactionLock.lock()
         defer { transactionLock.unlock() }
-        guard let db else { return [] }
+        guard let db else { return ([], nil) }
         let normalized = normalizedAliasSurface(token)
-        guard normalized.count >= 3 else { return [] }
+        guard normalized.count >= 3 else { return ([], nil) }
 
         let sql = """
             SELECT name FROM kg_entities
@@ -3522,19 +3579,23 @@ final class BrainDatabase: @unchecked Sendable {
             WHERE lower(replace(replace(replace(replace(a.alias, '-', ''), '_', ''), '.', ''), ' ', '')) = ?
         """
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        let prepareRC = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+        // SQLITE_ERROR here is a store without the entity tables: it has no aliases.
+        guard prepareRC == SQLITE_OK else { return ([], prepareRC == SQLITE_ERROR ? nil : prepareRC) }
         defer { sqlite3_finalize(stmt) }
         bindText(normalized, to: stmt, index: 1)
         bindText(normalized, to: stmt, index: 2)
         bindText(normalized, to: stmt, index: 3)
 
         var replacements: [String] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        var stepRC = sqlite3_step(stmt)
+        while stepRC == SQLITE_ROW {
             if let value = columnText(stmt, 0), !value.isEmpty {
                 replacements.append(value)
             }
+            stepRC = sqlite3_step(stmt)
         }
-        return replacements
+        return (replacements, stepRC == SQLITE_DONE ? nil : stepRC)
     }
 
     private func normalizedAliasSurface(_ value: String) -> String {
@@ -3626,9 +3687,11 @@ final class BrainDatabase: @unchecked Sendable {
             sqlite3_bind_double(stmt, paramIdx, importanceMin)
         }
 
-        if sqlite3_step(stmt) == SQLITE_ROW {
+        let stepRC = sqlite3_step(stmt)
+        if stepRC == SQLITE_ROW {
             return [searchRow(from: stmt, score: 1.0, sourceClassColumn: 12)]
         }
+        guard stepRC == SQLITE_DONE else { throw DBError.step(stepRC) }
 
         return try chunkExists(id: query) ? [] : nil
     }
@@ -3643,7 +3706,9 @@ final class BrainDatabase: @unchecked Sendable {
         guard rc == SQLITE_OK else { throw DBError.prepare(rc) }
         defer { sqlite3_finalize(stmt) }
         bindText(id, to: stmt, index: 1)
-        return sqlite3_step(stmt) == SQLITE_ROW
+        let stepRC = sqlite3_step(stmt)
+        guard stepRC == SQLITE_ROW || stepRC == SQLITE_DONE else { throw DBError.step(stepRC) }
+        return stepRC == SQLITE_ROW
     }
 
     /// SELECT expression for a row's class; NULL on a DB that predates the column.
@@ -5524,11 +5589,15 @@ final class BrainDatabase: @unchecked Sendable {
         defer { sqlite3_finalize(stmt) }
 
         var columns: Set<String> = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        var stepRC = sqlite3_step(stmt)
+        while stepRC == SQLITE_ROW {
             if let columnName = columnText(stmt, 1) {
                 columns.insert(columnName)
             }
+            stepRC = sqlite3_step(stmt)
         }
+        // Callers build filters from this list, so a cut-off list would silently drop one.
+        guard stepRC == SQLITE_DONE else { throw DBError.step(stepRC) }
         return columns
     }
 
@@ -7039,6 +7108,14 @@ final class BrainDatabase: @unchecked Sendable {
         case invalidMetadata(String)
         case contentIntegrityCheckFailed(String)
         case contentIntegrityMismatch(StoredContentIntegrity)
+
+        /// The SQLite result code of a failed statement.
+        var sqliteCode: Int32? {
+            switch self {
+            case .prepare(let code), .step(let code), .exec(let code, _): return code
+            default: return nil
+            }
+        }
 
         var errorDescription: String? {
             switch self {

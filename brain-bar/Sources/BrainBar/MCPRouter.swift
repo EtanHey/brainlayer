@@ -233,6 +233,21 @@ final class MCPRouter: @unchecked Sendable {
         }
     }
 
+    /// The part of an unread search that needs the writable connection. The server looks the
+    /// subscriber up before it hands the search to another queue, and records the delivery after
+    /// the answer is sent.
+    final class UnreadSearch: @unchecked Sendable {
+        let agentID: String
+        let subscriber: Result<BrainDatabase.SubscriberRecord?, Error>
+        /// Highest rowid a finished search found, else 0. Read it only after `handle` has returned.
+        fileprivate(set) var deliveredThrough: Int64 = 0
+
+        fileprivate init(agentID: String, subscriber: Result<BrainDatabase.SubscriberRecord?, Error>) {
+            self.agentID = agentID
+            self.subscriber = subscriber
+        }
+    }
+
     private static let logger = BrainBarLog.logger("router")
     /// Searches and backups run off the request queue, so the handles are read from several threads.
     private let handleLock = NSLock()
@@ -648,12 +663,20 @@ final class MCPRouter: @unchecked Sendable {
         return db
     }
 
+    /// Nil for a search that is not an unread one, or that names no agent and will be rejected.
+    func unreadSearch(arguments: [String: Any]) -> UnreadSearch? {
+        guard arguments["unread_only"] as? Bool == true,
+              let agentID = (arguments["agent_id"] as? String) ?? (arguments["subscriber_id"] as? String) else { return nil }
+        return UnreadSearch(agentID: agentID, subscriber: Result { try writeDB().subscription(agentID: agentID) })
+    }
+
     /// Handle a parsed JSON-RPC request and return a response.
     /// Returns empty dict for notifications (no id).
     func handle(
         _ request: [String: Any],
         session: PaletteSession? = nil,
-        deferStoreForBackup: Bool = false
+        deferStoreForBackup: Bool = false,
+        unread: UnreadSearch? = nil
     ) -> [String: Any] {
         let paletteSession = session ?? defaultPaletteSession
         guard let method = request["method"] as? String else {
@@ -677,7 +700,8 @@ final class MCPRouter: @unchecked Sendable {
                 id: id,
                 params: request["params"] as? [String: Any] ?? [:],
                 session: paletteSession,
-                deferStoreForBackup: deferStoreForBackup
+                deferStoreForBackup: deferStoreForBackup,
+                unread: unread
             )
         case "resources/list":
             return handleResourcesList(id: id)
@@ -746,7 +770,8 @@ final class MCPRouter: @unchecked Sendable {
         id: Any,
         params: [String: Any],
         session: PaletteSession,
-        deferStoreForBackup: Bool = false
+        deferStoreForBackup: Bool = false,
+        unread: UnreadSearch? = nil
     ) -> [String: Any] {
         guard let toolName = params["name"] as? String else {
             return jsonRPCError(id: id, code: -32602, message: "Missing tool name")
@@ -786,7 +811,8 @@ final class MCPRouter: @unchecked Sendable {
                 arguments: arguments,
                 includeTiming: includeTiming,
                 session: session,
-                deferStoreForBackup: deferStoreForBackup
+                deferStoreForBackup: deferStoreForBackup,
+                unread: unread
             )
             if toolName == "brain_search" || toolName == "brain_store" {
                 let elapsed = Int(max(0, (ProcessInfo.processInfo.systemUptime - startedAt) * 1_000).rounded())
@@ -861,11 +887,12 @@ final class MCPRouter: @unchecked Sendable {
         arguments: [String: Any],
         includeTiming: Bool,
         session: PaletteSession,
-        deferStoreForBackup: Bool = false
+        deferStoreForBackup: Bool = false,
+        unread: UnreadSearch? = nil
     ) throws -> ToolOutput {
         switch name {
         case "brain_search":
-            return try handleBrainSearch(arguments, includeTiming: includeTiming)
+            return try handleBrainSearch(arguments, includeTiming: includeTiming, unread: unread)
         case "brain_store":
             return try handleBrainStore(arguments, session: session, deferForBackup: deferStoreForBackup)
         case "brain_get_person":
@@ -903,7 +930,11 @@ final class MCPRouter: @unchecked Sendable {
 
     // MARK: - Tool Handlers
 
-    private func handleBrainSearch(_ args: [String: Any], includeTiming: Bool) throws -> ToolOutput {
+    private func handleBrainSearch(
+        _ args: [String: Any],
+        includeTiming: Bool,
+        unread preparedUnread: UnreadSearch?
+    ) throws -> ToolOutput {
         let profileStartedAt = SearchProfileLogger.now()
         // This router is the trusted boundary: the profile id is always its own.
         // A client `_profile_query_id` is ignored, never echoed, forwarded or logged;
@@ -938,9 +969,10 @@ final class MCPRouter: @unchecked Sendable {
         if unreadOnly && subscriberID == nil {
             throw ToolError.missingParameter("agent_id")
         }
-        // Every search reads on the search connection. An unread search uses the writable one
-        // only to look up its subscriber and to mark delivery, so it never holds up brain_store.
+        // Every search reads on the search connection. The server passes `preparedUnread`, so a
+        // search it runs never touches the writable connection; a direct caller's does, right here.
         let db = try searchDB()
+        let unread = unreadOnly ? preparedUnread ?? unreadSearch(arguments: args) : nil
         SearchProfileLogger.log(
             scope: "search.brainbar",
             step: "router_dispatch",
@@ -970,7 +1002,7 @@ final class MCPRouter: @unchecked Sendable {
 
         func searchViaBrainBarDatabase(reason: String) throws -> (text: String, metadata: [String: Any]) {
             let localStart = SearchProfileLogger.now()
-            let subscriber = unreadOnly ? try subscriberID.flatMap { try writeDB().subscription(agentID: $0) } : nil
+            let subscriber = try unread?.subscriber.get()
             let found = try db.search(
                 query: query,
                 limit: limit,
@@ -983,9 +1015,13 @@ final class MCPRouter: @unchecked Sendable {
                 includeHiddenSourceClasses: includeHiddenSourceClasses,
                 timeLimit: localSearchTimeLimit
             )
-            // An incomplete unread search marks nothing: its messages must come back next time.
-            if unreadOnly, let subscriberID, found.incomplete == nil, found.maxRowID > 0 {
-                try writeDB().markDelivered(agentID: subscriberID, seq: found.maxRowID)
+            // `brain_subscribe` reports the delivered mark, so a search that was cut off does not
+            // move it. Which messages count as unread depends only on what the agent acknowledged.
+            if let unread, found.incomplete == nil, found.maxRowID > 0 {
+                unread.deliveredThrough = found.maxRowID
+                if preparedUnread == nil {
+                    try writeDB().markDelivered(agentID: unread.agentID, seq: found.maxRowID)
+                }
             }
             let localMS = SearchProfileLogger.durationMS(since: localStart)
             timing.localMS = localMS
@@ -1016,9 +1052,10 @@ final class MCPRouter: @unchecked Sendable {
             return (text, ["_meta": route])
         }
 
-        let textSection: String
-        let metadata: [String: Any]
-        let kgSection: String
+        // Decide first, search second: an error in the local search is not a helper failure, and
+        // must not start a second local search.
+        var helperAnswer: HybridSearchResponse?
+        var fallback: (reason: String, note: String) = ("helper_not_eligible", "")
         if hybridSearchClient != nil, subscriberID == nil, !unreadOnly, !includeHiddenSourceClasses {
             do {
                 let response = try timing.waiting {
@@ -1037,58 +1074,50 @@ final class MCPRouter: @unchecked Sendable {
                     timing.helper = response.metadata["ms"] as? [String: Any] ?? [:]
                     if hybridSearchResponseIsEmpty(response) {
                         NSLog("[BrainBar] Hybrid search helper returned empty results, falling back to BrainBar database search")
-                        let fallback = try searchViaBrainBarDatabase(reason: "empty_results")
-                        textSection = fallback.text
-                        metadata = fallback.metadata
-                        kgSection = localKGSection()
+                        fallback = ("empty_results", "")
                     } else {
-                        let start = SearchProfileLogger.now()
-                        if args["detail"] as? String != "full",
-                           let structured = response.metadata["structuredContent"] as? [String: Any],
-                           let results = structured["results"] as? [[String: Any]] {
-                            textSection = TextFormatter.formatSearchResults(
-                                query: query, results: results.map(SearchResult.init(payload:)),
-                                total: structured["total"] as? Int ?? results.count,
-                                scopedProject: project
-                            ) + hybridSearchNotices(structured)
-                            kgSection = localKGSection()
-                        } else {
-                            textSection = hybridFullText(response, includeKG: args["include_kg"] as? Bool == true)
-                            kgSection = ""
-                        }
-                        timing.formatMS = SearchProfileLogger.durationMS(since: start) - timing.kgMS
-                        metadata = sanitizedHybridMetadata(response.metadata)
+                        helperAnswer = response
                     }
                 } else {
                     NSLog("[BrainBar] Hybrid search helper exceeded %.3fs budget, falling back to BrainBar database search", hybridSearchBudget)
-                    let fallback = try searchViaBrainBarDatabase(reason: "not_ready")
-                    textSection = fallback.text
-                    metadata = fallback.metadata
-                    kgSection = localKGSection()
+                    fallback = ("not_ready", "")
                 }
             } catch let blocked as BrainBarKegLaunch.Blocked {
-                let fallback = try searchViaBrainBarDatabase(reason: "helper_updating")
-                textSection = fallback.text + "\nSearch mode: BrainBar database fallback (\(blocked.localizedDescription))"
-                metadata = fallback.metadata
-                kgSection = localKGSection()
+                fallback = ("helper_updating", "\nSearch mode: BrainBar database fallback (\(blocked.localizedDescription))")
             } catch let failure as HybridBudgetFailure {
                 let reason = failure == .busy ? "hybrid helper busy past budget" : "hybrid helper exceeded budget"
                 NSLog("[BrainBar] Search mode: BrainBar database fallback (%@)", reason)
-                let fallback = try searchViaBrainBarDatabase(reason: failure == .busy ? "helper_busy" : "budget_exceeded")
-                textSection = fallback.text + "\nSearch mode: BrainBar database fallback (\(reason))"
-                metadata = fallback.metadata
-                kgSection = localKGSection()
+                fallback = (failure == .busy ? "helper_busy" : "budget_exceeded", "\nSearch mode: BrainBar database fallback (\(reason))")
             } catch {
                 NSLog("[BrainBar] Hybrid search helper failed, falling back to BrainBar database search: %@", HybridSearchHelperError.loggable(error))
-                let fallback = try searchViaBrainBarDatabase(reason: "helper_error")
-                textSection = fallback.text
-                metadata = fallback.metadata
-                kgSection = localKGSection()
+                fallback = ("helper_error", "")
             }
+        }
+
+        let textSection: String
+        let metadata: [String: Any]
+        let kgSection: String
+        if let response = helperAnswer {
+            let start = SearchProfileLogger.now()
+            if args["detail"] as? String != "full",
+               let structured = response.metadata["structuredContent"] as? [String: Any],
+               let results = structured["results"] as? [[String: Any]] {
+                textSection = TextFormatter.formatSearchResults(
+                    query: query, results: results.map(SearchResult.init(payload:)),
+                    total: structured["total"] as? Int ?? results.count,
+                    scopedProject: project
+                ) + hybridSearchNotices(structured)
+                kgSection = localKGSection()
+            } else {
+                textSection = hybridFullText(response, includeKG: args["include_kg"] as? Bool == true)
+                kgSection = ""
+            }
+            timing.formatMS = SearchProfileLogger.durationMS(since: start) - timing.kgMS
+            metadata = sanitizedHybridMetadata(response.metadata)
         } else {
-            let fallback = try searchViaBrainBarDatabase(reason: "helper_not_eligible")
-            textSection = fallback.text
-            metadata = fallback.metadata
+            let local = try searchViaBrainBarDatabase(reason: fallback.reason)
+            textSection = local.text + fallback.note
+            metadata = local.metadata
             kgSection = localKGSection()
         }
 
@@ -1302,7 +1331,7 @@ final class MCPRouter: @unchecked Sendable {
                 callerModel: callerModel
             )
         }
-        guard let db = database else {
+        guard let db = handleLock.withLock({ database }) else {
             return try queueBrainStore(
                 content: content,
                 tags: tags,

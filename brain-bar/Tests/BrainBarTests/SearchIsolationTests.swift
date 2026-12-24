@@ -13,7 +13,7 @@ private final class StatementLatch: @unchecked Sendable {
 
     func install(on database: BrainDatabase) {
         let context = Unmanaged.passUnretained(self).toOpaque()
-        let rc = try? database.withSQLiteHandleForTesting { handle in
+        let rc = try? database.withSQLiteHandleForTesting { (handle: OpaquePointer) -> Int32 in
             sqlite3_create_function_v2(handle, "lower", 1, SQLITE_UTF8, context, { call, _, values in
                 Unmanaged<StatementLatch>.fromOpaque(sqlite3_user_data(call)).takeUnretainedValue().holdOnce()
                 let text = values?[0].flatMap(sqlite3_value_text).map { String(cString: $0) } ?? ""
@@ -63,7 +63,7 @@ private final class LineClient {
             "jsonrpc": "2.0", "id": id, "method": method, "params": params,
         ])
         data.append(0x0A)
-        let sent = data.withUnsafeBytes { write(fd, $0.baseAddress!, $0.count) }
+        let sent = data.withUnsafeBytes { bytes in write(fd, bytes.baseAddress, bytes.count) }
         XCTAssertEqual(sent, data.count)
     }
 
@@ -96,12 +96,62 @@ private func resultText(_ message: [String: Any]?) -> String {
     return (result?["content"] as? [[String: Any]])?.first?["text"] as? String ?? ""
 }
 
+/// A value one thread leaves for another.
+private final class Handoff<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Value?
+    var value: Value? {
+        get { lock.withLock { stored } }
+        set { lock.withLock { stored = newValue } }
+    }
+}
+
+/// Stops a backup inside `VACUUM INTO`'s critical section, where it holds the writable connection.
+private final class BackupGate: @unchecked Sendable {
+    let entered = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+    func hold() {
+        entered.signal()
+        release.wait()
+    }
+}
+
+/// The statements SQLite starts on one connection.
+private final class StatementLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [String] = []
+    var statements: [String] { lock.withLock { stored } }
+
+    func install(on database: BrainDatabase) throws {
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        let rc = try database.withSQLiteHandleForTesting { (handle: OpaquePointer) -> Int32 in
+            sqlite3_trace_v2(handle, UInt32(SQLITE_TRACE_STMT), { _, context, statement, _ in
+                guard let context, let text = sqlite3_sql(OpaquePointer(statement)) else { return 0 }
+                Unmanaged<StatementLog>.fromOpaque(context).takeUnretainedValue().append(String(cString: text))
+                return 0
+            }, context)
+        }
+        XCTAssertEqual(rc, SQLITE_OK)
+    }
+
+    static func remove(from database: BrainDatabase) throws {
+        _ = try database.withSQLiteHandleForTesting { (handle: OpaquePointer) -> Int32 in
+            sqlite3_trace_v2(handle, 0, nil, nil)
+        }
+    }
+
+    private func append(_ text: String) { lock.withLock { stored.append(text) } }
+}
+
 /// One slow search must not silence BrainBar for everyone else.
 final class SearchIsolationTests: XCTestCase {
     private var path = ""
     private var socketPath = ""
+    private let served = Handoff<BrainDatabase>()
+    private let originalProfile = ProcessInfo.processInfo.environment["BRAINLAYER_MCP_PROFILE"]
 
     override func setUpWithError() throws {
+        setenv("BRAINLAYER_MCP_PROFILE", "full", 1)
         path = brainBarTestTemporaryPath() + "search-isolation-\(UUID().uuidString).db"
         socketPath = (ProcessInfo.processInfo.environment["BRAINBAR_TEST_SOCKET_DIR"] ?? "/tmp")
             + "/bb-iso-\(UUID().uuidString.prefix(8)).sock"
@@ -113,6 +163,11 @@ final class SearchIsolationTests: XCTestCase {
 
     override func tearDown() {
         removeBrainBarTestDatabase(path)
+        if let originalProfile {
+            setenv("BRAINLAYER_MCP_PROFILE", originalProfile, 1)
+        } else {
+            unsetenv("BRAINLAYER_MCP_PROFILE")
+        }
         super.tearDown()
     }
 
@@ -123,10 +178,13 @@ final class SearchIsolationTests: XCTestCase {
         configure: (BrainBarServer) -> Void = { _ in },
         _ body: () throws -> Void
     ) throws {
-        let ready = DispatchSemaphore(value: 0)
+        let ready = DispatchSemaphore(value: 0), served = served
         let server = BrainBarServer(socketPath: socketPath, dbPath: path, hybridSearchClient: helper, enableHybridSearchHelper: false)
         server.onSearchDatabaseOpenedForTesting = { latch.install(on: $0) }
-        server.onDatabaseReady = { _ in ready.signal() }
+        server.onDatabaseReady = { database in
+            served.value = database
+            ready.signal()
+        }
         configure(server)
         server.start()
         defer {
@@ -169,9 +227,9 @@ final class SearchIsolationTests: XCTestCase {
         // Always fails, so every search that runs is counted here and then takes the fallback.
         let helper = RecordingHybridSearchClient()
         let accepted = FDLog(), closed = DispatchSemaphore(value: 0)
-        try withServer(latch: latch, helper: helper, configure: {
-            $0.onClientAccepted = { accepted.append($0) }
-            $0.onClientDescriptorClosed = { _ in closed.signal() }
+        try withServer(latch: latch, helper: helper, configure: { server in
+            server.onClientAccepted = { fd in accepted.append(fd) }
+            server.onClientDescriptorClosed = { _ in closed.signal() }
         }) {
             let gone = try LineClient(path: socketPath)
             try gone.call(1, "brain_search", ["query": "quokka"])
@@ -214,6 +272,175 @@ final class SearchIsolationTests: XCTestCase {
             XCTAssertTrue(resultText(found).contains("needle-1"), resultText(found))
             XCTAssertEqual(closed.wait(timeout: .now() + 5), .success, "The connection must close once it is answered")
         }
+    }
+
+    // MARK: - Unread searches
+
+    private let unread: [String: Any] = ["query": "quokka", "agent_id": "reader", "unread_only": true]
+
+    private func subscribe(_ client: LineClient, id: Int) throws {
+        try client.call(id, "brain_subscribe", ["agent_id": "reader", "tags": [String]()])
+        XCTAssertTrue(resultText(try client.next()).contains("subscribed"))
+    }
+
+    private func reader() throws -> BrainDatabase.SubscriberRecord {
+        try XCTUnwrap(try XCTUnwrap(served.value).subscription(agentID: "reader"))
+    }
+
+    func testAnsweredUnreadSearchMovesTheDeliveredMark() throws {
+        let latch = StatementLatch()
+        try withServer(latch: latch) {
+            let client = try LineClient(path: socketPath)
+            try subscribe(client, id: 1)
+            try client.call(2, "brain_search", unread)
+            XCTAssertEqual(latch.entered.wait(timeout: .now() + 10), .success)
+            XCTAssertEqual(try reader().lastDeliveredSeq, 0, "Nothing is delivered before the answer is")
+            latch.release.signal()
+            XCTAssertTrue(resultText(try client.next(within: 10)).contains("needle-1"))
+            try client.send(3, "ping")
+            XCTAssertEqual(try client.next()?["id"] as? Int, 3)
+            XCTAssertGreaterThan(try reader().lastDeliveredSeq, 0)
+            XCTAssertEqual(try reader().connectionState, "connected")
+        }
+    }
+
+    func testDisconnectDuringAnUnreadSearchStaysADisconnect() throws {
+        let latch = StatementLatch(), closed = DispatchSemaphore(value: 0)
+        try withServer(latch: latch, configure: { $0.onClientDescriptorClosed = { _ in closed.signal() } }) {
+            let gone = try LineClient(path: socketPath)
+            try subscribe(gone, id: 1)
+            try gone.call(2, "brain_search", unread)
+            XCTAssertEqual(latch.entered.wait(timeout: .now() + 10), .success)
+            gone.hangUp()
+            XCTAssertEqual(closed.wait(timeout: .now() + 5), .success)
+            XCTAssertEqual(try reader().connectionState, "disconnected")
+
+            latch.release.signal()
+            let next = try LineClient(path: socketPath)
+            try next.call(3, "brain_search", ["query": "quokka"])
+            XCTAssertTrue(resultText(try next.next(within: 10)).contains("needle-1"))
+            XCTAssertEqual(try reader().connectionState, "disconnected", "Its search must not bring a subscriber back")
+            XCTAssertEqual(try reader().lastDeliveredSeq, 0, "Nobody received that answer")
+        }
+    }
+
+    func testUnreadSearchMarksOnlyItsOwnSubscriber() throws {
+        let latch = StatementLatch()
+        try withServer(latch: latch) {
+            let first = try LineClient(path: socketPath), second = try LineClient(path: socketPath)
+            try subscribe(first, id: 1)
+            try first.call(2, "brain_search", unread)
+            XCTAssertEqual(latch.entered.wait(timeout: .now() + 10), .success)
+            try subscribe(second, id: 3)
+
+            latch.release.signal()
+            try second.call(4, "brain_search", ["query": "quokka"])
+            XCTAssertTrue(resultText(try second.next(within: 10)).contains("needle-1"))
+            XCTAssertEqual(try reader().lastDeliveredSeq, 0)
+
+            // Reading as an agent this connection never subscribed as marks nothing either.
+            let stranger = try LineClient(path: socketPath)
+            try stranger.call(5, "brain_search", unread)
+            XCTAssertTrue(resultText(try stranger.next(within: 10)).contains("needle-1"))
+            try stranger.send(6, "ping")
+            XCTAssertEqual(try stranger.next()?["id"] as? Int, 6)
+            XCTAssertEqual(try reader().lastDeliveredSeq, 0)
+            XCTAssertEqual(try reader().connectionState, "connected")
+        }
+    }
+
+    func testBackupStartedDuringAnUnreadSearchHoldsNoSearch() throws {
+        let latch = StatementLatch(), gate = BackupGate()
+        try withServer(latch: latch) {
+            defer { gate.release.signal() }
+            try XCTUnwrap(served.value).onBackupStagingCreatedForTesting = { gate.hold() }
+            let client = try LineClient(path: socketPath), other = try LineClient(path: socketPath)
+            try subscribe(client, id: 1)
+            try client.call(2, "brain_search", unread)
+            XCTAssertEqual(latch.entered.wait(timeout: .now() + 10), .success)
+            try other.call(3, "brain_search", ["query": "quokka"]) // Already waiting when the backup starts.
+            try other.send(4, "ping")
+            XCTAssertEqual(try other.next()?["id"] as? Int, 4)
+
+            let target = path + ".backup"
+            defer { for file in [target, target + ".complete"] { unlink(file) } }
+            let backup = try LineClient(path: socketPath)
+            try backup.call(5, "brain_backup_vacuum_into", ["target_path": target])
+            XCTAssertEqual(gate.entered.wait(timeout: .now() + 10), .success, "The backup never took the writable connection")
+
+            latch.release.signal()
+            XCTAssertTrue(resultText(try client.next()).contains("needle-1"), "The unread answer waited for the backup")
+            XCTAssertTrue(resultText(try other.next()).contains("needle-1"), "The next search waited for the backup")
+            try client.send(6, "ping")
+            XCTAssertEqual(try client.next()?["id"] as? Int, 6, "The request queue waited for the backup")
+
+            gate.release.signal()
+            XCTAssertEqual(try backup.next(within: 10)?["id"] as? Int, 5)
+            XCTAssertEqual(try reader().lastDeliveredSeq, 0, "The mark is left out during a backup")
+            try client.call(7, "brain_search", unread)
+            XCTAssertTrue(resultText(try client.next(within: 10)).contains("needle-1"), "Unread messages come back until acknowledged")
+        }
+    }
+
+    // MARK: - Restart in one process
+
+    /// The old server's helper client lives as long as its last search does, and both clients use
+    /// one socket path. When the old one goes, it must leave the new helper's socket alone.
+    func testHelperOfARestartedServerSurvivesTheOldServersLastSearch() throws {
+        let script = path + ".helper"
+        try """
+        #!/usr/bin/env python3
+        import json, os, socket, sys
+        path = sys.argv[sys.argv.index("--socket-path") + 1]
+        if os.path.exists(path): os.unlink(path)
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(path); server.listen(8)
+        while True:
+            conn, _ = server.accept()
+            with conn:
+                request = json.loads(conn.makefile().readline() or "{}")
+                reply = {"ok": True, "ready": True, "text": "fixture helper answer", "metadata": {}}
+                conn.sendall((json.dumps(reply) + "\\n").encode())
+        """.write(toFile: script, atomically: true, encoding: .utf8)
+        chmod(script, 0o755)
+        let originalPython = ProcessInfo.processInfo.environment["BRAINBAR_PYTHON"]
+        setenv("BRAINBAR_PYTHON", script, 1)
+        defer {
+            if let originalPython { setenv("BRAINBAR_PYTHON", originalPython, 1) } else { unsetenv("BRAINBAR_PYTHON") }
+            unlink(script)
+        }
+
+        let latch = StatementLatch(), ready = DispatchSemaphore(value: 0)
+        let server = BrainBarServer(socketPath: socketPath, dbPath: path)
+        server.onSearchDatabaseOpenedForTesting = { latch.install(on: $0) }
+        server.onDatabaseReady = { _ in ready.signal() }
+        server.start()
+        defer {
+            latch.release.signal()
+            XCTAssertEqual(server.stopAndDrainForTesting(deadline: .now() + 15), .finished)
+        }
+        XCTAssertEqual(ready.wait(timeout: .now() + 10), .success)
+        let before = try LineClient(path: socketPath)
+        try before.call(1, "brain_search", unread) // Never eligible for the helper, so it is held in SQLite.
+        XCTAssertEqual(latch.entered.wait(timeout: .now() + 10), .success)
+
+        server.stop()
+        server.start()
+        XCTAssertEqual(ready.wait(timeout: .now() + 10), .success)
+        let helperSocket = HybridSearchHelperClient.defaultSocketPath()
+        let limit = Date().addingTimeInterval(10)
+        while !FileManager.default.fileExists(atPath: helperSocket), Date() < limit { usleep(10_000) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: helperSocket), "The new helper never started")
+
+        latch.release.signal()
+        let after = try LineClient(path: socketPath)
+        var route: [String: Any]?
+        repeat {
+            try after.call(2, "brain_search", ["query": "quokka"])
+            route = (try after.next(within: 10)?["result"] as? [String: Any])?["_meta"] as? [String: Any]
+        } while route?["why"] as? String == "not_ready" && Date() < limit
+        XCTAssertEqual(route?["s"] as? String, "h", "The new helper lost its socket: \(route ?? [:])")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: helperSocket))
     }
 
     // MARK: - The fallback's limit
@@ -280,6 +507,139 @@ final class SearchIsolationTests: XCTestCase {
         reader.exec(Self.normalAliases)
         XCTAssertTrue(try search(router, unread).text.contains("needle-1"))
         XCTAssertGreaterThan(try XCTUnwrap(writer.subscription(agentID: "reader")).lastDeliveredSeq, 0)
+    }
+
+    /// Rows a search must never show: put away, replaced, or of a class it does not return.
+    private func seedHiddenRows(_ db: BrainDatabase) throws -> [String] {
+        db.exec("ALTER TABLE chunks ADD COLUMN source_class TEXT")
+        let hidden: [(id: String, change: String)] = [
+            ("hidden-archived", "archived_at = '2026-01-01T00:00:00Z'"),
+            ("hidden-superseded", "superseded_by = 'needle-1'"),
+            ("hidden-thinking", "source_class = 'agent-thinking'"),
+            ("hidden-brain-worker", "source_class = 'brain-worker'"),
+        ]
+        for row in hidden {
+            try db.insertChunk(id: row.id, content: "zyzzyva \(row.id)", sessionId: "s", project: "fixture", contentType: "note", importance: 5)
+            db.exec("UPDATE chunks SET \(row.change) WHERE id = '\(row.id)'")
+        }
+        return hidden.map(\.id)
+    }
+
+    func testStoppedSearchNeverShowsAHiddenRow() throws {
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let hidden = try seedHiddenRows(db)
+        db.exec(Self.slowAliases)
+        for timeLimit in [0.05, 0] {
+            let router = MCPRouter(profile: "full", localSearchTimeLimit: timeLimit)
+            router.setDatabases(write: db, read: db)
+            for _ in 0..<20 {
+                for query in ["zyzzyva"] + hidden {
+                    let text = try search(router, ["query": query]).text
+                    // The answer quotes the query, so look for the rows' own text.
+                    XCTAssertFalse(text.contains("zyzzyva hidden"), "limit \(timeLimit) s, \(query): \(text)")
+                }
+            }
+        }
+    }
+
+    func testNoStatementStartsOnceTheTimeIsUp() throws {
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let router = MCPRouter(profile: "full", localSearchTimeLimit: 0.05)
+        router.setDatabases(write: db, read: db)
+        db.exec(Self.slowAliases)
+        let log = StatementLog()
+        try log.install(on: db)
+        defer { try? StatementLog.remove(from: db) }
+
+        let words = (0..<50).map { "word\($0)" }.joined(separator: " ")
+        XCTAssertTrue(try search(router, ["query": words]).text.contains("stopped at its"))
+        let aliasLookups = log.statements.filter { $0.contains("kg_entity_aliases") }.count
+        XCTAssertEqual(aliasLookups, 1, "The first word used up the time; the other 49 must not be looked up")
+    }
+
+    func testStepThatEndsLateIsReportedAsCut() throws {
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let router = MCPRouter(profile: "full", localSearchTimeLimit: 0.05)
+        router.setDatabases(write: db, read: db)
+        let rc = try db.withSQLiteHandleForTesting { (handle: OpaquePointer) -> Int32 in
+            sqlite3_create_function_v2(handle, "stall", 1, SQLITE_UTF8, nil, { call, _, values in
+                usleep(80_000)
+                sqlite3_result_value(call, values?[0])
+            }, nil, nil, nil)
+        }
+        XCTAssertEqual(rc, SQLITE_OK)
+        // An exact id is one short statement: SQLite never asks about the time after the stall.
+        db.exec("CREATE TEMP VIEW chunks AS SELECT rowid AS rowid, stall(content) AS content, * FROM main.chunks")
+        let late = try search(router, ["query": "needle-1"])
+        XCTAssertTrue(late.text.contains("quokka needle fixture"), late.text)
+        XCTAssertEqual((late.result["_meta"] as? [String: Any])?["cut"] as? String, "time_limit", late.text)
+    }
+
+    // MARK: - Database errors
+
+    private func assertPartial(_ answer: (result: [String: Any], text: String), file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertNil(answer.result["isError"], answer.text, file: file, line: line)
+        XCTAssertTrue(answer.text.contains("needle-1"), answer.text, file: file, line: line)
+        XCTAssertTrue(answer.text.contains("database error"), answer.text, file: file, line: line)
+        XCTAssertEqual((answer.result["_meta"] as? [String: Any])?["cut"] as? String, "database_error", file: file, line: line)
+    }
+
+    func testLaterStatementThatCannotBePreparedKeepsTheRowsAlreadyFound() throws {
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let router = MCPRouter(profile: "full")
+        router.setDatabases(write: db, read: db)
+        db.exec("CREATE TEMP VIEW chunks_fts_trigram AS SELECT 1 AS unusable")
+        assertPartial(try search(router))
+    }
+
+    func testStepThatFailsKeepsTheRowsBeforeIt() throws {
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        try db.insertChunk(id: "needle-2", content: "quokka " + String(repeating: "filler ", count: 40), sessionId: "s", project: "fixture", contentType: "note", importance: 5)
+        let router = MCPRouter(profile: "full")
+        router.setDatabases(write: db, read: db)
+        // `abs` of the smallest integer is an overflow error, here only for the second row.
+        db.exec("""
+            CREATE TEMP VIEW chunks AS SELECT rowid AS rowid,
+            CASE id WHEN 'needle-2' THEN abs(-9223372036854775807 - 1 + rowid * 0) ELSE importance END AS importance,
+            * FROM main.chunks
+            """)
+        assertPartial(try search(router))
+    }
+
+    func testFailedAliasLookupIsReported() throws {
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let router = MCPRouter(profile: "full")
+        router.setDatabases(write: db, read: db)
+        let rc = try db.withSQLiteHandleForTesting { (handle: OpaquePointer) -> Int32 in
+            sqlite3_create_function_v2(handle, "lower", 1, SQLITE_UTF8, nil, { call, _, _ in
+                sqlite3_result_error(call, "fixture failure", -1)
+            }, nil, nil, nil)
+        }
+        XCTAssertEqual(rc, SQLITE_OK)
+        assertPartial(try search(router))
+    }
+
+    func testFailedLocalSearchIsNotRunASecondTime() throws {
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let helper = RecordingHybridSearchClient(response: HybridSearchResponse(text: "quokka - 0 of 0 shown"))
+        let router = MCPRouter(profile: "full", hybridSearchClient: helper)
+        router.setDatabases(write: db, read: db)
+        db.exec("CREATE TEMP VIEW chunks AS SELECT 1 AS unusable")
+        let log = StatementLog()
+        try log.install(on: db)
+        defer { try? StatementLog.remove(from: db) }
+
+        XCTAssertEqual(try search(router).result["isError"] as? Bool, true)
+        XCTAssertEqual(helper.requests.count, 1)
+        let aliasLookups = log.statements.filter { $0.contains("kg_entity_aliases") }.count
+        XCTAssertEqual(aliasLookups, 1, "One request must run one local search")
     }
 }
 

@@ -286,6 +286,33 @@ final class HybridSearchHelperClientTests: XCTestCase {
         XCTAssertFalse(client.isRunning)
     }
 
+    /// A restarted server has a new client on the same socket path.
+    func testStopIsFinal() throws {
+        let fixture = try makeFakeHybridHelperFixture(searchDelay: 0, warmDelay: 0)
+        defer { fixture.cleanup() }
+        let client = HybridSearchHelperClient(
+            socketPath: fixture.socketPath,
+            dbPath: fixture.dbPath,
+            pythonExecutable: fixture.executablePath,
+            environment: [:],
+            socketIOTimeout: 2.0,
+            readinessTimeout: 2.0,
+            readinessProbeInterval: 0.02
+        )
+        client.startWarming()
+        XCTAssertTrue(waitUntil(timeout: 2.0) { client.isReady })
+        client.stop()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.socketPath))
+
+        XCTAssertTrue(FileManager.default.createFile(atPath: fixture.socketPath, contents: Data("next".utf8)))
+        client.startWarming()
+        client.stop() // Runs behind the refused start.
+        XCTAssertFalse(client.isRunning)
+        XCTAssertThrowsError(try client.search(arguments: ["query": "late"]))
+        XCTAssertFalse(client.isRunning)
+        XCTAssertEqual(FileManager.default.contents(atPath: fixture.socketPath), Data("next".utf8))
+    }
+
     private struct FakeHybridHelperFixture {
         let directory: URL
         let executablePath: String

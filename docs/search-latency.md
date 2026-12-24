@@ -267,8 +267,10 @@ For example, send these params:
 
 Only boolean true opts in. Otherwise the reply costs zero extra bytes and
 keeps exactly `{"s":"h"}` or `{"s":"l","why":"…"}` in `result._meta`.
-A local fallback that did not finish adds `"cut":"time_limit"` (it stops after 8 s) or
-`"cut":"database_error"`, and its text says the list is incomplete or that nothing was found yet.
+A local fallback that did not finish adds `"cut":"time_limit"` or `"cut":"database_error"`,
+and its text says the list is incomplete or that nothing was found yet. It stops at about 8 s.
+SQLite checks the time between small steps, so a step that takes long can run over; a search
+that ends late this way is reported as cut too.
 The flag is outside tool arguments. Servers ignoring it yield `stages: unavailable`.
 
 The existing s and why fields retain their meanings. Times are milliseconds

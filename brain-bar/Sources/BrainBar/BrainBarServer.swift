@@ -841,23 +841,43 @@ final class BrainBarServer: @unchecked Sendable {
     private func handleSearchAsync(fd: Int32, request: [String: Any], useContentLength: Bool) {
         guard let router, let session = clients[fd]?.paletteSession else { return }
         clients[fd]?.searchesInFlight += 1
+        // Nothing on `searchQueue` touches the writable connection: a backup holds it for minutes.
+        let unread = router.unreadSearch(arguments: parseToolCall(request)?.arguments ?? [:])
         let requestBox = SendableBox(request)
         searchQueue.async { [weak self] in
             // Nobody is waiting for it any more; the next client's search should not have to.
             guard !session.isDisconnected else { return }
-            let responseBox = SendableBox(router.handle(requestBox.value, session: session))
+            let responseBox = SendableBox(router.handle(requestBox.value, session: session, unread: unread))
             self?.queue.async { [weak self] in
                 // The descriptor may already belong to another client.
                 guard let self, clients[fd]?.paletteSession === session else { return }
                 clients[fd]?.searchesInFlight -= 1
-                if !responseBox.value.isEmpty {
-                    sendResponse(fd: fd, response: responseBox.value, useContentLength: useContentLength)
+                if !responseBox.value.isEmpty,
+                   sendResponse(fd: fd, response: responseBox.value, useContentLength: useContentLength) {
                     trace("  SENT async response for brain_search")
+                    if let unread { recordDelivery(of: unread, to: fd) }
                 }
                 if let state = clients[fd], state.finishedSending, state.searchesInFlight == 0 {
                     disconnectClient(fd: fd)
                 }
             }
+        }
+    }
+
+    /// Records what an unread search delivered, if the subscriber still belongs to this connection.
+    /// During a backup the mark is left out: the write would wait on this queue until it ends.
+    private func recordDelivery(of unread: MCPRouter.UnreadSearch, to fd: Int32) {
+        guard unread.deliveredThrough > 0, !backupToolCallInProgress,
+              clients[fd]?.agentID == unread.agentID,
+              let subscriber = try? unread.subscriber.get() else { return }
+        do {
+            try database?.recordDelivery(
+                agentID: unread.agentID,
+                generation: subscriber.generation,
+                seq: unread.deliveredThrough
+            )
+        } catch {
+            NSLog("[BrainBar] Delivered mark not recorded: %@", error.localizedDescription)
         }
     }
 
