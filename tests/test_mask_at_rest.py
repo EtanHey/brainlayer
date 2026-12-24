@@ -388,6 +388,21 @@ def test_both_vectors_are_replaced_and_found_by_meaning(db):
     assert one(db, "SELECT count(*) FROM chunk_vectors WHERE chunk_id='no-vector'") == 0
 
 
+@pytest.mark.parametrize("drop_vectors", [False, True])
+def test_a_vector_that_never_saw_the_value_is_kept(db, drop_vectors):
+    from brainlayer.embeddings import MAX_PASSAGE_CHARS
+
+    old = "long text " * (MAX_PASSAGE_CHARS // 10 + 1) + f"api_key={VALUE}"
+    add(db, "c", old, vector=True)
+    vectors = dump(db)["chunk_vectors"], dump(db)["chunk_vectors_binary"]
+    at, summary, report = run(db, drop_vectors=drop_vectors)
+    assert VALUE not in content(db, "c")
+    assert (dump(db)["chunk_vectors"], dump(db)["chunk_vectors_binary"]) == vectors
+    assert [report[f"vectors_{what}"] for what in ("replaced", "removed", "kept")] == [0, 0, 1]
+    assert undo(db, at, summary["rows"])["complete"] and content(db, "c") == old
+    assert (dump(db)["chunk_vectors"], dump(db)["chunk_vectors_binary"]) == vectors
+
+
 def test_dropped_vectors_leave_a_gap_the_pending_job_fills(db):
     from brainlayer.reembed_backfill import fetch_unvectored_batch
 

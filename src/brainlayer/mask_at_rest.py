@@ -34,6 +34,7 @@ from urllib.parse import quote
 import apsw
 
 from . import chunk_origin_wipe, maintenance
+from .embeddings import embedding_input
 from .index_completeness import POINTER_COLUMN
 from .pipeline.secret_scrub import _LABEL_KEYWORD, _shannon_entropy, scrub_secrets
 from .runtime_store import ReadonlyStore, WriterRuntimeStore
@@ -1124,9 +1125,9 @@ def _embed(texts: list[str]) -> list[list[float]]:
 def _new_vectors(store, ready) -> dict[str, list[float]]:
     """Vectors for the masked chunk text, computed before any service stops. Memory only."""
     texts = {
-        _chunk_of(at.row): _masked(at)["content"]
+        _chunk_of(at.row): new["content"]
         for at in ready
-        if _changes_chunk_text(at.row) and _read_vectors(store, _chunk_of(at.row))
+        if _embedding_changed(at, new := _masked(at)) and _read_vectors(store, _chunk_of(at.row))
     }
     if not texts:
         return {}
@@ -1141,6 +1142,11 @@ def _new_vectors(store, ready) -> dict[str, list[float]]:
 
 def _changes_chunk_text(row) -> bool:
     return row["table"] == "chunks" and "content" in row["cells"]
+
+
+def _embedding_changed(at: _Located, new: dict) -> bool:
+    """Was the chunk's vector made from text that changes? A long chunk is embedded by its start only."""
+    return _changes_chunk_text(at.row) and embedding_input(at.texts["content"]) != embedding_input(new["content"])
 
 
 def _values_in(ready, kind) -> list[str]:
@@ -1189,9 +1195,11 @@ def _mask_row(store, watch, at: _Located, vectors, report) -> dict:
         "texts": at.texts,
         "fields": old_fields,
     }
-    if _changes_chunk_text(at.row):
+    if _embedding_changed(at, new):
         chunk_id = _chunk_of(at.row)
         entry["vectors"] = _mask_vectors(store, watch, chunk_id, vectors.get(chunk_id), report)
+    elif _changes_chunk_text(at.row):
+        report["vectors_kept"] += bool(_read_vectors(store, _chunk_of(at.row)))
     report["rows"][at.row["table"]] += 1
     return entry
 
@@ -1217,7 +1225,7 @@ def _require_ready(ready, expect_rows: int) -> None:
 
 
 def _apply_plan(path, plan, key, undo_path, vectors, expect_rows, outcome, about):
-    report = {"rows": Counter(), "vectors_replaced": 0, "vectors_removed": 0}
+    report = {"rows": Counter(), "vectors_replaced": 0, "vectors_removed": 0, "vectors_kept": 0}
     with _transaction(path, outcome) as (store, watch):
         conn = store.conn
         ready, skipped = _sort_rows(store, plan["rows"], "old", key)

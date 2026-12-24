@@ -705,7 +705,8 @@ brainlayer mask-at-rest undo    --db /path/to/copy.db --undo-file undo.json --ap
   and its search documents change together or are skipped together. SQLite's own samples
   of the changed tables (`sqlite_stat4`) are cleared. Any other write, a second write to a
   planned row or a change to another column aborts all of it. `--drop-vectors` removes the
-  vectors of changed chunks instead, for the pending-embed job to fill.
+  vectors of changed chunks instead, for the pending-embed job to fill. A vector stays as
+  it is when the value stands after the start of the text that is embedded.
 - **undo** puts a row back only if it still stands as apply left it. A chunk that was
   edited, archived, superseded, merged or lost its vectors since is skipped as a whole and
   named by its id, with what changed. Undo works on the store that apply changed. For a
