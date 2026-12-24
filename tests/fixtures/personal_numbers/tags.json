@@ -189,6 +189,262 @@
       "name": "empty list",
       "input": [],
       "output": []
+    },
+    {
+      "name": "json on the second line of a tag",
+      "input": [
+        "plain\n{\"tz\":\"123456782\"}"
+      ],
+      "output": [
+        "plain\n{\"tz\":\"[personal-number]\"}"
+      ]
+    },
+    {
+      "name": "json on the second line of a later tag",
+      "input": [
+        "a",
+        "b",
+        "plain\n{\"tz\": \"123456782\"}\nend"
+      ],
+      "output": [
+        "a",
+        "b",
+        "plain\n{\"tz\": \"[personal-number]\"}\nend"
+      ]
+    },
+    {
+      "name": "label at the end of a line inside a tag",
+      "input": [
+        "a",
+        "passport:\n123456782"
+      ],
+      "output": [
+        "a",
+        "passport:\n[personal-number]"
+      ]
+    },
+    {
+      "name": "hebrew label on the line before",
+      "input": [
+        "a",
+        "ת.ז\n123456782"
+      ],
+      "output": [
+        "a",
+        "ת.ז\n[personal-number]"
+      ]
+    },
+    {
+      "name": "label and number with a line break and words between",
+      "input": [
+        "a",
+        "passport of someone\nnumber 123456782"
+      ],
+      "output": [
+        "a",
+        "passport of someone\nnumber [personal-number]"
+      ]
+    },
+    {
+      "name": "only the first line takes the label before it",
+      "input": [
+        "passport",
+        "note\n123456782"
+      ],
+      "output": [
+        "passport",
+        "note\n123456782"
+      ]
+    },
+    {
+      "name": "the first line takes the label before it",
+      "input": [
+        "passport",
+        "123456782\n123456782"
+      ],
+      "output": [
+        "passport",
+        "[personal-number]\n123456782"
+      ]
+    },
+    {
+      "name": "hash before the number",
+      "input": [
+        "passport",
+        "#123456782"
+      ],
+      "output": [
+        "passport",
+        "#[personal-number]"
+      ]
+    },
+    {
+      "name": "no. before the number",
+      "input": [
+        "a",
+        "passport",
+        "no. 123456782"
+      ],
+      "output": [
+        "a",
+        "passport",
+        "no. [personal-number]"
+      ]
+    },
+    {
+      "name": "colon before the number",
+      "input": [
+        "ID",
+        ": 123456782"
+      ],
+      "output": [
+        "ID",
+        ": [personal-number]"
+      ]
+    },
+    {
+      "name": "is before the number",
+      "input": [
+        "a",
+        "ת.ז",
+        "is 123456782"
+      ],
+      "output": [
+        "a",
+        "ת.ז",
+        "is [personal-number]"
+      ]
+    },
+    {
+      "name": "no. after a bank label",
+      "input": [
+        "a",
+        "bank account",
+        "no. 12345678"
+      ],
+      "output": [
+        "a",
+        "bank account",
+        "no. [personal-number]"
+      ]
+    },
+    {
+      "name": "hash after a hebrew account label",
+      "input": [
+        "a",
+        "חשבון בנק",
+        "#12345678"
+      ],
+      "output": [
+        "a",
+        "חשבון בנק",
+        "#[personal-number]"
+      ]
+    },
+    {
+      "name": "minus before the number",
+      "input": [
+        "passport",
+        "-123456782"
+      ],
+      "output": [
+        "passport",
+        "[personal-number]"
+      ]
+    },
+    {
+      "name": "hash after a public site stays",
+      "input": [
+        "a",
+        "GitHub account",
+        "#1234567"
+      ],
+      "output": [
+        "a",
+        "GitHub account",
+        "#1234567"
+      ]
+    },
+    {
+      "name": "a label of its own wins",
+      "input": [
+        "X",
+        "account 1234567"
+      ],
+      "output": [
+        "X",
+        "account [personal-number]"
+      ]
+    },
+    {
+      "name": "date after an ID label stays",
+      "input": [
+        "note",
+        "passport",
+        "2026-10-04"
+      ],
+      "output": [
+        "note",
+        "passport",
+        "2026-10-04"
+      ]
+    },
+    {
+      "name": "date after an ID label stays, first two tags",
+      "input": [
+        "ת.ז",
+        "2026-10-04"
+      ],
+      "output": [
+        "ת.ז",
+        "2026-10-04"
+      ]
+    },
+    {
+      "name": "date with spaces after an ID label stays",
+      "input": [
+        "passport",
+        " 2026 10 04 "
+      ],
+      "output": [
+        "passport",
+        " 2026 10 04 "
+      ]
+    },
+    {
+      "name": "digits that are no date after an ID label",
+      "input": [
+        "passport",
+        "2026-13-01"
+      ],
+      "output": [
+        "passport",
+        "[personal-number]"
+      ]
+    },
+    {
+      "name": "compact digits after an ID label",
+      "input": [
+        "passport",
+        "20261004"
+      ],
+      "output": [
+        "passport",
+        "[personal-number]"
+      ]
+    },
+    {
+      "name": "a label longer than the window labels nothing",
+      "input": [
+        "a",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb passport",
+        "123456782"
+      ],
+      "output": [
+        "a",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb passport",
+        "123456782"
+      ]
     }
   ]
 }

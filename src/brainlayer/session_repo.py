@@ -961,11 +961,11 @@ class SessionMixin:
         strings is normalized (bounded, fail-closed), so a token hidden behind a
         JSON escape is scrubbed as the value it decodes to.
         """
-        from .number_mask import mask_value_for_storage
+        from .number_mask import mask_tags_for_storage, mask_value_for_storage
         from .pipeline.cloud_scrub import normalize_json_strings, scrub_llm_output
 
-        def clean(value):
-            return mask_value_for_storage(scrub_llm_output(value))
+        def clean(value, mask=mask_value_for_storage):
+            return mask(scrub_llm_output(value))
 
         cursor = self.conn.cursor()
         enrichment = dict(enrichment)
@@ -993,16 +993,17 @@ class SessionMixin:
             if field not in json_fields:
                 enrichment[field] = clean(normalize_json_strings(value))
                 continue
+            mask = mask_tags_for_storage if field == "topic_tags" else mask_value_for_storage
             depth_used = 0
             if isinstance(value, str):
                 try:
                     value = json.loads(value)
                 except ValueError:
-                    enrichment[field] = clean(value)  # not JSON: stored as the text it is
+                    enrichment[field] = clean(value, mask)  # not JSON: stored as the text it is
                     continue
                 depth_used = 1
             value = normalize_json_strings(value, depth_used=depth_used)
-            enrichment[field] = json.dumps(clean(value))
+            enrichment[field] = json.dumps(clean(value, mask))
 
         cursor.execute(
             """

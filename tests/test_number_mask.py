@@ -498,17 +498,27 @@ def test_each_path_masks_the_body_once(writer, on, store, tmp_path, monkeypatch)
     assert seen == [BODY] * expected
 
 
-def test_the_classify_script_masks_its_labels(on, store, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "labels, chosen, expected",
+    [
+        ([f"passport {ID}", "plain"], [1, 1], [f"passport {MARK}", "plain"]),
+        # The label and its number stand side by side only once "plain" is left out.
+        (["passport", "plain", ID], [1, 0, 1], ["passport", MARK]),
+        (["passport", "plain", ID], [1, 1, 1], ["passport", "plain", ID]),
+        (["passport", ID], [0, 1], [ID]),
+    ],
+)
+def test_the_classify_script_masks_the_labels_it_chose(labels, chosen, expected, on, store, tmp_path, monkeypatch):
     script = load_hook("classify-all", "scripts")
-    (tmp_path / "training-meta.json").write_text(json.dumps({"active_labels": [f"passport {ID}", "plain"]}))
-    model = SimpleNamespace(predict=lambda texts: [[1, 1] for _ in texts])
+    (tmp_path / "training-meta.json").write_text(json.dumps({"active_labels": labels}))
+    model = SimpleNamespace(predict=lambda texts: [chosen for _ in texts])
     setfit = SimpleNamespace(SetFitModel=SimpleNamespace(from_pretrained=lambda _path: model))
     monkeypatch.setitem(sys.modules, "setfit", setfit)
     monkeypatch.setattr(script, "MODEL_DIR", tmp_path)
     monkeypatch.setattr(script, "DB_PATH", store.db_path)
     insert_canonical_chunk(store.conn, {"id": "a", "content": "synthetic row"})
     script.main()
-    assert json.loads(store.conn.execute("SELECT tags FROM chunks").fetchone()[0]) == [f"passport {MARK}", "plain"]
+    assert stored_tags(store) == expected
 
 
 def test_queue_event_carries_the_mark_only_when_on(store, tmp_path, monkeypatch):
@@ -783,6 +793,99 @@ def test_a_tag_list_is_masked_as_one_list(route, on, store):
             else:
                 _apply_enrichment(store.conn, {"chunk_id": "a", "enrichment": {"tags": tags}})
         assert stored_tags(store) == case["output"], case["name"]
+
+
+def queued(route, tags, folder, monkeypatch):
+    """Queue ``tags`` through one real writer and return the one event in its file."""
+    from brainlayer import queue_io
+    from brainlayer.mcp import store_handler
+
+    if route == "store":
+        queue_io.enqueue_store(content="synthetic row", chunk_id="a", tags=tags, queue_dir=folder)
+    elif route == "watcher":
+        event = {"chunk_id": "a", "content": "synthetic row", "metadata": {}, "source_file": "s", "created_at": WHEN}
+        optional = dict.fromkeys(["project", "content_type", "value_type", "sender", "conversation_id"])
+        queue_io.enqueue_watcher_chunk(**event, **optional, tags=tags, numbers_masked=[], queue_dir=folder)
+    elif route == "enrichment":
+        queue_io.enqueue_enrichment_updates([{"chunk_id": "a", "enrichment": {"tags": tags}}], queue_dir=folder)
+    else:
+
+        def full(*_args, **_options):
+            raise OSError("synthetic full disk")
+
+        folder.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(queue_io, "enqueue_jsonl", full)
+        monkeypatch.setattr(store_handler, "_get_pending_store_path", lambda: folder / "pending-stores.jsonl")
+        store_handler._queue_store({"content": "synthetic row", "chunk_id": "a", "tags": tags})
+    (event,) = queue_events(folder)
+    return event
+
+
+QUEUES = ["store", "watcher", "enrichment", "fallback"]
+
+
+@pytest.mark.parametrize("route", QUEUES)
+def test_a_queue_file_holds_masked_tags(route, on, store, tmp_path, monkeypatch):
+    for index, case in enumerate(TAG_LISTS):
+        event = queued(route, case["input"], tmp_path / str(index), monkeypatch)
+        tags = event["enrichment"]["tags"] if route == "enrichment" else event["tags"]
+        assert tags == case["output"], case["name"]
+        marked = "tags" in event.get(number_mask.MASKED_FIELDS_KEY, [])
+        assert marked == (route in ("store", "watcher") and bool(case["input"])), case["name"]
+        if route == "fallback":
+            continue
+        # The drain stores what the file holds: a second pass must not reach further.
+        store.conn.execute("DELETE FROM chunks")
+        if route == "enrichment":
+            insert_canonical_chunk(store.conn, {"id": "a", "content": "synthetic row"})
+        _apply_event(store.conn, event)
+        assert stored_tags(store) == case["output"], case["name"]
+
+
+@pytest.mark.parametrize("route", QUEUES)
+def test_a_queue_file_is_unchanged_when_off(route, tmp_path, monkeypatch):
+    event = queued(route, ["passport", ID], tmp_path / "queue", monkeypatch)
+    assert (event["enrichment"] if route == "enrichment" else event)["tags"] == ["passport", ID]
+    assert "tags" not in event.get(number_mask.MASKED_FIELDS_KEY, [])
+
+
+@pytest.mark.parametrize("route", QUEUES)
+def test_raw_tags_are_never_queued_when_the_mask_fails(route, broken, tmp_path, monkeypatch):
+    with pytest.raises(RuntimeError, match="synthetic failure"):
+        queued(route, ["passport", ID], tmp_path / "queue", monkeypatch)
+    assert not [path for path in tmp_path.rglob("*.jsonl") if ID in path.read_text()]
+
+
+@pytest.mark.parametrize("route", ["store", "watcher"])
+def test_a_credential_in_a_queued_tag_is_still_counted(route, on, store, tmp_path, monkeypatch):
+    token = "ghp_" + "0" * 36
+    event = queued(route, ["passport", ID, token], tmp_path / "queue", monkeypatch)
+    assert token not in json.dumps(event)
+    _apply_event(store.conn, event)
+    ((metadata,),) = store.conn.execute("SELECT metadata FROM chunks").fetchall()
+    assert json.loads(metadata)["secret_scrub_redactions"]
+
+
+def test_the_drain_trusts_a_true_marker_only(on, store):
+    for marked, expected in ((["content"], MARK), (["content", "tags"], ID)):
+        store.conn.execute("DELETE FROM chunks")
+        event = {"chunk_id": "a", "content": "synthetic row", "tags": ["passport", ID]}
+        _apply_store(store.conn, {**event, number_mask.MASKED_FIELDS_KEY: marked})
+        assert stored_tags(store) == ["passport", expected]
+
+
+@pytest.mark.parametrize("as_text", [False, True])
+def test_session_topic_tags_are_masked_as_one_list(as_text, on, store):
+    for case in TAG_LISTS:
+        tags = json.dumps(case["input"]) if as_text else case["input"]
+        store.upsert_session_enrichment({"session_id": "synthetic", "topic_tags": tags})
+        ((stored,),) = store.conn.execute("SELECT topic_tags FROM session_enrichments").fetchall()
+        assert (json.loads(stored) if stored else []) == case["output"], case["name"]
+
+
+def test_a_masked_number_item_becomes_text_and_the_others_keep_their_type(on):
+    tags = ["passport", int(ID), 7, 1.5, True, None, "plain"]
+    assert number_mask.mask_tags_for_storage(tags) == ["passport", MARK, 7, 1.5, True, None, "plain"]
 
 
 def test_an_update_masks_the_tag_list(on, store, monkeypatch):

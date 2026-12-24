@@ -143,6 +143,14 @@ def mask_tags_for_storage(value: object) -> object:
     return _mask_value(value, tags=True) if enabled() else value
 
 
+def mask_enrichment_for_storage(value: object) -> object:
+    """Mask an enrichment document, with its ``tags`` as one tag list."""
+    if not (enabled() and isinstance(value, dict) and "tags" in value):
+        return mask_value_for_storage(value)
+    rest = {key: item for key, item in value.items() if key != "tags"}
+    return {**_mask_value(rest), "tags": _mask_value(value["tags"], tags=True)}
+
+
 def _mask_value(value: object, **options: object) -> object:
     if isinstance(value, str):
         return mask_labelled_numbers(value, **options)

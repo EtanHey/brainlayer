@@ -78,7 +78,7 @@
     },
     "scripts/classify-all.py chunks": {
       "statements": 1,
-      "decision": "masked: the model's labels, before they are bound as tags"
+      "decision": "masked: the labels chosen for a row, as one tag list"
     },
     "scripts/cleanup-profanity-chunks.py chunks": {
       "statements": 1,

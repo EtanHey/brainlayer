@@ -34,6 +34,7 @@ from .dedupe import (
 from .ingest_guard import recursive_mcp_output_reason
 from .number_mask import (
     MASKED_FIELDS_KEY,
+    mask_enrichment_for_storage,
     mask_for_storage,
     mask_tags_for_storage,
     mask_value_for_storage,
@@ -953,7 +954,8 @@ def _apply_store(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
         metadata.update(raw_metadata)
     elif raw_metadata:
         logger.warning("Skipping non-object store metadata for chunk_id=%s", event.get("chunk_id"))
-    tags, tag_findings = scrub_tags(event.get("tags"))
+    already_masked = event.get(MASKED_FIELDS_KEY) or ()
+    tags, tag_findings = scrub_tags(event.get("tags"), numbers="tags" not in already_masked)
     # Metadata carried in on the event is stored free text too (#962 review N4).
     metadata, metadata_findings = scrub_nested(metadata)
     # Content findings merge last: the quarantine count describes the chunk body.
@@ -1221,7 +1223,7 @@ def _apply_enrichment(conn: apsw.Connection, event: dict[str, Any]) -> None:
     # A queued event may predate the scrub-before-cloud fix, so the drain scrubs
     # model output itself rather than trusting the producer. A scrub failure
     # raises and the event is not applied.
-    enrichment = mask_value_for_storage(scrub_llm_output(event.get("enrichment") or {}))
+    enrichment = mask_enrichment_for_storage(scrub_llm_output(event.get("enrichment") or {}))
     entities = mask_value_for_storage(scrub_llm_output(event.get("entities")))
     cols = _columns(conn, "chunks")
     if "content_hash" in cols and event.get("content_hash"):
@@ -1248,8 +1250,7 @@ def _apply_enrichment(conn: apsw.Connection, event: dict[str, Any]) -> None:
             updates[col] = enrichment[key]
     for key in ("tags", "primary_symbols", "external_deps", "key_facts", "resolved_queries", "sentiment_signals"):
         if key in cols and enrichment.get(key) is not None:
-            value = enrichment[key]
-            updates[key] = json.dumps(mask_tags_for_storage(value) if key == "tags" else value)
+            updates[key] = json.dumps(enrichment[key])
     if "resolved_query" in cols:
         resolved_query = enrichment.get("resolved_query")
         if (

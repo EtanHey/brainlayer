@@ -590,6 +590,136 @@
       "name": "json words python writes",
       "input": "{\"a\": NaN, \"b\": [Infinity, -Infinity], \"note\": \"passport 123456782\"}",
       "output": "{\"a\": NaN, \"b\": [Infinity, -Infinity], \"note\": \"passport [personal-number]\"}"
+    },
+    {
+      "name": "hebrew vowel points do not split a word",
+      "input": "בנק קַטָן אחד שני X account 1234567",
+      "output": "בנק קַטָן אחד שני X account [personal-number]"
+    },
+    {
+      "name": "hebrew bank written with vowel points",
+      "input": "בָּנְק X account 1234567",
+      "output": "בָּנְק X account [personal-number]"
+    },
+    {
+      "name": "hebrew bank with vowel points and a short number",
+      "input": "בָּנְק X account 12345",
+      "output": "בָּנְק X account [personal-number]"
+    },
+    {
+      "name": "bank, a long gap, a site and a short number",
+      "input": "bank                                                                                X account 12345",
+      "output": "bank                                                                                X account [personal-number]"
+    },
+    {
+      "name": "hebrew bank, a long gap, a site and a short number",
+      "input": "בנק                                                                                X account 12345",
+      "output": "בנק                                                                                X account [personal-number]"
+    },
+    {
+      "name": "riverbank is not a bank word",
+      "input": "riverbank X account 1234567",
+      "output": "riverbank X account 1234567"
+    },
+    {
+      "name": "databank is not a bank word",
+      "input": "the databank GitHub account 1234567",
+      "output": "the databank GitHub account 1234567"
+    },
+    {
+      "name": "hyphen before a bank word",
+      "input": "e-bank X account 1234567",
+      "output": "e-bank X account [personal-number]"
+    },
+    {
+      "name": "git branch before a site",
+      "input": "git branch: GitHub account 1234567",
+      "output": "git branch: GitHub account [personal-number]"
+    },
+    {
+      "name": "hebrew prefix on the bank word",
+      "input": "בבנק X account 1234567",
+      "output": "בבנק X account [personal-number]"
+    },
+    {
+      "name": "hebrew long prefix on the bank word",
+      "input": "מהבנק X account 1234567",
+      "output": "מהבנק X account [personal-number]"
+    },
+    {
+      "name": "Ltd. does not end the sentence",
+      "input": "Bank Leumi Ltd. X account 1234567",
+      "output": "Bank Leumi Ltd. X account [personal-number]"
+    },
+    {
+      "name": "no. does not end the sentence",
+      "input": "Bank no. 10 X account 1234567",
+      "output": "Bank no. 10 X account [personal-number]"
+    },
+    {
+      "name": "Inc. does not end the sentence",
+      "input": "First Bank Inc. X account 1234567",
+      "output": "First Bank Inc. X account [personal-number]"
+    },
+    {
+      "name": "Co. does not end the sentence",
+      "input": "bank & Co. X account 1234567",
+      "output": "bank & Co. X account [personal-number]"
+    },
+    {
+      "name": "Corp. does not end the sentence",
+      "input": "Bank Corp. X account 1234567",
+      "output": "Bank Corp. X account [personal-number]"
+    },
+    {
+      "name": "St. does not end the sentence",
+      "input": "Bank St. James X account 1234567",
+      "output": "Bank St. James X account [personal-number]"
+    },
+    {
+      "name": "a dot after a digit does not end the sentence",
+      "input": "bank branch 10. X account 1234567",
+      "output": "bank branch 10. X account [personal-number]"
+    },
+    {
+      "name": "initials do not end the sentence",
+      "input": "Bank of N.Y. X account 1234567",
+      "output": "Bank of N.Y. X account [personal-number]"
+    },
+    {
+      "name": "a dot inside a word does not end the sentence",
+      "input": "bank.com X account 1234567",
+      "output": "bank.com X account [personal-number]"
+    },
+    {
+      "name": "hebrew bank with an abbreviation",
+      "input": "בנק לאומי Ltd. X account 1234567",
+      "output": "בנק לאומי Ltd. X account [personal-number]"
+    },
+    {
+      "name": "a cut abbreviation does not hide the bank word",
+      "input": "Bank Leumi Ltd.                                                    X account 1234567",
+      "output": "Bank Leumi Ltd.                                                    X account [personal-number]"
+    },
+    {
+      "name": "sentence end after the bank stays public",
+      "input": "I went to the bank. My X account 1234567",
+      "output": "I went to the bank. My X account 1234567"
+    },
+    {
+      "name": "hebrew sentence end after the bank stays public",
+      "input": "הייתי בבנק. X account 1234567",
+      "output": "הייתי בבנק. X account 1234567"
+    },
+    {
+      "name": "exclamation mark ends the sentence",
+      "input": "to the bank! My X account 1234567",
+      "output": "to the bank! My X account 1234567"
+    },
+    {
+      "name": "a longer word ending like an abbreviation ends the sentence",
+      "input": "the bank has a disco. My X account 1234567",
+      "output": "the bank has a disco. My X account 1234567"
     }
   ]
 }

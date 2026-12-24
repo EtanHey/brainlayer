@@ -505,6 +505,10 @@ def _queue_store(item: dict):
     except Exception:
         logger.debug("Unified queue write failed; falling back to pending-stores.jsonl", exc_info=True)
 
+    from ..queue_io import mask_queue_tags
+
+    # The replay scrubs and masks again, so the line carries no marker.
+    item["tags"] = mask_queue_tags({"tags": item.get("tags")})["tags"]
     path = _get_pending_store_path()
     with _pending_store_file_lock(path):
         # Legacy fallback file shares this lock with the flusher to avoid append/rewrite loss.

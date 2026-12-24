@@ -758,11 +758,18 @@ What stays as it is:
 - calendar dates and times after a bank label, and accounts named as a public site's
   (`GitHub account 1234567`), unless a bank word (`bank`, `branch`, `בנק`, `סניף`) comes before the
   site in the same sentence with at most three words between (`Bank Leumi X account 1234567` is
-  masked). Any `.`, `!` or `?` ends a sentence, and a word joined by a hyphen or a quote mark counts
-  as one. A Unix time after a bank label looks like an account and is masked;
+  masked). A bank word counts with Hebrew prefixes, vowel points or a hyphen (`מהבנק`,
+  `bank-account`); in English it has to start the word, so `riverbank` is none. `!`, `?` and `.` end a
+  sentence, except a dot after a digit, inside a word (`bank.com`, `N.Y.`) or after `Ltd`, `no`, `Inc`,
+  `Co`, `Corp` or `St`. A word joined by a dot, a hyphen or a quote mark counts as one. If the sentence
+  starts more than 64 characters before the number, and three words or fewer are in view before the
+  site, the number is masked. A Unix time after a bank label looks like an account and is masked;
 - an ID with a space or hyphen and another number right after it (`ID 123456782 42`). The digits are
   read as one number, so most of these stay. If the joined digits pass as an ID, both are masked;
-- a number in one tag when its label is not in the same tag or the one right before it;
+- a number in one tag when its label is not in the same tag or the one right before it. A tag of more
+  than 64 characters is not a label for the next one;
+- a tag that is only a real year-first date with separators (`2026-10-04`), also right after an ID label.
+  Eight digits without separators can be an old ID, so `20261004` is still checked as one;
 - JSON keys. Only values are masked, because two keys masked to the same text would lose a value;
 - metadata fields that point somewhere, at any depth: ids, paths, links, hashes, project and branch
   names. `POINTER_FIELDS` in `src/brainlayer/number_mask.py` lists them. One value or a list of values
@@ -801,7 +808,9 @@ existing statement that starts to carry other text.
 
 BrainBar stores memories without Python and has its own copy of the
 rule; both sides assert the same fixtures. JSON stays valid (a masked JSON number becomes a string),
-and the words around a number stay searchable.
+and the words around a number stay searchable. A tag list keeps its count and order. A number item that
+is masked becomes the text `[personal-number]`, and every other item keeps its type. Masking tags a second
+time can mask more, because a masked tag can be shorter than the 64 characters a label may have.
 
 If the mask itself fails, the raw text is not stored:
 
@@ -818,7 +827,8 @@ It does not change rows already stored, session files, backups or the prompt rou
 setting on, a reread through the watcher, index, T3 or the queue finds a row that was masked in place
 under its old id. If you turn it on and read a session again before its old rows are masked, the
 unmasked row can stay beside the new one. Two memories that differ only in a masked number merge. The
-Python write queue can hold unmasked text until the drain runs.
+Python write queue can hold unmasked text until the drain runs, but never unmasked tags: they are masked
+before the file is written.
 
 ### Filter command output before sharing
 
@@ -833,7 +843,7 @@ labelled bank account numbers with `[personal-number]`. It checks the ID, card a
 IBAN check digits. A labelled ID with a space and another number after it is read as one number and
 usually stays. Dates and times after a bank label stay. So do accounts named as a public
 site's, such as GitHub, unless a bank word comes at most three words before the site in the same
-sentence.
+sentence (see [the full rule](#mask-labelled-personal-numbers-in-stored-text)).
 Use `--all-numbers` for outgoing packets to also mask standalone
 runs of seven or more digits, including spaces and hyphens, except year-first dates.
 This option also masks day-first dates and all-digit short commit IDs of at least

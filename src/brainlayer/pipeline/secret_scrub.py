@@ -478,12 +478,13 @@ def merge_scrub_metadata(metadata: dict | None, found: dict) -> dict:
     return merged
 
 
-def scrub_tags(tags: object) -> tuple[object, dict]:
+def scrub_tags(tags: object, *, numbers: bool = True) -> tuple[object, dict]:
     """Scrub each string tag and report what was found, like ``scrub_for_storage``.
 
     Returns the tags (any non-list shape passes through unchanged) and the
     findings to fold into the chunk metadata with ``merge_scrub_metadata``.
-    BrainBar's store path records tag findings the same way.
+    BrainBar's store path records tag findings the same way. ``numbers=False`` is for tags whose
+    labelled personal numbers are already masked.
     """
     if not isinstance(tags, (list, tuple)):
         return tags, {}
@@ -496,8 +497,10 @@ def scrub_tags(tags: object) -> tuple[object, dict]:
             scrubbed.append(result.text)
         else:
             scrubbed.append(tag)
-    # The whole list at once: the label can be in one tag and its number in the next.
-    return mask_tags_for_storage(scrubbed), ({"secret_scrub_redactions": sorted(providers)} if providers else {})
+    if numbers:
+        # The whole list at once: the label can be in one tag and its number in the next.
+        scrubbed = mask_tags_for_storage(scrubbed)
+    return scrubbed, ({"secret_scrub_redactions": sorted(providers)} if providers else {})
 
 
 def scrub_nested(value: object) -> tuple[object, dict]:
