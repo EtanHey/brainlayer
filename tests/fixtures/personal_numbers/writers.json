@@ -17,7 +17,7 @@
   "search_copies_and_bookkeeping": "chunks_fts\\w*|chunk_vectors\\w*|chunk_fts_rowids|chunk_tags|git_memories_fts|kg_entities_fts|session_enrichments_fts|kg_vec_entities|vec_cluster_centroids|temp|schema_migrations|brainlayer_meta|_brainlayer_bitemporal_clock",
   "decisions": {
     "brain-bar/Sources/BrainBar/BrainDatabase.swift brainbar_agents": {
-      "statements": 6,
+      "statements": 7,
       "decision": "identity: names, aliases, paths, ids and plan names must stay equal to what they point at"
     },
     "brain-bar/Sources/BrainBar/BrainDatabase.swift brainbar_subscriptions": {
