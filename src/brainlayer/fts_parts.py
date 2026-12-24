@@ -31,7 +31,8 @@ _SMALL_QUERY_PARTS = 4
 # A query of only common words gains little from parts, and they would cost it the time to finish.
 # Up to this many parts' worth of matches it usually fits the clock, so it runs as one statement.
 _COMMON_QUERY_PARTS = 25
-# Before a small query runs as one statement, the rows ranked first are at most this share of its matches.
+# Before a small query runs as one statement, its rarest word is ranked, plus more rare words while they
+# hold at most 1 in this many of its matches.
 _FIRST_SHARE = 4
 # Far above the noise of adding a query's words in another order, far below any real difference.
 _NOISE = 1e-12
