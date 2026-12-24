@@ -563,12 +563,21 @@ def _observe(host: dict, cfg: dict, hstate: dict, clock: float, epoch: str) -> N
     for issue, episode in episodes.items():
         source = _source_of(issue)
         if episode["open"] and issue not in issues | held and (source in measured if source else reached):
-            episode.update(open=False, closed_at=clock)
-    hstate["unmeasured"] = sorted(
-        i
-        for i, e in episodes.items()
-        if e["open"] and i not in observed and (not reached or _source_of(i) not in measured)
-    )
+            episode.update(open=False, closed_at=clock, closed_seq=episode["seq"])
+    # Issues whose open or closed state this very run confirms. Only these repeat or end.
+    current = set()
+    for issue, episode in episodes.items():
+        source, present = _source_of(issue), issue in observed | held
+        fresh = source in measured if source else reached
+        if episode["open"]:
+            # A stale badge still lists its old codes; the stale badge itself is the alert.
+            if fresh or (issue in observed and not issue.startswith("badge:")):
+                current.add(issue)
+        elif present:
+            episode.update(closed_at=clock, closed_seq=episode["seq"])  # The quiet period starts again.
+        elif fresh:
+            current.add(issue)
+    hstate["current"] = sorted(current)
     # An episode some destination has not heard the end of is kept until it has.
     closed = sorted((e["seq"], i) for i, e in episodes.items() if not e["open"] and not _owes_an_end(e, cfg))
     for _, issue in closed[: max(0, len(closed) - MAX_CLOSED)]:
@@ -622,26 +631,43 @@ def _episode_of(state: dict, event: dict):
     return state["hosts"].get(event.get("host"), {}).get("episodes", {}).get(event.get("issue"))
 
 
-def _cancel(state: dict, dest: str) -> None:
-    """Drop undelivered news that is no longer true. The primary keeps every opening it is owed."""
-
-    def holds(event):
-        episode = _episode_of(state, event)
-        if dest == "primary" and event.get("kind", "blocked") == "blocked":
-            return True
-        if episode is None:
-            return False
-        if event["kind"] == "cleared":
-            return not episode["open"]
-        return episode["open"] and not episode["acknowledged"]
-
-    key = OUTBOXES[dest]
-    state[key] = [event for event in state[key] if holds(event)]
-
-
 def _since(clock: float, then: float) -> float:
     """Seconds since `then`. A `then` in the future (the clock was set back) never holds news back."""
     return clock - then if clock >= then else math.inf
+
+
+def _over(cfg: dict, hstate: dict, issue: str, episode: dict, clock: float) -> bool:
+    """This run saw the alert gone, and it has stayed gone for `flap_seconds`."""
+    gone = not episode["open"] and issue in hstate.get("current", [])
+    return gone and _since(clock, episode["closed_at"]) >= cfg["flap_seconds"]
+
+
+def _known(hstate: dict, issue: str) -> bool:
+    """A badge code is only passed on from a fresh badge."""
+    return issue in hstate.get("current", []) or not issue.startswith("badge:")
+
+
+def _cancel(cfg: dict, state: dict, dest: str, clock: float) -> None:
+    """Drop undelivered news that this run does not confirm. The primary keeps every opening it is owed."""
+    kept = []
+    for event in state[OUTBOXES[dest]]:
+        episode, kind = _episode_of(state, event), event.get("kind", "blocked")
+        if dest == "primary" and kind == "blocked":
+            kept.append(event)
+            continue
+        if episode is None:
+            continue
+        hstate, issue = state["hosts"][event["host"]], event["issue"]
+        if kind == "cleared":
+            if _over(cfg, hstate, issue, episode, clock):
+                kept.append(event)
+            elif dest in episode.get("told", {}):
+                # A crash may have hidden that the end arrived, so a new opening must not wait.
+                episode["told"][dest]["at"] = clock - cfg["flap_seconds"]
+        elif episode["open"] and not episode["acknowledged"] and event["seq"] == episode["seq"]:
+            if _known(hstate, issue) if kind == "blocked" else issue in hstate["current"]:
+                kept.append(event)
+    state[OUTBOXES[dest]] = kept
 
 
 def _plan(cfg: dict, state: dict, dest: str, clock: float) -> None:
@@ -651,7 +677,7 @@ def _plan(cfg: dict, state: dict, dest: str, clock: float) -> None:
     An end waits until the issue has stayed closed for `flap_seconds`, and a new opening waits
     that long after the last report unless the end was told. So a flapping issue is reported at
     most once per `flap_seconds`, and the last word on an open one is never "cleared".
-    A repeat says "still", so it also waits for evidence: an unreachable Mac repeats only that.
+    Repeats and ends need this run's own evidence: an unreachable Mac repeats only that.
     """
     queue, limits = state[OUTBOXES[dest]], cfg.get(dest)  # The primary has no limits of its own.
     waiting: dict = {}
@@ -664,19 +690,19 @@ def _plan(cfg: dict, state: dict, dest: str, clock: float) -> None:
             quiet = episode["acknowledged"] or issue in hstate.get("warnings", [])
             suffix = "" if dest == "primary" else ".esc"
             if not episode["open"]:
-                over = _since(clock, episode.get("closed_at", 0)) >= cfg["flap_seconds"]
-                if told and told["open"] and over and not mine:
+                if told and told["open"] and not mine and _over(cfg, hstate, issue, episode, clock):
                     queue.append(_event(host, issue, episode, "cleared", clock, suffix + ".cleared"))
             elif told and told["seq"] == episode["seq"]:
                 due = cfg["repeat_seconds"] and _since(clock, told["at"]) >= cfg["repeat_seconds"]
-                if due and not mine and not quiet and issue not in hstate.get("unmeasured", []):
+                if due and not mine and not quiet and issue in hstate["current"]:
                     queue.append(_event(host, issue, episode, "still", clock, f"{suffix}.r{told['n'] + 1}"))
             elif not any(event["seq"] == episode["seq"] for event in mine):
-                last = [event["at"] for event in mine] + ([told["at"]] if told and told["open"] else [])
-                if last and _since(clock, max(last)) < cfg["flap_seconds"]:
+                spoke = told and told["open"] and _since(clock, told["at"]) < cfg["flap_seconds"]
+                if spoke and not mine:  # An opening still owed takes this one in instead.
                     continue
                 if limits and (
                     quiet
+                    or not _known(hstate, issue)
                     or _since(clock, episode["opened_at"]) < limits["after_seconds"]
                     or not any(p.fullmatch(issue) for p in limits["issues"])
                 ):
@@ -684,6 +710,27 @@ def _plan(cfg: dict, state: dict, dest: str, clock: float) -> None:
                 queue.append(_event(host, issue, episode, "blocked", clock, suffix))
                 if dest == "escalation":
                     episode["escalated"] = True  # Keeps a rollback to the older relay from resending.
+    _merge_openings(cfg, queue)
+
+
+def _merge_openings(cfg: dict, queue: list) -> None:
+    """Undelivered openings of one alert become one entry: the newest, which says since when and how often."""
+    labels, merged = {host["id"]: host["label"] for host in cfg["hosts"]}, {}
+    for position, event in enumerate(queue):
+        opening = event.get("kind") == "blocked"
+        key = (event["host"], event["issue"]) if opening else position
+        if key in merged:
+            first, last = sorted((merged[key], event), key=lambda e: e["seq"])
+            times = first.get("opened", 1) + last.get("opened", 1)
+            event = {**last, "opened": times, "since": first.get("since", first["ts"])}
+            since = event["since"][:16].replace("T", " ")
+            label = labels.get(event["host"], event["host"])
+            event["plain"] = (
+                _sentence(label, event["issue"], "blocked", event["id"])
+                + f" It opened {times} times since {since} UTC, before this could be written."
+            )
+        merged[key] = event
+    queue[:] = merged.values()
 
 
 def _mark_told(state: dict, dest: str, events: list, clock: float) -> None:
@@ -764,7 +811,9 @@ def _adopt(state: dict, clock: float) -> None:
     """Fill in what a state written by an older relay does not record; nothing is resent for it.
 
     Old closed episodes owe nobody an end. Old open ones count as told now, so their repeats
-    start a full `repeat_seconds` from the upgrade instead of all at once.
+    start a full `repeat_seconds` from the upgrade instead of all at once. An older relay also
+    closes an episode without saying when, or leaves an earlier episode's time; its quiet period
+    starts now. `closed_seq` names the episode a closing time belongs to.
     """
     state.setdefault("wake_outbox", [])
     for host_id, host in state["hosts"].items():
@@ -773,9 +822,14 @@ def _adopt(state: dict, clock: float) -> None:
             for dest, suffix in (("primary", ""), ("escalation", ".esc")):
                 ids = {event_id + suffix for event_id in _episode_ids(host_id, issue, episode)}
                 pending[dest] = [event for event in state[OUTBOXES[dest]] if event["id"] in ids]
-                for event in pending[dest]:
-                    if "kind" not in event:
-                        event.update(host=host_id, issue=issue, seq=episode["seq"], kind="blocked", at=clock)
+                own = re.compile(
+                    rf"bl-{re.escape(host_id)}-(?:{state['epoch']}-)?([0-9]+)-{re.escape(issue.replace(':', '.'))}{re.escape(suffix)}"
+                )
+                for event in state[OUTBOXES[dest]]:
+                    if "kind" not in event and (match := own.fullmatch(event["id"])):
+                        event.update(host=host_id, issue=issue, seq=int(match[1]), kind="blocked", at=clock)
+            if not episode["open"] and episode.get("closed_seq") != episode["seq"]:
+                episode.update(closed_at=clock, closed_seq=episode["seq"])
             if "told" in episode:
                 continue
             episode["told"] = {}
@@ -865,6 +919,7 @@ def _validate_state(state) -> None:
             require(sequence(episode.get("seq")) and 0 < episode["seq"] <= host.get("seq", 0))
             if state["version"] == 4:
                 require(moment(episode.get("opened_at")) and moment(episode.get("closed_at", 0)))
+                require(sequence(episode.get("closed_seq", 0)))
                 told = episode.get("told", {})
                 require(isinstance(told, dict) and set(told) <= set(OUTBOXES))
                 for last in told.values():
@@ -884,7 +939,8 @@ def _validate_state(state) -> None:
         require(isinstance(event, dict))
         require(all(single_line(event.get(key)) for key in ("id", "ts", "line")))
         require(re.fullmatch(r"[a-z0-9][a-z0-9._-]*", event["id"]))
-        require("plain" not in event or single_line(event["plain"]))
+        require(all(single_line(event[key]) for key in ("plain", "since") if key in event))
+        require(sequence(event.get("opened", 1)))
         if "kind" in event:
             require(event["kind"] in KINDS and sequence(event.get("seq")) and moment(event.get("at")))
             require(single_line(event.get("host")) and single_line(event.get("issue")))
@@ -1020,7 +1076,7 @@ def _escalate(cfg: dict, state: dict, path: Path, clock: float, primary_lines=No
     state["escalation_inbox"] = escalation["inbox"]
     if primary_lines is not None:
         _rebind_migrated(cfg, state, clock, primary_lines)
-    _cancel(state, "escalation")
+    _cancel(cfg, state, "escalation", clock)
     _plan(cfg, state, "escalation", clock)
     _save_state(path, state)
     _deliver(escalation, state, path, clock, "escalation")
@@ -1080,6 +1136,7 @@ def _wake_url(path: str) -> str:
 def _tls_context() -> ssl.SSLContext:
     """Always verifies. A Python that came without certificates uses the ones macOS ships."""
     context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2  # The system Python would still offer 1.0.
     if not context.cert_store_stats()["x509_ca"]:
         try:
             context.load_verify_locations(SYSTEM_CA_FILE)
@@ -1145,7 +1202,7 @@ def _wake_body(events: list) -> bytes:
 
 def _wake(cfg: dict, state: dict, path: Path, clock: float) -> None:
     """Everything due goes in one POST, saved as pending before it is sent."""
-    _cancel(state, "wake")
+    _cancel(cfg, state, "wake", clock)
     _plan(cfg, state, "wake", clock)
     _save_state(path, state)
     url = _wake_url(cfg["wake"]["url_file"])
@@ -1180,6 +1237,8 @@ def run(config_path: Path, *, clock=time.time, accept_new_epoch=False) -> int:
     with lock:
         try:
             state = _load_state(state_dir / "state.json", cfg["inbox"], accept_new_epoch, clock())
+            for hstate in state["hosts"].values():
+                hstate["current"] = []  # Nothing is current until this run has seen it.
             for host in cfg["hosts"]:
                 hstate = state["hosts"].setdefault(host["id"], {})
                 _observe(host, cfg, hstate, clock(), state["epoch"])
@@ -1189,7 +1248,7 @@ def run(config_path: Path, *, clock=time.time, accept_new_epoch=False) -> int:
                     print(f"WARNING: host={host['id']} unconfirmed={','.join(hstate['warnings'])}", file=sys.stderr)
             path = state_dir / "state.json"
             _apply_acks(state)
-            _cancel(state, "primary")
+            _cancel(cfg, state, "primary", clock())
             _plan(cfg, state, "primary", clock())
             _save_state(path, state)
             errors, primary_lines = [], None
@@ -1206,7 +1265,7 @@ def run(config_path: Path, *, clock=time.time, accept_new_epoch=False) -> int:
                 )
                 state["acknowledged_event_ids"] = sorted(acknowledged)
                 _apply_acks(state)
-                _cancel(state, "primary")
+                _cancel(cfg, state, "primary", clock())
                 _save_state(path, state)
                 _deliver(cfg, state, path, clock())
             except RelayError as exc:

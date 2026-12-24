@@ -122,17 +122,25 @@ received (`told` in state). From that it queues one of three records:
 |---|---|---|
 | Opening, `@orc BLOCKED:` | Primary: at once. The other two: after `after_seconds`, for matching `issues`, without an ACK | `<id>` (primary), `<id>.esc` (second file) |
 | Repeat, `@orc BLOCKED:` with a sentence that starts `<label>, still:` | Every `repeat_seconds` (7200) while the issue is open, measured and not acknowledged. The sentence holds the exact ACK line that stops it | the same ID plus `.r1`, `.r2`, … |
-| End, `@orc CLEARED:` | Once, when the issue has stayed closed for `flap_seconds` (1800), and only to a destination that got the opening. An ACK does not suppress it | the same ID plus `.cleared` |
+| End, `@orc CLEARED:` | Once, when this run sees the issue gone and it has stayed gone for `flap_seconds` (1800), and only to a destination that got the opening. An ACK does not suppress it | the same ID plus `.cleared` |
 
 - **Flapping.** A new opening waits until `flap_seconds` after the last report, unless the end was
   told in between. So an issue that keeps opening and closing is reported at most once per 30
   minutes, and the last word about an issue that is still open is never "cleared". If the end
   belongs to a later episode than the opening that was told, match the two by host and issue.
+- **An end needs evidence from the same run.** If the fault is seen again, even in one unconfirmed
+  reading, the 30 minutes start again and an end not yet delivered is dropped. An unreachable Mac or
+  a stale badge ends nothing.
+- **One entry per alert per run.** Openings of one alert that could not be written to the primary
+  become one entry: the newest ID, with "It opened 9 times since <first time> UTC, before this could
+  be written." in its sentence.
 - **Repeats need evidence.** "Still" is only said about an issue measured in this run. While a Mac
-  is unreachable only `host-unreachable` repeats; a stale badge repeats `health-stale`, not old codes.
+  is unreachable only `host-unreachable` repeats. A stale badge is itself the alert (`health-stale`): its old
+  codes are not repeated, and not passed on to the two optional destinations, until a fresh badge
+  confirms them. The primary still records such a code once, when it opens.
 - **Undelivered news that is no longer true is dropped** for the two optional destinations: an
-  opening or repeat when the issue closed or was acknowledged, an end when it reopened. The
-  primary keeps every opening it is owed.
+  opening or repeat when the issue closed, was acknowledged or opened anew, or when this run no
+  longer confirms it. The primary keeps every opening it is owed, merged as above.
 - A clock set back never holds a report back; it can cause one extra.
 - Critical issues only. A badge **warning** opens no episode and reaches no file, however long it
   lasts, except that a warning keeps an already open episode of the same code open.
@@ -292,7 +300,7 @@ failure of another destination:
 | `wake-http-<code>` | The server answered something other than 2xx |
 | `wake-timeout`, `wake-failed` | No complete answer in time; no connection |
 
-**Certificates.** Verification is always on. Use `/usr/bin/python3`: it verified every public host tried. A
+**Certificates.** Verification is always on, and nothing below TLS 1.2 is offered. Use `/usr/bin/python3`: it verified every public host tried. A
 python.org framework Python has no certificates of its own; the relay then loads the bundle macOS
 ships at `/etc/ssl/cert.pem`. That bundle lacks some newer roots, so a host can still fail there with
 `wake-certificate` while `/usr/bin/python3` accepts it.
@@ -346,12 +354,14 @@ an undelivered escalation's record and dedup ID. A record whose line was already
 finishes delivery under its original ID before rebinding, preserving retry dedup. Migration does not resend
 already delivered primary events. Invalid timestamps (including booleans, nonfinite and huge
 values), flags or IDs fail closed and preserve the original state bytes.
-Destinations' memory (`told`, `closed_at`), `wake_outbox` and `badge_stamp` are optional
+Destinations' memory (`told`, `closed_at`, `closed_seq`), `wake_outbox` and `badge_stamp` are optional
 version-4 fields, so a version-4 state from before them loads unchanged. On that first run nothing
 already delivered is resent, old open episodes count as told at the upgrade (their first repeat
 comes a full `repeat_seconds` later), old closed ones get no end record, and open issues that the
 new defaults forward go out at once. The earlier version-4 relay ignores these fields and can take
 the state back; it sends no repeats, ends or webhook calls. Its config check ignores `wake`.
+It also closes episodes without recording when, so after returning to this version the 30 minutes
+before an end start at the first run that sees such an episode.
 Rolling back to a version-3-only or version-2-only relay explicitly fails closed with exit 2 and
 `state-corrupt`, preserving version-4 state; use the newer relay to resume. Do not downgrade or
 delete state to force a rollback.
@@ -398,8 +408,22 @@ delete state to force a rollback.
    only within the deployment's authorization. Active issues reach the primary on the first run;
    escalation waits for the episode threshold and honors primary ACKs.
 6. Updating an installed relay: an existing config stays valid. An explicit `issues` or
-   `after_seconds` in it still wins over the defaults. Pin the new bytes (step 3), then render and
-   reload the LaunchAgent as well: its interval (120 s) and `ProcessType` (`Standard`, because
-   macOS starves `Background` jobs first on a loaded Mac) live in the plist, not in the script.
+   `after_seconds` in it still wins over the defaults. Pin the new bytes (step 3), then replace the
+   LaunchAgent as well: its interval (120 s) and `ProcessType` (`Standard`, because macOS starves
+   `Background` jobs first on a loaded Mac) live in the plist, and a loaded job keeps its old values
+   until it is replaced. Render the new plist over the installed one, lint it, then:
+
+   ```sh
+   job="gui/$(id -u)/com.etanhey.brainlayer-health-relay"
+   launchctl bootout "$job"
+   launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.etanhey.brainlayer-health-relay.plist
+   launchctl print "$job" | grep -E 'run interval|spawn type'
+   ```
+
+   `bootout` fails harmlessly if the job was not loaded. If `bootstrap` reports an input/output error, the old
+   job is still stopping: wait a few seconds and repeat it. The last command reads the **loaded** job:
+   it must say `run interval = 120 seconds`, and its spawn type must not be `background`. Stopping a
+   run half way is safe; the next one retries what was pending. Then check that `status.json` `ts`
+   advances about every two minutes.
 7. For the webhook, write the URL file with mode 0600 outside any repo, add `wake` to the config, and
    check that `status.json` has `wake_error: null` after the next run.

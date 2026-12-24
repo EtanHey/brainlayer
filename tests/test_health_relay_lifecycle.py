@@ -241,37 +241,44 @@ def test_no_end_is_told_while_the_fault_is_back(real, env):
 
 
 def test_a_fault_seen_once_in_the_quiet_period_starts_it_again(real, env):
-    faulty = (1000, 1120, 3000)  # Closed at 1480; the single reading at 3000 never reopens it.
+    faulty = (1000, 1120, 3040)  # Closed at 1480; the single reading at 3040 never reopens it.
     ended = None
     for at in range(1000, 6001, TICK):
-        assert _tick(real, env, at, *(["mcp-transport"] if at in faulty or at == 3040 else [])) == 0
-        if at == 3040:
-            restarted = at
+        assert _tick(real, env, at, *(["mcp-transport"] if at in faulty else [])) == 0
         if ended is None and "cleared" in _heard(env):
             ended = at
     assert _heard(env) == ["blocked", "cleared"]
-    assert 1800 <= ended - restarted < 1800 + TICK
+    assert 1800 <= ended - faulty[-1] < 1800 + TICK
+
+
+def _away(env, away=True):
+    here, there = env["primary"], env["tmp"] / "away"
+    (here if away else there).rename(there if away else here)
 
 
 @pytest.mark.parametrize("back", [True, False], ids=["fault-back", "unreachable"])
-def test_an_undelivered_end_is_dropped_when_it_is_no_longer_known_to_be_true(relay, env, monkeypatch, back):
+def test_an_undelivered_end_is_dropped_when_this_run_does_not_confirm_it(relay, env, monkeypatch, back):
+    _tick(relay, env, 900)
+    _away(env)
     _tick(relay, env, 1000, "mcp-transport")
     _tick(relay, env, 1120)
-    env["primary"].rename(env["tmp"] / "away")
-    assert _tick(relay, env, 3000) == 1  # The end is due but cannot be written.
+    _away(env, False)
+    assert _tick(relay, env, 2900) == 0  # The opening arrives late,
+    _away(env)
+    assert _tick(relay, env, 3000) == 1  # so its end is due soon after, but cannot be written.
     assert [event["kind"] for event in _state(env)["outbox"]] == ["cleared"]
-    (env["tmp"] / "away").rename(env["primary"])
+    _away(env, False)
+    if back:
+        # A crash could have hidden that the end was written, so the new opening does not wait.
+        assert _tick(relay, env, 3120, "mcp-transport") == 0
+        assert _heard(env) == ["blocked", "blocked"]
+        return
     with monkeypatch.context() as patch:
-        if back:
-            assert _tick(relay, env, 3120, "mcp-transport") == 0
-            # The end may have been written before a crash, so the new opening does not wait.
-            assert _heard(env) == ["blocked", "blocked"]
-            return
         patch.setattr(relay, "_snapshot", lambda *args: None)
         assert _run_at(relay, env, 3120) == 0
-        assert "cleared" not in _heard(env)
+        assert _heard(env) == ["blocked"]
     assert _tick(relay, env, 3240) == 0
-    assert _heard(env)[-1] == "cleared"
+    assert _heard(env) == ["blocked", "cleared"]
 
 
 def _openings(env, issue=MCP):
@@ -281,9 +288,9 @@ def _openings(env, issue=MCP):
 def test_a_returning_primary_file_gets_one_entry_per_alert(real, env):
     for step in range(51):
         if step == 1:
-            env["primary"].rename(env["tmp"] / "away")
+            _away(env)
         if step == 50:
-            (env["tmp"] / "away").rename(env["primary"])
+            _away(env, False)
             assert _openings(env) == 0
         _tick(real, env, 1000 + TICK * step, *(["mcp-transport"] if step % 6 < 2 else []))
     assert _heard(env) == ["blocked"] and _state(env)["outbox"] == []
@@ -341,6 +348,22 @@ def test_an_end_waits_after_an_older_version_closed_the_episode(relay, env, left
     assert _heard(env)[-1] == "cleared"
 
 
+def test_a_repeat_owed_for_an_earlier_episode_is_not_sent_beside_the_new_opening(relay, env):
+    """The older relay may close and reopen an alert while this version's repeat is still pending."""
+    _tick(relay, env, 1000, "mcp-transport")
+    _away(env)
+    assert _tick(relay, env, 1000 + 2 * HOUR, "mcp-transport") == 1
+    path, state = env["tmp"] / "state/state.json", _state(env)
+    assert [event["kind"] for event in state["outbox"]] == ["still"]
+    state["hosts"]["studio"]["seq"] = 2
+    newer = f"bl-studio-{EPOCH}-2-job-alert.mcp-transport"
+    state["hosts"]["studio"]["episodes"][MCP].update(seq=2, event_id=newer, escalated=False)
+    path.write_text(json.dumps(state))
+    _away(env, False)
+    assert _tick(relay, env, 1000 + 2 * HOUR + TICK, "mcp-transport") == 0
+    assert _heard(env) == ["blocked", "blocked"]
+
+
 def _hours_ago(hours, seconds=0):
     return (datetime.now(timezone.utc) - timedelta(hours=hours, seconds=seconds)).isoformat()
 
@@ -360,10 +383,10 @@ def test_a_stale_badge_is_the_alert_and_its_old_codes_are_not_repeated_or_forwar
 def test_an_undelivered_repeat_of_a_badge_code_is_dropped_when_the_badge_goes_stale(relay, env):
     _badge(env, "outcome_ingest")
     assert _run_at(relay, env, 1000) == 0
-    env["primary"].rename(env["tmp"] / "away")
+    _away(env)
     assert _run_at(relay, env, 1000 + 2 * HOUR) == 1
     assert [event["kind"] for event in _state(env)["outbox"]] == ["still"]
-    (env["tmp"] / "away").rename(env["primary"])
+    _away(env, False)
     _badge(env, "outcome_ingest", stamp=_hours_ago(3))
     assert _run_at(relay, env, 1000 + 2 * HOUR + TICK) == 0
     assert "still" not in _heard(env)

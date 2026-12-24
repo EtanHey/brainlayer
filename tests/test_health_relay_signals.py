@@ -631,7 +631,7 @@ def test_badge_mute_preserves_episode_until_validated_absence(relay, env, finish
     _host(env["m4"], active=active)
     assert relay.run(env["config"]) == 0
     episode = _state(env)["hosts"]["m4-max"]["episodes"]["badge:canary-failed"]
-    closed = {"closed_at": episode.get("closed_at")} if finish == "absent" else {}
+    closed = {"closed_at": episode.get("closed_at"), "closed_seq": original["seq"]} if finish == "absent" else {}
     assert episode == {**original, "open": finish != "absent", **closed}
     assert _issues(env) == ["badge:canary-failed"]
 

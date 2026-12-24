@@ -2940,6 +2940,16 @@
         "target": "os.execv"
       }
     },
+    "628b7aa0b1a3aa13960f39c87c12a75818bb25d221fd787a0342bf12524fd8ea": {
+      "non_cloud_purpose": "Health relay builds a certificate-verifying TLS context for the operator's configured webhook; sends nothing itself.",
+      "site": {
+        "call_sha256": "f1d27259201a31a00789f328a5e4b4730e3a0d3922417a35f8d370b0de9b20dc",
+        "kind": "callable_reference",
+        "owner": "<module>._tls_context",
+        "path": "scripts/health_relay/health_relay.py",
+        "target": "ssl.TLSVersion.TLSv1_2"
+      }
+    },
     "62fbaece3793c13e51d03b18e1cc23af7a77d3a71193fe5234582a828ffcad51": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/setup.py <module>.verify_mcp_transport",
       "site": {
