@@ -384,6 +384,14 @@
       "statements": 2,
       "decision": "masked: description, metadata, properties, fact and context; entity names and aliases are identities"
     },
+    "src/brainlayer/mask_at_rest.py {_quote": {
+      "statements": 1,
+      "decision": "derived: writes text already in the store, masked by apply or put back by undo; mask the stored rows first"
+    },
+    "src/brainlayer/mask_at_rest.py {table}": {
+      "statements": 1,
+      "decision": "no text: vectors only"
+    },
     "src/brainlayer/pipeline/agent_enrichment.py kg_entities": {
       "statements": 2,
       "decision": "masked: description, metadata, properties, fact and context; entity names and aliases are identities"
