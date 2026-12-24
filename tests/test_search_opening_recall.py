@@ -220,8 +220,10 @@ def test_opening_filters_type_before_selecting_one_shared_prefix(store):
     assert _ranked(store, source_filter="manual", content_type_filter="note") == [target]
 
 
-def _trace_fts(store, monkeypatch, *, primary_seconds=0.0, interrupt_or=False, opening_error=None, can_bound=True):
-    """Advance a fake clock when the primary handler clears. Keep real SQLite searches."""
+def _trace_fts(
+    store, monkeypatch, *, primary_seconds=None, query_times=(), interrupt_or=False, opening_error=None, can_bound=True
+):
+    """Advance a fake clock at SQL execution or after primary completion. Keep real SQLite searches."""
     reader = store._get_read_conn()
     trace = SimpleNamespace(now=0.0, calls=[], checks=[])
     monkeypatch.setattr(search_repo, "time", SimpleNamespace(monotonic=lambda: trace.now, time=search_repo.time.time))
@@ -229,12 +231,16 @@ def _trace_fts(store, monkeypatch, *, primary_seconds=0.0, interrupt_or=False, o
     def register(check, interval):
         if check is not None:
             trace.checks.append(check)
-        elif len(trace.checks) == 1:
+            if query_times:
+                interval = 1  # Even a tiny synthetic opening query must reach SQLite's progress check.
+        elif len(trace.checks) == 1 and primary_seconds is not None:
             trace.now = primary_seconds
         reader.set_progress_handler(check, interval)
 
     def record_query(_cursor, sql, bindings):
         if "WHERE chunks_fts" in sql:
+            if len(trace.calls) < len(query_times):
+                trace.now = query_times[len(trace.calls)]
             trace.calls.append(("operational" if "chunks_fts_operational" in sql else "primary", bindings[-1]))
             if interrupt_or and " OR " in bindings[0]:
                 raise apsw.InterruptError("interrupted")
@@ -326,11 +332,52 @@ def test_no_opening_lookup_when_primary_fits(store, monkeypatch, count, fast):
     assert trace.calls == [("primary", 50)]
 
 
+@pytest.mark.parametrize(
+    ("fast", "primary", "opening", "interrupted"),
+    [
+        (True, 0.500, 0.599, False),
+        (True, 0.500, 0.600, True),
+        (False, 1.000, 1.049, False),
+        (False, 1.000, 1.050, True),
+    ],
+)
+def test_opening_uses_remaining_helper_time_or_own_warm_budget(store, monkeypatch, fast, primary, opening, interrupted):
+    target = _crowded_opening(store, 11)
+    original = _ranked(store, fast=fast, fts_query_override=_escape_fts5_query(OPENING))
+    assert len(original) == 10 and target not in original
+    trace = _trace_fts(store, monkeypatch, query_times=(primary, opening))
+    promoted = [target, *original[:9]]
+    with search_profile.collect() as stages:
+        assert _ranked(store, fast=fast) == (original if interrupted else promoted)
+    assert trace.calls == [("primary", 50), ("primary", 1)]
+    assert stages.get("ftsInterrupted", 0) == int(interrupted)
+    if interrupted:
+        # The incomplete ranking must not stick. Retry with the clock held still.
+        with search_profile.collect() as retry:
+            assert _ranked(store, fast=fast) == promoted
+        assert "c" not in retry and "ftsInterrupted" not in retry
+
+
+@pytest.mark.parametrize("override_ms", [None, 125])
+def test_primary_interrupt_at_helper_deadline_clears_reader_handler(store, monkeypatch, override_ms):
+    target = store_memory(store, None, OPENING, "note")["id"]
+    if override_ms is not None:
+        monkeypatch.setattr(search_repo, "_BRAINBAR_HELPER_FTS_BUDGET_MS", override_ms)
+    deadline = 0.600 if override_ms is None else override_ms / 1000
+    trace = _trace_fts(store, monkeypatch, query_times=(deadline,))
+    with search_profile.collect() as stages:
+        assert _ranked(store) == []
+    assert stages["ftsInterrupted"] == 1
+    assert trace.calls == [("primary", 50)]
+    # The same reader must still work with the clock at the expired deadline.
+    assert store._get_read_conn().execute("SELECT id FROM chunks").fetchall() == [(target,)]
+
+
 def test_exhausted_primary_budget_skips_opening_without_losing_hits(store, monkeypatch):
     target = _crowded_opening(store, 11)
     original = _ranked(store, fts_query_override=_escape_fts5_query(OPENING))
     assert len(original) == 10 and target not in original
-    trace = _trace_fts(store, monkeypatch, primary_seconds=0.050)
+    trace = _trace_fts(store, monkeypatch, primary_seconds=0.600)
     with search_profile.collect() as stages:
         assert _ranked(store) == original
     assert trace.calls == [("primary", 50)]
@@ -362,12 +409,12 @@ def test_operational_hits_follow_opening_with_independent_deadline(store, monkey
     trace = _trace_fts(store, monkeypatch, primary_seconds=0.040)
     assert _ranked(store, content_type_filter="note", include_operational=True) == [target, partial, operational]
     assert trace.calls == [("primary", 50), ("primary", 1), ("operational", 50)]
-    # Primary and opening expire together at 50 ms. Operational gets 40 + 50 ms.
-    trace.now = 0.049
-    assert [check() for check in trace.checks] == [0, 0, 0]
-    trace.now = 0.050
-    assert [check() for check in trace.checks] == [1, 1, 0]
+    # Operational gets its own 50 ms starting at 40 ms.
     trace.now = 0.089
-    assert trace.checks[-1]() == 0
+    assert [check() for check in trace.checks] == [0, 0, 0]
     trace.now = 0.091
-    assert trace.checks[-1]() == 1
+    assert [check() for check in trace.checks] == [0, 0, 1]
+    trace.now = 0.599
+    assert [check() for check in trace.checks] == [0, 0, 1]
+    trace.now = 0.600
+    assert [check() for check in trace.checks] == [1, 1, 1]
