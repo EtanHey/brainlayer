@@ -262,6 +262,7 @@ def pytest_configure(config):
     )
 
 
+@pytest.hookimpl(trylast=True)  # after an interrupt or -x, pytest tears wide fixtures down in this same hook
 def pytest_sessionfinish(session, exitstatus):
     """Inspect the final artifacts after test/fixture teardown, including failed runs."""
     # Nested sessions can import this plugin from another checkout. Ownership follows rootdir,
@@ -276,6 +277,15 @@ def pytest_sessionfinish(session, exitstatus):
             for path in strays:
                 reporter.write_line(str(path))
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
+    # The last test's fixture has already run, so nothing else would report a raw open made after it.
+    if _SqliteLockGuard.hits:
+        reporter = session.config.pluginmanager.getplugin("terminalreporter")
+        if reporter:
+            reporter.write_sep("=", "Raw open of a live SQLite file after the last test", red=True)
+            for hit in _SqliteLockGuard.hits:
+                reporter.write_line(hit)
+        if session.exitstatus == pytest.ExitCode.OK:
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
 def pytest_collection_modifyitems(config, items):
@@ -854,7 +864,8 @@ def _install_sqlite_lock_guard() -> None:
     hook sees ``open``, ``os.open``, ``Path.read_bytes`` and ``shutil`` alike. It records instead of
     raising, because fail-open callers swallow exceptions. Not seen: a hard link, ``dir_fd``, a handle
     opened before SQLite opened the file, a store not in WAL mode, product code in a child process,
-    ``sqlite3`` beside ``apsw`` (both are SQLite), and any system without ``/dev/fd``.
+    ``sqlite3`` beside ``apsw`` (both are SQLite), and any system without ``/dev/fd``. The ``-shm``
+    name is a heuristic: a plain file called ``something-shm`` that is already open counts as a hit.
     """
 
     def audit(event, args):
@@ -884,7 +895,8 @@ def _install_sqlite_lock_guard() -> None:
 
 @pytest.fixture(autouse=True)
 def forbid_raw_opens_of_a_live_database():
-    # Not cleared first: a hit from collection or a wider fixture is reported by the next test.
+    # Not cleared first: a hit from collection or a wider fixture is reported by the next test,
+    # or by pytest_sessionfinish when there is none.
     yield
     hits, _SqliteLockGuard.hits[:] = list(_SqliteLockGuard.hits), []
     assert not hits, (

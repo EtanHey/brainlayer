@@ -53,6 +53,7 @@ from .pipeline.classify import classify_content, classify_thinking
 from .pipeline.correction_detection import build_correction_tags
 from .pipeline.secret_scrub import scrub_secrets
 from .queue_io import (
+    ArchiveCheckpointHeldError,
     PublishedQueueSyncError,
     WatcherQueuePublishError,
     confirm_watcher_publication,
@@ -414,7 +415,7 @@ def _archive_reconciliation_stored(
     from contextlib import closing, nullcontext
 
     if held_conn is not None and held_conn.in_transaction:
-        raise OSError("archive reconciliation found an unfinished transaction; checkpoint held")
+        raise ArchiveCheckpointHeldError("archive reconciliation found an unfinished transaction; checkpoint held")
     try:
         with (
             nullcontext(held_conn)
@@ -437,7 +438,7 @@ def _archive_reconciliation_stored(
                 is not None
             )
     except (sqlite3.Error, apsw.Error) as error:
-        raise OSError("archive reconciliation lookup failed; checkpoint held") from error
+        raise ArchiveCheckpointHeldError("archive reconciliation lookup failed; checkpoint held") from error
 
 
 # ── Flush callback ───────────────────────────────────────────────────────────
@@ -790,16 +791,21 @@ def create_flush_callback(
                 metadata["source_class"] = source_class
 
                 if entry.get("_archive_reconciliation") and preview_chunks is None:
-                    if _archive_reconciliation_stored(
-                        db_path or get_db_path(),
-                        chunk_id,
-                        clean_content,
-                        created_at,
-                        project,
-                        chunk.content_type.value,
-                        hidden=is_hidden_source_class(source_class),
-                        held_conn=store.conn if store is not None else None,
-                    ):
+                    try:
+                        already_stored = _archive_reconciliation_stored(
+                            db_path or get_db_path(),
+                            chunk_id,
+                            clean_content,
+                            created_at,
+                            project,
+                            chunk.content_type.value,
+                            hidden=is_hidden_source_class(source_class),
+                            held_conn=store.conn if store is not None else None,
+                        )
+                    except ArchiveCheckpointHeldError as error:
+                        error.source_file = source_file
+                        raise
+                    if already_stored:
                         skipped += 1
                         continue
                 if arbitrated:

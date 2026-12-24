@@ -32,6 +32,12 @@ class WatcherQueuePublishError(OSError):
     """The watcher batch could not be durably queued; retain its inputs for replay."""
 
 
+class ArchiveCheckpointHeldError(OSError):
+    """An archive reread could not be checked against the store; retain the whole batch for replay."""
+
+    source_file: str | None = None
+
+
 def _safe_source_name(source: str) -> str:
     safe = "".join(char if char.isalnum() or char in {".", "_", "-"} else "_" for char in source)
     return safe.strip("._-") or "queue"

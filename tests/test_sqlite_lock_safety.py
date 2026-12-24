@@ -278,3 +278,36 @@ def test_a_raw_open_during_setup_is_still_reported(raw_open_during_setup):
 
     hits, _SqliteLockGuard.hits[:] = list(_SqliteLockGuard.hits), []
     assert hits == ["module setup"]
+
+
+@pytest.mark.parametrize(("test_body", "status"), [("pass", 1), ("raise KeyboardInterrupt", 2)])
+def test_a_raw_open_after_the_last_test_fails_the_session(tmp_path, test_body, status):
+    """No later test is left to report it, so the end of the session does; an earlier failure keeps its status."""
+    (tmp_path / "pytest.ini").write_text("[pytest]\n")
+    (tmp_path / "test_probe.py").write_text(
+        f"""
+import apsw, pytest
+
+@pytest.fixture(scope="session")
+def closes_a_raw_handle_last(tmp_path_factory):
+    yield
+    path = str(tmp_path_factory.mktemp("store") / "store.db")
+    conn = apsw.Connection(path)
+    conn.execute("PRAGMA journal_mode=WAL").fetchone()
+    conn.execute("CREATE TABLE t(a)")
+    exec(compile("open(path, 'rb').close()", {str(ROOT / "src/brainlayer/added.py")!r}, "exec"), {{"path": path}})
+    conn.close()
+
+def test_passing(closes_a_raw_handle_last):
+    {test_body}
+"""
+    )
+    done = subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "tests.conftest", "-q", str(tmp_path)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == status, done.stdout + done.stderr
+    assert "src/brainlayer/added.py:1 opened" in done.stdout
