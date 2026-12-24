@@ -856,11 +856,14 @@ def test_raw_tags_are_never_queued_when_the_mask_fails(route, broken, tmp_path, 
     assert not [path for path in tmp_path.rglob("*.jsonl") if ID in path.read_text()]
 
 
-@pytest.mark.parametrize("route", ["store", "watcher"])
+@pytest.mark.parametrize("route", ["store", "watcher", "fallback"])
 def test_a_credential_in_a_queued_tag_is_still_counted(route, on, store, tmp_path, monkeypatch):
     token = "ghp_" + "0" * 36
     event = queued(route, ["passport", ID, token], tmp_path / "queue", monkeypatch)
     assert token not in json.dumps(event)
+    assert event["metadata"]["secret_scrub_redactions"] == ["github"]
+    if route == "fallback":
+        return
     _apply_event(store.conn, event)
     ((metadata,),) = store.conn.execute("SELECT metadata FROM chunks").fetchall()
     assert json.loads(metadata)["secret_scrub_redactions"]

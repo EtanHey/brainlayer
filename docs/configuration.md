@@ -761,9 +761,10 @@ What stays as it is:
   masked). A bank word counts with Hebrew prefixes, vowel points or a hyphen (`מהבנק`,
   `bank-account`); in English it has to start the word, so `riverbank` is none. `!`, `?` and `.` end a
   sentence, except a dot after a digit, inside a word (`bank.com`, `N.Y.`) or after `Ltd`, `no`, `Inc`,
-  `Co`, `Corp` or `St`. A word joined by a dot, a hyphen or a quote mark counts as one. If the sentence
-  starts more than 64 characters before the number, and three words or fewer are in view before the
-  site, the number is masked. A Unix time after a bank label looks like an account and is masked;
+  `Co`, `Corp`, `St` or `בע"מ`. A word joined by a dot, a hyphen or a quote mark counts as one. The rule
+  sees 64 characters before the number. If no sentence starts there, the number is masked when three
+  words or fewer are in view before the site, or four when the first one may be cut short. A Unix time
+  after a bank label looks like an account and is masked;
 - an ID with a space or hyphen and another number right after it (`ID 123456782 42`). The digits are
   read as one number, so most of these stay. If the joined digits pass as an ID, both are masked;
 - a number in one tag when its label is not in the same tag or the one right before it. A tag of more

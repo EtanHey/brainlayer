@@ -720,6 +720,56 @@
       "name": "a longer word ending like an abbreviation ends the sentence",
       "input": "the bank has a disco. My X account 1234567",
       "output": "the bank has a disco. My X account 1234567"
+    },
+    {
+      "name": "a exclamation mark after a cut word ends the sentence",
+      "input": "ppppppppppppppppppppppppppppppppppppppppppppppppppppppp! X account 1234567",
+      "output": "ppppppppppppppppppppppppppppppppppppppppppppppppppppppp! X account 1234567"
+    },
+    {
+      "name": "a question mark after a cut word ends the sentence",
+      "input": "ppppppppppppppppppppppppppppppppppppppppppppppppppppppp? X account 1234567",
+      "output": "ppppppppppppppppppppppppppppppppppppppppppppppppppppppp? X account 1234567"
+    },
+    {
+      "name": "a cjk full stop after a cut word ends the sentence",
+      "input": "ppppppppppppppppppppppppppppppppppppppppppppppppppppppp。 X account 1234567",
+      "output": "ppppppppppppppppppppppppppppppppppppppppppppppppppppppp。 X account 1234567"
+    },
+    {
+      "name": "a full-width exclamation mark after a cut word ends the sentence",
+      "input": "ppppppppppppppppppppppppppppppppppppppppppppppppppppppp！ X account 1234567",
+      "output": "ppppppppppppppppppppppppppppppppppppppppppppppppppppppp！ X account 1234567"
+    },
+    {
+      "name": "a full-width question mark after a cut word ends the sentence",
+      "input": "ppppppppppppppppppppppppppppppppppppppppppppppppppppppp？ X account 1234567",
+      "output": "ppppppppppppppppppppppppppppppppppppppppppppppppppppppp？ X account 1234567"
+    },
+    {
+      "name": "a dot after a cut word may follow an abbreviation",
+      "input": "ppppppppppppppppppppppppppppppppppppppppppppppppppppppp. X account 1234567",
+      "output": "ppppppppppppppppppppppppppppppppppppppppppppppppppppppp. X account [personal-number]"
+    },
+    {
+      "name": "four whole words in view after a long gap",
+      "input": "bank                                                                                red blue green black X account 1234567",
+      "output": "bank                                                                                red blue green black X account 1234567"
+    },
+    {
+      "name": "three whole words in view after a long gap",
+      "input": "bank                                                                                red blue green X account 1234567",
+      "output": "bank                                                                                red blue green X account [personal-number]"
+    },
+    {
+      "name": "hebrew ltd. does not end the sentence",
+      "input": "בנק לאומי בע\"מ. X account 1234567",
+      "output": "בנק לאומי בע\"מ. X account [personal-number]"
+    },
+    {
+      "name": "hebrew ltd. with a gershayim does not end the sentence",
+      "input": "בנק לאומי בע״מ. X account 1234567",
+      "output": "בנק לאומי בע״מ. X account [personal-number]"
     }
   ]
 }

@@ -445,6 +445,138 @@
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb passport",
         "123456782"
       ]
+    },
+    {
+      "name": "a public account after an ID label stays",
+      "input": [
+        "passport",
+        "GitHub account 123456782"
+      ],
+      "output": [
+        "passport",
+        "GitHub account 123456782"
+      ]
+    },
+    {
+      "name": "a tag with words of its own after an ID label stays",
+      "input": [
+        "passport",
+        "my trip 123456782"
+      ],
+      "output": [
+        "passport",
+        "my trip 123456782"
+      ]
+    },
+    {
+      "name": "no. before an eight-digit ID",
+      "input": [
+        "passport",
+        "no. 12345674"
+      ],
+      "output": [
+        "passport",
+        "no. [personal-number]"
+      ]
+    },
+    {
+      "name": "number before an eight-digit ID",
+      "input": [
+        "passport",
+        "number: 12345674"
+      ],
+      "output": [
+        "passport",
+        "number: [personal-number]"
+      ]
+    },
+    {
+      "name": "hebrew number word before an ID",
+      "input": [
+        "ת.ז",
+        "מספר 12345674"
+      ],
+      "output": [
+        "ת.ז",
+        "מספר [personal-number]"
+      ]
+    },
+    {
+      "name": "brackets before an ID",
+      "input": [
+        "passport",
+        "(123456782)"
+      ],
+      "output": [
+        "passport",
+        "([personal-number])"
+      ]
+    },
+    {
+      "name": "number after a bare account label",
+      "input": [
+        "account",
+        "number 12345"
+      ],
+      "output": [
+        "account",
+        "number [personal-number]"
+      ]
+    },
+    {
+      "name": "quoted ID",
+      "input": [
+        "passport",
+        "\"123456782\""
+      ],
+      "output": [
+        "passport",
+        "\"[personal-number]\""
+      ]
+    },
+    {
+      "name": "quoted eight-digit ID with a lead-in",
+      "input": [
+        "passport",
+        "\"no. 12345674\""
+      ],
+      "output": [
+        "passport",
+        "\"no. [personal-number]\""
+      ]
+    },
+    {
+      "name": "a quoted public account after an ID label stays",
+      "input": [
+        "passport",
+        "\"GitHub account 123456782\""
+      ],
+      "output": [
+        "passport",
+        "\"GitHub account 123456782\""
+      ]
+    },
+    {
+      "name": "quoted date after an ID label stays",
+      "input": [
+        "passport",
+        "\"2026-10-04\""
+      ],
+      "output": [
+        "passport",
+        "\"2026-10-04\""
+      ]
+    },
+    {
+      "name": "date with a lead-in after an ID label stays",
+      "input": [
+        "passport",
+        "no. 2026-10-04"
+      ],
+      "output": [
+        "passport",
+        "no. 2026-10-04"
+      ]
     }
   ]
 }

@@ -39,7 +39,7 @@ _PUBLIC_SITE = re.compile(
 _WORDS_BETWEEN = 3
 # A dot after a digit, inside a word, or after an initial or one of these short words does not end it.
 _SENTENCE_END = re.compile(r"[!?。！？]|(?<!\d)\.(?!\w)")
-_ABBREVIATION = re.compile(r"(?:\b(?:ltd|no|inc|co|corp|st)|\.\w)\Z", re.I)
+_ABBREVIATION = re.compile(r"""(?:\b(?:ltd|no|inc|co|corp|st)|בע["״]מ|\.\w)\Z""", re.I)
 _WORD = re.compile(r"""\w+(?:["'’״׳־.-]\w+)*""")
 # Hebrew prefixes join the bank word. In English it has to start the word.
 _BANK_WORD = re.compile(r"(?:\b(?:bank|branch)|בנק|סניף)(?:['’]?s)?(?!\w)", re.I)
@@ -49,6 +49,8 @@ _FULL_ACCOUNT = re.compile(r"\d{11}|\d{2}[ -]\d{3}[ -]\d{4,9}")
 _DIRECTION = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 _LEADING_SPACE = re.compile(rf"(?:\s|{_DIRECTION.pattern})*")
 _GAP = re.compile(r"""[\s#:.="'\\/-]*(?:\bis\b[\s#:.="'\\/-]*)?\Z""", re.I)
+# What can stand in a tag before the number that the tag before it labels.
+_LEAD_IN = re.compile(r"(?:\W*\b(?:no|num|number|is|מס|מספר)\b)*\W*", re.I)
 _CAPITAL_ID = re.compile(r"\bID\b")
 # Match a whole run once, even if too long to be a card. Never restart at
 # each digit of a run that failed a trailing length or boundary check.
@@ -167,14 +169,15 @@ def _bank_word_before(text: str, site: int, cut: bool) -> bool:
         if end.start() >= site:
             break
         lead = text[: end.start()]
-        if end[0] == "." and _ABBREVIATION.search(lead):
+        # A word that is cut short before the dot may be an abbreviation.
+        if end[0] == "." and (_ABBREVIATION.search(lead) or cut and re.fullmatch(r"""[\w"״]*""", lead)):
             continue
-        if cut and re.fullmatch(r"\w*", lead):
-            continue  # The word before the dot is cut short, so it may be an abbreviation.
         start = end.end()
     words = _WORD.findall(_MARKS.sub("", text[start:site]))
-    if cut and not start and len(words) <= _WORDS_BETWEEN + 1:
-        return True  # The start of the sentence is missing, and a bank word may have been there.
+    # When the start of the sentence is missing, a bank word may have been there. After a space the
+    # first word in view is whole. Otherwise it can be the end of the bank word itself.
+    if cut and not start and len(words) <= _WORDS_BETWEEN + (not text[0].isspace()):
+        return True
     return any(_BANK_WORD.search(word) for word in words[-_WORDS_BETWEEN - 1 :])
 
 
@@ -315,11 +318,11 @@ def _mask_text(text: str, all_numbers: bool, label: str, kinds: frozenset[str], 
             return _MARKER
         context = label if match.start() == label_start else _end_label(before)
         masked = _mask_run(raw, context, before, after, kinds)
-        if masked == raw and label_text and match.start() < 64:
+        if masked == raw and label_text and match.start() < 64 and _LEAD_IN.fullmatch(before):
             # "#" or "no." can stand before the number. Read both tags as one text.
-            joined = f"{label_text} {before}"[-64:]
-            context = label if _GAP.fullmatch(before) else _end_label(joined)
-            masked = _mask_run(raw, context, joined, after, kinds)
+            context = _end_label(f"{label_text} {before}"[-64:]) or label
+            if not (context == "id" and _is_date_tag(raw)):
+                masked = _mask_run(raw, context, before, after, kinds)
         return masked
 
     if "iban" in kinds:
@@ -493,14 +496,14 @@ class PersonalNumberFilter:
     def _is_kept(self) -> bool:
         return bool(self._open and self._open[-1][1]) or self._is_kept_field()
 
-    def _nested(self, label: str) -> PersonalNumberFilter:
+    def _nested(self, label: str, label_text: str = "") -> PersonalNumberFilter:
         nested = PersonalNumberFilter(
             all_numbers=self.all_numbers,
             kinds=self.kinds,
             readable_json=self.readable_json,
             kept_fields=self.kept_fields,
         )
-        nested._label = label
+        nested._label, nested._label_text = label, label_text
         return nested
 
     def _mask_tag(self, tag: str, label: str) -> str:
@@ -508,8 +511,7 @@ class PersonalNumberFilter:
         label_text, self._last_tag = self._last_tag if label else "", tag
         if label == "id" and _is_date_tag(tag):
             return tag
-        lines = self._nested(label)
-        lines._label_text = label_text
+        lines = self._nested(label, label_text)
         masked = "".join(lines.mask(line) for line in re.findall(r"[^\n]*\n|[^\n]+", tag))
         # A label and its number can also stand on two lines with words between.
         return self._nested("")._mask_line(masked, 1) if "\n" in tag else masked
@@ -523,14 +525,18 @@ class PersonalNumberFilter:
             value = json.loads(raw)
             if self._is_kept():
                 return _field_label(value), raw
+            label_text = ""
+            if self._label_text and not self._open and not self._recent and not _is_date_tag(value):
+                # A quoted value at the start of a tag takes the label like the bare one.
+                context, label_text = self._label, self._label_text
             if in_tags:
                 masked = self._mask_tag(value, context)
             elif depth == _JSON_DEPTH:
                 # Still tokenize the last container so masked numbers are
                 # quoted, but do not recurse into any more encoded documents.
-                masked = _mask_text(value, self.all_numbers, context, self.kinds)
+                masked = _mask_text(value, self.all_numbers, context, self.kinds, label_text)
             else:
-                masked = self._nested(context)._mask_line(value, depth + 1)
+                masked = self._nested(context, label_text)._mask_line(value, depth + 1)
             if masked == value:
                 return _field_label(value), raw
             encoded = _encode_readable(raw, masked) if self.readable_json else _encode_changed(raw, value, masked)

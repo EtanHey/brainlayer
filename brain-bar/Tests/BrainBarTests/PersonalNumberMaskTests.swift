@@ -35,6 +35,8 @@ final class PersonalNumberMaskTests: XCTestCase {
 
     override func tearDownWithError() throws {
         PersonalNumberMask.enabledForTesting = nil
+        // The log of queued stores is written in the background and would bring the folder back.
+        DeferredStoreTelemetry.waitForWritesForTesting()
         try? FileManager.default.removeItem(at: tempDir)
     }
 

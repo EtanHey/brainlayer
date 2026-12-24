@@ -291,16 +291,22 @@ enum PersonalNumberMask {
 
         private func jsonToken(_ raw: CodePoints, depth: Int) -> (String, CodePoints)? {
             if raw.count == 1, punctuation.contains(raw[0]) { return (string(raw), raw) }
-            let context = jsonLabel(recent)
+            var context = jsonLabel(recent)
             if raw[0] == quote {
                 guard let value = decodeJSONString(raw) else { return nil }
                 if isKept { return (fieldLabel(value), raw) }
+                var contextText: CodePoints = []
+                if !labelText.isEmpty, open.isEmpty, recent.isEmpty, !isDateTag(value) {
+                    // A quoted value at the start of a tag takes the label like the bare one.
+                    (context, contextText) = (label, labelText)
+                }
                 let masked: CodePoints
                 if depth == jsonDepth {
-                    masked = maskText(value, label: context)
+                    masked = maskText(value, label: context, labelText: contextText)
                 } else {
                     var nested = Stream(keptFields: keptFields)
                     nested.label = context
+                    nested.labelText = contextText
                     masked = nested.maskLine(value, depth: depth + 1)
                 }
                 return (fieldLabel(value), masked == value ? raw : encodeJSONString(masked, like: raw))
@@ -321,15 +327,16 @@ enum PersonalNumberMask {
         var start = 0
         for index in 0..<site where endsSentence(text, at: index) {
             let lead = Array(text[..<index])
-            if text[index] == dot, matches(abbreviation, lead) { continue }
-            // The word before the dot is cut short, so it may be an abbreviation.
-            if cut, lead.allSatisfy(isWord) { continue }
+            // A word that is cut short before the dot may be an abbreviation.
+            if text[index] == dot, matches(abbreviation, lead)
+                || cut && lead.allSatisfy({ isWord($0) || $0 == quote || $0 == gershayim }) { continue }
             start = index + 1
         }
         let sentence = nsString(text[start..<site].filter { !isMark($0) })
         let words = word.matches(in: sentence as String, range: NSRange(location: 0, length: sentence.length))
-        // The start of the sentence is missing, and a bank word may have been there.
-        if cut, start == 0, words.count <= wordsBetween + 1 { return true }
+        // When the start of the sentence is missing, a bank word may have been there. After a space the
+        // first word in view is whole. Otherwise it can be the end of the bank word itself.
+        if cut, start == 0, words.count <= wordsBetween + (isSpace(text[0]) ? 0 : 1) { return true }
         return words.suffix(wordsBetween + 1).contains { matches(bankWord, sentence.substring(with: $0.range)) }
     }
 
@@ -425,11 +432,11 @@ enum PersonalNumberMask {
             guard digits.count >= 4 else { return raw }
             let context = start == labelStart ? label : endLabel(before)
             let masked = maskRun(raw, digits, context, before, after)
-            guard masked == raw, !labelText.isEmpty, start < 64 else { return masked }
+            guard masked == raw, !labelText.isEmpty, start < 64, matches(leadIn, before) else { return masked }
             // "#" or "no." can stand before the number. Read both tags as one text.
-            let joined = Array((labelText + [space] + before).suffix(64))
-            let carried = isGap(nsString(before) as String) ? label : endLabel(joined)
-            return maskRun(raw, digits, carried, joined, after)
+            let joined = endLabel(Array((labelText + [space] + before).suffix(64)))
+            let carried = joined.isEmpty ? label : joined
+            return carried == "id" && isDateTag(raw) ? raw : maskRun(raw, digits, carried, before, after)
         }
     }
 
@@ -754,7 +761,7 @@ enum PersonalNumberMask {
     private static let openBrace: UInt32 = 0x7B, closeBrace: UInt32 = 0x7D
     private static let openBracket: UInt32 = 0x5B, closeBracket: UInt32 = 0x5D
     private static let plus: UInt32 = 0x2B, dash: UInt32 = 0x2D, dot: UInt32 = 0x2E, space: UInt32 = 0x20
-    private static let colon: UInt32 = 0x3A, hash: UInt32 = 0x23
+    private static let colon: UInt32 = 0x3A, hash: UInt32 = 0x23, gershayim: UInt32 = 0x5F4
     private static let punctuation = codePoints("[]{}:,")
     private static let sentenceEnds = codePoints(".!?。！？")
     /// Python's json module reads and writes the last three too.
@@ -904,7 +911,7 @@ enum PersonalNumberMask {
     private static let wordsBetween = 3
     /// A dot after an initial or one of these short words does not end a sentence.
     private static let abbreviation = compile(
-        #"(?:\b(?:<ltd>|<no>|<inc>|<co>|<corp>|<st>)|\.[\p{L}\p{N}_])\z"#
+        #"(?:\b(?:<ltd>|<no>|<inc>|<co>|<corp>|<st>)|בע["״]מ|\.[\p{L}\p{N}_])\z"#
     )
     private static let word = compile(#"[\p{L}\p{N}_]+(?:["'’״׳־.-][\p{L}\p{N}_]+)*"#)
     /// Hebrew prefixes join the bank word. In English it has to start the word.
@@ -924,6 +931,10 @@ enum PersonalNumberMask {
     private static let login = compile(#"\b<login>\s+\z"#)
     private static let gap = compile(
         #"\A(?:\s|[#:.="'\\/-])*(?:\b<is>\b(?:\s|[#:.="'\\/-])*)?\z"#
+    )
+    /// What can stand in a tag before the number that the tag before it labels.
+    private static let leadIn = compile(
+        #"\A(?:[^\p{L}\p{N}_]*\b(?:<no>|<num>|<number>|<is>|מס|מספר)\b)*[^\p{L}\p{N}_]*\z"#
     )
     private static let fullAccount = compile(#"\A(?:\p{Nd}{11}|\p{Nd}{2}[ -]\p{Nd}{3}[ -]\p{Nd}{4,9})\z"#)
     private static let card = compile(
