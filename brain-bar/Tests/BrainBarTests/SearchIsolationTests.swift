@@ -258,9 +258,16 @@ final class SearchIsolationTests: XCTestCase {
             XCTAssertEqual(latch.entered.wait(timeout: .now() + 10), .success)
             gone.hangUp()
             XCTAssertEqual(closed.wait(timeout: .now() + 5), .success, "A held search must not delay a disconnect")
-            let next = try LineClient(path: socketPath)
-            try next.send(2, "initialize")
-            XCTAssertEqual(try next.next()?["id"] as? Int, 2)
+            // Another thread of this process can take the freed number first, so connect again until it comes back.
+            var next = try LineClient(path: socketPath)
+            for attempt in 1...20 {
+                try next.send(2, "initialize")
+                XCTAssertEqual(try next.next()?["id"] as? Int, 2)
+                if accepted.values.last == accepted.values.first || attempt == 20 { break }
+                next.hangUp()
+                XCTAssertEqual(closed.wait(timeout: .now() + 5), .success)
+                next = try LineClient(path: socketPath)
+            }
             XCTAssertEqual(accepted.values.first, accepted.values.last, "Fixture must reuse the closed descriptor")
 
             latch.release.signal()
