@@ -486,6 +486,16 @@
         "target": "subprocess.run"
       }
     },
+    "14e09cb780d28db9ded40377a752dee8943a32a2b6f205b655a4b3d2f606ea9b": {
+      "non_cloud_purpose": "String escaping only: verify spells out the URL-encoded form of a value to search for it in the local store; opens no connection.",
+      "site": {
+        "call_sha256": "8b60e266647cc6273d91dfc0e9d4d7415563ca1dd925f8e82d6e6315ae2b1e79",
+        "kind": "transport_call",
+        "owner": "<module>._encoded_forms",
+        "path": "src/brainlayer/mask_at_rest.py",
+        "target": "urllib.parse.quote"
+      }
+    },
     "1529ef9a0059121d83c6ea79f86821f7ef102abf5aedd76f88c96890a0777e83": {
       "non_cloud_purpose": "Runs the freshly compiled private Swift reader against synthetic watcher health or the first-flush snapshot copied into the same temporary fixture directory. Local fixture execution only.",
       "site": {
@@ -1930,6 +1940,16 @@
         "owner": "<module>.MCPClient.__init__",
         "path": "scripts/sprint_gate.py",
         "target": "socket.socket"
+      }
+    },
+    "40dadc06fb1b621107d30dad2a3f322478590092d24ed56613d0c207c74727f7": {
+      "non_cloud_purpose": "Runs local git (rev-parse, check-ignore) to refuse an undo-file path that git could pick up; no network command.",
+      "site": {
+        "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/mask_at_rest.py",
+        "target": "import subprocess"
       }
     },
     "417efb5945b5fc6d37f5ee82bdc4f3eea5f76caa6883cd6eb48e898fcef4aa6d": {
@@ -3964,6 +3984,16 @@
         "target": "session.get"
       }
     },
+    "859c8fad98beefafe7e22664737900047f2731d027d2703fef0357bd5c277c59": {
+      "non_cloud_purpose": "String escaping only: verify spells out the URL-encoded form of a value to search for it in the local store; opens no connection.",
+      "site": {
+        "call_sha256": "dd2b9f14f23ab29cb7e7f753897f20bf0cf93262f2dab9d0cd98ff8d2b618ff0",
+        "kind": "transport_call",
+        "owner": "<module>._encoded_forms",
+        "path": "src/brainlayer/mask_at_rest.py",
+        "target": "urllib.parse.quote"
+      }
+    },
     "85bbee5e82d8e076fc5fc0bae895df84e6233cfd0829e1205b2a3f5f10b82aa7": {
       "non_cloud_purpose": "Read-only Darwin libproc process identity and errno classification: ESRCH alone proves absence for stale ownership-record reconciliation; no signals, model API or network transport.",
       "site": {
@@ -4892,6 +4922,16 @@
         "target": "subprocess.run"
       }
     },
+    "a308531a4695e03f2db9a77a5a3189f939b0d95f8545ac70057e0ecbc2a54366": {
+      "non_cloud_purpose": "String escaping only: verify spells out the URL-encoded form of a value to search for it in the local store; opens no connection.",
+      "site": {
+        "call_sha256": "bca7e30a1e4a28d4d274b7904311bc9cb7326e7d73eaeb9605a3d767f74b1aa3",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/mask_at_rest.py",
+        "target": "from urllib.parse import quote"
+      }
+    },
     "a35b8737a0f0f5355795127477584918f7a572682dfaaa6733b3366a20a97886": {
       "non_cloud_purpose": "Local zstd CLI decoding of an explicitly admitted immutable Codex archive to bounded stdout reads; decoder errors are reported and the owned child is reaped. Resolved executable is the existing zstd tool, with no model arguments or network sender.",
       "site": {
@@ -5608,6 +5648,16 @@
         "owner": "<module>.hooks",
         "path": "src/brainlayer/cli/__init__.py",
         "target": "subprocess.CalledProcessError"
+      }
+    },
+    "b6be39628df7fc9a85b957ed86f74410795c65f300e691fb5dbdf1b23ecf5794": {
+      "non_cloud_purpose": "Type of the result of the local git path check; starts nothing.",
+      "site": {
+        "call_sha256": "bc465ede3fb44d4496ccb8e8c10d6ac2aadbd8022e5026ea15ea2c17147ca3f2",
+        "kind": "callable_reference",
+        "owner": "<module>._git",
+        "path": "src/brainlayer/mask_at_rest.py",
+        "target": "subprocess.CompletedProcess"
       }
     },
     "b7a7102464bccc81b95e552a2bdf3487facf2fb9217ce05dedaae7a68dd30a37": {
@@ -7766,6 +7816,16 @@
         "owner": "<module>.wal_checkpoint",
         "path": "hooks/session-cleanup.py",
         "target": "sqlite3.connect"
+      }
+    },
+    "ff4b3dbd7d9f7232dc036da006a76f03f6090943ab18859dc218c740aa5dfc70": {
+      "non_cloud_purpose": "Runs local git (rev-parse, check-ignore) to refuse an undo-file path that git could pick up; no network command.",
+      "site": {
+        "call_sha256": "15d56621792d5c4453851c5af77e5437c7ceb94b2e0db1231e20c7220add1105",
+        "kind": "child_process",
+        "owner": "<module>._git",
+        "path": "src/brainlayer/mask_at_rest.py",
+        "target": "subprocess.run"
       }
     }
   }
