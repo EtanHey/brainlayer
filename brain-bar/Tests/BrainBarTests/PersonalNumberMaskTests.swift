@@ -287,10 +287,10 @@ final class PersonalNumberMaskTests: XCTestCase {
         defer { db.close() }
         try db.insertEntity(id: "e1", type: "person", name: "Alice passport \(id)")
         db.exec("INSERT INTO kg_entity_aliases (alias, entity_id) VALUES ('Alice Wonderland', 'e1')")
-        let result = try db.digest(content: "Today Alice Wonderland and Bob Builder met.")
+        let result = try db.digest(content: "yesterday Alice Wonderland came by.")
         let chunkID = try XCTUnwrap(result["chunk_id"] as? String)
         let row = try XCTUnwrap(try rows("SELECT tags, content FROM chunks WHERE id = '\(chunkID)'").first)
-        XCTAssertEqual(row, ["[\"digest\",\"Alice passport \(marker)\"]", "Today Alice Wonderland and Bob Builder met."])
+        XCTAssertEqual(row, ["[\"digest\",\"Alice passport \(marker)\"]", "yesterday Alice Wonderland came by."])
     }
 
     // MARK: The caller's model

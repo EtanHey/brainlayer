@@ -102,6 +102,20 @@ enum PersonalNumberMask {
         isEnabled ? mask(text) : text
     }
 
+    /// Mask a tag list as one list: a label in one tag covers the tag after it. The number of
+    /// tags and their order stay.
+    static func forStorage(tags: [String]) -> [String] {
+        guard isEnabled, mayHoldLabelledNumber(tags.joined(separator: "\n")) else { return tags }
+        var label = ""
+        return tags.map { tag in
+            let value = codePoints(tag)
+            let masked = Stream.mask(jsonValue: value, label: label)
+            label = fieldLabel(value)
+            if label == "capital-id" { label = "id" }
+            return masked == value ? tag : string(masked)
+        }
+    }
+
     /// Mask the free text of a metadata document and leave its `pointerFields` alone.
     static func forStorage(metadata: [String: Any]) -> [String: Any] {
         guard isEnabled, JSONSerialization.isValidJSONObject(metadata),
@@ -180,6 +194,13 @@ enum PersonalNumberMask {
             }
             if !line.isEmpty { output += maskLine(line, depth: 0) }
             return string(output)
+        }
+
+        /// One string of a JSON list, with the label the item before it gave.
+        static func mask(jsonValue value: [UInt32], label: String) -> [UInt32] {
+            var stream = Stream()
+            stream.label = label
+            return stream.maskLine(value, depth: 1)
         }
 
         private mutating func maskLine(_ text: CodePoints, depth: Int) -> CodePoints {
@@ -274,14 +295,25 @@ enum PersonalNumberMask {
 
     // MARK: Labels
 
+    /// Whether the account label after `before` names a public site's account.
+    private static func isPublicProfile(_ before: String, cut: Bool) -> Bool {
+        let source = before as NSString
+        let whole = NSRange(location: 0, length: source.length)
+        guard let site = publicSite.firstMatch(in: before, range: whole) else { return false }
+        let before = source.substring(to: site.range.location)
+        // In a cut prefix the word beside the site can be missing, so it may have been a bank.
+        return !matches(bankBeside, before) && !(cut && matches(cutWordBeside, before))
+    }
+
     private static func endLabel(_ text: CodePoints) -> String {
+        let cut = text.count >= 64
         let text = text.suffix(64).filter { !isDirection($0) }
         let source = nsString(text)
         let whole = NSRange(location: 0, length: source.length)
         for match in account.matches(in: source as String, range: whole)
         where isGap(source.substring(from: match.range.upperBound)) {
             let before = source.substring(to: match.range.location)
-            if matches(publicSite, before) { continue }
+            if isPublicProfile(before, cut: cut) { continue }
             if match.range(withName: "bare").location == NSNotFound
                 || bank.firstMatch(in: source as String, range: whole) != nil {
                 return "bank"
@@ -776,7 +808,7 @@ enum PersonalNumberMask {
     }
 
     /// `<words>` becomes the same word matched case-insensitively the way Python does, `\b`
-    /// and `\s` take Python's meaning. BARE and NOTAFTER stand for syntax that itself holds a `<`.
+    /// and `\s` take Python's meaning. BARE stands for syntax that itself holds a `<`.
     private static func compile(_ pattern: String) -> NSRegularExpression {
         var output = ""
         var rest = Substring(pattern)
@@ -788,7 +820,6 @@ enum PersonalNumberMask {
             .replacingOccurrences(of: #"\b"#, with: SecretScrubber.pythonWordBoundary)
             .replacingOccurrences(of: #"\s"#, with: SecretScrubber.pythonWhitespace)
             .replacingOccurrences(of: "BARE", with: "?<bare>")
-            .replacingOccurrences(of: "NOTAFTER", with: "?<!")
         // A constant pattern: a compile failure is a programming error the golden test catches.
         return try! NSRegularExpression(pattern: output)
     }
@@ -803,12 +834,16 @@ enum PersonalNumberMask {
         #"חשבון(?:\s+בנק)?\b|\b(?:<bank>[ _-]+<account>(?:[ _-]*(?:<number>|<no>))?|<account>[ _-]*(?:<number>|<no>)"#
             + #"|<branch>[ &]+(?:<and> +)?<account>|(BARE<account>|<acct>))\b"#
     )
-    /// An account named as one of these is a public profile, not a bank account.
+    /// An account named as one of these is a public profile, unless a bank word comes right before it.
     private static let publicSite = compile(
-        #"(NOTAFTER\b<bank>[ -])(NOTAFTERבנק )\b(?:<github>|<gitlab>|<bitbucket>|<codeberg>|<x>|<twitter>|<mastodon>|<bluesky>"#
+        #"\b(?:<github>|<gitlab>|<bitbucket>|<codeberg>|<x>|<twitter>|<mastodon>|<bluesky>"#
             + #"|<reddit>|<discord>|<telegram>|<facebook>|<instagram>|<linkedin>|<tiktok>|<youtube>|<steam>|<npm>"#
             + #"|<pypi>|<stack> ?<overflow>)(?:\.<com>)?(?:['’]<s>)?(?:\s|-)+(?:<user>(?:\s|-)+)?\z"#
     )
+    /// Any spacing or punctuation can sit between the two, but not the end of a sentence.
+    private static let beside = #"(?:['’]?<s>)?[^\p{L}\p{N}_.!?。！？]"#
+    private static let bankBeside = compile(#"(?:<bank>|<branch>|בנק|סניף)(?:\#(beside))+\z"#)
+    private static let cutWordBeside = compile(#"\A[\p{L}\p{N}_]*(?:\#(beside))*\z"#)
     private static let yearFirst = compile(#"\A(?:19|20)\p{Nd}{2}([ -]?)\p{Nd}{2}\1\p{Nd}{2}\z"#)
     /// A day (year first, or year last with separators), an optional time, and an optional second day.
     private static let calendar: NSRegularExpression = {
