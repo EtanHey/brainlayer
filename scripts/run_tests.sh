@@ -628,6 +628,13 @@ map_changed_files_to_pytests() {
           done
         fi
         ;;
+      src/brainlayer/backup_sources.py)
+        # The one table the backup job and the coverage check share; no test_backup_sources.py.
+        mapped=1
+        for rel in test_session_sources.py test_session_coverage.py test_jsonl_backup.py; do
+          if [ -f "$TEST_ROOT/$rel" ]; then append_unique "$TEST_ROOT/$rel"; else mapped=0; fi
+        done
+        ;;
       src/brainlayer/backup_retention_observation.py)
         # #1862: the Drive-rule observation has no same-name test. Its owners are the drive-config
         # contract and the backup observability surface that imports it; a missing one falls back.

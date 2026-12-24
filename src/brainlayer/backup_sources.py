@@ -317,6 +317,12 @@ def iter_source_files(roots: Sequence[Path | BackupSourceRoot]) -> Iterator[Sour
                 seen_bytes.add(resolved)
 
 
+def has_row(connection: sqlite3.Connection, table: str) -> bool:
+    """Whether a table has a row. SQLite cannot bind a table name, so it is quoted as an identifier."""
+    quoted = table.replace('"', '""')
+    return connection.execute(f'SELECT 1 FROM "{quoted}" LIMIT 1').fetchone() is not None  # noqa: S608
+
+
 def holds_login_data(database: Path, tables: Sequence[str], scratch: Path | None = None) -> bool:
     """Whether a store the table marks also carries login rows. Unreadable counts as yes.
 
@@ -327,11 +333,7 @@ def holds_login_data(database: Path, tables: Sequence[str], scratch: Path | None
 
     def has_login_rows(connection: sqlite3.Connection) -> bool:
         present = {name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        return any(
-            connection.execute(f'SELECT 1 FROM "{table}" LIMIT 1').fetchone()  # noqa: S608 - table constants
-            for table in tables
-            if table in present
-        )
+        return any(has_row(connection, table) for table in tables if table in present)
 
     try:
         wal = Path(f"{database}-wal")

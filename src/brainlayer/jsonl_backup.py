@@ -313,9 +313,9 @@ def _hold_back_login_data(
     kept: list[JsonlCandidate] = []
     held: list[JsonlCandidate] = []
     for unit in _backup_units(candidates):
-        main = Path(backup_sources.sqlite_main(unit[0].path.as_posix()))
-        is_store = main.name.endswith(backup_sources.SQLITE_SUFFIXES)
-        if is_store and backup_sources.holds_login_data(main, unit[0].login_tables, scratch):
+        store = Path(backup_sources.sqlite_main(unit[0].path.as_posix()))
+        is_store = store.name.endswith(backup_sources.SQLITE_SUFFIXES)
+        if is_store and backup_sources.holds_login_data(store, unit[0].login_tables, scratch):
             held.extend(unit)
         else:
             kept.extend(unit)

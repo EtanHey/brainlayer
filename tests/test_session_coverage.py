@@ -324,6 +324,21 @@ def test_pending_decision_and_exception_lists_are_short_and_explained():
     assert isinstance(session_coverage.PENDING[0], PendingDecision)
 
 
+@pytest.mark.parametrize("rows", [True, False])
+def test_a_table_name_from_another_tools_store_is_only_ever_a_name(home, rows):
+    """The names come from the other tool's file, so one written as SQL must stay a quoted name."""
+    path = home / f"{APP_SUPPORT}/Editor/state.vscdb"
+    path.parent.mkdir(parents=True)
+    hostile = 'x" WHERE 0 UNION SELECT 1 -- chat'
+    quoted = hostile.replace('"', '""')
+    with closing(sqlite3.connect(path)) as connection:
+        connection.execute(f'CREATE TABLE "{quoted}" (body TEXT)')
+        if rows:
+            connection.execute(f'INSERT INTO "{quoted}" VALUES (1)')
+        connection.commit()
+    assert session_coverage._peek_store(path) is rows
+
+
 def test_a_lost_measurement_does_not_clear_a_known_gap(home, tmp_path):
     """Red leaves only on evidence. The file going missing is not evidence that the gap closed."""
     from tests.test_stability_health_check import _make_db, _ok_canary

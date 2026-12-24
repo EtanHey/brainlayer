@@ -16,7 +16,7 @@ import os
 import re
 import sqlite3
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -34,6 +34,7 @@ from .backup_sources import (
     SQLITE_SUFFIXES,
     BackupSourceRoot,
     SourceFile,
+    has_row,
     holds_login_data,
     is_private,
     is_pruned,
@@ -172,10 +173,18 @@ def _peek_store(path: Path) -> bool:
         if any(_GROUP_TABLE.search(name) for name in tables):
             talk += [name for name in tables if _MESSAGE_TABLE.search(name)]
         # Many editors create these tables and never use them.
-        return any(
-            connection.execute('SELECT 1 FROM "{}" LIMIT 1'.format(name.replace('"', '""'))).fetchone()  # noqa: S608
-            for name in talk
-        )
+        return any(has_row(connection, name) for name in talk)
+
+
+def _names_sessions(folder: str) -> bool:
+    return _SESSION_FOLDER.search(folder) is not None
+
+
+def _belongs_to_tool(folder: os.DirEntry[str]) -> bool:
+    """A link into a code checkout is not this tool's data; a linked session folder is."""
+    if is_pruned(folder.name):
+        return False
+    return not folder.is_symlink() or folder.name == "projects" or _names_sessions(folder.name)
 
 
 class _Search:
@@ -186,12 +195,13 @@ class _Search:
         self.home_prefix = len(str(home)) + 1
         self.excepted = re.compile("|".join(fnmatch.translate(item.pattern) for item in exceptions) or r"(?!)").match
         self.visited: set[str] = set()
+        self.peeks = 0  # files opened in the folder being counted
 
     def count(self, tool: Path, deadline: float) -> tuple[int, bool]:
         """(files nothing backs up, whether the folder was searched to the end)."""
-        found, complete, self.peeks = 0, True, 0
-        named = _SESSION_FOLDER.search(tool.name) is not None
-        stack = [(str(tool), 0, named)]
+        self.peeks = 0
+        found, complete = 0, True
+        stack = [(str(tool), 0, _names_sessions(tool.name))]
         while stack:
             if time.monotonic() > deadline:
                 return found, False
@@ -201,25 +211,19 @@ class _Search:
                 continue
             self.visited.add(real)
             try:
-                entries = list(os.scandir(folder))
+                entries = [e for e in os.scandir(folder) if not self.excepted(e.path[self.home_prefix :])]
             except OSError:
                 complete = False
                 continue
             for entry in entries:
-                if self.excepted(entry.path[self.home_prefix :]):
-                    continue
-                is_session_folder = _SESSION_FOLDER.search(entry.name) is not None
                 try:
                     if entry.is_dir():
-                        # A link into a code checkout is not this tool's data; a linked session folder is.
-                        if is_pruned(entry.name) or (
-                            entry.is_symlink() and not (is_session_folder or entry.name == "projects")
-                        ):
+                        if not _belongs_to_tool(entry):
                             continue
-                        if depth >= MAX_DEPTH:
+                        if depth < MAX_DEPTH:
+                            stack.append((entry.path, depth + 1, in_sessions or _names_sessions(entry.name)))
+                        else:
                             complete = False
-                            continue
-                        stack.append((entry.path, depth + 1, in_sessions or is_session_folder))
                     elif self._unprotected(entry, os.path.join(real, entry.name), in_sessions):
                         found += 1
                 except OSError:
@@ -249,6 +253,73 @@ def _in_backup(source: SourceFile, archived: Mapping[Path, tuple[float, int]]) -
     return archived.get(source.resolved) == (source.mtime, source.size)
 
 
+def _archived(sources: Sequence[SourceFile], state_files: Mapping[str, Any]) -> dict[Path, tuple[float, int]]:
+    """Two paths to one file (a linked account) share one archive entry, so this goes by the real file."""
+    archived: dict[Path, tuple[float, int]] = {}
+    for source in sources:
+        entry = state_files.get(source.path.as_posix())
+        if isinstance(entry, dict) and entry.get("archive_id"):
+            archived[source.resolved] = (entry.get("mtime"), entry.get("size"))
+    return archived
+
+
+def _held_back(sources: Sequence[SourceFile]) -> set[SourceFile]:
+    """The files the job leaves out because their store also holds login data."""
+    verdicts: dict[str, bool] = {}
+    held: set[SourceFile] = set()
+    for source in sources:
+        if not source.root.login_tables:
+            continue
+        store = sqlite_main(source.path.as_posix())
+        if not store.endswith(SQLITE_SUFFIXES):
+            continue
+        if store not in verdicts:
+            verdicts[store] = holds_login_data(Path(store), source.root.login_tables)
+        if verdicts[store]:
+            held.add(source)
+    return held
+
+
+def _tool_counts(
+    sources: Sequence[SourceFile], archived: Mapping[Path, tuple[float, int]]
+) -> dict[str, dict[str, int]]:
+    tools: dict[str, dict[str, int]] = {name: {"on_disk": 0, "in_backup": 0} for name in ALWAYS_REPORTED}
+    for source in sources:
+        row = tools.setdefault(source.tool, {"on_disk": 0, "in_backup": 0})
+        row["on_disk"] += 1
+        row["in_backup"] += _in_backup(source, archived)
+    return tools
+
+
+def _stale_tools(sources: Iterable[SourceFile], archived: Mapping[Path, tuple[float, int]], now: float) -> list[str]:
+    """Tools whose newest finished session is in no archive."""
+    newest: dict[str, SourceFile] = {}
+    for source in sources:
+        if now - source.mtime <= SETTLED_SECONDS or source.path.name.endswith(SQLITE_SIDECARS):
+            continue
+        if source.tool not in newest or source.mtime > newest[source.tool].mtime:
+            newest[source.tool] = source
+    return sorted(tool for tool, source in newest.items() if not _in_backup(source, archived))
+
+
+def _search_tools(home: Path, search: _Search, deadline: float) -> tuple[dict[str, int], list[str]]:
+    """(uncovered session files per tool, tools not searched to the end)."""
+    uncovered: dict[str, int] = {}
+    incomplete: list[str] = []
+    providers = home / ".t3/userdata/providers"
+    # The provider folders come first so that each is named on its own, not as part of ".t3".
+    for tool in sorted(_tool_folders(home), key=lambda folder: folder.parent != providers):
+        if search.excepted(tool.relative_to(home).as_posix()):
+            continue
+        name = f"t3 provider {tool.name}" if tool.parent == providers else tool.name
+        count, complete = search.count(tool, deadline)
+        if count:
+            uncovered[name] = uncovered.get(name, 0) + count
+        if not complete:
+            incomplete.append(name)
+    return uncovered, incomplete
+
+
 def measure(
     state_files: Mapping[str, Any],
     *,
@@ -264,66 +335,26 @@ def measure(
     now = time.time() if now is None else now
     started = time.monotonic()
     sources = list(iter_source_files(source_roots(home) if roots is None else roots))
-
-    # Two paths to one file (a linked account) share one archive entry, so match on the real file.
-    archived: dict[Path, tuple[float, int]] = {}
-    for source in sources:
-        entry = state_files.get(source.path.as_posix())
-        if isinstance(entry, dict) and entry.get("archive_id"):
-            archived[source.resolved] = (entry.get("mtime"), entry.get("size"))
-
-    tools: dict[str, dict[str, int]] = {name: {"on_disk": 0, "in_backup": 0} for name in ALWAYS_REPORTED}
-    newest_settled: dict[str, SourceFile] = {}
-    held_back: dict[str, int] = {}
-    login_verdicts: dict[str, bool] = {}
-    for source in sources:
-        row = tools.setdefault(source.tool, {"on_disk": 0, "in_backup": 0})
-        row["on_disk"] += 1
-        if _in_backup(source, archived):
-            row["in_backup"] += 1
-        main = sqlite_main(source.path.as_posix())
-        if source.root.login_tables and main.endswith(SQLITE_SUFFIXES):
-            if main not in login_verdicts:
-                login_verdicts[main] = holds_login_data(Path(main), source.root.login_tables)
-            if login_verdicts[main]:
-                held_back[source.tool] = held_back.get(source.tool, 0) + 1
-                continue
-        if now - source.mtime > SETTLED_SECONDS and not source.path.name.endswith(SQLITE_SIDECARS):
-            newest = newest_settled.get(source.tool)
-            if newest is None or source.mtime > newest.mtime:
-                newest_settled[source.tool] = source
-    stale = sorted(tool for tool, source in newest_settled.items() if not _in_backup(source, archived))
+    archived = _archived(sources, state_files)
+    held_back = _held_back(sources)
 
     undecided = {item.name: item.reason for item in pending if any(home.glob(item.pattern))}
-    undecided.update(
-        {f"{tool} database": "holds login rows beside its conversations, or cannot be read" for tool in held_back}
-    )
+    for source in held_back:
+        undecided[f"{source.tool} database"] = "holds login rows beside its conversations, or cannot be read"
     left_out = [
         *exceptions,
         *(CoverageException(item.pattern + end, item.reason) for item in pending for end in ("", *SQLITE_SIDECARS)),
     ]
     search = _Search(home, {str(source.resolved) for source in sources}, left_out, now - RECENT_SECONDS)
-    uncovered: dict[str, int] = {}
-    incomplete: list[str] = []
-    providers = home / ".t3/userdata/providers"
-    # The provider folders come first so that each is named on its own, not as part of ".t3".
-    for tool in sorted(_tool_folders(home), key=lambda folder: folder.parent != providers):
-        if search.excepted(tool.relative_to(home).as_posix()):
-            continue
-        name = f"t3 provider {tool.name}" if tool.parent == providers else tool.name
-        count, complete = search.count(tool, started + max_seconds)
-        if count:
-            uncovered[name] = uncovered.get(name, 0) + count
-        if not complete:
-            incomplete.append(name)
+    uncovered, incomplete = _search_tools(home, search, started + max_seconds)
     return {
         "schema_version": SCHEMA_VERSION,
         "measured_at": datetime.fromtimestamp(now, UTC).isoformat(),
         "duration_ms": int((time.monotonic() - started) * 1000),
-        "tools": tools,
+        "tools": _tool_counts(sources, archived),
         "second_claude_account_is_link": second_account_link(home),
         "uncovered": uncovered,
-        "stale": stale,
+        "stale": _stale_tools((source for source in sources if source not in held_back), archived, now),
         "decision_pending": undecided,
         "incomplete": incomplete,
     }
