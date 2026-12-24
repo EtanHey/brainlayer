@@ -12,6 +12,8 @@ import pytest
 from brainlayer.pipeline.secret_scrub import scrub_secrets
 
 FAMILIES = {
+    "notion-current": ("notion", "ntn_" + "0" * 46),
+    "notion-legacy": ("notion", "secret_" + "a" * 43),
     "groq": ("groq", "gsk_" + "0" * 52),
     "anthropic": ("anthropic", "sk-ant-api03-" + "0" * 40),
     "slack": ("slack", "xoxb-" + "0" * 12 + "-" + "0" * 13 + "-" + "0" * 24),
@@ -43,6 +45,8 @@ def test_token_family_is_redacted_with_its_provider(family):
     [
         "the ts" + "key-auth-keys-are-rotated-weekly runbook",
         "gsk_ prefixes mark Groq keys",
+        "ntn_ and secret_ are prefixes",
+        "def secret_scrub_redacts_long_assignments(): ...",
         "vck_ is a Vercel prefix",
         "the word ya29 describes a token prefix",
         "ya29.short and GOCSPX-short are examples of prefixes",

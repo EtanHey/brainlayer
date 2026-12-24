@@ -94,6 +94,23 @@ def test_json_quoted_label_value_is_redacted(text):
     assert [redaction.provider for redaction in result.redactions] == ["assignment"]
 
 
+def test_json_string_containing_a_quoted_assignment():
+    value = "Abcdef0123" + "Ghij4567Kl" + "mnop89QRST" * 3
+    inner = json.dumps({"env": {"SERVICE_TOKEN": value}})
+    result = scrub_secrets(json.dumps(inner))
+
+    assert json.loads(result.text) == inner.replace(value, "[REDACTED:assignment]")
+    assert [r.original for r in result.redactions] == [value]
+
+
+def test_escaped_labels_preserve_join_keys_paths_and_code():
+    for value in ("abcd1234" * 5, "12345678-abcd-1234-abcd-123456789abc", "/tmp/" + VALUE, "get_token(config)"):
+        text = json.dumps(json.dumps({"SERVICE_TOKEN": value}))
+        assert scrub_secrets(text).text == text
+    text = json.dumps(json.dumps({"key": "project:buildnumber:12345"}))
+    assert scrub_secrets(text).text == text
+
+
 @pytest.mark.parametrize(
     "text, expected",
     [
