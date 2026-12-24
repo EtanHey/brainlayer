@@ -378,11 +378,11 @@ class IngestMetrics:
 def _wal_metrics(db_path: Path) -> tuple[int, int]:
     """WAL size and frame count, read from the WAL's own header.
 
-    Never open the database file itself here. Closing any descriptor on it drops every
-    POSIX lock this process holds on it, SQLite's included: another process that then
-    closes the store takes itself for the last user and deletes the live ``-wal``, and
-    after that a second writer can write inside our transaction. SQLite keeps no lock on
-    the ``-wal`` file.
+    Never open the database file or its ``-shm`` here. Closing any descriptor on a file
+    drops every POSIX lock this process holds on it, SQLite's included. Losing the database
+    file's lock lets an outside closer with SQLite older than 3.51 delete the live ``-wal``;
+    losing the ``-shm`` locks lets any outsider write inside our transaction. SQLite keeps
+    no lock on the ``-wal`` file.
     """
     try:
         with Path(f"{db_path}-wal").open("rb") as handle:

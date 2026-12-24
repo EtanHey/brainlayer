@@ -40,6 +40,9 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
     private let queueID = UUID()
     private let stateLock = NSLock()
     private var process: Process?
+    /// Set on `queue` by `stop()` and never cleared: a restarted server has its own client, and
+    /// both use the same socket path.
+    private var stopped = false
     private var ready = false
     private var warming = false
 
@@ -191,6 +194,7 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
         guard markWarmingIfNeeded() else { return }
         queue.async {
             defer { self.setWarming(false) }
+            guard !self.stopped else { return }
             do {
                 try self.startLocked()
                 try self.waitUntilReadyLocked(timeout: self.readinessTimeout)
@@ -204,14 +208,21 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
         }
     }
 
+    /// Final: a second stop does nothing, and a start after it is refused.
     func stop() {
         if DispatchQueue.getSpecific(key: Self.queueKey) == queueID {
-            stopLocked()
+            stopForGoodLocked()
             return
         }
         queue.sync {
-            stopLocked()
+            stopForGoodLocked()
         }
+    }
+
+    private func stopForGoodLocked() {
+        guard !stopped else { return }
+        stopped = true
+        stopLocked()
     }
 
     func search(arguments: [String: Any]) throws -> HybridSearchResponse {
@@ -282,6 +293,7 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
     }
 
     private func startLocked() throws {
+        guard !stopped else { throw HybridSearchHelperError.stopped }
         if let process, process.isRunning {
             return
         }
@@ -507,7 +519,7 @@ final class HybridSearchHelperClient: HybridSearchClientProtocol, HybridSearchRe
         switch helperError {
         case .connect, .configureSocket, .write, .read, .responseTooLarge, .invalidResponse:
             return true
-        case .socket, .socketPathTooLong, .launch, .helperError, .notReady:
+        case .socket, .socketPathTooLong, .launch, .helperError, .notReady, .stopped:
             return false
         }
     }
@@ -577,6 +589,7 @@ enum HybridSearchHelperError: LocalizedError {
     case invalidResponse
     case helperError(String)
     case notReady
+    case stopped
 
     var errorDescription: String? {
         switch self {
@@ -602,6 +615,8 @@ enum HybridSearchHelperError: LocalizedError {
             return "hybrid helper error: \(message)"
         case .notReady:
             return "hybrid helper is not ready"
+        case .stopped:
+            return "hybrid helper was stopped"
         }
     }
 
@@ -642,6 +657,7 @@ enum HybridSearchHelperError: LocalizedError {
         case .invalidResponse: return "invalidResponse"
         case .helperError(let errorClass): return "helperError(\(helperErrorClass(fromResponse: errorClass)))"
         case .notReady: return "notReady"
+        case .stopped: return "stopped"
         }
     }
 }

@@ -112,14 +112,6 @@
         "target": "subprocess.SubprocessError"
       }
     },
-    "054ae5eedaa83f708cf02f99f4d6a59953a5793118e5c32cf77429ca74386a38": {
-      "non_cloud_purpose": "Existing local Unix-domain MCP server, including DEBUG-only bounded fixture shutdown and owned-work drains; no cloud model endpoint or model sender. Both UI source and internal daemon symlink identities are intentionally classified.",
-      "site": {
-        "body_sha256": "a37364c6ef517d2e5b2933424960c579d8a6c50291e1b24b834c80e6aca3accc",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBarDaemon/BrainBarServer.swift"
-      }
-    },
     "062e096a44e8f63c1d329c9ec3500133905d9747ed03d5afac4e26d632cc13c4": {
       "non_cloud_purpose": "Private retirement build/probe/validation harness; positive controls are blocked before sending",
       "site": {
@@ -516,6 +508,14 @@
         "target": "sqlite3.connect"
       }
     },
+    "154f49451def55fdba65f3e49e6f445108a7b582ab51c6f5bdd699ad1956230d": {
+      "non_cloud_purpose": "Existing local Unix-domain MCP server, including local searches run off the request queue, DEBUG-only bounded fixture shutdown and owned-work drains; no cloud model endpoint or model sender. Both UI source and internal daemon symlink identities are intentionally classified.",
+      "site": {
+        "body_sha256": "846c06bf632c89bbb7d2d10ddf904110464da43a9b29327b8f84d1207ce2432b",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBarDaemon/BrainBarServer.swift"
+      }
+    },
     "15535a145e5492d50ea89bc81c4edabe6ddb9611955c7029b027fbd8f2d3e913": {
       "non_cloud_purpose": "Existing local command/type metadata: Git, process inspection, launchctl, backup supervision or installed helper; no cloud model subprocess. Site: scripts/launchd/throughput-watchdog.py <module>._bounded_nul_paths subprocess.TimeoutExpired.",
       "site": {
@@ -554,6 +554,14 @@
         "owner": "<module>.main",
         "path": "hooks/brainbar-stop-index.py",
         "target": "sqlite3.connect"
+      }
+    },
+    "15e97922edceaac2cad39877a4fd8384f9c3b1de7efecf63c6985a36bb17c30c": {
+      "non_cloud_purpose": "Local Python search helper on a Unix socket with a fixed command, admitted under shared updater custody. No external model or network endpoint.",
+      "site": {
+        "body_sha256": "796b60f9346429a6e968a33c566c5417712b7dece8ec27838dd4b9d5d81b2381",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBarDaemon/HybridSearchHelperClient.swift"
       }
     },
     "1601e2092730c4eeddf167f6ac71c448f4901d3aa2149507e694d6956d1a4ed1": {
@@ -714,6 +722,14 @@
         "owner": "<module>._run_status",
         "path": "scripts/memory_scoreboard.py",
         "target": "subprocess.run"
+      }
+    },
+    "1b9df66aedefcbeda1d93fda8d45ac2dfd149dd05c09a52d43a6ae62ec68265b": {
+      "non_cloud_purpose": "Existing local Unix-domain MCP server, including local searches run off the request queue, DEBUG-only bounded fixture shutdown and owned-work drains; no cloud model endpoint or model sender. Both UI source and internal daemon symlink identities are intentionally classified.",
+      "site": {
+        "body_sha256": "846c06bf632c89bbb7d2d10ddf904110464da43a9b29327b8f84d1207ce2432b",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBar/BrainBarServer.swift"
       }
     },
     "1c4c4f4694589f8c906d6620e3f3f917950dc2a348bebb8fad74e82b39e13c54": {
@@ -3242,14 +3258,6 @@
         "target": "conn.sendall"
       }
     },
-    "6c7e7d2ba670e70cac8720903a718f9d9b2bf34b44e95102132965e76f4d0539": {
-      "non_cloud_purpose": "Local Python search helper on a Unix socket with a fixed command, admitted under shared updater custody. No external model or network endpoint.",
-      "site": {
-        "body_sha256": "22df82f034c19acb29f7cd2dcc28925a0e676da73ad8f35ff47e09f983564419",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBarDaemon/HybridSearchHelperClient.swift"
-      }
-    },
     "6ceb49a82a237e293bc1a3559fc6fae4ac19058408107d7693150962e2c8e420": {
       "non_cloud_purpose": "Standard-library subprocess binding for local launchctl custody and fixed bash/plutil syntax preflight; no cloud/model client or network sender.",
       "site": {
@@ -3688,14 +3696,6 @@
         "owner": "<module>",
         "path": "src/brainlayer/supervisor_guard.py",
         "target": "import ctypes"
-      }
-    },
-    "7a69e4070c7604c09129f5411a9ae4030469f06c1485c1ee4c566f36ce42215a": {
-      "non_cloud_purpose": "Existing local Unix-domain MCP server, including DEBUG-only bounded fixture shutdown and owned-work drains; no cloud model endpoint or model sender. Both UI source and internal daemon symlink identities are intentionally classified.",
-      "site": {
-        "body_sha256": "a37364c6ef517d2e5b2933424960c579d8a6c50291e1b24b834c80e6aca3accc",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBar/BrainBarServer.swift"
       }
     },
     "7a8bb12e818170ca589287e033d8c74657b8646a9c413d341ccf273fbf99a19c": {
@@ -4212,14 +4212,6 @@
         "owner": "<module>",
         "path": "scripts/brainbar_no_enrichment_ratchet.py",
         "target": "import subprocess"
-      }
-    },
-    "8b2d154374599c05f599c17a1f6384b5b907f5556fc2074cc2459aae60a5e912": {
-      "non_cloud_purpose": "Local Python search helper on a Unix socket with a fixed command, admitted under shared updater custody. No external model or network endpoint.",
-      "site": {
-        "body_sha256": "22df82f034c19acb29f7cd2dcc28925a0e676da73ad8f35ff47e09f983564419",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBar/HybridSearchHelperClient.swift"
       }
     },
     "8b747a5fbcc43e532d8cadb9fae8e97b1ac35871f74250a0f2c5cd7b41f7f2b8": {
@@ -5260,16 +5252,6 @@
         "target": "subprocess.Popen"
       }
     },
-    "aed8b06c4cec332a279b35f5b0e6a61e4e9dcf86a6bd74c86beb0c0cad5ce5bd": {
-      "non_cloud_purpose": "Read-only SQLite inspection of an explicitly supplied local rehearsal database copy; no network or model invocation.",
-      "site": {
-        "call_sha256": "4c82531793abf62b7e560aa880fb266f165fe431f77b4903d73233e08b2d4dac",
-        "kind": "generic_send",
-        "owner": "<module>.snapshot",
-        "path": "scripts/rehearse_1661.py",
-        "target": "sqlite3.connect"
-      }
-    },
     "aed9b5dea2412a92d4cd4b5defb4ace626bbe2554309872f7bd632c1e5678598": {
       "non_cloud_purpose": "Retained Drive/OAuth backup and local backup supervision, not a model API",
       "site": {
@@ -5298,6 +5280,14 @@
         "owner": "<module>._icloud_inventory_is_verified",
         "path": "src/brainlayer/jsonl_backup.py",
         "target": "subprocess.TimeoutExpired"
+      }
+    },
+    "af008e43760b33e781f5dd96202fa0f6558b61c224c134d79ecdf8b83d7e5b37": {
+      "non_cloud_purpose": "Local Python search helper on a Unix socket with a fixed command, admitted under shared updater custody. No external model or network endpoint.",
+      "site": {
+        "body_sha256": "796b60f9346429a6e968a33c566c5417712b7dece8ec27838dd4b9d5d81b2381",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBar/HybridSearchHelperClient.swift"
       }
     },
     "af643a38e080a55652075b8ecc63c50660aafa4e1321ca4b9e6d6ff96606daf9": {
