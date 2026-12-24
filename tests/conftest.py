@@ -173,6 +173,8 @@ def guard_shared_git_state():
 # test env here — the single place every pytest path (pre-push gate, CI, dev shell)
 # flows through — so pass/fail cannot depend on the caller's terminal.
 os.environ["NO_COLOR"] = "1"
+# Storage tests compare exact text, so the machine's own setting must not reach them.
+os.environ["BRAINLAYER_MASK_PERSONAL_NUMBERS"] = "off"
 os.environ.pop("FORCE_COLOR", None)
 os.environ.setdefault("TERM", "dumb")
 

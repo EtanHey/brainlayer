@@ -1161,12 +1161,13 @@ def record_injection_event(
         return
 
     try:
+        from brainlayer.number_mask import mask_for_storage
         from brainlayer.pipeline.secret_scrub import scrub_secrets
     except ImportError:
         return
     try:
         # Scan the complete prompt before truncation can sever a token shape.
-        prompt = scrub_secrets(prompt).text
+        prompt = mask_for_storage(scrub_secrets(prompt).text)
     except Exception:
         return  # Best-effort telemetry must fail closed without blocking a prompt.
 

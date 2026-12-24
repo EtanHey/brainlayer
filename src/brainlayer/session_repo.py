@@ -252,21 +252,25 @@ class SessionMixin:
         Every model-authored field is secret-scrubbed here, at the write, so no
         caller can persist a token an LLM echoed from its prompt.
         """
+        from .number_mask import mask_value_for_storage
         from .pipeline.cloud_scrub import scrub_llm_output
 
-        summary = scrub_llm_output(summary)
-        tags = scrub_llm_output(tags)
-        intent = scrub_llm_output(intent)
-        primary_symbols = scrub_llm_output(primary_symbols)
-        resolved_query = scrub_llm_output(resolved_query)
-        key_facts = scrub_llm_output(key_facts)
-        resolved_queries = scrub_llm_output(resolved_queries)
-        epistemic_level = scrub_llm_output(epistemic_level)
-        version_scope = scrub_llm_output(version_scope)
-        debt_impact = scrub_llm_output(debt_impact)
-        external_deps = scrub_llm_output(external_deps)
-        sentiment_label = scrub_llm_output(sentiment_label)
-        sentiment_signals = scrub_llm_output(sentiment_signals)
+        def clean(value):
+            return mask_value_for_storage(scrub_llm_output(value))
+
+        summary = clean(summary)
+        tags = clean(tags)
+        intent = clean(intent)
+        primary_symbols = clean(primary_symbols)
+        resolved_query = clean(resolved_query)
+        key_facts = clean(key_facts)
+        resolved_queries = clean(resolved_queries)
+        epistemic_level = clean(epistemic_level)
+        version_scope = clean(version_scope)
+        debt_impact = clean(debt_impact)
+        external_deps = clean(external_deps)
+        sentiment_label = clean(sentiment_label)
+        sentiment_signals = clean(sentiment_signals)
         cursor = self.conn.cursor()
 
         sets = ["enriched_at = ?", "enrich_status = ?"]
@@ -353,9 +357,10 @@ class SessionMixin:
         enrichment_version: Optional[str] = None,
     ) -> None:
         """Persist preview re-enrichment fields without mutating the live summary."""
+        from .number_mask import mask_value_for_storage
         from .pipeline.cloud_scrub import scrub_llm_output
 
-        summary_v2 = scrub_llm_output(summary_v2)
+        summary_v2 = mask_value_for_storage(scrub_llm_output(summary_v2))
         cursor = self.conn.cursor()
 
         sets: list[str] = []
@@ -954,7 +959,11 @@ class SessionMixin:
         strings is normalized (bounded, fail-closed), so a token hidden behind a
         JSON escape is scrubbed as the value it decodes to.
         """
+        from .number_mask import mask_value_for_storage
         from .pipeline.cloud_scrub import normalize_json_strings, scrub_llm_output
+
+        def clean(value):
+            return mask_value_for_storage(scrub_llm_output(value))
 
         cursor = self.conn.cursor()
         enrichment = dict(enrichment)
@@ -980,18 +989,18 @@ class SessionMixin:
                 continue
             value = enrichment[field]
             if field not in json_fields:
-                enrichment[field] = scrub_llm_output(normalize_json_strings(value))
+                enrichment[field] = clean(normalize_json_strings(value))
                 continue
             depth_used = 0
             if isinstance(value, str):
                 try:
                     value = json.loads(value)
                 except ValueError:
-                    enrichment[field] = scrub_llm_output(value)  # not JSON: stored as the text it is
+                    enrichment[field] = clean(value)  # not JSON: stored as the text it is
                     continue
                 depth_used = 1
             value = normalize_json_strings(value, depth_used=depth_used)
-            enrichment[field] = json.dumps(scrub_llm_output(value))
+            enrichment[field] = json.dumps(clean(value))
 
         cursor.execute(
             """

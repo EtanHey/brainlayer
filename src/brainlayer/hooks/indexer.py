@@ -181,9 +181,10 @@ class RealtimeIndexer:
         next_index = row[0] if row else 0
 
         try:
+            from ..number_mask import mask_for_storage
             from ..pipeline.secret_scrub import scrub_secrets
 
-            compact_summary = scrub_secrets(compact_summary).text
+            compact_summary = mask_for_storage(scrub_secrets(compact_summary).text)
             trigger = scrub_secrets(trigger).text
             cursor = self._db.execute(
                 """INSERT INTO chapters (session_id, chapter_index, compact_summary, trigger)

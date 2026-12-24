@@ -79,10 +79,10 @@ enum SecretScrubber {
     //   U+212A and s matches U+017F. ICU case folding differs (it can also match
     //   "ss" against U+00DF), so the label pattern is case-SENSITIVE with every
     //   variant listed.
-    private static let pythonWordClass = #"[\p{L}\p{N}_]"#
-    private static let pythonWordBoundary =
+    static let pythonWordClass = #"[\p{L}\p{N}_]"#
+    static let pythonWordBoundary =
         "(?:(?<=\(pythonWordClass))(?!\(pythonWordClass))|(?<!\(pythonWordClass))(?=\(pythonWordClass)))"
-    private static let pythonWhitespace =
+    static let pythonWhitespace =
         #"[\t\n\x{0B}\x{0C}\r\x{1C}-\x{20}\x{85}\x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}]"#
     private static let foldedLetterExtras = #"\x{130}\x{131}\x{17F}\x{212A}"#
     private static let labelChar = "[A-Za-z0-9_.\\-\(foldedLetterExtras)]"
@@ -90,7 +90,7 @@ enum SecretScrubber {
     private static let valueChar = "[A-Za-z0-9_./+=:\\-\(foldedLetterExtras)]"
 
     /// One keyword, case-insensitive the way Python's re.IGNORECASE is.
-    private static func pythonCaseless(_ word: String) -> String {
+    static func pythonCaseless(_ word: String) -> String {
         word.map { letter -> String in
             switch letter {
             case "i": return #"[Ii\x{130}\x{131}]"#
@@ -213,17 +213,21 @@ enum SecretScrubber {
     static func scrubForStorage(
         content: String,
         tags: [String],
-        metadata: [String: Any]
+        metadata: [String: Any],
+        numbers: Bool = true
     ) -> (content: String, tags: [String], metadata: [String: Any]) {
+        // Labelled personal numbers are masked after credentials when that setting is on.
+        // numbers: false is for text a caller on the same path already masked.
+        let mask: (String) -> String = numbers ? PersonalNumberMask.forStorage : { $0 }
         let result = scrub(content)
         var providers = Set(result.providers)
         let scrubbedTags = tags.map { tag -> String in
             let tagResult = scrub(tag)
             providers.formUnion(tagResult.providers)
-            return tagResult.text
+            return mask(tagResult.text)
         }
         return (
-            result.text,
+            mask(result.text),
             scrubbedTags,
             mergeScrubMetadata(metadata, providers: providers, quarantineCount: result.quarantineCount)
         )

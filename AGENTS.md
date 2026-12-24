@@ -295,6 +295,7 @@ brainlayer search "how did I implement authentication"
   pattern broader than it. Deployment-scoped patterns naming one project or repo are not reported as
   overreach. Etan rules on that env file; agents do not edit it.
 - Go-forward secret scrubbing runs in `src/brainlayer/pipeline/secret_scrub.py` from `src/brainlayer/watcher_bridge.py` before chunk persistence. Provider-prefixed and labeled high-entropy secrets are redacted; unlabeled high-entropy tokens are recorded in quarantine metadata.
+- `BRAINLAYER_MASK_PERSONAL_NUMBERS=labelled` (off by default; the owner decides when to turn it on) masks labelled ID and bank account numbers in new stored text. `src/brainlayer/number_mask.py` holds the rule; BrainBar's `PersonalNumberMask.swift` is a port, so change both and `tests/fixtures/personal_numbers/golden.json` together. A new writer masks once, before hashing, and lists what it masked under `numbers_masked`.
 - `brainlayer-scrub --index` builds the local hash index and exits. Filter mode reads stdin with the same patterns and automatically uses the index when present; `--strict` requires a usable index.
 - **LLM enrichment producers are retired.** Existing parsed metadata, local replay, and output
   scrubbing remain compatibility contracts. Keep fail-closed credential/output scrubbing and

@@ -17,6 +17,7 @@ from .agent_provenance import resolve_source_class
 from .chunk_origin import detect_chunk_origin
 from .content_class import classify_content_class, normalize_content_class
 from .dedupe import DedupeFields, compute_dedupe_fields
+from .number_mask import MASKED_FIELDS_KEY, mask_for_storage, mask_value_for_storage, masked_fields
 
 CANONICAL_INSERT_COLUMNS = frozenset(
     {
@@ -91,6 +92,24 @@ ENRICHMENT_ONLY_COLUMNS = frozenset(
     }
 )
 
+# Free text that may name a person's number. Paths, identifiers and hashes stay out.
+NUMBER_MASK_COLUMNS = frozenset(
+    {
+        "content",
+        "metadata",
+        "tags",
+        "summary",
+        "summary_v2",
+        "preview_text",
+        "intent",
+        "key_facts",
+        "resolved_query",
+        "resolved_queries",
+        "primary_symbols",
+        "raw_entities_json",
+    }
+)
+
 _ISO_CANDIDATE_COLUMNS = (
     "created_at",
     "last_seen_at",
@@ -154,11 +173,16 @@ def scrub_chunk_values(values: Mapping[str, Any]) -> dict[str, Any]:
     JSON fields are decoded/normalized before scanning so escaped credentials
     and mapping keys cannot bypass the at-rest policy. Quarantine remains
     metadata only. Already-scrubbed callers retain their findings.
+
+    Labelled personal numbers are masked here when that setting is on, except in
+    fields the caller lists under ``numbers_masked``. The result lists every field
+    done so far, so the next pass over the same row skips them.
     """
     from .pipeline.cloud_scrub import normalize_json_strings
     from .pipeline.secret_scrub import merge_scrub_metadata, scrub_for_storage
 
     clean = dict(values)
+    numbers_done = set(clean.pop(MASKED_FIELDS_KEY, None) or ())
     identity_fields = {"id", "brick_id", "conversation_id", "superseded_by", "aggregated_into"}
     findings: dict[str, Any] = {}
     body_findings: dict[str, Any] = {}
@@ -170,9 +194,11 @@ def scrub_chunk_values(values: Mapping[str, Any]) -> dict[str, Any]:
             continue
         if key != "content" and key not in identity_fields:
             value = normalize_json_strings(value)
-        text, found = scrub_for_storage(value)
+        text, found = scrub_for_storage(value, numbers=False)
         if key in identity_fields and text != value:
             raise ValueError("chunk identifier requires redaction; refusing to change identity")
+        if key in NUMBER_MASK_COLUMNS and key not in numbers_done:
+            text = mask_for_storage(text) if key == "content" else mask_value_for_storage(text)
         clean[key] = json.loads(text) if structured else text
         # Quarantine count describes the body, not keys/derived placeholders.
         findings = merge_scrub_metadata(
@@ -201,7 +227,7 @@ def scrub_chunk_values(values: Mapping[str, Any]) -> dict[str, Any]:
         # Caller-supplied dedupe fields describe the pre-scrub text. Recompute.
         for key in ("dedupe_hash", "simhash", *(f"simhash_band_{i}" for i in range(4))):
             clean.pop(key, None)
-    return clean
+    return {**clean, **masked_fields(*sorted(numbers_done | (NUMBER_MASK_COLUMNS & clean.keys())))}
 
 
 def prepare_canonical_insert(
@@ -215,6 +241,7 @@ def prepare_canonical_insert(
     from .timestamp_iso import normalize_timestamp
 
     values = scrub_chunk_values(values)
+    values.pop(MASKED_FIELDS_KEY, None)
     content = str(values.get("content") or "")
     if not content.strip():
         raise ValueError("content must be non-empty")

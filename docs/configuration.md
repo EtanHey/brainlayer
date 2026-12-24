@@ -672,6 +672,27 @@ During the entire command, SQLite diagnostics log only error codes/classes, incl
 file handlers; the process's normal SQLite callback is restored after stores close.
 Failures retain value-free causal error categories and cleanup notes.
 
+### Mask labelled personal numbers in stored text
+
+`BRAINLAYER_MASK_PERSONAL_NUMBERS` is off by default. Set it to `labelled` in
+`~/.config/brainlayer/brainlayer.env` to replace labelled ID and bank account numbers with
+`[personal-number]` when new text is stored. Bare numbers, payment cards and IBANs are kept.
+Any other value leaves it off and logs a warning, because a stored number cannot be unmasked.
+Each process reads the setting once: restart BrainBar, the watcher and the other jobs after a
+change, or they will store text under different rules.
+
+The mask runs once on every path that stores text: watcher, index, T3 ingest, write queue,
+digest, `brain_store`, hooks and enrichment fields. It runs after the credential scrub and before
+hashes and dedupe, so reading a session again merges with a row that is already masked.
+BrainBar stores memories without Python and has its own copy of the rule; both sides assert
+`tests/fixtures/personal_numbers/golden.json`. JSON stays valid (a masked JSON number becomes a
+string), and the words around a number stay searchable.
+
+It does not change rows already stored, session files or backups. If you turn it on and read a
+session again before its old rows are masked, the unmasked row stays beside the new one. Two
+memories that differ only in a masked number merge. The Python write queue can hold unmasked text
+until the drain runs.
+
 ### Filter command output before sharing
 
 Pipe output through `brainlayer-scrub` to apply the existing provider and labelled-secret

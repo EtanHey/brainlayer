@@ -1,0 +1,240 @@
+{
+  "about": "Labelled personal numbers masked in stored text. Asserted by tests/test_number_mask.py and PersonalNumberMaskTests.swift. Every number is synthetic.",
+  "cases": [
+    {
+      "name": "hebrew id",
+      "input": "ת.ז 123456782 של דוגמה",
+      "output": "ת.ז [personal-number] של דוגמה"
+    },
+    {
+      "name": "hebrew id with gershayim",
+      "input": "מספר ת״ז: 123456782, תודה",
+      "output": "מספר ת״ז: [personal-number], תודה"
+    },
+    {
+      "name": "hebrew id words",
+      "input": "תעודת זהות 123456782",
+      "output": "תעודת זהות [personal-number]"
+    },
+    {
+      "name": "eight digit id keeps its implied zero",
+      "input": "ת.ז 12345674",
+      "output": "ת.ז [personal-number]"
+    },
+    {
+      "name": "english id",
+      "input": "Israeli ID: 123456782 was sent",
+      "output": "Israeli ID: [personal-number] was sent"
+    },
+    {
+      "name": "capital id",
+      "input": "ID 123456782",
+      "output": "ID [personal-number]"
+    },
+    {
+      "name": "lower case id is not a label",
+      "input": "id 123456782",
+      "output": "id 123456782"
+    },
+    {
+      "name": "passport",
+      "input": "passport is 123456782",
+      "output": "passport is [personal-number]"
+    },
+    {
+      "name": "separated digits",
+      "input": "id number 123-456-782",
+      "output": "id number [personal-number]"
+    },
+    {
+      "name": "label after the number",
+      "input": "123456782 (ת.ז)",
+      "output": "[personal-number] (ת.ז)"
+    },
+    {
+      "name": "id checksum fails",
+      "input": "ת.ז 123456789",
+      "output": "ת.ז 123456789"
+    },
+    {
+      "name": "bank account",
+      "input": "bank account 1234567",
+      "output": "bank account [personal-number]"
+    },
+    {
+      "name": "bank account kept year",
+      "input": "bank account 2024",
+      "output": "bank account 2024"
+    },
+    {
+      "name": "account number",
+      "input": "Account number: 12-345-678901.",
+      "output": "Account number: [personal-number]."
+    },
+    {
+      "name": "bare account",
+      "input": "account 12345678",
+      "output": "account [personal-number]"
+    },
+    {
+      "name": "login account",
+      "input": "login account 12345678",
+      "output": "login account 12345678"
+    },
+    {
+      "name": "hebrew bank account",
+      "input": "חשבון בנק 123456",
+      "output": "חשבון בנק [personal-number]"
+    },
+    {
+      "name": "hebrew branch then account",
+      "input": "סניף 123 חשבון 456789",
+      "output": "סניף 123 חשבון [personal-number]"
+    },
+    {
+      "name": "bare nine digits stay",
+      "input": "order 123456782 shipped",
+      "output": "order 123456782 shipped"
+    },
+    {
+      "name": "bare long number stays",
+      "input": "build 20241105123456",
+      "output": "build 20241105123456"
+    },
+    {
+      "name": "card stays",
+      "input": "card 4111 1111 1111 1111",
+      "output": "card 4111 1111 1111 1111"
+    },
+    {
+      "name": "iban stays",
+      "input": "IBAN GB82 WEST 1234 5698 7654 32",
+      "output": "IBAN GB82 WEST 1234 5698 7654 32"
+    },
+    {
+      "name": "card beside a labelled id stays",
+      "input": "ת.ז 123456782 4111 1111 1111 1111",
+      "output": "ת.ז [personal-number] 4111 1111 1111 1111"
+    },
+    {
+      "name": "id described after a card",
+      "input": "4111 1111 1111 1111 123456782 (ID number)",
+      "output": "4111 1111 1111 1111 [personal-number] (ID number)"
+    },
+    {
+      "name": "label on the line above",
+      "input": "ת.ז\n123456782\nסוף",
+      "output": "ת.ז\n[personal-number]\nסוף"
+    },
+    {
+      "name": "label expires after one line",
+      "input": "ת.ז\nשלום\n123456782",
+      "output": "ת.ז\nשלום\n123456782"
+    },
+    {
+      "name": "two on one line",
+      "input": "ת.ז 123456782 חשבון 123456",
+      "output": "ת.ז [personal-number] חשבון [personal-number]"
+    },
+    {
+      "name": "direction marks",
+      "input": "‏ת.ז‏ ‪123456782‬",
+      "output": "‏ת.ז‏ ‪[personal-number]‬"
+    },
+    {
+      "name": "inside an identifier",
+      "input": "ID-123456782-x passport123456782",
+      "output": "ID-123456782-x passport123456782"
+    },
+    {
+      "name": "arabic digits",
+      "input": "account ١٢٣٤٥٦٧, ٣٤",
+      "output": "account [personal-number], ٣٤"
+    },
+    {
+      "name": "json number becomes a string",
+      "input": "{\"account_number\": 12345678, \"n\": 12345678}",
+      "output": "{\"account_number\": \"[personal-number]\", \"n\": 12345678}"
+    },
+    {
+      "name": "json string",
+      "input": "{\"ת.ז\": \"123456782\", \"שם\": \"דוגמה\"}",
+      "output": "{\"ת.ז\": \"[personal-number]\", \"שם\": \"דוגמה\"}"
+    },
+    {
+      "name": "json hebrew stays readable",
+      "input": "{\"note\": \"שלום, ת.ז 123456782 \\\"כאן\\\"\"}",
+      "output": "{\"note\": \"שלום, ת.ז [personal-number] \\\"כאן\\\"\"}"
+    },
+    {
+      "name": "escaped json stays escaped",
+      "input": "{\"note\": \"\\u05ea.\\u05d6 123456782 \\ud83d\\ude00\"}",
+      "output": "{\"note\": \"\\u05ea.\\u05d6 [personal-number] \\ud83d\\ude00\"}"
+    },
+    {
+      "name": "json type and value",
+      "input": "{\"type\": \"ID\", \"value\": \"123456782\"}",
+      "output": "{\"type\": \"ID\", \"value\": \"[personal-number]\"}"
+    },
+    {
+      "name": "json label pair",
+      "input": "[\"passport\", \"123456782\"]",
+      "output": "[\"passport\", \"[personal-number]\"]"
+    },
+    {
+      "name": "json inside json",
+      "input": "{\"body\": \"{\\\"bank account\\\": \\\"123456\\\"}\"}",
+      "output": "{\"body\": \"{\\\"bank account\\\": \\\"[personal-number]\\\"}\"}"
+    },
+    {
+      "name": "json over lines",
+      "input": "{\n  \"account number\": [\n    12345678\n  ]\n}",
+      "output": "{\n  \"account number\": [\n    12345678\n  ]\n}"
+    },
+    {
+      "name": "json value on the next line",
+      "input": "{\n  \"account number\":\n    12345678\n}",
+      "output": "{\n  \"account number\":\n    \"[personal-number]\"\n}"
+    },
+    {
+      "name": "json keeps spacing and duplicate keys",
+      "input": "{\"tz\" : \"123456782\",\"a\":1.0,\"a\":1e5}",
+      "output": "{\"tz\" : \"[personal-number]\",\"a\":1.0,\"a\":1e5}"
+    },
+    {
+      "name": "json line in prose",
+      "input": "קלט:\n{\"tz\": \"123456782\"}\nסוף",
+      "output": "קלט:\n{\"tz\": \"[personal-number]\"}\nסוף"
+    },
+    {
+      "name": "broken json is text",
+      "input": "{\"tz\": \"123456782\" \\",
+      "output": "{\"tz\": \"123456782\" \\"
+    },
+    {
+      "name": "lone surrogate escape",
+      "input": "{\"note\": \"\\ud800 ID 123456782\"}",
+      "output": "{\"note\": \"\\ud800 ID [personal-number]\"}"
+    },
+    {
+      "name": "lone surrogate beside hebrew",
+      "input": "{\"note\": \"\\ud800 ת.ז 123456782\"}",
+      "output": "{\"note\": \"\\ud800 ת.ז [personal-number]\"}"
+    },
+    {
+      "name": "windows line ends",
+      "input": "passport 123456782\r\nnext",
+      "output": "passport [personal-number]\r\nnext"
+    },
+    {
+      "name": "already masked",
+      "input": "ת.ז [personal-number]",
+      "output": "ת.ז [personal-number]"
+    },
+    {
+      "name": "sharp s folds",
+      "input": "[\"paßport\", \"123456782\"]",
+      "output": "[\"paßport\", \"[personal-number]\"]"
+    }
+  ]
+}

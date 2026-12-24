@@ -32,6 +32,7 @@ from .dedupe import (
     merge_existing_chunk_seen,
 )
 from .ingest_guard import recursive_mcp_output_reason
+from .number_mask import MASKED_FIELDS_KEY, mask_for_storage, mask_value_for_storage, masked_fields
 from .paths import get_db_path
 from .pause import (
     DEFAULT_PAUSE_SENTINEL_PATH,
@@ -1007,6 +1008,7 @@ def _apply_store(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
             "conversation_id": conversation_id,
             "position": position,
             "chunk_origin": detect_chunk_origin(content, explicit_chunk_origin),
+            **masked_fields("content", "summary", "tags"),
         },
     )
     _apply_store_supersedes(conn, supersedes, stored_chunk_id)
@@ -1037,6 +1039,9 @@ def _apply_watcher(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
     if not content:
         logger.warning("Skipping malformed watcher event with empty content")
         return ApplyResult()
+    # Events queued before the setting was turned on are masked before dedupe sees them.
+    if "content" not in (event.get(MASKED_FIELDS_KEY) or ()):
+        content = mask_for_storage(content)
     source_file = event.get("source_file") or "realtime-watcher"
     recursive_reason = recursive_mcp_output_reason(
         content,
@@ -1069,6 +1074,7 @@ def _apply_watcher(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
         "tags": json.dumps(tags) if tags else None,
         "content_hash": _content_hash(content),
         "chunk_origin": detect_chunk_origin(content, event.get("chunk_origin")),
+        **masked_fields("content"),
     }
     if event.get("source_end_offset") is not None:
         values["source_end_offset"] = int(event["source_end_offset"])
@@ -1189,6 +1195,7 @@ def _apply_hook(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
             "importance": 5,
             "content_hash": _content_hash(content),
             "chunk_origin": detect_chunk_origin(content, event.get("chunk_origin")),
+            **masked_fields("content"),
         },
     )
     return ApplyResult(chunk_id=stored_chunk_id)
@@ -1204,8 +1211,8 @@ def _apply_enrichment(conn: apsw.Connection, event: dict[str, Any]) -> None:
     # A queued event may predate the scrub-before-cloud fix, so the drain scrubs
     # model output itself rather than trusting the producer. A scrub failure
     # raises and the event is not applied.
-    enrichment = scrub_llm_output(event.get("enrichment") or {})
-    entities = scrub_llm_output(event.get("entities"))
+    enrichment = mask_value_for_storage(scrub_llm_output(event.get("enrichment") or {}))
+    entities = mask_value_for_storage(scrub_llm_output(event.get("entities")))
     cols = _columns(conn, "chunks")
     if "content_hash" in cols and event.get("content_hash"):
         row = conn.execute("SELECT content_hash, content FROM chunks WHERE id = ?", (chunk_id,)).fetchone()

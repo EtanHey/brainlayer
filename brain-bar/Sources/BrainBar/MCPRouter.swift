@@ -1258,7 +1258,7 @@ final class MCPRouter: @unchecked Sendable {
                         chunkId: stored.chunkID,
                         // Echo what was stored, not what was sent (#962 review N3):
                         // the receipt lands in the agent transcript.
-                        tags: tags.map { SecretScrubber.scrub($0).text },
+                        tags: tags.map { PersonalNumberMask.forStorage(SecretScrubber.scrub($0).text) },
                         outcome: stored.outcome,
                         useColor: false
                     ),

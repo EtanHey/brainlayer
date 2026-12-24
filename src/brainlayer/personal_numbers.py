@@ -1,4 +1,8 @@
-"""Shape-based masking for outbound text. No lookups, logging or persistent state."""
+"""Shape-based masking of personal numbers. No lookups, logging or persistent state.
+
+``brainlayer-scrub`` masks every kind in outbound text. ``number_mask.py`` masks only the
+labelled kinds in stored text, and BrainBar's PersonalNumberMask.swift ports that subset.
+"""
 
 from __future__ import annotations
 
@@ -7,6 +11,9 @@ import re
 from collections import deque
 from collections.abc import Iterator
 from datetime import date
+
+ALL_KINDS = frozenset({"id", "account", "card", "iban"})
+LABELLED_KINDS = frozenset({"id", "account"})
 
 _MARKER = "[personal-number]"
 _JSON_DEPTH = 6
@@ -123,20 +130,22 @@ def _trailing_id(after: str) -> bool:
     return bool(match and match.start() <= 15 and not re.search(r"[\d.!?。！？]", after[: match.start()]))
 
 
-def _is_personal(raw: str, digits: str, context: str, before: str, after: str) -> bool:
+def _is_personal(raw: str, digits: str, context: str, before: str, after: str, kinds: frozenset[str]) -> bool:
     if not 4 <= len(digits) <= 19:
         return False
+    if context in ("bank", "account") and "account" not in kinds:
+        context = ""
     if context == "bank":
         return len(digits) != 4 or not 1900 <= int(digits) <= 2099
     if context == "account" and (6 <= len(digits) <= 10 or _FULL_ACCOUNT.fullmatch(raw)):
         return True
-    if context == "id" and len(digits) == 8:
+    if "id" in kinds and context == "id" and len(digits) == 8:
         return _luhn(digits.zfill(9))
-    if len(digits) == 9 and _luhn(digits):
+    if "id" in kinds and len(digits) == 9 and _luhn(digits):
         # The marker stands in for the previous number on a second pass.
         prefix = re.split(r"\d", before[-40:].rpartition(_MARKER)[2])[-1]
         return bool(context == "id" or _ID.search(prefix) or _trailing_id(after))
-    return bool(_CARD.fullmatch(digits) and _luhn(digits))
+    return bool("card" in kinds and _CARD.fullmatch(digits) and _luhn(digits))
 
 
 def _card_spans(raw: str, digits: str) -> Iterator[tuple[int, int]]:
@@ -163,18 +172,7 @@ def _digits(raw: str) -> str:
     return raw.lstrip("+").replace(" ", "").replace("-", "")
 
 
-def _mask_cards(raw: str, digits: str, context: str, before: str, after: str) -> str:
-    def remainder(match: re.Match[str]) -> str:
-        # A card breaks label context. Only the outer edges of the original
-        # run can inherit a leading label or a trailing ID description.
-        value = match[0]
-        left = match.start() == 0
-        right = match.end() == len(match.string)
-        personal = _is_personal(
-            value, _digits(value), context if left else "", before if left else "", after if right else ""
-        )
-        return _MARKER if personal else value
-
+def _mask_cards(raw: str, digits: str, context: str, before: str, after: str, kinds: frozenset[str]) -> str:
     # Candidates arrive in end order. A longer match can start earlier
     # than a previous one, so merge overlaps before copying any prefix.
     spans = []
@@ -184,15 +182,38 @@ def _mask_cards(raw: str, digits: str, context: str, before: str, after: str) ->
         spans.append((start, end))
     if not spans:
         return raw
+
+    def remainder(piece: str, first: bool, last: bool) -> str:
+        # A card breaks label context. Only the outer edges of the original
+        # run can inherit a leading label or a trailing ID description.
+        def replace(match: re.Match[str]) -> str:
+            value = match[0]
+            left = first and match.start() == 0
+            right = last and match.end() == len(piece)
+            personal = _is_personal(
+                value,
+                _digits(value),
+                context if left else "",
+                before if left else "",
+                after if right else "",
+                kinds,
+            )
+            return _MARKER if personal else value
+
+        return _RUN.sub(replace, piece)
+
     parts = []
     pos = 0
     for start, end in spans:
-        parts.extend((raw[pos:start], _MARKER))
+        # A card still separates its neighbours when cards themselves are kept.
+        parts.append(remainder(raw[pos:start], pos == 0, False))
+        parts.append(_MARKER if "card" in kinds else raw[start:end])
         pos = end
-    return _RUN.sub(remainder, "".join(parts) + raw[pos:])
+    parts.append(remainder(raw[pos:], False, True))
+    return "".join(parts)
 
 
-def _mask_text(text: str, all_numbers: bool, label: str) -> str:
+def _mask_text(text: str, all_numbers: bool, label: str, kinds: frozenset[str]) -> str:
     def replace(match: re.Match[str]) -> str:
         raw = match[0]
         before = text[max(0, match.start() - 64) : match.start()]
@@ -206,11 +227,12 @@ def _mask_text(text: str, all_numbers: bool, label: str) -> str:
         if all_numbers and len(digits) >= 7 and not _is_date(raw, digits):
             return _MARKER
         context = label if match.start() == label_start else _end_label(before)
-        if _is_personal(raw, digits, context, before, after):
+        if _is_personal(raw, digits, context, before, after, kinds):
             return _MARKER
-        return _mask_cards(raw, digits, context, before, after) if len(digits) >= 13 else raw
+        return _mask_cards(raw, digits, context, before, after, kinds) if len(digits) >= 13 else raw
 
-    text = _IBAN.sub(_iban, text)
+    if "iban" in kinds:
+        text = _IBAN.sub(_iban, text)
     # Only the first item can use a carried label. Compute the offset once,
     # even when the line contains thousands of separate runs.
     label_start = _LEADING_SPACE.match(text).end() if label else -1
@@ -220,6 +242,14 @@ def _mask_text(text: str, all_numbers: bool, label: str) -> str:
 # Decode individual JSON strings so duplicate keys, whitespace and numeric
 # precision survive. Track only syntax and label categories between lines.
 _TOKEN = re.compile(r'\s+|"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null|[][{}:,]')
+
+
+def _encode_readable(raw: str, masked: str) -> str:
+    """Keep literal letters literal, so text search still finds the words beside a number."""
+    if raw.isascii():
+        return json.dumps(masked, ensure_ascii=True)
+    # A lone surrogate came from an escape and cannot be stored as a literal.
+    return re.sub("[\ud800-\udfff]", lambda m: f"\\u{ord(m[0]):04x}", json.dumps(masked, ensure_ascii=False))
 
 
 def _encode_changed(raw: str, value: str, masked: str) -> str:
@@ -271,8 +301,14 @@ def _json_label(recent: tuple[str, ...]) -> str:
 class PersonalNumberFilter:
     """One instance per stream. Plain labels expire on the next nonempty line."""
 
-    def __init__(self, *, all_numbers: bool = False) -> None:
+    def __init__(
+        self, *, all_numbers: bool = False, kinds: frozenset[str] = ALL_KINDS, readable_json: bool = False
+    ) -> None:
+        if not kinds <= ALL_KINDS:
+            raise ValueError("unknown personal number kind")
         self.all_numbers = all_numbers
+        self.kinds = kinds
+        self.readable_json = readable_json
         self._label = ""
         self._nesting = 0
         self._recent: tuple[str, ...] = ()
@@ -292,7 +328,7 @@ class PersonalNumberFilter:
                 self._nesting = 0
                 self._recent = ()
         label, self._label = self._label, _end_label(text)
-        result = _mask_text(text, self.all_numbers, label)
+        result = _mask_text(text, self.all_numbers, label, self.kinds)
         if stripped.startswith("-") and stripped[1:].isdigit() and result.strip() == "-" + _MARKER:
             return result.replace("-" + _MARKER, _MARKER, 1)
         return result
@@ -331,12 +367,17 @@ class PersonalNumberFilter:
             if depth == _JSON_DEPTH:
                 # Still tokenize the last container so masked numbers are
                 # quoted, but do not recurse into any more encoded documents.
-                masked = _mask_text(value, self.all_numbers, context)
+                masked = _mask_text(value, self.all_numbers, context, self.kinds)
             else:
-                nested = PersonalNumberFilter(all_numbers=self.all_numbers)
+                nested = PersonalNumberFilter(
+                    all_numbers=self.all_numbers, kinds=self.kinds, readable_json=self.readable_json
+                )
                 nested._label = context
                 masked = nested._mask_line(value, depth + 1)
-            return _field_label(value), raw if masked == value else _encode_changed(raw, value, masked)
-        if raw.lstrip("-").isdigit() and _mask_text(raw.lstrip("-"), self.all_numbers, context) == _MARKER:
+            if masked == value:
+                return _field_label(value), raw
+            encoded = _encode_readable(raw, masked) if self.readable_json else _encode_changed(raw, value, masked)
+            return _field_label(value), encoded
+        if raw.lstrip("-").isdigit() and _mask_text(raw.lstrip("-"), self.all_numbers, context, self.kinds) == _MARKER:
             return "", json.dumps(_MARKER)
         return "", raw
