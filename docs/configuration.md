@@ -756,9 +756,10 @@ What stays as it is:
 
 - bare numbers, IBANs, and payment cards, also right after a bank label;
 - calendar dates and times after a bank label, and accounts named as a public site's
-  (`GitHub account 1234567`), unless a bank word comes right before the site, with any spacing or
-  punctuation except the end of a sentence (`bank X account 1234567` is masked). A Unix time after
-  a bank label looks like an account and is masked;
+  (`GitHub account 1234567`), unless a bank word (`bank`, `branch`, `בנק`, `סניף`) comes before the
+  site in the same sentence with at most three words between (`Bank Leumi X account 1234567` is
+  masked). Any `.`, `!` or `?` ends a sentence, and a word joined by a hyphen or a quote mark counts
+  as one. A Unix time after a bank label looks like an account and is masked;
 - an ID with a space or hyphen and another number right after it (`ID 123456782 42`). The digits are
   read as one number, so most of these stay. If the joined digits pass as an ID, both are masked;
 - a number in one tag when its label is not in the same tag or the one right before it;
@@ -831,7 +832,8 @@ The filter also replaces labelled Israeli IDs, recognized payment cards, IBANs a
 labelled bank account numbers with `[personal-number]`. It checks the ID, card and
 IBAN check digits. A labelled ID with a space and another number after it is read as one number and
 usually stays. Dates and times after a bank label stay. So do accounts named as a public
-site's, such as GitHub, unless a bank word comes right before the site.
+site's, such as GitHub, unless a bank word comes at most three words before the site in the same
+sentence.
 Use `--all-numbers` for outgoing packets to also mask standalone
 runs of seven or more digits, including spaces and hyphens, except year-first dates.
 This option also masks day-first dates and all-digit short commit IDs of at least

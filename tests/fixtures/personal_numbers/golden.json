@@ -462,9 +462,84 @@
       "output": "I called the bank. GitHub account 1234567"
     },
     {
-      "name": "public site after another word stays public",
+      "name": "two words between the bank word and a site",
       "input": "the bank follows my GitHub account 1234567",
-      "output": "the bank follows my GitHub account 1234567"
+      "output": "the bank follows my GitHub account [personal-number]"
+    },
+    {
+      "name": "bank name before a site",
+      "input": "Bank Leumi X account 1234567",
+      "output": "Bank Leumi X account [personal-number]"
+    },
+    {
+      "name": "three words between, the limit",
+      "input": "the bank called about my GitHub account 1234567",
+      "output": "the bank called about my GitHub account [personal-number]"
+    },
+    {
+      "name": "four words between stays public",
+      "input": "the bank called me about my GitHub account 1234567",
+      "output": "the bank called me about my GitHub account 1234567"
+    },
+    {
+      "name": "sentence end after a bank name stays public",
+      "input": "I use Bank Leumi. My GitHub account 1234567",
+      "output": "I use Bank Leumi. My GitHub account 1234567"
+    },
+    {
+      "name": "bank account before a site",
+      "input": "bank account X account 1234567",
+      "output": "bank account X account [personal-number]"
+    },
+    {
+      "name": "branch number before a site",
+      "input": "branch 12 X account 1234567",
+      "output": "branch 12 X account [personal-number]"
+    },
+    {
+      "name": "a hyphenated word counts as one",
+      "input": "Bank Leumi le-Israel head-office X account 1234567",
+      "output": "Bank Leumi le-Israel head-office X account [personal-number]"
+    },
+    {
+      "name": "hebrew bank name before a site",
+      "input": "בנק לאומי X account 1234567",
+      "output": "בנק לאומי X account [personal-number]"
+    },
+    {
+      "name": "hebrew three words between, the limit",
+      "input": "הבנק שאל על חשבוני GitHub account 1234567",
+      "output": "הבנק שאל על חשבוני GitHub account [personal-number]"
+    },
+    {
+      "name": "hebrew four words between stays public",
+      "input": "הבנק שאל אותי על חשבוני GitHub account 1234567",
+      "output": "הבנק שאל אותי על חשבוני GitHub account 1234567"
+    },
+    {
+      "name": "hebrew sentence end between stays public",
+      "input": "הלכתי לבנק לאומי. GitHub account 1234567",
+      "output": "הלכתי לבנק לאומי. GitHub account 1234567"
+    },
+    {
+      "name": "hebrew abbreviation counts as one word",
+      "input": "בנק לאומי לישראל בע\"מ X account 1234567",
+      "output": "בנק לאומי לישראל בע\"מ X account [personal-number]"
+    },
+    {
+      "name": "hebrew branch name before a site",
+      "input": "סניף רחוב הרצל X account 1234567",
+      "output": "סניף רחוב הרצל X account [personal-number]"
+    },
+    {
+      "name": "bank word outside the label window",
+      "input": "bank aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb X account 1234567",
+      "output": "bank aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb X account [personal-number]"
+    },
+    {
+      "name": "long prose before a site stays public",
+      "input": "we moved every one of our small open tools over to my new GitHub account 1234567",
+      "output": "we moved every one of our small open tools over to my new GitHub account 1234567"
     },
     {
       "name": "bank account after a site name",

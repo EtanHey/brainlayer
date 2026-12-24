@@ -29,16 +29,17 @@ _ACCOUNT = re.compile(
     re.I,
 )
 _BANK = re.compile(r"\b(?:bank|branch)\b|בנק|סניף", re.I)
-# An account named as one of these is a public profile, unless a bank word comes right before it.
+# An account named as one of these is a public profile, unless a bank word comes shortly before it.
 _PUBLIC_SITE = re.compile(
     r"\b(?:github|gitlab|bitbucket|codeberg|x|twitter|mastodon|bluesky|reddit|discord|telegram|facebook|instagram"
     r"|linkedin|tiktok|youtube|steam|npm|pypi|stack ?overflow)(?:\.com)?(?:['’]s)?[\s-]+(?:user[\s-]+)?\Z",
     re.I,
 )
-# Any spacing or punctuation can sit between the two, but not the end of a sentence.
-_BESIDE = r"(?:(?:['’]?s)?[^\w.!?。！？])"
-_BANK_BESIDE = re.compile(rf"(?:bank|branch|בנק|סניף){_BESIDE}+\Z", re.I)
-_CUT_WORD_BESIDE = re.compile(rf"\w*{_BESIDE}*\Z", re.I)
+# How many words of the same sentence can stand between the bank word and the site.
+_WORDS_BETWEEN = 3
+_SENTENCE_END = re.compile(r"[.!?。！？]")
+_WORD = re.compile(r"""\w+(?:["'’״׳־-]\w+)*""")
+_BANK_WORD = re.compile(r"(?:bank|branch|בנק|סניף)(?:['’]?s)?(?!\w)", re.I)
 _FULL_ACCOUNT = re.compile(r"\d{11}|\d{2}[ -]\d{3}[ -]\d{4,9}")
 _DIRECTION = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 _LEADING_SPACE = re.compile(rf"(?:\s|{_DIRECTION.pattern})*")
@@ -153,9 +154,11 @@ def _is_public_profile(before: str, cut: bool) -> bool:
     site = _PUBLIC_SITE.search(before)
     if not site:
         return False
-    before = before[: site.start()]
-    # In a cut prefix the word beside the site can be missing, so it may have been a bank.
-    return not _BANK_BESIDE.search(before) and not (cut and _CUT_WORD_BESIDE.match(before))
+    *earlier, sentence = _SENTENCE_END.split(before[: site.start()])
+    words = _WORD.findall(sentence)
+    if cut and not earlier and len(words) <= _WORDS_BETWEEN + 1:
+        return False  # The start of the sentence is missing, and a bank word may have been there.
+    return not any(_BANK_WORD.search(word) for word in words[-_WORDS_BETWEEN - 1 :])
 
 
 def _end_label(text: str) -> str:

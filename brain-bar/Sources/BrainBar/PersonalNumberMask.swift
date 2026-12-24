@@ -300,9 +300,13 @@ enum PersonalNumberMask {
         let source = before as NSString
         let whole = NSRange(location: 0, length: source.length)
         guard let site = publicSite.firstMatch(in: before, range: whole) else { return false }
-        let before = source.substring(to: site.range.location)
-        // In a cut prefix the word beside the site can be missing, so it may have been a bank.
-        return !matches(bankBeside, before) && !(cut && matches(cutWordBeside, before))
+        let earlier = NSRange(location: 0, length: site.range.location)
+        let end = sentenceEnd.matches(in: before, range: earlier).last?.range.upperBound
+        let sentence = NSRange(location: end ?? 0, length: site.range.location - (end ?? 0))
+        let words = word.matches(in: before, range: sentence).map { source.substring(with: $0.range) }
+        // The start of the sentence is missing, and a bank word may have been there.
+        if cut, end == nil, words.count <= wordsBetween + 1 { return false }
+        return !words.suffix(wordsBetween + 1).contains { matches(bankWord, $0) }
     }
 
     private static func endLabel(_ text: CodePoints) -> String {
@@ -834,16 +838,17 @@ enum PersonalNumberMask {
         #"חשבון(?:\s+בנק)?\b|\b(?:<bank>[ _-]+<account>(?:[ _-]*(?:<number>|<no>))?|<account>[ _-]*(?:<number>|<no>)"#
             + #"|<branch>[ &]+(?:<and> +)?<account>|(BARE<account>|<acct>))\b"#
     )
-    /// An account named as one of these is a public profile, unless a bank word comes right before it.
+    /// An account named as one of these is a public profile, unless a bank word comes shortly before it.
     private static let publicSite = compile(
         #"\b(?:<github>|<gitlab>|<bitbucket>|<codeberg>|<x>|<twitter>|<mastodon>|<bluesky>"#
             + #"|<reddit>|<discord>|<telegram>|<facebook>|<instagram>|<linkedin>|<tiktok>|<youtube>|<steam>|<npm>"#
             + #"|<pypi>|<stack> ?<overflow>)(?:\.<com>)?(?:['’]<s>)?(?:\s|-)+(?:<user>(?:\s|-)+)?\z"#
     )
-    /// Any spacing or punctuation can sit between the two, but not the end of a sentence.
-    private static let beside = #"(?:['’]?<s>)?[^\p{L}\p{N}_.!?。！？]"#
-    private static let bankBeside = compile(#"(?:<bank>|<branch>|בנק|סניף)(?:\#(beside))+\z"#)
-    private static let cutWordBeside = compile(#"\A[\p{L}\p{N}_]*(?:\#(beside))*\z"#)
+    /// How many words of the same sentence can stand between the bank word and the site.
+    private static let wordsBetween = 3
+    private static let sentenceEnd = compile("[.!?。！？]")
+    private static let word = compile(#"[\p{L}\p{N}_]+(?:["'’״׳־-][\p{L}\p{N}_]+)*"#)
+    private static let bankWord = compile(#"(?:<bank>|<branch>|בנק|סניף)(?:['’]?<s>)?(?![\p{L}\p{N}_])"#)
     private static let yearFirst = compile(#"\A(?:19|20)\p{Nd}{2}([ -]?)\p{Nd}{2}\1\p{Nd}{2}\z"#)
     /// A day (year first, or year last with separators), an optional time, and an optional second day.
     private static let calendar: NSRegularExpression = {
