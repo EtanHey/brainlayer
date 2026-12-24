@@ -221,6 +221,35 @@ def test_reader_rotation_and_replacement_after_update_delete(store, monkeypatch)
         assert accelerated(other, state="reuse")["distances"] == [[1024.0]]
 
 
+@pytest.mark.parametrize("replacement", ["different_file", "same_inode_symlink"])
+def test_replaced_reader_path_falls_back_to_native_match(store, tmp_path, replacement):
+    import apsw
+
+    from brainlayer import search_profile
+
+    add(store, "original")
+    store.build_binary_index()
+    expected, native = reference(store)
+    assert accelerated(store) == expected
+    reader = store._get_read_conn()
+    path = tmp_path / "flat.db"
+    assert path.samefile(reader.filename)
+    original = path.rename(path.with_suffix(".original"))
+    try:
+        if replacement == "different_file":
+            path.touch()
+        else:
+            # SQLite's HAS_MOVED alone sees the same device and inode here.
+            path.symlink_to(original)
+        with matches(store) as calls, search_profile.collect() as stages:
+            assert binary(store) == expected
+        assert calls == native
+        assert stages["flatFallback"] == "file" and "flat" not in stages
+        assert reader.txn_state("main") == apsw.SQLITE_TXN_NONE
+    finally:
+        original.replace(path)
+
+
 @pytest.mark.parametrize("failure", ["moved", "missing", "busy", "closed"])
 def test_unavailable_previous_reader_reloads_then_reuses(store, monkeypatch, failure):
     import apsw

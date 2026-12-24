@@ -2,20 +2,20 @@
 
 from __future__ import annotations
 
-import ctypes
 import json
 import logging
-import os
 import sys
 import threading
 import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 
 import apsw
 import numpy as np
 
 from . import search_profile
+from .readonly_snapshot import _source_matches
 
 _logger = logging.getLogger(__name__)
 _WIDTH = 128  # BIT[1024]
@@ -123,12 +123,15 @@ def _load(conn: apsw.Connection) -> _Matrix:
 
 
 def _identity(conn: apsw.Connection) -> tuple[str, int, int]:
-    path = conn.filename
-    moved = ctypes.c_int()
-    if not path or not conn.file_control("main", apsw.SQLITE_FCNTL_HAS_MOVED, ctypes.addressof(moved)) or moved.value:
+    filename = conn.filename
+    if not filename:
         raise _Unavailable("file")
-    stat = os.stat(path)
-    return path, stat.st_dev, stat.st_ino
+    path = Path(filename)
+    stat = path.lstat()
+    identity = (stat.st_dev, stat.st_ino)
+    if not _source_matches(conn, path, identity):
+        raise _Unavailable("file")
+    return filename, *identity
 
 
 @dataclass(frozen=True)
