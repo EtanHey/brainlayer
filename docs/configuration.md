@@ -680,6 +680,23 @@ overlapping matches are redacted as a union, preserving full coverage of punctua
 credentials and longer provider tokens. It streams and flushes each
 line; non-UTF-8 bytes round-trip unchanged.
 
+The filter also replaces labelled Israeli IDs, recognized payment cards, IBANs and
+labelled bank account numbers with `[personal-number]`. It checks the ID, card and
+IBAN check digits. Use `--all-numbers` for outgoing packets to also mask standalone
+runs of seven or more digits, including spaces and hyphens, except year-first dates.
+This option also masks day-first dates and all-digit short commit IDs of at least
+seven digits. Masked numbers inside JSON become strings. A line with just a number
+is treated as plain text. Review the output before sharing, since shapes can miss
+unusual formats or match unrelated identifiers.
+
+In default mode a card that fills a run of digits can use any grouping. Within
+a longer row the filter looks for an unbroken card number or a printed layout
+with single spaces or single hyphens throughout. It checks the remaining
+numbers separately, so `account 873461` immediately before a card still becomes
+`account [personal-number]`. Rows of four-digit columns can look exactly like
+printed cards. The filter masks matching columns, even a year that completes
+a second overlapping card with a valid issuer prefix, length and checksum.
+
 Run `brainlayer-scrub --index` to build the index from local env files
 (`~/.config/golems/*.env`, `*.env.*`, and `~/.config/brainlayer/*.env`), Claude MCP env/headers,
 project `*/.mcp.json` files under `~/Gits`, including per-project Claude servers, and Codex MCP env/http_headers in `~/.codex/config.toml`.
