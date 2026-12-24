@@ -13,7 +13,7 @@ import math
 import re
 from dataclasses import dataclass, field, replace
 
-from ..number_mask import mask_for_storage
+from ..number_mask import mask_for_storage, mask_tags_for_storage
 
 MAX_SCAN_BYTES = 128 * 1024
 WINDOW_OVERLAP_CHARS = 512
@@ -493,10 +493,11 @@ def scrub_tags(tags: object) -> tuple[object, dict]:
         if isinstance(tag, str):
             result = scrub_secrets(tag)
             providers.update(redaction.provider for redaction in result.redactions)
-            scrubbed.append(mask_for_storage(result.text))
+            scrubbed.append(result.text)
         else:
             scrubbed.append(tag)
-    return scrubbed, ({"secret_scrub_redactions": sorted(providers)} if providers else {})
+    # The whole list at once: the label can be in one tag and its number in the next.
+    return mask_tags_for_storage(scrubbed), ({"secret_scrub_redactions": sorted(providers)} if providers else {})
 
 
 def scrub_nested(value: object) -> tuple[object, dict]:

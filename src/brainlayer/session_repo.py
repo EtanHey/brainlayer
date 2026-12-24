@@ -252,14 +252,14 @@ class SessionMixin:
         Every model-authored field is secret-scrubbed here, at the write, so no
         caller can persist a token an LLM echoed from its prompt.
         """
-        from .number_mask import mask_value_for_storage
+        from .number_mask import mask_tags_for_storage, mask_value_for_storage
         from .pipeline.cloud_scrub import scrub_llm_output
 
         def clean(value):
             return mask_value_for_storage(scrub_llm_output(value))
 
         summary = clean(summary)
-        tags = clean(tags)
+        tags = mask_tags_for_storage(scrub_llm_output(tags))
         intent = clean(intent)
         primary_symbols = clean(primary_symbols)
         resolved_query = clean(resolved_query)

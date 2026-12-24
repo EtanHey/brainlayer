@@ -144,8 +144,9 @@ final class PersonalNumberMaskTests: XCTestCase {
     }
 
     func testOffStoresAndQueuesTheTextUnchanged() throws {
-        PersonalNumberMask.enabledForTesting = nil
-        XCTAssertFalse(PersonalNumberMask.isEnabled, "off is the default")
+        // Not nil: that would read the setting this test process inherited. The default is
+        // tested above, with an empty environment.
+        PersonalNumberMask.enabledForTesting = false
         let db = BrainDatabase(path: dbPath)
         defer { db.close() }
         let stored = try db.store(content: body, tags: ["passport \(id)"], importance: 5, source: "mcp")
@@ -247,6 +248,94 @@ final class PersonalNumberMaskTests: XCTestCase {
         XCTAssertEqual(
             try rows("SELECT tags FROM chunks WHERE id = '\(stored.chunkID)'"), [["[\"passport \(marker)\"]"]]
         )
+    }
+
+    // MARK: Tags
+
+    func testATagListIsMaskedAsOneListLikePython() throws {
+        let document = try XCTUnwrap(JSONSerialization.jsonObject(with: fixture("tags")) as? [String: Any])
+        let cases = try XCTUnwrap(document["cases"] as? [[String: Any]])
+        XCTAssertGreaterThan(cases.count, 10)
+        let db = BrainDatabase(path: dbPath)
+        defer { db.close() }
+        for golden in cases {
+            let name = golden["name"] as? String ?? ""
+            let tags = try XCTUnwrap(golden["input"] as? [String])
+            let expected = try XCTUnwrap(golden["output"] as? [String])
+            func stored(_ id: String) throws -> [String]? {
+                let row = try XCTUnwrap(try rows("SELECT tags FROM chunks WHERE id = '\(id)'").first)
+                return try JSONSerialization.jsonObject(with: Data(row[0].utf8)) as? [String]
+            }
+            let direct = try db.store(content: "direct \(name)", tags: tags, importance: 5, source: "mcp").chunkID
+            XCTAssertEqual(try stored(direct), expected, "store: \(name)")
+            try db.updateChunk(id: direct, tags: ["other"])
+            try db.updateChunk(id: direct, tags: tags)
+            XCTAssertEqual(try stored(direct), expected, "update: \(name)")
+            _ = try db.queuePendingStore(
+                content: "queued \(name)", tags: tags, importance: 5, source: "mcp", chunkID: "queued"
+            )
+            let line = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(try queue().utf8)) as? [String: Any])
+            XCTAssertEqual(line["tags"] as? [String], expected, "queue: \(name)")
+            XCTAssertEqual(db.flushPendingStores().count, 1)
+            XCTAssertEqual(try stored("queued"), expected, "replay: \(name)")
+            db.exec("DELETE FROM chunks")
+        }
+    }
+
+    func testDigestMasksTheNamesItAddsAsTags() throws {
+        let db = BrainDatabase(path: dbPath)
+        defer { db.close() }
+        try db.insertEntity(id: "e1", type: "person", name: "Alice passport \(id)")
+        db.exec("INSERT INTO kg_entity_aliases (alias, entity_id) VALUES ('Alice Wonderland', 'e1')")
+        let result = try db.digest(content: "Today Alice Wonderland and Bob Builder met.")
+        let chunkID = try XCTUnwrap(result["chunk_id"] as? String)
+        let row = try XCTUnwrap(try rows("SELECT tags, content FROM chunks WHERE id = '\(chunkID)'").first)
+        XCTAssertEqual(row, ["[\"digest\",\"Alice passport \(marker)\"]", "Today Alice Wonderland and Bob Builder met."])
+    }
+
+    // MARK: The caller's model
+
+    func testTheCallersModelIsMaskedInTheQueueAndOnEveryRoute() throws {
+        let db = BrainDatabase(path: dbPath)
+        defer { db.close() }
+        func model(_ chunkID: String) throws -> String? {
+            let row = try XCTUnwrap(try rows("SELECT metadata FROM chunks WHERE id = '\(chunkID)'").first)
+            return (try JSONSerialization.jsonObject(with: Data(row[0].utf8)) as? [String: Any])?["model"] as? String
+        }
+        let raw = "passport is \(id)", masked = "passport is \(marker)"
+        guard case .stored(let direct) = try db.storeOrQueueWithinBudget(
+            content: "direct", tags: [], importance: 5, source: "mcp", callerModel: raw
+        ) else { return XCTFail("the store was queued") }
+        XCTAssertEqual(try model(direct.chunkID), masked)
+
+        _ = try db.queuePendingStore(
+            content: "queued", tags: [], importance: 5, source: "mcp", chunkID: "queued", callerModel: raw
+        )
+        XCTAssertFalse(try queue().contains(id))
+        XCTAssertEqual(db.flushPendingStores().count, 1)
+        XCTAssertEqual(try model("queued"), masked)
+
+        // A line whose mark covers content and tags only, as the mark says.
+        let line: [String: Any] = [
+            "content": "marked", "tags": [String](), "importance": 5, "source": "mcp",
+            "chunk_id": "marked", "caller_model": raw, "numbers_masked": true,
+        ]
+        try (JSONSerialization.data(withJSONObject: line) + Data("\n".utf8))
+            .write(to: tempDir.appendingPathComponent("pending-stores.jsonl"))
+        XCTAssertTrue(db.flushPendingStores(excludingChunkIDs: ["marked"]).isEmpty)
+        XCTAssertFalse(try queue().contains(id))
+        XCTAssertEqual(db.flushPendingStores().count, 1)
+        XCTAssertEqual(try model("marked"), masked)
+    }
+
+    func testAnOrdinaryCallersModelIsKept() throws {
+        let db = BrainDatabase(path: dbPath)
+        defer { db.close() }
+        _ = try db.queuePendingStore(
+            content: "queued", tags: [], importance: 5, source: "mcp", chunkID: "queued", callerModel: "model-7-20261224"
+        )
+        XCTAssertEqual(db.flushPendingStores().count, 1)
+        XCTAssertTrue(try rows("SELECT metadata FROM chunks")[0][0].contains("model-7-20261224"))
     }
 
     func testAVeryLongDigitRunIsHandled() {

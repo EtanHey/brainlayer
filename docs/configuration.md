@@ -756,9 +756,12 @@ What stays as it is:
 
 - bare numbers, IBANs, and payment cards, also right after a bank label;
 - calendar dates and times after a bank label, and accounts named as a public site's
-  (`GitHub account 1234567`). A Unix time after a bank label looks like an account and is masked;
+  (`GitHub account 1234567`), unless a bank word comes right before the site, with any spacing or
+  punctuation except the end of a sentence (`bank X account 1234567` is masked). A Unix time after
+  a bank label looks like an account and is masked;
 - an ID with a space or hyphen and another number right after it (`ID 123456782 42`). The digits are
   read as one number, so most of these stay. If the joined digits pass as an ID, both are masked;
+- a number in one tag when its label is not in the same tag or the one right before it;
 - JSON keys. Only values are masked, because two keys masked to the same text would lose a value;
 - metadata fields that point somewhere, at any depth: ids, paths, links, hashes, project and branch
   names. `POINTER_FIELDS` in `src/brainlayer/number_mask.py` lists them. One value or a list of values
@@ -827,7 +830,9 @@ line; non-UTF-8 bytes round-trip unchanged.
 The filter also replaces labelled Israeli IDs, recognized payment cards, IBANs and
 labelled bank account numbers with `[personal-number]`. It checks the ID, card and
 IBAN check digits. A labelled ID with a space and another number after it is read as one number and
-usually stays. Dates and times after a bank label and accounts named as a public site's, such as GitHub, stay. Use `--all-numbers` for outgoing packets to also mask standalone
+usually stays. Dates and times after a bank label stay. So do accounts named as a public
+site's, such as GitHub, unless a bank word comes right before the site.
+Use `--all-numbers` for outgoing packets to also mask standalone
 runs of seven or more digits, including spaces and hyphens, except year-first dates.
 This option also masks day-first dates and all-digit short commit IDs of at least
 seven digits. Masked numbers inside JSON become strings. A line with just a number

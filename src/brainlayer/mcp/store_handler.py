@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 import apsw
 from mcp.types import CallToolResult, TextContent
 
-from ..number_mask import mask_value_for_storage
+from ..number_mask import mask_tags_for_storage, mask_value_for_storage
 from ..queue_io import PublishedQueueSyncError
 from ._format import STORE_OUTCOMES, format_digest_result, format_store_result
 from ._shared import (
@@ -221,7 +221,7 @@ async def _brain_update(
 ):
     """Update, archive, or merge memories. Retries on BusyError."""
     # Before the embedding, so the vector describes the stored text.
-    content, tags = mask_value_for_storage(content), mask_value_for_storage(tags)
+    content, tags = mask_value_for_storage(content), mask_tags_for_storage(tags)
     last_err = None
     for attempt in range(_RETRY_MAX_ATTEMPTS):
         try:

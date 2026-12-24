@@ -357,6 +357,111 @@
       "output": "bank X account [personal-number]"
     },
     {
+      "name": "one space after the bank word",
+      "input": "bank GitHub account 1234567",
+      "output": "bank GitHub account [personal-number]"
+    },
+    {
+      "name": "two spaces after the bank word",
+      "input": "bank  X account 1234567",
+      "output": "bank  X account [personal-number]"
+    },
+    {
+      "name": "many spaces after the bank word",
+      "input": "my bank            X account 1234567",
+      "output": "my bank            X account [personal-number]"
+    },
+    {
+      "name": "more spaces than the label window",
+      "input": "bank                                                                      X account 1234567",
+      "output": "bank                                                                      X account [personal-number]"
+    },
+    {
+      "name": "tab after the bank word",
+      "input": "bank\tX account 1234567",
+      "output": "bank\tX account [personal-number]"
+    },
+    {
+      "name": "no-break space after the bank word",
+      "input": "bank X account 1234567",
+      "output": "bank X account [personal-number]"
+    },
+    {
+      "name": "spaced hyphen after the bank word",
+      "input": "bank - X account 1234567",
+      "output": "bank - X account [personal-number]"
+    },
+    {
+      "name": "hyphen after the bank word",
+      "input": "bank-X account 1234567",
+      "output": "bank-X account [personal-number]"
+    },
+    {
+      "name": "colon after the bank word",
+      "input": "Bank: X account 1234567",
+      "output": "Bank: X account [personal-number]"
+    },
+    {
+      "name": "possessive bank before a site",
+      "input": "the bank's  X account 1234567",
+      "output": "the bank's  X account [personal-number]"
+    },
+    {
+      "name": "branch before a site",
+      "input": "branch  X account 1234567",
+      "output": "branch  X account [personal-number]"
+    },
+    {
+      "name": "hebrew bank, one space",
+      "input": "בנק X account 1234567",
+      "output": "בנק X account [personal-number]"
+    },
+    {
+      "name": "hebrew bank, two spaces",
+      "input": "בנק  X account 1234567",
+      "output": "בנק  X account [personal-number]"
+    },
+    {
+      "name": "hebrew bank, tab",
+      "input": "הבנק\tX account 1234567",
+      "output": "הבנק\tX account [personal-number]"
+    },
+    {
+      "name": "hebrew bank, no-break space",
+      "input": "בנק X account 1234567",
+      "output": "בנק X account [personal-number]"
+    },
+    {
+      "name": "hebrew bank, hyphen",
+      "input": "בנק-X account 1234567",
+      "output": "בנק-X account [personal-number]"
+    },
+    {
+      "name": "hebrew branch before a site",
+      "input": "סניף  X account 1234567",
+      "output": "סניף  X account [personal-number]"
+    },
+    {
+      "name": "bank word on the line above in json",
+      "input": "{\"note\": \"bank\\nX account 1234567\"}",
+      "output": "{\"note\": \"bank\\nX account [personal-number]\"}"
+    },
+    {
+      "name": "spaces before a site stay public",
+      "input": "my   GitHub   account 1234567",
+      "output": "my   GitHub   account 1234567"
+    },
+    {
+      "name": "bank in the sentence before stays public",
+      "input": "I called the bank. GitHub account 1234567",
+      "output": "I called the bank. GitHub account 1234567"
+    },
+    {
+      "name": "public site after another word stays public",
+      "input": "the bank follows my GitHub account 1234567",
+      "output": "the bank follows my GitHub account 1234567"
+    },
+    {
       "name": "bank account after a site name",
       "input": "GitHub pays my bank account 12345678",
       "output": "GitHub pays my bank account [personal-number]"

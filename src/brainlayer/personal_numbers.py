@@ -29,12 +29,16 @@ _ACCOUNT = re.compile(
     re.I,
 )
 _BANK = re.compile(r"\b(?:bank|branch)\b|בנק|סניף", re.I)
-# An account named as one of these is a public profile, not a bank account.
+# An account named as one of these is a public profile, unless a bank word comes right before it.
 _PUBLIC_SITE = re.compile(
-    r"(?<!\bbank[ -])(?<!בנק )\b(?:github|gitlab|bitbucket|codeberg|x|twitter|mastodon|bluesky|reddit|discord|telegram|facebook|instagram"
+    r"\b(?:github|gitlab|bitbucket|codeberg|x|twitter|mastodon|bluesky|reddit|discord|telegram|facebook|instagram"
     r"|linkedin|tiktok|youtube|steam|npm|pypi|stack ?overflow)(?:\.com)?(?:['’]s)?[\s-]+(?:user[\s-]+)?\Z",
     re.I,
 )
+# Any spacing or punctuation can sit between the two, but not the end of a sentence.
+_BESIDE = r"(?:['’]?s)?[^\w.!?。！？]"
+_BANK_BESIDE = re.compile(rf"(?:bank|branch|בנק|סניף){_BESIDE}+\Z", re.I)
+_CUT_WORD_BESIDE = re.compile(rf"\w*{_BESIDE}*\Z", re.I)
 _FULL_ACCOUNT = re.compile(r"\d{11}|\d{2}[ -]\d{3}[ -]\d{4,9}")
 _DIRECTION = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 _LEADING_SPACE = re.compile(rf"(?:\s|{_DIRECTION.pattern})*")
@@ -144,12 +148,23 @@ def _is_calendar(raw: str, after: str) -> bool:
     return True
 
 
+def _is_public_profile(before: str, cut: bool) -> bool:
+    """Whether the account label after ``before`` names a public site's account."""
+    site = _PUBLIC_SITE.search(before)
+    if not site:
+        return False
+    before = before[: site.start()]
+    # In a cut prefix the word beside the site can be missing, so it may have been a bank.
+    return not _BANK_BESIDE.search(before) and not (cut and _CUT_WORD_BESIDE.match(before))
+
+
 def _end_label(text: str) -> str:
     """Classify a bounded prefix without retaining the supplied text."""
+    cut = len(text) >= 64
     text = _DIRECTION.sub("", text[-64:])
     for match in _ACCOUNT.finditer(text):
         if _GAP.fullmatch(text[match.end() :]):
-            if _PUBLIC_SITE.search(text[: match.start()]):
+            if _is_public_profile(text[: match.start()], cut):
                 continue
             if not match["bare"] or _BANK.search(text):
                 return "bank"
@@ -333,7 +348,7 @@ def _field_label(value: str) -> str:
     return _end_label(key)
 
 
-def _json_label(recent: tuple[str, ...]) -> str:
+def _json_label(recent: tuple[str, ...], in_tags: bool = False) -> str:
     # No braces, nested objects, unrelated fields or intervening values may
     # occur between the label and its value. Never treat an "ID" key as prose.
     match recent:
@@ -341,6 +356,8 @@ def _json_label(recent: tuple[str, ...]) -> str:
             return "id" if category == "capital-id" else category
         case (*_, category, ":"):
             return category
+        case (*_, category, ",") if in_tags:
+            return "id" if category == "capital-id" else category
         case _:
             return ""
 
@@ -351,7 +368,8 @@ class PersonalNumberFilter:
     ``readable_json`` is for text that is stored: letters stay literal, and object keys are
     left alone, because two keys masked to the same text would lose a value. A field in
     ``kept_fields``, at any depth, keeps its value, or the plain values of its list. An object
-    under it is masked field by field.
+    under it is masked field by field. ``tags`` is for a tag list: each item can label the next
+    one, where any other list has a label only in its first item.
     """
 
     def __init__(
@@ -361,6 +379,7 @@ class PersonalNumberFilter:
         kinds: frozenset[str] = ALL_KINDS,
         readable_json: bool = False,
         kept_fields: frozenset[str] = frozenset(),
+        tags: bool = False,
     ) -> None:
         if not kinds <= ALL_KINDS:
             raise ValueError("unknown personal number kind")
@@ -368,6 +387,7 @@ class PersonalNumberFilter:
         self.kinds = kinds
         self.readable_json = readable_json
         self.kept_fields = kept_fields
+        self.tags = tags
         self._label = ""
         # Each open bracket, and whether it is the list of a kept field.
         self._open: list[tuple[str, bool]] = []
@@ -441,7 +461,7 @@ class PersonalNumberFilter:
     def _json_token(self, raw: str, depth: int) -> tuple[str, str]:
         if raw in "[]{}:,":
             return raw, raw
-        context = _json_label(self._recent)
+        context = _json_label(self._recent, self.tags and bool(self._open) and self._open[-1][0] == "[")
         if raw.startswith('"'):
             value = json.loads(raw)
             if self._is_kept():

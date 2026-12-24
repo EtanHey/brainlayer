@@ -1,0 +1,194 @@
+{
+  "about": "A tag list is masked as one list: a tag that is a label also labels the tag right after it. Asserted by tests/test_number_mask.py and PersonalNumberMaskTests.swift. Every number is synthetic.",
+  "cases": [
+    {
+      "name": "label, then number",
+      "input": [
+        "passport",
+        "123456782"
+      ],
+      "output": [
+        "passport",
+        "[personal-number]"
+      ]
+    },
+    {
+      "name": "label and number after other tags",
+      "input": [
+        "note",
+        "passport",
+        "123456782",
+        "last"
+      ],
+      "output": [
+        "note",
+        "passport",
+        "[personal-number]",
+        "last"
+      ]
+    },
+    {
+      "name": "hebrew label, then number",
+      "input": [
+        "ת.ז",
+        "123456782"
+      ],
+      "output": [
+        "ת.ז",
+        "[personal-number]"
+      ]
+    },
+    {
+      "name": "capital ID, then number",
+      "input": [
+        "a",
+        "ID",
+        "123456782"
+      ],
+      "output": [
+        "a",
+        "ID",
+        "[personal-number]"
+      ]
+    },
+    {
+      "name": "bank label, then number",
+      "input": [
+        "a",
+        "bank account",
+        "12345678"
+      ],
+      "output": [
+        "a",
+        "bank account",
+        "[personal-number]"
+      ]
+    },
+    {
+      "name": "bank and a site, then number",
+      "input": [
+        "a",
+        "bank  X account",
+        "1234567"
+      ],
+      "output": [
+        "a",
+        "bank  X account",
+        "[personal-number]"
+      ]
+    },
+    {
+      "name": "two labelled pairs",
+      "input": [
+        "passport",
+        "123456782",
+        "account",
+        "12345678"
+      ],
+      "output": [
+        "passport",
+        "[personal-number]",
+        "account",
+        "[personal-number]"
+      ]
+    },
+    {
+      "name": "label and number in one tag",
+      "input": [
+        "a",
+        "passport 123456782"
+      ],
+      "output": [
+        "a",
+        "passport [personal-number]"
+      ]
+    },
+    {
+      "name": "json inside a tag",
+      "input": [
+        "a",
+        "{\"tz\": \"123456782\"}"
+      ],
+      "output": [
+        "a",
+        "{\"tz\": \"[personal-number]\"}"
+      ]
+    },
+    {
+      "name": "only the next tag is labelled",
+      "input": [
+        "passport",
+        "note",
+        "123456782"
+      ],
+      "output": [
+        "passport",
+        "note",
+        "123456782"
+      ]
+    },
+    {
+      "name": "a label after the number is another tag",
+      "input": [
+        "123456782",
+        "passport"
+      ],
+      "output": [
+        "123456782",
+        "passport"
+      ]
+    },
+    {
+      "name": "public site, then number",
+      "input": [
+        "a",
+        "GitHub account",
+        "1234567"
+      ],
+      "output": [
+        "a",
+        "GitHub account",
+        "1234567"
+      ]
+    },
+    {
+      "name": "year after a bank label",
+      "input": [
+        "a",
+        "bank account",
+        "2026"
+      ],
+      "output": [
+        "a",
+        "bank account",
+        "2026"
+      ]
+    },
+    {
+      "name": "nothing to mask",
+      "input": [
+        "b",
+        "a",
+        "a",
+        "",
+        "פרויקט",
+        "agent:x \"q\" / \\",
+        "123456782"
+      ],
+      "output": [
+        "b",
+        "a",
+        "a",
+        "",
+        "פרויקט",
+        "agent:x \"q\" / \\",
+        "123456782"
+      ]
+    },
+    {
+      "name": "empty list",
+      "input": [],
+      "output": []
+    }
+  ]
+}

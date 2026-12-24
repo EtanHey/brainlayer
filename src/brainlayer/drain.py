@@ -32,7 +32,13 @@ from .dedupe import (
     merge_existing_chunk_seen,
 )
 from .ingest_guard import recursive_mcp_output_reason
-from .number_mask import MASKED_FIELDS_KEY, mask_for_storage, mask_value_for_storage, masked_fields
+from .number_mask import (
+    MASKED_FIELDS_KEY,
+    mask_for_storage,
+    mask_tags_for_storage,
+    mask_value_for_storage,
+    masked_fields,
+)
 from .paths import get_db_path
 from .pause import (
     DEFAULT_PAUSE_SENTINEL_PATH,
@@ -1056,7 +1062,7 @@ def _apply_watcher(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
     # A merge copies the incoming tags without the canonical insert, so mask them here.
     tags = event.get("tags")
     if "tags" not in already_masked:
-        tags = mask_value_for_storage(tags)
+        tags = mask_tags_for_storage(tags)
     ingested_at = int(time.time())
     metadata = dict(event.get("metadata") or {})
     if event.get("queued_at") is not None:
@@ -1242,7 +1248,8 @@ def _apply_enrichment(conn: apsw.Connection, event: dict[str, Any]) -> None:
             updates[col] = enrichment[key]
     for key in ("tags", "primary_symbols", "external_deps", "key_facts", "resolved_queries", "sentiment_signals"):
         if key in cols and enrichment.get(key) is not None:
-            updates[key] = json.dumps(enrichment[key])
+            value = enrichment[key]
+            updates[key] = json.dumps(mask_tags_for_storage(value) if key == "tags" else value)
     if "resolved_query" in cols:
         resolved_query = enrichment.get("resolved_query")
         if (

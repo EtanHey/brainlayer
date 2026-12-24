@@ -43,8 +43,9 @@ from brainlayer.watcher_bridge import create_flush_callback
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests/fixtures/personal_numbers"
-GOLDEN, ENV_FILES = (
-    json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))["cases"] for name in ("golden", "env_file")
+GOLDEN, ENV_FILES, TAG_LISTS = (
+    json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))["cases"]
+    for name in ("golden", "env_file", "tags")
 )
 POINTERS = json.loads((FIXTURES / "pointer_fields.json").read_text(encoding="utf-8"))
 WRITERS = json.loads((FIXTURES / "writers.json").read_text(encoding="utf-8"))
@@ -58,6 +59,8 @@ WHEN = "2026-10-01T00:00:00Z"
 
 @pytest.fixture
 def on(monkeypatch):
+    # An env file beats the environment, so an exported one could keep the mask off.
+    monkeypatch.delenv("BRAINLAYER_ENV_FILE", raising=False)
     monkeypatch.setenv(number_mask.SETTING, "labelled")
 
 
@@ -109,6 +112,34 @@ def test_the_quick_check_never_hides_a_match():
             assert number_mask._FOUR_DIGITS.search(case["input"]) and number_mask._LABEL_HINT.search(case["input"])
 
 
+@pytest.mark.parametrize("bank", ["bank", "my Bank", "bank's", "banks", "branch", "בנק", "הבנק", "סניף"])
+@pytest.mark.parametrize("site", ["X", "GitHub", "x.com", "Stack Overflow"])
+def test_a_bank_word_beside_a_site_is_never_a_public_profile(bank, site):
+    gaps = [
+        " ",
+        "  ",
+        " " * 9,
+        " " * 80,
+        "\t",
+        "\u00a0",
+        "\u2003 ",
+        "-",
+        " - ",
+        " \u2013 ",
+        ": ",
+        " (",
+        ", ",
+        "\u200f ",
+        "\r",
+    ]
+    for gap in gaps:
+        for account in ("account", "user account:", "account number"):
+            text = f"{bank}{gap}{site} {account} "
+            assert number_mask.mask_labelled_numbers(text + "1234567") == text + MARK, repr(text)
+    public = f"my {site} account 1234567"
+    assert number_mask.mask_labelled_numbers(public) == public
+
+
 def test_values_keep_their_type_and_stay_json(on):
     value = {"account_number": 12345678, "notes": [f"ת.ז {ID}"], "count": 12345678}
     masked = {"account_number": MARK, "notes": [f"ת.ז {MARK}"], "count": 12345678}
@@ -154,6 +185,29 @@ def test_closing_a_bracket_does_not_copy_the_open_ones():
 def test_only_labelled_turns_it_on(monkeypatch, value, expected):
     monkeypatch.setenv(number_mask.SETTING, value)
     assert number_mask.enabled() is expected
+
+
+class TestAnExportedEnvFile:
+    """A file the shell exported must not decide what these tests see."""
+
+    @pytest.fixture(scope="class", autouse=True, params=["labelled", "off"])
+    @classmethod
+    def exported(cls, request, tmp_path_factory):
+        env_file = tmp_path_factory.mktemp("exported") / "brainlayer.env"
+        env_file.write_text(f"{number_mask.SETTING}={request.param}\n")
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setenv("BRAINLAYER_ENV_FILE", str(env_file))
+            yield str(env_file)
+
+    @pytest.mark.parametrize("value,expected", [("labelled", True), ("off", False)])
+    def test_is_hidden_from_every_test(self, value, expected, monkeypatch):
+        monkeypatch.setenv(number_mask.SETTING, value)
+        assert number_mask.effective_setting() == (expected, "environment")
+
+    def test_does_not_beat_the_on_fixture(self, exported, monkeypatch, request):
+        monkeypatch.setenv("BRAINLAYER_ENV_FILE", exported)
+        request.getfixturevalue("on")
+        assert number_mask.effective_setting() == (True, "environment")
 
 
 def test_off_without_any_setting(monkeypatch, tmp_path):
@@ -698,6 +752,66 @@ def test_shared_scrub_helpers_mask_after_credentials(on):
     assert token not in content and content.endswith(f"passport {MARK}")
     assert metadata["secret_scrub_redactions"]
     assert scrub_tags([f"passport {ID}", 5])[0] == [f"passport {MARK}", 5]
+
+
+# ── Tags ────────────────────────────────────────────────────────────────────
+
+
+def stored_tags(store):
+    ((tags,),) = store.conn.execute("SELECT tags FROM chunks").fetchall()
+    return json.loads(tags) if tags else []
+
+
+@pytest.mark.parametrize("route", ["drain-store", "watcher", "insert", "insert json", "enrichment", "drain-enrichment"])
+def test_a_tag_list_is_masked_as_one_list(route, on, store):
+    """The same cases run in PersonalNumberMaskTests.swift."""
+    for case in TAG_LISTS:
+        tags = case["input"]
+        store.conn.execute("DELETE FROM chunks")
+        if route == "drain-store":
+            _apply_store(store.conn, {"chunk_id": "a", "content": "synthetic row", "tags": tags})
+        elif route == "watcher":
+            event = {"kind": "watcher_chunk", "chunk_id": "a", "content": "synthetic row", "created_at": WHEN}
+            _apply_event(store.conn, {**event, "tags": tags})
+        elif route.startswith("insert"):
+            given = json.dumps(tags) if route == "insert json" else tags
+            insert_canonical_chunk(store.conn, {"id": "a", "content": "synthetic row", "tags": given})
+        else:
+            insert_canonical_chunk(store.conn, {"id": "a", "content": "synthetic row"})
+            if route == "enrichment":
+                store.update_enrichment("a", tags=tags)
+            else:
+                _apply_enrichment(store.conn, {"chunk_id": "a", "enrichment": {"tags": tags}})
+        assert stored_tags(store) == case["output"], case["name"]
+
+
+def test_an_update_masks_the_tag_list(on, store, monkeypatch):
+    from brainlayer.mcp import store_handler
+
+    insert_canonical_chunk(store.conn, {"id": "a", "content": "synthetic row"})
+    monkeypatch.setattr(store_handler, "_get_vector_store", lambda: store)
+    asyncio.run(store_handler._brain_update("update", "a", tags=["note", "passport", ID]))
+    assert stored_tags(store) == ["note", "passport", MARK]
+
+
+def test_scrub_tags_masks_the_list_and_keeps_what_it_found(on):
+    token = "ghp_" + "0" * 36
+    tags, found = scrub_tags(["passport", ID, token, 5, None])
+    assert tags[:2] == ["passport", MARK] and tags[3:] == [5, None] and token not in tags[2]
+    assert found["secret_scrub_redactions"]
+
+
+@pytest.mark.parametrize("setting", ["labelled", "off"])
+def test_a_tag_list_with_nothing_to_mask_is_not_rewritten(setting, monkeypatch):
+    monkeypatch.setenv(number_mask.SETTING, setting)
+    text = '[ "bank account","2026" ,"caf\\u00e9",  "\u05d0", "passport","note","%s"]' % ID
+    assert scrub_for_storage(text)[0] == text
+    row = scrub_chunk_values({"tags": text})
+    assert json.loads(row["tags"]) == json.loads(text)
+    tags = ["passport", "note", ID, ID]
+    assert scrub_tags(tags)[0] == tags
+    if setting == "off":
+        assert scrub_tags(["passport", ID])[0] == ["passport", ID]
     assert scrub_for_storage(f"passport {ID}", numbers=False)[0] == f"passport {ID}"
 
 
