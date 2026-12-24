@@ -146,18 +146,18 @@ def test_a_store_written_after_its_copy_does_not_count_and_goes_again(home, job,
     assert rows_of(stored, "messages", tmp_path) == [("early",), ("after",)]
 
 
-def test_a_store_that_opens_but_fails_the_check_is_named_and_not_archived(home, job):
-    """A damaged index: reading the rows works, so only the check on the copy can tell."""
+def test_a_store_that_opens_but_fails_the_check_is_named_and_not_archived(home, job, tmp_path):
+    """Two rows of a page in the wrong order: every read and the rewrite still work, only the check can tell."""
     path = home / ".grok/s.sqlite"
-    add_rows(path, "messages", *(f"row {number}" for number in range(500)))
-    with closing(sqlite3.connect(path)) as connection:
-        connection.execute("CREATE INDEX by_body ON messages (body)")
-        connection.commit()
-        page = connection.execute("SELECT rootpage FROM sqlite_master WHERE name='by_body'").fetchone()[0]
-        size = connection.execute("PRAGMA page_size").fetchone()[0]
+    add_rows(path, "messages", "one", "two")
     content = bytearray(path.read_bytes())
-    content[(page - 1) * size : page * size] = bytes(size)
+    page = int.from_bytes(content[16:18], "big")  # The table's only page is the second one.
+    first, second = slice(page + 8, page + 10), slice(page + 10, page + 12)
+    content[first], content[second] = content[second], content[first]
     path.write_bytes(content)
+    with closing(sqlite3.connect(path)) as connection:
+        assert len(connection.execute("SELECT body FROM messages").fetchall()) == 2
+        connection.execute("VACUUM INTO ?", (str(tmp_path / "rewritten.db"),))
 
     assert jsonl_backup.main() == 0
     assert job.stored() == {}
