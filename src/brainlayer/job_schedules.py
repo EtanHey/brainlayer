@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .backup_schedule import PLIST, ScheduleError, parse_time, read_setting, shipped_setting
 from .launcher_policy_reconcile import dispatch_launcher
-from .maintenance_control import DEFAULT_WINDOW, hold_budget
+from .maintenance_control import DEFAULT_WINDOW, HOLD_WINDOW_RESERVE_S, hold_budget
 
 SCHEDULES = "job_schedules_v2"
 DATABASE = "backup-daily"
@@ -149,6 +149,19 @@ def legacy_hold_eligible(row, now):
     return now.time() >= parse_time(row["time"]) and hold_budget(now) > 0
 
 
+def hold_retry_at(row, now):
+    """Give the drain three queue-grace periods. Leave room for a late dispatcher tick."""
+    retry = now + dt.timedelta(minutes=9)
+    if row["legacy_quiet_window"]:
+        hour, minutes = DEFAULT_WINDOW
+        start = now.replace(hour=hour, minute=0, second=0, microsecond=0)
+        last = start + dt.timedelta(minutes=minutes - 2, seconds=-HOLD_WINDOW_RESERVE_S)
+        # Shorten one interval for a final chance. Never fall back to retrying every tick.
+        if now + dt.timedelta(minutes=2) <= last < retry:
+            return last
+    return retry
+
+
 def due_jobs(rows, entries, now):
     due = {}
     for name, row in rows.items():
@@ -174,12 +187,25 @@ def due_jobs(rows, entries, now):
     return due
 
 
-def mark(directory, entries, name, due, status, reason=None, *, upload_pending=False, snapshot_pending=False):
+def mark(
+    directory,
+    entries,
+    name,
+    due,
+    status,
+    reason=None,
+    *,
+    upload_pending=False,
+    snapshot_pending=False,
+    retry_at=None,
+):
     from .drive_credentials import _atomic_write
     from .migration_journal import sync_directory
     from .supervisor_guard import start_time
 
     entries[name] = {"due_at": due.isoformat(), "state": status, "reason": reason}
+    if retry_at is not None:
+        entries[name]["retry_at"] = retry_at.isoformat()
     if name == DATABASE:
         from .backup_priority import database_identity
 
@@ -206,7 +232,15 @@ def dispatch_inputs(home, directory, now):
     if read_owned(path) != raw:
         raise ScheduleError("The installed maintenance launcher differs from its dispatch record.")
     entries = ledger(directory)
-    return rows, entries, due_jobs(rows, entries, now)
+    # Keep the Jobs view of delayed work intact. Only dispatch waits, and only for
+    # this occurrence. Older ledgers without retry_at remain immediately eligible.
+    due = due_jobs(rows, entries, now)
+    for name in HELD_STEPS.intersection(due):
+        last = entries.get(name, {})
+        if last.get("due_at") == due[name].isoformat() and last.get("retry_at"):
+            if now.timestamp() < dt.datetime.fromisoformat(last["retry_at"]).timestamp():
+                del due[name]
+    return rows, entries, due
 
 
 def selected_steps(plan, due):

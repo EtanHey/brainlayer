@@ -1,0 +1,138 @@
+"""Drive the calendar against a private supervisor and a queue with controlled mtimes."""
+
+import asyncio
+import datetime as dt
+import json
+import os
+
+import pytest
+
+from brainlayer import job_schedules as jobs
+from brainlayer import maintenance_calendar as calendar
+from tests.test_job_schedules import job_app_host, setup, upgrade_shared  # noqa: F401
+from tests.test_maintenance_control import control, native  # noqa: F401
+from tests.test_service_supervisor import eventually
+
+
+@pytest.fixture
+def lane(request, monkeypatch):
+    path, _, query, initial = request.getfixturevalue("control")
+    monkeypatch.setenv("BRAINLAYER_JOB_ALERT_PATH", str(path / "alerts.json"))
+    monkeypatch.setenv("BRAINLAYER_QUEUE_DIR", str(path / "queue"))
+    queue = path / "queue" / "write.jsonl"
+    queue.parent.mkdir()
+    client = calendar.maintenance_control.control_client()
+    send = client.request
+    pauses = []
+
+    def observe(action="status", *args, **kwargs):
+        if action == "pause":
+            pauses.append(action)
+        return send(action, *args, **kwargs)
+
+    monkeypatch.setattr(client, "request", observe)
+    return path, queue, pauses, query, initial
+
+
+def write(queue, now):
+    queue.touch()
+    os.utime(queue, (now.timestamp(), now.timestamp()))
+
+
+def finished(directory):
+    return [
+        r
+        for line in (directory / "runs.jsonl").read_text().splitlines()
+        if (r := json.loads(line))["event"] == "finished"
+    ]
+
+
+@pytest.mark.parametrize("race", [False, True])
+def test_recent_write_before_or_during_hold(lane, monkeypatch, race):
+    path, queue, pauses, query, initial = lane
+    now = dt.datetime(2026, 12, 20, 4, tzinfo=dt.UTC)
+    if race:
+        client = calendar.maintenance_control.control_client()
+        send = client.request
+
+        def write_on_pause(action="status", *args, **kwargs):
+            if action == "pause":
+                write(queue, now)
+            return send(action, *args, **kwargs)
+
+        monkeypatch.setattr(client, "request", write_on_pause)
+    else:
+        write(queue, now)
+    marker = path / "ran"
+    steps = [calendar.Step(name, ("/usr/bin/touch", str(marker)), 10) for name in sorted(jobs.HELD_STEPS)]
+    directory = path / "calendar"
+    assert asyncio.run(calendar.run_calendar(steps, directory, path / "logs", now_fn=lambda: now)) == 0
+    assert pauses == (["pause"] if race else [])
+    assert not marker.exists()
+    assert [(r["step"], r["status"], r["returncode"]) for r in finished(directory)] == [
+        (step.name, "deferred", 75) for step in steps
+    ]
+    eventually(lambda: all(s["pid"] and not s["paused"] for s in query()["components"].values() if s["configured"]))
+    assert not (path / "maintenance.json").exists()
+    if not race:
+        assert {k: s["pid"] for k, s in query()["components"].items()} == {k: s["pid"] for k, s in initial.items()}
+
+
+@pytest.mark.parametrize("quiet_at", [None, 104])
+def test_busy_window_reloads_backoff_and_retries_when_quiet(lane, request, monkeypatch, tmp_path, quiet_at):
+    path, queue, pauses, _, _ = lane
+    fixture = request.getfixturevalue("setup")
+    request.getfixturevalue("job_app_host")
+    home = fixture[0]
+    upgrade_shared(fixture, monkeypatch, tmp_path, "04:00")
+    monkeypatch.setenv("HOME", str(home))
+    start = (dt.datetime.now().astimezone() + dt.timedelta(days=8)).replace(hour=4, minute=0, second=0, microsecond=0)
+    directory = jobs.directory_for(home)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    name = "maintenance-nightly"
+    _, entries, due = jobs.dispatch_inputs(home, directory, start)
+    for other, date in due.items():
+        if other != name:
+            jobs.mark(directory, entries, other, date, "ok")
+    marker = path / "ran"
+    step = calendar.Step(
+        name, ("/bin/sh", "-c", 'test ! -f "$1" || exit 75; touch "$2"', "fixture", str(queue), str(marker)), 10
+    )
+    plan = calendar.CalendarPlan(start.date(), (step,))
+    tries = []
+    for minute in range(120):
+        now = start + dt.timedelta(minutes=minute)
+        if quiet_at is None or minute < quiet_at:
+            write(queue, now)
+        else:
+            queue.unlink(missing_ok=True)
+        if name in jobs.dispatch_inputs(home, directory, now)[2]:
+            tries.append(minute)
+            assert tries == list(range(0, minute + 1, 9)), tries
+        assert asyncio.run(calendar.run_calendar(plan, directory, path / "logs", per_job=True, now_fn=lambda: now)) == 0
+    assert tries == list(range(0, 109, 9))
+    assert [r["status"] for r in finished(directory)] == ["deferred"] * 12 + ["ok" if quiet_at else "deferred"]
+    assert marker.exists() == bool(quiet_at)
+    assert len(pauses) == int(bool(quiet_at))
+
+
+def test_late_tick_leaves_one_chance_before_hold_cutoff():
+    row = {"legacy_quiet_window": True}
+    now = dt.datetime(2026, 12, 20, 5, 43, tzinfo=dt.UTC)
+    last = jobs.hold_retry_at(row, now)
+    assert last == now.replace(minute=48)
+    assert calendar.maintenance_control.hold_budget(last) > 0
+    assert calendar.maintenance_control.hold_budget(jobs.hold_retry_at(row, last)) <= 0
+    assert jobs.hold_retry_at({"legacy_quiet_window": False}, now) == now + dt.timedelta(minutes=9)
+
+
+def test_launchd_queue_override_and_grace_boundary(tmp_path):
+    now = dt.datetime(2026, 12, 20, 4, tzinfo=dt.UTC)
+    config = tmp_path / "fixture.env"
+    config.write_text(f'BRAINLAYER_QUEUE_DIR="{tmp_path}"\n')
+    env = {"BRAINLAYER_ENV_FILE": str(config), "BRAINLAYER_QUEUE_DIR": str(tmp_path / "other")}
+    queue = tmp_path / "published.jsonl"
+    write(queue, now)
+    with pytest.raises(calendar.QueueBusy):
+        calendar._check_queue(env, lambda: now + dt.timedelta(seconds=179))
+    calendar._check_queue(env, lambda: now + dt.timedelta(seconds=180))

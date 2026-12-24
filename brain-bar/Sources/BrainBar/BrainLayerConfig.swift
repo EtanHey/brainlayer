@@ -840,6 +840,8 @@ struct BrainLayerLaunchdStatusProvider: BrainLayerLaunchdStatusSampling {
     private func recordCalendarDeferral(_ job: BrainLayerLaunchdJob, run: BrainBarCalendarHistory.Run,
                                         observation: inout BrainLayerLaunchdJobObservation) {
         observation.calendarDisabled = run.startedAt == nil && (run.reason == "disabled" || (run.reason == nil && calendarIsDisabled(job)))
+        observation.calendarQueueBusy = run.startedAt == nil && run.status == "deferred"
+            && run.reason == "recent-queue-write" && [.maintenanceNightly, .maintenanceWeekly, .repairFTS].contains(job)
         if job == .index {
             observation.calendarIndexDeferralReason = ["resident-writer-busy": "resident writer busy",
                 "maintenance-window": "maintenance window"][run.reason ?? ""]
