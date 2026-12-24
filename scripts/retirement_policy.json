@@ -1852,6 +1852,16 @@
         "target": "import subprocess"
       }
     },
+    "3d82e10d33c148a3f87c15c25107162db91861c4d9db7ae96626a24267abc765": {
+      "non_cloud_purpose": "Opens a local SQLite session store, or a temporary copy of it, to see whether it holds login rows; no network.",
+      "site": {
+        "call_sha256": "3b3048e0ea386fe2fec6f794a0fc93a93b6c45382c151f238d6a93031bfea36c",
+        "kind": "generic_send",
+        "owner": "<module>.holds_login_data",
+        "path": "src/brainlayer/backup_sources.py",
+        "target": "sqlite3.connect"
+      }
+    },
     "3db4b980af152e35cc74df1f0f9d8046ffa4676fd204831bc5a8bd0f5e03b630": {
       "non_cloud_purpose": "Health relay declares the local macOS kern.waketime timeval microseconds field with ctypes.c_int; no network, model or sender.",
       "site": {
@@ -2310,6 +2320,16 @@
         "owner": "<module>.probe_profile",
         "path": "scripts/retirement_run.py",
         "target": "subprocess.check_output"
+      }
+    },
+    "4e4f25b45eb18b0317ff4997693c67d0e2e383b25b1fa0bb04fb1a4fbd266764": {
+      "non_cloud_purpose": "Opens a local SQLite session store, or a temporary copy of it, to see whether it holds login rows; no network.",
+      "site": {
+        "call_sha256": "66607c445ba000292aef3d54ef3f663b0c8c82c0cbeaefb0714d50aa61b3f731",
+        "kind": "generic_send",
+        "owner": "<module>.holds_login_data",
+        "path": "src/brainlayer/backup_sources.py",
+        "target": "sqlite3.connect"
       }
     },
     "4e69eccb163b762d4cba5a290d2f5004897ddf05246d50e49f5e6856330a858a": {
@@ -2970,6 +2990,16 @@
         "owner": "<module>.upload_file_to_drive_raw",
         "path": "src/brainlayer/backup_daily.py",
         "target": "requests.Session"
+      }
+    },
+    "6608ff173650df164366932978ec4afcbf38e8dec4db1a9a7a84fb051bccd090": {
+      "non_cloud_purpose": "Opens another tool's local SQLite file read-only to look at its table names; no network.",
+      "site": {
+        "call_sha256": "ffc1c162eb2736522934ed15d42ffaa84c5dd8bd48b9b5e8d510f34353a53477",
+        "kind": "generic_send",
+        "owner": "<module>._peek_store",
+        "path": "src/brainlayer/session_coverage.py",
+        "target": "sqlite3.connect"
       }
     },
     "6629abe0889c39ed2277bb609e9d44f0dd2c13bc8eef91a50e48b12d67cac15f": {

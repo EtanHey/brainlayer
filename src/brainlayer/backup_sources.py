@@ -17,7 +17,6 @@ from contextlib import closing
 from dataclasses import dataclass
 from fnmatch import fnmatch
 from pathlib import Path
-from urllib.parse import quote
 
 # A session file untouched this long is finished: from then on it must be in an archive.
 SETTLED_SECONDS = 2 * 24 * 60 * 60
@@ -337,7 +336,7 @@ def holds_login_data(database: Path, tables: Sequence[str], scratch: Path | None
     try:
         wal = Path(f"{database}-wal")
         if not wal.exists() or wal.stat().st_size == 0:
-            with closing(sqlite3.connect(f"file:{quote(str(database))}?immutable=1", uri=True)) as connection:
+            with closing(sqlite3.connect(f"{database.absolute().as_uri()}?immutable=1", uri=True)) as connection:
                 return has_login_rows(connection)
         with tempfile.TemporaryDirectory(prefix=".login-check-", dir=scratch) as folder:
             copy = Path(folder) / "store.db"

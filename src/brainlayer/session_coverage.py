@@ -22,7 +22,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 from .backup_sources import (
     CLAUDE_MAIN,
@@ -167,7 +166,7 @@ def _peek_lines(path: Path) -> bool:
 
 def _peek_store(path: Path) -> bool:
     """Table names, and whether one has a row. ``immutable`` keeps SQLite from creating files beside another tool's store."""
-    with closing(sqlite3.connect(f"file:{quote(str(path))}?immutable=1", uri=True)) as connection:
+    with closing(sqlite3.connect(f"{path.absolute().as_uri()}?immutable=1", uri=True)) as connection:
         tables = [name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")]
         talk = [name for name in tables if _TALK_TABLE.search(name)]
         if any(_GROUP_TABLE.search(name) for name in tables):
