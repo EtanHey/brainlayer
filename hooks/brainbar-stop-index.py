@@ -22,6 +22,7 @@ SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from brainlayer import number_mask
 from brainlayer.chunk_write import insert_canonical_chunk
 
 PENDING_DIR = Path.home() / ".brainlayer" / "pending"
@@ -132,6 +133,9 @@ def main():
         conn.close()
 
     except Exception as exc:
+        if number_mask.enabled():
+            # The failure may be the number mask, so say so, without the text.
+            logger.warning("Stop hook could not store the turn (%s); queued for the drain", type(exc).__name__)
         # Fallback: write to queue
         QUEUE_DIR.mkdir(parents=True, exist_ok=True)
         entry = {

@@ -13,6 +13,8 @@ import math
 import re
 from dataclasses import dataclass, field, replace
 
+from ..number_mask import mask_for_storage
+
 MAX_SCAN_BYTES = 128 * 1024
 WINDOW_OVERLAP_CHARS = 512
 MIN_ENTROPY_TOKEN_LENGTH = 24
@@ -445,7 +447,7 @@ def _shannon_entropy(value: str) -> float:
     return -sum((count / length) * math.log2(count / length) for count in counts.values())
 
 
-def scrub_for_storage(text: str, metadata: dict | None = None) -> tuple[str, dict]:
+def scrub_for_storage(text: str, metadata: dict | None = None, *, numbers: bool = True) -> tuple[str, dict]:
     """Scrub ``text`` before it is persisted and record what was found.
 
     Returns the scrubbed text and a copy of ``metadata`` carrying the same keys
@@ -453,6 +455,8 @@ def scrub_for_storage(text: str, metadata: dict | None = None) -> tuple[str, dic
     merged with any already present) and ``secret_scrub_quarantine_count``.
     Every ingest path that stores raw text goes through this, so the stored
     row, its FTS copy and its content hash are all computed from scrubbed text.
+    Labelled personal numbers are masked here too when that setting is on;
+    ``numbers=False`` is for identifiers and for text a caller masks itself.
     """
     result = scrub_secrets(text)
     found: dict = {}
@@ -460,7 +464,7 @@ def scrub_for_storage(text: str, metadata: dict | None = None) -> tuple[str, dic
         found["secret_scrub_redactions"] = sorted({redaction.provider for redaction in result.redactions})
     if result.quarantine:
         found["secret_scrub_quarantine_count"] = len(result.quarantine)
-    return result.text, merge_scrub_metadata(metadata, found)
+    return mask_for_storage(result.text) if numbers else result.text, merge_scrub_metadata(metadata, found)
 
 
 def merge_scrub_metadata(metadata: dict | None, found: dict) -> dict:
@@ -489,7 +493,7 @@ def scrub_tags(tags: object) -> tuple[object, dict]:
         if isinstance(tag, str):
             result = scrub_secrets(tag)
             providers.update(redaction.provider for redaction in result.redactions)
-            scrubbed.append(result.text)
+            scrubbed.append(mask_for_storage(result.text))
         else:
             scrubbed.append(tag)
     return scrubbed, ({"secret_scrub_redactions": sorted(providers)} if providers else {})

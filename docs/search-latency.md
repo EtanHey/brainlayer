@@ -267,6 +267,10 @@ For example, send these params:
 
 Only boolean true opts in. Otherwise the reply costs zero extra bytes and
 keeps exactly `{"s":"h"}` or `{"s":"l","why":"…"}` in `result._meta`.
+A local fallback that did not finish adds `"cut":"time_limit"` or `"cut":"database_error"`,
+and its text says the list is incomplete or that nothing was found yet. It stops at about 8 s.
+SQLite checks the time between small steps, so a step that takes long can run over; a search
+that ends late this way is reported as cut too.
 The flag is outside tool arguments. Servers ignoring it yield `stages: unavailable`.
 
 The existing s and why fields retain their meanings. Times are milliseconds
@@ -306,6 +310,33 @@ cannot clear an earlier retry.
 Without a completed binary pass, `b` is absent. Device and presence labels
 require consistent observations across encodes. A policy that never reads
 idle time cannot supply a presence decision.
+
+When `x` is 1, text matches ranked before the clock stopped are still used.
+That reply is not cached.
+
+How the helper ranks depends on how many notes each word matches. Totals below
+add up the words, so a note with two of them counts twice.
+
+| Query | Order of work |
+|---|---|
+| Index of up to 20,000 notes, or a reader that cannot report its transaction state | One statement |
+| Rarest words match up to 20,000 notes together, and so does the whole query | One statement |
+| Same rarest words, whole query up to 80,000 | The rarest words' notes (at least the rarest word, more words up to a quarter of the total), then one statement |
+| Same rarest words, whole query above 80,000 | All of the rarest words' notes, then only what could still change the list, or one statement |
+| No word under 20,000, whole query up to 500,000 | One statement |
+| No word under 20,000, whole query above 500,000 | The rarest word's notes if it matches up to 80,000, otherwise the newest 20,000 matches; then as above |
+
+A query that cannot be split by word (all words required, a phrase, an expanded
+query) counts as one word.
+
+A stopped search can still have no text matches: when it runs as one statement,
+when the clock stops during counting or the first step, or when a filter
+excludes every note ranked so far. Counting and the first step cost time, so a
+search that one statement would finish just inside the clock can stop.
+
+A finished list has the same notes in the same order as one statement, except
+among notes whose scores are equal to within float noise (1 part in 10^12).
+Which of those comes first, or takes the last place, may differ.
 
 The optional c=1 flag marks a hybrid result cache hit and is excluded from
 the sum. The o=1 flag is also excluded. It warns that helper stages exceeded

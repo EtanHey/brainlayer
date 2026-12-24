@@ -12,6 +12,7 @@ for _git_env_key in tuple(os.environ):
 
 import builtins
 import functools
+import gc
 import hashlib
 import importlib
 import io
@@ -173,6 +174,9 @@ def guard_shared_git_state():
 # test env here — the single place every pytest path (pre-push gate, CI, dev shell)
 # flows through — so pass/fail cannot depend on the caller's terminal.
 os.environ["NO_COLOR"] = "1"
+# Storage tests compare exact text, so the machine's own setting must not reach them.
+# The env file beats this value; hide_the_machines_number_mask_setting covers that.
+os.environ["BRAINLAYER_MASK_PERSONAL_NUMBERS"] = "off"
 os.environ.pop("FORCE_COLOR", None)
 os.environ.setdefault("TERM", "dumb")
 
@@ -239,6 +243,7 @@ def pytest_configure(config):
     os.environ["PYTEST_DEBUG_TEMPROOT"] = str(temp_root)
     _install_db_open_guards()
     _install_runtime_write_guards()
+    _install_sqlite_lock_guard()
     helper = Path(__file__).resolve().parent / "socket_hygiene" / "sitecustomize.py"
     if helper.is_file():
         spec = importlib.util.spec_from_file_location("_brainlayer_test_socket_hygiene", helper)
@@ -260,6 +265,7 @@ def pytest_configure(config):
     )
 
 
+@pytest.hookimpl(trylast=True)  # after an interrupt or -x, pytest tears wide fixtures down in this same hook
 def pytest_sessionfinish(session, exitstatus):
     """Inspect the final artifacts after test/fixture teardown, including failed runs."""
     # Nested sessions can import this plugin from another checkout. Ownership follows rootdir,
@@ -274,6 +280,15 @@ def pytest_sessionfinish(session, exitstatus):
             for path in strays:
                 reporter.write_line(str(path))
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
+    # The last test's fixture has already run, so nothing else would report a raw open made after it.
+    if _SqliteLockGuard.hits:
+        reporter = session.config.pluginmanager.getplugin("terminalreporter")
+        if reporter:
+            reporter.write_sep("=", "Raw open of a live SQLite file after the last test", red=True)
+            for hit in _SqliteLockGuard.hits:
+                reporter.write_line(hit)
+        if session.exitstatus == pytest.ExitCode.OK:
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
 def pytest_collection_modifyitems(config, items):
@@ -300,6 +315,16 @@ def eval_project() -> str:
 
 
 _SUITE_NICE_GET = os.getpriority  # bound at import, so a test's monkeypatch cannot hide a leak
+
+
+@pytest.fixture(autouse=True)
+def hide_the_machines_number_mask_setting(monkeypatch):
+    """No test reads the owner's env file for the number mask unless it names a file itself."""
+    from brainlayer import number_mask
+
+    monkeypatch.setattr(number_mask, "DEFAULT_ENV_FILE", "/nonexistent/brainlayer.env")
+    # Pytest removes the folder of a passed test, so the next one can reuse its path.
+    number_mask._cached_env_file_setting.cache_clear()
 
 
 @pytest.fixture(autouse=True)
@@ -810,6 +835,88 @@ def _install_db_open_guards() -> None:
             super().__init__(filename, *args, **kwargs)
 
     apsw.Connection = GuardedConnection
+
+
+class _SqliteLockGuard:
+    """Product code that opened, outside SQLite, a database file this process has open in SQLite."""
+
+    product_roots = tuple(
+        str(Path(__file__).resolve().parents[1] / part) + os.sep for part in ("src", "scripts", "hooks")
+    )
+    tests_root = str(Path(__file__).resolve().parent) + os.sep
+    hits: list[str] = []
+
+
+def _product_caller() -> str | None:
+    """The nearest repo frame, when it is product code; a test may open its own files."""
+    frame = sys._getframe(2)
+    while frame is not None:
+        name = frame.f_code.co_filename
+        if name.startswith(_SqliteLockGuard.product_roots):
+            return f"{name}:{frame.f_lineno}"
+        if name.startswith(_SqliteLockGuard.tests_root) and name != __file__:
+            return None
+        frame = frame.f_back
+    return None
+
+
+def _process_has_open(info: os.stat_result) -> bool:
+    for fd in os.listdir("/dev/fd"):
+        try:
+            if os.path.samestat(os.fstat(int(fd)), info):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _install_sqlite_lock_guard() -> None:
+    """Record every raw open of a live WAL database, or its ``-shm``, by product code.
+
+    Closing such a descriptor drops the POSIX locks SQLite holds for the whole process. An audit
+    hook sees ``open``, ``os.open``, ``Path.read_bytes`` and ``shutil`` alike. It records instead of
+    raising, because fail-open callers swallow exceptions. Not seen: a hard link, ``dir_fd``, a handle
+    opened before SQLite opened the file, a store not in WAL mode, product code in a child process,
+    ``sqlite3`` beside ``apsw`` (both are SQLite), and any system without ``/dev/fd``. The ``-shm``
+    name is a heuristic: a plain file called ``something-shm`` that is already open counts as a hit.
+    """
+
+    def audit(event, args):
+        if event != "open" or not isinstance(args[0], (str, bytes, os.PathLike)):
+            return
+        try:
+            path = os.path.realpath(os.fsdecode(args[0]))
+            shm = path if path.endswith("-shm") else f"{path}-shm"
+            if not os.path.exists(shm):
+                return
+            caller = _product_caller()
+            # SQLite keeps the -shm of a live WAL database open; a file that merely has such a neighbour does not.
+            if not caller or not _process_has_open(os.stat(path)) or not _process_has_open(os.stat(shm)):
+                return
+            # A dropped sqlite3 connection sits in a reference cycle and keeps its file open until the
+            # next collection; that is an earlier test's leftover, not a holder.
+            gc.collect()
+            if _process_has_open(os.stat(path)):
+                _SqliteLockGuard.hits.append(f"{caller} opened {path}")
+        except (OSError, ValueError):
+            return
+
+    if not getattr(sys, "_brainlayer_sqlite_lock_guard", False):
+        sys._brainlayer_sqlite_lock_guard = True
+        sys.addaudithook(audit)
+
+
+@pytest.fixture(autouse=True)
+def forbid_raw_opens_of_a_live_database():
+    # Not cleared first: a hit from collection or a wider fixture is reported by the next test,
+    # or by pytest_sessionfinish when there is none.
+    yield
+    hits, _SqliteLockGuard.hits[:] = list(_SqliteLockGuard.hits), []
+    assert not hits, (
+        "product code opened a live SQLite file outside SQLite, in this test or in setup before it; "
+        "closing it drops SQLite's own locks. "
+        f"Ask the connection, read the -wal header, or use a child process: {hits}"
+    )
 
 
 @pytest.fixture(autouse=True)

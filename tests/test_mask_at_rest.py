@@ -1,0 +1,1517 @@
+"""Masking chosen stored values in place: synthetic values on synthetic stores only."""
+
+import fcntl
+import json
+import os
+import random
+import signal
+import string
+import subprocess
+import sys
+import textwrap
+from types import SimpleNamespace
+from urllib.parse import quote
+
+import pytest
+from typer.testing import CliRunner
+
+from brainlayer import mask_at_rest as mask
+from brainlayer.cli import app
+from brainlayer.scrub_at_rest import ScrubAtRestError
+from brainlayer.vector_store import VectorStore, serialize_f32
+from tests.test_scrub_at_rest_command import live_guard  # noqa: F401
+from tests.test_writer_telemetry import kernel_says_store_is_open
+
+FTS = ("chunks_fts", "chunks_fts_trigram", "chunks_fts_operational")
+APPROVAL = "owner, 24 Dec, made-up test note"
+
+
+def _clean_git_env():
+    return {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+
+
+def made_up(seed: int, length: int = 40, prefix: str = "") -> str:
+    """A credential-shaped string. Built at run time, so none is written in this file."""
+    rng = random.Random(seed)
+    while True:
+        value = prefix + "".join(rng.choices(string.ascii_letters + string.digits, k=length))
+        if mask._is_credential(value, "api_key", "google" if prefix else "assignment"):
+            return value
+
+
+VALUE = made_up(1)
+SLASHED = made_up(2, prefix="1//0")
+PUBLIC = len("1//0")
+
+
+def fake_embed(texts):
+    return [[float(len(text) % 7 + 1), float(text.count("[REDACTED:"))] + [0.5] * 1022 for text in texts]
+
+
+@pytest.fixture
+def db(tmp_path, monkeypatch):
+    monkeypatch.setenv("BRAINLAYER_BACKUP_STAGING_DIR", str(tmp_path / "backups"))
+    monkeypatch.setattr(mask, "_embed", fake_embed)
+    store = VectorStore(tmp_path / "copy.db")
+    store.conn.execute(
+        "CREATE TABLE injection_events(id INTEGER PRIMARY KEY, session_id TEXT, query TEXT, chunk_ids TEXT)"
+    )
+    # BrainBar owns this trigger; masking must neither depend on it nor run it.
+    store.conn.execute(
+        "CREATE TRIGGER chunks_preview_text_update AFTER UPDATE OF content, summary ON chunks BEGIN "
+        "UPDATE chunks SET preview_text = substr(new.content, 1, 220) WHERE rowid = new.rowid; END"
+    )
+    yield store
+    store.close()
+
+
+def add(db, chunk_id, content, vector=False, **columns):
+    row = {"id": chunk_id, "content": content, "metadata": "{}", "source_file": "fixture", **columns}
+    row.setdefault("created_at", "2026-03-01")
+    db.conn.execute(f"INSERT INTO chunks({','.join(row)}) VALUES({','.join('?' * len(row))})", tuple(row.values()))
+    if vector:
+        db._upsert_chunk_vector(db.conn, chunk_id, [1.0] * 1024)
+
+
+def add_query(db, text):
+    db.conn.execute("INSERT INTO injection_events(query) VALUES(?)", (text,))
+
+
+def queries(db):
+    return [row[0] for row in db.conn.execute("SELECT query FROM injection_events ORDER BY id")]
+
+
+def files(db):
+    folder = db.db_path.parent
+    return SimpleNamespace(plan=folder / "run.plan.json", undo=folder / "run.undo.json")
+
+
+def prepare(db):
+    at = files(db)
+    return at, mask.prepare(db.db_path, at.plan, at.undo)
+
+
+def apply(db, at, rows, **options):
+    return mask.apply_plan(db.db_path, at.plan, at.undo, apply=True, expect_rows=rows, **options)
+
+
+def undo(db, at, rows, **options):
+    return mask.undo(db.db_path, at.undo, apply=True, expect_rows=rows, **options)
+
+
+def run(db, **options):
+    at, summary = prepare(db)
+    return at, summary, apply(db, at, summary["rows"], **options)
+
+
+def dump(db):
+    """Every stored value, vectors included."""
+    names = [r[1] for r in db.conn.execute("PRAGMA table_list") if r[2] != "shadow"]
+    return {
+        name: sorted(map(repr, db.conn.execute(f'SELECT * FROM "{name}"')))
+        for name in names
+        if not name.startswith("sqlite_") and "vector_chunks" not in name
+    }
+
+
+def one(db, sql, *params):
+    return db.conn.execute(sql, params).fetchone()[0]
+
+
+def content(db, chunk_id):
+    return one(db, "SELECT content FROM chunks WHERE id=?", chunk_id)
+
+
+def outside(code, *args):
+    """Run in another process: two SQLite libraries in one process do not lock each other out."""
+    return subprocess.Popen([sys.executable, "-c", code, *map(str, args)], stderr=subprocess.PIPE)
+
+
+def outside_ok(code, *args):
+    done = outside(code, *args)
+    message = done.communicate(timeout=60)[1].decode()[-800:]
+    assert done.returncode == 0, message
+
+
+# ── Choosing and finding ────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "text,chosen",
+    [
+        ("api_key = {v}", True),
+        ('{{"access_token": "{v}"}}', True),
+        (r"{{\"client_secret\": \"{v}\"}}", True),
+        ("the value {v} has no label", False),
+        ("cache_key = {v}", False),
+        ("access_token_hash = {v}", False),
+        ("session_id_token = {v}", False),
+        ("key-ish note: {v}", False),
+        ("api_key = example{v}", False),
+        ("api_key = " + "a1" * 20, False),
+    ],
+)
+def test_only_strongly_labelled_values_are_chosen(text, chosen):
+    found = mask.select_credentials(text.format(v=VALUE))
+    assert [item.value for item in found] == ([VALUE] if chosen else [])
+
+
+def test_a_provider_token_needs_a_label_too():
+    token = made_up(4, 36, "ghp_")
+    assert mask.scrub_secrets(f"blob = {token}").redactions
+    assert not mask.select_credentials(f"blob = {token}")
+    assert [item.value for item in mask.select_credentials(f"blob = {token}; my_token = {VALUE}")] == [VALUE]
+    assert [item.value for item in mask.select_credentials(f"my_token = {token}")] == [token]
+
+
+def test_the_quick_filter_never_hides_a_choice(monkeypatch):
+    samples = [
+        made_up(3, 24, "sk_live_"),
+        made_up(4, 36, "ghp_"),
+        made_up(5, 20, "ctx7sk-"),
+        SLASHED,
+        VALUE,
+    ]
+    texts = [f"my-token: '{value}'" for value in samples]
+    texts.append("EXA_API_KEY=0f1e2d3c-1234-5678-9abc-def012345678")
+    quick = [mask.select_credentials(text) for text in texts]
+    monkeypatch.setattr(mask, "_VALUE_AFTER_SEPARATOR", mask.re.compile(""))
+    monkeypatch.setattr(mask, "_LABELLED_VALUE", mask.re.compile("(?s)^.*$"))
+    assert quick == [mask.select_credentials(text + " A1----") for text in texts]
+    assert all(len(found) == 1 for found in quick)
+
+
+@pytest.mark.parametrize(
+    "place",
+    [
+        "Bearer {raw}",
+        "the token is {raw}.",
+        "prefix{raw} suffix",
+        "{json} end",
+        "{nested} end",
+        "https://x.test/?t={url}&n=1",
+        "https://x.test/?t={url_lower} end",
+        "https://x.test/?t={url_twice} end",
+        "unicode escape {escaped} end",
+        "{escaped_upper} end",
+        "{escaped_twice} end",
+        "{lower_twice} end",
+        "{four} end",
+    ],
+)
+def test_a_chosen_value_is_masked_and_verified_in_every_form(db, place):
+    url = quote(SLASHED, safe="")
+    forms = {
+        "raw": SLASHED,
+        "json": SLASHED.replace("/", r"\/"),
+        "nested": SLASHED.replace("/", r"\\\/"),
+        "url": url,
+        "url_lower": url.replace("%2F", "%2f"),
+        "url_twice": quote(url, safe=""),
+        "escaped": SLASHED.replace("/", r"\u002f"),
+        "escaped_upper": SLASHED.replace("/", r"\u002F"),
+        "escaped_twice": SLASHED.replace("/", r"\\u002f"),
+        "lower_twice": quote(url, safe="").replace("%252F", "%252f"),
+        "four": SLASHED.replace("/", "\\" * 4 + "/"),
+    }
+    add(db, "labelled", f"refresh_token: {SLASHED}")
+    add(db, "elsewhere", place.format(**forms))
+    at, _, _ = run(db)
+    assert content(db, "elsewhere") == place.format(**dict.fromkeys(forms, "[REDACTED:google_oauth_refresh]"))
+    assert mask.verify(db.db_path, at.undo)["clean"]
+    # Put back, verify sees it, and so does each of the two matchers alone.
+    text = place.format(**forms)
+    db.conn.execute("UPDATE chunks SET content=? WHERE id='elsewhere'", (text,))
+    left = mask.verify(db.db_path, at.undo)
+    assert not left["clean"] and left["places_left"]["chunks.content"] == 1
+    assert mask._Needle(0, mask.Selection(SLASHED, "", "")).full.search(text)
+    assert list(mask._Spelled(SLASHED).spans(text))
+
+
+@pytest.mark.parametrize("blind", ["full", "spans"])
+def test_verify_counts_what_only_one_matcher_sees(db, monkeypatch, blind):
+    add(db, "c", f"refresh_token: {SLASHED}")
+    at, _, _ = run(db)
+    db.conn.execute("UPDATE chunks SET content=?", (f"back again: {SLASHED} end",))
+    if blind == "spans":
+        monkeypatch.setattr(mask._Spelled, "spans", lambda self, text: [])
+    else:
+        real = mask._Needle.__init__
+
+        def never(self, ref, chosen):
+            real(self, ref, chosen)
+            self.full = mask.re.compile(r"(?!)")
+
+        monkeypatch.setattr(mask._Needle, "__init__", never)
+    assert mask.verify(db.db_path, at.undo)["places_left"]["chunks.content"] == 1
+
+
+def test_no_tail_is_left_when_a_chosen_value_starts_a_longer_secret(db):
+    add(db, "a", f"api_key: {VALUE}")
+    add(db, "b", f"auth_blob_access = {VALUE + made_up(6)}")
+    run(db)
+    assert content(db, "b") == "auth_blob_access = [REDACTED:assignment]"
+
+
+def test_verify_knows_a_value_that_starts_with_another(db):
+    longer = VALUE + "-" + made_up(9)
+    add(db, "short", f"api_key={VALUE}")
+    add(db, "long", f"api_key={longer}")
+    at, summary, _ = run(db)
+    assert summary["values"] == 2
+    result = mask.verify(db.db_path, at.undo)
+    assert result["clean"] and result["values_checked"] == 2
+
+
+@pytest.mark.parametrize("kept", [PUBLIC + 7, PUBLIC + 8, 20, len(SLASHED) - 1])
+def test_a_cut_off_start_is_masked_in_previews_and_queries(db, kept):
+    lead = "x " * 90
+    start = SLASHED[:kept]
+    add(db, "c", f"{lead}refresh_token: {SLASHED} end", preview_text=lead + start)
+    add_query(db, "y " * 400 + start)
+    add_query(db, "z " + start.replace("/", r"\/"))
+    at, summary, _ = run(db)
+    preview = one(db, "SELECT preview_text FROM chunks")
+    if kept < PUBLIC + 8:
+        assert preview == lead + start and summary["cut_places"] == 0
+        return
+    marker = "[REDACTED:google_oauth_refresh]"
+    assert preview == lead + marker
+    assert queries(db) == ["y " * 400 + marker, "z " + marker]
+    assert mask.verify(db.db_path, at.undo)["clean"]
+
+
+def test_plan_holds_no_value_and_is_private(db):
+    add(db, "c", f"api_key={VALUE} and refresh_token={SLASHED}", tags=json.dumps(["x", VALUE]))
+    at, summary = prepare(db)
+    text = at.plan.read_text() + json.dumps(summary)
+    # A tag is exactly the value: a plain hash of it would confirm a guess.
+    assert mask.hashlib.sha256(VALUE.encode()).hexdigest() not in text
+    key = at.undo.with_name(at.undo.name + ".key")
+    assert key.stat().st_mode & 0o777 == 0o600 and json.loads(key.read_text())["key"] not in text
+    for value in (VALUE, SLASHED):
+        assert not any(value[start : start + 6] in text for start in range(len(value) - 5))
+    assert at.plan.stat().st_mode & 0o777 == 0o600
+    assert summary["values"] == 2
+
+
+def test_every_row_is_read_when_pages_are_small_or_interrupted(db, monkeypatch):
+    for index in range(9):
+        add(db, f"c{index}", f"note {index} {VALUE}")
+    add(db, "z", f"api_key={VALUE}")
+    interrupted = []
+
+    class Impatient:
+        """The first read of every page is cut off, as a read past the limit would be."""
+
+        def __init__(self, conn):
+            self.conn = conn
+
+        def __getattr__(self, name):
+            return getattr(self.conn, name)
+
+        def execute(self, sql, params=()):
+            if "LIMIT ?" in sql and params[-1] > 2:
+                interrupted.append(params[-1])
+                raise mask.apsw.InterruptError("read limit")
+            return self.conn.execute(sql, params)
+
+    timing = {}
+    pages = list(mask._pages(Impatient(db.conn), "chunks", ["id", "content"], ["_rowid_"], timing))
+    assert interrupted and max(map(len, pages)) <= 2
+    assert sorted(texts[0] for page in pages for _, texts in page) == [f"c{i}" for i in range(9)] + ["z"]
+
+
+def test_a_read_past_the_limit_is_cut_off(db, monkeypatch):
+    add(db, "c", f"api_key={VALUE}")
+    monkeypatch.setattr(mask, "PAGE_LIMIT_SECONDS", -1.0)
+    monkeypatch.setattr(mask, "PAGE_LIMIT_CHECK_STEPS", 1)
+    with pytest.raises(ScrubAtRestError) as refused:
+        prepare(db)
+    assert refused.value.reason == "read-limit"
+
+
+def test_a_value_in_an_id_blocks_the_run(db):
+    add(db, "c", f"api_key={VALUE}")
+    add(db, f"note-{VALUE}", "ordinary")
+    at, summary = prepare(db)
+    assert summary["blocked_places_by_column"]["chunks.id"] == 1
+    with pytest.raises(ScrubAtRestError) as refused:
+        apply(db, at, summary["rows"])
+    assert refused.value.reason == "blocked-places"
+
+
+# ── Applying ────────────────────────────────────────────────────────────
+
+
+def test_every_copy_changes_together_and_nothing_else_does(db):
+    from brainlayer.pipeline.secret_scrub import scrub_secrets
+    from brainlayer.scrub_at_rest import _content_fields
+
+    old = f"note api_key={VALUE} about widgets"
+    tags = json.dumps(["deploy", VALUE])
+    add(db, "c", old, vector=True, summary=f"uses {VALUE} here", tags=tags, preview_text="kept as is")
+    add(db, "other", "ordinary widgets text", vector=True)
+    pointers = list(db.conn.execute("SELECT * FROM chunk_fts_rowids ORDER BY chunk_id"))
+    untouched = repr(list(db.conn.execute("SELECT * FROM chunks WHERE id='other'")))
+    at, _, report = run(db)
+
+    new = "note api_key=[REDACTED:assignment] about widgets"
+    row = db.conn.execute("SELECT content,summary,tags,preview_text FROM chunks WHERE id='c'").fetchone()
+    assert row == (new, "uses [REDACTED:assignment] here", '["deploy", "[REDACTED:assignment]"]', "kept as is")
+    fields = _content_fields(new, "2026-03-01")
+    assert db.conn.execute(f"SELECT {','.join(fields)} FROM chunks WHERE id='c'").fetchone() == tuple(fields.values())
+    # A second reading of the same session is scrubbed to the same hash, so it merges.
+    assert _content_fields(scrub_secrets(old).text, None)["content_hash"] == fields["content_hash"]
+    for table in FTS[:2]:
+        assert db.conn.execute(f"SELECT content,summary,tags FROM {table} WHERE chunk_id='c'").fetchone() == row[:3]
+        assert one(db, f"SELECT count(*) FROM {table} WHERE {table} MATCH ?", f'"{VALUE}"') == 0
+        assert one(db, f"SELECT count(*) FROM {table} WHERE {table} MATCH 'widgets'") == 2
+    assert sorted(r[0] for r in db.conn.execute("SELECT tag FROM chunk_tags")) == ["[REDACTED:assignment]", "deploy"]
+    assert list(db.conn.execute("SELECT * FROM chunk_fts_rowids ORDER BY chunk_id")) == pointers
+    assert repr(list(db.conn.execute("SELECT * FROM chunks WHERE id='other'"))) == untouched
+    assert report["complete"] and report["committed"] and at.undo.stat().st_mode & 0o777 == 0o600
+    assert mask.verify(db.db_path, at.undo)["clean"]
+
+
+def test_both_vectors_are_replaced_and_found_by_meaning(db):
+    add(db, "c", f"api_key={VALUE}", vector=True)
+    add(db, "no-vector", f"password={VALUE}")
+    add(db, "other", "ordinary", vector=True)
+    _, _, report = run(db)
+    vector = serialize_f32(fake_embed(["api_key=[REDACTED:assignment]"])[0])
+    assert (report["vectors_replaced"], report["vectors_removed"]) == (1, 0)
+    assert bytes(one(db, "SELECT embedding FROM chunk_vectors WHERE chunk_id='c'")) == vector
+    binary = one(db, "SELECT embedding FROM chunk_vectors_binary WHERE chunk_id='c'")
+    assert bytes(binary) == bytes(one(db, "SELECT vec_quantize_binary(?)", vector))
+    assert one(db, "SELECT chunk_id FROM chunk_vectors WHERE embedding MATCH ? AND k=1", vector) == "c"
+    assert one(db, "SELECT count(*) FROM chunk_vectors WHERE chunk_id='no-vector'") == 0
+
+
+@pytest.mark.parametrize("drop_vectors", [False, True])
+def test_a_vector_that_never_saw_the_value_is_kept(db, drop_vectors):
+    from brainlayer.embeddings import MAX_PASSAGE_CHARS
+
+    old = "long text " * (MAX_PASSAGE_CHARS // 10 + 1) + f"api_key={VALUE}"
+    add(db, "c", old, vector=True)
+    vectors = dump(db)["chunk_vectors"], dump(db)["chunk_vectors_binary"]
+    at, summary, report = run(db, drop_vectors=drop_vectors)
+    assert VALUE not in content(db, "c")
+    assert (dump(db)["chunk_vectors"], dump(db)["chunk_vectors_binary"]) == vectors
+    assert [report[f"vectors_{what}"] for what in ("replaced", "removed", "kept")] == [0, 0, 1]
+    assert undo(db, at, summary["rows"])["complete"] and content(db, "c") == old
+    assert (dump(db)["chunk_vectors"], dump(db)["chunk_vectors_binary"]) == vectors
+
+
+def test_dropped_vectors_leave_a_gap_the_pending_job_fills(db):
+    from brainlayer.reembed_backfill import fetch_unvectored_batch
+
+    add(db, "c", f"api_key={VALUE}", vector=True)
+    before = dump(db)
+    at, summary, report = run(db, drop_vectors=True)
+    assert report["vectors_removed"] == 1
+    assert [chunk.chunk_id for chunk in fetch_unvectored_batch(db, batch_size=5)] == ["c"]
+    assert one(db, "SELECT count(*) FROM chunk_vectors_binary") == 0
+    undo(db, at, summary["rows"])
+    assert bytes(one(db, "SELECT embedding FROM chunk_vectors")) == serialize_f32([1.0] * 1024)
+    assert dump(db)["chunk_vectors_binary"] == before["chunk_vectors_binary"]
+
+
+def test_failed_embedding_refuses_before_anything_is_written(db, monkeypatch):
+    def fail(texts):
+        raise RuntimeError(texts[0])
+
+    add(db, "c", f"api_key={VALUE}", vector=True)
+    at, summary = prepare(db)
+    before = dump(db)
+    monkeypatch.setattr(mask, "_embed", fail)
+    with pytest.raises(ScrubAtRestError) as refused:
+        apply(db, at, summary["rows"])
+    assert refused.value.reason == "embedding-failed" and not at.undo.exists() and dump(db) == before
+
+
+def test_a_row_changed_after_the_scan_is_skipped_with_its_copies(db):
+    add(db, "changed", f"api_key={VALUE} one", vector=True)
+    add(db, "same", f"api_key={VALUE} two")
+    at, summary = prepare(db)
+    db.conn.execute("UPDATE chunks SET content=? WHERE id='changed'", (f"api_key={VALUE} edited",))
+    with pytest.raises(ScrubAtRestError) as refused:
+        apply(db, at, summary["rows"])  # the planned total is no longer what would change
+    assert refused.value.reason == "expected-row-count-mismatch" and not at.undo.exists()
+    now = mask.apply_plan(db.db_path, at.plan, at.undo)
+    assert now["expect_rows"] == 3 and now["skipped"] == [
+        {"table": "chunks", "row": {"id": "changed"}, "changed": ["row"]}
+    ]
+    report = apply(db, at, now["expect_rows"])
+    assert content(db, "changed") == f"api_key={VALUE} edited"
+    assert content(db, "same") == "api_key=[REDACTED:assignment] two"
+    assert report["skipped_rows"] == {"chunks": 1, "chunks_fts": 1, "chunks_fts_trigram": 1}
+    left = mask.verify(db.db_path, at.undo)
+    assert not report["complete"] and not left["clean"] and left["places_left"]["chunks.content"] == 1
+
+
+def test_a_chunk_and_its_search_copy_never_part(db):
+    add(db, "c", f"api_key={VALUE} text", summary=f"about {VALUE} too")
+    at, summary = prepare(db)
+    db.conn.execute("UPDATE chunks_fts SET summary='drifted' WHERE chunk_id='c'")
+    with pytest.raises(ScrubAtRestError) as refused:
+        apply(db, at, summary["rows"])
+    assert refused.value.reason == "nothing-to-change"
+    assert VALUE in content(db, "c") and VALUE in one(db, "SELECT content FROM chunks_fts_trigram")
+
+
+def test_search_copies_that_moved_are_still_found(db):
+    add(db, "c", f"api_key={VALUE} text")
+    at, summary = prepare(db)
+    add(db, "later", "ordinary")
+    db.conn.execute("UPDATE chunks SET tags='[\"new\"]' WHERE id='c'")  # rewrites its search copies at new rows
+    assert apply(db, at, summary["rows"])["complete"]
+    assert mask.verify(db.db_path, at.undo)["clean"]
+
+
+def test_a_writer_during_the_transaction_waits_and_is_kept(db, monkeypatch):
+    add(db, "c", f"api_key={VALUE}")
+    at, summary = prepare(db)
+    real, seen = mask._write_undo, {}
+    insert = (
+        "import sqlite3, sys; c = sqlite3.connect(sys.argv[1], timeout=float(sys.argv[3])); "
+        "c.execute('INSERT INTO injection_events(query) VALUES(?)', (sys.argv[2],)); c.commit()"
+    )
+
+    def during(path, text):
+        db.close()  # so that only the masking transaction can hold the lock
+        assert kernel_says_store_is_open(path.parent / "copy.db")
+        impatient = outside(insert, db.db_path, "impatient", 0)
+        seen["impatient"] = b"locked" in impatient.communicate(timeout=60)[1]
+        seen["patient"] = outside(insert, db.db_path, "patient", 30)
+        with pytest.raises(subprocess.TimeoutExpired):
+            seen["patient"].wait(1)  # still waiting for this transaction
+        real(path, text)
+
+    monkeypatch.setattr(mask, "_write_undo", during)
+    assert apply(db, at, summary["rows"])["complete"]
+    assert seen["patient"].wait(60) == 0
+    after = mask.apsw.Connection(str(db.db_path))
+    assert seen["impatient"] and list(after.execute("SELECT query FROM injection_events")) == [("patient",)]
+
+
+def test_replaced_store_files_abort_everything(db, monkeypatch):
+    add(db, "c", f"api_key={VALUE}")
+    at, summary = prepare(db)
+    before = dump(db)
+    real = mask._write_undo
+
+    def replaced(path, text):
+        real(path, text)
+        monkeypatch.setattr(mask, "_wal_files", lambda path: [1, 1])
+
+    monkeypatch.setattr(mask, "_write_undo", replaced)
+    with pytest.raises(ScrubAtRestError) as refused:
+        apply(db, at, summary["rows"])
+    assert refused.value.reason == "store-files-replaced" and refused.value.outcome["committed"] is False
+    assert dump(db) == before
+
+
+@pytest.mark.parametrize("trap", ["row", "insert", "trigger"])
+def test_a_write_outside_the_plan_aborts_everything(db, monkeypatch, trap):
+    add(db, "c", f"api_key={VALUE}")
+    add(db, "other", "ordinary")
+    at, summary = prepare(db)
+    before = dump(db)
+    real = mask._write_row
+
+    def write(conn, watch, *rest):
+        if trap == "row":
+            conn.execute("UPDATE chunks SET importance=1 WHERE id='other'")
+        elif trap == "insert":
+            conn.execute("INSERT INTO injection_events(query) VALUES('x')")
+        else:
+            conn.config(mask.apsw.SQLITE_DBCONFIG_ENABLE_TRIGGER, 1)
+        real(conn, watch, *rest)
+
+    monkeypatch.setattr(mask, "_write_row", write)
+    with pytest.raises(ScrubAtRestError) as refused:
+        apply(db, at, summary["rows"])
+    assert refused.value.reason == "unexpected-write" and refused.value.outcome["committed"] is False
+    assert dump(db) == before and not at.undo.exists()
+
+
+def test_text_that_is_not_valid_utf8_survives_masking_and_undo(db):
+    raw = b"api_key=" + VALUE.encode() + b" \xff\xfe tail"
+    db.conn.execute("INSERT INTO injection_events(query) VALUES(CAST(? AS TEXT))", (raw,))
+    at, summary, _ = run(db)
+    query = "SELECT CAST(query AS BLOB) FROM injection_events"
+    assert bytes(one(db, query)) == b"api_key=[REDACTED:assignment] \xff\xfe tail"
+    undo(db, at, summary["rows"])
+    assert bytes(one(db, query)) == raw
+
+
+KILL = """
+import os, signal, sys
+from pathlib import Path
+from brainlayer import mask_at_rest as mask
+die = lambda: os.kill(os.getpid(), signal.SIGKILL)
+real_undo, real_checkpoint, calls = mask._write_undo, mask._checkpoint, []
+def write_undo(path, text):
+    real_undo(path, text)
+    if sys.argv[4] == "before": die()
+def checkpoint(store):
+    calls.append(1)
+    if len(calls) == 2: die()
+    real_checkpoint(store)
+mask._write_undo, mask._checkpoint = write_undo, checkpoint
+db, plan, undo = map(Path, sys.argv[1:4])
+mask.apply_plan(db, plan, undo, apply=True, expect_rows=int(sys.argv[5]))
+"""
+
+
+@pytest.mark.parametrize("moment", ["before", "after"])
+def test_killed_around_the_commit(db, moment):
+    add(db, "c", f"api_key={VALUE} text")
+    at, summary = prepare(db)
+    before = dump(db)
+    db.close()
+    args = [db.db_path, at.plan, at.undo, moment, summary["rows"]]
+    command = [sys.executable, "-c", textwrap.dedent(KILL), *map(str, args)]
+    done = subprocess.run(command, capture_output=True, check=False)
+    assert done.returncode == -signal.SIGKILL, done.stderr.decode()[-500:]
+    again = VectorStore(db.db_path)
+    try:
+        assert one(again, "PRAGMA integrity_check") == "ok"
+        masked = moment == "after"
+        assert (VALUE not in content(again, "c")) is masked
+        # The undo file was on disk before the commit, and is safe to use in both cases.
+        result = undo(again, at, summary["rows"] if masked else 0)
+        assert sum(result["rows"].values()) == (summary["rows"] if masked else 0)
+        assert result["already_original_rows"] == (0 if masked else summary["rows"]) and result["complete"]
+        assert dump(again) == before
+    finally:
+        again.close()
+
+
+# ── Undo ────────────────────────────────────────────────────────────────
+
+
+def test_undo_restores_exactly_and_newer_rows_survive(db):
+    tags = json.dumps([VALUE])
+    add(db, "c", f"api_key={VALUE} about widgets", vector=True, summary=f"uses {VALUE} here", tags=tags)
+    add(db, "op", f"password: {VALUE} op", content_class="operational")
+    add_query(db, f"find {VALUE} now")
+    before = dump(db)
+    at, summary, _ = run(db)
+    assert dump(db) != before
+
+    add(db, "newer", "written after the masking", vector=True)
+    add_query(db, "newer query")
+    assert mask.undo(db.db_path, at.undo)["would_change_rows"]["chunks"] == 2  # a dry run by default
+    assert VALUE not in content(db, "c")
+    result = undo(db, at, summary["rows"])
+    assert result["complete"] and result["vectors_restored"] == 1
+
+    assert content(db, "newer") == "written after the masking"
+    assert one(db, "SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH 'masking'") == 1
+    assert one(db, "SELECT count(*) FROM chunk_vectors WHERE chunk_id='newer'") == 1
+    assert one(db, "SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH ?", f'"{VALUE}"') == 1
+    db.conn.execute("DELETE FROM chunks WHERE id='newer'")
+    db._delete_chunk_vector(db.conn, "newer")
+    db.conn.execute("DELETE FROM injection_events WHERE query='newer query'")
+    after = dump(db)
+    assert {name for name in before if after[name] != before[name]} == set()
+    assert at.undo.exists()  # never removed by itself
+
+
+def test_undo_leaves_a_row_that_was_edited_after_the_masking(db):
+    add(db, "edited", f"api_key={VALUE} one")
+    add(db, "same", f"api_key={VALUE} two")
+    at, summary, _ = run(db)
+    db.conn.execute("UPDATE chunks SET content='rewritten by hand' WHERE id='edited'")
+    with pytest.raises(ScrubAtRestError) as refused:
+        undo(db, at, summary["rows"])
+    assert refused.value.reason == "expected-row-count-mismatch"
+    result = undo(db, at, 3)
+    assert result["skipped_rows"] == {"chunks": 1, "chunks_fts": 1, "chunks_fts_trigram": 1}
+    assert [item["row"] for item in result["skipped"]] == [{"id": "edited"}]
+    assert content(db, "edited") == "rewritten by hand" and content(db, "same") == f"api_key={VALUE} two"
+
+
+def test_undo_finds_chunks_after_their_rows_were_renumbered(db):
+    add(db, "c", f"api_key={VALUE}")
+    at, summary, _ = run(db)
+    db.conn.execute("UPDATE chunks SET _rowid_ = _rowid_ + 100")  # as a VACUUM may do
+    assert undo(db, at, summary["rows"])["complete"]
+    assert content(db, "c") == f"api_key={VALUE}"
+
+
+# ── The other rollbacks in the store ────────────────────────────────────
+
+
+def test_index_repair_rollback_brings_no_value_back(db):
+    add(db, "c", f"api_key={VALUE} text")
+    # A second, stale document: the repair deletes it and keeps its text for a rollback.
+    db.conn.execute("INSERT INTO chunks_fts(content,chunk_id) VALUES(?,'c')", (f"stale copy of {VALUE} here",))
+    code = "import sys; from brainlayer.index_completeness import "
+    outside_ok(code + "repair_index_completeness as f; f(sys.argv[1], git_sha='0' * 40, apply=True)", db.db_path)
+    assert one(db, "SELECT count(*) FROM index_completeness_preimage WHERE instr(payload,?)", VALUE)
+    at, summary, _ = run(db)
+    assert summary["rows_by_table"]["index_completeness_preimage"]
+    outside_ok(code + "rollback_repair as f; f(sys.argv[1])", db.db_path)
+    stale = "stale copy of [REDACTED:assignment] here"
+    assert one(db, "SELECT count(*) FROM chunks_fts WHERE content=?", stale) == 1
+    assert mask.verify(db.db_path, at.undo)["clean"]
+
+
+def test_duplicate_merge_rollback_brings_no_value_back(db):
+    text = "the same memory text in both rows"
+    add(db, "rich", text, conversation_id="s", key_facts="[]", tags="[]", intent="i", importance=5)
+    add(db, "poor", text, conversation_id="s", summary=f"api_key={VALUE}")
+    code = "import sys; from brainlayer.dedupe_merge import "
+    outside_ok(code + "merge_duplicates as f; f(sys.argv[1], git_sha='0' * 40, apply=True)", db.db_path)
+    kept = [r[0] for r in db.conn.execute("SELECT id FROM dedupe_merge_preimage WHERE instr(summary,?)", (VALUE,))]
+    assert kept
+    db.conn.execute("UPDATE chunks SET summary='gone from here'")
+    at, summary, _ = run(db)
+    assert summary["rows_by_table"] == {"dedupe_merge_preimage": len(kept)}
+    outside_ok(code + "rollback_migration as f; f(sys.argv[1])", db.db_path)
+    assert one(db, "SELECT summary FROM chunks WHERE id=?", kept[0]) == "api_key=[REDACTED:assignment]"
+    assert mask.verify(db.db_path, at.undo)["clean"]
+
+
+# ── Refusals ────────────────────────────────────────────────────────────
+
+
+def test_apply_is_a_dry_run_unless_told(db):
+    add(db, "c", f"api_key={VALUE}")
+    at, summary = prepare(db)
+    before = dump(db)
+    result = mask.apply_plan(db.db_path, at.plan, at.undo)
+    assert result["dry_run"] and sum(result["would_change_rows"].values()) == summary["rows"]
+    assert dump(db) == before and not at.undo.exists()
+
+
+@pytest.mark.parametrize("rows", [None, 0, 99])
+def test_apply_needs_the_expected_row_total(db, rows):
+    add(db, "c", f"api_key={VALUE}")
+    at, _ = prepare(db)
+    before = dump(db)
+    with pytest.raises(ScrubAtRestError) as refused:
+        apply(db, at, rows)
+    assert refused.value.reason.startswith("expected-row-count") and dump(db) == before
+
+
+def test_a_plan_for_another_file_is_refused(db, tmp_path):
+    add(db, "c", f"api_key={VALUE}")
+    at, summary = prepare(db)
+    db.conn.execute("VACUUM INTO ?", (str(tmp_path / "twin.db"),))
+    with pytest.raises(ScrubAtRestError) as refused:
+        mask.apply_plan(tmp_path / "twin.db", at.plan, at.undo, apply=True, expect_rows=summary["rows"])
+    assert refused.value.reason == "plan-db-mismatch"
+
+
+@pytest.mark.parametrize("place,refuses", [("seen", True), ("ignored", False), (".git", True)])
+def test_undo_file_is_refused_where_git_could_pick_it_up(db, tmp_path, place, refuses):
+    repo = tmp_path / "repo"
+    (repo / "seen").mkdir(parents=True)
+    (repo / "ignored").mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, env=_clean_git_env())
+    (repo / ".gitignore").write_text("ignored/\n")
+    add(db, "c", f"api_key={VALUE}")
+    at, _ = prepare(db)
+    key = at.undo.with_name(at.undo.name + ".key").read_text()
+    at.undo = repo / place / "undo.json"
+    if not refuses:
+        private = at.undo.with_name(at.undo.name + ".key")
+        private.write_text(key)
+        private.chmod(0o600)
+        assert mask.apply_plan(db.db_path, at.plan, at.undo)["dry_run"]
+        return
+    with pytest.raises(ScrubAtRestError) as refused:
+        mask.apply_plan(db.db_path, at.plan, at.undo)
+    assert refused.value.reason == "undo-path-not-ignored"
+
+
+def test_verify_fails_when_it_cannot_know_a_value(db):
+    add(db, "c", f"api_key={VALUE}")
+    add(db, "gone", f"api_key={made_up(9)}")
+    at, summary = prepare(db)
+    db.conn.execute("UPDATE chunks SET content='edited' WHERE id='gone'")
+    assert summary["rows"] == 6
+    apply(db, at, 3)
+    left = mask.verify(db.db_path, at.undo)
+    assert left["values_not_in_undo_file"] == 1 and not left["clean"]
+
+
+@pytest.mark.parametrize("approval", [None, "", "yes"])
+@pytest.mark.parametrize("command", ["apply", "undo"])
+def test_the_live_store_needs_a_named_approval(db, live_guard, command, approval):  # noqa: F811
+    add(db, "k", f"api_key={VALUE}")
+    at, summary = prepare(db)
+    if command == "undo":
+        empty = {"rows": [], "chunks": {}, "key": "", "db": mask._store_identity(db.db_path)}
+        at.undo.write_text(json.dumps({"format": mask.UNDO_FORMAT, **empty}))
+        at.undo.chmod(0o600)
+    before = dump(db)
+    with pytest.raises(ScrubAtRestError) as refused:
+        if command == "apply":
+            apply(db, at, summary["rows"], live_approval=approval)
+        else:
+            undo(db, at, 0, live_approval=approval)
+    assert refused.value.reason == "live-approval-required"
+    assert live_guard.events == [] and dump(db) == before
+
+
+def test_a_live_run_stops_services_holds_both_locks_and_resumes(db, live_guard, monkeypatch, tmp_path):  # noqa: F811
+    add(db, "k", f"api_key={VALUE}")
+    at, summary = prepare(db)
+    real, held = mask._write_undo, {}
+
+    def during(path, text):
+        held["stopped"] = bool(live_guard.loaded) and not any(live_guard.loaded.values())
+        for name in (tmp_path / "backups/.backup.lock", db.db_path.parent / ".maintenance.lock"):
+            with open(name, "a+b") as lock, pytest.raises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        held["locks"] = True
+        real(path, text)
+
+    monkeypatch.setattr(mask, "_write_undo", during)
+    result = apply(db, at, summary["rows"], live_approval=APPROVAL)
+    assert result["complete"] and held == {"stopped": True, "locks": True}
+    assert json.loads(at.undo.read_text())["approval"] == APPROVAL
+    stopped = {e[1] for e in live_guard.events if e[0] == "stop"}
+    assert stopped and stopped - {"enrichment"} == {e[1] for e in live_guard.events if e[0] == "resume"}
+
+
+def test_a_live_run_without_a_verified_backup_is_refused(db, live_guard):  # noqa: F811
+    add(db, "k", f"api_key={VALUE}")
+    at, summary = prepare(db)
+    live_guard.backup.unlink()
+    with pytest.raises(ScrubAtRestError) as refused:
+        apply(db, at, summary["rows"], live_approval=APPROVAL)
+    assert refused.value.reason == "verified-backup-required" and live_guard.events == []
+
+
+def test_a_running_backup_refuses_before_any_service_stops(db, live_guard, tmp_path):  # noqa: F811
+    add(db, "k", f"api_key={VALUE}")
+    at, summary = prepare(db)
+    (tmp_path / "backups").mkdir()
+    with open(tmp_path / "backups/.backup.lock", "a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with pytest.raises(ScrubAtRestError) as refused:
+            apply(db, at, summary["rows"], live_approval=APPROVAL)
+    assert refused.value.reason == "backup-running" and live_guard.events == []
+
+
+def test_command_line_round_trip_prints_no_value(db):
+    add(db, "c", f"api_key={VALUE}")
+    add_query(db, VALUE)
+    at = files(db)
+    out = []
+
+    def cli(*args, code=0):
+        result = CliRunner().invoke(app, ["mask-at-rest", *map(str, args)])
+        out.append(result.output)
+        assert result.exit_code == code, result.output
+        return json.loads(result.stdout.strip().splitlines()[-1])
+
+    base = ["--db", db.db_path]
+    rows = cli("prepare", *base, "--plan", at.plan, "--undo-file", at.undo)["rows"]
+    write = ["--undo-file", at.undo, "--apply", "--expect-rows"]
+    assert cli("apply", *base, "--plan", at.plan, "--undo-file", at.undo)["dry_run"]
+    assert cli("apply", *base, "--plan", at.plan, *write, rows + 1, code=1)["committed"] is False
+    assert cli("apply", *base, "--plan", at.plan, *write, rows)["committed"]
+    assert "HOLDS THE OLD VALUES" in out[-1]
+    assert cli("verify", *base, "--undo-file", at.undo)["clean"]
+    assert cli("undo", *base, *write, rows)["complete"]
+    assert not cli("verify", *base, "--undo-file", at.undo, code=1)["clean"]
+    assert VALUE[:8] not in "".join(out)
+
+
+# ── Undo touches only what apply changed ────────────────────────────────
+
+
+def refusal(call, *args, **options):
+    with pytest.raises(ScrubAtRestError) as refused:
+        call(*args, **options)
+    return refused.value.reason
+
+
+def test_undo_is_refused_for_another_store(db, tmp_path):
+    add(db, "c", f"api_key={VALUE}")
+    add_query(db, f"find {VALUE} now")
+    at, summary, _ = run(db)
+    twin = tmp_path / "twin.db"
+    db.conn.execute("VACUUM INTO ?", (str(twin),))
+    assert refusal(mask.undo, twin, at.undo) == "undo-db-mismatch"  # the dry run too
+    options = {"apply": True, "expect_rows": summary["rows"]}
+    assert refusal(mask.undo, twin, at.undo, **options) == "undo-db-mismatch"
+    other = VectorStore(twin)
+    try:
+        assert queries(other) == ["find [REDACTED:assignment] now"]
+        args = ["mask-at-rest", "undo", "--db", twin, "--undo-file", at.undo, "--apply", "--expect-rows"]
+        result = CliRunner().invoke(app, [*map(str, args), str(summary["rows"]), "--restored-store"])
+        assert result.exit_code == 0 and json.loads(result.stdout.splitlines()[-1])["complete"]
+        assert queries(other) == [f"find {VALUE} now"]
+    finally:
+        other.close()
+
+
+def test_undo_leaves_a_new_row_that_reuses_a_row_number(db):
+    db.conn.execute("INSERT INTO injection_events(session_id,query) VALUES('old',?)", (f"api_key={VALUE}",))
+    at, _, _ = run(db)
+    masked = queries(db)[0]
+    db.conn.execute("DELETE FROM injection_events")
+    db.conn.execute("INSERT INTO injection_events(session_id,query) VALUES('new',?)", (masked,))
+    result = undo(db, at, 0)
+    assert queries(db) == [masked] and not result["complete"]
+    assert result["skipped"] == [{"table": "injection_events", "row": {"id": 1}, "changed": ["row"]}]
+
+
+@pytest.fixture(params=["declared key", "row number only"])
+def numbered(request, db):
+    """A table whose rows are known by a number, with one labelled value, and one other planned chunk."""
+    table = "injection_events"
+    if request.param == "row number only":
+        table = "some_log"
+        db.conn.execute("CREATE TABLE some_log(session_id TEXT, query TEXT, uses INTEGER, ratio REAL, raw BLOB)")
+    write = f"INSERT INTO {table}(session_id,query) VALUES(?,?)"
+    db.conn.execute(write, ("old", f"api_key={VALUE}"))
+    add(db, "c", f"api_key={VALUE}")
+
+    def replace():
+        db.conn.execute(f"DELETE FROM {table}")
+        db.conn.execute(write, ("new", f"api_key={VALUE}"))
+        assert one(db, f"SELECT _rowid_ FROM {table}") == 1  # the number is used again
+
+    def rows():
+        return list(db.conn.execute(f"SELECT session_id,query FROM {table}"))
+
+    name = {"id": 1} if table == "injection_events" else {"_rowid_": 1}
+    return SimpleNamespace(table=table, replace=replace, rows=rows, name=name)
+
+
+def test_apply_leaves_a_new_row_that_reuses_a_row_number(db, numbered):
+    at, summary = prepare(db)
+    numbered.replace()
+    before = dump(db)
+    assert refusal(apply, db, at, summary["rows"]) == "expected-row-count-mismatch" and dump(db) == before
+    dry = mask.apply_plan(db.db_path, at.plan, at.undo)
+    assert dry["skipped"] == [{"table": numbered.table, "row": numbered.name, "changed": ["row"]}]
+    report = apply(db, at, dry["expect_rows"])
+    assert numbered.rows() == [("new", f"api_key={VALUE}")] and content(db, "c") == "api_key=[REDACTED:assignment]"
+    assert report["skipped"] == dry["skipped"] and not report["complete"]
+
+
+def test_a_row_replaced_just_before_the_lock_is_not_masked(db, numbered, monkeypatch):
+    at, summary = prepare(db)
+    real = mask._new_vectors
+
+    def replaced_meanwhile(*args):
+        numbered.replace()
+        return real(*args)
+
+    monkeypatch.setattr(mask, "_new_vectors", replaced_meanwhile)
+    assert refusal(apply, db, at, summary["rows"]) == "expected-row-count-mismatch" and not at.undo.exists()
+    assert numbered.rows() == [("new", f"api_key={VALUE}")] and content(db, "c") == f"api_key={VALUE}"
+
+
+def test_a_row_replaced_while_prepare_reads_is_not_masked(db, numbered, monkeypatch):
+    real, done = mask._anchor, []
+
+    def replaced_meanwhile(conn, table, key, cells):
+        if table == numbered.table and not done:
+            done.append(numbered.replace())
+        return real(conn, table, key, cells)
+
+    monkeypatch.setattr(mask, "_anchor", replaced_meanwhile)
+    at, summary = prepare(db)
+    assert done and refusal(apply, db, at, summary["rows"]) == "expected-row-count-mismatch"
+    assert numbered.rows() == [("new", f"api_key={VALUE}")]
+
+
+def test_a_planned_row_known_by_a_number_is_masked_and_put_back(db, numbered):
+    before = dump(db)
+    at, summary, report = run(db)
+    assert report["complete"] and numbered.rows() == [("old", "api_key=[REDACTED:assignment]")]
+    assert undo(db, at, summary["rows"])["complete"] and dump(db) == before
+
+
+def test_only_rows_known_by_a_number_need_their_other_columns_unchanged(db):
+    entity = "INSERT INTO kg_entities(id,entity_type,name,metadata) VALUES('e1','tool',?,'{}')"
+    db.conn.execute(entity, (f"made {VALUE}",))
+    add(db, "c", f"api_key={VALUE}", tags=json.dumps([VALUE]))
+    session = "INSERT INTO session_enrichments(session_id,session_summary,message_count) VALUES('s',?,1)"
+    db.conn.execute(session, (f"about {VALUE}",))
+    at, _ = prepare(db)
+    rows = json.loads(at.plan.read_text())["rows"]
+    assert {row["table"] for row in rows if "others" in row} == {"session_enrichments"}
+    assert {"chunks", "chunk_tags", "chunks_fts", "kg_entities", "kg_entities_fts"} < {row["table"] for row in rows}
+    db.conn.execute("UPDATE kg_entities SET description='new'")
+    db.conn.execute("UPDATE chunks SET retrieval_count=7")
+    db.conn.execute("UPDATE session_enrichments SET message_count=2")
+    dry = mask.apply_plan(db.db_path, at.plan, at.undo)
+    assert [item["table"] for item in dry["skipped"]] == ["session_enrichments"]
+
+
+def test_a_plan_from_before_this_check_is_refused(db):
+    add(db, "c", f"api_key={VALUE}")
+    at, summary = prepare(db)
+    plan = json.loads(at.plan.read_text())
+    at.plan.write_text(json.dumps({**plan, "format": "brainlayer-mask-plan-2"}))
+    assert refusal(apply, db, at, summary["rows"]) == "invalid-file"
+
+
+def tags_of(db, chunk_id):
+    return [r[0] for r in db.conn.execute("SELECT tag FROM chunk_tags WHERE chunk_id=? ORDER BY tag", (chunk_id,))]
+
+
+def test_undo_never_writes_into_another_chunks_tag(db):
+    add(db, "a", f"api_key={VALUE}")
+    add(db, "c", "ordinary", tags=json.dumps([VALUE]))
+    at, _, _ = run(db)
+    db.conn.execute("UPDATE chunks SET tags='[]' WHERE id='c'")
+    add(db, "new", "written later", tags='["[REDACTED:assignment]"]')
+    result = undo(db, at, 3)
+    assert tags_of(db, "new") == ["[REDACTED:assignment]"] and tags_of(db, "c") == []
+    assert content(db, "a") == f"api_key={VALUE}"
+    assert [item["row"] for item in result["skipped"]] == [{"id": "c"}]
+
+
+def test_undo_finds_each_search_document_after_the_index_was_rebuilt(db):
+    add(db, "c", f"api_key={VALUE}")
+    add(db, "d", f"api_key={SECOND}")  # masked, both read the same
+    at, summary, _ = run(db)
+    for table in ("chunks_fts", "chunks_fts_trigram", "chunk_fts_rowids"):
+        db.conn.execute(f"DELETE FROM {table}")
+    for chunk_id in ("d", "c"):  # the other order, so each takes the other's old row number
+        db.conn.execute("UPDATE chunks SET content=content WHERE id=?", (chunk_id,))
+    assert undo(db, at, summary["rows"])["complete"]
+    for table in ("chunks", "chunks_fts", "chunks_fts_trigram"):
+        name = "id" if table == "chunks" else "chunk_id"
+        assert list(db.conn.execute(f"SELECT {name},content FROM {table} ORDER BY 1")) == [
+            ("c", f"api_key={VALUE}"),
+            ("d", f"api_key={SECOND}"),
+        ]
+
+
+def test_a_planned_row_is_looked_up_and_never_searched_for(db):
+    add(db, "c", f"api_key={VALUE}", tags=json.dumps([VALUE]))
+    at, _ = prepare(db)
+    for row in json.loads(at.plan.read_text())["rows"]:
+        for where, params in mask._candidates(db.conn, row):
+            sql = f'EXPLAIN QUERY PLAN SELECT _rowid_ FROM "{row["table"]}" WHERE {where}'
+            steps = [step[3] for step in db.conn.execute(sql, params)]
+            assert all(step.startswith("SEARCH") or "VIRTUAL TABLE INDEX 0:=" in step for step in steps), steps
+
+
+def test_a_chunk_and_its_tag_go_back_together_or_not_at_all(db):
+    add(db, "c", f"api_key={VALUE}", tags=json.dumps([VALUE]))
+    at, _, _ = run(db)
+    db.conn.execute("UPDATE chunks SET content='edited by hand' WHERE id='c'")
+    before = dump(db)
+    assert not undo(db, at, 0)["complete"] and dump(db) == before
+
+
+def test_tags_that_moved_to_new_row_numbers_are_still_restored(db):
+    tags = json.dumps(["deploy", VALUE])
+    add(db, "c", f"api_key={VALUE}", tags=tags)
+    before = dump(db)
+    at, summary, _ = run(db)
+    add(db, "later", "ordinary", tags='["x"]')
+    db.conn.execute("UPDATE chunks SET tags=tags WHERE id='c'")  # writes its tag rows again
+    assert undo(db, at, summary["rows"])["complete"]
+    assert tags_of(db, "c") == sorted(["deploy", VALUE])
+    db.conn.execute("DELETE FROM chunks WHERE id='later'")
+    assert dump(db)["chunks"] == before["chunks"]
+
+
+@pytest.mark.parametrize(
+    "change,named",
+    [
+        ("archive", ["archived_at", "vectors"]),
+        ("supersede", ["superseded_by", "vectors"]),
+        ("merge", ["aggregated_into", "archived_at"]),
+        ("devector", ["vectors"]),
+        ("reclass", ["content_class", "row", "search_documents"]),
+        ("delete", ["gone", "row"]),
+    ],
+)
+def test_undo_skips_and_names_a_chunk_that_moved_on(db, change, named):
+    add(db, "c", f"api_key={VALUE}", vector=True, tags=json.dumps([VALUE]))
+    add(db, "other", "ordinary")
+    add(db, "same", f"password={VALUE}")
+    at, _, _ = run(db)
+    if change == "archive":
+        db.archive_chunk("c")
+    elif change == "supersede":
+        db.supersede_chunk("c", "other")
+    elif change == "merge":
+        db.conn.execute("UPDATE chunks SET aggregated_into='other', archived_at='2026-12-24' WHERE id='c'")
+    elif change == "devector":
+        db._delete_chunk_vector(db.conn, "c")
+    elif change == "reclass":
+        db.conn.execute("UPDATE chunks SET content_class='operational' WHERE id='c'")
+    else:
+        db.conn.execute("DELETE FROM chunks WHERE id='c'")
+    before = {name: [row for row in rows if "'same'" not in row] for name, rows in dump(db).items()}
+    result = undo(db, at, 3)
+    after = {name: [row for row in rows if "'same'" not in row] for name, rows in dump(db).items()}
+    assert after == before and content(db, "same") == f"password={VALUE}"
+    assert result["skipped"] == [{"table": "chunks", "row": {"id": "c"}, "changed": named}]
+
+
+def test_undo_keeps_later_changes_to_fields_it_did_not_mask(db):
+    add(db, "c", f"api_key={VALUE}")
+    at, summary, _ = run(db)
+    db.conn.execute("UPDATE chunks SET importance=9, retrieval_count=4 WHERE id='c'")
+    assert undo(db, at, summary["rows"])["complete"]
+    row = db.conn.execute("SELECT content,importance,retrieval_count FROM chunks").fetchone()
+    assert row == (f"api_key={VALUE}", 9, 4)
+
+
+def test_undo_replaces_a_vector_that_filled_the_gap_apply_left(db):
+    add(db, "c", f"api_key={VALUE}", vector=True)
+    at, summary, _ = run(db, drop_vectors=True)
+    db._upsert_chunk_vector(db.conn, "c", [0.25] * 1024)  # the pending-embed job
+    assert undo(db, at, summary["rows"])["complete"]
+    assert bytes(one(db, "SELECT embedding FROM chunk_vectors")) == serialize_f32([1.0] * 1024)
+
+
+def test_an_entity_and_its_search_copy_go_back_together(db):
+    add(db, "a", f"api_key={VALUE}")
+    entity = "INSERT INTO kg_entities(id,entity_type,name,metadata) VALUES(?,'tool',?,'{}')"
+    db.conn.execute(entity, ("e1", f"made {VALUE}"))
+    before = dump(db)["kg_entities"]
+    at, summary, _ = run(db)
+    assert summary["rows_by_table"]["kg_entities"] == summary["rows_by_table"]["kg_entities_fts"] == 1
+    db.conn.execute("UPDATE kg_entities SET description='new'")
+    result = undo(db, at, 3)
+    assert one(db, "SELECT name FROM kg_entities") == one(db, "SELECT name FROM kg_entities_fts")
+    assert result["skipped"] == [{"table": "kg_entities", "row": {"id": "e1"}, "changed": ["row"]}]
+    db.conn.execute("UPDATE kg_entities SET description=NULL")
+    assert undo(db, at, 2)["already_original_rows"] == 3 and dump(db)["kg_entities"] == before
+
+
+# ── What is left behind ─────────────────────────────────────────────────
+
+
+def sampled(db, table="chunk_tags"):
+    return " ".join(text for name, texts in mask._samples(db.conn) if name == table for text in texts)
+
+
+def test_values_in_sqlites_own_samples_are_cleared_and_searched(db):
+    for index in range(300):
+        add(db, f"n{index}", f"ordinary {index}", tags=json.dumps([f"tag-{index}"]))
+    for chunk_id in ("c", "d", "e"):  # the most frequent tag is always sampled
+        add(db, chunk_id, f"api_key={VALUE}", tags=json.dumps([VALUE]))
+    db.conn.execute("ANALYZE")
+    kept = "SELECT count(*) FROM sqlite_stat4 WHERE tbl='schema_migrations'"
+    assert VALUE in sampled(db)
+    others = one(db, kept)
+    at, _, report = run(db)
+    assert VALUE not in sampled(db) and report["samples_cleared"] and one(db, kept) == others
+    assert mask.verify(db.db_path, at.undo)["clean"]
+    db.conn.execute("UPDATE chunks SET tags=? WHERE id IN ('c','d','e')", (json.dumps([VALUE]),))
+    db.conn.execute("ANALYZE")
+    db.conn.execute("UPDATE chunks SET tags='[]'")
+    left = mask.verify(db.db_path, at.undo)
+    assert not left["clean"] and list(left["places_left"]) == ["sqlite_stat4:chunk_tags"]
+
+
+def test_an_old_sample_of_a_table_that_no_longer_holds_the_value_is_cleared(db):
+    add(db, "c", f"api_key={VALUE}", tags=json.dumps([VALUE]))
+    db.conn.execute("ANALYZE")
+    db.conn.execute("UPDATE chunks SET tags='[]' WHERE id='c'")
+    assert VALUE in sampled(db)
+    at, summary, _ = run(db)
+    assert "chunk_tags" not in summary["rows_by_table"] and VALUE not in sampled(db)
+    assert mask.verify(db.db_path, at.undo)["clean"]
+
+
+PUBLIC_STARTS = [
+    ("sk-ant-api03-", 40),
+    ("sk-proj-", 40),
+    ("github_pat_", 22),
+    ("sk_live_", 24),
+    ("sb_secret_", 24),
+    ("ghp_", 36),
+    ("AIzaSy", 33),
+    ("1//0", 40),
+]
+
+
+@pytest.mark.parametrize("start,length", PUBLIC_STARTS)
+def test_text_that_ends_in_a_public_start_is_left_alone(db, start, length):
+    token = start + made_up(21, length)
+    if start == "github_pat_":
+        token += "_" + made_up(22, 40)
+    harmless = f"Rotate every key that starts with {start}"
+    add(db, "c", f"my_token = {token}")
+    add(db, "harmless", harmless)
+    add(db, "cut", f"it ends in {token[: len(start) + 8]}")
+    at, summary, _ = run(db)
+    assert summary["values"] == 1
+    assert content(db, "harmless") == harmless
+    assert content(db, "cut").startswith("it ends in [REDACTED:")
+    assert mask.verify(db.db_path, at.undo)["clean"]
+    db.conn.execute("UPDATE chunks SET content=? WHERE id='cut'", (f"it ends in {token[: len(start) + 8]}",))
+    assert mask.verify(db.db_path, at.undo)["cut_places_left"]["chunks.content"] == 1
+
+
+def test_a_jwt_header_alone_is_neither_chosen_nor_masked(db):
+    header = mask.base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').decode().rstrip("=")
+    add(db, "c", f"access_token={header}.{made_up(23)}.{made_up(24)}")
+    add(db, "header", f"auth_token={header}")
+    harmless = f"Every HS256 JWT starts with {header}"
+    add(db, "harmless", harmless)
+    at, summary, _ = run(db)
+    assert summary["values"] == 1 and content(db, "harmless") == harmless
+    assert content(db, "header") == f"auth_token={header}"
+    assert content(db, "c") == "access_token=[REDACTED:assignment]"
+    assert mask.verify(db.db_path, at.undo)["clean"]
+
+
+def test_a_longer_copy_of_a_cut_off_value_leaves_no_end(db):
+    short = made_up(11, 31)
+    full = short + "x9Y8z7W6v"
+    add(db, "cut", f"api_key={short}")
+    add(db, "full", f"the value is {full}. Next")
+    add(db, "path", f"https://x.test/{short}/path?a=1")
+    run(db)
+    assert content(db, "full") == "the value is [REDACTED:assignment]. Next"
+    assert content(db, "path") == "https://x.test/[REDACTED:assignment]/path?a=1"
+
+
+# ── No entry is lost ────────────────────────────────────────────────────
+
+SECOND = made_up(12)
+
+
+@pytest.mark.parametrize(
+    "columns,table,column",
+    [
+        ({"metadata": json.dumps({VALUE: 11, SECOND: 22})}, "chunks", "metadata"),
+        ({"metadata": json.dumps({"deep": [{VALUE: 11, SECOND: 22}]})}, "chunks", "metadata"),
+        ({"metadata": json.dumps({"text": json.dumps({VALUE: 11, SECOND: 22})})}, "chunks", "metadata"),
+        ({"metadata": json.dumps({VALUE: 11, "[REDACTED:assignment]": 22})}, "chunks", "metadata"),
+        ({"tags": json.dumps([VALUE, SECOND])}, "chunk_tags", "tag"),
+        ({"tags": json.dumps([VALUE, "[REDACTED:assignment]"])}, "chunk_tags", "tag"),
+    ],
+)
+def test_entries_that_would_become_one_are_named_and_block(db, columns, table, column):
+    add(db, "labels", f"api_key={VALUE} password={SECOND}")
+    add(db, "c", "ordinary", **columns)
+    before = dump(db)
+    at, summary = prepare(db)
+    assert refusal(apply, db, at, summary["rows"]) == "blocked-places" and dump(db) == before
+    row = {"chunk_id": "c"} if table == "chunk_tags" else {"id": "c"}
+    assert {"table": table, "column": column, "row": row, "why": "entries-would-merge"} in summary["blocked_rows"]
+    if table == "chunk_tags":  # the list the chunk itself keeps is a second place
+        assert {**summary["blocked_rows"][0], "table": "chunks", "column": "tags", "row": {"id": "c"}} in summary[
+            "blocked_rows"
+        ]
+    assert mask.apply_plan(db.db_path, at.plan, at.undo)["blocked_rows"] == summary["blocked_rows"]
+
+
+def test_two_names_that_would_become_one_are_named_and_block(db):
+    add(db, "labels", f"api_key={VALUE} password={SECOND}")
+    entity = "INSERT INTO kg_entities(id,entity_type,name,metadata) VALUES(?,?,?,'{}')"
+    db.conn.execute(entity, ("e1", "tool", VALUE))
+    db.conn.execute(entity, ("e2", "person", SECOND))
+    assert prepare(db)[1]["blocked_rows"] == []  # not of one type, so both stay
+    files(db).plan.unlink()
+    files(db).undo.with_name("run.undo.json.key").unlink()
+    db.conn.execute("UPDATE kg_entities SET entity_type='tool'")
+    _, summary = prepare(db)
+    assert [r["row"] for r in summary["blocked_rows"] if r["table"] == "kg_entities"] == [{"id": "e2"}]
+
+
+def test_a_name_taken_after_the_scan_refuses_before_the_write(db):
+    entity = "INSERT INTO kg_entities(id,entity_type,name,metadata) VALUES(?,'tool',?,'{}')"
+    add(db, "labels", f"api_key={VALUE}")
+    db.conn.execute(entity, ("e1", VALUE))
+    at, summary = prepare(db)
+    db.conn.execute(entity, ("e2", "[REDACTED:assignment]"))
+    assert refusal(apply, db, at, summary["rows"]) == "entries-would-merge"
+    dry = mask.apply_plan(db.db_path, at.plan, at.undo)
+    assert dry["rows_that_would_merge"] == [{"table": "kg_entities", "column": "name", "row": {"id": "e1"}}]
+
+
+def test_a_name_taken_just_before_the_lock_is_refused_by_name(db, monkeypatch):
+    entity = "INSERT INTO kg_entities(id,entity_type,name,metadata) VALUES(?,'tool',?,'{}')"
+    add(db, "labels", f"api_key={VALUE}")
+    db.conn.execute(entity, ("e1", VALUE))
+    at, summary = prepare(db)
+    real = mask._new_vectors
+
+    def taken_meanwhile(*args):
+        db.conn.execute(entity, ("e2", "[REDACTED:assignment]"))
+        return real(*args)
+
+    monkeypatch.setattr(mask, "_new_vectors", taken_meanwhile)
+    assert refusal(apply, db, at, summary["rows"]) == "entries-would-merge" and not at.undo.exists()
+    assert one(db, "SELECT name FROM kg_entities WHERE id='e1'") == VALUE
+    assert one(db, "SELECT count(*) FROM kg_entities") == 2 and content(db, "labels") == f"api_key={VALUE}"
+
+
+def test_masked_json_keeps_every_other_member(db):
+    old = {"note": f"api_key={VALUE}", "n": [1, 2.5, None, True], VALUE: {"x": "é"}, "nested": json.dumps({"k": VALUE})}
+    add(db, "c", "ordinary", metadata=json.dumps(old))
+    at, summary, _ = run(db)
+    new = json.loads(one(db, "SELECT metadata FROM chunks"))
+    assert new == json.loads(json.dumps(old).replace(VALUE, "[REDACTED:assignment]"))
+    assert len(new) == len(old) and undo(db, at, summary["rows"])["complete"]
+    assert json.loads(one(db, "SELECT metadata FROM chunks")) == old
+
+
+def test_a_value_in_an_id_and_its_text_is_located_without_showing_it(db):
+    add(db, f"note-{VALUE}", f"api_key={VALUE}", tags=json.dumps([VALUE]))
+    at, summary = prepare(db)
+    assert {"table": "chunks", "column": "id", "row": {"_rowid_": 1}, "why": "inside-an-id"} in summary["blocked_rows"]
+    assert VALUE[:6] not in at.plan.read_text() + json.dumps(summary)
+    assert refusal(apply, db, at, summary["rows"]) == "blocked-places"
+
+
+# ── Nothing unplanned commits ───────────────────────────────────────────
+
+
+class Conn:
+    """A connection whose planned UPDATE does more than it should."""
+
+    def __init__(self, conn, change):
+        self.conn, self.change = conn, change
+
+    def __getattr__(self, name):
+        return getattr(self.conn, name)
+
+    def execute(self, sql, params=()):
+        if sql.startswith('UPDATE "chunks" SET '):
+            if self.change == "column":
+                sql = sql.replace(" SET ", " SET importance=0.75,", 1)
+            else:
+                self.conn.execute(sql, params)
+        return self.conn.execute(sql, params)
+
+
+@pytest.mark.parametrize("trap", ["afterwards", "same text", "tag", "column", "twice", "vector"])
+def test_a_second_write_to_a_planned_chunk_aborts_everything(db, monkeypatch, trap):
+    add(db, "c", f"api_key={VALUE}", vector=True, importance=0.25, tags='["kept"]')
+    add(db, "other", "ordinary", vector=True)
+    at, summary = prepare(db)
+    before = dump(db)
+    real, real_delete = mask._write_row, VectorStore._delete_chunk_vector
+    extra = {
+        "afterwards": "UPDATE chunks SET importance=0.75 WHERE id='c'",
+        "same text": "UPDATE chunks SET content=content WHERE id='c'",
+        "tag": "DELETE FROM chunk_tags WHERE chunk_id='c'",
+    }
+
+    def write(conn, watch, *rest):
+        real(Conn(conn, trap) if trap in {"column", "twice"} else conn, watch, *rest)
+        if trap in extra:
+            conn.execute(extra[trap])
+
+    def delete(self, cursor, chunk_id):
+        real_delete(self, cursor, chunk_id)
+        real_delete(self, cursor, "other")
+
+    monkeypatch.setattr(mask, "_write_row", write)
+    if trap == "vector":
+        monkeypatch.setattr(VectorStore, "_delete_chunk_vector", delete)
+    assert refusal(apply, db, at, summary["rows"]) == "unexpected-write"
+    assert dump(db) == before and not at.undo.exists()
+
+
+@pytest.mark.parametrize("step", ["apply", "undo"])
+def test_a_row_that_does_not_read_back_aborts_everything(db, monkeypatch, step):
+    add(db, "c", f"api_key={VALUE}")
+    at, summary = prepare(db)
+    if step == "undo":
+        apply(db, at, summary["rows"])
+    before, real = dump(db), mask._write_row
+
+    def write(conn, watch, row, texts, fields):
+        real(conn, watch, row, {column: text + "!" for column, text in texts.items()}, fields)
+
+    monkeypatch.setattr(mask, "_write_row", write)
+    reason = refusal(apply if step == "apply" else undo, db, at, summary["rows"])
+    assert reason == ("mask-incomplete" if step == "apply" else "undo-incomplete") and dump(db) == before
+
+
+def test_a_vector_that_does_not_read_back_aborts_everything(db, monkeypatch):
+    add(db, "c", f"api_key={VALUE}", vector=True)
+    at, summary = prepare(db)
+    before, real = dump(db), mask._put_vectors
+
+    def lost(store, watch, chunk_id, vectors):
+        read = mask._read_vectors
+        with monkeypatch.context() as patched:
+            patched.setattr(mask, "_read_vectors", lambda *args: dict(list(read(*args).items())[:1]))
+            real(store, watch, chunk_id, vectors)
+
+    monkeypatch.setattr(mask, "_put_vectors", lost)
+    assert refusal(apply, db, at, summary["rows"]) == "unexpected-write" and dump(db) == before
+
+
+def test_a_field_that_would_stop_being_json_blocks(db, monkeypatch):
+    add(db, "c", "ordinary", metadata=json.dumps({"a": f"api_key={VALUE}"}))
+    real = mask.KnownValues.spans
+
+    def one_too_far(self, text, needles=None):
+        found = real(self, text, needles)
+        for span in found if text.startswith("{") else ():
+            span.end += 1  # takes the closing quote
+        return found
+
+    monkeypatch.setattr(mask.KnownValues, "spans", one_too_far)
+    at, summary = prepare(db)
+    assert summary["blocked_rows"] == [
+        {"table": "chunks", "column": "metadata", "row": {"id": "c"}, "why": "breaks-json"}
+    ]
+
+
+@pytest.mark.parametrize("rule,reason", [("_splice", "mask-incomplete"), ("_shape", "plan-holds-value")])
+def test_prepare_never_plans_a_leftover_or_writes_a_value(db, monkeypatch, rule, reason):
+    add(db, "c", f"api_key={VALUE}")
+    monkeypatch.setattr(mask, rule, lambda text, *_: text)
+    assert refusal(prepare, db) == reason
+    assert not list(db.db_path.parent.glob("run.*"))
+
+
+# ── Files ───────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("which", ["plan", "key", "undo"])
+def test_a_file_others_can_read_is_refused(db, which):
+    add(db, "c", f"api_key={VALUE}")
+    at, summary = prepare(db)
+    if which == "undo":
+        apply(db, at, summary["rows"])
+    {"plan": at.plan, "key": at.undo.with_name("run.undo.json.key"), "undo": at.undo}[which].chmod(0o644)
+    call = undo if which == "undo" else apply
+    assert refusal(call, db, at, summary["rows"]) == "file-not-private"
+
+
+def test_an_existing_undo_file_is_never_replaced(db):
+    add(db, "c", f"api_key={VALUE}")
+    at, summary = prepare(db)
+    at.undo.write_text("an earlier undo")
+    assert refusal(mask.apply_plan, db.db_path, at.plan, at.undo) == "undo-file-exists"
+    assert refusal(apply, db, at, summary["rows"]) == "undo-file-exists"
+    assert at.undo.read_text() == "an earlier undo" and VALUE in content(db, "c")
+
+
+@pytest.mark.parametrize("change,reason", [("gone", "plan-key-missing"), ("other", "plan-key-mismatch")])
+def test_a_plan_needs_its_own_key(db, change, reason):
+    add(db, "c", f"api_key={VALUE}")
+    at, _ = prepare(db)
+    key = at.undo.with_name("run.undo.json.key")
+    key.unlink()
+    if change == "other":
+        key.write_text(json.dumps({"format": mask.KEY_FORMAT, "key": "00" * 32}))
+        key.chmod(0o600)
+    assert refusal(mask.apply_plan, db.db_path, at.plan, at.undo) == reason
+
+
+@pytest.mark.parametrize("removable", [True, False])
+def test_an_unfinished_undo_file_is_removed_or_named(db, monkeypatch, removable):
+    add(db, "c", f"api_key={VALUE}")
+    at, summary = prepare(db)
+    before = dump(db)
+
+    def full(fd):
+        raise OSError(28, "no space")
+
+    def stuck(path):
+        raise PermissionError(1, "cannot remove")
+
+    base = ["--db", db.db_path, "--plan", at.plan, "--undo-file", at.undo, "--apply", "--expect-rows", summary["rows"]]
+    with monkeypatch.context() as patched:
+        patched.setattr(mask.os, "fsync", full)
+        if not removable:
+            patched.setattr(mask.os, "unlink", stuck)
+        result = CliRunner().invoke(app, ["mask-at-rest", "apply", *map(str, base)])
+    said = json.loads(result.stdout.splitlines()[-1])
+    assert result.exit_code == 1 and dump(db) == before and said["committed"] is False
+    assert at.undo.exists() is not removable and said["undo_file_written"] is not removable
+    assert ("HOLDS THE OLD VALUES" in result.output) is not removable
+    assert said.get("undo_file") == (None if removable else str(at.undo))
+
+
+def test_an_interrupt_after_the_undo_file_names_it(db, monkeypatch):
+    add(db, "c", f"api_key={VALUE}")
+    at, summary = prepare(db)
+    real = mask._write_undo
+
+    def interrupted(path, text):
+        real(path, text)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(mask, "_write_undo", interrupted)
+    with pytest.raises((ScrubAtRestError, KeyboardInterrupt)) as refused:
+        apply(db, at, summary["rows"])
+    assert refused.type is ScrubAtRestError
+    assert refused.value.outcome == {"committed": False, "undo_file_written": True, "undo_file": str(at.undo)}
+    assert VALUE in content(db, "c")
+
+
+def test_plan_and_key_are_refused_where_git_could_pick_them_up(db, tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, env=_clean_git_env())
+    add(db, "c", f"api_key={VALUE}")
+    at = files(db)
+    assert refusal(mask.prepare, db.db_path, repo / "plan.json", at.undo) == "plan-path-not-ignored"
+    assert refusal(mask.prepare, db.db_path, at.plan, repo / "undo.json") == "undo-path-not-ignored"
+    (repo / ".gitignore").write_text("undo.json\n")  # not its key
+    assert refusal(mask.prepare, db.db_path, at.plan, repo / "undo.json") == "key-path-not-ignored"
+    assert not list(repo.glob("*.json*"))
+
+
+@pytest.mark.parametrize("trick", ["other repository", "ceiling"])
+def test_inherited_git_settings_cannot_hide_the_repository(db, tmp_path, monkeypatch, trick):
+    repo, other = tmp_path / "repo", tmp_path / "other"
+    (repo / "seen").mkdir(parents=True)
+    for folder in (repo, other):
+        subprocess.run(["git", "init", "-q", str(folder)], check=True, env=_clean_git_env())
+    (other / ".git/info").mkdir(exist_ok=True)
+    (other / ".git/info/exclude").write_text("*\n")
+    if trick == "ceiling":
+        monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(repo))
+    else:
+        monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+        monkeypatch.setenv("GIT_WORK_TREE", str(repo))
+    assert refusal(mask._private_target, repo / "seen/undo.json", "undo") == "undo-path-not-ignored"
+
+
+# ── Live gates ──────────────────────────────────────────────────────────
+
+
+def test_a_target_that_became_the_live_store_is_refused(db, monkeypatch):
+    add(db, "c", f"api_key={VALUE}")
+    at, summary = prepare(db)
+    answers = iter([False, True])
+    monkeypatch.setattr(mask, "_is_live", lambda path: next(answers))
+    assert refusal(apply, db, at, summary["rows"]) == "live-approval-required"
+    assert VALUE in content(db, "c")
+
+
+@pytest.mark.parametrize("where", ["queue", "fallback", "queue after the stop"])
+def test_a_live_run_is_refused_while_memories_wait(db, live_guard, monkeypatch, where):  # noqa: F811
+    add(db, "k", f"api_key={VALUE}")
+    at, summary = prepare(db)
+    folder = mask.maintenance.MaintenanceConfig(db_path=db.db_path).queue_dir
+    waiting = db.db_path.parent / "pending-stores.jsonl" if where == "fallback" else folder / "one.jsonl"
+    waiting.parent.mkdir(parents=True, exist_ok=True)
+    if where == "queue after the stop":
+        real = mask.maintenance._quiesce_services
+
+        def stop(*args):
+            real(*args)
+            waiting.write_text("{}\n")
+
+        monkeypatch.setattr(mask.maintenance, "_quiesce_services", stop)
+    else:
+        waiting.write_text("{}\n")
+    assert refusal(apply, db, at, summary["rows"], live_approval=APPROVAL) == "queue-not-empty"
+    assert VALUE in content(db, "k") and not at.undo.exists()
+    kinds = [event[0] for event in live_guard.events if isinstance(event, tuple)]
+    assert ("resume" in kinds) if where == "queue after the stop" else not kinds

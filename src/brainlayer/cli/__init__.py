@@ -55,6 +55,8 @@ backup_app = typer.Typer(help="Manage BrainLayer backup authorization")
 app.add_typer(backup_app, name="backup")
 schedule_app = typer.Typer(help="Inspect and change the maintenance schedule")
 app.add_typer(schedule_app, name="schedule")
+mask_app = typer.Typer(help="Mask chosen stored values in place, with an undo file")
+app.add_typer(mask_app, name="mask-at-rest")
 
 from ..cli_jobs import register as register_jobs_commands
 from ..cli_schedule import register_schedule
@@ -1875,6 +1877,10 @@ def doctor_command(
         )
         if result.cli_path_shadow and result.cli_path_shadow["state"] == "skipped":
             rprint(f"CLI PATH check skipped: {result.cli_path_shadow['reason']}")
+        if result.personal_number_mask:
+            mask = result.personal_number_mask
+            behind = {True: "yes", False: "no"}.get(mask["brainbar_restart_needed"], "unknown")
+            rprint(f"personal number mask: {mask['value']} ({mask['source']}); BrainBar restart needed: {behind}")
         for issue in result.issues:
             color = "red" if issue.severity == "fatal" else "yellow"
             rprint(f"[{color}]{issue.severity.upper()}[/] {issue.code}: {issue.message}")
@@ -3350,21 +3356,136 @@ def scrub_at_rest_command(
             wait_for_backup_seconds=wait_for_backup_seconds,
         )
     except Exception as exc:
-        typer.echo(
-            json.dumps(
-                {
-                    "error": "at-rest scrub refused or failed",
-                    "error_type": type(exc).__name__,
-                    "reason": getattr(exc, "reason", "scrub-failed"),
-                    "detail": getattr(exc, "detail", None),
-                    # Fixed allowlisted labels only (#1129); never exception text.
-                    "cause": getattr(exc, "cause", "unknown"),
-                    "gate": getattr(exc, "gate", None),
-                }
-            )
-        )
-        raise typer.Exit(1) from None
+        _refuse_at_rest(exc)
     typer.echo(json.dumps(result, sort_keys=True))
+
+
+def _refuse_at_rest(exc: Exception, what: str = "at-rest scrub") -> None:
+    refusal = {
+        "error": f"{what} refused or failed",
+        "error_type": type(exc).__name__,
+        "reason": getattr(exc, "reason", "scrub-failed"),
+        "detail": getattr(exc, "detail", None),
+        # Fixed allowlisted labels only (#1129); never exception text.
+        "cause": getattr(exc, "cause", "unknown"),
+        "gate": getattr(exc, "gate", None),
+        # Whether a masking run had already committed, and where it left an undo file behind.
+        **getattr(exc, "outcome", {}),
+    }
+    typer.echo(json.dumps(refusal))
+    raise typer.Exit(1) from None
+
+
+_MASK_DB = typer.Option(..., "--db", help="Explicit database path.")
+_MASK_UNDO = typer.Option(..., "--undo-file", help="Private 0600 file with the old fields. HOLDS THE OLD VALUES.")
+_MASK_APPLY = typer.Option(False, "--apply", help="Write. Without it the command only reports what would change.")
+_MASK_EXPECT = typer.Option(
+    None, "--expect-rows", min=0, help="Rows that match now, from the dry run; required with --apply."
+)
+_MASK_APPROVAL = typer.Option(
+    None, "--live-approval", help="Who approved changing the live store, when and where. Refused there without it."
+)
+
+
+def _mask_progress(line: str) -> None:
+    typer.echo(line, err=True)
+
+
+@mask_app.command("prepare")
+def mask_prepare(
+    db_path: Path = _MASK_DB,
+    plan_path: Path = typer.Option(..., "--plan", help="New 0600 plan file: row ids, keyed hashes, shapes, counts."),
+    undo_path: Path = typer.Option(
+        ..., "--undo-file", help="Where apply will write the undo file. The plan's 0600 key goes beside it, as .key."
+    ),
+    kind: str = typer.Option("credentials", "--kind", help="What to mask: credentials."),
+) -> None:
+    """Read-only: choose labelled values and list every place they stand."""
+    from ..mask_at_rest import prepare
+
+    try:
+        result = prepare(db_path, plan_path, undo_path, kind=kind, progress=_mask_progress)
+    except Exception as exc:
+        _refuse_at_rest(exc, "masking")
+    typer.echo(json.dumps(result, sort_keys=True))
+
+
+@mask_app.command("apply")
+def mask_apply(
+    db_path: Path = _MASK_DB,
+    plan_path: Path = typer.Option(..., "--plan", help="Plan file from prepare."),
+    undo_path: Path = _MASK_UNDO,
+    apply: bool = _MASK_APPLY,
+    expect_rows: int | None = _MASK_EXPECT,
+    live_approval: str | None = _MASK_APPROVAL,
+    drop_vectors: bool = typer.Option(
+        False, "--drop-vectors", help="Delete the vectors of changed chunks instead of computing new ones."
+    ),
+) -> None:
+    """Mask the planned rows in one transaction and write the undo file."""
+    from ..mask_at_rest import UNDO_WARNING, apply_plan
+
+    try:
+        result = apply_plan(
+            db_path,
+            plan_path,
+            undo_path,
+            apply=apply,
+            expect_rows=expect_rows,
+            live_approval=live_approval,
+            drop_vectors=drop_vectors,
+        )
+    except Exception as exc:
+        if getattr(exc, "outcome", {}).get("undo_file_written"):
+            typer.echo(f"{UNDO_WARNING} {undo_path}", err=True)
+        _refuse_at_rest(exc, "masking")
+    if not result["dry_run"]:
+        typer.echo(f"{UNDO_WARNING} {result['undo_file']}", err=True)
+    typer.echo(json.dumps(result, sort_keys=True))
+
+
+@mask_app.command("undo")
+def mask_undo(
+    db_path: Path = _MASK_DB,
+    undo_path: Path = _MASK_UNDO,
+    apply: bool = _MASK_APPLY,
+    expect_rows: int | None = _MASK_EXPECT,
+    live_approval: str | None = _MASK_APPROVAL,
+    restored_store: bool = typer.Option(
+        False,
+        "--restored-store",
+        help="The masked store was put back from a backup, so it is another file. Every row is still checked.",
+    ),
+) -> None:
+    """Put the old text back where a row still stands as apply left it; name every row that does not."""
+    from ..mask_at_rest import undo
+
+    try:
+        result = undo(
+            db_path,
+            undo_path,
+            apply=apply,
+            expect_rows=expect_rows,
+            live_approval=live_approval,
+            restored_store=restored_store,
+        )
+    except Exception as exc:
+        _refuse_at_rest(exc, "masking")
+    typer.echo(json.dumps(result, sort_keys=True))
+
+
+@mask_app.command("verify")
+def mask_verify(db_path: Path = _MASK_DB, undo_path: Path = _MASK_UNDO) -> None:
+    """Read-only: search every text column for the values themselves; exit 1 unless none is left."""
+    from ..mask_at_rest import verify
+
+    try:
+        result = verify(db_path, undo_path, progress=_mask_progress)
+    except Exception as exc:
+        _refuse_at_rest(exc, "masking")
+    typer.echo(json.dumps(result, sort_keys=True))
+    if not result["clean"]:
+        raise typer.Exit(1)
 
 
 @app.command("repair-fts")

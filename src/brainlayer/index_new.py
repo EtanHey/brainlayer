@@ -11,6 +11,7 @@ import apsw
 from .agent_provenance import resolve_source_class
 from .claude_paths import extract_claude_conversation_id as _extract_claude_conversation_id
 from .embeddings import EmbeddedChunk, embed_chunks
+from .number_mask import masked_fields
 from .pipeline.chunk import Chunk
 from .pipeline.secret_scrub import scrub_for_storage
 from .runtime_store import ReadonlyStore, open_writer_store
@@ -22,8 +23,8 @@ logger = logging.getLogger(__name__)
 from .paths import get_db_path
 
 
-def _scrubbed_chunk(chunk: Chunk) -> Chunk:
-    content, metadata = scrub_for_storage(chunk.content, chunk.metadata)
+def _scrubbed_chunk(chunk: Chunk, *, numbers: bool = True) -> Chunk:
+    content, metadata = scrub_for_storage(chunk.content, chunk.metadata, numbers=numbers)
     if content == chunk.content and metadata == chunk.metadata:
         return chunk
     return replace(chunk, content=content, metadata=metadata, char_count=len(content))
@@ -45,8 +46,11 @@ def index_chunks_to_sqlite(
     on_busy: Callable[[BaseException], None] | None = None,
     on_timing: Callable[[str, float], None] | None = None,
     on_phase: Callable[[str], None] | None = None,
+    numbers_masked: bool = False,
 ) -> int:
     """Index chunks to sqlite-vec database.
+
+    ``numbers_masked`` says the caller already ran ``_scrubbed_chunk`` on them.
 
     ``on_busy`` admits a busy rollback: it waits and returns to retry the same
     upsert with the embeddings already computed, or raises to end the attempt.
@@ -75,7 +79,7 @@ def index_chunks_to_sqlite(
 
     # Scrub before embedding, so the vector, the stored row, its FTS copy and
     # its content hash are all computed from the same scrubbed text.
-    filtered_chunks = [_scrubbed_chunk(chunk) for chunk in filtered_chunks]
+    filtered_chunks = [_scrubbed_chunk(chunk, numbers=not numbers_masked) for chunk in filtered_chunks]
     # Keep positions in the original admission list: calendar checkpoints count
     # consumed inputs, including empty chunks, rather than only surviving rows.
     positions = [i for i, chunk in enumerate(filtered_chunks, start=start_position) if chunk.content.strip()]
@@ -205,6 +209,7 @@ def index_chunks_to_sqlite(
                 ),
                 "source_uri": metadata.get("source_uri"),
                 "allow_duplicate": metadata.get("allow_duplicate", False),
+                **masked_fields("content"),
             }
         )
 

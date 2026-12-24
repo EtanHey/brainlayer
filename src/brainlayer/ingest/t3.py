@@ -670,6 +670,7 @@ def _index_chunks(
                 db_path=db_path,
                 store=store,
                 defer_embedding=True,
+                numbers_masked=True,
             )
         if indexed != len(selected):
             raise RuntimeError(
@@ -730,7 +731,7 @@ def _storage_safe_identity(raw: str, *, digest_of: str, suffix: str = "") -> str
     """
     from ..pipeline.secret_scrub import scrub_for_storage
 
-    if scrub_for_storage(raw)[0] == raw:
+    if scrub_for_storage(raw, numbers=False)[0] == raw:
         return raw
     return f"t3:sha256:{hashlib.sha256(digest_of.encode('utf-8')).hexdigest()}{suffix}"
 
@@ -738,7 +739,7 @@ def _storage_safe_identity(raw: str, *, digest_of: str, suffix: str = "") -> str
 def _scrubbed_error_text(error: BaseException) -> str:
     from ..pipeline.secret_scrub import scrub_for_storage
 
-    return scrub_for_storage(str(error))[0]
+    return scrub_for_storage(str(error), numbers=False)[0]
 
 
 def _chunk_id(thread: T3Thread, message: T3Message, index: int) -> str:
