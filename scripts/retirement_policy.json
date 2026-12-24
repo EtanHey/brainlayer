@@ -6218,6 +6218,16 @@
         "target": "subprocess.TimeoutExpired"
       }
     },
+    "c783ffc0e7c2fb078ce5f21cef9eabde272323bf409fef0d7ab44539e03f27d8": {
+      "non_cloud_purpose": "Opens the local SQLite store through the drain's own _open_connection to read PRAGMA user_version, so events that were already committed are not applied again. Local file only; no network.",
+      "site": {
+        "call_sha256": "0d8cb866199aefde43099fba76115d775bade4496183b1db5b2de2f45d5d2a44",
+        "kind": "generic_send",
+        "owner": "<module>.DrainReceipt.settle",
+        "path": "src/brainlayer/drain_receipt.py",
+        "target": "connect"
+      }
+    },
     "c7fdd0d8c183be0d0888c0b901685e6babaca0fec219247fe80efa9d7adc93ba": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: scripts/ci_ratchet_table.py <module>.socket_owner_binary",
       "site": {
