@@ -4,7 +4,8 @@ Install the release containing migration, revert and wiring before activation.
 Run installed `brainlayer/launchd/install.sh consolidate` for BrainLayer Daemon and Maintenance. Signatures, Spotlight layout, interpreter, rendered plists and helper syntax are checked first.
 Same-keg replay leaves writers running; a changed keg restarts the supervisor. Differing shared helpers require explicit operator reconciliation.
 On macOS, a first consolidation takes each component's resource policy from this release's templates, not from
-the plists it replaces; a revert still restores those plists byte for byte. A changed keg also reconciles existing components' `Nice`, `LowPriorityIO`, `ProcessType` and
+the plists it replaces. A `Nice`, `LowPriorityIO`, `ProcessType` or `SoftResourceLimits` that an operator edited
+by hand is replaced too. A disabled job stays disabled, and a revert still restores those plists byte for byte. A changed keg also reconciles existing components' `Nice`, `LowPriorityIO`, `ProcessType` and
 `SoftResourceLimits` from its templates. Commands, environment, paths, schedules and enabled states
 retain their journaled values. The restart journal records old/new manifest hashes and the policy
 diff; successful changes print to stderr and remain in `policy_reconciliations` in `migration.json`.

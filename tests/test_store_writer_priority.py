@@ -30,9 +30,9 @@ WRITERS = {
     "com.brainlayer.t3-ingest": "ingest/t3.py: writes chunks",
     "com.brainlayer.index": "brainlayer index: writes chunks",
     "com.brainlayer.decay": "decay_job.py: updates scores",
-    "com.brainlayer.maintenance": "launcher; its children (index, decay, burn, vacuum) inherit its policy",
-    "com.brainlayer.maintenance-nightly": "maintenance.py: burn drain",
-    "com.brainlayer.maintenance-weekly": "maintenance.py: burn drain and VACUUM",
+    "com.brainlayer.maintenance": "launcher; its children (index, decay, checkpoint, VACUUM) inherit its policy",
+    "com.brainlayer.maintenance-nightly": "maintenance.py --light: FULL checkpoint",
+    "com.brainlayer.maintenance-weekly": "maintenance.py --full: checkpoint and VACUUM",
     "com.brainlayer.wal-checkpoint": "wal_checkpoint.py: TRUNCATE takes the write lock",
     "com.brainlayer.backup-daily": "backup_clone.py: BEGIN IMMEDIATE while the store is cloned",
     "com.brainlayer.hotlane-brainbar": "writes embeddings",
@@ -51,7 +51,7 @@ READERS = {
     "com.brainlayer.repair-fts": "src/brainlayer/runtime_store.py:check_fts_counts",
     "com.brainlayer.p0-counter": "src/brainlayer/p0_longitudinal_count.py",
     "com.brainlayer.t3-audit": "src/brainlayer/ingest/t3_audit.py",
-    "com.brainlayer.jsonl-backup": "scripts/launchd/jsonl-backup.sh",
+    "com.brainlayer.jsonl-backup": "src/brainlayer/jsonl_backup.py",
     "com.brainlayer.observability": "src/brainlayer/observability_surface.py",
     "com.etanhey.brainlayer-fleet-watchdog": "scripts/launchd/fleet-watchdog.sh",
     "com.etanhey.brainlayer-health-relay": "scripts/health_relay/health_relay.py",
@@ -256,4 +256,25 @@ def test_first_consolidation_does_not_keep_the_policy_of_the_old_plists(setup, m
     manifest = json.loads(bytes.fromhex(journal["manifest_bytes"]))
     assert starvation_risks(manifest[label]["plist"]) == []
     # A revert still gives back exactly what was installed.
+    assert bytes.fromhex(journal["files"][f"{label}.plist"]) == installed
+
+
+def test_first_consolidation_keeps_a_customised_disabled_job_disabled(setup, monkeypatch):
+    """A priority edited by hand is replaced; the owner's off switch and command are not."""
+    from brainlayer import policy_reconcile
+
+    monkeypatch.setattr(policy_reconcile, "sys", SimpleNamespace(platform="darwin", stderr=sys.stderr))
+    label = "com.brainlayer.t3-ingest"
+    mine = {"Label": label, "ProgramArguments": ["/usr/bin/true", "--mine"], "KeepAlive": True, "ThrottleInterval": 77}
+    installed = plistlib.dumps(mine | OLD_POLICY | {"Nice": 3})
+    (setup[1] / f"{label}.plist").write_bytes(installed)
+    runner = Launchctl(disabled={label})
+    journal = invoke(setup, runner)
+
+    job = json.loads(bytes.fromhex(journal["manifest_bytes"]))[label]
+    assert job["enabled"] is False and label in runner.disabled and label not in runner.loaded
+    assert {key: job["plist"][key] for key in mine} == mine
+    template = plistlib.loads((TEMPLATES / f"{label}.plist").read_bytes())
+    policy = ("Nice", "ProcessType", "LowPriorityIO")
+    assert [job["plist"][key] for key in policy] == [template[key] for key in policy] == [10, "Standard", False]
     assert bytes.fromhex(journal["files"][f"{label}.plist"]) == installed
