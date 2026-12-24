@@ -2081,6 +2081,7 @@ class JSONLWatcher:
         self._denylist_memo: dict[str, bool] = {}
         self._denylist_dir_memo: dict[str, bool] = {}
         self._file_ingestion_failures: dict[str, dict[str, Any]] = {}
+        self._failure_behind_hold: tuple[str, dict[str, Any]] | None = None
         self._quarantined_record_count_total = 0
         self._quarantined_records: list[dict[str, Any]] = []
         self._pending_quarantined_offsets: dict[str, list[tuple[int, int, int, int]]] = {}
@@ -2822,8 +2823,16 @@ class JSONLWatcher:
             if failure["error_type"] == ArchiveCheckpointHeldError.__name__:
                 if held is None or filepath != held.source_file:
                     self._clear_file_ingestion_failure(filepath)
-        if held is not None and held.source_file is not None:
-            self._record_file_ingestion_failure(held.source_file, held)
+                    if self._failure_behind_hold and self._failure_behind_hold[0] == filepath:
+                        self._file_ingestion_failures[filepath] = self._failure_behind_hold[1]
+                        self._failure_behind_hold = None
+        if held is None or held.source_file is None:
+            self._failure_behind_hold = None
+            return
+        previous = self._file_ingestion_failures.get(held.source_file)
+        if previous is not None and previous["error_type"] != ArchiveCheckpointHeldError.__name__:
+            self._failure_behind_hold = (held.source_file, previous)
+        self._record_file_ingestion_failure(held.source_file, held)
 
     def _clear_file_ingestion_failure(self, filepath: str) -> None:
         self._file_ingestion_failures.pop(filepath, None)
