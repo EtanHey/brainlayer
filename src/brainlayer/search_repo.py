@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional
 import apsw
 import numpy as np
 
-from . import search_profile
+from . import fts_parts, search_profile
 from ._helpers import _escape_fts5_query, _is_sqlite_busy_error, serialize_f32
 from .agent_profiles import boost_weight, source_weight, validate_agent_profile
 from .archive_lifecycle import lifecycle_active_clauses
@@ -55,6 +55,9 @@ _FILTERED_KNN_MAX = 2000
 _BRAINBAR_HELPER_FAST_K = 400
 # Primary and opening share one helper deadline. The other probes start their own clocks.
 _BRAINBAR_HELPER_FTS_BUDGET_MS = 600.0
+# Matching rows the first part of a helper text search may rank. Small enough to
+# finish inside the budget on a busy Mac, so a stopped clock leaves text results.
+_BRAINBAR_HELPER_FTS_PART_ROWS = 20_000
 _BRAINBAR_HELPER_OPERATIONAL_FTS_BUDGET_MS = 50.0
 _WARM_OPENING_FTS_BUDGET_MS = 50.0
 # sqlite-vec rejects vec0 KNN queries above this hard limit.
@@ -2114,7 +2117,7 @@ class SearchMixin:
         fts_query = fts_query_override or _escape_fts5_query(query_text)
         fts_results = []
         trigram_fts_results = []
-        opening_incomplete = False
+        fts_incomplete = False
         fts_timeout_ms = _BRAINBAR_HELPER_FTS_BUDGET_MS if brainbar_helper_fast_profile else None
         fts_started = search_profile.now()
         if fts_query:
@@ -2235,10 +2238,22 @@ class SearchMixin:
                 deadline: float | None = None,
                 *,
                 opening_match: str | None = None,
+                part: tuple[str, int | None, int | None] | None = None,
             ) -> list[tuple] | None:
-                """None means incomplete, distinct from a completed query with no hits."""
+                """None means incomplete, distinct from a completed query with no hits.
+
+                ``part`` is (match, low, high): rank only matches with low <= rowid < high.
+                """
                 is_opening = opening_match is not None
-                params = [opening_match if is_opening else fts_query, *fts_filter_params]
+                params = [opening_match if is_opening else fts_query]
+                part_clause = ""
+                if part is not None:
+                    params = [part[0]]
+                    for bound, operator in ((part[1], ">="), (part[2], "<")):
+                        if bound is not None:
+                            part_clause += f" AND f.rowid {operator} ?"
+                            params.append(bound)
+                params.extend(fts_filter_params)
                 type_clause = ""
                 if is_opening and content_type_filter:
                     type_clause = "AND c.content_type = ?"
@@ -2251,16 +2266,21 @@ class SearchMixin:
                            c.summary, c.tags, c.importance, c.intent,
                            c.created_at, c.source, c.sender, c.language, c.decay_score,
                            {chunk_origin_expr}, {content_class_expr} AS content_class,
-                           {provenance_class_expr}, {superseded_by_expr}
+                           {provenance_class_expr}, {superseded_by_expr}{", f.rowid" if part is not None else ""}
                     FROM {table_name} f
                     JOIN chunks c ON f.chunk_id = c.id
                     {entity_join}
-                    WHERE {table_name} MATCH ? {" ".join(fts_extra)} {type_clause}
+                    WHERE {table_name} MATCH ?{part_clause} {" ".join(fts_extra)} {type_clause}
                     ORDER BY f.rank
                     LIMIT ?
                 """
+                return _run_fts(query_sql, params, deadline, needs_deadline=is_opening)
+
+            def _run_fts(
+                query_sql: str, params: list, deadline: float | None, *, needs_deadline: bool = False
+            ) -> list[tuple] | None:
                 progress_setter = _set_fts_progress_handler(deadline) if deadline is not None else None
-                if is_opening and progress_setter is None:
+                if needs_deadline and progress_setter is None:
                     return None  # Never start an optional scan without a working deadline.
                 try:
                     return list(cursor.execute(query_sql, params))
@@ -2278,8 +2298,55 @@ class SearchMixin:
                     if progress_setter is not None:
                         progress_setter(None, 0)
 
+            def _fetch_primary_in_parts(deadline: float) -> tuple[list[tuple], bool]:
+                """The ranking and whether it is complete. If not, it is what was ranked when the clock stopped."""
+                newest = _run_fts("SELECT max(id) FROM chunks_fts_docsize", [], None)  # One index seek.
+                top_rowid = newest[0][0] if newest else None
+                if not top_rowid or top_rowid <= _BRAINBAR_HELPER_FTS_PART_ROWS:
+                    rows = _fetch_fts_rows("chunks_fts", deadline)  # The whole index is one part.
+                    return rows or [], rows is not None
+
+                def _in_time(run) -> list[tuple]:
+                    rows = run() if time.monotonic() < deadline else None
+                    if rows is None:
+                        raise fts_parts.ClockStopped
+                    return rows
+
+                def _count(match: str, cap: int | None) -> int:
+                    sql = "SELECT count(*) FROM (SELECT 1 FROM chunks_fts WHERE chunks_fts MATCH ? LIMIT ?)"
+                    return _in_time(lambda: _run_fts(sql, [match, -1 if cap is None else cap], deadline))[0][0]
+
+                def _edge(match: str, below: int | None, n: int) -> int | None:
+                    sql = """
+                        SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? AND rowid < ?
+                        ORDER BY rowid DESC LIMIT 1 OFFSET ?
+                    """
+                    params = [match, below or top_rowid + 1, n - 1]
+                    rows = _in_time(lambda: _run_fts(sql, params, deadline))
+                    return rows[0][0] if rows else None
+
+                # Only a plain any-word query can be split by word. Any other shape stays whole.
+                words = [_escape_fts5_query(word) for word in query_text.split()]
+                words = [word for word in words if word]
+                rows, complete = fts_parts.rank_in_parts(
+                    words if fts_query == " OR ".join(words) else [fts_query],
+                    candidate_fetch_count,
+                    top_rowid,
+                    _BRAINBAR_HELPER_FTS_PART_ROWS,
+                    count=_count,
+                    edge=_edge,
+                    fetch=lambda *part: _in_time(lambda: _fetch_fts_rows("chunks_fts", deadline, part=part)),
+                )
+                if not complete:
+                    search_profile.observation("ftsInterrupted", 1)
+                return rows, complete
+
             primary_deadline = _fts_deadline(fts_timeout_ms)
-            fts_results = _fetch_fts_rows("chunks_fts", primary_deadline) or []
+            if primary_deadline is None:
+                fts_results = _fetch_fts_rows("chunks_fts") or []
+            else:
+                fts_results, complete = _fetch_primary_in_parts(primary_deadline)
+                fts_incomplete = not complete
             # BM25 can bury an exact opening even when every short hit matches
             # every term. Reserve one slot on crowded interactive searches.
             # The helper shares its primary deadline. In-process warm search
@@ -2299,7 +2366,7 @@ class SearchMixin:
                     opening_deadline,
                     opening_match=f'content : ^"{phrase}"',
                 )
-                opening_incomplete = opening is None
+                fts_incomplete = fts_incomplete or opening is None
                 if opening and (not content_type_filter or opening[0][6] == content_type_filter):
                     other_hits = [row for row in fts_results if row[0] != opening[0][0]]
                     fts_results = opening + other_hits[: candidate_fetch_count - 1]
@@ -2307,7 +2374,9 @@ class SearchMixin:
                 operational_deadline = (
                     _fts_deadline(_BRAINBAR_HELPER_OPERATIONAL_FTS_BUDGET_MS) if brainbar_helper_fast_profile else None
                 )
-                fts_results.extend(_fetch_fts_rows("chunks_fts_operational", operational_deadline) or [])
+                operational = _fetch_fts_rows("chunks_fts_operational", operational_deadline)
+                fts_incomplete = fts_incomplete or operational is None
+                fts_results.extend(operational or [])
             if getattr(self, "_trigram_fts_available", False) and not brainbar_helper_fast_profile and not warm_rrf:
                 trigram_fts_results = _fetch_fts_rows("chunks_fts_trigram") or []
         search_profile.emit(
@@ -2705,11 +2774,11 @@ class SearchMixin:
         self._queue_retrieval_strengthening(ids)
 
         # ── Cache store ──────────────────────────────────────────────────────
-        # Serve the original ranking on an interrupted opening lookup. A later
-        # request may repeat the search work to get a complete ranking.
+        # Serve what an interrupted text lookup left, but never cache it: a cached
+        # reply would hide the interruption. A later request may rank it in full.
         reader_state_after_search = self._reader_cache_state()
         if (
-            not opening_incomplete
+            not fts_incomplete
             and reader_state_before_search is not None
             and reader_state_after_search == reader_state_before_search
         ):

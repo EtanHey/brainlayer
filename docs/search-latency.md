@@ -257,6 +257,9 @@ Without a completed binary pass, `b` is absent. Device and presence labels
 require consistent observations across encodes. A policy that never reads
 idle time cannot supply a presence decision.
 
+When `x` is 1, text matches ranked before the clock stopped are still used.
+That reply is not cached.
+
 The optional c=1 flag marks a hybrid result cache hit and is excluded from
 the sum. The o=1 flag is also excluded. It warns that helper stages exceeded
 the helper total before clamping, at microsecond precision. The bench keeps
