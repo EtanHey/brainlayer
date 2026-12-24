@@ -573,14 +573,16 @@ def test_a_listed_store_with_no_archive_for_three_nights_is_red_also_when_in_dai
     def night(number: int, files: dict | None = None) -> list[str]:
         os.utime(path, (start + number * DAY,) * 2)
         document = measured(home, files, memory_path=memory, now=start + number * DAY + 60)
-        return [line for line in document["overdue_stores"]]
+        when = datetime.fromtimestamp(start + number * DAY + 60, UTC)
+        return [line for line in session_coverage.judge(document, now=when)[0] if "three nights" in line]
 
-    assert [night(0), night(1), night(2)] == [[], [], ["grok"]]
+    overdue = ["stores in no archive for three nights: grok 1"]
+    assert [night(0), night(1), night(2)] == [[], [], overdue]
     # Archived every night, and written to again before the measurement: that is a covered store.
     archived = state_of(path)
     archived[path.as_posix()].update({"mtime": start + 2.9 * DAY, "archived_at": start + 3 * DAY})
     assert night(3, archived) == []
-    assert [night(4, archived), night(5, archived)] == [[], ["grok"]]
+    assert [night(4, archived), night(5, archived)] == [[], overdue]
 
 
 def test_what_the_names_and_login_tables_and_links_leave_out_is_shown_per_tool(home, tmp_path):

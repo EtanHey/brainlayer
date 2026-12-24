@@ -107,6 +107,63 @@ def test_a_store_in_daily_use_is_archived_every_night_it_changed_and_no_other(ho
     assert rows_of(newest, "messages", tmp_path) == [("one",), ("two",), ("three",)]
 
 
+def test_a_store_written_while_it_is_copied_is_copied_again(home, job, tmp_path, monkeypatch):
+    path = home / ".grok/s.sqlite"
+    add_rows(path, "messages", "early")
+    copy, copied = session_stores._copy_file, []
+
+    def written_meanwhile(source: Path, target: Path) -> None:
+        copy(source, target)
+        copied.append(source.name)
+        if len(copied) == 1:
+            add_rows(path, "messages", "meanwhile")
+
+    monkeypatch.setattr(session_stores, "_copy_file", written_meanwhile)
+    jsonl_backup.main()
+
+    [stored] = job.stored().values()
+    assert rows_of(stored, "messages", tmp_path) == [("early",), ("meanwhile",)]
+
+
+def test_a_store_written_after_its_copy_does_not_count_and_goes_again(home, job, tmp_path, monkeypatch):
+    path = home / ".grok/s.sqlite"
+    add_rows(path, "messages", "early")
+    bundle = jsonl_backup.create_jsonl_bundle_with_digests
+
+    def written_after(*args, **kwargs):
+        made = bundle(*args, **kwargs)
+        add_rows(path, "messages", "after")
+        return made
+
+    with monkeypatch.context() as patch:
+        patch.setattr(jsonl_backup, "create_jsonl_bundle_with_digests", written_after)
+        jsonl_backup.main()
+    assert job.coverage()["tools"]["grok"] == {"on_disk": 1, "in_backup": 0}
+
+    next_night(monkeypatch)
+    jsonl_backup.main()
+    stored = archived(job.staging / f"claude-jsonl-{NIGHT_TWO}.tar.gz")["source-19/s.sqlite"]
+    assert rows_of(stored, "messages", tmp_path) == [("early",), ("after",)]
+
+
+def test_a_store_that_opens_but_fails_the_check_is_named_and_not_archived(home, job):
+    """A damaged index: reading the rows works, so only the check on the copy can tell."""
+    path = home / ".grok/s.sqlite"
+    add_rows(path, "messages", *(f"row {number}" for number in range(500)))
+    with closing(sqlite3.connect(path)) as connection:
+        connection.execute("CREATE INDEX by_body ON messages (body)")
+        connection.commit()
+        page = connection.execute("SELECT rootpage FROM sqlite_master WHERE name='by_body'").fetchone()[0]
+        size = connection.execute("PRAGMA page_size").fetchone()[0]
+    content = bytearray(path.read_bytes())
+    content[(page - 1) * size : page * size] = bytes(size)
+    path.write_bytes(content)
+
+    assert jsonl_backup.main() == 0
+    assert job.stored() == {}
+    assert job.coverage()["unchecked"] == {"grok": 1}
+
+
 def test_a_store_reached_through_a_link_keeps_the_rows_of_its_wal(home, job, tmp_path):
     target = home / "elsewhere/real.db"
     target.parent.mkdir()

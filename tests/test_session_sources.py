@@ -410,6 +410,24 @@ def test_a_failed_backlog_part_leaves_the_nightly_result_alone_and_the_next_run_
     assert job.coverage()["backlog"]["archives_not_sent"] == 0
 
 
+def test_an_old_archive_sent_late_never_replaces_the_record_of_a_newer_one(home, job, monkeypatch):
+    monkeypatch.setenv(jsonl_backup.BACKLOG_PART_BYTES_ENV, "100")
+    old_files(home, ".grok/sessions", 2, first_age=10 * DAY)
+    job.fail_on = "backlog"
+    jsonl_backup.main()
+    [kept] = job.staging.glob("*backlog*")
+    [member] = archived(kept)
+    changed = put(home, f".grok/{member.partition('/')[2]}", b"written since")
+
+    job.fail_on = None
+    monkeypatch.setattr(jsonl_backup, "_today", lambda: "2030-01-02")
+    jsonl_backup.main()
+
+    assert kept.name in job.names
+    assert job.recorded()[changed.as_posix()] == "claude-jsonl-2030-01-02.tar.gz"
+    assert job.coverage()["tools"]["grok"] == {"on_disk": 2, "in_backup": 2}
+
+
 def test_unsent_archives_never_fill_the_disk(home, job, monkeypatch):
     monkeypatch.setenv(jsonl_backup.BACKLOG_PART_BYTES_ENV, "100")
     old_files(home, ".grok/sessions", 9, first_age=10 * DAY)
