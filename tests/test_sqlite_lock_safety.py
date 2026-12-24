@@ -33,6 +33,14 @@ def held(path, start, length):
 print(held(sys.argv[1], 0x40000002, 510), held(sys.argv[1] + "-shm", 120, 1))
 """
 
+SECOND_WRITER = """
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1], timeout=30, isolation_level=None)
+print(sqlite3.sqlite_version)
+conn.execute("INSERT INTO t VALUES ('theirs')")
+conn.close()
+"""
+
 
 def held_locks(db_path: Path) -> tuple[bool, bool]:
     """(database file SHARED, WAL write) as an outside process finds them."""
@@ -62,12 +70,16 @@ def test_the_probe_sees_the_locks_and_their_loss(writer):
     assert held_locks(db_path) == (False, False)
 
 
-def test_a_writer_span_keeps_the_locks(writer, monkeypatch, tmp_path):
-    from brainlayer.writer_telemetry import start_writer_span
-
+@pytest.fixture
+def telemetry(monkeypatch, tmp_path):
     monkeypatch.setenv("BRAINLAYER_WRITER_TELEMETRY", "1")
     monkeypatch.setenv("BRAINLAYER_WRITER_TELEMETRY_PATH", str(tmp_path / "telemetry.jsonl"))
     monkeypatch.setenv("BRAINLAYER_WRITER_HEARTBEAT_DIR", str(tmp_path / "heartbeats"))
+
+
+def test_a_writer_span_keeps_the_locks(writer, telemetry):
+    from brainlayer.writer_telemetry import start_writer_span
+
     db_path, conn = writer
     span = start_writer_span(conn, db_path=db_path, producer="test", lane="test", operation="write")
     conn.execute("BEGIN IMMEDIATE")
@@ -76,6 +88,28 @@ def test_a_writer_span_keeps_the_locks(writer, monkeypatch, tmp_path):
     span.finish("committed")
     assert held_locks(db_path) == (True, True)
     conn.execute("COMMIT")
+
+
+def test_two_processes_that_both_write_keep_every_row(writer, telemetry):
+    """The damage itself. Only a second process on SQLite before 3.51 does it; the lock tests fail on any version."""
+    from brainlayer.writer_telemetry import start_writer_span
+
+    db_path, conn = writer
+    wal = Path(f"{db_path}-wal")
+    live = wal.stat().st_ino
+    for number in range(5):
+        span = start_writer_span(conn, db_path=db_path, producer="test", lane="test", operation="write")
+        conn.execute("INSERT INTO t VALUES ('ours')")
+        span.finish("committed")
+        version = subprocess.run(
+            [sys.executable, "-c", SECOND_WRITER, str(db_path)], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        kept = wal.exists() and wal.stat().st_ino == live
+        assert kept, f"round {number}: the second process (SQLite {version}) removed the WAL this one is writing to"
+    fresh = sqlite3.connect(db_path)
+    assert fresh.execute("SELECT a, count(*) FROM t GROUP BY a ORDER BY a").fetchall() == [("ours", 5), ("theirs", 5)]
+    assert fresh.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    fresh.close()
 
 
 @pytest.mark.parametrize("page_size", [512, 4096, 65536])
@@ -130,7 +164,7 @@ def test_the_suite_catches_a_raw_read_added_to_product_code(writer, read):
 
     db_path, _conn = writer
     scope = {"os": __import__("os"), "Path": Path, "shutil": shutil, "path": str(db_path)}
-    exec(
+    exec(  # skipcq: PYL-W0122 - gives the read a src/ file name, which is what the guard looks at
         compile(f"try:\n    {read}\nexcept Exception:\n    pass", str(ROOT / "src/brainlayer/added.py"), "exec"), scope
     )
     hits, _SqliteLockGuard.hits[:] = list(_SqliteLockGuard.hits), []
@@ -140,12 +174,12 @@ def test_the_suite_catches_a_raw_read_added_to_product_code(writer, read):
 def test_the_guard_allows_what_cannot_drop_a_lock(writer, tmp_path):
     from tests.conftest import _SqliteLockGuard
 
-    db_path, conn = writer
+    db_path, _conn = writer
     other = tmp_path / "closed.db"
     other.write_bytes(b"x")
     Path(f"{other}-shm").write_bytes(b"x")
     code = "os.stat(path); open(path + '-wal', 'rb').close(); open(other, 'rb').close()"
-    exec(
+    exec(  # skipcq: PYL-W0122 - gives the read a src/ file name, which is what the guard looks at
         compile(code, str(ROOT / "src/brainlayer/added.py"), "exec"),
         {"os": __import__("os"), "path": str(db_path), "other": str(other)},
     )
