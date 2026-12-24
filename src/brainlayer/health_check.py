@@ -1757,7 +1757,9 @@ def _run_health_check_locked(
     if jsonl_backup_issue is not None:
         add_issue(jsonl_backup_issue.code, jsonl_backup_issue.severity, jsonl_backup_issue.message)
     result.session_coverage = session_coverage.read(config.session_coverage_path)
-    coverage_gaps, result.session_coverage_notes = session_coverage.judge(result.session_coverage, now=now)
+    coverage_gaps, result.session_coverage_notes = session_coverage.judge(
+        result.session_coverage, now=now, due=session_coverage.is_due(config.jsonl_backup_log_path)
+    )
     if coverage_gaps:
         add_issue(session_coverage.GAP_CODE, "critical", "; ".join(coverage_gaps))
 

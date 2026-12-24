@@ -54,13 +54,24 @@ def store(home: Path, relative: str, *tables: str, rows: bool = True) -> Path:
 def state_of(*paths: Path) -> dict:
     """The backup job's record after it archived these files."""
     return {
-        path.as_posix(): {"mtime": path.stat().st_mtime, "size": path.stat().st_size, "archive_id": "id-1"}
+        path.as_posix(): {
+            "mtime": path.stat().st_mtime,
+            "size": path.stat().st_size,
+            "archive": "a.tar.gz",
+            "archive_id": "id-1",
+            "archive_md5": "md5-1",
+        }
         for path in paths
     }
 
 
-def measured(home: Path, state: dict | None = None, **options) -> dict:
-    document = session_coverage.measure(state or {}, home=home, **options)
+def measured(home: Path, files: dict | None = None, *, drive=None, receipts=None, **options) -> dict:
+    state = {
+        "files": files or {},
+        "drive_listing": {"id-1": "md5-1"} if drive is None else drive,
+        "drive_archives": {"a.tar.gz": {"archive_id": "id-1", "verified": True}} if receipts is None else receipts,
+    }
+    document = session_coverage.measure(state, home=home, **options)
     document["backlog"] = session_coverage.backlog_progress(None, waiting=0, parts=0, problem=None)
     return document
 
@@ -148,7 +159,9 @@ def test_the_written_exceptions_never_hide_a_source_the_backup_takes(home):
     """An exception is for what the table leaves out; one that matches a covered file would lie."""
     from tests.test_session_sources import ADDED_SESSIONS
 
-    search = session_coverage._Search(home, set(), session_coverage.EXCEPTIONS, 0)
+    search = session_coverage._Search(
+        home, set(), session_coverage.EXCEPTIONS, 0, session_coverage._Memory(), home / "scratch"
+    )
     for relative in ADDED_SESSIONS.values():
         assert not search.excepted(relative), relative
 
@@ -181,16 +194,6 @@ def test_a_store_waiting_for_a_decision_is_said_out_loud_and_never_silently_gree
     assert [note for note in notes(document) if note.startswith(f"not covered, decision pending: {name} (")]
     # Not known by anyone, the same file is an unlisted source.
     assert red(measured(home, pending=[]))
-
-
-def test_a_finished_store_held_back_for_its_login_rows_is_a_decision_not_a_failed_backup(home):
-    held = store(home, ".local/share/opencode/opencode.db", "message", "session", "account")
-    os.utime(held, (time.time() - 5 * DAY,) * 2)
-
-    document = measured(home)
-    assert document["tools"]["opencode"] == {"on_disk": 1, "in_backup": 0}
-    assert red(document) == []
-    assert [note for note in notes(document) if note.startswith("not covered, decision pending: opencode database (")]
 
 
 def test_the_report_has_one_line_per_source_and_only_names_integers_and_yes_or_no(home):
@@ -245,17 +248,15 @@ def test_waiting_old_files_are_a_note_until_three_runs_move_none_of_them(home):
         document["backlog"] = progress
         sentence = "7 older files wait for their first archive (not enough free disk space for the next part)"
         assert sentence in (red(document) if run == 3 else notes(document))
-    assert session_coverage.backlog_progress({"backlog": progress}, waiting=5, parts=1, problem=None) == {
-        "files_waiting": 5,
-        "runs_without_progress": 0,
-        "problem": None,
-    }
+    moved = session_coverage.backlog_progress({"backlog": progress}, waiting=5, parts=1, problem=None)
+    assert (moved["files_waiting"], moved["runs_without_progress"], moved["problem"]) == (5, 0, None)
 
 
 def test_an_old_damaged_or_failed_measurement_is_red_and_none_yet_is_said(home, tmp_path):
     path = tmp_path / "session-coverage.json"
     assert session_coverage.read(path) is None
     assert session_coverage.judge(None, now=NOW) == ([], []), "a new install has no alert before its first night"
+    assert session_coverage.judge(None, now=NOW, due=True)[0], "after a night that measures, a missing file is red"
     assert session_coverage.coverage_lines(None) == [
         "sessions: not measured yet; the next transcript backup measures them"
     ]
@@ -346,7 +347,7 @@ def test_a_table_name_from_another_tools_store_is_only_ever_a_name(home, rows):
         if rows:
             connection.execute(f'INSERT INTO "{quoted}" VALUES (1)')
         connection.commit()
-    assert session_coverage._peek_store(path) is rows
+    assert session_coverage._peek_store(path, home) is rows
 
 
 def test_a_lost_measurement_does_not_clear_a_known_gap(home, tmp_path):
@@ -382,3 +383,230 @@ def test_a_lost_measurement_does_not_clear_a_known_gap(home, tmp_path):
     table = [*source_roots(home), BackupSourceRoot(home / ".newagent", tool="newagent", added=True)]
     session_coverage.write(path, measured(home, state_of(lost), roots=table))
     assert sweep() == GREEN
+
+
+def test_a_measurement_that_never_came_is_red_from_the_first_night_that_owes_one(home, tmp_path):
+    """Green is allowed only until a nightly run of the version that measures coverage is in the log."""
+    from tests.test_stability_health_check import _make_db, _ok_canary
+
+    path, receipts = tmp_path / "session-coverage.json", tmp_path / "jsonl-backup.log"
+    _make_db(tmp_path / "fixture.db", total=1, vector_rows=1)
+    row = {"attempted_at": NOW.isoformat(), "status": "created", "verified": True}
+
+    def sweep(**extra) -> tuple[str, list[str]]:
+        receipts.write_text(json.dumps({**row, **extra}) + "\n")
+        result = run_health_check(
+            HealthCheckConfig(
+                db_path=tmp_path / "fixture.db",
+                state_path=tmp_path / "health.json",
+                session_coverage_path=path,
+                jsonl_backup_log_path=receipts,
+                job_alert_path=tmp_path / "alerts.json",
+                source_jsonl_globs=[],
+            ),
+            ps_output_fn=lambda: "",
+            socket_request_fn=_ok_canary,
+            command_runner=lambda args: SimpleNamespace(returncode=0, stdout="", stderr=""),
+        )
+        checks = json.loads((tmp_path / "health.json").read_text())["verdict"]["checks"]
+        return checks["transcripts"]["state"], [i.message for i in result.issues if i.code == session_coverage.GAP_CODE]
+
+    assert sweep() == (GREEN, []), "the version before this one never wrote a measurement"
+    owed = {session_coverage.DUE_FIELD: 1}
+    assert sweep(**owed) == (RED, ["session coverage was never measured, though the transcript backup ran"])
+    path.write_text("not json")
+    assert sweep(**owed)[0] == RED
+    session_coverage.write(path, measured(home))
+    assert sweep(**owed) == (GREEN, [])
+
+
+def test_a_first_measurement_that_is_running_is_said_and_one_that_never_finished_is_red(home, tmp_path, monkeypatch):
+    monkeypatch.setenv("BRAINLAYER_JSONL_BACKUP_STATE_PATH", str(tmp_path / "state.json"))
+    session_coverage.announce_first_measurement()
+    document = session_coverage.read(session_coverage.coverage_path())
+
+    assert not session_coverage.is_measurement(document)
+    now = datetime.now(UTC)
+    assert session_coverage.judge(document, now=now, due=True) == (
+        [],
+        ["the first session coverage measurement is running"],
+    )
+    assert session_coverage.judge(document, now=now + timedelta(hours=5), due=True)[0] == [
+        "the first session coverage measurement never finished"
+    ]
+    # A real measurement is never replaced by the announcement.
+    session_coverage.write(session_coverage.coverage_path(), measured(home))
+    session_coverage.announce_first_measurement()
+    assert session_coverage.is_measurement(session_coverage.read(session_coverage.coverage_path()))
+
+
+@pytest.mark.parametrize("fault", ["store without permission", "damaged store", "not a store", "transcript"])
+def test_an_unlisted_file_that_cannot_be_read_is_red_by_tool_name(home, fault):
+    if fault == "transcript":
+        path = put(home, ".newagent/history/a.jsonl")
+    else:
+        path = store(home, ".newagent/data.db", "conversations")
+    if fault == "damaged store":
+        path.write_bytes(b"SQLite format 3\0" + b"junk" * 500)
+    elif fault == "not a store":
+        path.write_bytes(b"something else entirely")
+    else:
+        path.chmod(0)
+
+    assert red(measured(home)) == ["could not be checked: .newagent 1"]
+
+
+@pytest.mark.parametrize("fault", ["without permission", "damaged", "reported by the job"])
+def test_a_listed_store_that_cannot_be_read_is_red_until_an_archive_has_it(home, tmp_path, fault):
+    path = store(home, ".grok/sessions/s.sqlite", "messages")
+    memory = tmp_path / "memory.json"
+    left_out = {path.as_posix(): "damaged, or not a database"} if fault == "reported by the job" else {}
+    if fault == "without permission":
+        path.chmod(0)
+    elif fault == "damaged":
+        path.write_bytes(b"junk" * 500)
+
+    assert red(measured(home, left_out=left_out, memory_path=memory)) == ["could not be checked: grok 1"]
+    # A night on which the job did not get to this store proves nothing about it.
+    assert red(measured(home, memory_path=memory)) == ["could not be checked: grok 1"]
+    path.chmod(0o600)
+    assert "could not be checked: grok 1" not in red(measured(home, state_of(path), memory_path=memory))
+
+
+def test_rows_that_are_still_in_the_wal_are_seen(home):
+    from tests.test_session_sources import tool_with_open_store
+
+    path = home / ".newagent/data.db"
+    path.parent.mkdir()
+    with tool_with_open_store(path) as execute:
+        execute("CREATE TABLE conversations (body TEXT)")
+        execute("INSERT INTO conversations VALUES ('hello')")
+        beside = sorted(path.parent.iterdir())
+        assert red(measured(home)) == ["not in the backup: .newagent 1"]
+        assert sorted(path.parent.iterdir()) == beside
+
+
+def test_a_folder_with_more_files_than_one_night_looks_into_gets_a_verdict_within_a_few_nights(
+    home, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(session_coverage, "MAX_PEEKS_PER_TOOL", 20)
+    put(home, ".newagent/history/oldest.jsonl", age=9 * DAY)
+    for number in range(45):
+        put(home, f".newagent/log/{number}.jsonl", b'{"event": "x"}\n', age=3600 + number)
+    memory = tmp_path / "memory.json"
+
+    first = measured(home, memory_path=memory)
+    assert red(first) == [], "hundreds of ordinary log files are not a fault"
+    assert notes(first) == ["files the next nights still have to look into: .newagent 26"]
+    # Its own tool writes to the newest files all day; that must not keep the older ones out of reach.
+    for number in range(20):
+        put(home, f".newagent/log/{number}.jsonl", b'{"event": "y"}\n')
+    assert measured(home, memory_path=memory)["unread"] == {".newagent": 26}
+    assert red(measured(home, memory_path=memory)) == ["not in the backup: .newagent 1"]
+
+
+@pytest.mark.parametrize("partial", ["out of time", "too many files", "folder cannot be listed", "file cannot be read"])
+def test_a_search_that_did_not_see_everything_never_clears_a_known_gap(home, tmp_path, monkeypatch, partial):
+    folder = ".newagent/history" if partial != "folder cannot be listed" else ".newagent/sessions"
+    lost = put(home, f"{folder}/a.jsonl")
+    memory = tmp_path / "memory.json"
+    known = "not in the backup: .newagent 1"
+    assert red(measured(home, memory_path=memory)) == [known]
+
+    options = {"max_seconds": -1} if partial == "out of time" else {}
+    if partial == "too many files":
+        monkeypatch.setattr(session_coverage, "MAX_PEEKS_PER_TOOL", 0)
+        os.utime(lost)
+    elif partial == "folder cannot be listed":
+        lost.parent.chmod(0)
+    elif partial == "file cannot be read":
+        lost.chmod(0)
+    try:
+        assert known in red(measured(home, memory_path=memory, **options))
+    finally:
+        lost.parent.chmod(0o700)
+        lost.chmod(0o600)
+
+    monkeypatch.undo()
+    lost.unlink()
+    assert red(measured(home, memory_path=memory)) == []
+
+
+def test_a_session_folder_that_cannot_be_listed_is_red_and_a_search_cut_off_for_three_nights_too(home, tmp_path):
+    hidden = put(home, ".newagent/sessions/a.jsonl").parent
+    hidden.chmod(0)
+    try:
+        assert red(measured(home)) == ["could not be checked: .newagent 1"]
+    finally:
+        hidden.chmod(0o700)
+    (hidden / "a.jsonl").unlink()
+
+    memory = tmp_path / "memory.json"
+    for _ in range(2):
+        assert red(measured(home, memory_path=memory, max_seconds=-1)) == []
+    assert "not searched to the end for three nights: .newagent" in red(
+        measured(home, memory_path=memory, max_seconds=-1)
+    )
+
+
+def test_a_file_counts_only_with_a_matching_receipt_and_an_archive_drive_still_has(home):
+    path = put(home, ".grok/sessions/a.jsonl", age=3 * DAY)
+    files = state_of(path)
+
+    def in_backup(**options) -> int:
+        return measured(home, files, **options)["tools"]["grok"]["in_backup"]
+
+    assert in_backup() == 1
+    assert in_backup(drive={}) == 0, "the archive is gone from Drive"
+    assert in_backup(drive={"id-1": "other bytes"}) == 0
+    assert in_backup(receipts={"a.tar.gz": {"archive_id": "id-1", "verified": False}}) == 0
+    # An archive from before receipts were kept: its recorded checksum has to match the live one.
+    assert in_backup(receipts={}) == 1
+    del files[path.as_posix()]["archive_md5"]
+    assert in_backup(receipts={}) == 0
+
+
+def test_a_listed_store_with_no_archive_for_three_nights_is_red_also_when_in_daily_use(home, tmp_path):
+    path = store(home, ".grok/sessions/s.sqlite", "messages")
+    memory, start = tmp_path / "memory.json", time.time()
+
+    def night(number: int, files: dict | None = None) -> list[str]:
+        os.utime(path, (start + number * DAY,) * 2)
+        document = measured(home, files, memory_path=memory, now=start + number * DAY + 60)
+        return [line for line in document["overdue_stores"]]
+
+    assert [night(0), night(1), night(2)] == [[], [], ["grok"]]
+    # Archived every night, and written to again before the measurement: that is a covered store.
+    archived = state_of(path)
+    archived[path.as_posix()].update({"mtime": start + 2.9 * DAY, "archived_at": start + 3 * DAY})
+    assert night(3, archived) == []
+    assert [night(4, archived), night(5, archived)] == [[], ["grok"]]
+
+
+def test_what_the_names_and_login_tables_and_links_leave_out_is_shown_per_tool(home, tmp_path):
+    outside = put(tmp_path, "elsewhere/s.jsonl")
+    put(home, ".grok/sessions/s1/access-token.jsonl")
+    put(home, ".grok/sessions/s1/auth.json")
+    (home / ".grok/sessions/linked.jsonl").symlink_to(outside)
+    put(home, ".newagent/sessions/credentials.json")
+    db = store(home, ".local/share/opencode/opencode.db", "message")
+    files = state_of(db)
+    files[db.as_posix()]["login_tables"] = 2
+
+    document = measured(home, files)
+
+    assert red(document) == []
+    lines = session_coverage.coverage_lines(document)
+    assert "sessions: files left out because their name says logins or settings: .newagent 1, grok 2" in lines
+    assert "sessions: login tables left out of the archived stores: opencode 2" in lines
+    assert "sessions: links out of the home folder, not followed: grok 1" in lines
+
+
+def test_a_finished_archive_drive_never_confirmed_is_red_after_three_nights(home):
+    document = measured(home)
+    made = time.time()
+    document["backlog"] = session_coverage.backlog_progress(None, waiting=0, parts=0, problem="x", unsent=[made])
+    now = datetime.now(UTC)
+    assert session_coverage.judge(document, now=now) == ([], ["finished archives not sent yet: 1"])
+    document["measured_at"] = (now + timedelta(days=2)).isoformat()
+    assert session_coverage.judge(document, now=now + timedelta(days=2))[0] == ["finished archives not sent yet: 1"]

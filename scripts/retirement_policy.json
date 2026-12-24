@@ -664,6 +664,16 @@
         "target": "sqlite3.connect"
       }
     },
+    "1a171a66bdadb9823369e3bc1d2d4d6117a805435cba18b2d39ed548db97e82a": {
+      "non_cloud_purpose": "Runs /bin/cp -c to clone a local store file into the staging folder; no network.",
+      "site": {
+        "call_sha256": "56f0e5131b3fb2433ef18ad33da8063456c50f9c6d826ba5b6bc3f223a8401fa",
+        "kind": "child_process",
+        "owner": "<module>._copy_file",
+        "path": "src/brainlayer/session_stores.py",
+        "target": "subprocess.run"
+      }
+    },
     "1a1be2d88c61f4d6dc49ff176827bfb96e3824b8044766e6cedd1fe5f0e126ba": {
       "non_cloud_purpose": "Read-only local git rev-parse of an annotated tag or git diff of PR base/head paths for exact-SHA release custody and crash-sweep selection; fixed command vectors with a 60-second timeout, no shell, network or model sender.",
       "site": {
@@ -1570,6 +1580,16 @@
         "target": "import subprocess"
       }
     },
+    "350ee84af108a114561ce291a093b0015db355d41ba21d0dfaf575f793d2ecd0": {
+      "non_cloud_purpose": "Imported only for the local /bin/cp clone of a store file; no network.",
+      "site": {
+        "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/session_stores.py",
+        "target": "import subprocess"
+      }
+    },
     "3575c7a4f7898a2f8d57c3d03896a4423c633fd0ed0b64df42d0717b3e86515f": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/dedupe_merge.py <module>.rollback_migration",
       "site": {
@@ -1866,16 +1886,6 @@
         "owner": "<module>",
         "path": "scripts/observability_eval.py",
         "target": "import subprocess"
-      }
-    },
-    "3d82e10d33c148a3f87c15c25107162db91861c4d9db7ae96626a24267abc765": {
-      "non_cloud_purpose": "Opens a local SQLite session store, or a temporary copy of it, to see whether it holds login rows; no network.",
-      "site": {
-        "call_sha256": "3b3048e0ea386fe2fec6f794a0fc93a93b6c45382c151f238d6a93031bfea36c",
-        "kind": "generic_send",
-        "owner": "<module>.holds_login_data",
-        "path": "src/brainlayer/backup_sources.py",
-        "target": "sqlite3.connect"
       }
     },
     "3db4b980af152e35cc74df1f0f9d8046ffa4676fd204831bc5a8bd0f5e03b630": {
@@ -2198,6 +2208,16 @@
         "target": "socket.socket().send"
       }
     },
+    "48649f35bc97c7cc3032eb2fe9793e3439dce18e90e6012a667605dde742bad2": {
+      "non_cloud_purpose": "Opens a private temporary copy of a local SQLite session store, or an unused store read-only, to check and copy its tables; no network.",
+      "site": {
+        "call_sha256": "c7d8da3b34877188f8313708196afb3906ad838a6ff63b2e6e85690c2e7e044e",
+        "kind": "generic_send",
+        "owner": "<module>.reading",
+        "path": "src/brainlayer/session_stores.py",
+        "target": "sqlite3.connect"
+      }
+    },
     "4898f8475525eb19152098cd119c73abf2fd7bfe14ca550692c42485657e8337": {
       "non_cloud_purpose": "Retained Drive/OAuth backup and local backup supervision, not a model API",
       "site": {
@@ -2346,16 +2366,6 @@
         "owner": "<module>.probe_profile",
         "path": "scripts/retirement_run.py",
         "target": "subprocess.check_output"
-      }
-    },
-    "4e4f25b45eb18b0317ff4997693c67d0e2e383b25b1fa0bb04fb1a4fbd266764": {
-      "non_cloud_purpose": "Opens a local SQLite session store, or a temporary copy of it, to see whether it holds login rows; no network.",
-      "site": {
-        "call_sha256": "66607c445ba000292aef3d54ef3f663b0c8c82c0cbeaefb0714d50aa61b3f731",
-        "kind": "generic_send",
-        "owner": "<module>.holds_login_data",
-        "path": "src/brainlayer/backup_sources.py",
-        "target": "sqlite3.connect"
       }
     },
     "4e69eccb163b762d4cba5a290d2f5004897ddf05246d50e49f5e6856330a858a": {
@@ -3016,16 +3026,6 @@
         "owner": "<module>.upload_file_to_drive_raw",
         "path": "src/brainlayer/backup_daily.py",
         "target": "requests.Session"
-      }
-    },
-    "6608ff173650df164366932978ec4afcbf38e8dec4db1a9a7a84fb051bccd090": {
-      "non_cloud_purpose": "Opens another tool's local SQLite file read-only to look at its table names; no network.",
-      "site": {
-        "call_sha256": "ffc1c162eb2736522934ed15d42ffaa84c5dd8bd48b9b5e8d510f34353a53477",
-        "kind": "generic_send",
-        "owner": "<module>._peek_store",
-        "path": "src/brainlayer/session_coverage.py",
-        "target": "sqlite3.connect"
       }
     },
     "6629abe0889c39ed2277bb609e9d44f0dd2c13bc8eef91a50e48b12d67cac15f": {
@@ -4972,6 +4972,16 @@
         "owner": "<module>.EmbedServiceClient.request",
         "path": "src/brainlayer/embed_service.py",
         "target": "socket.socket().settimeout"
+      }
+    },
+    "a493d909704033685e40ff97ad487b6d1c49e43e32eb617719ad8c10776013fa": {
+      "non_cloud_purpose": "Opens a private temporary copy of a local SQLite session store, or an unused store read-only, to check and copy its tables; no network.",
+      "site": {
+        "call_sha256": "fde76c5f9242b46aaec73302d85f854d11e53ae13ff3482db05368a13367e8ad",
+        "kind": "generic_send",
+        "owner": "<module>._connect",
+        "path": "src/brainlayer/session_stores.py",
+        "target": "sqlite3.connect"
       }
     },
     "a5071046c464e0617a34b0c3cb5dc4d8a715363e6f57e8fd8b7e58c08bf82ed8": {

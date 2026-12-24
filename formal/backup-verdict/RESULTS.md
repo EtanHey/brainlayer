@@ -1,4 +1,18 @@
-# Measured run (#2021: `transcripts` gets its own model)
+# Measured run (#2021 review round 1: a missing measurement is red once a night is logged)
+
+- Date: 2026-12-24T21:13Z, on the M4: `check.py --require-sync` with the transcripts cases only (TLC v1.7.4
+  jar, one worker, load 17 to 20). No other module, config or mapped line changed; CI runs every case.
+  Probes (`test_check.py`): 54 passed. No stale source, here or in `formal/ingest-coverage`.
+
+| Case | Expected = got | Distinct states | s | Conformance |
+|---|---|---:|---:|---|
+| current-transcripts (now with `ran`, the log read per tick, and `MissingIsRed`) | pass | 183,921 | 4.5 |  |
+| bug-2021-lost-measurement | RedHoldsUntilEvidence | 1,643 | 0.8 |  |
+| bug-2021-never-measured (`LostIsRed = FALSE`: the code at 1f34f8ba8) | MissingIsRed | 22 | 0.9 |  |
+| scratch-gap-gets-wake-grace | GapIsRed | 9,394 | 1.4 |  |
+| conform-transcripts | conforms | simulated | 2.8 | 3,000 traces, 14,837 ticks vs working tree: 0 diverging |
+
+# Earlier measured run (#2021: `transcripts` gets its own model)
 
 - Date: 2026-12-24T18:47Z, on the M4: `check.py --require-sync` with the cases below (TLC v1.7.4 jar, one
   worker). CI runs every case. Probes (`test_check.py`): 54 passed. No stale source.

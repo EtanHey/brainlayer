@@ -378,7 +378,9 @@ def pipe_ops(states: list[dict[str, str]], focus: str) -> list[dict]:
             facts["store_canary_ok"] = ["unobs"] if k == "unobs" else ["bool", k == "ok"]
         elif focus == "transcripts":
             facts["transcripts_verified_at"] = _fact_at(after["ver"]) if obs["rec"] == "seen" else ["unobs"]
-            facts["transcripts_uncovered"] = ["unobs"] if obs["cov"] == "none" else ["bool", obs["cov"] == "gap"]
+            facts["transcripts_uncovered"] = (
+                ["unobs"] if obs["cov"] == "none" and obs["due"] == "FALSE" else ["bool", obs["cov"] != "clean"]
+            )
         else:
             raise ValueError(f"no pipe replay for {focus}")
         ops.append({"hour": int(after["now"]), "facts": facts, "model": _tla_record(after["st"])[focus]})

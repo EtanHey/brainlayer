@@ -394,22 +394,27 @@ def test_embedding_daemon_evidence_reaches_evaluate_only_for_1686_observations()
 
 
 def test_transcripts_replay_tells_no_measurement_from_no_gap():
-    """#2021: a lost coverage measurement reaches evaluate() as UNOBSERVED, never as "no gap"."""
+    """#2021: a lost coverage measurement is UNOBSERVED, or red once a night is logged; never "no gap"."""
 
-    def state(tick, rec, cov, ver="0"):
+    def state(tick, rec, cov, due="FALSE", ver="0"):
         return {
             "now": tick,
             "lastTick": tick,
             "ver": ver,
             "st": '[transcripts |-> "red"]',
-            "lastObs": f'[rec |-> "{rec}", cov |-> "{cov}"]',
+            "lastObs": f'[rec |-> "{rec}", cov |-> "{cov}", due |-> {due}]',
         }
 
-    steps = [("seen", "gap"), ("seen", "none"), ("unobs", "clean")]
-    states = [state("-1", "unobs", "none")] + [state(str(i), rec, cov) for i, (rec, cov) in enumerate(steps)]
+    steps = [("seen", "gap"), ("seen", "none"), ("unobs", "clean", "TRUE"), ("unobs", "none", "TRUE")]
+    states = [state("-1", "unobs", "none")] + [state(str(i), *step) for i, step in enumerate(steps)]
     ops = replay.pipe_ops(states, "transcripts")
-    assert [op["facts"]["transcripts_uncovered"] for op in ops] == [["bool", True], ["unobs"], ["bool", False]]
-    assert [op["facts"]["transcripts_verified_at"] for op in ops] == [["at", 0], ["at", 0], ["unobs"]]
+    assert [op["facts"]["transcripts_uncovered"] for op in ops] == [
+        ["bool", True],
+        ["unobs"],
+        ["bool", False],
+        ["bool", True],
+    ]
+    assert [op["facts"]["transcripts_verified_at"] for op in ops] == [["at", 0], ["at", 0], ["unobs"], ["unobs"]]
 
 
 def _ci_filter(name: str) -> set[str]:

@@ -50,6 +50,7 @@ Zero trace files, zero parsed ticks, or a file that parses to nothing is an erro
 | `bug-1587-B5-stale-canary-success` | #1587 B5 | RedHoldsUntilEvidence | (pipe model) |
 | `bug-1583-S1-alert-lights-dot` | #1583 S1 | NoStuckAlert | (dot model) |
 | `bug-2021-lost-measurement` | #2021 | RedHoldsUntilEvidence | (transcripts model; found and fixed inside #2021) |
+| `bug-2021-never-measured` | #2021 | MissingIsRed | (transcripts model; found in review round 1 of #2021, fixed there) |
 | `bug-renewable-grace` | S1a-6 (8eecb5ee) | NoFalseGreenStall | 67d23f14 reproduces → fixed (main 62f55b09, #1602) |
 | `bug-renewable-grace-ingest` | S1a-6 (8eecb5ee) | NoFalseGreenStall | 67d23f14 reproduces → fixed (main 62f55b09, #1602) |
 | `bug-renewable-grace-stores` | S1a-6 (8eecb5ee) | NoFalseGreenStall | 67d23f14 reproduces → fixed (main 62f55b09, #1602) |
@@ -63,6 +64,12 @@ Zero trace files, zero parsed ticks, or a file that parses to nothing is an erro
 3. The next tick reads a fresh archive and no measurement. "No measurement" was passed on as "no gap": `transcripts` goes green while the sessions are still in no archive.
 
 Fixed before merge: a missing measurement is UNOBSERVED, and the persisted gap holds until a new measurement has none.
+
+### #2021: no measurement ever, and nothing says so
+1. The nightly run verifies an archive and logs its row, but cannot write `session-coverage.json`.
+2. The tick reads a fresh archive and no measurement. That was read as "not measured yet": `transcripts` is green, this night and every night after it.
+
+Fixed before merge: each nightly row says that it measures coverage, and with such a row in the log a missing measurement is red.
 
 ### #1583 R1 B1: an empty queue repays a failed store canary
 1. The store path breaks, and the nightly round trip writes a failed receipt. The tick reads it: canary failed once, `stores` amber.

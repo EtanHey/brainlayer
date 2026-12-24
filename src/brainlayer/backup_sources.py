@@ -9,14 +9,15 @@ moved, removed or inserted between others.
 from __future__ import annotations
 
 import os
-import shutil
-import sqlite3
-import tempfile
-from collections.abc import Iterator, Sequence
-from contextlib import closing
-from dataclasses import dataclass
+from collections import Counter
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from fnmatch import fnmatch
 from pathlib import Path
+from typing import Any
+
+from .backup_daily import BackupTimeoutError
+from .session_stores import live_stat, login_words, name_words
 
 # A session file untouched this long is finished: from then on it must be in an archive.
 SETTLED_SECONDS = 2 * 24 * 60 * 60
@@ -28,7 +29,7 @@ SQLITE_SIDECARS = ("-wal", "-shm")
 
 
 def _sqlite(*patterns: str) -> tuple[str, ...]:
-    """A SQLite store is one restore unit: the database with its WAL and shared-memory files."""
+    """The first twelve rows keep a store as raw files: the database with its WAL and shared-memory files."""
     return tuple(pattern + sidecar for pattern in patterns for sidecar in ("", *SQLITE_SIDECARS))
 
 
@@ -37,12 +38,13 @@ class BackupSourceRoot:
     path: Path
     include_globs: tuple[str, ...] = JSONL
     tool: str = ""
-    # Rows added after the first twelve: their old, never-archived files go up in bounded parts.
+    # Rows added after the first twelve: their old, never-archived files go up in bounded parts, their
+    # SQLite stores as one clean private copy (``session_stores``), and login-like names stay out.
     added: bool = False
     # Name each folder directly under the root as its own tool (T3 providers, other account homes).
     per_folder: bool = False
-    # A SQLite store with rows in one of these tables also holds login data and is held back.
-    login_tables: tuple[str, ...] = ()
+    # An added row follows no link that leaves this folder.
+    home: Path | None = None
 
     def label(self, path: Path) -> str:
         """The tool's name in counts and messages. Never a file name."""
@@ -102,20 +104,15 @@ class _Added:
     root: str
     globs: tuple[str, ...]
     per_folder: bool = False
-    login_tables: tuple[str, ...] = ()
 
-
-OPENCODE_LOGIN = ("account", "control_account")
-KIRO_LOGIN = ("auth_kv",)
 
 # ``*/**/`` also enters a linked first-level folder, which ``**/`` alone does not.
 _ADDED: tuple[_Added, ...] = (
     _Added(
         T3_PROVIDER,
         ".t3/userdata/providers",
-        (*JSONL, *JSONL_ZST, *_sqlite("**/*.db", "**/*.sqlite", "**/*.sqlite3"), "**/*.pb"),
+        (*JSONL, *JSONL_ZST, "**/*.db", "**/*.sqlite", "**/*.sqlite3", "**/*.pb"),
         per_folder=True,
-        login_tables=(*OPENCODE_LOGIN, *KIRO_LOGIN),
     ),
     _Added(CODEX_COMPRESSED, ".codex/sessions", JSONL_ZST),
     _Added(CODEX_ARCHIVED, ".codex/archived_sessions", (*JSONL, *JSONL_ZST)),
@@ -132,10 +129,10 @@ _ADDED: tuple[_Added, ...] = (
         ),
         per_folder=True,
     ),
-    _Added("cursor chats", ".cursor/chats", (*_sqlite("**/*.db"), "**/*.json", "**/*.jsonl")),
+    _Added("cursor chats", ".cursor/chats", ("**/*.db", "**/*.json", "**/*.jsonl")),
     # Databases only: the JSON beside them is tool descriptions and MCP login files.
-    _Added("cursor project databases", ".cursor/projects", _sqlite("**/*.db", "**/*.sqlite")),
-    _Added("grok", ".grok", (*JSONL, *_sqlite("**/*.sqlite", "**/*.db"), "sessions/**/*.json")),
+    _Added("cursor project databases", ".cursor/projects", ("**/*.db", "**/*.sqlite")),
+    _Added("grok", ".grok", (*JSONL, "**/*.sqlite", "**/*.db", "sessions/**/*.json")),
     _Added("gemini cli chats", ".gemini/tmp", ("**/*.json", "**/*.jsonl")),
     _Added(
         "antigravity app",
@@ -144,7 +141,7 @@ _ADDED: tuple[_Added, ...] = (
             f"{app}/{pattern}"
             for app in ("antigravity", "antigravity-ide", "antigravity-backup")
             for pattern in (
-                *_sqlite("**/*.db"),
+                "**/*.db",
                 "**/*.jsonl",
                 "conversations/**/*.pb",
                 "implicit/**/*.pb",
@@ -158,7 +155,9 @@ _ADDED: tuple[_Added, ...] = (
         "codex app",
         "",
         (
-            *_sqlite(".codex/sqlite/*.db", ".codex/sqlite/*.sqlite", ".codex/state_*.sqlite"),
+            ".codex/sqlite/*.db",
+            ".codex/sqlite/*.sqlite",
+            ".codex/state_*.sqlite",
             f"{_APP_SUPPORT}/Codex/**/*.jsonl",
             f"{_APP_SUPPORT}/Codex/**/*.jsonl.zst",
         ),
@@ -175,18 +174,29 @@ _ADDED: tuple[_Added, ...] = (
             ".codex-*/session_index.jsonl",
         ),
     ),
-    _Added("zed", f"{_APP_SUPPORT}/Zed", (*_sqlite("threads/*.db"), "conversations/**/*.json")),
-    _Added(
-        "opencode",
-        ".local/share/opencode",
-        ("storage/**/*.json", *_sqlite("*.db")),
-        login_tables=OPENCODE_LOGIN,
-    ),
+    _Added("zed", f"{_APP_SUPPORT}/Zed", ("threads/*.db", "conversations/**/*.json")),
+    _Added("opencode", ".local/share/opencode", ("storage/**/*.json", "*.db")),
     _Added(
         "kiro",
         "",
-        (".kiro/sessions/**/*.json", ".kiro/sessions/**/*.jsonl", *_sqlite(f"{_APP_SUPPORT}/kiro-cli/*.sqlite3")),
-        login_tables=KIRO_LOGIN,
+        (".kiro/sessions/**/*.json", ".kiro/sessions/**/*.jsonl", f"{_APP_SUPPORT}/kiro-cli/*.sqlite3"),
+    ),
+    _Added("claude transcripts", "", (".claude/transcripts/**/*.jsonl", ".claude-*/transcripts/**/*.jsonl")),
+    # VS Code and the editors built on it keep one file per chat, and the chat's edits beside it.
+    _Added(
+        "editor chats",
+        _APP_SUPPORT,
+        tuple(
+            f"{editor}/User/{place}.{suffix}"
+            for editor in ("Code", "Code - Insiders", "VSCodium", "Cursor", "Windsurf")
+            for place in (
+                "workspaceStorage/*/chatSessions/*",
+                "workspaceStorage/*/chatEditingSessions/**/*",
+                "globalStorage/*[cC]hatSessions/*",
+            )
+            for suffix in ("json", "jsonl")
+        ),
+        per_folder=True,
     ),
 )
 
@@ -195,11 +205,28 @@ def source_roots(home: Path | None = None) -> list[BackupSourceRoot]:
     """Every row, in archive-index order."""
     home = Path.home() if home is None else home
     return [BackupSourceRoot(home / root, globs, tool) for tool, root, globs in _ORIGINAL] + [
-        BackupSourceRoot(home / row.root, row.globs, row.tool, True, row.per_folder, row.login_tables) for row in _ADDED
+        BackupSourceRoot(home / row.root, row.globs, row.tool, True, row.per_folder, home) for row in _ADDED
     ]
 
 
-# No file with one of these names enters an archive, whichever row matched it and whatever it links to.
+# The first twelve rows leave out only these: exact login file names, no conversation's title.
+LOGIN_FILE_NAMES = frozenset(
+    {
+        ".env",
+        ".claude.json",
+        ".credentials.json",
+        "auth.json",
+        "credentials.json",
+        "google_accounts.json",
+        "mcp-auth.json",
+        "mcp_config.json",
+        "oauth_creds.json",
+        "token.json",
+        "tokens.json",
+    }
+)
+# An added row also leaves out these, and every name made only of login words and the words below.
+# What the names leave out is counted per tool and shown: a conversation can have such a title.
 PRIVATE_NAMES = (
     ".env*",
     "*.env",
@@ -226,6 +253,14 @@ PRIVATE_NAMES = (
     "*.key",
     "installation_id",
 )
+_LOGIN_NAME_FILLERS = frozenset(
+    "access active anthropic antigravity api app backup bearer browser cache claude cli client codex config copilot "
+    "cursor current data default dev device file files gemini github google grok info json jsonl key keys kiro kv list "
+    "local mcp my new old openai opencode private prod profile provider public refresh saved server service "
+    "session sessions settings shared state status store t test user users vscode windsurf zed".split()
+)
+# A link to anything below one of these is a link to logins, whatever the file is called.
+LOGIN_FOLDERS = frozenset({".ssh", ".aws", ".azure", ".gnupg", ".kube", ".docker", "gcloud", "keychains", "gh"})
 # Folders that are never session stores. Checked below the root of an added row, and by the search.
 PRUNED_FOLDERS: dict[str, str] = {
     "node_modules": "installed packages",
@@ -249,9 +284,23 @@ PRUNED_FOLDERS: dict[str, str] = {
 }
 
 
-def is_private(path: Path) -> bool:
+def is_login_file(path: Path) -> bool:
     name = path.name.lower()
-    return any(fnmatch(name, pattern) for pattern in PRIVATE_NAMES)
+    return name in LOGIN_FILE_NAMES or name.startswith(".env")
+
+
+def is_private(path: Path) -> bool:
+    """Whether a file's name says it holds logins or settings. A store goes by its tables instead."""
+    name = path.name.lower()
+    if any(fnmatch(name, pattern) for pattern in PRIVATE_NAMES):
+        return True
+    if name.endswith(SQLITE_SUFFIXES):
+        return False
+    words = name_words(path.name.rpartition(".")[0] or path.name)
+    login = login_words(words)
+    return bool(login) and all(
+        place in login or word in _LOGIN_NAME_FILLERS or word.isdigit() for place, word in enumerate(words)
+    )
 
 
 def is_pruned(folder: str) -> bool:
@@ -286,9 +335,28 @@ class SourceFile:
     def tool(self) -> str:
         return self.root.label(self.path)
 
+    @property
+    def store(self) -> bool:
+        """Archived as a clean private copy; ``mtime`` and ``size`` then include the store's log."""
+        return self.root.added and self.path.name.endswith(SQLITE_SUFFIXES)
 
-def iter_source_files(roots: Sequence[Path | BackupSourceRoot]) -> Iterator[SourceFile]:
+
+@dataclass
+class Skipped:
+    """Files a row matches and the job leaves out by rule, per tool."""
+
+    login_names: Counter[str] = field(default_factory=Counter)
+    links_outside: Counter[str] = field(default_factory=Counter)
+    paths: set[str] = field(default_factory=set)
+
+    def add(self, kind: Counter[str], tool: str, path: Path, resolved: Path) -> None:
+        kind[tool] += 1
+        self.paths.update((str(path.parent.resolve() / path.name), str(resolved)))
+
+
+def iter_source_files(roots: Sequence[Path | BackupSourceRoot], skipped: Skipped | None = None) -> Iterator[SourceFile]:
     """Every session file the table matches. Two accounts sharing one folder yield one ``first`` each file."""
+    skipped = Skipped() if skipped is None else skipped
     seen_paths: set[Path] = set()
     seen_bytes: set[Path] = set()
     for index, given in enumerate(roots):
@@ -296,10 +364,12 @@ def iter_source_files(roots: Sequence[Path | BackupSourceRoot]) -> Iterator[Sour
         base = root.path.expanduser()
         if not base.exists():
             continue
-        root = BackupSourceRoot(base, root.include_globs, root.tool, root.added, root.per_folder, root.login_tables)
+        root = replace(root, path=base)
+        home = Path(os.path.realpath(root.home)) if root.home is not None else None
+        real_base = Path(os.path.realpath(base))
         for pattern in root.include_globs:
             for path in sorted(base.glob(pattern)):
-                if path in seen_paths or is_private(path):
+                if path in seen_paths:
                     continue
                 if root.added and any(is_pruned(part) for part in path.relative_to(base).parts[:-1]):
                     continue
@@ -307,47 +377,52 @@ def iter_source_files(roots: Sequence[Path | BackupSourceRoot]) -> Iterator[Sour
                     if not path.is_file():
                         continue
                     resolved = path.resolve()
-                    info = path.stat()
+                    store = root.added and path.name.endswith(SQLITE_SUFFIXES)
+                    info = resolved.stat()
+                    mtime, size = live_stat(resolved) if store else (info.st_mtime, info.st_size)
+                except BackupTimeoutError:
+                    raise
                 except OSError:
                     continue  # Gone since the listing; the next run sees whatever replaced it.
-                if is_private(resolved):
-                    continue
                 seen_paths.add(path)
-                yield SourceFile(index, root, path, resolved, info.st_mtime, info.st_size, resolved not in seen_bytes)
+                if home is not None and home not in resolved.parents:
+                    skipped.add(skipped.links_outside, root.label(path), path, resolved)
+                    continue
+                if _holds_logins(root, path, resolved, linked=real_base not in resolved.parents):
+                    skipped.add(skipped.login_names, root.label(path), path, resolved)
+                    continue
+                yield SourceFile(index, root, path, resolved, mtime, size, resolved not in seen_bytes)
                 seen_bytes.add(resolved)
 
 
-def has_row(connection: sqlite3.Connection, table: str) -> bool:
-    """Whether a table has a row. SQLite cannot bind a table name, so it is quoted as an identifier."""
-    quoted = table.replace('"', '""')
-    return connection.execute(f'SELECT 1 FROM "{quoted}" LIMIT 1').fetchone() is not None  # noqa: S608
-
-
-def holds_login_data(database: Path, tables: Sequence[str], scratch: Path | None = None) -> bool:
-    """Whether a store the table marks also carries login rows. Unreadable counts as yes.
-
-    A store with a WAL is read from a copy: opening it in place would create or change files beside it.
-    """
-    if not tables:
-        return False
-
-    def has_login_rows(connection: sqlite3.Connection) -> bool:
-        present = {name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        return any(has_row(connection, table) for table in tables if table in present)
-
-    try:
-        wal = Path(f"{database}-wal")
-        if not wal.exists() or wal.stat().st_size == 0:
-            with closing(sqlite3.connect(f"{database.absolute().as_uri()}?immutable=1", uri=True)) as connection:
-                return has_login_rows(connection)
-        with tempfile.TemporaryDirectory(prefix=".login-check-", dir=scratch) as folder:
-            copy = Path(folder) / "store.db"
-            shutil.copyfile(database, copy)
-            shutil.copyfile(wal, f"{copy}-wal")
-            with closing(sqlite3.connect(copy)) as connection:
-                return has_login_rows(connection)
-    except (OSError, sqlite3.Error):
+def _holds_logins(root: BackupSourceRoot, path: Path, resolved: Path, *, linked: bool) -> bool:
+    """By the name of the file, and by the name and place of what it links to."""
+    if not root.added:
+        return is_login_file(path) or is_login_file(resolved)
+    if linked and LOGIN_FOLDERS.intersection(part.lower() for part in resolved.parts[:-1]):
         return True
+    return is_private(path) or is_private(resolved)
+
+
+def archive_holds(
+    entry: Mapping[str, Any], receipts: Mapping[str, Any], live_archives: Mapping[str, str | None]
+) -> bool:
+    """Whether a file's recorded archive is on Drive with the bytes that were sent.
+
+    The job decides with this what to send again, and the coverage check what counts as backed up.
+    An archive from before receipts were kept has none: its recorded checksum has to match the live
+    one instead, or every old file would be sent once more. With neither, nothing is proven.
+    """
+    archive_id = entry.get("archive_id")
+    if not isinstance(archive_id, str) or archive_id not in live_archives:
+        return False
+    recorded = entry.get("archive_md5")
+    if not recorded or live_archives[archive_id] != recorded:
+        return False
+    receipt = receipts.get(entry.get("archive") or "")
+    if isinstance(receipt, Mapping) and receipt.get("archive_id") == archive_id:
+        return receipt.get("verified") is True
+    return True
 
 
 def second_account_link(home: Path | None = None) -> str:

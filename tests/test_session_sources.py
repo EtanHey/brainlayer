@@ -51,6 +51,13 @@ ADDED_SESSIONS = {
     "opencode parts": ".local/share/opencode/storage/message/s/m.json",
     "kiro": ".kiro/sessions/cli/s.jsonl",
     "kiro store": f"{APP_SUPPORT}/kiro-cli/data.sqlite3",
+    "claude transcripts": ".claude/transcripts/s.jsonl",
+    "claude transcripts of another account": ".claude-work/transcripts/s.jsonl",
+    "vs code chat": f"{APP_SUPPORT}/Code/User/workspaceStorage/ws/chatSessions/s.json",
+    "vs code chat as lines": f"{APP_SUPPORT}/Code/User/workspaceStorage/ws/chatSessions/s.jsonl",
+    "vs code chat without a folder": f"{APP_SUPPORT}/Code/User/globalStorage/emptyWindowChatSessions/s.json",
+    "vs code insiders chat": f"{APP_SUPPORT}/Code - Insiders/User/workspaceStorage/ws/chatSessions/s.json",
+    "vscodium chat": f"{APP_SUPPORT}/VSCodium/User/workspaceStorage/ws/chatSessions/s.json",
 }
 LOGIN_FILES = ("oauth_creds.json", "auth.json", ".env", "google_accounts.json", "mcp_config.json", "mcp-auth.json")
 
@@ -70,15 +77,30 @@ def put(home: Path, relative: str, content: bytes | None = None, *, age: float =
     return path
 
 
+def rows_of(store: Path | bytes, table: str, scratch: Path) -> list[tuple]:
+    """Restore a store from an archive, or read one on disk, and return a table's rows."""
+    if isinstance(store, bytes):
+        path = scratch / f"restored-{hashlib.sha256(store).hexdigest()[:12]}.db"
+        path.write_bytes(store)
+        store = path
+    with closing(sqlite3.connect(store)) as connection:
+        assert connection.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        return connection.execute(f"SELECT * FROM {table}").fetchall()
+
+
 def archived(archive: Path) -> dict[str, bytes]:
     with tarfile.open(archive, "r:gz") as tar:
         return {member.name: tar.extractfile(member).read() for member in tar.getmembers() if member.isfile()}
 
 
 class FakeDrive:
-    """Keeps every uploaded archive's bytes by object id."""
+    """Keeps a copy of every uploaded archive by name, and its checksum by object id."""
 
-    def __init__(self, monkeypatch):
+    def __init__(self, monkeypatch, folder: Path):
+        self.folder = folder
+        self.folder.mkdir()
+        self.kept: dict[str, Path] = {}
+        self.wrong_checksum = False
         self.names: list[str] = []
         self.md5: dict[str, str] = {}
         self.fail_on: str | None = None
@@ -95,7 +117,12 @@ class FakeDrive:
         if self.fail_on and self.fail_on in name:
             raise RuntimeError("upload refused")
         self.names.append(name)
-        md5 = hashlib.md5(Path(path).read_bytes()).hexdigest()
+        content = Path(path).read_bytes()
+        if self.wrong_checksum:
+            content = content[:-1]
+        self.kept[name] = self.folder / name
+        self.kept[name].write_bytes(content)
+        md5 = hashlib.md5(content).hexdigest()
         self.md5[f"id-{len(self.names)}"] = md5
         return {"id": f"id-{len(self.names)}", "name": name, "size": str(Path(path).stat().st_size), "md5Checksum": md5}
 
@@ -108,7 +135,7 @@ def home(monkeypatch) -> Path:
 @pytest.fixture
 def job(tmp_path, monkeypatch):
     """The installed entry point, with a fake Drive and a disk that has room."""
-    drive = FakeDrive(monkeypatch)
+    drive = FakeDrive(monkeypatch, tmp_path / "drive")
     drive.staging = tmp_path / "staging"
     drive.state = tmp_path / "state" / "jsonl-backup-state.json"
     drive.log = tmp_path / "logs" / "jsonl-backup.log"
@@ -127,6 +154,9 @@ def job(tmp_path, monkeypatch):
     drive.nightly_rows = lambda: rows(drive.log)
     drive.backlog_rows = lambda: rows(jsonl_backup.backlog_log_path(drive.log))
     drive.coverage = lambda: json.loads((drive.state.parent / "session-coverage.json").read_text())
+    drive.recorded = lambda: {
+        path: entry["archive"] for path, entry in json.loads(drive.state.read_text())["files"].items()
+    }
     drive.stored = lambda: {
         name: content for path in drive.staging.glob("*.tar.gz") for name, content in archived(path).items()
     }
@@ -134,7 +164,7 @@ def job(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("source", ADDED_SESSIONS)
-def test_the_old_list_misses_each_source_and_the_job_archives_its_exact_bytes(source, home, job):
+def test_the_old_list_misses_each_source_and_the_job_archives_it(source, home, job, tmp_path):
     path = put(home, ADDED_SESSIONS[source])
 
     old_list = backup_sources.source_roots(home)[:ORIGINAL_ROWS]
@@ -142,7 +172,11 @@ def test_the_old_list_misses_each_source_and_the_job_archives_its_exact_bytes(so
 
     assert jsonl_backup.main() == 0
 
-    assert list(job.stored().values()) == [path.read_bytes()]
+    [stored] = job.stored().values()
+    if path.name.endswith(backup_sources.SQLITE_SUFFIXES):
+        assert rows_of(stored, "messages", tmp_path) == [(ADDED_SESSIONS[source],)]
+    else:
+        assert stored == path.read_bytes()
 
 
 def test_the_job_reads_the_shared_table_and_keeps_no_list_of_its_own(home, job, monkeypatch):
@@ -188,6 +222,8 @@ def test_rows_keep_their_place_because_archives_name_them_by_position():
         "zed",
         "opencode",
         "kiro",
+        "claude transcripts",
+        "editor chats",
     ], "append a new row at the end: a row that moves makes every old archive name the wrong tool"
 
 
@@ -208,36 +244,6 @@ def test_no_login_file_enters_an_archive(home, job, tmp_path):
     assert len(stored) == len(sessions)
     assert not [name for name in stored if Path(name).name in LOGIN_FILES]
     assert secret not in stored.values()
-
-
-@pytest.mark.parametrize(
-    ("store", "table"),
-    [
-        (".local/share/opencode/opencode.db", "account"),
-        (f"{APP_SUPPORT}/kiro-cli/data.sqlite3", "auth_kv"),
-        (".t3/userdata/providers/kiro/home/data.sqlite3", "auth_kv"),
-    ],
-)
-def test_a_store_that_also_holds_login_rows_is_held_back_until_it_is_clean(home, job, store, table):
-    path = put(home, store)
-    with closing(sqlite3.connect(path)) as connection:
-        connection.execute(f"CREATE TABLE {table} (token TEXT)")
-        connection.execute(f"INSERT INTO {table} VALUES ('fake-login-secret')")
-        connection.commit()
-    os.utime(path, (time.time() - HOUR,) * 2)
-
-    jsonl_backup.main()
-
-    assert job.stored() == {}
-    assert job.nightly_rows()[-1]["held_back_login_file_count"] == 1
-    assert len(job.coverage()["decision_pending"]) == 1
-
-    with closing(sqlite3.connect(path)) as connection:
-        connection.execute(f"DELETE FROM {table}")
-        connection.commit()
-    os.utime(path, (time.time() - HOUR,) * 2)
-    jsonl_backup.main()
-    assert len(job.stored()) == 1
 
 
 def test_two_accounts_sharing_one_folder_are_archived_once_and_counted_on_both_lines(home, job):
@@ -298,39 +304,25 @@ def tool_with_open_store(path: Path):
         yield execute
 
 
-def test_login_rows_still_in_the_wal_hold_a_store_back_and_the_check_leaves_no_file(home, tmp_path):
-    path = home / "store.db"
-    with tool_with_open_store(path) as execute:
-        execute("CREATE TABLE auth_kv (token TEXT)")
-        execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        assert backup_sources.holds_login_data(path, ("auth_kv",)) is False
-        execute("INSERT INTO auth_kv VALUES ('fake-login-secret')")
-        before = sorted(home.glob("store.db*"))
-        assert backup_sources.holds_login_data(path, ("auth_kv",), tmp_path) is True
-        assert sorted(home.glob("store.db*")) == before and not list(tmp_path.glob(".login-check-*"))
-    path.write_bytes(b"not a database")
-    assert backup_sources.holds_login_data(path, ("auth_kv",)) is True
-
-
-@pytest.mark.parametrize("name", [".grok/sessions/s/s.sqlite", ".cursor/chats/w/c/store.db"])
-def test_a_store_and_its_sidecars_are_one_unit_that_restores_every_row(home, job, tmp_path, name):
-    path = home / name
+def test_a_store_in_an_old_row_keeps_its_raw_files(home, job, tmp_path):
+    """The first twelve rows keep their contract: the database, its WAL and its shared-memory file, byte for byte."""
+    path = home / ".gemini/antigravity-cli/conversations/c.db"
     path.parent.mkdir(parents=True)
     with tool_with_open_store(path) as execute:
         execute("CREATE TABLE messages (body TEXT)")
         execute("INSERT INTO messages VALUES ('only in the WAL')")
-        for part in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
+        parts = (path, Path(f"{path}-wal"), Path(f"{path}-shm"))
+        for part in parts:
             os.utime(part, (time.time() - HOUR,) * 2)
         jsonl_backup.main()
         stored = job.stored()
+        assert stored == {f"source-8/{part.name}": part.read_bytes() for part in parts}
 
-    assert len(stored) == 3
     restored = tmp_path / "restored"
     restored.mkdir()
     for member, content in stored.items():
         (restored / Path(member).name).write_bytes(content)
-    with closing(sqlite3.connect(restored / path.name)) as copy:
-        assert copy.execute("SELECT body FROM messages").fetchall() == [("only in the WAL",)]
+    assert rows_of(restored / path.name, "messages", tmp_path) == [("only in the WAL",)]
 
 
 def old_files(home: Path, folder: str, count: int, *, first_age: float, size: int = 100) -> list[Path]:
@@ -366,7 +358,8 @@ def test_old_files_go_up_after_the_nightly_files_newest_first_with_t3_before_all
     row = job.nightly_rows()[-1]
     assert row["backlog_remaining_file_count"] == 10 and row["backlog_remaining_bytes"] == 1000
     assert [row["backlog_remaining_file_count"] for row in job.backlog_rows()] == [8, 6, 4]
-    assert job.coverage()["backlog"] == {"files_waiting": 4, "runs_without_progress": 0, "problem": None}
+    backlog = job.coverage()["backlog"]
+    assert (backlog["files_waiting"], backlog["runs_without_progress"], backlog["problem"]) == (4, 0, None)
 
     monkeypatch.setattr(jsonl_backup, "_today", lambda: "2030-01-02")
     jsonl_backup.main()
@@ -388,24 +381,85 @@ def test_a_backlog_archive_is_never_mistaken_for_a_nightly_one():
     assert date_of(f"{prefix}backlog-2026-12-25-051000000000-1.tar.gz") is None
 
 
-def test_a_failed_backlog_part_leaves_the_nightly_result_and_its_files_alone(home, job, monkeypatch):
+def test_a_failed_backlog_part_leaves_the_nightly_result_alone_and_the_next_run_sends_it(home, job, monkeypatch):
+    """Deleting the archive would destroy what may be the only copy of a file that is gone by tomorrow."""
     monkeypatch.setenv(jsonl_backup.BACKLOG_PART_BYTES_ENV, "100")
-    old_files(home, ".grok/sessions", 4, first_age=10 * DAY)
+    files = old_files(home, ".grok/sessions", 4, first_age=10 * DAY)
     job.fail_on = "backlog"
 
-    for run in range(1, 4):
-        monkeypatch.setattr(jsonl_backup, "_today", lambda run=run: f"2030-01-0{run}")
+    assert jsonl_backup.main() == 0
+
+    assert job.nightly_rows()[-1]["uploaded"] is True
+    backlog = job.coverage()["backlog"]
+    assert (backlog["files_waiting"], backlog["runs_without_progress"]) == (3, 1)
+    assert backlog["problem"] == "stopped by RuntimeError"
+    [kept] = job.staging.glob("*backlog*")
+    [member] = archived(kept)
+    assert job.backlog_rows()[-1]["kept"] is True
+    gone = home / ".grok" / member.partition("/")[2]
+    content = gone.read_bytes()
+    gone.unlink()
+
+    job.fail_on = None
+    monkeypatch.setattr(jsonl_backup, "_today", lambda: "2030-01-02")
+    assert jsonl_backup.main() == 0
+
+    assert kept.name in job.names and archived(kept)[member] == content
+    assert job.backlog_rows()[1]["resumed"] is True
+    assert set(job.stored().values()) == {content, *(path.read_bytes() for path in files if path != gone)}
+    assert job.coverage()["backlog"]["archives_not_sent"] == 0
+
+
+def test_unsent_archives_never_fill_the_disk(home, job, monkeypatch):
+    monkeypatch.setenv(jsonl_backup.BACKLOG_PART_BYTES_ENV, "100")
+    old_files(home, ".grok/sessions", 9, first_age=10 * DAY)
+    job.fail_on = "backlog"
+
+    for night in range(1, 7):
+        monkeypatch.setattr(jsonl_backup, "_today", lambda night=night: f"2030-01-0{night}")
         assert jsonl_backup.main() == 0
-        if run == 1:
-            assert job.nightly_rows()[-1]["uploaded"] is True
-            assert job.coverage()["backlog"] == {
-                "files_waiting": 3,
-                "runs_without_progress": 1,
-                "problem": "stopped by RuntimeError",
-            }
-        # The unrecorded partial is removed, or each failing night would keep another copy.
-        assert not list(job.staging.glob("*backlog*"))
-    assert job.nightly_rows()[-1]["verified"] is True
+        assert len(list(job.staging.glob("*backlog*"))) == min(night, jsonl_backup.BACKLOG_MAX_UNSENT_PARTS)
+    assert job.coverage()["backlog"]["problem"] == "3 finished archives are not sent yet"
+
+
+def test_a_part_that_can_never_be_sent_does_not_hold_up_the_files_behind_it(home, job, monkeypatch):
+    monkeypatch.setenv(jsonl_backup.BACKLOG_PART_BYTES_ENV, "100")
+    old_files(home, ".grok/sessions", 5, first_age=10 * DAY)
+    job.fail_on = "backlog"
+    jsonl_backup.main()
+    [stuck] = job.staging.glob("*backlog*")
+
+    job.fail_on = stuck.name
+    monkeypatch.setattr(jsonl_backup, "_today", lambda: "2030-01-02")
+    jsonl_backup.main()
+
+    assert len(set(job.stored())) == 5 and job.coverage()["backlog"]["files_waiting"] == 0
+    assert stuck.exists() and job.coverage()["backlog"]["archives_not_sent"] == 1
+
+
+def test_a_file_in_use_does_not_hold_up_the_files_behind_it(home, job, monkeypatch):
+    """The newest waiting file comes first; while its tool writes it, the parts take the ones after it."""
+    monkeypatch.setenv(jsonl_backup.BACKLOG_PART_BYTES_ENV, "100")
+    put(home, ".t3/userdata/providers/busy/log.jsonl", b"b" * 101, age=5)
+    old_files(home, ".grok/sessions", 3, first_age=10 * DAY)
+
+    jsonl_backup.main()
+
+    assert len([name for name in job.stored() if name.startswith("source-19/")]) == 3
+    assert job.backlog_rows()[0]["left_out"] == {"t3 provider busy": {"in use": 1}}
+
+
+def test_a_unit_larger_than_a_part_goes_alone_with_its_size_in_the_log(home, job, monkeypatch):
+    monkeypatch.setenv(jsonl_backup.BACKLOG_PART_BYTES_ENV, "100")
+    put(home, ".grok/sessions/small-new.jsonl", b"n" * 10, age=10 * DAY)
+    put(home, ".grok/sessions/large.jsonl", b"l" * 500, age=11 * DAY)
+    put(home, ".grok/sessions/small-old.jsonl", b"o" * 10, age=12 * DAY)
+
+    jsonl_backup.main()
+
+    large, small = job.backlog_rows()
+    assert (large["bundled_file_count"], large["bundled_source_bytes"], large["larger_than_one_part"]) == (1, 500, True)
+    assert (small["bundled_source_bytes"], small["larger_than_one_part"]) == (10, False)
 
 
 def test_a_backlog_part_waits_when_the_disk_has_no_room(home, job):

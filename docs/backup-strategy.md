@@ -160,11 +160,27 @@ folder inside every archive ever made, so rows are never moved, removed or inser
 
 - Transcripts are stored as they are on disk. A `.jsonl.zst` is stored under its own name, still
   compressed; a restore decompresses it.
-- A SQLite store is copied raw as one unit: database, `-wal` and `-shm` together.
+- **SQLite stores.** The first twelve rows keep their raw files: database, `-wal` and `-shm`, byte for
+  byte. Every later row archives one clean file per store instead. The job never opens the tool's own
+  file: it copies the database with its log, copies again if either changed meanwhile, checks the copy,
+  removes its login tables and writes what is left into one compact file. To restore, put that file in
+  the store's place, with no `-wal` or `-shm` beside it. The archive records what the live store looked
+  like at that moment, so a store in use is archived every night it changed.
 - T3's provider folder matches any provider that appears there. `.claude-*` and `.codex-*` homes match too.
 - Links are resolved. Two accounts that share one folder are archived once and counted on both lines.
-- Files that hold logins never enter an archive (`PRIVATE_NAMES`), whatever row or link reaches them.
-  An opencode or Kiro store that also holds login rows is held back and reported.
+- **Logins stay out.** The first twelve rows leave out exact login file names only (`LOGIN_FILE_NAMES`).
+  A later row also leaves out names that say logins or settings (`PRIVATE_NAMES`, and names made only of
+  login words), and tables whose name has a login word in it, in any case: `AuthTokens`, `api_keys`,
+  `account`. A store whose login tables cannot be removed is held back and named. What names and tables
+  leave out is counted per tool in the check's output, because a conversation can have such a title and
+  a table named `token_usage` is no login. A login typed into a conversation, or kept in a table with
+  another name, is not found.
+- A link in a later row that leads out of the home folder, or to a folder that only holds logins, is not
+  followed. It is counted per tool.
+- **One bad file never costs another its night.** A file or store that cannot be read, copied or checked
+  is left out alone, and the log and the check name its tool, with a count and the reason.
+- A file counts as backed up only when Drive's checksum of its archive was right and the archive is in
+  the latest Drive listing. After a wrong checksum the run fails and the files are sent again.
 
 ### Old files of an added source
 
@@ -181,8 +197,12 @@ parts of older files, newest first, T3's provider folders before all others.
 | Free disk left after a part | 45 GiB on an M4, 15 GiB elsewhere, and always 2 GiB of raw free space | |
 
 Each part is its own archive (`claude-jsonl-backlog-...`), recorded before the next one starts, with a
-row in `jsonl-backup-backlog.log`. A part that fails changes nothing about the nightly run; its files
-wait for the next one. The nightly log row says how many files and bytes were still waiting
+row in `jsonl-backup-backlog.log`. A part that fails changes nothing about the nightly run. If its
+archive was finished, it stays on disk and the next run sends that one first: a local archive without
+proof on Drive is never deleted. While three wait, no new one is made, and the free-disk limit
+above still holds, so the disk they take stays bounded. A part passes over files in use and files that
+cannot be read; the ones behind them move on. A file larger than one part goes alone, with its size in
+the log. Changed stores that do not fit into the nightly archive's one part of store bytes go first. The nightly log row says how many files and bytes were still waiting
 (`backlog_remaining_file_count`, `backlog_remaining_bytes`).
 
 ### The coverage check
@@ -193,23 +213,35 @@ The health sweep only reads that file. `brainlayer health-check` prints it.
 - **Per tool, two integers:** session files on disk and session files in the backup. Codex plain, Codex
   compressed, Codex archived and each Claude account have their own line. One more line says whether
   the second Claude account's folder is a link. Tool names, integers and yes or no only.
-- **Red** when a tool folder holds recent session files that no row matches (named, with a count), when
-  a source's newest finished session (untouched for two days) is in no archive, when three runs in a
-  row moved none of the waiting old files, or when the measurement failed or is older than 54 hours.
-  A missing measurement never clears a known gap; only a new measurement without one does.
-- **Said, but not red:** old files still waiting, a folder that could not be searched to the end, and
-  stores that wait for a decision.
+- **Red**, always by tool name:
+  - a tool folder holds recent session files that no row matches;
+  - a source's newest finished session (untouched for two days) is in no archive;
+  - a file or store "could not be checked": it cannot be read, or it is damaged;
+  - a store has had no archive for three nights, also when it is in use every day;
+  - a finished archive has waited three nights for Drive, or three runs in a row moved none of the
+    waiting old files;
+  - three nights in a row did not get to the end of a tool's folder;
+  - the measurement failed, is older than 54 hours, or is missing although a nightly run is in the log.
+    "Not measured yet" exists only before the first such run.
+- A missing or partial measurement never clears a known gap; only one that saw the whole folder does.
+- **Said, but not red:** old files still waiting, files the next nights still have to look into (one
+  night looks into 500 files per tool, never-seen ones first), what was left out tonight because it kept
+  changing or found no room, and stores that wait for a decision.
 
 The search looks at dot folders in the home folder, `.config`, `.local/share`,
 `Library/Application Support` and T3's provider folder. A file counts as a session when it sits in a
 folder named for sessions, or when its first lines or its table names look like a conversation. A tool
-that keeps sessions in any other shape or place is not found.
+that keeps sessions in any other shape or place is not found. A store with rows still in its log is read
+through a private copy of at most 2 GiB. A database file that is not SQLite, for example an encrypted
+one, "could not be checked"; if it holds no sessions, give its tool an exception.
 
 To leave something out, add a `CoverageException` with a reason; one without a reason is refused.
 
 **Not backed up, decision pending:** T3's own database (`~/.t3/userdata/state*.sqlite`) and the Cursor
 app's `state.vscdb`. Both hold login data beside the conversations, and T3's is too large for a daily
 archive. The check names them on every run.
+
+An install whose state file has no receipts yet uploads its files once more on its first run.
 
 ## Why This Approach
 

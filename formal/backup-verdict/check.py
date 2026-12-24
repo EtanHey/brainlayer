@@ -283,6 +283,13 @@ CASES: list[dict[str, str]] = [
         "pr": "#2021",
         "what": "a coverage measurement that disappears clears a known gap (fail-first: tests/test_session_coverage.py)",
     },
+    {
+        "name": "bug-2021-never-measured",
+        "module": "TranscriptVerdict",
+        "expect": "MissingIsRed",
+        "pr": "#2021",
+        "what": "no measurement after a logged nightly run stays quiet for ever (fail-first: tests/test_session_coverage.py)",
+    },
     # --- conformance: random model behaviours replayed through the real evaluate() ---------
     {
         "name": "conform-ingest-main",

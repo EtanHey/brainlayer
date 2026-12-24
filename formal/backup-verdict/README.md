@@ -40,7 +40,7 @@ digest-pinned (sha256 `936a2620…0e88`, the same jar as the local one).
 |---|---|---|
 | `BackupVerdict.tla` | backup-daily receipts (snapshot, upload, removal after a verified upload, abandoned, superseded, revoked, local-only re-verify), `backup_facts()`, `_verified_age`, `evaluate()` for `backup_local` and `backup_offsite` with wake grace, monitoring gaps, unreadable-log ticks, and the weekly VACUUM gate | `NoFalseGreen`, `RedHoldsUntilEvidence`, `TruthfulSnapshotLabel`, `VacuumNeedsFreshSnapshot`, and `NoFalseGreenStrict` (a documented design limit) |
 | `PipeVerdict.tla` | `evaluate()` for `drive_auth` (latch), and for `ingest`, `embedding` and `stores` (pending queue + latched round-trip canary), all three through `_stall_age` → `_graced_age` with wake grace (renewable today, one window per episode under S1a-6), plus hysteresis, and #1686's daemon evidence for `embedding` (`Daemon`: stall age controls severity; recent progress or a load pause can soften red to amber, retaining the stall clock and grace. Historical modes retain #1686 behavior) | `RedHoldsUntilEvidence` (section 3d's "what clears red"), `RedToGreenNeedsConsecutive`, `RedClearsToGreenOnlyOnEvidence` (the docstring's weaker reading) |
-| `TranscriptVerdict.tla` | `evaluate()` for `transcripts`: archive age with wake grace, plus the coverage gap (#2021): sessions on this Mac that no archive holds, read from a measurement that may be lost | `GapIsRed`, `RedHoldsUntilEvidence`, `NoFalseGreen` |
+| `TranscriptVerdict.tla` | `evaluate()` for `transcripts`: archive age with wake grace, plus the coverage gap (#2021): sessions on this Mac that no archive holds, read from a measurement that may be lost, or never written although a nightly run is in the log | `GapIsRed`, `MissingIsRed`, `RedHoldsUntilEvidence`, `NoFalseGreen` |
 | `DotTable.tla` | the dot over all 11 checks (five behaviour classes), `badge_alerts()`, and the job-alert lifecycle (`maintenance.main` → `job_alerts.report`) | `NoStuckAlert` (a job alert never lights the dot; dot red ⇔ some check red; all green ⇒ dot green), `MonitorNeverRed`, `AlertClears` (liveness: a clean run clears its alert) |
 
 The properties in one sentence each:
@@ -80,7 +80,9 @@ not yet merged is `fixed_here: "no"`, and fails once the fix lands until someone
   there is checked in the modules above. `integrity`, `search` and `disk` are covered only at this
   class level.
 - `TranscriptVerdict`: 7 logical hours. A damaged, failed, stale or stuck measurement is one value, "gap",
-  because `judge()` turns each of them red. How the backup job measures coverage is not modelled.
+  because `judge()` turns each of them red. How the backup job measures coverage is not modelled. One
+  night is one step: the up to four hours in which an announced first measurement may still be running
+  (said, not red) are not a state.
 
 ## What is not covered
 

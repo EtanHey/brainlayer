@@ -188,7 +188,7 @@ stateDiagram-v2
 |---|---|---|---|---|---|
 | `backup_local` "Database snapshot (verified)" | ≤ 30 h | 30–54 h | > 54 h, or none | a new verified receipt | `BackupVerdict` NoFalseGreen, RedHoldsUntilEvidence, TruthfulSnapshotLabel |
 | `backup_offsite` | ≤ 30 h | 30–78 h | > 78 h | a new verified upload | `BackupVerdict` NoFalseGreen, RedHoldsUntilEvidence |
-| `transcripts` | ≤ 30 h, no gap | 30–54 h | > 54 h, or sessions on this Mac in no archive (#2021) | a new verified transcript backup, and a new measurement without a gap | `TranscriptVerdict` GapIsRed, RedHoldsUntilEvidence, NoFalseGreen (conformance vs real code) |
+| `transcripts` | ≤ 30 h, no gap | 30–54 h | > 54 h, or sessions on this Mac in no archive, or no measurement although a nightly run is logged (#2021) | a new verified transcript backup, and a new measurement without a gap | `TranscriptVerdict` GapIsRed, MissingIsRed, RedHoldsUntilEvidence, NoFalseGreen (conformance vs real code) |
 | `drive_auth` | ok | refresh failed | consent needed | an observed `ok` | `PipeVerdict` Focus=drive |
 | `integrity` | ok | — | corrupt | a clean result | `DotTable` two-state class |
 | `ingest` | fresh | > 10 min | > 30 min | 2 consecutive good ticks, advancing heartbeat | `PipeVerdict` Focus=ingest (S1a-5 F1–F3; conformance vs real code) |

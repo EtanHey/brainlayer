@@ -17,7 +17,7 @@
     },
     {
       "path": "src/brainlayer/health_facts.py",
-      "sha256": "6ca917212eec6294bd742a6b1ed2f8f2e3289c02240cfa9cf0fa78e4ab1159c8"
+      "sha256": "ac2d307b8d043ce63065303c3c09f1222a1ed4b8bcd25bbbd8738e3c4e46dfdf"
     },
     {
       "path": "src/brainlayer/watcher.py",
@@ -29,7 +29,7 @@
     },
     {
       "path": "src/brainlayer/health_check.py",
-      "sha256": "61c9c04d309d48ccb6e1c7a046be0f9e9cbe41ac55985206c58d8e88a14c02e4"
+      "sha256": "27fa184ab1d9a99db6c0f604654b36aa938cc2b6943ba6295fff72ee33a35b23"
     }
   ],
   "actions": {
@@ -45,7 +45,7 @@
     "Tick.vNext / goodNext / unk1": "health_verdict.py:702 evaluate, :749-777 unknown, evidence hold, measured catch-up and recovery hysteresis",
     "Tick.res0 (resumed_at)": "health_verdict.py:702 evaluate, :711-736 derives resume from the clock pair or sleep_gap_s",
     "NonGreen (dot ignores unknown)": "health_verdict.py:835-836; badge_state.py:128 badge_on = verdict.dot == RED",
-    "watcher_stalled is context only": "health_check.py:2097 emits it; health_facts.py:49 CHECK_FOR_CODE maps it to ingest context, never state",
+    "watcher_stalled is context only": "health_check.py:2099 emits it; health_facts.py:49 CHECK_FOR_CODE maps it to ingest context, never state",
     "Faults roots": "watcher.py:396 default_watch_roots (claude, codex, cursor, cursor-agent-transcripts, gemini = Antigravity (agy) ~/.gemini/antigravity-cli/brain)",
     "Tick rewrite / rewrite_lossy (Dropping, StallClockIsTruthful)": "watcher.py:1550 JSONLTailer._verify_anchor and :1571 _verify_resumed_offset compare the 256 bytes before the offset and a blake2b digest of the first 4 KiB: a rewrite changing either re-reads from 0 (every record re-ingested; replay checks each); a same-length edit between them is not seen and its records are dropped; no stall code fires",
     "Tick.seen / codesSeen / alertNow": "health_facts.py:251 watcher_health_observation reads updated_at, completed diagnostics and the unfinished clock; :184 watcher_stall_codes validates completed diagnostics. Before first completion, activity can carry a heartbeat with stall codes UNOBSERVED.",
@@ -65,5 +65,5 @@
   "update_custody_note": "2026-11-27: health_check.py fences BrainBar heal commands with shared updater custody and preserves heal counters during a deliberate update hold. Ingest census, watcher stall detection, verdict transitions and TLA+ model are unchanged. Targeted health-check tests exercise exclusive deferral, shared coexistence and command-lifetime custody; this source pin is sync evidence, not a TLC run.",
   "watcher_activity_note": "PR #1942: background activity can carry the last work timestamp but cannot renew it. Before the first confirmed offset advance or completed poll there is no new heartbeat. The ingest model distinguishes heartbeat writes from activity metadata writes and keeps the unbounded unfinished-poll property. The builder fixtures assert both production freshness limits (CLI 300 s and relay 600 s).",
   "backup_deferral_alarm_note": "2026-12-10 PR #1987: health_check.py calls backup_deferral_alarm.sweep before the job-alert loop, clearing a backup deferral alarm whose occurrence ended; a sweep failure adds the warning issue backup_deferral_alarm_sweep_failed. Backup job alerts only: ingest census, watcher stall emission, facts, clocks and verdict transitions are unchanged, so no model change. Re-pinned health_check.py and moved the watcher_stalled anchor from 2047 to 2056 (and to 2089 after merging main with #1986's embed-service fact) after confirming the emitted issue is unchanged. Locally only the sync check ran plus whatever TLC the M1 could run; full TLC and replay run in CI.",
-  "session_coverage_note": "2026-12-24 #2021 round 0b (bl-backup1). Re-read every health_verdict.py, health_facts.py, badge_state.py and health_check.py line mapped here against this change, and moved each reference to its line on these bytes. No model change. The new row belongs to the `transcripts` check: health_check.py reads session-coverage.json and may raise session_coverage_gap; health_facts.py files that code under `transcripts`, adds one Note and one fact; health_verdict.py turns only raw['transcripts'] red; badge_state.py lists the code as data loss. The watcher readers, _age_state, _graced_age, _ingest_stall, _ingest_check, _apply_ingest_census, evaluate() and badge_on are byte-identical to 47d940468, so no ingest state, clock, order or stall code moves. One effect at the dot: it can now also be red because of `transcripts`, which can never make it green, so NonGreen still holds. The new red is modelled in formal/backup-verdict/TranscriptVerdict.tla."
+  "session_coverage_note": "2026-12-24 #2021 round 0b (bl-backup1). Re-read every health_verdict.py, health_facts.py, badge_state.py and health_check.py line mapped here against this change, and moved each reference to its line on these bytes. No model change. The new row belongs to the `transcripts` check: health_check.py reads session-coverage.json and may raise session_coverage_gap; health_facts.py files that code under `transcripts`, adds one Note and one fact; health_verdict.py turns only raw['transcripts'] red; badge_state.py lists the code as data loss. The watcher readers, _age_state, _graced_age, _ingest_stall, _ingest_check, _apply_ingest_census, evaluate() and badge_on are byte-identical to 47d940468, so no ingest state, clock, order or stall code moves. One effect at the dot: it can now also be red because of `transcripts`, which can never make it green, so NonGreen still holds. The new red is modelled in formal/backup-verdict/TranscriptVerdict.tla. ROUND 1 (2026-12-24): health_check.py passes judge() whether a measurement is due, and health_facts.py changed one fact of the `transcripts` check. No watcher reader, ingest state, clock, order or stall code moved; no model change."
 }

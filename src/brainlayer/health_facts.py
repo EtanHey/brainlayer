@@ -22,7 +22,7 @@ from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any
 
 from .health_verdict import UNOBSERVED, Facts, Note, backup_facts, transcript_facts
-from .session_coverage import GAP_CODE
+from .session_coverage import GAP_CODE, is_measurement
 
 if TYPE_CHECKING:
     from .health_check import HealthCheckConfig, HealthCheckResult
@@ -719,7 +719,11 @@ def collect_facts(
         **backup_kwargs,
         transcripts_verified_at=transcripts[0] if transcripts is not UNOBSERVED else UNOBSERVED,
         transcripts_uncovered=(
-            UNOBSERVED if result.session_coverage is None else any(issue.code == GAP_CODE for issue in result.issues)
+            True
+            if any(issue.code == GAP_CODE for issue in result.issues)
+            else False
+            if is_measurement(result.session_coverage)
+            else UNOBSERVED
         ),
         drive_auth=drive_auth,
         watcher_updated_at=heartbeat,
