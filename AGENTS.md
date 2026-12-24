@@ -456,9 +456,11 @@ brainlayer search "how did I implement authentication"
   any descriptor on a file drops all POSIX locks the process holds on it, SQLite's included. `stat`,
   reading the `-wal`, and a child process (`cp -c`) are safe. `sqlite3` and `apsw` are two SQLite
   libraries that do not see each other's locks, so do not open one while the process holds the other
-  on the same file. SQLite 3.51+ only softens the database-file case. `tests/conftest.py` fails any
-  test in which `src/`, `scripts/` or `hooks/` code makes such a raw open; it does not see the
-  two-library case. `tests/test_sqlite_lock_safety.py` reads the locks from the kernel.
+  on the same file. SQLite 3.51+ only softens the database-file case. `tests/conftest.py` fails a
+  test in which `src/`, `scripts/` or `hooks/` code opens a live WAL database or its `-shm` by path,
+  symlinks included. It does not see: hard links, `dir_fd`, a handle opened before SQLite opened the
+  file, a store not in WAL mode, product code in a child process, the two-library case, or anything
+  on a system without `/dev/fd`. `tests/test_sqlite_lock_safety.py` reads the locks from the kernel.
 - Disk-space truth: use only `brainlayer disk --json` (`--path P` selects a volume).
   On macOS, `df` free is NOT Available: Available includes purgeable capacity; backup allocation
   still requires measured free-now bytes and preserves the 2 GiB raw floor. Probe fallback is

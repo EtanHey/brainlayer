@@ -7,6 +7,7 @@ versions the outcome looks fine while the lock is already gone.
 
 from __future__ import annotations
 
+import importlib.util
 import shutil
 import sqlite3
 import subprocess
@@ -20,13 +21,15 @@ ROOT = Path(__file__).resolve().parents[1]
 ARCHIVED = "Session ownership preserves this exact original text for retrieval and conversation provenance."
 # Byte offsets from SQLite's os_unix.c: SHARED_FIRST/SHARED_SIZE, and WAL_WRITE_LOCK in the -shm.
 PROBE = """
-import fcntl, sys
+import errno, fcntl, sys
 
 def held(path, start, length):
     with open(path, "r+b") as handle:
         try:
             fcntl.lockf(handle, fcntl.LOCK_EX | fcntl.LOCK_NB, length, start)
-        except OSError:
+        except OSError as error:
+            if error.errno not in (errno.EACCES, errno.EAGAIN):
+                raise
             return True
         return False
 
@@ -75,6 +78,13 @@ def telemetry(monkeypatch, tmp_path):
     monkeypatch.setenv("BRAINLAYER_WRITER_TELEMETRY", "1")
     monkeypatch.setenv("BRAINLAYER_WRITER_TELEMETRY_PATH", str(tmp_path / "telemetry.jsonl"))
     monkeypatch.setenv("BRAINLAYER_WRITER_HEARTBEAT_DIR", str(tmp_path / "heartbeats"))
+
+
+def test_the_probe_reports_only_contention_as_a_held_lock(writer):
+    db_path, _conn = writer
+    broken = "import fcntl\ndef lockf(*_args): raise OSError(22, 'not contention')\nfcntl.lockf = lockf\n"
+    done = subprocess.run([sys.executable, "-c", broken + PROBE, str(db_path)], capture_output=True, text=True)
+    assert done.returncode != 0 and "not contention" in done.stderr and done.stdout == ""
 
 
 def test_a_writer_span_keeps_the_locks(writer, telemetry):
@@ -128,6 +138,17 @@ def test_wal_frames_are_counted_from_the_wal_header(tmp_path, page_size):
     conn.close()
 
 
+def archive_entry(tmp_path):
+    return {
+        "type": "assistant",
+        "message": {"role": "assistant", "content": ARCHIVED},
+        "timestamp": "2026-12-24T12:00:00Z",
+        "_source_file": str(tmp_path / "projects/alpha/session.jsonl"),
+        "_line_end_offset": 456,
+        "_archive_reconciliation": True,
+    }
+
+
 def test_an_archive_reread_keeps_the_direct_writers_locks(tmp_path):
     """sqlite3 and apsw are separate SQLite libraries: closing one connection drops the other's locks."""
     from brainlayer.vector_store import VectorStore
@@ -135,18 +156,61 @@ def test_an_archive_reread_keeps_the_direct_writers_locks(tmp_path):
 
     db_path = tmp_path / "store.db"
     with VectorStore(db_path) as store:
-        entry = {
-            "type": "assistant",
-            "message": {"role": "assistant", "content": ARCHIVED},
-            "timestamp": "2026-12-24T12:00:00Z",
-            "_source_file": str(tmp_path / "projects/alpha/session.jsonl"),
-            "_archive_reconciliation": True,
+        assert create_flush_callback(db_path, arbitrated=False)([archive_entry(tmp_path)]) == {
+            archive_entry(tmp_path)["_source_file"]: 456
         }
-        assert create_flush_callback(db_path, arbitrated=False)([entry]) == 1
         assert held_locks(db_path)[0]
         store.conn.execute("BEGIN IMMEDIATE")
         assert held_locks(db_path) == (True, True)
         store.conn.execute("ROLLBACK")
+
+
+@pytest.mark.parametrize("failure", ["interrupt before COMMIT", "ROLLBACK fails"])
+def test_an_archive_reread_never_confirms_its_own_uncommitted_row(tmp_path, monkeypatch, failure):
+    """The reread shares the writer's connection, so it also sees what that connection has not committed."""
+    from brainlayer import drain
+    from brainlayer.watcher_bridge import create_flush_callback
+
+    db_path = tmp_path / "store.db"
+    entry = archive_entry(tmp_path)
+    flush = create_flush_callback(db_path, arbitrated=False)
+    held = []
+
+    def fail(conn, *_args):
+        held.append(conn)
+        if failure == "interrupt before COMMIT":
+            raise KeyboardInterrupt
+        conn.authorizer = lambda op, first, *_rest: (
+            apsw.SQLITE_DENY if (op, first) == (apsw.SQLITE_TRANSACTION, "ROLLBACK") else apsw.SQLITE_OK
+        )
+        raise OSError("liveness write failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(drain, "_record_watcher_liveness", fail)
+        with pytest.raises((KeyboardInterrupt, OSError)):
+            flush([entry])
+    held[0].authorizer = None
+    assert held[0].in_transaction and held[0].execute("SELECT count(*) FROM chunks").fetchone() == (1,)
+    with pytest.raises(OSError, match="checkpoint held"):
+        flush([entry])
+    held.clear()
+    flush.close()
+    fresh = apsw.Connection(str(db_path))
+    assert fresh.execute("SELECT count(*) FROM chunks").fetchone() == (0,)
+    fresh.close()
+
+
+def test_the_rehearsal_snapshot_keeps_the_direct_writers_locks(tmp_path):
+    from brainlayer.vector_store import VectorStore
+
+    spec = importlib.util.spec_from_file_location("rehearse_1661_locks", ROOT / "scripts/rehearse_1661.py")
+    rehearsal = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rehearsal)
+    db_path = tmp_path / "store.db"
+    with VectorStore(db_path):
+        summary, rows = rehearsal.snapshot(db_path)
+        assert held_locks(db_path)[0]
+    assert (summary["integrity"], summary["foreign_keys"], summary["count"], rows) == ([("ok",)], [], 0, [])
 
 
 @pytest.mark.parametrize(
@@ -157,6 +221,8 @@ def test_an_archive_reread_keeps_the_direct_writers_locks(tmp_path):
         "Path(path).read_bytes()",
         "shutil.copyfile(path, path + '.copy')",
         "open(path + '-shm', 'rb').close()",
+        "os.symlink(path, path + '.link'); open(path + '.link', 'rb').close()",
+        "os.symlink(path + '-shm', path + '.link'); open(path + '.link', 'rb').close()",
     ],
 )
 def test_the_suite_catches_a_raw_read_added_to_product_code(writer, read):
@@ -185,3 +251,30 @@ def test_the_guard_allows_what_cannot_drop_a_lock(writer, tmp_path):
     )
     db_path.open("rb").close()  # a test may; only product code is held to it
     assert _SqliteLockGuard.hits == []
+
+
+def test_the_guard_ignores_an_open_file_that_is_not_a_database(tmp_path):
+    from tests.conftest import _SqliteLockGuard
+
+    path = tmp_path / "notes"
+    Path(f"{path}-shm").touch()
+    with path.open("wb"):
+        exec(  # skipcq: PYL-W0122 - gives the read a src/ file name, which is what the guard looks at
+            compile("open(path, 'rb').close()", str(ROOT / "src/brainlayer/added.py"), "exec"), {"path": str(path)}
+        )
+    hits, _SqliteLockGuard.hits[:] = list(_SqliteLockGuard.hits), []
+    assert hits == []
+
+
+@pytest.fixture(scope="module")
+def raw_open_during_setup():
+    from tests.conftest import _SqliteLockGuard
+
+    _SqliteLockGuard.hits.append("module setup")
+
+
+def test_a_raw_open_during_setup_is_still_reported(raw_open_during_setup):
+    from tests.conftest import _SqliteLockGuard
+
+    hits, _SqliteLockGuard.hits[:] = list(_SqliteLockGuard.hits), []
+    assert hits == ["module setup"]

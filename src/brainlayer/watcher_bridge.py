@@ -407,11 +407,14 @@ def _archive_reconciliation_stored(
 
     ``held_conn`` is the caller's own open connection to ``db_path``, if it has one. It must be
     used then: ``sqlite3`` and ``apsw`` are two SQLite libraries that do not know of each other's
-    locks, so closing a ``sqlite3`` connection here would drop the ``apsw`` writer's.
+    locks, so closing a ``sqlite3`` connection here would drop the ``apsw`` writer's. A connection
+    left in a transaction also shows its own uncommitted rows, so nothing is looked up through it.
     """
     import sqlite3
     from contextlib import closing, nullcontext
 
+    if held_conn is not None and held_conn.in_transaction:
+        raise OSError("archive reconciliation found an unfinished transaction; checkpoint held")
     try:
         with (
             nullcontext(held_conn)

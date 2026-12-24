@@ -851,21 +851,23 @@ def _install_sqlite_lock_guard() -> None:
     """Record every raw open of a live WAL database, or its ``-shm``, by product code.
 
     Closing such a descriptor drops the POSIX locks SQLite holds for the whole process. An audit
-    hook sees ``open``, ``os.open``, ``Path.read_bytes`` and ``shutil`` alike, and descriptors are
-    compared by inode, so neither the library that holds the file nor an alias matters. It records
-    instead of raising, because fail-open callers swallow exceptions. Child processes are not seen,
-    and need not be: they cannot drop this process's locks.
+    hook sees ``open``, ``os.open``, ``Path.read_bytes`` and ``shutil`` alike. It records instead of
+    raising, because fail-open callers swallow exceptions. Not seen: a hard link, ``dir_fd``, a handle
+    opened before SQLite opened the file, a store not in WAL mode, product code in a child process,
+    ``sqlite3`` beside ``apsw`` (both are SQLite), and any system without ``/dev/fd``.
     """
 
     def audit(event, args):
         if event != "open" or not isinstance(args[0], (str, bytes, os.PathLike)):
             return
         try:
-            path = os.fsdecode(args[0])
-            if not path.endswith("-shm") and not os.path.exists(f"{path}-shm"):
+            path = os.path.realpath(os.fsdecode(args[0]))
+            shm = path if path.endswith("-shm") else f"{path}-shm"
+            if not os.path.exists(shm):
                 return
             caller = _product_caller()
-            if not caller or not _process_has_open(os.stat(path)):
+            # SQLite keeps the -shm of a live WAL database open; a file that merely has such a neighbour does not.
+            if not caller or not _process_has_open(os.stat(path)) or not _process_has_open(os.stat(shm)):
                 return
             # A dropped sqlite3 connection sits in a reference cycle and keeps its file open until the
             # next collection; that is an earlier test's leftover, not a holder.
@@ -882,11 +884,12 @@ def _install_sqlite_lock_guard() -> None:
 
 @pytest.fixture(autouse=True)
 def forbid_raw_opens_of_a_live_database():
-    _SqliteLockGuard.hits.clear()
+    # Not cleared first: a hit from collection or a wider fixture is reported by the next test.
     yield
     hits, _SqliteLockGuard.hits[:] = list(_SqliteLockGuard.hits), []
     assert not hits, (
-        "product code opened a live SQLite file outside SQLite; closing it drops SQLite's own locks. "
+        "product code opened a live SQLite file outside SQLite, in this test or in setup before it; "
+        "closing it drops SQLite's own locks. "
         f"Ask the connection, read the -wal header, or use a child process: {hits}"
     )
 
