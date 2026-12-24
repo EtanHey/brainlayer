@@ -127,11 +127,11 @@ def test_measuring_the_wal_keeps_the_open_transaction_exclusive(tmp_path):
 
     db_path = tmp_path / "store.db"
     conn = apsw.Connection(str(db_path))
-    conn.execute("PRAGMA page_size=8192")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("CREATE TABLE t(a)")
     size, frames = _wal_metrics(db_path)
-    assert frames > 0 and size == 32 + frames * (8192 + 24)
+    page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+    assert frames > 0 and size == 32 + frames * (page_size + 24)
 
     conn.execute("BEGIN IMMEDIATE")
     write = "import sqlite3, sys; c = sqlite3.connect(sys.argv[1], timeout=0); c.execute('INSERT INTO t VALUES(1)'); c.commit()"
