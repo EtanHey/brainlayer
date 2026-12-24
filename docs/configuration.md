@@ -17,6 +17,14 @@ exec their service command. API keys stay out of rendered LaunchAgent plists.
 |----------|---------|-------------|
 | `BRAINLAYER_DB` | `~/.local/share/brainlayer/brainlayer.db` | Database file path. Set to override the default location. |
 
+### Automatic entity cards
+
+Create `~/.config/brainlayer/entity-cards-off` to hide automatic entity cards starting with the next prompt. Remove it to restore them.
+`BRAINLAYER_ENTITY_CARDS=on` or `off` overrides the file. Keyword snippets and reminders stay unchanged.
+Detection and linked chunk lookup still run at the same cost to record what would have appeared.
+`~/.local/share/brainlayer/entity-card-events.jsonl` (override with `BRAINLAYER_ENTITY_CARD_LOG`) grows without rotation.
+It records time, session ID, prompt hash, switch state, and entity and chunk IDs only, with no prompt or card text.
+
 ### Launchd environment
 
 | Variable | Default | Description |
