@@ -19,7 +19,6 @@
 - Groq rate limiter for enrichment backend (#68)
 
 ### Fixed
-- Nightly and weekly maintenance now let the queue drain before pausing other jobs. The read-only search check still runs while writes continue. Postponed runs normally wait nine minutes before retrying.
 - BrainBar's backup busy rejection now carries a structured `error.data.brainlayer_error_code = "backup_snapshot_busy"` (`admitted: false`). The backup client treats that code, the legacy message, or an `isError` tool result that wraps either as busy, so a wrapped rejection no longer unlinks a still-running earlier VACUUM INTO target. `initialize` reports `serverInfo.backupSnapshotInProgress`. An aged, unmarked attempt from the current writer epoch is reclaimed only when BrainBar positively reports no snapshot in progress in that same epoch. A missing, unknown or restarted status keeps the attempt (Refs #1413).
 - `brain_graph.py`: replaced correlated subquery with literal `'claude_code'` — eliminates N+1 subquery on large DBs (PR #62)
 - Removed `tree-sitter>=0.21.0` from core dependencies
@@ -40,6 +39,15 @@
 - `[kg]` optional extra documented in README and Optional Extras section
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
+
+## [1.6.34] - 2026-12-24
+
+### Added
+- The `brainlayer-scrub` command masks personal numbers it recognizes by their format. Stored memories stay unchanged (#2006).
+
+### Fixed
+- Nightly and weekly maintenance let recent writes drain from the queue before pausing other jobs. Deferred runs normally retry after nine minutes (#2009).
+- Fast search now gives full-text matching and the opening-words lookup a shared 600 ms, up from 50 ms (#2010).
 
 ## [1.6.33] - 2026-12-24
 
