@@ -3,10 +3,11 @@
   "sync_sha": "a9c3f184821006dd29b40f2758bee1ba2df4afc5",
   "base_sha": "f01469cfdac1368d54a9f9d47bf743f5fc49ca8d",
   "calendar_progress_sync_note": "2026-11-24: 01d9d998 adds an off-loop progress journal observation before child execution. It neither closes an attempt nor changes heartbeat, custody, abandonment, completion or terminal-summary transitions. Existing journal readers ignore this event. Model/projection actions are unchanged. 2026-11-24 lead fix round 28eefc5c: a failed progress write is logged and never fails the step (_progress_record, appended at EOF; no anchor moved; still no modeled transition).",
+  "queue_admission_note": "The calendar checks queue activity off the event loop before and after pause. A refusal precedes child registration. Guard heartbeats, launch order, custody and terminal records are unchanged. The model and its historical action references cover guarded children and journal recovery only. The private supervisor tests cover queue admission.",
   "sources": {
     "src/brainlayer/maintenance_calendar.py": {
-      "sha": "5f01bb047c381c4e00ccc302a82e9a01cd4084d0",
-      "sha256": "3762c196f13a4e569d0d808134a18701df88fe6f4dbdd585c5b564614f5c1553"
+      "sha": "f539e7b3b7ae0243aa058ce16539e38d7e7da831",
+      "sha256": "0752eede0ef5c0b0422db6847419207c707c51ae1a3629f2e7f049635857d796"
     },
     "src/brainlayer/supervisor_guard.py": {
       "sha": "75604be8",
