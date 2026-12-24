@@ -375,24 +375,22 @@ class IngestMetrics:
         self.emit("ingest_finished", outcome)
 
 
-def _db_page_size(db_path: Path) -> int:
-    try:
-        with db_path.open("rb") as handle:
-            header = handle.read(100)
-        if len(header) < 18 or header[:16] != b"SQLite format 3\x00":
-            return 4096
-        value = int.from_bytes(header[16:18], "big")
-        return 65536 if value == 1 else max(value, 512)
-    except Exception:
-        return 4096
-
-
 def _wal_metrics(db_path: Path) -> tuple[int, int]:
+    """WAL size and frame count, read from the WAL's own header.
+
+    Never open the database file itself here. Closing any descriptor on it drops every
+    POSIX lock this process holds on it, SQLite's included: another process that then
+    closes the store takes itself for the last user and deletes the live ``-wal``, and
+    after that a second writer can write inside our transaction. SQLite keeps no lock on
+    the ``-wal`` file.
+    """
     try:
-        size = Path(f"{db_path}-wal").stat().st_size
-        if size < 32:
+        with Path(f"{db_path}-wal").open("rb") as handle:
+            header = handle.read(32)
+            size = os.fstat(handle.fileno()).st_size
+        if len(header) < 32:
             return size, 0
-        return size, max(0, (size - 32) // (_db_page_size(db_path) + 24))
+        return size, max(0, (size - 32) // (int.from_bytes(header[8:12], "big") + 24))
     except OSError:
         return 0, 0
 

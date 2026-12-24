@@ -672,6 +672,48 @@ During the entire command, SQLite diagnostics log only error codes/classes, incl
 file handlers; the process's normal SQLite callback is restored after stores close.
 Failures retain value-free causal error categories and cleanup notes.
 
+### Mask chosen values in place
+
+`brainlayer mask-at-rest` replaces labelled credentials with `[REDACTED:...]` in the
+store itself, everywhere the same value stands, with or without a label. It is separate
+from `scrub-at-rest`: rows are chosen by value, vectors change too, and it can be undone.
+
+```bash
+brainlayer mask-at-rest prepare --db /path/to/copy.db --plan plan.json
+brainlayer mask-at-rest apply   --db /path/to/copy.db --plan plan.json --undo-file undo.json
+brainlayer mask-at-rest apply   --db /path/to/copy.db --plan plan.json --undo-file undo.json --apply --expect-rows N
+brainlayer mask-at-rest verify  --db /path/to/copy.db --undo-file undo.json
+brainlayer mask-at-rest undo    --db /path/to/copy.db --undo-file undo.json --apply --expect-rows N
+```
+
+- **prepare** only reads, in short pages, so services can keep running. The plan (mode
+  0600) holds row ids, hashes, shapes and counts, never a value. JSON and URL-encoded
+  forms count as the value. So does a value cut off at the very end of a field, when at
+  least its first 8 characters are there. A shorter start, or a value cut off
+  elsewhere, is not found. A value inside an id, or one whose removal would break a
+  JSON field, is reported as blocked, and apply then refuses the whole plan.
+- **apply** and **undo** report what they would do unless given `--apply`; `N` is
+  `expect_rows` from that report. New embeddings are computed before any service stops.
+  One transaction then changes the rows whose text still has the planned hash, with
+  their hashes, search documents, repair copies and both vectors. A chunk and its search
+  documents change together or are skipped together, and skipped rows are counted. Any
+  write outside the plan aborts all of it. `--drop-vectors` removes the vectors of
+  changed chunks instead, for the pending-embed job to fill.
+- **The undo file holds the old values in readable form** (mode 0600). It is on disk
+  before the commit. A path that git could pick up is refused. Nothing deletes the file:
+  delete it yourself once the undo is no longer needed. Undo restores exactly those rows,
+  leaves newer rows alone, and skips a row edited since.
+- **verify** only reads. It searches every text column for the values in the undo file
+  and exits 1 unless it finds none.
+- **The live store** is refused without `--live-approval "who, when, where"`. With it,
+  apply and undo pass the same gates as `scrub-at-rest` (maintenance lock, backup no older
+  than 24 hours, quiet window, services stopped and resumed) and also hold the backup lock.
+
+This removes values from what the store returns, not from every byte on disk: free pages
+and the search index can still hold old bytes. Source transcripts and existing backups
+keep the old text, so prepare and apply again after restoring an older backup. Replace a
+working credential at its provider first.
+
 ### Filter command output before sharing
 
 Pipe output through `brainlayer-scrub` to apply the existing provider and labelled-secret

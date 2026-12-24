@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -118,6 +119,28 @@ def test_writer_span_emits_start_end_metrics_and_clears_heartbeat(tmp_path, monk
     assert "chunks_fts" in finished["fts_segments"]
     assert any(statement["normalized_sql"].startswith("INSERT INTO chunks") for statement in finished["statements"])
     assert all(statement["max_duration_ms"] >= 0 for statement in finished["statements"])
+
+
+def test_measuring_the_wal_keeps_the_open_transaction_exclusive(tmp_path):
+    """Closing any descriptor on the database file drops SQLite's own locks on it."""
+    from brainlayer.writer_telemetry import _wal_metrics
+
+    db_path = tmp_path / "store.db"
+    conn = apsw.Connection(str(db_path))
+    conn.execute("PRAGMA page_size=8192")
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE t(a)")
+    size, frames = _wal_metrics(db_path)
+    assert frames > 0 and size == 32 + frames * (8192 + 24)
+
+    conn.execute("BEGIN IMMEDIATE")
+    write = "import sqlite3, sys; c = sqlite3.connect(sys.argv[1], timeout=0); c.execute('INSERT INTO t VALUES(1)'); c.commit()"
+    # The first outsider is refused either way, but on leaving it would delete the live WAL.
+    for _ in range(2):
+        outsider = subprocess.run([sys.executable, "-c", write, str(db_path)], capture_output=True, text=True)
+        assert "database is locked" in outsider.stderr
+    conn.execute("COMMIT")
+    assert conn.execute("SELECT count(*) FROM t").fetchone() == (0,)
 
 
 def test_finishing_span_wins_race_with_stale_heartbeat_flush(tmp_path, monkeypatch):
