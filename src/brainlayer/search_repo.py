@@ -53,7 +53,10 @@ _FILTERED_KNN_MAX = 2000
 # BrainBar helper requests need a bounded candidate scan so semantic results
 # can beat the Swift fallback budget even when checkpoint/audit filters are large.
 _BRAINBAR_HELPER_FAST_K = 400
-_BRAINBAR_HELPER_FTS_BUDGET_MS = 50.0
+# Primary and opening share one helper deadline. The other probes start their own clocks.
+_BRAINBAR_HELPER_FTS_BUDGET_MS = 600.0
+_BRAINBAR_HELPER_OPERATIONAL_FTS_BUDGET_MS = 50.0
+_WARM_OPENING_FTS_BUDGET_MS = 50.0
 # sqlite-vec rejects vec0 KNN queries above this hard limit.
 _SQLITE_VEC_MAX_K = 4096
 META_NOISE_PATTERNS = [
@@ -2200,8 +2203,8 @@ class SearchMixin:
             provenance_class_expr = _optional_chunk_expr(self, "provenance_class", "c")
             superseded_by_expr = _optional_chunk_expr(self, "superseded_by", "c")
 
-            def _fts_deadline() -> float | None:
-                return time.monotonic() + fts_timeout_ms / 1000.0 if fts_timeout_ms is not None else None
+            def _fts_deadline(timeout_ms: float | None) -> float | None:
+                return time.monotonic() + timeout_ms / 1000.0 if timeout_ms is not None else None
 
             def _set_fts_progress_handler(deadline: float):
                 connection = None
@@ -2275,7 +2278,7 @@ class SearchMixin:
                     if progress_setter is not None:
                         progress_setter(None, 0)
 
-            primary_deadline = _fts_deadline()
+            primary_deadline = _fts_deadline(fts_timeout_ms)
             fts_results = _fetch_fts_rows("chunks_fts", primary_deadline) or []
             # BM25 can bury an exact opening even when every short hit matches
             # every term. Reserve one slot on crowded interactive searches.
@@ -2289,7 +2292,7 @@ class SearchMixin:
             ):
                 opening_deadline = primary_deadline
                 if opening_deadline is None:
-                    opening_deadline = time.monotonic() + _BRAINBAR_HELPER_FTS_BUDGET_MS / 1000.0
+                    opening_deadline = _fts_deadline(_WARM_OPENING_FTS_BUDGET_MS)
                 phrase = query_text.replace('"', "")
                 opening = _fetch_fts_rows(
                     "chunks_fts",
@@ -2301,7 +2304,10 @@ class SearchMixin:
                     other_hits = [row for row in fts_results if row[0] != opening[0][0]]
                     fts_results = opening + other_hits[: candidate_fetch_count - 1]
             if include_operational:
-                fts_results.extend(_fetch_fts_rows("chunks_fts_operational", _fts_deadline()) or [])
+                operational_deadline = (
+                    _fts_deadline(_BRAINBAR_HELPER_OPERATIONAL_FTS_BUDGET_MS) if brainbar_helper_fast_profile else None
+                )
+                fts_results.extend(_fetch_fts_rows("chunks_fts_operational", operational_deadline) or [])
             if getattr(self, "_trigram_fts_available", False) and not brainbar_helper_fast_profile and not warm_rrf:
                 trigram_fts_results = _fetch_fts_rows("chunks_fts_trigram") or []
         search_profile.emit(
