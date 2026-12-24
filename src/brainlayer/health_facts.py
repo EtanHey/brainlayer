@@ -718,7 +718,9 @@ def collect_facts(
         boot_session=boot_session,
         **backup_kwargs,
         transcripts_verified_at=transcripts[0] if transcripts is not UNOBSERVED else UNOBSERVED,
-        transcripts_uncovered=any(issue.code == GAP_CODE for issue in result.issues),
+        transcripts_uncovered=(
+            UNOBSERVED if result.session_coverage is None else any(issue.code == GAP_CODE for issue in result.issues)
+        ),
         drive_auth=drive_auth,
         watcher_updated_at=heartbeat,
         watcher_stall_codes=stall_codes,

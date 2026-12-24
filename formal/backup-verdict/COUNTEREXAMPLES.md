@@ -49,12 +49,20 @@ Zero trace files, zero parsed ticks, or a file that parses to nothing is an erro
 | `bug-1587-B4-backlog-ages-out` | #1587 B4 | RedHoldsUntilEvidence | (pipe model) |
 | `bug-1587-B5-stale-canary-success` | #1587 B5 | RedHoldsUntilEvidence | (pipe model) |
 | `bug-1583-S1-alert-lights-dot` | #1583 S1 | NoStuckAlert | (dot model) |
+| `bug-2021-lost-measurement` | #2021 | RedHoldsUntilEvidence | (transcripts model; found and fixed inside #2021) |
 | `bug-renewable-grace` | S1a-6 (8eecb5ee) | NoFalseGreenStall | 67d23f14 reproduces → fixed (main 62f55b09, #1602) |
 | `bug-renewable-grace-ingest` | S1a-6 (8eecb5ee) | NoFalseGreenStall | 67d23f14 reproduces → fixed (main 62f55b09, #1602) |
 | `bug-renewable-grace-stores` | S1a-6 (8eecb5ee) | NoFalseGreenStall | 67d23f14 reproduces → fixed (main 62f55b09, #1602) |
 | `bug-s1a5-F1-red-to-amber` | S1a-5 (4e07651b) | RedHoldsUntilEvidence | 67d23f14 reproduces → fixed (main 62f55b09, #1600) |
 | `bug-s1a5-F2-unobserved-tick-keeps-count` | S1a-5 (4e07651b) | RedToGreenNeedsConsecutive | 67d23f14 reproduces → fixed (main 62f55b09, #1600) |
 | `bug-s1a5-F3-graced-stale-keeps-count` | S1a-5 (4e07651b) | RedClearsToGreenOnlyOnEvidence | 67d23f14 reproduces → fixed (main 62f55b09, #1600) |
+
+### #2021: a lost coverage measurement clears a known gap
+1. The nightly run verifies an archive and measures a gap: some sessions are in no archive. The tick reads it, `transcripts` is red.
+2. `session-coverage.json` disappears.
+3. The next tick reads a fresh archive and no measurement. "No measurement" was passed on as "no gap": `transcripts` goes green while the sessions are still in no archive.
+
+Fixed before merge: a missing measurement is UNOBSERVED, and the persisted gap holds until a new measurement has none.
 
 ### #1583 R1 B1: an empty queue repays a failed store canary
 1. The store path breaks, and the nightly round trip writes a failed receipt. The tick reads it: canary failed once, `stores` amber.
@@ -252,5 +260,6 @@ replayed: the real reader is the file parser in `health_facts.py`, which `replay
 | `limit-unreadable-log` | NoFalseGreenStrict | While `backup-daily.log` is unreadable, a revocation appended after the last readable tick is invisible. The check keeps the last known copy until that copy ages past red. This is the documented unreadable-fallback design, bounded by the red age, not a bug. |
 | `scratch-vacuum-any-receipt` | VacuumNeedsFreshSnapshot | A gate that trusts any old `local_ok` receipt runs VACUUM on a snapshot revoked since. Shows the property can fail. |
 | `scratch-deferred-advances` | VacuumNeedsFreshSnapshot | A deferred weekly run that advanced `last_weekly` would skip the week. Shows the property can fail. |
+| `scratch-gap-gets-wake-grace` | GapIsRed | If the gap's red kept the archive's clock, a Mac that slept past the red age would show the gap as amber. Shows why that red carries no clock. |
 | `scratch-pause-downgrades` | RedHoldsUntilEvidence | #1686 reads AMBER only on recent progress; a load pause with no batch only adds a note. If the pause also read AMBER (`Daemon = "pause"`), an embedding stall past red would step red → amber with no vector written. Shows the property guards #1686's choice. |
 | `scratch-clean-run-keeps-alert` | AlertClears | If a clean run did not clear its alert, the alert would never clear. Shows the liveness property can fail. |

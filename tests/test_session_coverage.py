@@ -302,7 +302,11 @@ def test_a_gap_makes_a_fresh_transcript_backup_red_and_a_closed_gap_green_again(
     assert check.note == "some sessions are not backed up; not in the backup: x 1"
 
     later = replace(fresh, now=NOW + timedelta(minutes=5))
-    assert evaluate(later, gap.state).check("transcripts").state == GREEN
+    held = evaluate(later, gap.state)
+    assert held.check("transcripts").state == RED
+    assert "no measurement this check; the last known gap holds" in held.check("transcripts").note
+    closed = replace(later, transcripts_uncovered=False)
+    assert evaluate(closed, held.state).check("transcripts").state == GREEN
 
 
 def test_a_mac_that_slept_gets_no_grace_for_a_gap():
@@ -318,3 +322,38 @@ def test_a_mac_that_slept_gets_no_grace_for_a_gap():
 def test_pending_decision_and_exception_lists_are_short_and_explained():
     assert all(item.reason.strip() for item in (*session_coverage.EXCEPTIONS, *session_coverage.PENDING))
     assert isinstance(session_coverage.PENDING[0], PendingDecision)
+
+
+def test_a_lost_measurement_does_not_clear_a_known_gap(home, tmp_path):
+    """Red leaves only on evidence. The file going missing is not evidence that the gap closed."""
+    from tests.test_stability_health_check import _make_db, _ok_canary
+
+    lost = put(home, ".newagent/sessions/a.jsonl")
+    path, receipts = tmp_path / "session-coverage.json", tmp_path / "jsonl-backup.log"
+    _make_db(tmp_path / "fixture.db", total=1, vector_rows=1)
+    receipts.write_text(json.dumps({"attempted_at": NOW.isoformat(), "status": "created", "verified": True}) + "\n")
+
+    def sweep() -> str:
+        run_health_check(
+            HealthCheckConfig(
+                db_path=tmp_path / "fixture.db",
+                state_path=tmp_path / "health.json",
+                session_coverage_path=path,
+                jsonl_backup_log_path=receipts,
+                job_alert_path=tmp_path / "alerts.json",
+                source_jsonl_globs=[],
+            ),
+            ps_output_fn=lambda: "",
+            socket_request_fn=_ok_canary,
+            command_runner=lambda args: SimpleNamespace(returncode=0, stdout="", stderr=""),
+        )
+        return json.loads((tmp_path / "health.json").read_text())["verdict"]["checks"]["transcripts"]["state"]
+
+    assert sweep() == GREEN, "a new install, before its first measurement"
+    session_coverage.write(path, measured(home))
+    assert sweep() == RED
+    path.unlink()
+    assert [sweep() for _ in range(3)] == [RED] * 3, "nothing was measured since the gap"
+    table = [*source_roots(home), BackupSourceRoot(home / ".newagent", tool="newagent", added=True)]
+    session_coverage.write(path, measured(home, state_of(lost), roots=table))
+    assert sweep() == GREEN
