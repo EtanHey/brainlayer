@@ -1,4 +1,20 @@
-# Measured run (re-pin at main 5882de81, #1686 and #1688; review round 1)
+# Measured run (#2021: `transcripts` gets its own model)
+
+- Date: 2026-12-24T18:47Z, on the M4: `check.py --require-sync` with the cases below (TLC v1.7.4 jar, one
+  worker). CI runs every case. Probes (`test_check.py`): 54 passed. No stale source.
+- Conformance can fail: with the source changed so a lost measurement clears the gap, 520 of 3,000 traces
+  diverge; with the gap's red keeping the archive's clock, 149 do.
+
+| Case | Expected = got | Distinct states | s | Conformance |
+|---|---|---:|---:|---|
+| current-transcripts | pass | 97,866 | 2.2 |  |
+| bug-2021-lost-measurement | RedHoldsUntilEvidence | 764 | 0.7 |  |
+| scratch-gap-gets-wake-grace | GapIsRed | 3,983 | 0.7 |  |
+| conform-transcripts | conforms | simulated | 1.4 | 3,000 traces, 14,569 ticks vs working tree: 0 diverging |
+| current-dot | pass | 9,224 | 6.6 |  |
+| current-dot-liveness | pass | 9,224 | 34.7 |  |
+
+# Earlier measured run (re-pin at main 5882de81, #1686 and #1688; review round 1)
 
 - Date: 2026-11-08T12:47Z, on the M4, as CI runs it: `pytest formal/backup-verdict/test_check.py`, then
   `python3 formal/backup-verdict/check.py --require-sync` (TLC `~/.local/bin/tlc`, the v1.7.4 jar whose

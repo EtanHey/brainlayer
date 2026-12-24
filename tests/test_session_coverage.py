@@ -183,6 +183,16 @@ def test_a_store_waiting_for_a_decision_is_said_out_loud_and_never_silently_gree
     assert red(measured(home, pending=[]))
 
 
+def test_a_finished_store_held_back_for_its_login_rows_is_a_decision_not_a_failed_backup(home):
+    held = store(home, ".local/share/opencode/opencode.db", "message", "session", "account")
+    os.utime(held, (time.time() - 5 * DAY,) * 2)
+
+    document = measured(home)
+    assert document["tools"]["opencode"] == {"on_disk": 1, "in_backup": 0}
+    assert red(document) == []
+    assert [note for note in notes(document) if note.startswith("not covered, decision pending: opencode database (")]
+
+
 def test_the_report_has_one_line_per_source_and_only_names_integers_and_yes_or_no(home):
     archived = [
         put(home, ".claude/projects/secret-project/secret-name.jsonl"),

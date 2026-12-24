@@ -4,9 +4,11 @@ import hashlib
 import json
 import os
 import sqlite3
+import subprocess
+import sys
 import tarfile
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -272,22 +274,40 @@ def test_a_transcript_codex_compresses_is_archived_again_under_its_own_name(home
     assert job.names[-1] == hashlib.sha256(b"\x28\xb5\x2f\xfdcompressed").hexdigest() + ".jsonl.zst"
 
 
+_TOOL = """
+import sqlite3, sys
+connection = sqlite3.connect(sys.argv[1], isolation_level=None)
+for line in sys.stdin:
+    connection.execute(line).fetchall()
+    print("done", flush=True)
+"""
+
+
+@contextmanager
+def tool_with_open_store(path: Path):
+    """The agent tool: its own process, with its store open while the backup reads the file."""
+    command = [sys.executable, "-c", _TOOL, str(path)]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as tool:
+
+        def execute(statement: str) -> None:
+            tool.stdin.write(statement + "\n")
+            tool.stdin.flush()
+            assert tool.stdout.readline() == "done\n"
+
+        execute("PRAGMA journal_mode=WAL")
+        yield execute
+
+
 def test_login_rows_still_in_the_wal_hold_a_store_back_and_the_check_leaves_no_file(home, tmp_path):
     path = home / "store.db"
-    connection = sqlite3.connect(path)
-    try:
-        connection.execute("PRAGMA journal_mode=WAL")
-        connection.execute("CREATE TABLE auth_kv (token TEXT)")
-        connection.commit()
-        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    with tool_with_open_store(path) as execute:
+        execute("CREATE TABLE auth_kv (token TEXT)")
+        execute("PRAGMA wal_checkpoint(TRUNCATE)")
         assert backup_sources.holds_login_data(path, ("auth_kv",)) is False
-        connection.execute("INSERT INTO auth_kv VALUES ('fake-login-secret')")
-        connection.commit()
+        execute("INSERT INTO auth_kv VALUES ('fake-login-secret')")
         before = sorted(home.glob("store.db*"))
         assert backup_sources.holds_login_data(path, ("auth_kv",), tmp_path) is True
         assert sorted(home.glob("store.db*")) == before and not list(tmp_path.glob(".login-check-*"))
-    finally:
-        connection.close()
     path.write_bytes(b"not a database")
     assert backup_sources.holds_login_data(path, ("auth_kv",)) is True
 
@@ -296,18 +316,13 @@ def test_login_rows_still_in_the_wal_hold_a_store_back_and_the_check_leaves_no_f
 def test_a_store_and_its_sidecars_are_one_unit_that_restores_every_row(home, job, tmp_path, name):
     path = home / name
     path.parent.mkdir(parents=True)
-    connection = sqlite3.connect(path)
-    connection.execute("PRAGMA journal_mode=WAL")
-    connection.execute("CREATE TABLE messages (body TEXT)")
-    connection.execute("INSERT INTO messages VALUES ('only in the WAL')")
-    connection.commit()
-    try:
+    with tool_with_open_store(path) as execute:
+        execute("CREATE TABLE messages (body TEXT)")
+        execute("INSERT INTO messages VALUES ('only in the WAL')")
         for part in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
             os.utime(part, (time.time() - HOUR,) * 2)
         jsonl_backup.main()
         stored = job.stored()
-    finally:
-        connection.close()
 
     assert len(stored) == 3
     restored = tmp_path / "restored"

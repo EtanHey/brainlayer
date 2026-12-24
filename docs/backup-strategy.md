@@ -196,6 +196,7 @@ The health sweep only reads that file. `brainlayer health-check` prints it.
 - **Red** when a tool folder holds recent session files that no row matches (named, with a count), when
   a source's newest finished session (untouched for two days) is in no archive, when three runs in a
   row moved none of the waiting old files, or when the measurement failed or is older than 54 hours.
+  A missing measurement never clears a known gap; only a new measurement without one does.
 - **Said, but not red:** old files still waiting, a folder that could not be searched to the end, and
   stores that wait for a decision.
 
