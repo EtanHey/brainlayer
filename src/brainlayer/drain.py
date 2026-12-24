@@ -25,15 +25,12 @@ from .chunk_origin import detect_chunk_origin
 from .chunk_write import canonical_content_hash, insert_canonical_chunk
 from .content_class import classify_content_class
 from .dedupe import (
-    SIMHASH_CACHE_SIZE,
     ensure_dedupe_schema,
     find_duplicate,
     merge_duplicate_chunk,
     merge_existing_chunk_content,
     merge_existing_chunk_seen,
-    simhash64,
 )
-from .drain_receipt import DrainReceipt, queue_file_digest, taken_file
 from .ingest_guard import recursive_mcp_output_reason
 from .number_mask import MASKED_FIELDS_KEY, mask_for_storage, mask_value_for_storage, masked_fields
 from .paths import get_db_path
@@ -59,9 +56,7 @@ _DEFAULT_DRAIN_BUSY_TIMEOUT_MS = 30000
 _MAX_APSW_BUSY_TIMEOUT_MS = 2_147_483_647
 _DEFAULT_MAX_EVENTS_PER_TRANSACTION = 5
 _DEFAULT_BURN_MAX_EVENTS_PER_TRANSACTION = 100
-_DEFAULT_MAX_TRANSACTION_MS = 500.0
 _DEFAULT_POST_COMMIT_YIELD_MS = 10.0
-_SPENT_BUDGET_PAUSE_SECONDS = 0.5
 _DEFAULT_MAX_ENRICHMENT_FILES_PER_CYCLE = 16
 _DEFAULT_DRAIN_BUSY_LOG_INTERVAL_SECONDS = 60.0
 _DEFAULT_DRAIN_ERROR_LOG_MAX_BYTES = 5 * 1024 * 1024
@@ -189,16 +184,6 @@ def _max_events_per_transaction() -> int:
     return _positive_int_env("BRAINLAYER_DRAIN_MAX_EVENTS_PER_TRANSACTION", _DEFAULT_MAX_EVENTS_PER_TRANSACTION)
 
 
-def _lock_budget_spent(lock_acquired_at: float) -> bool:
-    """True once this transaction has held the store's write lock for its time budget.
-
-    Row caps do not bound time: on a heavily loaded Mac five rows can take minutes. The budget is
-    checked after every event, stored or refused, so one event always stays whole.
-    """
-    budget_ms = _nonnegative_float_env("BRAINLAYER_DRAIN_MAX_TRANSACTION_MS", _DEFAULT_MAX_TRANSACTION_MS)
-    return (time.monotonic() - lock_acquired_at) * 1000.0 >= budget_ms
-
-
 def _max_enrichment_files_per_cycle() -> int:
     return _positive_int_env(
         "BRAINLAYER_DRAIN_MAX_ENRICHMENT_FILES_PER_CYCLE",
@@ -206,15 +191,8 @@ def _max_enrichment_files_per_cycle() -> int:
     )
 
 
-def _post_commit_yield_seconds(*, budget_spent: bool = False) -> float:
-    """How long the write lock stays free after a commit.
-
-    A writer that has waited for a while looks for the lock only every 100 ms (SQLite's busy
-    handler). After long holds a 10 ms gap made it miss many of them and wait up to 13 seconds.
-    From 100 ms on it waited for one hold at most, but half a second lets most writers in at once.
-    """
-    seconds = _nonnegative_float_env("BRAINLAYER_DRAIN_POST_COMMIT_YIELD_MS", _DEFAULT_POST_COMMIT_YIELD_MS) / 1000.0
-    return max(seconds, _SPENT_BUDGET_PAUSE_SECONDS) if budget_spent else seconds
+def _post_commit_yield_seconds() -> float:
+    return _nonnegative_float_env("BRAINLAYER_DRAIN_POST_COMMIT_YIELD_MS", _DEFAULT_POST_COMMIT_YIELD_MS) / 1000.0
 
 
 @dataclass
@@ -240,14 +218,6 @@ class FallbackReplayMarker:
     chunk_id: str
     project: str | None = None
     origin_repo_path: Path | None = None
-
-    def to_json(self) -> dict[str, str | None]:
-        return {name: None if value is None else str(value) for name, value in asdict(self).items()}
-
-    @classmethod
-    def from_json(cls, raw: dict[str, str | None]) -> FallbackReplayMarker:
-        origin = raw["origin_repo_path"]
-        return cls(Path(raw["path"]), raw["chunk_id"], raw["project"], Path(origin) if origin else None)
 
 
 @dataclass
@@ -1344,16 +1314,12 @@ def _apply_event(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
     return ApplyResult()
 
 
-# Refusals that belong to one event's data. Anything else may be the disk or the store.
-_EVENT_DATA_ERRORS = (TypeError, ValueError, OverflowError, apsw.BindingsError, apsw.ConstraintError)
-
-
 def _apply_watcher_batch_event(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult | None:
     """Isolate event data errors while preserving retry on database or storage failures."""
     conn.execute("SAVEPOINT watcher_queue_event")
     try:
         result = _apply_event(conn, event)
-    except _EVENT_DATA_ERRORS as error:
+    except (TypeError, ValueError, OverflowError, apsw.BindingsError, apsw.ConstraintError) as error:
         conn.execute("ROLLBACK TO watcher_queue_event")
         logger.error("Watcher event %s remains queued: %s", event.get("chunk_id"), error)
         result = None
@@ -1429,29 +1395,6 @@ def _precompute_event_embeddings(
         except Exception as exc:
             logger.warning("Failed to precompute drained embedding: %s", exc)
     return precomputed
-
-
-def _fingerprint_before_lock(events: list[dict[str, Any]]) -> None:
-    """Fill the simhash cache with the text each event will store, outside the write lock.
-
-    The fingerprint is about half of an insert's CPU time. This mirrors the text preparation in
-    ``_apply_store``, ``_apply_hook`` and ``_apply_watcher``; a mismatch only means the apply step
-    computes it again, and an event that cannot be prepared is reported there.
-    """
-    for event in events[:SIMHASH_CACHE_SIZE]:
-        payload = _event_payload(event)
-        kind = payload.get("kind")
-        content = str(payload.get("content") or "").strip()
-        if not content or kind not in {"store_memory", "hook_chunk", "watcher_chunk"}:
-            continue
-        try:
-            if kind != "watcher_chunk":
-                content = scrub_for_storage(content)[0].strip()
-            elif "content" not in (payload.get(MASKED_FIELDS_KEY) or ()):
-                content = mask_for_storage(content)
-            simhash64(content)
-        except Exception as exc:
-            logger.debug("Fingerprint not prepared before the write lock: %s", type(exc).__name__)
 
 
 def _insert_precomputed_embedding(
@@ -1552,42 +1495,6 @@ def _select_priority_queue_files(files: list[Path], batch_size: int, *, cap_enri
     return ordered[:enrichment_limit]
 
 
-def _source_files(events: list[dict[str, Any]], *, rewinds_only: bool = False) -> set[str]:
-    payloads = [_event_payload(event) for event in events]
-    return {
-        str(payload["source_file"])
-        for payload in payloads
-        if payload.get("source_file") and (payload.get("kind") == "rewind_archive" or not rewinds_only)
-    }
-
-
-def _event_positions(events: list[dict[str, Any]], wanted: list[dict[str, Any]]) -> list[int]:
-    position = {id(event): index for index, event in enumerate(events)}
-    return [position[id(event)] for event in wanted]
-
-
-def _open_receipt(queue_dir: Path, db_path: Path, log_path: Path) -> DrainReceipt:
-    """Finish the files of the last commit first: their events are stored and must not run again."""
-
-    def finish_file(path: Path, keep: list[int]) -> bool:
-        try:
-            if not keep:
-                return _unlink_processed_file(path, log_path)
-            events = _read_events(path)
-            _preserve_remaining_events(path, [events[index] for index in keep])
-            return True
-        except OSError as exc:
-            _log(log_path, f"drain committed but could not preserve remaining events in {path}: {exc}")
-            return False
-
-    def mark(markers: list[dict[str, Any]]) -> None:
-        _mark_fallback_replays_best_effort([FallbackReplayMarker.from_json(marker) for marker in markers], log_path)
-
-    receipt = DrainReceipt(queue_dir, finish_file, mark)
-    receipt.settle(db_path, _open_connection)
-    return receipt
-
-
 def _rewrite_events_file(path: Path, events: list[dict[str, Any]]) -> None:
     from .queue_io import durable_replace_queue_file
 
@@ -1597,10 +1504,7 @@ def _rewrite_events_file(path: Path, events: list[dict[str, Any]]) -> None:
 def _preserve_remaining_events(path: Path, events: list[dict[str, Any]]) -> None:
     if events and all(_event_payload(event).get("kind") == "enrichment_update" for event in events):
         if not _is_enrichment_queue_file(path):
-            # One name per file: after a kill between the two steps the repeat replaces its own copy.
-            enrichment_path = path.with_name(
-                f"enrichment-paused-{uuid.uuid5(uuid.NAMESPACE_URL, path.name).hex}-{path.name}"
-            )
+            enrichment_path = path.with_name(f"enrichment-paused-{uuid.uuid4().hex}-{path.name}")
             from .queue_io import durable_retire_queue_file
 
             _rewrite_events_file(enrichment_path, events)
@@ -1734,13 +1638,11 @@ def burn_drain_once(
     embed_fn: Callable[[str], list[float]] | None = None,
     pause_sentinel_path: Path | None = None,
 ) -> BurnDrainResult:
-    """Drain one large batch of a queue backlog with one writer and as few commits as possible.
+    """Drain a large queue backlog with one writer and one commit per large batch.
 
-    Each transaction ends at its row cap or its time budget, and the queue files it took events from
-    are shortened or removed only after it commits. Every event of the batch is tried once, in order,
-    so a rewind never runs before older events of its transcript. Verified redundant enrichment
-    updates are skipped inside the same transaction so old queue files can be safely removed without
-    reapplying stale work.
+    Queue files are unlinked only after the transaction commits. Verified redundant
+    enrichment updates are skipped inside the same committed batch so old queue
+    files can be safely removed without reapplying stale work.
     """
     db_path = db_path or _default_db_path()
     queue_dir = queue_dir or _default_queue_dir()
@@ -1754,31 +1656,183 @@ def burn_drain_once(
     result = BurnDrainResult()
     lock_fd = _acquire_queue_lock(queue_dir)
     try:
-        receipt = _open_receipt(queue_dir, db_path, log_path)
         files = _select_priority_queue_files(list(queue_dir.glob("*.jsonl")), batch_size, cap_enrichment=False)
-        # Files the last commit could not shorten: a new batch would fail the same way, so burn stops.
-        while files and not receipt.waiting:
-            try:
-                batch, scanned = _select_burn_batch(files, max_events_per_transaction)
-            except RuntimeError as exc:
-                _log(log_path, f"burn drain failed before transaction: {exc}")
-                result.failed_files += 1
-                return result
-            files = files[scanned:]
-            result.scanned_files += scanned
-            completed = _burn_batch(
-                batch,
-                result,
-                receipt,
-                db_path=db_path,
-                log_path=log_path,
-                max_events_per_transaction=max_events_per_transaction,
-                embed_fn=embed_fn,
-                pause_enrichment=pause_enrichment,
+        if not files:
+            return result
+        try:
+            batch, scanned = _select_burn_batch(files, max_events_per_transaction)
+        except RuntimeError as exc:
+            _log(log_path, f"burn drain failed before transaction: {exc}")
+            result.failed_files = 1
+            return result
+        result.scanned_files = scanned
+        if not batch:
+            return result
+
+        paused_events_by_path: dict[Path, list[dict[str, Any]]] = {}
+        if pause_enrichment:
+            apply_batch: list[tuple[Path, list[dict[str, Any]]]] = []
+            for path, events in batch:
+                paused_events = [event for event in events if _event_payload(event).get("kind") == "enrichment_update"]
+                apply_events = [event for event in events if _event_payload(event).get("kind") != "enrichment_update"]
+                if paused_events:
+                    paused_events_by_path[path] = paused_events
+                apply_batch.append((path, apply_events))
+            batch = apply_batch
+
+        all_events = [event for _, events in batch for event in events]
+        if not all_events:
+            for path, _events in batch:
+                paused_events = paused_events_by_path.get(path)
+                if paused_events and not _is_enrichment_queue_file(path):
+                    try:
+                        _preserve_remaining_events(path, paused_events)
+                    except OSError as exc:
+                        _log(
+                            log_path, f"burn drain could not preserve held historical metadata updates in {path}: {exc}"
+                        )
+            return result
+        queue_telemetry = _queue_telemetry([path for path, _events in batch], all_events)
+        batch_includes_store = _events_include_store(all_events)
+        if batch_includes_store and not _ensure_drain_db_schema_preserving_queue(
+            db_path,
+            log_path,
+            context="burn drain failed before transaction",
+        ):
+            result.failed_files = len(batch)
+            return result
+        encoding_metrics = IngestMetrics("drain", queue_telemetry["lane"], all_events)
+        precomputed_embeddings = encoding_metrics.run("encode", _precompute_event_embeddings, all_events, embed_fn)
+        if not _embedding_enabled():
+            encoding_metrics.fields["encode_ms"] = 0
+        for schema_attempt in range(2):
+            metrics = (
+                encoding_metrics if schema_attempt == 0 else IngestMetrics("drain", queue_telemetry["lane"], all_events)
             )
-            # Go on to the next batch only past one in which every event was refused.
-            if not completed or result.applied_events or result.skipped_verified_stale or not result.failed_files:
+            committed_events = []
+            conn = metrics.run("open", _open_connection, db_path)
+            telemetry_span = start_writer_span(
+                conn,
+                db_path=db_path,
+                producer="drain",
+                lane=queue_telemetry["lane"],
+                operation=_drain_operation(all_events, "burn_apply"),
+                rows_planned=len(all_events),
+                queue_wait_ms=queue_telemetry["queue_wait_ms"],
+                queue_source=queue_telemetry["queue_source"],
+            )
+            try:
+                _ensure_enrichment_update_schema(conn)
+                _ensure_watcher_liveness_schema(conn)
+                _ensure_rewind_archive_schema(conn)
+                ensure_dedupe_schema(conn)
+                metrics.run("begin", conn.execute, "BEGIN IMMEDIATE")
+                prefetched_state = metrics.run("apply", _prefetch_enrichment_state, conn, all_events)
+                fallback_markers_by_path: dict[Path, list[FallbackReplayMarker]] = {}
+                rejected_by_path: dict[Path, list[dict[str, Any]]] = {}
+                attempt_applied_events = 0
+                attempt_skipped_verified_stale = 0
+                for path, events in batch:
+                    path_fallback_markers: list[FallbackReplayMarker] = []
+                    for event in events:
+                        if _is_verified_redundant_enrichment(event, prefetched_state):
+                            payload = _event_payload(event)
+                            metrics.run(
+                                "apply",
+                                enqueue_provenance_resolution_for_entities,
+                                conn,
+                                payload.get("entities"),
+                                chunk_id=payload.get("chunk_id"),
+                                commit=False,
+                            )
+                            attempt_skipped_verified_stale += 1
+                            continue
+                        apply = (
+                            _apply_watcher_batch_event
+                            if _event_payload(event).get("kind") == "watcher_chunk"
+                            else _apply_event
+                        )
+                        applied = metrics.run("apply", apply, conn, event)
+                        if applied is None:
+                            rejected_by_path.setdefault(path, []).append(event)
+                            continue
+                        attempt_applied_events += 1
+                        if applied.chunk_id:
+                            committed_events.append(event)
+                            content = str(_event_payload(event).get("content") or "").strip()
+                            embedding_bytes = precomputed_embeddings.get(content)
+                            if embedding_bytes:
+                                metrics.run(
+                                    "apply",
+                                    _insert_precomputed_embedding,
+                                    conn,
+                                    applied.chunk_id,
+                                    embedding_bytes,
+                                    content=content,
+                                )
+                        path_fallback_markers.extend(applied.fallback_markers)
+                    if path_fallback_markers:
+                        fallback_markers_by_path[path] = path_fallback_markers
+                metrics.run("commit", conn.execute, "COMMIT")
+                metrics.committed(committed_events)
+                telemetry_span.finish("commit", rows_touched=attempt_applied_events)
+                result.applied_events += attempt_applied_events
+                result.skipped_verified_stale += attempt_skipped_verified_stale
+                result.checkpoints += metrics.run("checkpoint", _post_commit_checkpoint, conn, db_path, log_path)
                 break
+            except Exception as exc:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                telemetry_span.finish("rollback", error=f"{type(exc).__name__}: {exc}")
+                if batch_includes_store and _is_missing_chunks_error(exc) and schema_attempt == 0:
+                    conn.close()
+                    conn = None
+                    if not _ensure_drain_db_schema_preserving_queue(
+                        db_path,
+                        log_path,
+                        context="burn drain failed before transaction",
+                        force=True,
+                    ):
+                        result.failed_files = len(batch)
+                        return result
+                    continue
+                result.failed_files = len(batch)
+                _log(log_path, f"burn drain failed; batch preserved: {exc}")
+                return result
+            finally:
+                metrics.finish("commit" if metrics.fields.get("committed_at") is not None else "error")
+                if conn is not None:
+                    conn.close()
+
+        fallback_markers_to_apply: list[FallbackReplayMarker] = []
+        for path, events in batch:
+            rejected = rejected_by_path.get(path, [])
+            if rejected:
+                result.failed_files += 1
+                if len(rejected) == len(events):
+                    continue  # nothing from this file committed; keep its original bytes
+            held_events = paused_events_by_path.get(path, []) + rejected
+            if held_events:
+                try:
+                    _preserve_remaining_events(path, held_events)
+                except OSError as exc:
+                    _log(
+                        log_path,
+                        f"burn drain committed but could not preserve held events in {path}: {exc}",
+                    )
+                continue
+            try:
+                path.unlink()
+                result.files_deleted += 1
+                fallback_markers_to_apply.extend(fallback_markers_by_path.get(path, []))
+            except FileNotFoundError:
+                result.files_deleted += 1
+                fallback_markers_to_apply.extend(fallback_markers_by_path.get(path, []))
+            except OSError as exc:
+                _log(log_path, f"burn drain committed but could not unlink {path}: {exc}")
+        _mark_fallback_replays_best_effort(fallback_markers_to_apply, log_path)
         if result.applied_events or result.skipped_verified_stale:
             _log(
                 log_path,
@@ -1792,200 +1846,6 @@ def burn_drain_once(
         os.close(lock_fd)
 
 
-def _burn_batch(
-    batch: list[tuple[Path, list[dict[str, Any]]]],
-    result: BurnDrainResult,
-    receipt: DrainReceipt,
-    *,
-    db_path: Path,
-    log_path: Path,
-    max_events_per_transaction: int,
-    embed_fn: Callable[[str], list[float]] | None,
-    pause_enrichment: bool,
-) -> bool:
-    """Try every event of the batch once; False when a failure stopped it with events untried."""
-    on_disk = dict(batch)
-    paused_by_path: dict[Path, list[dict[str, Any]]] = {}
-    untried: list[tuple[Path, dict[str, Any]]] = []
-    for path, events in batch:
-        for event in events:
-            if pause_enrichment and _event_payload(event).get("kind") == "enrichment_update":
-                paused_by_path.setdefault(path, []).append(event)
-            else:
-                untried.append((path, event))
-    all_events = [event for _path, event in untried]
-    paths_to_try = {path for path, _event in untried}
-    for path, paused_events in paused_by_path.items():
-        if path not in paths_to_try and not _is_enrichment_queue_file(path):
-            try:
-                _preserve_remaining_events(path, paused_events)
-            except OSError as exc:
-                _log(log_path, f"burn drain could not preserve held historical metadata updates in {path}: {exc}")
-    if not untried:
-        return True
-
-    queue_telemetry = _queue_telemetry([path for path, _events in batch], all_events)
-    batch_includes_store = _events_include_store(all_events)
-    if batch_includes_store and not _ensure_drain_db_schema_preserving_queue(
-        db_path,
-        log_path,
-        context="burn drain failed before transaction",
-    ):
-        result.failed_files += len(batch)
-        return False
-    encoding_metrics: IngestMetrics | None = IngestMetrics("drain", queue_telemetry["lane"], all_events)
-    precomputed_embeddings = encoding_metrics.run("encode", _precompute_event_embeddings, all_events, embed_fn)
-    if not _embedding_enabled():
-        encoding_metrics.fields["encode_ms"] = 0
-    _fingerprint_before_lock(all_events)
-
-    refused_by_path: dict[Path, list[dict[str, Any]]] = {}
-    schema_forced = False
-    while untried:
-        window = untried[:max_events_per_transaction]
-        window_events = [event for _path, event in window]
-        digests = {path: queue_file_digest(path) for path in dict.fromkeys(path for path, _event in window)}
-        metrics = encoding_metrics or IngestMetrics("drain", queue_telemetry["lane"], window_events)
-        encoding_metrics = None
-        committed_events: list[dict[str, Any]] = []
-        window_refused: dict[Path, list[dict[str, Any]]] = {}
-        markers_by_path: dict[Path, list[FallbackReplayMarker]] = {}  # Its keys are the files with taken events.
-        applied_events = skipped_verified_stale = tried = 0
-        budget_spent = False
-        conn = metrics.run("open", _open_connection, db_path)
-        telemetry_span = start_writer_span(
-            conn,
-            db_path=db_path,
-            producer="drain",
-            lane=queue_telemetry["lane"],
-            operation=_drain_operation(window_events, "burn_apply"),
-            rows_planned=len(window),
-            queue_wait_ms=queue_telemetry["queue_wait_ms"],
-            queue_source=queue_telemetry["queue_source"],
-        )
-        try:
-            _ensure_enrichment_update_schema(conn)
-            _ensure_watcher_liveness_schema(conn)
-            _ensure_rewind_archive_schema(conn)
-            ensure_dedupe_schema(conn)
-            metrics.run("begin", conn.execute, "BEGIN IMMEDIATE")
-            lock_acquired_at = time.monotonic()
-            prefetched_state = metrics.run("apply", _prefetch_enrichment_state, conn, window_events)
-            for path, event in window:
-                tried += 1
-                payload = _event_payload(event)
-                if _is_verified_redundant_enrichment(event, prefetched_state):
-                    metrics.run(
-                        "apply",
-                        enqueue_provenance_resolution_for_entities,
-                        conn,
-                        payload.get("entities"),
-                        chunk_id=payload.get("chunk_id"),
-                        commit=False,
-                    )
-                    skipped_verified_stale += 1
-                    markers_by_path.setdefault(path, [])
-                else:
-                    apply = _apply_watcher_batch_event if payload.get("kind") == "watcher_chunk" else _apply_event
-                    applied = metrics.run("apply", apply, conn, event)
-                    if applied is None:
-                        window_refused.setdefault(path, []).append(event)
-                    else:
-                        applied_events += 1
-                        markers_by_path.setdefault(path, []).extend(applied.fallback_markers)
-                        if applied.chunk_id:
-                            committed_events.append(event)
-                            embedding_bytes = precomputed_embeddings.get(str(payload.get("content") or "").strip())
-                            if embedding_bytes:
-                                metrics.run(
-                                    "apply",
-                                    _insert_precomputed_embedding,
-                                    conn,
-                                    applied.chunk_id,
-                                    embedding_bytes,
-                                    content=str(payload.get("content") or "").strip(),
-                                )
-                if _lock_budget_spent(lock_acquired_at):
-                    budget_spent = True
-                    break
-            still_untried: dict[Path, list[dict[str, Any]]] = {}
-            for path, event in untried[tried:]:
-                still_untried.setdefault(path, []).append(event)
-            kept_by_path = {
-                path: still_untried.get(path, [])
-                + paused_by_path.get(path, [])
-                + refused_by_path.get(path, [])
-                + window_refused.get(path, [])
-                for path in markers_by_path
-            }
-            if kept_by_path:
-                receipt.record(
-                    conn,
-                    [
-                        taken_file(
-                            path,
-                            digests[path],
-                            _event_positions(on_disk[path], kept),
-                            [marker.to_json() for marker in markers_by_path[path]],
-                        )
-                        for path, kept in kept_by_path.items()
-                    ],
-                )
-            metrics.run("commit", conn.execute, "COMMIT")
-            metrics.committed(committed_events)
-            telemetry_span.finish("commit", rows_touched=applied_events)
-            result.checkpoints += metrics.run("checkpoint", _post_commit_checkpoint, conn, db_path, log_path)
-        except Exception as exc:
-            try:
-                conn.execute("ROLLBACK")
-            except Exception:
-                pass
-            telemetry_span.finish("rollback", error=f"{type(exc).__name__}: {exc}")
-            if batch_includes_store and _is_missing_chunks_error(exc) and not schema_forced:
-                conn.close()
-                conn = None
-                schema_forced = True
-                if _ensure_drain_db_schema_preserving_queue(
-                    db_path,
-                    log_path,
-                    context="burn drain failed before transaction",
-                    force=True,
-                ):
-                    continue
-            else:
-                _log(log_path, f"burn drain failed; batch preserved: {exc}")
-            result.failed_files += len({path for path, _event in untried})
-            return False
-        finally:
-            metrics.finish("commit" if metrics.fields.get("committed_at") is not None else "error")
-            if conn is not None:
-                conn.close()
-
-        untried = untried[tried:]
-        for path, refused in window_refused.items():
-            refused_by_path.setdefault(path, []).extend(refused)
-        result.applied_events += applied_events
-        result.skipped_verified_stale += skipped_verified_stale
-        if kept_by_path:
-            receipt.committed()
-        for path, kept in kept_by_path.items():
-            on_disk[path] = kept
-            result.files_deleted += not kept and path.name not in receipt.waiting
-        if receipt.waiting:
-            return False
-        if untried:
-            if budget_spent:
-                _log(log_path, f"burn drain released the write lock with {len(untried)} to try: time budget spent")
-            # Held metadata updates move to a file of their own when nothing else is left in theirs.
-            untried = [(path, event) for path, event in untried if path.exists()]
-            _sleep(_post_commit_yield_seconds(budget_spent=budget_spent))
-    result.failed_files += len(refused_by_path)
-    for path, events in batch:
-        if not events and _unlink_processed_file(path, log_path):
-            result.files_deleted += 1
-    return True
-
-
 def drain_once(
     *,
     db_path: Path | None = None,
@@ -1996,7 +1856,6 @@ def drain_once(
     pause_sentinel_path: Path | None = None,
     blocked_reporter: Callable[[dict[str, Any]], None] | None = None,
     progress_reporter: Callable[[int], None] | None = None,
-    budget_spent_reporter: Callable[[], None] | None = None,
 ) -> int:
     db_path = db_path or _default_db_path()
     queue_dir = queue_dir or _default_queue_dir()
@@ -2008,7 +1867,6 @@ def drain_once(
 
     lock_fd = _acquire_queue_lock(queue_dir)
     try:
-        receipt = _open_receipt(queue_dir, db_path, log_path)
         files = _select_priority_queue_files(list(queue_dir.glob("*.jsonl")), batch_size)
         if not files:
             _record_drain_unblocked(db_path, log_path, blocked_reporter)
@@ -2017,9 +1875,6 @@ def drain_once(
 
         drained = 0
         collisions_dropped = 0
-        # Transcripts with older events still queued. A rewind of one of them waits for a later cycle;
-        # every other file goes on, so one stuck file does not stop the queue.
-        held_sources: set[str] = set()
         for path in files:
             try:
                 events = _read_events(path)
@@ -2029,21 +1884,15 @@ def drain_once(
             if not events:
                 _unlink_processed_file(path, log_path)
                 continue
-            if path.name in receipt.waiting:
-                held_sources |= _source_files(events)
-                continue
-            if held_sources & _source_files(events, rewinds_only=True):
-                continue
             watcher_batch = len(events) > 1 and all(
                 _event_payload(event).get("kind") == "watcher_chunk" for event in events
             )
             apply_event = _apply_watcher_batch_event if watcher_batch else _apply_event
             events_to_apply: list[dict[str, Any]] = []
             remaining_events: list[dict[str, Any]] = []
-            paused_events: list[dict[str, Any]] = []
             for event in events:
                 if pause_enrichment and _event_payload(event).get("kind") == "enrichment_update":
-                    paused_events.append(event)
+                    remaining_events.append(event)
                 elif len(events_to_apply) < _max_events_per_transaction():
                     events_to_apply.append(event)
                 else:
@@ -2051,7 +1900,7 @@ def drain_once(
             if not events_to_apply:
                 if not _is_enrichment_queue_file(path):
                     try:
-                        _preserve_remaining_events(path, paused_events)
+                        _preserve_remaining_events(path, remaining_events)
                     except OSError as exc:
                         _log(log_path, f"drain could not preserve held historical metadata updates in {path}: {exc}")
                 continue
@@ -2071,8 +1920,6 @@ def drain_once(
             )
             if not _embedding_enabled():
                 encoding_metrics.fields["encode_ms"] = 0
-            _fingerprint_before_lock(events_to_apply)
-            digest = queue_file_digest(path)
             for attempt in range(5):
                 conn: apsw.Connection | None = None
                 telemetry_span = None
@@ -2081,8 +1928,6 @@ def drain_once(
                 store_chunk_ids: list[str] = []
                 fallback_markers: list[FallbackReplayMarker] = []
                 failed_events: list[dict[str, Any]] = []
-                untried_events = remaining_events
-                budget_spent = recorded = False
                 metrics = (
                     encoding_metrics
                     if attempt == 0
@@ -2106,16 +1951,12 @@ def drain_once(
                     _ensure_rewind_archive_schema(conn)
                     ensure_dedupe_schema(conn)
                     metrics.run("begin", conn.execute, "BEGIN IMMEDIATE")
-                    lock_acquired_at = time.monotonic()
-                    for index, event in enumerate(events_to_apply):
+                    for event in events_to_apply:
                         result = metrics.run("apply", apply_event, conn, event)
                         if result is None:
                             failed_events.append(event)
-                        else:
-                            attempt_drained += 1
-                            if result.collision_chunk_id:
-                                collision_ids.append(result.collision_chunk_id)
-                        if result is not None and result.chunk_id:
+                            continue
+                        if result.chunk_id:
                             committed_events.append(event)
                             store_chunk_ids.append(result.chunk_id)
                             fallback_markers.extend(result.fallback_markers)
@@ -2130,18 +1971,9 @@ def drain_once(
                                     embedding_bytes,
                                     content=content,
                                 )
-                        if _lock_budget_spent(lock_acquired_at):
-                            budget_spent = True
-                            untried_events = events_to_apply[index + 1 :] + remaining_events
-                            break
-                    # Events that had no turn go before those that were refused.
-                    kept_events = untried_events + paused_events + failed_events
-                    if attempt_drained:
-                        recorded = True
-                        keep = _event_positions(events, kept_events)
-                        receipt.record(
-                            conn, [taken_file(path, digest, keep, [marker.to_json() for marker in fallback_markers])]
-                        )
+                        if result.collision_chunk_id:
+                            collision_ids.append(result.collision_chunk_id)
+                        attempt_drained += 1
                     metrics.run("commit", conn.execute, "COMMIT")
                     metrics.committed(committed_events)
                     telemetry_span.finish("commit", rows_touched=attempt_drained)
@@ -2158,28 +1990,28 @@ def drain_once(
                     collisions_dropped += len(collision_ids)
                     for chunk_id in collision_ids:
                         _log(log_path, f"WARN: queued chunk_id {chunk_id} collided with existing row, dropped")
-                    if attempt_drained:
-                        receipt.committed()
-                    elif untried_events or paused_events:
-                        # Nothing was stored; only the order changes.
+                    queue_cleanup_succeeded = True
+                    if failed_events and not (attempt_drained or remaining_events):
+                        # All events still need retry and none are waiting behind them.
+                        queue_cleanup_succeeded = False
+                    elif remaining_events or failed_events:
                         try:
-                            _preserve_remaining_events(path, kept_events)
+                            # Read the unattempted tail before retrying a data error. If the
+                            # rewrite fails, the committed events can replay idempotently.
+                            _preserve_remaining_events(path, remaining_events + failed_events)
                         except OSError as exc:
-                            _log(log_path, f"drain could not reorder refused events in {path}: {exc}")
-                    if untried_events:
-                        held_sources |= _source_files(events)
-                    yield_seconds = _post_commit_yield_seconds(budget_spent=budget_spent)
-                    if yield_seconds > 0:
-                        _sleep(yield_seconds)
-                    if budget_spent:
-                        if budget_spent_reporter is not None:
-                            budget_spent_reporter()
-                        if untried_events:
+                            queue_cleanup_succeeded = False
                             _log(
                                 log_path,
-                                f"drain released the write lock with {len(untried_events)} of {len(events)} "
-                                f"events in {path.name} still to try: time budget spent",
+                                f"drain committed but could not preserve remaining events in {path}: {exc}",
                             )
+                    else:
+                        queue_cleanup_succeeded = _unlink_processed_file(path, log_path)
+                    if queue_cleanup_succeeded:
+                        _mark_fallback_replays_best_effort(fallback_markers, log_path)
+                    yield_seconds = _post_commit_yield_seconds()
+                    if yield_seconds > 0:
+                        _sleep(yield_seconds)
                     if _is_enrichment_queue_file(path) and _has_high_priority_queue_files(queue_dir):
                         stop_draining = True
                     break
@@ -2209,10 +2041,6 @@ def drain_once(
                             break
                         continue
                     _log(log_path, f"drain failed for {path.name}: {exc}")
-                    if len(events) > 1 or not isinstance(exc, _EVENT_DATA_ERRORS):
-                        held_sources |= _source_files(events)
-                    # A failed COMMIT is settled from the store at the start of the next cycle.
-                    stop_draining = recorded
                     break
                 finally:
                     metrics.finish("commit" if metrics.fields.get("committed_at") is not None else "error")
@@ -2375,11 +2203,6 @@ def run_daemon(
     queue_progress_state: dict[str, Any] | None = None
 
     last_commit_report: float | None = None
-    budget_spent = False
-
-    def report_budget_spent() -> None:
-        nonlocal budget_spent
-        budget_spent = True
 
     def report_progress(processed: int) -> None:
         nonlocal last_progress_at, last_commit_report
@@ -2425,13 +2248,9 @@ def run_daemon(
                 logger.warning("Fallback replay sweep failed at drain start; continuing to drain", exc_info=True)
         try:
             cycle_state = {"state": "ok", "reason": ""}
-            budget_spent = False
             if drain_once_fn is drain_once:
                 drained = drain_once_fn(
-                    batch_size=batch_size,
-                    blocked_reporter=report_state,
-                    progress_reporter=report_progress,
-                    budget_spent_reporter=report_budget_spent,
+                    batch_size=batch_size, blocked_reporter=report_state, progress_reporter=report_progress
                 )
             else:
                 drained = drain_once_fn(batch_size=batch_size)
@@ -2482,8 +2301,7 @@ def run_daemon(
             )
         except OSError:
             logger.debug("Failed to write drain health snapshot", exc_info=True)
-        # A cycle that spent its time budget already paused for other writers and has work left.
-        sleep_fn(0.0 if budget_spent and drained else interval)
+        sleep_fn(interval)
 
 
 def main() -> int:
