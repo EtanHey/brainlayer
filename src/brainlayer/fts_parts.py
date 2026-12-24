@@ -92,6 +92,112 @@ def _unsure(best: list[Row], terms: list[str], sizes: dict[str, int], top_rowid:
     return places
 
 
+class _Ranking:
+    """One query's ranking so far. The callables and arguments are those of rank_in_parts."""
+
+    def __init__(self, terms, limit, top_rowid, part_rows, count, edge, fetch):
+        self.terms, self.limit, self.top_rowid, self.part_rows = terms, limit, top_rowid, part_rows
+        self.count, self.edge, self.fetch = count, edge, fetch
+        self.whole = " OR ".join(terms)
+        self.best: list[Row] = []
+        self.sizes: dict[str, int] = {}
+        self.by_size: list[str] = []
+        self.gate: list[str] = []  # The words whose rows are ranked, rarest first.
+        self.unfinished: dict[str, int] = {}  # Words counted only up to the cap, and where to go on.
+
+    def run(self) -> list[Row]:
+        self.count_up_to_one_part()
+        self.pick_rare_words()
+        if self.one_statement_fits():
+            return self.one_statement()
+        if not self.gate:
+            # No word is rare enough to start from, so the newest rows are the safe part.
+            self.best = self.fetch(self.whole, self.edge(self.whole, self.part_rows), None, self.limit)
+            return self.one_statement()
+        self.rank_gate()
+        self.finish_counts()
+        rows = self.in_query_order() if self.settled() or self.settle_with_more_words() else None
+        return self.one_statement() if rows is None else rows
+
+    def one_statement(self) -> list[Row]:
+        return self.fetch(self.whole, None, None, self.limit)
+
+    def count_up_to_one_part(self) -> None:
+        for term in dict.fromkeys(self.terms):
+            self.sizes[term], last = self.count(term, 0, self.part_rows + 1)
+            if self.sizes[term] > self.part_rows:
+                self.unfinished[term] = last
+        self.by_size = sorted((term for term in self.sizes if self.sizes[term]), key=self.sizes.__getitem__)
+
+    def finish_counts(self) -> None:
+        for term in list(self.unfinished):
+            self.sizes[term] += self.count(term, self.unfinished.pop(term), None)[0]
+        self.by_size.sort(key=self.sizes.__getitem__)
+
+    def pick_rare_words(self) -> None:
+        room = self.part_rows
+        for term in self.by_size:
+            room -= self.sizes[term]
+            if room < 0:
+                break
+            self.gate.append(term)
+
+    def one_statement_fits(self) -> bool:
+        """Whether the whole query is small enough to run at once."""
+        parts = _SMALL_QUERY_PARTS
+        if not self.gate:
+            parts = _COMMON_QUERY_PARTS
+            self.finish_counts()
+            self.pick_rarest_common_word()
+        return not self.unfinished and sum(self.sizes[term] for term in self.terms) <= parts * self.part_rows
+
+    def pick_rarest_common_word(self) -> None:
+        rarest = self.by_size[:1]
+        if len(self.terms) > 1 and rarest and self.sizes[rarest[0]] <= _SMALL_QUERY_PARTS * self.part_rows:
+            self.gate = rarest
+
+    def left_out(self) -> list[str]:
+        return [term for term in self.terms if self.sizes[term] and term not in self.gate]
+
+    def rank_gate(self) -> None:
+        """Rank every row holding a gate word."""
+        keep = self.limit + 1
+        gated = _any([term for term in self.terms if term in self.gate])  # Repeats too: each one adds to a score.
+        rest = self.left_out()
+        if rest:  # First, because these are full scores. The next statement leaves the other words out.
+            self.best = _merge(self.best, self.fetch(f"{gated} AND {_any(rest)}", None, None, keep), keep)
+        self.best = _merge(self.best, self.fetch(gated, None, None, keep), keep)
+
+    def settled(self) -> bool:
+        """No row without a gate word can reach the list. The margin covers float noise."""
+        if len(self.best) < self.limit:
+            return False
+        ceiling = _score_ceiling(self.left_out(), self.sizes, self.top_rowid)
+        return -self.best[self.limit - 1][1] > ceiling * (1 + _NOISE)
+
+    def settle_with_more_words(self) -> bool:
+        """Rank just the words that could still lift a row into the list, if that beats ranking them all."""
+        if len(self.best) < self.limit:
+            return False
+        while not self.settled():
+            self.gate.append(next(term for term in self.by_size if term not in self.gate))
+        if 2 * sum(self.sizes[term] for term in self.gate) >= sum(self.sizes.values()):
+            return False
+        self.rank_gate()
+        return True
+
+    def in_query_order(self) -> list[Row] | None:
+        """The settled list with noise removed, or None if one statement is the cheaper way."""
+        unsure = _unsure(self.best, self.terms, self.sizes, self.top_rowid)
+        # At the cut, rows that were not fetched may tie as well.
+        if len(unsure) > _MAX_RESCORED or {self.limit - 1, self.limit} <= set(unsure):
+            return None
+        for place in unsure:
+            rowid = self.best[place][-1]
+            self.best[place] = self.fetch(self.whole, rowid, rowid + 1, 1)[0]
+        return sorted(self.best, key=lambda row: (row[1], row[-1]))[: self.limit]
+
+
 def rank_in_parts(
     terms: list[str],
     limit: int,
@@ -111,83 +217,8 @@ def rank_in_parts(
     ``fetch(match, low, high, n)`` ranks matches with low <= rowid < high, best first, at most ``n``.
     Each callable raises ClockStopped when time runs out.
     """
-    whole = " OR ".join(terms)
-    best: list[Row] = []
-    sizes: dict[str, int] = {}
-    gate: list[str] = []  # The words whose rows are ranked, rarest first.
-    unfinished: dict[str, int] = {}  # Words counted only up to the cap, and where to go on.
-
-    def left_out() -> list[str]:
-        return [term for term in terms if sizes[term] and term not in gate]
-
-    def rank() -> None:
-        """Rank every row holding a gate word."""
-        nonlocal best
-        gated = _any([term for term in terms if term in gate])  # With repeats, since each one adds to a score.
-        rest = left_out()
-        if rest:  # First, because these are full scores. The next statement leaves the other words out.
-            best = _merge(best, fetch(f"{gated} AND {_any(rest)}", None, None, limit + 1), limit + 1)
-        best = _merge(best, fetch(gated, None, None, limit + 1), limit + 1)
-
-    def settled() -> bool:
-        """No row without a gate word can reach the list. The margin covers float noise."""
-        return len(best) >= limit and -best[limit - 1][1] > _score_ceiling(left_out(), sizes, top_rowid) * (1 + _NOISE)
-
-    def in_query_order() -> list[Row] | None:
-        """The settled list with noise removed, or None if one statement is the cheaper way."""
-        unsure = _unsure(best, terms, sizes, top_rowid)
-        if len(unsure) > _MAX_RESCORED or {limit - 1, limit} <= set(unsure):  # At the cut, unseen rows may tie as well.
-            return None
-        for place in unsure:
-            rowid = best[place][-1]
-            best[place] = fetch(whole, rowid, rowid + 1, 1)[0]
-        return sorted(best, key=lambda row: (row[1], row[-1]))[:limit]
-
-    def finish_counts() -> None:
-        for term in list(unfinished):
-            sizes[term] += count(term, unfinished.pop(term), None)[0]
-        by_size.sort(key=sizes.__getitem__)
-
-    def one_statement_fits(parts: int) -> bool:
-        return not unfinished and sum(sizes[term] for term in terms) <= parts * part_rows
-
+    ranking = _Ranking(terms, limit, top_rowid, part_rows, count, edge, fetch)
     try:
-        for term in dict.fromkeys(terms):
-            sizes[term], last = count(term, 0, part_rows + 1)
-            if sizes[term] > part_rows:
-                unfinished[term] = last
-        by_size = sorted((term for term in sizes if sizes[term]), key=sizes.__getitem__)
-        for term in by_size:
-            if sum(sizes[held] for held in gate) + sizes[term] > part_rows:
-                break
-            gate.append(term)
-
-        if gate:
-            whole_first = one_statement_fits(_SMALL_QUERY_PARTS)
-        else:
-            finish_counts()
-            whole_first = one_statement_fits(_COMMON_QUERY_PARTS)
-            if len(terms) > 1 and by_size and sizes[by_size[0]] <= _SMALL_QUERY_PARTS * part_rows:
-                gate.append(by_size[0])
-        if whole_first:
-            return fetch(whole, None, None, limit), True
-        if not gate:
-            # No word is rare enough to start from, so the newest rows are the safe part.
-            best = fetch(whole, edge(whole, part_rows), None, limit)
-            return fetch(whole, None, None, limit), True
-
-        rank()
-        finish_counts()
-        done = settled()
-        if not done and len(best) >= limit:
-            # Rank just the words that could still lift a row into the list, if that beats ranking them all.
-            while not settled():
-                gate.append(next(term for term in by_size if term not in gate))
-            if 2 * sum(sizes[term] for term in gate) < sum(sizes.values()):
-                rank()
-                done = True
-        if done and (rows := in_query_order()) is not None:
-            return rows, True
-        return fetch(whole, None, None, limit), True
+        return ranking.run(), True
     except ClockStopped:
-        return best[:limit], False
+        return ranking.best[:limit], False
