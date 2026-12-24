@@ -292,6 +292,44 @@ final class SearchIsolationTests: XCTestCase {
         }
     }
 
+    /// A client that stopped sending is not read any more, so only its search's turn can show it left.
+    func testClientThatLeftAfterItStoppedSendingGetsNoMoreWork() throws {
+        let latch = StatementLatch(), closed = DispatchSemaphore(value: 0)
+        // Always fails, so every search that runs is counted here and then takes the fallback.
+        let helper = RecordingHybridSearchClient()
+        let acceptedFDs = FDLog(), closedFDs = FDLog()
+        try withServer(latch: latch, helper: helper, configure: { server in
+            server.onClientAccepted = { fd in acceptedFDs.append(fd) }
+            server.onClientDescriptorClosed = { fd in
+                closedFDs.append(fd)
+                closed.signal()
+            }
+        }) {
+            let holder = try LineClient(path: socketPath)
+            try holder.call(1, "brain_search", ["query": "quokka"])
+            XCTAssertEqual(latch.entered.wait(timeout: .now() + 10), .success)
+            let gone = try LineClient(path: socketPath), waiting = try LineClient(path: socketPath)
+            for client in [gone, waiting] {
+                try client.call(2, "brain_search", ["query": "quokka"])
+                try client.send(3, "ping")
+                XCTAssertEqual(try client.next()?["id"] as? Int, 3)
+                XCTAssertEqual(shutdown(client.fd, SHUT_WR), 0)
+            }
+            // Arrives after both ends-of-file, so the server has stopped reading both clients.
+            try holder.send(4, "ping")
+            XCTAssertEqual(try holder.next()?["id"] as? Int, 4)
+            gone.hangUp()
+            XCTAssertEqual(closedFDs.values, [], "Nothing tells the server yet that the client left")
+
+            latch.release.signal()
+            XCTAssertTrue(resultText(try holder.next(within: 10)).contains("needle-1"))
+            XCTAssertTrue(resultText(try waiting.next(within: 10)).contains("needle-1"), "A client that still waits gets its answer")
+            XCTAssertEqual(helper.requests.count, 2, "The search of the client that left must not start")
+            for _ in 0..<2 { XCTAssertEqual(closed.wait(timeout: .now() + 5), .success) }
+            XCTAssertEqual(Set(closedFDs.values), Set(acceptedFDs.values.dropFirst()), "Both descriptors must be closed")
+        }
+    }
+
     // MARK: - Unread searches
 
     private let unread: [String: Any] = ["query": "quokka", "agent_id": "reader", "unread_only": true]
@@ -679,6 +717,32 @@ final class SearchIsolationTests: XCTestCase {
         XCTAssertTrue(try search(router, ["query": words]).text.contains("stopped at its"))
         let aliasLookups = log.statements.filter { $0.contains("kg_entity_aliases") }.count
         XCTAssertEqual(aliasLookups, 1, "The first word used up the time; the other 49 must not be looked up")
+    }
+
+    func testNoEntityFactsAreLookedUpOnceTheTimeIsUp() throws {
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        try db.insertEntity(id: "e2", type: "project", name: "Fixture Project")
+        try db.insertRelation(sourceId: "e1", targetId: "e2", relationType: "belongs_to")
+        let patient = MCPRouter(profile: "full"), hasty = MCPRouter(profile: "full", localSearchTimeLimit: 0.05)
+        for router in [patient, hasty] { router.setDatabases(write: db, read: db) }
+        let query: [String: Any] = ["query": "Fixture Tool", "include_kg": true]
+        let log = StatementLog()
+        try log.install(on: db)
+        defer { try? StatementLog.remove(from: db) }
+        func factLookups() -> Int { log.statements.filter { $0.contains("FROM kg_relations") }.count }
+
+        let whole = try search(patient, query)
+        XCTAssertNil((whole.result["_meta"] as? [String: Any])?["cut"])
+        XCTAssertTrue(whole.text.contains("belongs_to: Fixture Project"), whole.text)
+        let before = factLookups()
+        XCTAssertGreaterThan(before, 0)
+
+        db.exec(Self.slowAliases)
+        let cut = try search(hasty, query)
+        XCTAssertEqual((cut.result["_meta"] as? [String: Any])?["cut"] as? String, "time_limit")
+        XCTAssertEqual(factLookups(), before, "The time was up before the facts lookup")
+        XCTAssertFalse(cut.text.contains("belongs_to"), cut.text)
     }
 
     func testStepThatEndsLateIsReportedAsCut() throws {

@@ -1000,7 +1000,7 @@ final class MCPRouter: @unchecked Sendable {
             return TextFormatter.formatKGFacts(entity: first.name, facts: facts)
         }
 
-        func searchViaBrainBarDatabase(reason: String) throws -> (text: String, metadata: [String: Any]) {
+        func searchViaBrainBarDatabase(reason: String) throws -> (text: String, metadata: [String: Any], timedOut: Bool) {
             let localStart = SearchProfileLogger.now()
             let subscriber = try unread?.subscriber.get()
             let found = try db.search(
@@ -1049,7 +1049,7 @@ final class MCPRouter: @unchecked Sendable {
                 text += text.isEmpty ? notice : "\n" + notice
                 route["cut"] = cut
             }
-            return (text, ["_meta": route])
+            return (text, ["_meta": route], found.incomplete == .timeLimit)
         }
 
         // Decide first, search second: an error in the local search is not a helper failure, and
@@ -1118,7 +1118,8 @@ final class MCPRouter: @unchecked Sendable {
             let local = try searchViaBrainBarDatabase(reason: fallback.reason)
             textSection = local.text + fallback.note
             metadata = local.metadata
-            kgSection = localKGSection()
+            // The time is up, so the facts lookup does not start either.
+            kgSection = local.timedOut ? "" : localKGSection()
         }
 
         let text = kgSection.isEmpty ? textSection : kgSection + "\n\n" + textSection

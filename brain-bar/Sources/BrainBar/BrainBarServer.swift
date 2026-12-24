@@ -845,8 +845,12 @@ final class BrainBarServer: @unchecked Sendable {
         let unread = router.unreadSearch(arguments: parseToolCall(request)?.arguments ?? [:])
         let requestBox = SendableBox(request)
         searchQueue.async { [weak self] in
-            // Nobody is waiting for it any more; the next client's search should not have to.
-            guard !session.isDisconnected else { return }
+            // Nobody is waiting for it any more; the next client's search should not have to. The peer
+            // comes first: if the descriptor was closed or reused, this session is already marked.
+            guard Self.peerIsStillOpen(fd), !session.isDisconnected else {
+                self?.queue.async { self?.dropSearch(of: session, on: fd) }
+                return
+            }
             let responseBox = SendableBox(router.handle(requestBox.value, session: session, unread: unread))
             self?.queue.async { [weak self] in
                 // The descriptor may already belong to another client.
@@ -862,6 +866,14 @@ final class BrainBarServer: @unchecked Sendable {
                 }
             }
         }
+    }
+
+    /// A client that stopped sending has its source suspended, so nothing else reports that it left.
+    /// Any other client is left to its source, which may still have input to read.
+    private func dropSearch(of session: MCPRouter.PaletteSession, on fd: Int32) {
+        guard clients[fd]?.paletteSession === session else { return }
+        clients[fd]?.searchesInFlight -= 1
+        if clients[fd]?.finishedSending == true { disconnectClient(fd: fd) }
     }
 
     /// Records what an unread search delivered, if the subscriber still belongs to this connection.
