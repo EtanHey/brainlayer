@@ -37,6 +37,8 @@ enum SecretScrubber {
     static let minEntropyTokenLength = 24
     static let entropyThreshold = 4.0
 
+    private static let botTokenName = "telegram_bot"
+
     // Same patterns, same order as _PROVIDER_PATTERNS: on an identical span the
     // earlier provider wins (e.g. anthropic over openai for sk-ant-…).
     private static let providerPatternSources: [(String, String)] = [
@@ -61,6 +63,10 @@ enum SecretScrubber {
         ("tailscale", #"\btskey-[a-z]+-[A-Za-z0-9]{6,}-[A-Za-z0-9]{16,}\b"#),
         ("vercel", #"\bvc[kpi]_[A-Za-z0-9]{20,}\b"#),
         ("notion", #"\b(?:ntn_|secret_)[A-Za-z0-9]{32,}\b"#),
+        // <bot number>:<35 characters starting AA>. Request URLs put "bot" right before
+        // the number, and JSON text can put an escaped line break there. Without another
+        // capital or digit after the AA, the 35 characters are a slug, not a token.
+        (botTokenName, #"(?:(?<![A-Za-z0-9])|(?<=bot)|(?<=\\[nrt]))[0-9]{8,10}:AA(?=[a-z_-]{0,32}[A-Z0-9])[A-Za-z0-9_-]{33}(?![A-Za-z0-9_-])"#),
     ]
 
     static var providerNames: [String] { providerPatternSources.map(\.0) }
@@ -113,9 +119,9 @@ enum SecretScrubber {
     // _SECRET_LABEL_RE, post #960: the label is one whole run of label characters
     // that contains a keyword and ends on a word character; an optional quote after
     // it accepts JSON / dict keys, including quotes escaped inside a JSON string.
+    private static let labelKeywords = ["key", "token", "secret", "password", "api", "auth", "access"]
     private static func makeLabelPattern(ending: String) -> NSRegularExpression {
-        let keywords = ["key", "token", "secret", "password", "api", "auth", "access"]
-            .map(pythonCaseless).joined(separator: "|")
+        let keywords = labelKeywords.map(pythonCaseless).joined(separator: "|")
         let pattern = "(?<!\(labelChar))(?=\(labelChar)*?(?:\(keywords)))"
             + "(?<label>\(labelChar)*\(labelEndChar))" + #"(?<labelquote>(?:\\*["'])?)"#
             + "\(pythonWhitespace)*[=:]\(pythonWhitespace)*" + #"(?<quote>(?:\\*["'])?)"#
@@ -127,7 +133,32 @@ enum SecretScrubber {
     private static let labelPattern = makeLabelPattern(ending: #"\k<quote>"#)
     private static let beforeProvider = makeLabelPattern(ending: #"(?:\k<quote>|\z)"#)
     nonisolated(unsafe) private static let stableName = try! NSRegularExpression(
-        pattern: #"^[a-z]{2,11}([-_])[a-z]{2,11}(?:\1[a-z]{2,11})+(?:-[0-9]{4}-[0-9]{2}-[0-9]{2})?$"#
+        pattern: #"^[a-z]{2,11}([-_])[a-z]{2,11}(?:\1[a-z]{2,11})+(?:-[0-9]{4}-[0-9]{2}-[0-9]{2})?\z"#
+    )
+    // One word of a readable name: lowercase with an optional short number, a short
+    // number, or camelCase of two to five humps, one of them at least four letters.
+    nonisolated(unsafe) private static let nameWord = try! NSRegularExpression(
+        pattern: #"^(?:[a-z]{2,7}[0-9]{0,4}|[a-z]{8,16}[0-9]{0,3}|[a-z]?[0-9]{1,4}"#
+            + #"|(?=[A-Za-z]*(?:[a-z]{4}|[A-Z][a-z]{3}))[A-Z]?[a-z]{2,10}(?:[A-Z][a-z]{2,10}){1,4})\z"#
+    )
+    nonisolated(unsafe) private static let nameDate = try! NSRegularExpression(
+        pattern: #"-[0-9]{4}-[0-9]{2}-[0-9]{2}\z"#
+    )
+    nonisolated(unsafe) private static let letterRun = try! NSRegularExpression(pattern: "[A-Z]?[a-z]+")
+    nonisolated(unsafe) private static let labelWord = try! NSRegularExpression(
+        pattern: "^(?:\(labelKeywords.joined(separator: "|")))+s?\\z"
+    )
+    // Letters that don't read as a word: from four letters, no vowel; from six, five
+    // consonants in a row, or a consonant after j, v or q (except "sql"); from twelve,
+    // four consonants in a row.
+    private static let consonant = "[b-df-hj-np-tv-xz]"
+    nonisolated(unsafe) private static let notAWord = try! NSRegularExpression(
+        pattern: "^(?:\(consonant){4,}\\z|(?=.{6}).*(?:\(consonant){5}|[jv]\(consonant)|q[b-df-hjkmnp-tv-xz])"
+            + "|(?=.{12}).*\(consonant){4})"
+    )
+    // Code that names a setting instead of holding its value.
+    nonisolated(unsafe) private static let envReference = try! NSRegularExpression(
+        pattern: #"^(?:process|import\.meta)\.env\.[A-Z][A-Z0-9]{0,15}(?:_[A-Z0-9]{1,16})*\z"#
     )
     nonisolated(unsafe) private static let namespacedID = try! NSRegularExpression(
         pattern: #"^[a-z]{1,16}:(?=[A-Za-z0-9]{1,16}:)[A-Za-z]{2,}(?:[0-9][A-Za-z]+)?:[0-9]{1,16}$"#
@@ -147,20 +178,53 @@ enum SecretScrubber {
         let full = text as NSString
         let windows = scanWindows(length: full.length)
 
-        var spans: [Span] = []
-        var order = 0
-        for window in windows {
-            let slice = full.substring(with: NSRange(location: window.start, length: window.end - window.start)) as NSString
-            for (provider, pattern) in providerPatterns {
+        var found: [Span] = []
+        func scanProviders(_ slice: NSString, offset: Int, botTokens: Bool) {
+            for (provider, pattern) in providerPatterns where (provider == botTokenName) == botTokens {
                 for match in pattern.matches(in: slice as String, range: NSRange(location: 0, length: slice.length)) {
                     let range = provider == "exa_labeled" ? match.range(at: 1) : match.range
-                    spans.append(Span(start: window.start + range.location,
-                                      end: window.start + range.location + range.length,
-                                      provider: provider, order: order))
-                    order += 1
+                    found.append(Span(start: offset + range.location,
+                                      end: offset + range.location + range.length,
+                                      provider: provider, order: found.count))
                 }
             }
         }
+        for window in windows {
+            let slice = full.substring(with: NSRange(location: window.start, length: window.end - window.start)) as NSString
+            scanProviders(slice, offset: window.start, botTokens: false)
+        }
+        var kept = withAssignments(full, providerSpans: found)
+        // A bot token has a fixed length, so one cut short by a scan window could look
+        // complete. It is matched on the whole text; every other family is windowed.
+        let windowedCount = found.count
+        scanProviders(full, offset: 0, botTokens: true)
+        if found.count > windowedCount {
+            // A bot token inside a longer labelled value must not split it, so a
+            // token only adds to what is masked without the bot-token rule.
+            kept = union(kept, withAssignments(full, providerSpans: found))
+        }
+
+        let redactionIndex = SpanIndex(kept.map { ($0.start, $0.end) })
+        var quarantine: [(start: Int, end: Int, order: Int)] = []
+        for window in windows {
+            let slice = full.substring(with: NSRange(location: window.start, length: window.end - window.start)) as NSString
+            for token in quarantinedTokens(in: slice, offset: window.start, index: redactionIndex) {
+                quarantine.append((token.start, token.end, quarantine.count))
+            }
+        }
+        let quarantineCount = withoutDuplicateQuarantine(quarantine)
+
+        return Result(
+            text: kept.isEmpty ? text : applyRedactions(full, kept),
+            redactions: kept.map { Redaction(provider: $0.provider, start: $0.start, end: $0.end) },
+            quarantineCount: quarantineCount
+        )
+    }
+
+    /// Provider spans plus the labelled values around them, without overlaps.
+    private static func withAssignments(_ full: NSString, providerSpans: [Span]) -> [Span] {
+        var spans = providerSpans
+        var order = spans.count
         // Scan assignments on the original text so even a distant closing
         // quote beyond the label's window participates in the match.
         let providers = spans.sorted { $0.start < $1.start }
@@ -188,23 +252,27 @@ enum SecretScrubber {
                 scanAssignments(full.substring(from: cursor) as NSString, offset: cursor)
             }
         }
-        let kept = withoutOverlaps(spans)
+        return withoutOverlaps(spans)
+    }
 
-        let redactionIndex = SpanIndex(kept.map { ($0.start, $0.end) })
-        var quarantine: [(start: Int, end: Int, order: Int)] = []
-        for window in windows {
-            let slice = full.substring(with: NSRange(location: window.start, length: window.end - window.start)) as NSString
-            for token in quarantinedTokens(in: slice, offset: window.start, index: redactionIndex) {
-                quarantine.append((token.start, token.end, quarantine.count))
+    /// Mask every unit either list masks. The wider span gives its name. On an identical
+    /// span the bot token does; where two only partly overlap, the other rule does.
+    private static func union(_ first: [Span], _ second: [Span]) -> [Span] {
+        func rank(_ span: Span) -> (Int, Int, Int) {
+            (span.start, -span.end, span.provider == botTokenName ? 0 : 1)
+        }
+        var merged: [Span] = []
+        for span in (first + second).sorted(by: { rank($0) < rank($1) }) {
+            guard let last = merged.last, span.start < last.end else {
+                merged.append(span)
+                continue
+            }
+            if span.end > last.end {
+                let provider = last.provider == botTokenName ? span.provider : last.provider
+                merged[merged.count - 1] = Span(start: last.start, end: span.end, provider: provider, order: last.order)
             }
         }
-        let quarantineCount = withoutDuplicateQuarantine(quarantine)
-
-        return Result(
-            text: kept.isEmpty ? text : applyRedactions(full, kept),
-            redactions: kept.map { Redaction(provider: $0.provider, start: $0.start, end: $0.end) },
-            quarantineCount: quarantineCount
-        )
+        return merged
     }
 
     /// Scrubs text bound for storage and returns the metadata keys the Python
@@ -294,8 +362,9 @@ enum SecretScrubber {
             // Limit identifier shapes to their metadata fields, regardless of quoting.
             let label = slice.substring(with: match.range(withName: "label"))
             let range = NSRange(location: 0, length: (value as NSString).length)
-            if label == "stable_key", range.length <= 80, stableName.firstMatch(in: value, range: range) != nil { continue }
+            if label == "stable_key", isReadableName(value) { continue }
             if label == "key", namespacedID.firstMatch(in: value, range: range) != nil { continue }
+            if envReference.firstMatch(in: value, range: range) != nil { continue }
             if index.overlaps(valueStart, valueEnd) || isJoinKeyLike(value)
                 || looksLikePathOrURL(value) || !isHighEntropy(value) {
                 if !quoted, looksLikePathOrURL(value) {
@@ -369,6 +438,34 @@ enum SecretScrubber {
         }
         parts.append(text.substring(from: cursor))
         return parts.joined()
+    }
+
+    /// Port of `_is_readable_name`; its docstring states the rule.
+    private static func isReadableName(_ value: String) -> Bool {
+        let full = NSRange(location: 0, length: (value as NSString).length)
+        guard full.length <= 80 else { return false }
+        if stableName.firstMatch(in: value, range: full) != nil { return true }
+        let name = nameDate.stringByReplacingMatches(in: value, range: full, withTemplate: "")
+        var words: [String] = []
+        for part in name.components(separatedBy: ":") {
+            let separators = ["-", "_", "."].filter { part.contains($0) }
+            guard separators.count <= 1 else { return false }
+            words += separators.first.map { part.components(separatedBy: $0) } ?? [part]
+        }
+        func matches(_ pattern: NSRegularExpression, _ word: String) -> Bool {
+            pattern.firstMatch(in: word, range: NSRange(location: 0, length: (word as NSString).length)) != nil
+        }
+        guard words.allSatisfy({ matches(nameWord, $0) }) else { return false }
+        let runs = words.flatMap { word -> [String] in
+            let source = word as NSString
+            return letterRun.matches(in: word, range: NSRange(location: 0, length: source.length))
+                .map { source.substring(with: $0.range).lowercased() }
+        }
+        guard !runs.contains(where: { matches(labelWord, $0) || matches(notAWord, $0) }) else { return false }
+        let numbered = words.filter { $0.last?.isNumber == true }.count
+        let camel = words.filter { $0 != $0.lowercased() }.count
+        let longWords = runs.filter { $0.count > 11 }.count
+        return words.count - numbered >= 3 && numbered <= 2 && camel <= 2 && longWords <= 1
     }
 
     private static func isJoinKeyLike(_ value: String) -> Bool {
