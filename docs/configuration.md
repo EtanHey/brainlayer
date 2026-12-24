@@ -943,9 +943,13 @@ Vector search compares vectors, so every stored vector must come from the indexi
 model's vectors can have the same length and look valid, but search cannot find those notes. Two
 old one-off scripts could cause this. Both now refuse a BrainLayer store before they change anything
 in it, and so does `reembed-backfill` with any other model. The offline ChromaDB importer embeds
-such vectors again. `reembed-backfill` fills missing vectors only, so it does not repair these.
+such vectors again; a text that cannot be embedded is imported without a vector and counted.
+`reembed-backfill` fills missing vectors only, so it does not repair these.
 
-The test needs no model: it compares each vector with a fixed reference direction.
+The test needs no model: it compares each vector with a fixed reference direction. It is a heuristic
+that separates the models seen so far, not proof of who wrote a vector. The refusals go by the
+model's name, which does not prove its weights either; `run` also tests every vector it is about to
+write.
 
 - **`brainlayer doctor`** is the cheap check. It warns with `foreign_vectors` when BINARY vectors
   fail the test, and reads only that table: about 260 MB for 2 million notes, 1 to 9 seconds
@@ -971,14 +975,22 @@ The test needs no model: it compares each vector with a fixed reference directio
   vectors, no note text.
 - **Stopping is safe.** Each write replaces the float and binary vectors of up to 16 notes
   (`--write-batch`) in one transaction. Run the same command again to continue.
+- **Whose write it was** is recorded in the store: each repair adds a marker row to the table
+  `vector_repair_marks` in the same transaction (the repair file's random id, the note's id, and the
+  row ids and hashes of both new vectors). The first repaired note makes the table; census, check and
+  dry runs never do. Undo removes the markers and, with the last one, the table. It takes about
+  200 bytes per repaired note until then, and nothing else reads it.
+- **Backups and replaced stores.** A copy of the store carries its markers, so undo works on a backup
+  taken after the repair. On a store without this file's markers `undo` changes nothing: it reports the
+  notes that already hold their old vectors, or refuses. `run` compares every note with the census first.
 - **One at a time.** A second `run --apply` or `undo --apply` on the same store is refused. The lock
-  is the small file `<store>.repair-vectors.lock`; leave it in place.
-- **One store.** The file is refused when the store at that path was replaced, or is older than the
-  repair file's last look at it. After restoring a backup, add `--accept-replaced-store`. Not
-  detected: another store written over the same file in place that has seen more writes. The checks
-  on each note still apply there.
-- **Mass change:** `run --apply` refuses when the census lists more than 15% of the store. Pass
-  `--allow-mass-change` if you mean it.
+  is the empty file `<store>.repair-vectors.lock`; leave it in place.
+- **Changes from outside.** The command stops, with whole pairs written, when the store file is
+  replaced or a vector table is made or removed while it runs.
+- **Mass change:** `run --apply` refuses when the census lists more than 15% of the active notes that
+  have a vector. Pass `--allow-mass-change` if you mean it.
+- **Disk space** is checked before every batch of `run` and `undo`: 2 GiB must stay free besides about
+  5 KB for each note still to do, on the store's disk and on the repair file's.
 - **Other writers** get the store between writes (`--pause-ms`, default 50). No lock is held while
   the model runs.
 - **Skipped notes:** a note whose text or vector changed after the census is counted as `changed`
@@ -986,10 +998,10 @@ The test needs no model: it compares each vector with a fixed reference directio
   (`inactive`), notes without text and doctor's own probe notes are never repaired.
 - **A text the model cannot embed** is counted as `rejected` and skipped. After 64 in a row the run
   stops, because then the model is the problem.
-- **Undo** restores the vectors from just before each write, byte for byte, and only where the note is
-  active and its text, both vectors and their rows are still as the run left them. Anything else is
-  counted as `changed`. After a crash, the next `run` or `undo` works out from the store which writes
-  happened. The few it cannot tell from another writer's are counted as `uncertain` and left alone.
+- **Undo** restores the vectors from just before each write, byte for byte, and only where the note has
+  this file's marker, is active, and its text, both vectors and their rows are still as the run left
+  them. A note changed since is counted as `changed` and stays as it is for good; a note without a
+  marker is `not_ours`. A crash of `run` or `undo` needs no repair: run the command again.
 - **Counts:** `run --apply` and `undo --apply` print the rows written per table and the number of bad
   notes before and after. Each of those two counts is a full `check`.
 - **Memory:** `run --apply` loads its own copy of the model, under `BRAINLAYER_MPS_MEMORY_CAP_GB`.

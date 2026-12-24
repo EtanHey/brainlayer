@@ -61,7 +61,8 @@ _FLOAT_BYTES = EMBEDDING_DIM * 4
 _BINARY_BYTES = EMBEDDING_DIM // 8
 _FREE_FLOOR_BYTES = 2 * 1024**3
 _NOTE_BYTES = 5 * 1024  # one note's undo data, and about what its write adds to the WAL
-_FILE_FORMAT = "2"
+_FILE_FORMAT = "3"
+_WINDOW = 256  # vec0 chunks of sign bits held at a time while two tables are compared
 # The active-row contract of VectorStore._insert_current_chunk_vector, minus doctor's round-trip
 # probes, which carry random vectors on purpose.
 _ACTIVE = (
@@ -176,9 +177,8 @@ def matches_model(vector: Sequence[float]) -> bool:
 class Stored(NamedTuple):
     """Both vectors of a note (None = no row) and their sqlite-vec row ids.
 
-    sqlite-vec never reuses a row id. Every other writer deletes and inserts, so it leaves new ids
-    in both tables; this module updates the float vector in place. That tells two identical vectors
-    from two writers apart.
+    sqlite-vec never reuses a row id, so a row that someone deleted and inserted again is another row
+    even when its bytes are the same.
     """
 
     vector: bytes | None
@@ -255,72 +255,76 @@ def _table_vectors(conn: Any, table: str, page: int) -> Iterator[tuple[Any, Any]
             yield np.frombuffer(rowids, np.int64)[used], matrix[used]
 
 
-def _digests(bits: Any) -> Any:
-    """64 bits per row, equal for equal sign bits, so a scan need not hold 128 bytes per note."""
+def _good_floats(conn: Any) -> Iterator[tuple[Any, Any]]:
+    """(row ids, sign bits) of the float vectors that pass, up to _WINDOW table chunks at a time."""
     import numpy as np
 
-    odd = np.random.default_rng(2018).integers(0, 2**63, _BINARY_BYTES // 8, dtype=np.uint64) * 2 + 1
-    return (np.ascontiguousarray(bits).view(np.uint64) * odd).sum(axis=1, dtype=np.uint64)
+    ids, signs = [], []
+    for rowids, matrix in _table_vectors(conn, "chunk_vectors", 32):
+        passed = float_scores(matrix) >= FLOAT_CUT
+        ids.append(rowids[passed])
+        signs.append(np.packbits(matrix[passed] > 0, axis=1, bitorder="little"))
+        if len(ids) == _WINDOW:
+            yield np.concatenate(ids), np.concatenate(signs)
+            ids, signs = [], []
+    if ids:
+        yield np.concatenate(ids), np.concatenate(signs)
 
 
-class _Scan:
-    """Row ids of one vector table with the verdict and sign digest of each, sorted for lookups."""
+def _find(wanted: Any, sorted_ids: Any) -> tuple[Any, Any]:
+    """(which of `wanted` occur in `sorted_ids`, where those are)."""
+    import numpy as np
 
-    def __init__(self, conn: Any, table: str, page: int) -> None:
-        import numpy as np
-
-        rowids, failed, digests = [np.empty(0, np.int64)], [np.empty(0, bool)], [np.empty(0, np.uint64)]
-        for ids, matrix in _table_vectors(conn, table, page):
-            if table == "chunk_vectors":
-                failed.append(float_scores(matrix) < FLOAT_CUT)
-                digests.append(_digests(np.packbits(matrix > 0, axis=1, bitorder="little")))
-            else:
-                failed.append(binary_scores(matrix) < BINARY_CUT)
-                digests.append(_digests(matrix))
-            rowids.append(ids)
-        unsorted = np.concatenate(rowids)
-        order = np.argsort(unsorted)
-        self.rowids = unsorted[order]
-        self.failed = np.concatenate(failed)[order]
-        self.digests = np.concatenate(digests)[order]
-
-    def look_up(self, wanted: Any) -> tuple[Any, Any]:
-        """(not seen or failing, digest) for each wanted row id."""
-        import numpy as np
-
-        if not len(self.rowids):
-            return np.ones(len(wanted), bool), np.zeros(len(wanted), np.uint64)
-        at = np.minimum(np.searchsorted(self.rowids, wanted), len(self.rowids) - 1)
-        return (self.rowids[at] != wanted) | self.failed[at], self.digests[at]
+    at = np.searchsorted(sorted_ids, wanted)
+    found = at < len(sorted_ids)
+    found[found] = sorted_ids[at[found]] == wanted[found]
+    return found, at[found]
 
 
 def _suspects(conn: Any, has_binary: bool) -> tuple[int, list[str]]:
-    """(float vectors read, chunk ids that look damaged). Callers look at each note again."""
+    """(float vectors stored, chunk ids not proven good). Callers look at each of those again.
+
+    A pair is good when both vectors pass and every sign bit agrees. The bits are compared as they
+    are, not hashed. Memory stays bounded: one window of sign bits (about 34 MB) at a time, with one
+    pass over the small binary table for each.
+    """
     import numpy as np
 
-    floats = _Scan(conn, "chunk_vectors", 32)
-    ids: list[str] = []
-    if has_binary:
-        bits = _Scan(conn, "chunk_vectors_binary", 200)
+    if not has_binary:
+        rowids = np.array([row[0] for row in conn.execute("SELECT rowid FROM chunk_vectors_rowids")], np.int64)
+        pairs = np.stack([rowids, rowids], axis=1)
+    else:
         joined = conn.execute(
             "SELECT f.rowid, COALESCE(b.rowid, -1) FROM chunk_vectors_rowids f "
             "LEFT JOIN chunk_vectors_binary_rowids b ON b.id = f.id"
         )
         pairs = np.fromiter((value for row in joined for value in row), np.int64).reshape(-1, 2)
-        float_bad, float_digest = floats.look_up(pairs[:, 0])
-        bits_bad, bits_digest = bits.look_up(pairs[:, 1])
-        rowids = pairs[:, 0][float_bad | bits_bad | (float_digest != bits_digest)].tolist()
+    pairs = pairs[np.argsort(pairs[:, 0])]
+    good = np.zeros(len(pairs), bool)
+    for rowids, signs in _good_floats(conn):
+        found, at = _find(rowids, pairs[:, 0])
+        if not has_binary:
+            good[at] = True
+            continue
+        signs, bits_ids = signs[found], pairs[at, 1]
+        order = np.argsort(bits_ids)
+        for ids, bits in _table_vectors(conn, "chunk_vectors_binary", 200):
+            here, where = _find(ids, bits_ids[order])
+            mine, bits = order[where], bits[here]
+            same = (bits == signs[mine]).all(axis=1) & (binary_scores(bits) >= BINARY_CUT)
+            good[at[mine[same]]] = True
+
+    suspects: list[str] = []
+    if has_binary:
         without_float = conn.execute(
             "SELECT b.id FROM chunk_vectors_binary_rowids b "
             "LEFT JOIN chunk_vectors_rowids f ON f.id = b.id WHERE f.rowid IS NULL"
         )
-        ids.extend(row[0] for row in without_float)
-    else:
-        rowids = floats.rowids[floats.failed].tolist()
-    for page in _pages(rowids, 500):
+        suspects.extend(row[0] for row in without_float)
+    for page in _pages(pairs[~good, 0].tolist(), 500):
         found = conn.execute(f"SELECT id FROM chunk_vectors_rowids WHERE rowid IN ({_marks(page)})", tuple(page))
-        ids.extend(row[0] for row in found)
-    return len(floats.rowids), ids
+        suspects.extend(row[0] for row in found)
+    return len(pairs), suspects
 
 
 def count_foreign_vectors(conn: Any) -> dict[str, int] | None:
@@ -354,24 +358,27 @@ class _Store:
     def __init__(self, db_path: str | Path, *, write: bool) -> None:
         import sqlite_vec
 
+        from .vector_store import skip_connection_hooks
+
         self.path = Path(db_path).resolve()
         if not self.path.is_file():
             raise VectorRepairError("store not found")
         info = self.path.stat()
         self._file = (info.st_dev, info.st_ino)
-        # A device number can change at the next boot, so prefer the creation time where there is one.
-        self.identity = f"{info.st_ino}:{getattr(info, 'st_birthtime', info.st_dev)}"
         flags = apsw.SQLITE_OPEN_READWRITE if write else apsw.SQLITE_OPEN_READONLY
-        self.conn = apsw.Connection(str(self.path), flags=flags)
+        # Those hooks can add statistics tables or change the journal mode just by opening the store.
+        with skip_connection_hooks("connection_optimize", "connection_wal", "connection_busy_timeout"):
+            self.conn = apsw.Connection(str(self.path), flags=flags)
         try:
             self.conn.setbusytimeout(5000)
             self.conn.enableloadextension(True)
             self.conn.loadextension(sqlite_vec.loadable_path())
             self.conn.enableloadextension(False)
-            self.refuse_if_replaced()
+            self._layout = self._read_layout()
+            self.refuse_if_changed()
             if not _has_table(self.conn, "chunk_vectors_rowids"):
                 raise VectorRepairError("this is not a BrainLayer store with vectors")
-            self.has_binary = _has_table(self.conn, "chunk_vectors_binary")
+            self.has_binary = "chunk_vectors_binary" in self._layout
         except BaseException:
             self.conn.close()
             raise
@@ -379,17 +386,26 @@ class _Store:
     def close(self) -> None:
         self.conn.close()
 
-    def refuse_if_replaced(self) -> None:
-        """Writes to a file that no longer has this name would be lost, and the lock is by name."""
+    def _read_layout(self) -> dict[str, str]:
+        return dict(
+            self.conn.execute(
+                "SELECT name, sql FROM sqlite_master WHERE name IN ('chunk_vectors', 'chunk_vectors_binary')"
+            )
+        )
+
+    def refuse_if_changed(self) -> None:
+        """Stop when the file or its vector tables are not the ones this command opened.
+
+        Writes to a file that no longer has this name would be lost. A binary table that another
+        program just made would be left out of the pair.
+        """
         if not _source_matches(self.conn, self.path, self._file):
             raise VectorRepairError("the store file was replaced while this command had it open")
-
-    def sequence(self) -> int:
-        """Grows with every inserted vector; smaller than before means an older copy was put back."""
-        return self.conn.execute(
-            "SELECT COALESCE(SUM(seq), 0) FROM sqlite_sequence "
-            "WHERE name IN ('chunk_vectors_rowids', 'chunk_vectors_binary_rowids')"
-        ).fetchone()[0]
+        if self._read_layout() != self._layout:
+            raise VectorRepairError(
+                "another program changed the vector tables while this command ran, so it stopped; what it wrote is "
+                "complete. Run it again; notes that are then counted as changed need a new census"
+            )
 
     def look(self, chunk_id: str) -> Note:
         """Text, state and both vectors from one snapshot, so another writer cannot come in between."""
@@ -444,8 +460,54 @@ class _Store:
             touched["chunk_vectors_binary_rows"] = 1
         return touched
 
+    # The markers: whose write a note's vectors are, kept in the store so that they commit, roll
+    # back and travel in a backup together with that write. One row per note, so a later repair of
+    # the same note takes it over. The table exists only while it has rows.
+
+    def mark(self, repair_id: bytes, chunk_id: str) -> None:
+        """Record, in the transaction of the write, that this repair file wrote what the note holds now."""
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS vector_repair_marks(chunk_id TEXT PRIMARY KEY, repair_id BLOB NOT NULL, "
+            "vector_rowid INTEGER, bits_rowid INTEGER, vector_sha BLOB, bits_sha BLOB) WITHOUT ROWID"
+        )
+        self.conn.execute(
+            "INSERT OR REPLACE INTO vector_repair_marks VALUES (?, ?, ?, ?, ?, ?)",
+            (chunk_id, repair_id, *_fingerprint(self.look(chunk_id).now)),
+        )
+
+    def marks(self, repair_id: bytes, chunk_ids: Sequence[str]) -> dict[str, tuple]:
+        """What this repair file left behind, for those of the notes that it wrote."""
+        if not _has_table(self.conn, "vector_repair_marks"):
+            return {}
+        rows = self.conn.execute(
+            "SELECT chunk_id, vector_rowid, bits_rowid, vector_sha, bits_sha FROM vector_repair_marks "
+            f"WHERE repair_id = ? AND chunk_id IN ({_marks(chunk_ids)})",
+            (repair_id, *chunk_ids),
+        )
+        return {chunk_id: fingerprint for chunk_id, *fingerprint in rows}
+
+    def has_marks(self, repair_id: bytes) -> bool:
+        if not _has_table(self.conn, "vector_repair_marks"):
+            return False
+        found = self.conn.execute("SELECT 1 FROM vector_repair_marks WHERE repair_id = ? LIMIT 1", (repair_id,))
+        return found.fetchone() is not None
+
+    def unmark(self, chunk_ids: Iterable[str]) -> None:
+        """Forget these markers. The last one takes the table with it, in the same transaction."""
+        for chunk_id in chunk_ids:
+            self.conn.execute("DELETE FROM vector_repair_marks WHERE chunk_id = ?", (chunk_id,))
+        if self.conn.execute("SELECT 1 FROM vector_repair_marks LIMIT 1").fetchone() is None:
+            self.conn.execute("DROP TABLE vector_repair_marks")
+
+    def count_active(self) -> int:
+        """Active notes that have a vector: what the census can list."""
+        has_vector = "c.id IN (SELECT id FROM chunk_vectors_rowids)"
+        if self.has_binary:
+            has_vector = f"({has_vector} OR c.id IN (SELECT id FROM chunk_vectors_binary_rowids))"
+        return self.conn.execute(f"SELECT COUNT(*) FROM chunks c WHERE {_ACTIVE} AND {has_vector}").fetchone()[0]
+
     def bad_notes(self) -> tuple[int, int, Iterator[tuple[str, str, Stored, str]]]:
-        """(vectors read, suspects, the active notes among them that are damaged right now)."""
+        """(vectors stored, suspects, the active notes among them that are damaged right now)."""
         total, suspects = _suspects(self.conn, self.has_binary)
         return total, len(suspects), self._confirmed(suspects)
 
@@ -454,6 +516,7 @@ class _Store:
             _, text, now = self.look(chunk_id)
             if text and (kind := damage(now, self.has_binary)):
                 yield chunk_id, text, now, kind
+        self.refuse_if_changed()
 
     def count_bad(self) -> dict[str, int]:
         total, _, notes = self.bad_notes()
@@ -472,7 +535,7 @@ class _Store:
             raise VectorRepairError("another writer kept the store busy; run the same command again to continue")
         started = time.monotonic()
         try:
-            self.refuse_if_replaced()
+            self.refuse_if_changed()
             result = work()
             self.conn.execute("COMMIT")
         except BaseException:
@@ -487,7 +550,7 @@ class _Store:
 # ── The private repair file ─────────────────────────────────────────
 
 
-def _create_repair_file(path: Path, store: _Store, vectors: int) -> sqlite3.Connection:
+def _create_repair_file(path: Path, store: _Store) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
         os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
@@ -498,23 +561,17 @@ def _create_repair_file(path: Path, store: _Store, vectors: int) -> sqlite3.Conn
         """
         CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
         CREATE TABLE listed(chunk_id TEXT PRIMARY KEY, content_sha BLOB, pair_sha BLOB, chars INTEGER);
-        -- One row per note: the vectors just before our last write to it, and what we wrote.
-        -- 'pending'   synced before the store commits; the write may or may not have happened
-        -- 'written'   the store committed; the row ids are the ones our write left behind
-        -- 'uncertain' found pending after a crash and impossible to tell from someone else's write
-        CREATE TABLE undo(chunk_id TEXT PRIMARY KEY, state TEXT, content_sha BLOB,
-                          new_float_sha BLOB, new_bits_sha BLOB, old_float BLOB, old_bits BLOB,
-                          float_rowid INTEGER, bits_rowid INTEGER);
+        -- The listed vectors of each note, synced before the store may commit a write to it.
+        -- Whether that write happened is known only from the store's markers.
+        CREATE TABLE undo(chunk_id TEXT PRIMARY KEY, old_float BLOB, old_bits BLOB);
         """
     )
     meta = {
         "format": _FILE_FORMAT,
         "complete": "0",
-        "token": uuid.uuid4().hex,
+        "repair_id": uuid.uuid4().hex,
         "store": str(store.path),
-        "identity": store.identity,
-        "sequence": str(store.sequence()),
-        "vectors": str(vectors),
+        "active": str(store.count_active()),
     }
     with conn:
         conn.executemany("INSERT INTO meta VALUES (?, ?)", list(meta.items()))
@@ -556,11 +613,6 @@ def _meta(book: sqlite3.Connection) -> dict[str, str]:
     return dict(book.execute("SELECT key, value FROM meta"))
 
 
-def _set_meta(book: sqlite3.Connection, **values: Any) -> None:
-    """The caller commits."""
-    book.executemany("UPDATE meta SET value = ? WHERE key = ?", [(str(value), key) for key, value in values.items()])
-
-
 def _sha(data: bytes | str | None) -> bytes | None:
     if data is None:
         return None
@@ -571,58 +623,26 @@ def _pair_sha(now: Stored) -> bytes:
     return hashlib.sha256(b"|".join(_sha(part) or b"none" for part in now.pair)).digest()
 
 
+def _fingerprint(now: Stored) -> list[Any]:
+    """What a marker keeps: the same bytes written again by anyone else have new row ids."""
+    return [now.vector_rowid, now.bits_rowid, _sha(now.vector), _sha(now.bits)]
+
+
 class _Saved(NamedTuple):
-    """One row of the undo table."""
-
     chunk_id: str
-    state: str
+    old: tuple[bytes | None, bytes | None]
     content_sha: bytes
-    new_float_sha: bytes
-    new_bits_sha: bytes | None
-    old_float: bytes | None
-    old_bits: bytes | None
-    float_rowid: int | None
-    bits_rowid: int | None
-
-    def holds_ours(self, now: Stored) -> bool:
-        return (_sha(now.vector), _sha(now.bits)) == (self.new_float_sha, self.new_bits_sha)
-
-    def holds_old(self, now: Stored) -> bool:
-        return now.pair == (self.old_float, self.old_bits)
-
-    def settled(self, now: Stored, only_us: bool) -> str | None:
-        """The state of a row found pending: did the write it announces happen? None = no.
-
-        It is ours if the float vector was replaced in place, which no other writer does, and no
-        repair with another file has worked on the store since (`only_us`).
-        """
-        if not self.holds_ours(now):
-            return None
-        same_float_row = self.float_rowid is not None and self.float_rowid == now.vector_rowid
-        same_bits_row = self.bits_rowid in (None, now.bits_rowid)
-        return "written" if only_us and same_float_row and same_bits_row else "uncertain"
 
 
-def _saved_pages(book: sqlite3.Connection, states: Sequence[str], size: int) -> Iterator[list[_Saved]]:
+def _saved_pages(book: sqlite3.Connection, size: int) -> Iterator[list[_Saved]]:
     last = ""
     while rows := book.execute(
-        f"SELECT {', '.join(_Saved._fields)} FROM undo WHERE state IN ({_marks(states)}) AND chunk_id > ? "
-        "ORDER BY chunk_id LIMIT ?",
-        (*states, last, size),
+        "SELECT u.chunk_id, u.old_float, u.old_bits, l.content_sha FROM undo u JOIN listed l USING (chunk_id) "
+        "WHERE u.chunk_id > ? ORDER BY u.chunk_id LIMIT ?",
+        (last, size),
     ).fetchall():
         last = rows[-1][0]
-        yield [_Saved(*row) for row in rows]
-
-
-def _record(book: sqlite3.Connection, sequence: int, written: dict[str, Stored], dropped: Iterable[str]) -> None:
-    """Settle the rows whose outcome is known."""
-    with book:
-        book.executemany(
-            "UPDATE undo SET state = 'written', float_rowid = ?, bits_rowid = ? WHERE chunk_id = ?",
-            [(now.vector_rowid, now.bits_rowid, chunk_id) for chunk_id, now in written.items()],
-        )
-        book.executemany("DELETE FROM undo WHERE chunk_id = ?", [(chunk_id,) for chunk_id in dropped])
-        _set_meta(book, sequence=sequence)
+        yield [_Saved(chunk_id, (old_float, old_bits), sha) for chunk_id, old_float, old_bits, sha in rows]
 
 
 # ── One run or undo ─────────────────────────────────────────────────
@@ -631,69 +651,23 @@ def _record(book: sqlite3.Connection, sequence: int, written: dict[str, Stored],
 class _Session:
     def __init__(self, store: _Store, book: sqlite3.Connection, book_path: Path) -> None:
         self.store, self.book, self.book_path = store, book, book_path
-        self.meta = _meta(book)
-        self.lock_path = store.path.with_name(store.path.name + ".repair-vectors.lock")
-        self.only_us = self.nobody_since()
+        meta = _meta(book)
+        self.repair_id, self.active = bytes.fromhex(meta["repair_id"]), int(meta["active"])
         self.held: list[float] = []
 
-    def nobody_since(self) -> bool:
-        """The lock file names the repair file that last worked on this store: is that still ours?"""
-        try:
-            return self.lock_path.read_text() in ("", self.meta["token"])
-        except FileNotFoundError:
-            return True
-
-    def refuse_other_store(self) -> None:
-        """The path alone does not identify a store: the file may have been swapped or put back."""
-        advice = "If you restored it from a backup, add --accept-replaced-store"
-        if self.meta["identity"] != self.store.identity:
-            raise VectorRepairError(f"the store file at this path is not the one the census read. {advice}")
-        if self.store.sequence() < int(self.meta["sequence"]):
-            raise VectorRepairError(f"the store is older than this repair file's last look at it. {advice}")
-
     @contextmanager
-    def locked(self, accept_replaced: bool) -> Iterator[None]:
-        """Keep every other run and undo out, and settle what a crash left open."""
-        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    def locked(self) -> Iterator[None]:
+        """Keep every other run and undo out."""
+        path = self.store.path.with_name(self.store.path.name + ".repair-vectors.lock")
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise VectorRepairError("another repair or undo is working on this store") from None
-            self.only_us = self.nobody_since()
-            if accept_replaced:
-                self._adopt_store()
-            self._settle_leftovers()
-            # Only now: until here the lock file must still name whoever worked last.
-            os.ftruncate(fd, 0)
-            os.pwrite(fd, self.meta["token"].encode(), 0)
-            os.fsync(fd)
             yield
         finally:
             os.close(fd)
-
-    def _adopt_store(self) -> None:
-        with self.book:
-            # The copy may be older than our writes, so each of them has to be looked at again.
-            self.book.execute("UPDATE undo SET state = 'pending' WHERE state = 'written'")
-            _set_meta(self.book, identity=self.store.identity, sequence=self.store.sequence())
-
-    def _settle_leftovers(self) -> None:
-        for rows in _saved_pages(self.book, ["pending"], 200):
-            written: dict[str, Stored] = {}
-            uncertain, dropped = [], []
-            for row in rows:
-                now = self.store.look(row.chunk_id).now
-                state = row.settled(now, self.only_us)
-                if state == "written":
-                    written[row.chunk_id] = now
-                else:
-                    (uncertain if state else dropped).append(row.chunk_id)
-            with self.book:
-                self.book.executemany(
-                    "UPDATE undo SET state = 'uncertain' WHERE chunk_id = ?", [(chunk_id,) for chunk_id in uncertain]
-                )
-            _record(self.book, self.store.sequence(), written, dropped)
 
     def refuse_full_disk(self, notes: int) -> None:
         """Undo data on the repair file's disk, and as much for the store's WAL on the store's disk."""
@@ -705,13 +679,14 @@ class _Session:
             need[device] += notes * _NOTE_BYTES
         for device, folder in folders.items():
             if shutil.disk_usage(folder).free < _FREE_FLOOR_BYTES + need[device]:
-                raise VectorRepairError("not enough free disk space for the undo data and the store's log")
+                raise VectorRepairError(
+                    "not enough free disk space for the undo data and the store's log; "
+                    "what is already written is complete, so free some space and run the same command again"
+                )
 
     def finish(self) -> None:
         from .search_repo import clear_hybrid_search_cache
 
-        with self.book:
-            _set_meta(self.book, sequence=self.store.sequence())
         self.store.conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
         clear_hybrid_search_cache(str(self.store.path))
 
@@ -726,16 +701,14 @@ class _Session:
 
 
 @contextmanager
-def _session(db_path: str | Path, repair_file: str | Path, *, apply: bool, accept_replaced: bool) -> Iterator[_Session]:
+def _session(db_path: str | Path, repair_file: str | Path, *, apply: bool) -> Iterator[_Session]:
     book_path = Path(repair_file)
     with closing(_Store(db_path, write=apply)) as store, closing(_open_repair_file(book_path, store)) as book:
         session = _Session(store, book, book_path)
-        if not accept_replaced:
-            session.refuse_other_store()
         if not apply:
             yield session
             return
-        with session.locked(accept_replaced):
+        with session.locked():
             yield session
             session.finish()
 
@@ -763,14 +736,16 @@ def census(db_path: str | Path, repair_file: str | Path) -> dict[str, int]:
             raise VectorRepairError("the repair file already exists; choose a new name")
         total, suspects, notes = store.bad_notes()
         kinds: Counter = Counter()
-        with closing(_create_repair_file(out_path, store, total)) as out, out:
+        with closing(_create_repair_file(out_path, store)) as out, out:
             for chunk_id, text, now, kind in notes:
                 out.execute("INSERT INTO listed VALUES (?, ?, ?, ?)", (chunk_id, _sha(text), _pair_sha(now), len(text)))
                 kinds[kind] += 1
-            _set_meta(out, complete=1)
+            out.execute("UPDATE meta SET value = '1' WHERE key = 'complete'")
+            active = int(_meta(out)["active"])
     listed = sum(kinds.values())
     return {
         "vectors": total,
+        "active_notes": active,
         "listed": listed,
         **{kind: kinds[kind] for kind in DAMAGE_KINDS},
         "not_listed": suspects - listed,
@@ -823,7 +798,7 @@ def _plan(store: _Store, page: Sequence[tuple[str, bytes, bytes]], room: int | N
     return todo
 
 
-def _embed_each(embed: Embedder, texts: list[str]) -> list[bytes | None]:
+def embed_each(embed: Embedder, texts: list[str]) -> list[bytes | None]:
     """One vector per text, None where the model gave nothing usable. A bad text costs only itself."""
     import numpy as np
 
@@ -837,7 +812,7 @@ def _embed_each(embed: Embedder, texts: list[str]) -> list[bytes | None]:
         return [None if _is_foreign(blob) or _bits_foreign(_sign_bits(blob)) else blob for blob in blobs]
     if len(texts) == 1:
         return [None]
-    return [vector for text in texts for vector in _embed_each(embed, [text])]
+    return [vector for text in texts for vector in embed_each(embed, [text])]
 
 
 class _Encoder:
@@ -851,7 +826,7 @@ class _Encoder:
             self.embed = _local_embedder()
         ready = []
         for page in _pages(todo, MAX_REJECTED_IN_A_ROW):
-            vectors = _embed_each(self.embed, [embedding_input(item.text) for item in page])
+            vectors = embed_each(self.embed, [embedding_input(item.text) for item in page])
             for item, vector in zip(page, vectors, strict=True):
                 if vector is None:
                     counts["rejected"] += 1
@@ -885,49 +860,34 @@ def _local_embedder() -> Embedder:
 def _publish(session: _Session, part: Sequence[_Ready], pause: float) -> Counter:
     """Write one small batch.
 
-    Order: old vectors synced to the repair file, then the store's transaction, then the outcome in
-    the repair file. A crash in between leaves rows 'pending', which the next run or undo settles.
+    The old vectors are synced to the repair file first. Then the store commits the new vectors and
+    their markers together. A crash at any point leaves nothing to work out: a marker means written.
     """
-    store, book = session.store, session.book
-    with book:
+    store = session.store
+    with session.book as book:
         book.executemany(
-            "INSERT OR REPLACE INTO undo VALUES (?, 'pending', ?, ?, ?, ?, ?, ?, NULL)",
-            [
-                (
-                    item.chunk_id,
-                    _sha(item.text),
-                    _sha(item.vector),
-                    _sha(item.bits),
-                    *item.before.pair,
-                    item.before.vector_rowid,
-                )
-                for item in part
-            ],
+            "INSERT OR REPLACE INTO undo VALUES (?, ?, ?)", [(item.chunk_id, *item.before.pair) for item in part]
         )
 
-    def write() -> tuple[Counter, dict[str, Stored]]:
+    def write() -> Counter:
         done: Counter = Counter()
-        written = {}
         for item in part:
             planned = Note(True, item.text, item.before)
-            touched = store.replace_pair(item.chunk_id, planned, item.vector, item.bits)
-            if not touched:
+            if touched := store.replace_pair(item.chunk_id, planned, item.vector, item.bits):
+                store.mark(session.repair_id, item.chunk_id)
+                done.update(touched, repaired=1)
+            else:
                 done["changed"] += 1
-                continue
-            done.update(touched, repaired=1)
-            written[item.chunk_id] = store.look(item.chunk_id).now
-        return done, written
+        return done
 
-    done, written = store.in_transaction(write, pause, session.held)
-    _record(book, store.sequence(), written, [item.chunk_id for item in part if item.chunk_id not in written])
-    return done
+    return store.in_transaction(write, pause, session.held)
 
 
-def _refuse_mass_change(listed: int, vectors: int) -> None:
-    share = listed / max(vectors, 1)
+def _refuse_mass_change(listed: int, active: int) -> None:
+    share = listed / max(active, 1)
     if share > MASS_CHANGE_SHARE:
         raise VectorRepairError(
-            f"the census lists {share:.0%} of the store; a leftover would be under {MASS_CHANGE_SHARE:.0%}. "
+            f"the census lists {share:.0%} of the active notes; a leftover would be under {MASS_CHANGE_SHARE:.0%}. "
             "If you really mean to rewrite that much, add --allow-mass-change"
         )
 
@@ -944,7 +904,6 @@ def repair(
     write_batch: int = 16,
     pause: float = 0.05,
     allow_mass_change: bool = False,
-    accept_replaced: bool = False,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
     """Re-embed the listed notes. Without `apply`, only say what would happen.
@@ -953,7 +912,7 @@ def repair(
     """
     started, planned = time.monotonic(), 0
     counts: Counter = Counter(repaired=0, already_good=0, changed=0, inactive=0, gone=0, rejected=0)
-    with _session(db_path, repair_file, apply=apply, accept_replaced=accept_replaced) as session:
+    with _session(db_path, repair_file, apply=apply) as session:
         store = session.store
         # Similar lengths together: a batch costs as much as its longest text.
         listed = session.book.execute(
@@ -961,7 +920,7 @@ def repair(
         ).fetchall()
         if apply:
             if not allow_mass_change:
-                _refuse_mass_change(len(listed), int(session.meta["vectors"]))
+                _refuse_mass_change(len(listed), session.active)
             counts.update(chunk_vectors_rows=0, chunk_vectors_binary_rows=0, bad_before=store.count_bad()["bad"])
         encode = _Encoder(embed, store.has_binary)
         for start in range(0, len(listed), encode_batch):
@@ -987,19 +946,15 @@ def repair(
 # ── Undo ────────────────────────────────────────────────────────────
 
 
-def _undo_verdict(session: _Session, row: _Saved, note: Note) -> str:
-    """'restored' only if everything about the note is still as our write left it."""
-    now = note.now
+def _undo_verdict(row: _Saved, note: Note, marker: list[Any] | None) -> str:
+    """'restored' only if this file's marker is there and the note is still as that write left it."""
     if not note.exists:
         return "gone"
-    if row.holds_old(now):
+    if note.now.pair == row.old:
         return "already_restored"
-    # Only a dry run still meets pending rows; --apply has settled them by now.
-    state = row.settled(now, session.only_us) if row.state == "pending" else row.state
-    if state == "uncertain":
-        return "uncertain"
-    our_rows = row.state == "pending" or (row.float_rowid, row.bits_rowid) == (now.vector_rowid, now.bits_rowid)
-    if state and our_rows and row.holds_ours(now) and _sha(note.text) == row.content_sha:
+    if marker is None:
+        return "not_ours"
+    if marker == _fingerprint(note.now) and _sha(note.text) == row.content_sha:
         return "restored"
     return "changed"
 
@@ -1012,37 +967,47 @@ def undo(
     apply: bool = False,
     write_batch: int = 16,
     pause: float = 0.05,
-    accept_replaced: bool = False,
 ) -> dict[str, Any]:
     """Put back, byte for byte, the vectors that runs with this repair file replaced.
 
-    Only where the text, both vectors and their rows are still what our write left. The saved
-    vectors stay in the repair file, so an interrupted undo is simply run again.
+    Only where the store has this file's marker, and the text, both vectors and their rows are still
+    what that write left. The saved vectors stay in the repair file, so an interrupted undo is simply
+    run again. Every visited note loses its marker: one that changed since can never be undone.
     """
     started = time.monotonic()
-    counts: Counter = Counter(restored=0, already_restored=0, changed=0, uncertain=0, gone=0)
-    with _session(db_path, repair_file, apply=apply, accept_replaced=accept_replaced) as session:
+    counts: Counter = Counter(restored=0, already_restored=0, changed=0, not_ours=0, gone=0)
+    with _session(db_path, repair_file, apply=apply) as session:
         store = session.store
-        saved = session.book.execute("SELECT COUNT(*) FROM undo").fetchone()[0]
+        saved = left = session.book.execute("SELECT COUNT(*) FROM undo").fetchone()[0]
+        marked = store.has_marks(session.repair_id)
 
         def restore(rows: list[_Saved]) -> Counter:
             done: Counter = Counter()
+            markers = store.marks(session.repair_id, [row.chunk_id for row in rows])
             for row in rows:
                 note = store.look(row.chunk_id)
-                verdict = _undo_verdict(session, row, note)
+                verdict = _undo_verdict(row, note, markers.get(row.chunk_id))
                 done[verdict] += 1
                 if apply and verdict == "restored":
-                    done.update(store.replace_pair(row.chunk_id, note, row.old_float, row.old_bits))
+                    done.update(store.replace_pair(row.chunk_id, note, *row.old))
+            if apply and markers:
+                store.unmark(markers)
             return done
 
         if apply:
-            session.refuse_full_disk(saved)
             counts.update(chunk_vectors_rows=0, chunk_vectors_binary_rows=0, bad_before=store.count_bad()["bad"])
-        for rows in _saved_pages(session.book, ["written", "uncertain", "pending"], write_batch):
-            if apply:
+        for rows in _saved_pages(session.book, write_batch):
+            if apply and marked:
+                session.refuse_full_disk(left)
                 counts.update(store.in_transaction(partial(restore, rows), pause, session.held))
             else:
                 counts.update(restore(rows))
+            left -= len(rows)
+        if not marked and counts["not_ours"]:
+            raise VectorRepairError(
+                "the store has no record of a write by this repair file, so nothing was changed. Either its undo is "
+                "already complete, or it never wrote, or the store was replaced by a copy without that record"
+            )
         if apply:
             counts["bad_after"] = store.count_bad()["bad"]
         else:

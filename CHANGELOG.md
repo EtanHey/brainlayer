@@ -3,7 +3,7 @@
 ## [Unreleased]
 
 ### Added
-- `brainlayer repair-vectors` (census, run, check, undo) repairs notes whose stored vector came from another model, which vector search cannot find. `brainlayer doctor` warns about them (`foreign_vectors`). The two old BGE-M3 scripts and `reembed-backfill` now refuse to write another model's vectors into a store, and the offline ChromaDB importer embeds such vectors again.
+- `brainlayer repair-vectors` (census, run, check, undo) repairs notes whose stored vector came from another model, which vector search cannot find. `brainlayer doctor` warns about them (`foreign_vectors`). The two old BGE-M3 scripts and `reembed-backfill` now refuse to write another model's vectors into a store, and the offline ChromaDB importer embeds such vectors again and no longer stores zeros for a text it cannot embed.
 - `brain_expand` MCP tool — expand a chunk_id with N surrounding chunks for full context retrieval
 - Groq enrichment backend support (`GROQ_API_KEY`, `BRAINLAYER_GROQ_URL`, `BRAINLAYER_GROQ_MODEL`)
 - `[style]` optional extra: ChromaDB vector store as alternative backend

@@ -172,6 +172,26 @@ def during_embedding(action):
     return embedder
 
 
+def schema(path) -> dict[str, str]:
+    with closing(connect(path)) as conn:
+        return dict(conn.execute("SELECT name, sql FROM sqlite_master").fetchall())
+
+
+def build_binary_index(db) -> None:
+    store = VectorStore(db)
+    try:
+        store.build_binary_index()
+    finally:
+        store.close()
+
+
+def undo_or_refusal(db, listed) -> int | str:
+    try:
+        return put_back(db, listed)["restored"]
+    except VectorRepairError:
+        return "refused"
+
+
 def bad(db) -> int:
     return check(db)["bad"]
 
@@ -237,6 +257,55 @@ def test_every_kind_of_damage_is_found_repaired_and_undone(db, tmp_path, kind):
     assert snapshot(db)[chunk_id] == healthy[chunk_id]
     assert put_back(db, path)["restored"] == 7
     assert snapshot(db) == damaged
+
+
+def test_two_flipped_bits_are_found(db, tmp_path):
+    """A 64-bit hash of the 1024 bits lets this pair cancel out."""
+    bits = bytearray(snapshot(db)[GOOD[0]][2])
+    bits[7] ^= 128
+    bits[15] ^= 128
+    execute(db, *_set_bits(GOOD[0], bytes(bits)))
+    assert (check(db)["bad"], check(db)["wrong_binary"]) == (7, 1)
+    assert census(db, tmp_path / "repair.db")["wrong_binary"] == 1
+
+
+@pytest.mark.parametrize("window", [1, 2, 256])
+def test_a_scan_over_several_windows_finds_exactly_the_damaged_pairs(tmp_path, monkeypatch, window):
+    """The two tables are filled in different orders, so partners sit in different vec0 chunks."""
+    monkeypatch.setattr(vector_repair, "_WINDOW", window, raising=False)
+    rng = np.random.default_rng(5)
+    vectors = rng.normal(size=(2500, 1024)) * 0.02 + vector_repair.reference_direction()
+    vectors = vectors.astype(np.float32)
+    bits = np.packbits(vectors > 0, axis=1, bitorder="little")
+    expected = {f"n{i}" for i in (3, 1500, 2499, 40, 41, 42, 43)}
+    bits[3, 0] ^= 1  # one bit
+    bits[1500, [7, 15]] ^= 128
+    bits[2499, 127] ^= 128
+    vectors[40] = _noise(1)
+    bits[40] = np.packbits(vectors[40] > 0, bitorder="little")
+    # A few large components carry this float over its cut, while its signs look like another model's.
+    reference = vector_repair.reference_direction()
+    large = np.where(np.abs(reference) >= np.sort(np.abs(reference))[-50], reference, 0)
+    vectors[43] = 0.85 * _noise(2) + 0.5 * _unit(large)
+    bits[43] = np.packbits(vectors[43] > 0, bitorder="little")
+    assert not vector_repair._is_foreign(vectors[43].tobytes()) and vector_repair._bits_foreign(bits[43].tobytes())
+    floats, binaries = rng.permutation(2500), rng.permutation(2500)
+    path = tmp_path / "scan.db"
+    with closing(connect(path)) as conn, conn:
+        conn.execute("CREATE VIRTUAL TABLE chunk_vectors USING vec0(chunk_id TEXT PRIMARY KEY, embedding FLOAT[1024])")
+        conn.execute(
+            "CREATE VIRTUAL TABLE chunk_vectors_binary USING vec0(chunk_id TEXT PRIMARY KEY, embedding BIT[1024])"
+        )
+        conn.executemany(
+            "INSERT INTO chunk_vectors VALUES (?, ?)", [(f"n{i}", vectors[i].tobytes()) for i in floats if i != 41]
+        )
+        conn.executemany(
+            "INSERT INTO chunk_vectors_binary VALUES (?, vec_bit(?))",
+            [(f"n{i}", bits[i].tobytes()) for i in binaries if i != 42],
+        )
+    with closing(connect(path)) as conn:
+        total, suspects = vector_repair._suspects(conn, True)
+    assert (total, sorted(suspects)) == (2499, sorted(expected))
 
 
 @pytest.mark.parametrize("column", ["archived_at", "superseded_by", "aggregated_into", "source"])
@@ -385,8 +454,20 @@ def test_the_wrong_model_writes_nothing_and_stops(db, tmp_path, monkeypatch, mod
 
 def test_a_run_that_would_rewrite_much_of_the_store_is_refused(db, listed):
     before = snapshot(db)
-    with pytest.raises(VectorRepairError, match="50% of the store.*--allow-mass-change"):
+    with pytest.raises(VectorRepairError, match="60% of the active notes.*--allow-mass-change"):
         run(db, listed, allow_mass_change=False, embed=lambda texts: pytest.fail("refuse before embedding"))
+    assert snapshot(db) == before
+
+
+def test_the_mass_change_limit_counts_active_notes_only(db, tmp_path):
+    """One damaged note among nine archived ones is all of the store that a run can touch."""
+    others = [*FOREIGN[1:], *GOOD]
+    execute(db, *[("UPDATE chunks SET archived_at = 'now' WHERE id = ?", chunk_id) for chunk_id in others])
+    before, path = snapshot(db), tmp_path / "repair.db"
+    result = census(db, path)
+    assert (result["listed"], result.get("active_notes")) == (1, 1)
+    with pytest.raises(VectorRepairError, match="100% of the active notes"):
+        run(db, path, allow_mass_change=False)
     assert snapshot(db) == before
 
 
@@ -415,8 +496,6 @@ def _die(db: str, listed: str, where: str) -> None:
         store.in_transaction = second_time(store.in_transaction, before=True)
     elif moment == "after the store commit":
         store.in_transaction = second_time(store.in_transaction, before=False)
-    elif moment == "after the outcome is recorded":
-        vector_repair._record = second_time(vector_repair._record, before=False)
     else:
         real = store.replace_pair
 
@@ -452,13 +531,14 @@ def crash(db, listed, where: str) -> None:
     assert child.returncode == 42
 
 
+THE_MARKER = "INSERT OR REPLACE INTO vector_repair_marks"
 BOUNDARIES = {
     "before the store transaction": 2,
     "UPDATE": 2,
     "DELETE": 2,
-    "INSERT": 2,
+    "INSERT INTO chunk_vectors_binary": 2,  # just before the marker
+    THE_MARKER: 2,  # marked, not committed
     "after the store commit": 4,
-    "after the outcome is recorded": 4,
 }
 
 
@@ -482,19 +562,38 @@ def test_a_killed_run_can_be_undone_right_away(db, listed, moment):
     before = snapshot(db)
     crash(db, listed, f"run {moment}")
     result = put_back(db, listed)
-    assert (result["restored"], result["uncertain"]) == (BOUNDARIES[moment], 0)
+    assert (result["restored"], result["not_ours"]) == (BOUNDARIES[moment], 0)
     assert snapshot(db) == before
 
 
-@pytest.mark.parametrize("moment", ["before the store transaction", "UPDATE", "INSERT", "after the store commit"])
-def test_a_killed_undo_is_finished_by_the_next_one(db, listed, moment):
+def test_a_resumed_run_that_is_killed_too_can_still_be_undone(db, listed):
     before = snapshot(db)
+    crash(db, listed, "run before the store transaction")  # two notes written, two announced
+    crash(db, listed, f"run {THE_MARKER}")  # two more written, the last two rolled back
+    result = put_back(db, listed)
+    assert (result["restored"], result["already_restored"]) == (4, 2)
+    assert snapshot(db) == before
+
+
+@pytest.mark.parametrize(
+    "moment, done",
+    {
+        "before the store transaction": 2,
+        "UPDATE": 2,
+        "INSERT": 2,
+        "DELETE FROM vector_repair_marks": 2,
+        "after the store commit": 4,
+        "DROP": 4,  # the last batch: its last marker takes the table with it
+    }.items(),
+)
+def test_a_killed_undo_is_finished_by_the_next_one(db, listed, moment, done):
+    before, tables = snapshot(db), schema(db)
     run(db, listed)
     crash(db, listed, f"undo {moment}")
     result = put_back(db, listed)
-    done = BOUNDARIES[moment]
     assert (result["restored"], result["already_restored"]) == (6 - done, done)
     assert snapshot(db) == before
+    assert schema(db) == tables
 
 
 def test_after_a_kill_another_writers_identical_vector_is_not_ours(db, listed):
@@ -504,38 +603,152 @@ def test_after_a_kill_another_writers_identical_vector_is_not_ours(db, listed):
         index_again(db, chunk_id, model_vector(f"note {chunk_id}"))
     theirs = snapshot(db)
     result = put_back(db, listed)
-    assert (result["restored"], result["uncertain"]) == (2, 2)
+    assert (result["restored"], result["not_ours"]) == (2, 2)
     after = snapshot(db)
     assert [after[i] for i in FOREIGN[2:4]] == [theirs[i] for i in FOREIGN[2:4]]
 
 
-def test_after_a_kill_another_repairs_identical_write_is_not_ours(db, listed, tmp_path):
-    """Both repairs replace in place, so only the lock file tells whose write it was."""
+@pytest.mark.parametrize("lock_file", ["as it is", "emptied", "gone"])
+def test_after_a_kill_another_repairs_identical_write_is_not_ours(db, listed, tmp_path, lock_file):
+    """Both repairs replace in place, so only the marker tells whose write it was."""
     other = tmp_path / "other.db"
     census(db, other)
     crash(db, listed, "run before the store transaction")
     assert run(db, other)["repaired"] == 4
     repaired = snapshot(db)
+    lock = Path(f"{db}.repair-vectors.lock")
+    if lock_file == "emptied":
+        lock.write_text("")
+    elif lock_file == "gone":
+        lock.unlink()
 
-    # The second undo finds its own name in the lock file; the doubt must have been written down.
-    for restored in (2, 0):
-        result = put_back(db, listed)
-        assert (result["restored"], result["uncertain"]) == (restored, 2)
+    result = put_back(db, listed)
+    assert (result["restored"], result["not_ours"]) == (2, 2)
+    with pytest.raises(VectorRepairError, match="no record of a write by this repair file"):
+        put_back(db, listed)
     after = snapshot(db)
     assert [after[i] for i in FOREIGN[2:]] == [repaired[i] for i in FOREIGN[2:]]
     assert put_back(db, other)["restored"] == 4
 
 
-def test_after_a_kill_a_vector_that_was_missing_before_is_left_alone_and_counted(db, tmp_path):
-    """There was no old row to recognise, so our insert looks like anyone's."""
+def test_after_a_kill_a_vector_that_was_missing_before_is_undone_too(db, tmp_path):
+    """There is no old row to recognise, but the marker names the one our write made."""
     execute(db, ("DELETE FROM chunk_vectors WHERE chunk_id = ?", FOREIGN[2]))
-    path = tmp_path / "repair.db"
+    before, path = snapshot(db), tmp_path / "repair.db"
     census(db, path)
     crash(db, path, "run after the store commit")
-    repaired = snapshot(db)
-    result = put_back(db, path)
-    assert (result["restored"], result["uncertain"]) == (3, 1)
-    assert snapshot(db)[FOREIGN[2]] == repaired[FOREIGN[2]]
+    assert put_back(db, path)["restored"] == 4
+    assert snapshot(db) == before
+
+
+@pytest.mark.parametrize("moment", ["before the store transaction", "after the store commit"])
+def test_after_a_kill_a_binary_row_built_by_the_indexer_is_not_ours(db, tmp_path, moment):
+    """The float vector was right all along, so only the bits tell that someone else wrote them."""
+    execute(
+        db,
+        *[
+            ("UPDATE chunk_vectors SET embedding = ? WHERE chunk_id = ?", model_vector(f"note {i}").tobytes(), i)
+            for i in FOREIGN
+        ],
+        "DELETE FROM chunk_vectors_binary",
+    )
+    path = tmp_path / "repair.db"
+    census(db, path)
+    crash(db, path, f"run {moment}")
+    execute(db, "DELETE FROM chunk_vectors_binary")
+    build_binary_index(db)
+    theirs, damaged = snapshot(db), bad(db)
+
+    assert undo_or_refusal(db, path) in ("refused", 0)
+    assert (snapshot(db), bad(db)) == (theirs, damaged)
+
+
+# ── The marker table ────────────────────────────────────────────────
+
+
+def test_only_a_run_makes_the_marker_table_and_a_full_undo_removes_it(db, tmp_path):
+    tables, path, other = schema(db), tmp_path / "repair.db", tmp_path / "other.db"
+    census(db, path)
+    census(db, other)
+    check(db)
+    repair(db, path)
+    undo(db, path)
+    run(db, path, embed=lambda texts: [np.zeros(1024)] * len(texts))  # writes nothing
+    assert schema(db) == tables
+
+    run(db, path, limit=2)
+    run(db, other)
+    assert set(schema(db)) - set(tables) == {"vector_repair_marks"}
+    assert put_back(db, path)["restored"] == 2
+    assert "vector_repair_marks" in schema(db)  # the other repair still needs it
+    assert put_back(db, other)["restored"] == 4
+    assert schema(db) == tables
+
+
+def test_opening_the_store_for_writing_changes_nothing_in_it(tmp_path):
+    db = make_store(tmp_path / "store.db")
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+    before = db.read_bytes()
+    vector_repair._Store(db, write=True).close()
+    assert db.read_bytes() == before
+
+
+def test_a_note_changed_after_the_repair_does_not_keep_the_table_alive(db, listed):
+    tables = schema(db)
+    run(db, listed)
+    index_again(db, FOREIGN[0], model_vector("indexed again later"))
+    theirs = snapshot(db)[FOREIGN[0]]
+    assert put_back(db, listed)["changed"] == 1
+    assert schema(db) == tables
+    with pytest.raises(VectorRepairError, match="undo is already complete"):
+        put_back(db, listed)
+    assert snapshot(db)[FOREIGN[0]] == theirs
+
+
+def test_the_rest_of_brainlayer_does_not_mind_the_marker_table(db, listed):
+    """Opening for writing runs the schema setup; readers validate the schema."""
+    from brainlayer.runtime_store import ReadonlyStore
+
+    before = snapshot(db)
+    run(db, listed)
+    marked = schema(db)
+    for open_store in (VectorStore, ReadonlyStore):
+        store = open_store(db)
+        try:
+            assert store.count() == len(before)
+        finally:
+            store.close()
+    assert schema(db) == marked
+    assert _doctor(db) == (0, [])
+    assert put_back(db, listed)["restored"] == 6
+    assert snapshot(db) == before
+
+
+# ── The vector tables change while a command runs ───────────────────
+
+
+@pytest.mark.parametrize("command", ["run", "undo"])
+def test_a_binary_table_that_appears_meanwhile_stops_the_command_before_it_writes(db, tmp_path, monkeypatch, command):
+    execute(db, "DROP TABLE chunk_vectors_binary")
+    path = tmp_path / "repair.db"
+    census(db, path)
+    if command == "undo":
+        run(db, path)
+    real = vector_repair._Store.in_transaction
+
+    def index_first(self, *args):
+        build_binary_index(db)
+        return real(self, *args)
+
+    with closing(connect(db)) as conn:
+        floats = dict(conn.execute("SELECT chunk_id, embedding FROM chunk_vectors").fetchall())
+    monkeypatch.setattr(vector_repair._Store, "in_transaction", index_first)
+    with pytest.raises(VectorRepairError, match="changed the vector tables"):
+        (run if command == "run" else put_back)(db, path)
+    for chunk_id, (_, vector, bits) in snapshot(db).items():
+        assert vector == floats[chunk_id]
+        assert bits == sign_bits(np.frombuffer(vector, np.float32))
 
 
 # ── Undo ────────────────────────────────────────────────────────────
@@ -675,33 +888,50 @@ def _replace_store(db, tmp_path, how: str) -> None:
 
 
 @pytest.mark.parametrize("how", ["another store", "older copy, new file", "older copy, same file"])
-def test_a_store_swapped_at_the_same_path_needs_the_flag(db, listed, tmp_path, how):
+def test_a_store_swapped_at_the_same_path_needs_no_flag(db, listed, tmp_path, how):
+    """No marker, no undo. Every note is still compared with the census before a run writes to it."""
     shutil.copyfile(db, tmp_path / "backup.db")
     run(db, listed, limit=1)
     assert not Path(f"{db}-wal").exists()
     _replace_store(db, tmp_path, how)
     before = snapshot(db)
 
-    for attempt in (lambda: run(db, listed), lambda: put_back(db, listed), lambda: repair(db, listed)):
-        with pytest.raises(VectorRepairError, match="--accept-replaced-store"):
-            attempt()
+    result = put_back(db, listed)
+    assert (result["restored"], result["already_restored"]) == (0, 1)
     assert snapshot(db) == before
-
-    # With the flag the file is bound to the new store, and the write the copy never saw is not undone.
-    assert run(db, listed, accept_replaced=True)["repaired"] == 6
+    assert run(db, listed)["repaired"] == 6
     assert put_back(db, listed)["restored"] == 6
     assert snapshot(db) == before
 
 
-def test_a_backup_taken_after_the_repair_can_be_undone_with_the_flag(db, listed, tmp_path):
-    before = snapshot(db)
+def test_undo_refuses_a_store_that_another_file_repaired(db, listed, tmp_path):
+    """Copied over in place: same inode, same path, the same number of vectors ever written."""
+    second, second_file = make_store(tmp_path / "second.db"), tmp_path / "second-repair.db"
+    census(second, second_file)
+    run(db, listed, limit=1)
+    run(second, second_file, limit=1)
+    shutil.copyfile(second, db)
+    theirs = snapshot(db)
+    for attempt in (undo, put_back):
+        with pytest.raises(VectorRepairError, match="no record of a write by this repair file"):
+            attempt(db, listed)
+    assert snapshot(db) == theirs
+
+
+@pytest.mark.parametrize("how", ["file copy", "VACUUM INTO"])
+def test_a_backup_taken_after_the_repair_can_be_undone(db, listed, tmp_path, how):
+    before, tables = snapshot(db), schema(db)
     run(db, listed)
-    shutil.copyfile(db, tmp_path / "incoming.db")
-    os.replace(tmp_path / "incoming.db", db)
-    with pytest.raises(VectorRepairError, match="--accept-replaced-store"):
-        put_back(db, listed)
-    assert put_back(db, listed, accept_replaced=True)["restored"] == 6
+    incoming = tmp_path / "incoming.db"
+    if how == "file copy":
+        shutil.copyfile(db, incoming)
+    else:
+        with closing(connect(db)) as conn:
+            conn.execute("VACUUM INTO ?", (str(incoming),))
+    os.replace(incoming, db)
+    assert put_back(db, listed)["restored"] == 6
     assert snapshot(db) == before
+    assert schema(db) == tables
 
 
 def test_a_store_swapped_during_the_run_stops_it(db, listed, tmp_path):
@@ -719,6 +949,14 @@ def test_a_repair_file_for_another_store_or_readable_by_others_is_refused(db, li
     listed.chmod(0o644)
     with pytest.raises(VectorRepairError, match="0600"):
         run(db, listed)
+
+
+def test_a_repair_file_of_another_version_is_refused(db, listed):
+    with closing(sqlite3.connect(listed)) as book, book:
+        book.execute("UPDATE meta SET value = '2' WHERE key = 'format'")
+    for command in (run, put_back):
+        with pytest.raises(VectorRepairError, match="another version"):
+            command(db, listed)
 
 
 # ── Refusals ────────────────────────────────────────────────────────
@@ -773,6 +1011,30 @@ def test_free_space_is_checked_on_both_disks(db, tmp_path, monkeypatch, full):
     with pytest.raises(VectorRepairError, match="free disk space"):
         run(db, folder / "repair.db")
     assert snapshot(db) == before
+
+
+@pytest.mark.parametrize("command", ["run", "undo"])
+def test_a_disk_that_fills_up_on_the_way_stops_run_and_undo(db, listed, monkeypatch, command):
+    before = snapshot(db)
+    if command == "undo":
+        run(db, listed)
+    act = run if command == "run" else put_back
+    usage, asked = namedtuple("usage", "total used free"), []
+
+    def filling_up(path):
+        asked.append(path)
+        return usage(0, 0, 2**40 if len(asked) <= 2 else 2**20)
+
+    small = {"write_batch": 2} if command == "undo" else {"encode_batch": 2}
+    monkeypatch.setattr(shutil, "disk_usage", filling_up)
+    with pytest.raises(VectorRepairError, match="free disk space"):
+        act(db, listed, **small)
+    monkeypatch.undo()
+    assert 0 < bad(db) < 6
+    act(db, listed)
+    assert bad(db) == (0 if command == "run" else 6)
+    if command == "undo":
+        assert snapshot(db) == before
 
 
 def test_the_undo_file_reaches_the_drive_itself(db, listed):
@@ -870,6 +1132,31 @@ def test_the_backfill_checks_the_model_it_is_handed(db, name):
     with pytest.raises(VectorRepairError, match="refusing to write"):
         run_reembed_backfill(db_path=db, model=Injected(), limit=1)
     assert snapshot(db) == before
+
+
+def test_the_backfill_uses_the_model_it_checked(db, monkeypatch):
+    """A model that counts as false in Python must not be swapped for one loaded by name."""
+    from brainlayer import reembed_backfill
+
+    execute(
+        db,
+        ("DELETE FROM chunk_vectors WHERE chunk_id = ?", GOOD[0]),
+        ("DELETE FROM chunk_vectors_binary WHERE chunk_id = ?", GOOD[0]),
+    )
+
+    class Falsy:
+        model_name = vector_repair.DEFAULT_MODEL
+
+        def __bool__(self):
+            return False
+
+        def encode(self, texts, **kwargs):
+            return embed(texts)
+
+    monkeypatch.setattr(reembed_backfill, "load_embedding_model", lambda name: pytest.fail(f"loaded {name}"))
+    result = reembed_backfill.run_reembed_backfill(db_path=db, model=Falsy(), model_name="BAAI/bge-m3")
+    assert result.processed == 1
+    assert snapshot(db)[GOOD[0]][1] == model_vector(f"note {GOOD[0]}").tobytes()
 
 
 def _run_old_script(script: str, target: Path, tmp_path: Path) -> subprocess.CompletedProcess[str]:

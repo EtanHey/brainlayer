@@ -2436,7 +2436,6 @@ repair_vectors_app = typer.Typer(
 )
 app.add_typer(repair_vectors_app, name="repair-vectors")
 _REPAIR_FILE_HELP = "Private repair file (mode 0600): the row list, and the old vectors for undo"
-_ACCEPT_REPLACED_HELP = "Use the repair file although the store file was replaced, e.g. restored from a backup"
 
 
 def _repair_vectors(action: Callable[..., dict[str, Any]], *args: Any, **kwargs: Any) -> None:
@@ -2475,9 +2474,8 @@ def repair_vectors_run(
         False, "--skip-heavy-ml-check", help="Bypass the local heavy-ML process mutex check"
     ),
     allow_mass_change: bool = typer.Option(
-        False, "--allow-mass-change", help="Go on although the census lists more than 15% of the store"
+        False, "--allow-mass-change", help="Go on although the census lists more than 15% of the active notes"
     ),
-    accept_replaced_store: bool = typer.Option(False, "--accept-replaced-store", help=_ACCEPT_REPLACED_HELP),
 ) -> None:
     """Re-embed the listed notes. Dry run by default; run it again to continue."""
     if apply and not skip_heavy_ml_check:
@@ -2497,7 +2495,6 @@ def repair_vectors_run(
         write_batch=write_batch,
         pause=pause_ms / 1000,
         allow_mass_change=allow_mass_change,
-        accept_replaced=accept_replaced_store,
         on_progress=lambda done, total: typer.echo(f"repaired {done} of {total}", err=True),
     )
 
@@ -2517,12 +2514,11 @@ def repair_vectors_undo(
     repair_file: Path = typer.Option(..., "--file", help=_REPAIR_FILE_HELP),
     db: Optional[Path] = typer.Option(None, "--db", help="Path to brainlayer.db"),
     apply: bool = typer.Option(False, "--apply", help="Write. Without it, only count what would be restored"),
-    accept_replaced_store: bool = typer.Option(False, "--accept-replaced-store", help=_ACCEPT_REPLACED_HELP),
 ) -> None:
     """Put the old vectors back where the repair's are still in place, untouched. Dry run by default."""
     from ..vector_repair import undo
 
-    _repair_vectors(undo, db or get_db_path(), repair_file, apply=apply, accept_replaced=accept_replaced_store)
+    _repair_vectors(undo, db or get_db_path(), repair_file, apply=apply)
 
 
 # Known project renames/aliases - map old names to canonical names

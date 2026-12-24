@@ -249,7 +249,7 @@ def run_reembed_backfill(
                 elapsed_seconds=elapsed,
             )
 
-        active_model = model or load_embedding_model(model_name)
+        active_model = model if model is not None else load_embedding_model(model_name)
         batch_number = 0
         page_size = candidate_page_size or max(batch_size * 64, 4096)
         while True:
