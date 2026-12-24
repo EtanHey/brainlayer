@@ -2,7 +2,7 @@
 
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -38,13 +38,26 @@ def env(tmp_path):
     return env
 
 
+@pytest.fixture
+def real():
+    """The relay with nothing replaced: two of three readings confirm a fault."""
+    spec = core.importlib.util.spec_from_file_location("relay_real_gate", core.SCRIPT)
+    module = core.importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def _write(env):
     env["config"].write_text(json.dumps(env["raw"]))
 
 
+def _run_at(relay, env, at):
+    return relay.run(env["config"], clock=lambda: at)
+
+
 def _tick(relay, env, at, *keys):
     _alerts(env, {key: "private reason" for key in keys})
-    return relay.run(env["config"], clock=lambda: at)
+    return _run_at(relay, env, at)
 
 
 def _heard(env, dest="primary"):
@@ -158,7 +171,7 @@ def test_repeats_need_evidence(relay, env, monkeypatch):
     _tick(relay, env, 1000, "mcp-transport")
     monkeypatch.setattr(relay, "_snapshot", lambda *args: None)
     for at in range(TICK, 5 * HOUR, TICK):
-        relay.run(env["config"], clock=lambda: 1000 + at)
+        _run_at(relay, env, 1000 + at)
     lines = [line for line in env["primary"].read_text().split("\n") if re.search(r"event=\S+\.r\d+$", line)]
     assert lines and all("host-unreachable" in line for line in lines)
 
@@ -204,18 +217,159 @@ def test_a_crash_after_the_append_does_not_repeat_the_record(relay, env, monkeyp
     assert _heard(env) == ["blocked", kind] and _state(env)["outbox"] == []
 
 
-def test_one_health_check_read_twice_is_one_reading(env):
-    spec = core.importlib.util.spec_from_file_location("relay_real_gate", core.SCRIPT)
-    real = core.importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(real)
+def test_one_health_check_read_twice_is_one_reading(real, env):
     first = datetime.now(timezone.utc).isoformat()
     _badge(env, "outcome_ingest", stamp=first)
     for at in (1000, 1120, 1240):
-        assert real.run(env["config"], clock=lambda: at) == 0
+        assert _run_at(real, env, at) == 0
     assert _heard(env) == [] and _status(env)["warnings"] == {"studio": ["badge:outcome-ingest"]}
     _badge(env, "outcome_ingest")
     assert real.run(env["config"], clock=lambda: 1360) == 0
     assert _heard(env) == ["blocked"]
+
+
+MCP = "job-alert:mcp-transport"
+
+
+def test_no_end_is_told_while_the_fault_is_back(real, env):
+    """The end is due at 3280, the very tick on which the fault returns."""
+    faulty = (1000, 1120, 3280, 3400)
+    for at in range(1000, 3401, TICK):
+        assert _tick(real, env, at, *(["mcp-transport"] if at in faulty else [])) == 0
+        assert "cleared" not in _heard(env)
+    assert _heard(env) == ["blocked", "blocked"]
+
+
+def test_a_fault_seen_once_in_the_quiet_period_starts_it_again(real, env):
+    faulty = (1000, 1120, 3000)  # Closed at 1480; the single reading at 3000 never reopens it.
+    ended = None
+    for at in range(1000, 6001, TICK):
+        assert _tick(real, env, at, *(["mcp-transport"] if at in faulty or at == 3040 else [])) == 0
+        if at == 3040:
+            restarted = at
+        if ended is None and "cleared" in _heard(env):
+            ended = at
+    assert _heard(env) == ["blocked", "cleared"]
+    assert 1800 <= ended - restarted < 1800 + TICK
+
+
+@pytest.mark.parametrize("back", [True, False], ids=["fault-back", "unreachable"])
+def test_an_undelivered_end_is_dropped_when_it_is_no_longer_known_to_be_true(relay, env, monkeypatch, back):
+    _tick(relay, env, 1000, "mcp-transport")
+    _tick(relay, env, 1120)
+    env["primary"].rename(env["tmp"] / "away")
+    assert _tick(relay, env, 3000) == 1  # The end is due but cannot be written.
+    assert [event["kind"] for event in _state(env)["outbox"]] == ["cleared"]
+    (env["tmp"] / "away").rename(env["primary"])
+    with monkeypatch.context() as patch:
+        if back:
+            assert _tick(relay, env, 3120, "mcp-transport") == 0
+            # The end may have been written before a crash, so the new opening does not wait.
+            assert _heard(env) == ["blocked", "blocked"]
+            return
+        patch.setattr(relay, "_snapshot", lambda *args: None)
+        assert _run_at(relay, env, 3120) == 0
+        assert "cleared" not in _heard(env)
+    assert _tick(relay, env, 3240) == 0
+    assert _heard(env)[-1] == "cleared"
+
+
+def _openings(env, issue=MCP):
+    return env["primary"].read_text().count(f"@orc BLOCKED: [BrainLayer Studio] {issue} ")
+
+
+def test_a_returning_primary_file_gets_one_entry_per_alert(real, env):
+    for step in range(51):
+        if step == 1:
+            env["primary"].rename(env["tmp"] / "away")
+        if step == 50:
+            (env["tmp"] / "away").rename(env["primary"])
+            assert _openings(env) == 0
+        _tick(real, env, 1000 + TICK * step, *(["mcp-transport"] if step % 6 < 2 else []))
+    assert _heard(env) == ["blocked"] and _state(env)["outbox"] == []
+    # Opened at steps 1, 7, ... 49; the first was at 1120 seconds.
+    assert (
+        "Studio: agents cannot reach their memory. "
+        "It opened 9 times since 1970-01-01 00:18 UTC, before this could be written.\n@orc BLOCKED:"
+    ) in env["primary"].read_text()
+    # The entry carries the newest ID, so its ACK works.
+    newest = _state(env)["hosts"]["studio"]["episodes"][MCP]["event_id"]
+    assert f"; event={newest}\n" in env["primary"].read_text()
+
+
+def test_openings_queued_by_the_installed_version_become_one_entry(relay, env):
+    old = _installed(env)
+    episode = old["hosts"]["studio"]["episodes"]["job-alert:mcp-transport"]
+    ids = [f"bl-studio-{old['epoch']}-{seq}-job-alert.mcp-transport" for seq in (5, 6, 7)]
+    old["outbox"] = [
+        {
+            "id": event_id,
+            "line": f"@orc BLOCKED: [BrainLayer Studio] {MCP} on host=studio; source=studio:job-alerts.json; event={event_id}",
+            "ts": f"2026-12-24T1{n}:00:00+00:00",
+        }
+        for n, event_id in enumerate(ids)
+    ]
+    episode.update(seq=7, event_id=ids[-1])
+    old["hosts"]["studio"]["seq"] = 7
+    (env["tmp"] / "state/state.json").write_text(json.dumps(old))
+    before = _openings(env)
+    keys = ("mcp-transport", "jsonl-backup", "backup-daily")
+    assert _tick(relay, env, old["hosts"]["studio"]["last_observed"] + TICK, *keys) == 0
+    assert _openings(env) == before + 1
+    assert "It opened 3 times since 2026-12-24 10:00 UTC" in env["primary"].read_text()
+
+
+@pytest.mark.parametrize("leftover", [False, True], ids=["no-closing-time", "older-episode"])
+def test_an_end_waits_after_an_older_version_closed_the_episode(relay, env, leftover):
+    """The older relay closes an episode without a closing time, and keeps an earlier one's."""
+    at = 10000
+    _tick(relay, env, at, "mcp-transport")
+    if leftover:
+        _tick(relay, env, at + TICK)
+        at += 2 * HOUR
+        _tick(relay, env, at, "mcp-transport")
+    path, state = env["tmp"] / "state/state.json", _state(env)
+    episode = state["hosts"]["studio"]["episodes"][MCP]
+    earlier = {"closed_at", "closed_seq"} & set(episode)
+    assert bool(earlier) == leftover
+    episode["open"] = False  # What the older relay writes, and all it writes.
+    path.write_text(json.dumps(state))
+    for wait in range(0, 1800, TICK):
+        assert _tick(relay, env, at + 600 + wait) == 0
+        assert "cleared" not in _heard(env)
+    assert _tick(relay, env, at + 600 + 1800) == 0
+    assert _heard(env)[-1] == "cleared"
+
+
+def _hours_ago(hours, seconds=0):
+    return (datetime.now(timezone.utc) - timedelta(hours=hours, seconds=seconds)).isoformat()
+
+
+def test_a_stale_badge_is_the_alert_and_its_old_codes_are_not_repeated_or_forwarded(real, env):
+    _badge(env, "outcome_ingest", stamp=_hours_ago(3, 300))
+    assert _run_at(real, env, 1000) == 0
+    _badge(env, "outcome_ingest", stamp=_hours_ago(3))
+    for at in range(1000 + TICK, 1000 + 62 * TICK, TICK):
+        assert _run_at(real, env, at) == 0
+    repeats = re.findall(r"@orc BLOCKED: \[BrainLayer Studio\] (\S+) .*\.r\d+$", env["primary"].read_text(), re.M)
+    assert repeats == ["health-stale"]
+    assert "badge:outcome-ingest" not in env["escalation"].read_text()
+    assert "health-stale" in env["escalation"].read_text()
+
+
+def test_an_undelivered_repeat_of_a_badge_code_is_dropped_when_the_badge_goes_stale(relay, env):
+    _badge(env, "outcome_ingest")
+    assert _run_at(relay, env, 1000) == 0
+    env["primary"].rename(env["tmp"] / "away")
+    assert _run_at(relay, env, 1000 + 2 * HOUR) == 1
+    assert [event["kind"] for event in _state(env)["outbox"]] == ["still"]
+    (env["tmp"] / "away").rename(env["primary"])
+    _badge(env, "outcome_ingest", stamp=_hours_ago(3))
+    assert _run_at(relay, env, 1000 + 2 * HOUR + TICK) == 0
+    assert "still" not in _heard(env)
+    _badge(env, "outcome_ingest")
+    assert _run_at(relay, env, 1000 + 2 * HOUR + 2 * TICK) == 0
+    assert _heard(env)[-1] == "still"
 
 
 def _installed(env):
@@ -275,6 +429,9 @@ def test_upgrade_does_not_resend_into_a_rotated_file(relay, env):
         lambda s, e: e["told"]["primary"].update(seq=-1),
         lambda s, e: e["told"]["primary"].pop("n"),
         lambda s, e: e.update(closed_at=10**400),
+        lambda s, e: e.update(closed_seq="1"),
+        lambda s, e: s.update(outbox=[{"id": "a", "line": "b", "ts": "c", "since": 7}]),
+        lambda s, e: s.update(outbox=[{"id": "a", "line": "b", "ts": "c", "opened": -1}]),
         lambda s, e: s.update(wake_outbox={}),
         lambda s, e: s.update(wake_outbox=[{"id": "a", "line": "b", "ts": "c", "kind": "other"}]),
         lambda s, e: s.update(outbox=[{"id": "a", "line": "b", "ts": "c", "plain": "two\nlines"}]),

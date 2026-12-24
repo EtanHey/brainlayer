@@ -259,6 +259,7 @@ def https_hook(hook, tmp_path):
         capture_output=True,
     )
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(cert, key)
     hook.socket = context.wrap_socket(hook.socket, server_side=True)
     return cert
@@ -268,6 +269,32 @@ def test_an_untrusted_certificate_is_refused(relay, env, hook, https_hook):
     _set_url(env, f"https://localhost:{hook.server_port}{SECRET}")
     assert _tick(relay, env, 1000, "mcp-transport") == 1
     assert _status(env)["wake_error"] == "wake-certificate" and hook.seen == []
+
+
+def test_nothing_below_tls_1_2_is_offered(relay, monkeypatch):
+    def lax():
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.minimum_version = ssl.TLSVersion.MINIMUM_SUPPORTED  # The system Python allows TLS 1.0.
+        return context
+
+    monkeypatch.setattr(relay.ssl, "create_default_context", lax)
+    assert relay._tls_context().minimum_version == ssl.TLSVersion.TLSv1_2
+
+
+def test_an_end_the_webhook_never_took_is_dropped_when_the_fault_returns(relay, env, hook):
+    _tick(relay, env, 1000, "mcp-transport")
+    _tick(relay, env, 1120)
+    hook.answer = _answer(500)
+    assert _tick(relay, env, 3000) == 1
+    hook.answer = _answer(202)
+    assert _tick(relay, env, 3120, "mcp-transport") == 0
+    sent = [{k: v for k, v in body["hosts"][0].items() if k in ("blocked", "cleared")} for _, _, body in hook.seen]
+    alert = ["job-alert:mcp-transport"]
+    assert sent == [
+        {"blocked": alert, "cleared": []},
+        {"blocked": [], "cleared": alert},
+        {"blocked": alert, "cleared": []},
+    ]
 
 
 def test_a_python_without_certificates_uses_the_system_ones_and_still_verifies(
