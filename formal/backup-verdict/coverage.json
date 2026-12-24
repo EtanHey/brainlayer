@@ -8,6 +8,7 @@
   "backup_gate_main_merge_note": "2026-11-22 post-M4-BACK: merge approved #1851 797ad572 with main 24e569a3 containing #1856 sleep and #1849. AST comparison proves main() is identical to approved gate main(), every other backup_daily function/class is identical to upstream main, backup_heavy_gate.py is byte-identical to approved gate, and backup_sleep.py is byte-identical to upstream. All covered source hashes match the resolved tree. Retain both covered modules. Sleep observations, callback wiring and best-effort final reading add no verified/uploaded/removal facts; gate admission remains below mapped receipt logic. No model/config/property change; rerun current-backup/current-vacuum with require-sync and the focused coupled suites.",
   "backup_disk_gate_fix_round_note": "2026-11-30 #1918 R1: receipt-only allocated blocks must cover both capacity gaps before rotation; unchanged newer-file hash proofs cache by device/inode/size/mtime/ctime. Fresh receipt eligibility and deletion MD5 checks remain. Uploaded-but-unverified snapshots cannot fill the newer cohort. Private upload custody logs and a staging-busy deferral change no verification facts or RemoveAfterUpload OffOK condition. Re-pin backup_daily and backup_heavy_gate; no model transition changes.",
   "schedule_reservation_note": "At 35685593a the saved wall time controls admission for explicit retries and snapshot budgets. Reading it under custody can shorten a reservation or defer a snapshot with no usable time. CalendarPlan.select still schedules a snapshot before maintenance and upload. Exit 75 remains deferred, an incomplete snapshot withholds upload, and last_weekly advances only on three successful steps. Receipt verification and verdict transitions keep their existing model.",
+  "queue_admission_note": "The calendar may defer nightly and weekly maintenance on queue activity before spawning a child. The read-only FTS check skips queue admission. WeeklyRun still requires a fresh snapshot for VACUUM and a deferral never advances last_weekly. The maintenance exit codes, alert policy and round-trip receipt are unchanged. The current maintenance references supersede the historical line_refs_at.",
   "sources": {
     "src/brainlayer/health_verdict.py": {
       "sha": "e70601181836ed566261da447b631fcc441d5560: Expose the surviving local archive key and time from the existing receipt fold. Modeled verdict facts and revocation conditions are identical.",
@@ -22,12 +23,12 @@
       "sha256": "7884da2a077d765632ad1c38ee3a72967082a959dc88d043d83957980dcd4664"
     },
     "src/brainlayer/maintenance.py": {
-      "sha": "d18d3d59139477dd0065891f8e5f5e0bac2e0614",
-      "sha256": "87b162d0e5c73682466d0834bed3750d9afd11ff08acab8d7a583a34c6d8f691"
+      "sha": "f539e7b3b7ae0243aa058ce16539e38d7e7da831",
+      "sha256": "082c37a7d92bd6394a5b6a75512baeb6ba6fbdaa745cfbd3748914008fdb2dae"
     },
     "src/brainlayer/maintenance_calendar.py": {
-      "sha": "5f01bb047c381c4e00ccc302a82e9a01cd4084d0",
-      "sha256": "3762c196f13a4e569d0d808134a18701df88fe6f4dbdd585c5b564614f5c1553"
+      "sha": "HEAD",
+      "sha256": "c514ab05d845a07de0da23f0a6c2c748da372f024ae8ff337ee3f351189c9d80"
     },
     "src/brainlayer/job_alerts.py": {
       "sha": "40f6e6da (atomic opt-in reason refresh)",
@@ -55,7 +56,7 @@
     "BackupVerdict": {
       "TakeSnapshot": [
         "src/brainlayer/backup_daily.py:3272-3298 (_recent_local_verified_backup: strict read since #1685; latest receipt per snapshot; excludes md5 mismatch, local_removed, abandoned, superseded)",
-        "src/brainlayer/maintenance_calendar.py:207-221 (select: backup-snapshot step on every scheduled night)"
+        "src/brainlayer/maintenance_calendar.py:211-225 (select: backup-snapshot step on every scheduled night)"
       ],
       "Upload": [
         "src/brainlayer/backup_daily.py:4202 (verified receipt appended before reclamation)"
@@ -93,9 +94,9 @@
       "Weekly": [
         "src/brainlayer/maintenance.py:1417-1440 (freelist gate; an EXIT_DEFERRED abort is vacuum deferred, #1641)",
         "src/brainlayer/backup_daily.py:3272-3298 (_recent_local_verified_backup: strict read since #1685; latest receipt per snapshot; excludes md5 mismatch, local_removed, abandoned, superseded)",
-        "src/brainlayer/maintenance_calendar.py:877 (exit75 is deferred)",
-        "src/brainlayer/maintenance_calendar.py:1404-1408 (HoldWindowClosed / #1668 HoldBusy defer with75)",
-        "src/brainlayer/maintenance_calendar.py:1442-1444 (last_weekly only on three ok results)"
+        "src/brainlayer/maintenance_calendar.py:917 (exit75 is deferred)",
+        "src/brainlayer/maintenance_calendar.py:1562-1568 (HoldWindowClosed, QueueBusy and HoldBusy defer with 75)",
+        "src/brainlayer/maintenance_calendar.py:1644-1646 (last_weekly only on three ok results)"
       ],
       "Damage": [
         "src/brainlayer/backup_daily.py:315-370 (_scan_backup_receipts / _read_backup_receipts: an uncertain line raises under strict)",
@@ -128,7 +129,7 @@
         "67d23f14 health_verdict.py:476-507 (ObservedHysteresis=FALSE, replayed by bug-s1a5-* and conform-*-main)"
       ],
       "RoundTrip": [
-        "src/brainlayer/maintenance.py:1585-1617 (_store_roundtrip: every attempt replaces the receipt)",
+        "src/brainlayer/maintenance.py:1585-1615 (_store_roundtrip: every attempt replaces the receipt)",
         "src/brainlayer/health_facts.py:218-262 (receipt write, store_canary_fact)"
       ],
       "VectorsWritten": [

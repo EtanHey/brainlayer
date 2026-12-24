@@ -35,6 +35,7 @@ from .index_budget import CALENDAR_INDEX_UNWIND_S, calendar_index_budget_s
 from .job_alerts import active_alerts, report
 from .launchd_calendar import local_now
 from .maintenance_control import MAINTENANCE_RUN_ID_ENV, MaintenanceHold
+from .queue_io import get_queue_dir, recent_queue_writes
 from .supervisor_guard import (
     MAX_STALL_GRACE_S,
     Custody,
@@ -1002,17 +1003,48 @@ class HoldBusy(RuntimeError):
     """The maintenance hold is held by another process right now."""
 
 
+class QueueBusy(RuntimeError):
+    """An active queue needs its drain to keep running."""
+
+
+def _check_queue(env, now_fn, *, warned=False):
+    """Return whether this attempt has already logged a skipped check."""
+    # Match the env-run wrapper's file override. No database access or idle sampling here.
+    path = Path(env.get("BRAINLAYER_ENV_FILE") or get_user_env_path())
+    key = "BRAINLAYER_QUEUE_DIR"
+    try:
+        # Supply contents so the shared reader does not also log the path and exception.
+        try:
+            contents = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            contents = ""
+        configured = configured_brainlayer_env_value(key, path, contents=contents)
+    except (OSError, UnicodeDecodeError, RuntimeError) as exc:
+        if not warned:
+            LOG.warning("Queue check skipped for %s (%s)", key, type(exc).__name__)
+        return True
+    queue = get_queue_dir(override=configured if configured is not None else env.get(key))
+    if any(recent_queue_writes(queue.glob("*.jsonl"), now_fn().timestamp())):
+        raise QueueBusy
+    return warned
+
+
 @asynccontextmanager
 async def step_hold(client, guard, env, step, now_fn=None):
     if step.name not in HELD_STEPS:
         yield env
         return
+    inherited = os.environ.get("BRAINLAYER_MAINTENANCE_FD") is not None
+    # The read-only FTS count needs a hold but can run while the queue is busy.
+    check_queue = step.name in MAINTENANCE_STEPS
+    warned = False
+    if check_queue and not inherited:  # Always validate an inherited lease.
+        warned = await _blocking(_check_queue, env, now_fn or local_now)
     if "BRAINLAYER_JOB_WINDOW_HOUR" in env:
         hold = MaintenanceHold(client, now_fn=now_fn, window=(int(env["BRAINLAYER_JOB_WINDOW_HOUR"]), 120))
     else:
         hold = MaintenanceHold(client, now_fn=now_fn)
     try:
-        inherited = os.environ.get("BRAINLAYER_MAINTENANCE_FD") is not None
         try:
             await _blocking(hold.__enter__)
         except BlockingIOError as exc:
@@ -1023,6 +1055,10 @@ async def step_hold(client, guard, env, step, now_fn=None):
             busy = HoldBusy(str(exc))
             busy.holders = getattr(exc, "holders", [])
             raise busy from exc
+        # A publication can race the pause. Check again before lending the lease to the guard.
+        # Maintenance children still sample queue growth and check open writers after quiescence.
+        if check_queue:
+            await _blocking(_check_queue, env, now_fn or local_now, warned=warned)
         await _blocking(guard_lease, guard, hold.fd)
         yield env | dict(
             BRAINLAYER_MAINTENANCE_FD=str(hold.fd),
@@ -1535,6 +1571,8 @@ async def run_calendar(
                                             index_overran_window = started < window_end <= ended
                         except maintenance_control.HoldWindowClosed:
                             code, reason = 75, "maintenance-window"
+                        except QueueBusy:
+                            code, reason = 75, "recent-queue-write"
                         except HoldBusy as exc:
                             holders = getattr(exc, "holders", [])
                             code, reason = 75, "maintenance-hold-busy"
@@ -1599,6 +1637,11 @@ async def run_calendar(
                     job_due,
                     results[step.name],
                     reason,
+                    retry_at=(
+                        job_schedules.hold_retry_at(rows[job_id], now_fn())
+                        if results[step.name] == "deferred" and job_id in HELD_STEPS
+                        else None
+                    ),
                     snapshot_pending=(tracked_snapshot_failed and job_id == job_schedules.DATABASE),
                     upload_pending=(
                         job_id == job_schedules.DATABASE

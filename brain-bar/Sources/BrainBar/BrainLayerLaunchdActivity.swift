@@ -29,6 +29,7 @@ struct BrainLayerLaunchdJobObservation: Equatable, Sendable {
     var calendarCoveredByWeeklyAt: Date? = nil
     var calendarStartedAt: Date? = nil
     var calendarDisabled = false
+    var calendarQueueBusy = false
     var calendarDeferralRecord: BrainLayerMaintenanceEvidence.RunRecord? = nil
     var calendarMissedWindowReason: String? = nil
     var calendarIndexDeferralReason: String? = nil
@@ -85,6 +86,7 @@ struct BrainLayerLaunchdJobObservation: Equatable, Sendable {
     var calendarDeferralVerdict: BrainLayerMaintenanceExit.Verdict {
         if let calendarMissedWindowReason { return .failed(calendarMissedWindowReason) }
         if calendarDisabled { return .deferred("it is turned off") }
+        if calendarQueueBusy { return .deferred(BrainLayerMaintenanceExit.humanDeferral("recent queue write activity")) }
         return BrainLayerMaintenanceExit.verdict(calendarDeferralRecord, lastRunAt: calendarStartedAt)
     }
 
