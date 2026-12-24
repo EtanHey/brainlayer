@@ -12,6 +12,7 @@ import apsw
 import pytest
 
 from brainlayer import drain
+from brainlayer.queue_io import ArchiveCheckpointHeldError
 from brainlayer.vector_store import VectorStore
 from brainlayer.watcher import BatchIndexer
 from brainlayer.watcher_bridge import create_flush_callback
@@ -127,4 +128,23 @@ def test_the_watcher_reports_the_hold_and_goes_on_after_it(compress, tmp_path, m
     assert instance.registry.get(str(other))[0] == other.stat().st_size
     report = json.loads(health.read_text())
     assert report["file_ingestion_failures"] == [] and "file_ingestion_failure" not in report["alert_reasons"]
+    instance.stop()
+
+
+def test_a_hold_gives_back_the_failure_it_covered(tmp_path, monkeypatch):
+    source = str(tmp_path / "resume.jsonl")
+    held = ArchiveCheckpointHeldError("checkpoint held")
+    held.source_file = source
+    instance, _ = watcher(tmp_path, monkeypatch)
+    instance._record_file_ingestion_failure(source, OSError("quarantine failed"))
+    for _ in range(2):  # a second held poll must not forget what the first one covered
+        instance.indexer.checkpoint_held = held
+        instance._report_checkpoint_hold()
+        assert "checkpoint held" in instance._file_ingestion_failures[source]["error"]
+    instance.indexer.checkpoint_held = None
+    instance._report_checkpoint_hold()
+    assert instance._file_ingestion_failures[source]["error"] == "quarantine failed"
+    instance._clear_file_ingestion_failure(source)
+    instance._report_checkpoint_hold()
+    assert source not in instance._file_ingestion_failures
     instance.stop()
