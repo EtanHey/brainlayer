@@ -873,7 +873,8 @@ final class BrainDatabase: @unchecked Sendable {
             if let secretScrubRedactions { metadata["secret_scrub_redactions"] = secretScrubRedactions }
             if let secretScrubQuarantineCount { metadata["secret_scrub_quarantine_count"] = secretScrubQuarantineCount }
             let result = SecretScrubber.scrubForStorage(
-                content: content, tags: tags, metadata: metadata, numbers: numbersMasked != true
+                content: content, tags: tags, metadata: metadata,
+                numbersMasked: numbersMasked == true ? [.content, .tags] : []
             )
             return PendingStoreItem(
                 content: result.content,
@@ -889,7 +890,8 @@ final class BrainDatabase: @unchecked Sendable {
                 conversationID: conversationID,
                 secretScrubRedactions: result.metadata["secret_scrub_redactions"] as? [String],
                 secretScrubQuarantineCount: result.metadata["secret_scrub_quarantine_count"] as? Int,
-                callerModel: callerModel,
+                // The mark below does not cover this one, so it is masked every time.
+                callerModel: callerModel.map(PersonalNumberMask.forStorage),
                 numbersMasked: numbersMasked == true || PersonalNumberMask.isEnabled ? true : nil
             )
         }
@@ -1848,7 +1850,7 @@ final class BrainDatabase: @unchecked Sendable {
         busyTimeoutMillis: Int32? = nil,
         verifyContentIntegrity: Bool = false,
         metadata: [String: Any] = [:],
-        numbersMasked: Bool = false
+        numbersMasked: Set<SecretScrubber.StoredField> = []
     ) throws -> StoredChunk {
         transactionLock.lock()
         defer { transactionLock.unlock() }
@@ -1859,10 +1861,10 @@ final class BrainDatabase: @unchecked Sendable {
         // Scrub before anything is derived from the text: the row, its FTS copies
         // (filled by triggers from this row), preview_text, and content_hash, so
         // dedup keys on the scrubbed text. Every caller goes through here: MCP,
-        // pending-queue replay, storeAsync and digest. Replay and digest mask personal
-        // numbers before this point, so they say so and the mask runs once.
+        // pending-queue replay, storeAsync and digest. Replay and digest mask some fields
+        // before this point, so they name those and the mask runs once on each.
         let scrubbed = SecretScrubber.scrubForStorage(
-            content: content, tags: tags, metadata: metadata, numbers: !numbersMasked
+            content: content, tags: tags, metadata: metadata, numbersMasked: numbersMasked
         )
         let content = scrubbed.content
         let tags = scrubbed.tags
@@ -2237,7 +2239,7 @@ final class BrainDatabase: @unchecked Sendable {
                             retries: retries,
                             busyTimeoutMillis: busyTimeoutMillis,
                             metadata: item.replayMetadata,
-                            numbersMasked: item.numbersMasked == true
+                            numbersMasked: item.numbersMasked == true ? [.content, .tags] : []
                         )
                         if stored.outcome.storedNew {
                             DeferredStoreTelemetry.record("committed", dbPath: self.path, queueID: queueID,
@@ -5785,9 +5787,9 @@ final class BrainDatabase: @unchecked Sendable {
             let scrubbedTags = tags.map { tag -> String in
                 let result = SecretScrubber.scrub(tag)
                 providers.formUnion(result.providers)
-                return PersonalNumberMask.forStorage(result.text)
+                return result.text
             }
-            let tagsJSON = try encodeJSON(scrubbedTags)
+            let tagsJSON = try encodeJSON(PersonalNumberMask.forStorage(tags: scrubbedTags))
             let providersJSON = try encodeJSON(providers.sorted())
             let sql = providers.isEmpty
                 ? "UPDATE chunks SET tags = ? WHERE id = ?"
@@ -7107,7 +7109,8 @@ final class BrainDatabase: @unchecked Sendable {
                 chunkID: digestChunkID,
                 verifyContentIntegrity: true,
                 metadata: candidateMetadata,
-                numbersMasked: true
+                // Not the tags: stored entity names came in after the text was masked.
+                numbersMasked: [.content, .metadata]
             )
             guard let integrity = stored.contentIntegrity else {
                 throw DBError.contentIntegrityCheckFailed("verification receipt was not produced")

@@ -187,10 +187,12 @@ final class BrainBarServer: @unchecked Sendable {
               fixtureWork.wait(timeout: deadline) == .success else { return .timedOut }
         // Only drained owners can reach handle closure. A timed-out caller still
         // retains its files if this finalizer finishes after the caller returns.
-        return drainFixtureQueueForTesting(queue, deadline: deadline) {
+        guard drainFixtureQueueForTesting(queue, deadline: deadline, work: {
             self.finishCleanup()
             self.router = nil
-        }
+        }) == .finished else { return .timedOut }
+        // finishCleanup() only queues the search connection's close().
+        return drainFixtureQueueForTesting(searchQueue, deadline: deadline)
     }
 #endif
     /// Maximum EAGAIN retries before disconnecting a stalled client.

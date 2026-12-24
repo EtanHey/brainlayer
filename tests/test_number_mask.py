@@ -43,8 +43,9 @@ from brainlayer.watcher_bridge import create_flush_callback
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests/fixtures/personal_numbers"
-GOLDEN, ENV_FILES = (
-    json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))["cases"] for name in ("golden", "env_file")
+GOLDEN, ENV_FILES, TAG_LISTS = (
+    json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))["cases"]
+    for name in ("golden", "env_file", "tags")
 )
 POINTERS = json.loads((FIXTURES / "pointer_fields.json").read_text(encoding="utf-8"))
 WRITERS = json.loads((FIXTURES / "writers.json").read_text(encoding="utf-8"))
@@ -58,6 +59,8 @@ WHEN = "2026-10-01T00:00:00Z"
 
 @pytest.fixture
 def on(monkeypatch):
+    # An env file beats the environment, so an exported one could keep the mask off.
+    monkeypatch.delenv("BRAINLAYER_ENV_FILE", raising=False)
     monkeypatch.setenv(number_mask.SETTING, "labelled")
 
 
@@ -109,6 +112,34 @@ def test_the_quick_check_never_hides_a_match():
             assert number_mask._FOUR_DIGITS.search(case["input"]) and number_mask._LABEL_HINT.search(case["input"])
 
 
+@pytest.mark.parametrize("bank", ["bank", "my Bank", "bank's", "banks", "branch", "בנק", "הבנק", "סניף"])
+@pytest.mark.parametrize("site", ["X", "GitHub", "x.com", "Stack Overflow"])
+def test_a_bank_word_beside_a_site_is_never_a_public_profile(bank, site):
+    gaps = [
+        " ",
+        "  ",
+        " " * 9,
+        " " * 80,
+        "\t",
+        "\u00a0",
+        "\u2003 ",
+        "-",
+        " - ",
+        " \u2013 ",
+        ": ",
+        " (",
+        ", ",
+        "\u200f ",
+        "\r",
+    ]
+    for gap in gaps:
+        for account in ("account", "user account:", "account number"):
+            text = f"{bank}{gap}{site} {account} "
+            assert number_mask.mask_labelled_numbers(text + "1234567") == text + MARK, repr(text)
+    public = f"my {site} account 1234567"
+    assert number_mask.mask_labelled_numbers(public) == public
+
+
 def test_values_keep_their_type_and_stay_json(on):
     value = {"account_number": 12345678, "notes": [f"ת.ז {ID}"], "count": 12345678}
     masked = {"account_number": MARK, "notes": [f"ת.ז {MARK}"], "count": 12345678}
@@ -154,6 +185,29 @@ def test_closing_a_bracket_does_not_copy_the_open_ones():
 def test_only_labelled_turns_it_on(monkeypatch, value, expected):
     monkeypatch.setenv(number_mask.SETTING, value)
     assert number_mask.enabled() is expected
+
+
+class TestAnExportedEnvFile:
+    """A file the shell exported must not decide what these tests see."""
+
+    @pytest.fixture(scope="class", autouse=True, params=["labelled", "off"])
+    @classmethod
+    def exported(cls, request, tmp_path_factory):
+        env_file = tmp_path_factory.mktemp("exported") / "brainlayer.env"
+        env_file.write_text(f"{number_mask.SETTING}={request.param}\n")
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setenv("BRAINLAYER_ENV_FILE", str(env_file))
+            yield str(env_file)
+
+    @pytest.mark.parametrize("value,expected", [("labelled", True), ("off", False)])
+    def test_is_hidden_from_every_test(self, value, expected, monkeypatch):
+        monkeypatch.setenv(number_mask.SETTING, value)
+        assert number_mask.effective_setting() == (expected, "environment")
+
+    def test_does_not_beat_the_on_fixture(self, exported, monkeypatch, request):
+        monkeypatch.setenv("BRAINLAYER_ENV_FILE", exported)
+        request.getfixturevalue("on")
+        assert number_mask.effective_setting() == (True, "environment")
 
 
 def test_off_without_any_setting(monkeypatch, tmp_path):
@@ -444,17 +498,27 @@ def test_each_path_masks_the_body_once(writer, on, store, tmp_path, monkeypatch)
     assert seen == [BODY] * expected
 
 
-def test_the_classify_script_masks_its_labels(on, store, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "labels, chosen, expected",
+    [
+        ([f"passport {ID}", "plain"], [1, 1], [f"passport {MARK}", "plain"]),
+        # The label and its number stand side by side only once "plain" is left out.
+        (["passport", "plain", ID], [1, 0, 1], ["passport", MARK]),
+        (["passport", "plain", ID], [1, 1, 1], ["passport", "plain", ID]),
+        (["passport", ID], [0, 1], [ID]),
+    ],
+)
+def test_the_classify_script_masks_the_labels_it_chose(labels, chosen, expected, on, store, tmp_path, monkeypatch):
     script = load_hook("classify-all", "scripts")
-    (tmp_path / "training-meta.json").write_text(json.dumps({"active_labels": [f"passport {ID}", "plain"]}))
-    model = SimpleNamespace(predict=lambda texts: [[1, 1] for _ in texts])
+    (tmp_path / "training-meta.json").write_text(json.dumps({"active_labels": labels}))
+    model = SimpleNamespace(predict=lambda texts: [chosen for _ in texts])
     setfit = SimpleNamespace(SetFitModel=SimpleNamespace(from_pretrained=lambda _path: model))
     monkeypatch.setitem(sys.modules, "setfit", setfit)
     monkeypatch.setattr(script, "MODEL_DIR", tmp_path)
     monkeypatch.setattr(script, "DB_PATH", store.db_path)
     insert_canonical_chunk(store.conn, {"id": "a", "content": "synthetic row"})
     script.main()
-    assert json.loads(store.conn.execute("SELECT tags FROM chunks").fetchone()[0]) == [f"passport {MARK}", "plain"]
+    assert stored_tags(store) == expected
 
 
 def test_queue_event_carries_the_mark_only_when_on(store, tmp_path, monkeypatch):
@@ -698,6 +762,162 @@ def test_shared_scrub_helpers_mask_after_credentials(on):
     assert token not in content and content.endswith(f"passport {MARK}")
     assert metadata["secret_scrub_redactions"]
     assert scrub_tags([f"passport {ID}", 5])[0] == [f"passport {MARK}", 5]
+
+
+# ── Tags ────────────────────────────────────────────────────────────────────
+
+
+def stored_tags(store):
+    ((tags,),) = store.conn.execute("SELECT tags FROM chunks").fetchall()
+    return json.loads(tags) if tags else []
+
+
+@pytest.mark.parametrize("route", ["drain-store", "watcher", "insert", "insert json", "enrichment", "drain-enrichment"])
+def test_a_tag_list_is_masked_as_one_list(route, on, store):
+    """The same cases run in PersonalNumberMaskTests.swift."""
+    for case in TAG_LISTS:
+        tags = case["input"]
+        store.conn.execute("DELETE FROM chunks")
+        if route == "drain-store":
+            _apply_store(store.conn, {"chunk_id": "a", "content": "synthetic row", "tags": tags})
+        elif route == "watcher":
+            event = {"kind": "watcher_chunk", "chunk_id": "a", "content": "synthetic row", "created_at": WHEN}
+            _apply_event(store.conn, {**event, "tags": tags})
+        elif route.startswith("insert"):
+            given = json.dumps(tags) if route == "insert json" else tags
+            insert_canonical_chunk(store.conn, {"id": "a", "content": "synthetic row", "tags": given})
+        else:
+            insert_canonical_chunk(store.conn, {"id": "a", "content": "synthetic row"})
+            if route == "enrichment":
+                store.update_enrichment("a", tags=tags)
+            else:
+                _apply_enrichment(store.conn, {"chunk_id": "a", "enrichment": {"tags": tags}})
+        assert stored_tags(store) == case["output"], case["name"]
+
+
+def queued(route, tags, folder, monkeypatch):
+    """Queue ``tags`` through one real writer and return the one event in its file."""
+    from brainlayer import queue_io
+    from brainlayer.mcp import store_handler
+
+    if route == "store":
+        queue_io.enqueue_store(content="synthetic row", chunk_id="a", tags=tags, queue_dir=folder)
+    elif route == "watcher":
+        event = {"chunk_id": "a", "content": "synthetic row", "metadata": {}, "source_file": "s", "created_at": WHEN}
+        optional = dict.fromkeys(["project", "content_type", "value_type", "sender", "conversation_id"])
+        queue_io.enqueue_watcher_chunk(**event, **optional, tags=tags, numbers_masked=[], queue_dir=folder)
+    elif route == "enrichment":
+        queue_io.enqueue_enrichment_updates([{"chunk_id": "a", "enrichment": {"tags": tags}}], queue_dir=folder)
+    else:
+
+        def full(*_args, **_options):
+            raise OSError("synthetic full disk")
+
+        folder.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(queue_io, "enqueue_jsonl", full)
+        monkeypatch.setattr(store_handler, "_get_pending_store_path", lambda: folder / "pending-stores.jsonl")
+        store_handler._queue_store({"content": "synthetic row", "chunk_id": "a", "tags": tags})
+    (event,) = queue_events(folder)
+    return event
+
+
+QUEUES = ["store", "watcher", "enrichment", "fallback"]
+
+
+@pytest.mark.parametrize("route", QUEUES)
+def test_a_queue_file_holds_masked_tags(route, on, store, tmp_path, monkeypatch):
+    for index, case in enumerate(TAG_LISTS):
+        event = queued(route, case["input"], tmp_path / str(index), monkeypatch)
+        tags = event["enrichment"]["tags"] if route == "enrichment" else event["tags"]
+        assert tags == case["output"], case["name"]
+        marked = "tags" in event.get(number_mask.MASKED_FIELDS_KEY, [])
+        assert marked == (route in ("store", "watcher") and bool(case["input"])), case["name"]
+        if route == "fallback":
+            continue
+        # The drain stores what the file holds: a second pass must not reach further.
+        store.conn.execute("DELETE FROM chunks")
+        if route == "enrichment":
+            insert_canonical_chunk(store.conn, {"id": "a", "content": "synthetic row"})
+        _apply_event(store.conn, event)
+        assert stored_tags(store) == case["output"], case["name"]
+
+
+@pytest.mark.parametrize("route", QUEUES)
+def test_a_queue_file_is_unchanged_when_off(route, tmp_path, monkeypatch):
+    event = queued(route, ["passport", ID], tmp_path / "queue", monkeypatch)
+    assert (event["enrichment"] if route == "enrichment" else event)["tags"] == ["passport", ID]
+    assert "tags" not in event.get(number_mask.MASKED_FIELDS_KEY, [])
+
+
+@pytest.mark.parametrize("route", QUEUES)
+def test_raw_tags_are_never_queued_when_the_mask_fails(route, broken, tmp_path, monkeypatch):
+    with pytest.raises(RuntimeError, match="synthetic failure"):
+        queued(route, ["passport", ID], tmp_path / "queue", monkeypatch)
+    assert not [path for path in tmp_path.rglob("*.jsonl") if ID in path.read_text()]
+
+
+@pytest.mark.parametrize("route", ["store", "watcher", "fallback"])
+def test_a_credential_in_a_queued_tag_is_still_counted(route, on, store, tmp_path, monkeypatch):
+    token = "ghp_" + "0" * 36
+    event = queued(route, ["passport", ID, token], tmp_path / "queue", monkeypatch)
+    assert token not in json.dumps(event)
+    assert event["metadata"]["secret_scrub_redactions"] == ["github"]
+    if route == "fallback":
+        return
+    _apply_event(store.conn, event)
+    ((metadata,),) = store.conn.execute("SELECT metadata FROM chunks").fetchall()
+    assert json.loads(metadata)["secret_scrub_redactions"]
+
+
+def test_the_drain_trusts_a_true_marker_only(on, store):
+    for marked, expected in ((["content"], MARK), (["content", "tags"], ID)):
+        store.conn.execute("DELETE FROM chunks")
+        event = {"chunk_id": "a", "content": "synthetic row", "tags": ["passport", ID]}
+        _apply_store(store.conn, {**event, number_mask.MASKED_FIELDS_KEY: marked})
+        assert stored_tags(store) == ["passport", expected]
+
+
+@pytest.mark.parametrize("as_text", [False, True])
+def test_session_topic_tags_are_masked_as_one_list(as_text, on, store):
+    for case in TAG_LISTS:
+        tags = json.dumps(case["input"]) if as_text else case["input"]
+        store.upsert_session_enrichment({"session_id": "synthetic", "topic_tags": tags})
+        ((stored,),) = store.conn.execute("SELECT topic_tags FROM session_enrichments").fetchall()
+        assert (json.loads(stored) if stored else []) == case["output"], case["name"]
+
+
+def test_a_masked_number_item_becomes_text_and_the_others_keep_their_type(on):
+    tags = ["passport", int(ID), 7, 1.5, True, None, "plain"]
+    assert number_mask.mask_tags_for_storage(tags) == ["passport", MARK, 7, 1.5, True, None, "plain"]
+
+
+def test_an_update_masks_the_tag_list(on, store, monkeypatch):
+    from brainlayer.mcp import store_handler
+
+    insert_canonical_chunk(store.conn, {"id": "a", "content": "synthetic row"})
+    monkeypatch.setattr(store_handler, "_get_vector_store", lambda: store)
+    asyncio.run(store_handler._brain_update("update", "a", tags=["note", "passport", ID]))
+    assert stored_tags(store) == ["note", "passport", MARK]
+
+
+def test_scrub_tags_masks_the_list_and_keeps_what_it_found(on):
+    token = "ghp_" + "0" * 36
+    tags, found = scrub_tags(["passport", ID, token, 5, None])
+    assert tags[:2] == ["passport", MARK] and tags[3:] == [5, None] and token not in tags[2]
+    assert found["secret_scrub_redactions"]
+
+
+@pytest.mark.parametrize("setting", ["labelled", "off"])
+def test_a_tag_list_with_nothing_to_mask_is_not_rewritten(setting, monkeypatch):
+    monkeypatch.setenv(number_mask.SETTING, setting)
+    text = '[ "bank account","2026" ,"caf\\u00e9",  "\u05d0", "passport","note","%s"]' % ID
+    assert scrub_for_storage(text)[0] == text
+    row = scrub_chunk_values({"tags": text})
+    assert json.loads(row["tags"]) == json.loads(text)
+    tags = ["passport", "note", ID, ID]
+    assert scrub_tags(tags)[0] == tags
+    if setting == "off":
+        assert scrub_tags(["passport", ID])[0] == ["passport", ID]
     assert scrub_for_storage(f"passport {ID}", numbers=False)[0] == f"passport {ID}"
 
 

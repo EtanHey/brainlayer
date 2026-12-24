@@ -39,8 +39,8 @@ private final class LineClient {
     private(set) var fd: Int32
     private var buffer = Data()
 
-    init(path: String) throws {
-        fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    init(path: String, socket opened: Int32? = nil) throws {
+        fd = opened ?? socket(AF_UNIX, SOCK_STREAM, 0)
         var address = sockaddr_un()
         address.sun_family = sa_family_t(AF_UNIX)
         withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: path.utf8.prefix($0.count - 1)) }
@@ -56,6 +56,11 @@ private final class LineClient {
     func hangUp() {
         if fd >= 0 { close(fd) }
         fd = -1
+    }
+
+    /// Hangs up, but keeps the descriptor number taken until this client goes away.
+    func hangUp(leaving filler: Int32) {
+        XCTAssertEqual(dup2(filler, fd), fd)
     }
 
     func send(_ id: Int, _ method: String, _ params: [String: Any] = [:]) throws {
@@ -213,6 +218,33 @@ final class SearchIsolationTests: XCTestCase {
         try body()
     }
 
+    /// The search connection closes behind its queue, after the rest of the shutdown.
+    func testFixtureShutdownIsNotFinishedBeforeTheSearchConnectionIsClosed() throws {
+        let ready = DispatchSemaphore(value: 0), searching = Handoff<BrainDatabase>()
+        let server = BrainBarServer(socketPath: socketPath, dbPath: path, enableHybridSearchHelper: false)
+        server.onSearchDatabaseOpenedForTesting = { searching.value = $0 }
+        server.onDatabaseReady = { _ in ready.signal() }
+        server.start()
+        XCTAssertEqual(ready.wait(timeout: .now() + 10), .success)
+        let connection = try XCTUnwrap(searching.value)
+
+        // Whoever uses the connection holds the lock that close() needs.
+        let held = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0), done = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            try? connection.withSQLiteHandleForTesting { (_: OpaquePointer) in
+                held.signal()
+                release.wait()
+            }
+            done.signal()
+        }
+        XCTAssertEqual(held.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(server.stopAndDrainForTesting(deadline: .now() + 1), .timedOut, "The connection is still open")
+        release.signal()
+        XCTAssertEqual(done.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(server.stopAndDrainForTesting(deadline: .now() + 10), .finished)
+        XCTAssertFalse(connection.isOpen)
+    }
+
     func testHeldSearchBlocksNoOtherClientAndSavesAreAccepted() throws {
         let latch = StatementLatch()
         try withServer(latch: latch) {
@@ -256,11 +288,21 @@ final class SearchIsolationTests: XCTestCase {
             try gone.send(11, "ping")
             XCTAssertEqual(try gone.next()?["id"] as? Int, 11)
             XCTAssertEqual(latch.entered.wait(timeout: .now() + 10), .success)
-            gone.hangUp()
-            XCTAssertEqual(closed.wait(timeout: .now() + 5), .success, "A held search must not delay a disconnect")
-            let next = try LineClient(path: socketPath)
-            try next.send(2, "initialize")
-            XCTAssertEqual(try next.next()?["id"] as? Int, 2)
+            let filler = open("/dev/null", O_RDONLY)
+            defer { close(filler) }
+            // The next client's socket is opened first and the old client's number stays taken, so the
+            // server's old number is the free one. If another thread still gets it first, connect again.
+            var clients = [gone]
+            repeat {
+                let opened = socket(AF_UNIX, SOCK_STREAM, 0)
+                clients[clients.count - 1].hangUp(leaving: filler)
+                XCTAssertEqual(closed.wait(timeout: .now() + 5), .success, "A held search must not delay a disconnect")
+                let client = try LineClient(path: socketPath, socket: opened)
+                clients.append(client)
+                try client.send(2, "initialize")
+                XCTAssertEqual(try client.next()?["id"] as? Int, 2)
+            } while accepted.values.last != accepted.values.first && clients.count < 20
+            let next = clients[clients.count - 1]
             XCTAssertEqual(accepted.values.first, accepted.values.last, "Fixture must reuse the closed descriptor")
 
             latch.release.signal()
