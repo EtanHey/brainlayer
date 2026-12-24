@@ -995,17 +995,18 @@ def test_free_space_is_checked_on_both_disks(db, tmp_path, monkeypatch, full):
     folder = tmp_path / "private"
     census(db, folder / "repair.db")
     usage, real_stat = namedtuple("usage", "total used free"), Path.stat
-    tight = folder if full == "private" else tmp_path
+    private = os.path.realpath(folder)
+    tight = private if full == "private" else os.path.realpath(tmp_path)
 
     def fake_stat(self, **kwargs):
         info = real_stat(self, **kwargs)
-        if self.resolve() != folder.resolve():
+        if os.path.realpath(self) != private:  # Path.resolve() calls stat() on Python 3.11
             return info
         return os.stat_result([*info[:2], info.st_dev + 1, *info[3:]])
 
     monkeypatch.setattr(Path, "stat", fake_stat)
     monkeypatch.setattr(
-        shutil, "disk_usage", lambda path: usage(0, 0, 2**20 if Path(path).resolve() == tight.resolve() else 2**40)
+        shutil, "disk_usage", lambda path: usage(0, 0, 2**20 if os.path.realpath(path) == tight else 2**40)
     )
     before = snapshot(db)
     with pytest.raises(VectorRepairError, match="free disk space"):
