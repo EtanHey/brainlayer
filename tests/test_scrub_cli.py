@@ -838,6 +838,74 @@ def test_personal_run_controls(tmp_path):
     assert _filtered(tmp_path, "4111 1111 1111 1111 2024", "--all-numbers") == PERSONAL
 
 
+@pytest.mark.parametrize(
+    "row",
+    [
+        "19826 13299 628 1 78 2433 978 616",
+        "658 884 93 712 865 267 530 375 930 171 364 790",
+        "4 481 13077910 18 2026",
+        "659185 582652 935500 53536 329540",
+        "12 4111 1111-1111 1111 27",
+        "12 4111  1111 1111 1111 27",
+        "12 434343 7777777777778 27",  # Only UnionPay uses the 6-13 layout.
+    ],
+)
+def test_personal_ordinary_rows(tmp_path, row):
+    # Each row has a window with a valid card prefix, length and checksum.
+    text = row + "\n" + row.translate(str.maketrans(" -", "- "))
+    assert _filtered(tmp_path, text) == text
+
+
+@pytest.mark.parametrize("separator", [" ", "-"])
+def test_personal_printed_cards(tmp_path, separator):
+    cards = [
+        "4222 222 222 222",  # Legacy Visa
+        "3622 222222 2224",  # Diners Club
+        "3782 822463 10005",  # Amex
+        "5555 5555 5555 4444",
+        "4222 2222 2222 2222 224",
+        "621234 7777777777772",  # UnionPay
+        _checked("62" + "7" * 14),
+        _checked("35" + "7" * 15),
+    ]
+    text = "\n".join(f"12 {card} 27" for card in cards).replace(" ", separator)
+    expected = "\n".join([f"12 {PERSONAL} 27"] * len(cards)).replace(" ", separator)
+    assert _filtered(tmp_path, text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected", "broad"),
+    [
+        ("account 873461 4111 1111 1111 1111 12", f"account {PERSONAL} {PERSONAL} 12", f"account {PERSONAL}"),
+        ("account:\n  873461-4111111111111111-12", f"account:\n  {PERSONAL}-{PERSONAL}-12", f"account:\n  {PERSONAL}"),
+        (
+            '{"account":"873461 4111111111111111"}',
+            f'{{"account":"{PERSONAL} {PERSONAL}"}}',
+            f'{{"account":"{PERSONAL}"}}',
+        ),
+        ("ID 12345674 4111111111111111 123456782", f"ID {PERSONAL} {PERSONAL} 123456782", f"ID {PERSONAL}"),
+        ("4111111111111111 123456782 (ID number)", f"{PERSONAL} {PERSONAL} (ID number)", f"{PERSONAL} (ID number)"),
+        ("account 4111111111111111 873461", f"account {PERSONAL} 873461", f"account {PERSONAL}"),
+        ("4111111111111111 873461 5555555555554444", f"{PERSONAL} 873461 {PERSONAL}", PERSONAL),
+        ("4111111111111111 411 1111111111111", f"{PERSONAL} {PERSONAL}", PERSONAL),
+    ],
+)
+def test_personal_card_remainders(tmp_path, text, expected, broad):
+    result = _filtered(tmp_path, text)
+    assert result == expected
+    assert _filtered(tmp_path, result) == result
+    assert _filtered(tmp_path, text, "--all-numbers") == broad
+    assert _filtered(tmp_path, broad, "--all-numbers") == broad
+
+
+@pytest.mark.parametrize("args", [(), ("--all-numbers",)])
+def test_personal_card_after_json_newline(tmp_path, args):
+    text = json.dumps({"message": "ID 12345674\n4111111111111111"})
+    result = _filtered(tmp_path, text, *args)
+    assert json.loads(result) == {"message": f"ID {PERSONAL}\n{PERSONAL}"}
+    assert _filtered(tmp_path, result, *args) == result
+
+
 def test_personal_short_id(tmp_path):
     text = 'ID 12345674\n{"id_number": 12345674}'
     result = _filtered(tmp_path, text)

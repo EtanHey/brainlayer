@@ -679,6 +679,14 @@ seven digits. Masked numbers inside JSON become strings. A line with just a numb
 is treated as plain text. Review the output before sharing, since shapes can miss
 unusual formats or match unrelated identifiers.
 
+In default mode a card that fills a run of digits can use any grouping. Within
+a longer row the filter looks for an unbroken card number or a printed layout
+with single spaces or single hyphens throughout. It checks the remaining
+numbers separately, so `account 873461` immediately before a card still becomes
+`account [personal-number]`. Rows of four-digit columns can look exactly like
+printed cards. The filter masks matching columns, even a year that completes
+a second overlapping card with a valid issuer prefix, length and checksum.
+
 Run `brainlayer-scrub --index` to build the index from local env files
 (`~/.config/golems/*.env`, `*.env.*`, and `~/.config/brainlayer/*.env`), Claude MCP env/headers,
 project `*/.mcp.json` files under `~/Gits`, including per-project Claude servers, and Codex MCP env/http_headers in `~/.codex/config.toml`.

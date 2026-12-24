@@ -37,6 +37,15 @@ _CARD = re.compile(
     r"|3[47]\d{13}|(?:30[0-5]\d|3[689]\d\d)\d{10}"  # Amex, Diners Club
     r"|(?:6011|65\d\d|64[4-9]\d|62\d\d|35(?:2[89]|[3-8]\d))\d{12,15}"  # Discover, UnionPay, JCB
 )
+# Inside a longer row, require one consistent printed layout as well as
+# the issuer, length and checksum. A whole run can use any grouping.
+_PRINTED_CARD = re.compile(
+    r"\d{13,19}"
+    r"|\d{4}([ -])\d{4}\1\d{4}\1\d{4}(?:\1\d{3})?"
+    r"|\d{4}([ -])\d{6}\2\d{4,5}"  # Diners Club, Amex
+    r"|4\d{3}([ -])\d{3}\3\d{3}\3\d{3}"  # Legacy Visa
+    r"|62\d{4}[ -]\d{13}"  # UnionPay
+)
 # Country-specific lengths keep the match bounded and separate trailing prose.
 _IBAN_LENGTHS = {
     15: "NO",
@@ -115,6 +124,8 @@ def _trailing_id(after: str) -> bool:
 
 
 def _is_personal(raw: str, digits: str, context: str, before: str, after: str) -> bool:
+    if not 4 <= len(digits) <= 19:
+        return False
     if context == "bank":
         return len(digits) != 4 or not 1900 <= int(digits) <= 2099
     if context == "account" and (6 <= len(digits) <= 10 or _FULL_ACCOUNT.fullmatch(raw)):
@@ -125,28 +136,45 @@ def _is_personal(raw: str, digits: str, context: str, before: str, after: str) -
         # The marker stands in for the previous number on a second pass.
         prefix = re.split(r"\d", before[-40:].rpartition(_MARKER)[2])[-1]
         return bool(context == "id" or _ID.search(prefix) or _trailing_id(after))
-    return False
+    return bool(_CARD.fullmatch(digits) and _luhn(digits))
 
 
 def _card_spans(raw: str, digits: str) -> Iterator[tuple[int, int]]:
-    # Keep group starts in both coordinate systems. At most 19 can still
-    # start a card, even on a line made entirely of single-digit groups.
-    starts = deque()
+    # No printed layout spans more than five groups. Match against offsets
+    # so even arbitrarily long separators never need copying.
+    starts = deque(maxlen=5)
     end = 0
     for group in re.finditer(r"\d+", raw):
-        starts.append((end, group.start() if end else 0))
+        starts.append((end, group.start()))
         end += len(group[0])
-        while starts and end - starts[0][0] > 19:
-            starts.popleft()
         for start, offset in starts:
             if end - start < 13:
                 break
-            if _CARD.fullmatch(digits, start, end) and _luhn(digits[start:end]):
-                yield offset, group.end()
+            if (
+                _PRINTED_CARD.fullmatch(raw, offset, group.end())
+                and _CARD.fullmatch(digits, start, end)
+                and _luhn(digits[start:end])
+            ):
+                yield offset if start else 0, group.end()
                 break
 
 
-def _mask_cards(raw: str, digits: str) -> str:
+def _digits(raw: str) -> str:
+    return raw.lstrip("+").replace(" ", "").replace("-", "")
+
+
+def _mask_cards(raw: str, digits: str, context: str, before: str, after: str) -> str:
+    def remainder(match: re.Match[str]) -> str:
+        # A card breaks label context. Only the outer edges of the original
+        # run can inherit a leading label or a trailing ID description.
+        value = match[0]
+        left = match.start() == 0
+        right = match.end() == len(match.string)
+        personal = _is_personal(
+            value, _digits(value), context if left else "", before if left else "", after if right else ""
+        )
+        return _MARKER if personal else value
+
     # Candidates arrive in end order. A longer match can start earlier
     # than a previous one, so merge overlaps before copying any prefix.
     spans = []
@@ -154,12 +182,14 @@ def _mask_cards(raw: str, digits: str) -> str:
         while spans and start < spans[-1][1]:
             start = min(start, spans.pop()[0])
         spans.append((start, end))
+    if not spans:
+        return raw
     parts = []
     pos = 0
     for start, end in spans:
         parts.extend((raw[pos:start], _MARKER))
         pos = end
-    return "".join(parts) + raw[pos:]
+    return _RUN.sub(remainder, "".join(parts) + raw[pos:])
 
 
 def _mask_text(text: str, all_numbers: bool, label: str) -> str:
@@ -167,16 +197,18 @@ def _mask_text(text: str, all_numbers: bool, label: str) -> str:
         raw = match[0]
         before = text[max(0, match.start() - 64) : match.start()]
         after = text[match.end() : match.end() + 40]
-        if re.search(r"(?:\w|\w-|\d\.)$", before) or re.match(r"(?:\w|-\w|\.\d)", after):
+        # A decoded JSON newline separates runs. $ also matches before it.
+        if re.search(r"(?:\w|\w-|\d\.)\Z", before) or re.match(r"(?:\w|-\w|\.\d)", after):
             return raw
-        digits = raw.lstrip("+").replace(" ", "").replace("-", "")
+        digits = _digits(raw)
+        if len(digits) < 4:
+            return raw
         if all_numbers and len(digits) >= 7 and not _is_date(raw, digits):
             return _MARKER
-        if 4 <= len(digits) <= 19:
-            context = label if match.start() == label_start else _end_label(before)
-            if _is_personal(raw, digits, context, before, after):
-                return _MARKER
-        return _mask_cards(raw, digits) if len(digits) >= 13 else raw
+        context = label if match.start() == label_start else _end_label(before)
+        if _is_personal(raw, digits, context, before, after):
+            return _MARKER
+        return _mask_cards(raw, digits, context, before, after) if len(digits) >= 13 else raw
 
     text = _IBAN.sub(_iban, text)
     # Only the first item can use a carried label. Compute the offset once,
