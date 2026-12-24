@@ -12,6 +12,7 @@ for _git_env_key in tuple(os.environ):
 
 import builtins
 import functools
+import gc
 import hashlib
 import importlib
 import io
@@ -239,6 +240,7 @@ def pytest_configure(config):
     os.environ["PYTEST_DEBUG_TEMPROOT"] = str(temp_root)
     _install_db_open_guards()
     _install_runtime_write_guards()
+    _install_sqlite_lock_guard()
     helper = Path(__file__).resolve().parent / "socket_hygiene" / "sitecustomize.py"
     if helper.is_file():
         spec = importlib.util.spec_from_file_location("_brainlayer_test_socket_hygiene", helper)
@@ -810,6 +812,83 @@ def _install_db_open_guards() -> None:
             super().__init__(filename, *args, **kwargs)
 
     apsw.Connection = GuardedConnection
+
+
+class _SqliteLockGuard:
+    """Product code that opened, outside SQLite, a database file this process has open in SQLite."""
+
+    product_roots = tuple(
+        str(Path(__file__).resolve().parents[1] / part) + os.sep for part in ("src", "scripts", "hooks")
+    )
+    tests_root = str(Path(__file__).resolve().parent) + os.sep
+    hits: list[str] = []
+
+
+def _product_caller() -> str | None:
+    """The nearest repo frame, when it is product code; a test may open its own files."""
+    frame = sys._getframe(2)
+    while frame is not None:
+        name = frame.f_code.co_filename
+        if name.startswith(_SqliteLockGuard.product_roots):
+            return f"{name}:{frame.f_lineno}"
+        if name.startswith(_SqliteLockGuard.tests_root) and name != __file__:
+            return None
+        frame = frame.f_back
+    return None
+
+
+def _process_has_open(info: os.stat_result) -> bool:
+    for fd in os.listdir("/dev/fd"):
+        try:
+            if os.path.samestat(os.fstat(int(fd)), info):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _install_sqlite_lock_guard() -> None:
+    """Record every raw open of a live WAL database, or its ``-shm``, by product code.
+
+    Closing such a descriptor drops the POSIX locks SQLite holds for the whole process. An audit
+    hook sees ``open``, ``os.open``, ``Path.read_bytes`` and ``shutil`` alike, and descriptors are
+    compared by inode, so neither the library that holds the file nor an alias matters. It records
+    instead of raising, because fail-open callers swallow exceptions. Child processes are not seen,
+    and need not be: they cannot drop this process's locks.
+    """
+
+    def audit(event, args):
+        if event != "open" or not isinstance(args[0], (str, bytes, os.PathLike)):
+            return
+        try:
+            path = os.fsdecode(args[0])
+            if not path.endswith("-shm") and not os.path.exists(f"{path}-shm"):
+                return
+            caller = _product_caller()
+            if not caller or not _process_has_open(os.stat(path)):
+                return
+            # A dropped sqlite3 connection sits in a reference cycle and keeps its file open until the
+            # next collection; that is an earlier test's leftover, not a holder.
+            gc.collect()
+            if _process_has_open(os.stat(path)):
+                _SqliteLockGuard.hits.append(f"{caller} opened {path}")
+        except (OSError, ValueError):
+            return
+
+    if not getattr(sys, "_brainlayer_sqlite_lock_guard", False):
+        sys._brainlayer_sqlite_lock_guard = True
+        sys.addaudithook(audit)
+
+
+@pytest.fixture(autouse=True)
+def forbid_raw_opens_of_a_live_database():
+    _SqliteLockGuard.hits.clear()
+    yield
+    hits, _SqliteLockGuard.hits[:] = list(_SqliteLockGuard.hits), []
+    assert not hits, (
+        "product code opened a live SQLite file outside SQLite; closing it drops SQLite's own locks. "
+        f"Ask the connection, read the -wal header, or use a child process: {hits}"
+    )
 
 
 @pytest.fixture(autouse=True)

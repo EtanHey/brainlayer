@@ -400,13 +400,24 @@ def _content_class_for_visibility(base_content_class: str, visibility: str) -> s
     return "cold"
 
 
-def _archive_reconciliation_stored(db_path, chunk_id, content, created_at, project, content_type, *, hidden=None):
-    """A reread of acknowledged archive bytes is not another sighting."""
+def _archive_reconciliation_stored(
+    db_path, chunk_id, content, created_at, project, content_type, *, hidden=None, held_conn=None
+):
+    """A reread of acknowledged archive bytes is not another sighting.
+
+    ``held_conn`` is the caller's own open connection to ``db_path``, if it has one. It must be
+    used then: ``sqlite3`` and ``apsw`` are two SQLite libraries that do not know of each other's
+    locks, so closing a ``sqlite3`` connection here would drop the ``apsw`` writer's.
+    """
     import sqlite3
-    from contextlib import closing
+    from contextlib import closing, nullcontext
 
     try:
-        with closing(sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        with (
+            nullcontext(held_conn)
+            if held_conn is not None
+            else closing(sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True))
+        ) as db:
             if db.execute("SELECT 1 FROM chunks WHERE id = ?", (chunk_id,)).fetchone():
                 return True
             return (
@@ -422,7 +433,7 @@ def _archive_reconciliation_stored(db_path, chunk_id, content, created_at, proje
                 )[0]
                 is not None
             )
-    except sqlite3.Error as error:
+    except (sqlite3.Error, apsw.Error) as error:
         raise OSError("archive reconciliation lookup failed; checkpoint held") from error
 
 
@@ -784,6 +795,7 @@ def create_flush_callback(
                         project,
                         chunk.content_type.value,
                         hidden=is_hidden_source_class(source_class),
+                        held_conn=store.conn if store is not None else None,
                     ):
                         skipped += 1
                         continue

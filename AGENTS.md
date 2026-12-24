@@ -452,6 +452,13 @@ brainlayer search "how did I implement authentication"
 
 <!-- PATHS: DB=~/.local/share/brainlayer/brainlayer.db | offsets=~/.local/share/brainlayer/offsets.json | logs=~/Library/Logs/brainlayer/watch.{out,err}.log | socket=/tmp/brainbar.sock | lock=/tmp/brainlayer-enrichment.lock -->
 ## Data & Locks
+- **Never open the live database or its `-shm` outside SQLite in a process that has it open.** Closing
+  any descriptor on a file drops all POSIX locks the process holds on it, SQLite's included. `stat`,
+  reading the `-wal`, and a child process (`cp -c`) are safe. `sqlite3` and `apsw` are two SQLite
+  libraries that do not see each other's locks, so do not open one while the process holds the other
+  on the same file. SQLite 3.51+ only softens the database-file case. `tests/conftest.py` fails any
+  test in which `src/`, `scripts/` or `hooks/` code makes such a raw open; it does not see the
+  two-library case. `tests/test_sqlite_lock_safety.py` reads the locks from the kernel.
 - Disk-space truth: use only `brainlayer disk --json` (`--path P` selects a volume).
   On macOS, `df` free is NOT Available: Available includes purgeable capacity; backup allocation
   still requires measured free-now bytes and preserves the 2 GiB raw floor. Probe fallback is
