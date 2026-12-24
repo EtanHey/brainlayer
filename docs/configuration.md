@@ -674,8 +674,10 @@ The filter also replaces labelled Israeli IDs, recognized payment cards, IBANs a
 labelled bank account numbers with `[personal-number]`. It checks the ID, card and
 IBAN check digits. Use `--all-numbers` for outgoing packets to also mask standalone
 runs of seven or more digits, including spaces and hyphens, except year-first dates.
-Masked JSON numbers become strings. Review the output before sharing, since shapes
-can miss unusual formats or match unrelated identifiers.
+This option also masks day-first dates and all-digit short commit IDs of at least
+seven digits. Masked numbers inside JSON become strings. A line with just a number
+is treated as plain text. Review the output before sharing, since shapes can miss
+unusual formats or match unrelated identifiers.
 
 Run `brainlayer-scrub --index` to build the index from local env files
 (`~/.config/golems/*.env`, `*.env.*`, and `~/.config/brainlayer/*.env`), Claude MCP env/headers,

@@ -8,14 +8,20 @@ from datetime import date
 
 _MARKER = "[personal-number]"
 _ID = re.compile(
-    r"""ת[."״׳'\\ ]{0,8}ז\b|תעודת\s+זהות|מספר\s+זהות|\b(?:id[ _-]*(?:number|no)|teudat[ -]+zehut|passport)\b""",
+    r"""ת[."״׳'\\ ]{0,8}ז\b|תעודת\s+זהות|מספר\s+זהות"""
+    r"""|\b(?:זהות|israeli[ _-]+id|id[ _-]*(?:number|no)|identity[ _-]+number|teudat[ _-]+zehut|passport)\b""",
     re.I,
 )
 _ACCOUNT = re.compile(
-    r"""(?:חשבון(?:\s+בנק)?|\b(?:bank[ _-]+account(?:[ _-]*(?:number|no))?|account[ _-]*(?:number|no)"""
-    r"""|branch[ &]+(?:and +)?account))\b[\s#:.="'\\/-]*$""",
+    r"חשבון(?:\s+בנק)?\b|\b(?:bank[ _-]+account(?:[ _-]*(?:number|no))?|account[ _-]*(?:number|no)"
+    r"|branch[ &]+(?:and +)?account|(?P<bare>account|acct))\b",
     re.I,
 )
+_BANK = re.compile(r"\b(?:bank|branch)\b|בנק|סניף", re.I)
+_DIRECTION = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+_LEADING_SPACE = re.compile(rf"(?:\s|{_DIRECTION.pattern})*")
+_GAP = re.compile(r"""[\s#:.="'\\/-]*(?:\bis\b[\s#:.="'\\/-]*)?\Z""", re.I)
+_CAPITAL_ID = re.compile(r"\bID\b")
 # Match a whole run once, even if too long to be a card. Never restart at
 # each digit of a run that failed a trailing length or boundary check.
 _RUN = re.compile(r"\+?\d(?:[ -]*\d)*")
@@ -83,92 +89,155 @@ def _is_date(raw: str, digits: str) -> bool:
     return True
 
 
+def _end_label(text: str) -> str:
+    """Classify a bounded prefix without retaining the supplied text."""
+    text = _DIRECTION.sub("", text[-64:])
+    for match in _ACCOUNT.finditer(text):
+        if _GAP.fullmatch(text[match.end() :]):
+            if not match["bare"] or _BANK.search(text):
+                return "bank"
+            if not re.search(r"\blogin\s+$", text[: match.start()], re.I):
+                return "account"
+    for pattern in (_ID, _CAPITAL_ID):
+        if any(_GAP.fullmatch(text[m.end() :]) for m in pattern.finditer(text)):
+            return "id"
+    return ""
+
+
+def _trailing_id(after: str) -> bool:
+    match = _ID.search(after)
+    return bool(match and match.start() <= 15 and not re.search(r"[\d.!?。！？]", after[: match.start()]))
+
+
+def _is_personal(digits: str, context: str, before: str, after: str) -> bool:
+    if context == "bank":
+        return len(digits) != 4 or not 1900 <= int(digits) <= 2099
+    if context == "account" and 6 <= len(digits) <= 10:
+        return True
+    if len(digits) == 9 and _luhn(digits):
+        return bool(context == "id" or _ID.search(before[-40:]) or _trailing_id(after))
+    return bool(_CARD.fullmatch(digits) and _luhn(digits))
+
+
 def _mask_text(text: str, all_numbers: bool, label: str) -> str:
     def replace(match: re.Match[str]) -> str:
         raw = match[0]
-        before = (label + text[max(0, match.start() - 64) : match.start()])[-64:]
+        before = text[max(0, match.start() - 64) : match.start()]
         after = text[match.end() : match.end() + 40]
         if re.search(r"(?:\w|\w-|\d\.)$", before) or re.match(r"(?:\w|-\w|\.\d)", after):
             return raw
         digits = raw.lstrip("+").replace(" ", "").replace("-", "")
         if all_numbers and len(digits) >= 7 and not _is_date(raw, digits):
             return _MARKER
-        if 4 <= len(digits) <= 19 and _ACCOUNT.search(before):
-            return _MARKER
-        if len(digits) == 9 and (_ID.search(before[-40:]) or _ID.search(after)) and _luhn(digits):
-            return _MARKER
-        if _CARD.fullmatch(digits) and _luhn(digits):
-            return _MARKER
-        return raw
+        if not 4 <= len(digits) <= 19:
+            return raw
+        context = label if match.start() == label_start else _end_label(before)
+        return _MARKER if _is_personal(digits, context, before, after) else raw
 
     text = _IBAN.sub(_iban, text)
+    # Only the first item can use a carried label. Compute the offset once,
+    # even when the line contains thousands of separate runs.
+    label_start = _LEADING_SPACE.match(text).end() if label else -1
     return _RUN.sub(replace, text)
 
 
-# Preserve formatting, duplicate keys and numeric precision. Decode individual
-# strings to see escaped labels and embedded JSON, quoting masked bare integers.
-_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?')
+# Decode individual JSON strings so duplicate keys, whitespace and numeric
+# precision survive. Track only syntax and label categories between lines.
+_TOKEN = re.compile(r'\s+|"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null|[][{}:,]')
 
 
-_JSON_GAP = re.compile(r"(?:[\s\[\]{}:,]|true|false|null)*")
+def _field_label(value: str) -> str:
+    if len(value) > 64:
+        return ""
+    key = _DIRECTION.sub("", value).strip().rstrip(":# ")
+    if key == "ID":
+        return "capital-id"
+    key = key.casefold()
+    if key in ("type", "label", "value"):
+        return key
+    if key == "tz" or _ID.search(key):
+        return "id"
+    # Keep Hebrew prefixes and descriptive key names such as "my account number".
+    # Case folding above keeps plain-text uppercase ID out of the key rule.
+    return _end_label(key)
 
 
-def _field_label(key: str) -> str:
-    # Only retain a label category between lines, never any input value.
-    if _ACCOUNT.search(key):
-        return "account number: "
-    if _ID.search(key):
-        return "ID number: "
-    return ""
-
-
-def _mask_line(text: str, all_numbers: bool, label: str, depth: int) -> tuple[str, str]:
-    stripped = text.strip()
-    if not stripped:
-        return text, label
-    # A digit-only line can be a JSON scalar. Inside a string it is already quoted.
-    is_integer = depth == 0 and re.fullmatch(r"-?\d+\s*[,}\]]?", stripped)
-    if depth >= 6 or not (is_integer or stripped.startswith(("{", "[", '"'))):
-        return _mask_text(text, all_numbers, label), ""
-
-    parts = []
-    previous = 0
-    field = ""
-    for match in _TOKEN.finditer(text):
-        gap = text[previous : match.start()]
-        if not _JSON_GAP.fullmatch(gap):
-            # Log prefixes and backslash-escaped fragments are ordinary text.
-            return _mask_text(text, all_numbers, label), ""
-        context = field if gap.strip() == ":" else label if not previous else ""
-        raw = match[0]
-        field = ""
-        if raw.startswith('"'):
-            try:
-                value = json.loads(raw)
-            except ValueError:
-                return _mask_text(text, all_numbers, label), ""
-            field = _field_label(value[-48:])
-            masked, _ = _mask_line(value, all_numbers, context, depth + 1)
-            if masked != value:
-                raw = json.dumps(masked, ensure_ascii=True)
-        elif raw.lstrip("-").isdigit() and _mask_text(raw.lstrip("-"), all_numbers, context) == _MARKER:
-            raw = json.dumps(_MARKER)
-        parts.extend((gap, raw))
-        previous = match.end()
-    tail = text[previous:]
-    if not _JSON_GAP.fullmatch(tail):
-        return _mask_text(text, all_numbers, label), ""
-    parts.append(tail)
-    return "".join(parts), field if tail.strip() == ":" else ""
+def _json_label(recent: tuple[str, ...]) -> str:
+    # No braces, nested objects, unrelated fields or intervening values may
+    # occur between the label and its value. Never treat an "ID" key as prose.
+    match recent:
+        case ("label" | "type", ":", category, ",", "value", ":") | (*_, "[", category, ","):
+            return "id" if category == "capital-id" else category
+        case (*_, category, ":"):
+            return category
+        case _:
+            return ""
 
 
 class PersonalNumberFilter:
-    """One instance per stream, for JSON fields split across lines."""
+    """One instance per stream. Plain labels expire on the next nonempty line."""
 
     def __init__(self, *, all_numbers: bool = False) -> None:
         self.all_numbers = all_numbers
         self._label = ""
+        self._nesting = 0
+        self._recent: tuple[str, ...] = ()
 
     def mask(self, text: str) -> str:
-        result, self._label = _mask_line(text, self.all_numbers, self._label, 0)
+        return self._mask_line(text, 0)
+
+    def _mask_line(self, text: str, depth: int) -> str:
+        stripped = text.strip()
+        if not stripped:
+            return text
+        if depth < 6 and (self._nesting or stripped.startswith(("{", "[", '"'))):
+            try:
+                return self._json_line(text, depth)
+            except ValueError:
+                # Log prefixes and backslash-escaped fragments are ordinary text.
+                self._nesting = 0
+                self._recent = ()
+        label, self._label = self._label, _end_label(text)
+        result = _mask_text(text, self.all_numbers, label)
+        if stripped.startswith("-") and stripped[1:].isdigit() and result.strip() == "-" + _MARKER:
+            return result.replace("-" + _MARKER, _MARKER, 1)
         return result
+
+    def _json_line(self, text: str, depth: int) -> str:
+        pos = 0
+        parts = []
+        while pos < len(text):
+            # Never restart inside a malformed, backslash-escaped string.
+            match = _TOKEN.match(text, pos)
+            if not match:
+                raise ValueError
+            raw = match[0]
+            pos = match.end()
+            if raw.isspace():
+                parts.append(raw)
+                continue
+            if raw in "{[":
+                self._nesting += 1
+            elif raw in "}]":
+                self._nesting = max(0, self._nesting - 1)
+            category, masked = self._json_token(raw, depth)
+            self._recent = (*self._recent[-5:], category)
+            parts.append(masked)
+        self._label = ""
+        if not self._nesting:
+            self._recent = ()
+        return "".join(parts)
+
+    def _json_token(self, raw: str, depth: int) -> tuple[str, str]:
+        if raw in "[]{}:,":
+            return raw, raw
+        context = _json_label(self._recent)
+        if raw.startswith('"'):
+            value = json.loads(raw)
+            nested = PersonalNumberFilter(all_numbers=self.all_numbers)
+            nested._label = context
+            masked = nested._mask_line(value, depth + 1)
+            return _field_label(value), raw if masked == value else json.dumps(masked, ensure_ascii=True)
+        if raw.lstrip("-").isdigit() and _mask_text(raw.lstrip("-"), self.all_numbers, context) == _MARKER:
+            return "", json.dumps(_MARKER)
+        return "", raw
