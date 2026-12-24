@@ -617,7 +617,7 @@ def _state_matches(entry, candidate, surviving_archives=None):
                 # Leave the global marker unset so the next run seeds that source.
                 icloud_dir=icloud_dir,
                 icloud_copy=result.get("icloud_copy"),
-                clear_icloud_verification=bool(icloud_bootstrap_pending and active),
+                clear_icloud_verification=icloud_seed_incomplete,
             ),
         )
 """
@@ -632,7 +632,7 @@ def _state_matches(entry, candidate, surviving_archives=None):
             # Leave the global marker unset so the next run seeds that source.
             icloud_dir=icloud_dir,
             icloud_copy=result.get("icloud_copy"),
-            clear_icloud_verification=bool(icloud_bootstrap_pending and active),
+            clear_icloud_verification=icloud_seed_incomplete,
         )
 """
     assert persisted_state_block in source
@@ -1062,13 +1062,17 @@ def test_run_jsonl_backup_uploads_incremental_bundle_verifies_and_enqueues_summa
         "archive_id",
         "archive_listing_count",
         "attempted_at",
+        "backlog_remaining_bytes",
+        "backlog_remaining_file_count",
         "bundled_file_count",
+        "bundled_source_bytes",
         "bytes",
         "content_verified_file_count",
         "drive_file",
         "forever_files",
         "forever_uploaded_file_count",
         "gzip_test",
+        "held_back_login_file_count",
         "local_archive_removed",
         "local_retention_deleted",
         "local_retention_reconciled",
@@ -2766,7 +2770,7 @@ def test_drive_only_state_update_preserves_prior_icloud_coverage():
     assert updated["icloud_verified"] is True
 
 
-def test_default_source_roots_append_all_agent_cli_transcript_roots(monkeypatch):
+def test_first_twelve_source_rows_are_frozen_because_archives_name_them_by_position(monkeypatch):
     from brainlayer import jsonl_backup
 
     home = Path("/Users/tester")
@@ -2774,7 +2778,7 @@ def test_default_source_roots_append_all_agent_cli_transcript_roots(monkeypatch)
 
     roots = jsonl_backup.default_source_roots()
 
-    assert [(root.path, root.include_globs) for root in roots] == [
+    assert [(root.path, root.include_globs) for root in roots[:12]] == [
         (home / ".claude" / "projects", ("**/*.jsonl",)),
         (home / ".claude-archive", ("**/*.jsonl",)),
         (home / ".codex" / "sessions", ("**/*.jsonl",)),

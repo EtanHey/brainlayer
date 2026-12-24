@@ -20,6 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from . import session_coverage
 from .agent_census import ps_process_starts, unindexed_agents
 from .drain_liveness import (
     DEFAULT_DRAIN_LIVENESS_STALE_SECONDS,
@@ -173,6 +174,7 @@ class HealthCheckConfig:
             os.environ.get("BRAINLAYER_JSONL_BACKUP_LOG_PATH", str(DEFAULT_JSONL_BACKUP_LOG_PATH))
         ).expanduser()
     )
+    session_coverage_path: Path = field(default_factory=session_coverage.coverage_path)
     jsonl_backup_max_age_seconds: int = field(
         default_factory=lambda: _env_int(
             "BRAINLAYER_JSONL_BACKUP_MAX_AGE_SECONDS",
@@ -281,6 +283,8 @@ class HealthCheckResult:
     slow_check_stage: str | None = None
     t3_health: dict[str, Any] | None = None
     jsonl_backup: JsonlBackupHealth | None = None
+    session_coverage: dict[str, Any] | None = None  # the backup job's last measurement; None: none yet
+    session_coverage_notes: list[str] = field(default_factory=list)  # shown, but not a fault
     unindexed_agents: list[str] | None = None  # found this check; None: the process table was not read
     agent_census_incomplete: list[str] = field(default_factory=list)  # agents not measured this check
 
@@ -1752,6 +1756,10 @@ def _run_health_check_locked(
     )
     if jsonl_backup_issue is not None:
         add_issue(jsonl_backup_issue.code, jsonl_backup_issue.severity, jsonl_backup_issue.message)
+    result.session_coverage = session_coverage.read(config.session_coverage_path)
+    coverage_gaps, result.session_coverage_notes = session_coverage.judge(result.session_coverage, now=now)
+    if coverage_gaps:
+        add_issue(session_coverage.GAP_CODE, "critical", "; ".join(coverage_gaps))
 
     pause_payload, pause_active, pause_stale = _pause_sentinel_state(config, now)
 

@@ -460,6 +460,14 @@ brainlayer search "how did I implement authentication"
 - Database backup retention and its configuration are defined in [Backup Strategy](docs/backup-strategy.md); keep the policy numbers there.
 - Run `brainlayer backup auth` to authorize in the browser; BrainBar uses `brainlayer backup auth --status --json` and `brainlayer backup auth --json`.
 - `BRAINLAYER_DRIVE_TOKEN_PATH` and `BRAINLAYER_DRIVE_CLIENT_PATH` override the token and read-only OAuth client paths; never delete a token after refresh failure.
+- Transcript backup sources live in ONE table, `src/brainlayer/backup_sources.py`; the job and the coverage
+  check both read it. Add a tool by appending a row (row position is `source-N` in every old archive).
+  Old files of an added source go up after the nightly run in bounded parts, logged in
+  `jsonl-backup-backlog.log`, never in `jsonl-backup.log`, whose last line must stay the nightly row.
+- Session coverage: the job writes `session-coverage.json` beside its state after every run; the health
+  sweep reads it and `brainlayer health-check` prints per tool the files on disk and in the backup. An
+  agent tool the table does not match turns the transcripts check red by name. A `CoverageException`
+  needs a reason. Rules and limits: [Backup Strategy](docs/backup-strategy.md).
 - Backup log: real runs append JSONL to `~/.local/share/brainlayer/logs/backup-daily.log` with
   `backup_log_provenance=real`; pytest sets `BRAINLAYER_BACKUP_LOG_PATH` and
   `BRAINLAYER_BACKUP_LOG_PROVENANCE=pytest` so tests cannot refresh the production heartbeat log.

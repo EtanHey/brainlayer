@@ -22,6 +22,7 @@ from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any
 
 from .health_verdict import UNOBSERVED, Facts, Note, backup_facts, transcript_facts
+from .session_coverage import GAP_CODE
 
 if TYPE_CHECKING:
     from .health_check import HealthCheckConfig, HealthCheckResult
@@ -91,6 +92,7 @@ CHECK_FOR_CODE = {
             "jsonl_backup_attempt_absent_multiple_nights",
             "jsonl_backup_attempt_stale",
             "jsonl_backup_attempt_failed",
+            GAP_CODE,
         ),
         "transcripts",
     ),
@@ -542,6 +544,8 @@ def classify_issues(result: HealthCheckResult) -> tuple[tuple[str, ...], tuple[N
             context.setdefault(check, []).append(issue.message[:200])
         else:
             notes.append(Note(issue.code, issue.message))
+    if result.session_coverage_notes:  # One note: readers tell alerts apart by code.
+        notes.append(Note("session_coverage", "; ".join(result.session_coverage_notes)))
     from .health_check import HYBRID_SEARCH_BUDGET_SECONDS
 
     if result.canary_ok and result.canary_latency_seconds is not None:
@@ -714,6 +718,7 @@ def collect_facts(
         boot_session=boot_session,
         **backup_kwargs,
         transcripts_verified_at=transcripts[0] if transcripts is not UNOBSERVED else UNOBSERVED,
+        transcripts_uncovered=any(issue.code == GAP_CODE for issue in result.issues),
         drive_auth=drive_auth,
         watcher_updated_at=heartbeat,
         watcher_stall_codes=stall_codes,

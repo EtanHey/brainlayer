@@ -149,6 +149,67 @@ failure and `config_error` where applicable; it does not pause local cleanup.
 `selected_at` is required on every measured or failed selection so BrainBar can
 display its age. A measured report may remain weeks old within the same month.
 
+## Agent transcripts: which sessions are backed up
+
+The nightly transcript backup (`brainlayer.jsonl_backup`) archives every row of one table,
+`src/brainlayer/backup_sources.py`. The coverage check reads the same table, so the job and the check
+cannot drift apart.
+
+**To add a tool, append a row** (name, folder, file patterns). A row's position is the `source-N`
+folder inside every archive ever made, so rows are never moved, removed or inserted.
+
+- Transcripts are stored as they are on disk. A `.jsonl.zst` is stored under its own name, still
+  compressed; a restore decompresses it.
+- A SQLite store is copied raw as one unit: database, `-wal` and `-shm` together.
+- T3's provider folder matches any provider that appears there. `.claude-*` and `.codex-*` homes match too.
+- Links are resolved. Two accounts that share one folder are archived once and counted on both lines.
+- Files that hold logins never enter an archive (`PRIVATE_NAMES`), whatever row or link reaches them.
+  An opencode or Kiro store that also holds login rows is held back and reported.
+
+### Old files of an added source
+
+The first run after a source is added would otherwise carry years of files at once. The nightly run
+takes its normal files, plus each added source's newest finished file and the files of the last two
+days (up to one part's size). After that run is uploaded and verified, the same job takes up to three
+parts of older files, newest first, T3's provider folders before all others.
+
+| Limit | Value | Setting |
+|---|---|---|
+| One part, before compression | 1 GiB | `BRAINLAYER_JSONL_BACKUP_BACKLOG_PART_BYTES` |
+| Parts per run | 3 | |
+| Time for all parts | 45 min, and never past the job's own limit | `BRAINLAYER_BACKUP_TIMEOUT_SECONDS` |
+| Free disk left after a part | 45 GiB on an M4, 15 GiB elsewhere, and always 2 GiB of raw free space | |
+
+Each part is its own archive (`claude-jsonl-backlog-...`), recorded before the next one starts, with a
+row in `jsonl-backup-backlog.log`. A part that fails changes nothing about the nightly run; its files
+wait for the next one. The nightly log row says how many files and bytes were still waiting
+(`backlog_remaining_file_count`, `backlog_remaining_bytes`).
+
+### The coverage check
+
+After every run the job measures coverage and writes `session-coverage.json` beside its state file.
+The health sweep only reads that file. `brainlayer health-check` prints it.
+
+- **Per tool, two integers:** session files on disk and session files in the backup. Codex plain, Codex
+  compressed, Codex archived and each Claude account have their own line. One more line says whether
+  the second Claude account's folder is a link. Tool names, integers and yes or no only.
+- **Red** when a tool folder holds recent session files that no row matches (named, with a count), when
+  a source's newest finished session (untouched for two days) is in no archive, when three runs in a
+  row moved none of the waiting old files, or when the measurement failed or is older than 54 hours.
+- **Said, but not red:** old files still waiting, a folder that could not be searched to the end, and
+  stores that wait for a decision.
+
+The search looks at dot folders in the home folder, `.config`, `.local/share`,
+`Library/Application Support` and T3's provider folder. A file counts as a session when it sits in a
+folder named for sessions, or when its first lines or its table names look like a conversation. A tool
+that keeps sessions in any other shape or place is not found.
+
+To leave something out, add a `CoverageException` with a reason; one without a reason is refused.
+
+**Not backed up, decision pending:** T3's own database (`~/.t3/userdata/state*.sqlite`) and the Cursor
+app's `state.vscdb`. Both hold login data beside the conversations, and T3's is too large for a daily
+archive. The check names them on every run.
+
 ## Why This Approach
 
 The database runs in WAL mode and has active writers from BrainBar, watch, and maintenance jobs. Copying `brainlayer.db` directly can miss WAL contents or capture an inconsistent file pair. SQLite's online backup API reads through SQLite itself, so the backup is a consistent snapshot without stopping the live services.

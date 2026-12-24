@@ -20,11 +20,16 @@ Install note: commit `launchd/com.brainlayer.jsonl-backup.plist`, render its
 then install it after merge with the repo's launchd flow; this module
 intentionally does not install the agent itself.
 
-Source format policy: Claude/Codex/Cursor/Gemini JSONL files are backed up as
-plain transcript files. Antigravity has no stable text export contract, so this
-job backs up its raw restore units: conversation SQLite DB/WAL/SHM files,
-opaque `.pb` implicit records, and per-session `.system_generated` /
-`.tempmediaStorage` artifacts.
+What is backed up: every row of ``backup_sources``, the one table this job and
+the coverage check share. Transcripts are stored as they are on disk, a
+``.jsonl.zst`` under its own name. SQLite conversation stores are stored as raw
+restore units (database, WAL and shared-memory file together).
+
+Old files of sources added to the table never travel with the nightly files: a
+run takes them afterwards, in bounded parts, each its own archive
+(``claude-jsonl-backlog-...``), each recorded in state before the next and
+logged in ``jsonl-backup-backlog.log``. The run's own log row says how many
+were still waiting when it finished.
 """
 
 from __future__ import annotations
@@ -49,13 +54,15 @@ import tempfile
 import time
 import traceback
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic as _monotonic
 from time import sleep as _sleep
 from typing import Any
 
-from . import backup_daily
+from . import backup_daily, backup_sources
+from .backup_sources import BackupSourceRoot
 from .queue_io import enqueue_store
 
 DEFAULT_FOLDER_PARTS = ["Brain Drive", "06_ARCHIVE", "backups", "claude-jsonl"]
@@ -70,6 +77,20 @@ DEFAULT_ICLOUD_DIR = (
 DEFAULT_ACTIVE_SKIP_SECONDS = 10 * 60
 DEFAULT_TIMEOUT_SECONDS = 7200
 DEFAULT_ICLOUD_TIMEOUT_SECONDS = 300
+# Old files of newly added sources go up after the nightly run, in parts of this size (before
+# compression). The Drive upload cannot resume in a later run, so a part has to be small enough to
+# finish; each finished part is durable on its own.
+BACKLOG_PART_BYTES_ENV = "BRAINLAYER_JSONL_BACKUP_BACKLOG_PART_BYTES"
+DEFAULT_BACKLOG_PART_BYTES = 1024**3
+BACKLOG_PARTS_PER_RUN = 3
+BACKLOG_MAX_SECONDS = 45 * 60
+BACKLOG_MIN_SECONDS = 10 * 60
+# Left of the job's time limit for the coverage measurement and the exit.
+BACKLOG_END_MARGIN_SECONDS = 5 * 60
+BACKLOG_RAW_FLOOR_BYTES = 2 * 1024**3
+# Free space a part must leave: the database backup's own reserve on an M4, a working margin elsewhere.
+BACKLOG_DISK_RESERVE_BYTES = {"m4": 45 * 1024**3}
+BACKLOG_DEFAULT_DISK_RESERVE_BYTES = 15 * 1024**3
 # 20 MiB/s is a conservative local iCloud Drive floor. It keeps a large seed
 # from receiving only the fixed five-minute budget while avoiding optimistic
 # network throughput assumptions in the deadline calculation.
@@ -86,52 +107,13 @@ JSONL_RETENTION = backup_daily.DriveRetentionPolicy(
 )
 
 
-@dataclass(frozen=True)
-class BackupSourceRoot:
-    path: Path
-    include_globs: tuple[str, ...] = ("**/*.jsonl",)
-
-
 def default_source_roots() -> list[BackupSourceRoot]:
-    home = Path.home()
-    return [
-        BackupSourceRoot(home / ".claude" / "projects"),
-        BackupSourceRoot(home / ".claude-archive"),
-        BackupSourceRoot(home / ".codex" / "sessions"),
-        BackupSourceRoot(home / ".cursor" / "sessions", ("**/*.jsonl", "**/*.json")),
-        BackupSourceRoot(
-            home / ".cursor" / "projects",
-            ("**/agent-transcripts/**/*.jsonl", "**/agent-transcripts/**/*.json"),
-        ),
-        BackupSourceRoot(home / ".cursor" / "acp-sessions", ("**/*.json",)),
-        BackupSourceRoot(home / ".cursor" / "plans", ("**/*.md",)),
-        BackupSourceRoot(home / ".gemini" / "sessions"),
-        # Antigravity has no stable text export contract; back up its raw restore units.
-        BackupSourceRoot(
-            home / ".gemini" / "antigravity-cli" / "conversations",
-            ("**/*.db", "**/*.db-wal", "**/*.db-shm"),
-        ),
-        BackupSourceRoot(home / ".gemini" / "antigravity-cli" / "implicit", ("**/*.pb",)),
-        BackupSourceRoot(
-            home / ".gemini" / "antigravity-cli" / "brain",
-            (
-                "**/.system_generated/**/*.jsonl",
-                "**/.system_generated/**/*.json",
-                "**/.system_generated/**/*.log",
-                "**/.system_generated/**/*.md",
-                "**/.system_generated/**/*.png",
-                "**/.system_generated/**/*.jpg",
-                "**/.system_generated/**/*.mp4",
-                "**/.tempmediaStorage/**/*.png",
-                "**/.tempmediaStorage/**/*.jpg",
-                "**/.tempmediaStorage/**/*.mp4",
-            ),
-        ),
-        BackupSourceRoot(home / ".gemini" / "antigravity-cli" / "cache", ("last_conversations.json", "projects.json")),
-    ]
+    """The shared source table. The job keeps no list of its own: ``backup_sources`` is the only one."""
+    return backup_sources.source_roots()
 
 
-DEFAULT_SOURCE_ROOTS = default_source_roots()
+class BacklogRoomError(RuntimeError):
+    """Too little free disk for the next part. Nothing was written; a later run tries again."""
 
 
 @dataclass(frozen=True)
@@ -141,12 +123,9 @@ class JsonlCandidate:
     root_index: int
     mtime: float
     size: int
-
-
-def _source_root_config(root: Path | BackupSourceRoot) -> BackupSourceRoot:
-    if isinstance(root, BackupSourceRoot):
-        return root
-    return BackupSourceRoot(Path(root))
+    tool: str = ""
+    added: bool = False
+    login_tables: tuple[str, ...] = ()
 
 
 def _today() -> str:
@@ -162,6 +141,17 @@ def _configured_backup_timeout_seconds() -> int | None:
     except ValueError as exc:
         raise ValueError(f"{backup_daily.BACKUP_TIMEOUT_ENV} must be an integer number of seconds") from exc
     return seconds if seconds > 0 else None
+
+
+def _backlog_part_bytes() -> int:
+    raw = os.environ.get(BACKLOG_PART_BYTES_ENV, "").strip()
+    try:
+        size = int(raw) if raw else DEFAULT_BACKLOG_PART_BYTES
+    except ValueError as exc:
+        raise ValueError(f"{BACKLOG_PART_BYTES_ENV} must be a whole number of bytes") from exc
+    if size < 1:
+        raise ValueError(f"{BACKLOG_PART_BYTES_ENV} must be positive")
+    return size
 
 
 def _configured_icloud_dir() -> Path | None:
@@ -235,32 +225,21 @@ def _append_json_log(path: Path, payload: dict[str, Any]) -> None:
         handle.flush()  # Flush before close releases the lock shared with log_cap.
 
 
-def _discover_jsonl_candidates(source_roots: list[Path | BackupSourceRoot]) -> list[JsonlCandidate]:
-    candidates: list[JsonlCandidate] = []
-    seen: set[Path] = set()
-    for index, root in enumerate(source_roots):
-        config = _source_root_config(root)
-        expanded_root = config.path.expanduser()
-        if not expanded_root.exists():
-            continue
-        for include_glob in config.include_globs:
-            for path in sorted(expanded_root.glob(include_glob)):
-                if not path.is_file():
-                    continue
-                resolved = path.resolve()
-                if resolved in seen:
-                    continue
-                seen.add(resolved)
-                stat = path.stat()
-                candidates.append(
-                    JsonlCandidate(
-                        path=path,
-                        root=expanded_root,
-                        root_index=index,
-                        mtime=stat.st_mtime,
-                        size=stat.st_size,
-                    )
-                )
+def _discover_jsonl_candidates(source_roots: Sequence[Path | BackupSourceRoot]) -> list[JsonlCandidate]:
+    candidates = [
+        JsonlCandidate(
+            path=source.path,
+            root=source.root.path,
+            root_index=source.root_index,
+            mtime=source.mtime,
+            size=source.size,
+            tool=source.tool,
+            added=source.root.added,
+            login_tables=source.root.login_tables,
+        )
+        for source in backup_sources.iter_source_files(source_roots)
+        if source.first
+    ]
     candidates.sort(key=lambda item: item.path.as_posix())
     return candidates
 
@@ -309,11 +288,95 @@ def _state_matches(
 
 
 def _backup_unit_key(candidate: JsonlCandidate) -> tuple[int, str]:
-    path = candidate.path.as_posix()
-    for sidecar_suffix in ("-wal", "-shm"):
-        if path.endswith(f".db{sidecar_suffix}"):
-            return (candidate.root_index, path[: -len(sidecar_suffix)])
-    return (candidate.root_index, path)
+    return (candidate.root_index, backup_sources.sqlite_main(candidate.path.as_posix()))
+
+
+def _backup_units(candidates: Sequence[JsonlCandidate]) -> list[list[JsonlCandidate]]:
+    grouped: dict[tuple[int, str], list[JsonlCandidate]] = {}
+    for candidate in candidates:
+        grouped.setdefault(_backup_unit_key(candidate), []).append(candidate)
+    return list(grouped.values())
+
+
+def _unit_mtime(unit: Sequence[JsonlCandidate]) -> float:
+    return max(candidate.mtime for candidate in unit)
+
+
+def _unit_bytes(unit: Sequence[JsonlCandidate]) -> int:
+    return sum(candidate.size for candidate in unit)
+
+
+def _hold_back_login_data(
+    candidates: list[JsonlCandidate], scratch: Path
+) -> tuple[list[JsonlCandidate], list[JsonlCandidate]]:
+    """Take out the stores that keep login tokens in the same file as the conversations."""
+    kept: list[JsonlCandidate] = []
+    held: list[JsonlCandidate] = []
+    for unit in _backup_units(candidates):
+        main = Path(backup_sources.sqlite_main(unit[0].path.as_posix()))
+        is_store = main.name.endswith(backup_sources.SQLITE_SUFFIXES)
+        if is_store and backup_sources.holds_login_data(main, unit[0].login_tables, scratch):
+            held.extend(unit)
+        else:
+            kept.extend(unit)
+    return kept, held
+
+
+def _split_backlog(
+    candidates: list[JsonlCandidate], state_files: dict[str, Any], *, now: float, room: int | None
+) -> tuple[list[JsonlCandidate], list[list[JsonlCandidate]]]:
+    """Separate tonight's files from the old, never-archived files of sources added to the table.
+
+    Only a file of an added source with no state entry can wait. Tonight's run still takes, up to
+    ``room`` bytes, each tool's newest finished file, so every source has one in an archive from the
+    first run, and the files written in the last two days. A backlog part has no ``room``: all of them
+    wait. The rest is returned newest first, T3's provider folders before all others.
+    """
+    tonight: list[JsonlCandidate] = []
+    fresh: list[list[JsonlCandidate]] = []
+    newest: dict[str, list[JsonlCandidate]] = {}
+    waiting: list[list[JsonlCandidate]] = []
+    for unit in sorted(_backup_units(candidates), key=_unit_mtime, reverse=True):
+        if not unit[0].added or any(candidate.path.as_posix() in state_files for candidate in unit):
+            tonight.extend(unit)
+        elif now - _unit_mtime(unit) < backup_sources.SETTLED_SECONDS:
+            fresh.append(unit)
+        elif unit[0].tool not in newest:
+            newest[unit[0].tool] = unit
+        else:
+            waiting.append(unit)
+    for unit in [*newest.values(), *fresh]:
+        size = _unit_bytes(unit)
+        if room is not None and size <= room:
+            tonight.extend(unit)
+            room -= size
+        else:
+            waiting.append(unit)
+    waiting.sort(key=lambda unit: (not unit[0].tool.startswith(backup_sources.T3_PROVIDER), -_unit_mtime(unit)))
+    return tonight, waiting
+
+
+def _backlog_part(waiting: list[list[JsonlCandidate]], part_bytes: int) -> list[JsonlCandidate]:
+    """The next units that fit one part; always at least one, so an oversized store still goes up."""
+    part: list[JsonlCandidate] = []
+    room = part_bytes
+    for unit in waiting:
+        if part and _unit_bytes(unit) > room:
+            break
+        part.extend(unit)
+        room -= _unit_bytes(unit)
+    return part
+
+
+def _require_backlog_room(staging_dir: Path, part_bytes: int) -> None:
+    """A part must fit uncompressed, with room to spare, before any of it is written."""
+    from .backup_heavy_gate import _host
+    from .disk_space import measure_disk_space
+
+    space = measure_disk_space(staging_dir)
+    reserve = BACKLOG_DISK_RESERVE_BYTES.get(_host(), BACKLOG_DEFAULT_DISK_RESERVE_BYTES)
+    if space.free_now_bytes < part_bytes + BACKLOG_RAW_FLOOR_BYTES or space.available_bytes < part_bytes + reserve:
+        raise BacklogRoomError("not enough free disk space for the next part")
 
 
 def _select_backup_candidates(
@@ -1471,7 +1534,7 @@ def _upload_forever_files(
     folder_ids_by_root_index: dict[int, str] = {}
     for candidate in candidates:
         with tempfile.TemporaryDirectory(prefix=".forever-", dir=staging_dir) as tmp_dir:
-            suffix = candidate.path.suffix or ".bin"
+            suffix = backup_sources.session_suffix(candidate.path) or ".bin"
             temp_path = Path(tmp_dir) / f"payload{suffix}"
             shutil.copyfile(candidate.path, temp_path)
             sha256 = _sha256_file(temp_path)
@@ -1585,7 +1648,7 @@ def create_jsonl_bundle(candidates: list[JsonlCandidate], staging_dir: Path, *, 
 
 
 def _partial_bundle_date(name: str) -> dt.date | None:
-    match = re.fullmatch(r"\.claude-jsonl-(\d{4}-\d{2}-\d{2})\.tar\.gz\.[^.]+\.tmp", name)
+    match = re.fullmatch(r"\.claude-jsonl-(?:backlog-)?(\d{4}-\d{2}-\d{2})(?:-\d{12}-\d+)?\.tar\.gz\.[^.]+\.tmp", name)
     if match is None:
         return None
     try:
@@ -1841,6 +1904,22 @@ def _enqueue_run_summary(result: dict[str, Any], *, queue_dir: Path | None) -> N
     )
 
 
+def backlog_log_path(log_path: Path) -> Path:
+    """Beside the nightly log, whose last line has to stay the nightly run's own row."""
+    return log_path.with_name(f"{log_path.stem}-backlog{log_path.suffix}")
+
+
+def _record_run(result: dict[str, Any], *, log_path: Path, queue_dir: Path | None, backlog: bool) -> None:
+    if not backlog:
+        _append_json_log(log_path, result)
+        _enqueue_run_summary(result, queue_dir=queue_dir)
+        return
+    if result.get("uploaded") is True:
+        result["backlog_remaining_file_count"] -= result["bundled_file_count"]
+        result["backlog_remaining_bytes"] -= result["bundled_source_bytes"]
+    _append_json_log(backlog_log_path(log_path), result)
+
+
 def _serialized_by_staging_dir(function):
     """Serialize discovery through state persistence for one staging directory."""
 
@@ -1872,25 +1951,46 @@ def run_backup(
     active_skip_seconds: int = DEFAULT_ACTIVE_SKIP_SECONDS,
     forever_folder_parts: list[str] = DEFAULT_FOREVER_FOLDER_PARTS,
     icloud_dir: Path | None = None,
+    backlog: bool = False,
+    backlog_part_bytes: int | None = None,
 ) -> dict[str, Any]:
+    """Back up tonight's changed files or, with ``backlog``, one part of the old files still waiting.
+
+    A backlog part runs after a finished nightly run. It repeats none of that run's Drive listing,
+    retention or iCloud inventory work, and logs beside the nightly log, whose last row stays the run's.
+    """
     date_stamp = date_stamp or _today()
     _audit_staging_temps(Path(staging_dir).expanduser())
     now = time.time() if now is None else now
     attempted_at = dt.datetime.fromtimestamp(now, dt.UTC).isoformat()
-    retention_enabled = _retention_enabled()
+    retention_enabled = _retention_enabled() and not backlog
     retention_receipt = {
         "retention": "enabled" if retention_enabled else "disabled",
         "retention_mode": "trash",
         "retention_deleted": [],
     }
-    roots = source_roots or DEFAULT_SOURCE_ROOTS
+    roots = source_roots or default_source_roots()
     state_path = Path(state_path).expanduser()
     state = _load_state(state_path)
-    candidates = _discover_jsonl_candidates(roots)
+    part_bytes = _backlog_part_bytes() if backlog_part_bytes is None else backlog_part_bytes
+    candidates, held_back = _hold_back_login_data(_discover_jsonl_candidates(roots), Path(staging_dir).expanduser())
+    candidates, waiting = _split_backlog(
+        candidates, state.get("files") or {}, now=now, room=None if backlog else part_bytes
+    )
+    if backlog:
+        candidates = _backlog_part(waiting, part_bytes)
+        _require_backlog_room(Path(staging_dir).expanduser(), sum(candidate.size for candidate in candidates))
+    retention_receipt.update(
+        {
+            "backlog_remaining_file_count": sum(map(len, waiting)),
+            "backlog_remaining_bytes": sum(map(_unit_bytes, waiting)),
+            "held_back_login_file_count": len(held_back),
+        }
+    )
     selection_state = state
     icloud_bootstrap_pending = False
     pending_icloud_sources: set[str] = set()
-    if upload and icloud_dir is not None:
+    if upload and icloud_dir is not None and not backlog:
         if _resolve_pending_icloud_receipts(state, icloud_dir):
             _atomic_write_json(state_path, state)
         validated_icloud_sources: set[str] = set()
@@ -1917,7 +2017,9 @@ def run_backup(
     service = None
     surviving_archives: dict[str, str | None] | None = None
     drive_objects: dict[str, list[dict[str, Any]]] = {}
-    if upload:
+    if backlog:
+        surviving_archives = {}  # A waiting file has no state entry, so no archive can vouch for it.
+    elif upload:
         # 2026-09-09 retention incident / PR #815: 22 uploaded+verified daily bundles
         # later disappeared under retention while unchanged files still read as covered.
         # The live Drive inventory must be fetched BEFORE coverage is decided; otherwise
@@ -1961,7 +2063,9 @@ def run_backup(
         except Exception as exc:
             retention_receipt["local_retention_error"] = f"receipt reconciliation failed: {exc}"
             _retention_warning(log_path, retention_receipt["local_retention_error"])
-    if upload and "local_retention_error" not in retention_receipt:
+    if backlog:
+        pass  # The nightly run just swept the local archives.
+    elif upload and "local_retention_error" not in retention_receipt:
         try:
             retention_receipt["local_retention_deleted"] = prune_local_archives(
                 Path(staging_dir).expanduser(),
@@ -2028,8 +2132,7 @@ def run_backup(
             "message": error,
             **retention_receipt,
         }
-        _append_json_log(log_path, result)
-        _enqueue_run_summary(result, queue_dir=queue_dir)
+        _record_run(result, log_path=log_path, queue_dir=queue_dir, backlog=backlog)
         return result
 
     if archive_path is None and icloud_bootstrap_pending and active:
@@ -2051,8 +2154,7 @@ def run_backup(
             "message": error,
             **retention_receipt,
         }
-        _append_json_log(log_path, result)
-        _enqueue_run_summary(result, queue_dir=queue_dir)
+        _record_run(result, log_path=log_path, queue_dir=queue_dir, backlog=backlog)
         return result
 
     if archive_path is None:
@@ -2068,8 +2170,7 @@ def run_backup(
             "message": f"no-op, {covered} files already covered",
             **retention_receipt,
         }
-        _append_json_log(log_path, result)
-        _enqueue_run_summary(result, queue_dir=queue_dir)
+        _record_run(result, log_path=log_path, queue_dir=queue_dir, backlog=backlog)
         return result
 
     archive_size = archive_path.stat().st_size
@@ -2081,6 +2182,7 @@ def run_backup(
         "uploaded": False,
         "verified": False,
         "bundled_file_count": len(changed),
+        "bundled_source_bytes": _unit_bytes(changed),
         "skipped_active_count": len(active),
         "already_covered_files": covered,
         "vanished_source_count": vanished,
@@ -2112,8 +2214,7 @@ def run_backup(
                     "error_code": exc.error_code,
                 }
             )
-            _append_json_log(log_path, result)
-            _enqueue_run_summary(result, queue_dir=queue_dir)
+            _record_run(result, log_path=log_path, queue_dir=queue_dir, backlog=backlog)
             return result
         # iCloud goes first: a failed iCloud verification must not create an
         # unrecorded duplicate Drive object that consumes the retention window.
@@ -2154,6 +2255,10 @@ def run_backup(
         state.setdefault("drive_archives", {})[archive_path.name] = _drive_archive_receipt(
             archive_path, uploaded, now=time.time()
         )
+        # Only a nightly run can finish the iCloud seed; a backlog part leaves an unfinished one unfinished.
+        icloud_seed_incomplete = bool(
+            (icloud_bootstrap_pending and active) or (backlog and state.get("icloud_verified") is not True)
+        )
         # The same incident was two individually reasonable deletions composed together:
         # successful upload removed local staging, then Drive retention removed the remote
         # bundle. Persist the exact Drive object and archived-source digests before either
@@ -2171,7 +2276,7 @@ def run_backup(
                 # Leave the global marker unset so the next run seeds that source.
                 icloud_dir=icloud_dir,
                 icloud_copy=result.get("icloud_copy"),
-                clear_icloud_verification=bool(icloud_bootstrap_pending and active),
+                clear_icloud_verification=icloud_seed_incomplete,
             ),
         )
         try:
@@ -2227,12 +2332,10 @@ def run_backup(
     elif not result["verified"]:
         result["status"] = "failed"
         result["message"] = f"local bundle verification failed: {result.get('verification_error', 'unknown error')}"
-        _append_json_log(log_path, result)
-        _enqueue_run_summary(result, queue_dir=queue_dir)
+        _record_run(result, log_path=log_path, queue_dir=queue_dir, backlog=backlog)
         return result
 
-    _append_json_log(log_path, result)
-    _enqueue_run_summary(result, queue_dir=queue_dir)
+    _record_run(result, log_path=log_path, queue_dir=queue_dir, backlog=backlog)
     return result
 
 
@@ -2248,26 +2351,17 @@ def _append_terminal_failure(log_path: Path, result: dict[str, Any]) -> None:
         result["attempt_log_error"] = str(exc)
 
 
-def main() -> int:
+def _run_nightly(settings: dict[str, Any], timeout_seconds: int | None) -> tuple[int, dict[str, Any]]:
     from .job_alerts import report
 
-    timeout_seconds = _configured_backup_timeout_seconds()
-    log_path = Path(os.environ.get("BRAINLAYER_JSONL_BACKUP_LOG_PATH", str(DEFAULT_LOG_PATH)))
+    log_path = settings["log_path"]
     previous_alarm_handler = None
     if timeout_seconds is not None:
         previous_alarm_handler = signal.getsignal(signal.SIGALRM)
         signal.signal(signal.SIGALRM, _raise_backup_timeout)
         signal.setitimer(signal.ITIMER_REAL, timeout_seconds)
     try:
-        result = run_backup(
-            staging_dir=Path(os.environ.get("BRAINLAYER_JSONL_BACKUP_STAGING_DIR", str(DEFAULT_STAGING_DIR))),
-            state_path=Path(os.environ.get("BRAINLAYER_JSONL_BACKUP_STATE_PATH", str(DEFAULT_STATE_PATH))),
-            log_path=log_path,
-            folder_parts=os.environ.get("BRAINLAYER_JSONL_BACKUP_DRIVE_FOLDER", "/".join(DEFAULT_FOLDER_PARTS)).split(
-                "/"
-            ),
-            icloud_dir=_configured_icloud_dir(),
-        )
+        result = run_backup(**settings)
     except backup_daily.BackupTimeoutError:
         result = {
             "attempted_at": dt.datetime.now(dt.UTC).isoformat(),
@@ -2279,7 +2373,7 @@ def main() -> int:
         _append_terminal_failure(log_path, result)
         report("jsonl-backup", "Transcript backup timed out; check the backup log")
         print(json.dumps(result, sort_keys=True), flush=True)
-        return 124
+        return 124, result
     except Exception as exc:
         result = {
             "attempted_at": dt.datetime.now(dt.UTC).isoformat(),
@@ -2292,7 +2386,7 @@ def main() -> int:
         _append_terminal_failure(log_path, result)
         report("jsonl-backup", "Transcript backup failed; check the backup log")
         print(json.dumps(result, sort_keys=True), flush=True)
-        return 1
+        return 1, result
     finally:
         if timeout_seconds is not None:
             signal.setitimer(signal.ITIMER_REAL, 0)
@@ -2301,6 +2395,98 @@ def main() -> int:
     report("jsonl-retention", result.get("local_retention_error"))
     code = 0 if result.get("verified", True) else 1
     report("jsonl-backup", None if code == 0 else "Transcript backup failed verification; check the backup log")
+    return code, result
+
+
+def _drain_backlog(settings: dict[str, Any], *, waiting: int, seconds: float) -> tuple[int, int, str | None]:
+    """Upload old files in bounded parts: (files still waiting, parts uploaded, what stopped it).
+
+    Runs only after tonight's own files are safe, and never raises: whatever goes wrong here leaves
+    the nightly result alone, and the files stay in line for the next run.
+    """
+    staging_dir, state_path = Path(settings["staging_dir"]).expanduser(), Path(settings["state_path"]).expanduser()
+    started = dt.datetime.now()
+    deadline = _monotonic() + seconds
+    longest = 0.0
+    parts = 0
+    stamp = ""
+    previous_handler = signal.signal(signal.SIGALRM, _raise_backup_timeout)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, max(1.0, seconds))
+        while waiting > 0 and parts < BACKLOG_PARTS_PER_RUN:
+            if deadline - _monotonic() < max(BACKLOG_MIN_SECONDS, 1.5 * longest):
+                break
+            part_started = _monotonic()
+            stamp = f"backlog-{started:%Y-%m-%d-%H%M%S%f}-{parts + 1}"
+            part = run_backup(**settings, backlog=True, date_stamp=stamp)
+            waiting = part["backlog_remaining_file_count"]
+            if part.get("uploaded") is not True:
+                # Nothing bundled: every file of the part was in use or gone. That is not a fault.
+                return waiting, parts, None if part["verified"] else "an archive part failed its check"
+            parts += 1
+            longest = max(longest, _monotonic() - part_started)
+        return waiting, parts, None
+    except BacklogRoomError as exc:
+        return waiting, parts, str(exc)
+    except Exception as exc:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        # The unrecorded partial holds only copies of files that are still on disk and still waiting.
+        name = f"claude-jsonl-{stamp}.tar.gz"
+        if name not in (_load_state(state_path).get("drive_archives") or {}):
+            (staging_dir / name).unlink(missing_ok=True)
+        _append_terminal_failure(
+            backlog_log_path(settings["log_path"]),
+            {"attempted_at": dt.datetime.now(dt.UTC).isoformat(), "status": "failed", "error": str(exc)},
+        )
+        timed_out = isinstance(exc, backup_daily.BackupTimeoutError)
+        return waiting, parts, "ran out of time" if timed_out else f"stopped by {type(exc).__name__}"
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
+
+
+def _write_coverage(state_path: Path, *, waiting: int, parts: int, problem: str | None) -> None:
+    """Measure what is covered and leave it for the health sweep. A failure here never fails the backup."""
+    from . import session_coverage
+    from .job_alerts import report
+
+    try:
+        path = session_coverage.coverage_path()
+        try:
+            document = session_coverage.measure(_load_state(Path(state_path).expanduser()).get("files") or {})
+        except Exception as exc:
+            document = session_coverage.not_measured(exc)
+        document["backlog"] = session_coverage.backlog_progress(
+            session_coverage.read(path), waiting=waiting, parts=parts, problem=problem
+        )
+        session_coverage.write(path, document)
+        report("session-coverage", None)
+    except Exception as exc:
+        # Without the file the sweep cannot tell a failure from a first night.
+        report("session-coverage", f"Session coverage could not be saved ({type(exc).__name__})")
+
+
+def main() -> int:
+    started = _monotonic()
+    timeout_seconds = _configured_backup_timeout_seconds()
+    settings = {
+        "staging_dir": Path(os.environ.get("BRAINLAYER_JSONL_BACKUP_STAGING_DIR", str(DEFAULT_STAGING_DIR))),
+        "state_path": Path(os.environ.get("BRAINLAYER_JSONL_BACKUP_STATE_PATH", str(DEFAULT_STATE_PATH))),
+        "log_path": Path(os.environ.get("BRAINLAYER_JSONL_BACKUP_LOG_PATH", str(DEFAULT_LOG_PATH))),
+        "folder_parts": os.environ.get("BRAINLAYER_JSONL_BACKUP_DRIVE_FOLDER", "/".join(DEFAULT_FOLDER_PARTS)).split(
+            "/"
+        ),
+        "icloud_dir": _configured_icloud_dir(),
+    }
+    code, result = _run_nightly(settings, timeout_seconds)
+    waiting, parts, problem = result.get("backlog_remaining_file_count", 0), 0, None
+    if code == 0 and waiting:
+        left = BACKLOG_MAX_SECONDS
+        if timeout_seconds is not None:
+            left = min(left, timeout_seconds - (_monotonic() - started) - BACKLOG_END_MARGIN_SECONDS)
+        waiting, parts, problem = _drain_backlog(settings, waiting=waiting, seconds=left)
+    if code != 124:  # Out of time: the supervisor is about to stop this process.
+        _write_coverage(settings["state_path"], waiting=waiting, parts=parts, problem=problem)
     return code
 
 

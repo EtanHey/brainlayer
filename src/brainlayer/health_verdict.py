@@ -111,6 +111,7 @@ class Facts:
     backup_snapshot_local_removed: bool = False
     backup_offsite_verified_at: Any = UNOBSERVED
     transcripts_verified_at: Any = UNOBSERVED
+    transcripts_uncovered: bool = False  # sessions on this Mac that no archive holds (session_coverage)
     drive_auth: Any = UNOBSERVED  # "ok" | "refresh_failed" | "consent_needed"
     integrity: Any = UNOBSERVED  # "ok" | "corrupt" (confirmed results only)
     watcher_updated_at: Any = UNOBSERVED
@@ -582,6 +583,14 @@ def _raw_checks(
             t.transcripts_red_s,
         ),
     }
+    if facts.transcripts_uncovered:
+        # A fresh archive that leaves sessions out is not a good copy. No clock: waking up is no excuse.
+        copy = raw["transcripts"]
+        late = f"; {copy.note}" if copy.state in (AMBER, RED) else ""
+        kept_clock = copy.clock.astimezone(UTC).isoformat() if copy.clock is not None else None
+        raw["transcripts"] = _Raw(
+            RED, f"some sessions are not backed up{late}", threshold_s=copy.threshold_s, keep={"clock": kept_clock}
+        )
     raw["backup_local"].note = raw["backup_local"].note.replace("verified copy", "verified snapshot")
     if facts.backup_snapshot_local_removed and _aware(facts.backup_local_verified_at) is not None:
         raw["backup_local"].note += "; local copy unavailable after Drive verification"
