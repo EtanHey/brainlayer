@@ -163,6 +163,8 @@ final class BrainBarServer: @unchecked Sendable {
     private var fixtureStopping = false
     var beforeDatabaseOpenForTesting: (@Sendable () -> Void)?
     var onFixtureDrainStartedForTesting: (@Sendable () -> Void)?
+    /// The connection that answers brain_search, before any search can use it.
+    var onSearchDatabaseOpenedForTesting: (@Sendable (BrainDatabase) -> Void)?
 
     func enqueueStoreDrainForTesting(_ work: @escaping @Sendable () -> Void) {
         queue.sync { router.enqueueStoreDrainForTesting(work) }
@@ -538,6 +540,9 @@ final class BrainBarServer: @unchecked Sendable {
                     )
                 )
                 : nil
+#if DEBUG
+            if let readDB { self?.onSearchDatabaseOpenedForTesting?(readDB) }
+#endif
             self?.queue.async { [weak self] in
 #if DEBUG
                 defer { fixtureWork.leave() }

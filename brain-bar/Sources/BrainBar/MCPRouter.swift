@@ -240,6 +240,10 @@ final class MCPRouter: @unchecked Sendable {
     /// 4s and cascaded into busy fallbacks; leave scheduling/I/O headroom over the measured 4.4s
     /// tail, with a bounded wait. BrainBarServer passes this same value; do not fork it.
     static let defaultHybridSearchBudget: TimeInterval = 6.0
+    /// How long the local fallback may run. Measured 2026-12-24 on the 16 GB store at load 36:
+    /// common-word queries took 3.1 to 6.6 s, so 8 s lets those finish and stops a runaway.
+    static let defaultLocalSearchTimeLimit: TimeInterval = 8.0
+    private let localSearchTimeLimit: TimeInterval
     private let receiptStore: BrainBarOperationReceipts
     private let toolProfile: ToolProfile
     private let pendingStoreDrainScheduler: PendingStoreDrainScheduler
@@ -282,6 +286,7 @@ final class MCPRouter: @unchecked Sendable {
         profile: String? = nil,
         hybridSearchClient: HybridSearchClientProtocol? = nil,
         hybridSearchBudget: TimeInterval = MCPRouter.defaultHybridSearchBudget,
+        localSearchTimeLimit: TimeInterval = MCPRouter.defaultLocalSearchTimeLimit,
         hybridSearchExecutor: @escaping @Sendable (@escaping @Sendable () -> Void) -> Void = { work in DispatchQueue.global(qos: .userInitiated).async(execute: work) },
         dbPath: String? = nil,
         pendingStoreDrainQueue: DispatchQueue? = nil,
@@ -295,6 +300,7 @@ final class MCPRouter: @unchecked Sendable {
         self.hybridSearchExecutor = hybridSearchExecutor
         self.hybridSearchClient = hybridSearchClient
         self.hybridSearchBudget = max(0.001, hybridSearchBudget)
+        self.localSearchTimeLimit = max(0.001, localSearchTimeLimit)
         self.receiptStore = receiptStore
         self.dbPath = dbPath
         self.pendingStoreDrainScheduler = PendingStoreDrainScheduler(
