@@ -32,7 +32,8 @@
     "hotlane_running",
     "roundtrip_latency_seconds",
     "fts5_health",
-    "cli_path_shadow"
+    "cli_path_shadow",
+    "personal_number_mask"
   ],
   "health_keys": [
     "checked_at",

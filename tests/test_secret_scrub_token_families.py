@@ -26,6 +26,7 @@ FAMILIES = {
     "google-oauth-access": ("google_oauth_access", "ya29." + "0" * 40),
     "google-oauth-refresh": ("google_oauth_refresh", "1//0" + "0" * 40),
     "google-client-secret": ("google_client_secret", "GOCSPX-" + "0" * 28),
+    "telegram-bot": ("telegram_bot", "0123456789:" + "A" * 35),
 }
 
 
@@ -51,6 +52,7 @@ def test_token_family_is_redacted_with_its_provider(family):
         "the word ya29 describes a token prefix",
         "ya29.short and GOCSPX-short are examples of prefixes",
         "https://example.invalid/1//notes is a URL path fragment",
+        "row 0123456789:00000000-0000-0000-0000-000000000000 is a number and a UUID",
     ],
 )
 def test_family_prefixes_in_prose_are_not_redacted(prose):

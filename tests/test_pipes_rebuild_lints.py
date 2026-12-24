@@ -26,6 +26,7 @@ VECTOR_SITES = {
     ("index_completeness.py", "_delete_index_row"): 1,
     ("index_completeness.py", "_undo_one_run"): 2,
     ("vector_repair.py", "replace_pair"): 2,
+    ("mask_at_rest.py", "_put_vectors"): 1,
 }
 
 
@@ -77,6 +78,28 @@ def check_vector_sources(sources):
             for n in ast.walk(stmt)
         ]
         assert all(call in guarded for call in calls), "merge invalidation must compare embedding inputs"
+    masking = functions(sources["mask_at_rest.py"])
+    assert ast.unparse(masking["_embedding_changed"].body[-1]) == (
+        "return _changes_chunk_text(at.row) and embedding_input(at.texts['content']) != embedding_input(new['content'])"
+    )
+    # Masking replaces or drops a vector only for a changed input; undo only puts back what masking took.
+    for call, callers in [
+        ("_mask_vectors", {"_mask_row": "_embedding_changed(at, new)"}),
+        ("_put_vectors", {"_mask_vectors": None, "_undo_rows": "'vectors' in at.row"}),
+    ]:
+        for name, fn in masking.items():
+            calls = [n for n in ast.walk(fn) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == call]
+            assert not calls or name in callers, f"unaudited caller of {call}: {name}"
+            guarded = [
+                n
+                for guard in ast.walk(fn)
+                if isinstance(guard, ast.If) and ast.unparse(guard.test) == callers.get(name)
+                for stmt in guard.body
+                for n in ast.walk(stmt)
+            ]
+            assert callers.get(name) is None or (calls and all(n in guarded for n in calls)), (
+                "masking must compare embedding inputs"
+            )
     fn = functions(sources["vector_store.py"])["upsert_chunks"]
     assert any(
         isinstance(n, ast.Assign)
@@ -142,7 +165,7 @@ def test_verdict_oracle_imports_are_independent(path):
     check_oracle((ROOT / path).read_text())
 
 
-@pytest.mark.parametrize("rule", ["vector", "guard", "repair", "identity", "oracle", "reexport"])
+@pytest.mark.parametrize("rule", ["vector", "guard", "repair", "masking", "undo", "identity", "oracle", "reexport"])
 def test_planted_violations_are_rejected(rule):
     sources = {
         p.relative_to(ROOT / "src/brainlayer").as_posix(): p.read_text()
@@ -159,6 +182,12 @@ def test_planted_violations_are_rejected(rule):
             guard = "if self.look(chunk_id) != seen:"
             assert guard in sources["vector_repair.py"]
             sources["vector_repair.py"] = sources["vector_repair.py"].replace(guard, "if False:")
+            check_vector_sources(sources)
+        elif rule in {"masking", "undo"}:
+            guard = {"masking": "if _embedding_changed(at, new):", "undo": 'if "vectors" in at.row:'}[rule]
+            if guard not in sources["mask_at_rest.py"]:
+                pytest.fail("the planted violation changes nothing")
+            sources["mask_at_rest.py"] = sources["mask_at_rest.py"].replace(guard, "if True:")
             check_vector_sources(sources)
         elif rule == "identity":
             check_identity(sources["dedupe.py"] + "\ndef bad_identity(text):\n return normalize_for_exact_hash(text)\n")

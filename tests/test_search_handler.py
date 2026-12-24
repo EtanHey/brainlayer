@@ -15,7 +15,7 @@ from brainlayer.vector_store import VectorStore
 @pytest.mark.parametrize("hybrid", [False, True])
 @pytest.mark.parametrize("fast_profile", [False, True])
 async def test_search_bounds_real_fts_constructor_schema_retry(tmp_path, monkeypatch, persistent, hybrid, fast_profile):
-    """DDL during FTS xConnect must get one retry, using real SQLite errors."""
+    """DDL during FTS xConnect must get one retry, using real SQLite errors. The fast profile never sees them."""
     from brainlayer import search_repo
     from brainlayer.runtime_store import ReadonlyStore
 
@@ -78,6 +78,11 @@ async def test_search_bounds_real_fts_constructor_schema_retry(tmp_path, monkeyp
     try:
         result = await _search(query=marker, source="all", num_results=1, brainbar_helper_fast_profile=fast_profile)
         assert schema_changes > 0
+        if fast_profile:
+            # Its text ranking reads one snapshot, so the race cannot reach FTS construction at all.
+            assert real_errors == [] and search_calls == 1
+            assert [item["chunk_id"] for item in result[1]["results"]] == ["schema-race-hit"]
+            return
         assert real_errors and all("vtable constructor failed: chunks_fts" in error for error in real_errors)
         assert search_calls == 2
         if persistent:

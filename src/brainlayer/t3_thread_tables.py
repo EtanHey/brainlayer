@@ -31,6 +31,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
+from .number_mask import mask_for_storage
+
 MIGRATION_NAME = "2026_11_19_t3_thread_tables_v1"
 
 T3_THREADS_DDL = """CREATE TABLE IF NOT EXISTS t3_threads (
@@ -258,7 +260,8 @@ def plan_t3_thread_rows(cursor: Any, entries: Iterable[T3ThreadCatalogEntry]) ->
             (
                 entry.thread_id,
                 entry.state_db,
-                entry.title,
+                # Masked before _diff compares it, so rereading a masked title writes nothing.
+                mask_for_storage(entry.title) if entry.title else entry.title,
                 entry.project_id,
                 entry.project_name,
                 entry.forked_from,
