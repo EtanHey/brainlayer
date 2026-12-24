@@ -9,6 +9,7 @@ import re
 import struct
 import time
 from collections import OrderedDict
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -23,6 +24,7 @@ from .chunk_origin import CHUNK_ORIGIN_PRECOMPACT_CHECKPOINT, is_precompact_chec
 from .content_class import DEFAULT_CONTENT_CLASS, normalize_content_class
 from .dedupe import resolve_chunk_id
 from .ingest_guard import recursive_mcp_output_reason
+from .schema_ddl_ledger import _in_transaction
 from .scoping import ConsumerScope
 from .source_visibility import THINKING_SOURCE_CLASS, hidden_source_class_sql, hidden_source_classes
 
@@ -2209,15 +2211,18 @@ class SearchMixin:
             def _fts_deadline(timeout_ms: float | None) -> float | None:
                 return time.monotonic() + timeout_ms / 1000.0 if timeout_ms is not None else None
 
-            def _set_fts_progress_handler(deadline: float):
-                connection = None
+            def _reader_connection():
                 for accessor_name in ("get_connection", "getconnection", "connection"):
                     accessor = getattr(cursor, accessor_name, None)
                     if accessor is None:
                         continue
                     connection = accessor() if callable(accessor) else accessor
                     if connection is not None:
-                        break
+                        return connection
+                return None
+
+            def _set_fts_progress_handler(deadline: float):
+                connection = _reader_connection()
                 if connection is None:
                     return None
 
@@ -2238,11 +2243,11 @@ class SearchMixin:
                 deadline: float | None = None,
                 *,
                 opening_match: str | None = None,
-                part: tuple[str, int | None, int | None] | None = None,
+                part: tuple[str, int | None, int | None, int] | None = None,
             ) -> list[tuple] | None:
                 """None means incomplete, distinct from a completed query with no hits.
 
-                ``part`` is (match, low, high): rank only matches with low <= rowid < high.
+                ``part`` is (match, low, high, n): rank only matches with low <= rowid < high, at most n rows.
                 """
                 is_opening = opening_match is not None
                 params = [opening_match if is_opening else fts_query]
@@ -2258,7 +2263,7 @@ class SearchMixin:
                 if is_opening and content_type_filter:
                     type_clause = "AND c.content_type = ?"
                     params.append(content_type_filter)
-                params.append(1 if is_opening else candidate_fetch_count)
+                params.append(1 if is_opening else part[3] if part is not None else candidate_fetch_count)
                 query_sql = f"""
                     SELECT f.chunk_id, f.rank,
                            c.content, c.metadata, c.source_file, c.project,
@@ -2298,6 +2303,20 @@ class SearchMixin:
                     if progress_setter is not None:
                         progress_setter(None, 0)
 
+            @contextmanager
+            def _one_snapshot():
+                """Keep a statement series on one database state. A caller's own transaction is left alone."""
+                connection = _reader_connection()
+                owned = connection is not None and not _in_transaction(connection)
+                if owned:
+                    cursor.execute("BEGIN")
+                try:
+                    yield
+                finally:
+                    # A pooled reader left in a transaction would hold back WAL checkpoints.
+                    if owned and _in_transaction(connection):
+                        cursor.execute("ROLLBACK")
+
             def _fetch_primary_in_parts(deadline: float) -> tuple[list[tuple], bool]:
                 """The ranking and whether it is complete. If not, it is what was ranked when the clock stopped."""
                 newest = _run_fts("SELECT max(id) FROM chunks_fts_docsize", [], None)  # One index seek.
@@ -2312,17 +2331,17 @@ class SearchMixin:
                         raise fts_parts.ClockStopped
                     return rows
 
-                def _count(match: str, cap: int | None) -> int:
-                    sql = "SELECT count(*) FROM (SELECT 1 FROM chunks_fts WHERE chunks_fts MATCH ? LIMIT ?)"
-                    return _in_time(lambda: _run_fts(sql, [match, -1 if cap is None else cap], deadline))[0][0]
-
-                def _edge(match: str, below: int | None, n: int) -> int | None:
+                def _count(match: str, above: int, cap: int | None) -> tuple[int, int]:
                     sql = """
-                        SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? AND rowid < ?
-                        ORDER BY rowid DESC LIMIT 1 OFFSET ?
+                        SELECT count(*), max(rowid) FROM (
+                            SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? AND rowid > ? ORDER BY rowid LIMIT ?
+                        )
                     """
-                    params = [match, below or top_rowid + 1, n - 1]
-                    rows = _in_time(lambda: _run_fts(sql, params, deadline))
+                    return _in_time(lambda: _run_fts(sql, [match, above, -1 if cap is None else cap], deadline))[0]
+
+                def _edge(match: str, n: int) -> int | None:
+                    sql = "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY rowid DESC LIMIT 1 OFFSET ?"
+                    rows = _in_time(lambda: _run_fts(sql, [match, n - 1], deadline))
                     return rows[0][0] if rows else None
 
                 # Only a plain any-word query can be split by word. Any other shape stays whole.
@@ -2345,7 +2364,8 @@ class SearchMixin:
             if primary_deadline is None:
                 fts_results = _fetch_fts_rows("chunks_fts") or []
             else:
-                fts_results, complete = _fetch_primary_in_parts(primary_deadline)
+                with _one_snapshot():
+                    fts_results, complete = _fetch_primary_in_parts(primary_deadline)
                 fts_incomplete = not complete
             # BM25 can bury an exact opening even when every short hit matches
             # every term. Reserve one slot on crowded interactive searches.

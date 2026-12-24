@@ -260,6 +260,12 @@ idle time cannot supply a presence decision.
 When `x` is 1, text matches ranked before the clock stopped are still used.
 That reply is not cached.
 
+The helper ranks the notes with the query's rarest words first, then only what
+could still change the list. A query made only of common words runs as one
+statement while its words match up to 500,000 notes in total, so a slow one can
+still end with no text matches. Ranking a first part costs time, so a search
+that one statement would finish just inside the clock can stop.
+
 The optional c=1 flag marks a hybrid result cache hit and is excluded from
 the sum. The o=1 flag is also excluded. It warns that helper stages exceeded
 the helper total before clamping, at microsecond precision. The bench keeps
