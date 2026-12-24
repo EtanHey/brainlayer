@@ -19,7 +19,7 @@
 - Groq rate limiter for enrichment backend (#68)
 
 ### Fixed
-- Fast search keeps the text matches it has already ranked when its 600 ms run out, instead of dropping them all. It ranks notes with the rarest words first and stops early once no other note can reach the list. A finished list is the one a single full-text statement returns, in the same order. Interrupted answers are no longer cached.
+- Fast search keeps the text matches it has already ranked when its 600 ms run out, instead of dropping them all. When a query has rarer words it ranks their notes first, and it stops early once no other note can reach the list. A finished list has the same notes in the same order as a single full-text statement, except among notes whose scores are equal to within float noise. A search of only common words can still end with no text matches. Interrupted answers are no longer cached.
 - BrainBar's backup busy rejection now carries a structured `error.data.brainlayer_error_code = "backup_snapshot_busy"` (`admitted: false`). The backup client treats that code, the legacy message, or an `isError` tool result that wraps either as busy, so a wrapped rejection no longer unlinks a still-running earlier VACUUM INTO target. `initialize` reports `serverInfo.backupSnapshotInProgress`. An aged, unmarked attempt from the current writer epoch is reclaimed only when BrainBar positively reports no snapshot in progress in that same epoch. A missing, unknown or restarted status keeps the attempt (Refs #1413).
 - `brain_graph.py`: replaced correlated subquery with literal `'claude_code'` — eliminates N+1 subquery on large DBs (PR #62)
 - Removed `tree-sitter>=0.21.0` from core dependencies

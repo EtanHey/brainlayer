@@ -57,7 +57,7 @@ _BRAINBAR_HELPER_FAST_K = 400
 # Primary and opening share one helper deadline. The other probes start their own clocks.
 _BRAINBAR_HELPER_FTS_BUDGET_MS = 600.0
 # Matching rows the first part of a helper text search may rank. Small enough to
-# finish inside the budget on a busy Mac, so a stopped clock leaves text results.
+# usually finish inside the budget on a busy Mac, so a stopped clock leaves text results.
 _BRAINBAR_HELPER_FTS_PART_ROWS = 20_000
 _BRAINBAR_HELPER_OPERATIONAL_FTS_BUDGET_MS = 50.0
 _WARM_OPENING_FTS_BUDGET_MS = 50.0
@@ -2331,10 +2331,9 @@ class SearchMixin:
                         progress_setter(None, 0)
 
             @contextmanager
-            def _one_snapshot():
+            def _one_snapshot(autocommit):
                 """Keep a statement series on one database state. A caller's own transaction is left alone."""
-                autocommit = getattr(_reader_connection(), "getautocommit", None)
-                owned = autocommit is not None and autocommit()
+                owned = autocommit()
                 if owned:
                     cursor.execute("BEGIN")
                 try:
@@ -2391,8 +2390,14 @@ class SearchMixin:
             if primary_deadline is None:
                 fts_results = _fetch_fts_rows("chunks_fts") or []
             else:
-                with _one_snapshot():
-                    fts_results, complete = _fetch_primary_in_parts(primary_deadline)
+                autocommit = getattr(_reader_connection(), "getautocommit", None)
+                if autocommit is None:
+                    # Parts need one snapshot, and this reader cannot say whether one is open.
+                    rows = _fetch_fts_rows("chunks_fts", primary_deadline)
+                    fts_results, complete = rows or [], rows is not None
+                else:
+                    with _one_snapshot(autocommit):
+                        fts_results, complete = _fetch_primary_in_parts(primary_deadline)
                 fts_incomplete = not complete
             # BM25 can bury an exact opening even when every short hit matches
             # every term. Reserve one slot on crowded interactive searches.

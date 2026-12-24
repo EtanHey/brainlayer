@@ -114,6 +114,46 @@ def test_stopped_clock_keeps_the_notes_with_the_rare_word(store, monkeypatch, ra
     assert set(again[:2]) == targets and set(again[2:]) < crowd
 
 
+@pytest.mark.parametrize("budget", [10, 25], ids=["first-step", "one-statement"])
+def test_stopped_clock_keeps_the_rare_note_of_a_short_query(store, monkeypatch, budget):
+    """Few enough matches for one statement, but the clock may still stop it."""
+    note = _note(store, "kestrel")
+    for word in COMMON.split():
+        _add_common_notes(store, word, PART_ROWS - 1, name=word)
+    clock = _clock_by_ranked_rows(store, monkeypatch, budget)
+
+    ids, stages = _search(store, f"{COMMON} kestrel")
+
+    assert ids[0] == note
+    assert clock.ranked[:2] == [1, 3 * (PART_ROWS - 1) + 1]  # The first step costs one note.
+    assert ("ftsInterrupted" in stages) is (budget == 10)
+
+
+def test_stopped_clock_keeps_the_rare_notes_when_ranking_them_in_full_is_too_dear(store, monkeypatch):
+    """Scoring the rare notes on every word has to read the common words, which can take all the time."""
+    note = _note(store, f"kestrel {COMMON}")
+    _add_common_notes(store, COMMON, 40)
+    clock = _clock_by_ranked_rows(store, monkeypatch, 10)
+    charged = store._read_cursor
+
+    def read_cursor():
+        cursor = charged()
+
+        def execute(sql, *bindings):
+            if "ORDER BY f.rank" in sql and " AND " in bindings[0][0]:
+                clock.now += 1  # Longer than the whole budget.
+            return cursor.execute(sql, *bindings)
+
+        return SimpleNamespace(execute=execute, get_connection=cursor.get_connection)
+
+    monkeypatch.setattr(store, "_read_cursor", read_cursor)
+
+    ids, stages = _search(store, f"kestrel {COMMON}")
+
+    assert ids == [note]
+    assert stages["ftsInterrupted"] == 1
+
+
 @pytest.mark.parametrize(
     ("query", "override"),
     [("plan review", None), ("plan", None), ("plan review", '("plan" OR "planning") AND "review"')],
@@ -225,10 +265,16 @@ def test_a_word_on_most_notes_keeps_its_order(store, monkeypatch):
     assert [([row[0] for row in rows], complete) for rows, complete in lists] == [(expected, True)]
 
 
-def _snapshot_store(store):
-    """One note says blue. A second connection changes it to red between the two words' counts."""
+def _snapshot_store(store, monkeypatch):
+    """One note says blue. A second connection changes it to red between the two words' counts.
+
+    The green notes settle the list without it if both counts miss it.
+    """
+    monkeypatch.setattr(search_repo, "_MMR_CANDIDATE_LIMIT", 3)
+    monkeypatch.setattr(search_repo, "_BRAINBAR_HELPER_FTS_PART_ROWS", 50)
     note = _note(store, "blue")
-    _add_common_notes(store, COMMON, 20)
+    _add_common_notes(store, "green", 16, name="green")
+    _add_common_notes(store, "pink", 100, name="pink")
     return note, store._get_read_conn()
 
 
@@ -242,7 +288,7 @@ def _checkpoint_is_free(store):
 
 @pytest.mark.parametrize("caller_owns", [False, True], ids=["own-snapshot", "caller-snapshot"])
 def test_a_commit_between_two_statements_does_not_hide_a_note(store, monkeypatch, caller_owns):
-    note, reader = _snapshot_store(store)
+    note, reader = _snapshot_store(store, monkeypatch)
     committed = []
 
     def commit_before_blue_is_counted(_cursor, sql, bindings):
@@ -263,10 +309,46 @@ def test_a_commit_between_two_statements_does_not_hide_a_note(store, monkeypatch
 
     ids, _stages = _search(store, "red blue green pink")
 
-    assert committed and ids == [note]
+    assert committed and ids[0] == note
     assert reader.in_transaction is caller_owns  # A caller's transaction is not ours to end.
     if caller_owns:
         reader.execute("ROLLBACK")
+    assert _checkpoint_is_free(store)
+
+
+@pytest.mark.parametrize("stopped", [False, True], ids=["finished", "stopped"])
+def test_a_reader_that_cannot_report_its_transaction_runs_one_statement(store, monkeypatch, stopped):
+    """Without that report no snapshot can be opened safely, and parts without one could hide a note."""
+    note, reader = _snapshot_store(store, monkeypatch)
+    committed, statements = [], []
+
+    def commit_before_blue_is_read(_cursor, sql, bindings):
+        if "chunks_fts" in sql or sql == "BEGIN":
+            statements.append(sql)
+            if bindings and '"blue"' in bindings[0] and not committed:
+                committed.append(1)
+                store.conn.cursor().execute("UPDATE chunks SET content = 'red', summary = 'red' WHERE id = ?", (note,))
+        return True
+
+    def read_cursor():
+        cursor = reader.cursor()
+        cursor.setexectrace(commit_before_blue_is_read)
+        handler = SimpleNamespace(set_progress_handler=lambda check, _interval: reader.set_progress_handler(check, 1))
+        return SimpleNamespace(execute=cursor.execute, get_connection=lambda: handler)
+
+    monkeypatch.setattr(store, "_read_cursor", read_cursor)
+    if stopped:
+        monkeypatch.setattr(search_repo, "_BRAINBAR_HELPER_FTS_BUDGET_MS", 0.0)
+
+    ids, stages = _search(store, "red blue green pink")
+
+    assert ("ftsInterrupted" in stages) is stopped
+    if stopped:  # An incomplete answer is not cached.
+        assert ids == [] and "c" not in _search(store, "red blue green pink")[1]
+    else:  # The ranking and the lookup of an exact opening.
+        assert committed and ids[0] == note
+        assert len(statements) == 2 and all("ORDER BY f.rank" in sql for sql in statements)
+    assert not reader.in_transaction
     assert _checkpoint_is_free(store)
 
 
@@ -320,25 +402,37 @@ def _random_index(rng):
     return db, words
 
 
-def test_a_finished_list_is_exactly_one_ranking_and_every_stop_keeps_true_matches():
+def test_a_finished_list_is_one_ranking_and_every_stop_keeps_true_matches():
+    """The same notes in the same order, except among notes whose scores are equal to within float noise."""
     from brainlayer import fts_parts
 
     rng = random.Random(20261224)
     seen = {"settled in parts": 0, "scored again": 0}
     for trial in range(400):
-        _check_random_ranking(fts_parts, rng, seen, check_stops=trial < 100)
+        db, words = _random_index(rng)
+        terms = [f'"{word}"' for word in rng.choices([*words, "absent", "w8 w7", "w8-w8"], k=rng.randint(1, 9))]
+        limit, part_rows = rng.randint(1, 30), rng.randint(1, 60)
+        _check_ranking(fts_parts, db, terms, limit, part_rows, seen, check_stops=trial < 100)
     assert seen["settled in parts"] > 20 and seen["scored again"] > 2
+    _check_ranking(fts_parts, _unseen_tie_index(), ['"a"', '"x"', '"b"'], 150, 20_000, seen, check_stops=False)
 
 
-def _check_random_ranking(fts_parts, rng, seen, *, check_stops):
-    db, words = _random_index(rng)
-    terms = [f'"{word}"' for word in rng.choices([*words, "absent", "w8 w7", "w8-w8"], k=rng.randint(1, 9))]
-    limit, part_rows = rng.randint(1, 30), rng.randint(1, 60)
+def _unseen_tie_index():
+    """Row 152 ties with the 151 rows before it, up to float noise that a ranking without x does not show."""
+    db = apsw.Connection(":memory:")
+    db.execute("CREATE VIRTUAL TABLE t USING fts5(body, note, chunk_id UNINDEXED)")
+    notes = ["a b b b b"] * 151 + ["b a a a a"]
+    rows = (("x", notes[i] if i < len(notes) else None, f"c{i}") for i in range(20_001))
+    db.executemany("INSERT INTO t VALUES (?, ?, ?)", rows)
+    return db
+
+
+def _check_ranking(fts_parts, db, terms, limit, part_rows, seen, *, check_stops):
     top = db.execute("SELECT max(id) FROM t_docsize").fetchone()[0]
     whole = " OR ".join(terms)
     true_score = dict(db.execute("SELECT chunk_id, rank FROM t WHERE t MATCH ?", (whole,)))
     expected = [
-        row[0] for row in db.execute("SELECT chunk_id FROM t WHERE t MATCH ? ORDER BY rank LIMIT ?", (whole, limit))
+        row[0] for row in db.execute("SELECT rank FROM t WHERE t MATCH ? ORDER BY rank LIMIT ?", (whole, limit))
     ]
     ranked, counted = [], []
 
@@ -369,7 +463,7 @@ def _check_random_ranking(fts_parts, rng, seen, *, check_stops):
         def fetch(match, low, high, n):
             tick()
             ranked.append((match, low))
-            sql = "SELECT chunk_id, rank, body || '|' || note, rowid FROM t WHERE t MATCH ?"
+            sql = "SELECT chunk_id, rank, body, rowid FROM t WHERE t MATCH ?"
             sql += " AND rowid >= ? AND rowid < ? ORDER BY rank LIMIT ?"
             return db.execute(sql, (match, low or 0, high or top + 1, n)).fetchall()
 
@@ -378,7 +472,9 @@ def _check_random_ranking(fts_parts, rng, seen, *, check_stops):
 
     rows, complete, calls = run(10**9)
     assert complete
-    assert [row[0] for row in rows] == expected
+    # Place by place, the note there scores what the one ranking's note there scores.
+    assert len({row[0] for row in rows}) == len(rows) == len(expected)
+    assert [true_score[row[0]] for row in rows] == pytest.approx(expected, rel=1e-12, abs=0)
     assert len(set(counted)) == len(counted)  # No match of a word is counted twice.
     if ranked[-1] != (whole, None):
         seen["settled in parts"] += 1

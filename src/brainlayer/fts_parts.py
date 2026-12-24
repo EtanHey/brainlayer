@@ -1,14 +1,16 @@
-"""Rank a full-text query so that a stopped clock still leaves its best rows.
+"""Rank a full-text query so that a stopped clock can still leave good rows.
 
 FTS5 hands back nothing until it has scored every matching row, so a query with a few common words
 either finishes or loses everything. Here the rows holding the query's rarest words are ranked first.
 Often that settles the list: FTS5 caps what one word can add to a score, so the common words that are
 left could not lift another row into it. If not, the words that still could are ranked too, or the
-whole query as one statement when that is no dearer.
+whole query as one statement when that is no dearer. A query of only common words usually runs as one
+statement straight away, so a stopped clock can still leave it with nothing.
 
-A finished list is the one the whole query returns, in the same order. Parts add a row's words up in
-another order, which can move the last bits of its score, so rows that close are scored again by the
-whole query.
+A finished list has the same rows in the same order as the whole query's, except among rows whose
+scores are equal to within float noise (1 part in 10^12). Which of those comes first, or takes the last
+place, may differ: parts add a row's words up in another order, which can move the last bits of its
+score. Rows seen to be that close are scored again by the whole query, but a tie can go unseen.
 
 Excluding ranked rows with NOT would save work, but SQLite 3.51 scores a phrase wrongly under AND
 inside NOT (3.55 does not).
@@ -29,6 +31,8 @@ _SMALL_QUERY_PARTS = 4
 # A query of only common words gains little from parts, and they would cost it the time to finish.
 # Up to this many parts' worth of matches it usually fits the clock, so it runs as one statement.
 _COMMON_QUERY_PARTS = 25
+# Before a small query runs as one statement, the rows ranked first are at most this share of its matches.
+_FIRST_SHARE = 4
 # Far above the noise of adding a query's words in another order, far below any real difference.
 _NOISE = 1e-12
 # Scoring one row again counts every word again, so past this many rows one statement is cheaper.
@@ -109,6 +113,7 @@ class _Ranking:
         self.count_up_to_one_part()
         self.pick_rare_words()
         if self.one_statement_fits():
+            self.keep_rarest_rows()
             return self.one_statement()
         if not self.gate:
             # No word is rare enough to start from, so the newest rows are the safe part.
@@ -151,6 +156,15 @@ class _Ranking:
             self.pick_rarest_common_word()
         return not self.unfinished and sum(self.sizes[term] for term in self.terms) <= parts * self.part_rows
 
+    def keep_rarest_rows(self) -> None:
+        """Rank the rarest words' rows first, so that a clock that stops the one statement leaves them."""
+        if not self.gate or not self.left_out() or self.gate_rows() > self.part_rows:
+            return  # The query has only common words, or all of it is one part.
+        total = sum(self.sizes[term] for term in self.terms)
+        while len(self.gate) > 1 and _FIRST_SHARE * self.gate_rows() > total:
+            self.gate.pop()
+        self.best = self.fetch(self.gated(), None, None, self.limit)
+
     def pick_rarest_common_word(self) -> None:
         rarest = self.by_size[:1]
         if len(self.terms) > 1 and rarest and self.sizes[rarest[0]] <= _SMALL_QUERY_PARTS * self.part_rows:
@@ -159,14 +173,21 @@ class _Ranking:
     def left_out(self) -> list[str]:
         return [term for term in self.terms if self.sizes[term] and term not in self.gate]
 
+    def gate_rows(self) -> int:
+        return sum(self.sizes[term] for term in self.gate)
+
+    def gated(self) -> str:
+        return _any([term for term in self.terms if term in self.gate])  # Repeats too: each one adds to a score.
+
     def rank_gate(self) -> None:
         """Rank every row holding a gate word."""
         keep = self.limit + 1
-        gated = _any([term for term in self.terms if term in self.gate])  # Repeats too: each one adds to a score.
+        steps = [self.gated()]  # Leaves the other words out of the scores.
         rest = self.left_out()
-        if rest:  # First, because these are full scores. The next statement leaves the other words out.
-            self.best = _merge(self.best, self.fetch(f"{gated} AND {_any(rest)}", None, None, keep), keep)
-        self.best = _merge(self.best, self.fetch(gated, None, None, keep), keep)
+        if rest:  # Full scores, but this has to read the common words, which can take all the time there is.
+            steps.insert(1 if self.gate_rows() <= self.part_rows else 0, f"{self.gated()} AND {_any(rest)}")
+        for match in steps:
+            self.best = _merge(self.best, self.fetch(match, None, None, keep), keep)
 
     def settled(self) -> bool:
         """No row without a gate word can reach the list. The margin covers float noise."""
@@ -181,13 +202,13 @@ class _Ranking:
             return False
         while not self.settled():
             self.gate.append(next(term for term in self.by_size if term not in self.gate))
-        if 2 * sum(self.sizes[term] for term in self.gate) >= sum(self.sizes.values()):
+        if 2 * self.gate_rows() >= sum(self.sizes.values()):
             return False
         self.rank_gate()
         return True
 
     def in_query_order(self) -> list[Row] | None:
-        """The settled list with noise removed, or None if one statement is the cheaper way."""
+        """The settled list with the noise that can be seen removed, or None if one statement is cheaper."""
         unsure = _unsure(self.best, self.terms, self.sizes, self.top_rowid)
         # At the cut, rows that were not fetched may tie as well.
         if len(unsure) > _MAX_RESCORED or {self.limit - 1, self.limit} <= set(unsure):
@@ -208,7 +229,7 @@ def rank_in_parts(
     edge: Callable[[str, int], int | None],
     fetch: Callable[[str, int | None, int | None, int], list[Row]],
 ) -> tuple[list[Row], bool]:
-    """Return the best rows and whether that is the whole query's list.
+    """Return the best rows and whether that is the whole query's list (up to float noise, see above).
 
     ``terms`` are FTS5 expressions joined by OR. A query of any other shape is passed as one term.
     ``part_rows`` is how many matching rows the first part may rank.
