@@ -3351,16 +3351,16 @@ def scrub_at_rest_command(
     typer.echo(json.dumps(result, sort_keys=True))
 
 
-def _refuse_at_rest(exc: Exception) -> None:
+def _refuse_at_rest(exc: Exception, what: str = "at-rest scrub") -> None:
     refusal = {
-        "error": "at-rest scrub refused or failed",
+        "error": f"{what} refused or failed",
         "error_type": type(exc).__name__,
         "reason": getattr(exc, "reason", "scrub-failed"),
         "detail": getattr(exc, "detail", None),
         # Fixed allowlisted labels only (#1129); never exception text.
         "cause": getattr(exc, "cause", "unknown"),
         "gate": getattr(exc, "gate", None),
-        # Whether a masking run had already committed or left its undo file behind.
+        # Whether a masking run had already committed, and where it left an undo file behind.
         **getattr(exc, "outcome", {}),
     }
     typer.echo(json.dumps(refusal))
@@ -3370,7 +3370,9 @@ def _refuse_at_rest(exc: Exception) -> None:
 _MASK_DB = typer.Option(..., "--db", help="Explicit database path.")
 _MASK_UNDO = typer.Option(..., "--undo-file", help="Private 0600 file with the old fields. HOLDS THE OLD VALUES.")
 _MASK_APPLY = typer.Option(False, "--apply", help="Write. Without it the command only reports what would change.")
-_MASK_EXPECT = typer.Option(None, "--expect-rows", min=0, help="Row total from the dry run; required with --apply.")
+_MASK_EXPECT = typer.Option(
+    None, "--expect-rows", min=0, help="Rows that match now, from the dry run; required with --apply."
+)
 _MASK_APPROVAL = typer.Option(
     None, "--live-approval", help="Who approved changing the live store, when and where. Refused there without it."
 )
@@ -3383,16 +3385,19 @@ def _mask_progress(line: str) -> None:
 @mask_app.command("prepare")
 def mask_prepare(
     db_path: Path = _MASK_DB,
-    plan_path: Path = typer.Option(..., "--plan", help="New 0600 plan file: row ids, hashes, shapes, counts."),
+    plan_path: Path = typer.Option(..., "--plan", help="New 0600 plan file: row ids, keyed hashes, shapes, counts."),
+    undo_path: Path = typer.Option(
+        ..., "--undo-file", help="Where apply will write the undo file. The plan's 0600 key goes beside it, as .key."
+    ),
     kind: str = typer.Option("credentials", "--kind", help="What to mask: credentials."),
 ) -> None:
     """Read-only: choose labelled values and list every place they stand."""
     from ..mask_at_rest import prepare
 
     try:
-        result = prepare(db_path, plan_path, kind=kind, progress=_mask_progress)
+        result = prepare(db_path, plan_path, undo_path, kind=kind, progress=_mask_progress)
     except Exception as exc:
-        _refuse_at_rest(exc)
+        _refuse_at_rest(exc, "masking")
     typer.echo(json.dumps(result, sort_keys=True))
 
 
@@ -3424,7 +3429,7 @@ def mask_apply(
     except Exception as exc:
         if getattr(exc, "outcome", {}).get("undo_file_written"):
             typer.echo(f"{UNDO_WARNING} {undo_path}", err=True)
-        _refuse_at_rest(exc)
+        _refuse_at_rest(exc, "masking")
     if not result["dry_run"]:
         typer.echo(f"{UNDO_WARNING} {result['undo_file']}", err=True)
     typer.echo(json.dumps(result, sort_keys=True))
@@ -3437,14 +3442,26 @@ def mask_undo(
     apply: bool = _MASK_APPLY,
     expect_rows: int | None = _MASK_EXPECT,
     live_approval: str | None = _MASK_APPROVAL,
+    restored_store: bool = typer.Option(
+        False,
+        "--restored-store",
+        help="The masked store was put back from a backup, so it is another file. Every row is still checked.",
+    ),
 ) -> None:
-    """Put the old text back in exactly the masked rows; newer rows are not touched."""
+    """Put the old text back where a row still stands as apply left it; name every row that does not."""
     from ..mask_at_rest import undo
 
     try:
-        result = undo(db_path, undo_path, apply=apply, expect_rows=expect_rows, live_approval=live_approval)
+        result = undo(
+            db_path,
+            undo_path,
+            apply=apply,
+            expect_rows=expect_rows,
+            live_approval=live_approval,
+            restored_store=restored_store,
+        )
     except Exception as exc:
-        _refuse_at_rest(exc)
+        _refuse_at_rest(exc, "masking")
     typer.echo(json.dumps(result, sort_keys=True))
 
 
@@ -3456,7 +3473,7 @@ def mask_verify(db_path: Path = _MASK_DB, undo_path: Path = _MASK_UNDO) -> None:
     try:
         result = verify(db_path, undo_path, progress=_mask_progress)
     except Exception as exc:
-        _refuse_at_rest(exc)
+        _refuse_at_rest(exc, "masking")
     typer.echo(json.dumps(result, sort_keys=True))
     if not result["clean"]:
         raise typer.Exit(1)

@@ -121,6 +121,25 @@ def test_writer_span_emits_start_end_metrics_and_clears_heartbeat(tmp_path, monk
     assert all(statement["max_duration_ms"] >= 0 for statement in finished["statements"])
 
 
+def kernel_says_store_is_open(db_path) -> bool:
+    """Ask the kernel, from another process, for the lock SQLite holds on an open store.
+
+    What follows from a lost lock depends on the SQLite version; the lock itself does not.
+    """
+    code = (
+        "import fcntl, os, struct, sys\n"
+        "fd = os.open(sys.argv[1], os.O_RDWR)\n"
+        "mac = sys.platform == 'darwin'\n"
+        "layout, kind = ('qqihh', 3) if mac else ('hhqqi4x', 0)\n"
+        "shared = (0x40000002, 510)\n"  # SQLite's SHARED range
+        "want = (*shared, 0, fcntl.F_WRLCK, 0) if mac else (fcntl.F_WRLCK, 0, *shared, 0)\n"
+        "answer = struct.unpack(layout, fcntl.fcntl(fd, fcntl.F_GETLK, struct.pack(layout, *want)))\n"
+        "print('free' if answer[kind] == fcntl.F_UNLCK else 'held')\n"
+    )
+    asked = subprocess.run([sys.executable, "-c", code, str(db_path)], capture_output=True, text=True, check=True)
+    return asked.stdout.strip() == "held"
+
+
 def test_measuring_the_wal_keeps_the_open_transaction_exclusive(tmp_path):
     """Closing any descriptor on the database file drops SQLite's own locks on it."""
     from brainlayer.writer_telemetry import _wal_metrics
@@ -129,18 +148,23 @@ def test_measuring_the_wal_keeps_the_open_transaction_exclusive(tmp_path):
     conn = apsw.Connection(str(db_path))
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("CREATE TABLE t(a)")
+    assert kernel_says_store_is_open(db_path)
     size, frames = _wal_metrics(db_path)
     page_size = conn.execute("PRAGMA page_size").fetchone()[0]
     assert frames > 0 and size == 32 + frames * (page_size + 24)
+    assert kernel_says_store_is_open(db_path)
 
     conn.execute("BEGIN IMMEDIATE")
     write = "import sqlite3, sys; c = sqlite3.connect(sys.argv[1], timeout=0); c.execute('INSERT INTO t VALUES(1)'); c.commit()"
     # The first outsider is refused either way, but on leaving it would delete the live WAL.
     for _ in range(2):
-        outsider = subprocess.run([sys.executable, "-c", write, str(db_path)], capture_output=True, text=True)
+        command = [sys.executable, "-c", write, str(db_path)]
+        outsider = subprocess.run(command, capture_output=True, text=True, check=False)
         assert "database is locked" in outsider.stderr
     conn.execute("COMMIT")
     assert conn.execute("SELECT count(*) FROM t").fetchone() == (0,)
+    conn.close()
+    assert not kernel_says_store_is_open(db_path)  # the question can be answered with no
 
 
 def test_finishing_span_wins_race_with_stale_heartbeat_flush(tmp_path, monkeypatch):

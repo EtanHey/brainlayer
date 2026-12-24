@@ -679,40 +679,61 @@ store itself, everywhere the same value stands, with or without a label. It is s
 from `scrub-at-rest`: rows are chosen by value, vectors change too, and it can be undone.
 
 ```bash
-brainlayer mask-at-rest prepare --db /path/to/copy.db --plan plan.json
+brainlayer mask-at-rest prepare --db /path/to/copy.db --plan plan.json --undo-file undo.json
 brainlayer mask-at-rest apply   --db /path/to/copy.db --plan plan.json --undo-file undo.json
 brainlayer mask-at-rest apply   --db /path/to/copy.db --plan plan.json --undo-file undo.json --apply --expect-rows N
 brainlayer mask-at-rest verify  --db /path/to/copy.db --undo-file undo.json
-brainlayer mask-at-rest undo    --db /path/to/copy.db --undo-file undo.json --apply --expect-rows N
+brainlayer mask-at-rest undo    --db /path/to/copy.db --undo-file undo.json
+brainlayer mask-at-rest undo    --db /path/to/copy.db --undo-file undo.json --apply --expect-rows M
 ```
 
-- **prepare** only reads, in short pages, so services can keep running. The plan (mode
-  0600) holds row ids, hashes, shapes and counts, never a value. JSON and URL-encoded
-  forms count as the value. So does a value cut off at the very end of a field, when at
-  least its first 8 characters are there. A shorter start, or a value cut off
-  elsewhere, is not found. A value inside an id, or one whose removal would break a
-  JSON field, is reported as blocked, and apply then refuses the whole plan.
-- **apply** and **undo** report what they would do unless given `--apply`; `N` is
-  `expect_rows` from that report. New embeddings are computed before any service stops.
-  One transaction then changes the rows whose text still has the planned hash, with
-  their hashes, search documents, repair copies and both vectors. A chunk and its search
-  documents change together or are skipped together, and skipped rows are counted. Any
-  write outside the plan aborts all of it. `--drop-vectors` removes the vectors of
-  changed chunks instead, for the pending-embed job to fill.
-- **The undo file holds the old values in readable form** (mode 0600). It is on disk
-  before the commit. A path that git could pick up is refused. Nothing deletes the file:
-  delete it yourself once the undo is no longer needed. Undo restores exactly those rows,
-  leaves newer rows alone, and skips a row edited since.
-- **verify** only reads. It searches every text column for the values in the undo file
-  and exits 1 unless it finds none.
+- **prepare** only reads, in short pages, so services can keep running. The plan holds row
+  ids, positions, shapes, counts and keyed hashes, never a value. The key is a separate
+  file, `undo.json.key`, and apply needs it. JSON and URL-encoded forms count as the
+  value, and a longer copy of a value is masked to its end. A value cut off at the very
+  end of a field counts when at least 8 characters are there after the public start that
+  every token of that provider shares (`sk-proj-`, `github_pat_`, the first part of a JWT).
+  A shorter start, or a value cut off elsewhere, is not found.
+- **Blocked rows** are listed by table, column and row id, with the reason: the value is
+  inside an id, masking would break a JSON field, or two entries (JSON keys, tags or
+  names) would become one. Apply then refuses the whole plan. Repair those rows first.
+- **apply** and **undo** report what they would do unless given `--apply`. `N` and `M` are
+  the `expect_rows` of that report: the rows that match now. Any other number at the time
+  of the write refuses. New embeddings are computed before any service stops.
+- **apply** changes, in one transaction, the rows whose text still has the planned hash,
+  with their hashes, search documents, repair copies and both vectors. A chunk, its tags
+  and its search documents change together or are skipped together. SQLite's own samples
+  of the changed tables (`sqlite_stat4`) are cleared. Any other write, a second write to a
+  planned row or a change to another column aborts all of it. `--drop-vectors` removes the
+  vectors of changed chunks instead, for the pending-embed job to fill.
+- **undo** puts a row back only if it still stands as apply left it. A chunk that was
+  edited, archived, superseded, merged or lost its vectors since is skipped as a whole and
+  named by its id, with what changed. Undo works on the store that apply changed. For a
+  masked store that was put back from a backup, add `--restored-store`.
+- **The undo file holds the old values in readable form.** It is on disk before the
+  commit. If a run is refused after that, the message names the file. Nothing deletes it:
+  delete it and its `.key` yourself once the undo is no longer needed.
+- Plan, key and undo file are mode 0600 and are refused where git could pick them up.
+- **verify** only reads. It searches every text column and SQLite's own samples for the
+  values in the undo file, with two separate matchers, and exits 1 unless neither finds one.
 - **The live store** is refused without `--live-approval "who, when, where"`. With it,
   apply and undo pass the same gates as `scrub-at-rest` (maintenance lock, backup no older
   than 24 hours, quiet window, services stopped and resumed) and also hold the backup lock.
+  Apply also refuses while memories still wait in the queue folder.
 
-This removes values from what the store returns, not from every byte on disk: free pages
-and the search index can still hold old bytes. Source transcripts and existing backups
-keep the old text, so prepare and apply again after restoring an older backup. Replace a
-working credential at its provider first.
+Limits:
+
+- This removes values from what the store returns, not from every byte on disk: free pages
+  and the search index can still hold old bytes.
+- Source transcripts and existing backups keep the old text, so prepare and apply again
+  after restoring an older backup. A queued memory or a session file that is read again
+  can bring back a copy that has no label beside it.
+- The vector of a renamed entity (`kg_vec_entities`) stays as it was.
+- A value stored as a blob is not read.
+- Two tokens can share more than their public start, as JWTs with the same first fields
+  do. A cut-off copy of one is then masked, and reported by verify, as the other.
+
+Replace a working credential at its provider first.
 
 ### Filter command output before sharing
 

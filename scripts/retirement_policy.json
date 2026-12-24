@@ -486,16 +486,6 @@
         "target": "subprocess.run"
       }
     },
-    "14e09cb780d28db9ded40377a752dee8943a32a2b6f205b655a4b3d2f606ea9b": {
-      "non_cloud_purpose": "String escaping only: verify spells out the URL-encoded form of a value to search for it in the local store; opens no connection.",
-      "site": {
-        "call_sha256": "8b60e266647cc6273d91dfc0e9d4d7415563ca1dd925f8e82d6e6315ae2b1e79",
-        "kind": "transport_call",
-        "owner": "<module>._encoded_forms",
-        "path": "src/brainlayer/mask_at_rest.py",
-        "target": "urllib.parse.quote"
-      }
-    },
     "1529ef9a0059121d83c6ea79f86821f7ef102abf5aedd76f88c96890a0777e83": {
       "non_cloud_purpose": "Runs the freshly compiled private Swift reader against synthetic watcher health or the first-flush snapshot copied into the same temporary fixture directory. Local fixture execution only.",
       "site": {
@@ -3092,6 +3082,16 @@
         "target": "subprocess.run"
       }
     },
+    "67fad075c618a468090d97a8afe84991c7b5b76baca562e8854e44cc92898409": {
+      "non_cloud_purpose": "Percent-encodes a value in memory, so verify also finds its URL-escaped spelling; no request is made.",
+      "site": {
+        "call_sha256": "8a1f51bc328f7adb33d8672c3c46b541ae467e304dc2c8074f6d4c0c3aba2934",
+        "kind": "transport_call",
+        "owner": "<module>._url",
+        "path": "src/brainlayer/mask_at_rest.py",
+        "target": "urllib.parse.quote"
+      }
+    },
     "68427ac3b729d89381c318e240ef5d90248c56ae154ad016981891aae488b599": {
       "non_cloud_purpose": "Inactive owner-only AF_UNIX supervisor control or owned local process type metadata; no TCP/MCP/model sender or production command.",
       "site": {
@@ -3982,16 +3982,6 @@
         "owner": "<module>.match_session_to_plan",
         "path": "src/brainlayer/pipeline/plan_linking.py",
         "target": "session.get"
-      }
-    },
-    "859c8fad98beefafe7e22664737900047f2731d027d2703fef0357bd5c277c59": {
-      "non_cloud_purpose": "String escaping only: verify spells out the URL-encoded form of a value to search for it in the local store; opens no connection.",
-      "site": {
-        "call_sha256": "dd2b9f14f23ab29cb7e7f753897f20bf0cf93262f2dab9d0cd98ff8d2b618ff0",
-        "kind": "transport_call",
-        "owner": "<module>._encoded_forms",
-        "path": "src/brainlayer/mask_at_rest.py",
-        "target": "urllib.parse.quote"
       }
     },
     "85bbee5e82d8e076fc5fc0bae895df84e6233cfd0829e1205b2a3f5f10b82aa7": {
@@ -7048,6 +7038,16 @@
         "target": "importlib.util.find_spec"
       }
     },
+    "e7ef1ff74f5de180734350cb1ff59296399e0f7ab94e8427570526e325295d24": {
+      "non_cloud_purpose": "Runs local git rev-parse and check-ignore, with inherited GIT_* settings dropped, to refuse a private file path git could pick up.",
+      "site": {
+        "call_sha256": "375682ee3d303aa3d1ed68620fbfd5fe338c773c64c17a83c62ba57f10317757",
+        "kind": "child_process",
+        "owner": "<module>._git",
+        "path": "src/brainlayer/mask_at_rest.py",
+        "target": "subprocess.run"
+      }
+    },
     "e7ffc8074bdc27c60298bc17b754b873149da3186dae6396cf7f20d72dbc880d": {
       "non_cloud_purpose": "Retained Drive/OAuth backup and local backup supervision, not a model API",
       "site": {
@@ -7816,16 +7816,6 @@
         "owner": "<module>.wal_checkpoint",
         "path": "hooks/session-cleanup.py",
         "target": "sqlite3.connect"
-      }
-    },
-    "ff4b3dbd7d9f7232dc036da006a76f03f6090943ab18859dc218c740aa5dfc70": {
-      "non_cloud_purpose": "Runs local git (rev-parse, check-ignore) to refuse an undo-file path that git could pick up; no network command.",
-      "site": {
-        "call_sha256": "15d56621792d5c4453851c5af77e5437c7ceb94b2e0db1231e20c7220add1105",
-        "kind": "child_process",
-        "owner": "<module>._git",
-        "path": "src/brainlayer/mask_at_rest.py",
-        "target": "subprocess.run"
       }
     }
   }
