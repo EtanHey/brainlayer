@@ -195,6 +195,27 @@ final class SearchIsolationTests: XCTestCase {
         }
     }
 
+    /// A one-shot client behind a pipe closes its sending side as soon as it has asked.
+    func testClientThatStoppedSendingStillGetsItsSearchAnswer() throws {
+        let latch = StatementLatch()
+        let closed = DispatchSemaphore(value: 0)
+        try withServer(latch: latch, configure: { $0.onClientDescriptorClosed = { _ in closed.signal() } }) {
+            let oneShot = try LineClient(path: socketPath)
+            try oneShot.call(1, "brain_search", ["query": "quokka"])
+            XCTAssertEqual(latch.entered.wait(timeout: .now() + 10), .success)
+            XCTAssertEqual(shutdown(oneShot.fd, SHUT_WR), 0)
+            // Arrives after that end-of-file, which gives the server its chance to drop the caller.
+            let other = try LineClient(path: socketPath)
+            try other.send(2, "ping")
+            XCTAssertEqual(try other.next()?["id"] as? Int, 2)
+
+            latch.release.signal()
+            let found = try XCTUnwrap(try oneShot.next(within: 10), "The answer to a finished one-shot call was dropped")
+            XCTAssertTrue(resultText(found).contains("needle-1"), resultText(found))
+            XCTAssertEqual(closed.wait(timeout: .now() + 5), .success, "The connection must close once it is answered")
+        }
+    }
+
     // MARK: - The fallback's limit
 
     /// A statement that runs far past any limit used here, but ends by itself if nothing stops it.
@@ -232,6 +253,13 @@ final class SearchIsolationTests: XCTestCase {
         XCTAssertTrue(whole.text.contains("needle-1"), whole.text)
         XCTAssertFalse(whole.text.contains("stopped at its"), whole.text)
         XCTAssertNil((whole.result["_meta"] as? [String: Any])?["cut"])
+    }
+
+    func testNoticeSeparatesAPartialListFromAnEmptyOne() {
+        let partial = MCPRouter.incompleteSearchNotice(.timeLimit, shown: 2, timeLimit: 8)
+        XCTAssertEqual(partial, "Search stopped at its 8 s limit, so this list is incomplete: try again, or use fewer, rarer words.")
+        let empty = MCPRouter.incompleteSearchNotice(.databaseError(SQLITE_BUSY), shown: 0, timeLimit: 8)
+        XCTAssertTrue(empty.hasPrefix("Search stopped on a database error (SQLite 5) before it found anything."), empty)
     }
 
     func testStoppedUnreadSearchMarksNothingDelivered() throws {

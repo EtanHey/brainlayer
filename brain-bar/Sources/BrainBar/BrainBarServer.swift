@@ -125,6 +125,9 @@ final class BrainBarServer: @unchecked Sendable {
         label: "com.brainlayer.brainbar.backup-tool",
         qos: .utility
     )
+    /// brain_search runs here, one at a time as before. It can wait seconds for the helper and
+    /// then for the fallback, and `queue` also accepts connections and answers `initialize`.
+    private let searchQueue = DispatchQueue(label: "com.brainlayer.brainbar.search", qos: .userInitiated)
     private let daemonHeartbeatQueue = DispatchQueue(
         label: BrainBarServer.daemonHeartbeatQueueLabel,
         qos: .utility
@@ -136,6 +139,7 @@ final class BrainBarServer: @unchecked Sendable {
     private var router: MCPRouter!
     private var database: BrainDatabase!
     private var readDatabase: BrainDatabase?
+    private var searchDatabase: BrainDatabase?
     private var hybridSearchHelperClient: HybridSearchHelperClient?
     private let providedHybridSearchClient: HybridSearchClientProtocol?
     private let enableHybridSearchHelper: Bool
@@ -178,6 +182,7 @@ final class BrainBarServer: @unchecked Sendable {
             self.onFixtureDrainStartedForTesting?()
         }) == .finished else { return .timedOut }
         guard drainFixtureQueueForTesting(backupToolQueue, deadline: deadline) == .finished,
+              drainFixtureQueueForTesting(searchQueue, deadline: deadline) == .finished,
               (router?.finishOwnedWorkForTesting(deadline: deadline) ?? .finished) == .finished,
               fixtureWork.wait(timeout: deadline) == .success else { return .timedOut }
         // Only drained owners can reach handle closure. A timed-out caller still
@@ -263,6 +268,10 @@ final class BrainBarServer: @unchecked Sendable {
     struct ClientState {
         let connectedAt: TimeInterval
         var pendingRequests = 0
+        var searchesInFlight = 0
+        /// The client closed its sending side but still waits for search answers. `source` is
+        /// suspended then, because end-of-file would fire it without pause.
+        var finishedSending = false
         var source: DispatchSourceRead
         var framing: MCPFraming
         let paletteSession: MCPRouter.PaletteSession
@@ -509,7 +518,7 @@ final class BrainBarServer: @unchecked Sendable {
         guard database == nil, !databaseOpenInProgress else { return }
 
         if let providedDatabase {
-            finishDatabaseOpen(providedDatabase, readDatabase: providedDatabase)
+            finishDatabaseOpen(providedDatabase, readDatabase: providedDatabase, searchDatabase: providedDatabase)
             return
         }
 
@@ -531,46 +540,55 @@ final class BrainBarServer: @unchecked Sendable {
                     runMigrations: false
                 )
             )
-            let readDB = db.isOpen
-                ? BrainDatabase(
+            func openReader() -> BrainDatabase? {
+                guard db.isOpen else { return nil }
+                return BrainDatabase(
                     path: dbPath,
                     openConfiguration: .init(
                         busyTimeoutMillis: Self.readOnlyBusyTimeoutMillis,
                         readOnly: true
                     )
                 )
-                : nil
+            }
+            let readDB = openReader()
+            let searchDB = openReader()
 #if DEBUG
-            if let readDB { self?.onSearchDatabaseOpenedForTesting?(readDB) }
+            if let searchDB { self?.onSearchDatabaseOpenedForTesting?(searchDB) }
 #endif
             self?.queue.async { [weak self] in
 #if DEBUG
                 defer { fixtureWork.leave() }
 #endif
                 self?.databaseOpenInProgress = false
-                self?.finishDatabaseOpen(db, readDatabase: readDB)
+                self?.finishDatabaseOpen(db, readDatabase: readDB, searchDatabase: searchDB)
             }
         }
     }
 
-    private func finishDatabaseOpen(_ db: BrainDatabase, readDatabase readDB: BrainDatabase?) {
+    private func finishDatabaseOpen(
+        _ db: BrainDatabase,
+        readDatabase readDB: BrainDatabase?,
+        searchDatabase searchDB: BrainDatabase?
+    ) {
+        func closeOwned() {
+            guard providedDatabase == nil else { return }
+            searchDB?.close()
+            readDB?.close()
+            db.close()
+        }
         guard listenSource != nil else {
-            if providedDatabase == nil {
-                if let readDB, readDB !== db {
-                    readDB.close()
-                }
-                db.close()
-            }
+            closeOwned()
             return
         }
 
-        if db.isOpen, let readDB, readDB.isOpen {
+        if db.isOpen, let readDB, readDB.isOpen, let searchDB, searchDB.isOpen {
             databaseRetryWorkItem?.cancel()
             databaseRetryWorkItem = nil
             lastDatabaseRetryDelayMillis = nil
             database = db
             readDatabase = readDB
-            router.setDatabases(write: db, read: readDB)
+            searchDatabase = searchDB
+            router.setDatabases(write: db, read: readDB, search: searchDB)
             hybridSearchHelperClient?.startWarming()
             onDatabaseReady?(db)
             brainBus.publish(.dbBusy(false))
@@ -580,13 +598,8 @@ final class BrainBarServer: @unchecked Sendable {
             return
         }
 
-        let lastOpenError = db.isOpen ? readDB?.lastOpenError : db.lastOpenError
-        if providedDatabase == nil {
-            if let readDB, readDB !== db {
-                readDB.close()
-            }
-            db.close()
-        }
+        let lastOpenError = db.lastOpenError ?? readDB?.lastOpenError ?? searchDB?.lastOpenError
+        closeOwned()
         NSLog("[BrainBar] ⚠️ DATABASE FAILED TO OPEN — tools/call will return errors (%@)", dbPath)
         brainBus.publish(.dbBusy(true))
         scheduleDatabaseRetry(lastError: lastOpenError)
@@ -674,6 +687,11 @@ final class BrainBarServer: @unchecked Sendable {
                 return
             }
             if n < 0 { transportHealth?.record(.readErrors) }
+            if n == 0, let state = clients[fd], state.searchesInFlight > 0, Self.peerIsStillOpen(fd) {
+                clients[fd]?.finishedSending = true
+                state.source.suspend()
+                return
+            }
             disconnectClient(fd: fd)
             return
         }
@@ -706,6 +724,12 @@ final class BrainBarServer: @unchecked Sendable {
                     useContentLength: state.usesContentLengthFraming
                 )
                 trace("  DEFERRED response for method=\(method) to backup queue")
+                continue
+            }
+            // During a backup snapshot handleMessage refuses searches, as it always has.
+            if !backupToolCallInProgress, parseToolCall(msg)?.name == "brain_search" {
+                handleSearchAsync(fd: fd, request: msg, useContentLength: state.usesContentLengthFraming)
+                trace("  DEFERRED response for method=\(method) to search queue")
                 continue
             }
             let paletteBeforeCall = parseToolCall(msg)?.name == "expand_palette"
@@ -810,6 +834,45 @@ final class BrainBarServer: @unchecked Sendable {
             && readDatabase != nil
             && database != nil
             && readDatabase !== database
+    }
+
+    /// Runs one search off the request queue and answers when it is done. JSON-RPC matches
+    /// replies by id, so this client's later calls may be answered first.
+    private func handleSearchAsync(fd: Int32, request: [String: Any], useContentLength: Bool) {
+        guard let router, let session = clients[fd]?.paletteSession else { return }
+        clients[fd]?.searchesInFlight += 1
+        let requestBox = SendableBox(request)
+        searchQueue.async { [weak self] in
+            // Nobody is waiting for it any more; the next client's search should not have to.
+            guard !session.isDisconnected else { return }
+            let responseBox = SendableBox(router.handle(requestBox.value, session: session))
+            self?.queue.async { [weak self] in
+                // The descriptor may already belong to another client.
+                guard let self, clients[fd]?.paletteSession === session else { return }
+                clients[fd]?.searchesInFlight -= 1
+                if !responseBox.value.isEmpty {
+                    sendResponse(fd: fd, response: responseBox.value, useContentLength: useContentLength)
+                    trace("  SENT async response for brain_search")
+                }
+                if let state = clients[fd], state.finishedSending, state.searchesInFlight == 0 {
+                    disconnectClient(fd: fd)
+                }
+            }
+        }
+    }
+
+    /// Tells a client that only stopped sending (a one-shot call through a pipe) from one that is
+    /// gone: a read returns end-of-file for both, but a closed peer no longer has a pid.
+    private static func peerIsStillOpen(_ fd: Int32) -> Bool {
+        var pid: pid_t = 0
+        var size = socklen_t(MemoryLayout<pid_t>.size)
+        return getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) == 0
+    }
+
+    private static func cancelSource(of state: ClientState) {
+        state.source.cancel()
+        // A suspended source never runs its cancel handler, which closes the descriptor.
+        if state.finishedSending { state.source.resume() }
     }
 
     /// VACUUM INTO can run for minutes on the production database. It must not
@@ -1200,7 +1263,8 @@ final class BrainBarServer: @unchecked Sendable {
                 try? database?.markSubscriberDisconnected(agentID: agentID)
             }
         }
-        clients[fd]?.source.cancel()
+        state.paletteSession.markDisconnected()
+        Self.cancelSource(of: state)
         clients.removeValue(forKey: fd)
         NSLog("[BrainBar] Client disconnected (fd: %d)", fd)
     }
@@ -1245,7 +1309,8 @@ final class BrainBarServer: @unchecked Sendable {
             if let subscriptionID = state.brainBusSubscriptionID {
                 brainBus.unsubscribeSynchronously(subscriptionID)
             }
-            state.source.cancel()
+            state.paletteSession.markDisconnected()
+            Self.cancelSource(of: state)
         }
         clients.removeAll()
         transportHealth?.publish(dbPath: dbPath, inFlight: 0, stopped: true, persistentConnections: persistent)
@@ -1261,6 +1326,10 @@ final class BrainBarServer: @unchecked Sendable {
         flushDeferredSubscriberDisconnects()
         let writeDatabase = database
         if providedDatabase == nil {
+            if let searchDatabase {
+                // Behind a search that is still running, so shutdown does not wait for it.
+                searchQueue.async { searchDatabase.close() }
+            }
             if let readDatabase, let writeDatabase, readDatabase !== writeDatabase {
                 readDatabase.close()
             }
@@ -1275,6 +1344,7 @@ final class BrainBarServer: @unchecked Sendable {
             }
         }
         readDatabase = nil
+        searchDatabase = nil
         database = nil
         hybridSearchHelperClient?.stop()
         hybridSearchHelperClient = nil

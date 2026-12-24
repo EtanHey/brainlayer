@@ -1505,6 +1505,45 @@ final class BrainDatabase: @unchecked Sendable {
         try refreshSearchStatistics()
     }
 
+    /// What a search found, and whether it got to look everywhere.
+    struct SearchOutcome {
+        enum Incomplete: Equatable {
+            case timeLimit
+            case databaseError(Int32)
+        }
+
+        var rows: [[String: Any]] = []
+        /// Highest rowid seen: the delivery watermark of an unread search.
+        var maxRowID: Int64 = 0
+        /// Nil when every statement ran to its end. Otherwise `rows` is only what was found before.
+        var incomplete: Incomplete?
+    }
+
+    /// Stops a connection's running statement once its time is up. SQLite calls the handler on the
+    /// searching thread, so nothing can outlive the search or hit the connection's next user.
+    private final class StatementDeadline {
+        /// Virtual-machine steps between checks. Measured 2026-12-24 on the 16 GB store: 1000 left
+        /// up to 2.0 s between checks, 100 left up to 0.8 s.
+        private static let stepsPerCheck: Int32 = 100
+        private let uptimeNanoseconds: UInt64
+        private(set) var expired = false
+
+        init(seconds: TimeInterval) {
+            uptimeNanoseconds = DispatchTime.now().uptimeNanoseconds + UInt64(max(0, seconds) * 1_000_000_000)
+        }
+
+        func install(on db: OpaquePointer) {
+            sqlite3_progress_handler(db, Self.stepsPerCheck, { context in
+                guard let context else { return 0 }
+                let deadline = Unmanaged<StatementDeadline>.fromOpaque(context).takeUnretainedValue()
+                guard DispatchTime.now().uptimeNanoseconds >= deadline.uptimeNanoseconds else { return 0 }
+                deadline.expired = true
+                return 1
+            }, Unmanaged.passUnretained(self).toOpaque())
+        }
+    }
+
+    /// Search with no time limit; an unread search also moves the subscriber's delivery watermark.
     func search(
         query: String,
         limit: Int,
@@ -1519,14 +1558,85 @@ final class BrainDatabase: @unchecked Sendable {
         transactionLock.lock()
         defer { transactionLock.unlock() }
         guard db != nil else { throw DBError.notOpen }
+        let subscriber = unreadOnly ? try subscriberID.flatMap { try subscription(agentID: $0) } : nil
+        let outcome = try search(
+            query: query,
+            limit: limit,
+            project: project,
+            source: source,
+            tag: tag,
+            importanceMin: importanceMin,
+            subscriber: subscriber,
+            unreadOnly: unreadOnly,
+            includeHiddenSourceClasses: includeHiddenSourceClasses,
+            timeLimit: nil
+        )
+        if unreadOnly, let subscriberID, outcome.maxRowID > 0 {
+            try markDelivered(agentID: subscriberID, seq: outcome.maxRowID)
+        }
+        return outcome.rows
+    }
+
+    /// Search that stops at `timeLimit` seconds and says so. It only reads, so it can run on a
+    /// read-only connection. For an unread search the caller looks up the subscriber and marks
+    /// the messages delivered, because both of those need the writable one.
+    func search(
+        query: String,
+        limit: Int,
+        project: String?,
+        source: String?,
+        tag: String?,
+        importanceMin: Double?,
+        subscriber: SubscriberRecord?,
+        unreadOnly: Bool,
+        includeHiddenSourceClasses: Bool,
+        timeLimit: TimeInterval?
+    ) throws -> SearchOutcome {
+        transactionLock.lock()
+        defer { transactionLock.unlock() }
+        guard let db else { throw DBError.notOpen }
+        let deadline = timeLimit.map(StatementDeadline.init(seconds:))
+        deadline?.install(on: db)
+        defer { if deadline != nil { sqlite3_progress_handler(db, 0, nil, nil) } }
+
+        var outcome = SearchOutcome()
+        do {
+            try collectSearchRows(
+                into: &outcome,
+                query: query,
+                limit: limit,
+                project: project,
+                source: source,
+                tag: tag,
+                importanceMin: importanceMin,
+                subscriber: subscriber,
+                unreadOnly: unreadOnly,
+                includeHiddenSourceClasses: includeHiddenSourceClasses
+            )
+        } catch {
+            // A statement stopped while it was being prepared throws; keep what was already found.
+            guard deadline?.expired == true else { throw error }
+        }
+        if deadline?.expired == true { outcome.incomplete = .timeLimit }
+        return outcome
+    }
+
+    private func collectSearchRows(
+        into outcome: inout SearchOutcome,
+        query: String,
+        limit: Int,
+        project: String?,
+        source: String?,
+        tag: String?,
+        importanceMin: Double?,
+        subscriber: SubscriberRecord?,
+        unreadOnly: Bool,
+        includeHiddenSourceClasses: Bool
+    ) throws {
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        var subscribedTags: [String] = []
-        var ackFloor: Int64 = 0
-        if unreadOnly, let subscriberID, let record = try subscription(agentID: subscriberID) {
-            subscribedTags = record.tags
-            ackFloor = record.lastAckedSeq
-        }
+        let subscribedTags = unreadOnly ? subscriber?.tags ?? [] : []
+        let ackFloor = unreadOnly ? subscriber?.lastAckedSeq ?? 0 : 0
 
         if !unreadOnly,
            let exact = try exactChunkIDSearchResult(
@@ -1538,16 +1648,21 @@ final class BrainDatabase: @unchecked Sendable {
                importanceMin: importanceMin,
                includeHiddenSourceClasses: includeHiddenSourceClasses
            ) {
-            return exact
+            outcome.rows = exact
+            return
         }
 
         let expandedQueries = expandedSearchQueries(trimmedQuery)
-        var results: [[String: Any]] = []
         var seenChunkIDs = Set<String>()
-        var maxRowID: Int64 = 0
+
+        func add(_ found: (rows: [[String: Any]], maxRowID: Int64, endCode: Int32)) {
+            outcome.maxRowID = max(outcome.maxRowID, found.maxRowID)
+            if found.endCode != SQLITE_DONE { outcome.incomplete = .databaseError(found.endCode) }
+            appendDeduped(found.rows, to: &outcome.rows, seenChunkIDs: &seenChunkIDs, limit: limit)
+        }
 
         for expandedQuery in expandedQueries {
-            let searchResult = try runFTSSearch(
+            add(try runFTSSearch(
                 tableName: "chunks_fts",
                 matchQuery: sanitizeFTS5Query(expandedQuery),
                 limit: max(limit, 1),
@@ -1559,17 +1674,15 @@ final class BrainDatabase: @unchecked Sendable {
                 ackFloor: ackFloor,
                 unreadOnly: unreadOnly,
                 includeHiddenSourceClasses: includeHiddenSourceClasses
-            )
-            maxRowID = max(maxRowID, searchResult.maxRowID)
-            appendDeduped(searchResult.rows, to: &results, seenChunkIDs: &seenChunkIDs, limit: limit)
-            if results.count >= limit { break }
+            ))
+            if outcome.rows.count >= limit { break }
         }
 
-        if results.count < limit, (try? tableExists("chunks_fts_trigram")) == true {
+        if outcome.rows.count < limit, (try? tableExists("chunks_fts_trigram")) == true {
             for expandedQuery in expandedQueries {
                 let trigramQuery = sanitizeTrigramFTS5Query(expandedQuery)
                 guard !trigramQuery.isEmpty else { continue }
-                let searchResult = try runFTSSearch(
+                add(try runFTSSearch(
                     tableName: "chunks_fts_trigram",
                     matchQuery: trigramQuery,
                     limit: max(limit, 1),
@@ -1581,18 +1694,10 @@ final class BrainDatabase: @unchecked Sendable {
                     ackFloor: ackFloor,
                     unreadOnly: unreadOnly,
                     includeHiddenSourceClasses: includeHiddenSourceClasses
-                )
-                maxRowID = max(maxRowID, searchResult.maxRowID)
-                appendDeduped(searchResult.rows, to: &results, seenChunkIDs: &seenChunkIDs, limit: limit)
-                if results.count >= limit { break }
+                ))
+                if outcome.rows.count >= limit { break }
             }
         }
-
-        if unreadOnly, let subscriberID, maxRowID > 0 {
-            try markDelivered(agentID: subscriberID, seq: maxRowID)
-        }
-
-        return results
     }
 
     private func runFTSSearch(
@@ -1607,7 +1712,7 @@ final class BrainDatabase: @unchecked Sendable {
         ackFloor: Int64,
         unreadOnly: Bool,
         includeHiddenSourceClasses: Bool = false
-    ) throws -> (rows: [[String: Any]], maxRowID: Int64) {
+    ) throws -> (rows: [[String: Any]], maxRowID: Int64, endCode: Int32) {
         transactionLock.lock()
         defer { transactionLock.unlock() }
         guard let db else { throw DBError.notOpen }
@@ -1683,16 +1788,18 @@ final class BrainDatabase: @unchecked Sendable {
 
         var results: [[String: Any]] = []
         var maxRowID: Int64 = 0
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        var endCode = sqlite3_step(stmt)
+        while endCode == SQLITE_ROW {
             let rowID = sqlite3_column_int64(stmt, 0)
             maxRowID = max(maxRowID, rowID)
             // FTS5 rank is negative (lower = better match). Negate for a positive score.
             let rawRank = sqlite3_column_double(stmt, 12)
             let score = max(0, -rawRank)
             results.append(searchRow(from: stmt, score: score, sourceClassColumn: 13))
+            endCode = sqlite3_step(stmt)
         }
 
-        return (results, maxRowID)
+        return (results, maxRowID, endCode)
     }
 
     private static func makeChunkID() -> String {

@@ -9,6 +9,7 @@
 
 import Foundation
 import BrainBarLifecycle
+import os
 
 final class MCPRouter: @unchecked Sendable {
     private enum ToolProfile {
@@ -73,11 +74,17 @@ final class MCPRouter: @unchecked Sendable {
     final class PaletteSession: @unchecked Sendable {
         private let lock = NSLock()
         private var expanded = false
+        private var disconnected = false
         let conversationID: String
 
         init(conversationID: String = "mcp-\(UUID().uuidString.lowercased())") {
             self.conversationID = conversationID
         }
+
+        /// Its client is gone, so work still waiting for it can be dropped.
+        var isDisconnected: Bool { lock.withLock { disconnected } }
+
+        func markDisconnected() { lock.withLock { disconnected = true } }
 
         func isExpanded() -> Bool {
             lock.lock()
@@ -226,8 +233,12 @@ final class MCPRouter: @unchecked Sendable {
         }
     }
 
+    private static let logger = BrainBarLog.logger("router")
+    /// Searches and backups run off the request queue, so the handles are read from several threads.
+    private let handleLock = NSLock()
     private var database: BrainDatabase?
     private var readDatabase: BrainDatabase?
+    private var searchDatabase: BrainDatabase?
     private let hybridSearchClient: HybridSearchClientProtocol?
     private let dbPath: String?
     private let hybridFlightLock = NSLock()
@@ -459,9 +470,14 @@ final class MCPRouter: @unchecked Sendable {
 
     /// Inject separate write and read handles. Read tools use the read handle so
     /// WAL readers do not inherit write-handle busy_timeout or transaction state.
-    func setDatabases(write writeDB: BrainDatabase, read readDB: BrainDatabase) {
-        database = writeDB
-        readDatabase = readDB
+    /// Searches get a third handle: a running search holds its connection's lock, and
+    /// the other read tools answer on the request queue.
+    func setDatabases(write writeDB: BrainDatabase, read readDB: BrainDatabase, search searchDB: BrainDatabase? = nil) {
+        handleLock.withLock {
+            database = writeDB
+            readDatabase = readDB
+            searchDatabase = searchDB ?? readDB
+        }
         entityCache.load(from: readDB)
         entityCache.startRefreshTimer(db: readDB)
         scheduleDrainForExistingPendingStores(db: writeDB)
@@ -481,7 +497,7 @@ final class MCPRouter: @unchecked Sendable {
     /// Resume durable stores queued while the socket's VACUUM INTO was running.
     /// A restart also scans the same queue in setDatabases.
     func scheduleDrainAfterBackup() {
-        guard let database else { return }
+        guard let database = handleLock.withLock({ self.database }) else { return }
         scheduleDrainForExistingPendingStores(db: database)
     }
 
@@ -612,14 +628,21 @@ final class MCPRouter: @unchecked Sendable {
     }
 
     private func readDB() throws -> BrainDatabase {
-        guard let db = readDatabase ?? database else {
+        guard let db = handleLock.withLock({ readDatabase ?? database }) else {
+            throw ToolError.noDatabase
+        }
+        return db
+    }
+
+    private func searchDB() throws -> BrainDatabase {
+        guard let db = handleLock.withLock({ searchDatabase }) else {
             throw ToolError.noDatabase
         }
         return db
     }
 
     private func writeDB() throws -> BrainDatabase {
-        guard let db = database else {
+        guard let db = handleLock.withLock({ database }) else {
             throw ToolError.noDatabase
         }
         return db
@@ -915,10 +938,9 @@ final class MCPRouter: @unchecked Sendable {
         if unreadOnly && subscriberID == nil {
             throw ToolError.missingParameter("agent_id")
         }
-        // Unread search marks messages delivered (a write), so it must run on the
-        // writable connection. Plain reads stay on the read-only connection to
-        // avoid contending for the single-writer lock.
-        let db = unreadOnly ? try writeDB() : try readDB()
+        // Every search reads on the search connection. An unread search uses the writable one
+        // only to look up its subscriber and to mark delivery, so it never holds up brain_store.
+        let db = try searchDB()
         SearchProfileLogger.log(
             scope: "search.brainbar",
             step: "router_dispatch",
@@ -948,31 +970,50 @@ final class MCPRouter: @unchecked Sendable {
 
         func searchViaBrainBarDatabase(reason: String) throws -> (text: String, metadata: [String: Any]) {
             let localStart = SearchProfileLogger.now()
-            let results = try db.search(
+            let subscriber = unreadOnly ? try subscriberID.flatMap { try writeDB().subscription(agentID: $0) } : nil
+            let found = try db.search(
                 query: query,
                 limit: limit,
                 project: project,
                 source: source,
                 tag: tag,
                 importanceMin: importanceMin,
-                subscriberID: subscriberID,
+                subscriber: subscriber,
                 unreadOnly: unreadOnly,
-                includeHiddenSourceClasses: includeHiddenSourceClasses
+                includeHiddenSourceClasses: includeHiddenSourceClasses,
+                timeLimit: localSearchTimeLimit
             )
-            timing.localMS = SearchProfileLogger.durationMS(since: localStart)
+            // An incomplete unread search marks nothing: its messages must come back next time.
+            if unreadOnly, let subscriberID, found.incomplete == nil, found.maxRowID > 0 {
+                try writeDB().markDelivered(agentID: subscriberID, seq: found.maxRowID)
+            }
+            let localMS = SearchProfileLogger.durationMS(since: localStart)
+            timing.localMS = localMS
+            let cut = found.incomplete.map(Self.cutCode)
+            // Public on purpose (fixed codes and numbers only): NSLog text is redacted in the
+            // unified log, which left the 2026-12-24 stall without a recorded reason.
+            Self.logger.notice("search fallback reason=\(reason, privacy: .public) ms=\(Int(localMS), privacy: .public) cut=\(cut ?? "none", privacy: .public)")
             let start = SearchProfileLogger.now()
             defer { timing.formatMS = SearchProfileLogger.durationMS(since: start) }
-            let typedResults = results.map(SearchResult.init(payload:))
-            return (
-                TextFormatter.formatSearchResults(
+            let typedResults = found.rows.map(SearchResult.init(payload:))
+            var text = ""
+            // "No results found" would be a lie about a search that did not finish.
+            if found.incomplete == nil || !typedResults.isEmpty {
+                text = TextFormatter.formatSearchResults(
                     query: query,
                     results: typedResults,
                     total: typedResults.count,
                     detail: args["detail"] as? String ?? "compact",
                     scopedProject: project
-                ),
-                ["_meta": ["s": "l", "why": reason]]
-            )
+                )
+            }
+            var route = ["s": "l", "why": reason]
+            if let incomplete = found.incomplete {
+                let notice = Self.incompleteSearchNotice(incomplete, shown: typedResults.count, timeLimit: localSearchTimeLimit)
+                text += text.isEmpty ? notice : "\n" + notice
+                route["cut"] = cut
+            }
+            return (text, ["_meta": route])
         }
 
         let textSection: String
@@ -1069,6 +1110,28 @@ final class MCPRouter: @unchecked Sendable {
         return ToolOutput(text: text, metadata: output)
     }
 
+    private static func cutCode(_ incomplete: BrainDatabase.SearchOutcome.Incomplete) -> String {
+        switch incomplete {
+        case .timeLimit: return "time_limit"
+        case .databaseError: return "database_error"
+        }
+    }
+
+    static func incompleteSearchNotice(
+        _ incomplete: BrainDatabase.SearchOutcome.Incomplete,
+        shown: Int,
+        timeLimit: TimeInterval
+    ) -> String {
+        let cause: String
+        switch incomplete {
+        case .timeLimit: cause = "Search stopped at its \(String(format: "%g", timeLimit)) s limit"
+        case .databaseError(let code): cause = "Search stopped on a database error (SQLite \(code))"
+        }
+        return shown == 0
+            ? cause + " before it found anything. This does not mean nothing matches: try again, or use fewer, rarer words."
+            : cause + ", so this list is incomplete: try again, or use fewer, rarer words."
+    }
+
     private func hybridSearchResponseIsEmpty(_ response: HybridSearchResponse) -> Bool {
         if let structured = response.metadata["structuredContent"] as? [String: Any] {
             if let total = structured["total"] as? Int {
@@ -1160,6 +1223,7 @@ final class MCPRouter: @unchecked Sendable {
 
     // Wire contract: _meta.s is h (hybrid helper) or l (local lexical fallback).
     // Only fallback includes why; these route values are stable for share measurements.
+    // _meta.cut appears only on a fallback that did not finish: time_limit or database_error.
     private func sanitizedHybridMetadata(_ metadata: [String: Any]) -> [String: Any] {
         var allowed: [String: Any] = [:]
         if var structuredContent = metadata["structuredContent"] as? [String: Any] {
