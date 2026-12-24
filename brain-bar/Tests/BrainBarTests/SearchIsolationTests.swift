@@ -219,13 +219,13 @@ final class SearchIsolationTests: XCTestCase {
     // MARK: - The fallback's limit
 
     /// A statement that runs far past any limit used here, but ends by itself if nothing stops it.
+    /// The temporary view hides the real table on the connection that runs this, and only there.
     private static let slowAliases = """
-        ALTER TABLE kg_entity_aliases RENAME TO held_aliases;
-        CREATE VIEW kg_entity_aliases AS
+        CREATE TEMP VIEW kg_entity_aliases AS
         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000000)
         SELECT 'a' || i AS alias, 'e1' AS entity_id FROM n;
         """
-    private static let normalAliases = "DROP VIEW kg_entity_aliases; ALTER TABLE held_aliases RENAME TO kg_entity_aliases;"
+    private static let normalAliases = "DROP VIEW temp.kg_entity_aliases;"
 
     private func search(_ router: MCPRouter, _ arguments: [String: Any] = [:]) throws -> (result: [String: Any], text: String) {
         let reply = router.handle(["jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": [
@@ -272,11 +272,11 @@ final class SearchIsolationTests: XCTestCase {
         router.setDatabases(write: writer, read: reader)
         let unread: [String: Any] = ["agent_id": "reader", "unread_only": true]
 
-        writer.exec(Self.slowAliases)
+        reader.exec(Self.slowAliases)
         XCTAssertTrue(try search(router, unread).text.contains("stopped at its"))
         XCTAssertEqual(try writer.subscription(agentID: "reader")?.lastDeliveredSeq, 0)
 
-        writer.exec(Self.normalAliases)
+        reader.exec(Self.normalAliases)
         XCTAssertTrue(try search(router, unread).text.contains("needle-1"))
         XCTAssertGreaterThan(try XCTUnwrap(writer.subscription(agentID: "reader")).lastDeliveredSeq, 0)
     }
