@@ -46,9 +46,9 @@
 - Create `~/.config/brainlayer/entity-cards-off` to hide entity cards in prompt hooks while keeping ranked notes. Cards are on by default (#2004).
 
 ### Fixed
-- Search can find short and just-saved notes by their opening words even when partial matches crowd them out (#2002).
+- Interactive search finds a note by its opening words, including one- to three-word queries and notes saved before embedding, even when shorter partial matches crowd it out (#2002).
 - The secret scrubber catches labelled values in escaped JSON, both Notion token formats, values spanning scan windows, and a second labelled value beside a known token. Short `key` and `stable_key` identifiers stay readable (#2003).
-- The write queue narrows near-duplicate checks to the same UTC week. In a replay of 500 paired writes, mean and worst-case processing times fell while the median rose, excluding commits and embedding (#2005).
+- The write queue now filters near-duplicate candidates to the incoming note's UTC week before ranking them. In a replay of 500 paired writes, mean and worst-case processing times fell while the median rose, excluding commits and embedding (#2005).
 
 ## [1.6.32] - 2026-12-23
 
