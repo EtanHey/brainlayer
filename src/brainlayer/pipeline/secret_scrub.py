@@ -91,18 +91,20 @@ _LABEL_KEYWORD = r"(?:key|token|secret|password|api|auth|access)"
 # "key-" took ~20 s, and a 128 KB scan window could stall ingest for hours.
 # The label still ends on a word character, as the old \b required. The
 # optional quotes may be escaped when the assignment is inside a JSON string.
-_SECRET_LABEL_RE = re.compile(
+_SECRET_LABEL_PATTERN = (
     r"(?<![A-Za-z0-9_.-])"
     rf"(?=[A-Za-z0-9_.-]*?{_LABEL_KEYWORD})"
     r"(?P<label>[A-Za-z0-9_.-]*[A-Za-z0-9_])"
     r"""(?P<label_quote>(?:\\*["'])?)\s*[=:]\s*"""
     r"""(?P<quote>(?:\\*["'])?)"""
     rf"(?P<value>[A-Za-z0-9_./+=:-]{{{MIN_ENTROPY_TOKEN_LENGTH},}})"
-    r"(?P=quote)",
-    re.IGNORECASE,
 )
-_STABLE_NAME_RE = re.compile(r"[a-z]{2,}([-_])[a-z]{2,}(?:\1[a-z]{2,})+(?:-[0-9]{4}-[0-9]{2}-[0-9]{2})?")
-_NAMESPACED_ID_RE = re.compile(r"[a-z]+:(?=[A-Za-z0-9]{1,16}:)[A-Za-z]{2,}(?:[0-9][A-Za-z]+)?:[0-9]+")
+_SECRET_LABEL_RE = re.compile(_SECRET_LABEL_PATTERN + r"(?P=quote)", re.IGNORECASE)
+# A provider can cut a quoted assignment in two. Only a gap ending at a
+# provider may terminate a value without its closing quote.
+_BEFORE_PROVIDER_RE = re.compile(_SECRET_LABEL_PATTERN + r"(?:(?P=quote)|\Z)", re.IGNORECASE)
+_STABLE_NAME_RE = re.compile(r"[a-z]{2,11}([-_])[a-z]{2,11}(?:\1[a-z]{2,11})+(?:-[0-9]{4}-[0-9]{2}-[0-9]{2})?")
+_NAMESPACED_ID_RE = re.compile(r"[a-z]{1,16}:(?=[A-Za-z0-9]{1,16}:)[A-Za-z]{2,}(?:[0-9][A-Za-z]+)?:[0-9]{1,16}")
 _TOKEN_RE = re.compile(r"\b[A-Za-z0-9_./+=:-]{24,}\b")
 _HEX_RE = re.compile(r"\b[0-9a-fA-F]{16,}\b")
 _UUID_RE = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
@@ -123,10 +125,26 @@ def scrub_secrets(text: str, *, providers: frozenset[str] | None = None) -> Secr
     if providers is not None:
         spans = [span for span in spans if span.provider in providers]
     else:
-        # Earlier windows may have only part of an assignment. Only providers take precedence.
-        provider_spans = spans.copy()
-        for start, end in windows:
-            spans.extend(_assignment_redactions(text[start:end], provider_spans, offset=start))
+        # Scan assignments on the original text: a closing quote or the end of a
+        # value can be arbitrarily far beyond the window containing its label.
+        providers_by_start = sorted(spans, key=lambda span: span.start)
+        provider_index = _SpanIndex(providers_by_start)
+        spans.extend(_assignment_redactions(text, provider_index))
+        # A greedy assignment can consume another label after a provider. Replay
+        # only disjoint gaps, never the entire suffix per provider. Keep the first
+        # pass for labels that themselves contain a provider and for quoted values.
+        if providers_by_start:
+            cursor = 0
+            for provider in providers_by_start:
+                if provider.start - cursor >= MIN_ENTROPY_TOKEN_LENGTH:
+                    spans.extend(
+                        _assignment_redactions(
+                            text[cursor : provider.start], provider_index, offset=cursor, pattern=_BEFORE_PROVIDER_RE
+                        )
+                    )
+                cursor = max(cursor, provider.end)
+            if len(text) - cursor >= MIN_ENTROPY_TOKEN_LENGTH:
+                spans.extend(_assignment_redactions(text[cursor:], provider_index, offset=cursor))
     # A window may end mid-token. Prefer the complete match from the next window.
     spans = _without_overlaps(sorted(spans, key=lambda item: (item.start, -item.end)))
 
@@ -134,8 +152,9 @@ def scrub_secrets(text: str, *, providers: frozenset[str] | None = None) -> Secr
     if providers is not None:
         return SecretScrubResult(text=scrubbed, redactions=spans)
     quarantine: list[QuarantinedToken] = []
+    redaction_index = _SpanIndex(spans)
     for start, end in windows:
-        quarantine.extend(_quarantine_unlabeled_entropy(text[start:end], spans, offset=start))
+        quarantine.extend(_quarantine_unlabeled_entropy(text[start:end], redaction_index, offset=start))
     quarantine = _without_duplicate_quarantine(sorted(quarantine, key=lambda item: (item.start, item.end)))
     return SecretScrubResult(text=scrubbed, redactions=spans, quarantine=quarantine)
 
@@ -177,11 +196,12 @@ def _provider_redactions(text: str, *, offset: int = 0, embedded: bool = False) 
     return redactions
 
 
-def _assignment_redactions(text: str, existing: list[SecretRedaction], *, offset: int = 0) -> list[SecretRedaction]:
+def _assignment_redactions(
+    text: str, existing_index: _SpanIndex, *, offset: int = 0, pattern: re.Pattern[str] = _SECRET_LABEL_RE
+) -> list[SecretRedaction]:
     redactions: list[SecretRedaction] = []
-    existing_index = _SpanIndex(existing)
     pos = 0
-    while (match := _SECRET_LABEL_RE.search(text, pos)) is not None:
+    while (match := pattern.search(text, pos)) is not None:
         raw_value = match.group("value")
         value = raw_value.rstrip(".,;)")
         value_start = offset + match.start("value")
@@ -198,7 +218,7 @@ def _assignment_redactions(text: str, existing: list[SecretRedaction], *, offset
             pos = match.end()
         # Only these metadata fields carry slugs or namespaced IDs. Punctuation
         # alone cannot distinguish an identifier from a credential.
-        if match["label"] == "stable_key" and _STABLE_NAME_RE.fullmatch(value):
+        if match["label"] == "stable_key" and len(value) <= 80 and _STABLE_NAME_RE.fullmatch(value):
             continue
         if match["label"] == "key" and _NAMESPACED_ID_RE.fullmatch(value):
             continue
@@ -230,11 +250,8 @@ def _is_rejected_assignment(value: str, start: int, end: int, existing: _SpanInd
     )
 
 
-def _quarantine_unlabeled_entropy(
-    text: str, redactions: list[SecretRedaction], *, offset: int = 0
-) -> list[QuarantinedToken]:
+def _quarantine_unlabeled_entropy(text: str, redaction_index: _SpanIndex, *, offset: int = 0) -> list[QuarantinedToken]:
     quarantined: list[QuarantinedToken] = []
-    redaction_index = _SpanIndex(redactions)
     for match in _TOKEN_RE.finditer(text):
         raw_value = match.group(0)
         value = raw_value.strip(".,;)")

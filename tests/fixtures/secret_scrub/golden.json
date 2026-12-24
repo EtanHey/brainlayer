@@ -16,6 +16,120 @@
       "expected_quarantine_count": 3
     },
     {
+      "name": "provider-before-label-notion",
+      "input": "api_key=ntn_{{0*46}}:token=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+      "expected_text": "api_key=[REDACTED:notion]:token=[REDACTED:assignment]",
+      "expected_providers": [
+        "notion",
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "provider-before-label-github",
+      "input": "api_key=ghp_{{0*36}}:token=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+      "expected_text": "api_key=[REDACTED:github]:token=[REDACTED:assignment]",
+      "expected_providers": [
+        "github",
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "two-providers-before-label",
+      "input": "api_key=ntn_{{0*46}}:access=ghp_{{0*36}}:token=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+      "expected_text": "api_key=[REDACTED:notion]:access=[REDACTED:github]:token=[REDACTED:assignment]",
+      "expected_providers": [
+        "notion",
+        "github",
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "label-before-provider",
+      "input": "password=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:auth=ntn_{{0*46}}",
+      "expected_text": "password=[REDACTED:assignment][REDACTED:notion]",
+      "expected_providers": [
+        "assignment",
+        "notion"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "quoted-label-before-provider",
+      "input": "\"password\": \"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:auth=ntn_{{0*46}}\"",
+      "expected_text": "\"password\": \"[REDACTED:assignment][REDACTED:notion]\"",
+      "expected_providers": [
+        "assignment",
+        "notion"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "namespaced-key-long-namespace",
+      "input": "key=\"abcdefghijklmnopq:QwErTyUiOpAsDfGh:7\"",
+      "expected_text": "key=\"[REDACTED:assignment]\"",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "namespaced-key-long-digits",
+      "input": "key=\"svc:QwErTyUiOpAsDfGh:83920174659283746\"",
+      "expected_text": "key=\"[REDACTED:assignment]\"",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "stable-key-long-word",
+      "input": "stable_key=abcdefghijkl-mnopqrstuvwx-yzabcdefghij end",
+      "expected_text": "stable_key=[REDACTED:assignment] end",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "stable-key-long-total",
+      "input": "stable_key=abcdefghij-klmnopqrst-uvwxyzabcd-efghijklmn-opqrstuvwx-yzabcdefgh-ijklmnopqr-stuvwxyzab end",
+      "expected_text": "stable_key=[REDACTED:assignment] end",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "long-window-bare",
+      "input": "{{x*129999}} api_key={{a*50}}{{b*50}}{{c*50}}{{d*50}}{{e*50}}{{f*50}}{{g*50}}{{h*50}}{{i*50}}{{j*50}}{{k*50}}{{l*50}}{{m*50}}{{n*50}}{{o*50}}{{p*50}}{{q*50}}{{r*50}}{{s*50}}{{t*50}}{{u*50}}{{v*50}}{{w*50}}{{x*50}} end",
+      "expected_text": "{{x*129999}} api_key=[REDACTED:assignment] end",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "long-window-double",
+      "input": "{{x*129999}} \"api_key\"=\"{{a*50}}{{b*50}}{{c*50}}{{d*50}}{{e*50}}{{f*50}}{{g*50}}{{h*50}}{{i*50}}{{j*50}}{{k*50}}{{l*50}}{{m*50}}{{n*50}}{{o*50}}{{p*50}}{{q*50}}{{r*50}}{{s*50}}{{t*50}}{{u*50}}{{v*50}}{{w*50}}{{x*50}}\" end",
+      "expected_text": "{{x*129999}} \"api_key\"=\"[REDACTED:assignment]\" end",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "long-window-escaped",
+      "input": "{{x*129999}} \\'api_key\\'=\\'{{a*50}}{{b*50}}{{c*50}}{{d*50}}{{e*50}}{{f*50}}{{g*50}}{{h*50}}{{i*50}}{{j*50}}{{k*50}}{{l*50}}{{m*50}}{{n*50}}{{o*50}}{{p*50}}{{q*50}}{{r*50}}{{s*50}}{{t*50}}{{u*50}}{{v*50}}{{w*50}}{{x*50}}\\' end",
+      "expected_text": "{{x*129999}} \\'api_key\\'=\\'[REDACTED:assignment]\\' end",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
       "name": "escaped-assignment-depth-2",
       "input": "\\\\\"api_key\\\\\": \\\\\"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQR\\\\\"",
       "expected_text": "\\\\\"api_key\\\\\": \\\\\"[REDACTED:assignment]\\\\\"",

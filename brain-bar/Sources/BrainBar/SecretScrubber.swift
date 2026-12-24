@@ -113,20 +113,24 @@ enum SecretScrubber {
     // _SECRET_LABEL_RE, post #960: the label is one whole run of label characters
     // that contains a keyword and ends on a word character; an optional quote after
     // it accepts JSON / dict keys, including quotes escaped inside a JSON string.
-    nonisolated(unsafe) private static let labelPattern: NSRegularExpression = {
+    private static func makeLabelPattern(ending: String) -> NSRegularExpression {
         let keywords = ["key", "token", "secret", "password", "api", "auth", "access"]
             .map(pythonCaseless).joined(separator: "|")
         let pattern = "(?<!\(labelChar))(?=\(labelChar)*?(?:\(keywords)))"
             + "(?<label>\(labelChar)*\(labelEndChar))" + #"(?<labelquote>(?:\\*["'])?)"#
             + "\(pythonWhitespace)*[=:]\(pythonWhitespace)*" + #"(?<quote>(?:\\*["'])?)"#
-            + "(?<value>\(valueChar){24,})\\k<quote>"
+            // ICU's counted unbounded repeat exhausts its stack on long values.
+            // A fixed minimum followed by a simple star uses the fast set loop.
+            + "(?<value>\(valueChar){24}\(valueChar)*)" + ending
         return try! NSRegularExpression(pattern: pattern)
-    }()
+    }
+    private static let labelPattern = makeLabelPattern(ending: #"\k<quote>"#)
+    private static let beforeProvider = makeLabelPattern(ending: #"(?:\k<quote>|\z)"#)
     nonisolated(unsafe) private static let stableName = try! NSRegularExpression(
-        pattern: #"^[a-z]{2,}([-_])[a-z]{2,}(?:\1[a-z]{2,})+(?:-[0-9]{4}-[0-9]{2}-[0-9]{2})?$"#
+        pattern: #"^[a-z]{2,11}([-_])[a-z]{2,11}(?:\1[a-z]{2,11})+(?:-[0-9]{4}-[0-9]{2}-[0-9]{2})?$"#
     )
     nonisolated(unsafe) private static let namespacedID = try! NSRegularExpression(
-        pattern: #"^[a-z]+:(?=[A-Za-z0-9]{1,16}:)[A-Za-z]{2,}(?:[0-9][A-Za-z]+)?:[0-9]+$"#
+        pattern: #"^[a-z]{1,16}:(?=[A-Za-z0-9]{1,16}:)[A-Za-z]{2,}(?:[0-9][A-Za-z]+)?:[0-9]{1,16}$"#
     )
     nonisolated(unsafe) private static let tokenPattern = try! NSRegularExpression(
         pattern: withPythonWordBoundaries(#"\b[A-Za-z0-9_./+=:-]{24,}\b"#)
@@ -157,21 +161,40 @@ enum SecretScrubber {
                 }
             }
         }
-        // Earlier windows may have only part of an assignment. Only providers take precedence.
-        let providerSpans = spans
-        for window in windows {
-            let slice = full.substring(with: NSRange(location: window.start, length: window.end - window.start)) as NSString
-            for span in assignmentSpans(in: slice, offset: window.start, existing: providerSpans) {
+        // Scan assignments on the original text so even a distant closing
+        // quote beyond the label's window participates in the match.
+        let providers = spans.sorted { $0.start < $1.start }
+        let providerIndex = SpanIndex(providers.map { ($0.start, $0.end) })
+        func scanAssignments(_ slice: NSString, offset: Int, pattern: NSRegularExpression = labelPattern) {
+            for span in assignmentSpans(in: slice, offset: offset, index: providerIndex, pattern: pattern) {
                 spans.append(Span(start: span.start, end: span.end, provider: span.provider, order: order))
                 order += 1
             }
         }
+        scanAssignments(full, offset: 0)
+        // A greedy value can hide a second label after a provider. Replay the
+        // disjoint gaps once, never the whole suffix for each provider. The
+        // original pass also handles labels that themselves contain a provider.
+        if !providers.isEmpty {
+            var cursor = 0
+            for provider in providers {
+                if provider.start - cursor >= minEntropyTokenLength {
+                    let gap = NSRange(location: cursor, length: provider.start - cursor)
+                    scanAssignments(full.substring(with: gap) as NSString, offset: cursor, pattern: beforeProvider)
+                }
+                cursor = max(cursor, provider.end)
+            }
+            if full.length - cursor >= minEntropyTokenLength {
+                scanAssignments(full.substring(from: cursor) as NSString, offset: cursor)
+            }
+        }
         let kept = withoutOverlaps(spans)
 
+        let redactionIndex = SpanIndex(kept.map { ($0.start, $0.end) })
         var quarantine: [(start: Int, end: Int, order: Int)] = []
         for window in windows {
             let slice = full.substring(with: NSRange(location: window.start, length: window.end - window.start)) as NSString
-            for token in quarantinedTokens(in: slice, offset: window.start, redactions: kept) {
+            for token in quarantinedTokens(in: slice, offset: window.start, index: redactionIndex) {
                 quarantine.append((token.start, token.end, quarantine.count))
             }
         }
@@ -237,14 +260,16 @@ enum SecretScrubber {
         return windows
     }
 
-    private static func assignmentSpans(in slice: NSString, offset: Int, existing: [Span]) -> [Span] {
-        let index = SpanIndex(existing.map { ($0.start, $0.end) })
+    private static func assignmentSpans(
+        in slice: NSString, offset: Int, index: SpanIndex, pattern: NSRegularExpression
+    ) -> [Span] {
         var found: [Span] = []
         var position = 0
         let length = slice.length
+        let source = slice as String
         while position <= length,
-              let match = labelPattern.firstMatch(
-                  in: slice as String,
+              let match = pattern.firstMatch(
+                  in: source,
                   options: [.withTransparentBounds],
                   range: NSRange(location: position, length: length - position)
               ) {
@@ -261,7 +286,7 @@ enum SecretScrubber {
             // Limit identifier shapes to their metadata fields, regardless of quoting.
             let label = slice.substring(with: match.range(withName: "label"))
             let range = NSRange(location: 0, length: (value as NSString).length)
-            if label == "stable_key", stableName.firstMatch(in: value, range: range) != nil { continue }
+            if label == "stable_key", range.length <= 80, stableName.firstMatch(in: value, range: range) != nil { continue }
             if label == "key", namespacedID.firstMatch(in: value, range: range) != nil { continue }
             if index.overlaps(valueStart, valueEnd) || isJoinKeyLike(value)
                 || looksLikePathOrURL(value) || !isHighEntropy(value) {
@@ -282,9 +307,8 @@ enum SecretScrubber {
     private static func quarantinedTokens(
         in slice: NSString,
         offset: Int,
-        redactions: [Span]
+        index: SpanIndex
     ) -> [(start: Int, end: Int)] {
-        let index = SpanIndex(redactions.map { ($0.start, $0.end) })
         var out: [(start: Int, end: Int)] = []
         for match in tokenPattern.matches(in: slice as String, range: NSRange(location: 0, length: slice.length)) {
             // Preserve Python parity: trimming leading punctuation advances the
