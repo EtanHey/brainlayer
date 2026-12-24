@@ -24,7 +24,6 @@ from .chunk_origin import CHUNK_ORIGIN_PRECOMPACT_CHECKPOINT, is_precompact_chec
 from .content_class import DEFAULT_CONTENT_CLASS, normalize_content_class
 from .dedupe import resolve_chunk_id
 from .ingest_guard import recursive_mcp_output_reason
-from .schema_ddl_ledger import _in_transaction
 from .scoping import ConsumerScope
 from .source_visibility import THINKING_SOURCE_CLASS, hidden_source_class_sql, hidden_source_classes
 
@@ -2334,15 +2333,15 @@ class SearchMixin:
             @contextmanager
             def _one_snapshot():
                 """Keep a statement series on one database state. A caller's own transaction is left alone."""
-                connection = _reader_connection()
-                owned = connection is not None and not _in_transaction(connection)
+                autocommit = getattr(_reader_connection(), "getautocommit", None)
+                owned = autocommit is not None and autocommit()
                 if owned:
                     cursor.execute("BEGIN")
                 try:
                     yield
                 finally:
                     # A pooled reader left in a transaction would hold back WAL checkpoints.
-                    if owned and _in_transaction(connection):
+                    if owned and not autocommit():
                         cursor.execute("ROLLBACK")
 
             def _fetch_primary_in_parts(deadline: float) -> tuple[list[tuple], bool]:
