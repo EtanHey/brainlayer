@@ -25,6 +25,7 @@ VECTOR_SITES = {
     ("doctor.py", "_cleanup_probe"): 1,
     ("index_completeness.py", "_delete_index_row"): 1,
     ("index_completeness.py", "_undo_one_run"): 2,
+    ("vector_repair.py", "replace_pair"): 2,
 }
 
 
@@ -96,6 +97,11 @@ def check_vector_sources(sources):
         n for n in ast.walk(fn) if isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "_delete_chunk_vector"
     ]
     assert calls and all(call in guarded for call in calls)
+    # Repair and undo: no write before the note is compared, inside the same write transaction.
+    body = functions(sources["vector_repair.py"])["replace_pair"].body
+    guards = [ast.unparse(n.test) for n in body[1:3] if isinstance(n, ast.If)]
+    assert guards == ["not self.conn.in_transaction", "self.look(chunk_id) != seen"]
+    assert isinstance(body[1].body[-1], ast.Raise) and isinstance(body[2].body[-1], ast.Return)
 
 
 def check_identity(source):
@@ -136,7 +142,7 @@ def test_verdict_oracle_imports_are_independent(path):
     check_oracle((ROOT / path).read_text())
 
 
-@pytest.mark.parametrize("rule", ["vector", "guard", "identity", "oracle", "reexport"])
+@pytest.mark.parametrize("rule", ["vector", "guard", "repair", "identity", "oracle", "reexport"])
 def test_planted_violations_are_rejected(rule):
     sources = {
         p.relative_to(ROOT / "src/brainlayer").as_posix(): p.read_text()
@@ -148,6 +154,11 @@ def test_planted_violations_are_rejected(rule):
             check_vector_sources(sources)
         elif rule == "guard":
             sources["dedupe.py"] = sources["dedupe.py"].replace("if embedding_changed:", "if True:")
+            check_vector_sources(sources)
+        elif rule == "repair":
+            guard = "if self.look(chunk_id) != seen:"
+            assert guard in sources["vector_repair.py"]
+            sources["vector_repair.py"] = sources["vector_repair.py"].replace(guard, "if False:")
             check_vector_sources(sources)
         elif rule == "identity":
             check_identity(sources["dedupe.py"] + "\ndef bad_identity(text):\n return normalize_for_exact_hash(text)\n")

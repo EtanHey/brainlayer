@@ -414,23 +414,33 @@ class _Store:
         row = self.conn.execute(f"SELECT embedding FROM {table} WHERE chunk_id = ?", (chunk_id,)).fetchone()
         return (bytes(row[0]), rowid[0]) if row and rowid else (None, None)
 
-    def replace(self, chunk_id: str, now: Stored, vector: bytes | None, bits: bytes | None) -> Counter:
-        """Make both tables hold exactly this pair (None = no row). The caller holds the transaction.
+    def replace_pair(self, chunk_id: str, seen: Note, vector: bytes | None, bits: bytes | None) -> Counter:
+        """Make both tables hold exactly this pair (None = no row), if the note still is what was `seen`.
+
+        The one place that writes or deletes vectors, so the check sits here, in the same write
+        transaction: text, state, both vectors and their row ids. An empty result means the note
+        changed and nothing was written.
 
         The float vector is updated in place, so 4 KB per note is not added to the file. sqlite-vec
         rejects an UPDATE of a bit column with a computed value, so that row is deleted and inserted.
         """
-        run, touched = self.conn.execute, Counter(chunk_vectors_rows=1)
+        if not self.conn.in_transaction:
+            raise RuntimeError("replacing vectors requires a write transaction")
+        if self.look(chunk_id) != seen:
+            return Counter()
+        touched = Counter(chunk_vectors_rows=1)
         if vector is None:
-            run("DELETE FROM chunk_vectors WHERE chunk_id = ?", (chunk_id,))
-        elif now.vector is None:
-            run("INSERT INTO chunk_vectors (chunk_id, embedding) VALUES (?, ?)", (chunk_id, vector))
+            self.conn.execute("DELETE FROM chunk_vectors WHERE chunk_id = ?", (chunk_id,))
+        elif seen.now.vector is None:
+            self.conn.execute("INSERT INTO chunk_vectors (chunk_id, embedding) VALUES (?, ?)", (chunk_id, vector))
         else:
-            run("UPDATE chunk_vectors SET embedding = ? WHERE chunk_id = ?", (vector, chunk_id))
+            self.conn.execute("UPDATE chunk_vectors SET embedding = ? WHERE chunk_id = ?", (vector, chunk_id))
         if self.has_binary:
-            run("DELETE FROM chunk_vectors_binary WHERE chunk_id = ?", (chunk_id,))
+            self.conn.execute("DELETE FROM chunk_vectors_binary WHERE chunk_id = ?", (chunk_id,))
             if bits is not None:
-                run("INSERT INTO chunk_vectors_binary (chunk_id, embedding) VALUES (?, vec_bit(?))", (chunk_id, bits))
+                self.conn.execute(
+                    "INSERT INTO chunk_vectors_binary (chunk_id, embedding) VALUES (?, vec_bit(?))", (chunk_id, bits)
+                )
             touched["chunk_vectors_binary_rows"] = 1
         return touched
 
@@ -899,12 +909,12 @@ def _publish(session: _Session, part: Sequence[_Ready], pause: float) -> Counter
         done: Counter = Counter()
         written = {}
         for item in part:
-            _, text, now = store.look(item.chunk_id)
-            if text != item.text or now != item.before:
+            planned = Note(True, item.text, item.before)
+            touched = store.replace_pair(item.chunk_id, planned, item.vector, item.bits)
+            if not touched:
                 done["changed"] += 1
                 continue
-            done.update(store.replace(item.chunk_id, now, item.vector, item.bits))
-            done["repaired"] += 1
+            done.update(touched, repaired=1)
             written[item.chunk_id] = store.look(item.chunk_id).now
         return done, written
 
@@ -1022,7 +1032,7 @@ def undo(
                 verdict = _undo_verdict(session, row, note)
                 done[verdict] += 1
                 if apply and verdict == "restored":
-                    done.update(store.replace(row.chunk_id, note.now, row.old_float, row.old_bits))
+                    done.update(store.replace_pair(row.chunk_id, note, row.old_float, row.old_bits))
             return done
 
         if apply:

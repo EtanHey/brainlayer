@@ -418,24 +418,28 @@ def _die(db: str, listed: str, where: str) -> None:
     elif moment == "after the outcome is recorded":
         vector_repair._record = second_time(vector_repair._record, before=False)
     else:
-        real = store.replace
+        real = store.replace_pair
 
         class Dying:
             def __init__(self, conn):
                 self.conn = conn
 
+            def __getattr__(self, name):
+                return getattr(self.conn, name)
+
             def execute(self, sql, *args):
-                self.conn.execute(sql, *args)
+                result = self.conn.execute(sql, *args)
                 if sql.startswith(moment):
                     os._exit(42)
+                return result
 
-        def replace(self, *args):
+        def replace_pair(self, *args):
             calls.append(1)
             if len(calls) == 3:
                 self.conn = Dying(self.conn)
             return real(self, *args)
 
-        store.replace = replace
+        store.replace_pair = replace_pair
     (run if command == "run" else put_back)(Path(db), Path(listed), write_batch=2)
 
 
@@ -615,6 +619,31 @@ def test_undo_leaves_later_changes_alone(db, listed, change):
     assert after == before
 
 
+@pytest.mark.parametrize("change", ["nothing", "text", "float", "bits", "row ids", "archived"])
+def test_the_one_place_that_deletes_vectors_checks_the_note_in_its_own_transaction(db, change):
+    """Both run and undo go through it, so neither can skip the check."""
+    chunk_id = FOREIGN[0]
+    old = _noise(0)
+    changes = {
+        "nothing": [],
+        "text": [("UPDATE chunks SET content = 'edited' WHERE id = ?", chunk_id)],
+        "float": [("UPDATE chunk_vectors SET embedding = ? WHERE chunk_id = ?", _noise(5).tobytes(), chunk_id)],
+        "bits": _set_bits(chunk_id, bytes(128)),
+        "row ids": _set_bits(chunk_id, sign_bits(old)),
+        "archived": [("UPDATE chunks SET archived_at = 'now' WHERE id = ?", chunk_id)],
+    }
+    with closing(vector_repair._Store(db, write=True)) as store:
+        seen = store.look(chunk_id)
+        with pytest.raises(RuntimeError, match="write transaction"):
+            store.replace_pair(chunk_id, seen, None, None)
+        if changes[change]:
+            execute(db, *changes[change])
+        before = snapshot(db)
+        touched = store.in_transaction(lambda: store.replace_pair(chunk_id, seen, None, None), 0, [])
+    assert bool(touched) == (change == "nothing")
+    assert (snapshot(db) == before) == (change != "nothing")
+
+
 # ── One at a time, one store ────────────────────────────────────────
 
 
@@ -714,7 +743,7 @@ def test_a_full_disk_is_a_clean_refusal_and_changes_nothing(db, listed, monkeypa
     def full(*args):
         raise apsw.FullError("database or disk is full")
 
-    monkeypatch.setattr(vector_repair._Store, "replace", full)
+    monkeypatch.setattr(vector_repair._Store, "replace_pair", full)
     with pytest.raises(VectorRepairError, match="disk is full"):
         run(db, listed)
     monkeypatch.undo()
