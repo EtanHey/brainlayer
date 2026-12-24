@@ -3,7 +3,6 @@
 ## [Unreleased]
 
 ### Added
-- Hide automatic entity cards independently of other prompt hook output with `~/.config/brainlayer/entity-cards-off`.
 - `brain_expand` MCP tool — expand a chunk_id with N surrounding chunks for full context retrieval
 - Groq enrichment backend support (`GROQ_API_KEY`, `BRAINLAYER_GROQ_URL`, `BRAINLAYER_GROQ_MODEL`)
 - `[style]` optional extra: ChromaDB vector store as alternative backend
@@ -20,7 +19,6 @@
 - Groq rate limiter for enrichment backend (#68)
 
 ### Fixed
-- Queue writes now check near-duplicates within the same week and publish drain progress during long batches.
 - BrainBar's backup busy rejection now carries a structured `error.data.brainlayer_error_code = "backup_snapshot_busy"` (`admitted: false`). The backup client treats that code, the legacy message, or an `isError` tool result that wraps either as busy, so a wrapped rejection no longer unlinks a still-running earlier VACUUM INTO target. `initialize` reports `serverInfo.backupSnapshotInProgress`. An aged, unmarked attempt from the current writer epoch is reclaimed only when BrainBar positively reports no snapshot in progress in that same epoch. A missing, unknown or restarted status keeps the attempt (Refs #1413).
 - `brain_graph.py`: replaced correlated subquery with literal `'claude_code'` — eliminates N+1 subquery on large DBs (PR #62)
 - Removed `tree-sitter>=0.21.0` from core dependencies
@@ -41,6 +39,16 @@
 - `[kg]` optional extra documented in README and Optional Extras section
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
+
+## [1.6.33] - 2026-12-24
+
+### Added
+- Create `~/.config/brainlayer/entity-cards-off` to hide entity cards in prompt hooks while keeping ranked notes. Cards are on by default (#2004).
+
+### Fixed
+- Interactive search finds a note by its opening words, including one- to three-word queries and notes saved before embedding, even when shorter partial matches crowd it out (#2002).
+- The secret scrubber catches labelled values in escaped JSON, both Notion token formats, values spanning scan windows, and a second labelled value beside a known token. Short `key` and `stable_key` identifiers stay readable (#2003).
+- The write queue now filters near-duplicate candidates to the incoming note's UTC week before ranking them. In a replay of 500 paired writes, mean and worst-case processing times fell while the median rose, excluding commits and embedding (#2005).
 
 ## [1.6.32] - 2026-12-23
 
