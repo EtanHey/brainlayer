@@ -143,6 +143,8 @@ final class SecretScrubberGoldenTests: XCTestCase {
             ("api_key=process.env.", "ABCD_"),
             ("", "0123456789:"),
             ("", "0123456789:" + String(repeating: "A", count: 36)),
+            ("", "0123456789:AA"),
+            ("", "key=aB3dE5gH7jK9mN1p:0123456789:AA" + String(repeating: "0", count: 33) + " "),
         ]
         let size = 256 * 1024
         for (prefix, unit) in units {

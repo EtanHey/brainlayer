@@ -176,6 +176,8 @@ def test_path_restart_stays_linear_on_64kb_adversarial_input(unit):
         ("api_key=process.env.", "ABCD_"),
         ("", "0123456789:"),
         ("", "0123456789:" + "A" * 36),
+        ("", "0123456789:AA"),
+        ("", "key=aB3dE5gH7jK9mN1p:0123456789:AA" + "0" * 33 + " "),
     ],
 )
 def test_names_code_references_and_bot_tokens_stay_linear_on_256kb(prefix, unit):

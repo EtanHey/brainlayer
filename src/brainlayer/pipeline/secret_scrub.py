@@ -11,7 +11,7 @@ import bisect
 import itertools
 import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 MAX_SCAN_BYTES = 128 * 1024
 WINDOW_OVERLAP_CHARS = 512
@@ -80,17 +80,21 @@ _PROVIDER_PATTERNS = (
     _ProviderPattern("tailscale", re.compile(r"\btskey-[a-z]+-[A-Za-z0-9]{6,}-[A-Za-z0-9]{16,}\b")),
     _ProviderPattern("vercel", re.compile(r"\bvc[kpi]_[A-Za-z0-9]{20,}\b")),
     _ProviderPattern("notion", re.compile(r"\b(?:ntn_|secret_)[A-Za-z0-9]{32,}\b")),
-    # <bot number>:<35 characters>. Request URLs put "bot" right before the number,
-    # and JSON text can put an escaped line break there. A token glued to more
-    # value characters is left to the assignment rule, which masks the whole value.
+    # <bot number>:<35 characters starting AA>. Request URLs put "bot" right before
+    # the number, and JSON text can put an escaped line break there. Without another
+    # capital or digit after the AA, the 35 characters are a slug, not a token.
     _ProviderPattern(
         "telegram_bot",
         re.compile(
-            r"(?:(?<![A-Za-z0-9_.+-])|(?<=bot)|(?<=\\[nrt]))[0-9]{8,10}:[A-Za-z0-9_-]{35}"
-            r"(?![A-Za-z0-9_-]|[.:=+]+[A-Za-z0-9_-])"
+            r"(?:(?<![A-Za-z0-9])|(?<=bot)|(?<=\\[nrt]))[0-9]{8,10}:"
+            r"AA(?=[a-z_-]{0,32}[A-Z0-9])[A-Za-z0-9_-]{33}(?![A-Za-z0-9_-])"
         ),
     ),
 )
+# A bot token has a fixed length, so one cut short by a scan window could look
+# complete. It is matched on the whole text; every other family is windowed.
+_BOT_PATTERNS = tuple(p for p in _PROVIDER_PATTERNS if p.provider == "telegram_bot")
+_WINDOWED_PATTERNS = tuple(p for p in _PROVIDER_PATTERNS if p.provider != "telegram_bot")
 
 _LABEL_KEYWORD = r"(?:key|token|secret|password|api|auth|access)"
 # The label is one whole run of label characters. The lookbehind stops a match
@@ -113,11 +117,23 @@ _SECRET_LABEL_RE = re.compile(_SECRET_LABEL_PATTERN + r"(?P=quote)", re.IGNORECA
 # A provider can cut a quoted assignment in two. Only a gap ending at a
 # provider may terminate a value without its closing quote.
 _BEFORE_PROVIDER_RE = re.compile(_SECRET_LABEL_PATTERN + r"(?:(?P=quote)|\Z)", re.IGNORECASE)
+_STABLE_NAME_RE = re.compile(r"[a-z]{2,11}([-_])[a-z]{2,11}(?:\1[a-z]{2,11})+(?:-[0-9]{4}-[0-9]{2}-[0-9]{2})?")
 # One word of a readable name: lowercase with an optional short number, a short
-# number, or camelCase whose humps have at least three letters.
-_NAME_WORD_RE = re.compile(r"[a-z]{2,16}[0-9]{0,4}|[a-z]?[0-9]{1,4}|[A-Z]?[a-z]{2,10}(?:[A-Z][a-z]{2,10}){0,4}")
+# number, or camelCase of two to five humps, one of them at least four letters.
+_NAME_WORD_RE = re.compile(
+    r"[a-z]{2,7}[0-9]{0,4}|[a-z]{8,16}[0-9]{0,3}|[a-z]?[0-9]{1,4}"
+    r"|(?=[A-Za-z]*(?:[a-z]{4}|[A-Z][a-z]{3}))[A-Z]?[a-z]{2,10}(?:[A-Z][a-z]{2,10}){1,4}"
+)
 _NAME_DATE_RE = re.compile(r"-[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
-_LONG_WORD_RE = re.compile(r"[a-z]{12}")
+_LETTER_RUN_RE = re.compile(r"[A-Z]?[a-z]+")
+_LABEL_WORD_RE = re.compile(rf"{_LABEL_KEYWORD}+s?")
+# Letters that don't read as a word: from four letters, no vowel; from six, five
+# consonants in a row, or a consonant after j, v or q (except "sql"); from twelve,
+# four consonants in a row.
+_CONSONANT = "[b-df-hj-np-tv-xz]"
+_NOT_A_WORD_RE = re.compile(
+    rf"{_CONSONANT}{{4,}}\Z|(?=.{{6}}).*(?:{_CONSONANT}{{5}}|[jv]{_CONSONANT}|q[b-df-hjkmnp-tv-xz])|(?=.{{12}}).*{_CONSONANT}{{4}}"
+)
 # Code that names a setting instead of holding its value.
 _ENV_REFERENCE_RE = re.compile(r"(?:process|import\.meta)\.env\.[A-Z][A-Z0-9]{0,15}(?:_[A-Z0-9]{1,16})*")
 _NAMESPACED_ID_RE = re.compile(r"[a-z]{1,16}:(?=[A-Za-z0-9]{1,16}:)[A-Za-z]{2,}(?:[0-9][A-Za-z]+)?:[0-9]{1,16}")
@@ -137,32 +153,17 @@ def scrub_secrets(text: str, *, providers: frozenset[str] | None = None) -> Secr
     windows = [(0, len(text))] if providers is not None else list(_scan_windows(text))
     spans: list[SecretRedaction] = []
     for start, end in windows:
-        spans.extend(_provider_redactions(text[start:end], offset=start))
+        spans.extend(_provider_redactions(text[start:end], offset=start, patterns=_WINDOWED_PATTERNS))
+    bot_tokens = _provider_redactions(text, patterns=_BOT_PATTERNS)
     if providers is not None:
-        spans = [span for span in spans if span.provider in providers]
+        spans = [span for span in [*spans, *bot_tokens] if span.provider in providers]
+        spans = _without_overlaps(sorted(spans, key=lambda item: (item.start, -item.end)))
     else:
-        # Scan assignments on the original text: a closing quote or the end of a
-        # value can be arbitrarily far beyond the window containing its label.
-        providers_by_start = sorted(spans, key=lambda span: span.start)
-        provider_index = _SpanIndex(providers_by_start)
-        spans.extend(_assignment_redactions(text, provider_index))
-        # A greedy assignment can consume another label after a provider. Replay
-        # only disjoint gaps, never the entire suffix per provider. Keep the first
-        # pass for labels that themselves contain a provider and for quoted values.
-        if providers_by_start:
-            cursor = 0
-            for provider in providers_by_start:
-                if provider.start - cursor >= MIN_ENTROPY_TOKEN_LENGTH:
-                    spans.extend(
-                        _assignment_redactions(
-                            text[cursor : provider.start], provider_index, offset=cursor, pattern=_BEFORE_PROVIDER_RE
-                        )
-                    )
-                cursor = max(cursor, provider.end)
-            if len(text) - cursor >= MIN_ENTROPY_TOKEN_LENGTH:
-                spans.extend(_assignment_redactions(text[cursor:], provider_index, offset=cursor))
-    # A window may end mid-token. Prefer the complete match from the next window.
-    spans = _without_overlaps(sorted(spans, key=lambda item: (item.start, -item.end)))
+        found, spans = spans, _with_assignments(text, spans)
+        if bot_tokens:
+            # A bot token inside a longer labelled value must not split it, so a
+            # token only adds to what is masked without the bot-token rule.
+            spans = _union(text, spans, _with_assignments(text, [*found, *bot_tokens]))
 
     scrubbed = _apply_redactions(text, spans) if spans else text
     if providers is not None:
@@ -173,6 +174,49 @@ def scrub_secrets(text: str, *, providers: frozenset[str] | None = None) -> Secr
         quarantine.extend(_quarantine_unlabeled_entropy(text[start:end], redaction_index, offset=start))
     quarantine = _without_duplicate_quarantine(sorted(quarantine, key=lambda item: (item.start, item.end)))
     return SecretScrubResult(text=scrubbed, redactions=spans, quarantine=quarantine)
+
+
+def _with_assignments(text: str, provider_spans: list[SecretRedaction]) -> list[SecretRedaction]:
+    """Provider spans plus the labelled values around them, without overlaps."""
+    # Scan assignments on the original text: a closing quote or the end of a
+    # value can be arbitrarily far beyond the window containing its label.
+    providers_by_start = sorted(provider_spans, key=lambda span: span.start)
+    provider_index = _SpanIndex(providers_by_start)
+    spans = [*provider_spans, *_assignment_redactions(text, provider_index)]
+    # A greedy assignment can consume another label after a provider. Replay
+    # only disjoint gaps, never the entire suffix per provider. Keep the first
+    # pass for labels that themselves contain a provider and for quoted values.
+    if providers_by_start:
+        cursor = 0
+        for provider in providers_by_start:
+            if provider.start - cursor >= MIN_ENTROPY_TOKEN_LENGTH:
+                spans.extend(
+                    _assignment_redactions(
+                        text[cursor : provider.start], provider_index, offset=cursor, pattern=_BEFORE_PROVIDER_RE
+                    )
+                )
+            cursor = max(cursor, provider.end)
+        if len(text) - cursor >= MIN_ENTROPY_TOKEN_LENGTH:
+            spans.extend(_assignment_redactions(text[cursor:], provider_index, offset=cursor))
+    # A window may end mid-token. Prefer the complete match from the next window.
+    return _without_overlaps(sorted(spans, key=lambda item: (item.start, -item.end)))
+
+
+def _union(text: str, first: list[SecretRedaction], second: list[SecretRedaction]) -> list[SecretRedaction]:
+    """Mask every character either list masks. The wider span gives its name.
+
+    On an identical span the bot token does; where two only partly overlap, the
+    other rule does.
+    """
+    merged: list[SecretRedaction] = []
+    for span in sorted([*first, *second], key=lambda item: (item.start, -item.end, item.provider != "telegram_bot")):
+        if not merged or span.start >= merged[-1].end:
+            merged.append(span)
+        elif span.end > merged[-1].end:
+            start = merged[-1].start
+            named = span if merged[-1].provider == "telegram_bot" else merged[-1]
+            merged[-1] = replace(named, original=text[start : span.end], start=start, end=span.end)
+    return merged
 
 
 def _scan_windows(text: str) -> list[tuple[int, int]]:
@@ -189,9 +233,15 @@ def _scan_windows(text: str) -> list[tuple[int, int]]:
     return windows
 
 
-def _provider_redactions(text: str, *, offset: int = 0, embedded: bool = False) -> list[SecretRedaction]:
+def _provider_redactions(
+    text: str,
+    *,
+    offset: int = 0,
+    embedded: bool = False,
+    patterns: tuple[_ProviderPattern, ...] = _PROVIDER_PATTERNS,
+) -> list[SecretRedaction]:
     redactions: list[SecretRedaction] = []
-    for provider_pattern in _PROVIDER_PATTERNS:
+    for provider_pattern in patterns:
         placeholder = f"[REDACTED:{provider_pattern.provider}]"
         # Metadata can join a token to word characters (for example underscores).
         # Reuse provider shapes but conservatively ignore word boundaries there.
@@ -262,13 +312,17 @@ def _assignment_redactions(
 def _is_readable_name(value: str) -> bool:
     """Is this words a person can read, such as ``review:quiet-winter-garden:checklist-v2``?
 
-    Parts are joined by ":", and each part uses one of "-", "_" or ".". At least
-    three words carry no digit, at most two carry one, and at most one is longer
-    than 11 letters. A key of mixed letters and digits breaks one of these limits;
-    a value made only of short lowercase chunks does not, and stays readable.
+    Lowercase words of 2 to 11 letters joined by one "-" or "_" always are.
+    Otherwise parts are joined by ":", and each part uses one of "-", "_" or ".".
+    At least three words carry no digit, at most two carry one, at most two are
+    camelCase, and at most one lowercase word is longer than 11 letters. No word or
+    camelCase hump may be a secret's label or letters that don't read as a word.
+    Short random chunks that happen to hold a vowel do pass.
     """
     if len(value) > 80:
         return False
+    if _STABLE_NAME_RE.fullmatch(value):
+        return True
     words: list[str] = []
     for part in _NAME_DATE_RE.sub("", value).split(":"):
         separators = [separator for separator in "-_." if separator in part]
@@ -277,9 +331,13 @@ def _is_readable_name(value: str) -> bool:
         words.extend(part.split(separators[0]) if separators else [part])
     if not all(_NAME_WORD_RE.fullmatch(word) for word in words):
         return False
+    runs = [run.lower() for word in words for run in _LETTER_RUN_RE.findall(word)]
+    if any(_LABEL_WORD_RE.fullmatch(run) or _NOT_A_WORD_RE.match(run) for run in runs):
+        return False
     numbered = sum(word[-1].isdigit() for word in words)
-    long_words = sum(_LONG_WORD_RE.match(word) is not None for word in words)
-    return len(words) - numbered >= 3 and numbered <= 2 and long_words <= 1
+    camel = sum(word != word.lower() for word in words)
+    long_words = sum(len(run) > 11 for run in runs)
+    return len(words) - numbered >= 3 and numbered <= 2 and camel <= 2 and long_words <= 1
 
 
 def _is_rejected_assignment(value: str, start: int, end: int, existing: _SpanIndex) -> bool:
