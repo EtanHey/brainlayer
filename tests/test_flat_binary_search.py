@@ -165,7 +165,9 @@ def test_mixed_distances_and_visibility(store, monkeypatch, legacy):
     import numpy as np
 
     if legacy:
-        monkeypatch.delattr(np, "bitwise_count", raising=False)
+        if not hasattr(np, "bitwise_count"):
+            pytest.skip("Default NumPy already uses legacy popcount. The extra comparison requires NumPy 2.")
+        monkeypatch.delattr(np, "bitwise_count")
     rng = np.random.default_rng(44)
     with store.conn:
         for i in range(163):
@@ -217,6 +219,64 @@ def test_reader_rotation_and_replacement_after_update_delete(store, monkeypatch)
         store._local.read_conn = None
         assert accelerated(store)["ids"] == [["first"]]
         assert accelerated(other, state="reuse")["distances"] == [[1024.0]]
+
+
+@pytest.mark.parametrize("failure", ["moved", "missing", "busy", "closed"])
+def test_unavailable_previous_reader_reloads_then_reuses(store, monkeypatch, failure):
+    import apsw
+
+    from brainlayer import flat_binary
+    from brainlayer.vector_store import VectorStore
+
+    add(store, "old")
+    add(store, "current", [-x for x in QUERY])
+    store.build_binary_index()
+    assert accelerated(store)["ids"] == [["old"]]
+    previous = store._get_read_conn()
+    store.conn.execute("DELETE FROM chunk_vectors_binary WHERE chunk_id='old'")
+    identity = flat_binary._identity
+
+    def check(conn):
+        if conn is previous:
+            if failure == "moved":
+                raise flat_binary._Unavailable("file")
+            if failure == "missing":
+                raise FileNotFoundError
+            raise apsw.BusyError
+        return identity(conn)
+
+    if failure == "closed":
+        previous.close()
+    monkeypatch.setattr(flat_binary, "_identity", check)
+    with VectorStore(store.db_path, readonly=True) as current:
+        assert accelerated(current)["ids"] == [["current"]]
+        assert accelerated(current, state="reuse")["ids"] == [["current"]]
+
+
+@pytest.mark.parametrize("interrupt_previous", [True, False])
+def test_previous_interrupt_and_current_busy_propagate(store, monkeypatch, interrupt_previous):
+    import apsw
+
+    from brainlayer import flat_binary
+    from brainlayer.vector_store import VectorStore
+
+    add(store, "item")
+    store.build_binary_index()
+    accelerated(store)
+    previous = store._get_read_conn()
+    identity = flat_binary._identity
+    error = apsw.InterruptError if interrupt_previous else apsw.BusyError
+
+    def check(conn):
+        if (conn is previous) == interrupt_previous:
+            raise error
+        return identity(conn)
+
+    monkeypatch.setattr(flat_binary, "_identity", check)
+    with VectorStore(store.db_path, readonly=True) as current:
+        with pytest.raises(error):
+            binary(current)
+        assert current._get_read_conn().txn_state("main") == apsw.SQLITE_TXN_NONE
 
 
 def test_fresh_readers_on_separate_files_never_share_candidates(store, tmp_path):

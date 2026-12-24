@@ -158,7 +158,9 @@ class _Snapshot:
                 and _identity(owner) == identity
                 and owner.pragma("data_version") == self.version
             )
-        except apsw.ConnectionClosedError:
+        except (_Unavailable, OSError, apsw.BusyError, apsw.LockedError, apsw.ConnectionClosedError, apsw.IOError):
+            # Only the previous reader failed. Rebuild on the pinned current
+            # view instead of letting a stale witness force MATCH indefinitely.
             return False
 
 
