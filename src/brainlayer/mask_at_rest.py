@@ -789,15 +789,12 @@ def _changes_chunk_text(row) -> bool:
     return row["table"] == "chunks" and "content" in row["cells"]
 
 
-def _values_in(ready) -> dict[str, str]:
-    """The values themselves, read back from the old text for the undo file and verify."""
-    return {
-        str(ref): at.texts[column][start:end]
-        for at in ready
-        for column, cell in at.row["cells"].items()
-        for start, end, ref, kind, _ in cell["spans"]
-        if kind == "exact"
-    }
+def _values_in(ready, kind) -> list[str]:
+    """The values themselves, chosen again from the old text, for the undo file and verify.
+
+    Not read from the spans: where values overlap, one span stands for several of them.
+    """
+    return sorted({item.value for at in ready for text in at.texts.values() for item in KINDS[kind](text)})
 
 
 def _derived(conn, at: _Located, content: str) -> dict:
@@ -860,7 +857,7 @@ def _apply_plan(path, plan, plan_sha, undo_path, vectors, drop_vectors, approval
             "plan_sha256": plan_sha,
             "approval": approval,
             "value_count": len(plan["values"]),
-            "values": _values_in(ready),
+            "values": _values_in(ready, plan["kind"]),
             "rows": undo_rows,
         }
         # Durable before the commit: there is never a masked store without its undo.
@@ -1062,7 +1059,7 @@ def verify(db_path: Path, undo_path: Path, *, progress=None) -> dict:
     with _value_free():
         path = _runtime_path(Path(db_path).expanduser().resolve(strict=True))
         data, _ = _read_private(Path(undo_path).expanduser(), UNDO_FORMAT)
-        forms = {value: _encoded_forms(value) for value in data["values"].values()}
+        forms = {value: _encoded_forms(value) for value in data["values"]}
         heads = {form[:CUT_START_CHARS] for spelled in forms.values() for form in spelled}
         whole, cut, timing, rows = Counter(), Counter(), {}, 0
         started = time.monotonic()
@@ -1078,7 +1075,7 @@ def verify(db_path: Path, undo_path: Path, *, progress=None) -> dict:
                             left, start = _count_left(text, forms)
                             whole[f"{table}.{column}"] += left
                             cut[f"{table}.{column}"] += start
-        unchecked = data["value_count"] - len(forms)
+        unchecked = max(0, data["value_count"] - len(forms))
         left = +whole, +cut
         return {
             "clean": not any(left) and unchecked == 0,

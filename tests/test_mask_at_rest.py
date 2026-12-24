@@ -212,6 +212,16 @@ def test_no_tail_is_left_when_a_chosen_value_starts_a_longer_secret(db):
     assert content(db, "b") == "auth_blob_access = [REDACTED:assignment]"
 
 
+def test_verify_knows_a_value_that_starts_with_another(db):
+    longer = VALUE + "-" + made_up(9)
+    add(db, "short", f"api_key={VALUE}")
+    add(db, "long", f"api_key={longer}")
+    at, summary, _ = run(db)
+    assert summary["values"] == 2
+    result = mask.verify(db.db_path, at.undo)
+    assert result["clean"] and result["values_checked"] == 2
+
+
 @pytest.mark.parametrize("kept", [7, 8, 20, len(SLASHED) - 1])
 def test_a_cut_off_start_is_masked_in_previews_and_queries(db, kept):
     lead = "x " * 90
