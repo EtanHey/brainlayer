@@ -32,7 +32,14 @@ from .dedupe import (
     merge_existing_chunk_seen,
 )
 from .ingest_guard import recursive_mcp_output_reason
-from .number_mask import MASKED_FIELDS_KEY, mask_for_storage, mask_value_for_storage, masked_fields
+from .number_mask import (
+    MASKED_FIELDS_KEY,
+    mask_enrichment_for_storage,
+    mask_for_storage,
+    mask_tags_for_storage,
+    mask_value_for_storage,
+    masked_fields,
+)
 from .paths import get_db_path
 from .pause import (
     DEFAULT_PAUSE_SENTINEL_PATH,
@@ -947,7 +954,8 @@ def _apply_store(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
         metadata.update(raw_metadata)
     elif raw_metadata:
         logger.warning("Skipping non-object store metadata for chunk_id=%s", event.get("chunk_id"))
-    tags, tag_findings = scrub_tags(event.get("tags"))
+    already_masked = event.get(MASKED_FIELDS_KEY) or ()
+    tags, tag_findings = scrub_tags(event.get("tags"), numbers="tags" not in already_masked)
     # Metadata carried in on the event is stored free text too (#962 review N4).
     metadata, metadata_findings = scrub_nested(metadata)
     # Content findings merge last: the quarantine count describes the chunk body.
@@ -1056,7 +1064,7 @@ def _apply_watcher(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
     # A merge copies the incoming tags without the canonical insert, so mask them here.
     tags = event.get("tags")
     if "tags" not in already_masked:
-        tags = mask_value_for_storage(tags)
+        tags = mask_tags_for_storage(tags)
     ingested_at = int(time.time())
     metadata = dict(event.get("metadata") or {})
     if event.get("queued_at") is not None:
@@ -1215,7 +1223,7 @@ def _apply_enrichment(conn: apsw.Connection, event: dict[str, Any]) -> None:
     # A queued event may predate the scrub-before-cloud fix, so the drain scrubs
     # model output itself rather than trusting the producer. A scrub failure
     # raises and the event is not applied.
-    enrichment = mask_value_for_storage(scrub_llm_output(event.get("enrichment") or {}))
+    enrichment = mask_enrichment_for_storage(scrub_llm_output(event.get("enrichment") or {}))
     entities = mask_value_for_storage(scrub_llm_output(event.get("entities")))
     cols = _columns(conn, "chunks")
     if "content_hash" in cols and event.get("content_hash"):
