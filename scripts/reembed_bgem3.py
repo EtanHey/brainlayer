@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Re-embed all chunks using BAAI/bge-m3.
+"""Re-embed all chunks using BAAI/bge-m3 (scratch tables only).
+
+Refuses a real BrainLayer store: today's index uses another model, and mixing the two makes notes
+unfindable. `brainlayer repair-vectors` repairs a store this script was once run on.
 
 Reads chunks from the DB, generates new 1024-dim embeddings with BGE-M3,
 and updates both chunk_vectors (float) and chunk_vectors_binary (quantized).
@@ -82,6 +85,13 @@ def _open_apsw(db_path: str):
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=10000")
         return conn, "sqlite3"
+
+
+def _refuse_real_store(conn) -> None:
+    """A partial run of this script in April 2026 left notes that vector search cannot find."""
+    from brainlayer.vector_repair import refuse_foreign_model
+
+    refuse_foreign_model(MODEL_NAME, conn)
 
 
 def load_checkpoint(path: Path) -> dict:
@@ -174,6 +184,7 @@ def reembed_batch(
 ) -> int:
     """Re-embed chunks in batches, updating DB and checkpointing."""
     conn, backend = _open_apsw(db_path)
+    _refuse_real_store(conn)
     use_vec_quantize = backend == "apsw"  # sqlite-vec available
 
     # WAL checkpoint before bulk work
@@ -266,6 +277,12 @@ def main():
     print(f"  DB: {db_path}")
     print(f"  Checkpoint: {checkpoint_path}")
     print(f"  Batch size: {args.batch_size}")
+
+    conn, _ = _open_apsw(db_path)
+    try:
+        _refuse_real_store(conn)
+    finally:
+        conn.close()
 
     # Load checkpoint
     state = load_checkpoint(checkpoint_path)

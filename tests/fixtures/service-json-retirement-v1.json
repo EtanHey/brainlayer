@@ -24,6 +24,7 @@
     "chunk_count",
     "recent_unvectored_chunks",
     "missing_vectors",
+    "foreign_vectors",
     "index_completeness",
     "queue_count",
     "queue_bytes",

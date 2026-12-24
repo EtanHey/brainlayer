@@ -440,6 +440,7 @@ map_changed_files_to_pytests() {
           "$TEST_ROOT/test_runtime_store.py"
           "$TEST_ROOT/test_sandbox_db.py"
           "$TEST_ROOT/test_status_truthfulness.py"
+          "$TEST_ROOT/test_vector_repair.py"
           "$TEST_ROOT/test_watch_backfill_cli.py"
           "$TEST_ROOT/test_watch_logging.py"
         )

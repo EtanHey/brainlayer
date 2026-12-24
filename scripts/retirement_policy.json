@@ -3222,6 +3222,16 @@
         "target": "conn.sendall"
       }
     },
+    "6c50f0872ccb227da776335ebe8f1cc20e717f4e49d9b33cb5a4a55917887a9f": {
+      "non_cloud_purpose": "Open the owner-only local SQLite repair file (row list and old vectors) that repair-vectors run and undo use. Local file only; no model/network sender.",
+      "site": {
+        "call_sha256": "faaa7c2de9dbd5a92aa9401a900c523bd14c337911fe31e9b2ea33a95ad75263",
+        "kind": "generic_send",
+        "owner": "<module>._open_repair_file",
+        "path": "src/brainlayer/vector_repair.py",
+        "target": "sqlite3.connect"
+      }
+    },
     "6c7e7d2ba670e70cac8720903a718f9d9b2bf34b44e95102132965e76f4d0539": {
       "non_cloud_purpose": "Local Python search helper on a Unix socket with a fixed command, admitted under shared updater custody. No external model or network endpoint.",
       "site": {
@@ -4590,6 +4600,16 @@
         "owner": "<module>.merged_sha",
         "path": "scripts/golems_approve_release.py",
         "target": "subprocess.run"
+      }
+    },
+    "98851099db1a56cef04e9932060321bda587e2bb4b48c22dbd466e497b71c688": {
+      "non_cloud_purpose": "Create the owner-only local SQLite repair file written by repair-vectors census. Local file only; no model/network sender.",
+      "site": {
+        "call_sha256": "faaa7c2de9dbd5a92aa9401a900c523bd14c337911fe31e9b2ea33a95ad75263",
+        "kind": "generic_send",
+        "owner": "<module>._create_repair_file",
+        "path": "src/brainlayer/vector_repair.py",
+        "target": "sqlite3.connect"
       }
     },
     "98b5e9582d7fd02cfb5069a3982232ea54d805f1308184025685bb55455018d5": {

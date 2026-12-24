@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Iterable, Protocol
 
 from .embeddings import DEFAULT_MODEL, embedding_input
+from .vector_repair import refuse_foreign_model
 from .vector_store import VectorStore
 
 logger = logging.getLogger(__name__)
@@ -227,6 +228,7 @@ def run_reembed_backfill(
     The run is resumable because each batch is selected with a LEFT JOIN against
     `chunk_vectors`; reruns skip rows that already received vectors.
     """
+    refuse_foreign_model(model_name)
     store = VectorStore(Path(db_path), readonly=dry_run)
     start = time.monotonic()
     processed = 0

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Re-embed all chunks with BGE-M3 (multilingual, 1024 dims).
 
-Replaces bge-large-en-v1.5 embeddings in chunk_vectors with BGE-M3 embeddings.
+Refuses a real BrainLayer store: today's index uses bge-large-en-v1.5, and a partial run of this
+script left notes that vector search cannot find (`brainlayer repair-vectors` repairs them).
 Both models output 1024 dimensions, so vec0 table schema stays the same.
 
 Usage:
@@ -22,7 +23,6 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 import apsw
 import sqlite_vec
-from sentence_transformers import SentenceTransformer
 
 from brainlayer.paths import get_db_path
 
@@ -72,6 +72,11 @@ def main():
         logger.info(f"Existing vectors: {vec_count}")
         logger.info(f"Estimated time at 59 texts/sec: {total / 59 / 60:.0f} minutes")
         return
+
+    from brainlayer.vector_repair import refuse_foreign_model
+
+    refuse_foreign_model(MODEL_NAME, conn)
+    from sentence_transformers import SentenceTransformer
 
     # Load model
     logger.info(f"Loading {MODEL_NAME}...")

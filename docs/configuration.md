@@ -937,3 +937,36 @@ index and for all-CPU against all-MPS. A passage fallback still encodes on MPS w
 fraction of the recommended working set. A batch that hits the cap is split in half and retried,
 and the MPS cache is emptied after every batch. `0` disables the cap.
 
+### Vectors from another model (`brainlayer repair-vectors`)
+
+Vector search compares vectors, so every stored vector must come from the indexing model. Another
+model's vectors can have the same length and look valid, but search cannot find those notes. Two
+old one-off scripts could cause this. Both now refuse a BrainLayer store, and so does
+`reembed-backfill --model` with any other model. `reembed-backfill` fills missing vectors only, so
+it does not repair these.
+
+`brainlayer doctor` warns with `foreign_vectors` when it finds any. The test needs no model: it
+compares each vector with a fixed reference direction. It reads the binary vector table once per
+run: about 260 MB for 2 million notes, 1 to 9 seconds depending on how busy the disk is.
+
+| Step | Command | Writes to the store |
+| --- | --- | --- |
+| List the notes | `brainlayer repair-vectors census --file ~/.local/share/brainlayer/vector-repair/<name>.db` | no |
+| Dry run | `brainlayer repair-vectors run --file <file>` | no |
+| Repair | `brainlayer repair-vectors run --file <file> --apply [--limit N]` | yes |
+| Count what is left | `brainlayer repair-vectors check` | no |
+| Undo | `brainlayer repair-vectors undo --file <file> [--apply]` | with `--apply` |
+
+- **The file** (mode 0600) holds the row list and, once notes are repaired, their old vectors.
+  Allow about 5 KB per note. Keep it for as long as you may want to undo. It holds ids, hashes and
+  vectors, no note text.
+- **Stopping is safe.** Each write replaces the float and binary vectors of up to 16 notes
+  (`--write-batch`) in one transaction. Run the same command again to continue.
+- **Other writers** get the store between writes (`--pause-ms`, default 50). No lock is held while
+  the model runs.
+- **Skipped notes:** a note whose text changed after the census is counted as `changed` and left
+  alone. Make a new census to pick it up. Doctor's own probe notes and notes without text are never
+  listed.
+- **Undo** restores the old vectors byte for byte, but only where the repaired vector is still the
+  stored one.
+- **Memory:** `run --apply` loads its own copy of the model, under `BRAINLAYER_MPS_MEMORY_CAP_GB`.
