@@ -79,7 +79,8 @@ Each source file is read with `O_NOFOLLOW`, must be a regular file, and is cappe
 
 - Each episode gets an ID, `bl-<host>-<epoch>-<seq>-<issue>`. The random 128-bit epoch is persisted at
   bootstrap; sequences advance within that epoch. A new bootstrap generates a fresh epoch.
-  The pending event is fsynced to `state.json` **before** any append.
+  A pending opening is fsynced to `state.json` **before** any append. A repeat or an end that could not be
+  written is not kept there: the next run works it out again, with the same ID, if it is still true.
 - Every attempt appends **one self-contained record in a single `write`**, starting and ending
   on a line boundary:
 
@@ -129,21 +130,26 @@ received (`told` in state). From that it queues one of three records:
   minutes, and the last word about an issue that is still open is never "cleared". If the end
   belongs to a later episode than the opening that was told, match the two by host and issue.
 - **An end needs evidence from the same run.** If the fault is seen again, even in one unconfirmed
-  reading, the 30 minutes start again and an end not yet delivered is dropped. An unreachable Mac or
-  a stale badge ends nothing.
+  critical reading or while it is muted, the 30 minutes start again and an end not yet delivered is dropped.
+  A warning does not start them again. An unreachable Mac or a stale badge ends nothing.
 - **One entry per alert per run.** Openings of one alert that could not be written to the primary
   become one entry: the newest ID, with "It opened 9 times since <first time> UTC, before this could
   be written." in its sentence.
-- **Repeats need evidence.** "Still" is only said about an issue measured in this run. While a Mac
-  is unreachable only `host-unreachable` repeats. A stale badge is itself the alert (`health-stale`): its old
-  codes are not repeated, and not passed on to the two optional destinations, until a fresh badge
-  confirms them. The primary still records such a code once, when it opens.
+- **Repeats and forwards need evidence.** "Still" is only said about an issue this run itself reads as critical. An open
+  issue that is absent this time, now a warning, or muted is not repeated, and its opening is not passed on to
+  the two optional destinations until it is read as critical again. While a Mac is unreachable only
+  `host-unreachable` repeats. A stale badge is itself the alert (`health-stale`): its old codes are not repeated,
+  and not passed on, until a fresh badge holds them. The primary still records such a code once, when it opens.
+  Any other confirmed alert is still passed on when its own file can no longer be read: nothing speaks against it.
+- **A paused or disabled health check stops the repeats of `badge:` codes** once its last badge is 20 minutes old,
+  and `health-stale` stays off by design. Each code was told once; nothing more is said until the check runs again.
 - **Undelivered news that is no longer true is dropped** for the two optional destinations: an
   opening or repeat when the issue closed, was acknowledged or opened anew, or when this run no
   longer confirms it. The primary keeps every opening it is owed, merged as above.
-- A clock set back never holds a report back; it can cause one extra.
+- A clock set back never holds an opening or a repeat back; it can cause one extra. The 30 minutes before an
+  end start again.
 - Critical issues only. A badge **warning** opens no episode and reaches no file, however long it
-  lasts, except that a warning keeps an already open episode of the same code open.
+  lasts, except that a warning keeps an already open episode of the same code open, without repeating it.
 
 `repeat_seconds` and `flap_seconds` are optional top-level config integers; `repeat_seconds: 0`
 turns repeats off.
@@ -288,6 +294,7 @@ long as the alert is still true. A webhook cannot be read back like a file, so d
 least once**: a POST that timed out, or a crash between the answer and the save, may be sent again.
 An `Idempotency-Key` header, the same for the same set of events, lets a receiver drop the copy if
 it supports that. If an alert ends while only a timed-out POST was made for it, no end is sent.
+A webhook that accepts the POST but takes over 20 seconds to answer is called again **every run**, without limit.
 
 One attempt has 20 seconds in total, name lookup included. Redirects are not followed and proxy
 settings are ignored. A failure exits 1 and shows in `status.json` as `wake_error`, even when `error` holds an earlier
@@ -359,7 +366,8 @@ version-4 fields, so a version-4 state from before them loads unchanged. On that
 already delivered is resent, old open episodes count as told at the upgrade (their first repeat
 comes a full `repeat_seconds` later), old closed ones get no end record, and open issues that the
 new defaults forward go out at once. The earlier version-4 relay ignores these fields and can take
-the state back; it sends no repeats, ends or webhook calls. Its config check ignores `wake`.
+the state back; it sends no repeats, ends or webhook calls. It writes whatever its two queues hold, so this
+version saves only openings there. Its config check ignores `wake`.
 It also closes episodes without recording when, so after returning to this version the 30 minutes
 before an end start at the first run that sees such an episode.
 Rolling back to a version-3-only or version-2-only relay explicitly fails closed with exit 2 and
@@ -417,13 +425,22 @@ delete state to force a rollback.
    job="gui/$(id -u)/com.etanhey.brainlayer-health-relay"
    launchctl bootout "$job"
    launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.etanhey.brainlayer-health-relay.plist
-   launchctl print "$job" | grep -E 'run interval|spawn type'
+   launchctl print "$job" | grep -F 'run interval = 120 seconds'
+   launchctl print "$job" | grep -F 'spawn type = daemon (3)'
    ```
 
    `bootout` fails harmlessly if the job was not loaded. If `bootstrap` reports an input/output error, the old
-   job is still stopping: wait a few seconds and repeat it. The last command reads the **loaded** job:
-   it must say `run interval = 120 seconds`, and its spawn type must not be `background`. Stopping a
-   run half way is safe; the next one retries what was pending. Then check that `status.json` `ts`
-   advances about every two minutes.
+   job is still stopping: wait a few seconds and repeat it. Stopping a run half way is safe; the next one
+   retries what was pending.
+
+   The last two commands read the **loaded** job, one value each, and each must print its line. `daemon (3)`
+   is how macOS shows `Standard`; `Background`, `Interactive` and `Adaptive` read differently. If either prints
+   nothing, that value is **not verified**, whatever the other says. macOS does not promise this wording.
+
+   To verify without `launchctl print` (a guard may refuse it): note `ts` in the relay's own `status.json`, wait for it to
+   change, and note it again. Two runs in a row about 120 seconds apart mean the new plist is loaded, because the
+   old interval was longer. That proves the interval only. For the process type, check that the installed plist,
+   the file `bootstrap` just loaded, says `Standard`:
+   `plutil -extract ProcessType raw ~/Library/LaunchAgents/com.etanhey.brainlayer-health-relay.plist`
 7. For the webhook, write the URL file with mode 0600 outside any repo, add `wake` to the config, and
    check that `status.json` has `wake_error: null` after the next run.

@@ -73,8 +73,17 @@ def _state(env):
     return json.loads((env["tmp"] / "state/state.json").read_text())
 
 
-def _badge(env, *codes, stamp=None):
-    alerts = {"state": "measured", "active": [{"code": c, "severity": "critical"} for c in codes], "suppressed": []}
+def _saved(env):
+    """What the two files are still owed according to the saved state, which an older version drains blindly."""
+    return [event["kind"] for queue in ("outbox", "escalation_outbox") for event in _state(env)[queue]]
+
+
+def _badge(env, *codes, stamp=None, warning=(), muted=()):
+    active = [(c, "critical") for c in codes] + [(c, "warning") for c in warning]
+    active, suppressed = (
+        [{"code": c, "severity": s} for c, s in listed] for listed in (active, [(c, "critical") for c in muted])
+    )
+    alerts = {"state": "measured", "active": active, "suppressed": suppressed}
     document = {"schema_version": 1, "generated_at": stamp or datetime.now(timezone.utc).isoformat(), "alerts": alerts}
     (env["data"] / "badge-state.json").write_text(json.dumps(document))
 
@@ -266,7 +275,7 @@ def test_an_undelivered_end_is_dropped_when_this_run_does_not_confirm_it(relay, 
     assert _tick(relay, env, 2900) == 0  # The opening arrives late,
     _away(env)
     assert _tick(relay, env, 3000) == 1  # so its end is due soon after, but cannot be written.
-    assert [event["kind"] for event in _state(env)["outbox"]] == ["cleared"]
+    assert _status(env)["pending"] == 1 and _saved(env) == []
     _away(env, False)
     if back:
         # A crash could have hidden that the end was written, so the new opening does not wait.
@@ -326,6 +335,20 @@ def test_openings_queued_by_the_installed_version_become_one_entry(relay, env):
     assert "It opened 3 times since 2026-12-24 10:00 UTC" in env["primary"].read_text()
 
 
+def test_an_opening_queued_by_the_installed_version_for_a_removed_mac_is_not_lost(relay, env):
+    old = _installed(env)
+    event_id = f"bl-removed-{old['epoch']}-3-job-alert.backup-daily"
+    line = f"@orc BLOCKED: [BrainLayer Removed] job-alert:backup-daily on host=removed; event={event_id}"
+    old["outbox"] = [{"id": event_id, "line": line, "ts": "2026-12-24T10:00:00+00:00"}]
+    (env["tmp"] / "state/state.json").write_text(json.dumps(old))
+    now, keys = old["hosts"]["studio"]["last_observed"], ("mcp-transport", "jsonl-backup", "backup-daily")
+    _away(env)
+    assert _tick(relay, env, now + TICK, *keys) == 1
+    _away(env, False)
+    assert _tick(relay, env, now + 2 * TICK, *keys) == 0
+    assert env["primary"].read_text().count(line) == 1
+
+
 @pytest.mark.parametrize("leftover", [False, True], ids=["no-closing-time", "older-episode"])
 def test_an_end_waits_after_an_older_version_closed_the_episode(relay, env, leftover):
     """The older relay closes an episode without a closing time, and keeps an earlier one's."""
@@ -349,12 +372,12 @@ def test_an_end_waits_after_an_older_version_closed_the_episode(relay, env, left
 
 
 def test_a_repeat_owed_for_an_earlier_episode_is_not_sent_beside_the_new_opening(relay, env):
-    """The older relay may close and reopen an alert while this version's repeat is still pending."""
+    """The older relay may close and reopen an alert while this version still owes a repeat."""
     _tick(relay, env, 1000, "mcp-transport")
     _away(env)
     assert _tick(relay, env, 1000 + 2 * HOUR, "mcp-transport") == 1
     path, state = env["tmp"] / "state/state.json", _state(env)
-    assert [event["kind"] for event in state["outbox"]] == ["still"]
+    assert _status(env)["pending"] == 1 and _saved(env) == []
     state["hosts"]["studio"]["seq"] = 2
     newer = f"bl-studio-{EPOCH}-2-job-alert.mcp-transport"
     state["hosts"]["studio"]["episodes"][MCP].update(seq=2, event_id=newer, escalated=False)
@@ -385,7 +408,7 @@ def test_an_undelivered_repeat_of_a_badge_code_is_dropped_when_the_badge_goes_st
     assert _run_at(relay, env, 1000) == 0
     _away(env)
     assert _run_at(relay, env, 1000 + 2 * HOUR) == 1
-    assert [event["kind"] for event in _state(env)["outbox"]] == ["still"]
+    assert _status(env)["pending"] == 1 and _saved(env) == []
     _away(env, False)
     _badge(env, "outcome_ingest", stamp=_hours_ago(3))
     assert _run_at(relay, env, 1000 + 2 * HOUR + TICK) == 0
@@ -393,6 +416,143 @@ def test_an_undelivered_repeat_of_a_badge_code_is_dropped_when_the_badge_goes_st
     _badge(env, "outcome_ingest")
     assert _run_at(relay, env, 1000 + 2 * HOUR + 2 * TICK) == 0
     assert _heard(env)[-1] == "still"
+
+
+@pytest.mark.parametrize("kind", ["still", "cleared"])
+def test_an_unwritten_repeat_or_end_is_never_left_for_an_older_version(relay, env, kind):
+    """The older version writes whatever these queues hold, even while the fault is back."""
+    keys = ["mcp-transport"] if kind == "still" else []
+    for at in (1000, 1300):
+        _tick(relay, env, at, "mcp-transport")
+    if kind == "cleared":
+        _tick(relay, env, 1400)
+    files = {dest: env[dest].read_text() for dest in ("primary", "escalation")}
+    for dest in files:
+        env[dest].unlink()
+    due = 1300 + 2 * HOUR
+    for at in (due, due + TICK):
+        assert _tick(relay, env, at, *keys) == 1
+        assert _status(env)["pending"] == 2 and _saved(env) == []
+    for dest, text in files.items():
+        env[dest].write_text(text)
+    for at in (due + 2 * TICK, due + 3 * TICK):  # Worked out again, and written once.
+        assert _tick(relay, env, at, *keys) == 0
+        assert _heard(env) == _heard(env, "escalation") == ["blocked", kind]
+
+
+def test_an_unwritten_opening_is_still_saved(relay, env):
+    _tick(relay, env, 900)
+    for dest in ("primary", "escalation"):
+        env[dest].unlink()
+    for at in (1000, 1300):
+        assert _tick(relay, env, at, "mcp-transport") == 1
+    assert _saved(env) == ["blocked", "blocked"]
+
+
+@pytest.mark.parametrize("fresh_first", [False, True], ids=["never-fresh", "went-stale"])
+def test_an_empty_badge_does_not_repeat_or_pass_on_a_code_it_no_longer_has(real, env, fresh_first):
+    """Two readings opened the episode, and it stays open until three healthy ones."""
+    stamps = [_hours_ago(0, n) for n in (1, 0)] if fresh_first else [_hours_ago(3, 300), _hours_ago(3)]
+    for at, stamp in zip((1000, 1120), stamps):
+        _badge(env, "outcome_ingest", stamp=stamp)
+        assert _run_at(real, env, at) == 0
+    _badge(env, "outcome_ingest", stamp=_hours_ago(3))
+    until = 1120 + 2 * HOUR
+    for at in range(1240, until, TICK):
+        assert _run_at(real, env, at) == 0
+    _badge(env)
+    assert _run_at(real, env, until) == 0
+    assert _state(env)["hosts"]["studio"]["episodes"]["badge:outcome-ingest"]["open"]
+    assert "outcome-ingest" not in env["escalation"].read_text()
+    assert not re.search(r"outcome-ingest\.r\d+$", env["primary"].read_text(), re.M)
+
+
+@pytest.mark.parametrize("gone", ["warning", "muted"])
+def test_an_open_critical_code_that_is_now_a_warning_or_muted_is_not_repeated(relay, env, gone):
+    _badge(env, "outcome_ingest")
+    assert _run_at(relay, env, 1000) == 0
+    _badge(env, **{gone: ["outcome_ingest"]})
+    assert _run_at(relay, env, 1000 + 2 * HOUR) == 0
+    assert _heard(env) == ["blocked"] and _heard(env, "escalation") == []
+    _badge(env, "outcome_ingest")
+    assert _run_at(relay, env, 1000 + 2 * HOUR + TICK) == 0
+    assert _heard(env) == ["blocked", "still"] and _heard(env, "escalation") == ["blocked"]
+
+
+def test_a_confirmed_alert_is_passed_on_even_if_its_file_then_becomes_unreadable(real, env):
+    for at in (1000, 1120):
+        _tick(real, env, at, "mcp-transport")
+    _alerts(env, "not json")
+    for at in range(1240, 1700, TICK):
+        _run_at(real, env, at)
+    assert _heard(env, "escalation") == ["blocked"]
+
+
+def test_a_healthy_reading_holds_back_a_forward_that_is_due(real, env):
+    for at in (1000, 1120, 1240, 1360):
+        _tick(real, env, at, "mcp-transport")
+    assert _tick(real, env, 1480) == 0  # Five minutes are over, but this run does not see the fault.
+    assert _heard(env, "escalation") == []
+    assert _tick(real, env, 1600, "mcp-transport") == 0
+    assert _heard(env, "escalation") == ["blocked"]
+
+
+def test_a_clock_set_back_starts_the_wait_before_an_end_again(real, env):
+    for at in (10000, 10120, 10240, 10360, 10480):
+        _tick(real, env, at, *(["mcp-transport"] if at <= 10120 else []))
+    for at in range(10240, 12040, TICK):
+        assert _tick(real, env, at) == 0
+        assert _heard(env) == ["blocked"], at
+    assert _tick(real, env, 12040) == 0
+    assert _heard(env) == ["blocked", "cleared"]
+
+
+def test_a_clock_set_back_within_a_run_does_not_end_an_alert(relay, env):
+    _tick(relay, env, 10000, "mcp-transport")
+    _alerts(env, {})
+    times = iter([10120, 10120, 10120])
+    assert relay.run(env["config"], clock=lambda: next(times, 10119)) == 0
+    assert _heard(env) == ["blocked"]
+
+
+@pytest.mark.parametrize("seen", ["warning", "critical", "muted"])
+def test_only_a_critical_reading_restarts_the_wait_before_an_end(real, env, seen):
+    """Closed at 1840; at 2920 one reading holds the code, and from then on a warning stays."""
+    for at in range(1000, 2920, TICK):
+        _badge(env, *(["outcome_disk"] if at < 1600 else []))
+        _run_at(real, env, at)
+    _badge(
+        env,
+        *(["outcome_disk"] if seen == "critical" else []),
+        **({} if seen == "critical" else {seen: ["outcome_disk"]}),
+    )
+    _run_at(real, env, 2920)
+    ends = 1840 + 1800 if seen == "warning" else 2920 + 1800
+    for at in range(3040, ends + 1, TICK):
+        assert _heard(env) == _heard(env, "escalation") == ["blocked"], at
+        _badge(env, warning=["outcome_disk"])
+        _run_at(real, env, at)
+    assert _heard(env) == _heard(env, "escalation") == ["blocked", "cleared"]
+
+
+def test_a_dropped_opening_no_longer_counts_as_passed_on(relay, env):
+    """The installed version goes by `escalated`: left true, it would never write this episode."""
+
+    def flag():
+        return _state(env)["hosts"]["studio"]["episodes"]["badge:outcome-ingest"]["escalated"]
+
+    env["escalation"].unlink()
+    _badge(env, "outcome_ingest")
+    for at in (1000, 1300):
+        _run_at(relay, env, at)
+    assert flag() and _saved(env) == ["blocked"]
+    _badge(env, "outcome_ingest", stamp=_hours_ago(3))
+    _run_at(relay, env, 1420)
+    assert not flag() and _saved(env) == []
+    env["escalation"].write_text("# file\n")
+    _badge(env, "outcome_ingest")
+    assert _run_at(relay, env, 1540) == 0
+    assert flag() and _heard(env, "escalation") == ["blocked"]
 
 
 def _installed(env):

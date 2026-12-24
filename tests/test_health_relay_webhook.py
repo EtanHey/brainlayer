@@ -297,6 +297,35 @@ def test_an_end_the_webhook_never_took_is_dropped_when_the_fault_returns(relay, 
     ]
 
 
+def test_a_repeat_the_webhook_never_took_is_not_sent_for_a_newer_episode(relay, env, hook):
+    """The older relay leaves `wake_outbox` alone but may close and reopen the alert meanwhile."""
+    _tick(relay, env, 1000, "mcp-transport")
+    hook.answer = _answer(500)
+    assert _tick(relay, env, 8200, "mcp-transport") == 1
+    path, state = env["tmp"] / "state/state.json", _state(env)
+    assert [event["kind"] for event in state["wake_outbox"]] == ["still"]
+    state["hosts"]["studio"]["seq"] = 2
+    episode = state["hosts"]["studio"]["episodes"]["job-alert:mcp-transport"]
+    episode.update(seq=2, event_id=episode["event_id"].replace("-1-job", "-2-job"), escalated=False)
+    path.write_text(json.dumps(state))
+    hook.answer = _answer(202)
+    assert _tick(relay, env, 8320, "mcp-transport") == 0
+    assert hook.seen[-1][2]["hosts"][0]["counts"] == {"blocked": 1, "still": 0, "cleared": 0}
+
+
+def test_a_repeat_the_webhook_never_took_is_not_sent_once_the_fault_is_not_seen(relay, env, hook, monkeypatch):
+    _tick(relay, env, 1000, "mcp-transport")
+    hook.answer = _answer(500)
+    assert _tick(relay, env, 8200, "mcp-transport") == 1
+    hook.answer, tried = _answer(202), len(hook.seen)
+    with monkeypatch.context() as patch:
+        patch.setattr(relay, "_snapshot", lambda *args: None)
+        assert relay.run(env["config"], clock=lambda: 8320) == 0
+    assert len(hook.seen) == tried
+    assert _tick(relay, env, 8440, "mcp-transport") == 0
+    assert hook.seen[-1][2]["hosts"][0]["still"] == ["job-alert:mcp-transport"]
+
+
 def test_a_python_without_certificates_uses_the_system_ones_and_still_verifies(
     relay, env, hook, https_hook, monkeypatch
 ):

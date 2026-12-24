@@ -7,7 +7,8 @@ fixed reader program on stdin. Stdlib only: it never imports BrainLayer, opens a
 or runs a producer. The one secret it reads is the optional wake URL, which it never prints. It reads job-alerts, the badge, watcher health, the
 supervisor job manifest and the pause sentinel, and nothing else.
 
-Delivery is at-least-once with whole-line dedup. Pending events are persisted before any append.
+Delivery is at-least-once with whole-line dedup. Pending openings are persisted before any append;
+repeats and ends are worked out anew by each run, under the same ID, until they are delivered.
 Every attempt appends one self-contained record in a single write, so no record depends on the
 bytes before it: other inbox writers do not take `relay.lock`, and may append at any moment. An
 event is acknowledged only when, after an inbox fsync in the same run, the inbox holds its exact
@@ -507,13 +508,17 @@ def _confirmed(issues: set, hstate: dict, measured: set, same_badge: bool = Fals
     return confirmed
 
 
-def _badge_stamp(snap: dict):
-    """When the badge document was written, as text; None when it does not say."""
+def _badge_facts(snap: dict):
+    """When the badge was written, as text or None, and every code it calls critical, muted ones included."""
+    stamp, critical = None, set()
     try:
-        stamp = json.loads(snap["sources"]["badge"]["text"])["generated_at"]
-    except (KeyError, TypeError, ValueError, RecursionError):
-        return None
-    return stamp if isinstance(stamp, str) and len(stamp) <= 64 else None
+        badge = json.loads(snap["sources"]["badge"]["text"])
+        stamp = badge["generated_at"]
+        listed = badge["alerts"]["active"] + badge["alerts"]["suppressed"]
+        critical = {f"badge:{e['code'].replace('_', '-')}" for e in listed if e["severity"] == "critical"}
+    except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
+        pass
+    return stamp if isinstance(stamp, str) and len(stamp) <= 64 else None, critical
 
 
 def _observe(host: dict, cfg: dict, hstate: dict, clock: float, epoch: str) -> None:
@@ -524,9 +529,9 @@ def _observe(host: dict, cfg: dict, hstate: dict, clock: float, epoch: str) -> N
         hstate.update(candidates=[], readings={}, confirmed_issues=[], unreach=0, badge_stamp=None)
     hstate["last_observed"] = clock
     snap = _snapshot(host, cfg)
-    reached, same_badge = snap is not None, False
+    reached, same_badge, critical = snap is not None, False, set()
     if reached:
-        stamp = _badge_stamp(snap)
+        stamp, critical = _badge_facts(snap)
         same_badge = stamp is not None and stamp == hstate.get("badge_stamp")
         hstate["badge_stamp"] = stamp
         hstate["unreach"] = 0
@@ -564,20 +569,25 @@ def _observe(host: dict, cfg: dict, hstate: dict, clock: float, epoch: str) -> N
         source = _source_of(issue)
         if episode["open"] and issue not in issues | held and (source in measured if source else reached):
             episode.update(open=False, closed_at=clock, closed_seq=episode["seq"])
-    # Issues whose open or closed state this very run confirms. Only these repeat or end.
-    current = set()
+    # `current`: issues whose open or closed state this very run confirms; only these repeat or end.
+    # `unknown`: open issues whose source could not be read, so nothing speaks against them.
+    current, unknown = set(), set()
     for issue, episode in episodes.items():
-        source, present = _source_of(issue), issue in observed | held
+        source = _source_of(issue)
         fresh = source in measured if source else reached
         if episode["open"]:
             # A stale badge still lists its old codes; the stale badge itself is the alert.
-            if fresh or (issue in observed and not issue.startswith("badge:")):
+            if issue in observed and (fresh or not issue.startswith("badge:")):
                 current.add(issue)
-        elif present:
+            elif not fresh and not issue.startswith("badge:"):
+                unknown.add(issue)
+        elif issue in observed | critical:  # Critical again, if only once or muted. A warning is not.
             episode.update(closed_at=clock, closed_seq=episode["seq"])  # The quiet period starts again.
-        elif fresh:
-            current.add(issue)
-    hstate["current"] = sorted(current)
+        else:
+            episode["closed_at"] = min(episode["closed_at"], clock)  # Also when the clock was set back.
+            if fresh:
+                current.add(issue)
+    hstate.update(current=sorted(current), unknown=sorted(unknown))
     # An episode some destination has not heard the end of is kept until it has.
     closed = sorted((e["seq"], i) for i, e in episodes.items() if not e["open"] and not _owes_an_end(e, cfg))
     for _, issue in closed[: max(0, len(closed) - MAX_CLOSED)]:
@@ -639,12 +649,12 @@ def _since(clock: float, then: float) -> float:
 def _over(cfg: dict, hstate: dict, issue: str, episode: dict, clock: float) -> bool:
     """This run saw the alert gone, and it has stayed gone for `flap_seconds`."""
     gone = not episode["open"] and issue in hstate.get("current", [])
-    return gone and _since(clock, episode["closed_at"]) >= cfg["flap_seconds"]
+    return gone and clock - episode["closed_at"] >= cfg["flap_seconds"]
 
 
-def _known(hstate: dict, issue: str) -> bool:
-    """A badge code is only passed on from a fresh badge."""
-    return issue in hstate.get("current", []) or not issue.startswith("badge:")
+def _stands(hstate: dict, issue: str) -> bool:
+    """An opening is passed on while this run sees the fault, or cannot read whether it is still there."""
+    return issue in hstate.get("current", []) or issue in hstate.get("unknown", [])
 
 
 def _cancel(cfg: dict, state: dict, dest: str, clock: float) -> None:
@@ -661,12 +671,12 @@ def _cancel(cfg: dict, state: dict, dest: str, clock: float) -> None:
         if kind == "cleared":
             if _over(cfg, hstate, issue, episode, clock):
                 kept.append(event)
-            elif dest in episode.get("told", {}):
-                # A crash may have hidden that the end arrived, so a new opening must not wait.
-                episode["told"][dest]["at"] = clock - cfg["flap_seconds"]
-        elif episode["open"] and not episode["acknowledged"] and event["seq"] == episode["seq"]:
-            if _known(hstate, issue) if kind == "blocked" else issue in hstate["current"]:
+        elif event["seq"] == episode["seq"]:
+            stands = _stands(hstate, issue) if kind == "blocked" else issue in hstate["current"]
+            if stands and episode["open"] and not episode["acknowledged"]:
                 kept.append(event)
+            elif dest == "escalation" and kind == "blocked":
+                episode["escalated"] = False  # Not passed on after all; an older relay goes by this.
     state[OUTBOXES[dest]] = kept
 
 
@@ -692,6 +702,8 @@ def _plan(cfg: dict, state: dict, dest: str, clock: float) -> None:
             if not episode["open"]:
                 if told and told["open"] and not mine and _over(cfg, hstate, issue, episode, clock):
                     queue.append(_event(host, issue, episode, "cleared", clock, suffix + ".cleared"))
+                    # A crash may hide that this end arrived, so a new opening must not wait for it.
+                    told["at"] = clock - cfg["flap_seconds"]
             elif told and told["seq"] == episode["seq"]:
                 due = cfg["repeat_seconds"] and _since(clock, told["at"]) >= cfg["repeat_seconds"]
                 if due and not mine and not quiet and issue in hstate["current"]:
@@ -702,7 +714,7 @@ def _plan(cfg: dict, state: dict, dest: str, clock: float) -> None:
                     continue
                 if limits and (
                     quiet
-                    or not _known(hstate, issue)
+                    or not _stands(hstate, issue)
                     or _since(clock, episode["opened_at"]) < limits["after_seconds"]
                     or not any(p.fullmatch(issue) for p in limits["issues"])
                 ):
@@ -970,8 +982,12 @@ def _write_atomic(path: Path, document: dict) -> None:
 
 
 def _save_state(path: Path, state: dict) -> None:
+    """An older relay delivers whatever these two queues hold, true or not, so they are saved with
+    openings only. `_plan` works out repeats and ends again from `told`, under the same IDs."""
+    files = ("outbox", "escalation_outbox")
+    openings = {key: [event for event in state[key] if event.get("kind", "blocked") == "blocked"] for key in files}
     try:
-        _write_atomic(path, state)
+        _write_atomic(path, {**state, **openings})
     except OSError:
         raise RelayError("state-commit-failed") from None
 
@@ -1238,7 +1254,7 @@ def run(config_path: Path, *, clock=time.time, accept_new_epoch=False) -> int:
         try:
             state = _load_state(state_dir / "state.json", cfg["inbox"], accept_new_epoch, clock())
             for hstate in state["hosts"].values():
-                hstate["current"] = []  # Nothing is current until this run has seen it.
+                hstate.update(current=[], unknown=[])  # Nothing is known until this run has looked.
             for host in cfg["hosts"]:
                 hstate = state["hosts"].setdefault(host["id"], {})
                 _observe(host, cfg, hstate, clock(), state["epoch"])
