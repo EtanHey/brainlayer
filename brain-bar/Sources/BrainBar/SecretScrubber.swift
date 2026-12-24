@@ -275,6 +275,8 @@ enum SecretScrubber {
         return merged
     }
 
+    enum StoredField { case content, tags, metadata }
+
     /// Scrubs text bound for storage and returns the metadata keys the Python
     /// watcher writes: `secret_scrub_redactions` (sorted providers, merged with any
     /// already present) and `secret_scrub_quarantine_count`.
@@ -282,23 +284,22 @@ enum SecretScrubber {
         content: String,
         tags: [String],
         metadata: [String: Any],
-        numbers: Bool = true
+        numbersMasked: Set<StoredField> = []
     ) -> (content: String, tags: [String], metadata: [String: Any]) {
         // Labelled personal numbers are masked after credentials when that setting is on.
-        // numbers: false is for text a caller on the same path already masked.
-        let mask: (String) -> String = numbers ? PersonalNumberMask.forStorage : { $0 }
+        // numbersMasked names the fields a caller on the same path already masked, and only those.
         let result = scrub(content)
         var providers = Set(result.providers)
         let scrubbedTags = tags.map { tag -> String in
             let tagResult = scrub(tag)
             providers.formUnion(tagResult.providers)
-            return mask(tagResult.text)
+            return tagResult.text
         }
         return (
-            mask(result.text),
-            scrubbedTags,
+            numbersMasked.contains(.content) ? result.text : PersonalNumberMask.forStorage(result.text),
+            numbersMasked.contains(.tags) ? scrubbedTags : PersonalNumberMask.forStorage(tags: scrubbedTags),
             mergeScrubMetadata(
-                numbers ? PersonalNumberMask.forStorage(metadata: metadata) : metadata,
+                numbersMasked.contains(.metadata) ? metadata : PersonalNumberMask.forStorage(metadata: metadata),
                 providers: providers,
                 quarantineCount: result.quarantineCount
             )

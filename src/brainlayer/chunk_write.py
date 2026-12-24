@@ -21,6 +21,7 @@ from .number_mask import (
     MASKED_FIELDS_KEY,
     mask_for_storage,
     mask_metadata_for_storage,
+    mask_tags_for_storage,
     mask_value_for_storage,
     masked_fields,
 )
@@ -204,8 +205,12 @@ def scrub_chunk_values(values: Mapping[str, Any]) -> dict[str, Any]:
         if key in identity_fields and text != value:
             raise ValueError("chunk identifier requires redaction; refusing to change identity")
         if key in NUMBER_MASK_COLUMNS and key not in numbers_done:
-            mask = {"content": mask_for_storage, "metadata": mask_metadata_for_storage}.get(key, mask_value_for_storage)
-            text = mask(text)
+            masks = {
+                "content": mask_for_storage,
+                "metadata": mask_metadata_for_storage,
+                "tags": mask_tags_for_storage,
+            }
+            text = masks.get(key, mask_value_for_storage)(text)
         clean[key] = json.loads(text) if structured else text
         # Quarantine count describes the body, not keys/derived placeholders.
         findings = merge_scrub_metadata(

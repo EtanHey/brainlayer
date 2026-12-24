@@ -213,6 +213,33 @@ final class SearchIsolationTests: XCTestCase {
         try body()
     }
 
+    /// The search connection closes behind its queue, after the rest of the shutdown.
+    func testFixtureShutdownIsNotFinishedBeforeTheSearchConnectionIsClosed() throws {
+        let ready = DispatchSemaphore(value: 0), searching = Handoff<BrainDatabase>()
+        let server = BrainBarServer(socketPath: socketPath, dbPath: path, enableHybridSearchHelper: false)
+        server.onSearchDatabaseOpenedForTesting = { searching.value = $0 }
+        server.onDatabaseReady = { _ in ready.signal() }
+        server.start()
+        XCTAssertEqual(ready.wait(timeout: .now() + 10), .success)
+        let connection = try XCTUnwrap(searching.value)
+
+        // Whoever uses the connection holds the lock that close() needs.
+        let held = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0), done = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            try? connection.withSQLiteHandleForTesting { (_: OpaquePointer) in
+                held.signal()
+                release.wait()
+            }
+            done.signal()
+        }
+        XCTAssertEqual(held.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(server.stopAndDrainForTesting(deadline: .now() + 1), .timedOut, "The connection is still open")
+        release.signal()
+        XCTAssertEqual(done.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(server.stopAndDrainForTesting(deadline: .now() + 10), .finished)
+        XCTAssertFalse(connection.isOpen)
+    }
+
     func testHeldSearchBlocksNoOtherClientAndSavesAreAccepted() throws {
         let latch = StatementLatch()
         try withServer(latch: latch) {
