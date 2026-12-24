@@ -13,6 +13,7 @@ import sys
 import time
 import uuid
 import warnings
+from collections.abc import Iterable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -36,13 +37,29 @@ def _safe_source_name(source: str) -> str:
     return safe.strip("._-") or "queue"
 
 
-def get_queue_dir() -> Path:
+def get_queue_dir(*, override: str | None = None) -> Path:
     from .paths import _guard_test_runtime_path
 
-    env = os.environ.get("BRAINLAYER_QUEUE_DIR")
+    env = override if override is not None else os.environ.get("BRAINLAYER_QUEUE_DIR")
     if env:
         return _guard_test_runtime_path(Path(env).expanduser(), source="BRAINLAYER_QUEUE_DIR")
     return _guard_test_runtime_path(Path.home() / ".brainlayer" / "queue", source="canonical queue path")
+
+
+RECENT_WRITE_GRACE_SECONDS = 180.0
+
+
+def recent_queue_writes(
+    files: Iterable[Path], now_ts: float, grace_seconds: float = RECENT_WRITE_GRACE_SECONDS
+) -> Iterator[Path]:
+    """Yield recent publications, tolerating a concurrent drain between listing and stat."""
+    for path in files:
+        try:
+            modified = path.stat().st_mtime
+        except FileNotFoundError:
+            continue
+        if now_ts - modified < grace_seconds:
+            yield path
 
 
 def _sync_queue_fd(fd: int) -> None:
