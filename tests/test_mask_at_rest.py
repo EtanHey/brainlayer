@@ -865,6 +865,100 @@ def test_undo_leaves_a_new_row_that_reuses_a_row_number(db):
     assert result["skipped"] == [{"table": "injection_events", "row": {"id": 1}, "changed": ["row"]}]
 
 
+@pytest.fixture(params=["declared key", "row number only"])
+def numbered(request, db):
+    """A table whose rows are known by a number, with one labelled value, and one other planned chunk."""
+    table = "injection_events"
+    if request.param == "row number only":
+        table = "some_log"
+        db.conn.execute("CREATE TABLE some_log(session_id TEXT, query TEXT, uses INTEGER, ratio REAL, raw BLOB)")
+    write = f"INSERT INTO {table}(session_id,query) VALUES(?,?)"
+    db.conn.execute(write, ("old", f"api_key={VALUE}"))
+    add(db, "c", f"api_key={VALUE}")
+
+    def replace():
+        db.conn.execute(f"DELETE FROM {table}")
+        db.conn.execute(write, ("new", f"api_key={VALUE}"))
+        assert one(db, f"SELECT _rowid_ FROM {table}") == 1  # the number is used again
+
+    def rows():
+        return list(db.conn.execute(f"SELECT session_id,query FROM {table}"))
+
+    name = {"id": 1} if table == "injection_events" else {"_rowid_": 1}
+    return SimpleNamespace(table=table, replace=replace, rows=rows, name=name)
+
+
+def test_apply_leaves_a_new_row_that_reuses_a_row_number(db, numbered):
+    at, summary = prepare(db)
+    numbered.replace()
+    before = dump(db)
+    assert refusal(apply, db, at, summary["rows"]) == "expected-row-count-mismatch" and dump(db) == before
+    dry = mask.apply_plan(db.db_path, at.plan, at.undo)
+    assert dry["skipped"] == [{"table": numbered.table, "row": numbered.name, "changed": ["row"]}]
+    report = apply(db, at, dry["expect_rows"])
+    assert numbered.rows() == [("new", f"api_key={VALUE}")] and content(db, "c") == "api_key=[REDACTED:assignment]"
+    assert report["skipped"] == dry["skipped"] and not report["complete"]
+
+
+def test_a_row_replaced_just_before_the_lock_is_not_masked(db, numbered, monkeypatch):
+    at, summary = prepare(db)
+    real = mask._new_vectors
+
+    def replaced_meanwhile(*args):
+        numbered.replace()
+        return real(*args)
+
+    monkeypatch.setattr(mask, "_new_vectors", replaced_meanwhile)
+    assert refusal(apply, db, at, summary["rows"]) == "expected-row-count-mismatch" and not at.undo.exists()
+    assert numbered.rows() == [("new", f"api_key={VALUE}")] and content(db, "c") == f"api_key={VALUE}"
+
+
+def test_a_row_replaced_while_prepare_reads_is_not_masked(db, numbered, monkeypatch):
+    real, done = mask._anchor, []
+
+    def replaced_meanwhile(conn, table, key, cells):
+        if table == numbered.table and not done:
+            done.append(numbered.replace())
+        return real(conn, table, key, cells)
+
+    monkeypatch.setattr(mask, "_anchor", replaced_meanwhile)
+    at, summary = prepare(db)
+    assert done and refusal(apply, db, at, summary["rows"]) == "expected-row-count-mismatch"
+    assert numbered.rows() == [("new", f"api_key={VALUE}")]
+
+
+def test_a_planned_row_known_by_a_number_is_masked_and_put_back(db, numbered):
+    before = dump(db)
+    at, summary, report = run(db)
+    assert report["complete"] and numbered.rows() == [("old", "api_key=[REDACTED:assignment]")]
+    assert undo(db, at, summary["rows"])["complete"] and dump(db) == before
+
+
+def test_only_rows_known_by_a_number_need_their_other_columns_unchanged(db):
+    entity = "INSERT INTO kg_entities(id,entity_type,name,metadata) VALUES('e1','tool',?,'{}')"
+    db.conn.execute(entity, (f"made {VALUE}",))
+    add(db, "c", f"api_key={VALUE}", tags=json.dumps([VALUE]))
+    session = "INSERT INTO session_enrichments(session_id,session_summary,message_count) VALUES('s',?,1)"
+    db.conn.execute(session, (f"about {VALUE}",))
+    at, _ = prepare(db)
+    rows = json.loads(at.plan.read_text())["rows"]
+    assert {row["table"] for row in rows if "others" in row} == {"session_enrichments"}
+    assert {"chunks", "chunk_tags", "chunks_fts", "kg_entities", "kg_entities_fts"} < {row["table"] for row in rows}
+    db.conn.execute("UPDATE kg_entities SET description='new'")
+    db.conn.execute("UPDATE chunks SET retrieval_count=7")
+    db.conn.execute("UPDATE session_enrichments SET message_count=2")
+    dry = mask.apply_plan(db.db_path, at.plan, at.undo)
+    assert [item["table"] for item in dry["skipped"]] == ["session_enrichments"]
+
+
+def test_a_plan_from_before_this_check_is_refused(db):
+    add(db, "c", f"api_key={VALUE}")
+    at, summary = prepare(db)
+    plan = json.loads(at.plan.read_text())
+    at.plan.write_text(json.dumps({**plan, "format": "brainlayer-mask-plan-2"}))
+    assert refusal(apply, db, at, summary["rows"]) == "invalid-file"
+
+
 def tags_of(db, chunk_id):
     return [r[0] for r in db.conn.execute("SELECT tag FROM chunk_tags WHERE chunk_id=? ORDER BY tag", (chunk_id,))]
 
@@ -1139,6 +1233,23 @@ def test_a_name_taken_after_the_scan_refuses_before_the_write(db):
     assert refusal(apply, db, at, summary["rows"]) == "entries-would-merge"
     dry = mask.apply_plan(db.db_path, at.plan, at.undo)
     assert dry["rows_that_would_merge"] == [{"table": "kg_entities", "column": "name", "row": {"id": "e1"}}]
+
+
+def test_a_name_taken_just_before_the_lock_is_refused_by_name(db, monkeypatch):
+    entity = "INSERT INTO kg_entities(id,entity_type,name,metadata) VALUES(?,'tool',?,'{}')"
+    add(db, "labels", f"api_key={VALUE}")
+    db.conn.execute(entity, ("e1", VALUE))
+    at, summary = prepare(db)
+    real = mask._new_vectors
+
+    def taken_meanwhile(*args):
+        db.conn.execute(entity, ("e2", "[REDACTED:assignment]"))
+        return real(*args)
+
+    monkeypatch.setattr(mask, "_new_vectors", taken_meanwhile)
+    assert refusal(apply, db, at, summary["rows"]) == "entries-would-merge" and not at.undo.exists()
+    assert one(db, "SELECT name FROM kg_entities WHERE id='e1'") == VALUE
+    assert one(db, "SELECT count(*) FROM kg_entities") == 2 and content(db, "labels") == f"api_key={VALUE}"
 
 
 def test_masked_json_keeps_every_other_member(db):

@@ -52,7 +52,7 @@ from .scrub_at_rest import (
 )
 from .vector_store import serialize_f32, value_free_sqlite_logging
 
-PLAN_FORMAT = "brainlayer-mask-plan-2"
+PLAN_FORMAT = "brainlayer-mask-plan-3"
 UNDO_FORMAT = "brainlayer-mask-undo-2"
 KEY_FORMAT = "brainlayer-mask-key-1"
 UNDO_WARNING = (
@@ -535,6 +535,13 @@ def _anchor(conn, table, key: dict, cells) -> dict:
     return found[0] if len(found) == 1 else {}
 
 
+def _known_by_number(row: dict) -> bool:
+    """Is a number all that names the row? A new row may get the number of a deleted one."""
+    if row["group"] and not row["pk"]:
+        return False  # a search document or tag also names its owner, and that is compared
+    return all(isinstance(value, int) for value in (row["pk"] or row["key"]).values())
+
+
 class _Planner:
     """Turns the rows that hold a chosen value into plan rows, or into named refusals."""
 
@@ -561,7 +568,18 @@ class _Planner:
                 row["cells"][column] = cell
         # A row whose own id holds a value has no name the plan may keep; it is blocked above.
         if row["cells"] and not any(_is_identity(c) or c in keys for c in spans):
-            self.rows.append({**row, "group": _group(table, texts)})
+            row["group"] = _group(table, texts)
+            if _known_by_number(row):
+                row["others"] = self.others(row, texts)
+            self.rows.append(row)
+
+    def others(self, row, texts) -> str:
+        """Hash of the columns that stay, so that apply knows this row from one with its old number."""
+        where = " AND ".join(f"{_quote(c)}=?" for c in row["key"])
+        found = _typed(self.conn, row["table"], list(texts), where, tuple(row["key"].values()))
+        if [{c: v if isinstance(v, str) else None for c, v in now.items()} for now in found] != [texts]:
+            return ""  # replaced or edited since the scan read it: apply will skip and name it
+        return _hash_others(self.key, found, row["cells"])
 
     def cell(self, text, found) -> dict:
         new = _splice(text, [(s.start, s.end, s.placeholder) for s in found])
@@ -856,10 +874,13 @@ def _candidates(conn, row):
             yield "_rowid_=?", (moved[0],)
 
 
+def _hash_others(key, rows, cells) -> str:
+    return _mac(key, repr([{c: v for c, v in row.items() if c not in cells} for row in rows]))
+
+
 def _rest(conn, table, cells, where, params, key) -> str:
     """Keyed hash of a row's other columns: whoever reuses its row number has others."""
-    others = [c for c in _columns(conn, table) if c not in cells]
-    return _mac(key, repr(_typed(conn, table, others, where, params)))
+    return _hash_others(key, _typed(conn, table, _columns(conn, table), where, params), cells)
 
 
 def _is_planned_row(conn, row, texts, expect, where, params, key) -> bool:
@@ -868,7 +889,9 @@ def _is_planned_row(conn, row, texts, expect, where, params, key) -> bool:
         return False
     if row["group"] and _typed(conn, table, [_OWNER[table][1]], where, params) != [{_OWNER[table][1]: _owner_id(row)}]:
         return False
-    return expect == "old" or "rest" not in row or row["rest"] == _rest(conn, table, cells, where, params, key)
+    # Prepare saw the row before the masking and apply after it, so each keeps a hash of its own.
+    others = row.get("others" if expect == "old" else "rest")
+    return others is None or others == _rest(conn, table, cells, where, params, key)
 
 
 def _find(conn, row, expect, key, taken) -> _Located | None:
@@ -1224,12 +1247,18 @@ def _require_ready(ready, expect_rows: int) -> None:
     _require_count(ready, expect_rows)
 
 
+def _require_distinct(conn, ready) -> None:
+    if _would_merge(conn, ready):
+        raise ScrubAtRestError("two entries would become one", reason="entries-would-merge")
+
+
 def _apply_plan(path, plan, key, undo_path, vectors, expect_rows, outcome, about):
     report = {"rows": Counter(), "vectors_replaced": 0, "vectors_removed": 0, "vectors_kept": 0}
     with _transaction(path, outcome) as (store, watch):
         conn = store.conn
         ready, skipped = _sort_rows(store, plan["rows"], "old", key)
         _require_ready(ready, expect_rows)
+        _require_distinct(conn, ready)  # a name may have been taken since the check before the stop
         entries = [_mask_row(store, watch, at, vectors, report) for at in ready]
         changed = {at.row["table"] for at in ready} | set(plan["sampled_tables"])
         report["samples_cleared"] = _clear_samples(conn, watch, changed)
@@ -1415,8 +1444,7 @@ def apply_plan(
         with ReadonlyStore(path) as store:
             ready, _ = _sort_rows(store, plan["rows"], "old", key)
             _require_ready(ready, expect_rows)
-            if _would_merge(store.conn, ready):
-                raise ScrubAtRestError("two entries would become one", reason="entries-would-merge")
+            _require_distinct(store.conn, ready)
             vectors = {} if drop_vectors else _new_vectors(store, ready)
         started = time.monotonic()
         about = {"plan_sha256": plan_sha, "approval": live_approval}

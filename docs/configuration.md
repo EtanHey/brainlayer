@@ -707,6 +707,14 @@ brainlayer mask-at-rest undo    --db /path/to/copy.db --undo-file undo.json --ap
   planned row or a change to another column aborts all of it. `--drop-vectors` removes the
   vectors of changed chunks instead, for the pending-embed job to fill. A vector stays as
   it is when the value stands after the start of the text that is embedded.
+- **Rows known only by a number.** A new row can get the number of a deleted one. For every
+  row whose key is made of numbers only, the plan therefore also holds a keyed hash of its
+  other columns, and apply skips and names a row where any of them differs. This goes by the
+  kind of key, so it covers injection events, index-repair copies, chunk history, session
+  enrichments and every other table of that kind. Search documents and tags name their chunk
+  or entity, and that is compared instead. A row that was only updated since prepare is
+  skipped too. Two such tables are updated in normal use: `session_enrichments`, when a
+  session is analysed again, and an internal clock that holds no text to mask.
 - **undo** puts a row back only if it still stands as apply left it. A chunk that was
   edited, archived, superseded, merged or lost its vectors since is skipped as a whole and
   named by its id, with what changed. Undo works on the store that apply changed. For a
