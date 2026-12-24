@@ -512,7 +512,7 @@ final class SearchIsolationTests: XCTestCase {
     }
 
     /// Rows a search must never show: put away, replaced, or of a class it does not return.
-    /// Each has its own rare word: a statement that finds one row can end before SQLite's first look at the time.
+    /// Each has its own word: a statement that finds one row can end before SQLite's first look at the time.
     private func seedHiddenRows(_ db: BrainDatabase) throws -> [String] {
         db.exec("ALTER TABLE chunks ADD COLUMN source_class TEXT")
         let hidden: [(word: String, change: String)] = [
@@ -532,29 +532,31 @@ final class SearchIsolationTests: XCTestCase {
         let db = BrainDatabase(path: path)
         defer { db.close() }
         let words = try seedHiddenRows(db)
-        db.exec(Self.slowAliases)
-        // The leak came and went from run to run, hence the repeats.
-        let router = MCPRouter(profile: "full", localSearchTimeLimit: 0.05)
-        router.setDatabases(write: db, read: db)
-        var shown: [String] = []
-        for _ in 0..<10 {
-            for word in words where try search(router, ["query": word]).text.contains("secret body") { shown.append(word) }
+        // A cut-off column list once dropped these filters: every id search leaked, and a word search
+        // could, depending on the state of the connection. Hence the repeats and the new connections.
+        func stopped(_ db: BrainDatabase, _ query: String, timeLimit: TimeInterval) throws -> Bool {
+            let found = try db.search(
+                query: query, limit: 5, project: nil, source: nil, tag: nil, importanceMin: nil,
+                subscriber: nil, unreadOnly: false, includeHiddenSourceClasses: false, timeLimit: timeLimit
+            )
+            XCTAssertEqual(found.incomplete, .timeLimit, query)
+            return !found.rows.isEmpty
         }
-        XCTAssertEqual(shown, [], "\(shown.count) of 40 stopped word searches showed a hidden row")
-
-        // An exact id is one statement, so only the statement that reads the column list can be cut off.
-        shown = []
+        var byWord: [String] = [], byID: [String] = [], afterAlias: [String] = []
         for _ in 0..<10 {
             for word in words {
-                let found = try db.search(
-                    query: "id-\(word)", limit: 5, project: nil, source: nil, tag: nil, importanceMin: nil,
-                    subscriber: nil, unreadOnly: false, includeHiddenSourceClasses: false, timeLimit: 0
-                )
-                XCTAssertEqual(found.incomplete, .timeLimit)
-                if !found.rows.isEmpty { shown.append(word) }
+                let reader = BrainDatabase(path: path, openConfiguration: .init(busyTimeoutMillis: 250, readOnly: true))
+                defer { reader.close() }
+                if try stopped(reader, word, timeLimit: 0) { byWord.append(word) }
+                if try stopped(reader, "id-\(word)", timeLimit: 0) { byID.append(word) }
+                reader.exec("PRAGMA query_only = OFF") // Allows the temporary view; the file itself stays read-only.
+                reader.exec(Self.slowAliases)
+                if try stopped(reader, word, timeLimit: 0.05) { afterAlias.append(word) }
             }
         }
-        XCTAssertEqual(shown, [], "\(shown.count) of 40 stopped id searches showed a hidden row")
+        XCTAssertEqual(byWord, [], "\(byWord.count) of 40 word searches showed a hidden row")
+        XCTAssertEqual(byID, [], "\(byID.count) of 40 id searches showed a hidden row")
+        XCTAssertEqual(afterAlias, [], "\(afterAlias.count) of 40 word searches after a slow alias lookup showed a hidden row")
     }
 
     func testNoStatementStartsOnceTheTimeIsUp() throws {
