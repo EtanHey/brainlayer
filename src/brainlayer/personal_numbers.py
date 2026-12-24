@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import json
 import re
+from collections import deque
+from collections.abc import Iterator
 from datetime import date
 
 _MARKER = "[personal-number]"
+_JSON_DEPTH = 6
+_RAW_BYTE = re.compile(r"[\udc80-\udcff]")
 _ID = re.compile(
     r"""ת[."״׳'\\ ]{0,8}ז\b|תעודת\s+זהות|מספר\s+זהות"""
     r"""|\b(?:זהות|israeli[ _-]+id|id[ _-]*(?:number|no)|identity[ _-]+number|teudat[ _-]+zehut|passport)\b""",
@@ -115,9 +119,47 @@ def _is_personal(raw: str, digits: str, context: str, before: str, after: str) -
         return len(digits) != 4 or not 1900 <= int(digits) <= 2099
     if context == "account" and (6 <= len(digits) <= 10 or _FULL_ACCOUNT.fullmatch(raw)):
         return True
+    if context == "id" and len(digits) == 8:
+        return _luhn(digits.zfill(9))
     if len(digits) == 9 and _luhn(digits):
-        return bool(context == "id" or _ID.search(before[-40:]) or _trailing_id(after))
-    return bool(_CARD.fullmatch(digits) and _luhn(digits))
+        # The marker stands in for the previous number on a second pass.
+        prefix = re.split(r"\d", before[-40:].rpartition(_MARKER)[2])[-1]
+        return bool(context == "id" or _ID.search(prefix) or _trailing_id(after))
+    return False
+
+
+def _card_spans(raw: str, digits: str) -> Iterator[tuple[int, int]]:
+    # Keep group starts in both coordinate systems. At most 19 can still
+    # start a card, even on a line made entirely of single-digit groups.
+    starts = deque()
+    end = 0
+    for group in re.finditer(r"\d+", raw):
+        starts.append((end, group.start() if end else 0))
+        end += len(group[0])
+        while starts and end - starts[0][0] > 19:
+            starts.popleft()
+        for start, offset in starts:
+            if end - start < 13:
+                break
+            if _CARD.fullmatch(digits, start, end) and _luhn(digits[start:end]):
+                yield offset, group.end()
+                break
+
+
+def _mask_cards(raw: str, digits: str) -> str:
+    # Candidates arrive in end order. A longer match can start earlier
+    # than a previous one, so merge overlaps before copying any prefix.
+    spans = []
+    for start, end in _card_spans(raw, digits):
+        while spans and start < spans[-1][1]:
+            start = min(start, spans.pop()[0])
+        spans.append((start, end))
+    parts = []
+    pos = 0
+    for start, end in spans:
+        parts.extend((raw[pos:start], _MARKER))
+        pos = end
+    return "".join(parts) + raw[pos:]
 
 
 def _mask_text(text: str, all_numbers: bool, label: str) -> str:
@@ -130,10 +172,11 @@ def _mask_text(text: str, all_numbers: bool, label: str) -> str:
         digits = raw.lstrip("+").replace(" ", "").replace("-", "")
         if all_numbers and len(digits) >= 7 and not _is_date(raw, digits):
             return _MARKER
-        if not 4 <= len(digits) <= 19:
-            return raw
-        context = label if match.start() == label_start else _end_label(before)
-        return _MARKER if _is_personal(raw, digits, context, before, after) else raw
+        if 4 <= len(digits) <= 19:
+            context = label if match.start() == label_start else _end_label(before)
+            if _is_personal(raw, digits, context, before, after):
+                return _MARKER
+        return _mask_cards(raw, digits) if len(digits) >= 13 else raw
 
     text = _IBAN.sub(_iban, text)
     # Only the first item can use a carried label. Compute the offset once,
@@ -145,6 +188,24 @@ def _mask_text(text: str, all_numbers: bool, label: str) -> str:
 # Decode individual JSON strings so duplicate keys, whitespace and numeric
 # precision survive. Track only syntax and label categories between lines.
 _TOKEN = re.compile(r'\s+|"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null|[][{}:,]')
+
+
+def _encode_changed(raw: str, value: str, masked: str) -> str:
+    if not _RAW_BYTE.search(raw):
+        return json.dumps(masked, ensure_ascii=True)
+    # JSON decoding collapses literal surrogate escapes and surrogateescaped
+    # bytes to the same character. Decode again with just the raw bytes marked.
+    # Masking preserves the order and count of these non-digit characters.
+    marked = json.loads(_RAW_BYTE.sub("?", raw))
+    origins = iter(value[m.start()] != marked[m.start()] for m in _RAW_BYTE.finditer(value))
+    parts = ['"']
+    pos = 0
+    for match in _RAW_BYTE.finditer(masked):
+        if next(origins):
+            parts.extend((json.dumps(masked[pos : match.start()])[1:-1], match[0]))
+            pos = match.end()
+    parts.append(json.dumps(masked[pos:])[1:])
+    return "".join(parts)
 
 
 def _field_label(value: str) -> str:
@@ -191,7 +252,7 @@ class PersonalNumberFilter:
         stripped = text.strip()
         if not stripped:
             return text
-        if depth < 6 and (self._nesting or stripped.startswith(("{", "[", '"'))):
+        if self._nesting or stripped.startswith(("{", "[")) or (depth < _JSON_DEPTH and stripped.startswith('"')):
             try:
                 return self._json_line(text, depth)
             except ValueError:
@@ -235,10 +296,15 @@ class PersonalNumberFilter:
         context = _json_label(self._recent)
         if raw.startswith('"'):
             value = json.loads(raw)
-            nested = PersonalNumberFilter(all_numbers=self.all_numbers)
-            nested._label = context
-            masked = nested._mask_line(value, depth + 1)
-            return _field_label(value), raw if masked == value else json.dumps(masked, ensure_ascii=True)
+            if depth == _JSON_DEPTH:
+                # Still tokenize the last container so masked numbers are
+                # quoted, but do not recurse into any more encoded documents.
+                masked = _mask_text(value, self.all_numbers, context)
+            else:
+                nested = PersonalNumberFilter(all_numbers=self.all_numbers)
+                nested._label = context
+                masked = nested._mask_line(value, depth + 1)
+            return _field_label(value), raw if masked == value else _encode_changed(raw, value, masked)
         if raw.lstrip("-").isdigit() and _mask_text(raw.lstrip("-"), self.all_numbers, context) == _MARKER:
             return "", json.dumps(_MARKER)
         return "", raw

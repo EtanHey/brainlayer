@@ -612,11 +612,12 @@ def test_personal_ingestion_unchanged():
     assert scrub_for_storage(text)[0] == text
 
 
-@pytest.mark.parametrize("unit", ["7", "7 ", "7-"])
+@pytest.mark.parametrize("unit", ["7", "7 ", "7-", "4111 1111 1111 111 ", "4 "])
 def test_personal_linear(tmp_path, unit):
     import time
 
-    text = unit * (128 * 1024 // len(unit))
+    size = 128 * 1024
+    text = (unit * (size // len(unit) + 1))[:size]
     for args in ((), ("--all-numbers",)):
         start = time.monotonic()
         output = _filtered(tmp_path, text, *args)
@@ -812,3 +813,71 @@ def test_personal_prefixed_fields(tmp_path):
     number = _checked("31" * 4)
     data = {"מספר חשבון": 873461, "לחשבון": 873461, "my account number": 873461, "בת.ז.": number, "למספר זהות": number}
     assert json.loads(_filtered(tmp_path, json.dumps(data))) == dict.fromkeys(data, PERSONAL)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("4111 1111 1111 1111 123", f"{PERSONAL} 123"),
+        ("4111 1111 1111 1111 2024", f"{PERSONAL} 2024"),
+        ("4111 1111 1111 1111 5555 5555 5555 4444", f"{PERSONAL} {PERSONAL}"),
+        ("card 4111111111111111 12/27", f"card {PERSONAL} 12/27"),
+        ("123-4111-1111-1111-1111-456", f"123-{PERSONAL}-456"),
+        ("411 4984904369791 023", PERSONAL),  # 13-digit card inside a 19-digit card
+    ],
+)
+def test_personal_run_cards(tmp_path, text, expected):
+    result = _filtered(tmp_path, text)
+    assert result == expected
+    assert _filtered(tmp_path, result) == result
+
+
+def test_personal_run_controls(tmp_path):
+    text = "4111111111111111123\n1234111111111111111\n4111-1111-1111-1112 2024\nchunk-4111111111111111 123"
+    assert _filtered(tmp_path, text) == text
+    assert _filtered(tmp_path, "4111 1111 1111 1111 2024", "--all-numbers") == PERSONAL
+
+
+def test_personal_short_id(tmp_path):
+    text = 'ID 12345674\n{"id_number": 12345674}'
+    result = _filtered(tmp_path, text)
+    assert result == f'ID {PERSONAL}\n{{"id_number": "{PERSONAL}"}}'
+    assert _filtered(tmp_path, result) == result
+
+
+def test_personal_short_id_controls(tmp_path):
+    text = 'ID 12345675\nref 12345674\nid 12345674\n{"id":12345674,"ID":12345674,"id_number":12345675}'
+    assert _filtered(tmp_path, text) == text
+
+
+def test_personal_label_stops_at_number(tmp_path):
+    text = "ID number: 123456782, ref 000000018\nID number: 31, ref 000000018"
+    result = _filtered(tmp_path, text)
+    assert result == text.replace("123456782", PERSONAL)
+    assert _filtered(tmp_path, result) == result
+
+
+def test_personal_label_keeps_prose(tmp_path):
+    text = "תעודת זהות שלי 123456782"
+    assert _filtered(tmp_path, text) == f"תעודת זהות שלי {PERSONAL}"
+
+
+@pytest.mark.parametrize("args", [(), ("--all-numbers",)])
+def test_personal_json_depth_limit(tmp_path, args):
+    text = "[4111111111111111]"
+    for _ in range(6):
+        text = json.dumps(text)
+    result = _filtered(tmp_path, text, *args)
+    assert _filtered(tmp_path, result, *args) == result
+    for _ in range(6):
+        result = json.loads(result)
+    assert json.loads(result) == [PERSONAL]
+
+
+@pytest.mark.parametrize("args", [(), ("--all-numbers",)])
+def test_personal_json_raw_bytes(tmp_path, args):
+    data = b'{"message":"\xff account 873461"}\n{"message":"\\udcff \xff \\udcff account 873461 \x80"}'
+    result = cli(tmp_path, *args, data=data)
+    assert result.returncode == 0
+    assert result.stdout == data.replace(b"873461", PERSONAL.encode())
+    assert cli(tmp_path, *args, data=result.stdout).stdout == result.stdout
