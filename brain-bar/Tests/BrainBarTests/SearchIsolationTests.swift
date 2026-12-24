@@ -272,6 +272,7 @@ final class SearchIsolationTests: XCTestCase {
         router.setDatabases(write: writer, read: reader)
         let unread: [String: Any] = ["agent_id": "reader", "unread_only": true]
 
+        reader.exec("PRAGMA query_only = OFF") // Allows the temporary view; the file itself stays read-only.
         reader.exec(Self.slowAliases)
         XCTAssertTrue(try search(router, unread).text.contains("stopped at its"))
         XCTAssertEqual(try writer.subscription(agentID: "reader")?.lastDeliveredSeq, 0)
