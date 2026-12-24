@@ -32,6 +32,12 @@ for line in sys.stdin:
         ms=dict.fromkeys("wekvfrhgpu",0)
         ms.update(t=1,k=1)
         meta={"s":"h","ms":ms,"d":"cpu","i":"away","b":0}
+        if mode.startswith("flat_"):
+            meta["f"]="load" if i==1 else "reuse"
+            if mode=="flat_invalid" and i==2: meta["f"]=["private"]
+            if mode=="flat_missing" and i==29: meta.pop("f")
+            if mode=="flat_fallback" and i==2: meta["f"]="fallback"
+            if mode=="flat_control" and i==45: meta["f"]="fallback"
         data={"total":1,"results":[{"chunk_id":"private"}],"search_mode":"hybrid"}
         hit='## "fixture" 1/1\nlegend\n- ID: private|1|fixture\nP: private'
         empty='## Search results for "fixture" - 0 of 0 shown\n\nNo results found.'
@@ -165,6 +171,27 @@ def test_quoted_empty_envelope_is_a_helper_answer(monkeypatch, capsys, tmp_path)
     assert code == 0 and report["ratchet"]["status"] == "GREEN"
 
 
+@pytest.mark.parametrize("mode", ["flat_ok", "flat_invalid", "flat_missing", "flat_fallback", "flat_control", "ok"])
+def test_flat_evidence_is_separate_from_durations_and_baseline(monkeypatch, capsys, tmp_path, mode):
+    code, report = invoke(monkeypatch, capsys, tmp_path, mode)
+    gate = report["ratchet"]
+    native = mode in ("flat_fallback", "flat_control")
+    unknown = 50 if mode == "ok" else int(mode in ("flat_invalid", "flat_missing"))
+    loads = int(mode != "ok")
+    assert report["flat_counts"] == {
+        "load": loads,
+        "reuse": 50 - unknown - loads - int(native),
+        "fallback": int(native),
+        "unknown": unknown,
+    }
+    assert report["first"]["flat"] == ("load" if loads else "unknown")
+    assert report["rows"][1]["ms"]["f"] == 0
+    assert gate["matched"]["n"] == 40 and report["expected_empty"] == 6
+    assert gate["flat_comparison"] == ("GREEN" if mode == "flat_ok" else "INCOMPARABLE")
+    assert gate["comparison"] == ("INCOMPARABLE" if native else "GREEN")
+    assert code == int(native)
+
+
 @pytest.mark.parametrize("mode", ["ok", "boundary", "main_routes", "invented", "file_quote"])
 def test_control_contract(monkeypatch, capsys, tmp_path, mode):
     code, report = invoke(monkeypatch, capsys, tmp_path, mode)
@@ -224,6 +251,7 @@ def test_control_requires_complete_miss(monkeypatch, capsys, tmp_path, mode):
     assert report["ratchet"]["comparison"] == "INCOMPARABLE"
     if mode in ("timeout", "partial"):
         assert report["attempted"] == 45 and report["unattempted"] == 5
+        assert report["flat_counts"]["unknown"] == report["attempted"]
         assert report["failed_attempt"]["route"] == ("timeout" if mode == "timeout" else "error")
         assert report["errors"] == 1 and sum(report["routes"].values()) == 45
         assert report["expected_empty"] == 0 and report["invalid_controls"] == 1

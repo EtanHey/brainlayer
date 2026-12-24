@@ -1744,12 +1744,11 @@ class SearchMixin:
                 include_audit,
                 include_hidden_source_classes,
             )
-        params = [query_bytes, effective_k] + filter_params
         chunk_origin_expr = "c.chunk_origin" if getattr(self, "_has_chunk_origin", True) else "'unknown'"
         content_class_expr = _content_class_expr(self, "c")
         provenance_class_expr = _optional_chunk_expr(self, "provenance_class", "c")
         superseded_by_expr = _optional_chunk_expr(self, "superseded_by", "c")
-        query = f"""
+        projection = f"""
                 SELECT c.id, c.content, c.metadata, c.source_file, c.project,
                        c.content_type, c.value_type, c.char_count,
                        v.distance,
@@ -1757,26 +1756,55 @@ class SearchMixin:
                        c.created_at, c.source, c.decay_score,
                        {chunk_origin_expr}, {content_class_expr} AS content_class,
                        {provenance_class_expr}, {superseded_by_expr}
+        """
+        native = f"""
+                {projection}
                 FROM chunk_vectors_binary v
                 JOIN chunks c ON v.chunk_id = c.id
                 WHERE v.embedding MATCH vec_quantize_binary(?) AND k = ? {where_sql}
                 ORDER BY v.distance
                 """
-        results = list(cursor.execute(query, params))
-        retried = False
-        source_class_filter_active = bool(getattr(self, "_has_source_class", False))
-        if len(results) < n_results and (not brainbar_helper_fast_profile or source_class_filter_active):
-            retry_k = self._effective_knn_k(
-                n_results,
-                bool(needs_overfetch),
-                include_checkpoints,
-                include_audit,
-                include_hidden_source_classes,
-                cap_filtered=False,
-            )
-            if retry_k > effective_k:
-                results = list(cursor.execute(query, [query_bytes, retry_k] + filter_params))
-                retried = True
+
+        def lookup(nearest=None):
+            def fetch(k):
+                if nearest is None:
+                    return list(cursor.execute(native, [query_bytes, k, *filter_params]))
+                # Only the candidate relation changes. Keep all filters after K
+                # and preserve vec0 tie order even if SQLite reorders the join.
+                flat = f"""
+                    {projection}
+                    FROM (
+                        SELECT m.id AS chunk_id, CAST(j.value ->> 1 AS REAL) AS distance, j.key AS ordinal
+                        FROM json_each(?) j CROSS JOIN main.chunk_vectors_binary_rowids m
+                        ON m.rowid = (j.value ->> 0)
+                    ) v
+                    JOIN chunks c ON v.chunk_id = c.id
+                    WHERE 1 {where_sql}
+                    ORDER BY v.distance, v.ordinal
+                """
+                return list(cursor.execute(flat, [nearest(k), *filter_params]))
+
+            rows = fetch(effective_k)
+            source_class_filter_active = bool(getattr(self, "_has_source_class", False))
+            if len(rows) < n_results and (not brainbar_helper_fast_profile or source_class_filter_active):
+                retry_k = self._effective_knn_k(
+                    n_results,
+                    bool(needs_overfetch),
+                    include_checkpoints,
+                    include_audit,
+                    include_hidden_source_classes,
+                    cap_filtered=False,
+                )
+                if retry_k > effective_k:
+                    return fetch(retry_k), True
+            return rows, False
+
+        if brainbar_helper_fast_profile:
+            from . import flat_binary
+
+            results, retried = flat_binary.search(cursor, query_bytes, lookup)
+        else:
+            results, retried = lookup()
         search_profile.observation("retry", int(retried))
         results = results[:n_results]
 
