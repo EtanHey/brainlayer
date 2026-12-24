@@ -14,7 +14,8 @@ enum PersonalNumberMask {
     private static let labelled = "labelled"
 
     /// Metadata fields that point somewhere: ids, paths, links and hashes. They stay as they
-    /// are, at any depth, so a memory still leads back to where it came from. The same list as
+    /// are, at any depth, so a memory still leads back to where it came from: one value or a list
+    /// of them. An object under such a field is masked field by field. The same list as
     /// `number_mask.POINTER_FIELDS`; `pointer_fields.json` holds both to it.
     static let pointerFields: Set<String> = Set("""
         agent_id branch brainbar_queue_id call_id chunk_id claude_conversation_id codex_native_session_id
@@ -152,11 +153,12 @@ enum PersonalNumberMask {
 
     /// One instance per stored field. A plain label carries to the next nonempty line, and
     /// a JSON document may span lines. JSON keys are left alone, because two keys masked to the
-    /// same text would lose a value, and so are the values under `keptFields`, at any depth.
+    /// same text would lose a value. A field in `keptFields`, at any depth, keeps its value, or the
+    /// plain values of its list.
     struct Stream {
         private let keptFields: Set<String>
         private var label = ""
-        /// Each open bracket, and whether everything inside it is kept.
+        /// Each open bracket, and whether it is the list of a kept field.
         private var open: [(bracket: UInt32, kept: Bool)] = []
         private var key = ""
         private var recent: [String] = []
@@ -208,7 +210,7 @@ enum PersonalNumberMask {
                     continue
                 }
                 if raw[0] == openBrace || raw[0] == openBracket {
-                    open.append((raw[0], isKept))
+                    open.append((raw[0], raw[0] == openBracket && isKeptField))
                 } else if raw[0] == closeBrace || raw[0] == closeBracket {
                     _ = open.popLast()
                 }
@@ -237,9 +239,12 @@ enum PersonalNumberMask {
             return text[end...].first { !isSpace($0) } == colon
         }
 
+        private var isKeptField: Bool {
+            open.last?.bracket != openBracket && keptFields.contains(key)
+        }
+
         private var isKept: Bool {
-            guard let last = open.last else { return keptFields.contains(key) }
-            return last.kept || last.bracket != openBracket && keptFields.contains(key)
+            open.last?.kept == true || isKeptField
         }
 
         private func jsonToken(_ raw: CodePoints, depth: Int) -> (String, CodePoints)? {
@@ -369,7 +374,7 @@ enum PersonalNumberMask {
         _ raw: CodePoints, _ digits: CodePoints, _ context: String, _ before: CodePoints, _ after: CodePoints
     ) -> Bool {
         guard (4...19).contains(digits.count) else { return false }
-        if context == "bank" || context == "account", isCalendar(raw) { return false }
+        if context == "bank" || context == "account", isCalendar(raw, after) { return false }
         if context == "bank" { return digits.count != 4 || !(1900...2099).contains(number(digits)) }
         if context == "account", (6...10).contains(digits.count) || matches(fullAccount, raw) { return true }
         if context == "id", digits.count == 8 { return luhn(digits[...]) }
@@ -399,23 +404,7 @@ enum PersonalNumberMask {
             let spans = cards(raw, digits)
             if !spans.isEmpty { return maskAroundCards(raw, spans, context, before, after) }
         }
-        if isPersonal(raw, digits, context, before, after) { return marker }
-        guard let end = leadingID(raw, context, before),
-              let start = raw[end...].firstIndex(where: isDigit) else { return raw }
-        // The number after the ID has no label of its own.
-        let rest = Array(raw[start...])
-        return marker + raw[end..<start] + maskRun(rest, rest.filter(isDigit), "", [], after)
-    }
-
-    /// Where a labelled ID ends when a space and another number follow it.
-    private static func leadingID(_ raw: CodePoints, _ context: String, _ before: CodePoints) -> Int? {
-        guard let blank = raw.firstIndex(of: space) else { return nil }
-        var first = Array(raw[..<blank])
-        while first.last == dash { first.removeLast() }
-        let digits = first.filter(isDigit)
-        guard (8...9).contains(digits.count), !isYearFirstDay(first) else { return nil }
-        // An account label must not turn the first of two numbers into an account.
-        return isPersonal(first, digits, context == "id" ? context : "", before, []) ? first.count : nil
+        return isPersonal(raw, digits, context, before, after) ? marker : raw
     }
 
     private static func cards(_ raw: CodePoints, _ digits: CodePoints) -> [(start: Int, end: Int)] {
@@ -519,8 +508,15 @@ enum PersonalNumberMask {
     }
 
     /// A real date, with or without a time, or two of them: never an account number.
-    private static func isCalendar(_ raw: CodePoints) -> Bool {
-        guard raw.count <= 48 else { return false }
+    private static func isCalendar(_ run: CodePoints, _ after: CodePoints) -> Bool {
+        guard run.count <= 48 else { return false }
+        var raw = run
+        let separator = raw[raw.count - 2]
+        if separator == space || separator == dash, matches(minutes, after) {
+            // The run stops at a colon, so its last digit is the hour of a time such as 9:30.
+            raw.removeLast()
+            while raw.last == space || raw.last == dash { raw.removeLast() }
+        }
         let source = nsString(raw)
         let whole = NSRange(location: 0, length: source.length)
         guard let match = calendar.firstMatch(in: source as String, range: whole) else { return false }
@@ -823,6 +819,7 @@ enum PersonalNumberMask {
         let time = #"(?:[ -]*(?:[01]\p{Nd}|2[0-3])(?:[ -]?[0-5]\p{Nd}){0,2})?"#
         return compile(#"\A(\#(day(2)))\#(time)(?:[ -]+(\#(day(5)))\#(time))?\z"#)
     }()
+    private static let minutes = compile(#"\A:[0-5]\p{Nd}(?!\p{Nd})"#)
     private static let bank = compile(#"\b(?:<bank>|<branch>)\b|בנק|סניף"#)
     private static let login = compile(#"\b<login>\s+\z"#)
     private static let gap = compile(

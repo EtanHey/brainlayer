@@ -375,19 +375,25 @@ def _check_cli_path_shadow(result: DoctorResult) -> None:
 
 
 def _check_personal_number_mask(result: DoctorResult, command_runner: CommandRunner) -> None:
-    """Show the effective setting, and whether the running BrainBar can have read it."""
+    """Show the effective setting, and whether BrainBar started before the env file last changed.
+
+    A file that changed since may have named the setting before, so its age counts even when it
+    does not name it now. Without a readable file or process list the answer is "unknown".
+    """
     labelled, source = number_mask.effective_setting()
     value = number_mask.LABELLED if labelled else "off"
-    result.personal_number_mask = {"value": value, "source": source, "brainbar_restart_needed": False}
-    if source != "env file":
-        return
+    result.personal_number_mask = {"value": value, "source": source, "brainbar_restart_needed": "unknown"}
     try:
-        changed_at = Path(number_mask.env_file_path()).stat().st_mtime
+        with open(number_mask.env_file_path(), "rb") as env_file:
+            changed_at = os.fstat(env_file.fileno()).st_mtime
     except OSError:
         return
     # Elapsed time and program name only: arguments can hold anything.
-    output = getattr(command_runner(["ps", "-axo", "etime=,comm="]), "stdout", "") or ""
-    for line in output.splitlines():
+    listing = command_runner(["ps", "-axo", "etime=,comm="])
+    if getattr(listing, "returncode", 1) or not getattr(listing, "stdout", ""):
+        return
+    result.personal_number_mask["brainbar_restart_needed"] = False
+    for line in listing.stdout.splitlines():
         elapsed, _, program = line.strip().partition(" ")
         if program.strip().rpartition("/")[2] not in ("BrainBar", "BrainBarDaemon"):
             continue
@@ -399,7 +405,7 @@ def _check_personal_number_mask(result: DoctorResult, command_runner: CommandRun
     if result.personal_number_mask["brainbar_restart_needed"]:
         result.warning(
             "personal_number_mask_restart",
-            f"{number_mask.SETTING} is {value} in the env file, and that file changed after BrainBar started. "
+            f"{number_mask.SETTING} is {value} ({source}), and the env file changed after BrainBar started. "
             "Restart BrainBar, the watcher and the other BrainLayer jobs so that all of them use the same value.",
         )
 

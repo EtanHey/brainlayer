@@ -1872,7 +1872,8 @@ def doctor_command(
             rprint(f"CLI PATH check skipped: {result.cli_path_shadow['reason']}")
         if result.personal_number_mask:
             mask = result.personal_number_mask
-            rprint(f"personal number mask: {mask['value']} ({mask['source']})")
+            behind = {True: "yes", False: "no"}.get(mask["brainbar_restart_needed"], "unknown")
+            rprint(f"personal number mask: {mask['value']} ({mask['source']}); BrainBar restart needed: {behind}")
         for issue in result.issues:
             color = "red" if issue.severity == "fatal" else "yellow"
             rprint(f"[{color}]{issue.severity.upper()}[/] {issue.code}: {issue.message}")

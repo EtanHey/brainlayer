@@ -1,5 +1,11 @@
 {
-  "about": "Every INSERT, REPLACE and UPDATE in the Python package, the hooks and BrainBar, counted per file and table. A new one fails test_every_statement_that_writes_a_table_has_a_decision until it is decided here.",
+  "about": "How often INSERT INTO, REPLACE INTO and UPDATE ... SET appear in the files of 'scanned', counted per file and table, with one decision for each pair. test_every_table_a_file_writes_has_a_decision fails when a count changes. This is a text search, not a proof per statement: it does not see a verb or SQL text assembled from parts, a write through another tool, a file type or folder that is not scanned, or an existing statement that starts to carry other text.",
+  "scanned": {
+    "src/brainlayer": "*.py",
+    "hooks": "*.py",
+    "scripts": "*.py",
+    "brain-bar/Sources/BrainBar": "*.swift"
+  },
   "meaning": {
     "masked": "caller text goes through the mask",
     "derived": "copied from rows that are already stored",
@@ -45,6 +51,142 @@
     "hooks/brainlayer-prompt-search.py injection_events": {
       "statements": 1,
       "decision": "masked"
+    },
+    "scripts/backfill-context.py chunks": {
+      "statements": 2,
+      "decision": "identity: names, aliases, paths, ids and plan names must stay equal to what they point at"
+    },
+    "scripts/backfill-created-at.py chunks": {
+      "statements": 4,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "scripts/backfill-metadata.py chunks": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "scripts/backfill_content_class.py chunks": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "scripts/build_observability_fixture.py chunks": {
+      "statements": 6,
+      "decision": "other database: a synthetic fixture file"
+    },
+    "scripts/build_observability_fixture.py migration_events": {
+      "statements": 1,
+      "decision": "other database: a synthetic fixture file"
+    },
+    "scripts/classify-all.py chunks": {
+      "statements": 1,
+      "decision": "masked: the model's labels, before they are bound as tags"
+    },
+    "scripts/cleanup-profanity-chunks.py chunks": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "scripts/d2_project_backfill.py chunks": {
+      "statements": 1,
+      "decision": "identity: names, aliases, paths, ids and plan names must stay equal to what they point at"
+    },
+    "scripts/kg_cleanup.py kg_entities": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "scripts/kg_cleanup.py kg_entity_chunks": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "scripts/kg_cleanup.py kg_relations": {
+      "statements": 5,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "scripts/kg_dedup.py kg_entities": {
+      "statements": 2,
+      "decision": "identity: names, aliases, paths, ids and plan names must stay equal to what they point at"
+    },
+    "scripts/kg_entity_dedup.py kg_entities": {
+      "statements": 2,
+      "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
+    },
+    "scripts/kg_entity_dedup.py kg_entity_aliases": {
+      "statements": 1,
+      "decision": "identity: names, aliases, paths, ids and plan names must stay equal to what they point at"
+    },
+    "scripts/kg_entity_dedup.py {table}": {
+      "statements": 1,
+      "decision": "other database: an in-memory copy for a preview"
+    },
+    "scripts/kg_p2_crosstype_cleanup.py kg_entities": {
+      "statements": 3,
+      "decision": "identity: names, aliases, paths, ids and plan names must stay equal to what they point at"
+    },
+    "scripts/kg_p2_crosstype_cleanup.py kg_entity_chunks": {
+      "statements": 2,
+      "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
+    },
+    "scripts/kg_p2_safe_cleanup.py kg_entities": {
+      "statements": 2,
+      "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
+    },
+    "scripts/migrate_fts_operational_isolation.py {table_name}": {
+      "statements": 1,
+      "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
+    },
+    "scripts/quarantine_noise.py chunks": {
+      "statements": 2,
+      "decision": "derived: the stored tags plus one fixed tag, so mask the stored rows first"
+    },
+    "scripts/rebuild_vec0_tables.py _tmp_binvec_backup": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "scripts/rebuild_vec0_tables.py _tmp_vec_backup": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "scripts/reclassify_t3_thinking.py chunks": {
+      "statements": 2,
+      "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
+    },
+    "scripts/reclassify_t3_thinking.py {JOURNAL}": {
+      "statements": 2,
+      "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
+    },
+    "scripts/retag_t3_app_provenance.py chunks": {
+      "statements": 2,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "scripts/retro_quarantine_self_pollution.py chunks": {
+      "statements": 2,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "scripts/retro_quarantine_self_pollution.py {APPLY_CHUNK_ID_TABLE}": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "scripts/retro_quarantine_self_pollution.py {QUARANTINE_MANIFEST_TABLE}": {
+      "statements": 2,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "scripts/retro_quarantine_self_pollution.py {RECONCILE_CHUNK_ID_TABLE}": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "scripts/retro_quarantine_self_pollution.py {delete_rowids_table}": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "scripts/retro_quarantine_self_pollution.py {reserved_rowids_table}": {
+      "statements": 1,
+      "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
+    },
+    "scripts/retro_quarantine_self_pollution.py {table_name}": {
+      "statements": 4,
+      "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
+    },
+    "scripts/score_entity_health.py entity_health": {
+      "statements": 1,
+      "decision": "identity: names, aliases, paths, ids and plan names must stay equal to what they point at"
     },
     "src/brainlayer/archive_collapse.py chunks": {
       "statements": 3,
@@ -149,10 +291,6 @@
     "src/brainlayer/dedupe_merge.py {PREIMAGE_TABLE}": {
       "statements": 3,
       "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
-    },
-    "src/brainlayer/drain.py chapters": {
-      "statements": 1,
-      "decision": "masked"
     },
     "src/brainlayer/drain.py chunks": {
       "statements": 6,

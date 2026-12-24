@@ -26,8 +26,11 @@ LABELLED = "labelled"
 # later step on the same path does not run it again. Never present while the mask is off.
 MASKED_FIELDS_KEY = "numbers_masked"
 
+WITHHELD_SUMMARY = "[summary withheld: the number mask failed]"
+
 # Metadata fields that point somewhere. Masking one would cut a memory off from where it came
-# from, so they stay as they are, at any depth, like the outer id and path columns.
+# from, so they stay as they are, at any depth, like the outer id and path columns: one value or
+# a list of them. An object under such a field is masked field by field.
 # PersonalNumberMask.swift holds the same list; pointer_fields.json holds both to it.
 POINTER_FIELDS = frozenset(
     """
@@ -111,7 +114,7 @@ def enabled() -> bool:
 def mask_labelled_numbers(text: str, *, kept_fields: frozenset[str] = frozenset()) -> str:
     """Mask labelled ID and bank account numbers, whatever the setting says.
 
-    JSON values under ``kept_fields`` are left alone.
+    JSON values under ``kept_fields`` are left alone; PersonalNumberFilter says which.
     """
     if not _FOUR_DIGITS.search(text) or not _LABEL_HINT.search(text):
         return text
@@ -144,6 +147,18 @@ def _mask_value(value: object, **options: frozenset[str]) -> object:
         masked = mask_labelled_numbers(encoded, **options)
         return value if masked == encoded else json.loads(masked)
     return value
+
+
+def mask_chapter(summary: str, trigger: str) -> tuple[str, str]:
+    """The two texts of a compaction chapter. If the mask fails, the chapter is kept without them.
+
+    The session's own transcript still holds the summary, so this never waits for a retry.
+    """
+    try:
+        return mask_for_storage(summary), mask_for_storage(trigger)
+    except Exception as error:
+        logger.warning("The number mask failed (%s); chapter stored without its summary", type(error).__name__)
+        return WITHHELD_SUMMARY, trigger if trigger in ("auto", "manual") else "unknown"
 
 
 def masked_fields(*fields: str) -> dict[str, list[str]]:

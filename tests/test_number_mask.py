@@ -9,6 +9,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -32,6 +33,7 @@ from brainlayer.drain import (
 )
 from brainlayer.hooks.indexer import RealtimeIndexer
 from brainlayer.index_new import index_chunks_to_sqlite
+from brainlayer.personal_numbers import PersonalNumberFilter
 from brainlayer.pipeline.chunk import Chunk
 from brainlayer.pipeline.classify import ContentType, ContentValue
 from brainlayer.pipeline.secret_scrub import scrub_for_storage, scrub_tags
@@ -67,8 +69,8 @@ def store(tmp_path):
     db.close()
 
 
-def load_hook(name):
-    spec = importlib.util.spec_from_file_location(name.replace("-", "_"), ROOT / "hooks" / f"{name}.py")
+def load_hook(name, folder="hooks"):
+    spec = importlib.util.spec_from_file_location(name.replace("-", "_"), ROOT / folder / f"{name}.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -134,6 +136,14 @@ def test_metadata_keeps_its_pointers(case, on, store):
     assert json.loads(store.conn.execute("SELECT metadata FROM chunks").fetchone()[0]) == case["output"]
 
 
+def test_closing_a_bracket_does_not_copy_the_open_ones():
+    numbers = PersonalNumberFilter(readable_json=True)
+    numbers.mask("[[")
+    still_open = numbers._open
+    assert numbers.mask("]") == "]"
+    assert numbers._open is still_open and len(still_open) == 1
+
+
 # ── The setting ─────────────────────────────────────────────────────────────
 
 
@@ -186,7 +196,9 @@ def test_an_unreadable_env_file_is_logged_and_leaves_the_environment_in_charge(o
         ("labelled", "01:00", ("labelled", "env file", False)),
         ("labelled", "2-03:04:05", ("labelled", "env file", True)),
         ("off", "03:04:05", ("off", "env file", True)),
-        (None, "03:04:05", ("off", "environment", False)),
+        # The file may have named the setting when BrainBar started.
+        (None, "03:04:05", ("off", "environment", True)),
+        (None, "01:00", ("off", "environment", False)),
     ],
 )
 def test_doctor_shows_the_setting_and_when_brainbar_is_behind(file, etime, expected, monkeypatch, tmp_path):
@@ -204,6 +216,20 @@ def test_doctor_shows_the_setting_and_when_brainbar_is_behind(file, etime, expec
     assert result.personal_number_mask == {"value": value, "source": source, "brainbar_restart_needed": behind}
     assert [issue.code for issue in result.issues] == ["personal_number_mask_restart"] * behind
     assert "kept-out" not in json.dumps(result.to_dict())
+
+
+@pytest.mark.parametrize("missing", ["file", "listing"])
+def test_doctor_says_unknown_when_it_cannot_tell(missing, monkeypatch, tmp_path):
+    from brainlayer.doctor import DoctorResult, _check_personal_number_mask
+
+    env_file = tmp_path / "brainlayer.env"
+    if missing == "listing":
+        env_file.write_text(f"{number_mask.SETTING}=labelled\n")
+    monkeypatch.setenv("BRAINLAYER_ENV_FILE", str(env_file))
+    result = DoctorResult(checked_at="", ok=True, exit_code=0)
+    _check_personal_number_mask(result, lambda _args: SimpleNamespace(returncode=1, stdout=""))
+    assert result.personal_number_mask["brainbar_restart_needed"] == "unknown"
+    assert not result.issues
 
 
 # ── Every write path ────────────────────────────────────────────────────────
@@ -279,13 +305,13 @@ def write(writer, store, tmp_path, monkeypatch, text=BODY):
         load_hook("brainlayer-prompt-search").record_injection_event(str(store.db_path), "synthetic", text, [], 0)
     elif writer == "postcompact":
         hook = load_hook("brainbar-postcompact")
-        payload = json.dumps({"session_id": "synthetic", "compact_summary": text})
+        payload = json.dumps({"session_id": "synthetic", "compact_summary": text, "trigger": f"passport {ID}"})
         monkeypatch.setattr(hook.sys, "stdin", io.StringIO(payload))
         hook.main()
     elif writer == "chapter":
         indexer = RealtimeIndexer(db_path=str(store.db_path))
         try:
-            assert indexer.record_chapter("synthetic", text, "auto") is not None
+            assert indexer.record_chapter("synthetic", text, f"passport {ID}") is not None
         finally:
             indexer._db.close()
     elif writer == "t3-title":
@@ -328,8 +354,6 @@ def write(writer, store, tmp_path, monkeypatch, text=BODY):
         store.set_agent_profile("a", {}, notes=text)
         store.record_event("e", "archive", reason=text)
         store.store_operations([{"id": "o", "session_id": "synthetic", "summary": text, "outcome": f"ID {ID}"}])
-    elif writer == "drain-chapter":
-        _apply_event(store.conn, {"kind": "chapter", "session_id": "synthetic", "compact_summary": text})
     else:
         insert_canonical_chunk(store.conn, {"id": "e", "content": "synthetic row"})
         fields = {"summary": text, "tags": [f"passport {ID}"], "key_facts": [text], "resolved_queries": [text]}
@@ -375,7 +399,6 @@ OTHER_WRITERS = [
     "agent",
     "code",
     "notes",
-    "drain-chapter",
 ]
 
 
@@ -421,6 +444,19 @@ def test_each_path_masks_the_body_once(writer, on, store, tmp_path, monkeypatch)
     assert seen == [BODY] * expected
 
 
+def test_the_classify_script_masks_its_labels(on, store, tmp_path, monkeypatch):
+    script = load_hook("classify-all", "scripts")
+    (tmp_path / "training-meta.json").write_text(json.dumps({"active_labels": [f"passport {ID}", "plain"]}))
+    model = SimpleNamespace(predict=lambda texts: [[1, 1] for _ in texts])
+    setfit = SimpleNamespace(SetFitModel=SimpleNamespace(from_pretrained=lambda _path: model))
+    monkeypatch.setitem(sys.modules, "setfit", setfit)
+    monkeypatch.setattr(script, "MODEL_DIR", tmp_path)
+    monkeypatch.setattr(script, "DB_PATH", store.db_path)
+    insert_canonical_chunk(store.conn, {"id": "a", "content": "synthetic row"})
+    script.main()
+    assert json.loads(store.conn.execute("SELECT tags FROM chunks").fetchone()[0]) == [f"passport {MARK}", "plain"]
+
+
 def test_queue_event_carries_the_mark_only_when_on(store, tmp_path, monkeypatch):
     monkeypatch.setenv("BRAINLAYER_QUEUE_DIR", str(tmp_path / "off"))
     flush = create_flush_callback(Path(store.db_path), arbitrated=True)
@@ -444,16 +480,33 @@ def test_an_event_queued_before_the_setting_is_masked_by_the_drain(store, tmp_pa
     assert store.conn.execute("SELECT content FROM chunks").fetchall() == [(MASKED,)]
 
 
+# "insert into DB" is prose in a docstring.
 TEXT_WRITE = re.compile(
     r"\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?(?=\s+\S+[\"\s]+SET\b))"
-    r"\s+(\{?\w+\}?)"
+    r"\s+[\"'`\[\\]*(?!DB\b)(\{?\w+\}?)",
+    re.IGNORECASE,
 )
 
 
-def test_every_statement_that_writes_a_table_has_a_decision():
-    """A new writer fails here until writers.json says whether it masks, and why not."""
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "UPDATE chunks SET tags = ?",
+        "update chunks set tags=? where id=?",
+        'insert or ignore into "chunks" (id) values (?)',
+        'UPDATE \\"chunks\\" SET tags = ?',
+        "replace into [chunks] values (?)",
+        "Update `chunks`\n   Set tags = ?",
+    ],
+)
+def test_the_writer_search_reads_any_case_and_quoted_names(statement):
+    assert TEXT_WRITE.findall(statement) == ["chunks"]
+
+
+def test_every_table_a_file_writes_has_a_decision():
+    """A new write fails here until writers.json says whether it masks. It counts per file and table."""
     found = {}
-    for folder, pattern in (("src/brainlayer", "*.py"), ("hooks", "*.py"), ("brain-bar/Sources/BrainBar", "*.swift")):
+    for folder, pattern in WRITERS["scanned"].items():
         for path in sorted((ROOT / folder).rglob(pattern)):
             for table in TEXT_WRITE.findall(path.read_text(encoding="utf-8")):
                 if not re.fullmatch(WRITERS["search_copies_and_bookkeeping"], table):
@@ -476,7 +529,7 @@ def broken(on, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "writer", [w for w in CHUNK_WRITERS + OTHER_WRITERS if w not in ("stop", "prompt", "postcompact")]
+    "writer", [w for w in CHUNK_WRITERS + OTHER_WRITERS if w not in ("stop", "prompt", "postcompact", "chapter")]
 )
 def test_a_failing_mask_raises_and_stores_nothing(writer, broken, store, tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="synthetic failure"):
@@ -484,22 +537,16 @@ def test_a_failing_mask_raises_and_stores_nothing(writer, broken, store, tmp_pat
     assert not [table for table, value in cells(store.conn) if ID in value or ACCOUNT in value]
 
 
-def test_a_chapter_the_mask_failed_on_waits_for_the_drain(broken, store, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("writer", ["postcompact", "chapter"])
+def test_a_chapter_the_mask_failed_on_is_kept_without_its_text(writer, broken, store, tmp_path, monkeypatch, caplog):
     monkeypatch.setenv("BRAINLAYER_QUEUE_DIR", str(tmp_path / "queue"))
-    write("postcompact", store, tmp_path, monkeypatch)
-    logged = capsys.readouterr().err
-    assert "number mask failed (RuntimeError)" in logged and ID not in logged and ACCOUNT not in logged
-    (event,) = queue_events(tmp_path / "queue")
-    with pytest.raises(RuntimeError):
-        _apply_event(store.conn, event)
-    assert BODY not in {value for _, value in cells(store.conn)}
-
-    monkeypatch.undo()
-    monkeypatch.setenv(number_mask.SETTING, "labelled")
-    _apply_event(store.conn, event)
-    _apply_event(store.conn, {**event, "compact_summary": "next"})
+    with caplog.at_level(logging.WARNING):
+        write(writer, store, tmp_path, monkeypatch)
+    (line,) = [record.getMessage() for record in caplog.records if "number mask failed" in record.getMessage()]
+    assert "RuntimeError" in line and ID not in caplog.text and ACCOUNT not in caplog.text
     rows = store.conn.execute("SELECT session_id, chapter_index, compact_summary, trigger FROM chapters").fetchall()
-    assert rows == [("synthetic", 0, MASKED, "auto"), ("synthetic", 1, "next", "auto")]
+    assert rows == [("synthetic", 0, "[summary withheld: the number mask failed]", "unknown")]
+    assert not queue_events(tmp_path / "queue")
 
 
 def test_a_turn_the_mask_failed_on_waits_for_the_drain(broken, store, tmp_path, monkeypatch, caplog):

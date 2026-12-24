@@ -1205,36 +1205,6 @@ def _apply_hook(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
     return ApplyResult(chunk_id=stored_chunk_id)
 
 
-def _apply_chapter(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
-    """A chapter the postcompact hook could not mask. Failing again keeps it queued."""
-    session_id, summary = event.get("session_id"), event.get("compact_summary")
-    if not session_id or not summary:
-        logger.warning("Skipping malformed chapter event without session_id/compact_summary")
-        return ApplyResult()
-    summary, _ = scrub_for_storage(str(summary))
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS chapters (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            session_id TEXT NOT NULL,
-            chapter_index INTEGER NOT NULL,
-            compact_summary TEXT NOT NULL,
-            trigger TEXT NOT NULL,
-            created_at TEXT DEFAULT (datetime('now')),
-            UNIQUE(session_id, chapter_index)
-        )
-        """
-    )
-    conn.execute(
-        """
-        INSERT INTO chapters (session_id, chapter_index, compact_summary, trigger)
-        SELECT ?1, COALESCE(MAX(chapter_index), -1) + 1, ?2, ?3 FROM chapters WHERE session_id = ?1
-        """,
-        (session_id, summary, str(event.get("trigger") or "auto")),
-    )
-    return ApplyResult()
-
-
 def _apply_enrichment(conn: apsw.Connection, event: dict[str, Any]) -> None:
     chunk_id = event.get("chunk_id")
     if not chunk_id:
@@ -1337,8 +1307,6 @@ def _apply_event(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
         return _apply_watcher(conn, event)
     elif kind == "hook_chunk":
         return _apply_hook(conn, event)
-    elif kind == "chapter":
-        return _apply_chapter(conn, event)
     elif kind == "enrichment_update":
         _apply_enrichment(conn, event)
     elif kind == "rewind_archive":

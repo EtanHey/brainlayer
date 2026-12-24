@@ -48,6 +48,7 @@ _DATE = re.compile(r"(?:19|20)\d\d([ -]?)\d\d\1\d\d")
 _DAY = r"(?:19|20)\d\d([ -]?)\d\d\{0}\d\d|\d\d([ -])\d\d\{1}(?:19|20)\d\d"
 _TIME = r"(?:[ -]*(?:[01]\d|2[0-3])(?:[ -]?[0-5]\d){0,2})?"
 _CALENDAR = re.compile(f"({_DAY.format(2, 3)}){_TIME}(?:[ -]+({_DAY.format(5, 6)}){_TIME})?")
+_MINUTES = re.compile(r":[0-5]\d(?!\d)")
 _CARD = re.compile(
     r"4\d{12}(?:\d{3}(?:\d{3})?)?"  # Visa
     r"|5[1-5]\d{14}|(?:222[1-9]|22[3-9]\d|2[3-6]\d\d|27[01]\d|2720)\d{12}"  # Mastercard
@@ -122,9 +123,14 @@ def _is_date(raw: str, digits: str) -> bool:
     return bool(_DATE.fullmatch(raw)) and _is_day(digits[:4], digits[4:6], digits[6:])
 
 
-def _is_calendar(raw: str) -> bool:
+def _is_calendar(raw: str, after: str) -> bool:
     """A real date, with or without a time, or two of them: never an account number."""
-    match = _CALENDAR.fullmatch(raw) if len(raw) <= 48 else None
+    if len(raw) > 48:
+        return False
+    if raw[-2] in " -" and _MINUTES.match(after):
+        # The run stops at a colon, so its last digit is the hour of a time such as 9:30.
+        raw = raw[:-1].rstrip(" -")
+    match = _CALENDAR.fullmatch(raw)
     if not match:
         return False
     for day in filter(None, (match[1], match[4])):
@@ -165,7 +171,7 @@ def _is_personal(raw: str, digits: str, context: str, before: str, after: str, k
         return False
     if context in ("bank", "account") and "account" not in kinds:
         context = ""
-    if context in ("bank", "account") and _is_calendar(raw):
+    if context in ("bank", "account") and _is_calendar(raw, after):
         return False
     if context == "bank":
         return len(digits) != 4 or not 1900 <= int(digits) <= 2099
@@ -227,24 +233,7 @@ def _mask_run(raw: str, context: str, before: str, after: str, kinds: frozenset[
             return _mask_around(raw, spans, context, before, after, kinds)
     if _is_personal(raw, digits, context, before, after, kinds):
         return _MARKER
-    end = _leading_id(raw, context, before, kinds)
-    if end:
-        # The number after the ID has no label of its own.
-        start = re.compile(r"\d").search(raw, end).start()
-        return _MARKER + raw[end:start] + _mask_run(raw[start:], "", "", after, kinds)
     return _mask_around(raw, spans, context, before, after, kinds) if spans else raw
-
-
-def _leading_id(raw: str, context: str, before: str, kinds: frozenset[str]) -> int:
-    """Where a labelled ID ends when a space and another number follow it, else 0."""
-    space = raw.find(" ")
-    if space < 0 or "id" not in kinds:
-        return 0
-    first = raw[:space].rstrip("-")
-    digits = _digits(first)
-    if len(digits) not in (8, 9) or _is_date(first, digits):
-        return 0
-    return len(first) if _is_personal(first, digits, context, before, "", frozenset({"id"})) else 0
 
 
 def _mask_around(
@@ -360,8 +349,9 @@ class PersonalNumberFilter:
     """One instance per stream. Plain labels expire on the next nonempty line.
 
     ``readable_json`` is for text that is stored: letters stay literal, and object keys are
-    left alone, because two keys masked to the same text would lose a value. Values under
-    ``kept_fields``, at any depth, are left alone too.
+    left alone, because two keys masked to the same text would lose a value. A field in
+    ``kept_fields``, at any depth, keeps its value, or the plain values of its list. An object
+    under it is masked field by field.
     """
 
     def __init__(
@@ -379,7 +369,7 @@ class PersonalNumberFilter:
         self.readable_json = readable_json
         self.kept_fields = kept_fields
         self._label = ""
-        # Each open bracket, and whether everything inside it is kept.
+        # Each open bracket, and whether it is the list of a kept field.
         self._open: list[tuple[str, bool]] = []
         self._key = ""
         self._recent: tuple[str, ...] = ()
@@ -420,9 +410,9 @@ class PersonalNumberFilter:
                 parts.append(raw)
                 continue
             if raw in "{[":
-                self._open.append((raw, self._is_kept()))
-            elif raw in "}]":
-                self._open = self._open[:-1]
+                self._open.append((raw, raw == "[" and self._is_kept_field()))
+            elif raw in "}]" and self._open:
+                self._open.pop()
             if self.readable_json and raw.startswith('"') and self._is_key(text, pos):
                 self._key = json.loads(raw)
                 category, masked = _field_label(self._key), raw
@@ -442,9 +432,11 @@ class PersonalNumberFilter:
             return True
         return bool(re.compile(r"\s*:").match(text, end))
 
+    def _is_kept_field(self) -> bool:
+        return self._key in self.kept_fields and not (self._open and self._open[-1][0] == "[")
+
     def _is_kept(self) -> bool:
-        bracket, kept = self._open[-1] if self._open else ("", False)
-        return kept or (bracket != "[" and self._key in self.kept_fields)
+        return bool(self._open and self._open[-1][1]) or self._is_kept_field()
 
     def _json_token(self, raw: str, depth: int) -> tuple[str, str]:
         if raw in "[]{}:,":

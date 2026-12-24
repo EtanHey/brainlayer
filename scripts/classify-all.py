@@ -14,6 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
+from brainlayer.number_mask import mask_value_for_storage
 from brainlayer.paths import get_db_path
 from brainlayer.vector_store import VectorStore
 
@@ -41,7 +42,8 @@ def main():
     # Load metadata
     with open(MODEL_DIR / "training-meta.json") as f:
         meta = json.load(f)
-    active_labels = meta["active_labels"]
+    # These labels become the stored tags.
+    active_labels = mask_value_for_storage(meta["active_labels"])
     print(f"Active labels: {len(active_labels)}")
 
     # Open database

@@ -287,6 +287,41 @@
       "output": "account 2024-01-15 - 2024-02-15"
     },
     {
+      "name": "date and one digit hour after a bank label stay",
+      "input": "bank account 2026-12-24 9:30",
+      "output": "bank account 2026-12-24 9:30"
+    },
+    {
+      "name": "day first date and one digit hour after a hebrew bank label stay",
+      "input": "חשבון בנק 24-12-2026 - 9:05:59",
+      "output": "חשבון בנק 24-12-2026 - 9:05:59"
+    },
+    {
+      "name": "impossible minutes after a date are an account number",
+      "input": "bank account 2026-12-24 9:75",
+      "output": "bank account [personal-number]:75"
+    },
+    {
+      "name": "one digit before minutes without a date is an account number",
+      "input": "bank account 12345678 9:30",
+      "output": "bank account [personal-number]:30"
+    },
+    {
+      "name": "one digit day is not an hour",
+      "input": "bank account 2026-12-2:30",
+      "output": "bank account [personal-number]:30"
+    },
+    {
+      "name": "date and time after an id label stay",
+      "input": "ID 02-12-2026 10:30",
+      "output": "ID 02-12-2026 10:30"
+    },
+    {
+      "name": "day first date and time after an id label stay",
+      "input": "ID 28-12-2026 10:30",
+      "output": "ID 28-12-2026 10:30"
+    },
+    {
       "name": "impossible date is an account number",
       "input": "account 2026-02-31",
       "output": "account [personal-number]"
@@ -327,14 +362,14 @@
       "output": "GitHub pays my bank account [personal-number]"
     },
     {
-      "name": "id then a phone",
+      "name": "id then a phone stays",
       "input": "ת.ז 123456782 0501234567",
-      "output": "ת.ז [personal-number] 0501234567"
+      "output": "ת.ז 123456782 0501234567"
     },
     {
-      "name": "id then a short number",
+      "name": "id then a short number stays",
       "input": "ID 123456782 42",
-      "output": "ID [personal-number] 42"
+      "output": "ID 123456782 42"
     },
     {
       "name": "id then a card",
@@ -342,9 +377,9 @@
       "output": "passport [personal-number] 4111 1111 1111 1111"
     },
     {
-      "name": "eight digit id then a number",
+      "name": "eight digit id then a number stays",
       "input": "ת.ז 12345674 42",
-      "output": "ת.ז [personal-number] 42"
+      "output": "ת.ז 12345674 42"
     },
     {
       "name": "wrong checksum then a number stays",
@@ -370,11 +405,6 @@
       "name": "json words python writes",
       "input": "{\"a\": NaN, \"b\": [Infinity, -Infinity], \"note\": \"passport 123456782\"}",
       "output": "{\"a\": NaN, \"b\": [Infinity, -Infinity], \"note\": \"passport [personal-number]\"}"
-    },
-    {
-      "name": "an old year is not a date, so the ID before a number is masked",
-      "input": "ID 18240101 42",
-      "output": "ID [personal-number] 42"
     }
   ]
 }

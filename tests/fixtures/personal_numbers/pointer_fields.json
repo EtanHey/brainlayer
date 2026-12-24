@@ -138,7 +138,7 @@
       }
     },
     {
-      "name": "lists and objects under a pointer stay",
+      "name": "a list under a pointer stays and an object in it is masked field by field",
       "input": {
         "files_changed": [
           "/d/passport 123456782.md",
@@ -154,7 +154,7 @@
         "files_changed": [
           "/d/passport 123456782.md",
           {
-            "note": "ID 123456782"
+            "note": "ID [personal-number]"
           }
         ],
         "notes": [
@@ -177,6 +177,37 @@
           "account_number": "[personal-number]",
           "url": 12345678
         }
+      }
+    },
+    {
+      "name": "an object under a pointer is masked field by field",
+      "input": {
+        "id": {
+          "note": "passport 123456782",
+          "file_path": "/d/passport 123456782.md",
+          "parents": [
+            "ID 123456782"
+          ],
+          "notes": [
+            "ID 123456782"
+          ]
+        },
+        "url": "ID 123456782",
+        "text": "ID 123456782"
+      },
+      "output": {
+        "id": {
+          "note": "passport [personal-number]",
+          "file_path": "/d/passport 123456782.md",
+          "parents": [
+            "ID 123456782"
+          ],
+          "notes": [
+            "ID [personal-number]"
+          ]
+        },
+        "url": "ID 123456782",
+        "text": "ID [personal-number]"
       }
     }
   ]

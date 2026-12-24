@@ -308,7 +308,11 @@ _SUITE_NICE_GET = os.getpriority  # bound at import, so a test's monkeypatch can
 @pytest.fixture(autouse=True)
 def hide_the_machines_number_mask_setting(monkeypatch):
     """No test reads the owner's env file for the number mask unless it names a file itself."""
-    monkeypatch.setattr("brainlayer.number_mask.DEFAULT_ENV_FILE", "/nonexistent/brainlayer.env")
+    from brainlayer import number_mask
+
+    monkeypatch.setattr(number_mask, "DEFAULT_ENV_FILE", "/nonexistent/brainlayer.env")
+    # Pytest removes the folder of a passed test, so the next one can reuse its path.
+    number_mask._cached_env_file_setting.cache_clear()
 
 
 @pytest.fixture(autouse=True)
