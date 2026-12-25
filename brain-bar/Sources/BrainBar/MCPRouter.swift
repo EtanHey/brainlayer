@@ -1359,12 +1359,13 @@ final class MCPRouter: @unchecked Sendable {
             ) {
             case .stored(let stored):
                 let flushedStores = db.flushPendingStores()
+                announceFlushed(flushedStores)
                 return ToolOutput(
                     text: Formatters.formatStoreResult(
                         chunkId: stored.chunkID,
                         // Echo what was stored, not what was sent (#962 review N3):
                         // the receipt lands in the agent transcript.
-                        tags: PersonalNumberMask.forStorage(tags: tags.map { SecretScrubber.scrub($0).text }),
+                        tags: SecretScrubber.tagsForStorage(tags),
                         outcome: stored.outcome,
                         useColor: false
                     ),
@@ -1396,6 +1397,7 @@ final class MCPRouter: @unchecked Sendable {
                         retries: Self.mcpStoreRetries
                     )
                     : []
+                announceFlushed(flushedStores)
                 schedulePendingStoreDrain(db: db, chunkID: chunkID)
                 return queuedBrainStoreOutput(
                     queueID: queueID,
@@ -1620,6 +1622,13 @@ final class MCPRouter: @unchecked Sendable {
         queuePath.lastPathComponent == "pending-stores.jsonl" ? "queued_for_replay" : "queued_for_drain"
     }
 
+    /// Replayed items reach subscribers the same way whether a store or the drain replayed them.
+    /// Their tags travel here because the receipts in the answer go to the caller without them.
+    private func announceFlushed(_ flushedStores: [BrainDatabase.FlushedPendingStore]) {
+        guard !flushedStores.isEmpty else { return }
+        pendingStoreDrainScheduler.onFlushed?(flushedStores)
+    }
+
     private static func flushedQueuedChunkReceipts(_ flushedStores: [BrainDatabase.FlushedPendingStore]) -> [[String: Any]] {
         flushedStores.map { flushed in
             [
@@ -1733,9 +1742,10 @@ final class MCPRouter: @unchecked Sendable {
         if importance == nil && tags == nil {
             throw ToolError.missingParameter("importance or tags")
         }
-        try db.updateChunk(id: chunkId, importance: importance, tags: tags)
+        // Echo what was stored, not what was sent: the answer lands in the agent transcript.
+        let storedTags = try db.updateChunk(id: chunkId, importance: importance, tags: tags)
         let updatedImportance = importance.map { " imp:\($0)" } ?? ""
-        let updatedTags = tags.map { " tags:\($0.joined(separator: ","))" } ?? ""
+        let updatedTags = storedTags.map { " tags:\($0.joined(separator: ","))" } ?? ""
         return ToolOutput(text: "\u{2714} Updated \(chunkId)" + updatedImportance + updatedTags)
     }
 

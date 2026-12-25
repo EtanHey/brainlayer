@@ -758,9 +758,8 @@ final class BrainDatabase: @unchecked Sendable {
 
     struct FlushedPendingStore: Sendable {
         let storedChunk: StoredChunk
-        let content: String
+        /// The queued item's own tags, scrubbed and masked. A repeat's row can hold others.
         let tags: [String]
-        let importance: Int
     }
 
     enum StoreWriteOutcome: Sendable, Equatable {
@@ -2248,9 +2247,7 @@ final class BrainDatabase: @unchecked Sendable {
                         flushed.append(
                             FlushedPendingStore(
                                 storedChunk: stored,
-                                content: item.content,
-                                tags: item.tags,
-                                importance: item.importance
+                                tags: item.tags
                             )
                         )
                     } catch {
@@ -2554,7 +2551,9 @@ final class BrainDatabase: @unchecked Sendable {
         defer { sqlite3_finalize(stmt) }
         bindText(chunkID, to: stmt, index: 1)
         sqlite3_bind_int64(stmt, 2, rowID)
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        let stepRC = sqlite3_step(stmt)
+        guard stepRC != SQLITE_DONE else { return nil }
+        guard stepRC == SQLITE_ROW else { throw DBError.step(stepRC) }
 
         let contentUTF8 = columnData(stmt, 0) ?? Data()
         let content = String(decoding: contentUTF8, as: UTF8.self)
@@ -5764,11 +5763,14 @@ final class BrainDatabase: @unchecked Sendable {
 
     // MARK: - brain_update: update chunk importance/tags
 
-    func updateChunk(id: String, importance: Int? = nil, tags: [String]? = nil) throws {
+    /// Returns the tags as stored, scrubbed and masked, or nil when none were given.
+    @discardableResult
+    func updateChunk(id: String, importance: Int? = nil, tags: [String]? = nil) throws -> [String]? {
         transactionLock.lock()
         defer { transactionLock.unlock() }
         guard db != nil else { throw DBError.notOpen }
         var rowsChanged = 0
+        var storedTags: [String]?
 
         if let importance {
             let sql = "UPDATE chunks SET importance = ? WHERE id = ?"
@@ -5789,7 +5791,9 @@ final class BrainDatabase: @unchecked Sendable {
                 providers.formUnion(result.providers)
                 return result.text
             }
-            let tagsJSON = try encodeJSON(PersonalNumberMask.forStorage(tags: scrubbedTags))
+            let maskedTags = PersonalNumberMask.forStorage(tags: scrubbedTags)
+            storedTags = maskedTags
+            let tagsJSON = try encodeJSON(maskedTags)
             let providersJSON = try encodeJSON(providers.sorted())
             let sql = providers.isEmpty
                 ? "UPDATE chunks SET tags = ? WHERE id = ?"
@@ -5820,6 +5824,7 @@ final class BrainDatabase: @unchecked Sendable {
         if rowsChanged == 0 {
             throw DBError.noResult
         }
+        return storedTags
     }
 
     // MARK: - brain_expand: get chunk + surrounding session context
