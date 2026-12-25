@@ -45,7 +45,7 @@
 ### Added
 - `BRAINLAYER_MASK_PERSONAL_NUMBERS=labelled` masks labelled ID and bank account numbers when text is stored. It is off by default, and notes already stored stay as they are. `brainlayer doctor` shows the value in effect (#2013).
 - `brainlayer mask-at-rest` (prepare, apply, verify, undo) replaces labelled credentials inside a store and can put them back. `apply` and `undo` are dry runs unless given `--apply` (#2017).
-- `brainlayer repair-vectors` (census, run, check, undo) repairs notes whose stored vector came from another model, which vector search cannot find. `run` and `undo` are dry runs unless given `--apply`, and `brainlayer doctor` warns about such notes (#2018).
+- `brainlayer repair-vectors` (census, run, check, undo) repairs notes whose stored vector came from another model, which vector search cannot find. `run` and `undo` are dry runs unless given `--apply`, and `brainlayer doctor` warns about such notes. The two old BGE-M3 scripts and `reembed-backfill` now refuse to write another model's vectors into a store, and the offline ChromaDB importer embeds such vectors again and no longer stores zeros for a text it cannot embed (#2018).
 - The nightly transcript backup covers more agent tools, all listed in one table, and leaves out logins it recognizes by name. The health check turns red and names a tool whose sessions are not backed up. T3's own database and the Cursor app's `state.vscdb` are not covered yet (#2021).
 - The optional health relay sends critical alerts on after 5 minutes in plain words, repeats an open alert every 2 hours until someone acknowledges it, and says once when it clears. It can also call a webhook. The relay is installed separately; upgrading BrainLayer does not update it (#2023).
 
@@ -61,7 +61,7 @@
 - With personal-number masking on, a label and its number are also masked when they sit in neighbouring tags, and a bank word before a site name counts as a bank label (#2022).
 - Jobs that can hold the store's write lock, and the watcher, no longer run as macOS background jobs, which a busy Mac can starve while other writers wait. They give way through `Nice`, and an upgrade changes jobs that are already installed (#2024).
 - A BrainBar search test no longer fails by chance when another thread takes a connection number. The app is unchanged (#2025).
-- The daily backup's load limit follows the Mac's core count. Once the last verified backup is more than 26 hours old, a run no longer waits for load or memory pressure, and one alarm stays up until a new backup is verified. Low disk space or another job's lock can still stop it (#2026).
+- The daily backup's load limit follows the Mac's core count and the 5-minute load average. Once the last verified backup is more than 26 hours old (`BRAINLAYER_BACKUP_OVERDUE_HOURS`), a run no longer waits for load or memory pressure, and one alarm stays up until a new backup is verified. Low disk space or another job's lock can still stop it, and the alarm says so. A run that fails while the backup is that old raises the same alarm and says why. Only this Mac's own receipts count. A bad number in a `BRAINLAYER_BACKUP_HEAVY_*` setting logs a warning and uses the default instead of stopping every backup (#2026).
 
 ## [1.6.34] - 2026-12-24
 
