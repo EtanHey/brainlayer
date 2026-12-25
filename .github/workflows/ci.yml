@@ -432,15 +432,6 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Free runner disk
-        run: |
-          df -h
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL || true
-          df -h
-
-      - name: Watch the free disk (measurement, one run only)
-        run: nohup bash -c 'while sleep 2; do df --output=avail -BM / | tail -1 >> "$RUNNER_TEMP/df.log"; done' > /dev/null 2>&1 &
-
       - name: Cache pip
         uses: actions/cache@v4
         with:
@@ -451,6 +442,8 @@ jobs:
           restore-keys: ${{ runner.os }}-pip-downloads-v2-
 
       # numpy<2 has no ready package for 3.13, so pip built it from source for ~180s in every job.
+      # Only a shortcut: pip looks a built package up by its exact source link and interpreter, so an
+      # empty or outdated cache means that it builds again.
       - name: Cache the numpy package built for 3.13
         if: matrix.python-version == '3.13'
         uses: actions/cache@v4
@@ -560,9 +553,7 @@ jobs:
 
       - name: Disk left at the end
         if: always()
-        run: |
-          df -h /
-          echo "least free: $(sort -n "$RUNNER_TEMP/df.log" | head -1)"
+        run: df -h /  # 63 GB would have been the least free without a cleanup step (run 51834244743)
 
       # Only a part that passed everything above leaves a receipt.
       - name: Hand over what ran
