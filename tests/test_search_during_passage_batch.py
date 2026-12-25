@@ -37,6 +37,9 @@ class HeldModel(FakeModel):
         self.in_batch = threading.Event()
         self.finish = threading.Event()
         self.steps = 0
+        self.go = threading.Event()  # cleared: the batch parks before its next pause
+        self.go.set()
+        self.parked = threading.Event()
 
     def embed_texts(self, texts, batch_size=64, *, between_steps=None):
         self.in_batch.set()
@@ -45,6 +48,9 @@ class HeldModel(FakeModel):
             while not self.finish.is_set() and time.monotonic() < end:
                 self.steps += 1
                 time.sleep(0.002)
+                if not self.go.is_set():
+                    self.parked.set()
+                    self.go.wait(LATCH_S)
                 if between_steps is not None:
                     between_steps()
             return super().embed_texts(texts, batch_size)
@@ -93,10 +99,14 @@ def running(tmp_path):
         helper = HybridSearchHelper(path, tmp_path / "brain.db", **kwargs)
         ready = threading.Event()
         searched_on = []
+        search_started, search_go = threading.Event(), threading.Event()
+        search_go.set()
 
         async def search(_arguments):
             # As search_handler does it: the question is encoded on an executor thread.
             searched_on.append(threading.get_ident())
+            search_started.set()
+            search_go.wait(LATCH_S)
             await asyncio.get_running_loop().run_in_executor(None, tiers.embed_query, "where")
             await asyncio.sleep(search_seconds)
             return "found", None, False
@@ -115,11 +125,14 @@ def running(tmp_path):
         run = SimpleNamespace(
             helper=helper, path=path, active=active, idle=idle, tiers=tiers, thread=thread, searched_on=searched_on
         )
+        run.search_started, run.search_go = search_started, search_go
         started.append(run)
         return run
 
     yield start
     for run in started:
+        run.active.go.set()
+        run.search_go.set()
         run.active.finish.set()
         run.idle.finish.set()
         run.helper.stop()
@@ -197,7 +210,6 @@ def test_a_batch_advances_under_constant_searching(running):
     for searcher in searchers:
         searcher.start()
     try:
-        # Each step lets in only those already waiting, so steps keep coming between searches.
         before, answered = run.active.steps, len(run.searched_on)
         deadline = time.monotonic() + LATCH_S
         while run.active.steps < before + 20 and time.monotonic() < deadline:
@@ -227,6 +239,75 @@ def test_searches_cannot_hold_one_batch_for_more_than_five_seconds(running):
     run.active.finish.set()
     assert _receive(batch)["ok"]
     assert _receive(late)["ok"]
+
+
+def _three_searches_at_one_pause(run) -> list[socket.socket]:
+    """All three are waiting before the batch reaches its next pause."""
+    run.active.go.clear()
+    assert run.active.parked.wait(LATCH_S)
+    clients = [_send(run.path, SEARCH) for _ in range(3)]
+    run.active.go.set()
+    return clients
+
+
+def test_one_pause_does_not_answer_everyone_waiting_past_the_limit(running, monkeypatch):
+    """CodeRabbit on #2035: 16 accepted at once were all answered, whatever the limit said."""
+    monkeypatch.setattr(helper_module, "_MAX_BATCH_HELD_SECONDS", 0.05)
+    run = running(search_seconds=0.1)  # one search alone uses up the limit
+    batch = _hold_batch(run)
+    first, *others = _three_searches_at_one_pause(run)
+    assert _receive(first)["ok"]
+    before, end = run.active.steps, time.monotonic() + LATCH_S
+    while run.active.steps < before + 5 and time.monotonic() < end:
+        time.sleep(0.002)
+    assert run.active.steps >= before + 5
+    assert len(run.searched_on) == 1, "another search was started before the batch went on"
+    run.active.finish.set()
+    assert _receive(batch)["ok"]
+    assert all(_receive(client)["ok"] for client in others), "those not let in must keep their place"
+
+
+def test_stop_during_a_search_lets_no_other_waiting_search_in(running):
+    run = running()
+    run.search_go.clear()
+    batch = _hold_batch(run)
+    first, *others = _three_searches_at_one_pause(run)
+    assert run.search_started.wait(LATCH_S)
+    run.helper.stop()
+    run.search_go.set()
+    assert _receive(first)["ok"]
+    run.active.finish.set()
+    assert _receive(batch)["count"] == 2
+    run.thread.join(LATCH_S)
+    assert not run.thread.is_alive()
+    assert len(run.searched_on) == 1
+    for client in others:
+        client.close()
+
+
+def test_a_client_that_sends_slowly_cannot_hold_a_batch(running, monkeypatch):
+    """Each part comes in time, the whole request does not."""
+    monkeypatch.setattr(helper_module, "_CONNECTION_TIMEOUT_SECONDS", 0.5)
+    run = running()
+    batch = _hold_batch(run)
+    slow, given_up = _connect(run.path), threading.Event()
+
+    def drip():
+        while not given_up.wait(0.05):
+            try:
+                slow.sendall(b" ")
+            except OSError:
+                return
+
+    sender = threading.Thread(target=drip, daemon=True)
+    sender.start()
+    try:
+        assert _receive(slow, timeout=4) == {"ok": False, "error": "TimeoutError"}
+    finally:
+        given_up.set()
+        sender.join(LATCH_S)
+    run.active.finish.set()
+    assert _receive(batch)["ok"]
 
 
 def test_the_time_of_other_searches_does_not_count_against_a_batch(running):

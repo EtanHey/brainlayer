@@ -35,10 +35,11 @@ _ACCEPT_TIMEOUT_SECONDS = 0.25
 _CONNECTION_TIMEOUT_SECONDS = 5.0
 _LISTEN_BACKLOG = 16
 # Searches answered between the steps of one passage batch may hold it for this long in total;
-# then it runs to its end. Without a small limit, nonstop searching slows new notes about eightfold
-# (1 s searches: 35 a minute at 60 s, 112 at 5 s, 271 when a batch never paused). The limit is per
-# batch and a queued batch waits for those before it, while its client gives up after
-# embed_service.IO_TIMEOUT_S (200 s) and would load a second copy of the model.
+# then it runs to its end. It is checked before each one is let in, so one search at most passes it.
+# Without a small limit, nonstop searching slows new notes about eightfold (1 s searches: 35 a
+# minute at 60 s, 112 at 5 s, 271 when a batch never paused). The limit is per batch and a queued
+# batch waits for those before it, while its client gives up after embed_service.IO_TIMEOUT_S
+# (200 s) and would load a second copy of the model.
 _MAX_BATCH_HELD_SECONDS = 5.0
 
 LOGGER = logging.getLogger(__name__)
@@ -820,55 +821,54 @@ class HybridSearchHelper:
         """Between two steps of the running passage batch: answer whoever is waiting, then go on.
 
         Runs on the serial accept loop's thread, inside the batch, so a search still never overlaps
-        another request and the store's connections stay on one thread. Only those already waiting
-        are answered before the next step, so the batch always advances. Another batch keeps its
-        turn after this one. After stop() nobody new is let in and the batch finishes as before.
+        another request and the store's connections stay on one thread. They are let in one at a
+        time, up to _LISTEN_BACKLOG a pause and _MAX_BATCH_HELD_SECONDS a batch, so the batch always
+        advances; the others stay in the socket's own queue. Another batch keeps its turn after
+        this one. After stop() nobody new is let in and the batch finishes as before.
         """
         batch, server = self._running_batch, self._server
         if batch is None or server is None:
             return
         if _client_gone(batch.conn):
             raise _BatchClientGone
-        if self._stopped or batch.held_seconds >= _MAX_BATCH_HELD_SECONDS:
-            return
-        waiting = self._accept_waiting(server)
-        if not waiting:
-            return
-        batch.deadline.pause()
-        started = time.monotonic()
-        try:
-            for conn in waiting:
+        for _ in range(_LISTEN_BACKLOG):
+            if self._stopped or batch.held_seconds >= _MAX_BATCH_HELD_SECONDS:
+                return
+            conn = self._accept_waiting(server)
+            if conn is None:
+                return
+            batch.deadline.pause()
+            started = time.monotonic()
+            try:
+                request = self._receive(conn, read_by=started + _CONNECTION_TIMEOUT_SECONDS)
                 conn.settimeout(_CONNECTION_TIMEOUT_SECONDS)
-                request = self._receive(conn)
                 if _is_batch(request):
                     self._queued_batches.append((conn, request))
                     continue
                 with conn:
                     self._answer(conn, request)
-        finally:
-            batch.held_seconds += time.monotonic() - started
-            batch.deadline.resume()
+            finally:
+                batch.held_seconds += time.monotonic() - started
+                batch.deadline.resume()
 
     @staticmethod
-    def _accept_waiting(server: socket.socket) -> list[socket.socket]:
-        waiting: list[socket.socket] = []
+    def _accept_waiting(server: socket.socket) -> socket.socket | None:
         server.settimeout(0)
         try:
-            while len(waiting) < _LISTEN_BACKLOG:
-                waiting.append(server.accept()[0])
-        except OSError:  # BlockingIOError: nobody else is waiting
-            pass
+            return server.accept()[0]
+        except OSError:  # BlockingIOError: nobody is waiting
+            return None
         finally:
             server.settimeout(_ACCEPT_TIMEOUT_SECONDS)
-        return waiting
 
     def _handle_connection(self, conn: socket.socket) -> None:
         self._answer(conn, self._receive(conn))
 
-    def _receive(self, conn: socket.socket) -> Any:
+    def _receive(self, conn: socket.socket, read_by: float | None = None) -> Any:
         """The decoded request, or the exception that reading it raised (``_answer`` reports it)."""
         try:
-            return json.loads(self._read_line(conn).decode("utf-8"))
+            line = self._read_line(conn) if read_by is None else self._read_line(conn, read_by)
+            return json.loads(line.decode("utf-8"))
         except Exception as exc:
             return exc
 
@@ -895,10 +895,16 @@ class HybridSearchHelper:
         return None
 
     @staticmethod
-    def _read_line(conn: socket.socket) -> bytes:
+    def _read_line(conn: socket.socket, read_by: float | None = None) -> bytes:
+        """One request line. ``read_by`` limits the whole read; the socket's timeout only each part."""
         chunks: list[bytes] = []
         total = 0
         while True:
+            if read_by is not None:
+                left = read_by - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError
+                conn.settimeout(left)
             chunk = conn.recv(65536)
             if not chunk:
                 break
