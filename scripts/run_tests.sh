@@ -372,7 +372,7 @@ map_changed_files_to_pytests() {
       src/brainlayer/flat_binary.py)
         # Only the helper's fast profile runs the flat scan. These are the suites that call it;
         # search_repo.py's own list above never does. All must exist, or the full suite runs.
-        flat_tests=(test_flat_binary_search.py test_brainbar_helper_fast_profile.py test_search_observations.py)
+        flat_tests=(test_flat_binary_search.py test_flat_binary_refresh.py test_brainbar_helper_fast_profile.py test_search_observations.py)
         mapped=1
         for rel in "${flat_tests[@]}"; do
           [ -f "$TEST_ROOT/$rel" ] || mapped=0
