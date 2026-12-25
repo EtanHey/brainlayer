@@ -7,6 +7,7 @@ import math
 import os
 import re
 import time
+import weakref
 from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -139,6 +140,21 @@ AUDIT_RECURSION_TAG_PATTERNS = (
 # PRAGMA data_version values from different SQLite connections are not
 # comparable.
 _hybrid_cache: "OrderedDict[tuple, tuple[dict, float, tuple[object, int] | None]]" = OrderedDict()
+
+
+_FTS_HITS_FUNCTION = "brainlayer_fts_hits"
+_fts_hits_connections: "weakref.WeakSet" = weakref.WeakSet()
+
+
+def _knows_fts_hits(connection: Any) -> bool:
+    """Whether this reader can report how often a row holds each word. Teaches it on first use."""
+    register = getattr(connection, "register_fts5_function", None)  # APSW 3.47 and later.
+    if register is None:
+        return False
+    if connection not in _fts_hits_connections:  # FTS5 keeps every copy, so only once.
+        register(_FTS_HITS_FUNCTION, fts_parts.read_hits)
+        _fts_hits_connections.add(connection)
+    return True
 
 
 def _env_flag_enabled(name: str) -> bool:
@@ -2303,36 +2319,27 @@ class SearchMixin:
                 deadline: float | None = None,
                 *,
                 opening_match: str | None = None,
-                part: tuple[str, int | None, int | None, int] | None = None,
+                match: str | None = None,
+                limit: int | None = None,
+                only_type: str | None = None,
             ) -> list[tuple] | None:
-                """None means incomplete, distinct from a completed query with no hits.
-
-                ``part`` is (match, low, high, n): rank only matches with low <= rowid < high, at most n rows.
-                """
+                """None means incomplete, distinct from a completed query with no hits."""
                 is_opening = opening_match is not None
-                params = [opening_match if is_opening else fts_query]
-                part_clause = ""
-                if part is not None:
-                    params = [part[0]]
-                    for bound, operator in ((part[1], ">="), (part[2], "<")):
-                        if bound is not None:
-                            part_clause += f" AND f.rowid {operator} ?"
-                            params.append(bound)
-                params.extend(fts_filter_params)
-                type_clause = ""
-                if is_opening and content_type_filter:
-                    type_clause = "AND c.content_type = ?"
-                    params.append(content_type_filter)
-                params.append(1 if is_opening else part[3] if part is not None else candidate_fetch_count)
+                params = [opening_match if is_opening else match or fts_query, *fts_filter_params]
+                only_type = content_type_filter if is_opening else only_type
+                type_clause = "AND c.content_type = ?" if only_type else ""
+                if only_type:
+                    params.append(only_type)
+                params.append(1 if is_opening else limit or candidate_fetch_count)
                 filters = " ".join(fts_extra)
                 if tag_is_common:
                     filters = filters.replace(_TAG_LISTED_SQL, _TAG_CHECKED_SQL)
                 query_sql = f"""
-                    SELECT f.chunk_id, f.rank, {note_columns}{", f.rowid" if part is not None else ""}
+                    SELECT f.chunk_id, f.rank, {note_columns}
                     FROM {table_name} f
                     JOIN chunks c ON f.chunk_id = c.id
                     {entity_join}
-                    WHERE {table_name} MATCH ?{part_clause} {filters} {type_clause}
+                    WHERE {table_name} MATCH ? {filters} {type_clause}
                     ORDER BY f.rank
                     LIMIT ?
                 """
@@ -2373,6 +2380,21 @@ class SearchMixin:
                     if owned and not autocommit():
                         cursor.execute("ROLLBACK")
 
+            def _notes_sql(rowids: list[int], only_type: str | None = None) -> tuple[str, list]:
+                """The rows of the text index with these numbers that pass every filter."""
+                # NULL holds the place of the rank, which nothing reads once the rows are in order.
+                filters = " ".join(fts_extra).replace(_TAG_LISTED_SQL, _TAG_CHECKED_SQL)
+                type_clause = "AND c.content_type = ?" if only_type else ""
+                sql = f"""
+                    SELECT f.chunk_id, NULL, {note_columns}, f.rowid
+                    FROM json_each(?) j
+                    CROSS JOIN chunks_fts f ON f.rowid = j.value
+                    CROSS JOIN chunks c ON c.id = f.chunk_id
+                    {entity_join}
+                    WHERE 1 {filters} {type_clause}
+                """
+                return sql, [json.dumps(rowids), *fts_filter_params, *([only_type] if only_type else [])]
+
             def _fetch_tagged(
                 match: str, limit: int, deadline: float | None, *, only_type: str | None = None
             ) -> tuple[list[tuple], bool] | None:
@@ -2406,18 +2428,7 @@ class SearchMixin:
                     return _in_time(sql, [match, json.dumps(rowids)])
 
                 def _notes(rowids: list[int]) -> dict[int, tuple]:
-                    # NULL holds the place of the rank, which nothing reads once the rows are in order.
-                    filters = " ".join(fts_extra).replace(_TAG_LISTED_SQL, _TAG_CHECKED_SQL)
-                    type_clause = "AND c.content_type = ?" if only_type else ""
-                    sql = f"""
-                        SELECT f.chunk_id, NULL, {note_columns}, f.rowid
-                        FROM json_each(?) j
-                        CROSS JOIN chunks_fts f ON f.rowid = j.value
-                        CROSS JOIN chunks c ON c.id = f.chunk_id
-                        {entity_join}
-                        WHERE 1 {filters} {type_clause}
-                    """
-                    params = [json.dumps(rowids), *fts_filter_params, *([only_type] if only_type else [])]
+                    sql, params = _notes_sql(rowids, only_type)
                     return {row[-1]: row[:-1] for row in _in_time(sql, params)}
 
                 nonlocal tag_is_common
@@ -2428,48 +2439,103 @@ class SearchMixin:
                 tag_is_common = tag_is_common or ranked is None
                 return ranked
 
-            def _fetch_primary_in_parts(deadline: float) -> tuple[list[tuple], bool]:
+            def _fetch_in_parts(
+                terms: list[str], limit: int, deadline: float, *, splits: bool, only_type: str | None = None
+            ) -> tuple[list[tuple], bool]:
                 """The ranking and whether it is complete. If not, it is what was ranked when the clock stopped."""
-                newest = _run_fts("SELECT max(id) FROM chunks_fts_docsize", [], None)  # One index seek.
-                top_rowid = newest[0][0] if newest else None
-                if not top_rowid or top_rowid <= _BRAINBAR_HELPER_FTS_PART_ROWS:
-                    rows = _fetch_fts_rows("chunks_fts", deadline)  # The whole index is one part.
-                    return rows or [], rows is not None
 
-                def _in_time(run) -> list[tuple]:
-                    rows = run() if time.monotonic() < deadline else None
+                def _in_time(sql: str, params: list, *, late: bool = False) -> list[tuple]:
+                    if late:
+                        return _run_fts(sql, params, None)
+                    rows = _run_fts(sql, params, deadline) if time.monotonic() < deadline else None
                     if rows is None:
                         raise fts_parts.ClockStopped
                     return rows
 
-                def _count(match: str, above: int, cap: int | None) -> tuple[int, int]:
+                def _first(match: str, cap: int) -> tuple[int, int]:
                     sql = """
                         SELECT count(*), max(rowid) FROM (
-                            SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? AND rowid > ? ORDER BY rowid LIMIT ?
+                            SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY rowid LIMIT ?
                         )
                     """
-                    return _in_time(lambda: _run_fts(sql, [match, above, -1 if cap is None else cap], deadline))[0]
+                    return _in_time(sql, [match, cap])[0]
+
+                def _count(match: str, above: int, to: int | None) -> int:
+                    # Without a LIMIT this takes half the time per row.
+                    to_clause, to_params = ("AND rowid <= ?", [to]) if to is not None else ("", [])
+                    sql = f"SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH ? AND rowid > ? {to_clause}"
+                    return _in_time(sql, [match, above, *to_params])[0][0]
 
                 def _edge(match: str, n: int) -> int | None:
                     sql = "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY rowid DESC LIMIT 1 OFFSET ?"
-                    rows = _in_time(lambda: _run_fts(sql, [match, n - 1], deadline))
+                    rows = _in_time(sql, [match, n - 1])
                     return rows[0][0] if rows else None
 
-                # Only a plain any-word query can be split by word. Any other shape stays whole.
-                words = [_escape_fts5_query(word) for word in query_text.split()]
-                words = [word for word in words if word]
-                rows, complete = fts_parts.rank_in_parts(
-                    words if fts_query == " OR ".join(words) else [fts_query],
-                    candidate_fetch_count,
-                    top_rowid,
-                    _BRAINBAR_HELPER_FTS_PART_ROWS,
+                def _rank(match: str, low: int | None, n: int) -> list[tuple[float, int]]:
+                    # The + keeps FTS5 from sorting every match itself, which takes as long as scoring them.
+                    low_clause, low_params = ("AND rowid >= ?", [low]) if low is not None else ("", [])
+                    sql = f"""
+                        SELECT rank, rowid FROM chunks_fts
+                        WHERE chunks_fts MATCH ? {low_clause}
+                        ORDER BY +rank, rowid LIMIT ?
+                    """
+                    return _in_time(sql, [match, *low_params, n])
+
+                def _notes(rowids: list[int], late: bool) -> dict[int, tuple]:
+                    return {row[-1]: row[:-1] for row in _in_time(*_notes_sql(rowids, only_type), late=late)}
+
+                def _hits(match: str, rowids: list[int]) -> list[fts_parts.Hits] | None:
+                    if not _knows_fts_hits(_reader_connection()):
+                        return None
+                    sql = f"""
+                        SELECT rowid, {_FTS_HITS_FUNCTION}(chunks_fts) FROM chunks_fts
+                        WHERE chunks_fts MATCH ? AND rowid IN (SELECT value FROM json_each(?))
+                    """
+                    rows = _in_time(sql, [match, json.dumps(rowids)])
+                    return [fts_parts.Hits(rowid, *json.loads(found)) for rowid, found in rows]
+
+                def _rescore(match: str, rowids: list[int]) -> dict[int, float]:
+                    # The + keeps the word index in charge: one walk of its matches, scoring only these rows.
+                    sql = """
+                        SELECT rowid, rank FROM chunks_fts
+                        WHERE chunks_fts MATCH ? AND +rowid IN (SELECT value FROM json_each(?))
+                    """
+                    return dict(_in_time(sql, [match, json.dumps(rowids)]))
+
+                def _stream(match: str, n: int) -> list[tuple]:
+                    rows = None
+                    if time.monotonic() < deadline:
+                        rows = _fetch_fts_rows("chunks_fts", deadline, match=match, limit=n, only_type=only_type)
+                    if rows is None:
+                        raise fts_parts.ClockStopped
+                    return rows
+
+                index = fts_parts.Index(
+                    rows=lambda: _in_time("SELECT count(*) FROM chunks_fts_docsize", [])[0][0],
+                    first=_first,
                     count=_count,
                     edge=_edge,
-                    fetch=lambda *part: _in_time(lambda: _fetch_fts_rows("chunks_fts", deadline, part=part)),
+                    rank=_rank,
+                    notes=_notes,
+                    hits=_hits,
+                    rescore=_rescore,
+                    stream=_stream,
                 )
+                autocommit = getattr(_reader_connection(), "getautocommit", None)
+                with _one_snapshot(autocommit):
+                    rows, complete = fts_parts.rank_in_parts(
+                        terms, limit, _BRAINBAR_HELPER_FTS_PART_ROWS, index, splits=splits
+                    )
                 if not complete:
                     search_profile.observation("ftsInterrupted", 1)
                 return rows, complete
+
+            def _fetch_primary_in_parts(deadline: float) -> tuple[list[tuple], bool]:
+                # Only a plain any-word query can be split by word. Any other shape stays whole.
+                words = [_escape_fts5_query(word) for word in query_text.split()]
+                words = [word for word in words if word]
+                splits = fts_query == " OR ".join(words)
+                return _fetch_in_parts(words if splits else [fts_query], candidate_fetch_count, deadline, splits=splits)
 
             primary_deadline = _fts_deadline(fts_timeout_ms)
             ranked = _fetch_tagged(fts_query, candidate_fetch_count, primary_deadline)
@@ -2479,14 +2545,12 @@ class SearchMixin:
             elif primary_deadline is None:
                 fts_results = _fetch_fts_rows("chunks_fts") or []
             else:
-                autocommit = getattr(_reader_connection(), "getautocommit", None)
-                if autocommit is None:
+                if getattr(_reader_connection(), "getautocommit", None) is None:
                     # Parts need one snapshot, and this reader cannot say whether one is open.
                     rows = _fetch_fts_rows("chunks_fts", primary_deadline)
                     fts_results, complete = rows or [], rows is not None
                 else:
-                    with _one_snapshot(autocommit):
-                        fts_results, complete = _fetch_primary_in_parts(primary_deadline)
+                    fts_results, complete = _fetch_primary_in_parts(primary_deadline)
                 fts_incomplete = not complete
             # BM25 can bury an exact opening even when every short hit matches
             # every term. Reserve one slot on crowded interactive searches.
@@ -2504,6 +2568,10 @@ class SearchMixin:
                 phrase = query_text.replace('"', "")
                 opening_match = f'content : ^"{phrase}"'
                 ranked = _fetch_tagged(opening_match, 1, opening_deadline, only_type=content_type_filter)
+                if ranked is None and getattr(_reader_connection(), "getautocommit", None) is not None:
+                    ranked = _fetch_in_parts(
+                        [opening_match], 1, opening_deadline, splits=False, only_type=content_type_filter
+                    )
                 if ranked is None:
                     opening = _fetch_fts_rows("chunks_fts", opening_deadline, opening_match=opening_match)
                 else:
