@@ -25,16 +25,20 @@ html {
   overflow-x: hidden;
 }
 
-/* Keep focused links and controls clear of the fixed navigation. */
-:where(a, button, [tabindex]):focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: 3px;
-  scroll-margin-top: 5rem;
-}
+/* Base layer, so an element's own focus ring utility replaces this outline
+   instead of stacking a second ring around it. */
+@layer base {
+  /* Keep focused links and controls clear of the fixed navigation. */
+  :where(a, button, [tabindex]):focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 3px;
+    scroll-margin-top: 5rem;
+  }
 
-/* Keep all four edges inside the terminal's clipped frame. */
-#examples [role="region"]:focus-visible {
-  outline-offset: -3px;
+  /* Keep all four edges inside the terminals' clipped frames. */
+  [role="region"]:focus-visible {
+    outline-offset: -3px;
+  }
 }
 
 /* Hero stagger animation — CSS keyframes for reliable SSR */
