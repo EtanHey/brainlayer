@@ -70,6 +70,44 @@ def test_maintenance_cli_forwards_paths_date_and_signal_installation(monkeypatch
     assert result.exit_code == 2 and not captured
 
 
+@pytest.mark.parametrize(
+    ("flags", "code"),
+    [(["--dispatch-schedules"], 0), ([], 75), (["--recover-transcripts"], 75), (["--recover-failed"], 0)],
+)
+def test_maintenance_leaves_at_once_while_an_update_holds_custody(monkeypatch, tmp_path, flags, code):
+    """25 Dec 2026: the calendar kept starting under the updater, and consolidation then refused."""
+    import fcntl
+    import sys
+    from types import SimpleNamespace
+
+    started = []
+
+    async def run(*args, **kwargs):
+        started.append(kwargs)
+        return 0
+
+    monkeypatch.setitem(
+        sys.modules,
+        "brainlayer.maintenance_calendar",
+        SimpleNamespace(calendar_steps=lambda *a: "plan", run_calendar=run),
+    )
+    monkeypatch.setenv("BRAINBAR_UPDATE_ROOT", str(tmp_path / "update-root"))
+    (tmp_path / "update-root").mkdir()
+    argv = ["maintenance-calendar", "--state-dir", str(tmp_path / "state"), *flags]
+    with (tmp_path / "update-root/update-custody.lock").open("a") as updater:
+        fcntl.flock(updater, fcntl.LOCK_EX)
+        result = CliRunner().invoke(app, argv)
+    assert not started, "maintenance ran under the updater"
+    assert result.exit_code == code and "BrainBar is updating" in result.output
+    if "--recover-failed" in flags:
+        assert json.loads(result.stdout)["status"] == "refused"
+    # Nothing to clean up: the next minute's run proceeds, and it leaves the lock free for an updater.
+    CliRunner().invoke(app, argv)
+    assert started
+    with (tmp_path / "update-root/update-custody.lock").open("a") as updater:
+        fcntl.flock(updater, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 def test_real_cli_reads_private_daemon_status(monkeypatch):
     import os
     import subprocess

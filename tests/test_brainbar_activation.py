@@ -245,6 +245,105 @@ def test_successful_mcp_on_stale_binary_is_not_ready(installed, monkeypatch):
     assert not result["ok"] and result["stage"] == "running_identity"
 
 
+def test_ui_identity_failure_keeps_the_daemon_that_answered(installed, monkeypatch):
+    """25 Dec 2026: activation unloaded the daemon that had just answered MCP, so search was down."""
+    agents, calls, _ = installed
+    asked = []
+    monkeypatch.setattr(activation, "running_bundle_matches", lambda *a, **k: False)
+    monkeypatch.setattr(
+        activation, "running_job_matches", lambda app, label, binary, **k: asked.append(label) or True, raising=False
+    )
+    result = activation.activate(agents)
+    assert not result["ok"] and result["stage"] == "running_identity"
+    last_start = max(index for index, call in enumerate(calls) if call[0] == "bootstrap")
+    assert [call[1].rsplit("/", 1)[-1] for call in calls[last_start + 1 :]] == ["com.brainlayer.brainbar"]
+    assert result["service_ready"] and asked == ["com.brainlayer.brainbar-daemon"]
+
+
+@pytest.mark.parametrize("daemon", [False, TimeoutError("inspection deadline"), RuntimeError("launchctl print failed")])
+def test_unproven_daemon_binary_still_fails_closed(installed, monkeypatch, daemon):
+    agents, calls, _ = installed
+    monkeypatch.setattr(activation, "running_bundle_matches", lambda *a, **k: False)
+
+    def matches(*args, **kwargs):
+        if isinstance(daemon, Exception):
+            raise daemon
+        return daemon
+
+    monkeypatch.setattr(activation, "running_job_matches", matches, raising=False)
+    result = activation.activate(agents)
+    assert not result["ok"] and not result["service_ready"]
+    assert [call[0] for call in calls[-2:]] == ["bootout", "bootout"]
+
+
+def _recovery(monkeypatch, tmp_path, agents, state, version="2.0.0"):
+    root = tmp_path / "update-root"
+    root.mkdir()
+    (root / "update-state").write_text(state)
+    monkeypatch.setenv("BRAINBAR_UPDATE_ROOT", str(root))
+    program = plistlib.loads((agents / f"{activation.JOBS[1][0]}.plist").read_bytes())["ProgramArguments"][0]
+    info = Path(program).parents[1] / "Info.plist"
+    info.write_bytes(plistlib.dumps({"CFBundleShortVersionString": version}))
+    return root / "update-state"
+
+
+@pytest.mark.parametrize("already_running", [False, True])
+def test_verified_activation_closes_the_recovery_it_finished(installed, monkeypatch, tmp_path, already_running):
+    agents, _, _ = installed
+    if already_running:
+        monkeypatch.setattr(activation, "running_bundle_matches", lambda *a, **k: True)
+    state = _recovery(monkeypatch, tmp_path, agents, "op-1\nrecovery-required\nStep consolidate failed\n2.0.0\n")
+    report = activation.activate(agents)
+    activation.close_finished_recovery(report)
+    assert report["ok"] and report["update_recovery_closed"] is True
+    lines = state.read_text().splitlines()
+    assert lines[:2] == ["op-1", "success"] and lines[3] == "2.0.0"
+    assert not list(state.parent.glob("update-state-*"))
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        pytest.param("op-1\nrecovery-required\nStep cask failed\n2.0.1\n", id="another-version"),
+        pytest.param("op-1\nrecovery-required\nStep cask failed\n", id="older-helper-names-no-version"),
+        pytest.param("op-1\ncask\nRollback copy\n2.0.0\n", id="interrupted-step"),
+        pytest.param("op-1\nfailed\nStep cask failed\n2.0.0\n", id="already-settled"),
+    ],
+)
+def test_other_updater_states_stay_as_they_are(installed, monkeypatch, tmp_path, state):
+    agents, _, _ = installed
+    path = _recovery(monkeypatch, tmp_path, agents, state)
+    report = activation.activate(agents)
+    activation.close_finished_recovery(report)
+    assert report["ok"] and path.read_text() == state
+
+
+@pytest.mark.parametrize("case", ["unverified", "failed", "updater-running"])
+def test_recovery_stays_open_without_a_full_check(installed, monkeypatch, tmp_path, case):
+    agents, _, _ = installed
+    state = "op-1\nrecovery-required\nStep consolidate failed\n2.0.0\n"
+    path = _recovery(monkeypatch, tmp_path, agents, state)
+    if case == "failed":
+        monkeypatch.setattr(activation, "running_bundle_matches", lambda *a, **k: False)
+    report = activation.activate(agents, verify=case != "unverified")
+    with (path.parent / "update-custody.lock").open("a") as updater:
+        if case == "updater-running":
+            activation.fcntl.flock(updater, activation.fcntl.LOCK_EX)
+        activation.close_finished_recovery(report)
+    assert path.read_text() == state
+
+
+def test_cli_activation_closes_the_recovery(installed, monkeypatch, tmp_path):
+    agents, _, _ = installed
+    path = _recovery(monkeypatch, tmp_path, agents, "op-1\nrecovery-required\nStep cask failed\n2.0.0\n")
+    verified = activation.activate(agents)
+    monkeypatch.setattr(activation, "activate", lambda *a, **k: verified)
+    result = CliRunner().invoke(app, ["brainbar", "activate", "--verify"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["update_recovery_closed"] is True
+    assert path.read_text().splitlines()[1] == "success"
+
+
 def test_lock_failure_has_complete_receipt(tmp_path):
     result = activation.activate(tmp_path / "missing")
     assert not result["ok"] and result["cleanup_errors"] == []

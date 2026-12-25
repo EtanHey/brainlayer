@@ -18,6 +18,21 @@ setup = test_consolidation_plan.setup
 short_path = test_supervisor_jobs.short_path
 
 
+class FakeClock:
+    """Only waiting moves this clock; `at` runs an action once a time is reached."""
+
+    def __init__(self, at=()):
+        self.now, self.at = 0, list(at)
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, delay):
+        self.now += delay
+        while self.at and self.now >= self.at[0][0]:
+            self.at.pop(0)[1]()
+
+
 class Launchctl:
     def __init__(self, disabled=(), fail=""):
         self.loaded = {OLD, "com.etanhey.brainlayer-fleet-watchdog"}

@@ -11,7 +11,8 @@ import time
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
-from .brainbar_identity import JOBS, running_bundle_matches
+from .brainbar_identity import JOBS, app_identity, running_bundle_matches, running_job_matches
+from .brainbar_update_custody import settle_recovery, update_root
 from .setup import get_current_mcp_bridge_bin, verify_mcp_transport
 
 
@@ -63,6 +64,8 @@ def _activate(agents: Path, *, timeout_seconds: float = 90.0, verify: bool = Tru
             bundles.add(executable.parents[2])
         if len(bundles) != 1:
             raise ValueError("BrainBar labels must use the same installed app")
+        app = next(iter(bundles))
+        report["app"] = str(app)
         domain = f"gui/{os.getuid()}"
 
         def remaining():
@@ -79,7 +82,7 @@ def _activate(agents: Path, *, timeout_seconds: float = 90.0, verify: bool = Tru
             if re.search(r'"' + re.escape(label) + r'"\s*=>\s*true', disabled.stdout):
                 raise RuntimeError(f"launchd label explicitly disabled: {label}")
         stage = "running_probe"
-        if running_bundle_matches(next(iter(bundles)), timeout=min(10, remaining())):
+        if running_bundle_matches(app, timeout=min(10, remaining())):
             # A failed probe of this already-running bundle never authorizes stopping it.
             tool_count = verify_mcp_transport(bridge_command=bridge, timeout_seconds=remaining()) if verify else None
             return {
@@ -132,7 +135,7 @@ def _activate(agents: Path, *, timeout_seconds: float = 90.0, verify: bool = Tru
         tool_count = verify_mcp_transport(bridge_command=bridge, timeout_seconds=remaining()) if verify else None
         if verify:
             stage = "running_identity"
-            if not running_bundle_matches(next(iter(bundles)), timeout=min(10, remaining())):
+            if not running_bundle_matches(app, timeout=min(10, remaining())):
                 raise RuntimeError("MCP responded but running executables do not match the installed bundle")
         return {
             **report,
@@ -154,6 +157,10 @@ def _activate(agents: Path, *, timeout_seconds: float = 90.0, verify: bool = Tru
             return {**report, "stage": "deferred", "reason": str(exc)}
         # KeepAlive jobs must not keep retrying after failed activation. No automatic
         # old-bundle rollback, config rewrite, or second bootstrap is attempted.
+        # The daemon that just answered MCP stays when only the app's identity failed.
+        if stage == "running_identity" and _daemon_matches(app):
+            attempted.remove(f"{domain}/{JOBS[0][0]}")
+            report["service_ready"] = True
         for target in reversed(attempted):
             try:
                 if launchctl("bootout", target).returncode != 0:
@@ -161,6 +168,26 @@ def _activate(agents: Path, *, timeout_seconds: float = 90.0, verify: bool = Tru
             except (OSError, subprocess.SubprocessError):
                 report["cleanup_errors"].append(target)
         return {**report, "stage": stage, "reason": str(exc)}
+
+
+def _daemon_matches(app: Path) -> bool:
+    """Only a proven match keeps the daemon; an unreadable identity fails closed."""
+    label, binary = JOBS[0]
+    try:
+        return running_job_matches(app, label, binary, timeout=10)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return False
+
+
+def close_finished_recovery(report: dict) -> None:
+    """After a fully verified activation, close the recovery the updater left for this version."""
+    if not (report["ok"] and report.get("service_ready") and report.get("app")):
+        return
+    try:
+        report["update_recovery_closed"] = settle_recovery(update_root(), app_identity(Path(report["app"]))["version"])
+    except (OSError, ValueError, plistlib.InvalidFileException, ExpatError) as exc:
+        # BrainBar is running and verified; the state file only decides whether the next update may start.
+        report["update_recovery_error"] = str(exc)
 
 
 def activate(agents: Path, *, timeout_seconds: float = 90.0, verify: bool = True, automatic: bool = False) -> dict:

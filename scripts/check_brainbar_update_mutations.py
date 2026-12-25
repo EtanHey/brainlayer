@@ -93,6 +93,36 @@ def main():
             source.replace("  restore_agents && return 0\n", "  restore_agents || true; return 0\n"),
             "test_failed_plist_restore_is_recovery_required_with_exact_commands",
         ),
+        (
+            "reopened-app-left-running",
+            source.replace("activate_replacement() {\n  stop_reopened_app || return 1\n", "activate_replacement() {\n"),
+            "test_app_reopened_by_homebrew_is_ended_before_activation[beside-jobs]",
+        ),
+        (
+            "launchd-app-ended",
+            source.replace("""'$1 != ENVIRON["JOB"]'""", "'1'"),
+            "test_app_reopened_by_homebrew_is_ended_before_activation[beside-jobs]",
+        ),
+        (
+            "no-second-activation",
+            source.replace(
+                "  # LaunchServices can start the reopened copy",
+                "  return 1\n  # LaunchServices can start the reopened copy",
+            ),
+            "test_app_reopened_by_homebrew_is_ended_before_activation[late]",
+        ),
+        (
+            "hidden-brew-exit",
+            source.replace('  echo "brew $*: exit code $rc" >&2\n', ""),
+            "test_log_records_homebrews_exit_code[formula-brew upgrade --formula etanhey/layers/brainlayer-1]",
+        ),
+        (
+            "state-without-version",
+            source.replace(
+                r"""'%s\n%s\n%s\n%s\n' "$OP" "$1" "${2:-}" "$V" >""", r"""'%s\n%s\n%s\n' "$OP" "$1" "${2:-}" >"""
+            ),
+            "test_finished_recovery_does_not_block_the_next_update",
+        ),
         ("nonexecutable", source, "test_update_script_is_executable"),
     ]
     rows = []

@@ -15,7 +15,7 @@ import pytest
 
 from tests.test_consolidation_plan import NEW, OLD, ROOT
 from tests.test_consolidation_plan import setup as setup
-from tests.test_launchd_consolidation import Launchctl, invoke
+from tests.test_launchd_consolidation import FakeClock, Launchctl, invoke
 
 FLEET = "com.etanhey.brainlayer-fleet-watchdog"
 CALENDAR = "com.brainlayer.maintenance"
@@ -147,11 +147,48 @@ def test_active_calendar_defers_restart_without_any_mutation(setup):
     original = receipt.read_bytes()
     runner.calls.clear()
     with pytest.raises(RuntimeError, match="calendar is active"):
-        invoke(setup, runner, "keg2", alive=lambda pid: True)
+        invoke(setup, runner, "keg2", alive=lambda pid: True, clock=(clock := FakeClock()))
+    assert 300 <= clock.now < 302, "the wait for a live run must be bounded"
     assert receipt.read_bytes() == original
     assert all(call[0] in {"print", "print-disabled"} for call in runner.calls)
     assert runner.loaded == {NEW, CALENDAR}
     assert (setup[1] / f"{NEW}.plist.loaded-keg").read_bytes() == b"keg1\n"
+
+
+def test_consolidate_waits_for_the_live_calendar_run_and_never_ends_it(setup, capsys):
+    """25 Dec 2026: a run that lived four minutes made the whole update end recovery-required."""
+    clock = FakeClock()
+
+    def alive(_pid):
+        return clock.now < 240
+
+    class Watched(Launchctl):
+        def __call__(self, argv):
+            if argv[1] != "print":
+                changes.append((argv[1], clock.now))
+            return super().__call__(argv)
+
+    changes = []
+    runner = Watched()
+    invoke(setup, runner)
+    changes.clear()
+    result = invoke(setup, runner, "keg2", alive=alive, clock=clock)
+    assert result["phase"] == "migrated" and result["keg"] == "keg2"
+    assert runner.loaded == {NEW, CALENDAR}
+    assert [now for action, now in changes if action in {"bootout", "bootstrap"}], "the daemon must restart"
+    assert all(now >= 240 for action, now in changes if action in {"bootout", "bootstrap"})
+    assert "Waiting for the running maintenance to finish" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", ["-1", "3601", "1.5", "", "soon"])
+def test_invalid_calendar_wait_refuses_before_any_change(setup, monkeypatch, value):
+    runner = Launchctl()
+    invoke(setup, runner)
+    runner.calls.clear()
+    monkeypatch.setenv("BRAINLAYER_CALENDAR_WAIT_S", value)
+    with pytest.raises(ValueError, match="BRAINLAYER_CALENDAR_WAIT_S"):
+        invoke(setup, runner, "keg2")
+    assert not runner.calls
 
 
 def test_journal_hashes_every_published_launcher_and_marker_through_restart(setup):

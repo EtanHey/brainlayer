@@ -1604,6 +1604,16 @@
         "target": "sqlite3.connect"
       }
     },
+    "35ad0b45b2b71e2cd8e8390d79e812aa31000fc5c2722191dd84e06679028d8c": {
+      "non_cloud_purpose": "Local daemon identity check after a failed activation: catches launchctl/lsof inspection failures and fails closed; the exception reference does not send.",
+      "site": {
+        "call_sha256": "cc683a58fabd9cf77fdd68bfe74e2a582706ccd4edb71e3d47fa4b6254b91911",
+        "kind": "callable_reference",
+        "owner": "<module>._daemon_matches",
+        "path": "src/brainlayer/brainbar_activation.py",
+        "target": "subprocess.SubprocessError"
+      }
+    },
     "360ca2b0b589a6220d8894141eea73afbc9103bb108abad69f42e66c9becd234": {
       "non_cloud_purpose": "Existing local command/type metadata: Git, process inspection, launchctl, backup supervision or installed helper; no cloud model subprocess. Site: src/brainlayer/health_check.py <module>._default_command_runner subprocess.CompletedProcess.",
       "site": {
@@ -2270,6 +2280,14 @@
         "owner": "<module>.setup",
         "path": "src/brainlayer/cli/__init__.py",
         "target": "subprocess.CalledProcessError"
+      }
+    },
+    "4a0e88025dc586718f1cd9525e11247b44a01f95838f75306dcac6187008852c": {
+      "non_cloud_purpose": "Homebrew release updater. Owner-only supervisor drain and inherited local custody through handoff stop BrainBar and its descendants before formula upgrade. Signature checks gate unchanged-keg recovery and replacement consolidation. Local appraisal, activation and plist recovery protect the app swap. Stages rollback and failed bundles, retains ZIPs or staged copies, queues pending prunes, unregisters copies after deletion, and re-registers the restored app. Compares local Homebrew Node startup before the formula and after verified BrainBar activation, preserving the running app when a measured Node regression fails the update receipt. Withholds acceptance if the final probe cannot verify a previously healthy Node. Ends an app copy Homebrew reopened outside the LaunchAgent before local activation, logs each brew exit code, and records the version in the local state file.",
+      "site": {
+        "body_sha256": "59bc669a3a3e616f13f9c8b4cd9831faffbc1ab944aad6a467c73640e20b0e65",
+        "kind": "non_python_source",
+        "path": "scripts/brainbar-update.sh"
       }
     },
     "4ae2234b098a4152b3105daee137a2df3a651ea0d54c0c49033ba753d1fbf0d7": {
@@ -4066,14 +4084,6 @@
         "owner": "<module>.run_bridge.start_connect",
         "path": "src/brainlayer/mcp_stdio_bridge.py",
         "target": "socket.socket"
-      }
-    },
-    "84592a1dd0aaf5c8f68f25091e2dab934bf26a0e7966d4c9a7bea9bd3f4bb357": {
-      "non_cloud_purpose": "Homebrew release updater. Owner-only supervisor drain and inherited local custody through handoff stop BrainBar and its descendants before formula upgrade. Signature checks gate unchanged-keg recovery and replacement consolidation. Local appraisal, activation and plist recovery protect the app swap. Stages rollback and failed bundles, retains ZIPs or staged copies, queues pending prunes, unregisters copies after deletion, and re-registers the restored app. Compares local Homebrew Node startup before the formula and after verified BrainBar activation, preserving the running app when a measured Node regression fails the update receipt. Withholds acceptance if the final probe cannot verify a previously healthy Node.",
-      "site": {
-        "body_sha256": "7f8a248d96f2958942bcb36387ae0a53bdf445ff2491650d259e596c0ea8f196",
-        "kind": "non_python_source",
-        "path": "scripts/brainbar-update.sh"
       }
     },
     "84c0c675ede8b44e1bf3b8d63846088595a241f1ad698fff27b785cb0589f5a2": {

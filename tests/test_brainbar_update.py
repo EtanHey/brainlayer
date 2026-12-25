@@ -155,6 +155,16 @@ elif [ "$2" = --cask ]; then
   /bin/ln -s /bin/sleep "$BRAINBAR_UPDATE_APP/Contents/MacOS/BrainBar"
   echo new > "$BRAINBAR_UPDATE_APP/identity"
   [ "$FAIL_STEP" != cask ]
+  if [ -n "${TEST_REOPEN:-}" ]; then
+    /bin/ln -s /bin/sleep "$BRAINBAR_UPDATE_APP/Contents/MacOS/BrainBarDaemon"
+    if [ "$TEST_REOPEN" != late ]; then start_app "$BRAINBAR_UPDATE_APP" > "$TEST_PREFIX/reopened.pid"; fi
+    if [ "$TEST_REOPEN" = beside-jobs ]; then
+      start_app "$BRAINBAR_UPDATE_APP" > "$TEST_PREFIX/pid-com.brainlayer.brainbar"
+      touch "$TEST_PREFIX/loaded-com.brainlayer.brainbar"
+      nohup "$BRAINBAR_UPDATE_APP/Contents/MacOS/BrainBarDaemon" 300 >/dev/null 2>&1 &
+      echo $! > "$TEST_PREFIX/daemon.pid"
+    fi
+  fi
   if [ "$FAIL_STEP" != no-plists ] && [ "$FAIL_STEP" != restore-copy ]; then
     for label in brainbar brainbar-daemon; do echo cask > "$BRAINBAR_UPDATE_AGENTS/com.brainlayer.$label.plist"; done
   fi
@@ -184,7 +194,9 @@ fi
 echo "launchctl $*" >> "$TEST_LOG"
 label=${2##*/}
 case "$1" in
-  print) [ -f "$TEST_PREFIX/loaded-$label" ] || exit 113 ;;
+  print)
+    [ -f "$TEST_PREFIX/loaded-$label" ] || exit 113
+    if [ -f "$TEST_PREFIX/pid-$label" ]; then printf '\tpid = %s\n' "$(cat "$TEST_PREFIX/pid-$label")"; fi ;;
   bootout) [ "$FAIL_STEP" != bootout ] || exit 5; rm -f "$TEST_PREFIX/loaded-$label" ;;
 esac
 """,
@@ -252,7 +264,20 @@ fi
 [ "$FAIL_STEP" != signatures ]
 """,
     )
-    command(keg / "install.sh", 'echo consolidate >> "$TEST_LOG"; [ "$FAIL_STEP" != consolidate ]\n')
+    command(
+        keg / "install.sh",
+        """
+echo consolidate >> "$TEST_LOG"
+if [ -n "${TEST_CALENDAR_PYTHON:-}" ]; then
+  # launchd starts the installed calendar every minute, also while the updater consolidates.
+  rc=0
+  "$TEST_CALENDAR_PYTHON" -m brainlayer maintenance-calendar --dispatch-schedules \
+    --state-dir "$TEST_PREFIX/calendar" > "$TEST_PREFIX/calendar.out" 2>&1 || rc=$?
+  echo "calendar exit $rc" >> "$TEST_LOG"
+fi
+[ "$FAIL_STEP" != consolidate ]
+""",
+    )
     command(
         commands / "lsregister",
         r"""
@@ -303,9 +328,20 @@ echo activate >> "$TEST_LOG"
 [ -d "$BRAINBAR_UPDATE_APP" ] || exit 1
 for label in brainbar brainbar-daemon; do [ -f "$BRAINBAR_UPDATE_AGENTS/com.brainlayer.$label.plist" ] || exit 1; done
 touch "$TEST_PREFIX/loaded-com.brainlayer.brainbar" "$TEST_PREFIX/loaded-com.brainlayer.brainbar-daemon"
+if [ "${TEST_REOPEN:-}" = late ] && [ ! -f "$TEST_PREFIX/reopened.pid" ]; then
+  start_app "$BRAINBAR_UPDATE_APP" > "$TEST_PREFIX/reopened.pid"
+fi
+if [ -n "${TEST_REOPEN:-}" ] && [ "$(cat "$BRAINBAR_UPDATE_APP/identity")" != old ] &&
+  /bin/kill -0 "$(cat "$TEST_PREFIX/reopened.pid")" 2>/dev/null; then
+  # The app exits when another copy runs, so launchd's own copy never matches.
+  exit 1
+fi
 if [ "$FAIL_STEP" = activate ] && [ "$(cat "$BRAINBAR_UPDATE_APP/identity")" != old ]; then
   # The new build started and then failed verification; rollback has to stop it again.
-  if [ -n "$TEST_STUBBORN_NEW_APP" ]; then start_app "$BRAINBAR_UPDATE_APP" > "$TEST_PREFIX/new-app.pid"; fi
+  if [ -n "$TEST_STUBBORN_NEW_APP" ]; then
+    start_app "$BRAINBAR_UPDATE_APP" > "$TEST_PREFIX/new-app.pid"
+    cp "$TEST_PREFIX/new-app.pid" "$TEST_PREFIX/pid-com.brainlayer.brainbar"
+  fi
   exit 1
 fi
 """,
@@ -1132,6 +1168,85 @@ def test_rollback_stops_the_new_app_before_moving_it(install, tmp_path):
         assert "failed" in (root / "update-state").read_text()
     finally:
         _kill(new_pid)
+
+
+# --- 25 Dec 2026, 1.6.34 to 1.6.35 on the M1: every step that needed a person ---
+
+
+def _alive(pid: int) -> bool:
+    stat = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False).stdout
+    return bool(stat.strip()) and not stat.strip().startswith("Z")
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin",
+    reason="the updater runs only on macOS; Linux ps/argv differ; proven on macOS (M1)",
+)
+@pytest.mark.parametrize("reopen", ["1", "beside-jobs", "late"])
+def test_app_reopened_by_homebrew_is_ended_before_activation(install, tmp_path, reopen):
+    names = ("reopened.pid", "pid-com.brainlayer.brainbar", "daemon.pid")
+    try:
+        result, log, root, app = install(TEST_REOPEN=reopen)
+        pids = {name: int((tmp_path / name).read_text()) for name in names if (tmp_path / name).exists()}
+        assert result.returncode == 0, result.stderr
+        assert (root / "update-state").read_text().splitlines()[1] == "success"
+        assert (app / "identity").read_text().strip() == "new"
+        assert not _alive(pids["reopened.pid"]), "the copy outside the LaunchAgent still runs"
+        assert log.splitlines().count("activate") == (2 if reopen == "late" else 1)
+        if reopen == "beside-jobs":
+            assert _alive(pids["pid-com.brainlayer.brainbar"]), "the LaunchAgent's own app was ended"
+            assert _alive(pids["daemon.pid"]), "the daemon was ended"
+    finally:
+        for name in names:
+            if (tmp_path / name).exists():
+                _kill(int((tmp_path / name).read_text()))
+
+
+def test_calendar_started_during_consolidation_leaves_at_once(install, tmp_path):
+    result, log, root, _ = install(
+        TEST_CALENDAR_PYTHON=sys.executable, PYTHONPATH=str(Path(__file__).parents[1] / "src")
+    )
+    output = (tmp_path / "calendar.out").read_text()
+    assert "calendar exit 0" in log and "BrainBar is updating" in output, output
+    assert not (tmp_path / "calendar").exists(), "the calendar wrote state under the updater"
+    assert result.returncode == 0, result.stderr
+    assert (root / "update-state").read_text().splitlines()[1] == "success"
+
+
+@pytest.mark.parametrize(
+    ("step", "command", "code"),
+    [
+        ("", "brew upgrade --formula etanhey/layers/brainlayer", 0),
+        ("", "brew reinstall --cask etanhey/layers/brainbar", 0),
+        ("formula", "brew upgrade --formula etanhey/layers/brainlayer", 1),
+        ("cask", "brew reinstall --cask etanhey/layers/brainbar", 1),
+    ],
+)
+def test_log_records_homebrews_exit_code(install, step, command, code):
+    result, _, _, _ = install(step)
+    assert f"{command}: exit code {code}\n" in result.stderr
+    assert (result.returncode == 0) == (code == 0)
+
+
+def test_finished_recovery_does_not_block_the_next_update(install, monkeypatch):
+    import plistlib
+
+    from brainlayer import brainbar_activation
+
+    result, _, root, app = install("consolidate")
+    assert result.returncode != 0
+    assert (root / "update-state").read_text().splitlines()[1] == "recovery-required"
+    blocked, _, _, _ = install(operation="too-early")
+    assert blocked.returncode == 75, "an unfinished recovery must still block"
+
+    monkeypatch.setenv("BRAINBAR_UPDATE_ROOT", str(root))
+    for version, step in (("1.0.0", "recovery-required"), ("2.0.0", "success")):
+        (app / "Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": version}))
+        brainbar_activation.close_finished_recovery({"ok": True, "service_ready": True, "app": str(app)})
+        assert (root / "update-state").read_text().splitlines()[1] == step
+    result, _, _, _ = install(operation="next-update")
+    assert result.returncode == 0, result.stderr
+    assert (root / "update-state").read_text().splitlines()[:2] == ["next-update", "success"]
 
 
 def test_hands_over_to_the_new_kegs_script_with_custody(install, tmp_path):

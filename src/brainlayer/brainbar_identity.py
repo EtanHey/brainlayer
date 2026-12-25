@@ -43,7 +43,8 @@ def loaded(label, timeout=10):
     return result
 
 
-def running_bundle_matches(app: Path, *, timeout=10) -> bool:
+def running_job_matches(app: Path, label: str, binary: str, *, timeout=10) -> bool:
+    """Is this launchd job's process running the installed bundle's executable?"""
     deadline = time.monotonic() + timeout
 
     def remaining():
@@ -52,40 +53,42 @@ def running_bundle_matches(app: Path, *, timeout=10) -> bool:
             raise TimeoutError("running-bundle inspection deadline exceeded")
         return value
 
-    for label, binary in JOBS:
-        state = loaded(label, remaining())
-        pid = re.search(r"(?m)^\s*pid\s*=\s*(\d+)\s*$", state.stdout)
-        executable = app / "Contents/MacOS" / binary
-        program = re.search(r"(?m)^\s*program\s*=\s*(.*?)\s*$", state.stdout)
-        if state.returncode or not pid or not program or program[1].strip('"') != str(executable):
-            return False
-        result = run(["/usr/sbin/lsof", "-b", "-w", "-a", "-p", pid[1], "-d", "txt", "-F", "Din"], remaining())
-        if result.returncode:
-            return False
-        device = inode = None
-        matched = False
-        info = executable.stat()
-        for line in result.stdout.splitlines():
-            if line.startswith("f"):
-                device = inode = None
-            elif line.startswith("D"):
-                device = int(line[1:], 16)
-            elif line.startswith("i"):
-                inode = int(line[1:])
-            elif line == f"n{executable}":
-                matched = device == info.st_dev and inode == info.st_ino
-                if matched:
-                    break
-        if not matched:
-            return False
-        # Refuse PID/label replacement while the vnode snapshot was inspected.
-        final = loaded(label, remaining())
-        final_pid = re.search(r"(?m)^\s*pid\s*=\s*(\d+)\s*$", final.stdout)
-        if (
-            final.returncode
-            or not final_pid
-            or final_pid[1] != pid[1]
-            or executable_snapshot(executable.stat()) != executable_snapshot(info)
-        ):
-            return False
-    return True
+    state = loaded(label, remaining())
+    pid = re.search(r"(?m)^\s*pid\s*=\s*(\d+)\s*$", state.stdout)
+    executable = app / "Contents/MacOS" / binary
+    program = re.search(r"(?m)^\s*program\s*=\s*(.*?)\s*$", state.stdout)
+    if state.returncode or not pid or not program or program[1].strip('"') != str(executable):
+        return False
+    result = run(["/usr/sbin/lsof", "-b", "-w", "-a", "-p", pid[1], "-d", "txt", "-F", "Din"], remaining())
+    if result.returncode:
+        return False
+    device = inode = None
+    matched = False
+    info = executable.stat()
+    for line in result.stdout.splitlines():
+        if line.startswith("f"):
+            device = inode = None
+        elif line.startswith("D"):
+            device = int(line[1:], 16)
+        elif line.startswith("i"):
+            inode = int(line[1:])
+        elif line == f"n{executable}":
+            matched = device == info.st_dev and inode == info.st_ino
+            if matched:
+                break
+    if not matched:
+        return False
+    # Refuse PID/label replacement while the vnode snapshot was inspected.
+    final = loaded(label, remaining())
+    final_pid = re.search(r"(?m)^\s*pid\s*=\s*(\d+)\s*$", final.stdout)
+    return bool(
+        not final.returncode
+        and final_pid
+        and final_pid[1] == pid[1]
+        and executable_snapshot(executable.stat()) == executable_snapshot(info)
+    )
+
+
+def running_bundle_matches(app: Path, *, timeout=10) -> bool:
+    deadline = time.monotonic() + timeout
+    return all(running_job_matches(app, label, binary, timeout=deadline - time.monotonic()) for label, binary in JOBS)
