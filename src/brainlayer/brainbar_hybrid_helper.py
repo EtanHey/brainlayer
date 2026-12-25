@@ -16,11 +16,13 @@ import math
 import os
 import random
 import re
+import select
 import signal
 import socket
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Callable
 
@@ -31,6 +33,14 @@ from . import search_profile
 _PROFILE_QUERY_ID_RE = re.compile(r"q-[0-9A-Fa-f]{12}")
 _ACCEPT_TIMEOUT_SECONDS = 0.25
 _CONNECTION_TIMEOUT_SECONDS = 5.0
+_LISTEN_BACKLOG = 16
+# Searches answered between the steps of one passage batch may hold it for this long in total;
+# then it runs to its end. It is checked before each one is let in, so one search at most passes it.
+# Without a small limit, nonstop searching slows new notes about eightfold (1 s searches: 35 a
+# minute at 60 s, 112 at 5 s, 271 when a batch never paused). The limit is per batch and a queued
+# batch waits for those before it, while its client gives up after embed_service.IO_TIMEOUT_S
+# (200 s) and would load a second copy of the model.
+_MAX_BATCH_HELD_SECONDS = 5.0
 
 LOGGER = logging.getLogger(__name__)
 
@@ -62,6 +72,67 @@ def _request_deadline_default() -> float:
     except ValueError:
         return _DEFAULT_REQUEST_DEADLINE_SECONDS
     return value if value > 0 else _DEFAULT_REQUEST_DEADLINE_SECONDS
+
+
+class _RequestDeadline:
+    """Wall-clock limit on one request's own work; paused while other requests are answered in it.
+
+    The timer fires on a separate thread because the request thread is exactly the one that is
+    stuck; it cannot time itself out.
+    """
+
+    def __init__(self, seconds: float, on_expired: Callable[[float], None]):
+        self._left = seconds
+        self._spent = 0.0
+        self._on_expired = on_expired
+        self.resume()
+
+    def _expired(self) -> None:
+        self._on_expired(self._spent + time.monotonic() - self._started)
+
+    def resume(self) -> None:
+        self._started = time.monotonic()
+        self._timer = threading.Timer(self._left, self._expired)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def pause(self) -> None:
+        self._timer.cancel()
+        ran = time.monotonic() - self._started
+        self._spent += ran
+        self._left = max(0.0, self._left - ran)
+
+
+class _BatchClientGone(Exception):
+    """The client of the passage batch being encoded closed its connection."""
+
+
+class _RunningBatch:
+    def __init__(self, conn: socket.socket, deadline: _RequestDeadline):
+        self.conn = conn
+        self.deadline = deadline
+        self.held_seconds = 0.0
+
+
+def _is_batch(request: Any) -> bool:
+    return isinstance(request, dict) and request.get("method") == "embed_passages"
+
+
+def _client_gone(conn: socket.socket) -> bool:
+    """True once the peer closed; False while it lives, also when it has only finished sending.
+
+    macOS reports a hang-up for both, but forgets the peer's name only when it closed. Linux keeps
+    the name and reports a hang-up only when it closed.
+    """
+    if sys.platform != "darwin":
+        poller = select.poll()
+        poller.register(conn, 0)
+        return any(event & select.POLLHUP for _, event in poller.poll(0))
+    try:
+        conn.getpeername()
+    except OSError:
+        return True
+    return False
 
 
 _LOG_SAFE_ARG_KEYS = frozenset(
@@ -289,7 +360,8 @@ class TieredEmbedder:
     stored (measured against MPS-made ones on real chunks before this shipped). Without a policy,
     or while it says yes, passage batches run on the active (MPS) model. The health canary encodes on whichever tier is resident and neither promotes nor
     resets the idle clock. All state changes happen under one lock: search_handler encodes on an
-    executor thread while the accept loop promotes and demotes.
+    executor thread while the accept loop promotes and demotes. A passage batch gives the lock up
+    while it pauses, so a search answered in the pause can encode its question.
     """
 
     def __init__(
@@ -348,12 +420,22 @@ class TieredEmbedder:
             search_profile.observation("device", device if device in ("cpu", "mps") else None)
             return vector
 
-    def embed_texts(self, texts: list[str], batch_size: int = 64) -> list[list[float]]:
+    def embed_texts(
+        self, texts: list[str], batch_size: int = 64, *, between_steps: Callable[[], None] | None = None
+    ) -> list[list[float]]:
+        def unlocked() -> None:
+            self._lock.release()
+            try:
+                between_steps()
+            finally:
+                self._lock.acquire()
+
+        pausing = {} if between_steps is None else {"between_steps": unlocked}
         with self._lock:
             self._promote_pending = False
             if not self._mps_allowed():
-                return self.idle.embed_texts(texts, batch_size)
-            vectors = self.active.embed_texts(texts, batch_size)
+                return self.idle.embed_texts(texts, batch_size, **pausing)
+            vectors = self.active.embed_texts(texts, batch_size, **pausing)
             self._last_active_use = self._clock()
             return vectors
 
@@ -461,6 +543,9 @@ class HybridSearchHelper:
         )
         self._on_deadline_expired = on_deadline_expired
         self._stopped = False
+        self._server: socket.socket | None = None
+        self._running_batch: _RunningBatch | None = None
+        self._queued_batches: deque[tuple[socket.socket, dict[str, Any]]] = deque()
         self._warm_called = False
         self._ready = False
         self.keep_warm_interval_seconds = _positive_env_seconds("BRAINLAYER_HYBRID_KEEP_WARM_S", 60.0)
@@ -582,18 +667,13 @@ class HybridSearchHelper:
             }
             self._next_keep_warm = self._keep_warm_at()
 
-    def _dispatch_with_deadline(self, request: dict[str, Any]) -> dict[str, Any]:
-        """Run one request under a hard wall-clock deadline.
+    def _dispatch_with_deadline(self, request: dict[str, Any], conn: socket.socket | None = None) -> dict[str, Any]:
+        """Run one request under a hard wall-clock deadline."""
 
-        The timer fires on a separate thread because the request thread is exactly the
-        one that is stuck; it cannot time itself out.
-        """
-        started = time.monotonic()
-
-        def _expired() -> None:
+        def _expired(elapsed: float) -> None:
             self._on_deadline_expired(
                 {
-                    "elapsed_seconds": time.monotonic() - started,
+                    "elapsed_seconds": elapsed,
                     "deadline_seconds": self.request_deadline_seconds,
                     # Descriptor only -- the raw request must not reach stderr, which
                     # launchd redirects to brainbar.err.log (PR #735 review, codex P2).
@@ -601,13 +681,16 @@ class HybridSearchHelper:
                 }
             )
 
-        timer = threading.Timer(self.request_deadline_seconds, _expired)
-        timer.daemon = True
-        timer.start()
+        deadline = _RequestDeadline(self.request_deadline_seconds, _expired)
+        pausable = conn is not None and self._server is not None and _is_batch(request)
+        if pausable:
+            self._running_batch = _RunningBatch(conn, deadline)
         try:
             return self._handle_request(request)
         finally:
-            timer.cancel()
+            deadline.pause()
+            if pausable:
+                self._running_batch = None
 
     def warm(self) -> None:
         self._warm_called = True
@@ -692,11 +775,18 @@ class HybridSearchHelper:
             self.warm()
             server.bind(os.fspath(self.socket_path))
             os.chmod(self.socket_path, 0o600)
-            server.listen(16)
+            server.listen(_LISTEN_BACKLOG)
             server.settimeout(_ACCEPT_TIMEOUT_SECONDS)
+            self._server = server
             self._publish_embed_pointer()
 
             while not self._stopped:
+                if self._queued_batches:
+                    conn, batch = self._queued_batches.popleft()
+                    with conn:
+                        self._answer(conn, batch)
+                    self._between_requests()
+                    continue
                 try:
                     conn, _ = server.accept()
                 except TimeoutError:
@@ -714,6 +804,9 @@ class HybridSearchHelper:
                         pass
                 self._between_requests()
         finally:
+            self._server = None
+            while self._queued_batches:
+                self._queued_batches.popleft()[0].close()
             self._retract_embed_pointer()
             server.close()
             try:
@@ -724,11 +817,66 @@ class HybridSearchHelper:
     def stop(self, *_: object) -> None:
         self._stopped = True
 
-    def _handle_connection(self, conn: socket.socket) -> None:
+    def _between_steps(self) -> None:
+        """Between two steps of the running passage batch: answer whoever is waiting, then go on.
+
+        Runs on the serial accept loop's thread, inside the batch, so a search still never overlaps
+        another request and the store's connections stay on one thread. They are let in one at a
+        time, up to _LISTEN_BACKLOG a pause and _MAX_BATCH_HELD_SECONDS a batch, so the batch always
+        advances; the others stay in the socket's own queue. Another batch keeps its turn after
+        this one. After stop() nobody new is let in and the batch finishes as before.
+        """
+        batch, server = self._running_batch, self._server
+        if batch is None or server is None:
+            return
+        if _client_gone(batch.conn):
+            raise _BatchClientGone
+        for _ in range(_LISTEN_BACKLOG):
+            if self._stopped or batch.held_seconds >= _MAX_BATCH_HELD_SECONDS:
+                return
+            conn = self._accept_waiting(server)
+            if conn is None:
+                return
+            batch.deadline.pause()
+            started = time.monotonic()
+            try:
+                request = self._receive(conn, read_by=started + _CONNECTION_TIMEOUT_SECONDS)
+                conn.settimeout(_CONNECTION_TIMEOUT_SECONDS)
+                if _is_batch(request):
+                    self._queued_batches.append((conn, request))
+                    continue
+                with conn:
+                    self._answer(conn, request)
+            finally:
+                batch.held_seconds += time.monotonic() - started
+                batch.deadline.resume()
+
+    @staticmethod
+    def _accept_waiting(server: socket.socket) -> socket.socket | None:
+        server.settimeout(0)
         try:
-            raw = self._read_line(conn)
-            request = json.loads(raw.decode("utf-8"))
-            response = self._dispatch_with_deadline(request)
+            return server.accept()[0]
+        except OSError:  # BlockingIOError: nobody is waiting
+            return None
+        finally:
+            server.settimeout(_ACCEPT_TIMEOUT_SECONDS)
+
+    def _handle_connection(self, conn: socket.socket) -> None:
+        self._answer(conn, self._receive(conn))
+
+    def _receive(self, conn: socket.socket, read_by: float | None = None) -> Any:
+        """The decoded request, or the exception that reading it raised (``_answer`` reports it)."""
+        try:
+            line = self._read_line(conn) if read_by is None else self._read_line(conn, read_by)
+            return json.loads(line.decode("utf-8"))
+        except Exception as exc:
+            return exc
+
+    def _answer(self, conn: socket.socket, request: Any) -> None:
+        try:
+            if isinstance(request, Exception):
+                raise request
+            response = self._dispatch_with_deadline(request, conn)
         except Exception as exc:
             # The class name only: BrainBar logs this field, and an exception message
             # can carry the query or file contents (PR #993 review, B3).
@@ -747,10 +895,16 @@ class HybridSearchHelper:
         return None
 
     @staticmethod
-    def _read_line(conn: socket.socket) -> bytes:
+    def _read_line(conn: socket.socket, read_by: float | None = None) -> bytes:
+        """One request line. ``read_by`` limits the whole read; the socket's timeout only each part."""
         chunks: list[bytes] = []
         total = 0
         while True:
+            if read_by is not None:
+                left = read_by - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError
+                conn.settimeout(left)
             chunk = conn.recv(65536)
             if not chunk:
                 break
@@ -810,7 +964,8 @@ class HybridSearchHelper:
         batch_size = request.get("batch_size", 16)
         if type(batch_size) is not int or not 1 <= batch_size <= MAX_SERVICE_TEXTS:
             raise ValueError("batch_size out of range")
-        return {"ok": True, **encode_vectors(self._embedder.embed_texts(texts, batch_size))}
+        pausing = {} if self._running_batch is None else {"between_steps": self._between_steps}
+        return {"ok": True, **encode_vectors(self._embedder.embed_texts(texts, batch_size, **pausing))}
 
     @staticmethod
     def _is_health_canary(arguments: dict[str, Any]) -> bool:
