@@ -202,6 +202,8 @@ def _add_common_notes(store, words, count, name="common"):
 def test_whole_ranking_fits_a_clock_that_one_statement_would_not(store, monkeypatch, words, filtered):
     """Once the leftover words cannot lift a note into the list, ranking stops early with the full answer."""
     monkeypatch.setattr(search_repo, "_MMR_CANDIDATE_LIMIT", 3)
+    # A tag on too many of the matching notes is ranked like any other filter.
+    monkeypatch.setattr(search_repo, "_TAGGED_FTS_MAX_ROWS", 1, raising=False)
     rare = "kestrel cobalt"
     marked = [
         _note(store, f"{rare} {words if i % 3 else ''} entry{i}", tags=["birds"], project="aviary", importance=9)
@@ -234,6 +236,7 @@ def test_whole_ranking_fits_a_clock_that_one_statement_would_not(store, monkeypa
 @pytest.mark.parametrize("filtered", [{}, {"tag_filter": "office"}], ids=["no-filter", "tag"])
 def test_only_common_words_finish_when_one_statement_would(store, monkeypatch, filtered):
     """Nothing is rare enough to settle the list early, so parts would only cost the time to finish."""
+    monkeypatch.setattr(search_repo, "_TAGGED_FTS_MAX_ROWS", 1, raising=False)
     words = "plan session review budget"
     _add_common_notes(store, "budget review session plan", 30)
     _note(store, "unrelated words")

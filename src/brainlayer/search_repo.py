@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional
 import apsw
 import numpy as np
 
-from . import fts_parts, search_profile
+from . import fts_parts, fts_tagged, search_profile
 from ._helpers import _escape_fts5_query, _is_sqlite_busy_error, serialize_f32
 from .agent_profiles import boost_weight, source_weight, validate_agent_profile
 from .archive_lifecycle import lifecycle_active_clauses
@@ -60,6 +60,12 @@ _BRAINBAR_HELPER_FTS_BUDGET_MS = 600.0
 # usually finish inside the budget on a busy Mac, so a stopped clock leaves text results.
 _BRAINBAR_HELPER_FTS_PART_ROWS = 20_000
 _BRAINBAR_HELPER_OPERATIONAL_FTS_BUDGET_MS = 50.0
+# Up to this many rows with the words and the tag, a tagged search scores only those.
+_TAGGED_FTS_MAX_ROWS = 200_000
+# The same condition twice. The list costs a read per note with the tag, then almost nothing per row: right for a
+# rare tag and many rows. The check costs one index seek per row, whatever the tag: right for few rows.
+_TAG_LISTED_SQL = "c.id IN (SELECT chunk_id FROM chunk_tags WHERE tag = ?)"
+_TAG_CHECKED_SQL = "EXISTS (SELECT 1 FROM chunk_tags has_tag WHERE has_tag.chunk_id = c.id AND has_tag.tag = ?)"
 _WARM_OPENING_FTS_BUDGET_MS = 50.0
 # sqlite-vec rejects vec0 KNN queries above this hard limit.
 _SQLITE_VEC_MAX_K = 4096
@@ -1236,7 +1242,7 @@ class SearchMixin:
                 where_clauses.append("c.language = ?")
                 filter_params.append(language_filter)
             if tag_filter:
-                where_clauses.append("c.id IN (SELECT chunk_id FROM chunk_tags WHERE tag = ?)")
+                where_clauses.append(_TAG_CHECKED_SQL)
                 filter_params.append(tag_filter)
             if intent_filter:
                 where_clauses.append("c.intent = ?")
@@ -1681,7 +1687,7 @@ class SearchMixin:
             where_clauses.append("c.language = ?")
             filter_params.append(language_filter)
         if tag_filter:
-            where_clauses.append("c.id IN (SELECT chunk_id FROM chunk_tags WHERE tag = ?)")
+            where_clauses.append(_TAG_CHECKED_SQL)
             filter_params.append(tag_filter)
         if intent_filter:
             where_clauses.append("c.intent = ?")
@@ -2166,6 +2172,7 @@ class SearchMixin:
         fts_results = []
         trigram_fts_results = []
         fts_incomplete = False
+        tag_is_common = False
         fts_timeout_ms = _BRAINBAR_HELPER_FTS_BUDGET_MS if brainbar_helper_fast_profile else None
         fts_started = search_profile.now()
         if fts_query:
@@ -2190,7 +2197,7 @@ class SearchMixin:
                 fts_extra.append("AND c.language = ?")
                 fts_filter_params.append(language_filter)
             if tag_filter:
-                fts_extra.append("AND c.id IN (SELECT chunk_id FROM chunk_tags WHERE tag = ?)")
+                fts_extra.append(f"AND {_TAG_LISTED_SQL}")
                 fts_filter_params.append(tag_filter)
             if intent_filter:
                 fts_extra.append("AND c.intent = ?")
@@ -2253,6 +2260,13 @@ class SearchMixin:
             content_class_expr = _content_class_expr(self, "c")
             provenance_class_expr = _optional_chunk_expr(self, "provenance_class", "c")
             superseded_by_expr = _optional_chunk_expr(self, "superseded_by", "c")
+            note_columns = f"""
+                           c.content, c.metadata, c.source_file, c.project,
+                           c.content_type, c.value_type, c.char_count,
+                           c.summary, c.tags, c.importance, c.intent,
+                           c.created_at, c.source, c.sender, c.language, c.decay_score,
+                           {chunk_origin_expr}, {content_class_expr} AS content_class,
+                           {provenance_class_expr}, {superseded_by_expr}"""
 
             def _fts_deadline(timeout_ms: float | None) -> float | None:
                 return time.monotonic() + timeout_ms / 1000.0 if timeout_ms is not None else None
@@ -2310,18 +2324,15 @@ class SearchMixin:
                     type_clause = "AND c.content_type = ?"
                     params.append(content_type_filter)
                 params.append(1 if is_opening else part[3] if part is not None else candidate_fetch_count)
+                filters = " ".join(fts_extra)
+                if tag_is_common:
+                    filters = filters.replace(_TAG_LISTED_SQL, _TAG_CHECKED_SQL)
                 query_sql = f"""
-                    SELECT f.chunk_id, f.rank,
-                           c.content, c.metadata, c.source_file, c.project,
-                           c.content_type, c.value_type, c.char_count,
-                           c.summary, c.tags, c.importance, c.intent,
-                           c.created_at, c.source, c.sender, c.language, c.decay_score,
-                           {chunk_origin_expr}, {content_class_expr} AS content_class,
-                           {provenance_class_expr}, {superseded_by_expr}{", f.rowid" if part is not None else ""}
+                    SELECT f.chunk_id, f.rank, {note_columns}{", f.rowid" if part is not None else ""}
                     FROM {table_name} f
                     JOIN chunks c ON f.chunk_id = c.id
                     {entity_join}
-                    WHERE {table_name} MATCH ?{part_clause} {" ".join(fts_extra)} {type_clause}
+                    WHERE {table_name} MATCH ?{part_clause} {filters} {type_clause}
                     ORDER BY f.rank
                     LIMIT ?
                 """
@@ -2361,6 +2372,61 @@ class SearchMixin:
                     # A pooled reader left in a transaction would hold back WAL checkpoints.
                     if owned and not autocommit():
                         cursor.execute("ROLLBACK")
+
+            def _fetch_tagged(
+                match: str, limit: int, deadline: float | None, *, only_type: str | None = None
+            ) -> tuple[list[tuple], bool] | None:
+                """The ranking inside the tag and whether it is complete. None: rank as if there were no tag."""
+                tagged = fts_tagged.tag_match(tag_filter) if tag_filter else None
+                autocommit = getattr(_reader_connection(), "getautocommit", None) if tagged else None
+                if autocommit is None:
+                    return None
+                index_sql = list(cursor.execute("SELECT sql FROM sqlite_master WHERE name = 'chunks_fts'"))
+                if not index_sql or not fts_tagged.index_supports_tags(index_sql[0][0]):
+                    return None
+
+                def _in_time(sql: str, params: list) -> list[tuple]:
+                    out_of_time = deadline is not None and time.monotonic() >= deadline
+                    rows = None if out_of_time else _run_fts(sql, params, deadline)
+                    if rows is None:
+                        search_profile.observation("ftsInterrupted", 1)
+                        raise fts_parts.ClockStopped
+                    return rows
+
+                def _matches(n: int) -> list[int]:
+                    sql = "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? LIMIT ?"
+                    return [row[0] for row in _in_time(sql, [f"({match}) AND {tagged}", n])]
+
+                def _scores(rowids: list[int]) -> list[tuple[float, int]]:
+                    # The + keeps the word index in charge: one walk of its matches, scoring only these rows.
+                    sql = """
+                        SELECT rank, rowid FROM chunks_fts
+                        WHERE chunks_fts MATCH ? AND +rowid IN (SELECT value FROM json_each(?))
+                    """
+                    return _in_time(sql, [match, json.dumps(rowids)])
+
+                def _notes(rowids: list[int]) -> dict[int, tuple]:
+                    # NULL holds the place of the rank, which nothing reads once the rows are in order.
+                    filters = " ".join(fts_extra).replace(_TAG_LISTED_SQL, _TAG_CHECKED_SQL)
+                    type_clause = "AND c.content_type = ?" if only_type else ""
+                    sql = f"""
+                        SELECT f.chunk_id, NULL, {note_columns}, f.rowid
+                        FROM json_each(?) j
+                        CROSS JOIN chunks_fts f ON f.rowid = j.value
+                        CROSS JOIN chunks c ON c.id = f.chunk_id
+                        {entity_join}
+                        WHERE 1 {filters} {type_clause}
+                    """
+                    params = [json.dumps(rowids), *fts_filter_params, *([only_type] if only_type else [])]
+                    return {row[-1]: row[:-1] for row in _in_time(sql, params)}
+
+                nonlocal tag_is_common
+                with _one_snapshot(autocommit):
+                    ranked = fts_tagged.rank_tagged(
+                        limit, _TAGGED_FTS_MAX_ROWS, matches=_matches, scores=_scores, notes=_notes
+                    )
+                tag_is_common = tag_is_common or ranked is None
+                return ranked
 
             def _fetch_primary_in_parts(deadline: float) -> tuple[list[tuple], bool]:
                 """The ranking and whether it is complete. If not, it is what was ranked when the clock stopped."""
@@ -2406,7 +2472,11 @@ class SearchMixin:
                 return rows, complete
 
             primary_deadline = _fts_deadline(fts_timeout_ms)
-            if primary_deadline is None:
+            ranked = _fetch_tagged(fts_query, candidate_fetch_count, primary_deadline)
+            if ranked is not None:
+                fts_results, complete = ranked
+                fts_incomplete = not complete
+            elif primary_deadline is None:
                 fts_results = _fetch_fts_rows("chunks_fts") or []
             else:
                 autocommit = getattr(_reader_connection(), "getautocommit", None)
@@ -2432,11 +2502,12 @@ class SearchMixin:
                 if opening_deadline is None:
                     opening_deadline = _fts_deadline(_WARM_OPENING_FTS_BUDGET_MS)
                 phrase = query_text.replace('"', "")
-                opening = _fetch_fts_rows(
-                    "chunks_fts",
-                    opening_deadline,
-                    opening_match=f'content : ^"{phrase}"',
-                )
+                opening_match = f'content : ^"{phrase}"'
+                ranked = _fetch_tagged(opening_match, 1, opening_deadline, only_type=content_type_filter)
+                if ranked is None:
+                    opening = _fetch_fts_rows("chunks_fts", opening_deadline, opening_match=opening_match)
+                else:
+                    opening = ranked[0] if ranked[1] else None
                 fts_incomplete = fts_incomplete or opening is None
                 if opening and (not content_type_filter or opening[0][6] == content_type_filter):
                     other_hits = [row for row in fts_results if row[0] != opening[0][0]]

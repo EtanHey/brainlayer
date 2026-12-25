@@ -1,0 +1,151 @@
+import SQLite3
+import XCTest
+@testable import BrainBar
+
+/// A search with a tag starts from the notes that hold both the words and the tag, and must answer
+/// exactly like the ranked statement it stands in for.
+final class TagFirstSearchTests: XCTestCase {
+    private var path = ""
+    private var db: BrainDatabase!
+
+    override func setUp() {
+        path = brainBarTestTemporaryPath() + "tag-first-\(UUID().uuidString).db"
+        db = BrainDatabase(path: path)
+    }
+
+    override func tearDown() {
+        db.close()
+        removeBrainBarTestDatabase(path)
+    }
+
+    private struct Answer: Equatable {
+        var ids: [String]
+        var scores: [Double]
+        var incomplete: BrainDatabase.SearchOutcome.Incomplete?
+    }
+
+    private func answer(
+        _ query: String, tag: String, limit: Int = 5, project: String? = nil, source: String? = nil,
+        importanceMin: Double? = nil, hidden: Bool = false, timeLimit: TimeInterval? = nil
+    ) throws -> Answer {
+        let found = try db.search(
+            query: query, limit: limit, project: project, source: source, tag: tag, importanceMin: importanceMin,
+            subscriber: nil, unreadOnly: false, includeHiddenSourceClasses: hidden, timeLimit: timeLimit
+        )
+        return Answer(
+            ids: found.rows.compactMap { $0["chunk_id"] as? String },
+            scores: found.rows.compactMap { $0["score"] as? Double },
+            incomplete: found.incomplete
+        )
+    }
+
+    /// The answer of the one ranked statement.
+    private func ranked(_ body: () throws -> Answer) rethrows -> Answer {
+        let usual = db.tagFirstRowLimit
+        db.tagFirstRowLimit = -1
+        defer { db.tagFirstRowLimit = usual }
+        return try body()
+    }
+
+    private func pageVisits(_ body: () throws -> Answer) throws -> (answer: Answer, visits: Int) {
+        func total() throws -> Int {
+            try db.withSQLiteHandleForTesting { (handle: OpaquePointer) -> Int in
+                [SQLITE_DBSTATUS_CACHE_HIT, SQLITE_DBSTATUS_CACHE_MISS].reduce(0) { sum, counter in
+                    var now: Int32 = 0, peak: Int32 = 0
+                    sqlite3_db_status(handle, counter, &now, &peak, 0)
+                    return sum + Int(now)
+                }
+            }
+        }
+        let before = try total()
+        let found = try body()
+        return (found, try total() - before)
+    }
+
+    /// `rows` notes in one write: the tests need many and `insertChunk` refreshes statistics each time.
+    private func insert(_ rows: [(id: String, content: String, tags: String, project: String, importance: Int)]) {
+        let values = rows.map { row in
+            let text = [row.id, row.content, row.tags, row.project].map { "'" + $0.replacingOccurrences(of: "'", with: "''") + "'" }
+            return "(\(text[0]), \(text[1]), '{}', 'brainbar', \(text[3]), 'note', \(row.importance), 's', \(text[2]), '', '', '2026-01-01T00:00:00Z', \(text[0]), '\(row.importance % 2 == 0 ? "mcp" : "claude_code")', 'active')"
+        }
+        db.exec("""
+            INSERT INTO chunks (id, content, metadata, source_file, project, content_type, importance, conversation_id,
+                                tags, summary, preview_text, created_at, brick_id, source, status)
+            VALUES \(values.joined(separator: ",\n"))
+        """)
+    }
+
+    func testRareTagWithACommonWordDoesNotReadEveryNoteWithTheWord() throws {
+        insert((0..<600).map { ("n\($0)", "timeout note \($0) " + String(repeating: "filler ", count: $0 % 40), $0 == 597 ? "[\"fix\"]" : "[\"other\"]", "p", 5) })
+        _ = try answer("timeout", tag: "other")
+
+        let now = try pageVisits { try answer("timeout", tag: "fix") }
+        let before = try pageVisits { try ranked { try answer("timeout", tag: "fix") } }
+
+        XCTAssertEqual(now.answer.ids, ["n597"])
+        XCTAssertEqual(now.answer, before.answer)
+        // Work, not time. The ranked statement reads each of the 600 notes at least once.
+        print("page visits: \(now.visits) from the tag, \(before.visits) from the ranking")
+        XCTAssertGreaterThan(before.visits, 600)
+        XCTAssertLessThan(now.visits, 300)
+    }
+
+    func testAnswersLikeTheRankedStatement() throws {
+        var random = SystemRandomNumberGenerator()
+        let seed = UInt64.random(in: 0..<1_000_000, using: &random)
+        var state = seed
+        func pick(_ count: Int) -> Int {
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return Int((state >> 33) % UInt64(count))
+        }
+        let words = ["timeout", "cache", "search", "note", "fix", "bug", "זיכרון", "naïve", "retry", "tests"]
+        let tags = [
+            "fix", "Fix", "bug-fix", "bug", "a", "C++", "ci/cd", "two words", "זיכרון", "naïve", "🔥", "🔥 hot",
+            "50%", "snake_case", "it\"s", "", "absent", "x\u{301}", "½", "fix bug", "fix\", \"bug",
+        ]
+        let rows = (0..<900).map { number -> (id: String, content: String, tags: String, project: String, importance: Int) in
+            let own = (0..<pick(4)).map { _ in tags[pick(tags.count)] }
+            let json = "[" + own.map { "\"" + $0.replacingOccurrences(of: "\"", with: "\\\"") + "\"" }.joined(separator: ", ") + "]"
+            let content = (0..<(1 + pick(12))).map { _ in words[pick(words.count)] }.joined(separator: " ")
+            return ("r\(number)", content, json, "p\(pick(3))", 1 + pick(9))
+        }
+        insert(rows)
+        db.exec("UPDATE chunks SET archived_at = '2026-01-01T00:00:00Z' WHERE rowid % 11 = 0")
+        db.exec("UPDATE chunks SET superseded_by = 'r1' WHERE rowid % 13 = 0")
+        db.exec("ALTER TABLE chunks ADD COLUMN source_class TEXT")
+        db.exec("UPDATE chunks SET source_class = 'agent-thinking' WHERE rowid % 7 = 0")
+
+        var withNotes = 0
+        for _ in 0..<600 {
+            let query = (0..<(1 + pick(5))).map { _ in words[pick(words.count)] }.joined(separator: " ")
+            let tag = tags[pick(tags.count)]
+            let limit = [1, 3, 5, 40][pick(4)]
+            let project = pick(3) == 0 ? "p\(pick(3))" : nil
+            let source = pick(4) == 0 ? "mcp" : nil
+            let importance = pick(4) == 0 ? 6.0 : nil
+            let hidden = pick(3) == 0
+            func ask() throws -> Answer {
+                try answer(query, tag: tag, limit: limit, project: project, source: source, importanceMin: importance, hidden: hidden)
+            }
+            let now = try ask()
+            XCTAssertEqual(now, try ranked(ask), "seed \(seed): '\(query)' in '\(tag)'")
+            withNotes += now.ids.isEmpty ? 0 : 1
+        }
+        XCTAssertGreaterThan(withNotes, 150)
+    }
+
+    func testMoreMatchesThanTheLimitAnswerTheSame() throws {
+        insert((0..<50).map { ("n\($0)", "timeout note \($0)", "[\"fix\"]", "p", 5) })
+        let expected = try answer("timeout", tag: "fix")
+        db.tagFirstRowLimit = 10
+        XCTAssertEqual(expected.ids.count, 5)
+        XCTAssertEqual(try answer("timeout", tag: "fix"), expected)
+    }
+
+    func testAStoppedSearchStillSaysSo() throws {
+        insert((0..<50).map { ("n\($0)", "timeout note \($0)", "[\"fix\"]", "p", 5) })
+        XCTAssertEqual(try answer("timeout", tag: "fix", timeLimit: 0).incomplete, .timeLimit)
+        XCTAssertEqual(try answer("timeout", tag: "absent", timeLimit: 0).incomplete, .timeLimit)
+        XCTAssertNil(try answer("timeout", tag: "absent", timeLimit: 60).incomplete)
+    }
+}
