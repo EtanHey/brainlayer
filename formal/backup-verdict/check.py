@@ -52,6 +52,13 @@ CASES: list[dict[str, str]] = [
         "pr": "",
         "what": "weekly VACUUM gate and last_weekly",
     },
+    {
+        "name": "current-transcripts",
+        "module": "TranscriptVerdict",
+        "expect": "pass",
+        "pr": "",
+        "what": "transcripts: a late archive or a session left out is red, and red leaves only on evidence",
+    },
     {"name": "current-pipes-drive", "module": "PipeVerdict", "expect": "pass", "pr": "", "what": "drive_auth latch"},
     {
         "name": "current-pipes-stores",
@@ -269,6 +276,20 @@ CASES: list[dict[str, str]] = [
         "pr": "S1a-6",
         "what": "stores: every gap renews the grace on a stuck pending store",
     },
+    {
+        "name": "bug-2021-lost-measurement",
+        "module": "TranscriptVerdict",
+        "expect": "RedHoldsUntilEvidence",
+        "pr": "#2021",
+        "what": "a coverage measurement that disappears clears a known gap (fail-first: tests/test_session_coverage.py)",
+    },
+    {
+        "name": "bug-2021-never-measured",
+        "module": "TranscriptVerdict",
+        "expect": "MissingIsRed",
+        "pr": "#2021",
+        "what": "no measurement after a logged nightly run stays quiet for ever (fail-first: tests/test_session_coverage.py)",
+    },
     # --- conformance: random model behaviours replayed through the real evaluate() ---------
     {
         "name": "conform-ingest-main",
@@ -333,6 +354,14 @@ CASES: list[dict[str, str]] = [
         "simulate": "3000,60,7",
         "what": "stores: all fixes (S1a-5 + S1a-6, merged) agree with this tree on every tick",
     },
+    {
+        "name": "conform-transcripts",
+        "module": "TranscriptVerdict",
+        "expect": "conforms",
+        "pr": "#2021",
+        "simulate": "3000,60,7",
+        "what": "transcripts: archive age plus the coverage gap agree with this tree on every tick",
+    },
     # --- current-code findings (reported, not fixed here) ----------------------------------
     {
         "name": "finding-ingest-red-to-amber",
@@ -392,6 +421,13 @@ CASES: list[dict[str, str]] = [
         "what": "a load pause with no batch reads AMBER, so a red embedding stall leaves red with no vectors written",
     },
     {
+        "name": "scratch-gap-gets-wake-grace",
+        "module": "TranscriptVerdict",
+        "expect": "GapIsRed",
+        "pr": "#2021",
+        "what": "the gap's red keeps the archive's clock, so a wake softens it like a late archive",
+    },
+    {
         "name": "scratch-clean-run-keeps-alert",
         "module": "DotTable",
         "expect": "AlertClears",
@@ -411,6 +447,7 @@ COVERED = (
     "src/brainlayer/maintenance_calendar.py",
     "src/brainlayer/job_alerts.py",
     "src/brainlayer/health_facts.py",
+    "src/brainlayer/session_coverage.py",
 )
 
 _VIOLATION = re.compile(r"Error: (?:Invariant|Action property) (\w+) is violated")

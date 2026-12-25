@@ -476,6 +476,16 @@
         "target": "import subprocess"
       }
     },
+    "143ef0508cad0949a08775056855f1147e6d887bc43effe942c36ed25a00d8c4": {
+      "non_cloud_purpose": "Health relay builds a certificate-verifying TLS context for the operator's configured webhook; sends nothing itself.",
+      "site": {
+        "call_sha256": "db20b03a1f6aec07b1e035e86a4eafde04c3f71e2b30772c7b656401fead3484",
+        "kind": "transport_call",
+        "owner": "<module>._tls_context",
+        "path": "scripts/health_relay/health_relay.py",
+        "target": "ssl.create_default_context"
+      }
+    },
     "144313d42ca4e179b5cfb3a71f665977ceb5367d1c5f84fd5bb14570bd25a010": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/kg_session_finish.py <module>._apply_passes",
       "site": {
@@ -662,6 +672,16 @@
         "owner": "<module>.get_contact_info",
         "path": "src/brainlayer/pipeline/extract_whatsapp.py",
         "target": "sqlite3.connect"
+      }
+    },
+    "1a171a66bdadb9823369e3bc1d2d4d6117a805435cba18b2d39ed548db97e82a": {
+      "non_cloud_purpose": "Runs /bin/cp -c to clone a local store file into the staging folder; no network.",
+      "site": {
+        "call_sha256": "56f0e5131b3fb2433ef18ad33da8063456c50f9c6d826ba5b6bc3f223a8401fa",
+        "kind": "child_process",
+        "owner": "<module>._copy_file",
+        "path": "src/brainlayer/session_stores.py",
+        "target": "subprocess.run"
       }
     },
     "1a1be2d88c61f4d6dc49ff176827bfb96e3824b8044766e6cedd1fe5f0e126ba": {
@@ -1472,6 +1492,16 @@
         "target": "urllib.parse.urlsplit"
       }
     },
+    "33a4033fb04091235cc26110dbb2ca64d12f0f2f33a2f7502ca42394377c7bc9": {
+      "non_cloud_purpose": "Health relay runs its next configured destination (second inbox file or operator webhook); no cloud model.",
+      "site": {
+        "call_sha256": "c1dc88ebbbb88ef6f5eb4f058c5ecaf73f9fab38ca44f8506ea22c2d4a491c4f",
+        "kind": "generic_send",
+        "owner": "<module>.run",
+        "path": "scripts/health_relay/health_relay.py",
+        "target": "send"
+      }
+    },
     "33bf828b591b0c0a85e99054570cce34e0a79a9d448266586a3afa360367a3ee": {
       "non_cloud_purpose": "Local git child (git -C <checkout> grep / worktree list over ~/Gits checkouts and linked worktrees, GIT_* scrubbed, bounded timeout) for drive-archive finalize's live-reference check; no network, not a model endpoint. Site: src/brainlayer/drive_archive.py <module>._git subprocess.run.",
       "site": {
@@ -1559,6 +1589,16 @@
         "kind": "import_binding",
         "owner": "<module>",
         "path": "src/brainlayer/zstd_stream.py",
+        "target": "import subprocess"
+      }
+    },
+    "350ee84af108a114561ce291a093b0015db355d41ba21d0dfaf575f793d2ecd0": {
+      "non_cloud_purpose": "Imported only for the local /bin/cp clone of a store file; no network.",
+      "site": {
+        "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/session_stores.py",
         "target": "import subprocess"
       }
     },
@@ -2180,6 +2220,16 @@
         "target": "socket.socket().send"
       }
     },
+    "48649f35bc97c7cc3032eb2fe9793e3439dce18e90e6012a667605dde742bad2": {
+      "non_cloud_purpose": "Opens a private temporary copy of a local SQLite session store, or an unused store read-only, to check and copy its tables; no network.",
+      "site": {
+        "call_sha256": "c7d8da3b34877188f8313708196afb3906ad838a6ff63b2e6e85690c2e7e044e",
+        "kind": "generic_send",
+        "owner": "<module>.reading",
+        "path": "src/brainlayer/session_stores.py",
+        "target": "sqlite3.connect"
+      }
+    },
     "4898f8475525eb19152098cd119c73abf2fd7bfe14ca550692c42485657e8337": {
       "non_cloud_purpose": "Retained Drive/OAuth backup and local backup supervision, not a model API",
       "site": {
@@ -2368,6 +2418,16 @@
         "owner": "<module>",
         "path": "src/brainlayer/cli/__init__.py",
         "target": "import subprocess"
+      }
+    },
+    "507656fd8583372c9b74ac064eb33bc2b7adb3fb5427c56b04853105ec22b085": {
+      "non_cloud_purpose": "Health relay POSTs host ids, issue classes and counts to the operator's configured webhook; no cloud model and no message text.",
+      "site": {
+        "call_sha256": "8bd55ba5c3cb23b4e2698dd9d1139a40124b42f5736eb209b615bf52a80e9078",
+        "kind": "callable_reference",
+        "owner": "<module>._post.attempt",
+        "path": "scripts/health_relay/health_relay.py",
+        "target": "ssl.SSLCertVerificationError"
       }
     },
     "508e10f03e9f77c03e2fc478d5218e12c0fe84cf6d94375a5fc41008d6d45b41": {
@@ -2628,6 +2688,16 @@
         "owner": "<module>.measure",
         "path": "scripts/watcher_heartbeat_ratchet.py",
         "target": "subprocess.run"
+      }
+    },
+    "58665f6f58c3318b87bf98321adef28e564c53b65c7398001fa2543e6cef1cea": {
+      "non_cloud_purpose": "Health relay refuses redirects so a webhook POST cannot be reported as delivered by mistake; sends nothing itself.",
+      "site": {
+        "call_sha256": "05e198b96d5549db30ce8ffc14d571ec16c243af1f43a56ab54647eb028b975e",
+        "kind": "callable_reference",
+        "owner": "<module>._NoRedirect",
+        "path": "scripts/health_relay/health_relay.py",
+        "target": "urllib.request.HTTPRedirectHandler"
       }
     },
     "5871daa3fffbfcd8d6d7b5c13e1b5bb817819b5f5e110b7b0d481f7abaabb8bd": {
@@ -2900,6 +2970,16 @@
         "target": "os.execv"
       }
     },
+    "628b7aa0b1a3aa13960f39c87c12a75818bb25d221fd787a0342bf12524fd8ea": {
+      "non_cloud_purpose": "Health relay builds a certificate-verifying TLS context for the operator's configured webhook; sends nothing itself.",
+      "site": {
+        "call_sha256": "f1d27259201a31a00789f328a5e4b4730e3a0d3922417a35f8d370b0de9b20dc",
+        "kind": "callable_reference",
+        "owner": "<module>._tls_context",
+        "path": "scripts/health_relay/health_relay.py",
+        "target": "ssl.TLSVersion.TLSv1_2"
+      }
+    },
     "62fbaece3793c13e51d03b18e1cc23af7a77d3a71193fe5234582a828ffcad51": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/setup.py <module>.verify_mcp_transport",
       "site": {
@@ -3110,6 +3190,16 @@
         "target": "socket.socket().close"
       }
     },
+    "686a3345ea955642dd6e29f32f4f25b39eaf6db7eca972c5bf269856b8ed0fbe": {
+      "non_cloud_purpose": "Import used only by the health relay to deliver issue classes to the operator's configured webhook; no cloud model.",
+      "site": {
+        "call_sha256": "7f6d2de520ba06bee6c9a0ce4b82e28e111014f95ae8adfe098303d46ce04b21",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "scripts/health_relay/health_relay.py",
+        "target": "from urllib.parse import urlsplit"
+      }
+    },
     "686e326cb72b7a0396d73eced1e9a8c7a1dbcbc172764bd8c2479e9df87be271": {
       "non_cloud_purpose": "Write MCP JSON-RPC frames to the local bridge stdin for the search benchmark.",
       "site": {
@@ -3138,6 +3228,16 @@
         "owner": "<module>",
         "path": "src/brainlayer/kg_session_finish.py",
         "target": "import subprocess"
+      }
+    },
+    "68f97ead07f1e05e2db03802de22effe7a803b76948409aa6159ff37af290420": {
+      "non_cloud_purpose": "Health relay builds a certificate-verifying TLS context for the operator's configured webhook; sends nothing itself.",
+      "site": {
+        "call_sha256": "12f4aed2ba41dd99ff0d9ed55443ee9c48f410653dbe163b02b93fd5f7f47be0",
+        "kind": "callable_reference",
+        "owner": "<module>._tls_context",
+        "path": "scripts/health_relay/health_relay.py",
+        "target": "ssl.SSLContext"
       }
     },
     "69509250383d686916b65e253841cd69f4e5b5d55c8943527058ac45442c0b5a": {
@@ -3688,6 +3788,16 @@
         "owner": "<module>.boot_id",
         "path": "src/brainlayer/maintenance_control.py",
         "target": "ctypes.CDLL"
+      }
+    },
+    "784d385680f995acba854305399da1b93608296e0706b111d78a202c395d77c5": {
+      "non_cloud_purpose": "Import used only by the health relay to deliver issue classes to the operator's configured webhook; no cloud model.",
+      "site": {
+        "call_sha256": "532ccfe0e99dc9f7dd9a19d39a519260f8bf1f46371d3201bb6e5911bc220869",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "scripts/health_relay/health_relay.py",
+        "target": "import urllib.error"
       }
     },
     "79343417b0e866f661f3af1d34d5a944d56b914d837f420253db5afe270724b4": {
@@ -4964,6 +5074,16 @@
         "target": "socket.socket().settimeout"
       }
     },
+    "a493d909704033685e40ff97ad487b6d1c49e43e32eb617719ad8c10776013fa": {
+      "non_cloud_purpose": "Opens a private temporary copy of a local SQLite session store, or an unused store read-only, to check and copy its tables; no network.",
+      "site": {
+        "call_sha256": "fde76c5f9242b46aaec73302d85f854d11e53ae13ff3482db05368a13367e8ad",
+        "kind": "generic_send",
+        "owner": "<module>._connect",
+        "path": "src/brainlayer/session_stores.py",
+        "target": "sqlite3.connect"
+      }
+    },
     "a5071046c464e0617a34b0c3cb5dc4d8a715363e6f57e8fd8b7e58c08bf82ed8": {
       "non_cloud_purpose": "Exact native/shell/dashboard source binding from R7 baseline; changed bytes require classification and review",
       "site": {
@@ -4992,6 +5112,16 @@
         "target": "import subprocess"
       }
     },
+    "a5d73226834a7b5f40feeb53a33959518c0dbf24271c98551f0cb1bf316d954e": {
+      "non_cloud_purpose": "Import used only by the health relay to deliver issue classes to the operator's configured webhook; no cloud model.",
+      "site": {
+        "call_sha256": "d58f4a781306aa988c2a48663bae1b9c9f8057e04c8f1f102adaea8473a930a5",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "scripts/health_relay/health_relay.py",
+        "target": "import ssl"
+      }
+    },
     "a6778de69bab377b520f1872e023a0b11055fe88e79d2fe838273f8e3932c9aa": {
       "non_cloud_purpose": "Retained Drive/OAuth backup and local backup supervision, not a model API",
       "site": {
@@ -5010,6 +5140,16 @@
         "owner": "<module>.run_cleanup",
         "path": "scripts/cleanup-profanity-chunks.py",
         "target": "sqlite3.connect"
+      }
+    },
+    "a69ceb3140671e0868c56ab41630f283d3c9a242666ec8635f68492a4d036c7d": {
+      "non_cloud_purpose": "Health relay POSTs host ids, issue classes and counts to the operator's configured webhook; no cloud model and no message text.",
+      "site": {
+        "call_sha256": "feea18e048d0a78183590d7263dc3b92a86ceeb69e7031509384fbed588b7402",
+        "kind": "transport_call",
+        "owner": "<module>._post.attempt",
+        "path": "scripts/health_relay/health_relay.py",
+        "target": "urllib.request.HTTPSHandler"
       }
     },
     "a6bbf5cbac0923890fe97661ee59af3819c401a491bb7941e2b52649040f064e": {
@@ -5588,6 +5728,16 @@
         "owner": "<module>.retag_t3_app_chunks",
         "path": "scripts/retag_t3_app_provenance.py",
         "target": "sqlite3.connect"
+      }
+    },
+    "b57e27fe81af235627ce68634623cebbd92b6f6ea9f856d4d547d03e88d3083d": {
+      "non_cloud_purpose": "Import used only by the health relay to deliver issue classes to the operator's configured webhook; no cloud model.",
+      "site": {
+        "call_sha256": "6e0f76526c6d4c47fb54fd80b1a9075af18e040d8abcba786757ca55a9676c61",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "scripts/health_relay/health_relay.py",
+        "target": "import urllib.request"
       }
     },
     "b5b84efd953eb43c2f5a13c2dab19aa1961b983ded8edddfc242f117ea9fac77": {
@@ -6408,6 +6558,16 @@
         "target": "socket.socket()"
       }
     },
+    "cdebdc90c64f10bbf7bea7b27a7735d29b09c85459c7fd98054385fe78dfa64e": {
+      "non_cloud_purpose": "Health relay POSTs host ids, issue classes and counts to the operator's configured webhook; no cloud model and no message text.",
+      "site": {
+        "call_sha256": "fad274277af1d0d15f9e0c4fed0fe097183f737c7f91d3619749f22ed51984d3",
+        "kind": "callable_reference",
+        "owner": "<module>._post.attempt",
+        "path": "scripts/health_relay/health_relay.py",
+        "target": "urllib.error.HTTPError"
+      }
+    },
     "ce128182c578e41cd630d63cac6ded17755ff6af4a5f473871fe39b9ebf73080": {
       "non_cloud_purpose": "Drive backup resumable session creation and network timeout classification under a bounded recovery budget; no model API. Content type now names zstd for .zst archives.",
       "site": {
@@ -6428,6 +6588,16 @@
         "target": "urllib.parse.parse_qs"
       }
     },
+    "cf34ff0d1b94980177dc21336eb54e00a094795da01086bdca3c7d962f070be5": {
+      "non_cloud_purpose": "Health relay parses the operator's configured webhook URL locally to validate it; sends nothing.",
+      "site": {
+        "call_sha256": "e3747df94bc82161d22ec7bb45831f23a0002318f2e11e0c103df2a2dd0270f9",
+        "kind": "transport_call",
+        "owner": "<module>._wake_url",
+        "path": "scripts/health_relay/health_relay.py",
+        "target": "urllib.parse.urlsplit"
+      }
+    },
     "cfa57df0265aa2cf5b087e6d11cb904663e9b7919f10632de919f04d7fcd3779": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/health_check.py <module>._default_command_runner",
       "site": {
@@ -6446,6 +6616,16 @@
         "owner": "<module>._default_command_runner",
         "path": "src/brainlayer/launchd_primitive.py",
         "target": "subprocess.CompletedProcess"
+      }
+    },
+    "cfe81ed94825cda17df30ea1f9222b6c71cd342b130d31e4e36b2b572d8e54db": {
+      "non_cloud_purpose": "Health relay POSTs host ids, issue classes and counts to the operator's configured webhook; no cloud model and no message text.",
+      "site": {
+        "call_sha256": "6a5bbf61d2a88fa67ad4cf3a99ac13831fc64b326c39491cb5502e786acda4b0",
+        "kind": "transport_call",
+        "owner": "<module>._post.attempt",
+        "path": "scripts/health_relay/health_relay.py",
+        "target": "urllib.request.build_opener"
       }
     },
     "d06212e49c5343c03fc699c334c6f9c938ef9ec6418d6846f68fee6dca3d4e8a": {
@@ -6596,6 +6776,16 @@
         "owner": "<module>",
         "path": "src/brainlayer/supervisor_adapters.py",
         "target": "import subprocess"
+      }
+    },
+    "d780084887b44a75d4620a5bc04ee3673d9666bfddd4789e6fbd29acb9fb4f41": {
+      "non_cloud_purpose": "Health relay POSTs host ids, issue classes and counts to the operator's configured webhook; no cloud model and no message text.",
+      "site": {
+        "call_sha256": "bfa40d80d4536dccdf02b543b121cbc4e7ac9016843594bc2c95ca84b2d22e19",
+        "kind": "transport_call",
+        "owner": "<module>._post",
+        "path": "scripts/health_relay/health_relay.py",
+        "target": "urllib.request.Request"
       }
     },
     "d7967f8b10f25c262303281063349f16884d81c8365d987b705aa6684a8023d8": {
@@ -7586,6 +7776,16 @@
         "owner": "<module>.verify_mcp_transport.send",
         "path": "src/brainlayer/setup.py",
         "target": "subprocess.Popen"
+      }
+    },
+    "f5cb8b945e1992b65600ae530195ccdfc5af1a8f26f823bce310e04ef73f282d": {
+      "non_cloud_purpose": "Health relay POSTs host ids, issue classes and counts to the operator's configured webhook; no cloud model and no message text.",
+      "site": {
+        "call_sha256": "2f268d7a81250d495b32c585700b261e6171af0561e9ac783cd01a565758f544",
+        "kind": "transport_call",
+        "owner": "<module>._post.attempt",
+        "path": "scripts/health_relay/health_relay.py",
+        "target": "urllib.request.ProxyHandler"
       }
     },
     "f6157933d3509a50432246f6deacb16d2b595480e395bc99416f6ece8a11fe22": {

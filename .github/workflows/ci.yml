@@ -86,6 +86,7 @@ jobs:
               - 'src/brainlayer/maintenance_calendar.py'
               - 'src/brainlayer/job_alerts.py'
               - 'src/brainlayer/health_facts.py'
+              - 'src/brainlayer/session_coverage.py'
               - '.github/workflows/ci.yml'
             ingest_coverage_tla:
               - 'formal/ingest-coverage/**'

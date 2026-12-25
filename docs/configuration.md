@@ -955,6 +955,12 @@ A later dated run can create a replacement without changing backup filenames.
 Weekly maintenance rechecks local proof immediately before quiesce and VACUUM. Upload runs after
 weekly maintenance and retains its independent remote verification contract.
 
+### Transcript backup: old files of an added source
+
+`BRAINLAYER_JSONL_BACKUP_BACKLOG_PART_BYTES` (default `1073741824`, 1 GiB before compression) bounds one
+archive of old files that a newly added source brings along. See
+[Backup Strategy](backup-strategy.md#old-files-of-an-added-source).
+
 ### Local JSONL archive retention
 
 `BRAINLAYER_JSONL_BACKUP_LOCAL_RETENTION` defaults to `1`; `0` or `false`

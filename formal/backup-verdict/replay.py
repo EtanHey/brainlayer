@@ -376,6 +376,11 @@ def pipe_ops(states: list[dict[str, str]], focus: str) -> list[dict]:
                 ["unobs"] if q == "unobs" else ["none"] if q == "empty" else _fact_at(after["pendStart"])
             )
             facts["store_canary_ok"] = ["unobs"] if k == "unobs" else ["bool", k == "ok"]
+        elif focus == "transcripts":
+            facts["transcripts_verified_at"] = _fact_at(after["ver"]) if obs["rec"] == "seen" else ["unobs"]
+            facts["transcripts_uncovered"] = (
+                ["unobs"] if obs["cov"] == "none" and obs["due"] == "FALSE" else ["bool", obs["cov"] != "clean"]
+            )
         else:
             raise ValueError(f"no pipe replay for {focus}")
         ops.append({"hour": int(after["now"]), "facts": facts, "model": _tla_record(after["st"])[focus]})
@@ -391,18 +396,23 @@ def run_pipe(src: Path, payload: dict, hv: types.ModuleType | None = None) -> li
     hv = hv or _load(src)
     c, focus = payload["constants"], payload["focus"]
     fields = {
-        "ingest_amber_s": c["IngestAmber"] * HOUR,
-        "ingest_red_s": c["IngestRed"] * HOUR,
-        "embedding_amber_s": c["EmbedAmber"] * HOUR,
-        "embedding_red_s": c["EmbedRed"] * HOUR,
-        "stores_amber_s": c["StoreAmber"] * HOUR,
-        "stores_red_s": c["StoreRed"] * HOUR,
-        "canary_red_failures": c["CanaryRed"],
         "sleep_gap_s": c["Gap"] * HOUR,
         "wake_grace_s": c["Grace"] * HOUR,
-        "recovery_good_ticks": c["GoodTicks"],
         "unknown_amber_ticks": c["UnknownAmber"],
     }
+    if focus == "transcripts":
+        fields |= {"transcripts_amber_s": c["CopyRed"] * HOUR, "transcripts_red_s": c["CopyRed"] * HOUR}
+    else:
+        fields |= {
+            "ingest_amber_s": c["IngestAmber"] * HOUR,
+            "ingest_red_s": c["IngestRed"] * HOUR,
+            "embedding_amber_s": c["EmbedAmber"] * HOUR,
+            "embedding_red_s": c["EmbedRed"] * HOUR,
+            "stores_amber_s": c["StoreAmber"] * HOUR,
+            "stores_red_s": c["StoreRed"] * HOUR,
+            "canary_red_failures": c["CanaryRed"],
+            "recovery_good_ticks": c["GoodTicks"],
+        }
     t = hv.Thresholds(**fields)
 
     def value(fact: list):
