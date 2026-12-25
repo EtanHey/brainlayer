@@ -42,12 +42,14 @@ from .backup_sources import (
     archive_holds,
     is_private,
     is_pruned,
+    is_resting,
     iter_source_files,
     may_hold,
     names_sessions,
     second_account_link,
     source_roots,
     sqlite_main,
+    uploaded_at,
 )
 from .session_stores import (
     DAMAGED,
@@ -495,6 +497,23 @@ class _Listed:
         for source in sources:
             grouped.setdefault((source.root_index, sqlite_main(source.path.as_posix())), []).append(source)
         self.units = list(grouped.values())
+        self.weekly = {
+            unit[0].tool: found for unit in self.units if unit[0].root.weekly and (found := self._week(unit[0], state))
+        }
+
+    def _week(self, source: SourceFile, state: Mapping[str, Any]) -> dict[str, Any] | None:
+        """Where a weekly store with a good upload stands; None when it never had one."""
+        entry = self._held(source)
+        if entry is None:
+            return None
+        due = not self._is_current([source]) and not is_resting(entry, state, now=self.now)
+        since = self.memory.unarchived.get(source.path.as_posix(), self.now)
+        return {
+            "sent_at": datetime.fromtimestamp(uploaded_at(entry, self.receipts), UTC).isoformat(),
+            "due": due,
+            # Late is the same three nights as for every other store, counted from the first night it was due.
+            "late": due and self.now - since >= THREE_NIGHTS_SECONDS,
+        }
 
     def _held(self, source: SourceFile) -> dict[str, Any] | None:
         """The entry of an archive that Drive has with the right checksum, of this file or an older one."""
@@ -502,7 +521,12 @@ class _Listed:
         return entry if entry is not None and archive_holds(entry, self.receipts, self.drive) else None
 
     def in_backup(self, unit: Sequence[SourceFile]) -> bool:
-        """SQLite rebuilds a ``-shm``, so that one does not have to match."""
+        """A weekly store counts with last week's copy until the next one is late."""
+        week = self.weekly.get(unit[0].tool)
+        return self._is_current(unit) or (week is not None and not week["late"])
+
+    def _is_current(self, unit: Sequence[SourceFile]) -> bool:
+        """The archive has the file as it is now. SQLite rebuilds a ``-shm``, so that one does not have to match."""
         for source in unit:
             entry = self._held(source)
             if (entry is None or (entry.get("mtime"), entry.get("size")) != (source.mtime, source.size)) and (
@@ -533,7 +557,7 @@ class _Listed:
         broken: dict[str, list[Any]] = {}
         counts: Counter[str] = Counter()
         for unit in self.units:
-            if self.in_backup(unit):
+            if self._is_current(unit):
                 continue
             for source in unit:
                 path = source.path.as_posix()
@@ -566,7 +590,8 @@ class _Listed:
         counts: Counter[str] = Counter()
         for unit in self.units:
             path = sqlite_main(unit[0].path.as_posix())
-            if self.in_backup(unit):
+            week = self.weekly.get(unit[0].tool)
+            if self._is_current(unit) or (week and not week["due"]):
                 continue
             held = self._held(unit[0])
             finished = self.now - max(source.mtime for source in unit) > SETTLED_SECONDS
@@ -574,6 +599,8 @@ class _Listed:
                 continue
             since = max(self.memory.unarchived.get(path, self.now), (held or {}).get("archived_at", 0))
             unarchived[path] = since
+            if week:
+                continue  # Said with the date of its last copy.
             counts[unit[0].tool] += self.now - since >= THREE_NIGHTS_SECONDS
         self.memory.unarchived = unarchived
         return dict(+counts)
@@ -608,7 +635,7 @@ class _Listed:
         counts: dict[str, dict[str, int]] = {}
         for unit in self.units:
             reason = next((left_out[s.path.as_posix()] for s in unit if s.path.as_posix() in left_out), None)
-            if reason and reason not in _UNCHECKED and not self.in_backup(unit):
+            if reason and reason not in _UNCHECKED and not self._is_current(unit):
                 row = counts.setdefault(reason, {})
                 row[unit[0].tool] = row.get(unit[0].tool, 0) + 1
         return counts
@@ -661,6 +688,7 @@ def measure(
         "stale": listed.stale(),
         "unchecked": dict(Counter(found["unchecked"]) + Counter(listed.unchecked(left_out))),
         "overdue": listed.overdue(),
+        "weekly": listed.weekly,
         "decision_pending": {item.name: item.reason for item in pending if any(home.glob(item.pattern))},
         "incomplete": sorted(search.partial),
         "nights_unfinished": dict(memory.unfinished),
@@ -784,6 +812,13 @@ def judge(document: Mapping[str, Any] | None, *, now: datetime, due: bool = Fals
             red.append("finished sessions in no archive: " + ", ".join(document["stale"]))
         if document["overdue"]:
             red.append(f"in no archive for three nights: {_per_tool(document['overdue'])}")
+        # A file from before there were weekly stores does not have this one.
+        for tool, week in sorted(document.get("weekly", {}).items()):
+            sent = f"{tool}, last sent {week['sent_at'][:10]}"
+            if week["late"]:
+                red.append(f"weekly copy is due: {sent}")
+            elif week["due"]:
+                notes.append(f"weekly copy did not go up, the next run tries again: {sent}")
         if listed_at := document["drive_listed_at"]:
             by_date = f"counted by the Drive listing of {listed_at[:10]}, the last one that worked"
             if age(listed_at) > OLDEST_LISTING_SECONDS:
@@ -854,6 +889,8 @@ def coverage_lines(document: Mapping[str, Any] | None) -> list[str]:
         lines.append(f"sessions: emptied login tables of {tool}: {', '.join(names)}")
     for tool, counts in sorted(document.get("not_copied", {}).items()):
         lines.append(f"sessions: rows of the {tool} that are not in its copy: {_per_tool(counts)}")
+    for tool, week in sorted(document.get("weekly", {}).items()):
+        lines.append(f"sessions: {tool}: goes up once a week, last sent {week['sent_at'][:10]}")
     return [*lines, f"sessions: second Claude account is a link: {document.get('second_claude_account_is_link')}"]
 
 

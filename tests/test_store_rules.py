@@ -19,6 +19,7 @@ import pytest
 
 from brainlayer import jsonl_backup, session_coverage, session_stores, store_rules
 from brainlayer.store_rules import CURSOR_RULES, T3_RULES, WHOLE
+from tests.test_backup_nights import night
 from tests.test_session_sources import APP_SUPPORT, DAY, archived, home, job, put, rows_of, tool_with_open_store
 
 T3 = ".t3/userdata/statev2.sqlite"
@@ -254,6 +255,29 @@ def test_the_comparison_fails_when_a_table_a_column_or_a_kind_of_row_is_lost(tmp
         for kind, fields in rule.json_columns["payload_json"].items():
             kinds = {name: kept for name, kept in rule.json_columns["payload_json"].items() if name != kind}
             assert not comes_back(with_rule(replace(rule, json_columns={"payload_json": kinds})), f"no-{kind}")
+
+
+@pytest.mark.parametrize("kind", ["composerData", "composerConvHeaders", "bubbleId"])
+def test_the_comparison_fails_when_a_cursor_kind_or_field_is_lost(tmp_path, kind):
+    """The failing case for Cursor: each kind of key, and each field the invented chat has in it."""
+    live = make_cursor(tmp_path / "live.vscdb")
+    rows = conversation_rows(live, CURSOR_RULES)
+    rule = CURSOR_RULES.tables["cursorDiskKV"]
+    kinds = rule.json_columns["value"]
+
+    def comes_back(kinds, name: str) -> bool:
+        rules = replace(CURSOR_RULES, tables={"cursorDiskKV": replace(rule, json_columns={"value": kinds})})
+        back = restored(copied(live, tmp_path / "scratch", rules)[1], tmp_path / name)
+        return conversation_rows(back, CURSOR_RULES) == rows
+
+    assert comes_back(kinds, "all")
+    assert not comes_back({name: fields for name, fields in kinds.items() if name != kind}, "no-kind")
+    values = [value for key, value in CURSOR_CONVERSATION.items() if key.startswith(f"{kind}:")]
+    used = {name for value in values for entry in (value if isinstance(value, list) else [value]) for name in entry}
+    assert len(used) >= 2
+    for field in used:
+        fields = {name: kept for name, kept in kinds[kind].items() if name != field}
+        assert not comes_back({**kinds, kind: fields}, f"no-{field}"), field
 
 
 # --- Sign-ins planted everywhere ---
@@ -543,3 +567,120 @@ def test_attachments_go_up_as_they_are_in_parts_and_before_a_large_t3_store(home
     assert {name: content for name, content in job.stored().items() if name in pictures} == {
         name: path.read_bytes() for name, path in pictures.items()
     }
+
+
+# --- T3's database once a week, by a moved clock ---
+
+
+@pytest.fixture
+def week(home, job, night, monkeypatch):
+    """T3 is used every day. ``day(n)`` runs that night's job and says what it sent, and what the check says."""
+    live = make_t3(home / T3)
+
+    def day(number: int) -> tuple[set[str], list[str], list[str]]:
+        def use_t3(_statement: str) -> None:
+            with closing(sqlite3.connect(live)) as connection:
+                connection.execute(f"UPDATE {V2}plans SET kind = 'day {number}'")
+                connection.commit()
+            os.utime(live, (time.time(),) * 2)
+
+        before = set(job.kept)
+        _, red = night(number + 1, use_t3)
+        now = session_coverage.datetime.fromtimestamp(time.time(), session_coverage.UTC)
+        _, notes = session_coverage.judge(job.coverage(), now=now)
+        sent = {member for name in set(job.kept) - before for member in archived(job.kept[name])}
+        return sent, red, [note for note in notes if note.startswith("weekly")]
+
+    return day
+
+
+SIZES = pytest.mark.parametrize("part_bytes", ["1000000000", "1000"], ids=["in the nightly archive", "in its own part"])
+
+
+@SIZES
+def test_t3_goes_up_on_day_7_and_not_on_days_1_to_6(home, job, week, monkeypatch, tmp_path, part_bytes):
+    monkeypatch.setenv(jsonl_backup.BACKLOG_PART_BYTES_ENV, part_bytes)
+    assert week(0) == ({T3_MEMBER}, [], [])
+    for number in range(1, 7):
+        assert week(number) == (set(), [], []), f"day {number}"
+        assert job.coverage()["tools"]["t3 database"] == {"on_disk": 1, "in_backup": 1}
+    assert week(7) == ({T3_MEMBER}, [], [])
+    rows = conversation_rows(restored(job.stored()[T3_MEMBER], tmp_path / "empty"), T3_RULES)
+    assert "day 7" in rows[f"{V2}plans"][0]
+    for number in range(8, 14):
+        assert week(number) == (set(), [], []), f"day {number}"
+    assert week(14) == ({T3_MEMBER}, [], [])
+
+
+@SIZES
+def test_a_failed_day_7_is_named_and_tries_again_on_day_8_and_the_week_starts_there(
+    home, job, week, monkeypatch, part_bytes
+):
+    monkeypatch.setenv(jsonl_backup.BACKLOG_PART_BYTES_ENV, part_bytes)
+    week(0)
+    sent_on = job.coverage()["weekly"]["t3 database"]["sent_at"][:10]
+    job.fail_on = "claude-jsonl-"
+    sent, red, notes = week(7)
+    if part_bytes == "1000":  # The finished part waits on disk; its file time is the real clock's, a week back.
+        red.remove("finished archives not sent yet: 1")
+    assert (sent, red) == (set(), [])
+    assert notes == [f"weekly copy did not go up, the next run tries again: t3 database, last sent {sent_on}"]
+    job.fail_on = None
+    assert week(8) == ({T3_MEMBER}, [], [])
+    assert [week(number)[0] for number in range(9, 15)] == [set()] * 6
+    assert week(15)[0] == {T3_MEMBER}
+
+
+def test_a_store_that_cannot_be_copied_is_named_and_red_only_when_it_is_really_late(home, job, week, monkeypatch):
+    week(0)
+    sent_on = job.coverage()["weekly"]["t3 database"]["sent_at"][:10]
+    copy_once = session_stores._copy_once
+    monkeypatch.setattr(session_stores, "_WAITS", (0.0,))
+    monkeypatch.setattr(session_stores, "_copy_once", lambda *_: False)
+    for number in (7, 8):
+        sent, red, notes = week(number)
+        assert (sent, red, len(notes)) == (set(), [], 1)
+        assert job.coverage()["left_for_later"] == {session_stores.CHANGING: {"t3 database": 1}}
+        assert job.coverage()["tools"]["t3 database"]["in_backup"] == 1
+    assert week(9)[1:] == ([f"weekly copy is due: t3 database, last sent {sent_on}"], [])
+    assert job.coverage()["tools"]["t3 database"]["in_backup"] == 0
+    monkeypatch.setattr(session_stores, "_copy_once", copy_once)
+    assert week(10) == ({T3_MEMBER}, [], [])
+
+
+def test_a_mac_that_was_off_catches_up_on_its_first_night(week):
+    week(0)
+    assert week(12) == ({T3_MEMBER}, [], [])
+    assert week(18)[0] == set()
+    assert week(19)[0] == {T3_MEMBER}
+
+
+def test_a_run_by_hand_can_ask_for_t3_before_its_week_is_over(week, monkeypatch):
+    week(0)
+    monkeypatch.setenv(jsonl_backup.WEEKLY_NOW_ENV, "1")
+    assert week(3)[0] == {T3_MEMBER}
+    monkeypatch.delenv(jsonl_backup.WEEKLY_NOW_ENV)
+    assert week(9)[0] == set(), "the week starts at the last good upload"
+    assert week(10)[0] == {T3_MEMBER}
+
+
+def test_a_copy_that_is_gone_from_drive_is_replaced_the_night_after_it_was_missed(job, week):
+    week(0)
+    job.md5.clear()
+    week(2)
+    assert week(3)[0] == {T3_MEMBER}
+    assert week(4)[0] == set()
+
+
+def test_a_new_attachment_and_a_changed_cursor_store_do_not_wait_for_the_week(home, week):
+    cursor = make_cursor(home / CURSOR)
+    first = {T3_MEMBER, CURSOR_MEMBER}
+    assert week(0)[0] == first
+    put(home, ".t3/userdata/attachments/new.png", b"new")
+    assert week(1)[0] == {"source-31/new.png"}
+    with closing(sqlite3.connect(cursor)) as connection:
+        connection.execute("DELETE FROM ItemTable")
+        insert(connection, "cursorDiskKV", {"key": "bubbleId:c1:b2", "value": json.dumps(BUBBLE).encode()})
+        connection.commit()
+    assert week(2)[0] == {CURSOR_MEMBER}
+    assert week(3)[0] == set()

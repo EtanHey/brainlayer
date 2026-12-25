@@ -23,6 +23,9 @@ from .store_rules import CURSOR_RULES, T3_RULES, StoreRules
 
 # A session file untouched this long is finished: from then on it must be in an archive.
 SETTLED_SECONDS = 2 * 24 * 60 * 60
+# A weekly store goes again this long after its last good upload: seven days, less the hours by which one
+# night's run can start earlier than the last one's.
+WEEKLY_SECONDS = 7 * 24 * 60 * 60 - 12 * 60 * 60
 
 JSONL = ("**/*.jsonl",)
 JSONL_ZST = ("**/*.jsonl.zst",)
@@ -49,6 +52,8 @@ class BackupSourceRoot:
     home: Path | None = None
     # Of these stores only what the rules name is archived (``store_rules``).
     rules: StoreRules | None = None
+    # Goes up once a week, however often it changes (``is_resting``).
+    weekly: bool = False
 
     def label(self, path: Path) -> str:
         """The tool's name in counts and messages. Never a file name."""
@@ -109,6 +114,7 @@ class _Added:
     globs: tuple[str, ...]
     per_folder: bool = False
     rules: StoreRules | None = None
+    weekly: bool = False
 
 
 # ``*/**/`` also enters a linked first-level folder, which ``**/`` alone does not.
@@ -203,7 +209,7 @@ _ADDED: tuple[_Added, ...] = (
         ),
         per_folder=True,
     ),
-    _Added("t3 database", ".t3/userdata", ("statev2.sqlite",), rules=T3_RULES),
+    _Added("t3 database", ".t3/userdata", ("statev2.sqlite",), rules=T3_RULES, weekly=True),
     # The files people and agents put into T3's conversations, as they are.
     _Added("t3 attachments", ".t3/userdata/attachments", ("**/*",)),
     _Added("cursor app database", f"{_APP_SUPPORT}/Cursor/User/globalStorage", ("state.vscdb",), rules=CURSOR_RULES),
@@ -214,7 +220,8 @@ def source_roots(home: Path | None = None) -> list[BackupSourceRoot]:
     """Every row, in archive-index order."""
     home = Path.home() if home is None else home
     return [BackupSourceRoot(home / root, globs, tool) for tool, root, globs in _ORIGINAL] + [
-        BackupSourceRoot(home / row.root, row.globs, row.tool, True, row.per_folder, home, row.rules) for row in _ADDED
+        BackupSourceRoot(home / row.root, row.globs, row.tool, True, row.per_folder, home, row.rules, row.weekly)
+        for row in _ADDED
     ]
 
 
@@ -477,6 +484,29 @@ def archive_holds(
     if isinstance(receipt, Mapping) and receipt.get("archive_id") == archive_id:
         return receipt.get("verified") is True
     return True
+
+
+def uploaded_at(entry: Mapping[str, Any], receipts: Mapping[str, Any]) -> float:
+    """When Drive confirmed a file's recorded archive. An archive can be made on one night and sent on another."""
+    receipt = receipts.get(entry.get("archive") or "")
+    if isinstance(receipt, Mapping) and receipt.get("archive_id") == entry.get("archive_id"):
+        return receipt.get("verified_at") or entry.get("archived_at") or 0
+    return entry.get("archived_at") or 0
+
+
+def is_resting(entry: Any, state: Mapping[str, Any], *, now: float) -> bool:
+    """Whether a weekly store had a good upload less than a week ago.
+
+    A failed upload leaves no entry of its own, so the store stays due until one arrives. One whose archive
+    is gone from Drive is due from the run after the one whose listing showed it, because this goes by the
+    last listing that worked.
+    """
+    receipts = state.get("drive_archives") or {}
+    return (
+        isinstance(entry, Mapping)
+        and archive_holds(entry, receipts, state.get("drive_listing") or {})
+        and now - uploaded_at(entry, receipts) < WEEKLY_SECONDS
+    )
 
 
 def second_account_link(home: Path | None = None) -> str:

@@ -165,7 +165,7 @@ folder inside every archive ever made, so rows are never moved, removed or inser
   file: it copies the database with its log, copies again if either changed meanwhile, checks the copy,
   takes the logins out and writes what is left into one compact file. To restore, put that file in
   the store's place, with no `-wal` or `-shm` beside it. The archive records what the live store looked
-  like at that moment, so a store in use is archived every night it changed.
+  like at that moment, so a store in use is archived every night it changed (T3's database: once a week).
 - **Other files in use.** A run passes over a file written in the last ten minutes, once. The next run
   takes it, in use or not, so a session that never rests is archived every second night. The copy may end
   in the middle of a line; the lines before it are whole, and the file goes again once it has grown.
@@ -222,6 +222,23 @@ that were still in the write-ahead file. T3 and Cursor are never locked. On the 
 clone, which takes no space. When the file never rests for one copy (five attempts in about four seconds),
 it is left out that night and tried again the next. The new file stops where half of the free room for
 old files ends.
+
+**T3's database goes up once a week.** It changes all day, and every copy is a whole new one. The week starts
+at the last upload that Drive confirmed, not on a fixed weekday (seven days, less twelve hours, because one
+night's run can start earlier than another's). So a Mac that was off catches up on its first night, and a
+copy that failed is tried again the next night. The check counts T3 as backed up with last week's copy and
+prints the date. A night on which the copy was due and did not go up is named; it is red as "weekly copy is
+due" from the third such night. To send it before its week is over, run the job by hand:
+
+```bash
+BRAINLAYER_JSONL_BACKUP_WEEKLY_NOW=1 \
+BRAINLAYER_PYTHON=/opt/homebrew/opt/brainlayer/libexec/venv/bin/python \
+~/.local/lib/brainlayer/jsonl-backup.sh
+```
+
+A database larger than one
+part still goes at most once in twelve hours. T3's attachments and Cursor's file have no such rhythm: they
+go up on the night after something in them is new.
 
 T3 (`~/.t3/userdata/statev2.sqlite`), from the migrations in T3 Code's source:
 

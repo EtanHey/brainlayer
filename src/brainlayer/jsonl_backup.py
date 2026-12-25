@@ -90,6 +90,8 @@ DEFAULT_ICLOUD_TIMEOUT_SECONDS = 300
 BACKLOG_PART_BYTES_ENV = "BRAINLAYER_JSONL_BACKUP_BACKLOG_PART_BYTES"
 DEFAULT_BACKLOG_PART_BYTES = 1024**3
 BACKLOG_PARTS_PER_RUN = 3
+# Set for one run by hand: the weekly stores go up although their week is not over.
+WEEKLY_NOW_ENV = "BRAINLAYER_JSONL_BACKUP_WEEKLY_NOW"
 BACKLOG_MAX_SECONDS = 45 * 60
 BACKLOG_MIN_SECONDS = 10 * 60
 # Left of the job's time limit for the coverage measurement and the exit.
@@ -148,6 +150,7 @@ class JsonlCandidate:
     # Archived as a clean private copy. ``mtime`` and ``size`` are the live store's, with its log.
     store: bool = False
     rules: StoreRules | None = None  # of this store only what they name
+    weekly: bool = False
 
 
 def _today() -> str:
@@ -261,6 +264,7 @@ def _discover_jsonl_candidates(
             added=source.root.added,
             store=source.store,
             rules=source.root.rules,
+            weekly=source.root.weekly,
         )
         for source in backup_sources.iter_source_files(source_roots, skipped)
         if source.first
@@ -610,6 +614,18 @@ def _archive_name(candidate: JsonlCandidate) -> str:
     except ValueError:
         relative = Path(candidate.path.name)
     return f"source-{candidate.root_index}/{relative.as_posix()}"
+
+
+def _without_resting(candidates: list[JsonlCandidate], state: Mapping[str, Any], *, now: float) -> list[JsonlCandidate]:
+    """The candidates less the weekly stores whose week is not over, unless a run by hand asks for them."""
+    if os.environ.get(WEEKLY_NOW_ENV, "").strip().lower() in {"1", "true", "yes", "on"}:
+        return candidates
+    files = state.get("files") or {}
+    return [
+        candidate
+        for candidate in candidates
+        if not (candidate.weekly and backup_sources.is_resting(files.get(candidate.path.as_posix()), state, now=now))
+    ]
 
 
 def _forever_enabled() -> bool:
@@ -2263,6 +2279,7 @@ def _read_bundle(path: Path, roots: Sequence[Path | BackupSourceRoot]) -> _Bundl
                 added=root.added,
                 store=live is not None,
                 rules=root.rules,
+                weekly=root.weekly,
             )
             key = source.path.as_posix()
             bundle.sources.append(source)
@@ -2396,7 +2413,7 @@ def run_backup(
     left_out = {} if left_out is None else left_out
     already_left_out = set(left_out)
     skipped = backup_sources.Skipped()
-    discovered = _discover_jsonl_candidates(roots, skipped)
+    discovered = _without_resting(_discover_jsonl_candidates(roots, skipped), state, now=now)
     candidates, waiting = _split_backlog(
         discovered, state, now=now, room=None if backlog else part_bytes, old_files_first=old_files_first
     )
