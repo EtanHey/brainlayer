@@ -367,7 +367,8 @@ def test_snapshot_entrypoint_uses_own_alert_and_timeout(monkeypatch):
     monkeypatch.setattr(backup, "_supervise_backup_process", lambda timeout: observed.append(timeout) or 1)
     monkeypatch.setattr(job_alerts, "report", lambda key, reason, **kw: observed.append(key))
     assert backup.main() == 1
-    assert observed == [58, "backup-snapshot"]
+    # The failed run left no verified backup, so the overdue alarm shows beside its own alert.
+    assert observed == [58, "backup-snapshot", "backup-overdue-deferral-alarm"]
 
 
 def test_env_file_disable_stops_snapshot_without_new_launchd_label(tmp_path):
