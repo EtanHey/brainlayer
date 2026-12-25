@@ -2129,6 +2129,10 @@ final class SocketIntegrationTests: XCTestCase {
                 "brain_subscribe", arguments: ["agent_id": "agent-new", "tags": ["to-b"]],
                 on: newcomer, queueFile: queue
             )
+            // Once an answer is waiting, the server has read both requests, so this one comes in a
+            // later read: after anything the first read left behind on the server's queue.
+            var answer = pollfd(fd: newcomer, events: Int16(POLLIN), revents: 0)
+            XCTAssertEqual(poll(&answer, 1, 5_000), 1)
             try sendMCPRequest(on: newcomer, request: [
                 "jsonrpc": "2.0", "id": 5, "method": "tools/call",
                 "params": [
