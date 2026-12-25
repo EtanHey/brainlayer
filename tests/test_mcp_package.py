@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import subprocess
 import sys
 from pathlib import Path
@@ -62,6 +63,14 @@ def test_a_replaced_module_of_tools_comes_back():
     with patch("brainlayer.mcp.asyncio") as replacement:
         assert tools.asyncio is replacement
     assert tools.asyncio is original
+
+
+def test_a_reload_inside_a_replacement_keeps_the_original():
+    original = tools._brain_recall
+    with patch("brainlayer.mcp._brain_recall"):
+        importlib.reload(sys.modules["brainlayer.mcp"])
+        assert tools._brain_recall is not original
+    assert tools._brain_recall is original
 
 
 def test_plain_answers_stay_inside_their_block():

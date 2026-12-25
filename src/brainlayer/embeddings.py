@@ -326,6 +326,9 @@ class EmbeddingModel:
 
     def _encode_passages(self, model: DirectBGE | SentenceTransformer, texts: List[str], batch_size: int):
         """encode() for passage batches: MPS cache returned after; a batch over the cap is split."""
+        from .bge_folder import refuse_damaged_weights
+
+        refuse_damaged_weights(self.model_name)
         try:
             return model.encode(texts, batch_size=batch_size, convert_to_numpy=True, show_progress_bar=False)
         except RuntimeError as exc:

@@ -7,19 +7,19 @@ test counts imports, not seconds, so a busy machine cannot turn it.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import subprocess
 import sys
 from pathlib import Path
 
-from brainlayer.bge_folder import KnownModel
 from brainlayer.vector_store import VectorStore
-from tests.test_bge_direct import NAME, PUBLISHED, WORDS, write_model
+from tests.test_bge_direct import TINY, write_model
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 # As wide as the vectors in the store, otherwise as small as it gets.
-MODEL = KnownModel(NAME, **PUBLISHED, hidden=1024, layers=1, heads=16, feed_forward=16, vocabulary=104 + len(WORDS))
+MODEL = dataclasses.replace(TINY, hidden=1024, layers=1, heads=16)
 HEAVY = ("sentence_transformers", "transformers", "sympy", "scipy", "mcp", "mcp.types", "mcp_types")
 
 START = """
@@ -44,7 +44,7 @@ print(json.dumps({"heavy": [name for name in heavy if name in sys.modules], "ans
 
 
 def test_the_helper_answers_in_full_without_the_heavy_libraries(tmp_path):
-    write_model(Path.home(), MODEL)
+    _folder, known = write_model(Path.home(), MODEL)
     db = tmp_path / "invented.db"
     store = VectorStore(db)
     try:
@@ -70,7 +70,7 @@ def test_the_helper_answers_in_full_without_the_heavy_libraries(tmp_path):
     env = {**os.environ, "PYTHONPATH": os.fspath(SRC), "HF_HUB_OFFLINE": "1", "BRAINLAYER_HYBRID_MPS_POLICY": "never"}
     env.pop("BRAINLAYER_FORBID_EMBEDDING_MODEL")  # the model it finds is the invented one above
     done = subprocess.run(
-        [sys.executable, "-c", START, os.fspath(db), json.dumps(vars(MODEL)), json.dumps(HEAVY)],
+        [sys.executable, "-c", START, os.fspath(db), json.dumps(vars(known)), json.dumps(HEAVY)],
         env=env,
         capture_output=True,
         text=True,

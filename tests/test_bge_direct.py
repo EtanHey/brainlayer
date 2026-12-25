@@ -6,12 +6,14 @@ ones compare the real model with sentence_transformers, byte for byte.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import logging
 import os
 import shutil
 import sys
+import threading
 from pathlib import Path
 from types import ModuleType
 
@@ -79,14 +81,12 @@ def _tokenizer() -> dict:
     }
 
 
-PUBLISHED = {
-    "revision": "a19" * 13 + "0",
-    "tokenizer_sha256": hashlib.sha256(json.dumps(_tokenizer()).encode()).hexdigest(),
-}
-TINY = KnownModel(NAME, **PUBLISHED, hidden=8, layers=3, heads=2, feed_forward=16, vocabulary=104 + len(WORDS))
+SIZES = {"hidden": 8, "layers": 3, "heads": 2, "feed_forward": 16, "vocabulary": 104 + len(WORDS)}
+# ``write_model`` fills in the hashes of what it writes.
+TINY = KnownModel(NAME, revision="a19" * 13 + "0", files={}, weights_sha256="", weights_bytes=0, **SIZES)
 
 
-def _save_weights(folder: Path, change=None, known: KnownModel = TINY) -> None:
+def _save_weights(folder: Path, known: KnownModel) -> None:
     import torch
     from safetensors.torch import save_file
 
@@ -97,13 +97,23 @@ def _save_weights(folder: Path, change=None, known: KnownModel = TINY) -> None:
         names = _Network(known).state_dict()
     weights = {name: torch.randn(weight.shape) for name, weight in names.items()}
     weights["pooler.dense.weight"] = torch.zeros(known.hidden, known.hidden)  # the real file has a pooler nobody uses
-    if change is not None:
-        change(weights)
     save_file(weights, os.fspath(folder / "model.safetensors"))
 
 
-def write_model(home: Path, known: KnownModel = TINY) -> Path:
-    """An invented model in the cache of this HOME, in the layout of the real one."""
+def _into_the_cache(folder: Path) -> dict[str, tuple[str, int]]:
+    """Move every file among the blobs and leave a link, as a download does: its SHA-256 and size."""
+    blobs, files = folder.parents[1] / "blobs", {}
+    blobs.mkdir()
+    for path in [path for path in sorted(folder.rglob("*")) if path.is_file()]:
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        files[path.relative_to(folder).as_posix()] = (digest, path.stat().st_size)
+        path.rename(blobs / digest)
+        path.symlink_to(os.path.relpath(blobs / digest, path.parent))
+    return files
+
+
+def write_model(home: Path, known: KnownModel = TINY) -> tuple[Path, KnownModel]:
+    """An invented model in the cache of this HOME, in the layout of the real one, and its hashes."""
     repository = home / ".cache/huggingface/hub" / f"models--{NAME.replace('/', '--')}"
     (repository / "refs").mkdir(parents=True)
     (repository / "refs/main").write_text(known.revision)
@@ -157,16 +167,24 @@ def write_model(home: Path, known: KnownModel = TINY) -> Path:
         },
     )
     _write(folder / "tokenizer.json", _tokenizer())
-    _save_weights(folder, known=known)
-    return folder
+    _write(folder / "special_tokens_map.json", {"cls_token": "[CLS]", "sep_token": "[SEP]", "pad_token": "[PAD]"})
+    (folder / "vocab.txt").write_text("\n".join(_vocabulary()) + "\n", encoding="utf-8")
+    _save_weights(folder, known)
+    files = _into_the_cache(folder)
+    digest, size = files.pop("model.safetensors")
+    (folder / "README.md").write_text("nobody reads this one")
+    hashes = {name: digest for name, (digest, _) in files.items()}
+    return folder, dataclasses.replace(known, files=hashes, weights_sha256=digest, weights_bytes=size)
 
 
 @pytest.fixture
 def folder(monkeypatch) -> Path:
     for name in ("SENTENCE_TRANSFORMERS_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME"):
         monkeypatch.delenv(name, raising=False)  # a marked test may run with the real cache exported
-    monkeypatch.setattr(bge_folder, "KNOWN", TINY)
-    return write_model(Path.home())
+    path, known = write_model(Path.home())
+    monkeypatch.setattr(bge_folder, "KNOWN", known)
+    monkeypatch.setattr(bge_folder, "_damaged", False)
+    return path
 
 
 @pytest.fixture
@@ -199,18 +217,45 @@ def _loads_the_general_way(general, caplog) -> str:
     return line
 
 
-def _another_revision(folder: Path) -> Path:
-    """The model's owner publishes a revision, and a download puts it beside the known one."""
-    other = folder.with_name("b20" * 13 + "0")
-    shutil.copytree(folder, other)
+def test_another_revision_loads_the_general_way(folder, general, caplog):
+    other = folder.with_name("b20" * 13 + "0")  # a download puts it beside the known one
+    shutil.copytree(folder, other, symlinks=True)
     (folder.parents[1] / "refs/main").write_text(other.name)
-    return other
+
+    assert f"revision '{other.name}', not {TINY.revision}" in _loads_the_general_way(general, caplog)
+
+
+FILES = sorted(bge_folder.KNOWN.files)
+
+
+def test_the_invented_model_has_the_files_of_the_real_one(folder):
+    assert sorted(bge_folder.KNOWN.files) == FILES
+
+
+@pytest.mark.parametrize("name", FILES)
+def test_the_known_revision_with_one_file_edited_loads_the_general_way(folder, general, caplog, name):
+    with open(folder / name, "a", encoding="utf-8") as file:
+        file.write(" ")
+
+    assert f"{name} is not the published file" in _loads_the_general_way(general, caplog)
+
+
+@pytest.mark.parametrize("name", FILES)
+def test_the_known_revision_with_one_link_into_nowhere_loads_the_general_way(folder, general, caplog, name):
+    (folder / name).resolve().unlink()
+
+    assert f"{name} cannot be read (FileNotFoundError)" in _loads_the_general_way(general, caplog)
 
 
 CLS_ID = {"id": "[CLS]", "ids": [100], "tokens": ["[CLS]"]}
-# Settings that change the vectors, or would in some version of the libraries, and that a check of
-# the settings one by one let through: the review of #2045 found them. A new revision may hold any.
+# With the revision kept: sentence_transformers follows these, or may in some version, and
+# ``bge_direct`` would ignore them. The two reviews of #2045 found them.
 CHANGED_SETTINGS = {
+    "mean pooling": ("1_Pooling/config.json", ["pooling_mode_mean_tokens"], True),
+    "no normalising": ("modules.json", [2, "type"], "sentence_transformers.models.Dropout"),
+    "upper case kept": ("tokenizer_config.json", ["do_lower_case"], False),
+    "a shorter cut": ("sentence_bert_config.json", ["max_seq_length"], 256),
+    "a prompt": ("config_sentence_transformers.json", ["default_prompt_name"], "query"),
     "half precision": ("config.json", ["dtype"], "float16"),
     "double precision": ("config.json", ["dtype"], "float64"),
     "another attention": ("config.json", ["attn_implementation"], "eager"),
@@ -223,66 +268,68 @@ CHANGED_SETTINGS = {
     "another id for [CLS]": ("tokenizer.json", ["post_processor", "special_tokens", "[CLS]"], CLS_ID),
     "another kind of model": ("config_sentence_transformers.json", ["model_type"], "SparseEncoder"),
     "another input to normalise": ("2_Normalize/config.json", ["module_input_name"], "token_embeddings"),
+    "an adapter": ("adapter_config.json", ["peft_type"], "LORA"),
 }
 
 
 @pytest.mark.parametrize("change", CHANGED_SETTINGS)
-def test_another_revision_loads_the_general_way_whatever_it_changed(folder, general, caplog, change):
+def test_the_known_revision_with_a_changed_setting_loads_the_general_way(folder, general, caplog, change):
     name, keys, value = CHANGED_SETTINGS[change]
-    other = _another_revision(folder)
-    content = json.loads((other / name).read_text()) if (other / name).exists() else {}
+    content = json.loads((folder / name).read_text()) if (folder / name).exists() else {}
     part = content
     for key in keys[:-1]:
         part = part[key]
     part[keys[-1]] = value
-    _write(other / name, content)
+    _write(folder / name, content)
 
-    assert f"revision '{other.name}', not {TINY.revision}" in _loads_the_general_way(general, caplog)
-
-
-def test_another_revision_with_the_same_files_loads_the_general_way(folder, general, caplog):
-    other = _another_revision(folder)
-    assert f"revision '{other.name}', not {TINY.revision}" in _loads_the_general_way(general, caplog)
+    line = _loads_the_general_way(general, caplog)
+    assert f"{name} is not the published file" in line or f"{name} is not one of the published files" in line
 
 
-def _without(name: str):
-    return lambda folder: (folder / name).unlink()
+def test_a_folder_that_is_a_link_loads_the_general_way(folder, general, caplog, tmp_path):
+    (folder / "2_Normalize").symlink_to(tmp_path)
+    assert "2_Normalize is not one of the published files" in _loads_the_general_way(general, caplog)
 
 
-def _cut(name: str):
-    return lambda folder: os.truncate(folder / name, (folder / name).stat().st_size // 2)
+def _replace_weights(folder: Path, content: bytes, name: str) -> None:
+    blob = folder.parents[1] / "blobs" / name
+    blob.write_bytes(content)
+    (folder / "model.safetensors").unlink()
+    (folder / "model.safetensors").symlink_to(blob)
 
 
-def _weights(change):
-    return lambda folder: _save_weights(folder, change)
+def _copy_instead_of_link(folder: Path) -> None:
+    content = (folder / "model.safetensors").read_bytes()
+    (folder / "model.safetensors").unlink()
+    (folder / "model.safetensors").write_bytes(content)
 
 
-def _other_shape(weights) -> None:
-    weights["embeddings.LayerNorm.bias"] = weights["embeddings.LayerNorm.bias"][:4].clone()
+def _same_size(folder: Path) -> bytes:
+    return b"\xff" * (folder / "model.safetensors").stat().st_size
 
 
-# The right revision, but not whole: a download that stopped, or a file that was damaged since.
-DAMAGED = {
-    "no snapshot folder": (lambda folder: folder.rename(folder.with_name("moved")), "tokenizer.json cannot be read"),
-    "no tokenizer": (_without("tokenizer.json"), "tokenizer.json cannot be read (FileNotFoundError)"),
-    "a cut tokenizer": (_cut("tokenizer.json"), "tokenizer.json is damaged"),
-    "no weights": (_without("model.safetensors"), "model.safetensors"),
-    "cut weights": (_cut("model.safetensors"), "SafetensorError"),
-    "weights that are none": (
-        lambda folder: (folder / "model.safetensors").write_bytes(b"\xff" * 64),
+WEIGHTS_FILES = {
+    "gone": (lambda folder: (folder / "model.safetensors").unlink(), "model.safetensors is not a link"),
+    "a link into nowhere": (
+        lambda folder: (folder / "model.safetensors").resolve().unlink(),
+        "model.safetensors is not a link to a file of the cache (FileNotFoundError)",
+    ),
+    "a copy, not a link": (_copy_instead_of_link, "model.safetensors is not a link"),
+    "another name": (lambda folder: _replace_weights(folder, _same_size(folder), "b" * 64), "named bbbbbbbbbbbb"),
+    "half a download": (
+        lambda folder: os.truncate(folder / "model.safetensors", 64),
+        "model.safetensors is not the published file: 64 bytes",
+    ),
+    "right name and size, no weights inside": (
+        lambda folder: (folder / "model.safetensors").write_bytes(_same_size(folder)),
         "SafetensorError",
     ),
-    "a missing weight": (
-        _weights(lambda weights: weights.pop("encoder.layer.2.output.dense.weight")),
-        "encoder.layer.2.output.dense.weight",
-    ),
-    "a weight of another shape": (_weights(_other_shape), "embeddings.LayerNorm.bias"),
 }
 
 
-@pytest.mark.parametrize("damage", DAMAGED)
-def test_a_damaged_download_loads_the_general_way(folder, general, caplog, damage):
-    change, words = DAMAGED[damage]
+@pytest.mark.parametrize("weights", WEIGHTS_FILES)
+def test_the_known_revision_with_other_weights_loads_the_general_way(folder, general, caplog, weights):
+    change, words = WEIGHTS_FILES[weights]
     change(folder)
 
     assert words in _loads_the_general_way(general, caplog)
@@ -319,16 +366,16 @@ def test_an_error_while_loading_goes_the_general_way(folder, general, caplog, mo
 def test_the_model_is_found_where_a_setting_puts_the_cache(folder, tmp_path, monkeypatch, name):
     os.rename(folder.parents[2], tmp_path / "elsewhere")
     with pytest.raises(NotThisModel, match="not on this disk yet"):
-        checked_folder(NAME, TINY)
+        checked_folder(NAME, bge_folder.KNOWN)
 
     monkeypatch.setenv(name, os.fspath(tmp_path / "elsewhere"))
-    assert checked_folder(NAME, TINY).is_relative_to(tmp_path / "elsewhere")
+    assert checked_folder(NAME, bge_folder.KNOWN).is_relative_to(tmp_path / "elsewhere")
 
 
 def test_the_model_is_found_under_hf_home(folder, tmp_path, monkeypatch):
     os.rename(folder.parents[3], tmp_path / "hf")
     monkeypatch.setenv("HF_HOME", os.fspath(tmp_path / "hf"))
-    assert checked_folder(NAME, TINY).is_relative_to(tmp_path / "hf")
+    assert checked_folder(NAME, bge_folder.KNOWN).is_relative_to(tmp_path / "hf")
 
 
 # --- the short way keeps what embeddings.py promises ----------------------------------------------
@@ -436,6 +483,90 @@ def test_an_abandoned_batch_leaves_the_model_usable(folder, general):
     with pytest.raises(RuntimeError, match="Failed to embed text batch"):
         model.embed_texts(TEXTS, 16, between_steps=leave)
     assert model.embed_texts(TEXTS, 16) == plain
+
+
+# --- damaged weights ------------------------------------------------------------------------------
+
+
+def _check_weights() -> None:
+    """On a thread of its own, as in the helper: it lowers the priority of the thread it runs on."""
+    thread = threading.Thread(target=bge_folder.check_weights)
+    thread.start()
+    thread.join(30)
+    assert not thread.is_alive()
+
+
+def _damage(folder: Path) -> None:
+    """Other numbers in one weight: every name, shape and size stays."""
+    with open(folder / "model.safetensors", "r+b") as file:
+        file.seek(-64, os.SEEK_END)
+        file.write(b"\x00\x00\x80\x3f" * 16)
+
+
+def test_damaged_weights_answer_searches_but_embed_no_passage(folder, general, caplog, monkeypatch):
+    _damage(folder)
+    model = embeddings.EmbeddingModel(device="cpu")
+    assert len(model.embed_texts(["a note"])) == 1, "nobody knows yet"
+    _check_weights()
+
+    assert "is damaged" in caplog.text and general == []
+    assert len(model.embed_query("the helper")) == 8
+    with pytest.raises(RuntimeError, match="model.safetensors of .* is damaged"):
+        model.embed_texts(["a note"])
+
+    monkeypatch.setattr(bge_folder, "_damaged", False)  # another process, which never hashed the file
+    with pytest.raises(RuntimeError, match="model.safetensors of .* is damaged"):
+        embeddings.EmbeddingModel(device="cpu").embed_texts(["a note"])
+
+
+def test_a_new_download_is_trusted_by_a_new_process_only(folder, general, monkeypatch):
+    good = (folder / "model.safetensors").read_bytes()
+    _damage(folder)
+    _check_weights()
+    model = embeddings.EmbeddingModel(device="cpu")
+    with pytest.raises(RuntimeError, match="is damaged"):
+        model.embed_texts(["a note"])
+
+    (folder / "model.safetensors").resolve().unlink()
+    (folder / "model.safetensors").resolve().write_bytes(good)
+    with pytest.raises(RuntimeError, match="is damaged"):
+        model.embed_texts(["a note"])  # it still holds the weights it loaded before
+
+    monkeypatch.setattr(bge_folder, "_damaged", False)
+    _check_weights()
+    assert len(embeddings.EmbeddingModel(device="cpu").embed_texts(["a note"])) == 1
+
+
+def test_intact_weights_are_hashed_once_per_file(folder, monkeypatch):
+    hashed, file_digest = [], hashlib.file_digest
+    monkeypatch.setattr(hashlib, "file_digest", lambda file, name: hashed.append(name) or file_digest(file, name))
+    _check_weights()
+    _check_weights()
+    assert len(hashed) == 1
+
+    os.utime((folder / "model.safetensors").resolve(), (1, 1))
+    _check_weights()
+    assert len(hashed) == 2 and not bge_folder._damaged
+
+
+def test_the_helper_checks_the_weights_once_after_its_first_answer(tmp_path, monkeypatch):
+    from brainlayer.brainbar_hybrid_helper import HybridSearchHelper
+
+    events = []
+
+    class Connection:
+        def sendall(self, _payload):
+            events.append("answer")
+
+    helper = HybridSearchHelper(tmp_path / "h.sock", tmp_path / "invented.db")
+    monkeypatch.setattr(helper, "_dispatch_with_deadline", lambda _request, _conn: {"ok": True})
+    monkeypatch.setattr(bge_folder, "check_weights", lambda: events.append("check"))
+    for method in ("status", "brain_search", "brain_search"):
+        helper._answer(Connection(), {"method": method})
+        for thread in threading.enumerate():
+            if thread.name == "brainlayer-check-weights":
+                thread.join(10)
+    assert events == ["answer", "answer", "check", "answer"]
 
 
 # --- against sentence_transformers ----------------------------------------------------------------

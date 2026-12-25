@@ -18,7 +18,7 @@ def _tools() -> ModuleType:
     return importlib.import_module("brainlayer.mcp.tools")
 
 
-_originals: dict[str, Any] = {}
+_originals: dict[str, Any] = globals().get("_originals", {})  # a reload keeps what is replaced
 
 
 class _Package(ModuleType):

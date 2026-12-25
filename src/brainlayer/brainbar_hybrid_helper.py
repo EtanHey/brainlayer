@@ -548,6 +548,7 @@ class HybridSearchHelper:
         self._queued_batches: deque[tuple[socket.socket, dict[str, Any]]] = deque()
         self._warm_called = False
         self._ready = False
+        self._weights_checked = False
         self.keep_warm_interval_seconds = _positive_env_seconds("BRAINLAYER_HYBRID_KEEP_WARM_S", 60.0)
         self.keep_warm_deadline_seconds = _positive_env_seconds("BRAINLAYER_HYBRID_KEEP_WARM_DEADLINE_S", 10.0)
         self.last_keep_warm_cost: dict[str, float] | None = None
@@ -888,6 +889,11 @@ class HybridSearchHelper:
             conn.sendall(payload)
         except OSError:
             return
+        if not self._weights_checked and isinstance(request, dict) and request.get("method") != "status":
+            from brainlayer.bge_folder import check_weights
+
+            self._weights_checked = True  # after the first answer, so that the start does not pay for it
+            threading.Thread(target=check_weights, name="brainlayer-check-weights", daemon=True).start()
 
     @staticmethod
     def _accepted_profile_query_id(raw: object) -> str | None:
