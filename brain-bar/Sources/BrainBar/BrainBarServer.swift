@@ -133,6 +133,8 @@ final class BrainBarServer: @unchecked Sendable {
     private var router: MCPRouter!
     private var database: BrainDatabase!
     private var readDatabase: BrainDatabase?
+    /// Queued items the running `brain_store` replayed, still to be pushed. Used on `queue` only.
+    private var replayedByCurrentStore: [BrainDatabase.FlushedPendingStore] = []
     private var searchDatabase: BrainDatabase?
     private var hybridSearchHelperClient: HybridSearchHelperClient?
     private let providedHybridSearchClient: HybridSearchClientProtocol?
@@ -384,18 +386,13 @@ final class BrainBarServer: @unchecked Sendable {
             hybridSearchBudget: Self.hybridSearchBudgetSeconds,
             dbPath: dbPath,
             onPendingStoresFlushed: { [weak self] flushedStores in
-                self?.queue.async { [weak self] in
-                    guard let self else { return }
-                    // A retry of one note is told once; the same text under other tags is for others.
-                    var publishedTags: [Int64: Set<[String]>] = [:]
-                    for flushed in flushedStores {
-                        let rowID = flushed.storedChunk.rowID
-                        guard publishedTags[rowID, default: []].insert(flushed.tags).inserted else { continue }
-                        self.publishStoredChunk(
-                            StoreResultPayload(chunkID: flushed.storedChunk.chunkID, rowID: rowID),
-                            addressedTo: flushed.tags
-                        )
-                    }
+                guard let self else { return }
+                if DispatchQueue.getSpecific(key: Self.queueKey) == self.queueID {
+                    // A store on this queue ran the replay. `handleMessage` sends these pushes as soon
+                    // as the router returns, before a later request can change who is subscribed.
+                    self.replayedByCurrentStore += flushedStores
+                } else {
+                    self.queue.async { [weak self] in self?.publishReplayedStores(flushedStores) }
                 }
             },
             receiptStore: BrainBarOperationReceipts(url: BrainBarOperationReceipts.fileURL(dbPath: dbPath))
@@ -799,8 +796,13 @@ final class BrainBarServer: @unchecked Sendable {
                 return handleAckTool(id: request["id"], arguments: toolCall.arguments)
             default:
                 let response = router.handle(request, session: paletteSession)
-                if toolCall.name == "brain_store", !isToolError(response) {
-                    publishStoredChunks(response: response, arguments: toolCall.arguments)
+                if toolCall.name == "brain_store" {
+                    if !isToolError(response) {
+                        publishStoredChunk(from: response, arguments: toolCall.arguments)
+                    }
+                    let replayed = replayedByCurrentStore
+                    replayedByCurrentStore = []
+                    publishReplayedStores(replayed)
                 }
                 return response
             }
@@ -1564,11 +1566,24 @@ final class BrainBarServer: @unchecked Sendable {
         return (name, arguments)
     }
 
-    private func publishStoredChunks(response: [String: Any], arguments: [String: Any]) {
+    private func publishStoredChunk(from response: [String: Any], arguments: [String: Any]) {
         if let stored = extractStoredChunk(from: response),
            arguments["content"] is String,
            let typedTags = arguments["tags"] as? [String] {
             publishStoredChunk(stored, addressedTo: SecretScrubber.tagsForStorage(typedTags))
+        }
+    }
+
+    private func publishReplayedStores(_ replayed: [BrainDatabase.FlushedPendingStore]) {
+        // A retry of one note is told once; the same text under other tags is for others.
+        var publishedTags: [Int64: Set<[String]>] = [:]
+        for item in replayed {
+            let rowID = item.storedChunk.rowID
+            guard publishedTags[rowID, default: []].insert(item.tags).inserted else { continue }
+            publishStoredChunk(
+                StoreResultPayload(chunkID: item.storedChunk.chunkID, rowID: rowID),
+                addressedTo: item.tags
+            )
         }
     }
 

@@ -2065,6 +2065,87 @@ final class SocketIntegrationTests: XCTestCase {
         }
     }
 
+    /// Writes a repeat for B into the queue, then sends two requests in one write: a store that
+    /// replays the queue, and `second`.
+    private func replayThenSend(
+        _ second: String, arguments: [String: Any], on publisher: Int32, queueFile: URL
+    ) throws {
+        var lines = Data()
+        for tag in ["to-a", "to-b"] {
+            lines.append(try JSONSerialization.data(withJSONObject: [
+                "content": "please continue", "tags": [tag], "importance": 5, "source": "mcp",
+                "queue_id": "two-frames-\(tag)", "conversation_id": "one-conversation",
+            ] as [String: Any]))
+            lines.append(0x0A)
+        }
+        try lines.write(to: queueFile)
+
+        var frames = Data()
+        let calls: [(name: String, arguments: [String: Any])] = [
+            ("brain_store", ["content": "this one starts the replay", "tags": ["unrelated"]]),
+            (second, arguments),
+        ]
+        for (index, call) in calls.enumerated() {
+            let body = try JSONSerialization.data(withJSONObject: [
+                "jsonrpc": "2.0", "id": 3 + index, "method": "tools/call",
+                "params": ["name": call.name, "arguments": call.arguments] as [String: Any],
+            ] as [String: Any])
+            frames.append(Data("Content-Length: \(body.count)\r\n\r\n".utf8))
+            frames.append(body)
+        }
+        XCTAssertEqual(frames.withUnsafeBytes { write(publisher, $0.baseAddress!, frames.count) }, frames.count)
+    }
+
+    func testAStoresReplayIsPushedBeforeTheNextRequestUnsubscribes() throws {
+        try withServerOpeningItsOwnStore { queue in
+            let b = try subscribe(agent: "agent-b", tags: ["to-b", "to-all"])
+            let publisher = try connectClient()
+            defer { close(b); close(publisher) }
+            try initializeClient(fd: publisher, name: "publisher")
+
+            try replayThenSend(
+                "brain_unsubscribe", arguments: ["agent_id": "agent-b", "tags": ["to-b"]],
+                on: publisher, queueFile: queue
+            )
+            let answers = try readMCPMessages(fd: publisher, expectedCount: 2)
+            XCTAssertEqual(answers.compactMap { $0["id"] as? Int }, [3, 4])
+            XCTAssertEqual((answers.first?["result"] as? [String: Any])?["flushed_count"] as? Int, 2)
+            XCTAssertNil((answers.last?["result"] as? [String: Any])?["isError"])
+
+            try assertNextNotification(on: b, content: "please continue", tags: ["to-b"], rowTags: ["to-a"])
+            _ = try store(on: publisher, id: 5, content: "after leaving", tags: ["to-b"])
+            _ = try store(on: publisher, id: 6, content: "last note", tags: ["to-all"])
+            try assertNextNotification(on: b, content: "last note", tags: ["to-all"])
+        }
+    }
+
+    func testAStoresReplayIsNotPushedToWhoeverTheNextRequestSubscribes() throws {
+        try withServerOpeningItsOwnStore { queue in
+            let newcomer = try connectClient()
+            defer { close(newcomer) }
+            try initializeClient(fd: newcomer, name: "newcomer")
+
+            try replayThenSend(
+                "brain_subscribe", arguments: ["agent_id": "agent-new", "tags": ["to-b"]],
+                on: newcomer, queueFile: queue
+            )
+            try sendMCPRequest(on: newcomer, request: [
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": [
+                    "name": "brain_store", "arguments": ["content": "last note", "tags": ["to-b"]] as [String: Any],
+                ] as [String: Any],
+            ])
+
+            // Three answers and one push, read together: the reader drops what it was not asked for.
+            let received = try readMCPMessages(fd: newcomer, expectedCount: 4)
+            XCTAssertEqual((received.first?["result"] as? [String: Any])?["flushed_count"] as? Int, 2)
+            XCTAssertEqual(
+                received.compactMap { ($0["params"] as? [String: Any])?["content"] as? String }, ["last note"]
+            )
+            XCTAssertEqual(received.compactMap { $0["id"] as? Int }, [3, 4, 5])
+        }
+    }
+
     /// SQLite refuses to read one column that a repeated store does not need, so only the read
     /// for the push fails.
     func testAPushWhoseRowCannotBeReadIsLoggedByIDAndCode() throws {
