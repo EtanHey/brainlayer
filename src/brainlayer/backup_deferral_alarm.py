@@ -22,6 +22,7 @@ import platform
 import re
 import stat
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -246,10 +247,16 @@ def record_deferral(job_key: str, occurrence: str, reason: str, *, host: str) ->
     return True
 
 
-def clear(job_key: str) -> bool:
-    """Forget the occurrence's deferrals and clear its alarm; true when an alarm was showing."""
+def clear(job_key: str, *, unless: Callable[[], bool] = lambda: False) -> bool:
+    """Forget the occurrence's deferrals and clear its alarm; true when an alarm was showing.
+
+    `unless` is asked once the lock is held: a wait for it can outlast the caller's deadline, and
+    then the occurrence is still waiting and keeps its count.
+    """
     path = state_path()
     with _locked(path):
+        if unless():
+            return False
         state = _read(path)
         if state.pop(job_key, None) is not None:
             _write(path, state)

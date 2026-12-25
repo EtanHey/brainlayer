@@ -402,6 +402,7 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
         host = _host()
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         raise BackupGateDeferred(f"backup heavy-work gate host detection failed: {type(exc).__name__}") from exc
+    backup_overdue.new_run()
     upload = os.environ.get("BRAINLAYER_BACKUP_PHASE", "all") == "upload"
     lock = (
         Path(os.environ.get("BRAINLAYER_BACKUP_UPLOAD_LOCK_PATH", str(Path.home() / ".brainlayer-backup-upload.lock")))
@@ -459,6 +460,9 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
         remaining = window + (scheduled_due - wall_started).total_seconds()
         pressure_window_end = started + min(window, max(0, remaining))
 
+    def late() -> bool:
+        return time.monotonic() >= expires
+
     def stopped(signum, _frame):
         raise SystemExit(128 + signum)
 
@@ -468,7 +472,7 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
         while True:
             if due:
                 _check_scheduled_due_or_clear(due, job_key)
-            if time.monotonic() >= expires:
+            if late():
                 hours = (time.monotonic() - started) / 3600
                 raise BackupGateDeferred(
                     f"backup deferred {hours:g} h by the heavy-work gate since {since}: remaining phase window exhausted; "
@@ -525,8 +529,8 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                             reason = _pressure_reason(memory_limit, load_limit)
                     if due:
                         _check_scheduled_due_or_clear(due, job_key)
-                    # Last: every probe above, the log read included, can outlast the hard deadline.
-                    if reason is None and time.monotonic() < expires:
+                    # Every probe above, the log read included, can outlast the hard deadline.
+                    if reason is None and not late():
                         if reservation is not None:
                             reservation.release()
                         admitted = True
@@ -544,9 +548,13 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                             # Clear only the wait alert this gate raised; an older one waits for the backup's end.
                             report(job_key, None)
                         # Admission ends the occurrence's wait, whichever process escalated it.
-                        _escalation("clear", job_key)
-                        yield
-                        return
+                        _escalation("clear", job_key, unless=late)
+                        # The two clears wait for locks other processes hold, so the clock is read once
+                        # more. Nothing may come between this and the yield.
+                        if not late():
+                            yield
+                            return
+                        _log(log, "released")
                     if reason is None:
                         reason = "calendar admission deadline elapsed during resource probe"
                     try:

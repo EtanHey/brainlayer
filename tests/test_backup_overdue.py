@@ -89,7 +89,19 @@ def mac(monkeypatch):
         monkeypatch.setattr(alarm, "emit_alarm", state.alarms.append)
         if HAS_OVERDUE:
             monkeypatch.setattr(overdue, "_now", lambda: START + timedelta(seconds=state.seconds))
+            getattr(overdue, "new_run", lambda: None)()
         yield state
+
+
+@pytest.fixture
+def run(mac, monkeypatch):
+    """`backup_daily.main()` with only the child replaced; the child's receipt is what ends the alarm."""
+
+    def start(child):
+        monkeypatch.setattr(backup, "_supervise_backup_process", lambda seconds, **kwargs: child())
+        return backup.main()
+
+    return start
 
 
 def receipt(mac, *, hours_old, **fields):
@@ -356,7 +368,50 @@ def test_a_mac_without_a_name_cannot_prove_an_age(mac, monkeypatch):
     verified(mac, hours_old=1)
     monkeypatch.setenv("BRAINLAYER_MACHINE_ID", "not a name")
     assert wait_for_admission(mac) == 0
-    assert "could not be read (InvalidMachineIdError)" in showing()
+    assert showing().startswith("Backup overdue: this Mac's name could not be read (InvalidMachineIdError)")
+    assert "no verified backup is on record" not in showing()
+
+
+def _lookups(monkeypatch, *names):
+    """This Mac's name as each lookup answers it; an error is raised, and the last answer repeats."""
+    left, asked = list(names), []
+
+    def look_up(env=None):
+        asked.append(1)
+        name = left.pop(0) if len(left) > 1 else left[0]
+        if isinstance(name, Exception):
+            raise name
+        return name
+
+    monkeypatch.delenv("BRAINLAYER_MACHINE_ID")
+    monkeypatch.setattr(backup, "resolve_machine_id", look_up)
+    return asked
+
+
+def test_the_name_is_looked_up_once_per_run_so_a_later_failure_changes_nothing(mac, run, monkeypatch):
+    asked = _lookups(monkeypatch, "this-mac", backup.InvalidMachineIdError("no scutil"))
+    verified(mac, hours_old=1)
+    assert run(lambda: 1) == 1
+    assert len(asked) == 1
+    assert showing() is None and mac.alarms == []
+
+
+def test_a_name_that_could_not_be_read_before_the_lock_is_tried_again_under_it(mac, monkeypatch):
+    _lookups(monkeypatch, backup.InvalidMachineIdError("no scutil"), "this-mac")
+    verified(mac, hours_old=1)
+    mac.load = (40.0, 40.0, 40.0)
+    assert wait_for_admission(mac, give_up_after=60) is None
+    assert showing() is None
+
+
+def test_the_next_run_looks_the_name_up_again(mac, monkeypatch):
+    asked = _lookups(monkeypatch, "old-name", "this-mac")
+    verified(mac, hours_old=1)
+    assert wait_for_admission(mac) == 0
+    assert showing()
+    assert wait_for_admission(mac) == 0
+    assert len(asked) == 2
+    assert overdue.clear_if_verified()
 
 
 # The reading under the lock decides
@@ -410,6 +465,44 @@ def test_a_slow_log_read_under_the_lock_cannot_outlast_the_hard_deadline(mac, mo
     assert not _lock_held(mac)
     assert "deadline elapsed" in job_alerts.active_alerts()["backup-daily"]
     assert bool(showing()) is (hours_old == 30)
+    assert "running" not in (mac.home / "heavy.log").read_text()  # The log never says that a refused run ran.
+
+
+@pytest.mark.parametrize("hours_old", [30, 1])
+@pytest.mark.parametrize("held", ["deferral", "alert"])
+def test_a_wait_for_the_alarm_locks_cannot_outlast_the_hard_deadline(mac, run, monkeypatch, hours_old, held):
+    """Another process holds a state lock while the gate clears its wait; the child never starts late."""
+    verified(mac, hours_old=hours_old)
+    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_EXPECTED_ALL_SECONDS", "1")
+    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_RETRY_SECONDS", "5")
+    monkeypatch.setattr(backup, "_configured_backup_timeout_seconds", lambda: 16)
+    module, clear = (deferral, "clear") if held == "deferral" else (job_alerts, "report")
+    take, real, clearing = module._locked, getattr(module, clear), []
+
+    def waits(path):
+        if clearing:
+            mac.seconds += 16
+        return take(path)
+
+    def clears(*args, **kwargs):
+        gone = (held == "deferral" or args[1] is None) and _lock_held(mac)
+        clearing.extend([1] * gone)
+        try:
+            return real(*args, **kwargs)
+        finally:
+            clearing.clear()
+
+    refusals = ["disk space needs 50.000 GiB"]
+    mac.disk = lambda: refusals.pop() if refusals else None  # One wait, so there is an alert and a count to clear.
+    monkeypatch.setattr(module, "_locked", waits)
+    monkeypatch.setattr(module, clear, clears)
+    assert run(lambda: pytest.fail("the child started after the deadline")) == 75
+    assert not _lock_held(mac)
+    assert "deadline elapsed" in job_alerts.active_alerts()["backup-daily"]
+    log = (mac.home / "heavy.log").read_text()
+    assert log.count("backup_daily took") == log.count("backup_daily released") == 1
+    if held == "deferral":  # Not let in, so the wait goes on and its count is kept.
+        assert json.loads((mac.home / "deferrals.json").read_text())["backup-daily"]["count"] == 2
 
 
 # What is never waived
@@ -481,17 +574,6 @@ def test_an_upload_neither_needs_the_rule_nor_raises_the_alarm(mac, monkeypatch)
 
 
 # The whole run, and how the alarm ends
-
-
-@pytest.fixture
-def run(mac, monkeypatch):
-    """`backup_daily.main()` with only the child replaced; the child's receipt is what ends the alarm."""
-
-    def start(child):
-        monkeypatch.setattr(backup, "_supervise_backup_process", lambda seconds, **kwargs: child())
-        return backup.main()
-
-    return start
 
 
 def test_the_next_verified_backup_clears_the_alarm_and_a_new_episode_raises_it_again(mac, run):
@@ -591,13 +673,15 @@ def test_a_bad_timeout_setting_still_stops_the_run_but_not_the_alarm(mac, run, m
 def test_a_snapshot_refused_by_the_staging_lock_after_admission_is_named(mac, run):
     """The shape `_serialized_backup_run` writes: no snapshot, no Mac, and the child exits 1."""
     verified(mac, hours_old=27)
-    busy = f"backup already running in {mac.home}"
+    busy = "backup already running in staging"
 
     def child():
         mac.seconds += 3
         now = (START + timedelta(seconds=mac.seconds)).isoformat()
         row = {"attempted_at": now, "db": str(mac.home / "brainlayer.db"), "backup_log_provenance": "real"}
-        write_log(mac, row | {"error_type": "BackupAlreadyRunningError", "error": busy})
+        error = f"backup already running in {mac.home}/Private Folder/staging"
+        log = mac.home / "backup-daily.log"
+        backup._append_json_log(log, row | {"error_type": "BackupAlreadyRunningError", "error": error})
         return 1
 
     assert run(child) == 1
@@ -608,6 +692,84 @@ def test_a_snapshot_refused_by_the_staging_lock_after_admission_is_named(mac, ru
     assert busy in seen[0]  # Still true, and still said, while the next run works.
     assert "exit code 1" in showing()  # That run left no reason of its own.
     assert len(mac.alarms) == 1
+
+
+def test_the_alarm_follows_every_new_failure(mac, run):
+    verified(mac, hours_old=27)
+
+    def fails(error):
+        raise RuntimeError(error)
+
+    for error in ("disk 1 is gone: a", "disk 1 is gone: b", "disk 2 is gone: b"):
+        with pytest.raises(RuntimeError):
+            run(lambda: fails(error))
+        assert showing().endswith(f"The last run failed: RuntimeError: {error}")
+    for code in (1, 124):
+        assert run(lambda: code) == code
+        assert f"exit code {code} " in showing()
+    assert len(mac.alarms) == inbox_blocks(mac) == 1
+
+
+@pytest.mark.parametrize(
+    "theirs", [{}, {"run_id": "f" * 32}, {"run_id": None}, {"machine_id": "other-mac"}, {"phase": "upload"}]
+)
+def test_an_error_another_run_logged_meanwhile_is_never_named(mac, run, theirs):
+    verified(mac, hours_old=27)
+
+    def child():
+        mac.seconds += 3
+        now = (START + timedelta(seconds=mac.seconds)).isoformat()
+        row = {"attempted_at": now, "db": str(mac.home / "brainlayer.db"), "backup_log_provenance": "real"}
+        write_log(mac, row | {"error_type": "HttpError", "error": "drive quota exceeded"} | theirs)
+        return 1
+
+    assert run(child) == 1
+    assert "drive quota" not in showing()
+    assert "The last run failed: it ended with exit code 1 and no verified backup" in showing()
+
+
+def test_every_receipt_of_one_run_carries_its_id_and_no_id_outlives_it(mac, run, monkeypatch):
+    log, ids = mac.home / "backup-daily.log", []
+    monkeypatch.setenv("BRAINLAYER_BACKUP_RUN_ID", "inherited")
+
+    def child():
+        ids.append(os.environ["BRAINLAYER_BACKUP_RUN_ID"])  # `_supervise_backup_process` copies the environment.
+        backup._append_json_log(log, receipt(mac, hours_old=0))
+        backup._append_json_log(log, receipt(mac, hours_old=0))
+        return 0
+
+    assert run(child) == run(child) == 0
+    backup._append_json_log(log, receipt(mac, hours_old=0))
+    logged = [json.loads(line).get("run_id") for line in log.read_text().splitlines()]
+    assert logged == [ids[0], ids[0], ids[1], ids[1], None]
+    assert len({*ids, "inherited"}) == 3
+
+
+def test_what_leaves_the_mac_has_one_bounded_line_without_secrets_or_folders(mac, run):
+    verified(mac, hours_old=25.9)
+    key = "AIza" + "SyA0madeup0madeup0madeup0madeup0mad"
+    random = "abcDEF123456789" + "xyzQWERTY987"
+    error = (
+        f"Authorization: Bearer madeup{'0' * 6} key={key} token {random}\n"
+        f"cannot copy '/srv/someone/Private Folder/a b/live.db' or {mac.home}, "
+        "file:///Volumes/Secret Disk/copy.db: failed " + "x" * 2000
+    )
+
+    def child():
+        mac.seconds += 3600
+        raise RuntimeError(error)
+
+    with pytest.raises(RuntimeError):
+        run(child)
+    [event] = mac.alarms
+    sent = event.context["cause"]
+    assert showing().endswith(f"The last run failed: {sent}")
+    assert sent.startswith("RuntimeError: Authorization: Bearer [REDACTED] key=[REDACTED:google] token [REDACTED] ")
+    assert "cannot copy 'live.db' or ~, file:copy.db: failed xxx" in sent
+    for text in (showing(), event.human_message(), (mac.home / "inbox.md").read_text()):
+        for private in ("madeup", random, "someone", "Private", "Folder", "Secret", str(mac.home)):
+            assert private not in text
+    assert len(sent) == deferral.REASON_LIMIT and "\n" not in sent
 
 
 def test_a_child_that_defers_after_admission_is_named(mac, run):

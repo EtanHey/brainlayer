@@ -200,7 +200,8 @@ lock still stop it. An age that cannot be proven counts as overdue: no log, a lo
 read, no verified backup of this Mac in it, or only receipts dated in the future. A receipt that
 proves nothing can still revoke the backup it names. The log is read again under the lock, after the
 disk check, and that one reading decides both whether pressure counts and whether the alarm shows. The
-admission deadline is checked once more after it. A needless run costs a slow
+admission deadline is checked again after it, and once more after the waiting alerts are cleared, right
+before the run is let in. This Mac's name is looked up once per run. A needless run costs a slow
 hour, a needless wait costs the day's only copy. A first backup on a new Mac therefore shows the
 alarm until it is verified.
 
@@ -253,7 +254,10 @@ verified backup and one of three things: that load no longer holds a run back, w
 try back (another lane's lock, disk space), or why the last run failed. So a run that errors, before
 or after it was let in, raises it too. The deferral alarm above counts one wait; this one measures the
 backup, so a long wait on an old backup shows both. It is raised once per overdue backup, with one `BACKUP_OVERDUE` line on stderr
-and one inbox block; later tries only update the cause. It clears when a newer verified backup is in
+and one inbox block; later tries only update the cause. For a failed run that is the error its own
+receipts hold: they carry the run's `run_id`, so an upload or another Mac that writes to the log
+meanwhile is never named. The cause is one line of at most 300 characters, without secrets, and of a
+path only the last name is left. When this Mac's name cannot be read, the alarm says that. It clears when a newer verified backup is in
 the log, at the end of that run or at the next health check, and never because a run was admitted, a
 wait ended or the setting was raised.
 

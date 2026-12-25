@@ -103,6 +103,7 @@ BACKUP_DEFERRED_EXIT_CODE = 75
 BACKUP_LOCAL_MAX_AGE_HOURS_ENV = "BRAINLAYER_BACKUP_LOCAL_MAX_AGE_HOURS"
 BACKUP_REUSE_VERIFIED_MAX_AGE_HOURS_ENV = "BRAINLAYER_BACKUP_REUSE_VERIFIED_MAX_AGE_HOURS"
 BACKUP_SUPERVISED_CHILD_ENV = "BRAINLAYER_BACKUP_SUPERVISED_CHILD"
+BACKUP_RUN_ID_ENV = "BRAINLAYER_BACKUP_RUN_ID"
 BACKUP_INVOCATION_ENV = "BRAINLAYER_BACKUP_INVOCATION_ID"
 # Policy fields are measured for the current process (S3) and upload thread.
 _POLICY_RECEIPT_KEYS = frozenset(
@@ -383,6 +384,8 @@ def _append_json_log(path: Path, payload: dict[str, Any]) -> None:
     }
     if "uploaded" in payload:
         payload.setdefault("snapshot_created_at", None)
+    if run_id := os.environ.get(BACKUP_RUN_ID_ENV):
+        payload["run_id"] = run_id  # Runs overlap in this log; the overdue alarm names only its own run's error.
     path = Path(path).expanduser()
     path.parent.mkdir(parents=True, exist_ok=True)
     with os.fdopen(os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600), "a", encoding="utf-8") as handle:
@@ -5431,7 +5434,8 @@ def main(argv: list[str] | None = None) -> int:
 
     phase = os.environ.get("BRAINLAYER_BACKUP_PHASE", "all")
     key = "backup-snapshot" if phase == "snapshot" else "backup-daily"
-    started = backup_overdue._now()
+    # The child inherits it, so every receipt of this run carries it.
+    run_id = os.environ[BACKUP_RUN_ID_ENV] = uuid.uuid4().hex
     code, problem = None, "it was interrupted"
     try:
         code = _admit_and_run()
@@ -5446,7 +5450,8 @@ def main(argv: list[str] | None = None) -> int:
         # The receipt decides, not the exit code: a verified backup can still end in an error.
         _escalation("clear_if_verified", module=backup_overdue)
         if phase != "upload":  # However the run ended, the backup may be overdue by now.
-            _escalation("after_run", key, started, code == BACKUP_DEFERRED_EXIT_CODE, problem, module=backup_overdue)
+            _escalation("after_run", key, run_id, code == BACKUP_DEFERRED_EXIT_CODE, problem, module=backup_overdue)
+        os.environ.pop(BACKUP_RUN_ID_ENV, None)
     return code
 
 
