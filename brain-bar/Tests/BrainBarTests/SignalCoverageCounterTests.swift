@@ -50,11 +50,11 @@ final class SignalCoverageCounterTests: XCTestCase {
                 case "archive": try run(writer, "UPDATE chunks SET archived_at = '2026-12-25' WHERE id = '\(id)'")
                 case "unarchive": try run(writer, "UPDATE chunks SET archived_at = NULL WHERE archived_at IS NOT NULL")
                 case "supersede": try run(writer, "UPDATE chunks SET superseded_by = 'x', status = 'superseded' WHERE id = '\(id)'")
-                case "merge": try run(writer, "UPDATE chunks SET aggregated_into = 'x', archived_at = '2026-12-25' WHERE id = '\(id)'")
+                case "merge": try run(writer, "UPDATE chunks SET aggregated_into = 'x', archived_at = '2026-12-25', status = 'superseded' WHERE id = '\(id)'")
                 case "delete": try run(writer, "DELETE FROM chunks WHERE id = '\(id)'")
                 case "reuse rowid":
                     try run(writer, "DELETE FROM chunks WHERE rowid = (SELECT max(rowid) FROM chunks)")
-                    try run(writer, "INSERT INTO chunks(id, content, superseded_by, status) VALUES ('note-\(next)', 'invented', 'x', 'active')")
+                    try run(writer, "INSERT INTO chunks(id, content, superseded_by, status) VALUES ('note-\(next)', 'invented', 'x', 'superseded')")
                 case "replace row": try run(writer, "INSERT OR REPLACE INTO chunks(id, content, status) VALUES ('\(id)', 'again', 'active')")
                 case "drop vector": try run(writer, "DELETE FROM chunk_vectors_rowids WHERE id = '\(id)'")
                 case "vector without note": try run(writer, "INSERT INTO chunk_vectors_rowids(id) VALUES ('gone-\(next)')")
@@ -87,18 +87,21 @@ final class SignalCoverageCounterTests: XCTestCase {
         print("coverage parity: \(states) states, \(differing.count) distinct, \(done.sorted { $0.key < $1.key })")
     }
 
-    /// No writer in the repo does this. The daily full count is what finds it.
-    func testAnEditNoIndexShowsIsFoundByTheDailyFullCount() throws {
+    /// Writers set `status` with every supersede or merge, so neither of these comes from one. The daily full count
+    /// is what finds them: a supersede without a status, and a merge without one whose archiving the decay job undid.
+    func testEditsNoIndexShowsAreFoundByTheDailyFullCount() throws {
         let clock = Clock()
         let writer = try newStore(notes: 20)
         defer { close(writer) }
         let counter = counter(now: { clock.now })
         XCTAssertEqual(try counter.snapshot(includeTextCounts: false).eligibleChunkCount, 20)
         try run(writer, "UPDATE chunks SET superseded_by = 'by hand' WHERE id = 'note-7'")
+        try run(writer, "UPDATE chunks SET aggregated_into = 'by hand', archived_at = '2026-12-25' WHERE id = 'note-8'")
+        try run(writer, "UPDATE chunks SET archived_at = NULL WHERE id = 'note-8'")
         clock.now += 3_600
         XCTAssertEqual(try counter.snapshot(includeTextCounts: false).eligibleChunkCount, 20)
         clock.now += SignalCoverageCounter.fullCountInterval
-        XCTAssertEqual(try counter.snapshot(includeTextCounts: false).eligibleChunkCount, 19)
+        XCTAssertEqual(try counter.snapshot(includeTextCounts: false).eligibleChunkCount, 18)
     }
 
     // MARK: Order of events, forced between two pieces

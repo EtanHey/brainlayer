@@ -7,9 +7,9 @@ import SQLite3
 /// note itself, and reading all of them is most of the store. So that answer is kept in memory, one word per
 /// note, next to a signature of what the store's own indexes say about the note: its id, its status, and
 /// whether it is archived. A round reads those indexes, never the notes, and rereads only the notes whose
-/// signature changed. Every writer that supersedes, merges or archives a note changes its status or its
-/// `archived_at` with it. An edit that changes neither (text emptied in place, `superseded_by` set by hand)
-/// is found by the full count, which runs on the first round and then once every `fullCountInterval`.
+/// signature changed. Writers set the status of a note they supersede or merge. An edit that leaves the
+/// signature as it was (text emptied in place, `superseded_by` set by hand) is found by the full count, which
+/// runs on the first round and then once every `fullCountInterval`.
 ///
 /// Nothing here writes, and no read transaction covers more than `pieceSize` notes plus one pass over the
 /// indexes, so the write-ahead file can be reset while a full count runs.
