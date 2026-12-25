@@ -29,23 +29,27 @@ class BackupOccurrenceEnded(BackupGateDeferred):
     """The scheduled occurrence moved, was disabled or expired: nothing is left to wait for."""
 
 
-def _escalation(action: str, *args, module=None, **kwargs) -> None:
-    """Alarm bookkeeping never blocks admission, and its failure is never silent."""
+def _escalation(action: str, *args, module=None, **kwargs):
+    """Alarm bookkeeping never blocks admission, and its failure is never silent (and returns None)."""
     from . import backup_deferral_alarm
 
     try:
-        getattr(module or backup_deferral_alarm, action)(*args, **kwargs)
+        return getattr(module or backup_deferral_alarm, action)(*args, **kwargs)
     except Exception as exc:  # Any bookkeeping bug: logged loudly, never an aborted gate.
         message = f"backup deferral escalation {action} failed: {type(exc).__name__}: {exc}"
         print(f"brainlayer {message}", file=sys.stderr, flush=True)
         logging.getLogger(__name__).warning(message)
+        return None
 
 
-def _number(name: str, default: float) -> float:
-    value = float(os.environ.get(f"BRAINLAYER_BACKUP_HEAVY_{name}", default))
-    if not math.isfinite(value) or value <= 0:
-        raise ValueError(f"BRAINLAYER_BACKUP_HEAVY_{name} must be finite and positive")
-    return value
+def _number(name: str, default: float, *, zero_ok: bool = False) -> float:
+    from .backup_overdue import setting
+
+    return setting(f"BRAINLAYER_BACKUP_HEAVY_{name}", default, zero_ok=zero_ok)
+
+
+def host_free_gib(host: str) -> float:
+    return _number("HOST_FREE_GIB", 40 if host == "m4" else 0, zero_ok=True)
 
 
 def _sysctl(key: str) -> str:
@@ -99,7 +103,8 @@ def _pressure_reason(memory_limit: float, load_limit: float) -> str | None:
             return "non-finite memory/load measurement"
         if memory >= memory_limit or load >= load_limit:
             return f"{memory_reason}, load {load:.2f} (under {load_limit:g})"
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+    except (AttributeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        # AttributeError: a platform without `os.getloadavg`.
         return f"resource probe unavailable: {type(exc).__name__}"
     return None
 
@@ -116,9 +121,7 @@ def _disk_reason(host: str, failed_proofs: set[tuple] | None = None, *, deadline
     """
     from . import backup_daily as backup
 
-    floor_gib = float(os.environ.get("BRAINLAYER_BACKUP_HEAVY_HOST_FREE_GIB", 40 if host == "m4" else 0))
-    if not math.isfinite(floor_gib) or floor_gib < 0:
-        raise ValueError("BRAINLAYER_BACKUP_HEAVY_HOST_FREE_GIB must be finite and nonnegative")
+    floor_gib = host_free_gib(host)
     try:
         staging = Path(os.environ.get("BRAINLAYER_BACKUP_STAGING_DIR", str(backup.DEFAULT_STAGING_DIR))).expanduser()
         backup._sweep_clones_before_admission(staging)
@@ -473,6 +476,7 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                 )
             past_window = time.monotonic() >= pressure_window_end
             # Read on every try: the age can cross the limit, or another run can verify a backup.
+            # It only opens the way to the lock; the reading under the lock decides.
             age = None if upload else backup_overdue.read_age()
             overdue = age is not None and age.overdue
             # Pressure first: the disk check may prove and reclaim raws, which is heavy I/O.
@@ -506,16 +510,22 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                 if reason is not None and reservation is not None:
                     reason = reservation.check(publish=True) or reason
                 if owned_fd is not None:
-                    reason = reservation.check() if reservation is not None else None
-                    past_window = time.monotonic() >= pressure_window_end
+                    # The disk check can take minutes, so the clocks are read after it.
                     reason = (
-                        reason
-                        or (None if upload or past_window or overdue else _pressure_reason(memory_limit, load_limit))
+                        (reservation.check() if reservation is not None else None)
                         or _disk_reason(host, failed_proofs, deadline=deadline)
                         or (_upload_staging_reason() if upload else None)
                     )
+                    if reason is None and not upload:
+                        # One reading both raises the alarm and waives pressure, so neither comes alone.
+                        age = _escalation("raise_alarm", job_key, module=backup_overdue) or backup_overdue.read_age()
+                        overdue = age.overdue
+                        past_window = time.monotonic() >= pressure_window_end
+                        if not past_window and not overdue:
+                            reason = _pressure_reason(memory_limit, load_limit)
                     if due:
                         _check_scheduled_due_or_clear(due, job_key)
+                    # Last: every probe above, the log read included, can outlast the hard deadline.
                     if reason is None and time.monotonic() < expires:
                         if reservation is not None:
                             reservation.release()
@@ -530,7 +540,6 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                         if overdue:
                             proof = age.verified_at.isoformat(timespec="seconds") if age.verified_at else age.problem
                             _log(log, f"running overdue (last verified backup: {proof}); ignoring pressure/load")
-                            _escalation("raise_alarm", job_key, module=backup_overdue)
                         if waited:
                             # Clear only the wait alert this gate raised; an older one waits for the backup's end.
                             report(job_key, None)

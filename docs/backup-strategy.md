@@ -192,13 +192,21 @@ the window from their own gate start.
 **Overdue backups.** A window counted from a process or a due time cannot see that every run before
 this one gave up too. So the gate also reads the age of the last verified backup of this database,
 local or on Drive, from the receipts in `backup-daily.log`: the clock the health check's local
-backup row uses. No process or Mac restart resets it. Once that backup is older than
+backup row uses. Only receipts that name this Mac (`machine_id`, recorded since v1.5.30) count: a
+copied home folder brings another Mac's log along. No process or Mac restart resets it. Once that backup is older than
 `BRAINLAYER_BACKUP_OVERDUE_HOURS`, snapshot and `all` runs stop waiting for memory pressure and load
 at once, and a run that is already waiting goes ahead at that moment. Disk space and another lane's
 lock still stop it. An age that cannot be proven counts as overdue: no log, a log that cannot be
-read, no verified backup in it, or only receipts dated in the future. A needless run costs a slow
+read, no verified backup of this Mac in it, or only receipts dated in the future. A receipt that
+proves nothing can still revoke the backup it names. The log is read again under the lock, after the
+disk check, and that one reading decides both whether pressure counts and whether the alarm shows. The
+admission deadline is checked once more after it. A needless run costs a slow
 hour, a needless wait costs the day's only copy. A first backup on a new Mac therefore shows the
 alarm until it is verified.
+
+A bad number in one of the numeric `BRAINLAYER_BACKUP_HEAVY_*` settings below, or in
+`BRAINLAYER_BACKUP_CLONE_WRITE_BYTES_PER_SECOND`, logs a warning and uses the default; it never stops
+the backup.
 
 | Environment variable | Default / meaning |
 | --- | --- |
@@ -241,9 +249,10 @@ upload phase uses the same gate, so a deferred Drive upload escalates the same w
 **Overdue alarm.** While the last verified backup is past `BRAINLAYER_BACKUP_OVERDUE_HOURS`, a
 snapshot or `all` run raises one `backup-overdue-deferral-alarm` job alert, scheduled, recovery and
 manual runs alike. BrainBar shows it as a red dot and the health check lists it. It names the last
-verified backup and either says load no longer holds a run back or names what the run still waits
-for, such as another lane's lock or disk space. The deferral alarm above counts one wait; this one
-measures the backup. It is raised once per overdue backup, with one `BACKUP_OVERDUE` line on stderr
+verified backup and one of three things: that load no longer holds a run back, what held the last
+try back (another lane's lock, disk space), or why the last run failed. So a run that errors, before
+or after it was let in, raises it too. The deferral alarm above counts one wait; this one measures the
+backup, so a long wait on an old backup shows both. It is raised once per overdue backup, with one `BACKUP_OVERDUE` line on stderr
 and one inbox block; later tries only update the cause. It clears when a newer verified backup is in
 the log, at the end of that run or at the next health check, and never because a run was admitted, a
 wait ended or the setting was raised.

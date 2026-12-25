@@ -255,7 +255,7 @@ final class BrainBarStatusSnapshotTests: XCTestCase {
     func testBackupOverdueAlarmIsADot() {
         var inputs = Self.healthy()
         let alarm = "Backup overdue: the last verified backup is from 2026-10-25T12:55:00+02:00, more than 26 h ago. "
-            + "A run is still waiting: heavy lock held by another lane (never cleared by backup)"
+            + "The last try was held back: heavy lock held by another lane (never cleared by backup)"
         inputs.jobAlerts = BrainBarJobAlerts(active: ["backup-overdue-deferral-alarm": alarm],
                                              reportedAt: ["backup-overdue-deferral-alarm": Self.hoursAgo(30)])
         let (_, value) = Self.assertAgree(inputs, dot: true, "overdue alarm")

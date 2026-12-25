@@ -387,6 +387,7 @@ def test_dated_recovery_rechecks_pressure_window_under_lock(dated_admission, mon
         return None
 
     monkeypatch.setattr(gate, "_sysctl", sysctl)
+    monkeypatch.setattr(gate.os, "cpu_count", lambda: 10)
     monkeypatch.setattr(gate.os, "getloadavg", lambda: (0, 5, 0))
     monkeypatch.setattr(gate, "_disk_reason", disk)
     if admitted:
@@ -453,10 +454,23 @@ def test_past_window_still_waits_for_another_lanes_lock(admission, monkeypatch):
 
 
 @pytest.mark.parametrize("value", ["nan", "inf", "0", "-1"])
-def test_invalid_config_fails_before_admission(admission, monkeypatch, value):
-    path, _ = admission
+def test_invalid_config_warns_and_uses_the_default(admission, monkeypatch, caplog, value):
+    """One typo used to stop every backup from then on."""
+    path, clock = admission
+    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_WINDOW_SECONDS", "9000")
     monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_RETRY_SECONDS", value)
-    with pytest.raises(ValueError):
+    monkeypatch.setattr(gate, "_pressure_reason", lambda *args: "busy" if clock[0] < 1 else None)
+    monkeypatch.setattr(backup, "_supervise_backup_process", lambda seconds: 0)
+    assert backup.main() == 0
+    assert clock[0] == 600  # The default retry.
+    assert "BRAINLAYER_BACKUP_HEAVY_RETRY_SECONDS" in caplog.text
+    assert not (path / "lock").exists()
+
+
+def test_an_error_in_the_gate_releases_the_lock_and_is_reported(admission, monkeypatch):
+    path, _ = admission
+    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_LOG_PATH", str(path))
+    with pytest.raises(IsADirectoryError):
         backup.main()
     assert not (path / "lock").exists()
     assert "backup-daily" in job_alerts.active_alerts()
@@ -716,11 +730,11 @@ def test_unmeasurable_disk_is_not_waived_past_window(disk_admission, monkeypatch
 
 
 @pytest.mark.parametrize("floor", ["-1", "nan", "inf"])
-def test_invalid_host_floor_fails_closed(disk_admission, monkeypatch, floor):
+def test_invalid_host_floor_keeps_the_default_floor(disk_admission, monkeypatch, floor):
     path, _, _ = disk_admission
     monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST_FREE_GIB", floor)
-    with pytest.raises(ValueError):
-        backup.main()
+    assert backup.main() == 75  # 58 GiB are free: enough for the backup, not for the M4's 40 on top.
+    assert "peak plus 40 GiB host floor" in job_alerts.active_alerts()["backup-daily"]
     assert not (path / "lock").exists()
 
 

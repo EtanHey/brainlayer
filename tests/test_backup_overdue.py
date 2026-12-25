@@ -25,6 +25,7 @@ from brainlayer import backup_heavy_gate as gate
 
 ALERT = "backup-overdue-deferral-alarm"
 START = datetime(2026, 12, 25, 1, 0, tzinfo=UTC)
+REAL_TIMEOUT = backup._configured_backup_timeout_seconds
 LOCK_BUSY = "heavy lock held by another lane (never cleared by backup)"
 HAS_OVERDUE = importlib.util.find_spec("brainlayer.backup_overdue") is not None
 overdue = importlib.import_module("brainlayer.backup_overdue") if HAS_OVERDUE else None
@@ -40,6 +41,7 @@ def mac(monkeypatch):
         for name, value in {
             "HOME": home,
             "BRAINLAYER_DB": home / "brainlayer.db",
+            "BRAINLAYER_MACHINE_ID": "this-mac",
             "BRAINLAYER_BACKUP_HEAVY_HOST": "m1",
             "BRAINLAYER_BACKUP_HEAVY_LOCK_PATH": home / "lock",
             "BRAINLAYER_BACKUP_UPLOAD_LOCK_PATH": home / "upload.lock",
@@ -67,8 +69,12 @@ def mac(monkeypatch):
         (home / "inbox.md").write_text("# inbox\n")
         state = SimpleNamespace(home=home, seconds=0.0, load=(1.0, 1.0, 1.0), level="1", disk=None, alarms=[])
 
+        dozed = set()
+
         def sleep(seconds):
-            assert seconds > 0, "the gate would spin"
+            # Zero is fine once: the gate then sees that its deadline is over.
+            assert seconds > 0 or state.seconds not in dozed, "the gate would spin"
+            dozed.add(state.seconds)
             state.seconds += seconds
 
         clock = SimpleNamespace(monotonic=lambda: state.seconds, sleep=sleep)
@@ -90,6 +96,7 @@ def receipt(mac, *, hours_old, **fields):
     created = START + timedelta(seconds=mac.seconds) - timedelta(hours=hours_old)
     return {
         "backup_log_provenance": "real",
+        "machine_id": "this-mac",
         "db": str(mac.home / "brainlayer.db"),
         "snapshot": str(mac.home / f"{created:%Y-%m-%d}.db.zst"),
         "attempted_at": created.isoformat(),
@@ -172,7 +179,7 @@ def test_past_26_hours_load_and_memory_pressure_are_waived_at_once_with_an_alarm
     mac.load, mac.level = (load,) * 3, level
     assert wait_for_admission(mac, give_up_after=3600) == 0
     assert "more than 26 h ago" in showing()
-    assert "waiting" not in showing()
+    assert showing().endswith("Load and memory pressure no longer hold a run back.")
     assert [item.code for item in mac.alarms] == ["BACKUP_OVERDUE"]
     assert inbox_blocks(mac) == 1
     assert "running overdue" in (mac.home / "heavy.log").read_text()
@@ -249,6 +256,38 @@ def _snapshot_from_the_future(mac):
     verified(mac, hours_old=-500, attempted_at=(START - timedelta(hours=1)).isoformat())
 
 
+def _another_mac(mac):
+    """The database path is the same on every Mac of one owner; a copied home brings its log along."""
+    verified(mac, hours_old=1, machine_id="other-mac")
+
+
+def _no_mac(mac):
+    row = receipt(mac, hours_old=1)
+    del row["machine_id"]
+    write_log(mac, row)
+
+
+def _revoked_by_a_receipt(mac, **fields):
+    row = receipt(mac, hours_old=1)
+    write_log(mac, row, row | fields)
+
+
+def _tomorrow():
+    return (START + timedelta(hours=24)).isoformat()
+
+
+def _revoked_by_an_error_from_the_future(mac):
+    _revoked_by_a_receipt(mac, verification_error="bad", snapshot_created_at=_tomorrow())
+
+
+def _revoked_by_a_checksum_from_the_future(mac):
+    _revoked_by_a_receipt(mac, drive_md5_match=False, snapshot_created_at=_tomorrow(), attempted_at=_tomorrow())
+
+
+def _revoked_by_a_receipt_without_a_mac(mac):
+    _revoked_by_a_receipt(mac, verification_error="bad", machine_id=None)
+
+
 def _odd_types(mac):
     verified(mac, hours_old=1, snapshot_created_at=7, attempted_at=["x"])
 
@@ -265,6 +304,11 @@ def _odd_types(mac):
         _other_database,
         _from_the_future,
         _snapshot_from_the_future,
+        _another_mac,
+        _no_mac,
+        _revoked_by_an_error_from_the_future,
+        _revoked_by_a_checksum_from_the_future,
+        _revoked_by_a_receipt_without_a_mac,
         _odd_types,
     ],
 )
@@ -277,11 +321,95 @@ def test_an_age_that_cannot_be_proven_counts_as_overdue(mac, log):
 
 def test_a_damaged_line_does_not_hide_the_proof_around_it(mac):
     verified(mac, hours_old=1)
+    verified(mac, hours_old=3, machine_id=["this-mac"])
     with (mac.home / "backup-daily.log").open("ab") as log:
         log.write(b"\x00garbage\n")
     mac.load = (40.0, 40.0, 40.0)
     assert wait_for_admission(mac, give_up_after=60) is None
     assert showing() is None
+
+
+def test_another_macs_receipts_change_nothing_here(mac):
+    """Same database path, same snapshot name: its revocation is not ours, and its backup clears nothing."""
+    row = receipt(mac, hours_old=1)
+    write_log(mac, row, row | {"machine_id": "other-mac", "verification_error": "bad"})
+    mac.load = (40.0, 40.0, 40.0)
+    assert wait_for_admission(mac, give_up_after=60) is None
+    assert showing() is None
+    mac.seconds += 26 * 3600
+    assert wait_for_admission(mac, give_up_after=60) == 0
+    assert showing()
+    verified(mac, hours_old=0, machine_id="other-mac")
+    assert not overdue.clear_if_verified()
+    assert showing()
+    verified(mac, hours_old=0)
+    assert overdue.clear_if_verified()
+
+
+def test_this_macs_own_former_name_still_counts(mac, monkeypatch):
+    monkeypatch.setitem(backup.PRIOR_MACHINE_IDS, "this-mac", ("old-name",))
+    verified(mac, hours_old=1, machine_id="old-name")
+    assert not overdue.read_age().overdue
+
+
+def test_a_mac_without_a_name_cannot_prove_an_age(mac, monkeypatch):
+    verified(mac, hours_old=1)
+    monkeypatch.setenv("BRAINLAYER_MACHINE_ID", "not a name")
+    assert wait_for_admission(mac) == 0
+    assert "could not be read (InvalidMachineIdError)" in showing()
+
+
+# The reading under the lock decides
+
+
+def _lock_held(mac):
+    return (mac.home / "lock").exists()
+
+
+def test_a_backup_verified_before_the_lock_was_taken_brings_the_load_limit_back(mac):
+    verified(mac, hours_old=30)
+    mac.load = (40.0, 40.0, 40.0)
+
+    def disk():  # Another run finishes while this one looks at the disk.
+        if not overdue_seen:
+            overdue_seen.append(True)
+            verified(mac, hours_old=0)
+
+    overdue_seen = []
+    mac.disk = disk
+    assert wait_for_admission(mac, give_up_after=60) is None
+    assert "load 40.00" in job_alerts.active_alerts()["backup-daily"]
+    assert showing() is None
+    assert not _lock_held(mac)
+
+
+def test_a_backup_that_turns_26_hours_old_during_the_probes_raises_the_alarm(mac):
+    verified(mac, hours_old=25.999)
+
+    def disk():
+        mac.seconds += 3
+
+    mac.disk = disk
+    assert wait_for_admission(mac) == 6
+    assert showing()
+
+
+@pytest.mark.parametrize("hours_old", [30, 1])
+def test_a_slow_log_read_under_the_lock_cannot_outlast_the_hard_deadline(mac, monkeypatch, hours_old):
+    """A recovery retry has 15 seconds; the log is read in full under the lock."""
+    verified(mac, hours_old=hours_old)
+    read = backup._read_backup_receipts
+
+    def slow(*args, **kwargs):
+        if _lock_held(mac):
+            mac.seconds += 16
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(backup, "_read_backup_receipts", slow)
+    assert wait_for_admission(mac, give_up_after=15) is None
+    assert not _lock_held(mac)
+    assert "deadline elapsed" in job_alerts.active_alerts()["backup-daily"]
+    assert bool(showing()) is (hours_old == 30)
 
 
 # What is never waived
@@ -293,7 +421,9 @@ def test_a_full_disk_still_stops_an_overdue_run_and_the_alarm_says_so_once(mac):
     mac.disk = lambda: f"disk space needs 50.000 GiB, has {9 + mac.seconds / 1e6:.3f} GiB available"
     assert wait_for_admission(mac, give_up_after=3 * 3600) is None
     assert wait_for_admission(mac, give_up_after=3 * 3600) is None
-    assert "still waiting: disk space needs 50.000 GiB, has 9.000 GiB" in showing()  # One text, not one per try.
+    assert (
+        "last try was held back: disk space needs 50.000 GiB, has 9.000 GiB" in showing()
+    )  # One text, not one per try.
     assert len(mac.alarms) == inbox_blocks(mac) == 1
     assert not (mac.home / "lock").exists()
 
@@ -305,7 +435,7 @@ def test_another_lanes_lock_is_never_cleared_and_the_alarm_says_so(mac):
     assert wait_for_admission(mac, give_up_after=1800) is None
     assert showing() is None
     assert wait_for_admission(mac, give_up_after=3600) is None
-    assert f"still waiting: {LOCK_BUSY}" in showing()
+    assert f"held back: {LOCK_BUSY}" in showing()
     assert (mac.home / "lock" / "owner").read_text() == "another lane"
 
 
@@ -324,7 +454,7 @@ def test_a_scheduled_run_behind_both_heavy_slots_says_so_too(mac, monkeypatch):
             with gate.backup_heavy_gate(deadline=mac.seconds + 15, job_key="backup-snapshot"):
                 pytest.fail("ran without a heavy slot")
         mac.seconds += 300
-    assert f"still waiting: {LOCK_BUSY}" in showing()
+    assert f"held back: {LOCK_BUSY}" in showing()
     assert len(mac.alarms) == 1
     assert (mac.home / ".m4-heavy.lock").is_dir() and (mac.home / ".m4-heavy-2.lock").is_dir()
 
@@ -336,10 +466,10 @@ def test_the_alarm_follows_a_new_cause_without_being_raised_again(mac):
     (mac.home / "lock").rmdir()
     mac.disk = lambda: "disk space needs 50.000 GiB, has 9.000 GiB available"
     assert wait_for_admission(mac, give_up_after=60) is None
-    assert "still waiting: disk space" in showing()
+    assert "held back: disk space" in showing()
     mac.disk = None
     assert wait_for_admission(mac, give_up_after=60) == 0
-    assert "waiting" not in showing()
+    assert "held back" not in showing()
     assert len(mac.alarms) == inbox_blocks(mac) == 1
 
 
@@ -401,7 +531,158 @@ def test_a_run_refused_before_the_gates_first_try_still_raises_the_alarm(mac, ru
     verified(mac, hours_old=27)
     monkeypatch.setattr(backup, "_configured_backup_timeout_seconds", lambda: 30)
     assert run(lambda: pytest.fail("started without time to finish")) == 75
-    assert "still waiting: backup phase all deferred" in showing()
+    assert "held back: backup phase all deferred" in showing()
+
+
+@pytest.mark.parametrize(
+    "ending",
+    [
+        lambda: 1,
+        lambda: 124,
+        lambda: 0,  # Says it is fine, and left no verified backup.
+        lambda: (_ for _ in ()).throw(RuntimeError("boom")),
+        lambda: (_ for _ in ()).throw(SystemExit(143)),
+    ],
+)
+def test_a_run_let_in_before_26_hours_that_ends_after_them_without_a_backup_alarms(mac, run, ending):
+    verified(mac, hours_old=25.9)
+
+    def child():
+        mac.seconds += 10 * 3600
+        return ending()
+
+    try:
+        run(child)
+    except (RuntimeError, SystemExit):
+        pass
+    assert "The last run failed: " in showing()
+    assert len(mac.alarms) == 1
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "error"),
+    [
+        ("BRAINLAYER_BACKUP_HEAVY_LOG_PATH", "", "IsADirectoryError"),
+        ("BRAINLAYER_BACKUP_HEAVY_LOCK_PATH", "gone/lock", "FileNotFoundError"),
+        ("BRAINLAYER_BACKUP_PHASE", "sideways", "ValueError: backup phase must be"),
+    ],
+)
+def test_a_run_that_errors_before_it_gets_in_alarms_once_and_says_why(mac, run, monkeypatch, name, value, error):
+    monkeypatch.setenv(name, value if name.endswith("PHASE") else str(mac.home / value))
+    verified(mac, hours_old=2)
+    for day in range(1, 4):
+        mac.seconds += 24 * 3600
+        with pytest.raises((OSError, ValueError)):
+            run(lambda: pytest.fail("the gate let it in"))
+        assert "Database backup failed" in job_alerts.active_alerts()["backup-daily"]
+    assert f"The last run failed: {error}" in showing()
+    assert len(mac.alarms) == inbox_blocks(mac) == 1
+
+
+def test_a_bad_timeout_setting_still_stops_the_run_but_not_the_alarm(mac, run, monkeypatch):
+    verified(mac, hours_old=27)
+    monkeypatch.setattr(backup, "_configured_backup_timeout_seconds", REAL_TIMEOUT)
+    monkeypatch.setenv("BRAINLAYER_BACKUP_TIMEOUT_SECONDS", "soon")
+    with pytest.raises(ValueError, match="must be an integer"):
+        run(lambda: 0)
+    assert "BRAINLAYER_BACKUP_TIMEOUT_SECONDS must be an integer" in showing()
+
+
+def test_a_snapshot_refused_by_the_staging_lock_after_admission_is_named(mac, run):
+    """The shape `_serialized_backup_run` writes: no snapshot, no Mac, and the child exits 1."""
+    verified(mac, hours_old=27)
+    busy = f"backup already running in {mac.home}"
+
+    def child():
+        mac.seconds += 3
+        now = (START + timedelta(seconds=mac.seconds)).isoformat()
+        row = {"attempted_at": now, "db": str(mac.home / "brainlayer.db"), "backup_log_provenance": "real"}
+        write_log(mac, row | {"error_type": "BackupAlreadyRunningError", "error": busy})
+        return 1
+
+    assert run(child) == 1
+    assert f"The last run failed: {busy}" in showing()
+    mac.seconds += 60
+    seen = []
+    assert run(lambda: seen.append(showing()) or 1) == 1
+    assert busy in seen[0]  # Still true, and still said, while the next run works.
+    assert "exit code 1" in showing()  # That run left no reason of its own.
+    assert len(mac.alarms) == 1
+
+
+def test_a_child_that_defers_after_admission_is_named(mac, run):
+    verified(mac, hours_old=25.9)
+
+    def child():
+        mac.seconds += 3600
+        job_alerts.report("backup-daily", "VACUUM fallback needs 9 bytes, has 1", replace_reason=True)
+        return 75
+
+    assert run(child) == 75
+    assert "The last try was held back: VACUUM fallback needs" in showing()
+
+
+def test_the_alarm_stays_true_after_the_run_gave_up(mac, run, monkeypatch):
+    verified(mac, hours_old=27)
+    (mac.home / "lock").mkdir()
+    monkeypatch.setattr(backup, "_configured_backup_timeout_seconds", lambda: 5000)
+    assert run(lambda: pytest.fail("ran without the lock")) == 75
+    assert f"The last try was held back: {LOCK_BUSY}" in showing()
+    assert "waiting" not in showing()
+
+
+# A typo in a setting never stops the backup
+
+
+@pytest.mark.parametrize("bad", ["oops", "", "20,0", "0", "-1", "nan", "inf"])
+@pytest.mark.parametrize("name", ["LOAD", "WINDOW_SECONDS", "RETRY_SECONDS", "PRESSURE_LEVEL", "EXPECTED_ALL_SECONDS"])
+def test_a_bad_number_in_a_gate_setting_warns_and_uses_the_default(mac, run, monkeypatch, caplog, name, bad):
+    monkeypatch.setenv(f"BRAINLAYER_BACKUP_HEAVY_{name}", bad)
+    verified(mac, hours_old=1)
+    mac.load = (15.0, 15.0, 15.0)
+    assert run(lambda: 0) == 0
+    assert mac.seconds == 0
+    assert f"BRAINLAYER_BACKUP_HEAVY_{name}={bad!r}" in caplog.text
+
+
+def test_a_bad_number_in_a_disk_setting_keeps_the_default_reserve(mac, monkeypatch):
+    from brainlayer import backup_clone
+
+    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m4")
+    default = backup_clone.host_reserve_bytes(), backup_clone.divergence_allowance_bytes()
+    assert default[0] == 40 * 1024**3 and default[1] > 0
+    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST_FREE_GIB", "forty")
+    monkeypatch.setenv("BRAINLAYER_BACKUP_CLONE_WRITE_BYTES_PER_SECOND", "fast")
+    assert (backup_clone.host_reserve_bytes(), backup_clone.divergence_allowance_bytes()) == default
+    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST_FREE_GIB", "0")
+    assert backup_clone.host_reserve_bytes() == 0
+
+
+def test_a_platform_without_load_averages_waits_like_an_unreadable_load(mac, monkeypatch):
+    monkeypatch.delattr(gate.os, "getloadavg")
+    verified(mac, hours_old=1)
+    assert wait_for_admission(mac, give_up_after=60) is None
+    assert "resource probe unavailable: AttributeError" in job_alerts.active_alerts()["backup-daily"]
+    mac.seconds += 26 * 3600
+    assert wait_for_admission(mac, give_up_after=60) == 0
+
+
+@pytest.mark.parametrize("ending", ["refused", "fails", "verifies"])
+def test_an_upload_run_raises_nothing_but_its_verified_copy_clears(mac, run, monkeypatch, ending):
+    verified(mac, hours_old=50)
+    if ending == "verifies":
+        overdue.raise_alarm("backup-daily")
+    monkeypatch.setenv("BRAINLAYER_BACKUP_PHASE", "upload")
+    monkeypatch.setattr(gate, "_upload_staging_reason", lambda: "staging busy" if ending == "refused" else None)
+
+    def child():
+        if ending == "fails":
+            return 1
+        verified(mac, hours_old=1, uploaded=True, verified=True)
+        return 0
+
+    assert run(child) == {"refused": 75, "fails": 1, "verifies": 0}[ending]
+    assert showing() is None
 
 
 def _health_tick(mac):
@@ -452,7 +733,7 @@ def test_a_backup_verified_between_the_gates_reading_and_the_alarm_wins(mac):
     verified(mac, hours_old=27)
     assert overdue.read_age().overdue
     verified(mac, hours_old=0)
-    assert not overdue.raise_alarm("backup-daily")
+    assert not overdue.raise_alarm("backup-daily").overdue
     assert showing() is None
 
 
@@ -470,6 +751,7 @@ def test_a_real_process_under_a_real_load_reading(tmp_path, hours_old, code):
     created = (datetime.now(UTC) - timedelta(hours=hours_old)).isoformat()
     row = {
         "backup_log_provenance": "real",
+        "machine_id": "this-mac",
         "db": str(db),
         "snapshot": str(tmp_path / "old.db.zst"),
         "attempted_at": created,
@@ -483,6 +765,7 @@ def test_a_real_process_under_a_real_load_reading(tmp_path, hours_old, code):
         HOME=str(tmp_path),
         PYTHONPATH=str(Path(gate.__file__).parents[1]),
         BRAINLAYER_DB=str(db),
+        BRAINLAYER_MACHINE_ID="this-mac",
         BRAINLAYER_BACKUP_HEAVY_HOST="m1",
         BRAINLAYER_BACKUP_HEAVY_HOST_FREE_GIB="0",
         BRAINLAYER_BACKUP_HEAVY_LOAD="0.000001",
