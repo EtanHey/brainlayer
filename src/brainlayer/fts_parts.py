@@ -149,7 +149,11 @@ def _bm25_rounding(terms: int) -> tuple[int, int] | None:
 
 
 class _TooDeep(Exception):
-    """The filters drop so many notes that the list lies below the rows a statement hands back."""
+    """The list may need rows below those a statement hands back, because the filters drop so many notes."""
+
+
+class _TooManyTies(_TooDeep):
+    """The same, because so many rows are too close to tell apart without the words left out."""
 
 
 class _Ranking:
@@ -168,18 +172,22 @@ class _Ranking:
         self.ranks: dict[int, float] = {}
         self.floor = 0.0  # A row that is not in ``ranks`` does not rank better than this.
         self.margin = 0.0  # The most that words left out of ``ranks`` for good can add to a score.
+        self.exact = False  # Whether ``ranks`` holds the whole query's own scores, so nothing can change place.
         self.depth = _DEPTHS[0]
         self.found: dict[int, Row | None] = {}  # Notes read so far. None: a filter dropped it.
 
     def run(self) -> list[Row]:
         try:
-            return self.run_split() if self.splits else self.run_whole()
+            try:
+                return self.run_split() if self.splits else self.run_whole()
+            except _TooManyTies:
+                return self.run_whole()
         except _TooDeep:
             return self.index.stream(self.whole, self.limit)
 
     def run_whole(self) -> list[Row]:
         """For a query that is not a list of words, or has only words that weigh nothing."""
-        self.margin = 0.0
+        self.exact = True
         if self.limit > 1:  # A single row is all or nothing.
             most = _COMMON_QUERY_PARTS * self.part_rows
             if self.splits:  # Light words were counted only up to half of the rows.
@@ -325,6 +333,8 @@ class _Ranking:
             rank()
             try:
                 return self.keep_best()
+            except _TooManyTies:
+                raise
             except _TooDeep:
                 kept = sum(row is not None for row in self.found.values())
                 if self.depth == _DEPTHS[-1] or 2 * self.limit * len(self.found) > kept * _DEPTHS[-1]:
@@ -347,15 +357,17 @@ class _Ranking:
     def keep_best(self) -> list[Row]:
         """The best notes so far, plus every note that the words ranked without could still lift among them."""
         rows: list[Row] = []
-        order = sorted((rank, rowid) for rowid, rank in self.ranks.items() if not self.floor or rank < self.floor)
+        order = sorted((rank, rowid) for rowid, rank in self.ranks.items())
+        if self.floor:
+            order = [(rank, rowid) for rank, rowid in order if rank <= self.floor]
         reach, size = 0.0, self.limit + 1
         for start in range(0, len(order), size):
             batch = order[start : start + size]
-            if len(rows) >= self.limit and batch[0][0] > reach:
+            if len(rows) >= self.limit and (self.exact or batch[0][0] > reach):
                 break
             missing = [rowid for _, rowid in batch if rowid not in self.found]
             if missing:
-                notes = self.index.notes(missing, not self.best and not rows)
+                notes = self.index.notes(missing, not self.best and start == 0)
                 self.found.update((rowid, notes.get(rowid)) for rowid in missing)
             for rank, rowid in batch:
                 note = self.found[rowid]
@@ -367,10 +379,11 @@ class _Ranking:
                 if len(rows) == self.limit:
                     reach = rank * (1 - _NOISE) + self.margin
         else:
-            if self.floor and (len(rows) < self.limit or reach >= self.floor):
+            too_few = len(rows) < self.limit
+            if self.floor and (too_few or (reach >= self.floor and not self.exact)):
                 if len(rows) >= len(self.best):
                     self.best = rows[: self.limit]
-                raise _TooDeep
+                raise _TooDeep if too_few else _TooManyTies
         self.best = rows[: self.limit]
         return rows
 

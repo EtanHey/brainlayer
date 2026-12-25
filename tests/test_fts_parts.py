@@ -538,6 +538,22 @@ def test_a_word_that_could_still_win_is_ranked_before_the_list_is_accepted():
     _check_ranking(fts_parts, db, ['"mid"', '"rare"', '"mid"'], 4, 5, set(), False, seen, check_stops=True)
 
 
+def test_many_notes_with_one_score_need_no_deep_statement(monkeypatch):
+    """Hundreds of notes that say just "done" score alike. Only one of them holds the common word too."""
+    from brainlayer import fts_parts
+
+    monkeypatch.setattr(fts_parts, "_DEPTHS", (20, 40))
+    db = apsw.Connection(":memory:")
+    db.execute("CREATE VIRTUAL TABLE t USING fts5(body, chunk_id UNINDEXED)")
+    bodies = ["done pad"] * 100 + ["done plan"] + ["plan pad"] * 200
+    db.executemany("INSERT INTO t VALUES (?, ?)", [(body, f"c{i}") for i, body in enumerate(bodies)])
+    seen = dict.fromkeys(["fewer rows scored", "exact scores", "looked up", "walked", "streamed"], 0)
+
+    _check_ranking(fts_parts, db, ['"done"', '"plan"'], 5, 50, set(), False, seen, check_stops=True)
+
+    assert seen["streamed"] == 0
+
+
 def _question_of_common_words(store):
     """100 notes. Three words are on most of them, one on ten, and only two are left out of each question."""
     _add_common_notes(store, COMMON, 55)
