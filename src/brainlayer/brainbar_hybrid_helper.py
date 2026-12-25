@@ -35,9 +35,11 @@ _ACCEPT_TIMEOUT_SECONDS = 0.25
 _CONNECTION_TIMEOUT_SECONDS = 5.0
 _LISTEN_BACKLOG = 16
 # Searches answered between the steps of one passage batch may hold it for this long in total;
-# then it runs to its end. Its client gives up after embed_service.IO_TIMEOUT_S (200 s) and would
-# load a second copy of the model, so constant searching must not hold a batch that long.
-_MAX_BATCH_HELD_SECONDS = 60.0
+# then it runs to its end. Without a small limit, nonstop searching slows new notes about eightfold
+# (1 s searches: 35 a minute at 60 s, 112 at 5 s, 271 when a batch never paused). The limit is per
+# batch and a queued batch waits for those before it, while its client gives up after
+# embed_service.IO_TIMEOUT_S (200 s) and would load a second copy of the model.
+_MAX_BATCH_HELD_SECONDS = 5.0
 
 LOGGER = logging.getLogger(__name__)
 

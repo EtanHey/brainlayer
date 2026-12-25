@@ -212,15 +212,18 @@ def test_a_batch_advances_under_constant_searching(running):
             searcher.join(LATCH_S)
 
 
-def test_searches_cannot_hold_one_batch_without_limit(running, monkeypatch):
-    monkeypatch.setattr(helper_module, "_MAX_BATCH_HELD_SECONDS", 0.05)
-    run = running(search_seconds=0.1)
+def test_searches_cannot_hold_one_batch_for_more_than_five_seconds(running):
+    """With the shipped limit: under nonstop searching a longer one starves new notes."""
+    run = running(search_seconds=2.6)
     batch = _hold_batch(run)
-    assert _receive(_send(run.path, SEARCH), timeout=3)["ok"]  # uses up the batch's allowance
+    for _ in range(2):  # the second is still let in after 2.6 s; together they use up the 5 s
+        assert _receive(_send(run.path, SEARCH), timeout=6)["ok"]
     late = _send(run.path, SEARCH)
-    with pytest.raises(TimeoutError):
-        late.settimeout(0.3)
-        late.recv(1)
+    before, deadline = run.active.steps, time.monotonic() + 3
+    while run.active.steps < before + 20 and len(run.searched_on) == 2 and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert len(run.searched_on) == 2, "a third search was let into the batch"
+    assert run.active.steps >= before + 20
     run.active.finish.set()
     assert _receive(batch)["ok"]
     assert _receive(late)["ok"]
