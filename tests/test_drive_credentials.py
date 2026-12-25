@@ -53,7 +53,7 @@ def test_missing_owned_token_copies_legacy_once_without_removing_it(tmp_path):
         token_path=owned,
         client_path=client,
         legacy_token_path=legacy,
-        credentials_class=FakeCredentials,
+        credentials_class=UnchangedCredentials,
         request_factory=object,
     )
     assert json.loads(owned.read_text())["access_token"] == "old"
@@ -64,7 +64,7 @@ def test_missing_owned_token_copies_legacy_once_without_removing_it(tmp_path):
         token_path=owned,
         client_path=client,
         legacy_token_path=legacy,
-        credentials_class=FakeCredentials,
+        credentials_class=UnchangedCredentials,
         request_factory=object,
     )
     assert json.loads(owned.read_text())["access_token"] == "old"

@@ -84,7 +84,7 @@ def test_refresh_replaces_file_only_for_changed_access_facts(
             now=now,
         )
         if entry == "loader":
-            load_credentials(**kwargs, force_refresh=True, persist_refresh=True)
+            load_credentials(**kwargs, persist_refresh=True)
         else:
             status = credential_status(**kwargs)
             assert status["state"] in {"valid", "expiring"}
@@ -255,7 +255,7 @@ def test_a_check_and_a_backup_job_at_once_keep_the_jobs_token(fake_google, check
     results = {}
 
     def job():
-        results["job"] = load_credentials(**kwargs, force_refresh=True).token
+        results["job"] = load_credentials(**kwargs).token
 
     def check():
         results["check"] = credential_status(**kwargs)
@@ -295,3 +295,37 @@ def test_a_reconnect_during_a_check_survives_it_and_is_not_reported_as_the_check
     other.join(30)
     assert json.loads(fake_google.token.read_text())["access_token"] == "reconnected"
     assert result["saved_inode"] not in (None, fake_google.token.stat().st_ino)
+
+
+@pytest.mark.parametrize("minutes_left", [59, 25 * 60, None])
+def test_a_job_never_goes_on_with_the_stored_access_token(fake_google, minutes_left):
+    """A clock that was wrong during an earlier job leaves an expiry Google never gave; the token may be long dead."""
+    from brainlayer.drive_credentials import load_credentials
+
+    stored = json.loads(fake_google.token.read_text())
+    if minutes_left is not None:
+        stored["expiry"] = (datetime.now(UTC) + timedelta(minutes=minutes_left)).isoformat()
+        fake_google.token.write_text(json.dumps(stored))
+    creds = load_credentials(
+        token_path=fake_google.token, client_path=fake_google.client, alert_reporter=lambda *_: None
+    )
+    assert fake_google.requests == 1  # a normal file (59 minutes) always cost one request
+    assert creds.token == json.loads(fake_google.token.read_text())["access_token"] == "invented-1"
+
+
+@pytest.mark.parametrize("moved, saves", [(61, True), (-61, True), (60, False), (-60, False)])
+def test_a_check_saves_a_deadline_that_moved_by_more_than_a_minute(fake_google, moved, saves):
+    from brainlayer.drive_credentials import credential_status
+
+    now = datetime.now(UTC)
+    deadline = now + timedelta(days=5)
+    stored = json.loads(fake_google.token.read_text())
+    stored["refresh_expires_at"] = deadline.isoformat()
+    fake_google.token.write_text(json.dumps(stored))
+    fake_google.extra = lambda: {"refresh_token_expires_in": 5 * 86400 + moved}
+    status = credential_status(
+        token_path=fake_google.token, client_path=fake_google.client, alert_reporter=lambda *_: None, now=now
+    )
+    expected = (deadline + timedelta(seconds=moved if saves else 0)).isoformat()
+    assert json.loads(fake_google.token.read_text())["refresh_expires_at"] == status["expires_at"] == expected
+    assert status["saved_inode"] == (fake_google.token.stat().st_ino if saves else None)

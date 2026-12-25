@@ -489,7 +489,8 @@ final class BrainBarDriveAuthModel: ObservableObject {
         let result = await Task.detached(priority: .utility) {
             runner.run(Self.statusArguments, timeout: Self.statusTimeout)
         }.value
-        sampler?.checkEnded(DriveTokenSave.parse(result))
+        // An overtaken check's answer is dropped below, so its save still needs one that counts.
+        sampler?.checkEnded(generation == statusGeneration ? DriveTokenSave.parse(result) : .nothing)
         // An older read (say, one begun before a reconnect) never overwrites a newer one.
         guard generation == statusGeneration else { return }
         status = DriveAuthStatus.parse(result)

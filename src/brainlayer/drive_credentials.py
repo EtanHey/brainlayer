@@ -202,11 +202,10 @@ def load_credentials(
     migrate: bool = True,
     persist_refresh: bool = True,
     persist_access: bool = True,
-    force_refresh: bool = False,
     now: dt.datetime | None = None,
     alert_reporter: Any = job_alerts.report,
 ):
-    """Read/refresh under one lock; never erase the prior token on any failure.
+    """Read and refresh under one lock; never erase the prior token on any failure.
 
     ``persist_access=False`` saves only a changed grant deadline, not the short-lived access token.
     """
@@ -250,55 +249,52 @@ def load_credentials(
         except (KeyError, TypeError, ValueError, DriveCredentialError):
             raise DriveCredentialError("Google OAuth client or BrainLayer token is invalid") from None
         saved_inode = None
-        refresh_before = dt.datetime.now(dt.UTC).replace(tzinfo=None) + dt.timedelta(hours=2)
-        if force_refresh or creds.expired or not creds.valid or (creds.expiry and creds.expiry < refresh_before):
-            try:
-                observed = _TokenResponseRequest(request_factory())
-                creds.refresh(observed)
-            except Exception as exc:
-                from google.auth.exceptions import TransportError
+        # Always ask Google: its access tokens last an hour, too short for the next job, and a stored
+        # expiry that says otherwise (none, or written while the clock was wrong) names a dead token.
+        try:
+            observed = _TokenResponseRequest(request_factory())
+            creds.refresh(observed)
+        except Exception as exc:
+            from google.auth.exceptions import TransportError
 
-                if isinstance(exc, TransportError):
-                    raise TransportError("Drive token refresh network failure") from None
-                if "invalid_grant" in str(exc).lower():
-                    reason = "Drive access expired: Reconnect in BrainBar"
-                    if expires is not None:
-                        # Google revoked before our local clock ran out; name our deadline, not theirs.
-                        reason += (
-                            f" (Google rejected refresh; local consent deadline {expires.isoformat()}"
-                            " is not Google's revocation time)"
-                        )
-                    _report_consent(alert_reporter, reason)
-                    raise DriveCredentialError(reason) from None
-                if getattr(exc, "retryable", False) is True:
-                    # A permanent rejection (checked above) always wins over a retryable flag.
-                    raise DriveRefreshUnavailableError(
-                        "Drive token refresh temporarily unavailable: Google's token endpoint failed retryably"
-                    ) from None
-                raise DriveCredentialError("Drive token refresh failed; run brainlayer backup auth") from None
-            if (
-                observed.token_response is not None
-                and observed.token_response.get("refresh_token_expires_in") is not None
+            if isinstance(exc, TransportError):
+                raise TransportError("Drive token refresh network failure") from None
+            if "invalid_grant" in str(exc).lower():
+                reason = "Drive access expired: Reconnect in BrainBar"
+                if expires is not None:
+                    # Google revoked before our local clock ran out; name our deadline, not theirs.
+                    reason += (
+                        f" (Google rejected refresh; local consent deadline {expires.isoformat()}"
+                        " is not Google's revocation time)"
+                    )
+                _report_consent(alert_reporter, reason)
+                raise DriveCredentialError(reason) from None
+            if getattr(exc, "retryable", False) is True:
+                # A permanent rejection (checked above) always wins over a retryable flag.
+                raise DriveRefreshUnavailableError(
+                    "Drive token refresh temporarily unavailable: Google's token endpoint failed retryably"
+                ) from None
+            raise DriveCredentialError("Drive token refresh failed; run brainlayer backup auth") from None
+        if observed.token_response is not None and observed.token_response.get("refresh_token_expires_in") is not None:
+            lifetime = _grant_metadata(observed.token_response, now or dt.datetime.now(dt.UTC))
+            # Google reports seconds left, so an unchanged deadline still shifts a little per reply.
+            if lifetime is not None and (
+                expires is None
+                or abs((_consent_deadline({"refresh_expires_at": lifetime}) - expires).total_seconds()) > 60
             ):
-                lifetime = _grant_metadata(observed.token_response, now or dt.datetime.now(dt.UTC))
-                # Google reports seconds left, so an unchanged deadline still shifts a little per reply.
-                if lifetime is not None and (
-                    expires is None
-                    or abs((_consent_deadline({"refresh_expires_at": lifetime}) - expires).total_seconds()) > 60
-                ):
-                    token_data["refresh_expires_at"] = lifetime
-            if persist_refresh:
-                previous_expiry = _expiry(token_data)
-                expiry_changed = (
-                    creds.expiry != previous_expiry
-                    if creds.expiry is None or previous_expiry is None
-                    else abs((creds.expiry - previous_expiry).total_seconds()) > 60
-                )
-                if persist_access and (creds.token != token_data.get("access_token") or expiry_changed):
-                    token_data["access_token"] = creds.token
-                    token_data["expiry"] = creds.expiry.isoformat() if creds.expiry else None
-                if token_data != original_token_data:
-                    saved_inode = _atomic_write(token, token_data)
+                token_data["refresh_expires_at"] = lifetime
+        if persist_refresh:
+            previous_expiry = _expiry(token_data)
+            expiry_changed = (
+                creds.expiry != previous_expiry
+                if creds.expiry is None or previous_expiry is None
+                else abs((creds.expiry - previous_expiry).total_seconds()) > 60
+            )
+            if persist_access and (creds.token != token_data.get("access_token") or expiry_changed):
+                token_data["access_token"] = creds.token
+                token_data["expiry"] = creds.expiry.isoformat() if creds.expiry else None
+            if token_data != original_token_data:
+                saved_inode = _atomic_write(token, token_data)
         creds.brainlayer_refresh_expires_at = token_data.get("refresh_expires_at")
         creds.brainlayer_saved_inode = saved_inode
         # Upcoming expiry is credential_status's advisory, not a failed job.
@@ -334,7 +330,7 @@ def credential_status(*, now: dt.datetime | None = None, **kwargs: Any) -> dict[
             reason = f"Drive access expired at {expires.isoformat()}: Reconnect in BrainBar"
             _report_consent(kwargs.get("alert_reporter", job_alerts.report), reason)
             return {"state": "invalid", "reason": reason, **timing}
-        creds = load_credentials(**kwargs, migrate=False, persist_access=False, force_refresh=True, now=now)
+        creds = load_credentials(**kwargs, migrate=False, persist_access=False, now=now)
         expires = _consent_deadline({"refresh_expires_at": creds.brainlayer_refresh_expires_at})
         days_left = max(0.0, (expires - current).total_seconds() / 86400) if expires else None
         timing = {"expires_at": expires.isoformat() if expires else None, "days_left": days_left}

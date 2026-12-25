@@ -37,11 +37,12 @@ final class BrainBarDriveCheckLoopTests: XCTestCase {
         }
 
         func run(_ arguments: [String], timeout: TimeInterval) -> BrainLayerCLIResult? {
-            let (number, state, moves, before, after) = lock.withLock {
+            let (number, before, after) = lock.withLock {
                 count += 1
-                return (count, answer, movesDeadline, beforeSave, afterSave)
+                return (count, beforeSave, afterSave)
             }
             before?(number)
+            let (state, moves) = lock.withLock { (answer, movesDeadline) }
             let healthy = state == "valid" || state == "expiring"
             var report = #""state":"\#(state)""#
             switch version {
@@ -200,6 +201,28 @@ final class BrainBarDriveCheckLoopTests: XCTestCase {
         runner.set(beforeSave: { latch.hold($0) })
         let checks = try await checksWhenReplacedDuringACheck(runner, latch)
         XCTAssertEqual(checks, 1)
+    }
+
+    /// Two checks overlap and the older one is the only one to read the reconnect. Its answer is
+    /// dropped as overtaken, so its save must not count as already answered.
+    func test_a_reconnect_read_only_by_an_overtaken_check_is_followed() async throws {
+        for version in CommandLine.allCases {
+            let latch = Latch(), runner = FakeCommandLine(version, file: file)
+            runner.set(state: "invalid", beforeSave: { latch.hold($0) })
+            let app = App(runner: runner, file: file)
+            let older = Task { await app.model.refreshStatus() }
+            await latch.waitUntilReached()
+            await app.model.refreshStatus()
+            try replaceFile()
+            runner.set(state: "valid", movesDeadline: true)
+            latch.release()
+            await older.value
+            XCTAssertEqual(app.model.status.state, .invalid, "the older answer is dropped: \(version)")
+            await app.run(seconds: 4)
+            XCTAssertEqual(app.model.status.state, .valid, "\(version)")
+            await app.run(seconds: 60)
+            XCTAssertEqual(runner.checks, 3, "\(version)")
+        }
     }
 
     func test_what_a_check_saved_is_read_from_its_report() {
