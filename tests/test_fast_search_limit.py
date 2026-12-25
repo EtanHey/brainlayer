@@ -76,10 +76,10 @@ CASES = [
     (849, 0, 1000, None),
     (850, 0, 1000, "Fast search is 85% full: 850 of at most 1,000 notes."),
     (1000, 0, 1000, "Fast search is 100% full: 1,000 of at most 1,000 notes."),
-    (1001, 0, 1000, "Fast search is off: 1,001 of at most 1,000 notes."),
+    (1001, 0, 1000, "Fast search is off: more than 1,000 notes."),
     # Deleted notes leave empty places behind: 300 notes are left here, far below the limit.
     (3072, 924, 1700, "Fast search is 90% full: 3,072 of at most 3,400 places in its table, more than half of them"),
-    (3072, 924, 1500, "Fast search is off: 3,072 of at most 3,000 places in its table, more than half of them empty."),
+    (3072, 924, 1500, "Fast search is off: more than 3,000 places in its table, many of them empty."),
 ]
 
 
@@ -112,11 +112,57 @@ def test_what_is_told_is_what_the_scan_does(tmp_path, monkeypatch):
         table.writer.close()
 
 
-def test_a_health_check_that_cannot_read_the_table_says_so(tmp_path):
+def chunk_table(path, bitmaps):
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE chunk_vectors_binary_chunks(chunk_id INTEGER PRIMARY KEY, validity)")
+    conn.executemany("INSERT INTO chunk_vectors_binary_chunks(validity) VALUES(?)", ((b,) for b in bitmaps))
+    conn.commit()
+    return conn
+
+
+BAD = {"huge": b"\xff" * 917_505, "short": bytes(64), "text": "x" * 128, "none": None}
+
+
+@pytest.mark.parametrize("bad", BAD)
+def test_a_damaged_table_is_never_called_full_or_fine(tmp_path, bad):
+    from brainlayer.doctor import DoctorConfig, DoctorResult, _check_fast_search_limit
+
+    path = tmp_path / "brainlayer.db"
+    chunk_table(path, [b"\xff" * 128, BAD[bad]]).close()
+    said = "ould not check how full fast search is: its table is damaged or has another layout"
+    assert _run_minimal_health_check(tmp_path, tmp_path / "badge-state.json").fast_search_note == f"C{said}"
+    result = DoctorResult(checked_at="", ok=True, exit_code=0)
+    _check_fast_search_limit(DoctorConfig(db_path=path), result, None)
+    assert [(i.code, i.message) for i in result.issues] == [("fast_search_limit_check_failed", f"c{said}")]
+
+
+@pytest.mark.parametrize("bitmap, needed", [(b"\xff" * 128, 3), (bytes(128), 5)])
+def test_reading_stops_once_the_limit_is_proven_passed(tmp_path, monkeypatch, bitmap, needed):
+    monkeypatch.setattr(flat_binary, "_MAX_ROWS", 2048)
+    conn, seen = chunk_table(tmp_path / "chunks.db", [bitmap] * 5000), []
+    conn.row_factory = lambda _cursor, row: (seen.append(row), row)[1]
+    assert flat_binary.limit_note(conn).startswith("Fast search is off: more than ")
+    assert len([row for row in seen if len(row) == 2]) == needed
+    conn.close()
+
+
+def test_a_slow_read_leaves_the_canary_its_time(tmp_path, monkeypatch):
+    monkeypatch.setattr(flat_binary, "_MAX_ROWS", 1 << 40)
     with sqlite3.connect(tmp_path / "brainlayer.db") as conn:
-        conn.execute("CREATE TABLE chunk_vectors_binary_chunks(chunk_id INTEGER PRIMARY KEY)")
+        conn.execute("""CREATE VIEW chunk_vectors_binary_chunks AS
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000000)
+            SELECT i AS chunk_id, zeroblob(128) AS validity FROM n""")
     result = _run_minimal_health_check(tmp_path, tmp_path / "badge-state.json")
-    assert result.fast_search_note.startswith("Could not check how full fast search is: no such column")
+    assert result.fast_search_note == "Could not check how full fast search is: no time left in this check."
+    assert result.canary_ok and not result.slow_check
+    assert not [issue for issue in result.issues if "fast" in issue.code]
+
+
+def test_a_used_up_tick_does_not_open_the_store(tmp_path):
+    from brainlayer.health_check import _fast_search_note
+
+    note = _fast_search_note(tmp_path / "missing.db", deadline_at=5.0, monotonic_fn=lambda: 5.0)
+    assert note == "Could not check how full fast search is: no time left in this check."
 
 
 @pytest.mark.parametrize("limit, told", [(1000, None), (600, "Fast search is 85% full"), (500, "Fast search is off")])
