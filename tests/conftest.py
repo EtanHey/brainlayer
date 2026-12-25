@@ -241,10 +241,13 @@ def pytest_configure(config):
         config.option.basetemp = str(base)
     temp_root.mkdir(parents=True, exist_ok=True)
     os.environ["PYTEST_DEBUG_TEMPROOT"] = str(temp_root)
-    from tests import hidden_environment
+    # CI logs are public. Fixture repositories that copy only this conftest have no such file;
+    # test_the_whole_suite_uses_the_plugin fails if the real suite ever runs without it.
+    if Path(__file__).with_name("hidden_environment.py").is_file():
+        from tests import hidden_environment
 
-    if not config.pluginmanager.is_registered(hidden_environment):  # CI logs are public
-        config.pluginmanager.register(hidden_environment, "hidden-environment")
+        if not config.pluginmanager.is_registered(hidden_environment):
+            config.pluginmanager.register(hidden_environment, "hidden-environment")
     _install_db_open_guards()
     _install_runtime_write_guards()
     _install_sqlite_lock_guard()
