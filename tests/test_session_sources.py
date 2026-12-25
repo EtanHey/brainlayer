@@ -46,6 +46,8 @@ ADDED_SESSIONS = {
     "codex app": ".codex/sqlite/codex.db",
     "claude prompt history": ".claude/history.jsonl",
     "codex prompt history": ".codex/history.jsonl",
+    "antigravity prompt history": ".gemini/antigravity-cli/history.jsonl",
+    "antigravity conversation summaries": ".gemini/antigravity-cli/conversation_summaries.db",
     "zed": f"{APP_SUPPORT}/Zed/threads/threads.db",
     "opencode": ".local/share/opencode/opencode.db",
     "opencode parts": ".local/share/opencode/storage/message/s/m.json",
@@ -224,6 +226,7 @@ def test_rows_keep_their_place_because_archives_name_them_by_position():
         "kiro",
         "claude transcripts",
         "editor chats",
+        "antigravity cli summaries",
     ], "append a new row at the end: a row that moves makes every old archive name the wrong tool"
 
 

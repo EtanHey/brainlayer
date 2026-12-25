@@ -173,6 +173,7 @@ _ADDED: tuple[_Added, ...] = (
             ".codex/session_index.jsonl",
             ".codex-*/history.jsonl",
             ".codex-*/session_index.jsonl",
+            ".gemini/antigravity-cli/history.jsonl",
         ),
     ),
     _Added("zed", f"{_APP_SUPPORT}/Zed", ("threads/*.db", "conversations/**/*.json")),
@@ -199,6 +200,7 @@ _ADDED: tuple[_Added, ...] = (
         ),
         per_folder=True,
     ),
+    _Added("antigravity cli summaries", ".gemini/antigravity-cli", ("conversation_summaries.db",)),
 )
 
 

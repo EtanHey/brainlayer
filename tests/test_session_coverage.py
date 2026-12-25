@@ -155,6 +155,69 @@ def test_an_exception_silences_a_tool_only_with_a_written_reason(home):
             CoverageException(".newagent", blank)
 
 
+SHA = "0123456789abcdef0123456789abcdef01234567"
+T3_COPY = f".t3/source/{SHA}"
+TOKENLAYER = ".config/tokenlayer"
+TOKENLAYER_BACKUP = f"{TOKENLAYER}/backups/after-merge-20261212T051933Z"
+CODEX_RUNTIME = f"{APP_SUPPORT}/Codex/artifact-sessions/runtime-generations/generation-Ab1Cd2"
+# What the first night on a real Mac called sessions, one file of each kind.
+NOT_SESSIONS = (
+    f"{T3_COPY}/apps/server/src/orchestration-v2/testkit/fixtures/a.ndjson",
+    f"{T3_COPY}/evals/mcp-tool-use/cases/a.ndjson",
+    f"{T3_COPY}/.repos/effect/packages/chat/slack/package.json",
+    f"{TOKENLAYER}/app/{SHA}/tests/fixtures/cursor/native.jsonl",
+    f"{TOKENLAYER}/ratchet-live/tests/fixtures/cursor/native.jsonl",
+    f"{TOKENLAYER_BACKUP}/ratchet-live/tests/fixtures/cursor/native.jsonl",
+    f"{CODEX_RUNTIME}/runtime/node_modules/@scope/package/package.json",
+    f"{APP_SUPPORT}/FaceTime/Chats/calls.json",
+)
+# Nobody has decided about these yet.
+NOT_JUDGED = {
+    ".t3/userdata/attachments/a.jsonl": ".t3",
+    ".codex/other/sessions/a.jsonl": ".codex",
+    ".config/skill-creator-evals/sessions/a.jsonl": "skill-creator-evals",
+    f"{APP_SUPPORT}/Grok Bot/dune-reliability/sessions/a.clean.json": "Grok Bot",
+}
+
+
+def test_source_copies_and_app_parts_are_left_out_and_what_nobody_judged_stays_red(home):
+    for relative in (*NOT_SESSIONS, *NOT_JUDGED, ".gemini/antigravity-cli/history.jsonl"):
+        put(home, relative)
+    store(home, ".gemini/antigravity-cli/conversation_summaries.db", "conversation_summaries")
+
+    assert measured(home)["uncovered"] == dict.fromkeys(NOT_JUDGED.values(), 1)
+
+
+@pytest.mark.parametrize(
+    "relative, name",
+    [
+        (".t3/source/sessions/a.jsonl", ".t3"),
+        (f".t3/source/{SHA[:12]}/sessions/a.jsonl", ".t3"),
+        (f".t3/source/notes-{SHA}/sessions/a.jsonl", ".t3"),
+        (f".t3/{SHA}/sessions/a.jsonl", ".t3"),
+        (f"{TOKENLAYER}/sessions/a.jsonl", "tokenlayer"),
+        (f"{TOKENLAYER}/app/sessions/a.jsonl", "tokenlayer"),
+        (f"{TOKENLAYER}/app/{SHA}/sessions/a.jsonl", "tokenlayer"),
+        (f"{TOKENLAYER}/app/notes/tests/a.jsonl", "tokenlayer"),
+        (f"{TOKENLAYER}/backups/notes/ratchet-live/tests/a.jsonl", "tokenlayer"),
+        (f"{TOKENLAYER}/ratchet-live/sessions/a.jsonl", "tokenlayer"),
+        (f"{TOKENLAYER}/backups/sessions/a.jsonl", "tokenlayer"),
+        (f"{TOKENLAYER_BACKUP}/ratchet-live/sessions/a.jsonl", "tokenlayer"),
+        (f"{APP_SUPPORT}/Codex/artifact-sessions/a.json", "Codex"),
+        (f"{APP_SUPPORT}/Codex/artifact-sessions/runtime-generations/a.json", "Codex"),
+        (f"{CODEX_RUNTIME}/a.json", "Codex"),
+        (f"{CODEX_RUNTIME}/runtime/sessions/a.json", "Codex"),
+        (f"{APP_SUPPORT}/FaceTime Agent/sessions/a.json", "FaceTime Agent"),
+    ],
+)
+def test_a_session_beside_a_left_out_copy_is_still_found(home, relative, name):
+    for left_out in NOT_SESSIONS:
+        put(home, left_out)
+    put(home, relative)
+
+    assert red(measured(home)) == [f"not in the backup: {name} 1"]
+
+
 def test_the_written_exceptions_never_hide_a_source_the_backup_takes(home):
     """An exception is for what the table leaves out; one that matches a covered file would lie."""
     from tests.test_session_sources import ADDED_SESSIONS

@@ -265,7 +265,9 @@ through a private copy of at most 2 GiB. A database file that is not plain SQLit
 one, cannot be looked into. In a folder named for sessions it counts as one and is red; anywhere else it is
 a note with the tool's name.
 
-To leave something out, add a `CoverageException` with a reason; one without a reason is refused.
+To leave something out, add a `CoverageException` with a reason; one without a reason is refused. Keep it to
+the folder that holds the copies, never the whole tool: T3's source copies, tokenlayer's own tests and the
+Codex app's runtime packages are left out this way, and a session file beside them is still red.
 
 **Not backed up, decision pending:** T3's own database (`~/.t3/userdata/state*.sqlite`) and the Cursor
 app's `state.vscdb`. Both hold login data beside the conversations, and T3's is too large for a daily

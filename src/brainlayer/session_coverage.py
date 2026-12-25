@@ -98,6 +98,10 @@ class CoverageException:
             raise ValueError(f"a coverage exception needs a written reason: {self.pattern}")
 
 
+# ``*`` in a pattern also crosses folders, so the names tools generate are spelled out character by character.
+_COMMIT = "[0-9a-f]" * 40
+_TOKENLAYER = ".config/tokenlayer"
+
 EXCEPTIONS: tuple[CoverageException, ...] = (
     CoverageException(".brainlayer", "BrainLayer's own queue; it is drained into the database"),
     CoverageException(".local/share/brainlayer", "BrainLayer's own data; the database has its own daily backup"),
@@ -109,6 +113,15 @@ EXCEPTIONS: tuple[CoverageException, ...] = (
         f"{_APP_SUPPORT}/Claude/*.json", "labels and settings beside the covered transcripts; some hold login data"
     ),
     CoverageException(".t3/userdata/logs", "T3's event log; the same messages are in its database"),
+    CoverageException(f".t3/source/{_COMMIT}", "a copy of T3's own source code, with its test recordings"),
+    *(
+        CoverageException(f"{_TOKENLAYER}/{folder}/tests", "tokenlayer's own code; made-up sessions for its tests")
+        for folder in (f"app/{_COMMIT}", "ratchet-live", "backups/after-merge-????????T??????Z/ratchet-live")
+    ),
+    CoverageException(
+        f"{_APP_SUPPORT}/Codex/artifact-sessions/runtime-generations/generation-??????/runtime/node_modules",
+        "installed packages of the Codex app's runtime",
+    ),
     CoverageException(f"{_APP_SUPPORT}/com.apple.*", "macOS data; reading it can ask for permission"),
     CoverageException(f"{_APP_SUPPORT}/AddressBook", "contacts; reading them asks for permission"),
     CoverageException(f"{_APP_SUPPORT}/CallHistory*", "phone calls; reading them asks for permission"),
@@ -118,7 +131,7 @@ EXCEPTIONS: tuple[CoverageException, ...] = (
     CoverageException(f"{_APP_SUPPORT}/Knowledge", "macOS usage data; reading it asks for permission"),
     *(
         CoverageException(f"{_APP_SUPPORT}/{name}", "chats between people, not agent sessions")
-        for name in ("Slack", "discord", "Signal", "WhatsApp", "Telegram*", "Beeper*", "zoom.us")
+        for name in ("Slack", "discord", "Signal", "WhatsApp", "Telegram*", "Beeper*", "zoom.us", "FaceTime")
     ),
     *(
         CoverageException(f"{_APP_SUPPORT}/{name}", "a web browser's own data")
