@@ -181,6 +181,21 @@ def test_the_old_list_misses_each_source_and_the_job_archives_it(source, home, j
         assert stored == path.read_bytes()
 
 
+def test_antigravitys_history_and_summaries_are_in_the_archive_and_counted_as_backed_up(home, job, tmp_path):
+    history, summaries = (
+        put(home, ADDED_SESSIONS[f"antigravity {name}"]) for name in ("prompt history", "conversation summaries")
+    )
+
+    assert jsonl_backup.main() == 0
+
+    stored = {Path(member).name: content for member, content in job.stored().items()}
+    assert stored.keys() == {history.name, summaries.name}
+    assert stored[history.name] == history.read_bytes()
+    assert rows_of(stored[summaries.name], "messages", tmp_path) == rows_of(summaries, "messages", tmp_path) != []
+    tools = job.coverage()["tools"]
+    assert tools["prompt history"] == tools["antigravity cli summaries"] == {"on_disk": 1, "in_backup": 1}
+
+
 def test_the_job_reads_the_shared_table_and_keeps_no_list_of_its_own(home, job, monkeypatch):
     """Rejects a job that goes back to a private list: only the shared table knows this tool."""
     put(home, ".newagent/sessions/a.jsonl", b"{}\n")

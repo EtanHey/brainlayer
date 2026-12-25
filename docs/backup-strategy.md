@@ -266,7 +266,8 @@ one, cannot be looked into. In a folder named for sessions it counts as one and 
 a note with the tool's name.
 
 To leave something out, add a `CoverageException` with a reason; one without a reason is refused. Keep it to
-the folder that holds the copies, never the whole tool. Left out this way: T3's source copies, tokenlayer's
+the folder that holds the copies, never the whole tool. A `*` or `?` stays inside one folder or file name;
+`**/` stands for any number of folders. Left out this way: T3's source copies, tokenlayer's
 own tests, the Codex app's runtime packages, Codex's copies of plugin repositories, skill-creator's test runs
 and Grok Bot's crash records. A session file beside them is still red.
 

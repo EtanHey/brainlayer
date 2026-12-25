@@ -183,13 +183,6 @@ def test_copies_test_runs_and_app_records_are_left_out(home, relative):
     assert red(measured(home)) == []
 
 
-def test_antigravitys_history_and_summaries_are_in_the_table(home):
-    put(home, ".gemini/antigravity-cli/history.jsonl")
-    store(home, ".gemini/antigravity-cli/conversation_summaries.db", "conversation_summaries")
-
-    assert red(measured(home)) == []
-
-
 def test_a_codex_thread_store_waits_for_a_decision_also_when_it_cannot_be_read(home, tmp_path):
     path = put(home, ".codex/thread_history_1.sqlite", b"SQLite format 3\0" + b"damaged" * 1000)
     memory = tmp_path / "memory.json"
@@ -249,6 +242,65 @@ def test_a_session_beside_a_left_out_copy_is_still_found(home, relative, name):
     assert red(measured(home)) == [f"not in the backup: {name} 1"]
 
 
+@pytest.mark.parametrize(
+    "relative, name",
+    [
+        (".codex/thread_history_other/sessions/real.sqlite", ".codex"),
+        (".t3/userdata/state-old/sessions/real.sqlite", ".t3"),
+        (".claude/notes/sessions/a.json", ".claude"),
+        (".claude/sessions/saved/a.json", ".claude"),
+        (".claude/notes/projects/sessions/a.json", ".claude"),
+        (f"{TOKENLAYER}/backups/after-merge-2026/212T051933Z/ratchet-live/tests/sessions/a.jsonl", "tokenlayer"),
+        (
+            f"{APP_SUPPORT}/Codex/artifact-sessions/runtime-generations/generation-Ab/Cd2/runtime/node_modules/a.json",
+            "Codex",
+        ),
+    ],
+)
+def test_a_wildcard_does_not_reach_into_the_folders_below(home, relative, name):
+    put(home, relative)
+
+    document = measured(home)
+    assert red(document) == [f"not in the backup: {name} 1"]
+    assert document["decision_pending"] == {}
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        item.pattern
+        for item in (*session_coverage.EXCEPTIONS, *session_coverage.PENDING)
+        if set("*?") & set(item.pattern) and "**" not in item.pattern
+    ],
+)
+def test_no_written_pattern_with_a_wildcard_matches_across_a_folder(home, pattern):
+    search = session_coverage._Search(
+        home, set(), [CoverageException(pattern, "test")], 0, session_coverage._Memory(), home / "scratch"
+    )
+    relative = pattern.replace("[0-9a-f]", "a")
+    assert search.excepted(relative.replace("*", "a").replace("?", "a"))
+    for place, letter in enumerate(relative):
+        if letter in "*?":
+            crossing = relative[:place] + ("a/b" if letter == "*" else "/") + relative[place + 1 :]
+            assert not search.excepted(crossing.replace("*", "a").replace("?", "a")), crossing
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        ".claude/sessions/1.json",
+        ".claude/projects/sessions.json",
+        ".claude-work/projects/repo/s/subagents/sessions/agent.meta.json",
+        f"{APP_SUPPORT}/Claude/sessions.json",
+        f"{APP_SUPPORT}/Claude/local-agent-mode-sessions/a/b/label.json",
+    ],
+)
+def test_claudes_window_lists_and_labels_stay_left_out_at_every_depth_they_are_written(home, relative):
+    put(home, relative)
+
+    assert red(measured(home)) == []
+
+
 def test_the_written_exceptions_never_hide_a_source_the_backup_takes(home):
     """An exception is for what the table leaves out; one that matches a covered file would lie."""
     from tests.test_session_sources import ADDED_SESSIONS
@@ -276,9 +328,11 @@ def test_a_finished_session_in_no_archive_turns_the_row_red(home):
 @pytest.mark.parametrize(
     "relative, name",
     [
-        (".t3/userdata/statev2.sqlite", "t3 database"),
-        (".codex/thread_history_1.sqlite", "codex thread history"),
-        (f"{APP_SUPPORT}/Cursor/User/globalStorage/state.vscdb", "cursor app database"),
+        pytest.param(".t3/userdata/statev2.sqlite", "t3 database", id="t3-same-as-in-1.6.36"),
+        pytest.param(
+            f"{APP_SUPPORT}/Cursor/User/globalStorage/state.vscdb", "cursor app database", id="cursor-same-as-in-1.6.36"
+        ),
+        pytest.param(".codex/thread_history_1.sqlite", "codex thread history", id="codex-new-after-1.6.36"),
     ],
 )
 def test_a_store_waiting_for_a_decision_is_said_out_loud_and_never_silently_green(home, relative, name):
