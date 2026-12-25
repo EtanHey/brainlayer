@@ -5,12 +5,13 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from typing import Any, Awaitable, Callable, Iterable
-
-from mcp.types import CallToolResult
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable
 
 from .scoping import ConsumerScope
 from .tag_normalization import valid_taxonomy_tags
+
+if TYPE_CHECKING:
+    from mcp.types import CallToolResult
 
 _MAX_SCOPES = 4
 _CANDIDATES_PER_SCOPE = 10
@@ -108,7 +109,7 @@ async def run_fan_out(
                 search_kwargs["consumer_scope"], scope.overrides["project"]
             )
         response = await search(**search_kwargs)
-        if isinstance(response, CallToolResult):
+        if hasattr(response, "content"):  # an error: CallToolResult, or the helper's PlainResult
             degraded_scopes.append({"scope": scope.name, "reason": _error_text(response)})
             continue
         _content, structured = response

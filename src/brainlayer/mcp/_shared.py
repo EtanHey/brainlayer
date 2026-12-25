@@ -8,9 +8,10 @@ import re
 import subprocess
 import threading
 from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 
 import apsw
-from mcp.types import CallToolResult, TextContent
 
 logger = logging.getLogger(__name__)
 
@@ -267,9 +268,56 @@ def _normalize_project_name(project: str | None) -> str | None:
     return name
 
 
+@dataclass
+class PlainText:
+    """The part of mcp's ``TextContent`` that the search helper reads."""
+
+    text: str
+    type: str = "text"
+
+
+@dataclass
+class PlainResult:
+    """The part of mcp's ``CallToolResult`` that the search helper reads."""
+
+    content: list[PlainText]
+    is_error: bool
+
+
+_plain_results: ContextVar[bool] = ContextVar("brainlayer_plain_results", default=False)
+
+
+@contextmanager
+def plain_results():
+    """Inside this block the handlers answer with ``PlainText`` and ``PlainResult``.
+
+    For the search helper: it sends text over its own socket, and importing mcp's types costs it
+    0.35 s before its first answer. Every other caller gets mcp's own types.
+    """
+    token = _plain_results.set(True)
+    try:
+        yield
+    finally:
+        _plain_results.reset(token)
+
+
+def _text_content(text: str):
+    """One block of answer text, as mcp's ``TextContent``."""
+    if _plain_results.get():
+        return PlainText(text)
+    from mcp.types import TextContent
+
+    return TextContent(type="text", text=text)
+
+
 def _error_result(message: str):
     """Create an error CallToolResult."""
-    return CallToolResult(content=[TextContent(type="text", text=message)], is_error=True)
+    content = [_text_content(message)]
+    if _plain_results.get():
+        return PlainResult(content=content, is_error=True)
+    from mcp.types import CallToolResult
+
+    return CallToolResult(content=content, is_error=True)
 
 
 def _memory_to_dict(item: dict) -> dict:

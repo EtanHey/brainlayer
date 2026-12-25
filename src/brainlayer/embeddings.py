@@ -1,8 +1,12 @@
-"""Fast embeddings using sentence-transformers with bge-large-en-v1.5."""
+"""Fast embeddings with bge-large-en-v1.5.
+
+The model runs on torch alone (``bge_direct``) when the folder on this disk is exactly the one that
+module knows, and through sentence-transformers otherwise. The vectors are the same bytes.
+"""
 
 # `from __future__ import annotations` keeps every annotation in this module a
 # lazy string, so a SentenceTransformer type hint never forces the (~3.7s) torch
-# import at module-load time. torch + sentence_transformers are imported lazily
+# import at module-load time. torch and the model code are imported lazily
 # inside _load_model() — this keeps `import brainlayer.embeddings` cheap, which
 # is what lets the MCP server answer its initialize/tools/list handshake fast
 # instead of stalling on the startup critical path (fix/mcp-lazy-connect).
@@ -21,6 +25,8 @@ from .pipeline.chunk import Chunk
 
 if TYPE_CHECKING:  # for type-checkers only; never imported at runtime module-load
     from sentence_transformers import SentenceTransformer
+
+    from .bge_direct import DirectBGE
 
 logger = logging.getLogger(__name__)
 
@@ -232,8 +238,34 @@ def _construct_sentence_transformer(factory, model_name: str, device: str):
         ) from None
 
 
+def _load_direct(model_name: str, device: str) -> DirectBGE | None:
+    """The model without sentence_transformers, whose import alone takes 2 to 3 s; None for the way back.
+
+    It reads the local folder only, so it serves a first load and a reload alike. Whatever goes wrong
+    here costs time and never the model: the caller loads it through sentence_transformers.
+    """
+    try:
+        from . import bge_folder
+
+        known = bge_folder.KNOWN
+        try:
+            folder = bge_folder.checked_folder(model_name, known)
+        except bge_folder.NotThisModel as exc:
+            reason = str(exc)
+        else:
+            from .bge_direct import DirectBGE
+
+            model = DirectBGE(folder, device, known)
+            _loaded_model_names.add(model_name)
+            return model
+    except Exception as exc:
+        reason = f"{type(exc).__name__}: {exc}"
+    logger.warning("Loading %s through sentence_transformers, which takes longer: %s", model_name, reason)
+    return None
+
+
 class EmbeddingModel:
-    """Sentence-transformers embedding model."""
+    """The embedding model of one process and device, loaded on first use."""
 
     # Class default so instances built without __init__ (test doubles) still read it.
     _resolved_device: str | None = None
@@ -241,7 +273,7 @@ class EmbeddingModel:
     def __init__(self, model_name: str = DEFAULT_MODEL, *, device: str | None = None):
         self.model_name = model_name
         self.device = device
-        self._model: Optional[SentenceTransformer] = None
+        self._model: DirectBGE | SentenceTransformer | None = None
         self._resolved_device: str | None = None
 
     @property
@@ -264,23 +296,26 @@ class EmbeddingModel:
         logger.info("Released embedding model weights: %s device=%s", self.model_name, device)
         return True
 
-    def _load_model(self) -> SentenceTransformer:
+    def _load_model(self) -> DirectBGE | SentenceTransformer:
         """Load model on first use.
 
-        torch + sentence_transformers are imported here (not at module scope) so
+        torch and the model code are imported here (not at module scope) so
         that merely importing this module — e.g. during MCP server startup
         validation — never pays the ~3.7s torch import cost.
         """
         if self._model is None:
             guard_embedding_model_load(self.model_name)
 
-            from sentence_transformers import SentenceTransformer
-
             device = self.device or default_device()
             if device == "mps":
                 apply_mps_memory_cap()
             logger.info("Loading embedding model: %s device=%s", self.model_name, device)
-            self._model = _construct_sentence_transformer(SentenceTransformer, self.model_name, device)
+            model = _load_direct(self.model_name, device)
+            if model is None:
+                from sentence_transformers import SentenceTransformer
+
+                model = _construct_sentence_transformer(SentenceTransformer, self.model_name, device)
+            self._model = model
             self._resolved_device = device
         return self._model
 
@@ -289,7 +324,7 @@ class EmbeddingModel:
         """The device the resident weights live on (None until loaded once)."""
         return self._resolved_device
 
-    def _encode_passages(self, model: SentenceTransformer, texts: List[str], batch_size: int):
+    def _encode_passages(self, model: DirectBGE | SentenceTransformer, texts: List[str], batch_size: int):
         """encode() for passage batches: MPS cache returned after; a batch over the cap is split."""
         try:
             return model.encode(texts, batch_size=batch_size, convert_to_numpy=True, show_progress_bar=False)

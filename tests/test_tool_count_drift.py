@@ -16,7 +16,7 @@ import pytest
 
 REPO_ROOT = Path(os.environ.get("B4_REPO_ROOT", Path(__file__).resolve().parents[1])).resolve()
 README = REPO_ROOT / "README.md"
-PYTHON_REGISTRATION = REPO_ROOT / "src/brainlayer/mcp/__init__.py"
+PYTHON_REGISTRATION = REPO_ROOT / "src/brainlayer/mcp/tools.py"
 SWIFT_REGISTRATION = REPO_ROOT / "brain-bar/Sources/BrainBar/MCPRouter.swift"
 
 RELEASE_NOTES_HEADING = "## Recent Hardening (2026-04-15 → 2026-05-17)"

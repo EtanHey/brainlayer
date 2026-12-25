@@ -696,6 +696,7 @@ class HybridSearchHelper:
         self._warm_called = True
         os.environ["BRAINLAYER_DB"] = os.fspath(self.db_path)
         import brainlayer.mcp._shared as shared
+        import brainlayer.mcp.search_handler  # noqa: F401  # or the first search would pay for it
         from brainlayer.embeddings import serve_embeddings_locally
 
         # This process IS the per-Mac embed service: never route its own encodes to itself.
@@ -989,6 +990,7 @@ class HybridSearchHelper:
                 self._embedder.serving_canary = False
 
     async def _search_inner(self, arguments: dict[str, Any]) -> tuple[str, dict[str, Any] | None, bool]:
+        from brainlayer.mcp._shared import plain_results
         from brainlayer.mcp.search_handler import _brain_search
 
         query_id = self._accepted_profile_query_id(arguments.get("_profile_query_id"))
@@ -1021,7 +1023,8 @@ class HybridSearchHelper:
             search_kwargs["profile_query_id"] = query_id
             search_kwargs["profile_scope"] = "search.helper"
 
-        result = await _brain_search(**search_kwargs)
+        with plain_results():
+            result = await _brain_search(**search_kwargs)
 
         if isinstance(result, tuple):
             content, structured = result
