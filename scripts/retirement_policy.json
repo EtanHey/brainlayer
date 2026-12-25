@@ -112,6 +112,16 @@
         "target": "subprocess.SubprocessError"
       }
     },
+    "04d47ea8f5bdb1ee2c2c433e01a02b659518cc1768e30b65bab2658c5129a5f4": {
+      "non_cloud_purpose": "Exception class only: a local launchctl query, start or stop of BrainBar's own jobs gave no clear answer during a maintenance hold. No network and no model sender.",
+      "site": {
+        "call_sha256": "cc683a58fabd9cf77fdd68bfe74e2a582706ccd4edb71e3d47fa4b6254b91911",
+        "kind": "callable_reference",
+        "owner": "<module>.MaintenanceHold._start_job",
+        "path": "src/brainlayer/maintenance_control.py",
+        "target": "subprocess.SubprocessError"
+      }
+    },
     "062e096a44e8f63c1d329c9ec3500133905d9747ed03d5afac4e26d632cc13c4": {
       "non_cloud_purpose": "Private retirement build/probe/validation harness; positive controls are blocked before sending",
       "site": {
@@ -2780,6 +2790,16 @@
         "owner": "<module>.service_loaded",
         "path": "src/brainlayer/maintenance_control.py",
         "target": "client.request"
+      }
+    },
+    "5b1620f3db3181545a83ec6599125c20b31cb31cdce6e11e264404f6d2ad1ef9": {
+      "non_cloud_purpose": "Exception class only: a local launchctl query, start or stop of BrainBar's own jobs gave no clear answer during a maintenance hold. No network and no model sender.",
+      "site": {
+        "call_sha256": "1b7cb65a24712b797899490ddf718930caed0e6c3b88de8205b76493ee49027d",
+        "kind": "callable_reference",
+        "owner": "<module>._went_down",
+        "path": "src/brainlayer/maintenance.py",
+        "target": "subprocess.TimeoutExpired"
       }
     },
     "5bbb0cda3cd45afe2ee0c349bd0a3b36d68eb1a26bfeb45c43d8ea124916c439": {
@@ -7766,6 +7786,16 @@
         "owner": "<module>",
         "path": "src/brainlayer/eval/phoenix_gate/phoenix_client.py",
         "target": "import urllib.error"
+      }
+    },
+    "f27520b233f29240809021a5353dbf8eb3c46192cb16082ccbc32e3d9d88f6bb": {
+      "non_cloud_purpose": "Exception class only: a local launchctl query, start or stop of BrainBar's own jobs gave no clear answer during a maintenance hold. No network and no model sender.",
+      "site": {
+        "call_sha256": "cc683a58fabd9cf77fdd68bfe74e2a582706ccd4edb71e3d47fa4b6254b91911",
+        "kind": "callable_reference",
+        "owner": "<module>.MaintenanceHold._job_loaded",
+        "path": "src/brainlayer/maintenance_control.py",
+        "target": "subprocess.SubprocessError"
       }
     },
     "f280daab567b90239f3ba6799c15f1a31f403504ba5b9e47d1b00fb6cca32fb7": {

@@ -15,7 +15,8 @@ import uuid
 from pathlib import Path
 
 from .drive_credentials import _atomic_write
-from .launchd_primitive import is_launchd_label_disabled, is_launchd_label_loaded
+from .launchd_primitive import is_launchd_label_disabled, is_launchd_label_loaded, launchd_label
+from .maintenance_abort import MaintenanceAbort
 from .supervisor_guard import component_gate, start_time
 
 HOLD_MAX_ENV = "BRAINLAYER_MAINTENANCE_HOLD_MAX_S"
@@ -207,29 +208,25 @@ def service_owner(service):
     nobody could say whether it stopped.
     """
     from .consolidation_plan import UNMANAGED
-    from .maintenance import MaintenanceAbort, _launchd_label
     from .supervisor_adapters import ALIASES, ARCHIVED
 
-    label = _launchd_label(service)
+    label = launchd_label(service)
     for owner, labels in (("supervisor", ALIASES), ("launchd", UNMANAGED), ("calendar", ARCHIVED)):
         if label in labels:
             return owner
     raise MaintenanceAbort(f"no known owner for service {service}", detail=f"state:{label}")
 
 
-def service_loaded(service, *, timeout=None):
-    """Ask the owner of a service whether it can run now."""
-    from .maintenance import _launchd_label, _launchd_service_is_loaded
+def service_loaded(service):
+    """Can the supervisor run this service now? None when only launchd could be running it.
 
-    owner = service_owner(service)
-    if owner == "supervisor":
-        client = control_client()
-        state = client.request().get(client.aliases[_launchd_label(service)])
-        if state is not None:
-            return state["configured"] and not state["paused"]
-    # BrainBar's two jobs, a job this supervisor was never given, or an archived job:
-    # only launchd could be running it.
-    return _launchd_service_is_loaded(service, timeout=timeout)
+    That is so for BrainBar's two jobs, a job this supervisor was never given, and an archived job.
+    """
+    if service_owner(service) != "supervisor":
+        return None
+    client = control_client()
+    state = client.request().get(client.aliases[launchd_label(service)])
+    return None if state is None else state["configured"] and not state["paused"]
 
 
 def _keep_down():
@@ -378,8 +375,6 @@ class MaintenanceHold:
         for label in self.jobs:
             loaded = self._job_loaded(label)
             if loaded is None:
-                from .maintenance import MaintenanceAbort
-
                 raise MaintenanceAbort(f"cannot determine whether {label} is loaded", detail=f"state:{label}")
             if loaded:
                 running.append(label)
