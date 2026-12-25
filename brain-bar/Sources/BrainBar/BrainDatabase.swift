@@ -5764,11 +5764,14 @@ final class BrainDatabase: @unchecked Sendable {
 
     // MARK: - brain_update: update chunk importance/tags
 
-    func updateChunk(id: String, importance: Int? = nil, tags: [String]? = nil) throws {
+    /// Returns the tags as stored, scrubbed and masked, or nil when none were given.
+    @discardableResult
+    func updateChunk(id: String, importance: Int? = nil, tags: [String]? = nil) throws -> [String]? {
         transactionLock.lock()
         defer { transactionLock.unlock() }
         guard db != nil else { throw DBError.notOpen }
         var rowsChanged = 0
+        var storedTags: [String]?
 
         if let importance {
             let sql = "UPDATE chunks SET importance = ? WHERE id = ?"
@@ -5789,7 +5792,9 @@ final class BrainDatabase: @unchecked Sendable {
                 providers.formUnion(result.providers)
                 return result.text
             }
-            let tagsJSON = try encodeJSON(PersonalNumberMask.forStorage(tags: scrubbedTags))
+            let maskedTags = PersonalNumberMask.forStorage(tags: scrubbedTags)
+            storedTags = maskedTags
+            let tagsJSON = try encodeJSON(maskedTags)
             let providersJSON = try encodeJSON(providers.sorted())
             let sql = providers.isEmpty
                 ? "UPDATE chunks SET tags = ? WHERE id = ?"
@@ -5820,6 +5825,7 @@ final class BrainDatabase: @unchecked Sendable {
         if rowsChanged == 0 {
             throw DBError.noResult
         }
+        return storedTags
     }
 
     // MARK: - brain_expand: get chunk + surrounding session context

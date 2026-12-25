@@ -1838,6 +1838,196 @@ final class SocketIntegrationTests: XCTestCase {
         XCTAssertEqual(Set(receivedContents), Set(["Live trigger message", "Queued subscriber message"]))
     }
 
+    // MARK: - What a subscriber is sent is what was stored
+
+    /// Made up, and built from parts so no scanner takes this file for a leak.
+    private let madeUpToken = "ghp_" + String(repeating: "0", count: 36)
+
+    /// One client subscribed to `tags`, and one that stores.
+    private func subscriberAndPublisher(tags: [String]) throws -> (subscriber: Int32, publisher: Int32) {
+        let subscriber = try connectClient()
+        try initializeClient(fd: subscriber, name: "subscriber")
+        try sendMCPRequest(on: subscriber, request: [
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": [
+                "name": "brain_subscribe",
+                "arguments": ["agent_id": "agent-outgoing", "tags": tags] as [String: Any],
+            ],
+        ])
+        XCTAssertNil(try readMCPMessage(fd: subscriber)["error"])
+        let publisher = try connectClient()
+        try initializeClient(fd: publisher, name: "publisher")
+        return (subscriber, publisher)
+    }
+
+    private func store(on fd: Int32, id: Int, content: String, tags: [String], importance: Int = 5) throws -> [String: Any] {
+        try sendMCPRequest(on: fd, request: [
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": [
+                "name": "brain_store",
+                "arguments": ["content": content, "tags": tags, "importance": importance] as [String: Any],
+            ],
+        ])
+        return try XCTUnwrap(try readMCPMessage(fd: fd)["result"] as? [String: Any])
+    }
+
+    /// Checks the next channel notification, and that it says what its row says.
+    private func assertNextNotification(
+        on fd: Int32,
+        content: String,
+        tags: [String],
+        importance: Int = 5,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws {
+        let notification = try readMCPMessage(fd: fd)
+        XCTAssertEqual(notification["method"] as? String, "notifications/claude/channel", file: file, line: line)
+        let sent = String(decoding: try JSONSerialization.data(withJSONObject: notification), as: UTF8.self)
+        XCTAssertFalse(sent.contains(madeUpToken), "the notification holds the made-up token", file: file, line: line)
+        let params = try XCTUnwrap(notification["params"] as? [String: Any], file: file, line: line)
+        let meta = try XCTUnwrap(params["meta"] as? [String: Any], file: file, line: line)
+        XCTAssertEqual(params["content"] as? String, content, file: file, line: line)
+        XCTAssertEqual(meta["tags"] as? String, tags.joined(separator: ","), file: file, line: line)
+        XCTAssertEqual(meta["importance"] as? String, String(importance), file: file, line: line)
+
+        let chunkID = try XCTUnwrap(meta["chunk_id"] as? String, file: file, line: line)
+        let rowID = try XCTUnwrap((meta["rowid"] as? String).flatMap(Int64.init), file: file, line: line)
+        XCTAssertEqual(
+            try db.storedChunkDetails(chunkID: chunkID, rowID: rowID),
+            BrainDatabase.StoredChunkDetails(content: content, tags: tags, importance: importance),
+            "the row itself", file: file, line: line
+        )
+    }
+
+    /// Restarts the server the way the app runs it: it opens the store itself, with separate
+    /// connections to write and to read. The store gets a folder of its own, because the queue
+    /// file sits beside it and the other fixtures share one folder.
+    private func withServerOpeningItsOwnStore(_ body: (_ queueFile: URL) throws -> Void) throws {
+        XCTAssertEqual(finishBrainBarSocketFixture(server, database: db, path: tempDBPath), .finished)
+        let folder = brainBarTestTemporaryDirectory()
+            .appendingPathComponent("brainbar-outgoing-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        tempDBPath = folder.appendingPathComponent("brainbar.db").path
+        let ready = DispatchSemaphore(value: 0)
+        let opened = BrainDatabaseCapture()
+        server = BrainBarServer(socketPath: testSocketPath, dbPath: tempDBPath, enableHybridSearchHelper: false)
+        server.onDatabaseReady = { database in
+            opened.set(database)
+            ready.signal()
+        }
+        defer {
+            XCTAssertEqual(finishBrainBarSocketFixture(server, database: db, path: tempDBPath), .finished)
+            DeferredStoreTelemetry.waitForWritesForTesting()
+            try? FileManager.default.removeItem(at: folder)
+        }
+        server.start()
+        XCTAssertTrue(waitForSocket(at: testSocketPath), "Server should bind \(testSocketPath)")
+        XCTAssertEqual(ready.wait(timeout: .now() + 5), .success)
+        db = try XCTUnwrap(opened.get())
+        try body(folder.appendingPathComponent("pending-stores.jsonl"))
+    }
+
+    func testSubscriberIsSentTheScrubbedNote() throws {
+        try withServerOpeningItsOwnStore { _ in
+            let clients = try subscriberAndPublisher(tags: ["agent-message"])
+            defer { close(clients.subscriber); close(clients.publisher) }
+
+            _ = try store(
+                on: clients.publisher, id: 3,
+                content: "rotated \(madeUpToken) today", tags: ["agent-message", madeUpToken], importance: 6
+            )
+
+            try assertNextNotification(
+                on: clients.subscriber,
+                content: "rotated [REDACTED:github] today", tags: ["agent-message", "[REDACTED:github]"], importance: 6
+            )
+        }
+    }
+
+    func testSubscriberIsSentMaskedNumbersWhenTheMaskIsOn() throws {
+        PersonalNumberMask.enabledForTesting = true
+        defer { PersonalNumberMask.enabledForTesting = nil }
+        let clients = try subscriberAndPublisher(tags: ["agent-message"])
+        defer { close(clients.subscriber); close(clients.publisher) }
+
+        _ = try store(
+            on: clients.publisher, id: 3,
+            content: "Bank account 12345678 is on file, key \(madeUpToken)", tags: ["agent-message", "passport 123456782"]
+        )
+
+        try assertNextNotification(
+            on: clients.subscriber,
+            content: "Bank account [personal-number] is on file, key [REDACTED:github]",
+            tags: ["agent-message", "passport [personal-number]"]
+        )
+    }
+
+    func testSubscriberIsSentAnOrdinaryNoteUnchanged() throws {
+        let clients = try subscriberAndPublisher(tags: ["agent-message"])
+        defer { close(clients.subscriber); close(clients.publisher) }
+        let content = "  פתק רגיל, \"quoted\"\n\tcafe\u{301} 👩‍💻 commit 3c15e0b2c  "
+
+        _ = try store(
+            on: clients.publisher, id: 3, content: content, tags: ["agent-message", "תגית", "a b"], importance: 9
+        )
+
+        try assertNextNotification(
+            on: clients.subscriber, content: content, tags: ["agent-message", "תגית", "a b"], importance: 9
+        )
+    }
+
+    /// A repeated note writes no row, so its own tags are stored nowhere: the push is about the row.
+    func testSubscriberIsSentTheRowOfARepeatedNote() throws {
+        let clients = try subscriberAndPublisher(tags: ["first", "second"])
+        defer { close(clients.subscriber); close(clients.publisher) }
+
+        _ = try store(on: clients.publisher, id: 3, content: "said twice", tags: ["first"], importance: 7)
+        try assertNextNotification(on: clients.subscriber, content: "said twice", tags: ["first"], importance: 7)
+        let repeated = try store(on: clients.publisher, id: 4, content: "said twice", tags: ["second"], importance: 2)
+        XCTAssertEqual(repeated["status"] as? String, "DUPLICATE")
+        try assertNextNotification(on: clients.subscriber, content: "said twice", tags: ["first"], importance: 7)
+    }
+
+    /// Older builds queued raw text, and the next store replays it. The line is written after the
+    /// subscription, so the replay at server start cannot send it before anyone listens.
+    func testSubscriberIsSentTheScrubbedNoteFromAnOldQueueLine() throws {
+        try withServerOpeningItsOwnStore { queue in
+            let clients = try subscriberAndPublisher(tags: ["agent-message"])
+            defer { close(clients.subscriber); close(clients.publisher) }
+            let line: [String: Any] = [
+                "content": "queued \(madeUpToken) here", "tags": ["agent-message", madeUpToken],
+                "importance": 4, "source": "mcp",
+            ]
+            try JSONSerialization.data(withJSONObject: line).write(to: queue)
+
+            _ = try store(on: clients.publisher, id: 3, content: "this one starts the replay", tags: ["unrelated"])
+
+            try assertNextNotification(
+                on: clients.subscriber,
+                content: "queued [REDACTED:github] here", tags: ["agent-message", "[REDACTED:github]"], importance: 4
+            )
+        }
+    }
+
+    func testSubscriberIsSentTheScrubbedNoteFromTheBackgroundReplay() throws {
+        try withServerOpeningItsOwnStore { _ in
+            let clients = try subscriberAndPublisher(tags: ["agent-message"])
+            defer { close(clients.subscriber); close(clients.publisher) }
+            db.failNextStoreWithBusyForTesting = true
+
+            let receipt = try store(
+                on: clients.publisher, id: 3,
+                content: "deferred \(madeUpToken) here", tags: ["agent-message", madeUpToken], importance: 8
+            )
+            XCTAssertEqual(receipt["status"] as? String, "DEFERRED")
+
+            try assertNextNotification(
+                on: clients.subscriber,
+                content: "deferred [REDACTED:github] here", tags: ["agent-message", "[REDACTED:github]"], importance: 8
+            )
+        }
+    }
+
     func testDeadSubscriberDoesNotBlockLiveSubscriberNotification() throws {
         let deadFD = try connectClient()
         try initializeClient(fd: deadFD, name: "dead-subscriber")

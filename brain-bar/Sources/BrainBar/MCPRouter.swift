@@ -1733,9 +1733,10 @@ final class MCPRouter: @unchecked Sendable {
         if importance == nil && tags == nil {
             throw ToolError.missingParameter("importance or tags")
         }
-        try db.updateChunk(id: chunkId, importance: importance, tags: tags)
+        // Echo what was stored, not what was sent: the answer lands in the agent transcript.
+        let storedTags = try db.updateChunk(id: chunkId, importance: importance, tags: tags)
         let updatedImportance = importance.map { " imp:\($0)" } ?? ""
-        let updatedTags = tags.map { " tags:\($0.joined(separator: ","))" } ?? ""
+        let updatedTags = storedTags.map { " tags:\($0.joined(separator: ","))" } ?? ""
         return ToolOutput(text: "\u{2714} Updated \(chunkId)" + updatedImportance + updatedTags)
     }
 

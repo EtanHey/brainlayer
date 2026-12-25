@@ -101,16 +101,10 @@ final class BrainBarServer: @unchecked Sendable {
     private struct StoreResultPayload: Decodable {
         let chunkID: String
         let rowID: Int64
-        let content: String?
-        let tags: [String]?
-        let importance: Int?
 
         enum CodingKeys: String, CodingKey {
             case chunkID = "chunk_id"
             case rowID = "rowid"
-            case content
-            case tags
-            case importance
         }
     }
 
@@ -395,18 +389,10 @@ final class BrainBarServer: @unchecked Sendable {
                     var publishedRows = Set<Int64>()
                     for flushed in flushedStores {
                         guard publishedRows.insert(flushed.storedChunk.rowID).inserted else { continue }
-                        self.publishStoredChunk(
-                            stored: StoreResultPayload(
-                                chunkID: flushed.storedChunk.chunkID,
-                                rowID: flushed.storedChunk.rowID,
-                                content: nil,
-                                tags: nil,
-                                importance: nil
-                            ),
-                            content: flushed.content,
-                            tags: flushed.tags,
-                            importance: flushed.importance
-                        )
+                        self.publishStoredChunk(StoreResultPayload(
+                            chunkID: flushed.storedChunk.chunkID,
+                            rowID: flushed.storedChunk.rowID
+                        ))
                     }
                 }
             },
@@ -1578,50 +1564,38 @@ final class BrainBarServer: @unchecked Sendable {
 
     private func publishStoredChunks(response: [String: Any], arguments: [String: Any]) {
         if let stored = extractStoredChunk(from: response),
-           let content = arguments["content"] as? String,
-           let tags = arguments["tags"] as? [String] {
-            publishStoredChunk(stored: stored, content: content, tags: tags, importance: arguments["importance"] as? Int ?? 5)
+           arguments["content"] is String,
+           arguments["tags"] is [String] {
+            publishStoredChunk(stored)
         }
 
         for flushed in extractFlushedQueuedChunkReceipts(from: response) {
-            let details: BrainDatabase.StoredChunkDetails?
-            if let content = flushed.content,
-               let tags = flushed.tags,
-               let importance = flushed.importance {
-                details = BrainDatabase.StoredChunkDetails(content: content, tags: tags, importance: importance)
-            } else {
-                details = try? database?.storedChunkDetails(chunkID: flushed.chunkID, rowID: flushed.rowID)
-            }
-            guard let details else {
-                continue
-            }
-            publishStoredChunk(
-                stored: flushed,
-                content: details.content,
-                tags: details.tags,
-                importance: details.importance
-            )
+            publishStoredChunk(flushed)
         }
     }
 
-    private func publishStoredChunk(stored: StoreResultPayload, content: String, tags: [String], importance: Int) {
+    /// Tells subscribers about a stored note. The text comes from the row, never from the caller:
+    /// the row is what was scrubbed of credentials and masked. No row to read, nothing sent.
+    private func publishStoredChunk(_ stored: StoreResultPayload) {
         brainBusQueueDepthEstimate += 1
         brainBus.publish(.queueDepth(brainBusQueueDepthEstimate))
         brainBus.publish(.lastChunkID(stored.chunkID))
-        guard !tags.isEmpty else { return }
-        let tagSet = Set(tags)
+        // The read connection: a backup can hold the write one for minutes, and this is the request queue.
+        guard let row = try? (readDatabase ?? database)?.storedChunkDetails(chunkID: stored.chunkID, rowID: stored.rowID),
+              !row.tags.isEmpty else { return }
+        let tagSet = Set(row.tags)
         for (clientFD, client) in Array(clients) {
             if let agentID = client.agentID,
                !client.subscribedTags.isDisjoint(with: tagSet) {
                 let notification = ChannelNotification(
                     params: .init(
-                        content: content,
+                        content: row.content,
                         meta: .init(
                             chunkID: stored.chunkID,
                             rowID: String(stored.rowID),
                             agentID: agentID,
-                            tags: tags.joined(separator: ","),
-                            importance: String(importance)
+                            tags: row.tags.joined(separator: ","),
+                            importance: String(row.importance)
                         )
                     )
                 )
@@ -1679,13 +1653,7 @@ final class BrainBarServer: @unchecked Sendable {
         } else {
             return nil
         }
-        return StoreResultPayload(
-            chunkID: chunkID,
-            rowID: rowID,
-            content: payload["content"] as? String,
-            tags: payload["tags"] as? [String],
-            importance: payload["importance"] as? Int
-        )
+        return StoreResultPayload(chunkID: chunkID, rowID: rowID)
     }
 
     private func jsonString<T: Encodable>(_ payload: T) -> String {
