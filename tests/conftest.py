@@ -241,6 +241,10 @@ def pytest_configure(config):
         config.option.basetemp = str(base)
     temp_root.mkdir(parents=True, exist_ok=True)
     os.environ["PYTEST_DEBUG_TEMPROOT"] = str(temp_root)
+    from tests import hidden_environment
+
+    if not config.pluginmanager.is_registered(hidden_environment):  # CI logs are public
+        config.pluginmanager.register(hidden_environment, "hidden-environment")
     _install_db_open_guards()
     _install_runtime_write_guards()
     _install_sqlite_lock_guard()
