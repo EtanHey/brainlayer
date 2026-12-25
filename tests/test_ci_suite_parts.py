@@ -1,0 +1,203 @@
+"""The unit suite runs in parts. No test may get lost, and the required check must notice if one does."""
+
+import json
+import os
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+from scripts.ci import suite_parts
+
+ROOT = Path(__file__).resolve().parents[1]
+JOBS = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
+TIMES = json.loads(suite_parts.TIMES.read_text())
+FULL = [f"tests/test_{name}.py::test_{number}" for name in "abcd" for number in range(2)]
+
+
+def step(job, name):
+    return next(step for step in JOBS[job]["steps"] if step.get("name") == name)
+
+
+def receipts():
+    files = {1: "ad", 2: "b", 3: "c"}
+    return [
+        {
+            "python": "3.13",
+            "part": part,
+            "parts": 3,
+            "exit": 0,
+            "ran": [nodeid for nodeid in FULL if nodeid[len("tests/test_")] in names],
+            "seconds": {},
+        }
+        for part, names in files.items()
+    ]
+
+
+def test_every_file_gets_one_part_and_a_new_file_needs_no_list():
+    files = sorted(path.relative_to(ROOT).as_posix() for path in (ROOT / "tests").rglob("test_*.py"))
+    where = suite_parts.assign(files, 4, TIMES)
+    assert sorted(where) == files and set(where.values()) == {1, 2, 3, 4}
+    assert suite_parts.assign(reversed(files), 4, TIMES) == where  # every job computes the same split
+    assert "tests/test_brand_new.py" not in TIMES
+    assert suite_parts.assign([*files, "tests/test_brand_new.py"], 4, TIMES)["tests/test_brand_new.py"] in {1, 2, 3, 4}
+
+
+def test_complete_parts_pass():
+    assert suite_parts.problems(receipts(), FULL, "3.13", 3) == []
+
+
+def lose_a_part(parts):
+    del parts[1]
+    return "part 2 of 3 has 0 receipts"
+
+
+def run_a_file_twice(parts):
+    parts[1]["ran"] += parts[2]["ran"]
+    return "2 tests ran more than once: tests/test_c.py::test_0, tests/test_c.py::test_1"
+
+
+def leave_a_file_out(parts):
+    parts[0]["ran"] = [nodeid for nodeid in parts[0]["ran"] if "test_d" not in nodeid]
+    return "2 collected tests ran in no part: tests/test_d.py::test_0, tests/test_d.py::test_1"
+
+
+def lose_one_test(parts):
+    parts[2]["ran"].pop()
+    return "1 collected tests ran in no part: tests/test_c.py::test_1"
+
+
+def fail_a_part(parts):
+    parts[0]["exit"] = 1
+    return "part 1 ended with pytest exit code 1"
+
+
+def send_a_receipt_twice(parts):
+    parts.append({**parts[0], "ran": []})
+    return "part 1 of 3 has 2 receipts"
+
+
+def use_another_python(parts):
+    parts[0]["python"] = "3.12"
+    return "part 1 of 3 on Python 3.12 does not belong to this check"
+
+
+def run_an_unknown_test(parts):
+    parts[0]["ran"].append("tests/test_z.py::test_0")
+    return "1 tests ran that the full collection does not have: tests/test_z.py::test_0"
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        lose_a_part,
+        run_a_file_twice,
+        leave_a_file_out,
+        lose_one_test,
+        fail_a_part,
+        send_a_receipt_twice,
+        use_another_python,
+        run_an_unknown_test,
+    ],
+)
+def test_the_check_names_the_fault(fault):
+    parts = receipts()
+    expected = fault(parts)
+    assert any(expected in message for message in suite_parts.problems(parts, FULL, "3.13", 3))
+
+
+def test_no_collection_is_a_fault():
+    assert "the full collection is empty" in suite_parts.problems(receipts(), [], "3.13", 3)
+
+
+def test_real_parts_and_check_on_a_small_suite(tmp_path):
+    suite = tmp_path / "tests"
+    suite.mkdir()
+    (tmp_path / "pytest.ini").write_text("[pytest]\nmarkers = live: not selected\n")
+    for name in "abc":
+        (suite / f"test_{name}.py").write_text(
+            "import pytest\n"
+            "@pytest.mark.parametrize('n', ['a b', 'c::d'])\ndef test_many(n): pass\n"
+            "@pytest.mark.skip\ndef test_skipped(): pass\n"
+            "@pytest.mark.live\ndef test_not_selected(): raise AssertionError\n"
+        )
+    out = tmp_path / "out"
+    out.mkdir()
+    env = {key: value for key, value in os.environ.items() if not key.startswith("PYTEST")}
+    env["PYTHONPATH"] = str(ROOT)
+
+    def run(*args):
+        return subprocess.run([sys.executable, *args], cwd=tmp_path, env=env, capture_output=True, text=True)
+
+    selection = ["-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/", "-m", "not live"]
+
+    def collect():
+        listing = run(*selection, "--collect-only")
+        assert listing.returncode == 0, listing.stdout + listing.stderr
+        (out / "full.txt").write_text(listing.stdout)
+
+    def part(number):
+        options = ["-p", "scripts.ci.suite_part_plugin", "--suite-part", f"{number}/2"]
+        result = run(*selection, *options, "--suite-receipt", str(out / f"receipt-{number}.json"))
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    def check():
+        python = "{}.{}".format(*sys.version_info)
+        script = str(ROOT / "scripts/ci/suite_parts.py")
+        return run(script, "check", "--python", python, "--parts", "2", "--full", str(out / "full.txt"), str(out))
+
+    # Part 1 starts with the once-per-version work, so only a file with a long recorded time in part 2
+    # leaves room for the short ones in part 1.
+    (suite / "test_observability_backup.py").write_text("def test_one(): pass\n")
+    collect()
+    part(1), part(2)
+    passed = check()
+    assert passed.returncode == 0, passed.stdout
+    assert "full collection: 10 tests" in passed.stdout
+
+    (suite / "test_new.py").write_text("def test_new(): pass\n")
+    collect()
+    lost = check()
+    assert lost.returncode == 1 and "ran in no part: tests/test_new.py::test_new" in lost.stdout
+    part(1), part(2)
+    assert check().returncode == 0  # the new file landed in a part by itself
+
+
+def test_collection_and_parts_select_the_same_tests():
+    def selection(name):
+        args = shlex.split(step("test-part", name)["run"].replace("\\\n", " ").replace("${{ matrix.part }}", "PART"))
+        args = args[args.index("tests/") :]
+        ignored = {arg for arg in args if arg.startswith(("--ignore", "--deselect", "-k"))}
+        return args[args.index("-m") + 1], ignored
+
+    assert selection("Full collection") == selection("Unit tests")
+    assert "suite_part" not in step("test-part", "Full collection")["run"]
+
+
+def test_required_jobs_wait_for_all_parts_and_agree_on_their_number():
+    parts, required = JOBS["test-part"], JOBS["test"]
+    matrix = parts["strategy"]["matrix"]
+    count = len(matrix["part"])
+    assert matrix["part"] == list(range(1, count + 1))
+    assert f"--suite-part ${{{{ matrix.part }}}}/{count} " in step("test-part", "Unit tests")["run"]
+    assert f"--parts {count} " in step("test", "Every collected test ran in exactly one part")["run"]
+    assert matrix["python-version"] == required["strategy"]["matrix"]["python-version"] == ["3.11", "3.12", "3.13"]
+    assert required["name"] == "test (${{ matrix.python-version }})"
+    assert required["needs"] == "test-part"
+    assert required["if"] == "always()"  # a skipped required check can count as passed
+    for job in (parts, required):
+        assert "continue-on-error" not in job
+        assert not any("continue-on-error" in step for step in job["steps"])
+    # The receipt is the last thing a part does, and only when all its steps passed.
+    assert parts["steps"][-1]["name"] == "Hand over what ran" and "if" not in parts["steps"][-1]
+
+
+@pytest.mark.parametrize("result", ["success", "failure", "cancelled", "skipped", ""])
+def test_required_job_is_red_unless_every_part_passed(result):
+    first = JOBS["test"]["steps"][0]
+    assert first["env"] == {"PARTS_RESULT": "${{ needs.test-part.result }}"} and "if" not in first
+    done = subprocess.run(["bash", "-e", "-c", first["run"]], env={**os.environ, "PARTS_RESULT": result})
+    assert (done.returncode == 0) == (result == "success")
