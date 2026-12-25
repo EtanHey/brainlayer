@@ -40,6 +40,7 @@ app = typer.Typer(
     name="brainlayer",
     help="זיכרון - Local knowledge pipeline for Claude Code conversations",
     no_args_is_help=True,
+    pretty_exceptions_show_locals=False,  # local variables can hold note text
 )
 console = Console()
 _DEFAULT_INDEX_MAX_RUNTIME_S = 1800.0
@@ -2393,6 +2394,12 @@ def reembed_backfill_command(
 ) -> None:
     """Batch-embed active chunks that are missing semantic vectors."""
     from ..reembed_backfill import find_heavy_ml_processes, run_reembed_backfill
+    from ..vector_repair import VectorRepairError, refuse_foreign_model
+
+    try:
+        refuse_foreign_model(model_name)
+    except VectorRepairError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--model") from None
 
     db_path = db or get_db_path()
     if not dry_run:
@@ -2428,6 +2435,96 @@ def reembed_backfill_command(
     rprint(f"Failed: {result.failed}")
     rprint(f"Throughput: {result.chunks_per_second:.1f} chunks/sec")
     rprint(f"Wall-clock: {result.elapsed_seconds:.1f}s")
+
+
+repair_vectors_app = typer.Typer(
+    help="Repair notes whose stored vector came from another model (census, run, check, undo)"
+)
+app.add_typer(repair_vectors_app, name="repair-vectors")
+_REPAIR_FILE_HELP = "Private repair file (mode 0600): the row list, and the old vectors for undo"
+
+
+def _repair_vectors(action: Callable[..., dict[str, Any]], *args: Any, **kwargs: Any) -> None:
+    """Run one step and print counts only: never ids, text or paths."""
+    from ..vector_repair import VectorRepairError
+
+    try:
+        result = action(*args, **kwargs)
+    except VectorRepairError as exc:
+        typer.echo(f"Refused: {exc}", err=True)
+        raise typer.Exit(2) from None
+    for key, value in result.items():
+        typer.echo(f"{key}: {value}")
+
+
+@repair_vectors_app.command("census")
+def repair_vectors_census(
+    repair_file: Path = typer.Option(..., "--file", help=_REPAIR_FILE_HELP),
+    db: Optional[Path] = typer.Option(None, "--db", help="Path to brainlayer.db"),
+) -> None:
+    """Find the notes and write a new repair file. Reads the store only."""
+    from ..vector_repair import census
+
+    _repair_vectors(census, db or get_db_path(), repair_file)
+
+
+@repair_vectors_app.command("run")
+def repair_vectors_run(
+    repair_file: Path = typer.Option(..., "--file", help=_REPAIR_FILE_HELP),
+    db: Optional[Path] = typer.Option(None, "--db", help="Path to brainlayer.db"),
+    apply: bool = typer.Option(False, "--apply", help="Write. Without it, only count what would be repaired"),
+    limit: Optional[int] = typer.Option(None, "--limit", help="Repair at most this many notes", min=1),
+    write_batch: int = typer.Option(16, "--write-batch", help="Notes per write transaction", min=1, max=256),
+    pause_ms: int = typer.Option(50, "--pause-ms", help="Gap left for other writers after each write", min=0),
+    skip_heavy_ml_check: bool = typer.Option(
+        False, "--skip-heavy-ml-check", help="Bypass the local heavy-ML process mutex check"
+    ),
+    allow_mass_change: bool = typer.Option(
+        False, "--allow-mass-change", help="Go on although the census lists more than 15% of the active notes"
+    ),
+) -> None:
+    """Re-embed the listed notes. Dry run by default; run it again to continue."""
+    if apply and not skip_heavy_ml_check:
+        from ..reembed_backfill import find_heavy_ml_processes
+
+        if conflicts := len(find_heavy_ml_processes()):
+            typer.echo(f"Refused: {conflicts} other heavy-ML process(es) running", err=True)
+            raise typer.Exit(2)
+    from ..vector_repair import repair
+
+    _repair_vectors(
+        repair,
+        db or get_db_path(),
+        repair_file,
+        apply=apply,
+        limit=limit,
+        write_batch=write_batch,
+        pause=pause_ms / 1000,
+        allow_mass_change=allow_mass_change,
+        on_progress=lambda done, total: typer.echo(f"repaired {done} of {total}", err=True),
+    )
+
+
+@repair_vectors_app.command("check")
+def repair_vectors_check(
+    db: Optional[Path] = typer.Option(None, "--db", help="Path to brainlayer.db"),
+) -> None:
+    """Count the active notes whose float or binary vector is wrong or missing. Reads the store only."""
+    from ..vector_repair import check
+
+    _repair_vectors(check, db or get_db_path())
+
+
+@repair_vectors_app.command("undo")
+def repair_vectors_undo(
+    repair_file: Path = typer.Option(..., "--file", help=_REPAIR_FILE_HELP),
+    db: Optional[Path] = typer.Option(None, "--db", help="Path to brainlayer.db"),
+    apply: bool = typer.Option(False, "--apply", help="Write. Without it, only count what would be restored"),
+) -> None:
+    """Put the old vectors back where the repair's are still in place, untouched. Dry run by default."""
+    from ..vector_repair import undo
+
+    _repair_vectors(undo, db or get_db_path(), repair_file, apply=apply)
 
 
 # Known project renames/aliases - map old names to canonical names

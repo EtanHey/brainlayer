@@ -36,6 +36,8 @@ def _insert_chunk(
 
 
 class FakeBatchModel:
+    model_name = "BAAI/bge-large-en-v1.5"
+
     def __init__(self) -> None:
         self.calls: list[list[str]] = []
         self.batch_sizes: list[int | None] = []
