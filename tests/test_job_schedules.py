@@ -553,12 +553,16 @@ def test_migration_recovers_when_first_dispatch_record_write_is_interrupted(setu
     assert indexed(job_schedule_api.list_jobs(home, runtime)) == repaired
 
 
-def test_interrupted_child_claim_is_visible_and_not_launched_twice(tmp_path):
+def test_interrupted_child_claim_is_due_again_until_its_retries_are_used(tmp_path):
     now = dt.datetime(2026, 12, 5, 10, tzinfo=dt.UTC)
     row = dict(
         enabled=True, time="10:00", weekday=None, source="setting", revision="one", effective_at="2026-12-04T00:00:00Z"
     )
     entries = {"decay": dict(due_at=now.isoformat(), state="running", pid=2147483647, birth="fixture-prior-process")}
+    due = job_schedules.due_jobs({"decay": row}, entries, now)
+    assert due == {"decay": now}
+    assert job_schedules.scheduled_row("decay", row, now, entries, due)["execution_state"] == "delayed"
+    entries["decay"]["interruptions"] = job_schedules.RECOVERY_ATTEMPTS
     due = job_schedules.due_jobs({"decay": row}, entries, now)
     assert not due
     assert job_schedules.scheduled_row("decay", row, now, entries, due)["execution_state"] == "interrupted"
