@@ -13,8 +13,9 @@ import logging
 import os
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, List, Optional
+from typing import TYPE_CHECKING, Callable, Iterator, List, Optional
 
 from .pipeline.chunk import Chunk
 
@@ -124,6 +125,56 @@ def _empty_mps_cache() -> None:
         torch.mps.empty_cache()
     except Exception as exc:  # cache hygiene never fails an encode
         logger.debug("torch.mps.empty_cache failed: %s", type(exc).__name__)
+
+
+def _encoder_layers(model) -> list:
+    try:
+        return list(model[0].auto_model.encoder.layer)
+    except (AttributeError, IndexError, KeyError, TypeError):
+        return []
+
+
+@contextmanager
+def _pause_between_layers(model, device: str | None, between_steps: Callable[[], None] | None) -> Iterator[None]:
+    """Call ``between_steps`` before each transformer layer of the encodes inside this block.
+
+    The batch itself is never cut. Its padding stays what it was, so its vectors stay byte-identical.
+    Smaller batches do not keep them: on the CPU, 8 to 14 of 16 notes of mixed length matched when
+    16 were cut to 8, 4, 2 or 1; on MPS, 9 of 16 matched when cut to single notes (M4, 25 Dec 2026).
+
+    MPS runs layers after the Python call returns, so each pause first waits for the queued ones;
+    otherwise the whole batch would already be on the GPU ahead of whoever is let in.
+    ``between_steps`` may encode on the same model: its own layers do not pause again.
+    An exception it raises abandons the batch.
+    """
+    if between_steps is None:
+        yield
+        return
+    layers = _encoder_layers(model)
+    if not layers:
+        logger.warning("Embedding model has no recognizable layers; a batch cannot pause for a waiting search")
+    paused = False
+
+    def pause(_module, _args) -> None:
+        nonlocal paused
+        if paused:
+            return
+        paused = True
+        try:
+            if device == "mps":
+                import torch
+
+                torch.mps.synchronize()
+            between_steps()
+        finally:
+            paused = False
+
+    hooks = [layer.register_forward_pre_hook(pause) for layer in layers]
+    try:
+        yield
+    finally:
+        for hook in hooks:
+            hook.remove()
 
 
 def embedding_input(content: str) -> str:
@@ -335,14 +386,20 @@ class EmbeddingModel:
         except Exception as e:
             raise RuntimeError(f"Failed to embed query: {e}") from e
 
-    def embed_texts(self, texts: List[str], batch_size: int = 64) -> List[List[float]]:
-        """Generate passage embeddings for stored chunk content in batches."""
+    def embed_texts(
+        self, texts: List[str], batch_size: int = 64, *, between_steps: Callable[[], None] | None = None
+    ) -> List[List[float]]:
+        """Generate passage embeddings for stored chunk content in batches.
+
+        ``between_steps`` is called between the model's layers (``_pause_between_layers``).
+        """
         if not texts:
             return []
 
         model = self._load_model()
         try:
-            embeddings = self._encode_passages(model, [embedding_input(text) for text in texts], batch_size)
+            with _pause_between_layers(model, self._resolved_device, between_steps):
+                embeddings = self._encode_passages(model, [embedding_input(text) for text in texts], batch_size)
             return [embedding.tolist() for embedding in embeddings]
         except Exception as e:
             raise RuntimeError(f"Failed to embed text batch: {e}") from e
