@@ -536,6 +536,22 @@
       "statements": 1,
       "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
     },
+    "src/brainlayer/vector_repair.py listed": {
+      "statements": 1,
+      "decision": "other database: the private repair file"
+    },
+    "src/brainlayer/vector_repair.py meta": {
+      "statements": 2,
+      "decision": "other database: the private repair file"
+    },
+    "src/brainlayer/vector_repair.py undo": {
+      "statements": 1,
+      "decision": "other database: the private repair file"
+    },
+    "src/brainlayer/vector_repair.py vector_repair_marks": {
+      "statements": 1,
+      "decision": "no text: ids, row numbers and hashes"
+    },
     "src/brainlayer/vector_store.py chunk_events": {
       "statements": 1,
       "decision": "masked"

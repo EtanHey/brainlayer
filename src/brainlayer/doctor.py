@@ -343,6 +343,7 @@ class DoctorResult:
     chunk_count: int | None = None
     recent_unvectored_chunks: int | None = None
     missing_vectors: int | None = None
+    foreign_vectors: int | None = None
     index_completeness: dict[str, Any] | None = None
     queue_count: int | None = None
     queue_bytes: int | None = None
@@ -961,6 +962,30 @@ def _check_vector_coverage(
         result.fatal("vector_parity_failed", f"could not check vector parity: {exc}")
 
 
+def _check_vector_model(config: DoctorConfig, result: DoctorResult, snapshot: apsw.Connection | None) -> None:
+    """Stored vectors must come from the indexing model. Cheap: reads the binary table only.
+
+    A foreign float vector beside good bits, a mismatched pair or a missing row needs
+    `brainlayer repair-vectors check`. A store without a binary table is not checked here.
+    """
+    from .vector_repair import count_foreign_vectors
+
+    try:
+        with nullcontext(snapshot) if snapshot is not None else closing(_ro_conn(config.db_path)) as conn:
+            counts = count_foreign_vectors(conn)
+        result.foreign_vectors = counts["foreign"] if counts else None
+        if result.foreign_vectors:
+            result.warning(
+                "foreign_vectors",
+                "stored binary vectors do not match the indexing model; vector search cannot find these notes "
+                "(`repair-vectors check` also reads the float vectors)",
+                count=result.foreign_vectors,
+                remediation="brainlayer repair-vectors census",
+            )
+    except Exception as exc:
+        result.warning("vector_model_check_failed", f"could not check stored vectors: {exc}")
+
+
 def _check_index_coverage(config: DoctorConfig, result: DoctorResult, snapshot: apsw.Connection | None) -> None:
     try:
         completeness = _index_completeness(
@@ -1054,6 +1079,7 @@ def _check_database(
 
     if result.chunk_count and result.chunk_count > 0:
         _check_vector_coverage(config, result, now, snapshot)
+        _check_vector_model(config, result, snapshot)
         if config.index_completeness_enabled:
             _check_index_coverage(config, result, snapshot)
 

@@ -799,7 +799,8 @@ def test_maintenance_launchd_plists_and_installer_wiring():
     assert weekly["StartCalendarInterval"] == {"Weekday": 0, "Hour": 4, "Minute": 0}
     for plist in (nightly, weekly):
         assert plist["Nice"] == 10
-        assert plist["ProcessType"] == "Background"
+        assert plist["ProcessType"] == "Standard"
+        assert plist["LowPriorityIO"] is False
         assert plist["EnvironmentVariables"]["BRAINLAYER_REPO_ROOT"] == "__BRAINLAYER_DIR__"
         assert plist["EnvironmentVariables"]["BRAINLAYER_LAUNCHD_DIR"] == "__BRAINLAYER_LAUNCHD_DIR__"
 

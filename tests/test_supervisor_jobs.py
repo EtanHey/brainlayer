@@ -64,10 +64,12 @@ def test_independent_wal_fallback_registered_once_without_calendar(tmp_path, mon
     assert child.env["BRAINLAYER_DB"] == str(tmp_path / "db")
     assert child.env["BRAINLAYER_BACKUP_STAGING_DIR"] == str(tmp_path / "backups")
     assert sum(c.argv == child.argv for c in components.values()) == 1
-    expected_policy = dict(Nice=10, ProcessType="Background", LowPriorityIO=True) if sys.platform == "darwin" else {}
-    assert child.policy == expected_policy
+    # The checkpoint takes the store's write lock; the activation check never opens the store.
+    writer_policy = dict(Nice=10, ProcessType="Standard", LowPriorityIO=False) if sys.platform == "darwin" else {}
+    assert child.policy == writer_policy
     if sys.platform == "darwin":
-        assert components["brainbar-activation"].policy == expected_policy
+        background = dict(Nice=10, ProcessType="Background", LowPriorityIO=True)
+        assert components["brainbar-activation"].policy == background
     inherited = load_components(manifest(tmp_path), tmp_path / "control.sock")["wal-checkpoint-fallback"]
     assert inherited.env["BRAINLAYER_DB"] == str(tmp_path / "parent-db")
 
