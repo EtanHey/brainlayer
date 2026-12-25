@@ -78,6 +78,17 @@ final class BrainDatabase: @unchecked Sendable {
         let vectorIndexedChunkCount: Int
         let ftsIndexedChunkCount: Int
         let trigramIndexedChunkCount: Int
+        /// False when only the vector share was counted: the three text counts are then 0 and mean nothing.
+        let hasTextCounts: Bool
+
+        init(eligibleChunkCount: Int, vectorIndexedChunkCount: Int) {
+            self.eligibleChunkCount = eligibleChunkCount
+            self.vectorIndexedChunkCount = vectorIndexedChunkCount
+            ftsEligibleChunkCount = 0
+            ftsIndexedChunkCount = 0
+            trigramIndexedChunkCount = 0
+            hasTextCounts = false
+        }
 
         init(eligibleChunkCount: Int, ftsEligibleChunkCount: Int? = nil,
              vectorIndexedChunkCount: Int, ftsIndexedChunkCount: Int, trigramIndexedChunkCount: Int) {
@@ -86,6 +97,7 @@ final class BrainDatabase: @unchecked Sendable {
             self.vectorIndexedChunkCount = vectorIndexedChunkCount
             self.ftsIndexedChunkCount = ftsIndexedChunkCount
             self.trigramIndexedChunkCount = trigramIndexedChunkCount
+            hasTextCounts = true
         }
     }
 
@@ -164,6 +176,8 @@ final class BrainDatabase: @unchecked Sendable {
         let ftsIndexedChunkCount: Int
         let trigramIndexedChunkCount: Int
         let signalCoverageIsAvailable: Bool
+        /// Whether the text-index counts were measured with the vector share. When false their numbers mean nothing.
+        let textCoverageIsAvailable: Bool
         let pendingStoreQueueDepth: Int
         let pendingStoreFlushQueueDepth: Int
         let pendingStoreOldestQueuedAt: Date?
@@ -204,6 +218,7 @@ final class BrainDatabase: @unchecked Sendable {
             ftsIndexedChunkCount: Int = 0,
             trigramIndexedChunkCount: Int = 0,
             signalCoverageIsAvailable: Bool = true,
+            textCoverageIsAvailable: Bool? = nil,
             pendingStoreQueueDepth: Int = 0,
             pendingStoreFlushQueueDepth: Int? = nil,
             pendingStoreOldestQueuedAt: Date? = nil,
@@ -244,6 +259,7 @@ final class BrainDatabase: @unchecked Sendable {
             self.ftsIndexedChunkCount = ftsIndexedChunkCount
             self.trigramIndexedChunkCount = trigramIndexedChunkCount
             self.signalCoverageIsAvailable = signalCoverageIsAvailable
+            self.textCoverageIsAvailable = textCoverageIsAvailable ?? signalCoverageIsAvailable
             self.pendingStoreQueueDepth = pendingStoreQueueDepth
             self.pendingStoreFlushQueueDepth = pendingStoreFlushQueueDepth ?? pendingStoreQueueDepth
             self.pendingStoreOldestQueuedAt = pendingStoreOldestQueuedAt
@@ -372,6 +388,7 @@ final class BrainDatabase: @unchecked Sendable {
                 ftsIndexedChunkCount: ftsIndexedChunkCount,
                 trigramIndexedChunkCount: trigramIndexedChunkCount,
                 signalCoverageIsAvailable: signalCoverageIsAvailable,
+                textCoverageIsAvailable: textCoverageIsAvailable,
                 pendingStoreQueueDepth: pendingStoreQueueDepth,
                 pendingStoreFlushQueueDepth: pendingStoreFlushQueueDepth,
                 pendingStoreOldestQueuedAt: pendingStoreOldestQueuedAt,
@@ -413,6 +430,7 @@ final class BrainDatabase: @unchecked Sendable {
                 ftsIndexedChunkCount: ftsIndexedChunkCount,
                 trigramIndexedChunkCount: trigramIndexedChunkCount,
                 signalCoverageIsAvailable: signalCoverageIsAvailable,
+                textCoverageIsAvailable: textCoverageIsAvailable,
                 pendingStoreQueueDepth: pendingStoreQueueDepth,
                 pendingStoreFlushQueueDepth: pendingStoreFlushQueueDepth,
                 pendingStoreOldestQueuedAt: pendingStoreOldestQueuedAt,
@@ -454,6 +472,7 @@ final class BrainDatabase: @unchecked Sendable {
                 ftsIndexedChunkCount: ftsIndexedChunkCount,
                 trigramIndexedChunkCount: trigramIndexedChunkCount,
                 signalCoverageIsAvailable: signalCoverageIsAvailable,
+                textCoverageIsAvailable: textCoverageIsAvailable,
                 pendingStoreQueueDepth: pendingStoreQueueDepth,
                 pendingStoreFlushQueueDepth: pendingStoreFlushQueueDepth,
                 pendingStoreOldestQueuedAt: pendingStoreOldestQueuedAt,
@@ -495,6 +514,7 @@ final class BrainDatabase: @unchecked Sendable {
                 ftsIndexedChunkCount: ftsIndexedChunkCount,
                 trigramIndexedChunkCount: trigramIndexedChunkCount,
                 signalCoverageIsAvailable: signalCoverageIsAvailable,
+                textCoverageIsAvailable: textCoverageIsAvailable,
                 pendingStoreQueueDepth: pendingStoreQueueDepth,
                 pendingStoreFlushQueueDepth: pendingStoreFlushQueueDepth,
                 pendingStoreOldestQueuedAt: pendingStoreOldestQueuedAt,
@@ -536,6 +556,7 @@ final class BrainDatabase: @unchecked Sendable {
                 ftsIndexedChunkCount: coverage.ftsIndexedChunkCount,
                 trigramIndexedChunkCount: coverage.trigramIndexedChunkCount,
                 signalCoverageIsAvailable: true,
+                textCoverageIsAvailable: coverage.hasTextCounts,
                 pendingStoreQueueDepth: pendingStoreQueueDepth,
                 pendingStoreFlushQueueDepth: pendingStoreFlushQueueDepth,
                 pendingStoreOldestQueuedAt: pendingStoreOldestQueuedAt,
@@ -551,6 +572,10 @@ final class BrainDatabase: @unchecked Sendable {
 
         var signalCoverageSnapshot: SignalCoverageSnapshot? {
             guard signalCoverageIsAvailable else { return nil }
+            guard textCoverageIsAvailable else {
+                return SignalCoverageSnapshot(
+                    eligibleChunkCount: signalEligibleChunkCount, vectorIndexedChunkCount: vectorIndexedChunkCount)
+            }
             return SignalCoverageSnapshot(
                 eligibleChunkCount: signalEligibleChunkCount,
                 ftsEligibleChunkCount: ftsEligibleChunkCount,
@@ -2719,6 +2744,8 @@ final class BrainDatabase: @unchecked Sendable {
         }
     }
 
+    /// The five counts by reading every note five times, in one transaction. The dashboard's timer uses
+    /// `SignalCoverageCounter`; this is the definition its numbers are tested against.
     func dashboardSignalCoverageSnapshot() throws -> SignalCoverageSnapshot {
         try withReadTransaction {
             let counts = try dashboardSignalCoverageCounts()
@@ -2897,7 +2924,7 @@ final class BrainDatabase: @unchecked Sendable {
     /// `includeHiddenSources` drops the class gate entirely (dashboard coverage counts only).
     /// `includeOptInHiddenSources` is brain_search's unadvertised opt-in: it reveals desktop
     /// and agent-thinking rows, while brain-workers stay hidden.
-    private func searchableChunkWhereClause(
+    func searchableChunkWhereClause(
         alias: String,
         includeHiddenSources: Bool = false,
         includeOptInHiddenSources: Bool = false
@@ -3322,7 +3349,33 @@ final class BrainDatabase: @unchecked Sendable {
         }
     }
 
-    private func withReadTransaction<T>(
+    func columnNames(of table: String) throws -> Set<String> {
+        try withSQLiteHandle { try tableColumns(name: table, on: $0) }
+    }
+
+    func withStatement(_ sql: String, _ body: (OpaquePointer) throws -> Void) throws {
+        try withSQLiteHandle { handle in
+            var statement: OpaquePointer?
+            let code = sqlite3_prepare_v2(handle, sql, -1, &statement, nil)
+            guard code == SQLITE_OK, let statement else { throw DBError.prepare(code) }
+            defer { sqlite3_finalize(statement) }
+            try body(statement)
+        }
+    }
+
+    /// Every row or an error: a cut-off read would pass for a smaller count.
+    func forEachRow(_ sql: String, _ body: (OpaquePointer) -> Void) throws {
+        try withStatement(sql) { statement in
+            var code = sqlite3_step(statement)
+            while code == SQLITE_ROW {
+                body(statement)
+                code = sqlite3_step(statement)
+            }
+            guard code == SQLITE_DONE else { throw DBError.step(code) }
+        }
+    }
+
+    func withReadTransaction<T>(
         shouldCancel: () -> Bool = { false },
         _ body: () throws -> T
     ) throws -> T {

@@ -409,6 +409,9 @@ brainlayer search "how did I implement authentication"
 - `brain_supersede`: safety gate for personal data (journals, notes, health/finance)
 - `brain_archive`: soft-delete with timestamp
 - `brain_store` gains `supersedes` param for atomic store-and-replace
+- A writer that supersedes or merges a chunk must change its `status` or `archived_at` in the same write.
+  BrainBar's searchable share watches those two through their indexes (`SignalCoverageCounter.swift`) and
+  notices any other lifecycle edit only at its daily full count.
 
 <!-- HOOKS: SessionStart writes injected chunk_ids to /tmp/brainlayer_session_{id}.json; UserPromptSubmit skips already-injected; module: hooks/dedup_coordination.py -->
 ## Session Dedup Coordination

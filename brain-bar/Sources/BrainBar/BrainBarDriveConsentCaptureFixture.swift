@@ -51,7 +51,7 @@ struct BrainBarDriveConsentCaptureFixture {
             watcherProcessProbe: StaticWatcherProcessProbe(result: stats.watcherProcessProbeResult ?? .absent),
             nowProvider: { now }, observeDatabaseChanges: false,
             dashboardStatsProvider: { didRead("stats"); return stats },
-            signalCoverageProvider: {
+            signalCoverageProvider: { _ in
                 didRead("coverage")
                 guard let coverage = stats.signalCoverageSnapshot else { throw Unavailable.coverage }
                 return coverage

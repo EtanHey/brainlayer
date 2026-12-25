@@ -53,7 +53,7 @@ enum BrainBarMenuLiveCapture {
             .compactMap { observations?[$0] }.first { $0.calendarNightOutcome != nil }
         c.maintenanceNightFailures = night?.calendarHistoryDamaged != true && night?.calendarNightOutcome?.streakComplete == true
             ? night?.calendarNightOutcome?.consecutiveFailures : nil
-        c.keywordCoverage = stats.flatMap { $0.signalCoverageIsAvailable ? $0.ftsCoveragePercent / 100.0 : nil }
+        c.keywordCoverage = stats.flatMap { $0.textCoverageIsAvailable ? $0.ftsCoveragePercent / 100.0 : nil }
         // Not carried yet: lastKnownBackupAt, offsiteRecovering, lagEpisodeStart.
         return c
     }
