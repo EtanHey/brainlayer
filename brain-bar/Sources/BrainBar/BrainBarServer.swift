@@ -101,16 +101,10 @@ final class BrainBarServer: @unchecked Sendable {
     private struct StoreResultPayload: Decodable {
         let chunkID: String
         let rowID: Int64
-        let content: String?
-        let tags: [String]?
-        let importance: Int?
 
         enum CodingKeys: String, CodingKey {
             case chunkID = "chunk_id"
             case rowID = "rowid"
-            case content
-            case tags
-            case importance
         }
     }
 
@@ -139,6 +133,8 @@ final class BrainBarServer: @unchecked Sendable {
     private var router: MCPRouter!
     private var database: BrainDatabase!
     private var readDatabase: BrainDatabase?
+    /// Queued items the running `brain_store` replayed, still to be pushed. Used on `queue` only.
+    private var replayedByCurrentStore: [BrainDatabase.FlushedPendingStore] = []
     private var searchDatabase: BrainDatabase?
     private var hybridSearchHelperClient: HybridSearchHelperClient?
     private let providedHybridSearchClient: HybridSearchClientProtocol?
@@ -390,24 +386,13 @@ final class BrainBarServer: @unchecked Sendable {
             hybridSearchBudget: Self.hybridSearchBudgetSeconds,
             dbPath: dbPath,
             onPendingStoresFlushed: { [weak self] flushedStores in
-                self?.queue.async { [weak self] in
-                    guard let self else { return }
-                    var publishedRows = Set<Int64>()
-                    for flushed in flushedStores {
-                        guard publishedRows.insert(flushed.storedChunk.rowID).inserted else { continue }
-                        self.publishStoredChunk(
-                            stored: StoreResultPayload(
-                                chunkID: flushed.storedChunk.chunkID,
-                                rowID: flushed.storedChunk.rowID,
-                                content: nil,
-                                tags: nil,
-                                importance: nil
-                            ),
-                            content: flushed.content,
-                            tags: flushed.tags,
-                            importance: flushed.importance
-                        )
-                    }
+                guard let self else { return }
+                if DispatchQueue.getSpecific(key: Self.queueKey) == self.queueID {
+                    // A store on this queue ran the replay. `handleMessage` sends these pushes as soon
+                    // as the router returns, before a later request can change who is subscribed.
+                    self.replayedByCurrentStore += flushedStores
+                } else {
+                    self.queue.async { [weak self] in self?.publishReplayedStores(flushedStores) }
                 }
             },
             receiptStore: BrainBarOperationReceipts(url: BrainBarOperationReceipts.fileURL(dbPath: dbPath))
@@ -811,8 +796,13 @@ final class BrainBarServer: @unchecked Sendable {
                 return handleAckTool(id: request["id"], arguments: toolCall.arguments)
             default:
                 let response = router.handle(request, session: paletteSession)
-                if toolCall.name == "brain_store", !isToolError(response) {
-                    publishStoredChunks(response: response, arguments: toolCall.arguments)
+                if toolCall.name == "brain_store" {
+                    if !isToolError(response) {
+                        publishStoredChunk(from: response, arguments: toolCall.arguments)
+                    }
+                    let replayed = replayedByCurrentStore
+                    replayedByCurrentStore = []
+                    publishReplayedStores(replayed)
                 }
                 return response
             }
@@ -1576,52 +1566,65 @@ final class BrainBarServer: @unchecked Sendable {
         return (name, arguments)
     }
 
-    private func publishStoredChunks(response: [String: Any], arguments: [String: Any]) {
+    private func publishStoredChunk(from response: [String: Any], arguments: [String: Any]) {
         if let stored = extractStoredChunk(from: response),
-           let content = arguments["content"] as? String,
-           let tags = arguments["tags"] as? [String] {
-            publishStoredChunk(stored: stored, content: content, tags: tags, importance: arguments["importance"] as? Int ?? 5)
+           arguments["content"] is String,
+           let typedTags = arguments["tags"] as? [String] {
+            publishStoredChunk(stored, addressedTo: SecretScrubber.tagsForStorage(typedTags))
         }
+    }
 
-        for flushed in extractFlushedQueuedChunkReceipts(from: response) {
-            let details: BrainDatabase.StoredChunkDetails?
-            if let content = flushed.content,
-               let tags = flushed.tags,
-               let importance = flushed.importance {
-                details = BrainDatabase.StoredChunkDetails(content: content, tags: tags, importance: importance)
-            } else {
-                details = try? database?.storedChunkDetails(chunkID: flushed.chunkID, rowID: flushed.rowID)
-            }
-            guard let details else {
-                continue
-            }
+    private func publishReplayedStores(_ replayed: [BrainDatabase.FlushedPendingStore]) {
+        // A retry of one note is told once; the same text under other tags is for others.
+        // Compared as sets, because delivery goes by the set: the order addresses nobody else.
+        var publishedTags: [Int64: Set<Set<String>>] = [:]
+        for item in replayed {
+            let rowID = item.storedChunk.rowID
+            guard publishedTags[rowID, default: []].insert(Set(item.tags)).inserted else { continue }
             publishStoredChunk(
-                stored: flushed,
-                content: details.content,
-                tags: details.tags,
-                importance: details.importance
+                StoreResultPayload(chunkID: item.storedChunk.chunkID, rowID: rowID),
+                addressedTo: item.tags
             )
         }
     }
 
-    private func publishStoredChunk(stored: StoreResultPayload, content: String, tags: [String], importance: Int) {
+    /// Tells subscribers about a stored note. The text and importance come from the row, which was
+    /// scrubbed of credentials and masked. `tags` are the caller's own, as the store would write them:
+    /// a repeated note has no row of its own, and it is for whoever it was addressed to this time.
+    private func publishStoredChunk(_ stored: StoreResultPayload, addressedTo tags: [String]) {
         brainBusQueueDepthEstimate += 1
         brainBus.publish(.queueDepth(brainBusQueueDepthEstimate))
         brainBus.publish(.lastChunkID(stored.chunkID))
         guard !tags.isEmpty else { return }
+        let row: BrainDatabase.StoredChunkDetails
+        do {
+            // The read connection, so this read does not wait for a backup. `markDelivered` below
+            // still takes the write one.
+            guard let found = try (readDatabase ?? database)?.storedChunkDetails(
+                chunkID: stored.chunkID, rowID: stored.rowID
+            ) else {
+                NSLog("[BrainBar] Note %@ not pushed: its row was not found", stored.chunkID)
+                return
+            }
+            row = found
+        } catch {
+            let code = (error as? BrainDatabase.DBError)?.sqliteCode.map(String.init) ?? "none"
+            NSLog("[BrainBar] Note %@ not pushed: its row could not be read, SQLite code %@", stored.chunkID, code)
+            return
+        }
         let tagSet = Set(tags)
         for (clientFD, client) in Array(clients) {
             if let agentID = client.agentID,
                !client.subscribedTags.isDisjoint(with: tagSet) {
                 let notification = ChannelNotification(
                     params: .init(
-                        content: content,
+                        content: row.content,
                         meta: .init(
                             chunkID: stored.chunkID,
                             rowID: String(stored.rowID),
                             agentID: agentID,
                             tags: tags.joined(separator: ","),
-                            importance: String(importance)
+                            importance: String(row.importance)
                         )
                     )
                 )
@@ -1639,15 +1642,6 @@ final class BrainBarServer: @unchecked Sendable {
                 }
             }
         }
-    }
-
-    private func extractFlushedQueuedChunkReceipts(from response: [String: Any]) -> [StoreResultPayload] {
-        guard let result = response["result"] as? [String: Any],
-              let items = result["_brainbarFlushedQueuedChunks"] as? [[String: Any]] else {
-            return []
-        }
-
-        return items.compactMap(storedChunkPayload)
     }
 
     private func extractStoredChunk(from response: [String: Any]) -> StoreResultPayload? {
@@ -1679,13 +1673,7 @@ final class BrainBarServer: @unchecked Sendable {
         } else {
             return nil
         }
-        return StoreResultPayload(
-            chunkID: chunkID,
-            rowID: rowID,
-            content: payload["content"] as? String,
-            tags: payload["tags"] as? [String],
-            importance: payload["importance"] as? Int
-        )
+        return StoreResultPayload(chunkID: chunkID, rowID: rowID)
     }
 
     private func jsonString<T: Encodable>(_ payload: T) -> String {

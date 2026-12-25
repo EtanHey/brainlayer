@@ -130,6 +130,9 @@ final class SocketIntegrationTests: XCTestCase {
     var tempDBPath: String!
     var originalMCPProfile: String?
     var fixtureCleanupAllowed = true
+    /// What `readMCPMessages` read past the frame it returned, by descriptor. The next read starts
+    /// here, so a frame that arrives together with another one is never dropped.
+    private var unreadMCPBytes: [Int32: Data] = [:]
 
     override func setUp() {
         super.setUp()
@@ -1838,6 +1841,419 @@ final class SocketIntegrationTests: XCTestCase {
         XCTAssertEqual(Set(receivedContents), Set(["Live trigger message", "Queued subscriber message"]))
     }
 
+    // MARK: - What a subscriber is sent is what was stored
+
+    /// Made up, and built from parts so no scanner takes this file for a leak.
+    private let madeUpToken = "ghp_" + String(repeating: "0", count: 36)
+
+    /// One client subscribed to `tags`, and one that stores.
+    private func subscriberAndPublisher(tags: [String]) throws -> (subscriber: Int32, publisher: Int32) {
+        let subscriber = try subscribe(agent: "agent-outgoing", tags: tags)
+        let publisher = try connectClient()
+        try initializeClient(fd: publisher, name: "publisher")
+        return (subscriber, publisher)
+    }
+
+    private func subscribe(agent: String, tags: [String]) throws -> Int32 {
+        let subscriber = try connectClient()
+        try initializeClient(fd: subscriber, name: "subscriber")
+        try sendMCPRequest(on: subscriber, request: [
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": [
+                "name": "brain_subscribe",
+                "arguments": ["agent_id": agent, "tags": tags] as [String: Any],
+            ],
+        ])
+        XCTAssertNil(try readMCPMessage(fd: subscriber)["error"])
+        return subscriber
+    }
+
+    private func store(on fd: Int32, id: Int, content: String, tags: [String], importance: Int = 5) throws -> [String: Any] {
+        try sendMCPRequest(on: fd, request: [
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": [
+                "name": "brain_store",
+                "arguments": ["content": content, "tags": tags, "importance": importance] as [String: Any],
+            ],
+        ])
+        return try XCTUnwrap(try readMCPMessage(fd: fd)["result"] as? [String: Any])
+    }
+
+    /// Checks the next channel notification, and that it says what its row says. A repeated note
+    /// has no row of its own, so `rowTags` names the tags of the row it repeats.
+    private func assertNextNotification(
+        on fd: Int32,
+        content: String,
+        tags: [String],
+        importance: Int = 5,
+        rowTags: [String]? = nil,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws {
+        let notification = try readMCPMessage(fd: fd)
+        XCTAssertEqual(notification["method"] as? String, "notifications/claude/channel", file: file, line: line)
+        let sent = String(decoding: try JSONSerialization.data(withJSONObject: notification), as: UTF8.self)
+        XCTAssertFalse(sent.contains(madeUpToken), "the notification holds the made-up token", file: file, line: line)
+        let params = try XCTUnwrap(notification["params"] as? [String: Any], file: file, line: line)
+        let meta = try XCTUnwrap(params["meta"] as? [String: Any], file: file, line: line)
+        XCTAssertEqual(params["content"] as? String, content, file: file, line: line)
+        XCTAssertEqual(meta["tags"] as? String, tags.joined(separator: ","), file: file, line: line)
+        XCTAssertEqual(meta["importance"] as? String, String(importance), file: file, line: line)
+
+        let chunkID = try XCTUnwrap(meta["chunk_id"] as? String, file: file, line: line)
+        let rowID = try XCTUnwrap((meta["rowid"] as? String).flatMap(Int64.init), file: file, line: line)
+        XCTAssertEqual(
+            try db.storedChunkDetails(chunkID: chunkID, rowID: rowID),
+            BrainDatabase.StoredChunkDetails(content: content, tags: rowTags ?? tags, importance: importance),
+            "the row itself", file: file, line: line
+        )
+    }
+
+    /// Restarts the server the way the app runs it: it opens the store itself, with separate
+    /// connections to write and to read. The store gets a folder of its own, because the queue
+    /// file sits beside it and the other fixtures share one folder.
+    private func withServerOpeningItsOwnStore(_ body: (_ queueFile: URL) throws -> Void) throws {
+        try finishReleasedFixture()
+        let folder = brainBarTestTemporaryDirectory()
+            .appendingPathComponent("brainbar-outgoing-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        tempDBPath = folder.appendingPathComponent("brainbar.db").path
+        let ready = DispatchSemaphore(value: 0)
+        let opened = BrainDatabaseCapture()
+        server = BrainBarServer(socketPath: testSocketPath, dbPath: tempDBPath, enableHybridSearchHelper: false)
+        server.onDatabaseReady = { database in
+            opened.set(database)
+            ready.signal()
+        }
+        defer {
+            // Unfinished work still owns the store: `tearDown` then reports it and the folder stays.
+            if (try? finishReleasedFixture()) != nil {
+                DeferredStoreTelemetry.waitForWritesForTesting()
+                try? FileManager.default.removeItem(at: folder)
+            }
+        }
+        server.start()
+        XCTAssertTrue(waitForSocket(at: testSocketPath), "Server should bind \(testSocketPath)")
+        XCTAssertEqual(ready.wait(timeout: .now() + 5), .success)
+        db = try XCTUnwrap(opened.get())
+        try body(folder.appendingPathComponent("pending-stores.jsonl"))
+    }
+
+    func testSubscriberIsSentTheScrubbedNote() throws {
+        try withServerOpeningItsOwnStore { _ in
+            let clients = try subscriberAndPublisher(tags: ["agent-message"])
+            defer { close(clients.subscriber); close(clients.publisher) }
+
+            _ = try store(
+                on: clients.publisher, id: 3,
+                content: "rotated \(madeUpToken) today", tags: ["agent-message", madeUpToken], importance: 6
+            )
+
+            try assertNextNotification(
+                on: clients.subscriber,
+                content: "rotated [REDACTED:github] today", tags: ["agent-message", "[REDACTED:github]"], importance: 6
+            )
+        }
+    }
+
+    func testSubscriberIsSentMaskedNumbersWhenTheMaskIsOn() throws {
+        PersonalNumberMask.enabledForTesting = true
+        defer { PersonalNumberMask.enabledForTesting = nil }
+        let clients = try subscriberAndPublisher(tags: ["agent-message"])
+        defer { close(clients.subscriber); close(clients.publisher) }
+
+        _ = try store(
+            on: clients.publisher, id: 3,
+            content: "Bank account 12345678 is on file, key \(madeUpToken)", tags: ["agent-message", "passport 123456782"]
+        )
+
+        try assertNextNotification(
+            on: clients.subscriber,
+            content: "Bank account [personal-number] is on file, key [REDACTED:github]",
+            tags: ["agent-message", "passport [personal-number]"]
+        )
+    }
+
+    func testSubscriberIsSentAnOrdinaryNoteUnchanged() throws {
+        let clients = try subscriberAndPublisher(tags: ["agent-message"])
+        defer { close(clients.subscriber); close(clients.publisher) }
+        let content = "  פתק רגיל, \"quoted\"\n\tcafe\u{301} 👩‍💻 commit 3c15e0b2c  "
+
+        _ = try store(
+            on: clients.publisher, id: 3, content: content, tags: ["agent-message", "תגית", "a b"], importance: 9
+        )
+
+        try assertNextNotification(
+            on: clients.subscriber, content: content, tags: ["agent-message", "תגית", "a b"], importance: 9
+        )
+    }
+
+    /// A repeated note writes no row: the text and importance are the row's, the tags are its own.
+    func testSubscriberIsSentTheRowOfARepeatedNote() throws {
+        let clients = try subscriberAndPublisher(tags: ["first", "second"])
+        defer { close(clients.subscriber); close(clients.publisher) }
+
+        _ = try store(on: clients.publisher, id: 3, content: "said twice", tags: ["first"], importance: 7)
+        try assertNextNotification(on: clients.subscriber, content: "said twice", tags: ["first"], importance: 7)
+        let repeated = try store(on: clients.publisher, id: 4, content: "said twice", tags: ["second"], importance: 2)
+        XCTAssertEqual(repeated["status"] as? String, "DUPLICATE")
+        try assertNextNotification(
+            on: clients.subscriber, content: "said twice", tags: ["second"], importance: 7, rowTags: ["first"]
+        )
+    }
+
+    /// Agents A and B, one publisher, and a last note to both: whatever `body` sent too much
+    /// comes before that note, and whatever it did not send is missing from the front.
+    private func withTwoAgents(
+        _ body: (_ a: Int32, _ b: Int32, _ publisher: Int32, _ queueFile: URL) throws -> Void
+    ) throws {
+        try withServerOpeningItsOwnStore { queue in
+            let a = try subscribe(agent: "agent-a", tags: ["to-a"])
+            let b = try subscribe(agent: "agent-b", tags: ["to-b"])
+            let publisher = try connectClient()
+            defer { close(a); close(b); close(publisher) }
+            try initializeClient(fd: publisher, name: "publisher")
+            try body(a, b, publisher, queue)
+            _ = try store(on: publisher, id: 99, content: "last note", tags: ["to-a", "to-b"])
+            try assertNextNotification(on: a, content: "last note", tags: ["to-a", "to-b"])
+            try assertNextNotification(on: b, content: "last note", tags: ["to-a", "to-b"])
+        }
+    }
+
+    func testARepeatedNoteReachesOnlyTheAgentItIsAddressedTo() throws {
+        try withTwoAgents { a, b, publisher, _ in
+            _ = try store(on: publisher, id: 3, content: "please continue", tags: ["to-a"])
+            for (id, tags) in [(4, ["to-b", madeUpToken]), (5, [])] {
+                let repeated = try store(on: publisher, id: id, content: "please continue", tags: tags)
+                XCTAssertEqual(repeated["status"] as? String, "DUPLICATE")
+            }
+
+            try assertNextNotification(on: a, content: "please continue", tags: ["to-a"])
+            try assertNextNotification(
+                on: b, content: "please continue", tags: ["to-b", "[REDACTED:github]"], rowTags: ["to-a"]
+            )
+        }
+    }
+
+    /// The same sequence out of the queue file, in one replay. The last line is a retry of the second.
+    func testAReplayedRepeatReachesOnlyTheAgentItIsAddressedTo() throws {
+        try withTwoAgents { a, b, publisher, queue in
+            try queueRepeats(tags: [["to-a"], ["to-b", madeUpToken], [], ["to-b", madeUpToken]], in: queue)
+
+            let trigger = try store(on: publisher, id: 3, content: "this one starts the replay", tags: ["unrelated"])
+            XCTAssertEqual(trigger["flushed_count"] as? Int, 4)
+
+            try assertNextNotification(on: a, content: "please continue", tags: ["to-a"])
+            try assertNextNotification(
+                on: b, content: "please continue", tags: ["to-b", "[REDACTED:github]"], rowTags: ["to-a"]
+            )
+        }
+    }
+
+    /// Delivery goes by the set of tags, so a retry with the same tags in another order is a retry.
+    func testAReplayedRetryWithItsTagsInAnotherOrderIsToldOnce() throws {
+        try withTwoAgents { a, b, publisher, queue in
+            try queueRepeats(tags: [["to-a", "to-b"], ["to-b", "to-a"]], in: queue)
+
+            let trigger = try store(on: publisher, id: 3, content: "this one starts the replay", tags: ["unrelated"])
+            XCTAssertEqual(trigger["flushed_count"] as? Int, 2)
+
+            try assertNextNotification(on: a, content: "please continue", tags: ["to-a", "to-b"])
+            try assertNextNotification(on: b, content: "please continue", tags: ["to-a", "to-b"])
+        }
+    }
+
+    func testARepeatReplayedInTheBackgroundReachesOnlyTheAgentItIsAddressedTo() throws {
+        try withTwoAgents { a, b, publisher, _ in
+            _ = try store(on: publisher, id: 3, content: "please continue", tags: ["to-a"])
+            db.failNextStoreWithBusyForTesting = true
+            let deferred = try store(on: publisher, id: 4, content: "please continue", tags: ["to-b"])
+            XCTAssertEqual(deferred["status"] as? String, "DEFERRED")
+
+            try assertNextNotification(on: b, content: "please continue", tags: ["to-b"], rowTags: ["to-a"])
+            try assertNextNotification(on: a, content: "please continue", tags: ["to-a"])
+        }
+    }
+
+    /// Writes one queue line for each list of tags, all with the same text.
+    private func queueRepeats(tags tagLists: [[String]], in queueFile: URL) throws {
+        var lines = Data()
+        for (index, tags) in tagLists.enumerated() {
+            lines.append(try JSONSerialization.data(withJSONObject: [
+                "content": "please continue", "tags": tags, "importance": 5, "source": "mcp",
+                "queue_id": "repeat-\(index)", "conversation_id": "one-conversation",
+            ] as [String: Any]))
+            lines.append(0x0A)
+        }
+        try lines.write(to: queueFile)
+    }
+
+    /// Writes a repeat for B into the queue, then sends two requests in one write: a store that
+    /// replays the queue, and `second`.
+    private func replayThenSend(
+        _ second: String, arguments: [String: Any], on publisher: Int32, queueFile: URL
+    ) throws {
+        try queueRepeats(tags: [["to-a"], ["to-b"]], in: queueFile)
+
+        var frames = Data()
+        let calls: [(name: String, arguments: [String: Any])] = [
+            ("brain_store", ["content": "this one starts the replay", "tags": ["unrelated"]]),
+            (second, arguments),
+        ]
+        for (index, call) in calls.enumerated() {
+            let body = try JSONSerialization.data(withJSONObject: [
+                "jsonrpc": "2.0", "id": 3 + index, "method": "tools/call",
+                "params": ["name": call.name, "arguments": call.arguments] as [String: Any],
+            ] as [String: Any])
+            frames.append(Data("Content-Length: \(body.count)\r\n\r\n".utf8))
+            frames.append(body)
+        }
+        XCTAssertEqual(frames.withUnsafeBytes { write(publisher, $0.baseAddress!, frames.count) }, frames.count)
+    }
+
+    func testAStoresReplayIsPushedBeforeTheNextRequestUnsubscribes() throws {
+        try withServerOpeningItsOwnStore { queue in
+            let b = try subscribe(agent: "agent-b", tags: ["to-b", "to-all"])
+            let publisher = try connectClient()
+            defer { close(b); close(publisher) }
+            try initializeClient(fd: publisher, name: "publisher")
+
+            try replayThenSend(
+                "brain_unsubscribe", arguments: ["agent_id": "agent-b", "tags": ["to-b"]],
+                on: publisher, queueFile: queue
+            )
+            let answers = try readMCPMessages(fd: publisher, expectedCount: 2)
+            XCTAssertEqual(answers.compactMap { $0["id"] as? Int }, [3, 4])
+            XCTAssertEqual((answers.first?["result"] as? [String: Any])?["flushed_count"] as? Int, 2)
+            XCTAssertNil((answers.last?["result"] as? [String: Any])?["isError"])
+
+            try assertNextNotification(on: b, content: "please continue", tags: ["to-b"], rowTags: ["to-a"])
+            _ = try store(on: publisher, id: 5, content: "after leaving", tags: ["to-b"])
+            _ = try store(on: publisher, id: 6, content: "last note", tags: ["to-all"])
+            try assertNextNotification(on: b, content: "last note", tags: ["to-all"])
+        }
+    }
+
+    func testAStoresReplayIsNotPushedToWhoeverTheNextRequestSubscribes() throws {
+        try withServerOpeningItsOwnStore { queue in
+            let newcomer = try connectClient()
+            defer { close(newcomer) }
+            try initializeClient(fd: newcomer, name: "newcomer")
+
+            try replayThenSend(
+                "brain_subscribe", arguments: ["agent_id": "agent-new", "tags": ["to-b"]],
+                on: newcomer, queueFile: queue
+            )
+            // Once an answer is waiting, the server has read both requests, so this one comes in a
+            // later read: after anything the first read left behind on the server's queue.
+            var answer = pollfd(fd: newcomer, events: Int16(POLLIN), revents: 0)
+            XCTAssertEqual(poll(&answer, 1, 5_000), 1)
+            try sendMCPRequest(on: newcomer, request: [
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": [
+                    "name": "brain_store", "arguments": ["content": "last note", "tags": ["to-b"]] as [String: Any],
+                ] as [String: Any],
+            ])
+
+            // Three answers and one push: an extra push would take the place of the last answer.
+            let received = try readMCPMessages(fd: newcomer, expectedCount: 4)
+            XCTAssertEqual((received.first?["result"] as? [String: Any])?["flushed_count"] as? Int, 2)
+            XCTAssertEqual(
+                received.compactMap { ($0["params"] as? [String: Any])?["content"] as? String }, ["last note"]
+            )
+            XCTAssertEqual(received.compactMap { $0["id"] as? Int }, [3, 4, 5])
+        }
+    }
+
+    /// SQLite refuses to read one column that a repeated store does not need, so only the read
+    /// for the push fails.
+    func testAPushWhoseRowCannotBeReadIsLoggedByIDAndCode() throws {
+        let clients = try subscriberAndPublisher(tags: ["agent-message"])
+        defer { close(clients.subscriber); close(clients.publisher) }
+        let first = try store(on: clients.publisher, id: 3, content: "unreadable note", tags: ["elsewhere"])
+        let chunkID = try XCTUnwrap(first["chunk_id"] as? String)
+        try db.withSQLiteHandleForTesting { handle in
+            _ = sqlite3_set_authorizer(handle, { _, action, _, column, _, _ in
+                guard action == SQLITE_READ, let column, String(cString: column) == "importance" else { return SQLITE_OK }
+                return SQLITE_DENY
+            }, nil)
+        }
+
+        let log = try standardError {
+            for (id, tags) in [(4, ["agent-message"]), (5, [])] {
+                let repeated = try store(on: clients.publisher, id: id, content: "unreadable note", tags: tags)
+                XCTAssertEqual(repeated["status"] as? String, "DUPLICATE")
+            }
+        }
+        try db.withSQLiteHandleForTesting { handle in _ = sqlite3_set_authorizer(handle, nil, nil) }
+
+        let lines = log.split(separator: "\n").filter { $0.contains("not pushed") }
+        XCTAssertEqual(lines.count, 1, "one for the addressed note, none for the untagged one")
+        XCTAssertTrue(
+            lines.first?.hasSuffix(
+                "[BrainBar] Note \(chunkID) not pushed: its row could not be read, SQLite code \(SQLITE_AUTH)"
+            ) == true,
+            String(lines.first ?? "")
+        )
+
+        _ = try store(on: clients.publisher, id: 6, content: "readable again", tags: ["agent-message"])
+        try assertNextNotification(on: clients.subscriber, content: "readable again", tags: ["agent-message"])
+    }
+
+    /// What the process writes to standard error, where NSLog goes, while `body` runs.
+    private func standardError(during body: () throws -> Void) throws -> String {
+        let file = brainBarTestTemporaryDirectory().appendingPathComponent("stderr-\(UUID().uuidString).txt")
+        XCTAssertTrue(FileManager.default.createFile(atPath: file.path, contents: nil))
+        defer { try? FileManager.default.removeItem(at: file) }
+        let output = open(file.path, O_WRONLY | O_APPEND)
+        let saved = dup(STDERR_FILENO)
+        XCTAssertGreaterThanOrEqual(min(output, saved), 0)
+        dup2(output, STDERR_FILENO)
+        defer { close(output); close(saved) }
+        do { defer { dup2(saved, STDERR_FILENO) }; try body() }
+        return try String(contentsOf: file, encoding: .utf8)
+    }
+
+    /// Older builds queued raw text, and the next store replays it. The line is written after the
+    /// subscription, so the replay at server start cannot send it before anyone listens.
+    func testSubscriberIsSentTheScrubbedNoteFromAnOldQueueLine() throws {
+        try withServerOpeningItsOwnStore { queue in
+            let clients = try subscriberAndPublisher(tags: ["agent-message"])
+            defer { close(clients.subscriber); close(clients.publisher) }
+            let line: [String: Any] = [
+                "content": "queued \(madeUpToken) here", "tags": ["agent-message", madeUpToken],
+                "importance": 4, "source": "mcp",
+            ]
+            try JSONSerialization.data(withJSONObject: line).write(to: queue)
+
+            _ = try store(on: clients.publisher, id: 3, content: "this one starts the replay", tags: ["unrelated"])
+
+            try assertNextNotification(
+                on: clients.subscriber,
+                content: "queued [REDACTED:github] here", tags: ["agent-message", "[REDACTED:github]"], importance: 4
+            )
+        }
+    }
+
+    func testSubscriberIsSentTheScrubbedNoteFromTheBackgroundReplay() throws {
+        try withServerOpeningItsOwnStore { _ in
+            let clients = try subscriberAndPublisher(tags: ["agent-message"])
+            defer { close(clients.subscriber); close(clients.publisher) }
+            db.failNextStoreWithBusyForTesting = true
+
+            let receipt = try store(
+                on: clients.publisher, id: 3,
+                content: "deferred \(madeUpToken) here", tags: ["agent-message", madeUpToken], importance: 8
+            )
+            XCTAssertEqual(receipt["status"] as? String, "DEFERRED")
+
+            try assertNextNotification(
+                on: clients.subscriber,
+                content: "deferred [REDACTED:github] here", tags: ["agent-message", "[REDACTED:github]"], importance: 8
+            )
+        }
+    }
+
     func testDeadSubscriberDoesNotBlockLiveSubscriberNotification() throws {
         let deadFD = try connectClient()
         try initializeClient(fd: deadFD, name: "dead-subscriber")
@@ -2241,6 +2657,7 @@ final class SocketIntegrationTests: XCTestCase {
         }
         let flags = fcntl(fd, F_GETFL)
         _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        unreadMCPBytes[fd] = nil // The number may be reused from a closed connection.
         return fd
     }
 
@@ -2339,7 +2756,7 @@ final class SocketIntegrationTests: XCTestCase {
     private func pendingBytes(fd: Int32, settle: TimeInterval = 0.3) throws -> Int {
         Thread.sleep(forTimeInterval: settle)
         var readBuf = [UInt8](repeating: 0, count: 65536)
-        var total = 0
+        var total = unreadMCPBytes[fd]?.count ?? 0
         while true {
             let n = read(fd, &readBuf, readBuf.count)
             if n > 0 { total += n; continue }
@@ -2383,42 +2800,44 @@ final class SocketIntegrationTests: XCTestCase {
     }
 
     private func readMCPMessages(fd: Int32, expectedCount: Int, timeout: TimeInterval = 5.0) throws -> [[String: Any]] {
-        var buffer = Data()
+        var buffer = unreadMCPBytes.removeValue(forKey: fd) ?? Data()
+        defer { unreadMCPBytes[fd] = buffer }
         var readBuf = [UInt8](repeating: 0, count: 65536)
         let deadline = Date().addingTimeInterval(timeout)
         var messages: [[String: Any]] = []
 
         while Date() < deadline {
+            while let headerEnd = buffer.range(of: Data("\r\n\r\n".utf8)) {
+                let headerStr = String(data: buffer[buffer.startIndex..<headerEnd.lowerBound], encoding: .utf8) ?? ""
+                guard let clLine = headerStr.split(separator: "\r\n").first(where: { $0.hasPrefix("Content-Length:") }) else {
+                    break
+                }
+                let headerParts = clLine.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+                guard headerParts.count == 2,
+                      let cl = Int(headerParts[1].trimmingCharacters(in: .whitespaces)),
+                      cl >= 0 else {
+                    throw NSError(
+                        domain: "test",
+                        code: 5,
+                        userInfo: [NSLocalizedDescriptionKey: "Malformed Content-Length header"]
+                    )
+                }
+                let bodyStart = headerEnd.upperBound
+                guard buffer.count >= bodyStart + cl else {
+                    break
+                }
+                let bodyData = buffer[bodyStart..<(bodyStart + cl)]
+                let message = try JSONSerialization.jsonObject(with: bodyData) as? [String: Any] ?? [:]
+                messages.append(message)
+                buffer.removeSubrange(buffer.startIndex..<(bodyStart + cl))
+                if messages.count == expectedCount {
+                    return messages
+                }
+            }
             let n = read(fd, &readBuf, readBuf.count)
             if n > 0 {
                 buffer.append(contentsOf: readBuf[0..<n])
-                while let headerEnd = buffer.range(of: Data("\r\n\r\n".utf8)) {
-                    let headerStr = String(data: buffer[buffer.startIndex..<headerEnd.lowerBound], encoding: .utf8) ?? ""
-                    guard let clLine = headerStr.split(separator: "\r\n").first(where: { $0.hasPrefix("Content-Length:") }) else {
-                        break
-                    }
-                    let headerParts = clLine.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
-                    guard headerParts.count == 2,
-                          let cl = Int(headerParts[1].trimmingCharacters(in: .whitespaces)),
-                          cl >= 0 else {
-                        throw NSError(
-                            domain: "test",
-                            code: 5,
-                            userInfo: [NSLocalizedDescriptionKey: "Malformed Content-Length header"]
-                        )
-                    }
-                    let bodyStart = headerEnd.upperBound
-                    guard buffer.count >= bodyStart + cl else {
-                        break
-                    }
-                    let bodyData = buffer[bodyStart..<(bodyStart + cl)]
-                    let message = try JSONSerialization.jsonObject(with: bodyData) as? [String: Any] ?? [:]
-                    messages.append(message)
-                    buffer.removeSubrange(buffer.startIndex..<(bodyStart + cl))
-                    if messages.count == expectedCount {
-                        return messages
-                    }
-                }
+                continue
             } else if n == 0 {
                 break // EOF
             } else if errno != EAGAIN && errno != EINTR && errno != EWOULDBLOCK {
@@ -2480,7 +2899,7 @@ final class SocketIntegrationTests: XCTestCase {
         var nextID = 1
         // `trailingNotifications` frames follow the answer (expand_palette sends
         // notifications/tools/list_changed); they are read in the same call because
-        // the read helpers drop whatever is left in their buffer.
+        // the newline reader drops whatever is left in its buffer.
         func exchange(
             _ request: [String: Any],
             trailingNotifications: Int = 0

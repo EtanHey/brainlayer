@@ -272,11 +272,24 @@ final class SearchIsolationTests: XCTestCase {
         }
     }
 
+    /// Only a client with the old client's descriptor number could be sent its reply. Another thread
+    /// can take that number first and keep it, and then only a new server can show anything.
     func testDisconnectedSearcherGetsNoMoreWorkAndItsReplyReachesNobody() throws {
+        let attempts = 5
+        for _ in 0..<attempts {
+            if try disconnectSearcherAndReuseItsDescriptor() { return }
+        }
+        XCTFail("Another thread took the closed descriptor's number in all \(attempts) attempts, so nothing was tested")
+    }
+
+    /// The whole scenario on its own server. False when the next client did not get the old client's
+    /// number: the abandoned search is then let go and the server shut down with nothing concluded.
+    private func disconnectSearcherAndReuseItsDescriptor() throws -> Bool {
         let latch = StatementLatch()
         // Always fails, so every search that runs is counted here and then takes the fallback.
         let helper = RecordingHybridSearchClient()
         let accepted = FDLog(), closed = DispatchSemaphore(value: 0)
+        var reused = false
         try withServer(latch: latch, helper: helper, configure: { server in
             server.onClientAccepted = { fd in accepted.append(fd) }
             server.onClientDescriptorClosed = { _ in closed.signal() }
@@ -291,19 +304,17 @@ final class SearchIsolationTests: XCTestCase {
             let filler = open("/dev/null", O_RDONLY)
             defer { close(filler) }
             // The next client's socket is opened first and the old client's number stays taken, so the
-            // server's old number is the free one. If another thread still gets it first, connect again.
-            var clients = [gone]
-            repeat {
-                let opened = socket(AF_UNIX, SOCK_STREAM, 0)
-                clients[clients.count - 1].hangUp(leaving: filler)
-                XCTAssertEqual(closed.wait(timeout: .now() + 5), .success, "A held search must not delay a disconnect")
-                let client = try LineClient(path: socketPath, socket: opened)
-                clients.append(client)
-                try client.send(2, "initialize")
-                XCTAssertEqual(try client.next()?["id"] as? Int, 2)
-            } while accepted.values.last != accepted.values.first && clients.count < 20
-            let next = clients[clients.count - 1]
-            XCTAssertEqual(accepted.values.first, accepted.values.last, "Fixture must reuse the closed descriptor")
+            // server's old number is the free one.
+            let opened = socket(AF_UNIX, SOCK_STREAM, 0)
+            gone.hangUp(leaving: filler)
+            XCTAssertEqual(closed.wait(timeout: .now() + 5), .success, "A held search must not delay a disconnect")
+            let next = try LineClient(path: socketPath, socket: opened)
+            try next.send(2, "initialize")
+            XCTAssertEqual(try next.next()?["id"] as? Int, 2)
+            let numbers = accepted.values
+            XCTAssertEqual(numbers.count, 2)
+            reused = numbers.first == numbers.last
+            guard reused else { return }
 
             latch.release.signal()
             // Searches answer in order, so the old reply would arrive before this one.
@@ -311,6 +322,7 @@ final class SearchIsolationTests: XCTestCase {
             XCTAssertEqual(try next.next(within: 10)?["id"] as? Int, 3)
             XCTAssertEqual(helper.requests.count, 2, "The abandoned search still waiting its turn must be dropped")
         }
+        return reused
     }
 
     /// A one-shot client behind a pipe closes its sending side as soon as it has asked.

@@ -143,7 +143,7 @@ final class StoreSecretScrubTests: XCTestCase {
 
         let flushed = db.flushPendingStores()
         XCTAssertEqual(flushed.map(\.storedChunk.chunkID), [queued.chunkID])
-        assertNoToken(flushed.map { $0.content + $0.tags.joined() }.joined(), "flushed receipt")
+        assertNoToken(flushed.flatMap(\.tags).joined(), "flushed receipt")
         let row = try XCTUnwrap(try rows("SELECT content, metadata FROM chunks WHERE id = '\(queued.chunkID)'").first)
         assertNoToken(row.joined(separator: "|"), "replayed row")
         XCTAssertTrue(row[1].contains("secret_scrub_redactions"), row[1])
@@ -274,6 +274,52 @@ final class StoreSecretScrubTests: XCTestCase {
         let text = content.compactMap { $0["text"] as? String }.joined()
         assertNoToken(text, "store receipt")
         XCTAssertTrue(text.contains("[REDACTED:github]"), text)
+    }
+
+    private func updateAnswer(tags: [String]) throws -> (text: String, chunkID: String) {
+        let db = BrainDatabase(path: dbPath)
+        defer { db.close() }
+        let stored = try db.store(content: "an ordinary note", tags: ["a"], importance: 5, source: "mcp")
+        let router = MCPRouter(profile: "full")
+        router.setDatabase(db)
+        let response = router.handle(
+            [
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": [
+                    "name": "brain_update",
+                    "arguments": ["chunk_id": stored.chunkID, "importance": 7, "tags": tags] as [String: Any],
+                ],
+            ],
+            session: router.makePaletteSession()
+        )
+        let result = try XCTUnwrap(response["result"] as? [String: Any])
+        XCTAssertNil(result["isError"])
+        let content = try XCTUnwrap(result["content"] as? [[String: Any]])
+        return (content.compactMap { $0["text"] as? String }.joined(), stored.chunkID)
+    }
+
+    // brain_update stored scrubbed tags and answered with the ones it was given.
+    func testUpdateAnswerEchoesScrubbedTags() throws {
+        let answer = try updateAnswer(tags: ["deploy", github])
+        assertNoToken(answer.text, "update answer")
+        XCTAssertEqual(answer.text, "\u{2714} Updated \(answer.chunkID) imp:7 tags:deploy,[REDACTED:github]")
+    }
+
+    func testUpdateAnswerEchoesMaskedNumbersWhenTheMaskIsOn() throws {
+        PersonalNumberMask.enabledForTesting = true
+        defer { PersonalNumberMask.enabledForTesting = nil }
+        // The label is in one tag and the number in the next: the list is masked as one.
+        let answer = try updateAnswer(tags: ["passport", "123456782", github])
+        XCTAssertEqual(
+            answer.text, "\u{2714} Updated \(answer.chunkID) imp:7 tags:passport,[personal-number],[REDACTED:github]"
+        )
+    }
+
+    func testUpdateAnswerKeepsOrdinaryTagsAsTheyAre() throws {
+        let answer = try updateAnswer(tags: ["deploy", "תגית", "a b"])
+        XCTAssertEqual(answer.text, "\u{2714} Updated \(answer.chunkID) imp:7 tags:deploy,תגית,a b")
     }
 
     func testRouterStoreKeepsReceiptContractAndDedupsOnScrubbedText() throws {
