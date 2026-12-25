@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- `brainlayer repair-vectors` (census, run, check, undo) repairs notes whose stored vector came from another model, which vector search cannot find. `brainlayer doctor` warns about them (`foreign_vectors`). The two old BGE-M3 scripts and `reembed-backfill` now refuse to write another model's vectors into a store, and the offline ChromaDB importer embeds such vectors again and no longer stores zeros for a text it cannot embed.
 - `BRAINLAYER_MASK_PERSONAL_NUMBERS=labelled` masks labelled ID and bank account numbers when text is stored, in the Python writers and in BrainBar. Off by default; stored text is unchanged until it is set. `brainlayer doctor` shows the value in effect.
 - `brain_expand` MCP tool — expand a chunk_id with N surrounding chunks for full context retrieval
 - Groq enrichment backend support (`GROQ_API_KEY`, `BRAINLAYER_GROQ_URL`, `BRAINLAYER_GROQ_MODEL`)
