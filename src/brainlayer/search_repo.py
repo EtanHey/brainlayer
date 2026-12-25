@@ -1649,6 +1649,7 @@ class SearchMixin:
         brainbar_helper_fast_profile: bool = False,
         include_hidden_source_classes: bool = False,
         consumer_scope: ConsumerScope | None = None,
+        flat_scan: bool = False,
     ) -> Dict[str, List]:
         """Run KNN search against binary-quantized vectors."""
         cursor = self._read_cursor()
@@ -1811,7 +1812,7 @@ class SearchMixin:
                     return fetch(retry_k), True
             return rows, False
 
-        if brainbar_helper_fast_profile:
+        if brainbar_helper_fast_profile or flat_scan:
             from . import flat_binary
 
             results, retried = flat_binary.search(cursor, query_bytes, lookup)
@@ -1964,12 +1965,16 @@ class SearchMixin:
         recency_rerank: bool = False,
         importance_rerank: bool = False,
         warm_rrf: bool = False,
+        flat_scan: bool = False,
     ) -> Dict[str, List]:
         """Hybrid search combining semantic (vector) + keyword (FTS5) via Reciprocal Rank Fusion.
 
         Args:
             entity_id: If provided, only return chunks linked to this entity
                        via kg_entity_chunks. Used for per-person memory scoping.
+            flat_scan: Take the same semantic candidates from the helper's in-memory
+                       copy, without the rest of brainbar_helper_fast_profile. Only
+                       the helper may ask, on the one thread it searches on.
 
         Result cache: identical (store + query_text + filters) calls within 60s
         return cached results, avoiding repeated brute-force 303K-vector scans.
@@ -2089,6 +2094,7 @@ class SearchMixin:
                 brainbar_helper_fast_profile=brainbar_helper_fast_profile,
                 include_hidden_source_classes=include_hidden_source_classes,
                 consumer_scope=consumer_scope,
+                flat_scan=flat_scan,
             )
             search_profile.emit(
                 profile_scope,

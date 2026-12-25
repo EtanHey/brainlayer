@@ -1096,6 +1096,7 @@ async def _brain_search_dispatch(
             include_audit=include_audit,
             agent_id=agent_id,
             consumer_scope=consumer_scope,
+            flat_scan=brainbar_helper_fast_profile,
         )
         merged_text = []
         if isinstance(regression_result, list):
@@ -1115,6 +1116,7 @@ async def _brain_search_dispatch(
             include_audit=include_audit,
             agent_id=agent_id,
             consumer_scope=consumer_scope,
+            flat_scan=brainbar_helper_fast_profile,
         )
         merged_text = []
         if isinstance(timeline, list):
@@ -1169,6 +1171,7 @@ async def _brain_search_dispatch(
             include_audit=include_audit,
             agent_id=agent_id,
             consumer_scope=consumer_scope,
+            flat_scan=brainbar_helper_fast_profile,
         )
         merged_text = []
         if isinstance(ctx, tuple):
@@ -1189,6 +1192,7 @@ async def _brain_search_dispatch(
             include_audit=include_audit,
             agent_id=agent_id,
             consumer_scope=consumer_scope,
+            flat_scan=brainbar_helper_fast_profile,
         )
 
     if allow_smart_route and _query_signals_recall(query):
@@ -1199,6 +1203,7 @@ async def _brain_search_dispatch(
             include_audit=include_audit,
             agent_id=agent_id,
             consumer_scope=consumer_scope,
+            flat_scan=brainbar_helper_fast_profile,
         )
 
     effective_source = None if source == "all" else source
@@ -2443,6 +2448,25 @@ async def _plan_links(
         return _error_result(f"Plan links error: {str(e)}")
 
 
+async def _run_engine(search, flat_scan: bool):
+    """Run one blocking engine search, off the event loop unless it reads the in-memory copy.
+
+    That copy serves only the thread that loaded it. The helper answers one request
+    at a time on one thread, so there a worker thread would only make this search, and
+    the next one, load the whole copy again.
+    """
+    if not flat_scan:
+        return await asyncio.get_running_loop().run_in_executor(None, contextvars.copy_context().run, search)
+    try:
+        return search()
+    except apsw.SchemaChangeError as exc:
+        # This thread's reader is long-lived, so it can meet a schema change. _search retries it once too.
+        if "vtable constructor failed:" not in str(exc).lower():
+            raise
+        logger.warning("Search FTS constructor schema change, retrying once")
+        return search()
+
+
 async def _think(
     context: str,
     project: str | None = None,
@@ -2450,13 +2474,13 @@ async def _think(
     include_audit: bool = False,
     agent_id: str | None = None,
     consumer_scope: Any | None = None,
+    flat_scan: bool = False,
 ):
     """Execute think -- retrieve relevant memories for current task."""
     try:
         from ..engine import think
 
         model = _get_embedding_model()
-        loop = asyncio.get_running_loop()
 
         def _embed(text: str) -> list[float]:
             with search_profile.measure("embed"):
@@ -2465,9 +2489,7 @@ async def _think(
         normalized_project = _normalize_project_name(project)
         prefilter_project = _prefilter_project_for_consumer_scope(normalized_project, consumer_scope)
         with _vector_store_checkout() as store:
-            result = await loop.run_in_executor(
-                None,
-                contextvars.copy_context().run,
+            result = await _run_engine(
                 lambda: think(
                     context=context,
                     store=store,
@@ -2478,7 +2500,9 @@ async def _think(
                     agent_id=agent_id,
                     consumer_scope=consumer_scope,
                     warm_rrf=True,
+                    flat_scan=flat_scan,
                 ),
+                flat_scan,
             )
         result = _filter_think_result_for_consumer_scope(result, normalized_project, consumer_scope)
         structured = {
@@ -2502,6 +2526,7 @@ async def _recall(
     include_audit: bool = False,
     agent_id: str | None = None,
     consumer_scope: Any | None = None,
+    flat_scan: bool = False,
 ):
     """Execute recall -- proactive context retrieval."""
     try:
@@ -2510,16 +2535,13 @@ async def _recall(
         model = _get_embedding_model()
         normalized_project = _normalize_project_name(project)
         prefilter_project = _prefilter_project_for_consumer_scope(normalized_project, consumer_scope)
-        loop = asyncio.get_running_loop()
 
         def _embed(text: str) -> list[float]:
             with search_profile.measure("embed"):
                 return model.embed_query(text)
 
         with _vector_store_checkout() as store:
-            result = await loop.run_in_executor(
-                None,
-                contextvars.copy_context().run,
+            result = await _run_engine(
                 lambda: recall(
                     store=store,
                     embed_fn=_embed,
@@ -2531,7 +2553,9 @@ async def _recall(
                     agent_id=agent_id,
                     consumer_scope=consumer_scope,
                     warm_rrf=True,
+                    flat_scan=flat_scan,
                 ),
+                flat_scan,
             )
         result = _filter_recall_result_for_consumer_scope(result, normalized_project, consumer_scope)
         structured = {
