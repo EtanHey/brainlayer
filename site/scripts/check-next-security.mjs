@@ -10,8 +10,27 @@ const floor = minimum.join(".");
 const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 const lock = readFileSync(new URL("../bun.lock", import.meta.url), "utf8");
 // Bun records each resolved package as a one-line array, including nested copies.
-// @next/safe-image-optimization* (a dependency since 16.5) has its own version line, so it is not checked here.
-const resolved = [...lock.matchAll(/^\s*"[^"]+":\s*\["((?:next|eslint-config-next|@next\/(?!safe-image-optimization)[^@"]+)@([^"]+))"/gm)];
+// @next/safe-image-optimization and its platform builds (dependencies since 16.5) have their own
+// version line, so they are not checked here. Exact names, from Next 16.5.3's lock entries.
+const ownVersionLine = new Set([
+  "@next/safe-image-optimization",
+  ...[
+    "darwin-arm64",
+    "darwin-x64",
+    "freebsd-wasm",
+    "linux-arm64-gnu",
+    "linux-arm64-musl",
+    "linux-riscv64-gnu",
+    "linux-x64-gnu",
+    "linux-x64-musl",
+    "webcontainers-wasm",
+    "win32-arm64-msvc",
+    "win32-x64-msvc",
+  ].map((platform) => `@next/safe-image-optimization-${platform}`),
+]);
+const resolved = [...lock.matchAll(/^\s*"[^"]+":\s*\["((?:next|eslint-config-next|@next\/[^@"]+)@([^"]+))"/gm)].filter(
+  ([, spec]) => !ownVersionLine.has(spec.slice(0, spec.lastIndexOf("@"))),
+);
 assert(resolved.some(([, spec]) => spec.startsWith("next@")), "No resolved next package in bun.lock");
 assert(resolved.some(([, spec]) => spec.startsWith("eslint-config-next@")), "No resolved eslint-config-next package in bun.lock");
 
