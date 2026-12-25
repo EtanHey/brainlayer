@@ -57,6 +57,7 @@ from .session_stores import (
     NEW_SHAPE,
     TOO_LARGE,
     UNREADABLE,
+    UNREADABLE_CHATS,
     LeftOut,
     has_row,
     reading,
@@ -91,7 +92,7 @@ OLDEST_LISTING_SECONDS = 3 * 24 * 60 * 60 + 6 * 60 * 60
 # The job may run two hours; a first measurement still "running" after this never finished.
 FIRST_MEASUREMENT_SECONDS = 4 * 60 * 60
 # Reasons that mean nobody knows what the file holds. The others mean "not tonight".
-_UNCHECKED = frozenset({UNREADABLE, DAMAGED, LOGIN, NEW_SHAPE, TOO_LARGE})
+_UNCHECKED = frozenset({UNREADABLE, UNREADABLE_CHATS, DAMAGED, LOGIN, NEW_SHAPE, TOO_LARGE})
 # Printed even at zero, so an absent source reads as "0 files", never as a missing line.
 ALWAYS_REPORTED = (CLAUDE_MAIN, CLAUDE_SECOND, CODEX_PLAIN, CODEX_COMPRESSED, CODEX_ARCHIVED)
 
@@ -507,13 +508,18 @@ class _Listed:
         if entry is None:
             return None
         due = not self._is_current([source]) and not is_resting(entry, state, now=self.now)
-        since = self.memory.unarchived.get(source.path.as_posix(), self.now)
+        since = self._waiting_since(source.path.as_posix())
         return {
             "sent_at": datetime.fromtimestamp(uploaded_at(entry, self.receipts), UTC).isoformat(),
             "due": due,
             # Late is the same three nights as for every other store, counted from the first night it was due.
             "late": due and self.now - since >= THREE_NIGHTS_SECONDS,
         }
+
+    def _waiting_since(self, path: str, archived_at: float = 0) -> float:
+        """The first night a store was due. A date still to come is a wrong clock's and says nothing."""
+        known = self.memory.unarchived.get(path, self.now)
+        return max((at for at in (known, archived_at) if 0 < at <= self.now), default=self.now)
 
     def _held(self, source: SourceFile) -> dict[str, Any] | None:
         """The entry of an archive that Drive has with the right checksum, of this file or an older one."""
@@ -597,7 +603,7 @@ class _Listed:
             finished = self.now - max(source.mtime for source in unit) > SETTLED_SECONDS
             if held is None and finished and unit[0].root.added:
                 continue
-            since = max(self.memory.unarchived.get(path, self.now), (held or {}).get("archived_at", 0))
+            since = self._waiting_since(path, (held or {}).get("archived_at", 0))
             unarchived[path] = since
             if week:
                 continue  # Said with the date of its last copy.
@@ -683,6 +689,8 @@ def measure(
         "measured_at": datetime.fromtimestamp(now, UTC).isoformat(),
         "duration_ms": int((time.monotonic() - started) * 1000),
         "tools": listed.counts(),
+        # Of these only some tables and fields go up, so their number says nothing about the rest.
+        "copied_in_part": sorted({unit[0].tool for unit in listed.units if unit[0].root.rules is not None}),
         "second_claude_account_is_link": second_account_link(home),
         "uncovered": found["uncovered"],
         "stale": listed.stale(),
@@ -699,6 +707,7 @@ def measure(
         "left_out_by_folder": dict(skipped.folder_names),
         **listed.logins(),
         "links_outside_home": dict(skipped.links_outside),
+        "links_and_databases": dict(skipped.links_and_stores),
         "drive_listing_failed": bool(state.get("drive_listing_failed")),
         "drive_listed_at": datetime.fromtimestamp(state["drive_listed_at"], UTC).isoformat()
         if state.get("drive_listed_at")
@@ -819,6 +828,8 @@ def judge(document: Mapping[str, Any] | None, *, now: datetime, due: bool = Fals
                 red.append(f"weekly copy is due: {sent}")
             elif week["due"]:
                 notes.append(f"weekly copy did not go up, the next run tries again: {sent}")
+        if ahead := document.get("stores_dated_ahead"):
+            notes.append(f"the last copy has a date in the future, so a new one is due now: {', '.join(ahead)}")
         if listed_at := document["drive_listed_at"]:
             by_date = f"counted by the Drive listing of {listed_at[:10]}, the last one that worked"
             if age(listed_at) > OLDEST_LISTING_SECONDS:
@@ -853,6 +864,8 @@ def judge(document: Mapping[str, Any] | None, *, now: datetime, due: bool = Fals
             notes.append(f"databases in a format of their own, not looked into: {_per_tool(document['not_sqlite'])}")
         if document["links_outside_home"]:
             notes.append(f"links out of the home folder, not followed: {_per_tool(document['links_outside_home'])}")
+        if found := document.get("links_and_databases"):
+            notes.append(f"links and databases among a tool's files, not backed up there: {_per_tool(found)}")
         for tool, names in sorted(document["login_table_names"].items()):
             if chats := [name for name in names if _CHAT_NAME.search(name)]:
                 notes.append(f"emptied as login tables, though the name says chats: {tool} {', '.join(chats)}")
@@ -872,8 +885,10 @@ def coverage_lines(document: Mapping[str, Any] | None) -> list[str]:
         return ["sessions: not measured yet; the next transcript backup measures them"]
     if not isinstance(document.get("tools"), dict):
         return []  # judge() has already said what is wrong with it.
+    in_part = document.get("copied_in_part", ())
     lines = [
-        f"sessions: {tool}: {row['on_disk']} on disk, {row['in_backup']} in the backup"
+        f"sessions: {tool}: {row['on_disk']} on disk, {row['in_backup']} "
+        + ("with a part copy on Drive" if tool in in_part else "in the backup")
         for tool, row in sorted(document["tools"].items())
     ]
     for key, text in (
@@ -882,13 +897,14 @@ def coverage_lines(document: Mapping[str, Any] | None) -> list[str]:
         ("login_tables_left_out", "login tables emptied in the archived stores"),
         ("login_values_left_out", "login values left out of other tables"),
         ("links_outside_home", "links out of the home folder, not followed"),
+        ("links_and_databases", "links and databases among a tool's files, not backed up there"),
     ):
         if document.get(key):
             lines.append(f"sessions: {text}: {_per_tool(document[key])}")
     for tool, names in sorted(document.get("login_table_names", {}).items()):
         lines.append(f"sessions: emptied login tables of {tool}: {', '.join(names)}")
     for tool, counts in sorted(document.get("not_copied", {}).items()):
-        lines.append(f"sessions: rows of the {tool} that are not in its copy: {_per_tool(counts)}")
+        lines.append(f"sessions: in the {tool}, but not in its copy (rows, or values in them): {_per_tool(counts)}")
     for tool, week in sorted(document.get("weekly", {}).items()):
         lines.append(f"sessions: {tool}: goes up once a week, last sent {week['sent_at'][:10]}")
     return [*lines, f"sessions: second Claude account is a link: {document.get('second_claude_account_is_link')}"]

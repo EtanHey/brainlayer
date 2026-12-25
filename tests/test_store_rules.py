@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 
 from brainlayer import jsonl_backup, session_coverage, session_stores, store_rules
-from brainlayer.store_rules import CURSOR_RULES, T3_RULES, WHOLE
+from brainlayer.store_rules import CURSOR_RULES, PLAIN, SCRUBBED, T3_RULES, TOOL_DATA, Needed
 from tests.test_backup_nights import night
 from tests.test_session_sources import APP_SUPPORT, DAY, archived, home, job, put, rows_of, tool_with_open_store
 
@@ -42,6 +42,15 @@ def next_date(monkeypatch):
 
 # --- Invented conversations, written by hand: a field that is missing in the rules is missing in the copy ---
 
+CONTEXT = {
+    "version": 1,
+    "guest": {"name": "Ann", "text": "I hear it too"},
+    "records": [
+        {"kind": "terminal", "contextId": "c1", "terminalLabel": "zsh", "lineStart": 1, "text": "$ boil\n100 C"},
+        {"kind": "element", "selector": "#kettle", "htmlPreview": "<b>hot</b>", "source": {"fileName": "k.tsx"}},
+        {"kind": "comment", "filePath": "k.py", "comment": "Too hot", "diff": "-cold\n+hot"},
+    ],
+}
 ITEM = {"threadId": "t1", "runId": "r1", "nodeId": "n1", "ordinal": 1, "status": "completed", "title": "A step"}
 ITEMS = [
     {
@@ -49,7 +58,7 @@ ITEMS = [
         "messageId": "m1",
         "text": "Why does the kettle whistle? \U0001fad6 \u05e9\u05dc\u05d5\u05dd",
         "inputIntent": "new_turn",
-        "context": [{"kind": "terminal", "lines": ["$ boil", "100 C"]}],
+        "context": CONTEXT,
         "attachments": [{"type": "image", "id": "a1", "name": "kettle.png", "mimeType": "image/png", "sizeBytes": 9}],
     },
     {"type": "assistant_message", "messageId": "m2", "text": "Steam meets a small hole.", "phase": "final"},
@@ -60,8 +69,8 @@ ITEMS = [
     {
         "type": "user_input_request",
         "requestId": "q1",
-        "questions": [{"question": "Tea or coffee?", "options": [{"label": "Tea"}]}],
-        "questionAnswer": {"answers": {"Tea or coffee?": "Tea"}},
+        "questions": [{"id": "drink", "question": "Tea or coffee?", "options": [{"label": "Tea"}]}],
+        "questionAnswer": {"requestId": "q1", "answers": {"drink": ["Tea"]}},
     },
     {"type": "approval_request", "requestId": "q2", "requestKind": "command", "prompt": "boil", "reason": "water"},
     {
@@ -75,7 +84,7 @@ ITEMS = [
     {"type": "command_execution", "input": "boil --now", "output": "whistle", "exitCode": 0},
     {"type": "file_search", "pattern": "steam", "results": [{"fileName": "k.py", "line": 3, "preview": "steam = 1"}]},
     {"type": "web_search", "patterns": ["kettle"], "results": [{"title": "Kettles", "url": "https://example.org"}]},
-    {"type": "dynamic_tool", "toolName": "thermometer", "input": {"at": "spout"}, "output": [{"text": "100 C"}]},
+    {"type": "dynamic_tool", "toolName": "thermometer", "input": {"query": "spout"}, "output": [{"text": "100 C"}]},
     {"type": "subagent", "subagentId": "s1", "prompt": "Measure it", "result": "It is hot", "childThreadId": "t2"},
     {"type": "run_interrupt_request", "message": "Stop"},
     {"type": "run_interrupt_result", "message": "Stopped"},
@@ -93,8 +102,17 @@ CONVERSATION = {
         {"id": "m2", "threadId": "t1", "role": "assistant", "text": ITEMS[1]["text"]},
     ],
     f"{V2}turn_items": [{"id": f"i{number}", **ITEM, **item} for number, item in enumerate(ITEMS)],
-    f"{V2}plans": [{"id": "p1", "threadId": "t1", "markdown": "# Plan\n1. Boil", "explanation": "Water first"}],
-    f"{V2}runs": [{"id": "r1", "threadId": "t1", "output": {"submittedAt": "now", "value": {"hot": True}}}],
+    f"{V2}plans": [
+        {"id": "p1", "threadId": "t1", "kind": "proposed_plan", "markdown": "# Plan\n1. Boil"},
+        {"id": "p2", "kind": "todo_list", "explanation": "Water first", "steps": [{"id": "s1", "text": "Boil"}]},
+    ],
+    f"{V2}runs": [
+        {
+            "id": "r1",
+            "threadId": "t1",
+            "output": {"submittedAt": "now", "value": {"summary": "It is hot", "passed": True}},
+        }
+    ],
     f"{V2}subagents": [
         {
             "id": "s1",
@@ -123,7 +141,7 @@ BUBBLE = {
     "text": "Why does the kettle whistle?",
     "thinking": {"text": "Steam."},
     "codeBlocks": [{"content": "boil()", "languageId": "python"}],
-    "toolFormerData": {"name": "run", "params": '{"command": "boil"}', "result": '{"output": "whistle"}'},
+    "toolFormerData": {"name": "run", "params": '{"command":"boil"}', "result": '{"output":"whistle"}'},
 }
 CURSOR_CONVERSATION = {
     "composerData:c1": {"composerId": "c1", "name": "Kettles", "fullConversationHeadersOnly": [{"bubbleId": "b1"}]},
@@ -159,10 +177,10 @@ def make_t3(path: Path) -> Path:
                     name: number + 1 if "INT" in declared else f"{name} {number}"
                     for name, declared in columns_of(connection, table)
                 }
-                if table == f"{V2}turn_items":
-                    row["type"] = payload["type"]
+                if kind := T3_RULES.tables[table].kind_column:
+                    row[kind] = payload[kind]
                 if table == "projection_thread_messages":
-                    row |= {"text": "The first version's words", "context_json": '{"line": "first"}'}
+                    row |= {"text": "The first version's words", "context_json": json.dumps(CONTEXT)}
                 for name in T3_RULES.tables[table].json_columns:
                     if name != "context_json":
                         row[name] = json.dumps(payload, ensure_ascii=False)
@@ -241,7 +259,7 @@ def test_the_comparison_fails_when_a_table_a_column_or_a_kind_of_row_is_lost(tmp
         back = restored(copied(live, tmp_path / "scratch", rules)[1], tmp_path / name)
         try:
             return conversation_rows(back, T3_RULES) == rows
-        except json.JSONDecodeError:
+        except sqlite3.OperationalError:  # No such table, or no such column.
             return False
 
     def with_rule(changed) -> store_rules.StoreRules:
@@ -263,7 +281,13 @@ def test_the_comparison_fails_when_a_cursor_kind_or_field_is_lost(tmp_path, kind
     live = make_cursor(tmp_path / "live.vscdb")
     rows = conversation_rows(live, CURSOR_RULES)
     rule = CURSOR_RULES.tables["cursorDiskKV"]
-    kinds = rule.json_columns["value"]
+    # Without the fields that must be there: a chat that has them and whose rule does not is the case here.
+    kinds = {
+        kind: replace(
+            fields, rule={name: PLAIN if isinstance(kept, Needed) else kept for name, kept in fields.rule.items()}
+        )
+        for kind, fields in rule.json_columns["value"].items()
+    }
 
     def comes_back(kinds, name: str) -> bool:
         rules = replace(CURSOR_RULES, tables={"cursorDiskKV": replace(rule, json_columns={"value": kinds})})
@@ -276,7 +300,7 @@ def test_the_comparison_fails_when_a_cursor_kind_or_field_is_lost(tmp_path, kind
     used = {name for value in values for entry in (value if isinstance(value, list) else [value]) for name in entry}
     assert len(used) >= 2
     for field in used:
-        fields = {name: kept for name, kept in kinds[kind].items() if name != field}
+        fields = replace(kinds[kind], rule={name: kept for name, kept in kinds[kind].rule.items() if name != field})
         assert not comes_back({**kinds, kind: fields}, f"no-{field}"), field
 
 
@@ -300,14 +324,26 @@ class Planter:
 
 def filled(rule, plant: Planter, place: str):
     """A value with every field of a rule, and at every level the sign-ins that do not belong there."""
-    if rule is WHOLE or rule is store_rules.PLAIN:
+    if isinstance(rule, Needed):
+        value = filled(rule.rule, plant, place)
+        return [value] if list in (rule.shape if isinstance(rule.shape, tuple) else (rule.shape,)) else value
+    if rule is PLAIN:
         return "words"
+    if not isinstance(rule, Mapping):
+        value = {
+            "output": f"words\nAuthorization: Bearer {plant(f'{place} in a header')}",
+            "headers": {"cookie": plant(f"{place}.headers")},
+            "aFieldOfTomorrow": [plant(f"{place}.aFieldOfTomorrow")],
+        }
+        return json.dumps(value) if rule is TOOL_DATA else value
     value = {name: filled(kept, plant, f"{place}.{name}") for name, kept in rule.items()}
+    if rule.get("*") is SCRUBBED:
+        return value  # Any name is a question's id here, and its value what a person answered.
     for name in ("accessToken", "secret", "aFieldOfTomorrow", "blobEncryptionKey"):
         value[name] = plant(f"{place}.{name}")
     value["guestShare"] = {"nested": [{"token": plant(f"{place}.guestShare")}]}
     # An object where the rule knows a plain word.
-    if plain := [name for name, kept in rule.items() if kept is store_rules.PLAIN and name != "*"]:
+    if plain := [name for name, kept in rule.items() if kept is PLAIN and name != "*"]:
         value[plain[-1]] = {"token": plant(f"{place}.{plain[-1]} as an object")}
     return value
 
@@ -326,7 +362,9 @@ def plant_t3(path: Path, plant: Planter) -> Path:
             rule = T3_RULES.tables.get(table)
             kinds = [""]
             if rule and rule.kind_column:
-                kinds = [*rule.kinds, "secret_request", "link_request", "a_kind_of_tomorrow"]
+                kinds = [*rule.kinds, "a_kind_of_tomorrow"]
+                if table == f"{V2}turn_items":
+                    kinds += ["secret_request", "link_request"]
             for kind in kinds:
                 row = {}
                 for name, declared in columns_of(connection, table):
@@ -337,7 +375,7 @@ def plant_t3(path: Path, plant: Planter) -> Path:
                         if (fields := rule.json_columns[name].get(kind)) is None:
                             row[name] = plant(place)
                         else:
-                            row[name] = json.dumps(filled(fields, plant, place) if fields is not WHOLE else "words")
+                            row[name] = json.dumps(filled(fields, plant, place))
                     elif rule and name in rule.columns:
                         row[name] = 900 + len(plant.places) if "INT" in declared else f"word {len(plant.places)}"
                     elif declared == "row number":
@@ -381,7 +419,7 @@ def plant_cursor(path: Path, plant: Planter) -> Path:
             insert(connection, "cursorDiskKV", {"key": f"{kind}:{plant(kind)}", "value": plant(kind)})
         insert(connection, "cursorDiskKV", {"key": plant("a key without a kind"), "value": plant("its value")})
         insert(connection, "cursorDiskKV", {"key": plant("a sign-in as the kind") + ":x", "value": b"1"})
-        insert(connection, "cursorDiskKV", {"key": "bubbleId:broken", "value": plant("not JSON")})
+        insert(connection, "cursorDiskKV", {"key": "bubbleId:empty", "value": None})
         connection.commit()
     return path
 
@@ -431,19 +469,17 @@ def test_no_planted_sign_in_is_in_anything_that_leaves_the_mac(
 
 
 @PLANTED
-def test_the_search_finds_them_in_a_copy_made_by_looking_for_sign_ins(tmp_path, relative, make, rules, member):
-    """The failing case of the test above: the copy the other tools' stores get, and one with a careless rule."""
+def test_the_search_finds_them_in_a_copy_made_by_looking_for_sign_ins(
+    tmp_path, monkeypatch, relative, make, rules, member
+):
+    """The failing case of the test above: the copy the other tools' stores get, and one that keeps all fields."""
     plant = Planter()
     live = make(tmp_path / "live.sqlite", plant)
 
     assert len(plant.found_in(copied(live, tmp_path / "scratch", None)[1])) > 50
 
-    table, rule = next((name, rule) for name, rule in rules.tables.items() if rule.json_columns)
-    column, kinds = next(iter(rule.json_columns.items()))
-    careless = replace(rule, json_columns={column: dict.fromkeys(kinds, WHOLE)})
-    assert plant.found_in(
-        copied(live, tmp_path / "scratch", replace(rules, tables={**rules.tables, table: careless}))[1]
-    )
+    monkeypatch.setattr(store_rules._Judge, "kept", lambda self, value, rule: value)
+    assert plant.found_in(copied(live, tmp_path / "scratch", rules)[1])
 
 
 def test_what_nobody_knows_is_counted_and_named_but_never_by_its_value(home, job):
@@ -458,6 +494,7 @@ def test_what_nobody_knows_is_counted_and_named_but_never_by_its_value(home, job
         "t3 database": [
             "a_table_of_tomorrow",
             f"{V2}messages.a_column_of_tomorrow",
+            f"{V2}plans: a_kind_of_tomorrow",
             f"{V2}turn_items: a_kind_of_tomorrow",
         ],
         "cursor app database": ["cursorDiskKV: (no plain name)", "cursorDiskKV: kindOfTomorrow"],
@@ -467,7 +504,8 @@ def test_what_nobody_knows_is_counted_and_named_but_never_by_its_value(home, job
     assert left["t3 database"][f"{V2}turn_items: secret_request"] == 1
     assert left["cursor app database"]["ItemTable"] == 5
     assert left["cursor app database"]["cursorDiskKV: (no kind)"] == 1
-    assert left["cursor app database"]["cursorDiskKV: bubbleId not readable"] == 1
+    assert left["cursor app database"]["cursorDiskKV: bubbleId without content"] == 1
+    assert left["cursor app database"]["cursorDiskKV: bubbleId values taken out"] > 10
     _, notes = session_coverage.judge(document, now=session_coverage.datetime.now(session_coverage.UTC))
     assert any("a_table_of_tomorrow" in note for note in notes)
     assert any("ItemTable 5" in line for line in session_coverage.coverage_lines(document))
@@ -477,7 +515,7 @@ def test_every_table_of_the_t3_source_is_known(tmp_path):
     copy, _ = copied(make_t3(tmp_path / "live.sqlite"), tmp_path / "scratch", T3_RULES)
     assert copy.new_names == ()
     with closing(sqlite3.connect(tmp_path / "live.sqlite")) as connection:
-        tables = {name for name in session_stores._named(connection, "main")}
+        tables = set(session_stores._ordinary_tables(connection, "main"))
     assert tables <= set(T3_RULES.tables) | T3_RULES.left_out
     assert not set(T3_RULES.tables) & T3_RULES.left_out
 
@@ -488,7 +526,7 @@ def test_every_table_of_the_t3_source_is_known(tmp_path):
 def test_rows_still_in_the_write_ahead_file_are_copied_and_the_live_files_stay_as_they_are(home, job, tmp_path):
     live = make_t3(home / T3)
     with tool_with_open_store(live) as execute:
-        execute(f"UPDATE {V2}plans SET kind = 'only in the write-ahead file'")
+        execute(f"UPDATE {V2}plans SET status = 'only in the write-ahead file'")
         beside = {path.name: path.read_bytes() for path in live.parent.iterdir()}
         assert f"{live.name}-wal" in beside
         assert jsonl_backup.main() == 0
@@ -518,7 +556,7 @@ def test_a_t3_that_moved_its_conversations_is_left_out_and_red_and_costs_no_othe
 def test_the_copy_stops_where_its_room_ends(tmp_path):
     live = make_t3(tmp_path / "live.sqlite")
     with pytest.raises(session_stores.LeftOut, match=session_stores.NO_ROOM):
-        copied(live, tmp_path / "scratch", T3_RULES, room=64 * 1024)
+        copied(live, tmp_path / "scratch", T3_RULES, room=lambda: 32 * 1024)
     assert list((tmp_path / "scratch").iterdir()) == []
 
 
@@ -526,7 +564,7 @@ def test_the_time_limit_inside_a_row_stops_the_job_and_is_no_damage(tmp_path, mo
     def limit(*_):
         raise session_stores.BackupTimeoutError("time")
 
-    monkeypatch.setattr(store_rules, "_kept", limit)
+    monkeypatch.setattr(store_rules._Judge, "kept", limit)
     with pytest.raises(session_stores.BackupTimeoutError):
         copied(make_t3(tmp_path / "live.sqlite"), tmp_path / "scratch", T3_RULES)
 
@@ -580,7 +618,7 @@ def week(home, job, night, monkeypatch):
     def day(number: int) -> tuple[set[str], list[str], list[str]]:
         def use_t3(_statement: str) -> None:
             with closing(sqlite3.connect(live)) as connection:
-                connection.execute(f"UPDATE {V2}plans SET kind = 'day {number}'")
+                connection.execute(f"UPDATE {V2}plans SET status = 'day {number}'")
                 connection.commit()
             os.utime(live, (time.time(),) * 2)
 

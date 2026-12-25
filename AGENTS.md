@@ -475,7 +475,8 @@ brainlayer search "how did I implement authentication"
   Rows 1 to 12 archive raw files. Later rows archive a clean private copy of each SQLite store
   (`session_stores.py`): never open another tool's store with SQLite, empty its login tables but never
   drop them, and leave one bad file or store out alone, by tool name. T3's database and Cursor's state file
-  go by an allow-list (`store_rules.py`): only named tables, kinds, columns and JSON fields are copied. T3's goes up weekly, counted from its last good
+  go by an allow-list (`store_rules.py`): only named tables, kinds, columns and JSON fields are copied, into tables of our own description. One chat
+  that cannot be read leaves the whole store out, red. T3's goes up weekly, counted from its last good
   upload (`is_resting`). Files count as backed up only through `backup_sources.archive_holds`.
   Old files of an added source go up after the nightly run in bounded parts, logged in
   `jsonl-backup-backlog.log`, never in `jsonl-backup.log`, whose last line must stay the nightly row.

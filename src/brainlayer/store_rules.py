@@ -5,8 +5,13 @@ out would miss the one nobody thought of, so these two work the other way round:
 rows, columns and JSON fields written down here are copied. Everything else stays behind, also what a later
 version of the app adds, and is counted by the name of its table or kind, never by value.
 
-What is allowed is the text of conversations and what puts it in order. Text a person or an agent typed is
-kept as it is, like in every other tool's transcript: a key pasted into a chat is in the copy.
+What is allowed is the text of conversations and what puts it in order. Text a person or an agent typed, and
+what a command printed, is kept as it is, like in every other tool's transcript: a key pasted into a chat is
+in the copy. The input and output of other tools can have any shape, so in there only fields with a known name
+are kept, without values that look like sign-ins.
+
+A message without its text is no copy. When a value cannot be read, or a field that must be there is not, the
+whole store is left out that night and the check is red, so the last good copy stays the one that counts.
 """
 
 from __future__ import annotations
@@ -14,43 +19,72 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
+from functools import cache
+from types import NoneType
 from typing import Any
+
+from .pipeline.secret_scrub import scrub_secrets
+
+
+class Unreadable(Exception):
+    """A conversation is not where it was, or is no text any more. ``str()`` is the place, never a value."""
 
 
 class _Plain:
     """A text, number, yes or no. An object found in its place is not what we know, so it is left out."""
 
 
-class _Whole:
-    """Kept with everything in it: text, tool input and tool output of a conversation."""
+class _Scrubbed:
+    """Text that no fixed field describes: kept without what looks like a sign-in."""
 
 
-PLAIN, WHOLE = _Plain(), _Whole()
+class _ToolData:
+    """What went into a tool or came out: the fields of ``_TOOL_FIELDS``, scrubbed. Often it is JSON in a text."""
+
+
+PLAIN, SCRUBBED, TOOL_DATA = _Plain(), _Scrubbed(), _ToolData()
 _GONE = object()
 # {field: rule}; "*" stands for every other name. A list is judged entry by entry.
 Fields = Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class Needed:
+    """A field, or a whole value, without which the store is not copied."""
+
+    rule: Any = PLAIN
+    shape: type | tuple[type, ...] = str
 
 
 def plain(names: str) -> dict[str, Any]:
     return dict.fromkeys(names.split(), PLAIN)
 
 
-def whole(names: str) -> dict[str, Any]:
-    return dict.fromkeys(names.split(), WHOLE)
+def needed(names: str) -> dict[str, Any]:
+    """Texts that must be there. They can be empty: a step without words still has its place."""
+    return dict.fromkeys(names.split(), Needed())
+
+
+def scrubbed(names: str) -> dict[str, Any]:
+    return dict.fromkeys(names.split(), SCRUBBED)
+
+
+def tool_data(names: str) -> dict[str, Any]:
+    return dict.fromkeys(names.split(), TOOL_DATA)
 
 
 @dataclass(frozen=True)
 class TableRule:
-    """The columns of one table that are copied. Every other column is empty in the copy."""
+    """The columns of one table that are copied. The copy has no others, and all of these must be there."""
 
     columns: frozenset[str]
     # {JSON column: {kind of row: the fields that are kept}}. Without a ``kind_column`` the one kind is "".
     json_columns: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     kind_column: str = ""  # rows of a kind that is not in ``json_columns`` are left out
     kind_ends_at: str = ""  # the kind is the start of the value, up to this character
-    emptied: frozenset[str] = frozenset()  # columns we know and leave out; any other one is reported as new
+    left_out: frozenset[str] = frozenset()  # columns we know and leave out; any other one is reported as new
 
     @property
     def kinds(self) -> list[str]:
@@ -59,8 +93,8 @@ class TableRule:
 
 @dataclass(frozen=True)
 class StoreRules:
+    # Without one of these the app changed its database, and a copy would prove nothing.
     tables: Mapping[str, TableRule]
-    required: frozenset[str]  # without one of these the app changed its database, and a copy would prove nothing
     # Tables and kinds ("table: kind") we know and leave out. Any other one is reported as new.
     left_out: frozenset[str] = frozenset()
 
@@ -83,29 +117,170 @@ def shown(name: object) -> str:
     return text if is_name else "(no plain name)"
 
 
-def _kept(value: Any, rule: Any) -> Any:
-    if rule is _GONE:
-        return _GONE
-    if rule is WHOLE or value is None:
+# The names under which tools keep words, by their letters alone. Not ``value``, ``data``, ``code``, ``args`` or
+# ``env``: a sign-in is as likely there.
+_TOOL_FIELDS = frozenset(
+    """
+    additions answer answers arguments body caption changes chunks codeblock codeedit codeeditinput coderesults
+    column command commands comment content contents cwd deletions description detail details diff diffs diffstring
+    directory directoryrelativeworkspacepath document documents domain edits endline error errors event excerpt
+    exitcode exitcodev2 explanation file filecontent filename filepath files filetext filetype findings finishedat
+    glob globpattern goal heading hits id ignorecase images includepattern index input instructions isbackground
+    iserror issue issues items job kind label language languageid limit line lineend linenumber lines linesadded
+    linesremoved linestart links list log logs markdown matches matchcount message messages mimetype model name
+    newlines newstart newstring newtext note notes number offset oldlines oldstart oldstring oldtext operation
+    options output outputs page pages parameters params passed path paths patch pattern patterns plan position
+    preview progress prompt query question questions rationale reason reasoning recommendation regex rejected
+    relativepath relativeworkspacepath replacement response result results role rows score searchterm severity
+    snippet snippets source stage startline status stderr stdin stdout step steps subject subtitle success summary
+    table tags targetdirectory targetfile task tasks text thought thoughts threadid timestamp title todos tool
+    toolname topic total totalcount totallines truncated type url urls user verdict version warning warnings words
+    """.split()
+)
+_NOT_IN_A_NAME = re.compile(r"[^a-z0-9]")
+
+
+@cache
+def _tool_field(name: str) -> bool:
+    return _NOT_IN_A_NAME.sub("", name.lower()) in _TOOL_FIELDS
+
+
+REMOVED = "[removed]"
+# Every token the scrubber knows lies in such a run. It is slow, and a long tool output has few of these lines.
+_LONG_RUN = re.compile(r"[A-Za-z0-9_./+=:-]{20}")
+_HEADER_WORD = re.compile(
+    r"authorization|cookie|bearer|basic|token|secret|api[-_]?key|passw|passphrase|credential|session", re.IGNORECASE
+)
+# What the scrubber, made for prose, lets pass: the values of request headers, and what a name calls a sign-in.
+_HEADERS = (
+    re.compile(r"""(?i)((?:authorization|cookie)\\*["']?\s*[:=]\s*\\*["']?)[^\r\n"'\\]{8,}"""),
+    re.compile(r"(?i)(\b(?:bearer|basic)\s+)(?=[^\s]*[0-9+/=])[\w.~+/=:-]{8,}"),
+    re.compile(
+        r"""(?i)((?:token|secret|api[-_]?key|passw(?:or)?d|passphrase|credentials?|session[-_]?(?:id|key))"""
+        r"""\\*["']?\s*[:=]\s*\\*["']?)(?=[^\s"'\\,;&]*[0-9])[^\s"'\\,;&]{8,}"""
+    ),
+)
+
+
+def _lines_to_scrub(text: str) -> Iterator[tuple[int, int]]:
+    """Where the lines with a long run are, each with the line before it: a value can stand below its label."""
+    start = end = 0
+    at = _LONG_RUN.search(text)
+    while at:
+        line = text.rfind("\n", 0, at.start()) + 1
+        first = text.rfind("\n", 0, max(line - 1, 0)) + 1
+        if first > end:
+            if end:
+                yield start, end
+            start = first
+        end = text.find("\n", at.end())
+        if end < 0:
+            end = len(text)
+        at = _LONG_RUN.search(text, end)
+    if end:
+        yield start, end
+
+
+def scrub(text: str) -> tuple[str, int]:
+    """(the text without what looks like a sign-in, how many values were taken out)."""
+    parts, at, removed = [], 0, 0
+    for first, last in _lines_to_scrub(text):
+        found = scrub_secrets(text[first:last])
+        spans = [(item.start, item.end) for item in found.redactions]
+        # A long name without a digit only looks random.
+        spans += [(item.start, item.end) for item in found.quarantine if any(map(str.isdigit, item.value))]
+        for start, end in sorted(spans):
+            parts += [text[at : first + start], REMOVED]
+            at = first + end
+        removed += len(spans)
+    text = "".join([*parts, text[at:]])
+    if _HEADER_WORD.search(text):
+        for header in _HEADERS:
+            text, more = header.subn(rf"\1{REMOVED}", text)
+            removed += more
+    return text, removed
+
+
+def _written(value: Any) -> str:
+    """Always written anew: of a field that is there twice, only the last one was looked at."""
+    text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:  # Half of a character pair, which JSON can write only as an escape.
+        return json.dumps(value, separators=(",", ":"))
+    return text
+
+
+class _Judge:
+    """Goes through one value with its rule and counts what it takes out of the parts with names of their own."""
+
+    def __init__(self) -> None:
+        self.removed = 0
+
+    def kept(self, value: Any, rule: Any) -> Any:
+        if isinstance(rule, Needed):
+            if not isinstance(value, rule.shape):
+                raise Unreadable
+            if (
+                isinstance(value, list)
+                and isinstance(rule.rule, Mapping)
+                and not all(isinstance(e, dict) for e in value)
+            ):
+                raise Unreadable
+            rule = rule.rule
+        if rule is _GONE:
+            return _GONE
+        if value is None:
+            return None
+        if rule is TOOL_DATA:
+            return self._tool_data(value)
+        if rule is SCRUBBED:
+            return self._scrubbed(value)
+        if isinstance(value, list):
+            return [kept for entry in value if (kept := self.kept(entry, rule)) is not _GONE]
+        if isinstance(value, dict) is (rule is PLAIN):  # Not the shape we know.
+            self.removed += 1
+            return _GONE
+        if rule is PLAIN:
+            return value
+        if any(isinstance(entry, Needed) and name not in value for name, entry in rule.items()):
+            raise Unreadable
+        found = {name: self.kept(entry, rule.get(name, rule.get("*", _GONE))) for name, entry in value.items()}
+        return {name: entry for name, entry in found.items() if entry is not _GONE}
+
+    def _tool_data(self, value: Any) -> Any:
+        if isinstance(value, str) and value.lstrip()[:1] in ("{", "["):
+            try:
+                inside = json.loads(value)
+            except (ValueError, RecursionError):
+                pass  # Text that only starts like JSON.
+            else:
+                return _written(self._scrubbed(inside))
+        return self._scrubbed(value)
+
+    def _scrubbed(self, value: Any) -> Any:
+        if isinstance(value, str):
+            text, removed = scrub(value)
+            self.removed += removed
+            return text
+        if isinstance(value, list):
+            return [self._scrubbed(entry) for entry in value]
+        if isinstance(value, dict):
+            kept = {name: self._scrubbed(entry) for name, entry in value.items() if _tool_field(name)}
+            self.removed += len(value) - len(kept)
+            return kept
         return value
-    if isinstance(value, list):
-        return [kept for entry in value if (kept := _kept(entry, rule)) is not _GONE]
-    if rule is PLAIN:
-        return _GONE if isinstance(value, dict) else value
-    if not isinstance(value, dict):
-        return _GONE
-    found = {name: _kept(entry, rule.get(name, rule.get("*", _GONE))) for name, entry in value.items()}
-    return {name: entry for name, entry in found.items() if entry is not _GONE}
 
 
 class JsonKeeper:
     """The SQL function that lets only the named fields of a JSON value through."""
 
     def __init__(self, rules: StoreRules):
-        self.rules, self.unreadable = rules, Counter()
+        self.rules = rules
+        self.counted: Counter[str] = Counter()  # what is not in the copy, by the name of its table and kind
         self.stopped: BaseException | None = None
 
-    def __call__(self, table: str, column: str, kind: str, value: bytes) -> str:
+    def __call__(self, table: str, column: str, kind: str, value: bytes | None) -> str | None:
         """SQLite would report the job's time limit as a fault of the statement, so it is kept here."""
         try:
             return self._keep(table, column, kind, value)
@@ -113,25 +288,23 @@ class JsonKeeper:
             self.stopped = exc
             raise
 
-    def _keep(self, table: str, column: str, kind: str, value: bytes) -> str:
-        """Bytes in, because another app's text need not be valid. What cannot be read is not copied."""
+    def _keep(self, table: str, column: str, kind: str, value: bytes | None) -> str | None:
+        """Bytes in, because another app's text need not be valid."""
+        fields = self.rules.tables[table].json_columns[column][kind]
+        place = f"{table}: {kind} " if kind else f"{table}.{column}: "
+        if not isinstance(fields, Needed):
+            fields = Needed(fields, dict)
+        judge = _Judge()
         try:
-            text = value.decode("utf-8")
-            fields = self.rules.tables[table].json_columns[column][kind]
-            before = json.loads(text)
-            after = _kept(before, fields)
-            if after is _GONE:
-                raise ValueError("not the JSON we know")
-        except (ValueError, KeyError, RecursionError):
-            self.unreadable[f"{table}: {kind + ' ' if kind else ''}not readable"] += 1
-            return ""
-        # Always written anew: of a field that is there twice, only the last one was looked at.
-        written = json.dumps(after, ensure_ascii=False, separators=(",", ":"))
-        try:
-            written.encode("utf-8")
-        except UnicodeEncodeError:  # Half of a character pair, which JSON can write only as an escape.
-            return json.dumps(after, separators=(",", ":"))
-        return written
+            after = judge.kept(None if value is None else json.loads(value.decode("utf-8")), fields)
+        except (ValueError, RecursionError, Unreadable):
+            raise Unreadable(place.rstrip(": ")) from None
+        if judge.removed:
+            self.counted[f"{place}values taken out"] += judge.removed
+        if value is None:
+            self.counted[f"{place}without content"] += bool(kind)
+            return None
+        return _written(after)
 
 
 # --- T3 (``~/.t3/userdata/statev2.sqlite``), from the migrations and contracts in T3 Code's source ---
@@ -139,10 +312,10 @@ class JsonKeeper:
 _REFERENCE = plain("threadId title")
 _ATTACHMENT = plain("type id name mimeType sizeBytes")  # The file is in the attachments folder, under ``id``.
 _MODEL = plain("model")  # Not ``instanceId`` or ``options``: a person's own name for an account, and settings.
-_STEP = plain("id text status")
 _THREAD = {
+    **needed("title"),
     **plain(
-        "id projectId title createdBy creationSource branch worktreePath historyOrigin createdAt updatedAt "
+        "id projectId createdBy creationSource branch worktreePath historyOrigin createdAt updatedAt "
         "archivedAt settledAt deletedAt tags"
     ),
     "modelSelection": _MODEL,
@@ -152,45 +325,99 @@ _THREAD = {
     "delegatedFrom": _REFERENCE,
     "group": plain("id name"),
 }
+# What a person attached to a message, by the names in T3's contract. Not ``shareId``, a guest's link, and not
+# ``payload``, where T3 puts a kind of attachment it does not know itself.
+_CONTEXT = {
+    "version": PLAIN,
+    "guest": plain("guestMessageId name text"),
+    "records": {
+        **plain(
+            "version contextId label kind attachmentId name mimeType sizeBytes terminalId terminalLabel lineStart "
+            "lineEnd pageTitle tagName selector componentName annotationId comment targetSummary elementIds "
+            "regionCount strokeCount screenshotContextId sectionId sectionTitle filePath startIndex endIndex "
+            "rangeLabel fenceLanguage path environmentId threadId title itemId"
+        ),
+        **scrubbed("text pageUrl htmlPreview styles styleChanges diff"),
+        "source": {
+            **plain("functionName fileName lineNumber columnNumber kind capturedAt appName windowTitle"),
+            **scrubbed("accessibleText"),
+        },
+        "elements": {
+            **plain("tagName selector componentName pageTitle"),
+            **scrubbed("text pageUrl htmlPreview styles"),
+            "source": plain("functionName fileName lineNumber columnNumber"),
+        },
+        "styleChangeDetails": {**plain("targetId selector property"), **scrubbed("previousValue value")},
+        "pullRequest": plain("number title url headBranch baseBranch state isDraft"),
+        "citation": {
+            **plain("version environmentId threadId messageId comment start end"),
+            **scrubbed("text prefix suffix"),
+        },
+        "subagents": plain("threadId title environmentId"),
+    },
+}
 _MESSAGE = {
+    **needed("text"),
     **plain(
-        "id threadId runId nodeId role text streaming createdBy creationSource senderThreadId scheduledTaskId "
+        "id threadId runId nodeId role streaming createdBy creationSource senderThreadId scheduledTaskId "
         "workflowScript createdAt updatedAt"
     ),
-    "context": WHOLE,  # What the person attached to the message: terminal lines, a page element, a comment.
+    "context": _CONTEXT,
     "attachments": _ATTACHMENT,
     "notification": plain("outcome summary detail"),
+}
+_PLANS = {
+    "proposed_plan": needed("markdown"),
+    "todo_list": {**plain("explanation"), "steps": Needed({**plain("id status"), **needed("text")}, list)},
 }
 _ITEM = plain("id type threadId runId nodeId parentItemId ordinal status title startedAt completedAt updatedAt")
 _TURN_ITEMS: dict[str, Fields] = {
     kind: {**_ITEM, **fields}
     for kind, fields in {
         "user_message": {
-            **plain("messageId text inputIntent createdBy creationSource senderThreadId workflowScript"),
-            "context": WHOLE,
+            **needed("text"),
+            **plain("messageId inputIntent createdBy creationSource senderThreadId workflowScript"),
+            "context": _CONTEXT,
             "attachments": _ATTACHMENT,
         },
-        "assistant_message": {**plain("messageId text phase streaming"), "attachments": _ATTACHMENT},
-        "reasoning": plain("text streaming"),
-        "notification": plain("outcome summary detail"),
-        "proposed_plan": plain("planId markdown"),
-        "todo_list": {**plain("planId explanation"), "steps": _STEP},
-        "user_input_request": {**plain("requestId"), **whole("questions questionAnswer"), "answeredBy": _REFERENCE},
+        "assistant_message": {**needed("text"), **plain("messageId phase streaming"), "attachments": _ATTACHMENT},
+        "reasoning": {**needed("text"), **plain("streaming")},
+        "notification": {**needed("summary"), **plain("outcome detail")},
+        "proposed_plan": {**plain("planId"), **_PLANS["proposed_plan"]},
+        "todo_list": {**plain("planId"), **_PLANS["todo_list"]},
+        "user_input_request": {
+            **plain("requestId"),
+            "questions": Needed(
+                {
+                    **plain("id header question multiSelect minSelections allowCustomAnswer initialAnswer required"),
+                    "options": plain("label description value preview"),
+                },
+                list,
+            ),
+            "questionAnswer": {
+                **plain("requestId"),
+                # By the question's id. Not ``questionTextById``, the questions once more.
+                "answers": {"*": SCRUBBED},
+                "attachmentsByQuestionId": {"*": _ATTACHMENT},
+            },
+            "answeredBy": _REFERENCE,
+        },
         "approval_request": plain("requestId requestKind prompt reason appName"),
         "file_change": {
-            **plain("fileName additions deletions diffStr oldStr newStr operation"),
+            **needed("fileName"),
+            **plain("additions deletions diffStr oldStr newStr operation"),
             "changes": plain("operation path oldPath fileType mimeType"),
         },
-        "command_execution": plain("input description output exitCode savedOutputPath monitor"),
+        "command_execution": {**needed("input"), **plain("description output exitCode savedOutputPath monitor")},
         "file_search": {**plain("pattern"), "results": plain("fileName line column preview")},
         "web_search": {**plain("patterns"), "results": plain("title url snippet")},
-        "dynamic_tool": {**plain("toolName viewedImagePath outputExpired"), **whole("input output")},
-        "subagent": plain("subagentId origin driver childThreadId prompt progress result"),
-        "run_interrupt_request": plain("message"),
-        "run_interrupt_result": plain("message"),
-        "system_notice": plain("message level"),
+        "dynamic_tool": {**plain("toolName viewedImagePath outputExpired"), **tool_data("input output")},
+        "subagent": {**needed("prompt"), **plain("subagentId origin driver childThreadId progress result")},
+        "run_interrupt_request": needed("message"),
+        "run_interrupt_result": needed("message"),
+        "system_notice": {**needed("message"), **plain("level")},
         # Not ``verificationUrl``: the address where a Google account confirms its sign-in.
-        "error": {"failure": plain("class message code")},
+        "error": {"failure": Needed({**needed("class message"), **plain("code")}, dict)},
         "compaction": plain("driver summary"),
         "handoff": plain("contextHandoffId strategy summary toModel"),
         "fork": {**plain("targetThreadId"), "source": _THREAD["forkedFrom"]},
@@ -205,19 +432,18 @@ def _names(text: str) -> frozenset[str]:
 
 
 T3_RULES = StoreRules(
-    required=frozenset({f"{_V2}threads", f"{_V2}messages", f"{_V2}turn_items"}),
     tables={
         f"{_V2}threads": TableRule(
             _names("thread_id project_id title created_at updated_at archived_at deleted_at fork_run_ids_json"),
             {"payload_json": {"": _THREAD}},
-            emptied=_names(
+            left_out=_names(
                 "default_provider provider_instance_id runtime_mode interaction_mode active_provider_thread_id"
             ),
         ),
         f"{_V2}messages": TableRule(
             _names("message_id thread_id run_id node_id role streaming created_at updated_at"),
             {"payload_json": {"": _MESSAGE}},
-            emptied=_names("search_text cjk_bigrams"),  # The text once more, for T3's search.
+            left_out=_names("search_text cjk_bigrams"),  # The text once more, for T3's search.
         ),
         f"{_V2}turn_items": TableRule(
             _names(
@@ -232,9 +458,10 @@ T3_RULES = StoreRules(
             _names("plan_id thread_id run_id node_id kind status"),
             {
                 "payload_json": {
-                    "": {**plain("id threadId runId nodeId kind status markdown explanation"), "steps": _STEP}
+                    kind: {**plain("id threadId runId nodeId kind status"), **words} for kind, words in _PLANS.items()
                 }
             },
+            kind_column="kind",
         ),
         f"{_V2}runs": TableRule(
             _names("run_id thread_id ordinal provider_thread_id status requested_at completed_at model_anchor"),
@@ -243,11 +470,11 @@ T3_RULES = StoreRules(
                     "": {
                         **plain("id threadId ordinal userMessageId status requestedAt startedAt completedAt"),
                         "modelSelection": _MODEL,
-                        "output": {"submittedAt": PLAIN, "value": WHOLE},
+                        "output": {**plain("submittedAt"), **tool_data("value")},
                     }
                 }
             },
-            emptied=_names("provider provider_instance_id"),
+            left_out=_names("provider provider_instance_id"),
         ),
         f"{_V2}subagents": TableRule(
             _names(
@@ -257,8 +484,9 @@ T3_RULES = StoreRules(
             {
                 "payload_json": {
                     "": {
+                        **needed("prompt"),
                         **plain(
-                            "id threadId runId parentNodeId origin createdBy driver childThreadId prompt title model "
+                            "id threadId runId parentNodeId origin createdBy driver childThreadId title model "
                             "executedModel status progress result startedAt completedAt updatedAt"
                         ),
                         "workflow": {
@@ -271,14 +499,15 @@ T3_RULES = StoreRules(
                     }
                 }
             },
-            emptied=_names("provider provider_instance_id completion_delivery_state"),
+            left_out=_names("provider provider_instance_id completion_delivery_state"),
         ),
         f"{_V2}context_handoffs": TableRule(
             _names("context_handoff_id thread_id target_run_id to_provider_thread_id strategy status updated_at"),
             {
                 "payload_json": {
                     "": {
-                        **plain("id threadId targetRunId strategy status summaryText createdAt updatedAt"),
+                        **needed("summaryText"),
+                        **plain("id threadId targetRunId strategy status createdAt updatedAt"),
                         "history": {
                             "coverage": PLAIN,
                             "messages": plain("role text threadId runId itemId status kind"),
@@ -290,7 +519,7 @@ T3_RULES = StoreRules(
         # Which project a conversation belongs to. Not its scripts, its model settings or its icon.
         "projection_projects": TableRule(
             _names("project_id title workspace_root created_at updated_at deleted_at archived_at"),
-            emptied=_names(
+            left_out=_names(
                 "scripts_json default_model_selection_json default_thread_env_mode favicon_path auto_pull "
                 "project_icon_json pinned_at has_custom_title tracked_folders_json"
             ),
@@ -298,7 +527,7 @@ T3_RULES = StoreRules(
         # Conversations of the first T3 version, which the second one takes over only when a thread is opened.
         "projection_threads": TableRule(
             _names("thread_id project_id title branch worktree_path created_at updated_at archived_at deleted_at"),
-            emptied=_names(
+            left_out=_names(
                 "model_selection_json runtime_mode interaction_mode latest_turn_id latest_user_message_at "
                 "pending_approval_count pending_user_input_count has_actionable_proposed_plan settled_override "
                 "settled_at unsettled_at snoozed_until snoozed_at title_regeneration_request_id "
@@ -308,7 +537,10 @@ T3_RULES = StoreRules(
         ),
         "projection_thread_messages": TableRule(
             _names("message_id thread_id turn_id role text is_streaming created_at updated_at"),
-            {"attachments_json": {"": _ATTACHMENT}, "context_json": {"": WHOLE}},
+            {
+                "attachments_json": {"": Needed(_ATTACHMENT, (list, NoneType))},
+                "context_json": {"": Needed(_CONTEXT, (dict, NoneType))},
+            },
         ),
     },
     left_out=frozenset(
@@ -353,14 +585,18 @@ _BUBBLE = {
     "thinking": plain("text"),
     "allThinkingBlocks": plain("text thinking"),
     "codeBlocks": {**plain("content languageId codeBlockIdx"), "uri": plain("fsPath path")},
-    "toolFormerData": {**plain("tool name toolCallId status userDecision"), **whole("params rawArgs result error")},
-    "toolResults": WHOLE,
+    "toolFormerData": {
+        **plain("tool name toolCallId status userDecision"),
+        **tool_data("params rawArgs result error"),
+    },
+    "toolResults": TOOL_DATA,
     "images": plain("path uuid"),
 }
-_HEADER = plain("bubbleId type serverBubbleId createdAt startedAtMs completedAtMs")
+_HEADER = {**needed("bubbleId"), **plain("type serverBubbleId createdAt startedAtMs completedAtMs")}
 _COMPOSER = {
+    **needed("composerId"),
     **plain(
-        "_v composerId name subtitle text richText createdAt lastUpdatedAt status unifiedMode forceMode isAgentic "
+        "_v name subtitle text richText createdAt lastUpdatedAt status unifiedMode forceMode isAgentic "
         "isArchived createdOnBranch committedToBranch subComposerIds subagentComposerIds"
     ),
     "modelConfig": plain("modelName"),
@@ -369,18 +605,23 @@ _COMPOSER = {
     "todos": plain("id content status"),
     "fullConversationHeadersOnly": _HEADER,
     "latestConversationSummary": {"lastBubbleId": PLAIN, "summary": {"summary": PLAIN}},
-    # Older versions keep the messages inside this one value.
+    # Older versions keep the messages inside this one value, newer ones some of them once more.
     "conversation": _BUBBLE,
     "conversationMap": {"*": _BUBBLE},
 }
 
 CURSOR_RULES = StoreRules(
-    required=frozenset({"cursorDiskKV"}),
     tables={
         "cursorDiskKV": TableRule(
             frozenset({"key"}),
             # Not ``blobEncryptionKey`` and ``speculativeSummarizationEncryptionKey``, which composerData has too.
-            {"value": {"composerData": _COMPOSER, "composerConvHeaders": _HEADER, "bubbleId": _BUBBLE}},
+            {
+                "value": {
+                    "composerData": Needed(_COMPOSER, (dict, NoneType)),  # Cursor leaves a key without a value.
+                    "composerConvHeaders": Needed(_HEADER, (list, NoneType)),
+                    "bubbleId": Needed({**_BUBBLE, **needed("bubbleId text")}, (dict, NoneType)),
+                }
+            },
             kind_column="key",
             kind_ends_at=":",
         ),

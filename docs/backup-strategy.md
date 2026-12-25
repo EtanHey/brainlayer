@@ -206,29 +206,45 @@ folder inside every archive ever made, so rows are never moved, removed or inser
 Both hold sign-ins beside the conversations, so for these two the job does not look for logins to take
 out. It works the other way round: `src/brainlayer/store_rules.py` names the tables, kinds of rows,
 columns and JSON fields that carry conversations. A new, empty file is made and only those are written
-into it. What is not named is never written, so its bytes are not in free pages either. Every other table
-is there with no rows. Search tables, indexes and triggers are not there. A table, kind of row or column
-that a later version adds stays out until someone adds it to the rules; the check counts the rows left out
-by table or kind and says which of these names are new, never a value. A new field inside a JSON value also
-stays out, but is not reported. If a table with conversations is gone or has another shape, the whole
-store is left out and the check is red.
+into it, in tables that the job describes itself: a default or a check in the app's own description of a
+table can hold a value too. What is not named is never written, so its bytes are not in free pages either.
+Other tables, search tables, indexes and triggers are not there. A table, kind of row or column that a later
+version adds stays out until someone adds it to the rules; the check counts the rows left out by table or
+kind and says which of these names are new, never a value. A new field inside a JSON value also stays out,
+but is not reported.
 
-**A key typed or pasted into a chat, or printed by a command, is in the copy.** The archives of all other
-tools have such text too, because their session files are archived as they are.
+The input and output of tools can have any shape. There only fields with a known name are kept (`text`,
+`command`, `output` and so on), and of their text not what looks like a sign-in: the values the scrubber of
+the memory pipeline finds, request headers, and what a label such as `token=` stands before. The same goes
+for terminal lines, page elements and comments attached to a T3 message. The check counts what was taken
+out ("values taken out"). An ordinary value under an unknown name is lost from the copy as well.
+
+**What can still be inside: what a person typed or pasted into a chat, what an agent wrote, what a command
+printed, and what is in an attached file, keys and passwords included.** The archives of all other tools
+have such text too, because their session files are archived as they are.
+
+**All or nothing.** A store is left out for the night, and the check is red ("could not be checked"), when
+one of its tables or columns with conversations is gone, when one value in them cannot be read, or when a
+message, an answer, a command, a plan or a summary has no text field any more. The last good copy stays on
+Drive. The log names the table and the kind of row. No share of broken rows is allowed. A row of Cursor's
+that has no value at all is not a broken one; such rows are counted ("without content").
 
 How the live file is read: like every other store. The database and its write-ahead file (`-wal`) are
 copied, copied again if either changed meanwhile, and SQLite opens only the copy, which then has the rows
 that were still in the write-ahead file. T3 and Cursor are never locked. On the same disk the copy is a
-clone, which takes no space. When the file never rests for one copy (five attempts in about four seconds),
+clone, which takes no space. Where the disk refuses a clone, a full copy is made only if the reserve of the
+backup's disk rule stays free after it (45 GiB on the M4, measured right before); otherwise the check says
+"no free disk space for a copy" and the next night tries again. When the file never rests for one copy (five attempts in about four seconds),
 it is left out that night and tried again the next. The new file stops where half of the free room for
-old files ends.
+old files ends, measured after the first copy.
 
 **T3's database goes up once a week.** It changes all day, and every copy is a whole new one. The week starts
 at the last upload that Drive confirmed, not on a fixed weekday (seven days, less twelve hours, because one
 night's run can start earlier than another's). So a Mac that was off catches up on its first night, and a
 copy that failed is tried again the next night. The check counts T3 as backed up with last week's copy and
 prints the date. A night on which the copy was due and did not go up is named; it is red as "weekly copy is
-due" from the third such night. To send it before its week is over, run the job by hand:
+due" from the third such night. A last upload with a date in the future (the clock ran ahead that night) does
+not count: a new copy is due now, and the check says so. To send it before its week is over, run the job by hand:
 
 ```bash
 BRAINLAYER_JSONL_BACKUP_WEEKLY_NOW=1 \
@@ -242,13 +258,13 @@ go up on the night after something in them is new.
 
 T3 (`~/.t3/userdata/statev2.sqlite`), from the migrations in T3 Code's source:
 
-| Table | Why it is in | What is empty in the copy |
+| Table | Why it is in | What is not in the copy |
 |---|---|---|
 | `orchestration_v2_projection_threads` | Titles and order of conversations | Provider, name of the provider account (`provider_instance_id`), modes; in the JSON all but names, dates, branch and origin, so also a guest link and model settings |
 | `orchestration_v2_projection_messages` | Messages | `search_text`, `cjk_bigrams` (the text again); JSON fields outside the message |
 | `orchestration_v2_projection_turn_items` | Every step: messages, thinking, commands and output, file changes, searches, questions and answers | Rows of the types `secret_request` (asks for a password or key), `link_request`, `feedback_request`, `handoff_request` and `checkpoint`; in an error, the address where an account confirms its sign-in |
 | `orchestration_v2_turn_item_positions` | Order of the steps, numbers only | |
-| `orchestration_v2_projection_plans` | Plans | |
+| `orchestration_v2_projection_plans` | Plans and to-do lists | Any other kind of plan |
 | `orchestration_v2_projection_runs` | Which answer belongs to which question | Provider, name of the provider account, model settings |
 | `orchestration_v2_projection_subagents` | What sub-agents were asked and answered | Provider, name of the provider account, delivery state |
 | `orchestration_v2_projection_context_handoffs` | The summary one agent gave the next | |
@@ -265,7 +281,7 @@ Cursor (`~/Library/Application Support/Cursor/User/globalStorage/state.vscdb`): 
 the keys `composerData:` (a conversation), `composerConvHeaders:` (the order of its messages) and `bubbleId:`
 (a message with its thinking and tool calls). From `composerData` the two encryption keys
 (`blobEncryptionKey`, `speculativeSummarizationEncryptionKey`) and every field not named stay out. The table
-`ItemTable`, where Cursor keeps its access tokens and account address, stays empty. Also out: `agentKv:`
+`ItemTable`, where Cursor keeps its access tokens and account address, stays out. Also out: `agentKv:`
 (raw prompts sent to the model), checkpoints and editor state. Cursor publishes no description of this file;
 the names come from [Doubleagent](https://seanthegeek.net/doubleagent/research/cursor.html),
 [cursaves](https://github.com/Callum-Ward/cursaves/blob/main/docs/how-cursor-stores-chats.md),
@@ -273,14 +289,18 @@ the names come from [Doubleagent](https://seanthegeek.net/doubleagent/research/c
 [cocomem](https://github.com/cocoindex-io/cocomem/blob/main/specs/session_formats.md).
 
 T3's attachments (`~/.t3/userdata/attachments`) are archived as they are. A message names its files by `id`,
-which is how the file is named.
+which is how the file is named. Only real files in that folder go: a link, a file in a linked folder and any
+SQLite file stay out and are counted. No other row archives T3's or Cursor's database either, whatever a
+link or a second name for it is called.
 
-**To restore:** unpack the archive into an empty folder and open the file with any SQLite reader. It has every
-conversation, and it is not a file to put in T3's or Cursor's place: their settings and T3's list of
-applied migrations are empty.
+**To restore:** unpack the archive into an empty folder and open the file with any SQLite reader. It has the
+conversations as the rules above name them, and it is not a file to put in T3's or Cursor's place: their
+settings and T3's list of applied migrations are not in it. The check therefore speaks of "a part copy on
+Drive" for these two, not of a backup.
 
 `tests/test_store_rules.py` archives invented stores and compares every conversation row after a restore. It
 also plants a sign-in in every other place and searches the archive for each of them.
+`tests/test_store_leaks.py` has the ways out and the silent losses that a review found.
 
 ### Old files of an added source
 
