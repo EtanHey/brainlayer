@@ -98,16 +98,17 @@ changed_files() {
   # on the M4 for a ref whose content is exactly one range. .githooks/pre-push resolves that range
   # from the pushed ref and hands it over here. The rc is git's, deliberately: a range git cannot
   # resolve is a scope that was never established, which is not the same thing as an empty one.
+  # Keep both paths when a rename moves a writer out of a scanned directory.
   if [ -n "${BRAINLAYER_CHANGED_FILES_RANGE:-}" ]; then
-    git diff --name-only "$BRAINLAYER_CHANGED_FILES_RANGE"
+    git diff --name-only --no-renames "$BRAINLAYER_CHANGED_FILES_RANGE"
     return $?
   fi
   if git rev-parse --verify origin/main >/dev/null 2>&1; then
-    git diff --name-only origin/main...HEAD
+    git diff --name-only --no-renames origin/main...HEAD
     return $?
   fi
   if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-    git diff --name-only HEAD~1...HEAD
+    git diff --name-only --no-renames HEAD~1...HEAD
     return $?
   fi
   return 1
@@ -130,7 +131,7 @@ append_unique() {
   local existing
   if [ "${#targeted_pytest_files[@]}" -gt 0 ]; then
     for existing in "${targeted_pytest_files[@]}"; do
-      if [ "$existing" = "$value" ]; then
+      if [ "$existing" = "$value" ] || [ "$existing" = "${value%%::*}" ]; then
         return 0
       fi
     done
@@ -144,6 +145,7 @@ map_changed_files_to_pytests() {
   changed_source_unmapped=0
   changed_files_seen=0
   changed_files_scope_error=""
+  local scan_writers=0 scan_imports=0
   local changed rel test_path module_name mapped changed_list detect_rc=0
   local init_version_test init_build_sha_test
   # Command substitution, not process substitution: `done < <(changed_files)` throws away the exit
@@ -161,6 +163,14 @@ map_changed_files_to_pytests() {
     [ -z "$changed" ] && continue
     changed_files_seen=1
     mapped=0
+    case "$changed" in
+      src/brainlayer/*.py|scripts/*.py) scan_writers=1; scan_imports=1 ;;
+      hooks/*.py) scan_writers=1 ;;
+      tests/conftest.py)
+        append_unique "$TEST_ROOT/test_app_bundle_hygiene.py"
+        append_unique "$TEST_ROOT/test_git_env_containment.py"
+        ;;
+    esac
     # The reviewed inventory binds sites in every policy-covered source.
     if grep -Fq -- "\"path\": \"$changed\"" "$ROOT_DIR/scripts/retirement_policy.json"; then
       for test_path in "$TEST_ROOT"/test_retirement_*.py; do
@@ -769,6 +779,22 @@ map_changed_files_to_pytests() {
       esac
     fi
   done <<< "$changed_list"
+
+  # Cross-cutting scans supplement owners. Never turn a tag with no targets into a scoped run.
+  if [ -n "${BRAINLAYER_PREPUSH_TAG:-}" ] && [ "${#targeted_pytest_files[@]}" -eq 0 ]; then
+    return 0
+  fi
+  if [ "$scan_writers" -eq 1 ]; then
+    append_unique "$TEST_ROOT/test_number_mask.py::test_every_table_a_file_writes_has_a_decision"
+    append_unique "$TEST_ROOT/test_chunk_write_contract.py::test_production_inserts_go_through_chunk_write"
+    append_unique "$TEST_ROOT/test_chunk_write_contract.py::test_only_one_content_hash_implementation_exists"
+    append_unique "$TEST_ROOT/test_chunk_write_contract.py::test_no_unstripped_sha256_is_written_to_content_hash"
+    append_unique "$TEST_ROOT/test_chunk_write_contract.py::test_no_truncated_content_hash_schemes_remain_in_production_code"
+    append_unique "$TEST_ROOT/test_db_shrink.py::test_no_physical_delete_mechanism_anywhere_in_production_code"
+  fi
+  if [ "$scan_imports" -eq 1 ]; then
+    append_unique "$TEST_ROOT/test_retirement_import_sweep.py"
+  fi
 }
 
 # run_step invokes this function through its command arguments.
