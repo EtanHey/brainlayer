@@ -410,14 +410,6 @@
         "target": "subprocess.run"
       }
     },
-    "115544d85eedd73a8fd0dc2183980c3a459b6821e3da05cf133debe852a2e969": {
-      "non_cloud_purpose": "Existing local Unix-domain MCP server, including local searches run off the request queue, DEBUG-only bounded fixture shutdown and owned-work drains; no cloud model endpoint or model sender. Both UI source and internal daemon symlink identities are intentionally classified.",
-      "site": {
-        "body_sha256": "f9f09f469508fec869d48dd5f7ff5155098673b57fbe608a4fc2b1b4f6549e2b",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBarDaemon/BrainBarServer.swift"
-      }
-    },
     "117df9e9806bef51cc3d725a91dcda7c6aca001d36328707cee4a935e138ad95": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/kg_promotion.py <module>._ReadOnlyPromotionStore.__init__",
       "site": {
@@ -4496,14 +4488,6 @@
         "target": "import ctypes"
       }
     },
-    "920a38a5f337b1f84f0f95429c94475aae96947d5e4e8f8436d67d91f7de51be": {
-      "non_cloud_purpose": "Existing local Unix-domain MCP server, including local searches run off the request queue, DEBUG-only bounded fixture shutdown and owned-work drains; no cloud model endpoint or model sender. Both UI source and internal daemon symlink identities are intentionally classified.",
-      "site": {
-        "body_sha256": "f9f09f469508fec869d48dd5f7ff5155098673b57fbe608a4fc2b1b4f6549e2b",
-        "kind": "non_python_source",
-        "path": "brain-bar/Sources/BrainBar/BrainBarServer.swift"
-      }
-    },
     "927a85f3b3d2368b5579918e4e1d51caa3da82ceedb1f3d40c5f73423e0cba5e": {
       "non_cloud_purpose": "Catch local sysctl probe failures and defer backup admission; exception type metadata only, no model sender.",
       "site": {
@@ -6230,6 +6214,14 @@
         "target": "subprocess.SubprocessError"
       }
     },
+    "c291a209cf3aae8c29a2657c1680d994a08ddeeb26da6117f0efd7d5842db7c7": {
+      "non_cloud_purpose": "Existing local Unix-domain MCP server, including local searches run off the request queue, DEBUG-only bounded fixture shutdown and owned-work drains; no cloud model endpoint or model sender. Both UI source and internal daemon symlink identities are intentionally classified.",
+      "site": {
+        "body_sha256": "8621114b026511ba68bb0aaf806103b7298abc1c84dd744370f138e2693d749a",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBarDaemon/BrainBarServer.swift"
+      }
+    },
     "c31de91e6059990d189c7d48d35d4d3162747cdb88977cdc06605b3db5784ff2": {
       "non_cloud_purpose": "Existing local command/type metadata: Git, process inspection, launchctl, backup supervision or installed helper; no cloud model subprocess. Site: src/brainlayer/backup_daily.py <module>._wait_for_stopped_backup subprocess.TimeoutExpired.",
       "site": {
@@ -7276,6 +7268,14 @@
         "owner": "<module>._detect_git_sha",
         "path": "src/brainlayer/index_completeness.py",
         "target": "subprocess.run"
+      }
+    },
+    "e85cc804adda9ed05113a3f9d591edc000c0d85895bc635b8984af0a705f078e": {
+      "non_cloud_purpose": "Existing local Unix-domain MCP server, including local searches run off the request queue, DEBUG-only bounded fixture shutdown and owned-work drains; no cloud model endpoint or model sender. Both UI source and internal daemon symlink identities are intentionally classified.",
+      "site": {
+        "body_sha256": "8621114b026511ba68bb0aaf806103b7298abc1c84dd744370f138e2693d749a",
+        "kind": "non_python_source",
+        "path": "brain-bar/Sources/BrainBar/BrainBarServer.swift"
       }
     },
     "e927a0456e517fa5c92181e8f0b145e8251042c20ab0088e79c88b035bde3b5b": {
