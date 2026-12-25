@@ -2,6 +2,7 @@
 
 import struct
 
+import apsw
 import numpy as np
 import pytest
 
@@ -186,3 +187,26 @@ def test_names_are_scanned_once_for_all_words(store, monkeypatch):
     monkeypatch.setattr(search_handler, "_known_surfaces", lambda *_: every_word)
     assert search_handler._expanded_fts_query(words, store) == expanded
     assert "Kite-Labs" in expanded and "Moss" in expanded and "LanternWorks" in expanded
+
+
+def test_a_failed_pass_over_the_names_costs_no_names(store, monkeypatch):
+    store.conn.execute("INSERT INTO kg_entities(id, entity_type, name) VALUES ('e1', 'project', 'Kite-Labs')")
+    reader = store._get_read_conn()
+
+    def busy(_cursor, sql, _params):
+        if "WITH word" in sql:
+            raise apsw.BusyError("invented")
+        return True
+
+    reader.set_exec_trace(busy)
+    try:
+        assert "Kite-Labs" in search_handler._expanded_fts_query("plain kitelabs", store)
+    finally:
+        reader.set_exec_trace(None)
+
+
+@pytest.mark.asyncio
+async def test_an_invalid_role_is_warned_about_once(helper, monkeypatch, caplog):
+    monkeypatch.setattr("brainlayer.scoping.resolve_project_scope", lambda: "a")
+    await helper("lantern", consumer="invented")
+    assert sum("Invalid BRAINLAYER_CONSUMER" in record.message for record in caplog.records) == 1

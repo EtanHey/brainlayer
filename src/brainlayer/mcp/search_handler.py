@@ -422,6 +422,7 @@ _SURFACE_SQL = "LOWER(REPLACE(REPLACE(REPLACE(REPLACE({col}, '-', ''), '_', ''),
 def _known_surfaces(tokens: list[str], store: Any) -> set[str]:
     """The words that are an entity's name or alias, in one pass over the names instead of one per word."""
     name, alias = (_SURFACE_SQL.format(col=col) for col in ("name", "alias"))
+    words = {_normalize_surface(token) for token in tokens}
     try:
         rows = store._read_cursor().execute(
             f"""
@@ -429,12 +430,12 @@ def _known_surfaces(tokens: list[str], store: Any) -> set[str]:
             SELECT {name} FROM kg_entities WHERE {name} IN word
             UNION SELECT {alias} FROM kg_entity_aliases WHERE {alias} IN word
             """,
-            (json.dumps(list({_normalize_surface(token) for token in tokens})),),
+            (json.dumps(list(words)),),
         )
         return {row[0] for row in rows}
     except apsw.Error as exc:
-        logger.debug("KG alias expansion skipped on APSW error: %s", exc)
-        return set()
+        logger.debug("KG names not read in one pass, asking word by word: %s", exc)
+        return words
 
 
 def _kg_alias_variants(query: str, store: Any) -> list[str]:
@@ -995,8 +996,9 @@ async def _brain_search_dispatch(
 
     from ..scoping import resolve_consumer_role, resolve_consumer_scope
 
+    consumer = resolve_consumer_role(consumer)  # Once, so an invalid role is warned about once.
     # The lookup starts git. These two roles never use its answer, only fan_out does.
-    if project is None and (fan_out or resolve_consumer_role(consumer) not in ("orchestrator", "coach")):
+    if project is None and (fan_out or consumer not in ("orchestrator", "coach")):
         try:
             from ..scoping import resolve_project_scope
 
