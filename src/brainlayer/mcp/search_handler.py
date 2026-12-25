@@ -1,6 +1,7 @@
 """Search and recall MCP handlers."""
 
 import asyncio
+import contextvars
 import glob
 import json
 import math
@@ -11,6 +12,7 @@ import socket
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -689,27 +691,30 @@ def _kg_facts_sql(
     store: Any,
     entity_name: str,
     *,
+    entity_id: str | None = None,
     include_checkpoints: bool = False,
     include_audit: bool = False,
-) -> list[dict]:
+) -> list[dict] | None:
     """Pure SQL KG fact lookup — no embeddings, no vector search.
 
     Returns typed relations for an entity, excluding co_occurs_with noise.
-    This always works even when the embedding model isn't loaded.
+    For a detected ID, None means the lookup failed and [] means no facts.
+    Legacy name-only callers always receive a list.
     """
+    by_name = entity_id is None
     try:
         cursor = store._read_cursor()
-        # Find entity ID
-        row = list(
-            cursor.execute(
-                "SELECT id FROM kg_entities WHERE LOWER(name) = LOWER(?) LIMIT 1",
-                (entity_name,),
+        # Distinct entities can share a display name. Only resolve name-only callers.
+        if by_name:
+            row = list(
+                cursor.execute(
+                    "SELECT id FROM kg_entities WHERE LOWER(name) = LOWER(?) LIMIT 1",
+                    (entity_name,),
+                )
             )
-        )
-        if not row:
-            return []
-
-        entity_id = row[0][0]
+            if not row:
+                return []
+            entity_id = row[0][0]
 
         source_chunk_join = ""
         checkpoint_filter = ""
@@ -784,9 +789,11 @@ def _kg_facts_sql(
                 }
             )
         return result
-    except Exception as e:
-        logger.warning("SQL KG lookup failed for %s: %s", entity_name, e)
-        return []
+    except Exception as exc:
+        if by_name:
+            logger.warning("SQL KG lookup failed: %s", type(exc).__name__)
+            return []
+        return None  # The implicit route reports the failure once, even without a card.
 
 
 async def _brain_search(
@@ -1227,9 +1234,7 @@ async def _brain_search_dispatch(
             consumer_scope=consumer_scope,
         )
 
-    # Entity-aware routing: detect known entity names in query.
-    # Path 1: Pure SQL KG lookup (no embeddings, always works).
-    # Path 2: Full kg_hybrid_search with vector similarity (optional, needs embedding model).
+    # A detected name can add context, but only an explicit entity_id restricts notes.
     # Skip entity routing when additional filters are active.
     has_active_filters = any(
         [
@@ -1250,171 +1255,23 @@ async def _brain_search_dispatch(
     if has_active_filters:
         detected_entities = []
     else:
-        with _vector_store_checkout() as store:
+        with search_profile.measure("kg"), _vector_store_checkout() as store:
             detected_entities = _detect_entities(query, store)
+
+    card = None
     if detected_entities:
-        entity_name = detected_entities[0]["name"]
-
-        # Path 1: Pure SQL KG facts (no embedding model needed, always runs)
-        with _vector_store_checkout() as store:
-            fact_items = _kg_facts_sql(
-                store, entity_name, include_checkpoints=include_checkpoints, include_audit=include_audit
+        entity = detected_entities[0]
+        with search_profile.measure("kg"), _vector_store_checkout() as store:
+            facts = _kg_facts_sql(
+                store,
+                entity["name"],
+                entity_id=entity["id"],
+                include_checkpoints=include_checkpoints,
+                include_audit=include_audit,
             )
+        card = _EntityCard(entity["id"], entity["name"], facts)
 
-        # Path 2: Try full hybrid search (embedding + vector + KG)
-        structured_results = []
-        kg_degraded = False
-        kg_degrade_reason = None
-        kg_fail_fast = False
-
-        def _emit_kg_degrade(reason: str) -> None:
-            if not os.environ.get("AXIOM_TOKEN"):
-                return
-            event = {
-                "_type": "kg_degraded",
-                "reason": reason,
-                "entity": entity_name,
-                "query_preview": query[:200],
-                "timestamp": _utcnow_iso(),
-                "mcp_host": platform.node(),
-            }
-            try:
-                loop = asyncio.get_running_loop()
-                loop.run_in_executor(None, telemetry.emit, "brainlayer-search-degrade", event)
-            except Exception:
-                pass
-
-        try:
-            normalized_project = _normalize_project_name(project)
-            loop = asyncio.get_running_loop()
-            model = _get_embedding_model()
-            query_embedding = await loop.run_in_executor(None, model.embed_query, query)
-            kg_n_results = _origin_candidate_count(num_results) if order == "origin" else num_results
-
-            with _vector_store_checkout() as store:
-                kg_results = store.kg_hybrid_search(
-                    query_embedding=query_embedding,
-                    query_text=query,
-                    n_results=kg_n_results,
-                    entity_name=entity_name,
-                    project_filter=normalized_project,
-                    include_checkpoints=include_checkpoints,
-                    include_audit=include_audit,
-                    include_operational=include_operational,
-                    content_class_filter=content_class_filter,
-                    agent_id=agent_id,
-                    brainbar_helper_fast_profile=brainbar_helper_fast_profile,
-                    consumer_scope=consumer_scope,
-                    warm_rrf=True,
-                )
-            chunk_results = kg_results.get("chunks", {})
-            if order == "origin" and chunk_results.get("ids") and chunk_results["ids"][0]:
-                chunk_results = _sort_hybrid_results_by_origin(chunk_results, num_results)
-
-            if chunk_results.get("ids") and chunk_results["ids"][0]:
-                for cid, doc, meta, dist in zip(
-                    chunk_results["ids"][0],
-                    chunk_results["documents"][0],
-                    chunk_results["metadatas"][0],
-                    chunk_results["distances"][0],
-                ):
-                    score = 1 - dist if dist is not None else 0
-                    if detail == "compact":
-                        item = _build_compact_result(
-                            {
-                                "score": round(score, 4),
-                                "chunk_id": cid,
-                                "project": _normalize_project_name(meta.get("project")) or "unknown",
-                                "content": doc,
-                                "source_file": meta.get("source_file", "unknown"),
-                                "date": meta.get("created_at", "")[:10] if meta.get("created_at") else None,
-                                "importance": meta.get("importance"),
-                                "summary": meta.get("summary"),
-                            }
-                        )
-                    else:
-                        item = {
-                            "score": round(score, 4),
-                            "chunk_id": cid,
-                            "content": doc,
-                            "entity": entity_name,
-                        }
-                    structured_results.append(item)
-        except (RuntimeError, OSError, MemoryError) as e:
-            reason = "embedding_or_model"
-            logger.warning(
-                "KG hybrid search degraded: reason=%s entity=%s query=%r err=%s",
-                reason,
-                entity_name,
-                query,
-                e,
-            )
-            kg_degraded = True
-            kg_degrade_reason = reason
-            _emit_kg_degrade(reason)
-        except Exception as e:
-            if _is_sqlite_vec_knn_error(e):
-                reason = "sqlite_vec_knn"
-                kg_fail_fast = True
-            else:
-                reason = e.__class__.__name__
-            logger.warning(
-                "KG hybrid search degraded (unexpected): reason=%s entity=%s query=%r err=%s",
-                reason,
-                entity_name,
-                query,
-                e,
-                exc_info=True,
-            )
-            kg_degraded = True
-            kg_degrade_reason = reason
-            _emit_kg_degrade(reason)
-
-        # If we have KG facts OR chunk results, return them
-        if fact_items or structured_results:
-            structured = {
-                "query": query,
-                "entity": entity_name,
-                "total": len(structured_results),
-                "results": structured_results,
-                "facts": fact_items,
-            }
-            if order == "origin":
-                structured["order"] = order
-                structured["order_scope"] = _ORIGIN_ORDER_SCOPE
-            if kg_degraded:
-                structured["kg_degraded"] = True
-                structured["kg_degrade_reason"] = kg_degrade_reason
-            formatted_text = format_kg_search(entity_name, structured_results, fact_items, query)
-            if order == "origin":
-                formatted_text += f"\n{_ORIGIN_ORDER_LABEL}"
-            if kg_degraded:
-                formatted_text += f"\n⚠ KG search degraded — reason={kg_degrade_reason} — showing SQL-only results"
-            return ([TextContent(type="text", text=formatted_text)], structured)
-
-        if kg_fail_fast:
-            structured = {
-                "query": query,
-                "entity": entity_name,
-                "total": 0,
-                "results": [],
-                "facts": fact_items,
-                "kg_degraded": True,
-                "kg_degrade_reason": kg_degrade_reason,
-            }
-            formatted_text = format_search_results(query, [], 0)
-            formatted_text += f"\n⚠ KG search degraded — reason={kg_degrade_reason} — skipping second hybrid search"
-            return ([TextContent(type="text", text=formatted_text)], structured)
-
-        if kg_degraded:
-            logger.warning(
-                "KG degrade hidden by fall-through: reason=%s entity=%s query=%r",
-                kg_degrade_reason,
-                entity_name,
-                query,
-            )
-
-    result = await _search(
+    return await _search(
         query=query,
         project=project,
         content_type=content_type,
@@ -1441,8 +1298,88 @@ async def _brain_search_dispatch(
         profile_scope=profile_scope,
         brainbar_helper_fast_profile=brainbar_helper_fast_profile,
         consumer_scope=consumer_scope,
+        card=card,
     )
-    return result
+
+
+@dataclass(frozen=True)
+class _EntityCard:
+    entity_id: str
+    name: str
+    facts: list[dict] | None  # None indicates a failed fact read, distinct from zero matches.
+
+    def visible_links(self, results: list[dict]) -> set[str]:
+        """Only a link to a visible note can support a card without facts."""
+        if not results:
+            return set()
+        ids = [item["chunk_id"] for item in results]
+        placeholders = ",".join("?" for _ in ids)
+        with search_profile.measure("kg"), _vector_store_checkout() as store:
+            rows = store._read_cursor().execute(
+                f"SELECT chunk_id FROM kg_entity_chunks WHERE entity_id = ? AND chunk_id IN ({placeholders})",
+                [self.entity_id, *ids],
+            )
+            return {row[0] for row in rows}
+
+    def render(self, structured: dict, detail: str, order: str, *, error: Exception | None = None):
+        """Augment the ranked result without starting a second retrieval."""
+        reason = structured.get("kg_degrade_reason")
+        if error is not None:
+            if _is_sqlite_vec_knn_error(error):
+                reason = "sqlite_vec_knn"
+            elif isinstance(error, (RuntimeError, OSError, MemoryError)):
+                reason = "embedding_or_model"
+            else:
+                reason = type(error).__name__
+        elif not reason and structured.get("fallback_reason"):
+            reason = "embedding_or_model"
+
+        query = structured["query"]
+        if reason:
+            _report_kg_degrade(reason, self.name, query)
+            if error is not None and not self.facts and reason != "sqlite_vec_knn":
+                return _error_result(f"Search error (query='{query[:50]}...'): {error}")
+            structured.update(kg_degraded=True, kg_degrade_reason=reason)
+
+        facts = self.facts or []
+        structured.update(entity=self.name, facts=facts)
+        with search_profile.measure("format"):
+            text = format_kg_search(self.name, structured["results"], facts, query, detail=detail)
+        if order == "origin":
+            structured.update(order=order, order_scope=_ORIGIN_ORDER_SCOPE)
+            text += f"\n{_ORIGIN_ORDER_LABEL}"
+        if reason:
+            text += f"\n⚠ KG search degraded — reason={reason}"
+            if error is not None:
+                text += " — showing SQL-only results" if self.facts else " — skipping second hybrid search"
+        if fallback := structured.get("fallback_reason"):
+            text += f"\nSearch mode: FTS fallback ({fallback}); vector embedding was skipped."
+        return _ranked_response(text, structured)
+
+
+def _ranked_response(text: str, structured: dict):
+    if structured.get("session_enrichment_degraded"):
+        text += "\n⚠ Session context unavailable."
+    return ([TextContent(type="text", text=text)], structured)
+
+
+def _report_kg_degrade(reason: str, entity_name: str, query: str) -> None:
+    logger.warning("KG hybrid search degraded: reason=%s entity=%s query=%r", reason, entity_name, query)
+    if not os.environ.get("AXIOM_TOKEN"):
+        return
+    event = {
+        "_type": "kg_degraded",
+        "reason": reason,
+        "entity": entity_name,
+        "query_preview": query[:200],
+        "timestamp": _utcnow_iso(),
+        "mcp_host": platform.node(),
+    }
+    try:
+        loop = asyncio.get_running_loop()
+        loop.run_in_executor(None, telemetry.emit, "brainlayer-search-degrade", event)
+    except Exception:
+        pass
 
 
 async def _fan_out_search(
@@ -1879,8 +1816,36 @@ async def _search(
     profile_scope: str = "search.mcp",
     brainbar_helper_fast_profile: bool = False,
     consumer_scope: Any | None = None,
+    card: _EntityCard | None = None,
 ):
     """Execute a hybrid search query (semantic + keyword via RRF). Retries on BusyError."""
+    fallback_reason = None
+    session_enrichment_degraded = False
+
+    def finish(text: str, structured: dict):
+        if session_enrichment_degraded:
+            structured.update(degraded=True, session_enrichment_degraded=True)
+        if card:
+            linked = set()
+            reason = "facts_unavailable" if card.facts is None else None
+            try:
+                if not card.facts or detail == "full":
+                    linked = card.visible_links(structured["results"])
+            except apsw.Error as exc:
+                reason = "facts_and_links_unavailable" if card.facts is None else type(exc).__name__
+            if reason:
+                structured.update(kg_degraded=True, kg_degrade_reason=reason)
+                if not card.facts and not linked:
+                    _report_kg_degrade(reason, card.name, query)
+                    text += f"\n⚠ KG search degraded — reason={reason}"
+            if detail == "full":
+                for item in structured["results"]:
+                    if item["chunk_id"] in linked:
+                        item["entity"] = card.name
+            if card.facts or linked:
+                return card.render(structured, detail, order)
+        return _ranked_response(text, structured)
+
     try:
         # Backward compat: old 'format' kwarg overrides 'detail'
         if output_format is not None:
@@ -1898,17 +1863,13 @@ async def _search(
         with _vector_store_checkout() as store:
             if store.count() == 0:
                 empty = {"query": query, "total": 0, "results": []}
-                return (
-                    [TextContent(type="text", text="Knowledge base is empty. Run 'brainlayer index' to populate it.")],
-                    empty,
-                )
+                return finish("Knowledge base is empty. Run 'brainlayer index' to populate it.", empty)
 
         normalized_project = _normalize_project_name(project)
         loop = asyncio.get_running_loop()
         embed_started = search_profile.now()
         query_embedding = None
         search_mode = "hybrid"
-        fallback_reason = None
         embed_timeout_ms = _embed_timeout_ms()
         if not _EMBED_IN_FLIGHT.acquire(blocking=False):
             search_mode = "fts_fallback"
@@ -1955,7 +1916,10 @@ async def _search(
 
             try:
                 try:
-                    embed_future = loop.run_in_executor(None, embed_query_guarded)
+                    # copy_context is shallow. Give the worker its own profile
+                    # so it cannot write into a fallback after a timeout.
+                    with search_profile.collect() as encode_stages:
+                        embed_future = loop.run_in_executor(None, contextvars.copy_context().run, embed_query_guarded)
                 except Exception:
                     release_embed_lock_once()
                     raise
@@ -1990,6 +1954,10 @@ async def _search(
                 )
             else:
                 search_profile.emit(profile_scope, "embed", profile_query_id, search_profile.dur_ms(embed_started))
+                if query_embedding is not None:
+                    for key in ("device", "presence"):
+                        if key in encode_stages:
+                            search_profile.observation(key, encode_stages[key])
 
         if source == "all":
             source_filter = None
@@ -2086,10 +2054,17 @@ async def _search(
                 empty["fallback_reason"] = fallback_reason
                 empty["degraded"] = True
                 text = f"No results found. Search mode: FTS fallback ({fallback_reason}); vector embedding was skipped."
-            return ([TextContent(type="text", text=text)], empty)
+            return finish(text, empty)
 
-        with _vector_store_checkout() as store:
-            results = store.enrich_results_with_session_context(results)
+        # Enrichment writes metadata in place. Publish it only after every read succeeds.
+        try:
+            with _vector_store_checkout() as store:
+                enriched = dict(results, metadatas=[[meta.copy() for meta in results["metadatas"][0]]])
+                enriched = store.enrich_results_with_session_context(enriched)
+        except apsw.Error:
+            session_enrichment_degraded = True
+        else:
+            results = enriched
         if order == "origin":
             results = _sort_hybrid_results_by_origin(results, num_results)
 
@@ -2129,18 +2104,20 @@ async def _search(
             if order == "origin":
                 structured["order"] = order
                 structured["order_scope"] = _ORIGIN_ORDER_SCOPE
-            formatted_text = format_search_results(
-                query,
-                structured_results,
-                len(structured_results),
-                order=order if order == "origin" else None,
-            )
+            with search_profile.measure("format"):
+                formatted_text = format_search_results(
+                    query,
+                    structured_results,
+                    len(structured_results),
+                    order=order if order == "origin" else None,
+                )
             if search_mode == "fts_fallback":
                 formatted_text = (
                     f"{formatted_text}\n\nSearch mode: FTS fallback ({fallback_reason}); vector embedding was skipped."
                 )
-            return ([TextContent(type="text", text=formatted_text)], structured)
+            return finish(formatted_text, structured)
 
+        format_started = search_profile.now()
         output_parts = [f"## Search Results for: {query}\n"]
         if search_mode == "fts_fallback":
             output_parts.append(f"Search mode: FTS fallback ({fallback_reason}); vector embedding was skipped.")
@@ -2226,9 +2203,15 @@ async def _search(
         if order == "origin":
             structured["order"] = order
             structured["order_scope"] = _ORIGIN_ORDER_SCOPE
-        return ([TextContent(type="text", text="\n".join(output_parts))], structured)
+        search_profile.emit(profile_scope, "format", profile_query_id, search_profile.dur_ms(format_started))
+        return finish("\n".join(output_parts), structured)
 
     except Exception as e:
+        if card:
+            empty = {"query": query, "total": 0, "results": []}
+            if fallback_reason:
+                empty.update(search_mode="fts_fallback", fallback_reason=fallback_reason, degraded=True)
+            return card.render(empty, detail, order, error=e)
         return _error_result(f"Search error (query='{query[:50]}...'): {str(e)}")
 
 
@@ -2452,13 +2435,15 @@ async def _think(
         loop = asyncio.get_running_loop()
 
         def _embed(text: str) -> list[float]:
-            return model.embed_query(text)
+            with search_profile.measure("embed"):
+                return model.embed_query(text)
 
         normalized_project = _normalize_project_name(project)
         prefilter_project = _prefilter_project_for_consumer_scope(normalized_project, consumer_scope)
         with _vector_store_checkout() as store:
             result = await loop.run_in_executor(
                 None,
+                contextvars.copy_context().run,
                 lambda: think(
                     context=context,
                     store=store,
@@ -2504,11 +2489,13 @@ async def _recall(
         loop = asyncio.get_running_loop()
 
         def _embed(text: str) -> list[float]:
-            return model.embed_query(text)
+            with search_profile.measure("embed"):
+                return model.embed_query(text)
 
         with _vector_store_checkout() as store:
             result = await loop.run_in_executor(
                 None,
+                contextvars.copy_context().run,
                 lambda: recall(
                     store=store,
                     embed_fn=_embed,

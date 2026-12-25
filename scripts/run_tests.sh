@@ -369,6 +369,20 @@ map_changed_files_to_pytests() {
           fi
         done
         ;;
+      src/brainlayer/flat_binary.py)
+        # Only the helper's fast profile runs the flat scan. These are the suites that call it;
+        # search_repo.py's own list above never does. All must exist, or the full suite runs.
+        flat_tests=(test_flat_binary_search.py test_brainbar_helper_fast_profile.py test_search_observations.py)
+        mapped=1
+        for rel in "${flat_tests[@]}"; do
+          [ -f "$TEST_ROOT/$rel" ] || mapped=0
+        done
+        if [ "$mapped" -eq 1 ]; then
+          for rel in "${flat_tests[@]}"; do
+            append_unique "$TEST_ROOT/$rel"
+          done
+        fi
+        ;;
       src/brainlayer/__main__.py)
         # The package module entrypoint delegates to the Typer app. Its subprocess contract is
         # pinned in test_hook_python.py beside the launchd plist that executes `python -m
@@ -440,6 +454,7 @@ map_changed_files_to_pytests() {
           "$TEST_ROOT/test_runtime_store.py"
           "$TEST_ROOT/test_sandbox_db.py"
           "$TEST_ROOT/test_status_truthfulness.py"
+          "$TEST_ROOT/test_vector_repair.py"
           "$TEST_ROOT/test_watch_backfill_cli.py"
           "$TEST_ROOT/test_watch_logging.py"
         )
@@ -554,6 +569,12 @@ map_changed_files_to_pytests() {
           if [ -f "$TEST_ROOT/$rel" ]; then append_unique "$TEST_ROOT/$rel"; else mapped=0; fi
         done
         ;;
+      src/brainlayer/personal_numbers.py)
+        mapped=1
+        for rel in test_scrub_cli.py test_number_mask.py; do
+          if [ -f "$TEST_ROOT/$rel" ]; then append_unique "$TEST_ROOT/$rel"; else mapped=0; fi
+        done
+        ;;
       src/brainlayer/scrub_at_rest.py)
         # No test_scrub_at_rest.py; unmapped, a push escalated to the full suite and timed out (2026-11-05).
         mapped=1
@@ -608,6 +629,13 @@ map_changed_files_to_pytests() {
           done
         fi
         ;;
+      src/brainlayer/backup_sources.py|src/brainlayer/session_stores.py)
+        # The table and the store copies that the backup job and the coverage check share.
+        mapped=1
+        for rel in test_session_sources.py test_session_stores.py test_session_coverage.py test_session_gaps.py test_backup_nights.py test_jsonl_backup.py; do
+          if [ -f "$TEST_ROOT/$rel" ]; then append_unique "$TEST_ROOT/$rel"; else mapped=0; fi
+        done
+        ;;
       src/brainlayer/backup_retention_observation.py)
         # #1862: the Drive-rule observation has no same-name test. Its owners are the drive-config
         # contract and the backup observability surface that imports it; a missing one falls back.
@@ -617,6 +645,27 @@ map_changed_files_to_pytests() {
         done
         if [ "$mapped" -eq 1 ]; then
           for rel in test_drive_retention_config.py test_observability_backup.py; do
+            append_unique "$TEST_ROOT/$rel"
+          done
+        fi
+        ;;
+      src/brainlayer/enrichment_replay.py|src/brainlayer/hooks/indexer.py|src/brainlayer/kg_repo.py|src/brainlayer/pipeline/agent_enrichment.py|src/brainlayer/pipeline/digest.py)
+        # None has a test_<module>.py, so the v1.6.35 tag push ran the full suite for them and was
+        # refused after 78 minutes. The owners were chosen by measuring which suites execute each
+        # file's function bodies. All must exist to count as mapped; a missing one escalates.
+        case "$changed" in
+          src/brainlayer/enrichment_replay.py) owner_tests=(test_provenance_integration.py test_enrichment_controller.py test_enrichment_preserves_chunk_origin.py test_writer_telemetry_misc_paths.py test_deferred_mcp_provenance_guard.py test_enrichment_v2.py test_number_mask.py test_chunk_origin_provenance.py test_transport_replay_attribution.py test_enrichment_replay_local.py test_chunk_write_contract.py test_retirement_controller_import_guard.py) ;;
+          src/brainlayer/hooks/indexer.py) owner_tests=(test_realtime_hooks.py test_hook_write_scrub.py test_number_mask.py) ;;
+          src/brainlayer/kg_repo.py) owner_tests=(test_phase3_digest.py test_kg_hybrid_retrieval.py test_kg_standard.py test_kg_schema.py test_entity_fact_correction_judge.py test_entity_type_sync.py test_entity_parent_relations.py test_kg_promotion.py test_precompact_chunk_origin.py test_search_gaps.py test_entity_contracts.py test_entity_dedup.py test_linkedin_import.py test_hebrew_alias.py test_6pm_entity_upgrades.py test_kg_extraction.py test_kg_quality.py test_kg_rebuild.py test_audit_recursion_filter.py test_smart_search_entity_dedup.py test_search_implicit_entity_recall.py test_number_mask.py) ;;
+          src/brainlayer/pipeline/agent_enrichment.py) owner_tests=(test_number_mask.py) ;;
+          src/brainlayer/pipeline/digest.py) owner_tests=(test_phase3_digest.py test_digest_pipeline_v2.py test_digest_connect.py test_digest_enrichment.py test_retired_digest_ner.py test_retired_digest_callback.py test_retired_digest_facets.py test_entity_contracts.py test_entity_fact_correction_judge.py test_kg_promotion.py test_smart_search_entity_dedup.py test_hebrew_alias.py test_6pm_entity_upgrades.py test_number_mask.py test_secret_scrub_at_rest.py test_scrub_before_cloud.py) ;;
+        esac
+        mapped=1
+        for rel in "${owner_tests[@]}"; do
+          [ -f "$TEST_ROOT/$rel" ] || mapped=0
+        done
+        if [ "$mapped" -eq 1 ]; then
+          for rel in "${owner_tests[@]}"; do
             append_unique "$TEST_ROOT/$rel"
           done
         fi

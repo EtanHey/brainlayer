@@ -78,7 +78,7 @@ test runs in the `test` job.
   checks: at least amber; the 6th (`ingest_alert_red_ticks`): red. UNOBSERVED codes are never a good
   check: the count holds, and after `unknown_amber_ticks` (3) such checks in a row the state is at
   least amber. `coverage_drop` is ignored while maintenance pauses the drain.
-- With a verdict, the dot is the verdict (`badge_state.py:127`). An `unknown` check counts as
+- With a verdict, the dot is the verdict (`badge_state.py:128`). An `unknown` check counts as
   green in the dot.
 - What the watcher publishes, and when (`watcher.py`): an unreadable transcript is a
   `file_ingestion_failure` on the same poll. `coverage_drop` needs 300 s of monotonic (awake)

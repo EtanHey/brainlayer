@@ -291,6 +291,25 @@ final class BrainBarSupervisorStatusTests: XCTestCase {
             observations: observations, formatDate: { _ in "today" }).health, .unhealthy)
     }
 
+    func testQueueDeferralWithoutSpawnKeepsTheExistingExplanation() throws {
+        let directory = try journal("migrated").deletingLastPathComponent()
+        for job in [BrainLayerLaunchdJob.maintenanceNightly, .maintenanceWeekly, .repairFTS] {
+            let step = job.launchdLabel.replacingOccurrences(of: "com.brainlayer.", with: "")
+            try Data("""
+            {"event":"finished","step":"\(step)","ts":1784466060,"status":"deferred","returncode":75,"reason":"recent-queue-write"}
+
+            """.utf8).write(to: directory.appendingPathComponent("runs.jsonl"))
+            let observations = Self.supervised(history: BrainBarCalendarHistory.read(directory: directory)).sampleActivity()
+            let observation = try XCTUnwrap(observations[job])
+            XCTAssertNil(observation.calendarStartedAt)
+            if job == .repairFTS {
+                XCTAssertEqual(observation.calendarDeferralVerdict, .unexplained("no run start is on record"))
+            } else {
+                XCTAssertEqual(observation.calendarDeferralVerdict, .deferred("new memories were still being written"))
+            }
+        }
+    }
+
     func testWindowAttributionRequiresRecordedReasonAndNoSpawn() throws {
         let directory = try journal("migrated").deletingLastPathComponent()
         let logs = directory.appendingPathComponent("logs", isDirectory: true)

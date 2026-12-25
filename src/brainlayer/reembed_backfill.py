@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Iterable, Protocol
 
 from .embeddings import DEFAULT_MODEL, embedding_input
+from .vector_repair import refuse_foreign_model
 from .vector_store import VectorStore
 
 logger = logging.getLogger(__name__)
@@ -31,6 +32,8 @@ HEAVY_ML_PYTHON_MARKERS = (
 
 
 class BatchEmbeddingModel(Protocol):
+    model_name: str
+
     def encode(self, texts: list[str], **kwargs: Any) -> Iterable[Any]:
         """Return one embedding per input text."""
 
@@ -227,6 +230,8 @@ def run_reembed_backfill(
     The run is resumable because each batch is selected with a LEFT JOIN against
     `chunk_vectors`; reruns skip rows that already received vectors.
     """
+    # The model that will write is the injected one, whatever `model_name` says.
+    refuse_foreign_model(model_name if model is None else getattr(model, "model_name", "an unnamed model's"))
     store = VectorStore(Path(db_path), readonly=dry_run)
     start = time.monotonic()
     processed = 0
@@ -244,7 +249,7 @@ def run_reembed_backfill(
                 elapsed_seconds=elapsed,
             )
 
-        active_model = model or load_embedding_model(model_name)
+        active_model = model if model is not None else load_embedding_model(model_name)
         batch_number = 0
         page_size = candidate_page_size or max(batch_size * 64, 4096)
         while True:

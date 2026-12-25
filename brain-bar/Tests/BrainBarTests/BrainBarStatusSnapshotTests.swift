@@ -250,6 +250,19 @@ final class BrainBarStatusSnapshotTests: XCTestCase {
         XCTAssertFalse(BrainBarStatusSnapshot.isBackupDeferralAlarm(key: "backup-missed-day"))
     }
 
+    /// `backup_overdue`'s alarm: the last verified backup is over a day old. Its key shares the deferral
+    /// alarm's suffix, so it is a red dot too, and it never ages into an "Earlier" line while it is live.
+    func testBackupOverdueAlarmIsADot() {
+        var inputs = Self.healthy()
+        let alarm = "Backup overdue: the last verified backup is from 2026-10-25T12:55:00+02:00, more than 26 h ago. "
+            + "The last try was held back: heavy lock held by another lane (never cleared by backup)"
+        inputs.jobAlerts = BrainBarJobAlerts(active: ["backup-overdue-deferral-alarm": alarm],
+                                             reportedAt: ["backup-overdue-deferral-alarm": Self.hoursAgo(30)])
+        let (_, value) = Self.assertAgree(inputs, dot: true, "overdue alarm")
+        XCTAssertEqual(value.dashboardItems, [alarm])
+        XCTAssertEqual(value.backups.badge, .attention)
+    }
+
     /// The installed case: a fresh producer verdict owns the dot and downgrades every legacy row, and
     /// it has no deferral check. A live deferral alarm still asks for action through that override.
     func testBackupDeferralAlarmOutranksAGreenHealthVerdict() {

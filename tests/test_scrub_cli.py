@@ -504,3 +504,448 @@ def test_bots_provider_shaped_names(tmp_path, location):
     assert len(entries) == 1
     assert token not in entries[0]["source"]
     assert "<unprintable name>" in entries[0]["source"]
+
+
+PERSONAL = "[personal-number]"
+
+
+def _checked(prefix):
+    # Append a check digit. Both the nine-digit ID and cards double from the right.
+    total = sum(sum(map(int, str(int(c) * (2 - i % 2)))) for i, c in enumerate(reversed(prefix)))
+    return prefix + str(-total % 10)
+
+
+def _iban():
+    body = "73" * 9 + "5"
+    check = 98 - int(body + "182100") % 97  # I=18, L=21
+    return f"IL{check:02}{body}"
+
+
+def _filtered(home, text, *args):
+    result = cli(home, *args, data=text.encode())
+    assert result.returncode == 0
+    return result.stdout.decode()
+
+
+def test_personal_id_words(tmp_path):
+    labels = ['ת"ז', "ת.ז", "תעודת זהות", "מספר זהות", "ID number", "teudat zehut", "passport"]
+    number = _checked("63" * 4)
+    text = "".join(f"{word}: {number}\n" for word in labels) + f"{number} (ID number)"
+    assert _filtered(tmp_path, text) == text.replace(number, PERSONAL)
+
+
+def test_personal_cards_and_accounts(tmp_path):
+    cards = [_checked(p) for p in ("4" + "3" * 11, "37" + "82" * 6, "52" + "8" * 13, "62" + "47" * 8)]
+    iban = _iban()
+    values = ["-".join(card[i : i + 4] for i in range(0, len(card), 4)) for card in cards]
+    values += [" ".join(iban[i : i + 4] for i in range(0, len(iban), 4)), iban.lower()]
+    text = ", ".join(values) + "\n"
+    expected = ", ".join([PERSONAL] * len(values)) + "\n"
+    for label in ("חשבון", "מספר חשבון", "account number", "branch and account", "bank account"):
+        text += f"{label}: 873-461\n"
+        expected += f"{label}: {PERSONAL}\n"
+    result = _filtered(tmp_path, text)
+    assert result == expected
+    assert _filtered(tmp_path, result) == expected
+
+
+def test_personal_json(tmp_path):
+    card = _checked("4" + "23" * 7)
+    number = _checked("65" * 4)
+    data = {'ת"ז': number, "account_number": 873461, "cards": [int(card), card], "time": 42}
+    expected = {'ת"ז': PERSONAL, "account_number": PERSONAL, "cards": [PERSONAL, PERSONAL], "time": 42}
+    for depth in range(4):
+        encoded = json.dumps(data)
+        for _ in range(depth):
+            encoded = json.dumps({"text": encoded})
+        result = _filtered(tmp_path, encoded)
+        for _ in range(depth):
+            result = json.loads(result)["text"]
+        assert json.loads(result) == expected
+    assert json.loads(_filtered(tmp_path, json.dumps(data, indent=2))) == expected
+    assert _filtered(tmp_path, card) == PERSONAL
+
+
+def test_personal_negative_controls(tmp_path):
+    number = _checked("65" * 4)
+    card = _checked("4" + "23" * 7)
+    iban = _iban()
+
+    def bad(s):
+        return s[:-1] + str((int(s[-1]) + 1) % 10)
+
+    lines = [
+        "2026-12-24T01:01:00Z",
+        "epoch 1798" + "53" * 3,
+        "port 8132",
+        "$1234.50",
+        "price " + card + ".75",
+        "commit a" + card + "be",
+        "chunk-" + card,
+        "tool_" + card,
+        "login account 873461",
+        "ID number " + bad(number),
+        "unlabelled " + number,
+        "card " + bad(card),
+        bad(iban),
+        _checked("91" + "2" * 13),
+        "phone +000-00-987-6543",
+    ]
+    text = "\n".join(lines)
+    assert _filtered(tmp_path, text) == text
+
+
+def test_personal_outgoing_packets(tmp_path):
+    text = "contact +000-00-987-6543, ref 81 236 73, small 873461, dates 2026-12-24, 20261224, 2026 12 24"
+    assert _filtered(tmp_path, text, "--all-numbers") == (
+        f"contact {PERSONAL}, ref {PERSONAL}, small 873461, dates 2026-12-24, 20261224, 2026 12 24"
+    )
+    assert json.loads(_filtered(tmp_path, '{"n":1234567,"s":"1234567"}', "--all-numbers")) == dict(
+        n=PERSONAL, s=PERSONAL
+    )
+
+
+def test_personal_ingestion_unchanged():
+    from brainlayer.pipeline.secret_scrub import scrub_for_storage
+
+    text = "ID number " + _checked("65" * 4) + ", card " + _checked("4" + "23" * 7) + ", " + _iban() + ", חשבון 873461"
+    assert scrub_for_storage(text)[0] == text
+
+
+@pytest.mark.parametrize("unit", ["7", "7 ", "7-", "4111 1111 1111 111 ", "4 "])
+def test_personal_linear(tmp_path, unit):
+    import time
+
+    size = 128 * 1024
+    text = (unit * (size // len(unit) + 1))[:size]
+    for args in ((), ("--all-numbers",)):
+        start = time.monotonic()
+        output = _filtered(tmp_path, text, *args)
+        assert time.monotonic() - start < 1
+        assert (PERSONAL in output) == bool(args)
+
+
+def test_personal_fragments_and_logs(tmp_path):
+    account = "87" * 3
+    embedded = json.dumps({"account number": account})
+    lines = ["[INFO] account number: " + account, '"message" חשבון ' + account]
+    for _ in range(3):
+        embedded = json.dumps(embedded)[1:-1]
+        lines.append(embedded)
+    text = "\n".join(lines)
+    assert _filtered(tmp_path, text) == text.replace(account, PERSONAL)
+
+
+def test_personal_preserve_json_types_and_boundaries(tmp_path):
+    card = _checked("4" + "23" * 7)
+    data = '{"card":' + card + ',"n":-1234567,"n":1.2e+30,"code":"chunk-' + card + '"}'
+    expected = '{"card":"[personal-number]","n":"[personal-number]","n":1.2e+30,"code":"chunk-' + card + '"}'
+    assert _filtered(tmp_path, data, "--all-numbers") == expected
+    assert json.loads(_filtered(tmp_path, '{"account number":\n  873461\n}')) == {"account number": PERSONAL}
+
+
+@pytest.mark.parametrize("label", ["ID:", "ID", "Israeli ID", "identity number", "זהות:", "ID\u200e:\u2066"])
+def test_personal_plain_id_labels(tmp_path, label):
+    number = _checked("31" * 4)
+    bad = number[:-1] + str((int(number[-1]) + 1) % 10)
+    text = f"{label} {number}\n{label} {bad}"
+    assert _filtered(tmp_path, text) == text.replace(number, PERSONAL)
+
+
+@pytest.mark.parametrize("key", ["teudat_zehut", "tz", "id_number", "identity_number"])
+def test_personal_json_id_labels(tmp_path, key):
+    number = _checked("31" * 4)
+    text = json.dumps([{key: int(number)}, {key: number}])
+    assert json.loads(_filtered(tmp_path, text)) == [{key: PERSONAL}] * 2
+
+
+@pytest.mark.parametrize("indent", [None, 2])
+def test_personal_json_siblings(tmp_path, indent):
+    number = int(_checked("31" * 4))
+    data = [
+        {"type": "teudat zehut", "value": number},
+        {"label": "ID number", "value": str(number)},
+        ["ID number:", number],
+        {"type": "ID number"},
+        {"value": number},
+        {"label": "ID number", "inner": {"value": number}},
+        {"type": "ID number", "id": number, "value": number},
+        {"type": "ID number", "value": {"id": number}},
+    ]
+    expected = [
+        {"type": "teudat zehut", "value": PERSONAL},
+        {"label": "ID number", "value": PERSONAL},
+        ["ID number:", PERSONAL],
+        *data[3:],
+    ]
+    result = _filtered(tmp_path, json.dumps(data, indent=indent))
+    assert json.loads(result) == expected
+    assert _filtered(tmp_path, result) == result
+
+
+@pytest.mark.parametrize("label", ["ת.ז.", "ID number:", "ID", "חשבון:", "account number:", "acct#"])
+def test_personal_split_lines(tmp_path, label):
+    number = _checked("31" * 4) if label in ("ת.ז.", "ID number:", "ID") else "87-34-61"
+    text = f"{label}\n  \n  {number} end\n{number}\n{label} other\n{number}\n{label}\nother {number}"
+    assert _filtered(tmp_path, text) == text.replace(number, PERSONAL, 1)
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "account:",
+        "acct",
+        "acct#",
+        "my account number is",
+        "branch 345 account",
+        "חשבון\u200f: \u200f",
+        "acct\u202b:\u202c",
+        "account number\u2067 is\u2069",
+    ],
+)
+def test_personal_account_wording(tmp_path, label):
+    assert _filtered(tmp_path, label + " 87-34-61") == label + " " + PERSONAL
+
+
+def test_personal_account_fields(tmp_path):
+    data = {"account": 873461, "account_number": "873461", "bank_account": 873461, "bank": {"account": "873461"}}
+    expected = dict.fromkeys(list(data)[:3], PERSONAL)
+    expected["bank"] = {"account": PERSONAL}
+    assert json.loads(_filtered(tmp_path, json.dumps(data))) == expected
+
+
+def test_personal_account_limits(tmp_path):
+    text = "account 123456, acct 1234567890, bank account 12345, branch 22 account 12345"
+    assert (
+        _filtered(tmp_path, text)
+        == f"account {PERSONAL}, acct {PERSONAL}, bank account {PERSONAL}, branch 22 account {PERSONAL}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("account: 12-345-678901", f"account: {PERSONAL}"),
+        ("acct 12-345-678901", f"acct {PERSONAL}"),
+        ("my account is 12-345-678901", f"my account is {PERSONAL}"),
+        ("Account 12 345 678901", f"Account {PERSONAL}"),
+        ("account: 12345678901", f"account: {PERSONAL}"),
+        ('{"account":"12-345-678901"}', {"account": PERSONAL}),
+        ('{"bank":{"account":"12-345-678901"}}', {"bank": {"account": PERSONAL}}),
+    ],
+)
+def test_personal_full_account(tmp_path, text, expected):
+    result = _filtered(tmp_path, text)
+    assert (json.loads(result) if isinstance(expected, dict) else result) == expected
+    assert _filtered(tmp_path, result) == result
+
+
+def test_personal_full_account_boundaries(tmp_path):
+    data = [{"account": "12-345-" + "6" * size} for size in range(4, 10)]
+    data.append({"acct": 12345678901})
+    result = _filtered(tmp_path, json.dumps(data))
+    assert json.loads(result) == [{"account": PERSONAL}] * 6 + [{"acct": PERSONAL}]
+    assert _filtered(tmp_path, result) == result
+
+
+def test_personal_full_account_controls(tmp_path):
+    text = (
+        "account: 123456789012\naccount: 1700000000000\naccount_id: 12345678901\n"
+        "accountId: 12345678901\nacct_12345678901\naccounts: 12345678901\n"
+        "login account 12345678901\naccount for 2024\n"
+        "acct 123-45-678901\naccount: 12-345-6789012345\n"
+        '{"account_id":12345678901,"accountId":"12-345-678901","account":123456789012}'
+    )
+    assert _filtered(tmp_path, text) == text
+
+
+def test_personal_database_and_cloud_ids(tmp_path):
+    number = _checked("31" * 4)
+    cloud = int("87" * 6)
+    fields = dict.fromkeys(["id", "ID", "user_id", "session_id", "request_id"], int(number))
+    fields.update(account_id=cloud, account=cloud, login={"account": "demo"})
+    text = f"id: {number}\nuser_id {number}\naccount: {cloud}\nacct 12345\n" + json.dumps(fields)
+    assert _filtered(tmp_path, text) == text
+
+
+def test_personal_years(tmp_path):
+    text = "bank account 1900 statement\nחשבון 2099\naccount number: 2024"
+    assert _filtered(tmp_path, text) == text
+
+
+@pytest.mark.parametrize("gap", [" then check the ", ". ", "! ", "? ", " and 4, "])
+def test_personal_trailing_label_limits(tmp_path, gap):
+    number = _checked("31" * 4)
+    text = number + gap + "ID number"
+    assert _filtered(tmp_path, text) == text
+
+
+def test_personal_standalone_number(tmp_path):
+    assert _filtered(tmp_path, "-1234567\n", "--all-numbers") == PERSONAL + "\n"
+    card = _checked("4" + "23" * 7)
+    assert json.loads(_filtered(tmp_path, "[\n" + card + "\n]")) == [PERSONAL]
+
+
+def test_personal_json_sibling_boundaries(tmp_path):
+    number = _checked("31" * 4)
+    bad = number[:-1] + str((int(number[-1]) + 1) % 10)
+    data = [
+        {"label": "ID", "value": number},
+        {"type": "tz", "value": bad},
+        {"id_number": bad},
+        {"type": "account", "value": "87" * 6},
+        {"type": "ID number", "other": number},
+        {"unrelated": "ID number", "value": number},
+    ]
+    encoded = json.dumps({"payload": json.dumps(data)})
+    result = _filtered(tmp_path, encoded)
+    assert json.loads(json.loads(result)["payload"]) == [{"label": "ID", "value": PERSONAL}, *data[1:]]
+    assert _filtered(tmp_path, result) == result
+
+
+def test_personal_broad_mode_tradeoffs(tmp_path):
+    text = "24-12-2025, commit 9320329"
+    assert _filtered(tmp_path, text) == text
+    assert _filtered(tmp_path, text, "--all-numbers") == f"{PERSONAL}, commit {PERSONAL}"
+
+
+def test_personal_prefixed_fields(tmp_path):
+    number = _checked("31" * 4)
+    data = {"מספר חשבון": 873461, "לחשבון": 873461, "my account number": 873461, "בת.ז.": number, "למספר זהות": number}
+    assert json.loads(_filtered(tmp_path, json.dumps(data))) == dict.fromkeys(data, PERSONAL)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("4111 1111 1111 1111 123", f"{PERSONAL} 123"),
+        ("4111 1111 1111 1111 2024", f"{PERSONAL} 2024"),
+        ("4111 1111 1111 1111 5555 5555 5555 4444", f"{PERSONAL} {PERSONAL}"),
+        ("card 4111111111111111 12/27", f"card {PERSONAL} 12/27"),
+        ("123-4111-1111-1111-1111-456", f"123-{PERSONAL}-456"),
+        ("411 4984904369791 023", PERSONAL),  # 13-digit card inside a 19-digit card
+    ],
+)
+def test_personal_run_cards(tmp_path, text, expected):
+    result = _filtered(tmp_path, text)
+    assert result == expected
+    assert _filtered(tmp_path, result) == result
+
+
+def test_personal_run_controls(tmp_path):
+    text = "4111111111111111123\n1234111111111111111\n4111-1111-1111-1112 2024\nchunk-4111111111111111 123"
+    assert _filtered(tmp_path, text) == text
+    assert _filtered(tmp_path, "4111 1111 1111 1111 2024", "--all-numbers") == PERSONAL
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        "19826 13299 628 1 78 2433 978 616",
+        "658 884 93 712 865 267 530 375 930 171 364 790",
+        "4 481 13077910 18 2026",
+        "659185 582652 935500 53536 329540",
+        "12 4111 1111-1111 1111 27",
+        "12 4111  1111 1111 1111 27",
+        "12 434343 7777777777778 27",  # Only UnionPay uses the 6-13 layout.
+    ],
+)
+def test_personal_ordinary_rows(tmp_path, row):
+    # Each row has a window with a valid card prefix, length and checksum.
+    text = row + "\n" + row.translate(str.maketrans(" -", "- "))
+    assert _filtered(tmp_path, text) == text
+
+
+@pytest.mark.parametrize("separator", [" ", "-"])
+def test_personal_printed_cards(tmp_path, separator):
+    cards = [
+        "4222 222 222 222",  # Legacy Visa
+        "3622 222222 2224",  # Diners Club
+        "3782 822463 10005",  # Amex
+        "5555 5555 5555 4444",
+        "4222 2222 2222 2222 224",
+        "621234 7777777777772",  # UnionPay
+        _checked("62" + "7" * 14),
+        _checked("35" + "7" * 15),
+    ]
+    text = "\n".join(f"12 {card} 27" for card in cards).replace(" ", separator)
+    expected = "\n".join([f"12 {PERSONAL} 27"] * len(cards)).replace(" ", separator)
+    assert _filtered(tmp_path, text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected", "broad"),
+    [
+        ("account 873461 4111 1111 1111 1111 12", f"account {PERSONAL} {PERSONAL} 12", f"account {PERSONAL}"),
+        ("account:\n  873461-4111111111111111-12", f"account:\n  {PERSONAL}-{PERSONAL}-12", f"account:\n  {PERSONAL}"),
+        (
+            '{"account":"873461 4111111111111111"}',
+            f'{{"account":"{PERSONAL} {PERSONAL}"}}',
+            f'{{"account":"{PERSONAL}"}}',
+        ),
+        ("ID 12345674 4111111111111111 123456782", f"ID {PERSONAL} {PERSONAL} 123456782", f"ID {PERSONAL}"),
+        ("4111111111111111 123456782 (ID number)", f"{PERSONAL} {PERSONAL} (ID number)", f"{PERSONAL} (ID number)"),
+        ("account 4111111111111111 873461", f"account {PERSONAL} 873461", f"account {PERSONAL}"),
+        ("4111111111111111 873461 5555555555554444", f"{PERSONAL} 873461 {PERSONAL}", PERSONAL),
+        ("4111111111111111 411 1111111111111", f"{PERSONAL} {PERSONAL}", PERSONAL),
+    ],
+)
+def test_personal_card_remainders(tmp_path, text, expected, broad):
+    result = _filtered(tmp_path, text)
+    assert result == expected
+    assert _filtered(tmp_path, result) == result
+    assert _filtered(tmp_path, text, "--all-numbers") == broad
+    assert _filtered(tmp_path, broad, "--all-numbers") == broad
+
+
+@pytest.mark.parametrize("args", [(), ("--all-numbers",)])
+def test_personal_card_after_json_newline(tmp_path, args):
+    text = json.dumps({"message": "ID 12345674\n4111111111111111"})
+    result = _filtered(tmp_path, text, *args)
+    assert json.loads(result) == {"message": f"ID {PERSONAL}\n{PERSONAL}"}
+    assert _filtered(tmp_path, result, *args) == result
+
+
+def test_personal_short_id(tmp_path):
+    text = 'ID 12345674\n{"id_number": 12345674}'
+    result = _filtered(tmp_path, text)
+    assert result == f'ID {PERSONAL}\n{{"id_number": "{PERSONAL}"}}'
+    assert _filtered(tmp_path, result) == result
+
+
+def test_personal_short_id_controls(tmp_path):
+    text = 'ID 12345675\nref 12345674\nid 12345674\n{"id":12345674,"ID":12345674,"id_number":12345675}'
+    assert _filtered(tmp_path, text) == text
+
+
+def test_personal_label_stops_at_number(tmp_path):
+    text = "ID number: 123456782, ref 000000018\nID number: 31, ref 000000018"
+    result = _filtered(tmp_path, text)
+    assert result == text.replace("123456782", PERSONAL)
+    assert _filtered(tmp_path, result) == result
+
+
+def test_personal_label_keeps_prose(tmp_path):
+    text = "תעודת זהות שלי 123456782"
+    assert _filtered(tmp_path, text) == f"תעודת זהות שלי {PERSONAL}"
+
+
+@pytest.mark.parametrize("args", [(), ("--all-numbers",)])
+def test_personal_json_depth_limit(tmp_path, args):
+    text = "[4111111111111111]"
+    for _ in range(6):
+        text = json.dumps(text)
+    result = _filtered(tmp_path, text, *args)
+    assert _filtered(tmp_path, result, *args) == result
+    for _ in range(6):
+        result = json.loads(result)
+    assert json.loads(result) == [PERSONAL]
+
+
+@pytest.mark.parametrize("args", [(), ("--all-numbers",)])
+def test_personal_json_raw_bytes(tmp_path, args):
+    data = b'{"message":"\xff account 873461"}\n{"message":"\\udcff \xff \\udcff account 873461 \x80"}'
+    result = cli(tmp_path, *args, data=data)
+    assert result.returncode == 0
+    assert result.stdout == data.replace(b"873461", PERSONAL.encode())
+    assert cli(tmp_path, *args, data=result.stdout).stdout == result.stdout

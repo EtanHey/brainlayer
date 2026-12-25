@@ -14,6 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
+from brainlayer.number_mask import mask_tags_for_storage
 from brainlayer.paths import get_db_path
 from brainlayer.vector_store import VectorStore
 
@@ -115,7 +116,8 @@ def main():
                 UPDATE chunks SET tags = ?, tag_confidence = ?
                 WHERE id = ?
             """,
-                (json.dumps(tags), avg_confidence, chunk_id),
+                # Masked after the choice, because the choice decides which labels stand side by side.
+                (json.dumps(mask_tags_for_storage(tags)), avg_confidence, chunk_id),
             )
 
         classified += len(rows)

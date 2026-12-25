@@ -40,6 +40,7 @@ app = typer.Typer(
     name="brainlayer",
     help="זיכרון - Local knowledge pipeline for Claude Code conversations",
     no_args_is_help=True,
+    pretty_exceptions_show_locals=False,  # local variables can hold note text
 )
 console = Console()
 _DEFAULT_INDEX_MAX_RUNTIME_S = 1800.0
@@ -55,6 +56,8 @@ backup_app = typer.Typer(help="Manage BrainLayer backup authorization")
 app.add_typer(backup_app, name="backup")
 schedule_app = typer.Typer(help="Inspect and change the maintenance schedule")
 app.add_typer(schedule_app, name="schedule")
+mask_app = typer.Typer(help="Mask chosen stored values in place, with an undo file")
+app.add_typer(mask_app, name="mask-at-rest")
 
 from ..cli_jobs import register as register_jobs_commands
 from ..cli_schedule import register_schedule
@@ -1615,6 +1618,7 @@ def health_check_command(
         health_event_logging,
         run_health_check,
     )
+    from ..session_coverage import coverage_lines
 
     resolved_db_path = db or get_db_path()
 
@@ -1662,6 +1666,10 @@ def health_check_command(
             rprint(f"[red]{issue.severity}[/] {issue.code}: {issue.message}")
         for action in result.actions:
             rprint(f"[yellow]action[/] {action}")
+        for note in result.session_coverage_notes:
+            rprint(f"[yellow]note[/] {note}")
+        for line in coverage_lines(result.session_coverage):
+            typer.echo(line)
     raise typer.Exit(0 if result.ok else 1)
 
 
@@ -1870,6 +1878,10 @@ def doctor_command(
         )
         if result.cli_path_shadow and result.cli_path_shadow["state"] == "skipped":
             rprint(f"CLI PATH check skipped: {result.cli_path_shadow['reason']}")
+        if result.personal_number_mask:
+            mask = result.personal_number_mask
+            behind = {True: "yes", False: "no"}.get(mask["brainbar_restart_needed"], "unknown")
+            rprint(f"personal number mask: {mask['value']} ({mask['source']}); BrainBar restart needed: {behind}")
         for issue in result.issues:
             color = "red" if issue.severity == "fatal" else "yellow"
             rprint(f"[{color}]{issue.severity.upper()}[/] {issue.code}: {issue.message}")
@@ -2387,6 +2399,12 @@ def reembed_backfill_command(
 ) -> None:
     """Batch-embed active chunks that are missing semantic vectors."""
     from ..reembed_backfill import find_heavy_ml_processes, run_reembed_backfill
+    from ..vector_repair import VectorRepairError, refuse_foreign_model
+
+    try:
+        refuse_foreign_model(model_name)
+    except VectorRepairError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--model") from None
 
     db_path = db or get_db_path()
     if not dry_run:
@@ -2422,6 +2440,96 @@ def reembed_backfill_command(
     rprint(f"Failed: {result.failed}")
     rprint(f"Throughput: {result.chunks_per_second:.1f} chunks/sec")
     rprint(f"Wall-clock: {result.elapsed_seconds:.1f}s")
+
+
+repair_vectors_app = typer.Typer(
+    help="Repair notes whose stored vector came from another model (census, run, check, undo)"
+)
+app.add_typer(repair_vectors_app, name="repair-vectors")
+_REPAIR_FILE_HELP = "Private repair file (mode 0600): the row list, and the old vectors for undo"
+
+
+def _repair_vectors(action: Callable[..., dict[str, Any]], *args: Any, **kwargs: Any) -> None:
+    """Run one step and print counts only: never ids, text or paths."""
+    from ..vector_repair import VectorRepairError
+
+    try:
+        result = action(*args, **kwargs)
+    except VectorRepairError as exc:
+        typer.echo(f"Refused: {exc}", err=True)
+        raise typer.Exit(2) from None
+    for key, value in result.items():
+        typer.echo(f"{key}: {value}")
+
+
+@repair_vectors_app.command("census")
+def repair_vectors_census(
+    repair_file: Path = typer.Option(..., "--file", help=_REPAIR_FILE_HELP),
+    db: Optional[Path] = typer.Option(None, "--db", help="Path to brainlayer.db"),
+) -> None:
+    """Find the notes and write a new repair file. Reads the store only."""
+    from ..vector_repair import census
+
+    _repair_vectors(census, db or get_db_path(), repair_file)
+
+
+@repair_vectors_app.command("run")
+def repair_vectors_run(
+    repair_file: Path = typer.Option(..., "--file", help=_REPAIR_FILE_HELP),
+    db: Optional[Path] = typer.Option(None, "--db", help="Path to brainlayer.db"),
+    apply: bool = typer.Option(False, "--apply", help="Write. Without it, only count what would be repaired"),
+    limit: Optional[int] = typer.Option(None, "--limit", help="Repair at most this many notes", min=1),
+    write_batch: int = typer.Option(16, "--write-batch", help="Notes per write transaction", min=1, max=256),
+    pause_ms: int = typer.Option(50, "--pause-ms", help="Gap left for other writers after each write", min=0),
+    skip_heavy_ml_check: bool = typer.Option(
+        False, "--skip-heavy-ml-check", help="Bypass the local heavy-ML process mutex check"
+    ),
+    allow_mass_change: bool = typer.Option(
+        False, "--allow-mass-change", help="Go on although the census lists more than 15% of the active notes"
+    ),
+) -> None:
+    """Re-embed the listed notes. Dry run by default; run it again to continue."""
+    if apply and not skip_heavy_ml_check:
+        from ..reembed_backfill import find_heavy_ml_processes
+
+        if conflicts := len(find_heavy_ml_processes()):
+            typer.echo(f"Refused: {conflicts} other heavy-ML process(es) running", err=True)
+            raise typer.Exit(2)
+    from ..vector_repair import repair
+
+    _repair_vectors(
+        repair,
+        db or get_db_path(),
+        repair_file,
+        apply=apply,
+        limit=limit,
+        write_batch=write_batch,
+        pause=pause_ms / 1000,
+        allow_mass_change=allow_mass_change,
+        on_progress=lambda done, total: typer.echo(f"repaired {done} of {total}", err=True),
+    )
+
+
+@repair_vectors_app.command("check")
+def repair_vectors_check(
+    db: Optional[Path] = typer.Option(None, "--db", help="Path to brainlayer.db"),
+) -> None:
+    """Count the active notes whose float or binary vector is wrong or missing. Reads the store only."""
+    from ..vector_repair import check
+
+    _repair_vectors(check, db or get_db_path())
+
+
+@repair_vectors_app.command("undo")
+def repair_vectors_undo(
+    repair_file: Path = typer.Option(..., "--file", help=_REPAIR_FILE_HELP),
+    db: Optional[Path] = typer.Option(None, "--db", help="Path to brainlayer.db"),
+    apply: bool = typer.Option(False, "--apply", help="Write. Without it, only count what would be restored"),
+) -> None:
+    """Put the old vectors back where the repair's are still in place, untouched. Dry run by default."""
+    from ..vector_repair import undo
+
+    _repair_vectors(undo, db or get_db_path(), repair_file, apply=apply)
 
 
 # Known project renames/aliases - map old names to canonical names
@@ -3345,21 +3453,136 @@ def scrub_at_rest_command(
             wait_for_backup_seconds=wait_for_backup_seconds,
         )
     except Exception as exc:
-        typer.echo(
-            json.dumps(
-                {
-                    "error": "at-rest scrub refused or failed",
-                    "error_type": type(exc).__name__,
-                    "reason": getattr(exc, "reason", "scrub-failed"),
-                    "detail": getattr(exc, "detail", None),
-                    # Fixed allowlisted labels only (#1129); never exception text.
-                    "cause": getattr(exc, "cause", "unknown"),
-                    "gate": getattr(exc, "gate", None),
-                }
-            )
-        )
-        raise typer.Exit(1) from None
+        _refuse_at_rest(exc)
     typer.echo(json.dumps(result, sort_keys=True))
+
+
+def _refuse_at_rest(exc: Exception, what: str = "at-rest scrub") -> None:
+    refusal = {
+        "error": f"{what} refused or failed",
+        "error_type": type(exc).__name__,
+        "reason": getattr(exc, "reason", "scrub-failed"),
+        "detail": getattr(exc, "detail", None),
+        # Fixed allowlisted labels only (#1129); never exception text.
+        "cause": getattr(exc, "cause", "unknown"),
+        "gate": getattr(exc, "gate", None),
+        # Whether a masking run had already committed, and where it left an undo file behind.
+        **getattr(exc, "outcome", {}),
+    }
+    typer.echo(json.dumps(refusal))
+    raise typer.Exit(1) from None
+
+
+_MASK_DB = typer.Option(..., "--db", help="Explicit database path.")
+_MASK_UNDO = typer.Option(..., "--undo-file", help="Private 0600 file with the old fields. HOLDS THE OLD VALUES.")
+_MASK_APPLY = typer.Option(False, "--apply", help="Write. Without it the command only reports what would change.")
+_MASK_EXPECT = typer.Option(
+    None, "--expect-rows", min=0, help="Rows that match now, from the dry run; required with --apply."
+)
+_MASK_APPROVAL = typer.Option(
+    None, "--live-approval", help="Who approved changing the live store, when and where. Refused there without it."
+)
+
+
+def _mask_progress(line: str) -> None:
+    typer.echo(line, err=True)
+
+
+@mask_app.command("prepare")
+def mask_prepare(
+    db_path: Path = _MASK_DB,
+    plan_path: Path = typer.Option(..., "--plan", help="New 0600 plan file: row ids, keyed hashes, shapes, counts."),
+    undo_path: Path = typer.Option(
+        ..., "--undo-file", help="Where apply will write the undo file. The plan's 0600 key goes beside it, as .key."
+    ),
+    kind: str = typer.Option("credentials", "--kind", help="What to mask: credentials."),
+) -> None:
+    """Read-only: choose labelled values and list every place they stand."""
+    from ..mask_at_rest import prepare
+
+    try:
+        result = prepare(db_path, plan_path, undo_path, kind=kind, progress=_mask_progress)
+    except Exception as exc:
+        _refuse_at_rest(exc, "masking")
+    typer.echo(json.dumps(result, sort_keys=True))
+
+
+@mask_app.command("apply")
+def mask_apply(
+    db_path: Path = _MASK_DB,
+    plan_path: Path = typer.Option(..., "--plan", help="Plan file from prepare."),
+    undo_path: Path = _MASK_UNDO,
+    apply: bool = _MASK_APPLY,
+    expect_rows: int | None = _MASK_EXPECT,
+    live_approval: str | None = _MASK_APPROVAL,
+    drop_vectors: bool = typer.Option(
+        False, "--drop-vectors", help="Delete the vectors of changed chunks instead of computing new ones."
+    ),
+) -> None:
+    """Mask the planned rows in one transaction and write the undo file."""
+    from ..mask_at_rest import UNDO_WARNING, apply_plan
+
+    try:
+        result = apply_plan(
+            db_path,
+            plan_path,
+            undo_path,
+            apply=apply,
+            expect_rows=expect_rows,
+            live_approval=live_approval,
+            drop_vectors=drop_vectors,
+        )
+    except Exception as exc:
+        if getattr(exc, "outcome", {}).get("undo_file_written"):
+            typer.echo(f"{UNDO_WARNING} {undo_path}", err=True)
+        _refuse_at_rest(exc, "masking")
+    if not result["dry_run"]:
+        typer.echo(f"{UNDO_WARNING} {result['undo_file']}", err=True)
+    typer.echo(json.dumps(result, sort_keys=True))
+
+
+@mask_app.command("undo")
+def mask_undo(
+    db_path: Path = _MASK_DB,
+    undo_path: Path = _MASK_UNDO,
+    apply: bool = _MASK_APPLY,
+    expect_rows: int | None = _MASK_EXPECT,
+    live_approval: str | None = _MASK_APPROVAL,
+    restored_store: bool = typer.Option(
+        False,
+        "--restored-store",
+        help="The masked store was put back from a backup, so it is another file. Every row is still checked.",
+    ),
+) -> None:
+    """Put the old text back where a row still stands as apply left it; name every row that does not."""
+    from ..mask_at_rest import undo
+
+    try:
+        result = undo(
+            db_path,
+            undo_path,
+            apply=apply,
+            expect_rows=expect_rows,
+            live_approval=live_approval,
+            restored_store=restored_store,
+        )
+    except Exception as exc:
+        _refuse_at_rest(exc, "masking")
+    typer.echo(json.dumps(result, sort_keys=True))
+
+
+@mask_app.command("verify")
+def mask_verify(db_path: Path = _MASK_DB, undo_path: Path = _MASK_UNDO) -> None:
+    """Read-only: search every text column for the values themselves; exit 1 unless none is left."""
+    from ..mask_at_rest import verify
+
+    try:
+        result = verify(db_path, undo_path, progress=_mask_progress)
+    except Exception as exc:
+        _refuse_at_rest(exc, "masking")
+    typer.echo(json.dumps(result, sort_keys=True))
+    if not result["clean"]:
+        raise typer.Exit(1)
 
 
 @app.command("repair-fts")

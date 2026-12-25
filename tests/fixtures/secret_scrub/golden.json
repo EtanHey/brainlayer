@@ -2,6 +2,297 @@
   "_comment": "Shared golden fixture for the secret scrubber. Asserted by tests/test_secret_scrub_golden.py (Python) and brain-bar/Tests/BrainBarTests/SecretScrubberGoldenTests.swift (Swift) so the two implementations cannot drift. Every token here is synthetic: zeros or an alphabet walk. Any run of 16+ identical characters is written {{c*N}} and expanded by both harnesses before use, so no token-shaped literal is committed (GitHub push protection rightly blocks even all-zero ones). The file is ASCII-escaped so invisible characters (ZWJ, U+001C, combining marks) stay visible in review. Regenerate only together with a deliberate rule change in BOTH implementations.",
   "cases": [
     {
+      "name": "stable-key-names",
+      "input": "stable_key=quiet-winter-garden-project-checklist {\"stable_key\": \"quiet-winter-garden-project-checklist\"} \"{\\\"stable_key\\\": \\\"quiet-winter-garden-project-checklist\\\"}\" stable_key=quiet_winter_garden_project_checklist-2026-01-01 {\"stable_key\": \"quiet_winter_garden_project_checklist-2026-01-01\"} \"{\\\"stable_key\\\": \\\"quiet_winter_garden_project_checklist-2026-01-01\\\"}\"",
+      "expected_text": "stable_key=quiet-winter-garden-project-checklist {\"stable_key\": \"quiet-winter-garden-project-checklist\"} \"{\\\"stable_key\\\": \\\"quiet-winter-garden-project-checklist\\\"}\" stable_key=quiet_winter_garden_project_checklist-2026-01-01 {\"stable_key\": \"quiet_winter_garden_project_checklist-2026-01-01\"} \"{\\\"stable_key\\\": \\\"quiet_winter_garden_project_checklist-2026-01-01\\\"}\"",
+      "expected_providers": [],
+      "expected_quarantine_count": 6
+    },
+    {
+      "name": "namespaced-key",
+      "input": "key=project:buildnumber:12345 {\"key\": \"project:buildnumber:12345\"} \"{\\\"key\\\": \\\"project:buildnumber:12345\\\"}\"",
+      "expected_text": "key=project:buildnumber:12345 {\"key\": \"project:buildnumber:12345\"} \"{\\\"key\\\": \\\"project:buildnumber:12345\\\"}\"",
+      "expected_providers": [],
+      "expected_quarantine_count": 3
+    },
+    {
+      "name": "provider-before-label-notion",
+      "input": "api_key=ntn_{{0*46}}:token=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+      "expected_text": "api_key=[REDACTED:notion]:token=[REDACTED:assignment]",
+      "expected_providers": [
+        "notion",
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "provider-before-label-github",
+      "input": "api_key=ghp_{{0*36}}:token=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+      "expected_text": "api_key=[REDACTED:github]:token=[REDACTED:assignment]",
+      "expected_providers": [
+        "github",
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "two-providers-before-label",
+      "input": "api_key=ntn_{{0*46}}:access=ghp_{{0*36}}:token=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+      "expected_text": "api_key=[REDACTED:notion]:access=[REDACTED:github]:token=[REDACTED:assignment]",
+      "expected_providers": [
+        "notion",
+        "github",
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "label-before-provider",
+      "input": "password=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:auth=ntn_{{0*46}}",
+      "expected_text": "password=[REDACTED:assignment][REDACTED:notion]",
+      "expected_providers": [
+        "assignment",
+        "notion"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "quoted-label-before-provider",
+      "input": "\"password\": \"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:auth=ntn_{{0*46}}\"",
+      "expected_text": "\"password\": \"[REDACTED:assignment][REDACTED:notion]\"",
+      "expected_providers": [
+        "assignment",
+        "notion"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "namespaced-key-long-namespace",
+      "input": "key=\"abcdefghijklmnopq:QwErTyUiOpAsDfGh:7\"",
+      "expected_text": "key=\"[REDACTED:assignment]\"",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "namespaced-key-long-digits",
+      "input": "key=\"svc:QwErTyUiOpAsDfGh:83920174659283746\"",
+      "expected_text": "key=\"[REDACTED:assignment]\"",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "stable-key-long-word",
+      "input": "stable_key=abcdefghijkl-mnopqrstuvwx-yzabcdefghij end",
+      "expected_text": "stable_key=[REDACTED:assignment] end",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "stable-key-long-total",
+      "input": "stable_key=abcdefghij-klmnopqrst-uvwxyzabcd-efghijklmn-opqrstuvwx-yzabcdefgh-ijklmnopqr-stuvwxyzab end",
+      "expected_text": "stable_key=[REDACTED:assignment] end",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "long-window-bare",
+      "input": "{{x*129999}} api_key={{a*50}}{{b*50}}{{c*50}}{{d*50}}{{e*50}}{{f*50}}{{g*50}}{{h*50}}{{i*50}}{{j*50}}{{k*50}}{{l*50}}{{m*50}}{{n*50}}{{o*50}}{{p*50}}{{q*50}}{{r*50}}{{s*50}}{{t*50}}{{u*50}}{{v*50}}{{w*50}}{{x*50}} end",
+      "expected_text": "{{x*129999}} api_key=[REDACTED:assignment] end",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "long-window-double",
+      "input": "{{x*129999}} \"api_key\"=\"{{a*50}}{{b*50}}{{c*50}}{{d*50}}{{e*50}}{{f*50}}{{g*50}}{{h*50}}{{i*50}}{{j*50}}{{k*50}}{{l*50}}{{m*50}}{{n*50}}{{o*50}}{{p*50}}{{q*50}}{{r*50}}{{s*50}}{{t*50}}{{u*50}}{{v*50}}{{w*50}}{{x*50}}\" end",
+      "expected_text": "{{x*129999}} \"api_key\"=\"[REDACTED:assignment]\" end",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "long-window-escaped",
+      "input": "{{x*129999}} \\'api_key\\'=\\'{{a*50}}{{b*50}}{{c*50}}{{d*50}}{{e*50}}{{f*50}}{{g*50}}{{h*50}}{{i*50}}{{j*50}}{{k*50}}{{l*50}}{{m*50}}{{n*50}}{{o*50}}{{p*50}}{{q*50}}{{r*50}}{{s*50}}{{t*50}}{{u*50}}{{v*50}}{{w*50}}{{x*50}}\\' end",
+      "expected_text": "{{x*129999}} \\'api_key\\'=\\'[REDACTED:assignment]\\' end",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "escaped-assignment-depth-2",
+      "input": "\\\\\"api_key\\\\\": \\\\\"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQR\\\\\"",
+      "expected_text": "\\\\\"api_key\\\\\": \\\\\"[REDACTED:assignment]\\\\\"",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "escaped-assignment-depth-3",
+      "input": "\\\\\\\"api_key\\\\\\\": \\\\\\\"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQR\\\\\\\"",
+      "expected_text": "\\\\\\\"api_key\\\\\\\": \\\\\\\"[REDACTED:assignment]\\\\\\\"",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "escaped-assignment-depth-4",
+      "input": "\\\\\\\\\"api_key\\\\\\\\\": \\\\\\\\\"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQR\\\\\\\\\"",
+      "expected_text": "\\\\\\\\\"api_key\\\\\\\\\": \\\\\\\\\"[REDACTED:assignment]\\\\\\\\\"",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "assignment-window-24",
+      "input": "{{x*131039}} api_key=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQR",
+      "expected_text": "{{x*131039}} api_key=[REDACTED:assignment]",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "assignment-window-30",
+      "input": "{{x*131033}} api_key=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQR",
+      "expected_text": "{{x*131033}} api_key=[REDACTED:assignment]",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "assignment-window-43",
+      "input": "{{x*131020}} api_key=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQR",
+      "expected_text": "{{x*131020}} api_key=[REDACTED:assignment]",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "assignment-window-nested-quoted",
+      "input": "{{x*131016}} \"cache_key\": \"part:token=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQR\"",
+      "expected_text": "{{x*131016}} \"cache_key\": \"[REDACTED:assignment]\"",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "assignment-window-nested-quoted-path",
+      "input": "{{x*131014}} \"cache_key\": \"/tmp/x:token=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQR\"",
+      "expected_text": "{{x*131014}} \"cache_key\": \"/tmp/x:token=[REDACTED:assignment]\"",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "assignment-window-nested-bare-path",
+      "input": "{{x*131020}} api_key=/tmp/x:token=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQR",
+      "expected_text": "{{x*131020}} api_key=/tmp/x:token=[REDACTED:assignment]",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "namespaced-key-long",
+      "input": "key=\"svc:abcdefghijklmnopqrstuvwxyz:7\"",
+      "expected_text": "key=\"[REDACTED:assignment]\"",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "namespaced-key-limit",
+      "input": "key=\"service:abcdefgh7ijklmnop:1234\"",
+      "expected_text": "key=\"[REDACTED:assignment]\"",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "assignment-punctuation",
+      "input": "stable_key=0123456789-abcdefghij_KLMNOPQRST {\"stable_key\": \"0123456789-abcdefghij_KLMNOPQRST\"} \"{\\\"stable_key\\\": \\\"0123456789-abcdefghij_KLMNOPQRST\\\"}\" stable_key=abcde-fghij_klmno-pqrst_uvwxyz {\"stable_key\": \"abcde-fghij_klmno-pqrst_uvwxyz\"} \"{\\\"stable_key\\\": \\\"abcde-fghij_klmno-pqrst_uvwxyz\\\"}\"",
+      "expected_text": "stable_key=[REDACTED:assignment] {\"stable_key\": \"[REDACTED:assignment]\"} \"{\\\"stable_key\\\": \\\"[REDACTED:assignment]\\\"}\" stable_key=[REDACTED:assignment] {\"stable_key\": \"[REDACTED:assignment]\"} \"{\\\"stable_key\\\": \\\"[REDACTED:assignment]\\\"}\"",
+      "expected_providers": [
+        "assignment",
+        "assignment",
+        "assignment",
+        "assignment",
+        "assignment",
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "assignment-colon",
+      "input": "key=0123456789:abcdefghij:KLMNOPQRST {\"key\": \"0123456789:abcdefghij:KLMNOPQRST\"} \"{\\\"key\\\": \\\"0123456789:abcdefghij:KLMNOPQRST\\\"}\"",
+      "expected_text": "key=[REDACTED:assignment] {\"key\": \"[REDACTED:assignment]\"} \"{\\\"key\\\": \\\"[REDACTED:assignment]\\\"}\"",
+      "expected_providers": [
+        "assignment",
+        "assignment",
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "token-label-keeps-protection",
+      "input": "SERVICE_TOKEN=quiet-winter-garden-project-checklist {\"SERVICE_TOKEN\": \"quiet-winter-garden-project-checklist\"} \"{\\\"SERVICE_TOKEN\\\": \\\"quiet-winter-garden-project-checklist\\\"}\"",
+      "expected_text": "SERVICE_TOKEN=[REDACTED:assignment] {\"SERVICE_TOKEN\": \"[REDACTED:assignment]\"} \"{\\\"SERVICE_TOKEN\\\": \\\"[REDACTED:assignment]\\\"}\"",
+      "expected_providers": [
+        "assignment",
+        "assignment",
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "notion-across-window",
+      "input": "{{x*131031}} ntn_{{0*46}}",
+      "expected_text": "{{x*131031}} [REDACTED:notion]",
+      "expected_providers": [
+        "notion"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "notion",
+      "input": "ntn_{{0*46}} secret_{{a*43}}",
+      "expected_text": "[REDACTED:notion] [REDACTED:notion]",
+      "expected_providers": [
+        "notion",
+        "notion"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "escaped-assignment",
+      "input": "\"{\\\"SERVICE_TOKEN\\\": \\\"0123456789abcdefghijKLMNOPQRST\\\"}\"",
+      "expected_text": "\"{\\\"SERVICE_TOKEN\\\": \\\"[REDACTED:assignment]\\\"}\"",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
       "name": "anthropic",
       "input": "key sk-ant-api03-{{0*40}} end",
       "expected_text": "key [REDACTED:anthropic] end",
@@ -1329,6 +1620,622 @@
         "exa_labeled"
       ],
       "expected_quarantine_count": 0
+    },
+    {
+      "name": "stable-key-name-namespaced",
+      "input": "stable_key=review:quiet-winter-garden:project-checklist {\"stable_key\": \"review:quiet-winter-garden:project-checklist\"} \"{\\\"stable_key\\\": \\\"review:quiet-winter-garden:project-checklist\\\"}\"",
+      "expected_text": "stable_key=review:quiet-winter-garden:project-checklist {\"stable_key\": \"review:quiet-winter-garden:project-checklist\"} \"{\\\"stable_key\\\": \\\"review:quiet-winter-garden:project-checklist\\\"}\"",
+      "expected_providers": [],
+      "expected_quarantine_count": 3
+    },
+    {
+      "name": "stable-key-name-long-word",
+      "input": "stable_key=quiet-winter-configuration-project-checklist {\"stable_key\": \"quiet-winter-configuration-project-checklist\"} \"{\\\"stable_key\\\": \\\"quiet-winter-configuration-project-checklist\\\"}\"",
+      "expected_text": "stable_key=quiet-winter-configuration-project-checklist {\"stable_key\": \"quiet-winter-configuration-project-checklist\"} \"{\\\"stable_key\\\": \\\"quiet-winter-configuration-project-checklist\\\"}\"",
+      "expected_providers": [],
+      "expected_quarantine_count": 3
+    },
+    {
+      "name": "stable-key-name-number-suffix",
+      "input": "stable_key=pr1234:quiet-winter-garden-checklist-v2 {\"stable_key\": \"pr1234:quiet-winter-garden-checklist-v2\"} \"{\\\"stable_key\\\": \\\"pr1234:quiet-winter-garden-checklist-v2\\\"}\"",
+      "expected_text": "stable_key=pr1234:quiet-winter-garden-checklist-v2 {\"stable_key\": \"pr1234:quiet-winter-garden-checklist-v2\"} \"{\\\"stable_key\\\": \\\"pr1234:quiet-winter-garden-checklist-v2\\\"}\"",
+      "expected_providers": [],
+      "expected_quarantine_count": 3
+    },
+    {
+      "name": "stable-key-name-camel",
+      "input": "stable_key=review:GardenPlanner:quietWinterPath-checklist {\"stable_key\": \"review:GardenPlanner:quietWinterPath-checklist\"} \"{\\\"stable_key\\\": \\\"review:GardenPlanner:quietWinterPath-checklist\\\"}\"",
+      "expected_text": "stable_key=review:GardenPlanner:quietWinterPath-checklist {\"stable_key\": \"review:GardenPlanner:quietWinterPath-checklist\"} \"{\\\"stable_key\\\": \\\"review:GardenPlanner:quietWinterPath-checklist\\\"}\"",
+      "expected_providers": [],
+      "expected_quarantine_count": 3
+    },
+    {
+      "name": "stable-key-name-dotted",
+      "input": "stable_key=garden.winter.planner:missing_project_checklist {\"stable_key\": \"garden.winter.planner:missing_project_checklist\"} \"{\\\"stable_key\\\": \\\"garden.winter.planner:missing_project_checklist\\\"}\"",
+      "expected_text": "stable_key=garden.winter.planner:missing_project_checklist {\"stable_key\": \"garden.winter.planner:missing_project_checklist\"} \"{\\\"stable_key\\\": \\\"garden.winter.planner:missing_project_checklist\\\"}\"",
+      "expected_providers": [],
+      "expected_quarantine_count": 3
+    },
+    {
+      "name": "stable-key-kept-random-part",
+      "input": "stable_key=review:aB3dE5gH7jK9mN1pQ2rS4tU6vW8xY0zC {\"stable_key\": \"review:aB3dE5gH7jK9mN1pQ2rS4tU6vW8xY0zC\"} \"{\\\"stable_key\\\": \\\"review:aB3dE5gH7jK9mN1pQ2rS4tU6vW8xY0zC\\\"}\"",
+      "expected_text": "stable_key=[REDACTED:assignment] {\"stable_key\": \"[REDACTED:assignment]\"} \"{\\\"stable_key\\\": \\\"[REDACTED:assignment]\\\"}\"",
+      "expected_providers": [
+        "assignment",
+        "assignment",
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "stable-key-kept-mixed-case-part",
+      "input": "stable_key=review:quiet-winter:QwErTyUiOpAsDfGh {\"stable_key\": \"review:quiet-winter:QwErTyUiOpAsDfGh\"} \"{\\\"stable_key\\\": \\\"review:quiet-winter:QwErTyUiOpAsDfGh\\\"}\"",
+      "expected_text": "stable_key=[REDACTED:assignment] {\"stable_key\": \"[REDACTED:assignment]\"} \"{\\\"stable_key\\\": \\\"[REDACTED:assignment]\\\"}\"",
+      "expected_providers": [
+        "assignment",
+        "assignment",
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "stable-key-kept-interior-digits",
+      "input": "stable_key=review:quiet-winter:ab3de5gh7jk9mn1p {\"stable_key\": \"review:quiet-winter:ab3de5gh7jk9mn1p\"} \"{\\\"stable_key\\\": \\\"review:quiet-winter:ab3de5gh7jk9mn1p\\\"}\"",
+      "expected_text": "stable_key=[REDACTED:assignment] {\"stable_key\": \"[REDACTED:assignment]\"} \"{\\\"stable_key\\\": \\\"[REDACTED:assignment]\\\"}\"",
+      "expected_providers": [
+        "assignment",
+        "assignment",
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "stable-key-kept-product-key",
+      "input": "stable_key=abcd1-efgh2-ijkl3-mnop4-qrst5 {\"stable_key\": \"abcd1-efgh2-ijkl3-mnop4-qrst5\"} \"{\\\"stable_key\\\": \\\"abcd1-efgh2-ijkl3-mnop4-qrst5\\\"}\"",
+      "expected_text": "stable_key=[REDACTED:assignment] {\"stable_key\": \"[REDACTED:assignment]\"} \"{\\\"stable_key\\\": \\\"[REDACTED:assignment]\\\"}\"",
+      "expected_providers": [
+        "assignment",
+        "assignment",
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "stable-key-kept-two-long-words",
+      "input": "stable_key=review:abcdefghijkl:mnopqrstuvwx:planner {\"stable_key\": \"review:abcdefghijkl:mnopqrstuvwx:planner\"} \"{\\\"stable_key\\\": \\\"review:abcdefghijkl:mnopqrstuvwx:planner\\\"}\"",
+      "expected_text": "stable_key=[REDACTED:assignment] {\"stable_key\": \"[REDACTED:assignment]\"} \"{\\\"stable_key\\\": \\\"[REDACTED:assignment]\\\"}\"",
+      "expected_providers": [
+        "assignment",
+        "assignment",
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "stable-key-kept-four-digit-limit",
+      "input": "stable_key=review:quiet-winter-garden:abc12345 {\"stable_key\": \"review:quiet-winter-garden:abc12345\"} \"{\\\"stable_key\\\": \\\"review:quiet-winter-garden:abc12345\\\"}\"",
+      "expected_text": "stable_key=[REDACTED:assignment] {\"stable_key\": \"[REDACTED:assignment]\"} \"{\\\"stable_key\\\": \\\"[REDACTED:assignment]\\\"}\"",
+      "expected_providers": [
+        "assignment",
+        "assignment",
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "stable-key-kept-camel-limit",
+      "input": "stable_key=review:quiet:AbcDefGhiJklMnoPqrStu {\"stable_key\": \"review:quiet:AbcDefGhiJklMnoPqrStu\"} \"{\\\"stable_key\\\": \\\"review:quiet:AbcDefGhiJklMnoPqrStu\\\"}\"",
+      "expected_text": "stable_key=[REDACTED:assignment] {\"stable_key\": \"[REDACTED:assignment]\"} \"{\\\"stable_key\\\": \\\"[REDACTED:assignment]\\\"}\"",
+      "expected_providers": [
+        "assignment",
+        "assignment",
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "stable-key-name-other-label",
+      "input": "release_key=review:quiet-winter-garden:project-checklist",
+      "expected_text": "release_key=[REDACTED:assignment]",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "stable-key-name-then-secret",
+      "input": "stable_key=review:quiet-winter-garden:api_key=aB3dE5gH7jK9mN1pQ2rS4tU6",
+      "expected_text": "stable_key=[REDACTED:assignment]",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "env-reference-process",
+      "input": "apiKey: process.env.GARDEN_PLANNER_API_KEY, token = process.env.GARDEN_PLANNER_API_KEY; password=process.env.GARDEN_PLANNER_API_KEY!",
+      "expected_text": "apiKey: process.env.GARDEN_PLANNER_API_KEY, token = process.env.GARDEN_PLANNER_API_KEY; password=process.env.GARDEN_PLANNER_API_KEY!",
+      "expected_providers": [],
+      "expected_quarantine_count": 3
+    },
+    {
+      "name": "env-reference-import-meta",
+      "input": "apiKey: import.meta.env.VITE_GARDEN_PLANNER_KEY, token = import.meta.env.VITE_GARDEN_PLANNER_KEY; password=import.meta.env.VITE_GARDEN_PLANNER_KEY!",
+      "expected_text": "apiKey: import.meta.env.VITE_GARDEN_PLANNER_KEY, token = import.meta.env.VITE_GARDEN_PLANNER_KEY; password=import.meta.env.VITE_GARDEN_PLANNER_KEY!",
+      "expected_providers": [],
+      "expected_quarantine_count": 3
+    },
+    {
+      "name": "env-reference-kept-random-name",
+      "input": "api_key=process.env.QWERTYUIOPASDFGHJKLZXCVB",
+      "expected_text": "api_key=[REDACTED:assignment]",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "env-reference-kept-lowercase",
+      "input": "api_key=process.env.quickJumpVexingFoxBadly",
+      "expected_text": "api_key=[REDACTED:assignment]",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "env-reference-kept-other-object",
+      "input": "api_key=settings.env.GARDEN_PLANNER_API_KEY",
+      "expected_text": "api_key=[REDACTED:assignment]",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "env-reference-kept-fallback",
+      "input": "api_key=process.env.GARDEN_KEY:aB3dE5gH7jK9mN1pQ2rS4tU6",
+      "expected_text": "api_key=[REDACTED:assignment]",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "env-reference-kept-next-label",
+      "input": "api_key=process.env.GARDEN_KEY:token=aB3dE5gH7jK9mN1pQ2rS4tU6",
+      "expected_text": "api_key=[REDACTED:assignment]",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "telegram-bot-bare",
+      "input": "use 0123456789:{{A*35}} now",
+      "expected_text": "use [REDACTED:telegram_bot] now",
+      "expected_providers": [
+        "telegram_bot"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "telegram-bot-url",
+      "input": "https://chat.invalid/bot0123456789:{{A*35}}/getMe",
+      "expected_text": "https://chat.invalid/bot[REDACTED:telegram_bot]/getMe",
+      "expected_providers": [
+        "telegram_bot"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "telegram-bot-labelled",
+      "input": "BOT_TOKEN=0123456789:{{A*35}} {\"token\": \"0123456789:{{A*35}}\"}",
+      "expected_text": "BOT_TOKEN=[REDACTED:telegram_bot] {\"token\": \"[REDACTED:telegram_bot]\"}",
+      "expected_providers": [
+        "telegram_bot",
+        "telegram_bot"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "telegram-bot-eight-digits",
+      "input": "01234567:{{A*35}}.",
+      "expected_text": "[REDACTED:telegram_bot].",
+      "expected_providers": [
+        "telegram_bot"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "telegram-bot-escaped-newline",
+      "input": "set\\n0123456789:{{A*35}}\\nnow",
+      "expected_text": "set\\n[REDACTED:telegram_bot]\\nnow",
+      "expected_providers": [
+        "telegram_bot"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "telegram-bot-tail-dot",
+      "input": "token=0123456789:AA{{0*16}}abcdefghijklmnopq.aB3dE5gH7jK9mN1p end",
+      "expected_text": "token=[REDACTED:assignment] end",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "telegram-bot-tail-label",
+      "input": "key=0123456789:AA{{0*16}}abcdefghijklmnopq:token=aB3dE5gH7jK9mN1p end",
+      "expected_text": "key=[REDACTED:assignment] end",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "telegram-bot-head",
+      "input": "key=aB3dE5gH7jK9mN1p-0123456789:AA{{0*16}}abcdefghijklmnopq end",
+      "expected_text": "key=[REDACTED:assignment] end",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "telegram-bot-too-short",
+      "input": "0123456789:{{A*34}}",
+      "expected_text": "0123456789:{{A*34}}",
+      "expected_providers": [],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "telegram-bot-too-long",
+      "input": "0123456789:{{A*36}}",
+      "expected_text": "0123456789:{{A*36}}",
+      "expected_providers": [],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "telegram-bot-few-digits",
+      "input": "0123456:{{A*35}}",
+      "expected_text": "0123456:{{A*35}}",
+      "expected_providers": [],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "telegram-bot-many-digits",
+      "input": "01234567890:{{A*35}}",
+      "expected_text": "01234567890:{{A*35}}",
+      "expected_providers": [],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "telegram-bot-inside-colon",
+      "input": "key=aB3dE5gH7jK9mN1p:0123456789:AA{{0*16}}abcdefghijklmnopq end",
+      "expected_text": "key=[REDACTED:assignment] end",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "telegram-bot-inside-equals",
+      "input": "key=aB3dE5gH7jK9mN1p=0123456789:AA{{0*16}}abcdefghijklmnopq end",
+      "expected_text": "key=[REDACTED:assignment] end",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "telegram-bot-inside-bot",
+      "input": "password=aB3dE5gH7jK9mN1p:bot0123456789:AA{{0*16}}abcdefghijklmnopq key=aB3dE5gH7jK9mN1pbot0123456789:AA{{0*16}}abcdefghijklmnopq end",
+      "expected_text": "password=[REDACTED:assignment] key=[REDACTED:assignment] end",
+      "expected_providers": [
+        "assignment",
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "telegram-bot-inside-json",
+      "input": "{\"token\": \"aB3dE5gH7jK9mN1p:0123456789:AA{{0*16}}abcdefghijklmnopq\"} \"{\\\"token\\\": \\\"aB3dE5gH7jK9mN1p:0123456789:AA{{0*16}}abcdefghijklmnopq\\\"}\"",
+      "expected_text": "{\"token\": \"[REDACTED:assignment]\"} \"{\\\"token\\\": \\\"[REDACTED:assignment]\\\"}\"",
+      "expected_providers": [
+        "assignment",
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "telegram-bot-inside-long-s",
+      "input": "token=0123456789:AA{{0*16}}abcdefghijklmnopq\u017faB3dE5gH7jK9mN1p end",
+      "expected_text": "token=[REDACTED:assignment] end",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "telegram-bot-inside-kelvin",
+      "input": "token=0123456789:AA{{0*16}}abcdefghijklmnopq\u212aaB3dE5gH7jK9mN1p end",
+      "expected_text": "token=[REDACTED:assignment] end",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "telegram-bot-inside-dotted-i",
+      "input": "token=0123456789:AA{{0*16}}abcdefghijklmnopq\u0130aB3dE5gH7jK9mN1p end",
+      "expected_text": "token=[REDACTED:assignment] end",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "telegram-bot-inside-dotless-i",
+      "input": "token=0123456789:AA{{0*16}}abcdefghijklmnopq\u0131aB3dE5gH7jK9mN1p end",
+      "expected_text": "token=[REDACTED:assignment] end",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "telegram-bot-inside-window-edge",
+      "input": "{{a*131019}} token=0123456789:AA{{0*16}}abcdefghijklmnopq.aB3dE5gH7jK9mN1p end",
+      "expected_text": "{{a*131019}} token=[REDACTED:assignment] end",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "telegram-bot-too-long-window-edge",
+      "input": "{{a*131025}} 0123456789:AA{{0*16}}abcdefghijklmnopqaB3dE5gH7jK9mN1p end",
+      "expected_text": "{{a*131025}} 0123456789:AA{{0*16}}abcdefghijklmnopqaB3dE5gH7jK9mN1p end",
+      "expected_providers": [],
+      "expected_quarantine_count": 1
+    },
+    {
+      "name": "telegram-bot-label-before-number",
+      "input": "token_bot0123456789:AA{{0*16}}abcdefghijklmnopq.aB3dE5gH7jK9mN1p end",
+      "expected_text": "token_bot[REDACTED:assignment] end",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "telegram-bot-joined-colon",
+      "input": "use 0123456789:AA{{0*16}}abcdefghijklmnopq:0123456789:AA{{0*16}}abcdefghijklmnopq now",
+      "expected_text": "use [REDACTED:telegram_bot]:[REDACTED:telegram_bot] now",
+      "expected_providers": [
+        "telegram_bot",
+        "telegram_bot"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "telegram-bot-joined-dot",
+      "input": "use 0123456789:AA{{0*16}}abcdefghijklmnopq.0123456789:AA{{0*16}}abcdefghijklmnopq now",
+      "expected_text": "use [REDACTED:telegram_bot].[REDACTED:telegram_bot] now",
+      "expected_providers": [
+        "telegram_bot",
+        "telegram_bot"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "telegram-bot-joined-equals",
+      "input": "use 0123456789:AA{{0*16}}abcdefghijklmnopq=0123456789:AA{{0*16}}abcdefghijklmnopq now",
+      "expected_text": "use [REDACTED:telegram_bot]=[REDACTED:telegram_bot] now",
+      "expected_providers": [
+        "telegram_bot",
+        "telegram_bot"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "telegram-bot-kept-date-slug",
+      "input": "20261224:missing-project-checklist-in-garden",
+      "expected_text": "20261224:missing-project-checklist-in-garden",
+      "expected_providers": [],
+      "expected_quarantine_count": 1
+    },
+    {
+      "name": "telegram-bot-kept-date-locale-slug",
+      "input": "20261224:weekly-customer-feedback-summary-en",
+      "expected_text": "20261224:weekly-customer-feedback-summary-en",
+      "expected_providers": [],
+      "expected_quarantine_count": 1
+    },
+    {
+      "name": "telegram-bot-kept-unix-time-slug",
+      "input": "see 1766580000:missing_project_checklist_in_garden ok",
+      "expected_text": "see 1766580000:missing_project_checklist_in_garden ok",
+      "expected_providers": [],
+      "expected_quarantine_count": 1
+    },
+    {
+      "name": "telegram-bot-kept-aa-slug",
+      "input": "20261224:AA-missing-project-checklist-garden",
+      "expected_text": "20261224:AA-missing-project-checklist-garden",
+      "expected_providers": [],
+      "expected_quarantine_count": 1
+    },
+    {
+      "name": "stable-key-kept-label-part",
+      "input": "stable_key=garden:password:qzxwvkjhgfdpmrtb {\"stable_key\": \"garden:password:qzxwvkjhgfdpmrtb\"} \"{\\\"stable_key\\\": \\\"garden:password:qzxwvkjhgfdpmrtb\\\"}\"",
+      "expected_text": "stable_key=[REDACTED:assignment] {\"stable_key\": \"[REDACTED:assignment]\"} \"{\\\"stable_key\\\": \\\"[REDACTED:assignment]\\\"}\"",
+      "expected_providers": [
+        "assignment",
+        "assignment",
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "stable-key-kept-label-word",
+      "input": "stable_key=review:missing-api-key:winter-dashboard-plan {\"stable_key\": \"review:missing-api-key:winter-dashboard-plan\"} \"{\\\"stable_key\\\": \\\"review:missing-api-key:winter-dashboard-plan\\\"}\"",
+      "expected_text": "stable_key=[REDACTED:assignment] {\"stable_key\": \"[REDACTED:assignment]\"} \"{\\\"stable_key\\\": \\\"[REDACTED:assignment]\\\"}\"",
+      "expected_providers": [
+        "assignment",
+        "assignment",
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "stable-key-kept-label-hump",
+      "input": "stable_key=review:gardenAccessToken:winter-dashboard-plan {\"stable_key\": \"review:gardenAccessToken:winter-dashboard-plan\"} \"{\\\"stable_key\\\": \\\"review:gardenAccessToken:winter-dashboard-plan\\\"}\"",
+      "expected_text": "stable_key=[REDACTED:assignment] {\"stable_key\": \"[REDACTED:assignment]\"} \"{\\\"stable_key\\\": \\\"[REDACTED:assignment]\\\"}\"",
+      "expected_providers": [
+        "assignment",
+        "assignment",
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "stable-key-kept-label-joined",
+      "input": "stable_key=review:missing-apikeys:winter-dashboard-plan {\"stable_key\": \"review:missing-apikeys:winter-dashboard-plan\"} \"{\\\"stable_key\\\": \\\"review:missing-apikeys:winter-dashboard-plan\\\"}\"",
+      "expected_text": "stable_key=[REDACTED:assignment] {\"stable_key\": \"[REDACTED:assignment]\"} \"{\\\"stable_key\\\": \\\"[REDACTED:assignment]\\\"}\"",
+      "expected_providers": [
+        "assignment",
+        "assignment",
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "stable-key-kept-consonants-long",
+      "input": "stable_key=review:quiet-dashboard:abigrntopimu {\"stable_key\": \"review:quiet-dashboard:abigrntopimu\"} \"{\\\"stable_key\\\": \\\"review:quiet-dashboard:abigrntopimu\\\"}\"",
+      "expected_text": "stable_key=[REDACTED:assignment] {\"stable_key\": \"[REDACTED:assignment]\"} \"{\\\"stable_key\\\": \\\"[REDACTED:assignment]\\\"}\"",
+      "expected_providers": [
+        "assignment",
+        "assignment",
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "stable-key-kept-consonants",
+      "input": "stable_key=review:quiet-winter:dashboard:abgrntopi {\"stable_key\": \"review:quiet-winter:dashboard:abgrntopi\"} \"{\\\"stable_key\\\": \\\"review:quiet-winter:dashboard:abgrntopi\\\"}\"",
+      "expected_text": "stable_key=[REDACTED:assignment] {\"stable_key\": \"[REDACTED:assignment]\"} \"{\\\"stable_key\\\": \\\"[REDACTED:assignment]\\\"}\"",
+      "expected_providers": [
+        "assignment",
+        "assignment",
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "stable-key-kept-letter-pair",
+      "input": "stable_key=review:quiet-winter:dashboard:abvkeromy {\"stable_key\": \"review:quiet-winter:dashboard:abvkeromy\"} \"{\\\"stable_key\\\": \\\"review:quiet-winter:dashboard:abvkeromy\\\"}\"",
+      "expected_text": "stable_key=[REDACTED:assignment] {\"stable_key\": \"[REDACTED:assignment]\"} \"{\\\"stable_key\\\": \\\"[REDACTED:assignment]\\\"}\"",
+      "expected_providers": [
+        "assignment",
+        "assignment",
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "stable-key-kept-no-vowel",
+      "input": "stable_key=review:quiet-dashboard:qzxw:bdfg:planner {\"stable_key\": \"review:quiet-dashboard:qzxw:bdfg:planner\"} \"{\\\"stable_key\\\": \\\"review:quiet-dashboard:qzxw:bdfg:planner\\\"}\"",
+      "expected_text": "stable_key=[REDACTED:assignment] {\"stable_key\": \"[REDACTED:assignment]\"} \"{\\\"stable_key\\\": \\\"[REDACTED:assignment]\\\"}\"",
+      "expected_providers": [
+        "assignment",
+        "assignment",
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "stable-key-kept-long-four-digits",
+      "input": "stable_key=prod:winter:value:gardenplanners4821 {\"stable_key\": \"prod:winter:value:gardenplanners4821\"} \"{\\\"stable_key\\\": \\\"prod:winter:value:gardenplanners4821\\\"}\"",
+      "expected_text": "stable_key=[REDACTED:assignment] {\"stable_key\": \"[REDACTED:assignment]\"} \"{\\\"stable_key\\\": \\\"[REDACTED:assignment]\\\"}\"",
+      "expected_providers": [
+        "assignment",
+        "assignment",
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "stable-key-kept-capitalised-chunks",
+      "input": "stable_key=Tamori-Beluna-Sorike-Danofu-Merita-Polega {\"stable_key\": \"Tamori-Beluna-Sorike-Danofu-Merita-Polega\"} \"{\\\"stable_key\\\": \\\"Tamori-Beluna-Sorike-Danofu-Merita-Polega\\\"}\"",
+      "expected_text": "stable_key=[REDACTED:assignment] {\"stable_key\": \"[REDACTED:assignment]\"} \"{\\\"stable_key\\\": \\\"[REDACTED:assignment]\\\"}\"",
+      "expected_providers": [
+        "assignment",
+        "assignment",
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "stable-key-kept-short-humps",
+      "input": "stable_key=QweRtyUio-AsdFghJkl-garden:winter:planner {\"stable_key\": \"QweRtyUio-AsdFghJkl-garden:winter:planner\"} \"{\\\"stable_key\\\": \\\"QweRtyUio-AsdFghJkl-garden:winter:planner\\\"}\"",
+      "expected_text": "stable_key=[REDACTED:assignment] {\"stable_key\": \"[REDACTED:assignment]\"} \"{\\\"stable_key\\\": \\\"[REDACTED:assignment]\\\"}\"",
+      "expected_providers": [
+        "assignment",
+        "assignment",
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "stable-key-kept-three-camel",
+      "input": "stable_key=GardenPlanner:QuietWinter:ProjectPath:checklist {\"stable_key\": \"GardenPlanner:QuietWinter:ProjectPath:checklist\"} \"{\\\"stable_key\\\": \\\"GardenPlanner:QuietWinter:ProjectPath:checklist\\\"}\"",
+      "expected_text": "stable_key=[REDACTED:assignment] {\"stable_key\": \"[REDACTED:assignment]\"} \"{\\\"stable_key\\\": \\\"[REDACTED:assignment]\\\"}\"",
+      "expected_providers": [
+        "assignment",
+        "assignment",
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "stable-key-name-long-camel",
+      "input": "stable_key=monthlySummary:customerFeedback:report {\"stable_key\": \"monthlySummary:customerFeedback:report\"} \"{\\\"stable_key\\\": \\\"monthlySummary:customerFeedback:report\\\"}\"",
+      "expected_text": "stable_key=monthlySummary:customerFeedback:report {\"stable_key\": \"monthlySummary:customerFeedback:report\"} \"{\\\"stable_key\\\": \\\"monthlySummary:customerFeedback:report\\\"}\"",
+      "expected_providers": [],
+      "expected_quarantine_count": 3
+    },
+    {
+      "name": "stable-key-name-capital-hump-of-11",
+      "input": "stable_key=review:InformationDesk:checklist stable_key=review:deskInformation:checklist",
+      "expected_text": "stable_key=review:InformationDesk:checklist stable_key=review:deskInformation:checklist",
+      "expected_providers": [],
+      "expected_quarantine_count": 2
+    },
+    {
+      "name": "stable-key-kept-lowercase-hump-of-11",
+      "input": "stable_key=review:informationDesk:checklist",
+      "expected_text": "stable_key=[REDACTED:assignment]",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "stable-key-name-sql",
+      "input": "stable_key=review:sqlite-watchdog-garden:project-planner {\"stable_key\": \"review:sqlite-watchdog-garden:project-planner\"} \"{\\\"stable_key\\\": \\\"review:sqlite-watchdog-garden:project-planner\\\"}\"",
+      "expected_text": "stable_key=review:sqlite-watchdog-garden:project-planner {\"stable_key\": \"review:sqlite-watchdog-garden:project-planner\"} \"{\\\"stable_key\\\": \\\"review:sqlite-watchdog-garden:project-planner\\\"}\"",
+      "expected_providers": [],
+      "expected_quarantine_count": 3
+    },
+    {
+      "name": "stable-key-name-hyphens-with-label",
+      "input": "stable_key=quiet-winter-token-dashboard-mockup-file {\"stable_key\": \"quiet-winter-token-dashboard-mockup-file\"} \"{\\\"stable_key\\\": \\\"quiet-winter-token-dashboard-mockup-file\\\"}\"",
+      "expected_text": "stable_key=quiet-winter-token-dashboard-mockup-file {\"stable_key\": \"quiet-winter-token-dashboard-mockup-file\"} \"{\\\"stable_key\\\": \\\"quiet-winter-token-dashboard-mockup-file\\\"}\"",
+      "expected_providers": [],
+      "expected_quarantine_count": 3
     }
   ]
 }

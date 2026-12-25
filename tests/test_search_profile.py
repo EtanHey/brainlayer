@@ -1,6 +1,9 @@
+import asyncio
 import json
 import logging
+import threading
 import time
+from contextlib import nullcontext
 
 import pytest
 
@@ -179,3 +182,64 @@ def test_search_profile_emit_stringifies_non_json_fields(monkeypatch, caplog):
     events = _profile_events(caplog)
     assert len(events) == 1
     assert events[0]["details"] == "{'values': {1, 2}}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("detail", ["compact", "full"])
+async def test_search_records_format(monkeypatch, detail):
+    monkeypatch.setattr("brainlayer.mcp.search_handler._get_vector_store", FakeSearchStore)
+    monkeypatch.setattr("brainlayer.mcp.search_handler._get_embedding_model", FakeEmbeddingModel)
+    monkeypatch.setattr("brainlayer.mcp.search_handler._expanded_fts_query", lambda *args, **kwargs: None)
+    with search_profile.collect() as stages:
+        _, data = await _search(query="auth refactor", project="brainlayer", source="all", detail=detail)
+    assert data["total"] == 1
+    assert "p" in stages
+
+
+@pytest.mark.asyncio
+async def test_entity_search_records_embed_kg_format(monkeypatch):
+    monkeypatch.setattr("brainlayer.mcp.search_handler._get_vector_store", FakeSearchStore)
+    monkeypatch.setattr("brainlayer.mcp.search_handler._get_embedding_model", FakeEmbeddingModel)
+    monkeypatch.setattr("brainlayer.mcp.search_handler._detect_entities", lambda *_: [{"id": "e1", "name": "fixture"}])
+    monkeypatch.setattr("brainlayer.mcp.search_handler._expanded_fts_query", lambda *_: None)
+    monkeypatch.setattr("brainlayer.mcp.search_handler._kg_facts_sql", lambda *args, **kwargs: [{"source": "fixture"}])
+    with search_profile.collect() as stages:
+        _, data = await _brain_search(query="fixture", source="all", detail="compact")
+    assert data["entity"] == "fixture" and data["total"] == 1
+    assert stages.keys() >= {"e", "g", "p"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["think", "recall"])
+async def test_smart_route_worker_keeps_request_stages(monkeypatch, route):
+    from brainlayer import engine
+    from brainlayer.mcp import search_handler
+
+    barrier = threading.Barrier(2, timeout=5)
+
+    def run_engine(**kwargs):
+        barrier.wait()
+        if kwargs.get("context", kwargs.get("topic")) == "cached":
+            search_profile.cache_hit()
+        else:
+            for step in ("binary_knn", "float_rerank", "fts_merge", "rank"):
+                with search_profile.measure(step):
+                    pass
+        return engine.ThinkResult() if route == "think" else engine.RecallResult()
+
+    monkeypatch.setattr(engine, route, run_engine)
+    monkeypatch.setattr(search_handler, "_get_embedding_model", FakeEmbeddingModel)
+    monkeypatch.setattr(search_handler, "_vector_store_checkout", lambda: nullcontext(FakeSearchStore()))
+
+    async def request(query):
+        with search_profile.collect() as stages:
+            if route == "think":
+                _, result = await search_handler._think(context=query)
+                assert "query" in result
+            else:
+                _, result = await search_handler._recall(topic=query)
+                assert "target" in result
+            return stages
+
+    cached, miss = await asyncio.gather(request("cached"), request("miss"))
+    assert (cached, set(miss)) == ({"c": 1}, {"k", "v", "f", "r"})

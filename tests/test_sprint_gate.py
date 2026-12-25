@@ -795,16 +795,26 @@ def test_helper_started_at_parses_ps_lstart(monkeypatch):
 
 
 def test_helper_started_at_parses_real_ps_output_independent_of_parent_tz(monkeypatch):
-    """Mock-green is not live-green: real `ps`, and the answer must not move with the parent's TZ."""
-    started = sprint_gate.helper_started_at(os.getpid())
-    assert 0 <= time.time() - started < 3600
-    monkeypatch.setenv("TZ", "Pacific/Kiritimati")  # UTC+14: the fail-open direction
-    time.tzset()
+    """Mock-green is not live-green: real `ps`, and the answer must not move with the parent's TZ.
+
+    The process is a child started here, so its true start time is known however long the suite has
+    been running. The slack covers `ps` printing whole seconds; a zone read wrongly is off by at
+    least 15 minutes.
+    """
+    slack = 5
+    before = time.time()
+    child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+    after = time.time()
     try:
-        assert sprint_gate.helper_started_at(os.getpid()) == started
+        started = sprint_gate.helper_started_at(child.pid)
+        assert before - slack <= started <= after + slack
+        monkeypatch.setenv("TZ", "Pacific/Kiritimati")  # UTC+14: the fail-open direction
+        time.tzset()
+        assert sprint_gate.helper_started_at(child.pid) == started
     finally:
         monkeypatch.undo()
         time.tzset()
+        child.communicate()
 
 
 def test_stale_helper_blocks_dev_tree_proof_and_payload_records_both_timestamps(monkeypatch, capsys, tmp_path):

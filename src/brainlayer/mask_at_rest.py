@@ -1,0 +1,1622 @@
+"""Mask chosen stored values in place, one transaction, with an undo file.
+
+Four separate steps:
+
+``prepare``  read-only, services running. Finds labelled values, then every place each of
+             them stands. Writes a plan with row ids, positions, keyed hashes, shapes and
+             counts, no value, and beside the future undo file the key of those hashes.
+``apply``    changes exactly the planned rows whose text still has the planned hash.
+``undo``     puts the old fields back where the row still stands as apply left it.
+``verify``   read-only. Searches every text column for the values themselves.
+
+The undo file is the only thing written that holds the values.
+"""
+
+from __future__ import annotations
+
+import base64
+import fcntl
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import stat
+import subprocess
+import time
+from collections import Counter, defaultdict
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import quote
+
+import apsw
+
+from . import chunk_origin_wipe, maintenance
+from .embeddings import embedding_input
+from .index_completeness import POINTER_COLUMN
+from .pipeline.secret_scrub import _LABEL_KEYWORD, _shannon_entropy, scrub_secrets
+from .runtime_store import ReadonlyStore, WriterRuntimeStore
+from .scrub_at_rest import (
+    ScrubAtRestError,
+    _checkpoint,
+    _content_fields,
+    _failure,
+    _guarded_window,
+    _live_requirements,
+    _quote,
+    _require_expected_rows,
+    _runtime_path,
+    _tables,
+)
+from .vector_store import serialize_f32, value_free_sqlite_logging
+
+PLAN_FORMAT = "brainlayer-mask-plan-3"
+UNDO_FORMAT = "brainlayer-mask-undo-2"
+KEY_FORMAT = "brainlayer-mask-key-1"
+UNDO_WARNING = (
+    "THIS FILE HOLDS THE OLD VALUES IN READABLE FORM. Keep it private. "
+    "Nothing deletes it for you: delete it when the undo is no longer needed."
+)
+# A start this long, at the very end of a field, is a value that was cut off
+# there (220-character previews, 1,000-character queries). Counted after the part
+# of a token that is the same for everyone.
+CUT_START_CHARS = 8
+_PUBLIC_PREFIX = re.compile(
+    r"ctx7sk-|sk-ant-(?:[a-z]+[0-9]{2}-)?|sk-(?:proj-|svcacct-|admin-|org-)?|[sr]k_(?:live|test)_|whsec_"
+    r"|A(?:KIA|SIA)|gh[opusr]_|github_pat_|xox[baprs]-|AIza(?:Sy)?|ya29\.(?:a0)?|1//0?|GOCSPX-|glpat-|sbp_"
+    r"|sb_secret_|SG\.|gsk_|tskey-[a-z]+-|vc[kpi]_|ntn_|secret_"
+    # A JWT's header names only the algorithm. Alone, without a dot, it is all public.
+    r"|eyJ[A-Za-z0-9_-]*\.|eyJ(?:hbGciOi|0eXAiOi|raWQiOi)[A-Za-z0-9_-]*\Z"
+)
+MIN_APPROVAL_CHARS = 12
+PAGE_ROWS = 1000
+PAGE_TARGET_SECONDS = 5.0
+PAGE_LIMIT_SECONDS = 55.0
+PAGE_LIMIT_CHECK_STEPS = 100_000  # SQLite steps between two looks at the clock
+_VECTOR_TABLES = ("chunk_vectors", "chunk_vectors_binary")
+_PLACEHOLDER = re.compile(r"\[REDACTED:[a-z0-9_]+\]")
+
+
+# ── Choosing values ─────────────────────────────────────────────────────
+
+_LABEL_WORD = re.compile(_LABEL_KEYWORD, re.I)
+# Necessary for any chosen value: a label word, a separator, then at least 20 value
+# characters (the shortest provider token). Spares most text the full rule.
+_VALUE_AFTER_SEPARATOR = re.compile(r"""[=:]\s*(?:\\*["'])?[A-Za-z0-9_./+=:-]{20}""")
+_LABELLED_VALUE = re.compile(
+    _LABEL_KEYWORD + r"""[A-Za-z0-9_.-]*(?:\\*["'])?\s*[=:]\s*(?:\\*["'])?([A-Za-z0-9_./+=:-]{20,})""", re.I
+)
+_LABEL_BEFORE = re.compile(r"""([A-Za-z0-9_.-]+)(?:\\*["'])?\s*[=:]\s*(?:\\*["'])?$""")
+_REFERENCE = re.compile(
+    r"example|placeholder|dummy|sample|changeme|redacted|fake|your[_-]|^op://|^https?://|^/|^\.{1,2}/|^~"
+    r"|^test[-_]|^mock[-_]|^insert[_-]|^replace[_-]|^x{4}|xxxx|0123456789|abcdefghi|qwerty",
+    re.I,
+)
+_CONSTANT_NAME = re.compile(r"[A-Z][A-Z0-9]+(?:_[A-Z0-9]+){2,}")
+_FILE_NAME = re.compile(r"\.(?:py|swift|md|json|tsx?|log|sql)$", re.I)
+_STRONG_LABEL = re.compile(
+    r"token|password|secret|api[_.-]?key|access[_.-]?key|auth[_.-]?key|private[_.-]?key|signing[_.-]?key|^key$|^auth$",
+    re.I,
+)
+_IDENTIFIER_LABEL = re.compile(
+    r"cache|stable|dedup|hash|slug|file|path|fingerprint|count|usage|session[_.-]?id|model|public|primary|foreign",
+    re.I,
+)
+_WORDS_IN_VALUE = re.compile(r"[-_][a-z]{4,}[-_][a-z]{4,}")
+
+
+@dataclass(frozen=True)
+class Selection:
+    value: str
+    provider: str
+    label_word: str
+
+    @property
+    def placeholder(self) -> str:
+        return f"[REDACTED:{self.provider}]"
+
+
+def _public_chars(value: str) -> int:
+    """How many characters at the start say only which provider made the token."""
+    found = _PUBLIC_PREFIX.match(value)
+    return found.end() if found else 0
+
+
+def _mixed(value: str) -> bool:
+    return bool(re.search("[A-Z]", value) and re.search("[a-z]", value) and re.search("[0-9]", value))
+
+
+def _is_credential(value: str, label: str, provider: str) -> bool:
+    """Chosen for masking? Leans towards keeping text: weak labels and identifiers stay."""
+    if not label or _REFERENCE.search(value) or _CONSTANT_NAME.fullmatch(value) or _FILE_NAME.search(value):
+        return False
+    if len(value) - _public_chars(value) < CUT_START_CHARS:
+        return False  # hardly more than a public start
+    if provider == "exa_labeled":
+        return True
+    if provider != "assignment":
+        return _mixed(value) and _shannon_entropy(value) >= 3.9
+    return bool(
+        _STRONG_LABEL.search(label)
+        and not _IDENTIFIER_LABEL.search(label)
+        and ":" not in value
+        and not _WORDS_IN_VALUE.search(value)
+        and _mixed(value)
+        and _shannon_entropy(value) >= 4.2
+    )
+
+
+def select_credentials(text: str) -> list[Selection]:
+    if not _VALUE_AFTER_SEPARATOR.search(text):  # by far the cheaper of the two
+        return []
+    if not any(_mixed(run) or run.count("-") >= 4 for run in _LABELLED_VALUE.findall(text)):
+        return []
+    chosen = []
+    for found in scrub_secrets(text).redactions:
+        before = _LABEL_BEFORE.search(text, max(0, found.start - 512), found.start)
+        label = before[1] if before else ""
+        word = _LABEL_WORD.search(label)
+        if word and _is_credential(found.original, label, found.provider):
+            chosen.append(Selection(found.original, found.provider, word[0].lower()))
+    return chosen
+
+
+# What a run may mask. A kind is a function from text to the labelled values in it, and
+# each value is then masked wherever it stands. Labelled personal numbers belong here as
+# a second kind, but nine digits are not unique enough for the "wherever it stands" rule,
+# so that kind must bring its own limit.
+KINDS = {"credentials": select_credentials}
+
+
+def _shape(value: str) -> str:
+    """Character classes, length band and entropy band. Never a character of the value."""
+    classes = "".join(
+        mark if present else "-"
+        for mark, present in (
+            ("U", bool(re.search("[A-Z]", value))),
+            ("l", bool(re.search("[a-z]", value))),
+            ("d", bool(re.search("[0-9]", value))),
+            ("p", not value.isalnum()),
+        )
+    )
+    band = "XL" if len(value) > 490 else "L" if len(value) > 64 else "M" if len(value) >= 32 else "S"
+    return f"{classes}/{band}/{'high' if _shannon_entropy(value) >= 4.2 else 'low'}"
+
+
+# ── Finding every place a value stands ──────────────────────────────────
+
+
+def _is_plain(char: str) -> bool:
+    return char.isalnum() or char in "-_.~"  # neither JSON nor URL encoding changes these
+
+
+def _unit(char: str) -> str:
+    """One character of a value as raw text, inside (nested) JSON, or URL-encoded."""
+    if _is_plain(char):
+        return re.escape(char)
+    code = f"{ord(char):02x}"
+    hex_code = "".join(f"[{c}{c.upper()}]" if c.isalpha() else c for c in code)
+    return rf"(?:\\*{re.escape(char)}|%(?:25)*{hex_code}|\\+u00{hex_code})"
+
+
+_CUT_UNIT = re.compile(r"\\+(?:u[0-9a-fA-F]{0,3})?|%(?:25)*[0-9a-fA-F]?")
+
+
+class _Needle:
+    def __init__(self, ref: int, chosen: Selection) -> None:
+        self.ref, self.placeholder = ref, chosen.placeholder
+        units = [_unit(c) for c in chosen.value]
+        public = _public_chars(chosen.value)
+        size = public + CUT_START_CHARS
+        head = chosen.value[:size]
+        self.full = re.compile("".join(units))
+        self.head = re.compile("".join(units[:size]))
+        self.head_literal = head if all(map(_is_plain, head)) else None
+        self.rest = [(re.compile(u), _is_plain(c)) for u, c in zip(units, chosen.value)][size:]
+        # The chosen copy may itself be cut short, so a longer copy is masked to its end.
+        # Punctuation belongs to the token only if the chosen part has it and more follows.
+        inner = "|".join(_unit(c) for c in "./+=:" if c in chosen.value[public:])
+        inner = f"|(?:{inner})(?=[A-Za-z0-9_-])" if inner else ""
+        self.tail = re.compile(rf"(?:[A-Za-z0-9_-]{inner})*")
+
+    def may_stand_in(self, text: str) -> bool:
+        return self.head_literal in text if self.head_literal else bool(self.head.search(text))
+
+    def cut_start(self, text: str) -> int | None:
+        """Where the value begins if the text ends before the value does."""
+        for found in self.head.finditer(text):
+            at = found.end()
+            for unit, plain in self.rest:
+                step = unit.match(text, at)
+                if step is None:
+                    if at == len(text) or (not plain and _CUT_UNIT.fullmatch(text, at)):
+                        return found.start()
+                    break
+                at = step.end()
+        return None
+
+
+@dataclass
+class Span:
+    start: int
+    end: int
+    ref: int
+    kind: str  # "value" or "cut"; the plan marks an unencoded value "exact"
+    placeholder: str
+
+
+class KnownValues:
+    """The chosen values of one run. Lives in memory only."""
+
+    def __init__(self, chosen: list[Selection]) -> None:
+        self.chosen = chosen
+        self.needles = [_Needle(ref, item) for ref, item in enumerate(chosen)]
+
+    def candidates(self, text: str) -> list[_Needle]:
+        return [needle for needle in self.needles if needle.may_stand_in(text)]
+
+    def spans(self, text: str, needles: list[_Needle] | None = None) -> list[Span]:
+        """Every place a value stands, merged where places overlap so no tail is left."""
+        found: list[Span] = []
+        for needle in self.needles if needles is None else needles:
+            for match in needle.full.finditer(text):
+                end = needle.tail.match(text, match.end()).end()
+                found.append(Span(match.start(), end, needle.ref, "value", needle.placeholder))
+            cut = needle.cut_start(text)
+            if cut is not None:
+                found.append(Span(cut, len(text), needle.ref, "cut", needle.placeholder))
+        if not found:
+            return []
+        # The value may stand inside a longer secret the public rule sees as one: mask all of it.
+        for wider in scrub_secrets(text).redactions:
+            for span in found:
+                if wider.start < span.end and span.start < wider.end:
+                    span.start, span.end = min(span.start, wider.start), max(span.end, wider.end)
+                    span.placeholder = wider.placeholder
+        merged: list[Span] = []
+        for span in sorted(found, key=lambda s: (s.start, -s.end, s.kind != "value")):
+            if merged and span.start < merged[-1].end:
+                merged[-1].end = max(merged[-1].end, span.end)
+            else:
+                merged.append(span)
+        return merged
+
+
+def _splice(text: str, spans) -> str:
+    parts, cursor = [], 0
+    for start, end, placeholder in spans:
+        if not (cursor <= start < end <= len(text)) or not _PLACEHOLDER.fullmatch(placeholder):
+            raise ScrubAtRestError("invalid plan span", reason="invalid-plan")
+        parts += [text[cursor:start], placeholder]
+        cursor = end
+    return "".join([*parts, text[cursor:]])
+
+
+# ── Reading ─────────────────────────────────────────────────────────────
+
+
+def _encode(text: str) -> bytes:
+    return text.encode("utf-8", "surrogateescape")
+
+
+def _decode(raw: bytes) -> str:
+    return raw.decode("utf-8", "surrogateescape")
+
+
+def _mac(key: bytes, text: str) -> str:
+    """Keyed, because a field can be exactly one value and a plain hash would confirm it."""
+    return hmac.new(key, _encode(text), hashlib.sha256).hexdigest()
+
+
+def _text_sql(column: str) -> str:
+    # Bytes, so that text SQLite holds but UTF-8 does not allow survives a round trip.
+    name = _quote(column)
+    return f"CASE typeof({name}) WHEN 'text' THEN CAST({name} AS BLOB) END"
+
+
+def _typed(conn, table, columns, where, params) -> list[dict]:
+    """Rows as stored. Text is decoded like everywhere here, so invalid UTF-8 survives."""
+    parts = "".join(
+        f",typeof({c}),CASE typeof({c}) WHEN 'text' THEN CAST({c} AS BLOB) ELSE {c} END" for c in map(_quote, columns)
+    )
+    return [
+        {c: _decode(row[2 * i + 2]) if row[2 * i + 1] == "text" else row[2 * i + 2] for i, c in enumerate(columns)}
+        for row in conn.execute(f"SELECT 0{parts} FROM {_quote(table)} WHERE {where}", params)
+    ]
+
+
+def _columns(conn, table) -> list[str]:
+    return [row[1] for row in conn.execute(f"PRAGMA table_xinfo({_quote(table)})") if not row[6]]
+
+
+def _pages(conn, table, columns, keys, timing):
+    """Rows in key order. Each page is its own read transaction and is cut off at the limit."""
+    size, last = PAGE_ROWS, None
+    key_sql = ",".join(map(_quote, keys))
+    select = f"SELECT {key_sql},{','.join(map(_text_sql, columns))} FROM {_quote(table)}"
+    marks = ",".join("?" for _ in keys)
+    while True:
+        where = "" if last is None else f" WHERE ({key_sql}) > ({marks})"
+        started = time.monotonic()
+        conn.set_progress_handler(lambda: time.monotonic() - started > PAGE_LIMIT_SECONDS, PAGE_LIMIT_CHECK_STEPS)
+        try:
+            rows = list(conn.execute(f"{select}{where} ORDER BY {key_sql} LIMIT ?", (*(last or ()), size)))
+        except apsw.InterruptError:
+            if size == 1:
+                raise ScrubAtRestError("one row exceeds the read limit", reason="read-limit") from None
+            size = max(1, size // 8)
+            continue
+        finally:
+            conn.set_progress_handler(None)
+        seconds = time.monotonic() - started
+        timing["longest_read_seconds"] = round(max(timing.get("longest_read_seconds", 0.0), seconds), 3)
+        size = max(1, size // 2) if seconds > PAGE_TARGET_SECONDS else min(PAGE_ROWS, size * 2)
+        if not rows:
+            return
+        last = rows[-1][: len(keys)]
+        yield [(row[: len(keys)], [None if raw is None else _decode(raw) for raw in row[len(keys) :]]) for row in rows]
+
+
+def _scan(conn, timing, progress):
+    for table, columns, _, keys in _tables(conn):
+        rows = 0
+        for page in _pages(conn, table, columns, keys, timing):
+            rows += len(page)
+            yield table, columns, keys, page
+        if progress:
+            progress(f"{table}: {rows} rows")
+
+
+def _varint(raw: bytes, at: int) -> tuple[int, int]:
+    value = 0
+    for step in range(8):
+        byte = raw[at + step]
+        value = value << 7 | byte & 127
+        if byte < 128:
+            return value, at + step + 1
+    return value << 8 | raw[at + 8], at + 9
+
+
+def _record_texts(raw: bytes) -> list[str]:
+    """The text and blob fields of one SQLite record, which is how a sample is kept."""
+    try:
+        header_end, at = _varint(raw, 0)
+        body, texts = header_end, []
+        while at < header_end:
+            kind, at = _varint(raw, at)
+            size = (kind - 12) // 2 if kind >= 12 else (0, 1, 2, 3, 4, 6, 8, 8, 0, 0, 0, 0)[kind]
+            if kind >= 12:
+                texts.append(_decode(raw[body : body + size]))
+            body += size
+        return texts
+    except IndexError:
+        return [_decode(raw)]
+
+
+def _has_samples(conn) -> bool:
+    return bool(conn.execute("SELECT 1 FROM sqlite_schema WHERE name='sqlite_stat4'").fetchone())
+
+
+def _samples(conn):
+    """SQLite's own samples of indexed values: ordinary rows that no table scan sees."""
+    if _has_samples(conn):
+        for table, sample in conn.execute("SELECT tbl,sample FROM sqlite_stat4"):
+            if isinstance(sample, bytes):
+                yield table, _record_texts(sample)
+
+
+# ── Prepare ─────────────────────────────────────────────────────────────
+
+
+def _is_identity(column: str) -> bool:
+    return column == "id" or column.endswith("_id")
+
+
+# Rows that go together: a row, its search documents and its tags, named by the owner's id.
+_OWNER = {
+    "chunks": ("chunks", "id"),
+    "chunk_tags": ("chunks", "chunk_id"),
+    **{table: ("chunks", "chunk_id") for table in POINTER_COLUMN},
+    "kg_entities": ("kg_entities", "id"),
+    "kg_entities_fts": ("kg_entities", "entity_id"),
+    "git_memories": ("git_memories", "id"),
+    "git_memories_fts": ("git_memories", "git_memory_id"),
+    "session_enrichments": ("session_enrichments", "session_id"),
+    "session_enrichments_fts": ("session_enrichments", "session_id"),
+}
+
+
+def _group(table: str, row: dict) -> str | None:
+    """Rows with the same group change together or not at all."""
+    owner, column = _OWNER.get(table, (None, None))
+    return f"{owner}:{row[column]}" if row.get(column) else None
+
+
+def _owner_id(row: dict) -> str | None:
+    return row["group"].split(":", 1)[1] if row["group"] else None
+
+
+def _chunk_of(row: dict) -> str | None:
+    return _owner_id(row) if (row["group"] or "").startswith("chunks:") else None
+
+
+class _Members(list):
+    """A JSON object as its key and value pairs, so that repeated keys stay visible."""
+
+
+def _parsed(text: str):
+    if not text.lstrip().startswith(("{", "[")):
+        return None
+    try:
+        return json.loads(text, object_pairs_hook=_Members)
+    except (ValueError, RecursionError):
+        return None
+
+
+def _keeps_entries(old, new, tags: bool) -> bool:
+    """Same entries in both, at every depth: no two keys, or two tags, became one."""
+    if isinstance(old, str) and isinstance(new, str):
+        inner = _parsed(old)
+        return inner is None or _keeps_entries(inner, _parsed(new), tags)
+    if type(old) is not type(new) or not isinstance(old, list):
+        return repr(old) == repr(new)
+    if len(old) != len(new):
+        return False
+    if isinstance(old, _Members):
+        if len({k for k, _ in old}) != len({k for k, _ in new}):
+            return False
+        return all(_keeps_entries(a, b, tags) for (_, a), (_, b) in zip(old, new))
+    if tags and len(set(map(repr, old))) != len(set(map(repr, new))):
+        return False
+    return all(_keeps_entries(a, b, tags) for a, b in zip(old, new))
+
+
+def _why_blocked(column: str, keys, old: str, new: str) -> str | None:
+    """Why this field cannot simply be masked."""
+    if _is_identity(column) or column in keys:
+        return "inside-an-id"  # an id is what other rows point at
+    before = _parsed(old)
+    if before is None:
+        return None
+    after = _parsed(new)
+    if after is None:
+        return "breaks-json"
+    return None if _keeps_entries(before, after, column == "tags") else "entries-would-merge"
+
+
+class _Repeats:
+    """Search documents repeat chunk text word for word; long repeats are worked on once.
+
+    Holds 64-bit hashes only. ``verify`` reads everything and does not use this.
+    """
+
+    def __init__(self) -> None:
+        self.seen: set[int] = set()
+
+    def is_new(self, text: str) -> bool:
+        return len(text) < 64 or hash(text) not in self.seen
+
+    def add(self, text: str) -> None:
+        if len(text) >= 64:
+            self.seen.add(hash(text))
+
+
+def _choose(conn, select, timing, progress):
+    chosen: dict[str, Selection] = {}
+    repeats = _Repeats()
+    for _, _, _, page in _scan(conn, timing, progress):
+        for _, texts in page:
+            for text in texts:
+                if text and len(text) >= 20 and repeats.is_new(text):
+                    repeats.add(text)
+                    for item in select(text):
+                        chosen.setdefault(item.value, item)
+    return KnownValues(list(chosen.values()))
+
+
+def _row_name(row: dict) -> dict:
+    """A row's id, or its row number when the id is more than a plain reference."""
+    if row["pk"] and all(isinstance(v, int) or _is_identity(c) for c, v in row["pk"].items()):
+        return row["pk"]
+    return {c: v for c, v in row["key"].items() if c == "_rowid_"}
+
+
+def _anchor(conn, table, key: dict, cells) -> dict:
+    """The part of the row's own key that masking leaves alone. Survives a VACUUM."""
+    names = [r[1] for r in conn.execute(f"PRAGMA table_info({_quote(table)})") if r[5] and r[1] not in cells]
+    where = " AND ".join(f"{_quote(c)}=?" for c in key)
+    found = _typed(conn, table, names, where, tuple(key.values())) if names else []
+    try:
+        json.dumps(found, ensure_ascii=False).encode()  # must survive the plan file and a bind
+    except (TypeError, UnicodeEncodeError):
+        return {}
+    return found[0] if len(found) == 1 else {}
+
+
+def _known_by_number(row: dict) -> bool:
+    """Is a number all that names the row? A new row may get the number of a deleted one."""
+    if row["group"] and not row["pk"]:
+        return False  # a search document or tag also names its owner, and that is compared
+    return all(isinstance(value, int) for value in (row["pk"] or row["key"]).values())
+
+
+class _Planner:
+    """Turns the rows that hold a chosen value into plan rows, or into named refusals."""
+
+    def __init__(self, conn, known: KnownValues, key: bytes) -> None:
+        self.conn, self.known, self.key = conn, known, key
+        self.rows, self.blocked, self.blocked_rows = [], Counter(), []
+
+    def block(self, row, column, why, places=1):
+        self.blocked[f"{row['table']}.{column}"] += places
+        self.blocked_rows.append({"table": row["table"], "column": column, "row": _row_name(row), "why": why})
+
+    def add(self, table, columns, keys, key, texts, needles):
+        texts, key = dict(zip(columns, texts)), dict(zip(keys, key))
+        spans = {c: found for c, text in texts.items() if text and (found := self.known.spans(text, needles))}
+        if not spans:
+            return
+        row = {"table": table, "key": key, "pk": _anchor(self.conn, table, key, spans), "cells": {}}
+        for column, found in spans.items():
+            cell = self.cell(texts[column], found)
+            why = _why_blocked(column, keys, texts[column], cell.pop("text"))
+            if why:
+                self.block(row, column, why, len(found))
+            else:
+                row["cells"][column] = cell
+        # A row whose own id holds a value has no name the plan may keep; it is blocked above.
+        if row["cells"] and not any(_is_identity(c) or c in keys for c in spans):
+            row["group"] = _group(table, texts)
+            if _known_by_number(row):
+                row["others"] = self.others(row, texts)
+            self.rows.append(row)
+
+    def others(self, row, texts) -> str:
+        """Hash of the columns that stay, so that apply knows this row from one with its old number."""
+        where = " AND ".join(f"{_quote(c)}=?" for c in row["key"])
+        found = _typed(self.conn, row["table"], list(texts), where, tuple(row["key"].values()))
+        if [{c: v if isinstance(v, str) else None for c, v in now.items()} for now in found] != [texts]:
+            return ""  # replaced or edited since the scan read it: apply will skip and name it
+        return _hash_others(self.key, found, row["cells"])
+
+    def cell(self, text, found) -> dict:
+        new = _splice(text, [(s.start, s.end, s.placeholder) for s in found])
+        if self.known.spans(new):
+            raise ScrubAtRestError("a value would remain after masking", reason="mask-incomplete")
+        for s in found:
+            if text[s.start : s.end] == self.known.chosen[s.ref].value:
+                s.kind = "exact"
+        return {
+            "text": new,
+            "old": _mac(self.key, text),
+            "new": _mac(self.key, new),
+            "spans": [[s.start, s.end, s.ref, s.kind, s.placeholder] for s in found],
+        }
+
+    def block_merging_rows(self, store):
+        ready, _ = _sort_rows(store, self.rows, "old", self.key)
+        for at, column in _would_merge(store.conn, ready):
+            self.block(at.row, column, "entries-would-merge")
+
+
+def _unique_keys(conn, table) -> list[list[tuple[str, str]]]:
+    """Columns and collation of every index that allows no two equal rows."""
+    found = []
+    for index in list(conn.execute(f"PRAGMA index_list({_quote(table)})")):
+        if index[2]:
+            columns = [(r[2], r[4]) for r in conn.execute(f"PRAGMA index_xinfo({_quote(index[1])})") if r[5]]
+            if all(name for name, _ in columns):  # no unique index of the store is on an expression
+                found.append(columns)
+    return found
+
+
+def _folded(value, collation):
+    if not isinstance(value, str) or collation not in {"NOCASE", "RTRIM"}:
+        return value
+    return value.rstrip(" ") if collation == "RTRIM" else re.sub("[A-Z]", lambda m: m[0].lower(), value)
+
+
+def _holds_already(conn, at, columns, values) -> bool:
+    """Does another row have these values in these columns?"""
+    same = " AND ".join(
+        f"{_quote(name)} COLLATE {_quote(collation)}={'CAST(? AS TEXT)' if isinstance(value, str) else '?'}"
+        for value, (name, collation) in zip(values, columns)
+    )
+    params = [_encode(v) if isinstance(v, str) else v for v in values]
+    sql = f"SELECT 1 FROM {_quote(at.row['table'])} WHERE {same} AND NOT ({at.where}) LIMIT 1"
+    return bool(conn.execute(sql, (*params, *at.params)).fetchone())
+
+
+def _would_merge(conn, ready) -> list[tuple[_Located, str]]:
+    """Rows that a unique index would refuse, or whose entry would be lost, once masked."""
+    unique, taken, merging = {}, set(), []
+    for at in ready:
+        table, new = at.row["table"], _masked(at)
+        if table not in unique:
+            unique[table] = _unique_keys(conn, table)
+        for number, columns in enumerate(unique[table]):
+            names = [name for name, _ in columns]
+            changed = [name for name in names if name in new]
+            if not changed:
+                continue
+            row = {**_typed(conn, table, names, at.where, at.params)[0], **new}
+            values = [row[name] for name in names]
+            if None in values:  # SQL never calls two NULLs equal
+                continue
+            mark = (table, number, *(_folded(v, collation) for v, (_, collation) in zip(values, columns)))
+            if mark in taken or _holds_already(conn, at, columns, values):
+                merging.append((at, changed[0]))
+            taken.add(mark)
+    return merging
+
+
+def _find_places(store, known, key, timing, progress) -> _Planner:
+    planner, clean = _Planner(store.conn, known, key), _Repeats()
+    if not known.needles:
+        return planner
+    for table, columns, keys, page in _scan(store.conn, timing, progress):
+        # One search per value over the whole page; most pages hold nothing.
+        fresh = [t for _, texts in page for t in texts if t and clean.is_new(t)]
+        needles = known.candidates("\0".join(fresh))
+        if not needles:
+            for text in fresh:
+                clean.add(text)
+            continue
+        for row_key, texts in page:
+            planner.add(table, columns, keys, row_key, texts, needles)
+    planner.block_merging_rows(store)
+    return planner
+
+
+def _store_identity(path: Path) -> dict:
+    """Which file this is. A copy or a restored backup is another file."""
+    where = path.stat()
+    return {"inode": where.st_ino, "born": getattr(where, "st_birthtime", None), "device": where.st_dev}
+
+
+def _require_same_store(path: Path, db: dict, reason: str) -> None:
+    here = _store_identity(path)
+    # macOS may number the same disk differently after a restart; the birth time stays.
+    if any(here[part] != db.get(part) for part in ("inode", "born" if here["born"] else "device")):
+        raise ScrubAtRestError("the file was made for another store", reason=reason)
+
+
+def _prepare(path, kind, key, progress):
+    timing: dict = {}
+    started = time.monotonic()
+    with ReadonlyStore(path) as store:
+        known = _choose(store.conn, KINDS[kind], timing, progress)
+        chosen_at = time.monotonic()
+        planner = _find_places(store, known, key, timing, progress)
+        sampled = {table for table, texts in _samples(store.conn) if any(map(known.spans, texts))}
+    places, cuts, by_column = Counter(), Counter(), Counter()
+    for row in planner.rows:
+        for column, cell in row["cells"].items():
+            by_column[f"{row['table']}.{column}"] += len(cell["spans"])
+            for _, _, ref, span_kind, _ in cell["spans"]:
+                (cuts if span_kind == "cut" else places)[ref] += 1
+    plan = {
+        "format": PLAN_FORMAT,
+        "kind": kind,
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "db": {"path": str(path), **_store_identity(path)},
+        "key_id": _key_id(key),
+        "values": [
+            {
+                "ref": ref,
+                "provider": item.provider,
+                "label": item.label_word,
+                "shape": _shape(item.value),
+                "places": places[ref],
+                "cut_places": cuts[ref],
+            }
+            for ref, item in enumerate(known.chosen)
+        ],
+        "sampled_tables": sorted(sampled),
+        "summary": {
+            "rows": len(planner.rows),
+            "values": len(known.chosen),
+            "places": sum(places.values()),
+            "cut_places": sum(cuts.values()),
+            "rows_by_table": _by_table(planner.rows),
+            "places_by_column": dict(sorted(by_column.items())),
+            "blocked_places_by_column": dict(sorted(planner.blocked.items())),
+            "blocked_rows": planner.blocked_rows,
+            "choose_seconds": round(chosen_at - started, 1),
+            "find_seconds": round(time.monotonic() - chosen_at, 1),
+            **timing,
+        },
+        "rows": planner.rows,
+    }
+    text = json.dumps(plan)
+    if known.spans(text):
+        raise ScrubAtRestError("plan would hold a value", reason="plan-holds-value")
+    return plan, text
+
+
+# ── Files ───────────────────────────────────────────────────────────────
+
+
+def _write_private(path: Path, text: str) -> None:
+    """Create a new 0600 file, durable before returning. No unfinished file stays behind."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+            if hasattr(fcntl, "F_FULLFSYNC"):
+                fcntl.fcntl(handle.fileno(), fcntl.F_FULLFSYNC)
+        folder = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
+    except BaseException:
+        os.unlink(path)  # this call created it: O_EXCL
+        raise
+
+
+def _key_path(undo_path: Path) -> Path:
+    return undo_path.with_name(undo_path.name + ".key")
+
+
+def _key_id(key: bytes) -> str:
+    return hashlib.sha256(key).hexdigest()[:16]
+
+
+def _read_key(undo_path: Path, plan: dict) -> bytes:
+    """The key that prepare left beside the undo file."""
+    try:
+        data, _ = _read_private(_key_path(undo_path), KEY_FORMAT)
+    except FileNotFoundError:
+        raise ScrubAtRestError("the plan's key file is missing", reason="plan-key-missing") from None
+    key = bytes.fromhex(data["key"])
+    if _key_id(key) != plan["key_id"]:
+        raise ScrubAtRestError("the key file belongs to another plan", reason="plan-key-mismatch")
+    return key
+
+
+def _read_private(path: Path, expected_format: str) -> tuple[dict, str]:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, encoding="ascii") as handle:
+        if stat.S_IMODE(os.fstat(handle.fileno()).st_mode) & 0o077:
+            raise ScrubAtRestError("file must be mode 0600", reason="file-not-private")
+        text = handle.read()
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = None
+    if not isinstance(data, dict) or data.get("format") != expected_format:
+        raise ScrubAtRestError("unknown file format", reason="invalid-file")
+    return data, hashlib.sha256(text.encode("ascii")).hexdigest()
+
+
+def _git(folder: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", "-C", str(folder), *args],
+        capture_output=True,
+        text=True,
+        env={**maintenance._clean_git_env(), "LC_ALL": "C"},
+        timeout=30,
+        check=False,  # the exit code is the answer
+    )
+
+
+def _private_target(wanted: Path, what: str) -> Path:
+    """Where to create the plan, key or undo file. Refuses any place git could pick up."""
+    path = Path(wanted).expanduser().absolute()
+    path = path.parent.resolve(strict=True) / path.name
+    if os.path.lexists(path):
+        raise ScrubAtRestError(f"{what} file already exists", reason=f"{what}-file-exists")
+    inside = _git(path.parent, "rev-parse", "--is-inside-work-tree")
+    if inside.returncode == 0:
+        # Exit 0 is the only answer that means ignored; inside .git, or an error, refuses too.
+        if inside.stdout.strip() != "true" or _git(path.parent, "check-ignore", "-q", str(path)).returncode != 0:
+            raise ScrubAtRestError(f"{what} file would be visible to git", reason=f"{what}-path-not-ignored")
+    elif "not a git repository" not in inside.stderr:
+        raise ScrubAtRestError(f"cannot tell whether git sees the {what} path", reason=f"{what}-path-unknown")
+    return path
+
+
+# ── Writing ─────────────────────────────────────────────────────────────
+
+
+def _is_live(path: Path) -> bool:
+    return any(chunk_origin_wipe._same_file(path, live) for live in chunk_origin_wipe._live_db_candidates())
+
+
+def _require_approval(path: Path, approval: str | None) -> bool:
+    live = _is_live(path)
+    if live and len((approval or "").strip()) < MIN_APPROVAL_CHARS:
+        raise ScrubAtRestError("the live store needs a named approval", reason="live-approval-required")
+    return live
+
+
+@contextmanager
+def _backup_lock(config):
+    """Keep any backup from copying the store while it changes."""
+    folder = Path(config.backup_staging_dir).expanduser()
+    folder.mkdir(parents=True, exist_ok=True)
+    fd = os.open(folder / ".backup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ScrubAtRestError("a backup is running", reason="backup-running") from None
+        yield
+    finally:
+        os.close(fd)
+
+
+@dataclass
+class _Located:
+    row: dict
+    where: str
+    params: tuple
+    rowid: int | None
+    texts: dict
+
+
+def _candidates(conn, row):
+    """Where a planned row may stand now: at its own key, else at its row number."""
+    anchor = row["pk"] or row["key"]
+    # With IS, a full-text table is read from end to end to find one row number.
+    where = " AND ".join("_rowid_=?" if c == "_rowid_" else f"{_quote(c)} IS ?" for c in anchor)
+    yield where, tuple(anchor.values())
+    pointer = POINTER_COLUMN.get(row["table"])
+    if pointer:  # the document moves when its chunk is edited
+        sql = f"SELECT {_quote(pointer)} FROM chunk_fts_rowids WHERE chunk_id=?"
+        moved = conn.execute(sql, (_chunk_of(row),)).fetchone()
+        if moved and moved[0] is not None:
+            yield "_rowid_=?", (moved[0],)
+
+
+def _hash_others(key, rows, cells) -> str:
+    return _mac(key, repr([{c: v for c, v in row.items() if c not in cells} for row in rows]))
+
+
+def _rest(conn, table, cells, where, params, key) -> str:
+    """Keyed hash of a row's other columns: whoever reuses its row number has others."""
+    return _hash_others(key, _typed(conn, table, _columns(conn, table), where, params), cells)
+
+
+def _is_planned_row(conn, row, texts, expect, where, params, key) -> bool:
+    table, cells = row["table"], row["cells"]
+    if any(not isinstance(texts[c], str) or _mac(key, texts[c]) != cells[c][expect] for c in cells):
+        return False
+    if row["group"] and _typed(conn, table, [_OWNER[table][1]], where, params) != [{_OWNER[table][1]: _owner_id(row)}]:
+        return False
+    # Prepare saw the row before the masking and apply after it, so each keeps a hash of its own.
+    others = row.get("others" if expect == "old" else "rest")
+    return others is None or others == _rest(conn, table, cells, where, params, key)
+
+
+def _find(conn, row, expect, key, taken) -> _Located | None:
+    """A planned row, by its own identity and only if every cell has the expected hash."""
+    table = row["table"]
+    for where, params in _candidates(conn, row):
+        places = [(None, where, params)]
+        if "_rowid_" in row["key"]:
+            rowids = conn.execute(f"SELECT _rowid_ FROM {_quote(table)} WHERE {where}", params)
+            places = [(rowid, "_rowid_=?", (rowid,)) for (rowid,) in rowids]
+        found = []
+        for rowid, where, params in places:
+            for texts in _typed(conn, table, list(row["cells"]), where, params):
+                if (table, params) not in taken and _is_planned_row(conn, row, texts, expect, where, params, key):
+                    found.append(_Located(row, where, params, rowid, texts))
+        if len(found) == 1:
+            taken.add((table, found[0].params))  # two planned rows are never one stored row
+            return found[0]
+    return None
+
+
+# What says whether a chunk is still the memory apply left behind. Use counters do not.
+_CHUNK_STATE = ("created_at", "content_class", "archived", "archived_at", "superseded_by", "aggregated_into")
+
+
+def _chunk_state(store, chunk_id: str) -> dict | None:
+    conn = store.conn
+    present = _columns(conn, "chunks")
+    columns = [c for c in (*_CHUNK_STATE, *_content_fields("", None)) if c in present]
+    found = _typed(conn, "chunks", columns, "id=?", (chunk_id,))
+    if not found:
+        return None
+    pointers = _typed(conn, "chunk_fts_rowids", list(POINTER_COLUMN.values()), "chunk_id=?", (chunk_id,))
+    return {
+        **found[0],
+        "search_documents": sorted(c for row in pointers for c, v in row.items() if v is not None),
+        "vectors": {t: hashlib.sha256(raw).hexdigest() for t, raw in _read_vectors(store, chunk_id).items()},
+    }
+
+
+def _changed_state(then: dict | None, now: dict | None) -> list[str]:
+    if then is None or now is None:
+        return [] if then == now else ["gone" if now is None else "new"]
+    # A gap that apply left or found is filled by the pending-embed job; that is no edit.
+    return [part for part in then if then[part] != now.get(part) and (part != "vectors" or then[part])]
+
+
+def _sort_rows(store, rows, expect, key, chunks=None):
+    """Split rows into those still as expected and the rest, whole groups at a time.
+
+    ``chunks`` is the state of each chunk after apply; one that moved on takes its group along.
+    Each skipped row comes with what changed.
+    """
+    taken: set = set()
+    found = [(row, _find(store.conn, row, expect, key, taken)) for row in rows]
+    changed = defaultdict(set)
+    for index, (row, at) in enumerate(found):
+        if at is None:
+            changed[row["group"] or index].add("row")
+    for chunk_id, then in (chunks or {}).items():
+        changed[f"chunks:{chunk_id}"].update(_changed_state(then, _chunk_state(store, chunk_id)))
+    ready, skipped = [], []
+    for index, (row, at) in enumerate(found):
+        what = changed.get(row["group"] or index)
+        if what:
+            skipped.append((row, sorted(what)))
+        else:
+            ready.append(at)
+    return ready, skipped
+
+
+def _by_table(rows) -> dict:
+    return dict(sorted(Counter(row["table"] for row in rows).items()))
+
+
+def _skip_report(skipped) -> dict:
+    """Counts by table, and each skipped chunk or row once, by its id."""
+    names = {}
+    for row, changed in skipped:
+        table, name = (_OWNER[row["table"]][0], {"id": _owner_id(row)}) if row["group"] else (None, None)
+        entry = {"table": table or row["table"], "row": name or _row_name(row), "changed": changed}
+        names[json.dumps(entry)] = entry
+    return {"skipped_rows": _by_table(row for row, _ in skipped), "skipped": list(names.values())}
+
+
+class _WriteWatch:
+    """Sees every row SQLite changes and refuses any that no open statement announced."""
+
+    def __init__(self, conn):
+        if not hasattr(conn, "preupdate_hook"):
+            raise ScrubAtRestError("cannot watch for unexpected writes", reason="write-watch-unavailable")
+        tables = [r for r in conn.execute("PRAGMA table_list") if r[0] == "main"]
+        self.keyed = {r[1] for r in tables if r[4] and r[2] != "virtual"}
+        self.search = {r[1] for r in tables if r[2] == "virtual"} - {*_VECTOR_TABLES}
+        self.conn, self.is_open, self.seen, self.uncounted, self.unexpected = conn, False, Counter(), (), 0
+
+    def __enter__(self):
+        self.conn.preupdate_hook(self._changed)
+        return self
+
+    def __exit__(self, *_):
+        self.conn.preupdate_hook(None)
+
+    def _changed(self, event):
+        table = event.table_name
+        parent, _, part = table.rpartition("_")
+        if parent in self.search and part in {"data", "idx", "config"}:
+            return  # the search index's own pages, written whenever it flushes
+        if not self.is_open or event.depth:  # depth: written by a trigger
+            self.unexpected += 1
+        elif table not in self.uncounted:
+            # A table without rowids gives no row number, and a vector row is named by its chunk.
+            which = None if table in self.keyed else event.rowid
+            if parent in _VECTOR_TABLES and part == "rowids":
+                which = (event.old or event.new)[1]
+            self.seen[(table, event.op, which)] += 1
+
+    @contextmanager
+    def statement(self, expected: Counter, uncounted=()):
+        """Allow exactly these writes, counted by table, operation and row."""
+        self.is_open, self.seen, self.uncounted = True, Counter(), uncounted
+        try:
+            yield
+        finally:
+            self.is_open = False
+        self.unexpected += self.seen != +expected
+        self.check()
+
+    def row_update(self, table, rowid):
+        if table not in self.search:
+            return self.statement(Counter({(table, "UPDATE", rowid): 1}))
+        parts = (f"{table}_content", f"{table}_docsize")  # full-text search replaces both rows
+        return self.statement(Counter({(part, op, rowid): 1 for part in parts for op in ("DELETE", "INSERT")}))
+
+    def check(self):
+        if self.unexpected:
+            raise ScrubAtRestError("a row outside the plan changed", reason="unexpected-write")
+
+
+def _write_row(conn, watch, at: _Located, texts: dict, fields: dict) -> None:
+    table = at.row["table"]
+    others = [c for c in _columns(conn, table) if c not in texts and c not in fields]
+    before = _typed(conn, table, others, at.where, at.params)
+    sets = [f"{_quote(c)}=CAST(? AS TEXT)" for c in texts] + [f"{_quote(c)}=?" for c in fields]
+    with watch.row_update(table, at.rowid):
+        conn.execute(
+            f"UPDATE {_quote(table)} SET {','.join(sets)} WHERE {at.where}",
+            (*map(_encode, texts.values()), *fields.values(), *at.params),
+        )
+        if conn.changes() != 1:
+            raise ScrubAtRestError("a planned row was not changed", reason="unexpected-write")
+    if _typed(conn, table, others, at.where, at.params) != before:
+        raise ScrubAtRestError("a column outside the plan changed", reason="unexpected-write")
+
+
+def _vector_tables(store) -> tuple[str, ...]:
+    return _VECTOR_TABLES if store._binary_index_available else _VECTOR_TABLES[:1]
+
+
+def _read_vectors(store, chunk_id: str) -> dict[str, bytes]:
+    found = {}
+    for table in _vector_tables(store):
+        row = store.conn.execute(f"SELECT embedding FROM {table} WHERE chunk_id=?", (chunk_id,)).fetchone()
+        if row:
+            found[table] = bytes(row[0])
+    return found
+
+
+def _put_vectors(store, watch, chunk_id: str, vectors: dict[str, bytes]) -> None:
+    """Make both vector tables hold exactly these rows for the chunk."""
+    conn, tables, expected = store.conn, _vector_tables(store), Counter()
+    for table in tables:
+        held = conn.execute(f"SELECT count(*) FROM {table}_rowids WHERE id=?", (chunk_id,)).fetchone()[0]
+        expected[(f"{table}_rowids", "DELETE", chunk_id)] = held
+        for op in ("INSERT", "UPDATE"):  # sqlite-vec adds the row, then its position
+            expected[(f"{table}_rowids", op, chunk_id)] = int(table in vectors)
+    pages = {f"{table}_{part}" for table in tables for part in ("chunks", "vector_chunks00", "info")}
+    with watch.statement(expected, uncounted=pages):
+        store._delete_chunk_vector(conn, chunk_id)
+        for table, raw in vectors.items():
+            value = "vec_bit(?)" if table == "chunk_vectors_binary" else "?"
+            conn.execute(f"INSERT INTO {table}(chunk_id,embedding) VALUES(?,{value})", (chunk_id, raw))
+    if _read_vectors(store, chunk_id) != vectors:
+        raise ScrubAtRestError("a vector did not read back", reason="unexpected-write")
+
+
+def _clear_samples(conn, watch, changed: set[str]) -> int:
+    """Drop SQLite's samples of the changed tables. ``PRAGMA optimize`` takes new ones."""
+    if not _has_samples(conn):
+        return 0
+    inside_search = tuple(f"{table}_" for table in changed & watch.search)
+    cleared = 0
+    with watch.statement(Counter(), uncounted={"sqlite_stat4"}):
+        for (table,) in list(conn.execute("SELECT DISTINCT tbl FROM sqlite_stat4")):
+            if table in changed or table.startswith(inside_search):
+                conn.execute("DELETE FROM sqlite_stat4 WHERE tbl=?", (table,))
+                cleared += conn.changes()
+    return cleared
+
+
+def _wal_files(path) -> list:
+    """Which ``-wal`` and ``-shm`` stand beside the store right now."""
+    found = []
+    for suffix in ("-wal", "-shm"):
+        try:
+            found.append(os.stat(f"{path}{suffix}").st_ino)
+        except FileNotFoundError:
+            found.append(None)
+    return found
+
+
+@contextmanager
+def _transaction(path, outcome):
+    """One write transaction with triggers off: every copy is changed by its own planned row."""
+    with WriterRuntimeStore(path) as store:
+        _checkpoint(store)
+        conn = store.conn
+        conn.config(apsw.SQLITE_DBCONFIG_ENABLE_TRIGGER, 0)
+        started = time.monotonic()
+        conn.execute("BEGIN IMMEDIATE")
+        files = _wal_files(path)
+        try:
+            with _WriteWatch(conn) as watch:
+                yield store, watch
+                watch.check()
+                # Replaced files mean our lock no longer keeps others out and a commit would be lost.
+                if None in files or _wal_files(path) != files:
+                    raise ScrubAtRestError("the store's files were replaced", reason="store-files-replaced")
+                conn.execute("COMMIT")
+        except BaseException:
+            if not conn.getautocommit():
+                conn.execute("ROLLBACK")
+            raise
+        outcome["committed"] = True
+        outcome["transaction_seconds"] = round(time.monotonic() - started, 3)
+        try:
+            _checkpoint(store)
+            outcome["wal_truncated"] = True
+        except Exception:
+            outcome["wal_truncated"] = False  # the change is committed; a later checkpoint finishes
+
+
+def _masked(at: _Located) -> dict[str, str]:
+    cells = at.row["cells"]
+    return {c: _splice(at.texts[c], [(s[0], s[1], s[4]) for s in cell["spans"]]) for c, cell in cells.items()}
+
+
+def _embed(texts: list[str]) -> list[list[float]]:
+    from .embeddings import get_embedding_model
+
+    return get_embedding_model().embed_texts(texts)
+
+
+def _new_vectors(store, ready) -> dict[str, list[float]]:
+    """Vectors for the masked chunk text, computed before any service stops. Memory only."""
+    texts = {
+        _chunk_of(at.row): new["content"]
+        for at in ready
+        if _embedding_changed(at, new := _masked(at)) and _read_vectors(store, _chunk_of(at.row))
+    }
+    if not texts:
+        return {}
+    try:
+        vectors = _embed(list(texts.values()))
+    except Exception as exc:
+        raise ScrubAtRestError(
+            f"could not embed the masked text ({type(exc).__name__})", reason="embedding-failed"
+        ) from None
+    return dict(zip(texts, vectors, strict=True))
+
+
+def _changes_chunk_text(row) -> bool:
+    return row["table"] == "chunks" and "content" in row["cells"]
+
+
+def _embedding_changed(at: _Located, new: dict) -> bool:
+    """Was the chunk's vector made from text that changes? A long chunk is embedded by its start only."""
+    return _changes_chunk_text(at.row) and embedding_input(at.texts["content"]) != embedding_input(new["content"])
+
+
+def _values_in(ready, kind) -> list[str]:
+    """The values themselves, chosen again from the old text, for the undo file and verify.
+
+    Not read from the spans: where values overlap, one span stands for several of them.
+    """
+    return sorted({item.value for at in ready for text in at.texts.values() for item in KINDS[kind](text)})
+
+
+def _derived(conn, at: _Located, new: dict) -> tuple[dict, dict]:
+    """Fields computed from chunk content: for the new text, and as they stand now."""
+    table = at.row["table"]
+    if table not in {"chunks", "_chunks_history"} or "content" not in new:
+        return {}, {}
+    present = _columns(conn, table)
+    created_at = _typed(conn, table, ["created_at"], at.where, at.params)[0]["created_at"]
+    fields = {c: v for c, v in _content_fields(new["content"], created_at).items() if c in present}
+    return fields, _typed(conn, table, list(fields), at.where, at.params)[0]
+
+
+def _mask_vectors(store, watch, chunk_id, vector, report) -> dict:
+    """Replace the chunk's vectors, or remove them. Returns the old ones for the undo file."""
+    old = _read_vectors(store, chunk_id)
+    if old and vector is None:
+        # Stale is worse than missing: the pending-embed job only fills gaps.
+        _put_vectors(store, watch, chunk_id, {})
+        report["vectors_removed"] += 1
+    elif old:
+        raw = serialize_f32(vector)
+        binary = store.conn.execute("SELECT vec_quantize_binary(?)", (raw,)).fetchone()[0]
+        _put_vectors(store, watch, chunk_id, dict(zip(_vector_tables(store), (raw, bytes(binary)))))
+        report["vectors_replaced"] += 1
+    return {table: base64.b64encode(raw).decode("ascii") for table, raw in old.items()}
+
+
+def _mask_row(store, watch, at: _Located, vectors, report) -> dict:
+    """Mask one row and return its undo entry."""
+    new = _masked(at)
+    fields, old_fields = _derived(store.conn, at, new)
+    _write_row(store.conn, watch, at, new, fields)
+    entry = {
+        **{part: at.row[part] for part in ("table", "pk", "group")},
+        "key": at.row["key"] if at.rowid is None else {"_rowid_": at.rowid},
+        "cells": {c: {"old": cell["old"], "new": cell["new"]} for c, cell in at.row["cells"].items()},
+        "texts": at.texts,
+        "fields": old_fields,
+    }
+    if _embedding_changed(at, new):
+        chunk_id = _chunk_of(at.row)
+        entry["vectors"] = _mask_vectors(store, watch, chunk_id, vectors.get(chunk_id), report)
+    elif _changes_chunk_text(at.row):
+        report["vectors_kept"] += bool(_read_vectors(store, _chunk_of(at.row)))
+    report["rows"][at.row["table"]] += 1
+    return entry
+
+
+def _read_back(conn, ready, expect, key, reason) -> None:
+    for at in ready:
+        cells = at.row["cells"]
+        again = _typed(conn, at.row["table"], list(cells), at.where, at.params)
+        if len(again) != 1 or any(_mac(key, again[0][c]) != cell[expect] for c, cell in cells.items()):
+            raise ScrubAtRestError("a changed row did not read back", reason=reason)
+
+
+def _require_count(ready, expect_rows: int) -> None:
+    """What the caller agreed to is the rows that match now, not the rows once planned."""
+    if len(ready) != expect_rows:
+        raise ScrubAtRestError("expected row count mismatch", reason="expected-row-count-mismatch")
+
+
+def _require_ready(ready, expect_rows: int) -> None:
+    if not ready:
+        raise ScrubAtRestError("no planned row still has its planned text", reason="nothing-to-change")
+    _require_count(ready, expect_rows)
+
+
+def _require_distinct(conn, ready) -> None:
+    if _would_merge(conn, ready):
+        raise ScrubAtRestError("two entries would become one", reason="entries-would-merge")
+
+
+def _apply_plan(path, plan, key, undo_path, vectors, expect_rows, outcome, about):
+    report = {"rows": Counter(), "vectors_replaced": 0, "vectors_removed": 0, "vectors_kept": 0}
+    with _transaction(path, outcome) as (store, watch):
+        conn = store.conn
+        ready, skipped = _sort_rows(store, plan["rows"], "old", key)
+        _require_ready(ready, expect_rows)
+        _require_distinct(conn, ready)  # a name may have been taken since the check before the stop
+        entries = [_mask_row(store, watch, at, vectors, report) for at in ready]
+        changed = {at.row["table"] for at in ready} | set(plan["sampled_tables"])
+        report["samples_cleared"] = _clear_samples(conn, watch, changed)
+        _read_back(conn, ready, "new", key, "mask-incomplete")
+        for at, entry in zip(ready, entries):
+            if _chunk_of(at.row) is None:
+                entry["rest"] = _rest(conn, at.row["table"], entry["cells"], at.where, at.params, key)
+        chunks = {chunk: _chunk_state(store, chunk) for at in ready if (chunk := _chunk_of(at.row))}
+        watch.check()
+        undo_data = {
+            "format": UNDO_FORMAT,
+            "warning": UNDO_WARNING,
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "db": plan["db"],
+            "key": key.hex(),
+            **about,
+            "value_count": len(plan["values"]),
+            "values": _values_in(ready, plan["kind"]),
+            "chunks": chunks,
+            "rows": entries,
+        }
+        # Durable before the commit: there is never a masked store without its undo.
+        try:
+            _write_undo(undo_path, json.dumps(undo_data))
+        finally:
+            if os.path.lexists(undo_path):
+                outcome.update(undo_file_written=True, undo_file=str(undo_path))
+    return {**report, **_skip_report(skipped), "values_kept_for_verify": len(undo_data["values"])}
+
+
+def _write_undo(path, text):
+    _write_private(path, text)
+
+
+def _sort_undo(store, data, key):
+    """Rows to restore, rows to skip, and how many never lost their old text."""
+    ready, skipped = _sort_rows(store, data["rows"], "new", key, data["chunks"])
+    original = {id(at.row) for at in _sort_rows(store, [row for row, _ in skipped], "old", key)[0]}
+    return ready, [item for item in skipped if id(item[0]) not in original], len(original)
+
+
+def _undo_rows(path, data, key, expect_rows, outcome):
+    report = {"rows": Counter(), "vectors_restored": 0}
+    with _transaction(path, outcome) as (store, watch):
+        ready, skipped, original = _sort_undo(store, data, key)
+        _require_count(ready, expect_rows)
+        for at in ready:
+            _write_row(store.conn, watch, at, at.row["texts"], at.row["fields"])
+            if "vectors" in at.row:
+                vectors = {t: base64.b64decode(raw) for t, raw in at.row["vectors"].items()}
+                _put_vectors(store, watch, _chunk_of(at.row), vectors)
+                report["vectors_restored"] += bool(vectors)
+            report["rows"][at.row["table"]] += 1
+        _read_back(store.conn, ready, "old", key, "undo-incomplete")
+    return {**report, "already_original_rows": original, **_skip_report(skipped)}
+
+
+# ── Commands ────────────────────────────────────────────────────────────
+
+
+@contextmanager
+def _value_free(outcome=None):
+    """No SQLite message, SQL or stored text leaves through a log or an exception."""
+    failure = None
+    try:
+        with value_free_sqlite_logging():
+            yield
+    except (Exception, KeyboardInterrupt, SystemExit) as exc:  # an interrupt names the undo file too
+        failure = _failure(exc)
+        failure.outcome = dict(outcome or {})
+    if failure is not None:
+        raise failure
+
+
+def _dry_report(ready, skipped, **more) -> dict:
+    skip = _skip_report(skipped)
+    return {
+        "dry_run": True,
+        "would_change_rows": _by_table(at.row for at in ready),
+        "would_skip_rows": skip["skipped_rows"],
+        "skipped": skip["skipped"],
+        "expect_rows": len(ready),
+        **more,
+    }
+
+
+def _require_empty_queue(config) -> None:
+    """Text still waiting to be stored would bring a value back after the services resume."""
+    folder = Path(config.queue_dir)
+    waiting = folder.is_dir() and any(".jsonl" in entry.name for entry in folder.iterdir())
+    fallback = Path(config.db_path).parent / "pending-stores.jsonl"
+    if waiting or (fallback.exists() and fallback.stat().st_size):
+        raise ScrubAtRestError("memories still wait in the queue", reason="queue-not-empty")
+
+
+def _write(path, same_store, live, body, *, empty_queue=False):
+    """Run a write under the existing locks, and under every live gate on the live store."""
+    with maintenance._maintenance_lock(path):
+        if _is_live(path) != live:
+            raise ScrubAtRestError("the target became the live store", reason="live-approval-required")
+        same_store()
+        if not live:
+            return body()
+        config = maintenance.MaintenanceConfig(db_path=path, backup_reuse_max_age_hours=24)
+
+        def with_services_stopped():
+            if empty_queue:
+                _require_empty_queue(config)
+            return body()
+
+        with _backup_lock(config):
+            return _guarded_window(config, with_services_stopped)
+
+
+def prepare(db_path: Path, plan_path: Path, undo_path: Path, *, kind: str = "credentials", progress=None) -> dict:
+    """Read-only. Writes the plan, and beside the future undo file the key the plan needs."""
+    with _value_free():
+        if kind not in KINDS:
+            raise ScrubAtRestError("unknown kind", reason="unknown-kind")
+        # Before the long scan, not after it.
+        plan_file = _private_target(plan_path, "plan")
+        key_file = _private_target(_key_path(_private_target(undo_path, "undo")), "key")
+        path = _runtime_path(Path(db_path).expanduser().resolve(strict=True))
+        key = secrets.token_bytes(32)
+        plan, text = _prepare(path, kind, key, progress)
+        _write_private(key_file, json.dumps({"format": KEY_FORMAT, "key": key.hex()}))
+        try:
+            _write_private(plan_file, text)
+        except BaseException:
+            os.unlink(key_file)
+            raise
+        shapes = Counter((v["provider"], v["label"], v["shape"]) for v in plan["values"])
+        return {
+            **plan["summary"],
+            "plan": str(plan_file),
+            "key_file": str(key_file),
+            "value_shapes": [
+                {"provider": p, "label": word, "shape": shape, "values": n}
+                for (p, word, shape), n in sorted(shapes.items())
+            ],
+        }
+
+
+def apply_plan(
+    db_path: Path,
+    plan_path: Path,
+    undo_path: Path,
+    *,
+    apply: bool = False,
+    live_approval: str | None = None,
+    expect_rows: int | None = None,
+    drop_vectors: bool = False,
+) -> dict:
+    """Mask the planned rows. Without ``apply`` it only reports what would change."""
+    outcome = {"committed": False, "undo_file_written": False}
+    with _value_free(outcome):
+        path = _runtime_path(Path(db_path).expanduser().resolve(strict=True))
+        plan, plan_sha = _read_private(Path(plan_path).expanduser(), PLAN_FORMAT)
+
+        def same_store():
+            _require_same_store(path, plan["db"], "plan-db-mismatch")
+
+        same_store()
+        undo_file = _private_target(undo_path, "undo")
+        key = _read_key(undo_file, plan)
+        blocked = plan["summary"]["blocked_rows"]
+        if not apply:
+            with ReadonlyStore(path) as store:
+                ready, skipped = _sort_rows(store, plan["rows"], "old", key)
+                merging = [
+                    {"table": at.row["table"], "column": column, "row": _row_name(at.row)}
+                    for at, column in _would_merge(store.conn, ready)
+                ]
+            return _dry_report(ready, skipped, blocked_rows=blocked, rows_that_would_merge=merging)
+        live = _require_approval(path, live_approval)
+        _require_expected_rows(expect_rows)
+        if blocked:
+            raise ScrubAtRestError("a value stands where it cannot be masked", reason="blocked-places")
+        if live:
+            config = maintenance.MaintenanceConfig(db_path=path, backup_reuse_max_age_hours=24)
+            _live_requirements(config)
+            _require_empty_queue(config)
+        with ReadonlyStore(path) as store:
+            ready, _ = _sort_rows(store, plan["rows"], "old", key)
+            _require_ready(ready, expect_rows)
+            _require_distinct(store.conn, ready)
+            vectors = {} if drop_vectors else _new_vectors(store, ready)
+        started = time.monotonic()
+        about = {"plan_sha256": plan_sha, "approval": live_approval}
+        report = _write(
+            path,
+            same_store,
+            live,
+            lambda: _apply_plan(path, plan, key, undo_file, vectors, expect_rows, outcome, about),
+            empty_queue=True,
+        )
+        return {
+            "dry_run": False,
+            **outcome,
+            **report,
+            "complete": not report["skipped_rows"],
+            "window_seconds": round(time.monotonic() - started, 3),
+            "undo_file_warning": UNDO_WARNING,
+        }
+
+
+def undo(
+    db_path: Path,
+    undo_path: Path,
+    *,
+    apply: bool = False,
+    live_approval: str | None = None,
+    expect_rows: int | None = None,
+    restored_store: bool = False,
+) -> dict:
+    """Restore the rows in an undo file that still stand as apply left them.
+
+    ``restored_store`` says that the masked store was put back from a backup, and so is
+    another file than the one apply changed. Every row is checked all the same.
+    """
+    outcome = {"committed": False}
+    with _value_free(outcome):
+        path = _runtime_path(Path(db_path).expanduser().resolve(strict=True))
+        data, _ = _read_private(Path(undo_path).expanduser(), UNDO_FORMAT)
+
+        def same_store():
+            if not restored_store:
+                _require_same_store(path, data["db"], "undo-db-mismatch")
+
+        same_store()
+        key = bytes.fromhex(data["key"])
+        if apply:
+            live = _require_approval(path, live_approval)
+            _require_expected_rows(expect_rows)
+        with ReadonlyStore(path) as store:
+            ready, skipped, original = _sort_undo(store, data, key)
+        if not apply:
+            return _dry_report(ready, skipped, already_original_rows=original)
+        _require_count(ready, expect_rows)  # before any service stops
+        started = time.monotonic()
+        report = _write(path, same_store, live, lambda: _undo_rows(path, data, key, expect_rows, outcome))
+        return {
+            "dry_run": False,
+            **outcome,
+            **report,
+            "complete": not report["skipped_rows"],
+            "window_seconds": round(time.monotonic() - started, 3),
+            "undo_file_warning": UNDO_WARNING,
+        }
+
+
+_SPECIAL = re.compile(r"[^A-Za-z0-9_.~-]")  # what JSON or URL encoding may change
+
+
+def _spellings():
+    """Functions that write a value out one way each: plain, in nested JSON, URL-encoded."""
+    yield str
+    for slashes in ("\\" * count for count in range(1, 8)):  # up to three layers of JSON
+        yield lambda text, before=slashes: _SPECIAL.sub(lambda m: before + m[0], text)
+        for code in ("02x", "02X"):
+            yield lambda text, before=slashes, code=code: _SPECIAL.sub(
+                lambda m: f"{before}u00{format(ord(m[0]), code)}", text
+            )
+    for times in (1, 2, 3):
+        yield lambda text, times=times: _url(text, times)
+        yield lambda text, times=times: re.sub("%(?:25)*[0-9A-F]{2}", lambda m: m[0].lower(), _url(text, times))
+
+
+def _url(text: str, times: int) -> str:
+    for _ in range(times):
+        text = quote(text, safe="")
+    return text
+
+
+class _Spelled:
+    """Every spelling of a value written out, so that verify has a matcher of its own as well."""
+
+    def __init__(self, value: str) -> None:
+        head = value[: _public_chars(value) + CUT_START_CHARS]
+        # Each form, with the shortest start of it that still counts as the value.
+        self.forms = {spell(value): spell(head) for spell in _spellings()}
+        self.heads = set(self.forms.values())
+
+    def may_stand_in(self, text: str) -> bool:
+        return any(head in text for head in self.heads)
+
+    def spans(self, text: str):
+        for form in self.forms:
+            at = text.find(form)
+            while at >= 0:
+                yield at, at + len(form)
+                at = text.find(form, at + 1)
+
+    def is_cut(self, text: str) -> bool:
+        return any(
+            text.endswith(form[:size])
+            for form, head in self.forms.items()
+            for size in range(len(head), min(len(form), len(text) + 1))
+        )
+
+
+def _count_left(text: str, needle: _Needle, spelled: _Spelled) -> tuple[int, int]:
+    """Whole places and cut-off starts of one value. A place counts if either matcher sees it."""
+    whole, reach = 0, 0
+    for start, end in sorted([*(m.span() for m in needle.full.finditer(text)), *spelled.spans(text)]):
+        whole += start >= reach
+        reach = max(reach, end)
+    return whole, int(needle.cut_start(text) is not None or spelled.is_cut(text))
+
+
+class _Search:
+    """Counts what is left of the values in an undo file."""
+
+    def __init__(self, values: list[str]) -> None:
+        self.matchers = [(_Needle(ref, Selection(v, "", "")), _Spelled(v)) for ref, v in enumerate(values)]
+        self.whole, self.cut = Counter(), Counter()
+
+    def candidates(self, text: str) -> list:
+        # A plain start is one and the same string for both matchers: look for it once.
+        return [
+            (needle, spelled)
+            for needle, spelled in self.matchers
+            if spelled.may_stand_in(text) or (needle.head_literal is None and needle.may_stand_in(text))
+        ]
+
+    def look(self, where: str, text: str, among: list) -> None:
+        for needle, spelled in among:
+            whole, cut = _count_left(text, needle, spelled)
+            self.whole[where] += whole
+            self.cut[where] += cut
+
+
+def verify(db_path: Path, undo_path: Path, *, progress=None) -> dict:
+    """Read-only. Count places where a value, or the cut-off start of one, still stands."""
+    with _value_free():
+        path = _runtime_path(Path(db_path).expanduser().resolve(strict=True))
+        data, _ = _read_private(Path(undo_path).expanduser(), UNDO_FORMAT)
+        search, timing, rows = _Search(data["values"]), {}, 0
+        started = time.monotonic()
+        with ReadonlyStore(path) as store:
+            for table, columns, _, page in _scan(store.conn, timing, progress):
+                rows += len(page)
+                among = search.candidates("\0".join(t for _, texts in page for t in texts if t))
+                for _, texts in page if among else ():
+                    for column, text in zip(columns, texts):
+                        search.look(f"{table}.{column}", text or "", among)
+            for table, texts in _samples(store.conn):
+                for text in texts:
+                    search.look(f"sqlite_stat4:{table}", text, search.candidates(text))
+        unchecked = max(0, data["value_count"] - len(data["values"]))
+        whole, cut = +search.whole, +search.cut
+        return {
+            "clean": not whole and not cut and unchecked == 0,
+            "values_checked": len(data["values"]),
+            "values_not_in_undo_file": unchecked,
+            "rows_read": rows,
+            "places_left": dict(sorted(whole.items())),
+            "cut_places_left": dict(sorted(cut.items())),
+            "seconds": round(time.monotonic() - started, 1),
+            **timing,
+        }

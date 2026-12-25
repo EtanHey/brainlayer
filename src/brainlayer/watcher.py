@@ -47,7 +47,7 @@ from .alarm import BrainLayerAlarm, raise_alarm
 from .claude_paths import UUID_RE
 from .ingest_denylist import _match_parts as match_glob_parts
 from .ingest_denylist import is_denylisted, is_directory_denylisted
-from .queue_io import WatcherQueuePublishError
+from .queue_io import ArchiveCheckpointHeldError, WatcherQueuePublishError
 from .queued_messages import queued_user_text
 from .zstd_stream import logical_jsonl_path
 
@@ -1770,6 +1770,12 @@ class BatchIndexer:
         self.total_failed_inputs = 0
         self._flush_failures = 0
         self.queue_publish_failed = False
+        self.checkpoint_held: ArchiveCheckpointHeldError | None = None
+
+    @property
+    def batch_held(self) -> bool:
+        """The last flush kept its whole batch; reading on would only grow it."""
+        return self.queue_publish_failed or self.checkpoint_held is not None
 
     def add(self, items: list[dict]):
         """Add parsed lines to the buffer."""
@@ -1806,6 +1812,7 @@ class BatchIndexer:
         self._last_flush = time.monotonic()
         count = len(batch)
         self.queue_publish_failed = False
+        self.checkpoint_held = None
         try:
             if self.on_flush_start:
                 self.on_flush_start()
@@ -1826,9 +1833,20 @@ class BatchIndexer:
             self.queue_publish_failed = True
             self._flush_failures += 1
             self.total_failed_inputs += count
+        except ArchiveCheckpointHeldError as error:
+            self._hold_checkpoint(error, count)
+            self.total_failed_inputs += count
         except Exception as e:
             logger.error("Batch flush failed (%d items), retaining in buffer: %s", count, e)
             self.total_failed_inputs += self._isolate_failed_flush(batch, e)
+
+    def _hold_checkpoint(self, error: ArchiveCheckpointHeldError, count: int) -> None:
+        """Keep the batch as it is: a later entry of the same file must not confirm past the refused one.
+
+        It is not a poison record, so it does not count toward quarantine.
+        """
+        logger.error("Watcher checkpoint held (%d items): %s", count, error)
+        self.checkpoint_held = error
 
     def linkage_holds(self) -> dict[str, float]:
         """{source file: earliest hold start} for entries the flush deferred for T3 linkage.
@@ -1850,7 +1868,7 @@ class BatchIndexer:
     def retained_failed_input_count(self) -> int:
         """Return currently retained flush-failed inputs without counting retry attempts."""
         with self._lock:
-            return len(self._buffer) if self._flush_failures > 0 else 0
+            return len(self._buffer) if self._flush_failures > 0 or self.checkpoint_held else 0
 
     def _deferred_entries(self, batch: list[dict], result: dict[str, int] | None) -> list[dict]:
         requested = getattr(result, "deferred_entries", None)
@@ -1919,6 +1937,9 @@ class BatchIndexer:
                 logger.error("Watcher queue publication failed during flush isolation: %s", error)
                 self.queue_publish_failed = True
                 self._flush_failures += 1
+                return len(batch)
+            except ArchiveCheckpointHeldError as error:
+                self._hold_checkpoint(error, len(batch))
                 return len(batch)
             except Exception:
                 retained.append(item)
@@ -2060,6 +2081,7 @@ class JSONLWatcher:
         self._denylist_memo: dict[str, bool] = {}
         self._denylist_dir_memo: dict[str, bool] = {}
         self._file_ingestion_failures: dict[str, dict[str, Any]] = {}
+        self._failure_behind_hold: tuple[str, dict[str, Any]] | None = None
         self._quarantined_record_count_total = 0
         self._quarantined_records: list[dict[str, Any]] = []
         self._pending_quarantined_offsets: dict[str, list[tuple[int, int, int, int]]] = {}
@@ -2793,6 +2815,24 @@ class JSONLWatcher:
             )
         except BrainLayerAlarm as alarm:
             logger.error("Watcher file-ingestion alarm emitted without stopping watcher: %s", alarm)
+
+    def _report_checkpoint_hold(self) -> None:
+        """Keep the held archive on the health surface exactly as long as the hold lasts."""
+        held = self.indexer.checkpoint_held
+        for filepath, failure in list(self._file_ingestion_failures.items()):
+            if failure["error_type"] == ArchiveCheckpointHeldError.__name__:
+                if held is None or filepath != held.source_file:
+                    self._clear_file_ingestion_failure(filepath)
+                    if self._failure_behind_hold and self._failure_behind_hold[0] == filepath:
+                        self._file_ingestion_failures[filepath] = self._failure_behind_hold[1]
+                        self._failure_behind_hold = None
+        if held is None or held.source_file is None:
+            self._failure_behind_hold = None
+            return
+        previous = self._file_ingestion_failures.get(held.source_file)
+        if previous is not None and previous["error_type"] != ArchiveCheckpointHeldError.__name__:
+            self._failure_behind_hold = (held.source_file, previous)
+        self._record_file_ingestion_failure(held.source_file, held)
 
     def _clear_file_ingestion_failure(self, filepath: str) -> None:
         self._file_ingestion_failures.pop(filepath, None)
@@ -3629,10 +3669,10 @@ class JSONLWatcher:
                         )
                     )
                 )
-            if self.indexer.queue_publish_failed:
+            if self.indexer.batch_held:
                 self.indexer.flush()
             for filepath in self._poll_order(files):
-                if self.indexer.queue_publish_failed:
+                if self.indexer.batch_held:
                     break
                 self._publish_poll_activity()
                 compressed = self._physical_files.get(filepath, filepath).endswith(".jsonl.zst")
@@ -3847,8 +3887,9 @@ class JSONLWatcher:
                     logger.exception("Poll file error: %s", filepath)
                     self._record_file_ingestion_failure(filepath, error)
 
-            if not self.indexer.queue_publish_failed:
+            if not self.indexer.batch_held:
                 self.indexer.tick()
+            self._report_checkpoint_hold()
             self._retry_discarded_progress()
             if self.on_tick:
                 try:

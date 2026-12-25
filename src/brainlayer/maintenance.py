@@ -45,7 +45,7 @@ from .maintenance_control import MAINTENANCE_RUN_ID_ENV
 from .paths import get_db_path
 from .pause import DEFAULT_PAUSE_SENTINEL_PATH, pause_applies_to_label, pause_sentinel_state
 from .pipeline.code_intelligence import _pid_is_alive, _pid_start_time
-from .queue_io import get_queue_dir
+from .queue_io import RECENT_WRITE_GRACE_SECONDS, get_queue_dir, recent_queue_writes
 from .wal_checkpoint import CheckpointGuardTimeout, checkpoint, get_wal_size
 from .writer_policy import configure_writer_wal_policy
 
@@ -189,7 +189,7 @@ class MaintenanceConfig:
     )
     quiet_window_duration_minutes: int = 120
     idle_sample_seconds: float = 5.0
-    recent_write_grace_seconds: float = 180.0
+    recent_write_grace_seconds: float = RECENT_WRITE_GRACE_SECONDS
     expected_writer_patterns: Sequence[str] = EXPECTED_WRITER_PATTERNS
     backup_staging_dir: Path = field(
         default_factory=lambda: Path(os.environ.get("BRAINLAYER_BACKUP_STAGING_DIR", DEFAULT_STAGING_DIR))
@@ -258,11 +258,7 @@ def _check_idle(config: MaintenanceConfig) -> None:
     files_before = _queue_files(config.queue_dir)
     if config.recent_write_grace_seconds > 0:
         now_ts = config.now_fn().timestamp()
-        recent = [
-            path
-            for path in files_before
-            if path.exists() and now_ts - path.stat().st_mtime < config.recent_write_grace_seconds
-        ]
+        recent = list(recent_queue_writes(files_before, now_ts, config.recent_write_grace_seconds))
         if recent:
             raise MaintenanceAbort(
                 f"recent queue write activity: {len(recent)} file(s) modified recently", code=EXIT_DEFERRED

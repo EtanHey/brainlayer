@@ -19,6 +19,7 @@
 - Groq rate limiter for enrichment backend (#68)
 
 ### Fixed
+- BrainBar sends subscribed agents the note as it was stored, and `brain_update` answers with the tags as stored. Both used the text the caller sent, so a credential that was scrubbed from the store could still go out.
 - BrainBar's backup busy rejection now carries a structured `error.data.brainlayer_error_code = "backup_snapshot_busy"` (`admitted: false`). The backup client treats that code, the legacy message, or an `isError` tool result that wraps either as busy, so a wrapped rejection no longer unlinks a still-running earlier VACUUM INTO target. `initialize` reports `serverInfo.backupSnapshotInProgress`. An aged, unmarked attempt from the current writer epoch is reclaimed only when BrainBar positively reports no snapshot in progress in that same epoch. A missing, unknown or restarted status keeps the attempt (Refs #1413).
 - `brain_graph.py`: replaced correlated subquery with literal `'claude_code'` — eliminates N+1 subquery on large DBs (PR #62)
 - Removed `tree-sitter>=0.21.0` from core dependencies
@@ -39,6 +40,71 @@
 - `[kg]` optional extra documented in README and Optional Extras section
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
+
+## [1.6.35] - 2026-12-25
+
+### Added
+- `BRAINLAYER_MASK_PERSONAL_NUMBERS=labelled` masks labelled ID and bank account numbers when text is stored. It is off by default, and notes already stored stay as they are. `brainlayer doctor` shows the value in effect (#2013).
+- `brainlayer mask-at-rest` (prepare, apply, verify, undo) replaces labelled credentials inside a store and can put them back. `apply` and `undo` are dry runs unless given `--apply` (#2017).
+- `brainlayer repair-vectors` (census, run, check, undo) repairs notes whose stored vector came from another model, which vector search cannot find. `run` and `undo` are dry runs unless given `--apply`, and `brainlayer doctor` warns about such notes. The two old BGE-M3 scripts and `reembed-backfill` now refuse to write another model's vectors into a store, and the offline ChromaDB importer embeds such vectors again and no longer stores zeros for a text it cannot embed (#2018).
+- The nightly transcript backup covers more agent tools, all listed in one table, and leaves out logins it recognizes by name. The health check turns red and names a tool whose sessions are not backed up. T3's own database and the Cursor app's `state.vscdb` are not covered yet (#2021).
+- The optional health relay sends critical alerts on after 5 minutes in plain words, repeats an open alert every 2 hours until someone acknowledges it, and says once when it clears. It can also call a webhook. The relay is installed separately; upgrading BrainLayer does not update it (#2023).
+
+### Changed
+- Fast search compares a query with one in-memory copy of the binary vectors instead of asking sqlite-vec each time, and keeps the same order for equal distances. It falls back to sqlite-vec when that copy cannot be used (#2012).
+- The Python test job in CI has a longer time limit (#2020).
+
+### Fixed
+- Fast search keeps the text matches it has already ranked when its 600 ms run out. A search of only common words can still end with no text matches (#2014).
+- The secret scrubber keeps finding names, and references that only name a setting, readable. It masks chat-bot tokens of the common shape without a label (#2015).
+- One slow `brain_search` no longer holds up other BrainBar clients. The local fallback stops after about 8 seconds and says that the search was cut short instead of answering "No results found" (#2016).
+- Writer telemetry and the watcher's archive check no longer drop SQLite's lock on the store while the same process is using it (#2019).
+- With personal-number masking on, a label and its number are also masked when they sit in neighbouring tags, and a bank word before a site name counts as a bank label (#2022).
+- Jobs that can hold the store's write lock, and the watcher, no longer run as macOS background jobs, which a busy Mac can starve while other writers wait. They give way through `Nice`, and an upgrade changes jobs that are already installed (#2024).
+- A BrainBar search test no longer fails by chance when another thread takes a connection number. The app is unchanged (#2025).
+- The daily backup's load limit follows the Mac's core count and the 5-minute load average. Once the last verified backup is more than 26 hours old (`BRAINLAYER_BACKUP_OVERDUE_HOURS`), a run no longer waits for load or memory pressure, and one alarm stays up until a new backup is verified. Low disk space or another job's lock can still stop it, and the alarm says so. A run that fails while the backup is that old raises the same alarm and says why. Only this Mac's own receipts count. A bad number in a `BRAINLAYER_BACKUP_HEAVY_*` setting logs a warning and uses the default instead of stopping every backup (#2026).
+
+## [1.6.34] - 2026-12-24
+
+### Added
+- The `brainlayer-scrub` command masks personal numbers it recognizes by their format. Stored memories stay unchanged (#2006).
+
+### Fixed
+- Nightly and weekly maintenance let recent writes drain from the queue before pausing other jobs. Deferred runs normally retry after nine minutes (#2009).
+- Fast search now gives full-text matching and the opening-words lookup a shared 600 ms, up from 50 ms (#2010).
+
+## [1.6.33] - 2026-12-24
+
+### Added
+- Create `~/.config/brainlayer/entity-cards-off` to hide entity cards in prompt hooks while keeping ranked notes. Cards are on by default (#2004).
+
+### Fixed
+- Interactive search finds a note by its opening words, including one- to three-word queries and notes saved before embedding, even when shorter partial matches crowd it out (#2002).
+- The secret scrubber catches labelled values in escaped JSON, both Notion token formats, values spanning scan windows, and a second labelled value beside a known token. Short `key` and `stable_key` identifiers stay readable (#2003).
+- The write queue now filters near-duplicate candidates to the incoming note's UTC week before ranking them. In a replay of 500 paired writes, mean and worst-case processing times fell while the median rose, excluding commits and embedding (#2005).
+
+## [1.6.32] - 2026-12-23
+
+### Fixed
+- When a search names a known entity, the notes now come from the normal ranked search instead of a separate entity-only search. The entity card, when requested, is added beside them instead of replacing them. (#2000)
+
+### Changed
+- The [search benchmark](scripts/search_latency_bench.py) distinguishes verified misses from answers found by a local fallback. The [latency guide](docs/search-latency.md) includes the 23 December runs on 1.6.31. (#1999)
+
+## [1.6.31] - 2026-12-22
+
+### Added
+- BrainBar measures each stage of every search. Clients receive timings in `result._meta.ms` only when they set `params._meta["brainlayer/timing"]` to JSON `true`. All other search replies stay unchanged.
+- `initialize` now reports the app's build commit in `serverInfo.gitCommit`.
+- [The search benchmark](scripts/search_latency_bench.py) runs 50 fixed questions through the installed client. See [Measuring BrainBar search latency](docs/search-latency.md) for instructions and how to read the results.
+
+This release measures search latency. It does not make search faster.
+
+## [1.6.30] - 2026-12-22
+
+### Fixed
+- A job that died on December 19 left the first M4 slot locked, so the daily backup deferred on December 20 and 21. On an Apple M4 (or with `BRAINLAYER_BACKUP_HEAVY_HOST=m4`) and the default locks, the backup now tries the second slot when the first is held. It still defers if both are held and never reclaims either lock. BrainBar now says when a stopped job still holds a slot; the backup log names each slot and what is known about its holder (#1994).
+- A queued upload that finds its snapshot already verified on Drive now finishes successfully without reporting “Database backup failed”. CI now runs the backup model check when any pinned backup source changes (#1995).
 
 ## [1.6.29] - 2026-12-11
 

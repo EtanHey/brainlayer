@@ -46,5 +46,6 @@ def test_python_scrubber_matches_golden(case):
     result = scrub_secrets(case["input"])
 
     assert result.text == case["expected_text"]
+    assert scrub_secrets(result.text).text == result.text
     assert [redaction.provider for redaction in result.redactions] == case["expected_providers"]
     assert len(result.quarantine) == case["expected_quarantine_count"]

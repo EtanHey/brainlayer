@@ -40,6 +40,7 @@ digest-pinned (sha256 `936a2620…0e88`, the same jar as the local one).
 |---|---|---|
 | `BackupVerdict.tla` | backup-daily receipts (snapshot, upload, removal after a verified upload, abandoned, superseded, revoked, local-only re-verify), `backup_facts()`, `_verified_age`, `evaluate()` for `backup_local` and `backup_offsite` with wake grace, monitoring gaps, unreadable-log ticks, and the weekly VACUUM gate | `NoFalseGreen`, `RedHoldsUntilEvidence`, `TruthfulSnapshotLabel`, `VacuumNeedsFreshSnapshot`, and `NoFalseGreenStrict` (a documented design limit) |
 | `PipeVerdict.tla` | `evaluate()` for `drive_auth` (latch), and for `ingest`, `embedding` and `stores` (pending queue + latched round-trip canary), all three through `_stall_age` → `_graced_age` with wake grace (renewable today, one window per episode under S1a-6), plus hysteresis, and #1686's daemon evidence for `embedding` (`Daemon`: stall age controls severity; recent progress or a load pause can soften red to amber, retaining the stall clock and grace. Historical modes retain #1686 behavior) | `RedHoldsUntilEvidence` (section 3d's "what clears red"), `RedToGreenNeedsConsecutive`, `RedClearsToGreenOnlyOnEvidence` (the docstring's weaker reading) |
+| `TranscriptVerdict.tla` | `evaluate()` for `transcripts`: archive age with wake grace, plus the coverage gap (#2021): sessions on this Mac that no archive holds, read from a measurement that may be lost, or never written although a nightly run is in the log | `GapIsRed`, `MissingIsRed`, `RedHoldsUntilEvidence`, `NoFalseGreen` |
 | `DotTable.tla` | the dot over all 11 checks (five behaviour classes), `badge_alerts()`, and the job-alert lifecycle (`maintenance.main` → `job_alerts.report`) | `NoStuckAlert` (a job alert never lights the dot; dot red ⇔ some check red; all green ⇒ dot green), `MonitorNeverRed`, `AlertClears` (liveness: a clean run clears its alert) |
 
 The properties in one sentence each:
@@ -49,6 +50,7 @@ The properties in one sentence each:
 - **RedHoldsUntilEvidence**: a red check leaves red only on the evidence section 3d names (a new verified receipt; an observed Drive `ok`; vectors written; N consecutive good ticks).
 - **TruthfulSnapshotLabel**: the snapshot check never claims a local copy that is gone, and its "local copy removed" note is true when shown.
 - **VacuumNeedsFreshSnapshot**: VACUUM runs only with a verified local snapshot at most 6 h old, and a deferred weekly run (exit 75) never advances `last_weekly`.
+- **GapIsRed**: a coverage gap a tick reads makes `transcripts` red on that tick, and a wake never softens it.
 - **NoStuckAlert**: a job alert can never make the dot red, and the dot cannot be red while every outcome check is green.
 
 **Replay against real code.** Each `BackupVerdict` counterexample is turned into real receipt dicts
@@ -75,8 +77,12 @@ not yet merged is `fixed_here: "no"`, and fails once the fix lands until someone
   modelled through the real `_stall_age` → `_graced_age` path (amber and red ages), as are
   embedding and ingest.
 - `DotTable` takes each class's state freely from its section 3d columns. How each class gets
-  there is checked in the two modules above. `transcripts`, `integrity`, `search` and `disk` are
-  covered only at this class level.
+  there is checked in the modules above. `integrity`, `search` and `disk` are covered only at this
+  class level.
+- `TranscriptVerdict`: 7 logical hours. A damaged, failed, stale or stuck measurement is one value, "gap",
+  because `judge()` turns each of them red. How the backup job measures coverage is not modelled. One
+  night is one step: the up to four hours in which an announced first measurement may still be running
+  (said, not red) are not a state.
 
 ## What is not covered
 
@@ -87,7 +93,8 @@ not yet merged is `fixed_here: "no"`, and fails once the fix lands until someone
 - The weekly gate's strict read (#1685) is modelled as `WeeklyRead`; its counterexample is replayed
   against the real `_recent_local_verified_backup` on real files (`replay.py --run-weekly`).
 - `ingest`, `embedding` and `stores` traces are replayed against code (they carry each tick's
-  observation, `lastObs`). `drive_auth` and dot traces are not replayed.
+  observation, `lastObs`), and so are `transcripts` behaviours (`conform-transcripts`). `drive_auth` and
+  dot traces are not replayed.
 - `Supersede` requires a newer verified upload, as `_reclaim_superseded_local` does. The custody
   guards and same-local-day / artifact-identity eligibility checks of the producer, and the VACUUM
   gate's same-local-day check, are not modelled: the receipt reader is checked against a superset
@@ -101,7 +108,7 @@ not yet merged is `fixed_here: "no"`, and fails once the fix lands until someone
 ## Keeping it in step
 
 `coverage.json` pins each covered source by sha256, maps each modelled action to path:line, and
-records bounds and atomicity. Every source is pinned at main 5882de81. CI runs `--require-sync`,
+records bounds and atomicity. Each source's `sha` field says what its last pin re-read. CI runs `--require-sync`,
 so any change to a covered source fails this job until someone re-confirms the model and moves the
 pin. When covered code changes:
 re-read the mapped lines, update the model or add a switch, rerun, and only then move the pin.

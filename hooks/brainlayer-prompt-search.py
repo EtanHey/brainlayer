@@ -24,9 +24,8 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
 
-from brainlayer.archive_lifecycle import lifecycle_active_clauses_present
-
 from brainlayer import paths
+from brainlayer.archive_lifecycle import lifecycle_active_clauses_present
 from brainlayer.classify import classify_prompt
 from brainlayer.phonetic import looks_hebrew, phonetic_key, phonetic_tokens
 
@@ -872,7 +871,7 @@ def get_entity_chunks(entity_id, conn, limit=3):
 
         rows = conn.execute(
             f"""
-            SELECT c.content, c.created_at, c.project
+            SELECT c.content, c.created_at, c.project, c.id
             FROM kg_entity_chunks ec
             JOIN chunks c ON c.id = ec.chunk_id
             WHERE ec.entity_id = ?
@@ -1162,6 +1161,7 @@ def record_injection_event(
         return
 
     try:
+        from brainlayer.number_mask import mask_for_storage
         from brainlayer.pipeline.secret_scrub import scrub_secrets
     except ImportError:
         return
@@ -1170,6 +1170,11 @@ def record_injection_event(
         prompt = scrub_secrets(prompt).text
     except Exception:
         return  # Best-effort telemetry must fail closed without blocking a prompt.
+    try:
+        prompt = mask_for_storage(prompt)
+    except Exception as exc:
+        print(f"brainlayer-prompt-search: number mask failed ({type(exc).__name__}); event dropped", file=sys.stderr)
+        return
 
     conn = None
     try:
@@ -1211,22 +1216,36 @@ def record_prompt_classification(session_id, prompt, classification):
         "BRAINLAYER_PROMPT_CLASSIFICATION_LOG",
         os.path.expanduser("~/.local/share/brainlayer/prompt_classification_events.jsonl"),
     )
+    record_prompt_event(log_path, session_id, prompt, classification=classification)
+
+
+def record_prompt_event(log_path, session_id, prompt, **fields):
     try:
-        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        Path(log_path).parent.mkdir(parents=True, exist_ok=True)
         with open(log_path, "a", encoding="utf-8") as f:
             f.write(
                 json.dumps(
                     {
                         "session_id": session_id,
                         "prompt_hash": sha256(prompt.encode("utf-8")).hexdigest(),
-                        "classification": classification,
+                        **fields,
                         "timestamp": datetime.now(timezone.utc).isoformat(),
                     }
                 )
                 + "\n"
             )
-    except OSError:
+    except (OSError, ValueError, TypeError):
         pass
+
+
+def entity_cards_enabled():
+    override = os.environ.get("BRAINLAYER_ENTITY_CARDS")
+    if override in {"on", "off"}:
+        return override == "on"
+    try:
+        return not os.path.exists(os.path.expanduser("~/.config/brainlayer/entity-cards-off"))
+    except (OSError, ValueError):
+        return True
 
 
 def build_fts_query(keywords):
@@ -1259,14 +1278,16 @@ def fetch_matching_chunks(conn, fts_query, limit, date_from=None):
     ).fetchall()
 
 
-def inject_entity_context(lines, prompt, conn):
+def inject_entity_context(lines, prompt, conn, card_lines):
     entities = detect_entities_in_prompt(prompt, conn)
     for entity in entities[:2]:
         etype = entity["entity_type"]
         ename = entity["name"]
+        card_lines[len(lines)] = ("entity", entity["id"])
         lines.append(f"[Entity: {ename} -- {etype}]")
         entity_chunks = get_entity_chunks(entity["id"], conn, limit=1)
-        for content, created_at, project in entity_chunks:
+        for content, created_at, project, chunk_id in entity_chunks:
+            card_lines[len(lines)] = ("chunk", chunk_id)
             date = created_at[:10] if created_at else "?"
             proj = f" ({project})" if project else ""
             lines.append(f"- [{date}{proj}] {truncate(content, max_chars=120)}")
@@ -1486,18 +1507,19 @@ def main():
     fts_query = build_fts_query(keywords)
 
     lines = []
+    card_lines = {}
     if correction_category:
         lines.append(correction_notice(correction_category))
     try:
         if classification == "entity_lookup" and search_elapsed_ms(start) < DEADLINE_MS:
-            detected_entities = inject_entity_context(lines, prompt, conn)
+            detected_entities = inject_entity_context(lines, prompt, conn, card_lines)
             entities_detected = len(detected_entities)
         elif (
             classification in {"knowledge_question", "follow_up", "hebrew_query"}
             and search_elapsed_ms(start) < DEADLINE_MS
         ):
             if detected_entities and classification == "knowledge_question":
-                inject_entity_context(lines, prompt, conn)
+                inject_entity_context(lines, prompt, conn, card_lines)
 
             date_from = None
             label = "auto"
@@ -1574,7 +1596,31 @@ def main():
             survived = max(0, content_kept - result_line_start)
             new_chunk_ids = new_chunk_ids[:survived]
             new_briefs = new_briefs[:survived]
-        print("\n".join(capped))
+        # Hide cards after capping so keyword selection and dedup stay identical.
+        if card_lines:
+            enabled = entity_cards_enabled()
+            kept = len(lines) - dropped
+            visible = [entry for index, entry in card_lines.items() if index < kept]
+            if visible:
+                log_path = os.environ.get(
+                    "BRAINLAYER_ENTITY_CARD_LOG",
+                    os.path.expanduser("~/.local/share/brainlayer/entity-card-events.jsonl"),
+                )
+                record_prompt_event(
+                    log_path,
+                    session_id,
+                    prompt,
+                    state="on" if enabled else "off",
+                    entity_ids=[item for kind, item in visible if kind == "entity"],
+                    chunk_ids=[item for kind, item in visible if kind == "chunk"],
+                )
+            if not enabled:
+                capped = [line for i, line in enumerate(lines[:kept]) if i not in card_lines]
+                other_dropped = dropped - (len(card_lines) - len(visible))
+                if other_dropped:
+                    capped.append(_CAP_NOTE.format(dropped=other_dropped))
+        if capped:
+            print("\n".join(capped))
 
     # Register newly injected chunks in coordination file
     if session_id and new_chunk_ids:

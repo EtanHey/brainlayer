@@ -32,6 +32,14 @@ from .dedupe import (
     merge_existing_chunk_seen,
 )
 from .ingest_guard import recursive_mcp_output_reason
+from .number_mask import (
+    MASKED_FIELDS_KEY,
+    mask_enrichment_for_storage,
+    mask_for_storage,
+    mask_tags_for_storage,
+    mask_value_for_storage,
+    masked_fields,
+)
 from .paths import get_db_path
 from .pause import (
     DEFAULT_PAUSE_SENTINEL_PATH,
@@ -946,7 +954,8 @@ def _apply_store(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
         metadata.update(raw_metadata)
     elif raw_metadata:
         logger.warning("Skipping non-object store metadata for chunk_id=%s", event.get("chunk_id"))
-    tags, tag_findings = scrub_tags(event.get("tags"))
+    already_masked = event.get(MASKED_FIELDS_KEY) or ()
+    tags, tag_findings = scrub_tags(event.get("tags"), numbers="tags" not in already_masked)
     # Metadata carried in on the event is stored free text too (#962 review N4).
     metadata, metadata_findings = scrub_nested(metadata)
     # Content findings merge last: the quarantine count describes the chunk body.
@@ -1007,6 +1016,7 @@ def _apply_store(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
             "conversation_id": conversation_id,
             "position": position,
             "chunk_origin": detect_chunk_origin(content, explicit_chunk_origin),
+            **masked_fields("content", "summary", "tags"),
         },
     )
     _apply_store_supersedes(conn, supersedes, stored_chunk_id)
@@ -1037,6 +1047,10 @@ def _apply_watcher(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
     if not content:
         logger.warning("Skipping malformed watcher event with empty content")
         return ApplyResult()
+    # Events queued before the setting was turned on are masked before dedupe sees them.
+    already_masked = event.get(MASKED_FIELDS_KEY) or ()
+    if "content" not in already_masked:
+        content = mask_for_storage(content)
     source_file = event.get("source_file") or "realtime-watcher"
     recursive_reason = recursive_mcp_output_reason(
         content,
@@ -1047,7 +1061,10 @@ def _apply_watcher(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
     if recursive_reason:
         logger.warning("Skipping recursive MCP watcher event: %s", recursive_reason)
         return ApplyResult()
+    # A merge copies the incoming tags without the canonical insert, so mask them here.
     tags = event.get("tags")
+    if "tags" not in already_masked:
+        tags = mask_tags_for_storage(tags)
     ingested_at = int(time.time())
     metadata = dict(event.get("metadata") or {})
     if event.get("queued_at") is not None:
@@ -1069,6 +1086,7 @@ def _apply_watcher(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
         "tags": json.dumps(tags) if tags else None,
         "content_hash": _content_hash(content),
         "chunk_origin": detect_chunk_origin(content, event.get("chunk_origin")),
+        **masked_fields("content", "tags"),
     }
     if event.get("source_end_offset") is not None:
         values["source_end_offset"] = int(event["source_end_offset"])
@@ -1189,6 +1207,7 @@ def _apply_hook(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
             "importance": 5,
             "content_hash": _content_hash(content),
             "chunk_origin": detect_chunk_origin(content, event.get("chunk_origin")),
+            **masked_fields("content"),
         },
     )
     return ApplyResult(chunk_id=stored_chunk_id)
@@ -1204,8 +1223,8 @@ def _apply_enrichment(conn: apsw.Connection, event: dict[str, Any]) -> None:
     # A queued event may predate the scrub-before-cloud fix, so the drain scrubs
     # model output itself rather than trusting the producer. A scrub failure
     # raises and the event is not applied.
-    enrichment = scrub_llm_output(event.get("enrichment") or {})
-    entities = scrub_llm_output(event.get("entities"))
+    enrichment = mask_enrichment_for_storage(scrub_llm_output(event.get("enrichment") or {}))
+    entities = mask_value_for_storage(scrub_llm_output(event.get("entities")))
     cols = _columns(conn, "chunks")
     if "content_hash" in cols and event.get("content_hash"):
         row = conn.execute("SELECT content_hash, content FROM chunks WHERE id = ?", (chunk_id,)).fetchone()
@@ -1844,6 +1863,7 @@ def drain_once(
     embed_fn: Callable[[str], list[float]] | None = None,
     pause_sentinel_path: Path | None = None,
     blocked_reporter: Callable[[dict[str, Any]], None] | None = None,
+    progress_reporter: Callable[[int], None] | None = None,
 ) -> int:
     db_path = db_path or _default_db_path()
     queue_dir = queue_dir or _default_queue_dir()
@@ -1966,6 +1986,8 @@ def drain_once(
                     metrics.committed(committed_events)
                     telemetry_span.finish("commit", rows_touched=attempt_drained)
                     _record_drain_unblocked(db_path, log_path, blocked_reporter)
+                    if attempt_drained and progress_reporter is not None:
+                        progress_reporter(drained + attempt_drained)
                     # Best-effort WAL checkpoint. Keep the live writer path PASSIVE:
                     # TRUNCATE can block behind long-lived readers on the live multi-GB
                     # WAL, which stalls queue drain before it can publish health.
@@ -2188,6 +2210,25 @@ def run_daemon(
     last_queue_scan_monotonic: float | None = None
     queue_progress_state: dict[str, Any] | None = None
 
+    last_commit_report: float | None = None
+
+    def report_progress(processed: int) -> None:
+        nonlocal last_progress_at, last_commit_report
+        last_progress_at = datetime.now(timezone.utc)
+        now = time.monotonic()
+        if last_commit_report is not None and now - last_commit_report < 5:
+            return
+        try:
+            _write_drain_health(
+                health_path,
+                drain_cycles=drain_cycles,
+                drained_total=drained_total + processed,
+                last_progress_at=last_progress_at,
+            )
+            last_commit_report = now
+        except OSError:
+            logger.debug("Failed to write drain commit progress", exc_info=True)
+
     def report_state(state: dict[str, Any]) -> None:
         nonlocal cycle_state
         cycle_state = state
@@ -2216,7 +2257,9 @@ def run_daemon(
         try:
             cycle_state = {"state": "ok", "reason": ""}
             if drain_once_fn is drain_once:
-                drained = drain_once_fn(batch_size=batch_size, blocked_reporter=report_state)
+                drained = drain_once_fn(
+                    batch_size=batch_size, blocked_reporter=report_state, progress_reporter=report_progress
+                )
             else:
                 drained = drain_once_fn(batch_size=batch_size)
         except Exception as exc:

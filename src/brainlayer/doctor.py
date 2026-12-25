@@ -26,6 +26,7 @@ from typing import Any, Callable, Iterator
 
 import apsw
 
+from . import number_mask
 from .alarm import BrainLayerAlarm, build_alarm, emit_alarm
 from .chunk_write import insert_canonical_chunk
 from .config import get_brainlayer_db_config_error
@@ -342,6 +343,7 @@ class DoctorResult:
     chunk_count: int | None = None
     recent_unvectored_chunks: int | None = None
     missing_vectors: int | None = None
+    foreign_vectors: int | None = None
     index_completeness: dict[str, Any] | None = None
     queue_count: int | None = None
     queue_bytes: int | None = None
@@ -351,6 +353,7 @@ class DoctorResult:
     roundtrip_latency_seconds: float | None = None
     fts5_health: dict[str, Any] | None = None
     cli_path_shadow: dict[str, Any] | None = None
+    personal_number_mask: dict[str, Any] | None = None
 
     def fatal(self, code: str, message: str, **details: Any) -> None:
         self.issues.append(DoctorIssue(code, "fatal", message, details))
@@ -370,6 +373,42 @@ def _check_cli_path_shadow(result: DoctorResult) -> None:
         reason = f"{type(exc).__name__}: {exc}"
         result.cli_path_shadow = {"state": "warning", "reason": reason}
         result.issues.append(DoctorIssue("cli_path_shadow_check_failed", "warning", reason))
+
+
+def _check_personal_number_mask(result: DoctorResult, command_runner: CommandRunner) -> None:
+    """Show the effective setting, and whether BrainBar started before the env file last changed.
+
+    A file that changed since may have named the setting before, so its age counts even when it
+    does not name it now. Without a readable file or process list the answer is "unknown".
+    """
+    labelled, source = number_mask.effective_setting()
+    value = number_mask.LABELLED if labelled else "off"
+    result.personal_number_mask = {"value": value, "source": source, "brainbar_restart_needed": "unknown"}
+    try:
+        with open(number_mask.env_file_path(), "rb") as env_file:
+            changed_at = os.fstat(env_file.fileno()).st_mtime
+    except OSError:
+        return
+    # Elapsed time and program name only: arguments can hold anything.
+    listing = command_runner(["ps", "-axo", "etime=,comm="])
+    if getattr(listing, "returncode", 1) or not getattr(listing, "stdout", ""):
+        return
+    result.personal_number_mask["brainbar_restart_needed"] = False
+    for line in listing.stdout.splitlines():
+        elapsed, _, program = line.strip().partition(" ")
+        if program.strip().rpartition("/")[2] not in ("BrainBar", "BrainBarDaemon"):
+            continue
+        days, _, clock = elapsed.rpartition("-")
+        seconds = int(days or 0) * 86400
+        seconds += sum(int(part) * 60**i for i, part in enumerate(reversed(clock.split(":"))))
+        if time.time() - seconds < changed_at:
+            result.personal_number_mask["brainbar_restart_needed"] = True
+    if result.personal_number_mask["brainbar_restart_needed"]:
+        result.warning(
+            "personal_number_mask_restart",
+            f"{number_mask.SETTING} is {value} ({source}), and the env file changed after BrainBar started. "
+            "Restart BrainBar, the watcher and the other BrainLayer jobs so that all of them use the same value.",
+        )
 
 
 def _probe_cli_path_shadow(result: DoctorResult) -> None:
@@ -923,6 +962,30 @@ def _check_vector_coverage(
         result.fatal("vector_parity_failed", f"could not check vector parity: {exc}")
 
 
+def _check_vector_model(config: DoctorConfig, result: DoctorResult, snapshot: apsw.Connection | None) -> None:
+    """Stored vectors must come from the indexing model. Cheap: reads the binary table only.
+
+    A foreign float vector beside good bits, a mismatched pair or a missing row needs
+    `brainlayer repair-vectors check`. A store without a binary table is not checked here.
+    """
+    from .vector_repair import count_foreign_vectors
+
+    try:
+        with nullcontext(snapshot) if snapshot is not None else closing(_ro_conn(config.db_path)) as conn:
+            counts = count_foreign_vectors(conn)
+        result.foreign_vectors = counts["foreign"] if counts else None
+        if result.foreign_vectors:
+            result.warning(
+                "foreign_vectors",
+                "stored binary vectors do not match the indexing model; vector search cannot find these notes "
+                "(`repair-vectors check` also reads the float vectors)",
+                count=result.foreign_vectors,
+                remediation="brainlayer repair-vectors census",
+            )
+    except Exception as exc:
+        result.warning("vector_model_check_failed", f"could not check stored vectors: {exc}")
+
+
 def _check_index_coverage(config: DoctorConfig, result: DoctorResult, snapshot: apsw.Connection | None) -> None:
     try:
         completeness = _index_completeness(
@@ -1016,6 +1079,7 @@ def _check_database(
 
     if result.chunk_count and result.chunk_count > 0:
         _check_vector_coverage(config, result, now, snapshot)
+        _check_vector_model(config, result, snapshot)
         if config.index_completeness_enabled:
             _check_index_coverage(config, result, snapshot)
 
@@ -1203,6 +1267,7 @@ def run_doctor(
     result = DoctorResult(checked_at=now.isoformat(), ok=True, exit_code=0)
 
     _check_cli_path_shadow(result)
+    _check_personal_number_mask(result, command_runner)
 
     db_config_error = get_brainlayer_db_config_error()
     if db_config_error is not None:

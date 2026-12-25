@@ -45,6 +45,7 @@ from .content_class import classify_content_class
 from .dedupe import find_duplicate, merge_duplicate_chunk, merge_existing_chunk_content, merge_existing_chunk_seen
 from .ingest_guard import reject_recursive_mcp_output
 from .memory_types import VALID_MEMORY_TYPES
+from .number_mask import masked_fields
 from .source_visibility import is_hidden_source_class
 from .system_prompt_guard import looks_like_system_prompt
 from .vector_store import VectorStore
@@ -335,6 +336,7 @@ def store_memory(
                         "simhash_band_1": dedupe_fields.bands[1],
                         "simhash_band_2": dedupe_fields.bands[2],
                         "simhash_band_3": dedupe_fields.bands[3],
+                        **masked_fields("content", "metadata", "summary", "tags"),
                     }
                     if conversation_id is not None:
                         position_row = cursor.execute(

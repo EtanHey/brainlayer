@@ -77,7 +77,9 @@ def test_adapter_filters_after_scrub_without_renumbering(tmp_path, monkeypatch, 
         monkeypatch.setattr(
             adapter,
             "scrub_for_storage",
-            lambda text, metadata: ("", metadata) if text == empty else real_scrub(text, metadata),
+            lambda text, metadata, **options: (
+                ("", metadata) if text == empty else real_scrub(text, metadata, **options)
+            ),
         )
     bodies = ["First synthetic survivor is retained.", empty, "Last synthetic survivor is retained."]
     chunks = [Chunk(s, ContentType.USER_MESSAGE, ContentValue.HIGH, {"allow_duplicate": True}, len(s)) for s in bodies]

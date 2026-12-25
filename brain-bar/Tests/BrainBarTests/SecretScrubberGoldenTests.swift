@@ -116,6 +116,68 @@ final class SecretScrubberGoldenTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(started), 2.0)
     }
 
+    func testEscapedLabelRunsAreFast() {
+        let units = [
+            ("providers", "api_key=ntn_" + String(repeating: "0", count: 46) + ":token="),
+            ("hyphens", "key-"), ("slashes", "\\"), ("quotes", "\\\""),
+            ("labels", "key\\\""), ("separators", "k_key\\\": "),
+            ("end-slash", "key\\"), ("three-slashes", "k_key" + String(repeating: "\\", count: 3)),
+        ]
+        let size = 128 * 1024
+        for (name, unit) in units {
+            let text = String(String(repeating: unit, count: size / unit.count + 1).prefix(size))
+            let started = Date()
+            _ = SecretScrubber.scrub(text)
+            let elapsed = Date().timeIntervalSince(started)
+            print("128 KiB scrub \(name) \(elapsed) seconds")
+            XCTAssertLessThan(elapsed, 2.0, name)
+        }
+    }
+
+    func testNamesCodeReferencesAndBotTokensAreFast() {
+        let units = [
+            ("", "stable_key=review:quiet-winter-garden:project-checklist "),
+            ("", "stable_key=abcd1-efgh2-ijkl3-mnop4-qrst5 "),
+            ("stable_key=", "quiet-winter-"),
+            ("", "stable_key=" + String(repeating: "AbcDef", count: 13) + " "),
+            ("api_key=process.env.", "ABCD_"),
+            ("", "0123456789:"),
+            ("", "0123456789:" + String(repeating: "A", count: 36)),
+            ("", "0123456789:AA"),
+            ("", "key=aB3dE5gH7jK9mN1p:0123456789:AA" + String(repeating: "0", count: 33) + " "),
+        ]
+        let size = 256 * 1024
+        for (prefix, unit) in units {
+            let text = String((prefix + String(repeating: unit, count: size / unit.count + 1)).prefix(size))
+            let started = Date()
+            _ = SecretScrubber.scrub(text)
+            XCTAssertLessThan(Date().timeIntervalSince(started), 2.0, unit)
+        }
+    }
+
+    func testLongAssignmentsAcrossWindows() {
+        let unit = "abcdefghijklmnopqrstuvwxyzABCDEF"
+        let value = String(repeating: unit, count: 32_768)
+        let line = "api_key=\"" + String(repeating: unit, count: 40) + "\""
+        let stride = SecretScrubber.maxScanUnits - SecretScrubber.windowOverlapUnits
+        let gap = String(repeating: " ", count: stride - line.utf16.count)
+        for count in [4, 8, 16] {
+            let prefix = String(repeating: " ", count: 130_000)
+            let input = prefix + Array(repeating: line, count: count).joined(separator: gap)
+            let expected = prefix + Array(repeating: "api_key=\"[REDACTED:assignment]\"", count: count).joined(separator: gap)
+            let started = Date()
+            let result = SecretScrubber.scrub(input)
+            print("scrub \(count) window edges \(Date().timeIntervalSince(started)) seconds")
+            XCTAssertTrue(result.text == expected)
+            XCTAssertEqual(result.redactions.count, count)
+        }
+        let started = Date()
+        let result = SecretScrubber.scrub("api_key=" + value)
+        print("scrub 1 MiB value \(Date().timeIntervalSince(started)) seconds")
+        XCTAssertTrue(result.text == "api_key=[REDACTED:assignment]")
+        XCTAssertEqual(SecretScrubber.scrub(result.text).text, result.text)
+    }
+
     func testThousandsOfFindingsAreFast() {
         let value = "aB3dE5gH7jK9mN1pQ2rS4tU6vW8xY0zC"
         let line = "\"api_key\":\"\(value)\","

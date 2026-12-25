@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import apsw
+import pytest
 
 from brainlayer.mcp.search_handler import _brain_recall, _brain_search
 
@@ -303,16 +304,16 @@ class TestBrainSearchToSearch:
     def test_include_checkpoints_does_not_skip_entity_routing(self):
         """include_checkpoints widens checkpoint visibility but keeps entity-aware routing active."""
         store = MagicMock(count=MagicMock(return_value=100))
-        store.kg_hybrid_search.return_value = {
-            "chunks": {
-                "ids": [["chunk-1"]],
-                "documents": [["entity checkpoint context"]],
-                "metadatas": [[{"project": "brainlayer", "source_file": "test", "created_at": "2026-05-16"}]],
-                "distances": [[0.1]],
-            }
+        store.hybrid_search.return_value = {
+            "ids": [["chunk-1"]],
+            "documents": [["entity checkpoint context"]],
+            "metadatas": [[{"project": "brainlayer", "source_file": "test", "created_at": "2026-05-16"}]],
+            "distances": [[0.1]],
         }
+        store.enrich_results_with_session_context.side_effect = lambda results: results
         with (
             patch("brainlayer.mcp.search_handler._get_vector_store", return_value=store),
+            patch("brainlayer.mcp.search_handler._helper_route_enabled", return_value=False),
             patch(
                 "brainlayer.mcp.search_handler._get_embedding_model",
                 return_value=MagicMock(embed_query=MagicMock(return_value=[0.1] * 1024)),
@@ -321,15 +322,10 @@ class TestBrainSearchToSearch:
                 "brainlayer.mcp.search_handler._detect_entities",
                 return_value=[{"id": "e1", "name": "Etan", "entity_type": "person"}],
             ) as mock_detect,
-            patch("brainlayer.mcp.search_handler._kg_facts_sql", return_value=[]),
-            patch(
-                "brainlayer.mcp.search_handler._search",
-                new_callable=AsyncMock,
-                return_value=MagicMock(),
-            ) as mock_search,
+            patch("brainlayer.mcp.search_handler._kg_facts_sql", return_value=[{"source": "Etan"}]) as facts,
             patch("brainlayer.mcp.search_handler._normalize_project_name", return_value=None),
         ):
-            asyncio.run(
+            _, structured = asyncio.run(
                 _brain_search(
                     query="Etan checkpoint context",
                     include_checkpoints=True,
@@ -337,24 +333,25 @@ class TestBrainSearchToSearch:
             )
 
         mock_detect.assert_called_once_with("Etan checkpoint context", store)
-        store.kg_hybrid_search.assert_called_once()
-        assert store.kg_hybrid_search.call_args[1]["include_checkpoints"] is True
-        mock_search.assert_not_awaited()
+        store.hybrid_search.assert_called_once()
+        assert store.hybrid_search.call_args[1]["include_checkpoints"] is True
+        assert facts.call_args.kwargs["include_checkpoints"] is True
+        assert structured["entity"] == "Etan" and structured["results"][0]["chunk_id"] == "chunk-1"
+        store.kg_hybrid_search.assert_not_called()
 
     def test_source_all_does_not_skip_entity_routing(self):
         """source='all' means unfiltered global search, not an active source filter."""
         store = MagicMock(count=MagicMock(return_value=100))
-        store.kg_hybrid_search.return_value = {
-            "chunks": {
-                "ids": [[]],
-                "documents": [[]],
-                "metadatas": [[]],
-                "distances": [[]],
-            }
+        store.hybrid_search.return_value = {
+            "ids": [[]],
+            "documents": [[]],
+            "metadatas": [[]],
+            "distances": [[]],
         }
         fact_items = [{"source": "Etan", "relation": "works_on", "target": "BrainLayer"}]
         with (
             patch("brainlayer.mcp.search_handler._get_vector_store", return_value=store),
+            patch("brainlayer.mcp.search_handler._helper_route_enabled", return_value=False),
             patch("brainlayer.mcp.search_handler._expanded_fts_query", return_value=None),
             patch(
                 "brainlayer.mcp.search_handler._get_embedding_model",
@@ -365,11 +362,6 @@ class TestBrainSearchToSearch:
                 return_value=[{"id": "e1", "name": "Etan", "entity_type": "person"}],
             ) as mock_detect,
             patch("brainlayer.mcp.search_handler._kg_facts_sql", return_value=fact_items),
-            patch(
-                "brainlayer.mcp.search_handler._search",
-                new_callable=AsyncMock,
-                return_value=MagicMock(),
-            ) as mock_search,
             patch("brainlayer.mcp.search_handler._normalize_project_name", return_value=None),
         ):
             _content, structured = asyncio.run(
@@ -380,8 +372,8 @@ class TestBrainSearchToSearch:
             )
 
         mock_detect.assert_called_once_with("Etan BrainLayer context", store)
-        store.kg_hybrid_search.assert_called_once()
-        mock_search.assert_not_awaited()
+        store.hybrid_search.assert_called_once()
+        store.kg_hybrid_search.assert_not_called()
         assert structured["entity"] == "Etan"
         assert structured["facts"] == fact_items
 
@@ -389,23 +381,22 @@ class TestBrainSearchToSearch:
 class TestKgDegradeObservability:
     """KG hybrid degrade paths should be visible in structured output and logs."""
 
+    @pytest.fixture(autouse=True)
+    def isolate_telemetry(self, monkeypatch):
+        monkeypatch.delenv("AXIOM_TOKEN", raising=False)
+
     def _run_entity_search_with_degraded_hybrid(
         self,
         *,
         fact_items=None,
-        search_fallback=None,
     ):
         store = MagicMock(count=MagicMock(return_value=100))
-        store.kg_hybrid_search.side_effect = RuntimeError("embedding backend unavailable")
+        store.hybrid_search.side_effect = RuntimeError("embedding backend unavailable")
         fact_items = [] if fact_items is None else fact_items
-        search_fallback = (
-            ([MagicMock(type="text", text="fallback")], {"query": "Etan BrainLayer context", "total": 0})
-            if search_fallback is None
-            else search_fallback
-        )
 
         with (
             patch("brainlayer.mcp.search_handler._get_vector_store", return_value=store),
+            patch("brainlayer.mcp.search_handler._helper_route_enabled", return_value=False),
             patch(
                 "brainlayer.mcp.search_handler._get_embedding_model",
                 return_value=MagicMock(embed_query=MagicMock(return_value=[0.1] * 1024)),
@@ -415,22 +406,19 @@ class TestKgDegradeObservability:
                 return_value=[{"id": "e1", "name": "Etan", "entity_type": "person"}],
             ),
             patch("brainlayer.mcp.search_handler._kg_facts_sql", return_value=fact_items),
-            patch(
-                "brainlayer.mcp.search_handler._search",
-                new_callable=AsyncMock,
-                return_value=search_fallback,
-            ) as mock_search,
             patch("brainlayer.mcp.search_handler._normalize_project_name", return_value=None),
         ):
             result = asyncio.run(_brain_search(query="Etan BrainLayer context"))
 
-        return result, store, mock_search
+        store.hybrid_search.assert_called_once()
+        store.kg_hybrid_search.assert_not_called()
+        return result
 
     def test_kg_degrade_emits_structured_reason(self):
         """Runtime hybrid failures expose a stable reason in structuredContent."""
         _content, structured = self._run_entity_search_with_degraded_hybrid(
             fact_items=[{"source": "Etan", "relation": "works_on", "target": "BrainLayer"}]
-        )[0]
+        )
 
         assert structured["kg_degraded"] is True
         assert structured["kg_degrade_reason"] == "embedding_or_model"
@@ -452,16 +440,16 @@ class TestKgDegradeObservability:
             for message in messages
         )
 
-    def test_kg_degrade_fall_through_logs(self, caplog):
-        """Hybrid degrade is logged even when empty KG output falls back to normal search."""
+    def test_kg_degrade_without_facts_preserves_error_and_logs(self, caplog):
+        """Without a card or notes, expose the error without repeating the failed search."""
         caplog.set_level(logging.WARNING, logger="brainlayer.mcp._shared")
 
-        _result, _store, mock_search = self._run_entity_search_with_degraded_hybrid(fact_items=[])
+        result = self._run_entity_search_with_degraded_hybrid(fact_items=[])
 
-        mock_search.assert_awaited_once()
+        assert result.is_error is True
         messages = [record.getMessage() for record in caplog.records]
         assert any(
-            "KG degrade hidden by fall-through" in message
+            "KG hybrid search degraded" in message
             and "reason=embedding_or_model" in message
             and "entity=Etan" in message
             for message in messages
@@ -470,12 +458,13 @@ class TestKgDegradeObservability:
     def test_sqlite_vec_knn_sqLError_does_not_run_second_hybrid_search(self):
         """sqlite-vec KNN errors must not pay KG hybrid and then full hybrid fallback."""
         store = MagicMock(count=MagicMock(return_value=100))
-        store.kg_hybrid_search.side_effect = apsw.SQLError(
+        store.hybrid_search.side_effect = apsw.SQLError(
             "k value in knn query too large, provided 4290 and the limit is 4096"
         )
 
         with (
             patch("brainlayer.mcp.search_handler._get_vector_store", return_value=store),
+            patch("brainlayer.mcp.search_handler._helper_route_enabled", return_value=False),
             patch(
                 "brainlayer.mcp.search_handler._get_embedding_model",
                 return_value=MagicMock(embed_query=MagicMock(return_value=[0.1] * 1024)),
@@ -485,17 +474,12 @@ class TestKgDegradeObservability:
                 return_value=[{"id": "e1", "name": "Etan", "entity_type": "person"}],
             ),
             patch("brainlayer.mcp.search_handler._kg_facts_sql", return_value=[]),
-            patch(
-                "brainlayer.mcp.search_handler._search",
-                new_callable=AsyncMock,
-                return_value=([MagicMock(type="text", text="fallback")], {"total": 1}),
-            ) as mock_search,
             patch("brainlayer.mcp.search_handler._normalize_project_name", return_value=None),
         ):
             _content, structured = asyncio.run(_brain_search(query="Etan BrainLayer context"))
 
-        store.kg_hybrid_search.assert_called_once()
-        mock_search.assert_not_awaited()
+        store.hybrid_search.assert_called_once()
+        store.kg_hybrid_search.assert_not_called()
         assert structured["kg_degraded"] is True
         assert structured["kg_degrade_reason"] == "sqlite_vec_knn"
         assert structured["total"] == 0

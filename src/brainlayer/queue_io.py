@@ -13,6 +13,7 @@ import sys
 import time
 import uuid
 import warnings
+from collections.abc import Iterable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -31,18 +32,40 @@ class WatcherQueuePublishError(OSError):
     """The watcher batch could not be durably queued; retain its inputs for replay."""
 
 
+class ArchiveCheckpointHeldError(OSError):
+    """An archive reread could not be checked against the store; retain the whole batch for replay."""
+
+    source_file: str | None = None
+
+
 def _safe_source_name(source: str) -> str:
     safe = "".join(char if char.isalnum() or char in {".", "_", "-"} else "_" for char in source)
     return safe.strip("._-") or "queue"
 
 
-def get_queue_dir() -> Path:
+def get_queue_dir(*, override: str | None = None) -> Path:
     from .paths import _guard_test_runtime_path
 
-    env = os.environ.get("BRAINLAYER_QUEUE_DIR")
+    env = override if override is not None else os.environ.get("BRAINLAYER_QUEUE_DIR")
     if env:
         return _guard_test_runtime_path(Path(env).expanduser(), source="BRAINLAYER_QUEUE_DIR")
     return _guard_test_runtime_path(Path.home() / ".brainlayer" / "queue", source="canonical queue path")
+
+
+RECENT_WRITE_GRACE_SECONDS = 180.0
+
+
+def recent_queue_writes(
+    files: Iterable[Path], now_ts: float, grace_seconds: float = RECENT_WRITE_GRACE_SECONDS
+) -> Iterator[Path]:
+    """Yield recent publications, tolerating a concurrent drain between listing and stat."""
+    for path in files:
+        try:
+            modified = path.stat().st_mtime
+        except FileNotFoundError:
+            continue
+        if now_ts - modified < grace_seconds:
+            yield path
 
 
 def _sync_queue_fd(fd: int) -> None:
@@ -158,6 +181,27 @@ def enqueue_jsonl(event: dict[str, Any], *, source: str, queue_dir: Path | None 
     return enqueue_jsonl_batch([event], source=source, queue_dir=queue_dir)
 
 
+def mask_queue_tags(event: dict[str, Any]) -> dict[str, Any]:
+    """The event with the tags its file may hold: scrubbed, masked, and marked as masked.
+
+    Unchanged while the number mask is off. A mask that fails raises, so raw tags are never queued.
+    """
+    from .number_mask import MASKED_FIELDS_KEY, enabled, mask_tags_for_storage
+
+    done = event.get(MASKED_FIELDS_KEY) or []
+    tags = event.get("tags")
+    if not tags or "tags" in done or not enabled():
+        return event
+    from .pipeline.secret_scrub import merge_scrub_metadata, scrub_tags
+
+    # A credential goes first: masking digits inside one would hide it from its pattern.
+    tags, found = scrub_tags(tags, numbers=False)
+    event = {**event, "tags": mask_tags_for_storage(tags), MASKED_FIELDS_KEY: [*done, "tags"]}
+    if found:
+        event["metadata"] = merge_scrub_metadata(event.get("metadata"), found)
+    return event
+
+
 def enqueue_store(
     *,
     content: str,
@@ -175,21 +219,22 @@ def enqueue_store(
     conversation_id = metadata.pop("conversation_id", None)
     chunk_id = metadata.pop("chunk_id", None) or f"manual-{uuid.uuid4().hex[:16]}"
     created_at = created_at or datetime.now(timezone.utc).isoformat()
+    event = {
+        "kind": "store_memory",
+        "chunk_id": chunk_id,
+        "content": content,
+        "memory_type": memory_type,
+        "project": project,
+        "tags": tags,
+        "importance": importance,
+        "created_at": created_at,
+        "chunk_origin": chunk_origin,
+        "conversation_id": conversation_id,
+        "supersedes": supersedes,
+        "metadata": {key: value for key, value in metadata.items() if value is not None},
+    }
     return enqueue_jsonl(
-        {
-            "kind": "store_memory",
-            "chunk_id": chunk_id,
-            "content": content,
-            "memory_type": memory_type,
-            "project": project,
-            "tags": tags,
-            "importance": importance,
-            "created_at": created_at,
-            "chunk_origin": chunk_origin,
-            "conversation_id": conversation_id,
-            "supersedes": supersedes,
-            "metadata": {key: value for key, value in metadata.items() if value is not None},
-        },
+        mask_queue_tags(event),
         source=source,
         queue_dir=queue_dir,
     )
@@ -213,6 +258,7 @@ def _watcher_chunk_event(
     content_class: str | None = None,
     provenance_class: str | None = None,
     source_class: str | None = None,
+    numbers_masked: list[str] | None = None,
 ) -> dict[str, Any]:
     event = {
         "kind": "watcher_chunk",
@@ -237,7 +283,9 @@ def _watcher_chunk_event(
         event["provenance_class"] = provenance_class
     if source_class is not None:
         event["source_class"] = source_class
-    return event
+    if numbers_masked is not None:
+        event["numbers_masked"] = numbers_masked
+    return mask_queue_tags(event)
 
 
 def enqueue_watcher_chunk(
@@ -258,6 +306,7 @@ def enqueue_watcher_chunk(
     content_class: str | None = None,
     provenance_class: str | None = None,
     source_class: str | None = None,
+    numbers_masked: list[str] | None = None,
     queue_dir: Path | None = None,
 ) -> Path:
     event = _watcher_chunk_event(
@@ -277,6 +326,7 @@ def enqueue_watcher_chunk(
         content_class=content_class,
         provenance_class=provenance_class,
         source_class=source_class,
+        numbers_masked=numbers_masked,
     )
     return enqueue_jsonl(event, source="watcher", queue_dir=queue_dir)
 
@@ -411,6 +461,13 @@ def enqueue_enrichment_update(
     )
 
 
+def _with_masked_tags(enrichment: dict[str, Any]) -> dict[str, Any]:
+    # No marker here: the drain masks the whole enrichment, its tags included.
+    if not isinstance(enrichment, dict) or not enrichment.get("tags"):
+        return enrichment
+    return {**enrichment, "tags": mask_queue_tags({"tags": enrichment["tags"]})["tags"]}
+
+
 def enqueue_enrichment_updates(
     updates: list[dict[str, Any]],
     *,
@@ -420,7 +477,7 @@ def enqueue_enrichment_updates(
         {
             "kind": "enrichment_update",
             "chunk_id": update["chunk_id"],
-            "enrichment": update["enrichment"],
+            "enrichment": _with_masked_tags(update["enrichment"]),
             "content_hash": update.get("content_hash"),
             "entities": update.get("entities"),
             "chunk_origin": update.get("chunk_origin"),

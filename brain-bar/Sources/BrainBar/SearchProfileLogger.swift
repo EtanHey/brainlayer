@@ -83,3 +83,59 @@ private extension Double {
         return (self * divisor).rounded() / divisor
     }
 }
+
+/// Request-local. Only the calling router touches this, even after a worker times out.
+final class SearchTiming {
+    var waitMS = 0.0
+    var localMS: Double?
+    var kgMS = 0.0
+    var formatMS = 0.0
+    var helper: [String: Any] = [:]
+
+    func waiting<T>(_ body: () throws -> T) rethrows -> T {
+        let start = SearchProfileLogger.now()
+        defer { waitMS = SearchProfileLogger.durationMS(since: start) }
+        return try body()
+    }
+
+    func wire(totalMS: Double) -> [String: Decimal] {
+        // Allocate in tenths, bounded by each parent interval. Never trust a
+        // helper duration (or convert it to Int before checking its range).
+        func ticks(_ value: Double) -> Int {
+            guard value.isFinite, value >= 0, value < 1e12 else { return 0 }
+            return Int((value * 10).rounded())
+        }
+        func reported(_ key: String) -> Double {
+            let value = (helper[key] as? NSNumber)?.doubleValue ?? 0
+            return value.isFinite && value >= 0 && value < 1e12 ? value : 0
+        }
+        let total = ticks(totalMS)
+        let wait = min(total, ticks(waitMS))
+        let inner = min(wait, ticks(reported("t")))
+        var leafMS = 0.0
+        var remaining = inner
+        var values = ["t": total, "w": wait - inner]
+        for key in ["e", "k", "v", "f", "r", "g", "p"] where helper[key] != nil {
+            let duration = reported(key)
+            leafMS += duration
+            let part = min(remaining, ticks(duration))
+            values[key] = part
+            remaining -= part
+        }
+        if helper["t"] != nil { values["h"] = remaining }
+        let kg = min(total - wait, ticks(kgMS))
+        let format = min(total - wait - kg, ticks(formatMS))
+        values["g", default: 0] += kg
+        values["p", default: 0] += format
+        let remainder = total - wait - kg - format
+        if let localMS { values["l"] = min(remainder, ticks(localMS)) }
+        values["u"] = remainder - (values["l"] ?? 0)
+        var result = values.mapValues { Decimal($0) / 10 }
+        // Compare at helper precision before rounding individual stages to tenths.
+        if helper["t"] != nil && (leafMS * 1000).rounded() > (reported("t") * 1000).rounded() {
+            result["o"] = 1
+        }
+        if (helper["c"] as? NSNumber)?.doubleValue == 1 { result["c"] = 1 }
+        return result
+    }
+}

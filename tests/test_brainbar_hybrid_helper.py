@@ -135,6 +135,7 @@ def test_helper_routes_brain_search_to_python_mcp_with_source_all_default(monkey
         }
     )
 
+    assert response["metadata"].pop("ms")["t"] >= 0
     assert response == {
         "ok": True,
         "text": "hybrid result manual-a0b8a",
@@ -199,6 +200,7 @@ def test_helper_preserves_brain_search_mcp_error(monkeypatch, tmp_path):
     helper = HybridSearchHelper(socket_path=tmp_path / "helper.sock", db_path=tmp_path / "test.db")
     response = helper._handle_request({"method": "brain_search", "arguments": {"query": "x"}})
 
+    assert response["metadata"].pop("ms")["t"] >= 0
     assert response == {
         "ok": True,
         "text": "Invalid detail='verbose'",
@@ -321,3 +323,28 @@ def test_python_mcp_brain_search_never_forwards_a_client_profile_query_id(monkey
     assert "profile_query_id" not in kwargs
     assert "_profile_query_id" not in kwargs
     assert [key for key, value in kwargs.items() if value == client_value] == ["query"]
+
+
+def test_concurrent_request_timings_are_private(monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from brainlayer import search_profile
+
+    barrier = Barrier(2)
+    monkeypatch.delenv("BRAINLAYER_SEARCH_PROFILE", raising=False)
+
+    async def fake_search(**kwargs):
+        search_profile.emit("search.helper", "embed", dur_ms=float(kwargs["query"]))
+        barrier.wait(timeout=3)
+        return [], {"results": []}
+
+    monkeypatch.setattr("brainlayer.mcp.search_handler._brain_search", fake_search)
+
+    def run(value):
+        helper = HybridSearchHelper(socket_path=tmp_path / "unused.sock", db_path=tmp_path / "unused.db")
+        return helper._handle_request({"method": "brain_search", "arguments": {"query": str(value)}})
+
+    with ThreadPoolExecutor(2) as pool:
+        answers = list(pool.map(run, [12, 34]))
+    assert [a["metadata"]["ms"]["e"] for a in answers] == [12, 34]

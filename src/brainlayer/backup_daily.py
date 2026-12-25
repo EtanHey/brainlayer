@@ -103,6 +103,7 @@ BACKUP_DEFERRED_EXIT_CODE = 75
 BACKUP_LOCAL_MAX_AGE_HOURS_ENV = "BRAINLAYER_BACKUP_LOCAL_MAX_AGE_HOURS"
 BACKUP_REUSE_VERIFIED_MAX_AGE_HOURS_ENV = "BRAINLAYER_BACKUP_REUSE_VERIFIED_MAX_AGE_HOURS"
 BACKUP_SUPERVISED_CHILD_ENV = "BRAINLAYER_BACKUP_SUPERVISED_CHILD"
+BACKUP_RUN_ID_ENV = "BRAINLAYER_BACKUP_RUN_ID"
 BACKUP_INVOCATION_ENV = "BRAINLAYER_BACKUP_INVOCATION_ID"
 # Policy fields are measured for the current process (S3) and upload thread.
 _POLICY_RECEIPT_KEYS = frozenset(
@@ -383,6 +384,8 @@ def _append_json_log(path: Path, payload: dict[str, Any]) -> None:
     }
     if "uploaded" in payload:
         payload.setdefault("snapshot_created_at", None)
+    if run_id := os.environ.get(BACKUP_RUN_ID_ENV):
+        payload["run_id"] = run_id  # Runs overlap in this log; the overdue alarm names only its own run's error.
     path = Path(path).expanduser()
     path.parent.mkdir(parents=True, exist_ok=True)
     with os.fdopen(os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600), "a", encoding="utf-8") as handle:
@@ -4149,14 +4152,26 @@ def _local_upload_receipt(
     ):
         if any(receipt.get(k) != context.get(k) for k in ("db", "machine_id", "drive_folder", "backup_log_provenance")):
             continue
-        if receipt.get("local_verified") is not True:
-            continue
         path = Path(receipt["snapshot"])
         if path.parent.resolve() != staging_dir.resolve() or (
             snapshot_names is not None and path.name not in snapshot_names
         ):
             continue
         if receipt.get("uploaded") is True and receipt.get("verified") is True:
+            # A selected recovery may have waited behind the uploader that finished it.
+            # Batch scans still skip completed snapshots and look for pending work.
+            expected_sha = os.environ.get("BRAINLAYER_BACKUP_UPLOAD_SHA256")
+            artifact = receipt.get("local_artifact")
+            if (
+                isinstance(snapshot_name, str)
+                and (not expected_sha or (isinstance(artifact, dict) and artifact.get("sha256") == expected_sha))
+                and "error_type" not in receipt
+                and not receipt.get("verification_error")
+                and receipt.get("drive_md5_match") is not False
+            ):
+                return receipt
+            continue
+        if receipt.get("local_verified") is not True:
             continue
         if not _local_snapshot_intact(receipt):
             invalid = f"Local snapshot missing or changed: {path.name}; upload abandoned"
@@ -4675,19 +4690,16 @@ def run_backup(
             now = dt.datetime.fromisoformat(result["attempted_at"])
             if created and local_backup_date(created) == local_backup_date(now) and _local_snapshot_intact(local):
                 return reuse(local)
-        if (
-            phase == "upload"
-            and local is not None
-            and (expected_sha := os.environ.get("BRAINLAYER_BACKUP_UPLOAD_SHA256"))
-        ):
-            if local["local_artifact"]["sha256"] != expected_sha:
+        if phase == "upload":
+            expected_sha = os.environ.get("BRAINLAYER_BACKUP_UPLOAD_SHA256")
+            if local is None or (local.get("uploaded") is True and local.get("verified") is True):
+                if local is None and os.environ.get("BRAINLAYER_BACKUP_UPLOAD_SNAPSHOT"):
+                    raise RuntimeError("Selected recovery snapshot is no longer pending or intact")
+                nothing_pending = True
+                result["upload_state"] = "nothing_pending"
+                return result
+            if expected_sha and local["local_artifact"]["sha256"] != expected_sha:
                 raise RuntimeError("Selected recovery snapshot identity changed")
-        if phase == "upload" and local is None:
-            if os.environ.get("BRAINLAYER_BACKUP_UPLOAD_SNAPSHOT"):
-                raise RuntimeError("Selected recovery snapshot is no longer pending or intact")
-            nothing_pending = True
-            result["upload_state"] = "nothing_pending"
-            return result
         stalled = _stalled_uploads(resolved_log_path, result, Path(staging_dir)) if upload else []
         candidate = None
         for r in stalled:
@@ -5415,6 +5427,35 @@ def _parse_cli_args(argv: list[str]) -> None:
 def main(argv: list[str] | None = None) -> int:
     # Library callers pass nothing; only the ``python -m`` entry forwards sys.argv.
     _parse_cli_args([] if argv is None else argv)
+    if _env_flag_enabled(BACKUP_SUPERVISED_CHILD_ENV):
+        return _admit_and_run()
+    from . import backup_overdue
+    from .backup_heavy_gate import _escalation
+
+    phase = os.environ.get("BRAINLAYER_BACKUP_PHASE", "all")
+    key = "backup-snapshot" if phase == "snapshot" else "backup-daily"
+    # The child inherits it, so every receipt of this run carries it.
+    run_id = os.environ[BACKUP_RUN_ID_ENV] = uuid.uuid4().hex
+    code, problem = None, "it was interrupted"
+    try:
+        code = _admit_and_run()
+        problem = f"it ended with exit code {code} and no verified backup"
+    except SystemExit as exc:
+        problem = f"it was stopped (exit code {exc.code})"
+        raise
+    except Exception as exc:
+        problem = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        # The receipt decides, not the exit code: a verified backup can still end in an error.
+        _escalation("clear_if_verified", module=backup_overdue)
+        if phase != "upload":  # However the run ended, the backup may be overdue by now.
+            _escalation("after_run", key, run_id, code == BACKUP_DEFERRED_EXIT_CODE, problem, module=backup_overdue)
+        os.environ.pop(BACKUP_RUN_ID_ENV, None)
+    return code
+
+
+def _admit_and_run() -> int:
     timeout_seconds = _configured_backup_timeout_seconds()
     snapshot_phase = os.environ.get("BRAINLAYER_BACKUP_PHASE") == "snapshot"
     deadline = None

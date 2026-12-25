@@ -78,10 +78,15 @@ jobs:
               - 'src/brainlayer/jsonl_backup.py'
               - 'src/brainlayer/health_verdict.py'
               - 'src/brainlayer/backup_daily.py'
+              - 'src/brainlayer/backup_clone.py'
+              - 'src/brainlayer/backup_heavy_gate.py'
+              - 'src/brainlayer/backup_retention.py'
+              - 'src/brainlayer/backup_sleep.py'
               - 'src/brainlayer/maintenance.py'
               - 'src/brainlayer/maintenance_calendar.py'
               - 'src/brainlayer/job_alerts.py'
               - 'src/brainlayer/health_facts.py'
+              - 'src/brainlayer/session_coverage.py'
               - '.github/workflows/ci.yml'
             ingest_coverage_tla:
               - 'formal/ingest-coverage/**'
@@ -400,9 +405,9 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
-    # 60 = the 3000s unit deadline + ~5 min setup (disk, caches, install: ~285s on a passing 3.12 job,
-    # run 44925060329) + ~1 min of post-test gates, with headroom, so the named ci-unit deadline fires first.
-    timeout-minutes: 60
+    # 90 = the 4200s unit deadline + ~10 min setup (disk, caches, install: 563s on a passing 3.13 job,
+    # run 51588896031) + ~2 min of post-test gates, with headroom, so the named ci-unit deadline fires first.
+    timeout-minutes: 90
     strategy:
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
@@ -473,14 +478,14 @@ jobs:
                       time.sleep(delay)
           PY
 
-      # On 2026-11-21, #1837's 3.12 suite passed in 2390.11s but hit the 2400s deadline
-      # (run 44929496633, job 136922786971). 3000s keeps a hard bound; the 60m job leaves setup room.
+      # On 2026-12-24 the 3.13 suite took 2913s and 2854s of 3000s on main (runs 51588896031 and
+      # 51557785478), and a 3.12 job was killed at 99% (run 51606019126). 4200s keeps a hard bound.
       - name: Unit tests
         env:
           HF_HUB_OFFLINE: "1"
           TRANSFORMERS_OFFLINE: "1"
         run: >
-          python scripts/ci/run_with_deadline.py --seconds 3000 --label ci-unit --
+          python scripts/ci/run_with_deadline.py --seconds 4200 --label ci-unit --
           pytest tests/ -v --tb=short --timeout=300 --timeout-method=thread -m "not integration and not live and not crash_sweep" -x
           --ignore=tests/test_eval_framework.py
           --ignore=tests/test_follow_up_rewrite.py

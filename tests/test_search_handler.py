@@ -15,7 +15,7 @@ from brainlayer.vector_store import VectorStore
 @pytest.mark.parametrize("hybrid", [False, True])
 @pytest.mark.parametrize("fast_profile", [False, True])
 async def test_search_bounds_real_fts_constructor_schema_retry(tmp_path, monkeypatch, persistent, hybrid, fast_profile):
-    """DDL during FTS xConnect must get one retry, using real SQLite errors."""
+    """DDL during FTS xConnect must get one retry, using real SQLite errors. The fast profile never sees them."""
     from brainlayer import search_repo
     from brainlayer.runtime_store import ReadonlyStore
 
@@ -78,6 +78,11 @@ async def test_search_bounds_real_fts_constructor_schema_retry(tmp_path, monkeyp
     try:
         result = await _search(query=marker, source="all", num_results=1, brainbar_helper_fast_profile=fast_profile)
         assert schema_changes > 0
+        if fast_profile:
+            # Its text ranking reads one snapshot, so the race cannot reach FTS construction at all.
+            assert real_errors == [] and search_calls == 1
+            assert [item["chunk_id"] for item in result[1]["results"]] == ["schema-race-hit"]
+            return
         assert real_errors and all("vtable constructor failed: chunks_fts" in error for error in real_errors)
         assert search_calls == 2
         if persistent:
@@ -209,48 +214,27 @@ class EmptyFtsFallbackSearchStore(RecordingSearchStore):
         }
 
 
-class RecordingKgSearchStore(RecordingSearchStore):
-    def __init__(self) -> None:
-        super().__init__()
-        self.kg_hybrid_kwargs = None
-
-    def kg_hybrid_search(self, **kwargs):
-        self.kg_hybrid_kwargs = kwargs
+class OriginKgSearchStore(RecordingSearchStore):
+    def hybrid_search(self, **kwargs):
+        self.hybrid_kwargs = kwargs
         return {
-            "chunks": {
-                "ids": [["chunk-kg-agent-1"]],
-                "documents": [["auth implementation entity result"]],
-                "metadatas": [[{"source_file": "kg.md", "project": "brainlayer"}]],
-                "distances": [[0.25]],
-            },
-            "facts": [],
-        }
-
-
-class OriginKgSearchStore(RecordingKgSearchStore):
-    def kg_hybrid_search(self, **kwargs):
-        self.kg_hybrid_kwargs = kwargs
-        return {
-            "chunks": {
-                "ids": [["kg-new", "kg-old"]],
-                "documents": [["newer Alice origin note", "oldest Alice origin note"]],
-                "metadatas": [
-                    [
-                        {
-                            "source_file": "kg-new.md",
-                            "project": "brainlayer",
-                            "created_at": "2026-03-05T09:00:00Z",
-                        },
-                        {
-                            "source_file": "kg-old.md",
-                            "project": "brainlayer",
-                            "created_at": "2026-01-05T09:00:00Z",
-                        },
-                    ]
-                ],
-                "distances": [[0.1, 0.2]],
-            },
-            "facts": [],
+            "ids": [["kg-new", "kg-old"]],
+            "documents": [["newer Alice origin note", "oldest Alice origin note"]],
+            "metadatas": [
+                [
+                    {
+                        "source_file": "kg-new.md",
+                        "project": "brainlayer",
+                        "created_at": "2026-03-05T09:00:00Z",
+                    },
+                    {
+                        "source_file": "kg-old.md",
+                        "project": "brainlayer",
+                        "created_at": "2026-01-05T09:00:00Z",
+                    },
+                ]
+            ],
+            "distances": [[0.1, 0.2]],
         }
 
 
@@ -642,10 +626,10 @@ async def test_brain_search_origin_order_sorts_entity_route_chunks(monkeypatch):
     monkeypatch.setattr("brainlayer.mcp.search_handler._get_embedding_model", lambda: FakeEmbeddingModel())
     monkeypatch.setattr("brainlayer.mcp.search_handler._expanded_fts_query", lambda *_args, **_kwargs: None)
     monkeypatch.setattr("brainlayer.mcp.search_handler._exact_chunk_lookup_result", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr("brainlayer.mcp.search_handler._kg_facts_sql", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr("brainlayer.mcp.search_handler._kg_facts_sql", lambda *_args, **_kwargs: [{"source": "Alice"}])
     monkeypatch.setattr(
         "brainlayer.mcp.search_handler._detect_entities",
-        lambda *_args, **_kwargs: [{"name": "Alice"}],
+        lambda *_args, **_kwargs: [{"id": "person-a", "name": "Alice"}],
     )
     monkeypatch.setattr("brainlayer.mcp.search_handler._normalize_project_name", lambda project: project)
 
@@ -672,7 +656,9 @@ async def test_brain_search_origin_order_sorts_entity_route_chunks(monkeypatch):
     assert origin_ids == ["kg-old", "kg-new"]
     assert origin_structured["order"] == "origin"
     assert origin_structured["order_scope"] == "expanded_hybrid_candidates"
-    assert store.kg_hybrid_kwargs["n_results"] == 100
+    assert origin_structured["entity"] == "Alice"
+    assert store.hybrid_kwargs["n_results"] == 100
+    assert store.hybrid_kwargs["entity_id"] is None
     assert "- Order: origin" in origin_content[0].text
     assert "expanded hybrid candidates" in origin_content[0].text
 
@@ -768,7 +754,7 @@ async def test_brain_search_origin_order_bypasses_file_routes(
 
 @pytest.mark.asyncio
 async def test_brain_search_origin_file_path_skips_entity_route(monkeypatch):
-    store = RecordingKgSearchStore()
+    store = RecordingSearchStore()
 
     monkeypatch.setattr("brainlayer.mcp.search_handler._helper_route_enabled", lambda: False)
     monkeypatch.setattr("brainlayer.mcp.search_handler._get_vector_store", lambda: store)
@@ -778,7 +764,7 @@ async def test_brain_search_origin_file_path_skips_entity_route(monkeypatch):
     monkeypatch.setattr("brainlayer.mcp.search_handler._kg_facts_sql", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(
         "brainlayer.mcp.search_handler._detect_entities",
-        lambda *_args, **_kwargs: [{"name": "Alice"}],
+        lambda *_args, **_kwargs: [{"id": "person-a", "name": "Alice"}],
     )
     monkeypatch.setattr("brainlayer.mcp.search_handler._normalize_project_name", lambda project: project)
 
@@ -792,7 +778,7 @@ async def test_brain_search_origin_file_path_skips_entity_route(monkeypatch):
         allow_helper_route=False,
     )
 
-    assert store.kg_hybrid_kwargs is None
+    assert "entity" not in structured
     assert store.hybrid_kwargs is not None
     assert store.hybrid_kwargs["source_file_filter_like"] == "%src/auth.py%"
     assert structured["order"] == "origin"
@@ -876,18 +862,18 @@ async def test_brain_search_threads_helper_fast_profile_to_hybrid_search(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_brain_search_entity_route_threads_agent_id_to_kg_hybrid_search(monkeypatch):
-    store = RecordingKgSearchStore()
+async def test_brain_search_entity_route_threads_agent_id_to_ranked_search(monkeypatch):
+    store = RecordingSearchStore()
 
     monkeypatch.setattr("brainlayer.mcp.search_handler._helper_route_enabled", lambda: False)
     monkeypatch.setattr("brainlayer.mcp.search_handler._get_vector_store", lambda: store)
     monkeypatch.setattr("brainlayer.mcp.search_handler._get_embedding_model", lambda: FakeEmbeddingModel())
     monkeypatch.setattr("brainlayer.mcp.search_handler._expanded_fts_query", lambda *_args, **_kwargs: None)
     monkeypatch.setattr("brainlayer.mcp.search_handler._exact_chunk_lookup_result", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr("brainlayer.mcp.search_handler._kg_facts_sql", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr("brainlayer.mcp.search_handler._kg_facts_sql", lambda *_args, **_kwargs: [{"source": "Alice"}])
     monkeypatch.setattr(
         "brainlayer.mcp.search_handler._detect_entities",
-        lambda *_args, **_kwargs: [{"name": "Alice"}],
+        lambda *_args, **_kwargs: [{"id": "person-a", "name": "Alice"}],
     )
     monkeypatch.setattr("brainlayer.mcp.search_handler._normalize_project_name", lambda project: project)
 
@@ -900,24 +886,24 @@ async def test_brain_search_entity_route_threads_agent_id_to_kg_hybrid_search(mo
         },
     )
 
-    assert store.kg_hybrid_kwargs is not None
-    assert store.kg_hybrid_kwargs["agent_id"] == "codex-test-agent"
-    assert store.kg_hybrid_kwargs["warm_rrf"] is True
+    assert store.hybrid_kwargs["entity_id"] is None
+    assert store.hybrid_kwargs["agent_id"] == "codex-test-agent"
+    assert store.hybrid_kwargs["warm_rrf"] is True
 
 
 @pytest.mark.asyncio
-async def test_brain_search_threads_helper_fast_profile_to_kg_hybrid_search(monkeypatch):
-    store = RecordingKgSearchStore()
+async def test_brain_search_threads_helper_fast_profile_to_ranked_entity_search(monkeypatch):
+    store = RecordingSearchStore()
 
     monkeypatch.setattr("brainlayer.mcp.search_handler._helper_route_enabled", lambda: False)
     monkeypatch.setattr("brainlayer.mcp.search_handler._get_vector_store", lambda: store)
     monkeypatch.setattr("brainlayer.mcp.search_handler._get_embedding_model", lambda: FakeEmbeddingModel())
     monkeypatch.setattr("brainlayer.mcp.search_handler._expanded_fts_query", lambda *_args, **_kwargs: None)
     monkeypatch.setattr("brainlayer.mcp.search_handler._exact_chunk_lookup_result", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr("brainlayer.mcp.search_handler._kg_facts_sql", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr("brainlayer.mcp.search_handler._kg_facts_sql", lambda *_args, **_kwargs: [{"source": "Alice"}])
     monkeypatch.setattr(
         "brainlayer.mcp.search_handler._detect_entities",
-        lambda *_args, **_kwargs: [{"name": "Alice"}],
+        lambda *_args, **_kwargs: [{"id": "person-a", "name": "Alice"}],
     )
     monkeypatch.setattr("brainlayer.mcp.search_handler._normalize_project_name", lambda project: project)
 
@@ -928,8 +914,8 @@ async def test_brain_search_threads_helper_fast_profile_to_kg_hybrid_search(monk
         brainbar_helper_fast_profile=True,
     )
 
-    assert store.kg_hybrid_kwargs is not None
-    assert store.kg_hybrid_kwargs["brainbar_helper_fast_profile"] is True
+    assert store.hybrid_kwargs["entity_id"] is None
+    assert store.hybrid_kwargs["brainbar_helper_fast_profile"] is True
 
 
 @pytest.mark.asyncio

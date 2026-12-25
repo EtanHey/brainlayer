@@ -17,6 +17,14 @@ exec their service command. API keys stay out of rendered LaunchAgent plists.
 |----------|---------|-------------|
 | `BRAINLAYER_DB` | `~/.local/share/brainlayer/brainlayer.db` | Database file path. Set to override the default location. |
 
+### Automatic entity cards
+
+Create `~/.config/brainlayer/entity-cards-off` to hide automatic entity cards starting with the next prompt. Remove it to restore them.
+`BRAINLAYER_ENTITY_CARDS=on` or `off` overrides the file. Keyword snippets and reminders stay unchanged.
+Detection and linked chunk lookup still run at the same cost to record what would have appeared.
+`~/.local/share/brainlayer/entity-card-events.jsonl` (override with `BRAINLAYER_ENTITY_CARD_LOG`) grows without rotation.
+It records time, session ID, prompt hash, switch state, and entity and chunk IDs only, with no prompt or card text.
+
 ### Launchd environment
 
 | Variable | Default | Description |
@@ -341,6 +349,16 @@ backup's daily calendar trigger. Sleep or writer contention can delay a job. The
 `due_at`, `execution_state` and `last_attempt` fields report due work and dispatch outcomes.
 Database backup requires a verified local snapshot before upload.
 
+The nightly check-up and weekly clean check for queue writes in the last
+three minutes before pausing other jobs and again after the pause. If the settings file is
+ambiguous or unreadable, the calendar skips the queue check and the job decides for itself
+whether to proceed. A busy queue can keep draining while the job waits. Word-search repair
+only counts rows, so it takes the hold without waiting for a quiet queue. All three jobs
+normally wait nine minutes after a deferral, including when another job owns the hold.
+The dispatcher records `last_attempt.retry_at` for that occurrence. For inherited schedules
+it can shorten the delay to leave a last chance at 05:48, with at least two minutes between
+attempts. That last try has only two minutes before the 05:50 hold cutoff.
+
 Consolidation preserves the work the shared trigger could run. The nightly check-up, weekly clean,
 and word-search repair inherit the old writer quiet window. A shared 14:00 trigger leaves those
 three rows Off at 14:00. An enabled pre-04:00 trigger gives them a 04:00 start. A shared 05:20
@@ -654,6 +672,165 @@ During the entire command, SQLite diagnostics log only error codes/classes, incl
 file handlers; the process's normal SQLite callback is restored after stores close.
 Failures retain value-free causal error categories and cleanup notes.
 
+### Mask chosen values in place
+
+`brainlayer mask-at-rest` replaces labelled credentials with `[REDACTED:...]` in the
+store itself, everywhere the same value stands, with or without a label. It is separate
+from `scrub-at-rest`: rows are chosen by value, vectors change too, and it can be undone.
+
+```bash
+brainlayer mask-at-rest prepare --db /path/to/copy.db --plan plan.json --undo-file undo.json
+brainlayer mask-at-rest apply   --db /path/to/copy.db --plan plan.json --undo-file undo.json
+brainlayer mask-at-rest apply   --db /path/to/copy.db --plan plan.json --undo-file undo.json --apply --expect-rows N
+brainlayer mask-at-rest verify  --db /path/to/copy.db --undo-file undo.json
+brainlayer mask-at-rest undo    --db /path/to/copy.db --undo-file undo.json
+brainlayer mask-at-rest undo    --db /path/to/copy.db --undo-file undo.json --apply --expect-rows M
+```
+
+- **prepare** only reads, in short pages, so services can keep running. The plan holds row
+  ids, positions, shapes, counts and keyed hashes, never a value. The key is a separate
+  file, `undo.json.key`, and apply needs it. JSON and URL-encoded forms count as the
+  value, and a longer copy of a value is masked to its end. A value cut off at the very
+  end of a field counts when at least 8 characters are there after the public start that
+  every token of that provider shares (`sk-proj-`, `github_pat_`, the first part of a JWT).
+  A shorter start, or a value cut off elsewhere, is not found.
+- **Blocked rows** are listed by table, column and row id, with the reason: the value is
+  inside an id, masking would break a JSON field, or two entries (JSON keys, tags or
+  names) would become one. Apply then refuses the whole plan. Repair those rows first.
+- **apply** and **undo** report what they would do unless given `--apply`. `N` and `M` are
+  the `expect_rows` of that report: the rows that match now. Any other number at the time
+  of the write refuses. New embeddings are computed before any service stops.
+- **apply** changes, in one transaction, the rows whose text still has the planned hash,
+  with their hashes, search documents, repair copies and both vectors. A chunk, its tags
+  and its search documents change together or are skipped together. SQLite's own samples
+  of the changed tables (`sqlite_stat4`) are cleared. Any other write, a second write to a
+  planned row or a change to another column aborts all of it. `--drop-vectors` removes the
+  vectors of changed chunks instead, for the pending-embed job to fill. A vector stays as
+  it is when the value stands after the start of the text that is embedded.
+- **Rows known only by a number.** A new row can get the number of a deleted one. For every
+  row whose key is made of numbers only, the plan therefore also holds a keyed hash of its
+  other columns, and apply skips and names a row where any of them differs. This goes by the
+  kind of key, so it covers injection events, index-repair copies, chunk history, session
+  enrichments and every other table of that kind. Search documents and tags name their chunk
+  or entity, and that is compared instead. A row that was only updated since prepare is
+  skipped too. Two such tables are updated in normal use: `session_enrichments`, when a
+  session is analysed again, and an internal clock that holds no text to mask.
+- **undo** puts a row back only if it still stands as apply left it. A chunk that was
+  edited, archived, superseded, merged or lost its vectors since is skipped as a whole and
+  named by its id, with what changed. Undo works on the store that apply changed. For a
+  masked store that was put back from a backup, add `--restored-store`.
+- **The undo file holds the old values in readable form.** It is on disk before the
+  commit. If a run is refused after that, the message names the file. Nothing deletes it:
+  delete it and its `.key` yourself once the undo is no longer needed.
+- Plan, key and undo file are mode 0600 and are refused where git could pick them up.
+- **verify** only reads. It searches every text column and SQLite's own samples for the
+  values in the undo file, with two separate matchers, and exits 1 unless neither finds one.
+- **The live store** is refused without `--live-approval "who, when, where"`. With it,
+  apply and undo pass the same gates as `scrub-at-rest` (maintenance lock, backup no older
+  than 24 hours, quiet window, services stopped and resumed) and also hold the backup lock.
+  Apply also refuses while memories still wait in the queue folder.
+
+Limits:
+
+- This removes values from what the store returns, not from every byte on disk: free pages
+  and the search index can still hold old bytes.
+- Source transcripts and existing backups keep the old text, so prepare and apply again
+  after restoring an older backup. A queued memory or a session file that is read again
+  can bring back a copy that has no label beside it.
+- The vector of a renamed entity (`kg_vec_entities`) stays as it was.
+- A value stored as a blob is not read.
+- Two tokens can share more than their public start, as JWTs with the same first fields
+  do. A cut-off copy of one is then masked, and reported by verify, as the other.
+
+Replace a working credential at its provider first.
+
+### Mask labelled personal numbers in stored text
+
+`BRAINLAYER_MASK_PERSONAL_NUMBERS` is off by default. Set it to `labelled` in
+`~/.config/brainlayer/brainlayer.env` to replace labelled ID and bank account numbers with
+`[personal-number]` when new text is stored. Any other value leaves it off. An empty value, `0`,
+`false`, `no` and `off` are quiet; an unknown value logs a warning. A typo never turns it on, because
+a stored number cannot be unmasked.
+
+What stays as it is:
+
+- bare numbers, IBANs, and payment cards, also right after a bank label;
+- calendar dates and times after a bank label, and accounts named as a public site's
+  (`GitHub account 1234567`), unless a bank word (`bank`, `branch`, `בנק`, `סניף`) comes before the
+  site in the same sentence with at most three words between (`Bank Leumi X account 1234567` is
+  masked). A bank word counts with Hebrew prefixes, vowel points or a hyphen (`מהבנק`,
+  `bank-account`); in English it has to start the word, so `riverbank` is none. `!`, `?` and `.` end a
+  sentence, except a dot after a digit, inside a word (`bank.com`, `N.Y.`) or after `Ltd`, `no`, `Inc`,
+  `Co`, `Corp`, `St` or `בע"מ`. A word joined by a dot, a hyphen or a quote mark counts as one. The rule
+  sees 64 characters before the number. If no sentence starts there, the number is masked when three
+  words or fewer are in view before the site, or four when the first one may be cut short. A Unix time
+  after a bank label looks like an account and is masked;
+- an ID with a space or hyphen and another number right after it (`ID 123456782 42`). The digits are
+  read as one number, so most of these stay. If the joined digits pass as an ID, both are masked;
+- a number in one tag when its label is not in the same tag or the one right before it. A tag of more
+  than 64 characters is not a label for the next one;
+- a tag that is only a real year-first date with separators (`2026-10-04`), also right after an ID label.
+  Eight digits without separators can be an old ID, so `20261004` is still checked as one;
+- JSON keys. Only values are masked, because two keys masked to the same text would lose a value;
+- metadata fields that point somewhere, at any depth: ids, paths, links, hashes, project and branch
+  names. `POINTER_FIELDS` in `src/brainlayer/number_mask.py` lists them. One value or a list of values
+  stays; an object under such a field is masked field by field;
+- names that identify something: entity names and aliases, projects, plan names, file names.
+
+**To turn it on**, keep this order. Otherwise a reread can put a full number back into a row that is
+already masked, and text that arrives in between is stored unmasked.
+
+1. Stop the writers: BrainBar, the watcher, the drain and the scheduled jobs. Close coding sessions,
+   because their hooks write too.
+2. Mask the rows that are already stored.
+3. Set `BRAINLAYER_MASK_PERSONAL_NUMBERS=labelled` in the env file.
+4. Start everything again.
+
+The env file wins over the process environment wherever it names the setting, in the Python writers,
+in BrainBar and in jobs started by `brainlayer-env-run.sh`. A file that exists but cannot be read is
+logged, and the process environment decides. A Python process reads the file once and, where the file
+does not name the setting, looks at its own environment at each write. BrainBar decides once, the first
+time it needs the value, and keeps that until it restarts. So restart BrainBar, the watcher and the
+other jobs after a change. `brainlayer doctor` shows the value it reads itself. It also says whether the
+file changed after BrainBar started, even if the file no longer names the setting, or "unknown" when
+the file or the process list cannot be read. It cannot see the environment BrainBar was started with.
+
+The mask runs on the text that the watcher, index, T3 ingest (thread titles too), write queue, digest,
+`brain_store`, hooks, enrichment fields, git memories and knowledge graph descriptions store. It runs
+after the credential scrub and before hashes and dedupe. Facts and links derived from stored rows copy
+what those rows hold.
+
+`tests/fixtures/personal_numbers/writers.json` records whether each file masks what it writes to each
+table. Its test searches the text of `*.py` under `src/brainlayer`, `hooks` and `scripts`, and `*.swift`
+under `brain-bar/Sources/BrainBar`, for `INSERT INTO`, `REPLACE INTO` and `UPDATE ... SET`, in any case and
+with quoted table names, and fails when a count per file and table changes. That is a reminder, not a
+proof for each statement. It does not see SQL assembled from parts, other folders or file types, or an
+existing statement that starts to carry other text.
+
+BrainBar stores memories without Python and has its own copy of the
+rule; both sides assert the same fixtures. JSON stays valid (a masked JSON number becomes a string),
+and the words around a number stay searchable. A tag list keeps its count and order. A number item that
+is masked becomes the text `[personal-number]`, and every other item keeps its type. Masking tags a second
+time can mask more, because a masked tag can be shorter than the 64 characters a label may have.
+
+If the mask itself fails, the raw text is not stored:
+
+- a compaction chapter is stored with `[summary withheld: the number mask failed]` in place of its
+  summary. Claude Code keeps the summary in the session's own transcript, for as long as that file is
+  kept;
+- the stop hook puts the turn in the local write queue;
+- a prompt telemetry row is dropped;
+- every other writer passes the error to its caller, which still has the text.
+
+The first three log a line without the text. For the last one, logging is up to the caller.
+
+It does not change rows already stored, session files, backups or the prompt route log. With the
+setting on, a reread through the watcher, index, T3 or the queue finds a row that was masked in place
+under its old id. If you turn it on and read a session again before its old rows are masked, the
+unmasked row can stay beside the new one. Two memories that differ only in a masked number merge. The
+Python write queue can hold unmasked text until the drain runs, but never unmasked tags: they are masked
+before the file is written.
+
 ### Filter command output before sharing
 
 Pipe output through `brainlayer-scrub` to apply the existing provider and labelled-secret
@@ -661,6 +838,27 @@ patterns and exact matches from a local known-value index. Both match the raw te
 overlapping matches are redacted as a union, preserving full coverage of punctuation-bearing
 credentials and longer provider tokens. It streams and flushes each
 line; non-UTF-8 bytes round-trip unchanged.
+
+The filter also replaces labelled Israeli IDs, recognized payment cards, IBANs and
+labelled bank account numbers with `[personal-number]`. It checks the ID, card and
+IBAN check digits. A labelled ID with a space and another number after it is read as one number and
+usually stays. Dates and times after a bank label stay. So do accounts named as a public
+site's, such as GitHub, unless a bank word comes at most three words before the site in the same
+sentence (see [the full rule](#mask-labelled-personal-numbers-in-stored-text)).
+Use `--all-numbers` for outgoing packets to also mask standalone
+runs of seven or more digits, including spaces and hyphens, except year-first dates.
+This option also masks day-first dates and all-digit short commit IDs of at least
+seven digits. Masked numbers inside JSON become strings. A line with just a number
+is treated as plain text. Review the output before sharing, since shapes can miss
+unusual formats or match unrelated identifiers.
+
+In default mode a card that fills a run of digits can use any grouping. Within
+a longer row the filter looks for an unbroken card number or a printed layout
+with single spaces or single hyphens throughout. It checks the remaining
+numbers separately, so `account 873461` immediately before a card still becomes
+`account [personal-number]`. Rows of four-digit columns can look exactly like
+printed cards. The filter masks matching columns, even a year that completes
+a second overlapping card with a valid issuer prefix, length and checksum.
 
 Run `brainlayer-scrub --index` to build the index from local env files
 (`~/.config/golems/*.env`, `*.env.*`, and `~/.config/brainlayer/*.env`), Claude MCP env/headers,
@@ -756,6 +954,12 @@ A later dated run can create a replacement without changing backup filenames.
 
 Weekly maintenance rechecks local proof immediately before quiesce and VACUUM. Upload runs after
 weekly maintenance and retains its independent remote verification contract.
+
+### Transcript backup: old files of an added source
+
+`BRAINLAYER_JSONL_BACKUP_BACKLOG_PART_BYTES` (default `1073741824`, 1 GiB before compression) bounds one
+archive of old files that a newly added source brings along. See
+[Backup Strategy](backup-strategy.md#old-files-of-an-added-source).
 
 ### Local JSONL archive retention
 
@@ -902,3 +1106,71 @@ index and for all-CPU against all-MPS. A passage fallback still encodes on MPS w
 fraction of the recommended working set. A batch that hits the cap is split in half and retried,
 and the MPS cache is emptied after every batch. `0` disables the cap.
 
+### Vectors from another model (`brainlayer repair-vectors`)
+
+Vector search compares vectors, so every stored vector must come from the indexing model. Another
+model's vectors can have the same length and look valid, but search cannot find those notes. Two
+old one-off scripts could cause this. Both now refuse a BrainLayer store before they change anything
+in it, and so does `reembed-backfill` with any other model. The offline ChromaDB importer embeds
+such vectors again; a text that cannot be embedded is imported without a vector and counted.
+`reembed-backfill` fills missing vectors only, so it does not repair these.
+
+The test needs no model: it compares each vector with a fixed reference direction. It is a heuristic
+that separates the models seen so far, not proof of who wrote a vector. The refusals go by the
+model's name, which does not prove its weights either; `run` also tests every vector it is about to
+write.
+
+- **`brainlayer doctor`** is the cheap check. It warns with `foreign_vectors` when BINARY vectors
+  fail the test, and reads only that table: about 260 MB for 2 million notes, 1 to 9 seconds
+  depending on how busy the disk is. It does not see a wrong float vector beside good bits, a pair
+  that does not match, or a missing row. A store without a binary table is not checked.
+- **`brainlayer repair-vectors check`** reads both tables (about 8 GB more) and counts every kind:
+  `foreign_float`, `wrong_binary` (another model's bits, or bits that are not the float vector's),
+  `missing_float` and `missing_binary` (one of the two rows is gone). `bad` is their sum. A note with
+  no vector at all is not counted: that is `reembed-backfill`'s job.
+
+`census` lists what `check` counts, and `run` repairs all of it.
+
+| Step | Command | Writes to the store |
+| --- | --- | --- |
+| List the notes | `brainlayer repair-vectors census --file ~/.local/share/brainlayer/vector-repair/<name>.db` | no |
+| Dry run | `brainlayer repair-vectors run --file <file>` | no |
+| Repair | `brainlayer repair-vectors run --file <file> --apply [--limit N]` | yes |
+| Count what is left | `brainlayer repair-vectors check` | no |
+| Undo | `brainlayer repair-vectors undo --file <file> [--apply]` | with `--apply` |
+
+- **The file** (mode 0600) holds the row list and, once notes are repaired, their old vectors.
+  Allow about 5 KB per note. Keep it for as long as you may want to undo. It holds ids, hashes and
+  vectors, no note text.
+- **Stopping is safe.** Each write replaces the float and binary vectors of up to 16 notes
+  (`--write-batch`) in one transaction. Run the same command again to continue.
+- **Whose write it was** is recorded in the store: each repair adds a marker row to the table
+  `vector_repair_marks` in the same transaction (the repair file's random id, the note's id, and the
+  row ids and hashes of both new vectors). The first repaired note makes the table; census, check and
+  dry runs never do. Undo removes the markers and, with the last one, the table. It takes about
+  200 bytes per repaired note until then, and nothing else reads it.
+- **Backups and replaced stores.** A copy of the store carries its markers, so undo works on a backup
+  taken after the repair. On a store without this file's markers `undo` changes nothing: it reports the
+  notes that already hold their old vectors, or refuses. `run` compares every note with the census first.
+- **One at a time.** A second `run --apply` or `undo --apply` on the same store is refused. The lock
+  is the empty file `<store>.repair-vectors.lock`; leave it in place.
+- **Changes from outside.** The command stops, with whole pairs written, when the store file is
+  replaced or a vector table is made or removed while it runs.
+- **Mass change:** `run --apply` refuses when the census lists more than 15% of the active notes that
+  have a vector. Pass `--allow-mass-change` if you mean it.
+- **Disk space** is checked before every batch of `run` and `undo`: 2 GiB must stay free besides about
+  5 KB for each note still to do, on the store's disk and on the repair file's.
+- **Other writers** get the store between writes (`--pause-ms`, default 50). No lock is held while
+  the model runs.
+- **Skipped notes:** a note whose text or vector changed after the census is counted as `changed`
+  and left alone. Make a new census to pick it up. Archived, superseded and aggregated notes
+  (`inactive`), notes without text and doctor's own probe notes are never repaired.
+- **A text the model cannot embed** is counted as `rejected` and skipped. After 64 in a row the run
+  stops, because then the model is the problem.
+- **Undo** restores the vectors from just before each write, byte for byte, and only where the note has
+  this file's marker, is active, and its text, both vectors and their rows are still as the run left
+  them. A note changed since is counted as `changed` and stays as it is for good; a note without a
+  marker is `not_ours`. A crash of `run` or `undo` needs no repair: run the command again.
+- **Counts:** `run --apply` and `undo --apply` print the rows written per table and the number of bad
+  notes before and after. Each of those two counts is a full `check`.
+- **Memory:** `run --apply` loads its own copy of the model, under `BRAINLAYER_MPS_MEMORY_CAP_GB`.

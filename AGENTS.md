@@ -295,6 +295,7 @@ brainlayer search "how did I implement authentication"
   pattern broader than it. Deployment-scoped patterns naming one project or repo are not reported as
   overreach. Etan rules on that env file; agents do not edit it.
 - Go-forward secret scrubbing runs in `src/brainlayer/pipeline/secret_scrub.py` from `src/brainlayer/watcher_bridge.py` before chunk persistence. Provider-prefixed and labeled high-entropy secrets are redacted; unlabeled high-entropy tokens are recorded in quarantine metadata.
+- `BRAINLAYER_MASK_PERSONAL_NUMBERS=labelled` (off by default; the owner decides when to turn it on; the env file beats the process environment) masks labelled ID and bank account numbers in new stored text. `src/brainlayer/number_mask.py` holds the rule and the metadata fields it keeps; BrainBar's `PersonalNumberMask.swift` is a port, so change both and the fixtures in `tests/fixtures/personal_numbers/` together. A new writer masks once, before hashing, and lists what it masked under `numbers_masked`; a new INSERT or UPDATE needs a decision in `writers.json` there. A failing mask never stores the raw text: it raises, queues the turn, or withholds a chapter's summary.
 - `brainlayer-scrub --index` builds the local hash index and exits. Filter mode reads stdin with the same patterns and automatically uses the index when present; `--strict` requires a usable index.
 - **LLM enrichment producers are retired.** Existing parsed metadata, local replay, and output
   scrubbing remain compatibility contracts. Keep fail-closed credential/output scrubbing and
@@ -452,6 +453,15 @@ brainlayer search "how did I implement authentication"
 
 <!-- PATHS: DB=~/.local/share/brainlayer/brainlayer.db | offsets=~/.local/share/brainlayer/offsets.json | logs=~/Library/Logs/brainlayer/watch.{out,err}.log | socket=/tmp/brainbar.sock | lock=/tmp/brainlayer-enrichment.lock -->
 ## Data & Locks
+- **Never open the live database or its `-shm` outside SQLite in a process that has it open.** Closing
+  any descriptor on a file drops all POSIX locks the process holds on it, SQLite's included. `stat`,
+  reading the `-wal`, and a child process (`cp -c`) are safe. `sqlite3` and `apsw` are two SQLite
+  libraries that do not see each other's locks, so do not open one while the process holds the other
+  on the same file. SQLite 3.51+ only softens the database-file case. `tests/conftest.py` fails a
+  test in which `src/`, `scripts/` or `hooks/` code opens a live WAL database or its `-shm` by path,
+  symlinks included. It does not see: hard links, `dir_fd`, a handle opened before SQLite opened the
+  file, a store not in WAL mode, product code in a child process, the two-library case, or anything
+  on a system without `/dev/fd`. `tests/test_sqlite_lock_safety.py` reads the locks from the kernel.
 - Disk-space truth: use only `brainlayer disk --json` (`--path P` selects a volume).
   On macOS, `df` free is NOT Available: Available includes purgeable capacity; backup allocation
   still requires measured free-now bytes and preserves the 2 GiB raw floor. Probe fallback is
@@ -460,6 +470,17 @@ brainlayer search "how did I implement authentication"
 - Database backup retention and its configuration are defined in [Backup Strategy](docs/backup-strategy.md); keep the policy numbers there.
 - Run `brainlayer backup auth` to authorize in the browser; BrainBar uses `brainlayer backup auth --status --json` and `brainlayer backup auth --json`.
 - `BRAINLAYER_DRIVE_TOKEN_PATH` and `BRAINLAYER_DRIVE_CLIENT_PATH` override the token and read-only OAuth client paths; never delete a token after refresh failure.
+- Transcript backup sources live in ONE table, `src/brainlayer/backup_sources.py`; the job and the coverage
+  check both read it. Add a tool by appending a row (row position is `source-N` in every old archive).
+  Rows 1 to 12 archive raw files. Later rows archive a clean private copy of each SQLite store
+  (`session_stores.py`): never open another tool's store with SQLite, empty its login tables but never
+  drop them, and leave one bad file or store out alone, by tool name. Files count as backed up only through `backup_sources.archive_holds`.
+  Old files of an added source go up after the nightly run in bounded parts, logged in
+  `jsonl-backup-backlog.log`, never in `jsonl-backup.log`, whose last line must stay the nightly row.
+- Session coverage: the job writes `session-coverage.json` beside its state after every run; the health
+  sweep reads it and `brainlayer health-check` prints per tool the files on disk and in the backup. An
+  agent tool the table does not match turns the transcripts check red by name. A `CoverageException`
+  needs a reason. Rules and limits: [Backup Strategy](docs/backup-strategy.md).
 - Backup log: real runs append JSONL to `~/.local/share/brainlayer/logs/backup-daily.log` with
   `backup_log_provenance=real`; pytest sets `BRAINLAYER_BACKUP_LOG_PATH` and
   `BRAINLAYER_BACKUP_LOG_PROVENANCE=pytest` so tests cannot refresh the production heartbeat log.

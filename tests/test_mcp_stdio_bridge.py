@@ -97,6 +97,7 @@ class RestartableLineServer:
                 if not line:
                     break
                 request = json.loads(line.decode("utf-8"))
+                self.last_request = request
                 response = {
                     "jsonrpc": "2.0",
                     "id": request["id"],
@@ -284,6 +285,11 @@ def test_stdio_bridge_reconnects_without_process_restart(tmp_path: Path) -> None
     try:
         _write_json_line(process, {"jsonrpc": "2.0", "id": 1, "method": "ping"})
         assert _read_json_line(process)["result"] == {"generation": 1}
+
+        params = {"name": "brain_search", "arguments": {"query": "fixture"}, "_meta": {"brainlayer/timing": True}}
+        _write_json_line(process, {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": params})
+        assert _read_json_line(process)["id"] == 3
+        assert server.last_request["params"] == params
 
         server.stop()
         time.sleep(0.1)

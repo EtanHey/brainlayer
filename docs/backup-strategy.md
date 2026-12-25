@@ -149,6 +149,130 @@ failure and `config_error` where applicable; it does not pause local cleanup.
 `selected_at` is required on every measured or failed selection so BrainBar can
 display its age. A measured report may remain weeks old within the same month.
 
+## Agent transcripts: which sessions are backed up
+
+The nightly transcript backup (`brainlayer.jsonl_backup`) archives every row of one table,
+`src/brainlayer/backup_sources.py`. The coverage check reads the same table, so the job and the check
+cannot drift apart.
+
+**To add a tool, append a row** (name, folder, file patterns). A row's position is the `source-N`
+folder inside every archive ever made, so rows are never moved, removed or inserted.
+
+- Transcripts are stored as they are on disk. A `.jsonl.zst` is stored under its own name, still
+  compressed; a restore decompresses it.
+- **SQLite stores.** The first twelve rows keep their raw files: database, `-wal` and `-shm`, byte for
+  byte. Every later row archives one clean file per store instead. The job never opens the tool's own
+  file: it copies the database with its log, copies again if either changed meanwhile, checks the copy,
+  takes the logins out and writes what is left into one compact file. To restore, put that file in
+  the store's place, with no `-wal` or `-shm` beside it. The archive records what the live store looked
+  like at that moment, so a store in use is archived every night it changed.
+- **Other files in use.** A run passes over a file written in the last ten minutes, once. The next run
+  takes it, in use or not, so a session that never rests is archived every second night. The copy may end
+  in the middle of a line; the lines before it are whole, and the file goes again once it has grown.
+- T3's provider folder matches any provider that appears there. `.claude-*` and `.codex-*` homes match too.
+- Links are resolved. Two accounts that share one folder are archived once and counted on both lines.
+- **Logins stay out.** The first twelve rows leave out exact login file names only (`LOGIN_FILE_NAMES`).
+  A later row also leaves out names that say logins or settings (`PRIVATE_NAMES`, and names made only of
+  login words). From the copy of a store it takes out two things:
+  - The rows of every table whose name has a login word in it, in any case: `AuthTokens`, `api_keys`,
+    `account`. The empty table stays, because other tables, views and triggers name it. No trigger runs
+    meanwhile. **In a restored store, rows of other tables may point to an account that is no longer
+    there.** Sign in again in the tool.
+  - Login values in the other tables: columns such as `access_token`, `api_key` or `password`, and rows
+    whose key has such a name. Each value becomes `removed-1`, `removed-2` and so on, the same label for
+    the same value. Columns named `tokens` or `token_count`, and all numbers, stay.
+
+  A store whose logins cannot be taken out is held back and named. The check's output counts per tool what
+  this leaves out and names the emptied tables, because a conversation can have such a title and a table
+  named `token_usage` is no login. A login typed into a conversation, inside a JSON text, in a search
+  index, in a computed column or under another name is not found.
+- A link in a later row that leads out of the home folder, or to a folder that only holds logins, is not
+  followed. It is counted per tool.
+- **Skipped folders.** A later row skips folders named for packages, caches or examples (`PRUNED_FOLDERS`),
+  but never where a person can have chosen the name: below a folder of sessions, and in Gemini's folder of
+  projects. What it still skips is counted per tool in the check's output.
+- **One bad file never costs another its night.** A file or store that cannot be read, copied or checked
+  is left out alone, and the log and the check name its tool, with a count and the reason.
+- A file counts as backed up only when Drive's checksum of its archive was right and the archive is in
+  the latest Drive listing. After a wrong checksum the run fails and the files are sent again.
+- **When Drive cannot be listed,** the job relies on nothing it sent before: it builds a full archive, and
+  no old files follow it. So a night with an expired Drive login builds a full archive too. The check may
+  still count by the last listing that worked, and gives its date.
+- **A second run on one date** uses the same archive name. It replaces the first archive only when tonight's
+  listing has that very archive, by id and checksum. Otherwise the first one is moved aside and sent again.
+
+### Old files of an added source
+
+The first run after a source is added would otherwise carry years of files at once. The nightly run
+takes its normal files, plus each added source's newest finished file and the files of the last two
+days (up to one part's size). After that run is uploaded and verified, the same job takes up to three
+parts of older files, newest first, T3's provider folders before all others.
+
+| Limit | Value | Setting |
+|---|---|---|
+| One part, before compression | 1 GiB | `BRAINLAYER_JSONL_BACKUP_BACKLOG_PART_BYTES` |
+| Parts per run | 3 | |
+| Time for all parts | 45 min, and never past the job's own limit | `BRAINLAYER_BACKUP_TIMEOUT_SECONDS` |
+| Free disk left after a part | 45 GiB on an M4, 15 GiB elsewhere, and always 2 GiB of raw free space | |
+
+Each part is its own archive (`claude-jsonl-backlog-...`), recorded before the next one starts, with a
+row in `jsonl-backup-backlog.log`. A part that fails changes nothing about the nightly run. If its
+archive was finished, it stays on disk and the next run sends that one first: a local archive without
+proof on Drive is never deleted. Before it is sent, its files are compared with the checksums written when
+it was made. A part that fails this is renamed to `.tar.gz.failed` and never sent; its files go into
+another part, and the check is red until a person has looked at it and removed it. While three parts wait
+or are set aside, no new one is made, and the free-disk limit above still holds, so the disk they take
+stays bounded. A part passes over files in use and files that cannot be read; the ones behind them move on.
+A file larger than one part goes alone, with its size in the log. The first part of a night starts with
+the old files. The later ones start with the changed stores that do not fit into the nightly archive's one
+part of store bytes, the store with the oldest archive first. The nightly log row says how many files and bytes were still waiting
+(`backlog_remaining_file_count`, `backlog_remaining_bytes`).
+
+### The coverage check
+
+After every run the job measures coverage and writes `session-coverage.json` beside its state file.
+The health sweep only reads that file. `brainlayer health-check` prints it.
+
+- **Per tool, two integers:** session files on disk and session files in the backup. Codex plain, Codex
+  compressed, Codex archived and each Claude account have their own line. One more line says whether
+  the second Claude account's folder is a link. Tool names, integers and yes or no only.
+- **Red**, always by tool name:
+  - a tool folder holds recent session files that no row matches;
+  - a source's newest finished session (untouched for two days) is in no archive;
+  - a file or store "could not be checked": it cannot be read, or it is damaged;
+  - a folder that cannot be listed, when a file of a row could be in it or its name says sessions;
+  - a file or store "in no archive for three nights", also when it is in use every night. Old files of an
+    added source that still wait for their part are not in this count;
+  - the last Drive listing that worked is more than three nights old, or there never was one;
+  - a finished archive has waited three nights for Drive, one was set aside because it failed its own
+    check, or three runs in a row moved none of the waiting old files;
+  - three nights in a row did not get to the end of a tool's folder;
+  - the measurement failed, is older than 54 hours, or is missing although a nightly run is in the log.
+    "Not measured yet" exists only before the first such run.
+- A known gap is remembered by file. It ends when that file is in a row, has an exception, holds no
+  session after all, or is gone. A missing or partial measurement never clears it.
+- **Said, but not red:** old files still waiting, files the next nights still have to look into (one
+  night looks into 500 files per tool: half for those that waited longest, half for new ones; a waiting file
+  keeps its place when it grows old), what was left out tonight because it kept changing or found no room,
+  a Drive listing that failed tonight, links out of the home folder, databases that are not plain SQLite,
+  an emptied login table whose name also says chats, and stores that wait for a decision.
+
+The search looks at dot folders in the home folder, `.config`, `.local/share`,
+`Library/Application Support` and T3's provider folder. A file counts as a session when it sits in a
+folder named for sessions, or when its first lines or its table names look like a conversation. A tool
+that keeps sessions in any other shape or place is not found. A store with rows still in its log is read
+through a private copy of at most 2 GiB. A database file that is not plain SQLite, for example an encrypted
+one, cannot be looked into. In a folder named for sessions it counts as one and is red; anywhere else it is
+a note with the tool's name.
+
+To leave something out, add a `CoverageException` with a reason; one without a reason is refused.
+
+**Not backed up, decision pending:** T3's own database (`~/.t3/userdata/state*.sqlite`) and the Cursor
+app's `state.vscdb`. Both hold login data beside the conversations, and T3's is too large for a daily
+archive. The check names them on every run.
+
+An install whose state file has no receipts yet uploads its files once more on its first run.
+
 ## Why This Approach
 
 The database runs in WAL mode and has active writers from BrainBar, watch, and maintenance jobs. Copying `brainlayer.db` directly can miss WAL contents or capture an inconsistent file pair. SQLite's online backup API reads through SQLite itself, so the backup is a consistent snapshot without stopping the live services.
@@ -170,7 +294,8 @@ floor; purgeable capacity cannot satisfy that check. Other platforms continue to
 use free-now for admission. A refusal names both available and free-now capacity.
 
 Snapshot and `all` phases take the shared heavy slot and check memory pressure
-and load. On macOS, the memory check uses `kern.memorystatus_vm_pressure_level`
+and load. The load limit follows the Mac: two runnable threads per core, so 20 on 10 cores, read as
+the 5-minute average, so one spike neither blocks a backup nor lets one in. On macOS, the memory check uses `kern.memorystatus_vm_pressure_level`
 (1 normal, 2 warning, 4 critical), refusing at level 2 by default. Allocated swap
 can stay high after pressure ends, so macOS does not use swap usage for admission.
 An unreadable or invalid kernel level refuses admission with a reason. Other
@@ -188,11 +313,32 @@ even with a short admission deadline. Disk and lock checks, occurrence validatio
 and the admission deadline still apply. Runs without a dated occurrence measure
 the window from their own gate start.
 
+**Overdue backups.** A window counted from a process or a due time cannot see that every run before
+this one gave up too. So the gate also reads the age of the last verified backup of this database,
+local or on Drive, from the receipts in `backup-daily.log`: the clock the health check's local
+backup row uses. Only receipts that name this Mac (`machine_id`, recorded since v1.5.30) count: a
+copied home folder brings another Mac's log along. No process or Mac restart resets it. Once that backup is older than
+`BRAINLAYER_BACKUP_OVERDUE_HOURS`, snapshot and `all` runs stop waiting for memory pressure and load
+at once, and a run that is already waiting goes ahead at that moment. Disk space and another lane's
+lock still stop it. An age that cannot be proven counts as overdue: no log, a log that cannot be
+read, no verified backup of this Mac in it, or only receipts dated in the future. A receipt that
+proves nothing can still revoke the backup it names. The log is read again under the lock, after the
+disk check, and that one reading decides both whether pressure counts and whether the alarm shows. The
+admission deadline is checked again after it, and once more after the waiting alerts are cleared, right
+before the run is let in. This Mac's name is looked up once per run. A needless run costs a slow
+hour, a needless wait costs the day's only copy. A first backup on a new Mac therefore shows the
+alarm until it is verified.
+
+A bad number in one of the numeric `BRAINLAYER_BACKUP_HEAVY_*` settings below, or in
+`BRAINLAYER_BACKUP_CLONE_WRITE_BYTES_PER_SECOND`, logs a warning and uses the default; it never stops
+the backup.
+
 | Environment variable | Default / meaning |
 | --- | --- |
 | `BRAINLAYER_BACKUP_HEAVY_HOST_FREE_GIB` | 40 on M4, 0 on M1; nonnegative host reserve |
 | `BRAINLAYER_BACKUP_HEAVY_HOST` | Detected host; optional `m1` or `m4` |
-| `BRAINLAYER_BACKUP_HEAVY_LOAD` | 12; load must be below this for heavy phases |
+| `BRAINLAYER_BACKUP_HEAVY_LOAD` | Two per core (20 on 10 cores); the 5-minute load average must be below this for heavy phases |
+| `BRAINLAYER_BACKUP_OVERDUE_HOURS` | 26; age of the last verified backup past which heavy phases waive memory pressure/load and raise the overdue alarm; an invalid value logs a warning and uses 26 |
 | `BRAINLAYER_BACKUP_HEAVY_PRESSURE_LEVEL` | 2; macOS kernel memory-pressure level must be below this for heavy phases |
 | `BRAINLAYER_BACKUP_HEAVY_SWAP_GIB` | 9; on other platforms, swap usage must be below this for heavy phases |
 | `BRAINLAYER_BACKUP_HEAVY_WINDOW_SECONDS` | 21600; after this, heavy phases waive memory pressure/load, never disk or locks |
@@ -224,6 +370,20 @@ also sweeps every tick, so an alarm whose occurrence ended (an undated wait gone
 moved or disabled) clears even when no later gate run happens. Inbox fields are single-line and capped
 (reason 300 characters, block 1 KiB). The
 upload phase uses the same gate, so a deferred Drive upload escalates the same way.
+
+**Overdue alarm.** While the last verified backup is past `BRAINLAYER_BACKUP_OVERDUE_HOURS`, a
+snapshot or `all` run raises one `backup-overdue-deferral-alarm` job alert, scheduled, recovery and
+manual runs alike. BrainBar shows it as a red dot and the health check lists it. It names the last
+verified backup and one of three things: that load no longer holds a run back, what held the last
+try back (another lane's lock, disk space), or why the last run failed. So a run that errors, before
+or after it was let in, raises it too. The deferral alarm above counts one wait; this one measures the
+backup, so a long wait on an old backup shows both. It is raised once per overdue backup, with one `BACKUP_OVERDUE` line on stderr
+and one inbox block; later tries only update the cause. For a failed run that is the error its own
+receipts hold: they carry the run's `run_id`, so an upload or another Mac that writes to the log
+meanwhile is never named. The cause is one line of at most 300 characters, without secrets, and of a
+path only the last name is left. When this Mac's name cannot be read, the alarm says that. It clears when a newer verified backup is in
+the log, at the end of that run or at the next health check, and never because a run was admitted, a
+wait ended or the setting was raised.
 
 **Drive-late warning.** A Drive copy can be late without any gate deferral (queued behind the
 nightly steps, a slow upload). The occurrence reconciler, which the M4 runs every 5 minutes through

@@ -50,9 +50,14 @@ enum BrainBarBackupWaiting: Equatable, Sendable {
            let required = Double(disk.1), let free = Double(disk.2), required.isFinite, free.isFinite {
             return "needs \(String(format: "%.0f", required.rounded())) GiB free, has \(String(format: "%.0f", free.rounded()))"
         }
+        let heavyLock = "heavy lock held by another lane (never cleared by backup)"
+        // Sanitization can truncate the second holder's details.
+        if cause == heavyLock || cause.hasPrefix(heavyLock + ": .m4-heavy.lock: ") {
+            return cause.contains("not running")
+                ? "a stopped job still holds a heavy slot"
+                : "another heavy job is running"
+        }
         switch cause {
-        case "heavy lock held by another lane (never cleared by backup)":
-            return "another heavy job is running"
         case "M1 next slot reserved by another lane":
             return "another job has reserved the next slot"
         case "calendar admission deadline elapsed during resource probe", "pressure admission window elapsed":

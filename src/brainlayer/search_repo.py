@@ -9,13 +9,14 @@ import re
 import struct
 import time
 from collections import OrderedDict
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import apsw
 import numpy as np
 
-from . import search_profile
+from . import fts_parts, search_profile
 from ._helpers import _escape_fts5_query, _is_sqlite_busy_error, serialize_f32
 from .agent_profiles import boost_weight, source_weight, validate_agent_profile
 from .archive_lifecycle import lifecycle_active_clauses
@@ -23,6 +24,7 @@ from .chunk_origin import CHUNK_ORIGIN_PRECOMPACT_CHECKPOINT, is_precompact_chec
 from .content_class import DEFAULT_CONTENT_CLASS, normalize_content_class
 from .dedupe import resolve_chunk_id
 from .ingest_guard import recursive_mcp_output_reason
+from .number_mask import mask_for_storage
 from .scoping import ConsumerScope
 from .source_visibility import THINKING_SOURCE_CLASS, hidden_source_class_sql, hidden_source_classes
 
@@ -53,7 +55,13 @@ _FILTERED_KNN_MAX = 2000
 # BrainBar helper requests need a bounded candidate scan so semantic results
 # can beat the Swift fallback budget even when checkpoint/audit filters are large.
 _BRAINBAR_HELPER_FAST_K = 400
-_BRAINBAR_HELPER_FTS_BUDGET_MS = 50.0
+# Primary and opening share one helper deadline. The other probes start their own clocks.
+_BRAINBAR_HELPER_FTS_BUDGET_MS = 600.0
+# Matching rows the first part of a helper text search may rank. Small enough to
+# usually finish inside the budget on a busy Mac, so a stopped clock leaves text results.
+_BRAINBAR_HELPER_FTS_PART_ROWS = 20_000
+_BRAINBAR_HELPER_OPERATIONAL_FTS_BUDGET_MS = 50.0
+_WARM_OPENING_FTS_BUDGET_MS = 50.0
 # sqlite-vec rejects vec0 KNN queries above this hard limit.
 _SQLITE_VEC_MAX_K = 4096
 META_NOISE_PATTERNS = [
@@ -724,6 +732,7 @@ class SearchMixin:
             raise ValueError("agent_id is required")
         normalized = validate_agent_profile(profile)
         updated_at = time.time()
+        notes = mask_for_storage(notes) if notes else notes
         for attempt in range(3):
             try:
                 self.conn.cursor().execute(
@@ -1739,12 +1748,11 @@ class SearchMixin:
                 include_audit,
                 include_hidden_source_classes,
             )
-        params = [query_bytes, effective_k] + filter_params
         chunk_origin_expr = "c.chunk_origin" if getattr(self, "_has_chunk_origin", True) else "'unknown'"
         content_class_expr = _content_class_expr(self, "c")
         provenance_class_expr = _optional_chunk_expr(self, "provenance_class", "c")
         superseded_by_expr = _optional_chunk_expr(self, "superseded_by", "c")
-        query = f"""
+        projection = f"""
                 SELECT c.id, c.content, c.metadata, c.source_file, c.project,
                        c.content_type, c.value_type, c.char_count,
                        v.distance,
@@ -1752,24 +1760,56 @@ class SearchMixin:
                        c.created_at, c.source, c.decay_score,
                        {chunk_origin_expr}, {content_class_expr} AS content_class,
                        {provenance_class_expr}, {superseded_by_expr}
+        """
+        native = f"""
+                {projection}
                 FROM chunk_vectors_binary v
                 JOIN chunks c ON v.chunk_id = c.id
                 WHERE v.embedding MATCH vec_quantize_binary(?) AND k = ? {where_sql}
                 ORDER BY v.distance
                 """
-        results = list(cursor.execute(query, params))
-        source_class_filter_active = bool(getattr(self, "_has_source_class", False))
-        if len(results) < n_results and (not brainbar_helper_fast_profile or source_class_filter_active):
-            retry_k = self._effective_knn_k(
-                n_results,
-                bool(needs_overfetch),
-                include_checkpoints,
-                include_audit,
-                include_hidden_source_classes,
-                cap_filtered=False,
-            )
-            if retry_k > effective_k:
-                results = list(cursor.execute(query, [query_bytes, retry_k] + filter_params))
+
+        def lookup(nearest=None):
+            def fetch(k):
+                if nearest is None:
+                    return list(cursor.execute(native, [query_bytes, k, *filter_params]))
+                # Only the candidate relation changes. Keep all filters after K
+                # and preserve vec0 tie order even if SQLite reorders the join.
+                flat = f"""
+                    {projection}
+                    FROM (
+                        SELECT m.id AS chunk_id, CAST(j.value ->> 1 AS REAL) AS distance, j.key AS ordinal
+                        FROM json_each(?) j CROSS JOIN main.chunk_vectors_binary_rowids m
+                        ON m.rowid = (j.value ->> 0)
+                    ) v
+                    JOIN chunks c ON v.chunk_id = c.id
+                    WHERE 1 {where_sql}
+                    ORDER BY v.distance, v.ordinal
+                """
+                return list(cursor.execute(flat, [nearest(k), *filter_params]))
+
+            rows = fetch(effective_k)
+            source_class_filter_active = bool(getattr(self, "_has_source_class", False))
+            if len(rows) < n_results and (not brainbar_helper_fast_profile or source_class_filter_active):
+                retry_k = self._effective_knn_k(
+                    n_results,
+                    bool(needs_overfetch),
+                    include_checkpoints,
+                    include_audit,
+                    include_hidden_source_classes,
+                    cap_filtered=False,
+                )
+                if retry_k > effective_k:
+                    return fetch(retry_k), True
+            return rows, False
+
+        if brainbar_helper_fast_profile:
+            from . import flat_binary
+
+            results, retried = flat_binary.search(cursor, query_bytes, lookup)
+        else:
+            results, retried = lookup()
+        search_profile.observation("retry", int(retried))
         results = results[:n_results]
 
         ids = []
@@ -1990,6 +2030,7 @@ class SearchMixin:
                 _hybrid_cache.move_to_end(cache_key)  # LRU touch
                 cached_clone = _clone_hybrid_result(cached_result)
                 self._queue_retrieval_strengthening(cached_clone["ids"][0])
+                search_profile.cache_hit()
                 return cached_clone
             else:
                 del _hybrid_cache[cache_key]
@@ -2107,6 +2148,7 @@ class SearchMixin:
         fts_query = fts_query_override or _escape_fts5_query(query_text)
         fts_results = []
         trigram_fts_results = []
+        fts_incomplete = False
         fts_timeout_ms = _BRAINBAR_HELPER_FTS_BUDGET_MS if brainbar_helper_fast_profile else None
         fts_started = search_profile.now()
         if fts_query:
@@ -2195,15 +2237,21 @@ class SearchMixin:
             provenance_class_expr = _optional_chunk_expr(self, "provenance_class", "c")
             superseded_by_expr = _optional_chunk_expr(self, "superseded_by", "c")
 
-            def _set_fts_progress_handler(timeout_ms: float):
-                connection = None
+            def _fts_deadline(timeout_ms: float | None) -> float | None:
+                return time.monotonic() + timeout_ms / 1000.0 if timeout_ms is not None else None
+
+            def _reader_connection():
                 for accessor_name in ("get_connection", "getconnection", "connection"):
                     accessor = getattr(cursor, accessor_name, None)
                     if accessor is None:
                         continue
                     connection = accessor() if callable(accessor) else accessor
                     if connection is not None:
-                        break
+                        return connection
+                return None
+
+            def _set_fts_progress_handler(deadline: float):
+                connection = _reader_connection()
                 if connection is None:
                     return None
 
@@ -2213,16 +2261,38 @@ class SearchMixin:
                 if setter is None:
                     return None
 
-                deadline = time.monotonic() + (timeout_ms / 1000.0)
-
                 def _progress() -> int:
                     return 1 if time.monotonic() >= deadline else 0
 
                 setter(_progress, 1000)
                 return setter
 
-            def _fetch_fts_rows(table_name: str, timeout_ms: float | None = None) -> list[tuple]:
-                params = [fts_query, *fts_filter_params, candidate_fetch_count]
+            def _fetch_fts_rows(
+                table_name: str,
+                deadline: float | None = None,
+                *,
+                opening_match: str | None = None,
+                part: tuple[str, int | None, int | None, int] | None = None,
+            ) -> list[tuple] | None:
+                """None means incomplete, distinct from a completed query with no hits.
+
+                ``part`` is (match, low, high, n): rank only matches with low <= rowid < high, at most n rows.
+                """
+                is_opening = opening_match is not None
+                params = [opening_match if is_opening else fts_query]
+                part_clause = ""
+                if part is not None:
+                    params = [part[0]]
+                    for bound, operator in ((part[1], ">="), (part[2], "<")):
+                        if bound is not None:
+                            part_clause += f" AND f.rowid {operator} ?"
+                            params.append(bound)
+                params.extend(fts_filter_params)
+                type_clause = ""
+                if is_opening and content_type_filter:
+                    type_clause = "AND c.content_type = ?"
+                    params.append(content_type_filter)
+                params.append(1 if is_opening else part[3] if part is not None else candidate_fetch_count)
                 query_sql = f"""
                     SELECT f.chunk_id, f.rank,
                            c.content, c.metadata, c.source_file, c.project,
@@ -2230,34 +2300,139 @@ class SearchMixin:
                            c.summary, c.tags, c.importance, c.intent,
                            c.created_at, c.source, c.sender, c.language, c.decay_score,
                            {chunk_origin_expr}, {content_class_expr} AS content_class,
-                           {provenance_class_expr}, {superseded_by_expr}
+                           {provenance_class_expr}, {superseded_by_expr}{", f.rowid" if part is not None else ""}
                     FROM {table_name} f
                     JOIN chunks c ON f.chunk_id = c.id
                     {entity_join}
-                    WHERE {table_name} MATCH ? {" ".join(fts_extra)}
+                    WHERE {table_name} MATCH ?{part_clause} {" ".join(fts_extra)} {type_clause}
                     ORDER BY f.rank
                     LIMIT ?
                 """
-                progress_setter = _set_fts_progress_handler(timeout_ms) if timeout_ms is not None else None
+                return _run_fts(query_sql, params, deadline, needs_deadline=is_opening)
+
+            def _run_fts(
+                query_sql: str, params: list, deadline: float | None, *, needs_deadline: bool = False
+            ) -> list[tuple] | None:
+                progress_setter = _set_fts_progress_handler(deadline) if deadline is not None else None
+                if needs_deadline and progress_setter is None:
+                    return None  # Never start an optional scan without a working deadline.
                 try:
                     return list(cursor.execute(query_sql, params))
                 except apsw.InterruptError:
-                    if timeout_ms is not None:
-                        return []
+                    if deadline is not None:
+                        search_profile.observation("ftsInterrupted", 1)
+                        return None
                     raise
                 except apsw.Error as exc:
-                    if timeout_ms is not None and "interrupted" in str(exc).lower():
-                        return []
+                    if deadline is not None and "interrupted" in str(exc).lower():
+                        search_profile.observation("ftsInterrupted", 1)
+                        return None
                     raise
                 finally:
                     if progress_setter is not None:
                         progress_setter(None, 0)
 
-            fts_results = _fetch_fts_rows("chunks_fts", timeout_ms=fts_timeout_ms)
+            @contextmanager
+            def _one_snapshot(autocommit):
+                """Keep a statement series on one database state. A caller's own transaction is left alone."""
+                owned = autocommit()
+                if owned:
+                    cursor.execute("BEGIN")
+                try:
+                    yield
+                finally:
+                    # A pooled reader left in a transaction would hold back WAL checkpoints.
+                    if owned and not autocommit():
+                        cursor.execute("ROLLBACK")
+
+            def _fetch_primary_in_parts(deadline: float) -> tuple[list[tuple], bool]:
+                """The ranking and whether it is complete. If not, it is what was ranked when the clock stopped."""
+                newest = _run_fts("SELECT max(id) FROM chunks_fts_docsize", [], None)  # One index seek.
+                top_rowid = newest[0][0] if newest else None
+                if not top_rowid or top_rowid <= _BRAINBAR_HELPER_FTS_PART_ROWS:
+                    rows = _fetch_fts_rows("chunks_fts", deadline)  # The whole index is one part.
+                    return rows or [], rows is not None
+
+                def _in_time(run) -> list[tuple]:
+                    rows = run() if time.monotonic() < deadline else None
+                    if rows is None:
+                        raise fts_parts.ClockStopped
+                    return rows
+
+                def _count(match: str, above: int, cap: int | None) -> tuple[int, int]:
+                    sql = """
+                        SELECT count(*), max(rowid) FROM (
+                            SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? AND rowid > ? ORDER BY rowid LIMIT ?
+                        )
+                    """
+                    return _in_time(lambda: _run_fts(sql, [match, above, -1 if cap is None else cap], deadline))[0]
+
+                def _edge(match: str, n: int) -> int | None:
+                    sql = "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY rowid DESC LIMIT 1 OFFSET ?"
+                    rows = _in_time(lambda: _run_fts(sql, [match, n - 1], deadline))
+                    return rows[0][0] if rows else None
+
+                # Only a plain any-word query can be split by word. Any other shape stays whole.
+                words = [_escape_fts5_query(word) for word in query_text.split()]
+                words = [word for word in words if word]
+                rows, complete = fts_parts.rank_in_parts(
+                    words if fts_query == " OR ".join(words) else [fts_query],
+                    candidate_fetch_count,
+                    top_rowid,
+                    _BRAINBAR_HELPER_FTS_PART_ROWS,
+                    count=_count,
+                    edge=_edge,
+                    fetch=lambda *part: _in_time(lambda: _fetch_fts_rows("chunks_fts", deadline, part=part)),
+                )
+                if not complete:
+                    search_profile.observation("ftsInterrupted", 1)
+                return rows, complete
+
+            primary_deadline = _fts_deadline(fts_timeout_ms)
+            if primary_deadline is None:
+                fts_results = _fetch_fts_rows("chunks_fts") or []
+            else:
+                autocommit = getattr(_reader_connection(), "getautocommit", None)
+                if autocommit is None:
+                    # Parts need one snapshot, and this reader cannot say whether one is open.
+                    rows = _fetch_fts_rows("chunks_fts", primary_deadline)
+                    fts_results, complete = rows or [], rows is not None
+                else:
+                    with _one_snapshot(autocommit):
+                        fts_results, complete = _fetch_primary_in_parts(primary_deadline)
+                fts_incomplete = not complete
+            # BM25 can bury an exact opening even when every short hit matches
+            # every term. Reserve one slot on crowded interactive searches.
+            # The helper shares its primary deadline. In-process warm search
+            # bounds only this probe, leaving its ordinary fetches unchanged.
+            if (
+                (brainbar_helper_fast_profile or warm_rrf)
+                and fts_query_override is None
+                and len(fts_results) > n_results
+                and (primary_deadline is None or time.monotonic() < primary_deadline)
+            ):
+                opening_deadline = primary_deadline
+                if opening_deadline is None:
+                    opening_deadline = _fts_deadline(_WARM_OPENING_FTS_BUDGET_MS)
+                phrase = query_text.replace('"', "")
+                opening = _fetch_fts_rows(
+                    "chunks_fts",
+                    opening_deadline,
+                    opening_match=f'content : ^"{phrase}"',
+                )
+                fts_incomplete = fts_incomplete or opening is None
+                if opening and (not content_type_filter or opening[0][6] == content_type_filter):
+                    other_hits = [row for row in fts_results if row[0] != opening[0][0]]
+                    fts_results = opening + other_hits[: candidate_fetch_count - 1]
             if include_operational:
-                fts_results.extend(_fetch_fts_rows("chunks_fts_operational", timeout_ms=fts_timeout_ms))
+                operational_deadline = (
+                    _fts_deadline(_BRAINBAR_HELPER_OPERATIONAL_FTS_BUDGET_MS) if brainbar_helper_fast_profile else None
+                )
+                operational = _fetch_fts_rows("chunks_fts_operational", operational_deadline)
+                fts_incomplete = fts_incomplete or operational is None
+                fts_results.extend(operational or [])
             if getattr(self, "_trigram_fts_available", False) and not brainbar_helper_fast_profile and not warm_rrf:
-                trigram_fts_results = _fetch_fts_rows("chunks_fts_trigram")
+                trigram_fts_results = _fetch_fts_rows("chunks_fts_trigram") or []
         search_profile.emit(
             profile_scope,
             "fts_merge",
@@ -2269,6 +2444,7 @@ class SearchMixin:
             fts_timeout_ms=fts_timeout_ms,
         )
 
+        rank_started = search_profile.now()
         # Build FTS rank map
         fts_ranks = {}
         trigram_ranks = {}
@@ -2648,11 +2824,18 @@ class SearchMixin:
             "distances": [distances],
         }
 
+        search_profile.emit(profile_scope, "rank", profile_query_id, search_profile.dur_ms(rank_started))
         self._queue_retrieval_strengthening(ids)
 
         # ── Cache store ──────────────────────────────────────────────────────
+        # Serve what an interrupted text lookup left, but never cache it: a cached
+        # reply would hide the interruption. A later request may rank it in full.
         reader_state_after_search = self._reader_cache_state()
-        if reader_state_before_search is not None and reader_state_after_search == reader_state_before_search:
+        if (
+            not fts_incomplete
+            and reader_state_before_search is not None
+            and reader_state_after_search == reader_state_before_search
+        ):
             _hybrid_cache[cache_key] = (
                 _clone_hybrid_result(result),
                 time.monotonic(),

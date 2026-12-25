@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from brainlayer import alarm, job_alerts
+from brainlayer import alarm, backup_overdue, job_alerts
 from brainlayer import backup_deferral_alarm as escalation
 from brainlayer import backup_heavy_gate as gate
 
@@ -44,6 +44,8 @@ def lane(monkeypatch):
             SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s)),
         )
         monkeypatch.setattr(escalation, "_wall", lambda: wall[0])
+        fresh = backup_overdue.Age(datetime.now().astimezone(), None, 26 * 3600)
+        monkeypatch.setattr(backup_overdue, "read_age", lambda **kwargs: fresh)  # See test_backup_overdue.
         monkeypatch.setattr(gate, "_pressure_reason", lambda *args: None)
         monkeypatch.setattr(gate, "_disk_reason", lambda host, failed_proofs=None, **kwargs: None)
         alarms = []

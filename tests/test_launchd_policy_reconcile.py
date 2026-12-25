@@ -34,12 +34,17 @@ def plan_on_platform(platform):
     return run
 
 
+def keep_installed_policy(document, templates):
+    """First consolidation as earlier releases did it: the installed plists' policy, unchanged."""
+    return document
+
+
 def test_maintenance_template_reconciles_process_type_to_standard(tmp_path):
     label = "com.brainlayer.maintenance"
     template = ROOT / "scripts/launchd" / f"{label}.plist"
     requested = plistlib.loads(template.read_bytes())
     assert requested["ProcessType"] == "Standard"
-    assert requested["Nice"] == 10 and requested["LowPriorityIO"] is True
+    assert requested["Nice"] == 10 and requested["LowPriorityIO"] is False
 
     previous_plist = requested | {"ProcessType": "Background"}
     old = json.dumps({label: {"enabled": True, "plist": previous_plist}}).encode()
@@ -80,7 +85,8 @@ def consolidated(setup, tmp_path, monkeypatch, request):
             )
         )
         runner.loaded.add(WAL)
-    journal = invoke(setup, runner)
+    with patch.object(migration, "apply_policy_templates", keep_installed_policy):
+        journal = invoke(setup, runner)
     templates = tmp_path / "templates"
     shutil.copytree(ROOT / "scripts/launchd", templates)
     # Isolate one policy change; retain today's other policies and original non-policy fields.
@@ -151,7 +157,8 @@ def test_linux_restart_preserves_pinned_policy_and_private_children_accept_it(se
     from brainlayer.supervisor_jobs import resource_policy
 
     runner = Launchctl()
-    before = invoke(setup, runner)
+    with patch.object(migration, "apply_policy_templates", keep_installed_policy):
+        before = invoke(setup, runner)
     monkeypatch.setattr(migration, "policy_plan", plan_on_platform("linux"))
     result = invoke(setup, runner, "keg2")
     manifest = json.loads(bytes.fromhex(result["manifest_bytes"]))
@@ -441,6 +448,8 @@ def darwin_plan(previous, templates):
     with patch.object(sys, "platform", "darwin"):
         return original_plan(previous, templates)
 migration.policy_plan = darwin_plan
+if keg == "keg1":  # Installed by an earlier release, which kept the old plists' policy.
+    migration.apply_policy_templates = lambda document, templates: document
 original_update = migration.update
 def tracked_update(path, *args):
     global policy_phase

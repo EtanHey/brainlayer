@@ -5,9 +5,23 @@ and the maintenance calendar invoke `brainlayer.backup_daily`. Its parent waits
 for admission before spawning the supervised backup child. Parent custody covers
 the entire phase; the child also serializes staging work with `.backup.lock`.
 
-Snapshot/all admission uses atomic `mkdir ~/.m4-heavy.lock` or `~/.m1-heavy.lock`. CPU-brand
-detection selects M1 for Apple M1, otherwise M4. Each acquisition/release writes
-`brainlayer backup_daily took HH:MM` / `released HH:MM` to the host's heavy log.
+Snapshot/all admission uses atomic `mkdir`. By default, M1 uses `~/.m1-heavy.lock`
+and other hosts use `~/.m4-heavy.lock`. If the initial CPU brand probe fails,
+admission defers. A second, stricter probe enables `~/.m4-heavy-2.lock` only for
+Apple M4. If that probe fails, only the first slot is available.
+`BRAINLAYER_BACKUP_HEAVY_HOST=m4` skips both probes and enables both default
+slots. Setting `BRAINLAYER_BACKUP_HEAVY_LOCK_PATH` limits admission to that one path.
+
+With both slots enabled, the backup tries the second when the first is held.
+Lock contention defers an attempt only when both tries fail. Memory pressure,
+load, disk space or the deadline can still defer it with a free slot.
+When both are held, the log names each slot, its holder when known, and whether it is
+gone when that can be determined; a missing owner file leaves the holder unknown.
+BrainBar shows a short summary instead. With one slot, no holder is named.
+
+The backup never reclaims another job's lock. Each acquisition and release writes
+`brainlayer backup_daily took HH:MM` or `released HH:MM` to the host's heavy log.
+
 Each owned lock contains an atomically published `owner` file in the fleet format:
 `lane=brainlayer-backup job=<job_key> pid=<pid> start=<ISO8601>`. Release removes
 that file before removing the directory, including SIGTERM/SIGINT unwinding.
@@ -15,7 +29,8 @@ On macOS, `kern.memorystatus_vm_pressure_level` must be **under 2** by default
 (1 normal, 2 warning, 4 critical). Unreadable or unexpected levels fail closed
 with a reason. Allocated swap is ignored because it can remain high after pressure
 ends. Other platforms keep the swap limit of **under 9 GiB**.
-One-minute load must stay **under 12** on both hosts for snapshot/all.
+The 5-minute load average must stay **under two per core** for snapshot/all: 20 on 10 cores. A
+platform without load averages counts as an unreadable load and defers.
 Upload-only skips memory-pressure/load checks and fleet reservations, taking
 the private `~/.brainlayer-backup-upload.lock` and its own log instead.
 All phases require capacity for the phase peak plus a host
@@ -82,7 +97,13 @@ remains bounded to 15 seconds. Runs without a dated occurrence measure the windo
 from their own gate start. At the end of that window it runs despite memory pressure/load, but
 still waits for and takes the host lock. It logs that it is running past the
 window and the last deferral reason. This prevents pressure alone from causing
-a missed nightly backup. **The disk reserve is never waived**: a disk shortage
+a missed nightly backup. A window counted from a process or a due time cannot see that earlier runs
+gave up too, so the gate also reads the age of this Mac's last verified backup from the backup log, on
+every try and once more under the lock. Past `BRAINLAYER_BACKUP_OVERDUE_HOURS` (26) snapshot/all
+ignore memory pressure and load at once, and `backup-overdue-deferral-alarm` shows until a newer
+backup is verified; [Backup Strategy](backup-strategy.md) has the rule and its fail direction. A long
+wait can therefore show two alarms: `<job>-deferral-alarm` for the length of the wait (6 hours or 144
+deferrals) and the overdue alarm for the age of the backup. **The disk reserve is never waived**: a disk shortage
 continues to defer past the pressure window and alerts with "needs N GiB, has
 M GiB". The maintenance calendar takes a snapshot on every night before maintenance,
 then runs upload last as a separate phase. Snapshot/compression releases the fleet
@@ -118,12 +139,12 @@ unwind an owned lock after the supervisor
 has reaped its child. SIGKILL/power loss may leave the lock for orc to assess.
 
 Configuration (numeric values must be finite and positive, except the host
-reserve which also accepts zero):
+reserve which also accepts zero; anything else logs a warning and uses the default):
 
 | Environment variable | Default |
 | --- | --- |
-| `BRAINLAYER_BACKUP_HEAVY_HOST` | CPU detection; override `m1` or `m4` |
-| `BRAINLAYER_BACKUP_HEAVY_LOCK_PATH` | `~/.<host>-heavy.lock` |
+| `BRAINLAYER_BACKUP_HEAVY_HOST` | CPU detection; `m1` or `m4` replaces it, and `m4` also enables the second slot |
+| `BRAINLAYER_BACKUP_HEAVY_LOCK_PATH` | `~/.<host>-heavy.lock`; setting it leaves only that one slot |
 | `BRAINLAYER_BACKUP_HEAVY_LOG_PATH` | `~/.<host>-heavy.log`; snapshot/all only |
 | `BRAINLAYER_BACKUP_UPLOAD_LOCK_PATH` | `~/.brainlayer-backup-upload.lock`; upload-only private custody |
 | `BRAINLAYER_BACKUP_UPLOAD_LOG_PATH` | Upload lock path with `.log` suffix; never defaults to the fleet heavy log |
@@ -131,7 +152,8 @@ reserve which also accepts zero):
 | `BRAINLAYER_BACKUP_HEAVY_RETRY_SECONDS` | 600 |
 | `BRAINLAYER_BACKUP_HEAVY_PRESSURE_LEVEL` | 2; macOS kernel memory-pressure level |
 | `BRAINLAYER_BACKUP_HEAVY_SWAP_GIB` | 9; other platforms only |
-| `BRAINLAYER_BACKUP_HEAVY_LOAD` | 12 |
+| `BRAINLAYER_BACKUP_HEAVY_LOAD` | Two per core (20 on 10 cores), against the 5-minute average |
+| `BRAINLAYER_BACKUP_OVERDUE_HOURS` | 26; age of the last verified backup past which snapshot/all ignore memory pressure/load and the overdue alarm shows |
 | `BRAINLAYER_BACKUP_HEAVY_HOST_FREE_GIB` | 40 on M4, 0 on M1; extra reserve above peak |
 | `BRAINLAYER_BACKUP_HEAVY_EXPECTED_SNAPSHOT_SECONDS` | 2400 |
 | `BRAINLAYER_BACKUP_HEAVY_EXPECTED_UPLOAD_SECONDS` | 1800 |

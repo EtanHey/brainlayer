@@ -22,6 +22,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from ..number_mask import mask_metadata_for_storage, mask_value_for_storage
+
 try:
     import fcntl
 except ImportError:  # pragma: no cover - exercised via monkeypatch on Unix CI
@@ -501,8 +503,8 @@ def _upsert_project(
     if project.get("framework"):
         metadata["framework"] = project["framework"]
 
-    metadata_json = json.dumps(metadata)
-    description = project.get("description", "")
+    metadata_json = json.dumps(mask_metadata_for_storage(metadata))
+    description = mask_value_for_storage(project.get("description", ""))
     importance = 6.0  # Projects are moderate-high importance
 
     if row:

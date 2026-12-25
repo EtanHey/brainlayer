@@ -199,6 +199,18 @@ def _batch(conn, table, columns, keys, last, size, selected=PROVIDERS):
     )
 
 
+def _content_fields(content, created_at):
+    """Every stored field computed from chunk content; rewriting one needs all of them."""
+    fields = compute_dedupe_fields(content, created_at)
+    return {
+        "content_hash": canonical_content_hash(content),
+        "dedupe_hash": fields.dedupe_hash,
+        "simhash": fields.simhash,
+        **{f"simhash_band_{i}": v for i, v in enumerate(fields.bands)},
+        "char_count": len(content),
+    }
+
+
 def _rewrite(conn, table, columns, keys, rows, apply, selected=PROVIDERS):
     counts = {"rows": 0, "columns": {}}
     for row in rows:
@@ -220,16 +232,8 @@ def _rewrite(conn, table, columns, keys, rows, apply, selected=PROVIDERS):
         if any(c == "id" or c.endswith("_id") for c in changes):
             raise ValueError("identity/reference matches require a separate repair")
         if table in {"chunks", "_chunks_history"} and "content" in changes:
-            content = changes["content"]
             original = dict(zip(columns, values))
-            fields = compute_dedupe_fields(content, original.get("created_at"))
-            changes.update(
-                content_hash=canonical_content_hash(content),
-                dedupe_hash=fields.dedupe_hash,
-                simhash=fields.simhash,
-                **{f"simhash_band_{i}": v for i, v in enumerate(fields.bands)},
-            )
-            changes["char_count"] = len(content)
+            changes.update(_content_fields(changes["content"], original.get("created_at")))
         conn.execute(
             f"UPDATE {_quote(table)} SET {','.join(_quote(c) + '=?' for c in changes)} WHERE {' AND '.join(_quote(k) + '= ?' for k in keys)}",
             (*changes.values(), *key),
@@ -427,11 +431,30 @@ def _quiesced_gates(config):
         ) from _safe_cause(exc)
 
 
-@maintenance.sigterm_cleanup()
-def _guarded_apply(path, batch_size, expect_rows, selected=PROVIDERS):
+def _require_expected_rows(expect_rows):
     if expect_rows is None or expect_rows < 0:
         raise ScrubAtRestError("expected row count required", reason="expected-row-count-required")
+
+
+def _guarded_apply(path, batch_size, expect_rows, selected=PROVIDERS):
+    _require_expected_rows(expect_rows)
     config = maintenance.MaintenanceConfig(db_path=path, backup_reuse_max_age_hours=24)
+
+    def survey_and_apply():
+        with ReadonlyStore(path) as store:
+            current = _run(store, True, batch_size, selected)
+        if sum(t["rows"] for t in current["tables"].values()) != expect_rows:
+            raise ScrubAtRestError("expected row count mismatch", reason="expected-row-count-mismatch")
+        _live_requirements(config)
+        _quiesced_gates(config)
+        return _apply(path, batch_size, selected)
+
+    return _guarded_window(config, survey_and_apply)
+
+
+@maintenance.sigterm_cleanup()
+def _guarded_window(config, body):
+    """Run ``body`` with every live gate passed and all writer services stopped, then resume them."""
     _live_requirements(config)
     maintenance._run_gates(config)
     # Last check before quiescing: gates and the lock wait both spend window time.
@@ -450,13 +473,7 @@ def _guarded_apply(path, batch_size, expect_rows, selected=PROVIDERS):
         # A successful bootout does not by itself establish that the job stayed down.
         _quiesced_gates(config)
         _live_requirements(config)
-        with ReadonlyStore(path) as store:
-            current = _run(store, True, batch_size, selected)
-        if sum(t["rows"] for t in current["tables"].values()) != expect_rows:
-            raise ScrubAtRestError("expected row count mismatch", reason="expected-row-count-mismatch")
-        _live_requirements(config)
-        _quiesced_gates(config)
-        result = _apply(path, batch_size, selected)
+        result = body()
     except BaseException as exc:
         failure = _failure(exc)
     finally:
@@ -478,6 +495,14 @@ def _guarded_apply(path, batch_size, expect_rows, selected=PROVIDERS):
     if failure is not None:
         raise failure
     return result
+
+
+def _runtime_path(path):
+    """Normalize hardlink aliases to the runtime path for its locks/backup receipt."""
+    for candidate in chunk_origin_wipe._live_db_candidates():
+        if chunk_origin_wipe._same_file(path, candidate):
+            return candidate.expanduser().resolve()
+    return path
 
 
 def scrub_at_rest(
@@ -503,11 +528,7 @@ def scrub_at_rest(
                 raise ScrubAtRestError("live apply requires opt-in", reason="live-db-requires-allow") from _safe_cause(
                     exc
                 )
-            # Normalize hardlink aliases to the runtime path for its locks/backup receipt.
-            for candidate in chunk_origin_wipe._live_db_candidates():
-                if chunk_origin_wipe._same_file(path, candidate):
-                    path = candidate.expanduser().resolve()
-                    break
+            path = _runtime_path(path)
             if dry_run:
                 with ReadonlyStore(path) as store:
                     return _run(store, True, batch_size, selected)
