@@ -1576,10 +1576,11 @@ final class BrainBarServer: @unchecked Sendable {
 
     private func publishReplayedStores(_ replayed: [BrainDatabase.FlushedPendingStore]) {
         // A retry of one note is told once; the same text under other tags is for others.
-        var publishedTags: [Int64: Set<[String]>] = [:]
+        // Compared as sets, because delivery goes by the set: the order addresses nobody else.
+        var publishedTags: [Int64: Set<Set<String>>] = [:]
         for item in replayed {
             let rowID = item.storedChunk.rowID
-            guard publishedTags[rowID, default: []].insert(item.tags).inserted else { continue }
+            guard publishedTags[rowID, default: []].insert(Set(item.tags)).inserted else { continue }
             publishStoredChunk(
                 StoreResultPayload(chunkID: item.storedChunk.chunkID, rowID: rowID),
                 addressedTo: item.tags

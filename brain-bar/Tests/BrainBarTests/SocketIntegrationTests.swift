@@ -130,6 +130,9 @@ final class SocketIntegrationTests: XCTestCase {
     var tempDBPath: String!
     var originalMCPProfile: String?
     var fixtureCleanupAllowed = true
+    /// What `readMCPMessages` read past the frame it returned, by descriptor. The next read starts
+    /// here, so a frame that arrives together with another one is never dropped.
+    private var unreadMCPBytes: [Int32: Data] = [:]
 
     override func setUp() {
         super.setUp()
@@ -1910,7 +1913,7 @@ final class SocketIntegrationTests: XCTestCase {
     /// connections to write and to read. The store gets a folder of its own, because the queue
     /// file sits beside it and the other fixtures share one folder.
     private func withServerOpeningItsOwnStore(_ body: (_ queueFile: URL) throws -> Void) throws {
-        XCTAssertEqual(finishBrainBarSocketFixture(server, database: db, path: tempDBPath), .finished)
+        try finishReleasedFixture()
         let folder = brainBarTestTemporaryDirectory()
             .appendingPathComponent("brainbar-outgoing-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -1923,9 +1926,11 @@ final class SocketIntegrationTests: XCTestCase {
             ready.signal()
         }
         defer {
-            XCTAssertEqual(finishBrainBarSocketFixture(server, database: db, path: tempDBPath), .finished)
-            DeferredStoreTelemetry.waitForWritesForTesting()
-            try? FileManager.default.removeItem(at: folder)
+            // Unfinished work still owns the store: `tearDown` then reports it and the folder stays.
+            if (try? finishReleasedFixture()) != nil {
+                DeferredStoreTelemetry.waitForWritesForTesting()
+                try? FileManager.default.removeItem(at: folder)
+            }
         }
         server.start()
         XCTAssertTrue(waitForSocket(at: testSocketPath), "Server should bind \(testSocketPath)")
@@ -2033,15 +2038,7 @@ final class SocketIntegrationTests: XCTestCase {
     /// The same sequence out of the queue file, in one replay. The last line is a retry of the second.
     func testAReplayedRepeatReachesOnlyTheAgentItIsAddressedTo() throws {
         try withTwoAgents { a, b, publisher, queue in
-            var lines = Data()
-            for (index, tags) in [["to-a"], ["to-b", madeUpToken], [], ["to-b", madeUpToken]].enumerated() {
-                lines.append(try JSONSerialization.data(withJSONObject: [
-                    "content": "please continue", "tags": tags, "importance": 5, "source": "mcp",
-                    "queue_id": "repeat-\(index)", "conversation_id": "one-conversation",
-                ] as [String: Any]))
-                lines.append(0x0A)
-            }
-            try lines.write(to: queue)
+            try queueRepeats(tags: [["to-a"], ["to-b", madeUpToken], [], ["to-b", madeUpToken]], in: queue)
 
             let trigger = try store(on: publisher, id: 3, content: "this one starts the replay", tags: ["unrelated"])
             XCTAssertEqual(trigger["flushed_count"] as? Int, 4)
@@ -2050,6 +2047,19 @@ final class SocketIntegrationTests: XCTestCase {
             try assertNextNotification(
                 on: b, content: "please continue", tags: ["to-b", "[REDACTED:github]"], rowTags: ["to-a"]
             )
+        }
+    }
+
+    /// Delivery goes by the set of tags, so a retry with the same tags in another order is a retry.
+    func testAReplayedRetryWithItsTagsInAnotherOrderIsToldOnce() throws {
+        try withTwoAgents { a, b, publisher, queue in
+            try queueRepeats(tags: [["to-a", "to-b"], ["to-b", "to-a"]], in: queue)
+
+            let trigger = try store(on: publisher, id: 3, content: "this one starts the replay", tags: ["unrelated"])
+            XCTAssertEqual(trigger["flushed_count"] as? Int, 2)
+
+            try assertNextNotification(on: a, content: "please continue", tags: ["to-a", "to-b"])
+            try assertNextNotification(on: b, content: "please continue", tags: ["to-a", "to-b"])
         }
     }
 
@@ -2065,20 +2075,25 @@ final class SocketIntegrationTests: XCTestCase {
         }
     }
 
+    /// Writes one queue line for each list of tags, all with the same text.
+    private func queueRepeats(tags tagLists: [[String]], in queueFile: URL) throws {
+        var lines = Data()
+        for (index, tags) in tagLists.enumerated() {
+            lines.append(try JSONSerialization.data(withJSONObject: [
+                "content": "please continue", "tags": tags, "importance": 5, "source": "mcp",
+                "queue_id": "repeat-\(index)", "conversation_id": "one-conversation",
+            ] as [String: Any]))
+            lines.append(0x0A)
+        }
+        try lines.write(to: queueFile)
+    }
+
     /// Writes a repeat for B into the queue, then sends two requests in one write: a store that
     /// replays the queue, and `second`.
     private func replayThenSend(
         _ second: String, arguments: [String: Any], on publisher: Int32, queueFile: URL
     ) throws {
-        var lines = Data()
-        for tag in ["to-a", "to-b"] {
-            lines.append(try JSONSerialization.data(withJSONObject: [
-                "content": "please continue", "tags": [tag], "importance": 5, "source": "mcp",
-                "queue_id": "two-frames-\(tag)", "conversation_id": "one-conversation",
-            ] as [String: Any]))
-            lines.append(0x0A)
-        }
-        try lines.write(to: queueFile)
+        try queueRepeats(tags: [["to-a"], ["to-b"]], in: queueFile)
 
         var frames = Data()
         let calls: [(name: String, arguments: [String: Any])] = [
@@ -2140,7 +2155,7 @@ final class SocketIntegrationTests: XCTestCase {
                 ] as [String: Any],
             ])
 
-            // Three answers and one push, read together: the reader drops what it was not asked for.
+            // Three answers and one push: an extra push would take the place of the last answer.
             let received = try readMCPMessages(fd: newcomer, expectedCount: 4)
             XCTAssertEqual((received.first?["result"] as? [String: Any])?["flushed_count"] as? Int, 2)
             XCTAssertEqual(
@@ -2642,6 +2657,7 @@ final class SocketIntegrationTests: XCTestCase {
         }
         let flags = fcntl(fd, F_GETFL)
         _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        unreadMCPBytes[fd] = nil // The number may be reused from a closed connection.
         return fd
     }
 
@@ -2740,7 +2756,7 @@ final class SocketIntegrationTests: XCTestCase {
     private func pendingBytes(fd: Int32, settle: TimeInterval = 0.3) throws -> Int {
         Thread.sleep(forTimeInterval: settle)
         var readBuf = [UInt8](repeating: 0, count: 65536)
-        var total = 0
+        var total = unreadMCPBytes[fd]?.count ?? 0
         while true {
             let n = read(fd, &readBuf, readBuf.count)
             if n > 0 { total += n; continue }
@@ -2784,42 +2800,44 @@ final class SocketIntegrationTests: XCTestCase {
     }
 
     private func readMCPMessages(fd: Int32, expectedCount: Int, timeout: TimeInterval = 5.0) throws -> [[String: Any]] {
-        var buffer = Data()
+        var buffer = unreadMCPBytes.removeValue(forKey: fd) ?? Data()
+        defer { unreadMCPBytes[fd] = buffer }
         var readBuf = [UInt8](repeating: 0, count: 65536)
         let deadline = Date().addingTimeInterval(timeout)
         var messages: [[String: Any]] = []
 
         while Date() < deadline {
+            while let headerEnd = buffer.range(of: Data("\r\n\r\n".utf8)) {
+                let headerStr = String(data: buffer[buffer.startIndex..<headerEnd.lowerBound], encoding: .utf8) ?? ""
+                guard let clLine = headerStr.split(separator: "\r\n").first(where: { $0.hasPrefix("Content-Length:") }) else {
+                    break
+                }
+                let headerParts = clLine.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+                guard headerParts.count == 2,
+                      let cl = Int(headerParts[1].trimmingCharacters(in: .whitespaces)),
+                      cl >= 0 else {
+                    throw NSError(
+                        domain: "test",
+                        code: 5,
+                        userInfo: [NSLocalizedDescriptionKey: "Malformed Content-Length header"]
+                    )
+                }
+                let bodyStart = headerEnd.upperBound
+                guard buffer.count >= bodyStart + cl else {
+                    break
+                }
+                let bodyData = buffer[bodyStart..<(bodyStart + cl)]
+                let message = try JSONSerialization.jsonObject(with: bodyData) as? [String: Any] ?? [:]
+                messages.append(message)
+                buffer.removeSubrange(buffer.startIndex..<(bodyStart + cl))
+                if messages.count == expectedCount {
+                    return messages
+                }
+            }
             let n = read(fd, &readBuf, readBuf.count)
             if n > 0 {
                 buffer.append(contentsOf: readBuf[0..<n])
-                while let headerEnd = buffer.range(of: Data("\r\n\r\n".utf8)) {
-                    let headerStr = String(data: buffer[buffer.startIndex..<headerEnd.lowerBound], encoding: .utf8) ?? ""
-                    guard let clLine = headerStr.split(separator: "\r\n").first(where: { $0.hasPrefix("Content-Length:") }) else {
-                        break
-                    }
-                    let headerParts = clLine.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
-                    guard headerParts.count == 2,
-                          let cl = Int(headerParts[1].trimmingCharacters(in: .whitespaces)),
-                          cl >= 0 else {
-                        throw NSError(
-                            domain: "test",
-                            code: 5,
-                            userInfo: [NSLocalizedDescriptionKey: "Malformed Content-Length header"]
-                        )
-                    }
-                    let bodyStart = headerEnd.upperBound
-                    guard buffer.count >= bodyStart + cl else {
-                        break
-                    }
-                    let bodyData = buffer[bodyStart..<(bodyStart + cl)]
-                    let message = try JSONSerialization.jsonObject(with: bodyData) as? [String: Any] ?? [:]
-                    messages.append(message)
-                    buffer.removeSubrange(buffer.startIndex..<(bodyStart + cl))
-                    if messages.count == expectedCount {
-                        return messages
-                    }
-                }
+                continue
             } else if n == 0 {
                 break // EOF
             } else if errno != EAGAIN && errno != EINTR && errno != EWOULDBLOCK {
@@ -2881,7 +2899,7 @@ final class SocketIntegrationTests: XCTestCase {
         var nextID = 1
         // `trailingNotifications` frames follow the answer (expand_palette sends
         // notifications/tools/list_changed); they are read in the same call because
-        // the read helpers drop whatever is left in their buffer.
+        // the newline reader drops whatever is left in its buffer.
         func exchange(
             _ request: [String: Any],
             trailingNotifications: Int = 0
