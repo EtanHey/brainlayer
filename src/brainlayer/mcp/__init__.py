@@ -13,8 +13,9 @@ from types import ModuleType
 from typing import Any
 
 
-def _load(name: str) -> ModuleType:
-    return importlib.import_module(f"{__name__}.{name}")
+def _tools() -> ModuleType:
+    # Spelled out: scripts/ci/crash_sweep_gate.py follows imports by reading the source.
+    return importlib.import_module("brainlayer.mcp.tools")
 
 
 _originals: dict[str, Any] = {}
@@ -31,8 +32,8 @@ class _Package(ModuleType):
     def __getattr__(self, name: str) -> Any:
         if not name.startswith("__"):
             if importlib.util.find_spec(f"{__name__}.{name}") is not None:
-                return _load(name)
-            tools = _load("tools")
+                return importlib.import_module(f"{__name__}.{name}")
+            tools = _tools()
             if hasattr(tools, name):
                 return getattr(tools, name)
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -41,7 +42,7 @@ class _Package(ModuleType):
         super().__setattr__(name, value)
         if name.startswith("__") or (isinstance(value, ModuleType) and value.__name__ == f"{__name__}.{name}"):
             return  # the import system, not a replacement
-        tools = _load("tools")
+        tools = _tools()
         if name in vars(tools):
             _originals.setdefault(name, vars(tools)[name])
             setattr(tools, name, value)
@@ -49,10 +50,10 @@ class _Package(ModuleType):
     def __delattr__(self, name: str) -> None:
         super().__delattr__(name)
         if name in _originals:
-            setattr(_load("tools"), name, _originals.pop(name))
+            setattr(_tools(), name, _originals.pop(name))
 
     def __dir__(self) -> list[str]:
-        return sorted({*super().__dir__(), *dir(_load("tools"))})
+        return sorted({*super().__dir__(), *dir(_tools())})
 
 
 sys.modules[__name__].__class__ = _Package

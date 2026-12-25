@@ -866,16 +866,6 @@
         "target": "self.request"
       }
     },
-    "1ed9829a66b34bb2096565dddc20b9a8cba2df9bed3f506b446cb9adeabcddc4": {
-      "non_cloud_purpose": "Local lazy loading of this package's own modules (brainlayer.mcp.tools and its siblings) by name; no network, socket, cloud or model sender.",
-      "site": {
-        "call_sha256": "0d1f5fc733ee50a5dc06766f12c921af93f817f834c0018245126d34123df732",
-        "kind": "dynamic_code_or_import",
-        "owner": "<module>._load",
-        "path": "src/brainlayer/mcp/__init__.py",
-        "target": "importlib.import_module"
-      }
-    },
     "1f0e32635a77afd81f5bf7ccb7c39426a00ecd970c057d028996096a44d5405c": {
       "non_cloud_purpose": "Existing local command/type metadata: Git, process inspection, launchctl, backup supervision or installed helper; no cloud model subprocess. Site: src/brainlayer/jobs.py <module>._run subprocess.CompletedProcess.",
       "site": {
@@ -2372,6 +2362,16 @@
         "target": "from importlib.machinery import PathFinder"
       }
     },
+    "4bbc6645db14d4ddf526abe06b406e309f1974cd51e8a91bf88cc05cef0c49e2": {
+      "non_cloud_purpose": "Local lazy loading of this package's own modules (brainlayer.mcp.tools and its siblings) by name; no network, socket, cloud or model sender.",
+      "site": {
+        "call_sha256": "0d1f5fc733ee50a5dc06766f12c921af93f817f834c0018245126d34123df732",
+        "kind": "dynamic_code_or_import",
+        "owner": "<module>._Package.__getattr__",
+        "path": "src/brainlayer/mcp/__init__.py",
+        "target": "importlib.import_module"
+      }
+    },
     "4c2d63c91d45ff3e5cff002fc599c7972d353f8df0cf5d6a0305342f752610ab": {
       "non_cloud_purpose": "Local sqlite3.connect to the BrainLayer DB file for a WAL checkpoint (PRAGMA wal_checkpoint); no network, model or cloud call. Call text changed when the guard gained a bounded busy timeout for the post-VACUUM reclaim.",
       "site": {
@@ -2810,6 +2810,16 @@
         "owner": "<module>",
         "path": "scripts/health_relay/health_relay.py",
         "target": "import subprocess"
+      }
+    },
+    "5c0f886505084bee502c66bc14fd1dbac17c8494e491033acba4e5d67242d810": {
+      "non_cloud_purpose": "Local lazy loading of this package's own modules (brainlayer.mcp.tools and its siblings) by name; no network, socket, cloud or model sender.",
+      "site": {
+        "call_sha256": "492fd857f5c243d6c097586781c46d1234ecc5264b69a463b3b239586f4d02e1",
+        "kind": "dynamic_code_or_import",
+        "owner": "<module>._tools",
+        "path": "src/brainlayer/mcp/__init__.py",
+        "target": "importlib.import_module"
       }
     },
     "5ccacf801317d0248eeee6af7f82ef4b4eae917c5659248c222e0b3f38b12774": {

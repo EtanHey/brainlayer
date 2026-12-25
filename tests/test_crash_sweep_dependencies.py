@@ -48,6 +48,8 @@ def test_every_marked_sweep_and_transitive_dependency_requires_sweeps():
         "scripts/run_tests.sh",
         "scripts/check_stray_apps.py",
         "src/brainlayer/vector_store.py",  # Imported by the recovery-oracle collection conftest.
+        "src/brainlayer/mcp/tools.py",  # Loaded on first use by its package, through a literal name.
+        "src/brainlayer/mcp/search_handler.py",
         "tests/benchmarks/conftest.py",
         "tests/recovery_oracle/conftest.py",
     } <= reached
@@ -110,6 +112,15 @@ def test_unresolved_import_fails_instead_of_skipping_sweeps(tmp_path, module):
     )
     with pytest.raises(RuntimeError, match="Unresolved import"):
         gate.sweep_dependencies(tmp_path)
+
+
+def test_the_runner_needs_no_model_library_to_follow_the_imports(monkeypatch):
+    """The selector's runner has none of these; one it cannot place stops every pull request."""
+    gate = load_gate()
+    absent = {"sentence_transformers", "transformers", "torch", "tokenizers", "safetensors"}
+    original = gate.external_module
+    monkeypatch.setattr(gate, "external_module", lambda name: name.split(".")[0] not in absent and original(name))
+    assert "src/brainlayer/bge_direct.py" in gate.sweep_dependencies()
 
 
 def test_declared_optional_dependency_does_not_require_loading_its_model(tmp_path, monkeypatch):
