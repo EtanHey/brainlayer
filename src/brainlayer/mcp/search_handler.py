@@ -416,6 +416,28 @@ def _lexical_defense_variants(query: str) -> list[str]:
     return variants
 
 
+_SURFACE_SQL = "LOWER(REPLACE(REPLACE(REPLACE(REPLACE({col}, '-', ''), '_', ''), '.', ''), ' ', ''))"
+
+
+def _known_surfaces(tokens: list[str], store: Any) -> set[str]:
+    """The words that are an entity's name or alias, in one pass over the names instead of one per word."""
+    name, alias = (_SURFACE_SQL.format(col=col) for col in ("name", "alias"))
+    words = {_normalize_surface(token) for token in tokens}
+    try:
+        rows = store._read_cursor().execute(
+            f"""
+            WITH word AS MATERIALIZED (SELECT value FROM json_each(?))
+            SELECT {name} FROM kg_entities WHERE {name} IN word
+            UNION SELECT {alias} FROM kg_entity_aliases WHERE {alias} IN word
+            """,
+            (json.dumps(list(words)),),
+        )
+        return {row[0] for row in rows}
+    except apsw.Error as exc:
+        logger.debug("KG names not read in one pass, asking word by word: %s", exc)
+        return words
+
+
 def _kg_alias_variants(query: str, store: Any) -> list[str]:
     try:
         normalized_candidates = {_normalize_surface(query)}
@@ -426,7 +448,6 @@ def _kg_alias_variants(query: str, store: Any) -> list[str]:
 
         cursor = store._read_cursor()
         placeholders = ", ".join("?" for _ in normalized_candidates)
-        normalizer = "LOWER(REPLACE(REPLACE(REPLACE(REPLACE({col}, '-', ''), '_', ''), '.', ''), ' ', ''))"
         params = [*normalized_candidates, *normalized_candidates]
         entity_rows = list(
             cursor.execute(
@@ -434,8 +455,8 @@ def _kg_alias_variants(query: str, store: Any) -> list[str]:
                 SELECT DISTINCT e.id, e.name
                 FROM kg_entities e
                 LEFT JOIN kg_entity_aliases a ON a.entity_id = e.id
-                WHERE {normalizer.format(col="e.name")} IN ({placeholders})
-                   OR {normalizer.format(col="a.alias")} IN ({placeholders})
+                WHERE {_SURFACE_SQL.format(col="e.name")} IN ({placeholders})
+                   OR {_SURFACE_SQL.format(col="a.alias")} IN ({placeholders})
                 """,
                 params,
             )
@@ -478,11 +499,12 @@ def _kg_alias_variants(query: str, store: Any) -> list[str]:
 def _expanded_fts_query(query: str, store: Any) -> str | None:
     token_clauses: list[str] = []
     expanded = False
+    known = _known_surfaces(query.split(), store)
 
     for token in query.split():
         variants = _lexical_defense_variants(token)
         seen = {value.casefold().strip() for value in variants if value.strip()}
-        for variant in _kg_alias_variants(token, store):
+        for variant in _kg_alias_variants(token, store) if _normalize_surface(token) in known else ():
             dedupe_key = variant.casefold().strip()
             if dedupe_key and dedupe_key not in seen:
                 seen.add(dedupe_key)
@@ -972,15 +994,19 @@ async def _brain_search_dispatch(
     if fan_out and any(value is not None for value in (file_path, chunk_id, entity_id)):
         return _error_result("fan_out supports generic query search only; omit file_path, chunk_id, and entity_id")
 
-    if project is None:
+    from ..scoping import resolve_consumer_role, resolve_consumer_scope
+
+    consumer = resolve_consumer_role(consumer)  # Once, so an invalid role is warned about once.
+    # The lookup starts git. These two roles never use its answer, only fan_out does.
+    if project is None and (fan_out or consumer not in ("orchestrator", "coach")):
         try:
             from ..scoping import resolve_project_scope
 
-            project = resolve_project_scope()
+            with search_profile.measure("scope"):
+                project = resolve_project_scope()
         except Exception:
             logger.debug("Project auto-scope failed, proceeding without scope")
     requested_project = project
-    from ..scoping import resolve_consumer_scope
 
     consumer_scope = resolve_consumer_scope(project=project, consumer=consumer, include_checkpoints=include_checkpoints)
     project = consumer_scope.project_filter
@@ -1178,7 +1204,7 @@ async def _brain_search_dispatch(
         )
 
     effective_source = None if source == "all" else source
-    with _vector_store_checkout() as store:
+    with search_profile.measure("expand"), _vector_store_checkout() as store:
         exact_chunk_hit = _exact_chunk_lookup_result(
             query,
             store,
@@ -1861,7 +1887,7 @@ async def _search(
         hybrid_n_results = _origin_candidate_count(num_results) if order == "origin" else num_results
 
         with _vector_store_checkout() as store:
-            if store.count() == 0:
+            if not store.has_chunks():
                 empty = {"query": query, "total": 0, "results": []}
                 return finish("Knowledge base is empty. Run 'brainlayer index' to populate it.", empty)
 
@@ -2058,7 +2084,7 @@ async def _search(
 
         # Enrichment writes metadata in place. Publish it only after every read succeeds.
         try:
-            with _vector_store_checkout() as store:
+            with search_profile.measure("session"), _vector_store_checkout() as store:
                 enriched = dict(results, metadatas=[[meta.copy() for meta in results["metadatas"][0]]])
                 enriched = store.enrich_results_with_session_context(enriched)
         except apsw.Error:

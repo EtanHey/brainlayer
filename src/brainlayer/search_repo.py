@@ -6,7 +6,6 @@ import json
 import math
 import os
 import re
-import struct
 import time
 from collections import OrderedDict
 from contextlib import contextmanager
@@ -685,6 +684,10 @@ def _precompact_content_exclusion_sql(content_expr: str) -> str:
     )
 
 
+def _embeddings_by_id(rows: list[tuple]) -> Dict[str, np.ndarray]:
+    return {chunk_id: np.frombuffer(blob, dtype=np.float32) for chunk_id, blob in rows if blob}
+
+
 def _profiled_multiplier(base: float, profile: dict[str, Any] | None, feature: str) -> float:
     """Scale a multiplier's deviation from neutral by an agent profile weight."""
     weighted = 1.0 + (base - 1.0) * boost_weight(profile, feature)
@@ -983,16 +986,13 @@ class SearchMixin:
         if not chunk_ids:
             return {}
         rows = self._load_chunk_embedding_rows(chunk_ids)
-        return {
-            chunk_id: np.frombuffer(embedding_blob, dtype=np.float32).copy()
-            for chunk_id, embedding_blob in rows
-            if embedding_blob
-        }
+        return _embeddings_by_id(rows)
 
     def _mmr_rerank_scored_results(
         self,
         scored: List[tuple[float, str, str, Dict[str, Any], Any]],
         n_results: int,
+        known_vectors: Optional[Dict[str, np.ndarray]] = None,
     ) -> List[tuple[float, str, str, Dict[str, Any], Any]]:
         """Diversify the top candidate pool with MMR while preserving overall recall."""
         if len(scored) < 2:
@@ -1004,7 +1004,10 @@ class SearchMixin:
         top_candidates = scored[:candidate_limit]
         tail_candidates = scored[candidate_limit:]
 
-        raw_embeddings_by_id = self._load_chunk_embeddings([candidate[1] for candidate in top_candidates])
+        # The exact distance stage has just read most of these. Each read walks a 4 MB block.
+        raw_embeddings_by_id = dict(known_vectors or {})
+        missing = [candidate[1] for candidate in top_candidates if candidate[1] not in raw_embeddings_by_id]
+        raw_embeddings_by_id.update(self._load_chunk_embeddings(missing))
         candidate_vectors: list[tuple[tuple[float, str, str, Dict[str, Any], Any], np.ndarray]] = []
         shape_counts: dict[tuple[int, ...], int] = {}
         shape_first_index: dict[tuple[int, ...], int] = {}
@@ -1550,6 +1553,10 @@ class SearchMixin:
 
         return results
 
+    def has_chunks(self) -> bool:
+        """Whether there is any chunk. count() reads a whole index to answer that."""
+        return bool(self._read_cursor().execute("SELECT EXISTS(SELECT 1 FROM chunks)").fetchone()[0])
+
     def count(self) -> int:
         """Get total number of chunks."""
         cursor = self._read_cursor()
@@ -1773,20 +1780,21 @@ class SearchMixin:
             def fetch(k):
                 if nearest is None:
                     return list(cursor.execute(native, [query_bytes, k, *filter_params]))
-                # Only the candidate relation changes. Keep all filters after K
-                # and preserve vec0 tie order even if SQLite reorders the join.
+                # nearest() lists the candidates in vec0's own order: by distance, and
+                # on a tie by place in the store. CROSS JOIN makes SQLite walk them in
+                # that order, so it reads no note after the last one that is kept.
                 flat = f"""
                     {projection}
                     FROM (
-                        SELECT m.id AS chunk_id, CAST(j.value ->> 1 AS REAL) AS distance, j.key AS ordinal
+                        SELECT m.id AS chunk_id, CAST(j.value ->> 1 AS REAL) AS distance
                         FROM json_each(?) j CROSS JOIN main.chunk_vectors_binary_rowids m
                         ON m.rowid = (j.value ->> 0)
                     ) v
-                    JOIN chunks c ON v.chunk_id = c.id
+                    CROSS JOIN chunks c ON v.chunk_id = c.id
                     WHERE 1 {where_sql}
-                    ORDER BY v.distance, v.ordinal
+                    LIMIT ?
                 """
-                return list(cursor.execute(flat, [nearest(k), *filter_params]))
+                return list(cursor.execute(flat, [nearest(k), *filter_params, n_results]))
 
             rows = fetch(effective_k)
             source_class_filter_active = bool(getattr(self, "_has_source_class", False))
@@ -1880,11 +1888,13 @@ class SearchMixin:
         if not rows:
             return semantic_results
 
+        vectors = _embeddings_by_id(rows)
         exact_distances = {}
-        query = [float(value) for value in query_embedding]
-        for chunk_id, embedding_blob in rows:
-            vector = struct.unpack(f"{len(embedding_blob) // 4}f", embedding_blob)
-            exact_distances[chunk_id] = sum((a - b) ** 2 for a, b in zip(query, vector))
+        query = np.array(query_embedding, dtype=np.float64)
+        for chunk_id, vector in vectors.items():
+            size = min(len(query), len(vector))
+            # float_power and sum() round like the plain loop they replace. x * x and np.sum do not.
+            exact_distances[chunk_id] = sum(np.float_power(query[:size] - vector[:size], 2.0).tolist())
 
         order = sorted(
             range(len(ids)),
@@ -1912,6 +1922,7 @@ class SearchMixin:
                     for idx in order
                 ]
             ],
+            "vectors": vectors,
         }
 
     def hybrid_search(
@@ -2810,7 +2821,7 @@ class SearchMixin:
 
         # Sort by boosted RRF score descending
         scored.sort(key=lambda x: x[0], reverse=True)
-        scored = self._mmr_rerank_scored_results(scored, n_results=n_results)
+        scored = self._mmr_rerank_scored_results(scored, n_results=n_results, known_vectors=semantic.get("vectors"))
 
         ids = [s[1] for s in scored[:n_results]]
         documents = [s[2] for s in scored[:n_results]]
