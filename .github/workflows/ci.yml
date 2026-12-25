@@ -407,7 +407,12 @@ jobs:
     # The unit suite, split by test file into parts that run side by side (scripts/ci/suite_parts.py).
     # The required names test (3.11), test (3.12) and test (3.13) belong to the `test` job below.
     # Four parts: GitHub ran up to 40 of this account's jobs at once (24 Dec 2026), so two PRs fit
-    # with 12 parts each. Change the number in both places; a mismatch turns `test` red.
+    # with 12 parts each.
+    # What has to change together (tests/test_ci_suite_parts.py fails when one is forgotten):
+    # - the number of parts: `part` below, `--suite-part .../4`, and `--parts 4` in the `test` job;
+    # - the Python versions: `python-version` below and in the `test` job. The names test (3.x) are
+    #   required by the repository ruleset, which nothing here can check: change it there as well.
+    # Steps that run once per Python version belong to part 1, before "Hand over what ran".
     name: unit part (${{ matrix.python-version }}, ${{ matrix.part }})
     runs-on: ubuntu-latest
     # 40 = the 1500s unit deadline + ~10 min setup + ~2 min of once-per-version gates, with headroom,

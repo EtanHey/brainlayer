@@ -4,13 +4,24 @@ CI logs are public. Pytest shows the values inside a failed assert, so an assert
 ``os.environ`` or a dict copy of it used to print every variable. ``tests/conftest.py`` registers this
 plugin for the whole suite.
 
-Covered, for every failed test, subtest and collection: the assert explanation, the traceback, the
-one-line summary, the arguments and locals, and the captured output.
-Not covered: a list of variable names alone, one variable's value on its own (``assert 'a' == 'b'`` must
-stay readable), warnings, and output that is not captured (``-s``).
+Two rules, for the whole report of every phase, whether it passed or not (assert explanation, traceback,
+summary line, skip and xfail reason, locals, captured output):
+
+1. By value: what the process started with is replaced wherever it appears, in any format. Left alone are
+   short values, one ordinary word, a path that exists, and the names in ``PUBLIC``: hiding those
+   everywhere would make failures unreadable. They are no place for a secret.
+2. By shape: a variable's name next to its value is hidden too, so a dump shows no names and none of the
+   values that rule 1 leaves alone.
+
+Not covered: a list of variable names alone, a value a test itself sets and shows on its own, a value that
+was encoded (base64, percent signs), warnings, output that is not captured (``-s``), and what is written
+past the reports (the pytest header, a crash handler).
 """
 
+import collections
+import functools
 import itertools
+import json
 import os
 import re
 
@@ -18,7 +29,86 @@ import pytest
 
 HIDDEN = "<environment hidden>"
 DUMP = 3  # NAME=value text is only a dump of the environment when several variables show up
+SHORT = 8  # characters
+# The same on every runner, and part of links and names that tests compare.
+PUBLIC = {f"GITHUB_{name}" for name in ("SERVER_URL", "API_URL", "GRAPHQL_URL", "REPOSITORY", "REF", "JOB")}
 _known: dict[str, set[str]] = {}
+_secret: dict[str, re.Pattern] = {}  # value: how it can begin in a text
+_DOTS = re.compile(r"(?<!\.)\.\.\.(?!\.)")
+# A long value goes on in a new string after a space, in a diff also behind the margin of the next line.
+_WRAP = re.compile(r"\\*['\"](?:[\sE+?\-\"']|\\+n)*['\"]")
+
+
+@functools.lru_cache(maxsize=None)
+def _forms(character):
+    """The character as it is, and what a repr or JSON puts behind the backslash instead."""
+    return {character, *(text[1:-1].lstrip("\\") for text in (json.dumps(character), ascii(character)))}
+
+
+def _beginning(value):
+    return re.compile("".join(rf"\\*(?:{'|'.join(map(re.escape, sorted(_forms(c))))})" for c in value[:4]))
+
+
+def _remember_secrets():
+    for name, value in os.environ.items():
+        if name in PUBLIC or os.path.exists(value):
+            continue
+        for line in map(str.strip, value.splitlines()):  # a traceback puts its own margin between the lines
+            if len(line) >= SHORT and not re.fullmatch("[A-Za-z]{1,12}", line):
+                _secret[line] = _beginning(line)
+
+
+def _end_of(value, text, at):
+    """Where the value ends that begins here, in any format, or where ``...`` cuts it short. Else None."""
+    for index, character in enumerate(value):
+        if index and value[index - 1] == " " and (wrap := _WRAP.match(text, at)):
+            at = wrap.end()
+        if character != "\\" and text.startswith(character, at):
+            at += 1
+            continue
+        start = at
+        while text.startswith("\\", at):
+            at += 1
+        if character == "\\" and (at > start or value[index - 1] == "\\"):
+            continue
+        form = next((form for form in _forms(character) if form and text.startswith(form, at)), None)
+        if form is None:
+            return start if index >= 4 and _DOTS.match(text, start + (text[start : start + 1] in ("'", '"'))) else None
+        at += len(form)
+    return at
+
+
+def _hide_values(text):
+    for value in sorted(_secret, key=len, reverse=True):  # one value can hold another
+        kept, done = [], 0
+        for match in _secret[value].finditer(text):
+            if match.start() >= done and (end := _end_of(value, text, match.start())):
+                kept += [text[done : match.start()], HIDDEN]
+                done = end
+        text = "".join([*kept, text[done:]])
+    return _without_ends(text) if "..." in text else text
+
+
+def _without_ends(text):
+    """pytest keeps both ends of a long value, as in ``'plan...7f3a'``: what follows the dots goes too."""
+    ends = collections.defaultdict(set)
+    for value in _secret:
+        for form in (value, repr(value)[1:-1], json.dumps(value)[1:-1]):
+            ends[form[-4:]].add(form)
+    end = re.compile(f"(?=({'|'.join(map(re.escape, ends))}))")
+    kept, done = [], 0
+    for dots in _DOTS.finditer(text):
+        after = text[dots.end() : dots.end() + 500].split("...")[0]
+        lengths = [
+            match.end(1)
+            for match in end.finditer(after)
+            if any(form.endswith(after[: match.end(1)]) for form in ends[match[1]])
+        ]
+        length = max(lengths, default=0)
+        if length and dots.end() >= done:
+            kept += [text[done : dots.end()], HIDDEN]
+            done = dots.end() + length
+    return "".join([*kept, text[done:]])
 
 
 def _short_repr(self):
@@ -36,16 +126,19 @@ def _plain(text):
 
 def _starts_like(text, name):
     """Does the text go on with this variable's value, also when it was cut short or escaped?"""
-    shown = _plain(text[:12]).lstrip("'\"").split("...")[0][:4]
+    if text.lstrip("\\'\"").startswith(HIDDEN):
+        return True
+    shown = _plain(text[:24]).lstrip("'\"").split("...")[0][:4]
     return any(_plain(value).startswith(shown) if value else shown[:1] in ",)}]" for value in _known[name])
 
 
-class _Hider:
+class _Shapes:
     def __init__(self, text):
-        names = "|".join(sorted(map(re.escape, _known), key=len, reverse=True)) or "(?!)"
+        present = [name for name in _known if name and name in text]
+        names = "|".join(sorted(map(re.escape, present), key=len, reverse=True)) or "(?!)"
         quote = r"\\*['\"]"
-        self.pair = re.compile(rf"{quote}({names}){quote}(?::|,) (?:\(?(?={quote})|['\"]?$)")
-        self.line = re.compile(rf"(?<![\w'\"])({names})=")
+        self.pair = re.compile(rf"{quote}({names}){quote}(?:(?::|,) ['\"]?$|\s*[:,]\s*\(?(?={quote}))")
+        self.line = re.compile(rf"(?<![\w'\"])({names})(?:=|:\s+)")
         self.alone = re.compile(rf"(?:E )?[\s+?-]*{quote}({names}){quote},")
         shown = {match[1] for match in self.line.finditer(text) if _starts_like(text[match.end() :], match[1])}
         self.dump = len(shown) >= DUMP
@@ -55,7 +148,6 @@ class _Hider:
             for line, following in itertools.pairwise(text.split("\n"))
         )
         self.values = [_plain(value) for values in _known.values() for value in values if value]
-        self.inside = False  # the line before was hidden, so a long value may go on here
 
     def _hide(self, line):
         """What to keep of a line that shows the environment, else None."""
@@ -76,17 +168,13 @@ class _Hider:
                 return line[:start]
         return None
 
-    def _without_tail(self, match):
-        """``'/us...7f3a'``: pytest keeps both ends of a long value; the end of a real one goes."""
-        return f"...{match[2]}" if any(value.endswith(_plain(match[1])) for value in self.values) else match[0]
-
     def __call__(self, text):
+        self.inside = False  # the line before was hidden, so a long value may go on here
         lines = []
         for line in text.split("\n"):
             kept = self._hide(line)
             self.inside = kept is not None
             line = line if kept is None else kept + HIDDEN
-            line = re.sub(r"\.\.\.([^'\"\s]+)(['\"])", self._without_tail, line)
             if not (self.inside and lines and lines[-1].split() == line.split()):
                 lines.append(line)
         return "\n".join(lines)
@@ -95,16 +183,10 @@ class _Hider:
 def _clean(value, hide):
     if isinstance(value, str):
         return hide(value)
-    if isinstance(value, (list, tuple)):
-        cleaned = [_clean(item, hide) for item in value]
-        if isinstance(value, list):
-            # A diff of the whole environment becomes one line.
-            cleaned = [
-                item
-                for index, item in enumerate(cleaned)
-                if not (index and isinstance(item, str) and item.endswith(HIDDEN) and item == cleaned[index - 1])
-            ]
-        return type(value)(cleaned) if type(value) in (list, tuple) else value
+    if type(value) is list and value and all(isinstance(item, str) for item in value):
+        return hide("\n".join(value)).split("\n")  # the lines of one text: a value can go over several
+    if type(value) in (list, tuple):
+        return type(value)(_clean(item, hide) for item in value)
     if type(value).__module__.startswith("_pytest._code"):
         for name, item in list(vars(value).items()):
             object.__setattr__(value, name, _clean(item, hide))
@@ -112,11 +194,21 @@ def _clean(value, hide):
 
 
 def _clean_report(report):
+    """Also for a phase that passed: pytest shows its output when another phase of the test failed."""
     _remember()
-    if report.failed:
-        text = "\n".join([report.longreprtext, *(content for _, content in report.sections)])
-        report.longrepr = _clean(report.longrepr, _Hider(text))
-        report.sections = [(name, _Hider(text)(content)) for name, content in report.sections]
+    reason = getattr(report, "wasxfail", "")
+    text = "\n".join([report.longreprtext, reason, *(content for _, content in report.sections)])
+    if not text.strip():
+        return
+    shapes = _Shapes(_hide_values(text))
+
+    def hide(part):
+        return shapes(_hide_values(part))
+
+    report.longrepr = _clean(report.longrepr, hide)
+    report.sections = [(name, hide(content)) for name, content in report.sections]
+    if reason:
+        report.wasxfail = hide(reason)
 
 
 @pytest.hookimpl(tryfirst=True)  # before the terminal, the XML report and an xdist worker see it
@@ -131,4 +223,5 @@ def pytest_collectreport(report):
 
 def pytest_configure():
     _remember()
+    _remember_secrets()
     type(os.environ).__repr__ = _short_repr

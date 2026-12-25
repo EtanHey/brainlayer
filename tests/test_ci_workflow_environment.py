@@ -1,4 +1,7 @@
-"""No workflow step writes the whole environment into a public CI log."""
+"""No workflow step writes the whole environment into a public CI log.
+
+This reads the text of the steps, not the scripts they start. It knows the usual ways, not every way.
+"""
 
 import re
 from pathlib import Path
@@ -14,11 +17,15 @@ _COMMAND_DUMPS = [
     re.compile(pattern)
     for pattern in (
         r"(?:/usr/bin/)?printenv\b",
-        r"(?:/usr/bin/)?env(?:\s+(?:-0|--null))?\s*(?:[<>].*)?$",  # with a command behind it, env only sets variables
+        # With a command behind it, env only sets variables.
+        r"(?:/usr/bin/)?env(?:\s+(?:-0|--null|--|-u\s*\w+|--unset=\w+|\w+=\S*))*\s*(?:[<>].*)?$",
         r"set\s*(?:[<>].*)?$",
         r"export(?:\s+-p)?\s*(?:[<>].*)?$",
         r"(?:declare|typeset)(?:\s+-[xp]+)*\s*(?:[<>].*)?$",
         r"compgen\s+-[ev]\b",
+        # Tracing writes every command with its variables filled in.
+        r"set\s(?:.*\s)?-(?:[a-zA-Z]*x[a-zA-Z]*|[a-zA-Z]*o\s+xtrace)(?:\s|$)",
+        r"(?:/\S*/)?(?:ba|da|z)?sh\s+(?:-\S+\s+)*-(?:[a-zA-Z]*x[a-zA-Z]*|o\s+xtrace)(?:\s|$)",
     )
 ]
 _TEXT_DUMPS = [
@@ -59,7 +66,8 @@ def texts(node):
 @pytest.mark.parametrize("path", WORKFLOWS, ids=lambda path: path.name)
 def test_no_workflow_step_writes_out_the_environment(path):
     jobs = yaml.safe_load(path.read_text()).get("jobs", {})
-    scripts = [step["run"] for job in jobs.values() for step in job.get("steps", []) if "run" in step]
+    steps = [step for job in jobs.values() for step in job.get("steps", [])]
+    scripts = [step[key] for step in steps for key in ("run", "shell") if key in step]
     found = [dump for script in scripts for dump in dumps(script)]
     found += [match[0] for text in texts(jobs) for pattern in _TEXT_DUMPS for match in pattern.finditer(text)]
     assert found == []
@@ -74,6 +82,13 @@ def test_the_check_reads_real_workflows():
     [
         "env",
         "env | sort",
+        "env --",
+        "env -u HOME",
+        "env NAME=value",
+        "set -x",
+        "set -euxo pipefail",
+        "set -e -o xtrace",
+        "bash -ex script.sh",
         "echo start && env > all.txt",
         "printenv",
         "sudo printenv HOME",
@@ -103,6 +118,10 @@ def test_an_invented_step_that_writes_it_out_is_found(line):
     [
         "set -euo pipefail",
         "set +e",
+        "set +x",
+        "set -o pipefail",
+        "bash -e extra-x.sh",
+        "env -- python3 script.py",
         "env NAME=value python3 script.py",
         "export NAME=value",
         "declare -A seen",

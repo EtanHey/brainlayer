@@ -149,14 +149,15 @@ def test_real_parts_and_check_on_a_small_suite(tmp_path):
         script = str(ROOT / "scripts/ci/suite_parts.py")
         return run(script, "check", "--python", python, "--parts", "2", "--full", str(out / "full.txt"), str(out))
 
-    # Part 1 starts with the once-per-version work, so only a file with a long recorded time in part 2
-    # leaves room for the short ones in part 1.
-    (suite / "test_observability_backup.py").write_text("def test_one(): pass\n")
+    # Part 1 starts with the once-per-version work, so it gets a file only when others already weigh more.
+    # Enough files without a recorded time do that, whatever suite_times.json holds.
+    for number in range(100):
+        (suite / f"test_zz_{number}.py").write_text("def test_one(): pass\n")
     collect()
     part(1), part(2)
     passed = check()
     assert passed.returncode == 0, passed.stdout
-    assert "full collection: 10 tests" in passed.stdout
+    assert "full collection: 109 tests" in passed.stdout
 
     (suite / "test_new.py").write_text("def test_new(): pass\n")
     collect()
