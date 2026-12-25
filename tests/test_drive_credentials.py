@@ -213,7 +213,8 @@ def test_refresh_replaces_token_atomically_and_private(tmp_path, monkeypatch):
     real_replace = os.replace
 
     def observed_replace(source, destination):
-        replacements.append((Path(source), Path(destination), Path(source).stat().st_mode & 0o777))
+        if Path(destination) == token:  # the alert file is replaced the same way
+            replacements.append((Path(source), Path(destination), Path(source).stat().st_mode & 0o777))
         real_replace(source, destination)
 
     monkeypatch.setattr(drive_credentials.os, "replace", observed_replace)

@@ -27,6 +27,12 @@ DEFAULT_TOKEN_PATH = Path.home() / ".config/brainlayer/drive-tokens.json"
 DEFAULT_CLIENT_PATH = Path.home() / ".config/google-drive-mcp/gcp-oauth.keys.json"
 LEGACY_TOKEN_PATH = Path.home() / ".config/google-drive-mcp/tokens.json"
 LOGGER = logging.getLogger(__name__)
+# How far a reported grant deadline may move without being saved. Google reports whole seconds left, so
+# the same deadline shifts by a second or so per reply. In the last hour, which BrainBar's 30-minute
+# checks normally reach, a minute would decide whether a job may still run: there only that noise is left
+# out. It must be left out: a BrainBar from before `saved_inode` follows every save with a new check.
+DEADLINE_TOLERANCE_S = 60
+LAST_HOUR_DEADLINE_TOLERANCE_S = 5
 
 
 def _report_consent(reporter: Any, reason: str | None) -> None:
@@ -277,11 +283,12 @@ def load_credentials(
             raise DriveCredentialError("Drive token refresh failed; run brainlayer backup auth") from None
         if observed.token_response is not None and observed.token_response.get("refresh_token_expires_in") is not None:
             lifetime = _grant_metadata(observed.token_response, now or dt.datetime.now(dt.UTC))
-            # Google reports seconds left, so an unchanged deadline still shifts a little per reply.
-            if lifetime is not None and (
-                expires is None
-                or abs((_consent_deadline({"refresh_expires_at": lifetime}) - expires).total_seconds()) > 60
-            ):
+            if lifetime is not None and expires is not None:
+                far = remaining > dt.timedelta(hours=1)
+                moved = abs((_consent_deadline({"refresh_expires_at": lifetime}) - expires).total_seconds())
+                if moved <= (DEADLINE_TOLERANCE_S if far else LAST_HOUR_DEADLINE_TOLERANCE_S):
+                    lifetime = None
+            if lifetime is not None:
                 token_data["refresh_expires_at"] = lifetime
         if persist_refresh:
             previous_expiry = _expiry(token_data)

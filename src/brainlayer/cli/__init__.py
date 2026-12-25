@@ -86,7 +86,9 @@ def disk_command(
 
 @backup_app.command("auth")
 def backup_auth_command(
-    status: bool = typer.Option(False, "--status", help="Check authorization without changing the token."),
+    status: bool = typer.Option(
+        False, "--status", help="Ask Google whether the sign-in works; saves only a changed deadline."
+    ),
     json_output: bool = typer.Option(False, "--json", help="Print one JSON result for BrainBar."),
 ) -> None:
     """Authorize the BrainLayer-owned Google Drive token in the system browser."""

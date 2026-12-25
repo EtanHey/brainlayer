@@ -905,8 +905,10 @@ Older tokens without this metadata have an unknown lifetime until their next ref
 of a reported deadline. An expired reported deadline or an actual `invalid_grant`
 requires reconnecting in BrainBar.
 
-`brainlayer backup auth --status` always asks Google whether the sign-in still works. It
-saves the token file only when the deadline moved by more than a minute, never for a new
+`brainlayer backup auth --status` asks Google whether the sign-in still works, however
+fresh the access token is. It answers without asking when the sign-in is missing,
+unreadable or past its stored deadline. It saves the token file only when the deadline
+moved by more than a minute, or by more than 5 seconds in the last hour, never for a new
 access token alone; a backup job always asks Google for its own. With `--json`, `saved_inode` in a
 `valid` or `expiring` answer is the inode of the file the check wrote, or `null`. BrainBar
 checks at launch, every 30 minutes, when a Drive view opens on an answer older than a
