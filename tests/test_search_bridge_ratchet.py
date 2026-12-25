@@ -1,11 +1,14 @@
 """Exercise the public CLI through a process speaking the bridge protocol. No user corpus."""
 
 import json
+import re
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from brainlayer import search_profile
 from scripts import search_latency_bench as bench
 
 # Last six requests are deliberately empty. The router retries an empty helper
@@ -82,6 +85,9 @@ for line in sys.stdin:
             if mode=="appended_hit": result["content"][0]["text"]+="\n- ID: private"
             if mode=="timeout": time.sleep(10)
             if mode=="partial": break
+        if mode=="named_stages":
+            ms.update(s=0.1,q=0.2,n=0.3)
+            ms["t"]+=0.6
         if mode=="warm": ms["c"]=1
         if i==1:
             if mode=="empty": data.update(total=0,results=[])
@@ -190,6 +196,23 @@ def test_flat_evidence_is_separate_from_durations_and_baseline(monkeypatch, caps
     assert gate["flat_comparison"] == ("GREEN" if mode == "flat_ok" else "INCOMPARABLE")
     assert gate["comparison"] == ("INCOMPARABLE" if native else "GREEN")
     assert code == int(native)
+
+
+@pytest.mark.parametrize("mode", ["ok", "named_stages"])
+def test_optional_stages_count_toward_the_router_total(monkeypatch, capsys, tmp_path, mode):
+    code, report = invoke(monkeypatch, capsys, tmp_path, mode)
+    assert code == 0 and report["ratchet"]["status"] == "GREEN"
+    assert all(row["observed"] for row in report["rows"])
+    named = {key: stage["p50"] for key, stage in report["all"].items() if key in "sqn"}
+    assert named == ({"s": 0.1, "q": 0.2, "n": 0.3} if mode == "named_stages" else {})
+
+
+def test_bench_and_router_know_every_helper_stage():
+    letters = set(search_profile._KEYS.values())
+    router = Path("brain-bar/Sources/BrainBar/SearchProfileLogger.swift").read_text()
+    allowed = re.search(r"for key in \[([^]]+)\] where helper", router)[1]
+    assert letters == set(re.findall(r'"(\w)"', allowed))
+    assert letters <= set(bench.STAGES)
 
 
 @pytest.mark.parametrize("mode", ["ok", "boundary", "main_routes", "invented", "file_quote"])
