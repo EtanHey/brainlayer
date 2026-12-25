@@ -112,6 +112,7 @@ SENTENCES = (
     ("job-alert:backup-daily", "the daily database backup failed"),
     ("job-alert:backup-snapshot", "a database backup had to wait"),
     ("job-alert:backup-snapshot-deferral-alarm", "the database backup has been put off for too long"),
+    ("job-alert:backup-overdue-deferral-alarm", "no recent good backup of the memory database can be confirmed"),
     ("source-[a-z]+:badge", "the health check's result cannot be read, so faults would not be seen"),
     ("source-.*", "one of the health files cannot be read"),
     ("badge:.*", "BrainBar reports a critical fault"),

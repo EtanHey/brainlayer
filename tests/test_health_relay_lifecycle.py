@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from brainlayer.backup_overdue import ALERT as OVERDUE_ALERT
 from brainlayer.health_verdict import CHECK_ORDER
 from tests import test_health_relay as core
 from tests.test_health_relay import EPOCH, _alerts, _status
@@ -130,6 +131,21 @@ def test_the_ingest_alert_reads_as_a_sentence(relay, env):
             f"<!-- brainlayer-health:{event} -->\n"
         )
     )
+
+
+def test_the_overdue_backup_alarm_reads_as_a_sentence_from_start_to_end(relay, env):
+    """Its key comes from the backup code, so renaming it there cannot bring the vague sentence back."""
+    says = "no recent good backup of the memory database can be confirmed"
+    _tick(relay, env, 1000, OVERDUE_ALERT)
+    _tick(relay, env, 1000 + 2 * HOUR, OVERDUE_ALERT)
+    _tick(relay, env, 1120 + 2 * HOUR)
+    _tick(relay, env, 1120 + 2 * HOUR + 1800)
+    assert _heard(env) == ["blocked", "still", "cleared"]
+    lines = env["primary"].read_text().split("\n")
+    plain = [lines[i - 1] for i, line in enumerate(lines) if line.startswith("@orc ")]
+    assert plain[0] == f"Studio: {says}."
+    assert plain[1].startswith(f"Studio, still: {says}. ")
+    assert plain[2] == f"Studio: this is over: {says}."
 
 
 def test_an_end_is_told_once_and_only_to_those_who_heard_the_opening(relay, env):

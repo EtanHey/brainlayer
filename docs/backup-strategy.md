@@ -294,7 +294,8 @@ floor; purgeable capacity cannot satisfy that check. Other platforms continue to
 use free-now for admission. A refusal names both available and free-now capacity.
 
 Snapshot and `all` phases take the shared heavy slot and check memory pressure
-and load. On macOS, the memory check uses `kern.memorystatus_vm_pressure_level`
+and load. The load limit follows the Mac: two runnable threads per core, so 20 on 10 cores, read as
+the 5-minute average, so one spike neither blocks a backup nor lets one in. On macOS, the memory check uses `kern.memorystatus_vm_pressure_level`
 (1 normal, 2 warning, 4 critical), refusing at level 2 by default. Allocated swap
 can stay high after pressure ends, so macOS does not use swap usage for admission.
 An unreadable or invalid kernel level refuses admission with a reason. Other
@@ -312,11 +313,32 @@ even with a short admission deadline. Disk and lock checks, occurrence validatio
 and the admission deadline still apply. Runs without a dated occurrence measure
 the window from their own gate start.
 
+**Overdue backups.** A window counted from a process or a due time cannot see that every run before
+this one gave up too. So the gate also reads the age of the last verified backup of this database,
+local or on Drive, from the receipts in `backup-daily.log`: the clock the health check's local
+backup row uses. Only receipts that name this Mac (`machine_id`, recorded since v1.5.30) count: a
+copied home folder brings another Mac's log along. No process or Mac restart resets it. Once that backup is older than
+`BRAINLAYER_BACKUP_OVERDUE_HOURS`, snapshot and `all` runs stop waiting for memory pressure and load
+at once, and a run that is already waiting goes ahead at that moment. Disk space and another lane's
+lock still stop it. An age that cannot be proven counts as overdue: no log, a log that cannot be
+read, no verified backup of this Mac in it, or only receipts dated in the future. A receipt that
+proves nothing can still revoke the backup it names. The log is read again under the lock, after the
+disk check, and that one reading decides both whether pressure counts and whether the alarm shows. The
+admission deadline is checked again after it, and once more after the waiting alerts are cleared, right
+before the run is let in. This Mac's name is looked up once per run. A needless run costs a slow
+hour, a needless wait costs the day's only copy. A first backup on a new Mac therefore shows the
+alarm until it is verified.
+
+A bad number in one of the numeric `BRAINLAYER_BACKUP_HEAVY_*` settings below, or in
+`BRAINLAYER_BACKUP_CLONE_WRITE_BYTES_PER_SECOND`, logs a warning and uses the default; it never stops
+the backup.
+
 | Environment variable | Default / meaning |
 | --- | --- |
 | `BRAINLAYER_BACKUP_HEAVY_HOST_FREE_GIB` | 40 on M4, 0 on M1; nonnegative host reserve |
 | `BRAINLAYER_BACKUP_HEAVY_HOST` | Detected host; optional `m1` or `m4` |
-| `BRAINLAYER_BACKUP_HEAVY_LOAD` | 12; load must be below this for heavy phases |
+| `BRAINLAYER_BACKUP_HEAVY_LOAD` | Two per core (20 on 10 cores); the 5-minute load average must be below this for heavy phases |
+| `BRAINLAYER_BACKUP_OVERDUE_HOURS` | 26; age of the last verified backup past which heavy phases waive memory pressure/load and raise the overdue alarm; an invalid value logs a warning and uses 26 |
 | `BRAINLAYER_BACKUP_HEAVY_PRESSURE_LEVEL` | 2; macOS kernel memory-pressure level must be below this for heavy phases |
 | `BRAINLAYER_BACKUP_HEAVY_SWAP_GIB` | 9; on other platforms, swap usage must be below this for heavy phases |
 | `BRAINLAYER_BACKUP_HEAVY_WINDOW_SECONDS` | 21600; after this, heavy phases waive memory pressure/load, never disk or locks |
@@ -348,6 +370,20 @@ also sweeps every tick, so an alarm whose occurrence ended (an undated wait gone
 moved or disabled) clears even when no later gate run happens. Inbox fields are single-line and capped
 (reason 300 characters, block 1 KiB). The
 upload phase uses the same gate, so a deferred Drive upload escalates the same way.
+
+**Overdue alarm.** While the last verified backup is past `BRAINLAYER_BACKUP_OVERDUE_HOURS`, a
+snapshot or `all` run raises one `backup-overdue-deferral-alarm` job alert, scheduled, recovery and
+manual runs alike. BrainBar shows it as a red dot and the health check lists it. It names the last
+verified backup and one of three things: that load no longer holds a run back, what held the last
+try back (another lane's lock, disk space), or why the last run failed. So a run that errors, before
+or after it was let in, raises it too. The deferral alarm above counts one wait; this one measures the
+backup, so a long wait on an old backup shows both. It is raised once per overdue backup, with one `BACKUP_OVERDUE` line on stderr
+and one inbox block; later tries only update the cause. For a failed run that is the error its own
+receipts hold: they carry the run's `run_id`, so an upload or another Mac that writes to the log
+meanwhile is never named. The cause is one line of at most 300 characters, without secrets, and of a
+path only the last name is left. When this Mac's name cannot be read, the alarm says that. It clears when a newer verified backup is in
+the log, at the end of that run or at the next health check, and never because a run was admitted, a
+wait ended or the setting was raised.
 
 **Drive-late warning.** A Drive copy can be late without any gate deferral (queued behind the
 nightly steps, a slow upload). The occurrence reconciler, which the M4 runs every 5 minutes through
