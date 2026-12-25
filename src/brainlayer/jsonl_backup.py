@@ -70,6 +70,7 @@ from typing import Any
 from . import backup_daily, backup_sources, session_coverage, session_stores
 from .backup_sources import BackupSourceRoot
 from .queue_io import enqueue_store
+from .store_rules import StoreRules
 
 DEFAULT_FOLDER_PARTS = ["Brain Drive", "06_ARCHIVE", "backups", "claude-jsonl"]
 DEFAULT_FOREVER_FOLDER_PARTS = ["Brain Drive", "06_ARCHIVE", "backups", "claude-jsonl-forever"]
@@ -146,6 +147,7 @@ class JsonlCandidate:
     added: bool = False
     # Archived as a clean private copy. ``mtime`` and ``size`` are the live store's, with its log.
     store: bool = False
+    rules: StoreRules | None = None  # of this store only what they name
 
 
 def _today() -> str:
@@ -258,6 +260,7 @@ def _discover_jsonl_candidates(
             tool=source.tool,
             added=source.root.added,
             store=source.store,
+            rules=source.root.rules,
         )
         for source in backup_sources.iter_source_files(source_roots, skipped)
         if source.first
@@ -410,7 +413,14 @@ def _split_backlog(
             room -= size
         else:
             waiting.append(unit)
-    waiting.sort(key=lambda unit: (not unit[0].tool.startswith(backup_sources.T3_PROVIDER), -_unit_mtime(unit)))
+    # A store with rules can take all of a night's time, so it never goes before files that only need their turn.
+    waiting.sort(
+        key=lambda unit: (
+            unit[0].rules is not None,
+            not unit[0].tool.startswith(backup_sources.T3_PROVIDER),
+            -_unit_mtime(unit),
+        )
+    )
     known.sort(key=lambda unit: state_files[unit[0].path.as_posix()].get("archived_at", 0))
     return tonight, [*waiting, *known] if old_files_first else [*known, *waiting]
 
@@ -464,8 +474,9 @@ def _backlog_part(
         if any(candidate.path.as_posix() in left_out for candidate in unit):
             continue
         size = _unit_bytes(unit)
-        # A store needs its copy and the clean file beside the growing archive.
-        staging = 3 * size if unit[0].store else size
+        # A store needs its copy and the clean file beside the growing archive. How much of a store with rules
+        # is taken shows only while it is copied, so there the copy itself stops where the room ends.
+        staging = size if not unit[0].store else 3 * size if unit[0].rules is None else 1
         reason = None
         if (
             not unit[0].store
@@ -1675,7 +1686,7 @@ def _upload_forever_files(
             temp_path = Path(tmp_dir) / f"payload{suffix}"
             if candidate.store:
                 try:
-                    with session_stores.clean_copy(candidate.path, Path(tmp_dir)) as copy:
+                    with session_stores.clean_copy(candidate.path, Path(tmp_dir), rules=candidate.rules) as copy:
                         os.replace(copy.path, temp_path)
                 except (session_stores.LeftOut, FileNotFoundError):
                     continue  # Its archive is already on Drive.
@@ -1772,6 +1783,8 @@ def _add_store_member(
                     "sha256": copy.live_sha256,
                     "login_tables": copy.login_tables,
                     "login_values": copy.login_values,
+                    "not_copied": copy.not_copied,
+                    "new_names": copy.new_names,
                 }
             ),
         }
@@ -1812,7 +1825,11 @@ def create_jsonl_bundle_with_digests(
                 with ExitStack() as opened:
                     try:
                         if candidate.store:
-                            copy = opened.enter_context(session_stores.clean_copy(candidate.path, staging_dir))
+                            # The new file and the archive it goes into share the room.
+                            room = None if candidate.rules is None else max(0, _backlog_disk_room(staging_dir) // 2)
+                            copy = opened.enter_context(
+                                session_stores.clean_copy(candidate.path, staging_dir, rules=candidate.rules, room=room)
+                            )
                         else:
                             snapshot = opened.enter_context(tempfile.TemporaryFile(dir=staging_dir))
                             info, digest = _add_plain_member(tar, candidate, snapshot)
@@ -2171,9 +2188,23 @@ class _Bundle:
     live_digests: dict[str, str] = field(default_factory=dict)  # of the sources, where these are other bytes
     logins: dict[str, dict[str, Any]] = field(default_factory=dict)  # what the copies of the stores do not have
 
-    def add_live(self, path: str, *, sha256: str, login_tables: Sequence[str], login_values: int) -> None:
+    def add_live(
+        self,
+        path: str,
+        *,
+        sha256: str,
+        login_tables: Sequence[str],
+        login_values: int,
+        not_copied: Mapping[str, int],
+        new_names: Sequence[str],
+    ) -> None:
         self.live_digests[path] = sha256
-        removed = {"login_tables": list(login_tables), "login_values": login_values}
+        removed = {
+            "login_tables": list(login_tables),
+            "login_values": login_values,
+            "not_copied": dict(not_copied),
+            "new_names": list(new_names),
+        }
         self.logins[path] = {name: value for name, value in removed.items() if value}
 
     def count(self, what: str) -> int:
@@ -2195,7 +2226,12 @@ def _new_bundle(
             # The state remembers the store as it was copied: a later write makes it a changed file again.
             candidate = replace(candidate, mtime=copy.mtime, size=copy.size)
             bundle.add_live(
-                key, sha256=copy.live_sha256, login_tables=copy.login_tables, login_values=copy.login_values
+                key,
+                sha256=copy.live_sha256,
+                login_tables=copy.login_tables,
+                login_values=copy.login_values,
+                not_copied=copy.not_copied,
+                new_names=copy.new_names,
             )
         if key in digests:
             bundle.sources.append(candidate)
@@ -2226,6 +2262,7 @@ def _read_bundle(path: Path, roots: Sequence[Path | BackupSourceRoot]) -> _Bundl
                 tool=root.label(root.path / relative),
                 added=root.added,
                 store=live is not None,
+                rules=root.rules,
             )
             key = source.path.as_posix()
             bundle.sources.append(source)
@@ -2233,7 +2270,13 @@ def _read_bundle(path: Path, roots: Sequence[Path | BackupSourceRoot]) -> _Bundl
             bundle.digests[key] = digest or _sha256_stream(archive.extractfile(member))
             bundle.sizes[key] = member.size
             if live:
-                bundle.add_live(key, **{name: live[name] for name in ("sha256", "login_tables", "login_values")})
+                bundle.add_live(
+                    key,
+                    **{name: live[name] for name in ("sha256", "login_tables", "login_values")},
+                    # An archive from before there were rules has neither.
+                    not_copied=live.get("not_copied", {}),
+                    new_names=live.get("new_names", ()),
+                )
     return bundle
 
 

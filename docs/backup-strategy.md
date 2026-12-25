@@ -161,7 +161,7 @@ folder inside every archive ever made, so rows are never moved, removed or inser
 - Transcripts are stored as they are on disk. A `.jsonl.zst` is stored under its own name, still
   compressed; a restore decompresses it.
 - **SQLite stores.** The first twelve rows keep their raw files: database, `-wal` and `-shm`, byte for
-  byte. Every later row archives one clean file per store instead. The job never opens the tool's own
+  byte. Every later row, except T3's database and the Cursor app's (below), archives one clean file per store instead. The job never opens the tool's own
   file: it copies the database with its log, copies again if either changed meanwhile, checks the copy,
   takes the logins out and writes what is left into one compact file. To restore, put that file in
   the store's place, with no `-wal` or `-shm` beside it. The archive records what the live store looked
@@ -201,12 +201,76 @@ folder inside every archive ever made, so rows are never moved, removed or inser
 - **A second run on one date** uses the same archive name. It replaces the first archive only when tonight's
   listing has that very archive, by id and checksum. Otherwise the first one is moved aside and sent again.
 
+### T3's database and the Cursor app's state file
+
+Both hold sign-ins beside the conversations, so for these two the job does not look for logins to take
+out. It works the other way round: `src/brainlayer/store_rules.py` names the tables, kinds of rows,
+columns and JSON fields that carry conversations. A new, empty file is made and only those are written
+into it. What is not named is never written, so its bytes are not in free pages either. Every other table
+is there with no rows. Search tables, indexes and triggers are not there. A table, kind of row or column
+that a later version adds stays out until someone adds it to the rules; the check counts the rows left out
+by table or kind and says which of these names are new, never a value. A new field inside a JSON value also
+stays out, but is not reported. If a table with conversations is gone or has another shape, the whole
+store is left out and the check is red.
+
+**A key typed or pasted into a chat, or printed by a command, is in the copy.** The archives of all other
+tools have such text too, because their session files are archived as they are.
+
+How the live file is read: like every other store. The database and its write-ahead file (`-wal`) are
+copied, copied again if either changed meanwhile, and SQLite opens only the copy, which then has the rows
+that were still in the write-ahead file. T3 and Cursor are never locked. On the same disk the copy is a
+clone, which takes no space. When the file never rests for one copy (five attempts in about four seconds),
+it is left out that night and tried again the next. The new file stops where half of the free room for
+old files ends.
+
+T3 (`~/.t3/userdata/statev2.sqlite`), from the migrations in T3 Code's source:
+
+| Table | Why it is in | What is empty in the copy |
+|---|---|---|
+| `orchestration_v2_projection_threads` | Titles and order of conversations | Provider, name of the provider account (`provider_instance_id`), modes; in the JSON all but names, dates, branch and origin, so also a guest link and model settings |
+| `orchestration_v2_projection_messages` | Messages | `search_text`, `cjk_bigrams` (the text again); JSON fields outside the message |
+| `orchestration_v2_projection_turn_items` | Every step: messages, thinking, commands and output, file changes, searches, questions and answers | Rows of the types `secret_request` (asks for a password or key), `link_request`, `feedback_request`, `handoff_request` and `checkpoint`; in an error, the address where an account confirms its sign-in |
+| `orchestration_v2_turn_item_positions` | Order of the steps, numbers only | |
+| `orchestration_v2_projection_plans` | Plans | |
+| `orchestration_v2_projection_runs` | Which answer belongs to which question | Provider, name of the provider account, model settings |
+| `orchestration_v2_projection_subagents` | What sub-agents were asked and answered | Provider, name of the provider account, delivery state |
+| `orchestration_v2_projection_context_handoffs` | The summary one agent gave the next | |
+| `projection_projects` | Name and folder of the project | Scripts, model settings, icon and all other settings |
+| `projection_threads`, `projection_thread_messages` | Conversations of T3's first version | Model settings, modes, pull request links and view settings |
+
+None of these tables is where T3 keeps a sign-in. Those are in `auth_pairing_links` (pairing codes),
+`auth_sessions`, `auth_connect_devices`, `peer_environment_links`, `issue_tracker_accounts` and
+`scheduled_tasks` (webhook token and secret), and all of them stay out. So do the event log and the queues
+(`orchestration_v2_events`, `orchestration_events`, `..._effect_outbox`), which repeat the conversations
+with everything else mixed in. T3's provider sign-ins are files, which this row does not match.
+
+Cursor (`~/Library/Application Support/Cursor/User/globalStorage/state.vscdb`): of the table `cursorDiskKV`
+the keys `composerData:` (a conversation), `composerConvHeaders:` (the order of its messages) and `bubbleId:`
+(a message with its thinking and tool calls). From `composerData` the two encryption keys
+(`blobEncryptionKey`, `speculativeSummarizationEncryptionKey`) and every field not named stay out. The table
+`ItemTable`, where Cursor keeps its access tokens and account address, stays empty. Also out: `agentKv:`
+(raw prompts sent to the model), checkpoints and editor state. Cursor publishes no description of this file;
+the names come from [Doubleagent](https://seanthegeek.net/doubleagent/research/cursor.html),
+[cursaves](https://github.com/Callum-Ward/cursaves/blob/main/docs/how-cursor-stores-chats.md),
+[convoptics](https://github.com/brenoneill/convoptics/blob/main/docs/cursor-schema.md) and
+[cocomem](https://github.com/cocoindex-io/cocomem/blob/main/specs/session_formats.md).
+
+T3's attachments (`~/.t3/userdata/attachments`) are archived as they are. A message names its files by `id`,
+which is how the file is named.
+
+**To restore:** unpack the archive into an empty folder and open the file with any SQLite reader. It has every
+conversation, and it is not a file to put in T3's or Cursor's place: their settings and T3's list of
+applied migrations are empty.
+
+`tests/test_store_rules.py` archives invented stores and compares every conversation row after a restore. It
+also plants a sign-in in every other place and searches the archive for each of them.
+
 ### Old files of an added source
 
 The first run after a source is added would otherwise carry years of files at once. The nightly run
 takes its normal files, plus each added source's newest finished file and the files of the last two
 days (up to one part's size). After that run is uploaded and verified, the same job takes up to three
-parts of older files, newest first, T3's provider folders before all others.
+parts of older files, newest first, T3's provider folders before all others and the two stores with rules last.
 
 | Limit | Value | Setting |
 |---|---|---|
@@ -255,7 +319,8 @@ The health sweep only reads that file. `brainlayer health-check` prints it.
   night looks into 500 files per tool: half for those that waited longest, half for new ones; a waiting file
   keeps its place when it grows old), what was left out tonight because it kept changing or found no room,
   a Drive listing that failed tonight, links out of the home folder, databases that are not plain SQLite,
-  an emptied login table whose name also says chats, and stores that wait for a decision.
+  an emptied login table whose name also says chats, new names in T3's or Cursor's store, and stores that
+  wait for a decision.
 
 The search looks at dot folders in the home folder, `.config`, `.local/share`,
 `Library/Application Support` and T3's provider folder. A file counts as a session when it sits in a
@@ -267,9 +332,8 @@ a note with the tool's name.
 
 To leave something out, add a `CoverageException` with a reason; one without a reason is refused.
 
-**Not backed up, decision pending:** T3's own database (`~/.t3/userdata/state*.sqlite`) and the Cursor
-app's `state.vscdb`. Both hold login data beside the conversations, and T3's is too large for a daily
-archive. The check names them on every run.
+**Not backed up, decision pending:** the database of T3's first version (`~/.t3/userdata/state.sqlite`). It
+holds login data too, and T3 copied its conversations into the present one. The check names it on every run.
 
 An install whose state file has no receipts yet uploads its files once more on its first run.
 

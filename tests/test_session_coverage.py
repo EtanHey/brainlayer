@@ -179,15 +179,9 @@ def test_a_finished_session_in_no_archive_turns_the_row_red(home):
     assert red(measured(home, state)) == ["finished sessions in no archive: grok"]
 
 
-@pytest.mark.parametrize(
-    "relative, name",
-    [
-        (".t3/userdata/statev2.sqlite", "t3 database"),
-        (f"{APP_SUPPORT}/Cursor/User/globalStorage/state.vscdb", "cursor app database"),
-    ],
-)
-def test_a_store_waiting_for_a_decision_is_said_out_loud_and_never_silently_green(home, relative, name):
-    store(home, relative, "messages", "sessions", "cursorDiskKV")
+def test_a_store_waiting_for_a_decision_is_said_out_loud_and_never_silently_green(home):
+    name = "t3 database of the first version"
+    store(home, ".t3/userdata/state.sqlite", "messages", "sessions")
 
     document = measured(home)
     assert red(document) == []
@@ -274,8 +268,7 @@ def test_the_health_sweep_reads_the_file_and_names_the_tool(home, tmp_path):
     from tests.test_stability_health_check import _make_db, _ok_canary
 
     put(home, ".newagent/sessions/a.jsonl")
-    store(home, ".t3/userdata/statev2.sqlite", "messages", "sessions")
-    store(home, f"{APP_SUPPORT}/Cursor/User/globalStorage/state.vscdb", "cursorDiskKV")
+    store(home, ".t3/userdata/state.sqlite", "messages", "sessions")
     path = tmp_path / "session-coverage.json"
     session_coverage.write(path, measured(home))
 
@@ -300,7 +293,7 @@ def test_the_health_sweep_reads_the_file_and_names_the_tool(home, tmp_path):
     _, shown, context = classify_issues(result)
     assert ".newagent 1" in context["transcripts"]
     (note,) = [note for note in shown if note.code == "session_coverage"]
-    assert "t3 database" in note.message and "cursor app database" in note.message
+    assert "decision pending: t3 database of the first version (" in note.message
 
 
 def test_a_gap_makes_a_fresh_transcript_backup_red_and_a_closed_gap_green_again():

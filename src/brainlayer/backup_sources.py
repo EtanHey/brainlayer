@@ -19,13 +19,14 @@ from typing import Any
 
 from .backup_daily import BackupTimeoutError
 from .session_stores import live_stat, login_words, name_words
+from .store_rules import CURSOR_RULES, T3_RULES, StoreRules
 
 # A session file untouched this long is finished: from then on it must be in an archive.
 SETTLED_SECONDS = 2 * 24 * 60 * 60
 
 JSONL = ("**/*.jsonl",)
 JSONL_ZST = ("**/*.jsonl.zst",)
-SQLITE_SUFFIXES = (".db", ".sqlite", ".sqlite3")
+SQLITE_SUFFIXES = (".db", ".sqlite", ".sqlite3", ".vscdb")
 SQLITE_SIDECARS = ("-wal", "-shm")
 
 
@@ -46,6 +47,8 @@ class BackupSourceRoot:
     per_folder: bool = False
     # An added row follows no link that leaves this folder.
     home: Path | None = None
+    # Of these stores only what the rules name is archived (``store_rules``).
+    rules: StoreRules | None = None
 
     def label(self, path: Path) -> str:
         """The tool's name in counts and messages. Never a file name."""
@@ -105,6 +108,7 @@ class _Added:
     root: str
     globs: tuple[str, ...]
     per_folder: bool = False
+    rules: StoreRules | None = None
 
 
 # ``*/**/`` also enters a linked first-level folder, which ``**/`` alone does not.
@@ -199,6 +203,10 @@ _ADDED: tuple[_Added, ...] = (
         ),
         per_folder=True,
     ),
+    _Added("t3 database", ".t3/userdata", ("statev2.sqlite",), rules=T3_RULES),
+    # The files people and agents put into T3's conversations, as they are.
+    _Added("t3 attachments", ".t3/userdata/attachments", ("**/*",)),
+    _Added("cursor app database", f"{_APP_SUPPORT}/Cursor/User/globalStorage", ("state.vscdb",), rules=CURSOR_RULES),
 )
 
 
@@ -206,7 +214,7 @@ def source_roots(home: Path | None = None) -> list[BackupSourceRoot]:
     """Every row, in archive-index order."""
     home = Path.home() if home is None else home
     return [BackupSourceRoot(home / root, globs, tool) for tool, root, globs in _ORIGINAL] + [
-        BackupSourceRoot(home / row.root, row.globs, row.tool, True, row.per_folder, home) for row in _ADDED
+        BackupSourceRoot(home / row.root, row.globs, row.tool, True, row.per_folder, home, row.rules) for row in _ADDED
     ]
 
 

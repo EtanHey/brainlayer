@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- The nightly transcript backup takes T3's conversations, its attachments and the Cursor app's conversations. Of the two databases only the tables, kinds of rows and fields that carry conversations are copied, by name; sign-ins, settings and anything a later version adds stay out, and the coverage check counts them by name.
 - `brain_expand` MCP tool — expand a chunk_id with N surrounding chunks for full context retrieval
 - Groq enrichment backend support (`GROQ_API_KEY`, `BRAINLAYER_GROQ_URL`, `BRAINLAYER_GROQ_MODEL`)
 - `[style]` optional extra: ChromaDB vector store as alternative backend

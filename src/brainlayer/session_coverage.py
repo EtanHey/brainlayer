@@ -49,7 +49,17 @@ from .backup_sources import (
     source_roots,
     sqlite_main,
 )
-from .session_stores import DAMAGED, LOGIN, TOO_LARGE, UNREADABLE, LeftOut, has_row, reading, table_names
+from .session_stores import (
+    DAMAGED,
+    LOGIN,
+    NEW_SHAPE,
+    TOO_LARGE,
+    UNREADABLE,
+    LeftOut,
+    has_row,
+    reading,
+    table_names,
+)
 
 SCHEMA_VERSION = 1
 COVERAGE_FILE = "session-coverage.json"
@@ -79,7 +89,7 @@ OLDEST_LISTING_SECONDS = 3 * 24 * 60 * 60 + 6 * 60 * 60
 # The job may run two hours; a first measurement still "running" after this never finished.
 FIRST_MEASUREMENT_SECONDS = 4 * 60 * 60
 # Reasons that mean nobody knows what the file holds. The others mean "not tonight".
-_UNCHECKED = frozenset({UNREADABLE, DAMAGED, LOGIN, TOO_LARGE})
+_UNCHECKED = frozenset({UNREADABLE, DAMAGED, LOGIN, NEW_SHAPE, TOO_LARGE})
 # Printed even at zero, so an absent source reads as "0 files", never as a missing line.
 ALWAYS_REPORTED = (CLAUDE_MAIN, CLAUDE_SECOND, CODEX_PLAIN, CODEX_COMPRESSED, CODEX_ARCHIVED)
 
@@ -138,14 +148,9 @@ class PendingDecision:
 
 PENDING: tuple[PendingDecision, ...] = (
     PendingDecision(
-        "t3 database",
-        ".t3/userdata/state*.sqlite",
-        "too large for the daily archive, and it also holds login sessions",
-    ),
-    PendingDecision(
-        "cursor app database",
-        f"{_APP_SUPPORT}/Cursor/User/globalStorage/state.vscdb",
-        "keeps the account's login tokens in the same file as its chats",
+        "t3 database of the first version",
+        ".t3/userdata/state.sqlite",
+        "it also holds login sessions; T3 copied it into its present database, which has a row of its own",
     ),
 )
 
@@ -577,8 +582,14 @@ class _Listed:
         """What the archived copies of the stores do not have, per tool, with the names of the emptied tables."""
         tables: dict[str, list[str]] = {}
         values: Counter[str] = Counter()
+        not_copied: dict[str, dict[str, int]] = {}
+        new: dict[str, set[str]] = {}
         for unit in self.units:
             entry = self.entries.get(unit[0].resolved) or {}
+            if entry.get("not_copied"):
+                not_copied[unit[0].tool] = entry["not_copied"]
+            if entry.get("new_names"):
+                new[unit[0].tool] = set(entry["new_names"])
             tables.setdefault(unit[0].tool, []).extend(entry.get("login_tables", ()))
             values[unit[0].tool] += entry.get("login_values", 0)
         return {
@@ -589,6 +600,8 @@ class _Listed:
                 if names
             },
             "login_values_left_out": dict(+values),
+            "not_copied": not_copied,
+            "new_in_stores": {tool: sorted(names) for tool, names in new.items()},
         }
 
     def left_for_later(self, left_out: Mapping[str, str]) -> dict[str, dict[str, int]]:
@@ -808,6 +821,9 @@ def judge(document: Mapping[str, Any] | None, *, now: datetime, due: bool = Fals
         for tool, names in sorted(document["login_table_names"].items()):
             if chats := [name for name in names if _CHAT_NAME.search(name)]:
                 notes.append(f"emptied as login tables, though the name says chats: {tool} {', '.join(chats)}")
+        # A file from before there were rules for stores does not have this one.
+        for tool, names in sorted(document.get("new_in_stores", {}).items()):
+            notes.append(f"new in the {tool}, not backed up until someone looks at it: {', '.join(names)}")
         for reason, tools in sorted(document["left_for_later"].items()):
             notes.append(f"left out tonight, {reason}: {_per_tool(tools)}")
     except (KeyError, TypeError, ValueError, AttributeError):
@@ -836,6 +852,8 @@ def coverage_lines(document: Mapping[str, Any] | None) -> list[str]:
             lines.append(f"sessions: {text}: {_per_tool(document[key])}")
     for tool, names in sorted(document.get("login_table_names", {}).items()):
         lines.append(f"sessions: emptied login tables of {tool}: {', '.join(names)}")
+    for tool, counts in sorted(document.get("not_copied", {}).items()):
+        lines.append(f"sessions: rows of the {tool} that are not in its copy: {_per_tool(counts)}")
     return [*lines, f"sessions: second Claude account is a link: {document.get('second_claude_account_is_link')}"]
 
 
