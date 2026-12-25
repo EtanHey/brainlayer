@@ -3491,9 +3491,10 @@ def _mask_progress(line: str) -> None:
 def _mask_warnings(result: dict):
     """What apply saw but does not change, by count only."""
     if new := sum(result["new_rows_with_a_value"].values()):
-        yield f"{new} rows arrived after prepare and hold a key: they stay readable. Prepare and apply again for them."
-    if result["row_numbers_may_have_moved"]:
-        yield "The store was rebuilt or its tables changed since prepare, so new rows cannot be told apart. Run verify."
+        yield f"At least {new} rows arrived after prepare and hold a key: they stay readable."
+    if result["store_rebuilt_since_prepare"]:
+        yield "The store was rebuilt or its tables changed since prepare, so the count of new rows is not reliable."
+    yield result["new_rows_note"]
     if waiting := result.get("queue_files_waiting"):
         yield f"{waiting} files wait in the store queue. Apply refuses until they are stored."
 

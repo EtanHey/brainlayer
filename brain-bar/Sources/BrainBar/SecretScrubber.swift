@@ -72,9 +72,11 @@ enum SecretScrubber {
         // capital or digit after the AA, the 35 characters are a slug, not a token.
         ("telegram_bot", #"(?:(?<![A-Za-z0-9])|(?<=bot)|(?<=\\[nrt]))[0-9]{8,10}:AA(?=[a-z_-]{0,32}[A-Z0-9])[A-Za-z0-9_-]{33}(?![A-Za-z0-9_-])"#),
         // A signed web token, kept only when its own body names the role (isSecretWebToken).
+        // The body may be indented JSON: a brace starts "eyJ" before a quote, "eyA" before a
+        // blank and "ew" before a tab or a line break.
         // No repeat gives characters back, because none of them can be the dot: that keeps long
         // runs of "eyJ" fast. The signature's minimum is split off, see labelPattern.
-        (serviceRoleName, #"eyJ[A-Za-z0-9_-]{8,512}+\.(eyJ[A-Za-z0-9_-]{8,2048}+)\.[A-Za-z0-9_-]{16}[A-Za-z0-9_-]*+"#),
+        (serviceRoleName, #"eyJ[A-Za-z0-9_-]{8,512}+\.(e[wy][A-Za-z0-9_-]{9,2049}+)\.[A-Za-z0-9_-]{16}[A-Za-z0-9_-]*+"#),
     ]
 
     static var providerNames: [String] { providerPatternSources.map(\.0) }

@@ -703,7 +703,10 @@ brainlayer mask-at-rest forget-undo --undo-file undo.json --apply --owner-approv
 - **Leaving a value out.** `prepare` numbers the values and lists each one's kind and how many
   places it has per table (`numbered_values`), never the value. `apply --leave-out 3` keeps
   value 3 readable; repeat it for more, in the dry run and in the real one. A place that
-  another chosen value shares is still masked.
+  another chosen value shares is still masked. Blocked rows are worked out again for the
+  values that remain: a tag list blocked only because two values would become one entry is
+  masked when one of them is left out. A row whose id holds a left-out value is masked too,
+  and no output shows that id.
 
 - **prepare** only reads, in short pages, so services can keep running. The plan holds row
   ids, positions, shapes, counts and keyed hashes, never a value. The key is a separate
@@ -714,7 +717,7 @@ brainlayer mask-at-rest forget-undo --undo-file undo.json --apply --owner-approv
   A shorter start, or a value cut off elsewhere, is not found.
 - **Blocked rows** are listed by table, column and row id, with the reason: the value is
   inside an id, masking would break a JSON field, or two entries (JSON keys, tags or
-  names) would become one. Apply then refuses the whole plan. Repair those rows first.
+  names) would become one. Apply then refuses the whole plan. Repair those rows first, or leave out the value.
 - **apply** and **undo** report what they would do unless given `--apply`. `N` and `M` are
   the `expect_rows` of that report: the rows that match now. Any other number at the time
   of the write refuses. New embeddings are computed before any service stops.
@@ -733,17 +736,20 @@ brainlayer mask-at-rest forget-undo --undo-file undo.json --apply --owner-approv
   or entity, and that is compared instead. A row that was only updated since prepare is
   skipped too. Two such tables are updated in normal use: `session_enrichments`, when a
   session is analysed again, and an internal clock that holds no text to mask.
-- **What arrived after prepare** is not masked, and apply says so by count. It reads the rows
-  that are newer than the plan, once more while nothing else can write:
-  `rows_since_prepare`, `new_rows_with_a_value` per table and `values_not_in_plan`. `complete`
-  is false while such a row holds a value, so prepare and apply again. An older row that was
-  edited after prepare is not in these counts, nor is a table without row numbers. If the
-  store was rebuilt or its tables changed, new rows cannot be told apart, and
-  `row_numbers_may_have_moved` says so.
+- **What arrived after prepare** is not masked. Apply reads the rows with a higher number than
+  the plan's, once more while nothing else can write, and reports `rows_since_prepare`,
+  `new_rows_with_a_value` per table and `values_not_in_plan`. These counts are a minimum:
+  SQLite gives the number of a deleted last row to the next new row, which then stands among
+  the old ones. Rows edited after prepare and tables without row numbers are not counted
+  either, and `store_rebuilt_since_prepare` says when the numbers mean nothing at all.
+  `whole_plan_applied` says only that no planned row was skipped. Apply never says that
+  nothing is left; only a new `prepare` can tell.
 - **undo** puts a row back only if it still stands as apply left it. A chunk that was
   edited, archived, superseded, merged or lost its vectors since is skipped as a whole and
   named by its id, with what changed. Undo works on the store that apply changed. For a
-  masked store that was put back from a backup, add `--restored-store`.
+  masked store that was put back from a backup, add `--restored-store`. Undo brings back every
+  row and every vector exactly, but not SQLite's statistics samples (`sqlite_stat4`), which
+  apply cleared; the next `ANALYZE` makes new ones.
 - **The undo file holds the old values in readable form.** It is on disk before the
   commit, and apply names it in its output (`undo_file`), also if the run is refused after
   that. Nothing deletes it by itself. `forget-undo` shows what would go, and removes the file
@@ -761,6 +767,13 @@ brainlayer mask-at-rest forget-undo --undo-file undo.json --apply --owner-approv
   live run is refused. The supervisor is asked about its own parts, launchd about BrainBar's
   two jobs, which are stopped after the pause begins and started again before it ends. A
   service that no table names an owner for is refused before anything stops.
+- **After a crash.** Before the first stop, the run writes down which of BrainBar's two jobs
+  ran, in the supervisor's maintenance journal. If the run is killed or its terminal closes,
+  the running supervisor starts those jobs again by itself, normally within a few seconds. A job
+  that launchd is still ending is started when it is gone, at most 45 seconds later. If the
+  supervisor is down as well, nothing starts BrainBar until the supervisor runs again or the
+  next maintenance run begins; both read the journal. A job that did not run before, or that
+  someone disabled or paused in between, is not started.
 
 Limits:
 

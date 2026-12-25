@@ -52,13 +52,24 @@ final class SecretScrubberGoldenTests: XCTestCase {
 
     // The fixture writes any run of 16+ identical characters as {{c*N}}, so no
     // token-shaped literal is committed, and the readable middle of a web token as
-    // {{claims:issuer/role}}. tests/test_secret_scrub_golden.py expands both the same way.
+    // {{claims:issuer/role}}. A signer may also write it indented: Supabase's own key generator
+    // does. tests/test_secret_scrub_golden.py expands them all the same way.
+    private static let claimForms = [
+        ("claims", #"{"iss":"ISSUER","role":"ROLE"}"#),
+        ("claims-indented", "{\n    \"iss\": \"ISSUER\",\n    \"role\": \"ROLE\"\n}"),
+        ("claims-spaced", "{  \n    \"iss\": \"ISSUER\",\n    \"role\": \"ROLE\"\n}"),
+    ]
+
     private static func expand(_ text: String) -> String {
-        let runs = replacing(#"\{\{claims:([a-z-]+)/([a-z_]+)\}\}"#, in: text) { issuer, role in
-            Data(#"{"iss":"\#(issuer)","role":"\#(role)"}"#.utf8).base64EncodedString()
-                .replacingOccurrences(of: "+", with: "-")
-                .replacingOccurrences(of: "/", with: "_")
-                .replacingOccurrences(of: "=", with: "")
+        var runs = text
+        for (marker, form) in claimForms {
+            runs = replacing(#"\{\{\#(marker):([a-z-]+)/([a-z_]+)\}\}"#, in: runs) { issuer, role in
+                let body = form.replacingOccurrences(of: "ISSUER", with: issuer).replacingOccurrences(of: "ROLE", with: role)
+                return Data(body.utf8).base64EncodedString()
+                    .replacingOccurrences(of: "+", with: "-")
+                    .replacingOccurrences(of: "/", with: "_")
+                    .replacingOccurrences(of: "=", with: "")
+            }
         }
         return replacing(#"\{\{([A-Za-z0-9])\*(\d+)\}\}"#, in: runs) { character, count in
             String(repeating: character, count: Int(count) ?? 0)

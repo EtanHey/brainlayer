@@ -191,10 +191,10 @@ SHAPES = {
 }
 
 
-def web_token(seed: int = 40, **claims) -> str:
+def web_token(seed: int = 40, form=json.dumps, **claims) -> str:
     """A made-up web token whose body holds these claims. Its signature is random text."""
-    parts = ({"alg": "HS256", "typ": "JWT"}, claims)
-    head = [base64.urlsafe_b64encode(json.dumps(p).encode()).decode().rstrip("=") for p in parts]
+    parts = (json.dumps({"alg": "HS256", "typ": "JWT"}), form(claims))
+    head = [base64.urlsafe_b64encode(p.encode()).decode().rstrip("=") for p in parts]
     return ".".join([*head, made_up(seed, 43)])
 
 
@@ -253,11 +253,23 @@ def test_examples_names_and_public_values_stay_out(value, text):
         ({"iss": "somebody", "sub": "service_role"}, False, False, True),
     ],
 )
-def test_a_web_token_is_chosen_by_its_own_role(claims, bare, weak_label, secret_label):
-    token = web_token(**claims)
+@pytest.mark.parametrize(
+    "form",
+    [
+        json.dumps,
+        lambda claims: json.dumps(claims, indent=4),  # Supabase's own key generator signs indented text
+        lambda claims: json.dumps(claims, indent=4).replace("{\n", "{  \n"),
+        lambda claims: json.dumps(claims, indent="\t").replace("\n", "\r\n"),
+        lambda claims: "{\t" + json.dumps(claims)[1:],
+    ],
+    ids=["compact", "indented", "spaced", "windows", "tab"],
+)
+def test_a_web_token_is_chosen_by_its_own_role(claims, bare, weak_label, secret_label, form):
+    token = web_token(form=form, **claims)
     for text, expected in (
         (f"here {token} stands", bare),
         (f"api={token}", weak_label),
+        (f"SERVICE_ROLE_KEY={token}", weak_label),
         (f"api_key={token}", secret_label),
     ):
         assert values_chosen(text) == ([token] if expected else [])
@@ -495,7 +507,7 @@ def test_every_copy_changes_together_and_nothing_else_does(db):
     assert sorted(r[0] for r in db.conn.execute("SELECT tag FROM chunk_tags")) == ["[REDACTED:assignment]", "deploy"]
     assert list(db.conn.execute("SELECT * FROM chunk_fts_rowids ORDER BY chunk_id")) == pointers
     assert repr(list(db.conn.execute("SELECT * FROM chunks WHERE id='other'"))) == untouched
-    assert report["complete"] and report["committed"] and at.undo.stat().st_mode & 0o777 == 0o600
+    assert report["whole_plan_applied"] and report["committed"] and at.undo.stat().st_mode & 0o777 == 0o600
     assert mask.verify(db.db_path, at.undo)["clean"]
 
 
@@ -572,7 +584,7 @@ def test_a_row_changed_after_the_scan_is_skipped_with_its_copies(db):
     assert content(db, "same") == "api_key=[REDACTED:assignment] two"
     assert report["skipped_rows"] == {"chunks": 1, "chunks_fts": 1, "chunks_fts_trigram": 1}
     left = mask.verify(db.db_path, at.undo)
-    assert not report["complete"] and not left["clean"] and left["places_left"]["chunks.content"] == 1
+    assert not report["whole_plan_applied"] and not left["clean"] and left["places_left"]["chunks.content"] == 1
 
 
 def test_a_chunk_and_its_search_copy_never_part(db):
@@ -590,7 +602,7 @@ def test_search_copies_that_moved_are_still_found(db):
     at, summary = prepare(db)
     add(db, "later", "ordinary")
     db.conn.execute("UPDATE chunks SET tags='[\"new\"]' WHERE id='c'")  # rewrites its search copies at new rows
-    assert apply(db, at, summary["rows"])["complete"]
+    assert apply(db, at, summary["rows"])["whole_plan_applied"]
     assert mask.verify(db.db_path, at.undo)["clean"]
 
 
@@ -614,7 +626,7 @@ def test_a_writer_during_the_transaction_waits_and_is_kept(db, monkeypatch):
         real(path, text)
 
     monkeypatch.setattr(mask, "_write_undo", during)
-    assert apply(db, at, summary["rows"])["complete"]
+    assert apply(db, at, summary["rows"])["whole_plan_applied"]
     assert seen["patient"].wait(60) == 0
     after = mask.apsw.Connection(str(db.db_path))
     assert seen["impatient"] and list(after.execute("SELECT query FROM injection_events")) == [("patient",)]
@@ -899,7 +911,7 @@ def test_a_live_run_stops_services_holds_both_locks_and_resumes(db, live_guard, 
 
     monkeypatch.setattr(mask, "_write_undo", during)
     result = apply(db, at, summary["rows"], live_approval=APPROVAL)
-    assert result["complete"] and held == {"stopped": True, "locks": True}
+    assert result["whole_plan_applied"] and held == {"stopped": True, "locks": True}
     assert json.loads(at.undo.read_text())["approval"] == APPROVAL
     stopped = {e[1] for e in live_guard.events if e[0] == "stop"}
     assert stopped and stopped - {"enrichment"} == {e[1] for e in live_guard.events if e[0] == "resume"}
@@ -1022,7 +1034,7 @@ def test_apply_leaves_a_new_row_that_reuses_a_row_number(db, numbered):
     assert dry["skipped"] == [{"table": numbered.table, "row": numbered.name, "changed": ["row"]}]
     report = apply(db, at, dry["expect_rows"])
     assert numbered.rows() == [("new", f"api_key={VALUE}")] and content(db, "c") == "api_key=[REDACTED:assignment]"
-    assert report["skipped"] == dry["skipped"] and not report["complete"]
+    assert report["skipped"] == dry["skipped"] and not report["whole_plan_applied"]
 
 
 def test_a_row_replaced_just_before_the_lock_is_not_masked(db, numbered, monkeypatch):
@@ -1055,7 +1067,7 @@ def test_a_row_replaced_while_prepare_reads_is_not_masked(db, numbered, monkeypa
 def test_a_planned_row_known_by_a_number_is_masked_and_put_back(db, numbered):
     before = dump(db)
     at, summary, report = run(db)
-    assert report["complete"] and numbered.rows() == [("old", "api_key=[REDACTED:assignment]")]
+    assert report["whole_plan_applied"] and numbered.rows() == [("old", "api_key=[REDACTED:assignment]")]
     assert undo(db, at, summary["rows"])["complete"] and dump(db) == before
 
 
@@ -1672,7 +1684,7 @@ def test_a_value_is_left_out_by_its_number_only(db):
     dry = mask.apply_plan(db.db_path, at.plan, at.undo, leave_out=out)
     assert dry["left_out"] == [named["stripe"]] and 0 < dry["expect_rows"] < summary["rows"]
     result = apply(db, at, dry["expect_rows"], leave_out=out)
-    assert result["complete"] and result["left_out"] == [named["stripe"]]
+    assert result["whole_plan_applied"] and result["left_out"] == [named["stripe"]]
     assert content(db, "both") == f"api_key=[REDACTED:assignment] and {STRIPE}"
     assert content(db, "kept") == f"only {STRIPE} here"
     assert list(db.conn.execute("SELECT * FROM some_log")) == [(f"a {STRIPE}", "b [REDACTED:assignment]")]
@@ -1709,8 +1721,88 @@ def test_leaving_out_a_value_lifts_the_block_it_caused(db):
     out = (number_of(summary, "stripe"),)
     dry = mask.apply_plan(db.db_path, at.plan, at.undo, leave_out=out)
     assert dry["blocked_rows"] == []
-    assert apply(db, at, dry["expect_rows"], leave_out=out)["complete"]
+    assert apply(db, at, dry["expect_rows"], leave_out=out)["whole_plan_applied"]
     assert content(db, "c") == "api_key=[REDACTED:assignment]"
+
+
+def leave_out_all_ways(db, at, out):
+    """Dry run and real run with these numbers left out. Both must say the same, and undo must work."""
+    before = dump(db)
+    dry = mask.apply_plan(db.db_path, at.plan, at.undo, leave_out=out)
+    assert dry["blocked_rows"] == dry["rows_that_would_merge"] == dry["skipped"] == []
+    result = apply(db, at, dry["expect_rows"], leave_out=out)
+    assert result["whole_plan_applied"] and dict(result["rows"]) == dry["would_change_rows"]
+    masked = dump(db)
+    shown = json.dumps([dry, result])
+    assert undo(db, at, dry["expect_rows"])["complete"] and dump(db) == before
+    return masked, shown
+
+
+@pytest.mark.parametrize("left", [VALUE, SECOND], ids=["first", "second"])
+@pytest.mark.parametrize(
+    "columns",
+    [
+        {"tags": json.dumps([VALUE, SECOND, "plain"])},
+        {"metadata": json.dumps({VALUE: 11, SECOND: 22})},
+        {"tags": json.dumps([VALUE, SECOND]), "summary": f"{VALUE} and {SECOND}"},
+    ],
+)
+def test_leaving_one_of_two_out_masks_the_entry_that_no_longer_merges(db, columns, left):
+    add(db, "labels", f"api_key={VALUE} password={SECOND}")
+    add(db, "c", "ordinary", vector=True, **columns)
+    at, summary = prepare(db)
+    assert refusal(apply, db, at, summary["rows"]) == "blocked-places"
+    key = mask._read_key(at.undo, json.loads(at.plan.read_text()))
+    (number,) = [v["ref"] for v in json.loads(at.plan.read_text())["values"] if v["id"] == mask._mac(key, left)]
+    masked, shown = leave_out_all_ways(db, at, (number,))
+    masked_value = SECOND if left == VALUE else VALUE
+    everything = repr(masked)
+    assert masked_value not in everything and left in repr(masked["chunks"]) and VALUE[:12] not in shown
+    if "tags" in columns:
+        assert left in repr(masked["chunk_tags"]) and "[REDACTED:assignment]" in repr(masked["chunk_tags"])
+    for table in FTS[:2] if "tags" in columns else ():
+        assert "[REDACTED:assignment]" in repr([row for row in masked[table] if left in row])
+
+
+def test_a_collision_that_remains_still_blocks_after_another_value_is_left_out(db):
+    add(db, "labels", f"api_key={VALUE} password={SECOND} {STRIPE}")
+    add(db, "c", "ordinary", tags=json.dumps([VALUE, SECOND, STRIPE]))
+    at, summary = prepare(db)
+    out = (number_of(summary, "stripe"),)
+    dry = mask.apply_plan(db.db_path, at.plan, at.undo, leave_out=out)
+    where = {(row["table"], row["column"], row["why"]) for row in dry["blocked_rows"]}
+    assert ("chunks", "tags", "entries-would-merge") in where
+    assert all(out[0] not in row["values"] for row in dry["blocked_rows"])
+    assert refusal(apply, db, at, dry["expect_rows"], leave_out=out) == "blocked-places"
+
+
+def test_a_row_whose_id_holds_the_value_left_out_is_masked_and_never_named_by_it(db):
+    name = f"id-{STRIPE}"
+    add(db, name, f"api_key={VALUE}", vector=True, tags=json.dumps(["plain", VALUE]))
+    at, _ = prepare(db)
+    out = (number_of({"numbered_values": mask._name_values(json.loads(at.plan.read_text())["values"])}, "stripe"),)
+    assert STRIPE not in at.plan.read_text()
+    masked, shown = leave_out_all_ways(db, at, out)
+    assert VALUE not in repr(masked) and name in repr(masked["chunks"]) and STRIPE[:14] not in shown
+
+
+@pytest.mark.parametrize("edited", ["chunks", "chunk_tags"])
+def test_copies_of_a_row_whose_id_holds_the_value_left_out_are_skipped_together(db, edited):
+    name = f"id-{STRIPE}"
+    add(db, "labels", f"api_key={VALUE}")
+    add(db, name, f"api_key={VALUE}", tags=json.dumps([VALUE]))
+    at, _ = prepare(db)
+    out = (number_of({"numbered_values": mask._name_values(json.loads(at.plan.read_text())["values"])}, "stripe"),)
+    change = {"chunks": "UPDATE chunks SET content='edited' WHERE id=?"}
+    change["chunk_tags"] = "UPDATE chunk_tags SET tag='edited' WHERE chunk_id=?"
+    db.conn.execute(change[edited], (name,))
+    tables = ("chunks", "chunk_tags", *FTS)
+    before = {table: [row for row in dump(db)[table] if STRIPE in row] for table in tables}
+    dry = mask.apply_plan(db.db_path, at.plan, at.undo, leave_out=out)
+    result = apply(db, at, dry["expect_rows"], leave_out=out)
+    assert not result["whole_plan_applied"] and content(db, "labels") == "api_key=[REDACTED:assignment]"
+    assert {table: [row for row in dump(db)[table] if STRIPE in row] for table in tables} == before
+    assert STRIPE[:14] not in json.dumps([dry, result])
 
 
 @pytest.mark.parametrize("known", [True, False])
@@ -1722,7 +1814,7 @@ def test_a_note_that_arrives_after_prepare_is_counted(db, known):
     dry = mask.apply_plan(db.db_path, at.plan, at.undo)
     assert dry["new_rows_with_a_value"]["chunks"] == 1 and dry["values_not_in_plan"] == (0 if known else 1)
     result = apply(db, at, summary["rows"])
-    assert result["committed"] and not result["complete"] and result["new_rows_with_a_value"]["chunks"] == 1
+    assert result["committed"] and result["new_rows_with_a_value"]["chunks"] == 1
     assert result["rows_since_prepare"] >= 2 and "[REDACTED" not in content(db, "new")
 
 
@@ -1737,7 +1829,7 @@ def test_a_note_that_arrives_just_before_the_lock_is_counted(db, monkeypatch):
 
     monkeypatch.setattr(mask, "_new_vectors", meanwhile)
     result = apply(db, at, summary["rows"])
-    assert not result["complete"] and result["new_rows_with_a_value"]["chunks"] == 1
+    assert result["committed"] and result["new_rows_with_a_value"]["chunks"] == 1
 
 
 def test_new_notes_without_a_value_or_with_one_left_out_do_not_spoil_the_run(db):
@@ -1748,7 +1840,7 @@ def test_new_notes_without_a_value_or_with_one_left_out_do_not_spoil_the_run(db)
     out = (number_of(summary, "stripe"),)
     rows = mask.apply_plan(db.db_path, at.plan, at.undo, leave_out=out)["expect_rows"]
     result = apply(db, at, rows, leave_out=out)
-    assert result["complete"] and result["rows_since_prepare"] >= 2 and result["new_rows_with_a_value"] == {}
+    assert result["committed"] and result["rows_since_prepare"] >= 2 and result["new_rows_with_a_value"] == {}
 
 
 def test_only_rows_after_the_plan_are_read_again(db):
@@ -1759,13 +1851,37 @@ def test_only_rows_after_the_plan_are_read_again(db):
     assert mask.apply_plan(db.db_path, at.plan, at.undo)["rows_since_prepare"] == 0
 
 
-def test_a_rebuilt_store_is_never_reported_as_complete(db):
+def test_a_rebuilt_store_is_named(db):
     add(db, "c", f"api_key={VALUE}")
     at, _ = prepare(db)
     db.conn.execute("CREATE TABLE made_after_prepare(x TEXT)")
     dry = mask.apply_plan(db.db_path, at.plan, at.undo)
-    assert dry["row_numbers_may_have_moved"]
-    assert not apply(db, at, dry["expect_rows"])["complete"]
+    assert dry["store_rebuilt_since_prepare"] and apply(db, at, dry["expect_rows"])["store_rebuilt_since_prepare"]
+
+
+@pytest.mark.parametrize("rebuilt", [False, True])
+@pytest.mark.parametrize("table", ["chunks", "injection_events"])
+def test_nothing_is_claimed_about_a_new_row_that_got_the_number_of_a_deleted_one(db, table, rebuilt):
+    def put(name, text):
+        add(db, name, text) if table == "chunks" else add_query(db, text)
+
+    add(db, "first", f"api_key={VALUE}")
+    put("last", "ordinary")
+    at, summary = prepare(db)
+    number = one(db, f"SELECT max(rowid) FROM {table}")
+    db.conn.execute(f"DELETE FROM {table} WHERE rowid=?", (number,))
+    if rebuilt:
+        db.conn.execute("VACUUM")
+    put("new", f"api_key={made_up(64)}")
+    assert one(db, f"SELECT max(rowid) FROM {table}") == number  # given out again
+    told = [mask.apply_plan(db.db_path, at.plan, at.undo), apply(db, at, summary["rows"])]
+    assert made_up(64) in repr(dump(db)[table]) and told[1].get("complete") is not True
+    for result in told:
+        assert table not in result["new_rows_with_a_value"]  # not counted, so nothing may say all is done
+        assert "complete" not in result and "minimum" in result["new_rows_note"]
+    # What the note says to do does find it.
+    again = mask.prepare(db.db_path, at.plan.with_name("again.json"), at.undo.with_name("again.undo.json"))
+    assert again["values"] == 1 and again["rows_by_table"][table] == 1
 
 
 def test_waiting_store_files_are_counted(db, live_guard):  # noqa: F811
@@ -1828,7 +1944,7 @@ def test_the_command_line_says_what_was_left_and_where_the_undo_is(db):
     add(db, "new", f"api_key={made_up(63)}")
     rows = cli("apply", *base, "--leave-out", number)["expect_rows"]
     assert cli("apply", *base, "--leave-out", number, "--apply", "--expect-rows", rows)["committed"]
-    assert "rows arrived after prepare and hold a key" in out[-1]
+    assert "At least 3 rows arrived after prepare and hold a key" in out[-1] and "only a new prepare" in out[-1]
     assert str(at.undo) in out[-1] and "brainlayer mask-at-rest forget-undo" in out[-1]
     assert content(db, "c") == f"api_key=[REDACTED:assignment] {STRIPE}"
     assert cli("forget-undo", "--undo-file", at.undo)["dry_run"] and at.undo.exists()

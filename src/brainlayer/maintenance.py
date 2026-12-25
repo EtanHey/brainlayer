@@ -642,10 +642,20 @@ def sigterm_cleanup():
         signal.signal(signal.SIGTERM, previous)
 
 
-def _stop_launchd_service(service: str, booted_out: dict[str, Any]) -> None:
+def _went_down(service: str) -> bool:
+    """After a stop without a clear answer: is the job gone, once launchd had time to end it?"""
+    try:
+        _wait_for_service_exit(service)
+    except MaintenanceAbort as exc:
+        return exc.detail != f"loaded:{_launchd_label(service)}"  # Unknown counts as gone: start it again.
+    return True
+
+
+def _stop_launchd_service(service: str, booted_out: dict[str, Any], *, ran_before: bool = False) -> None:
     try:
         booted_out[service] = bool(_bootout_service(service))
     except Exception as exc:
+        booted_out[service] = ran_before and _went_down(service)
         raise MaintenanceAbort(
             f"failed to quiesce launchd service {service} ({type(exc).__name__})",
             detail=f"bootout:{_launchd_label(service)}",
@@ -666,17 +676,22 @@ def _quiesce_services(services: Sequence[str], booted_out: dict[str, Any], now_f
         from .maintenance_control import DEFAULT_WINDOW, HoldWindowClosed, MaintenanceHold, service_owner
 
         # Before anything stops: a name without an owner is refused here.
-        in_launchd = [service for service in services if service_owner(service) == "launchd"]
-        hold = MaintenanceHold(now_fn=now_fn, window=window or DEFAULT_WINDOW)  # Window-bound with a clock.
+        in_launchd = {_launchd_label(service): service for service in services if service_owner(service) == "launchd"}
+        # Window-bound with a clock.
+        hold = MaintenanceHold(now_fn=now_fn, window=window or DEFAULT_WINDOW, jobs=in_launchd)
         booted_out["_supervisor_hold"] = hold
         try:
             hold.__enter__()
         except HoldWindowClosed as exc:
             raise MaintenanceAbort(str(exc), code=EXIT_DEFERRED) from None
         # The supervisor does not own BrainBar's jobs, and now nothing is left that could revive them.
-        for service in in_launchd:
-            _stop_launchd_service(service, booted_out)
+        # The hold's journal says which of them ran, and the hold starts exactly those again.
+        for label in hold.jobs:
+            hold.note_stop(label)
+            _stop_launchd_service(in_launchd[label], booted_out)
         return
+    # Before anything stops.
+    ran_before = {service: _service_is_loaded(service) for service in {*services, "fleet-watchdog"}}
     path = _watchdog_hold_path()
     with _watchdog_hold_lock(path):
         _recover_watchdog_hold(path)
@@ -713,7 +728,7 @@ def _quiesce_services(services: Sequence[str], booted_out: dict[str, Any], now_f
                 ) from None
     services = ("fleet-watchdog", *(service for service in services if service != "fleet-watchdog"))
     for service in services:
-        _stop_launchd_service(service, booted_out)
+        _stop_launchd_service(service, booted_out, ran_before=ran_before[service])
         if service == "fleet-watchdog" and not disabled:
             booted_out[service] = True  # An owned hold must restore even an already-absent supervisor.
 
@@ -867,16 +882,10 @@ def _resume_services(
 ) -> list[tuple[str, Exception]]:
     failures: list[tuple[str, Exception]] = []
     if loaded_before is not None and (hold := loaded_before.get("_supervisor_hold")):
-        stopped = {service: True for service in services if loaded_before.get(service)}
         try:
-            # What launchd owns comes back first, while no watchdog can start it at the same moment.
-            if stopped:
-                failures += _resume_services(repo_root, tuple(stopped), stopped)
-        finally:
-            try:
-                hold.close()
-            except Exception as exc:
-                failures.append(("supervisor", exc))
+            hold.close()  # Also starts the launchd jobs that it stopped.
+        except Exception as exc:
+            failures.append(("supervisor", exc))
         return failures
     keep_down = _maintenance_keep_down_services()
     held = loaded_before is not None and _WATCHDOG_DISABLED_BEFORE in loaded_before

@@ -1,5 +1,5 @@
 {
-  "_comment": "Shared golden fixture for the secret scrubber. Asserted by tests/test_secret_scrub_golden.py (Python) and brain-bar/Tests/BrainBarTests/SecretScrubberGoldenTests.swift (Swift) so the two implementations cannot drift. Every token here is synthetic: zeros or an alphabet walk. Any run of 16+ identical characters is written {{c*N}} and expanded by both harnesses before use, so no token-shaped literal is committed (GitHub push protection rightly blocks even all-zero ones). {{claims:ISSUER/ROLE}} stands for the unpadded base64url form of {\"iss\":\"ISSUER\",\"role\":\"ROLE\"}, the readable middle of a web token. The file is ASCII-escaped so invisible characters (ZWJ, U+001C, combining marks) stay visible in review. Regenerate only together with a deliberate rule change in BOTH implementations.",
+  "_comment": "Shared golden fixture for the secret scrubber. Asserted by tests/test_secret_scrub_golden.py (Python) and brain-bar/Tests/BrainBarTests/SecretScrubberGoldenTests.swift (Swift) so the two implementations cannot drift. Every token here is synthetic: zeros or an alphabet walk. Any run of 16+ identical characters is written {{c*N}} and expanded by both harnesses before use, so no token-shaped literal is committed (GitHub push protection rightly blocks even all-zero ones). {{claims:ISSUER/ROLE}} stands for the unpadded base64url form of {\"iss\":\"ISSUER\",\"role\":\"ROLE\"}, the readable middle of a web token; {{claims-indented:ISSUER/ROLE}} and {{claims-spaced:ISSUER/ROLE}} are the same claims as indented JSON, with a line break or two blanks and a line break after the brace. The file is ASCII-escaped so invisible characters (ZWJ, U+001C, combining marks) stay visible in review. Regenerate only together with a deliberate rule change in BOTH implementations.",
   "cases": [
     {
       "name": "stable-key-names",
@@ -2364,6 +2364,76 @@
       "name": "service-role-signature-too-short",
       "input": "use eyJhbGciOiJub25lIn0.{{claims:supabase/service_role}}.{{0*15}} now",
       "expected_text": "use eyJhbGciOiJub25lIn0.{{claims:supabase/service_role}}.{{0*15}} now",
+      "expected_providers": [],
+      "expected_quarantine_count": 1
+    },
+    {
+      "name": "service-role-indented-body",
+      "input": "use eyJhbGciOiJub25lIn0.{{claims-indented:supabase/service_role}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA now -H 'Authorization: Bearer eyJhbGciOiJub25lIn0.{{claims-indented:supabase/service_role}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA' cache_id=eyJhbGciOiJub25lIn0.{{claims-indented:supabase/service_role}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA",
+      "expected_text": "use [REDACTED:service_role] now -H 'Authorization: Bearer [REDACTED:service_role]' cache_id=[REDACTED:service_role]",
+      "expected_providers": [
+        "service_role",
+        "service_role",
+        "service_role"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "service-role-indented-body-labelled",
+      "input": "SERVICE_ROLE_KEY=eyJhbGciOiJub25lIn0.{{claims-indented:supabase/service_role}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA {\"apikey\": \"eyJhbGciOiJub25lIn0.{{claims-indented:supabase/service_role}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA\"}",
+      "expected_text": "SERVICE_ROLE_KEY=[REDACTED:service_role] {\"apikey\": \"[REDACTED:service_role]\"}",
+      "expected_providers": [
+        "service_role",
+        "service_role"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "service-role-indented-body-kept-anon",
+      "input": "use eyJhbGciOiJub25lIn0.{{claims-indented:supabase/anon}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA now",
+      "expected_text": "use eyJhbGciOiJub25lIn0.{{claims-indented:supabase/anon}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA now",
+      "expected_providers": [],
+      "expected_quarantine_count": 1
+    },
+    {
+      "name": "service-role-indented-body-kept-demo",
+      "input": "use eyJhbGciOiJub25lIn0.{{claims-indented:supabase-demo/service_role}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA now",
+      "expected_text": "use eyJhbGciOiJub25lIn0.{{claims-indented:supabase-demo/service_role}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA now",
+      "expected_providers": [],
+      "expected_quarantine_count": 1
+    },
+    {
+      "name": "service-role-spaced-body",
+      "input": "use eyJhbGciOiJub25lIn0.{{claims-spaced:supabase/service_role}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA now -H 'Authorization: Bearer eyJhbGciOiJub25lIn0.{{claims-spaced:supabase/service_role}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA' cache_id=eyJhbGciOiJub25lIn0.{{claims-spaced:supabase/service_role}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA",
+      "expected_text": "use [REDACTED:service_role] now -H 'Authorization: Bearer [REDACTED:service_role]' cache_id=[REDACTED:service_role]",
+      "expected_providers": [
+        "service_role",
+        "service_role",
+        "service_role"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "service-role-spaced-body-labelled",
+      "input": "SERVICE_ROLE_KEY=eyJhbGciOiJub25lIn0.{{claims-spaced:supabase/service_role}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA {\"apikey\": \"eyJhbGciOiJub25lIn0.{{claims-spaced:supabase/service_role}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA\"}",
+      "expected_text": "SERVICE_ROLE_KEY=[REDACTED:service_role] {\"apikey\": \"[REDACTED:service_role]\"}",
+      "expected_providers": [
+        "service_role",
+        "service_role"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "service-role-spaced-body-kept-anon",
+      "input": "use eyJhbGciOiJub25lIn0.{{claims-spaced:supabase/anon}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA now",
+      "expected_text": "use eyJhbGciOiJub25lIn0.{{claims-spaced:supabase/anon}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA now",
+      "expected_providers": [],
+      "expected_quarantine_count": 1
+    },
+    {
+      "name": "service-role-spaced-body-kept-demo",
+      "input": "use eyJhbGciOiJub25lIn0.{{claims-spaced:supabase-demo/service_role}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA now",
+      "expected_text": "use eyJhbGciOiJub25lIn0.{{claims-spaced:supabase-demo/service_role}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA now",
       "expected_providers": [],
       "expected_quarantine_count": 1
     }

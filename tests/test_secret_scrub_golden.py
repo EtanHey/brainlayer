@@ -21,12 +21,18 @@ GOLDEN = Path(__file__).parent / "fixtures" / "secret_scrub" / "golden.json"
 # The fixture writes any run of 16+ identical characters as {{c*N}}, so no
 # token-shaped literal is committed. The Swift harness expands it the same way.
 _RUN = re.compile(r"\{\{([A-Za-z0-9])\*(\d+)\}\}")
-# {{claims:issuer/role}} is the readable middle of a web token with these two claims.
-_CLAIMS = re.compile(r"\{\{claims:([a-z-]+)/([a-z_]+)\}\}")
+# {{claims:issuer/role}} is the readable middle of a web token with these two claims. A
+# signer may also write them indented: Supabase's own key generator does.
+_CLAIMS = re.compile(r"\{\{claims(-indented|-spaced|):([a-z-]+)/([a-z_]+)\}\}")
+_FORMS = {
+    "": '{"iss":"%s","role":"%s"}',
+    "-indented": '{\n    "iss": "%s",\n    "role": "%s"\n}',
+    "-spaced": '{  \n    "iss": "%s",\n    "role": "%s"\n}',
+}
 
 
 def _claims(match: re.Match[str]) -> str:
-    body = f'{{"iss":"{match.group(1)}","role":"{match.group(2)}"}}'
+    body = _FORMS[match.group(1)] % match.group(2, 3)
     return base64.urlsafe_b64encode(body.encode()).decode().rstrip("=")
 
 

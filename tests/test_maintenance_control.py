@@ -4,6 +4,8 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -35,9 +37,12 @@ def control(request, monkeypatch):
             'status=Component.status; Component.status=lambda c:{k:v for k,v in status(c).items() if k!="pause_owner"}\ns=Supervisor(',
         )
     monkeypatch.setattr(native_tests, "BOOT", code)
+    answer = "subprocess.CompletedProcess(a,0,'','')"
+    if getattr(request, "param", "") == "launchd":
+        answer = "_real_run([str(p/'launchctl'),*a[1:]],**kw)"
     code = code.replace(
         "s=Supervisor(",
-        "import subprocess\nfrom brainlayer import maintenance_control\n_real_run=maintenance_control.subprocess.run\nmaintenance_control.subprocess.run=lambda a,**kw: subprocess.CompletedProcess(a,0,'','') if a[0]=='launchctl' else _real_run(a,**kw)\ns=Supervisor(",
+        f"import subprocess\nfrom brainlayer import maintenance_control\n_real_run=maintenance_control.subprocess.run\nmaintenance_control.subprocess.run=lambda a,**kw: {answer} if a[0]=='launchctl' else _real_run(a,**kw)\ns=Supervisor(",
     )
     monkeypatch.setattr(native_tests, "BOOT", code)
     client = SupervisorCommands(
@@ -275,6 +280,143 @@ def test_lease_block_is_visible_and_restart_fails(control):
     native_tests.eventually(lambda: bool(control[2]()["components"]["watch"]["pid"]))
 
 
+# A made-up launchd that several real processes share: one file per loaded job.
+LAUNCHCTL = """#!/bin/sh
+here=$(dirname "$0")
+for last; do :; done
+job="$here/jobs/$(basename "$last" .plist)"
+case $1 in
+print) echo "$last" >>"$here/asked"; [ -e "$job" ] || { echo "Could not find service" >&2; exit 113; };;
+bootout) [ -e "$job" ] || exit 3; [ -e "$here/slow" ] || rm "$job";;
+bootstrap) echo "$last" >>"$here/started"; : >"$job";;
+esac
+"""
+# Stops everything like a live run does, and says so at the named moment. Then it waits to be killed.
+LIVE_RUN = """
+import subprocess,sys
+from pathlib import Path
+from brainlayer import maintenance,maintenance_control
+from brainlayer.scrub_at_rest import LIVE_SERVICES
+from brainlayer.supervisor_adapters import SupervisorCommands
+p,moment=Path(sys.argv[1]),sys.argv[2]
+def wait(): print('here',flush=True); sys.stdin.readline()
+def launchctl(args,**options):
+ result=subprocess.run([str(p/'launchctl'),*args[1:]],capture_output=True,text=True)
+ if args[1]=='bootout' and moment=='first stop': wait()
+ return result
+maintenance.run_command=launchctl
+maintenance.PAUSE_SENTINEL_PATH=p/'pause'
+maintenance_control.control_client=lambda: SupervisorCommands(p/'control.sock',launchctl,pause_path=p/'pause')
+maintenance._quiesce_services(LIVE_SERVICES,{})
+wait()
+"""
+BOTH = ("com.brainlayer.brainbar-daemon", "com.brainlayer.brainbar")
+
+
+@pytest.fixture
+def launchd(control):
+    path = control[0]
+    (path / "launchctl").write_text(LAUNCHCTL)
+    (path / "launchctl").chmod(0o700)
+    (path / "jobs").mkdir()
+    runs = []
+
+    def live_run(moment):
+        run = subprocess.Popen(
+            (sys.executable, "-c", LIVE_RUN, str(path), moment),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        runs.append(run)
+        assert run.stdout.readline() == "here\n"
+        return run
+
+    def lines(name):
+        return (path / name).read_text().splitlines() if (path / name).exists() else []
+
+    yield SimpleNamespace(
+        path=path,
+        live_run=live_run,
+        lines=lines,
+        start=lambda jobs: [(path / "jobs" / job).touch() for job in jobs],
+        jobs=lambda: {job.name for job in (path / "jobs").iterdir()},
+    )
+    for run in runs:
+        if run.poll() is None:
+            run.kill()
+        run.communicate(timeout=5)
+
+
+def end(run, how):
+    run.send_signal(how)
+    assert run.wait(timeout=5) == -how
+
+
+@pytest.mark.parametrize("control", ["launchd"], indirect=True)
+@pytest.mark.parametrize(
+    "ran,moment,how",
+    [
+        (BOTH, "first stop", signal.SIGKILL),
+        (BOTH, "all stopped", signal.SIGKILL),
+        (BOTH, "all stopped", signal.SIGHUP),
+        (BOTH[:1], "all stopped", signal.SIGKILL),
+        (BOTH[1:], "all stopped", signal.SIGHUP),
+        ((), "all stopped", signal.SIGKILL),
+    ],
+)
+def test_the_supervisor_brings_brainbar_back_when_a_live_run_is_killed(control, launchd, ran, moment, how):
+    path, _, query, _ = control
+    launchd.start(ran)
+    run = launchd.live_run(moment)
+    down = ran[:1] if moment == "first stop" else ran
+    assert launchd.jobs() == set(ran) - set(down)
+    assert all(value["pid"] is None for value in query()["components"].values())
+    journal = json.loads((path / "maintenance.json").read_text())
+    end(run, how)  # Nobody runs anything after this.
+    native_tests.eventually(lambda: not (path / "maintenance.json").exists(), timeout=15)
+    assert launchd.jobs() == set(ran)
+    assert set(journal["launchd"]) == set(ran)
+    assert [line.rsplit("/", 1)[-1] for line in launchd.lines("started")] == [f"{job}.plist" for job in reversed(down)]
+    native_tests.eventually(lambda: bool(query()["components"]["watch"]["pid"]))
+
+
+@pytest.mark.parametrize("control", ["launchd"], indirect=True)
+def test_a_job_that_launchd_still_ends_after_the_crash_is_waited_for(control, launchd):
+    path, _, query, _ = control
+    launchd.start(BOTH[:1])
+    (path / "slow").touch()  # The stop is accepted, but the job is there until launchd is done with it.
+    run = launchd.live_run("first stop")
+    end(run, signal.SIGKILL)
+    native_tests.eventually(lambda: bool(query()["components"]["watch"]["pid"]), timeout=15)
+    seen = len(launchd.lines("asked"))
+    native_tests.eventually(lambda: len(launchd.lines("asked")) > seen + 2, timeout=15)
+    assert (path / "maintenance.json").exists() and not launchd.lines("started")
+    (path / "jobs" / BOTH[0]).unlink()
+    native_tests.eventually(lambda: launchd.jobs() == {BOTH[0]}, timeout=15)
+    native_tests.eventually(lambda: not (path / "maintenance.json").exists(), timeout=15)
+
+
+@pytest.mark.parametrize("control", ["launchd"], indirect=True)
+def test_the_next_run_brings_brainbar_back_when_the_supervisor_is_dead_too(control, launchd, monkeypatch):
+    path, parent, _, _ = control
+    launchd.start(BOTH)
+    run = launchd.live_run("all stopped")
+    parent.kill()
+    parent.wait(timeout=5)
+    end(run, signal.SIGKILL)
+    assert not launchd.jobs()
+    client = maintenance_control.control_client()
+    client.fallback = lambda args: subprocess.run(
+        [str(path / "launchctl"), *args[1:]], capture_output=True, text=True, check=False
+    )
+    started = time.monotonic()
+    with pytest.raises(OSError), MaintenanceHold():
+        pass  # Refused: its components cannot be asked.
+    assert launchd.jobs() == set(BOTH) and (path / "maintenance.json").exists()
+    assert time.monotonic() - started < maintenance_control.JOB_STOP_SETTLE_S / 2  # It knows what it started.
+
+
 def test_a_live_run_stops_real_components_and_brainbar_and_brings_both_back(control, monkeypatch):
     from brainlayer import maintenance
     from brainlayer.scrub_at_rest import LIVE_SERVICES
@@ -287,10 +429,11 @@ def test_a_live_run_stops_real_components_and_brainbar_and_brings_both_back(cont
         label = args[-1].rsplit("/", 1)[-1].removesuffix(".plist")
         found = label in jobs
         {"bootout": jobs.discard, "bootstrap": jobs.add}.get(args[1], lambda name: None)(label)
-        missing = args[1] != "bootstrap" and not found
+        missing = args[1] in {"print", "bootout"} and not found
         return subprocess.CompletedProcess(args, 113 if missing else 0, "", "Could not find service" if missing else "")
 
     monkeypatch.setattr(maintenance, "run_command", launchctl)
+    maintenance_control.control_client().fallback = launchctl
     monkeypatch.setattr(maintenance, "PAUSE_SENTINEL_PATH", control[0] / "pause")
     stopped = {}
     try:

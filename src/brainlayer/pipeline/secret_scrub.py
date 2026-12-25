@@ -58,7 +58,9 @@ class _ProviderPattern:
 # A signed web token (JWT) says in its own readable body what it is for. Supabase issues
 # one that opens everything (role "service_role") and one that every web page carries
 # (role "anon"). The issuer "supabase-demo" signs the two that are printed in its docs.
-_WEB_TOKEN_RE = re.compile(r"eyJ[A-Za-z0-9_-]{8,512}\.(eyJ[A-Za-z0-9_-]{8,2048})\.[A-Za-z0-9_-]{16,}")
+# The body may be indented JSON, as from Supabase's own key generator: a brace starts "eyJ"
+# before a quote, "eyA" before a blank and "ew" before a tab or a line break.
+_WEB_TOKEN_RE = re.compile(r"eyJ[A-Za-z0-9_-]{8,512}\.(e[wy][A-Za-z0-9_-]{9,2049})\.[A-Za-z0-9_-]{16,}")
 
 
 def web_token_kind(value: str) -> str | None:

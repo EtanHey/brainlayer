@@ -411,7 +411,7 @@ def _scan(conn, timing, progress):
 
 
 def _marks(conn) -> dict:
-    """The newest row number of every table: a row that arrives later gets a higher one."""
+    """The newest row number of every table. A row above it is new; one below it can be new too."""
     newest = {}
     for table, _, _, keys in _tables(conn):
         if keys == ["_rowid_"]:
@@ -574,7 +574,11 @@ def _choose(conn, select, timing, progress):
 
 def _row_name(row: dict) -> dict:
     """A row's id, or its row number when the id is more than a plain reference."""
-    if row["pk"] and all(isinstance(v, int) or _is_identity(c) for c, v in row["pk"].items()):
+    if (
+        row["pk"]
+        and not row.get("id_holds_value")
+        and all(isinstance(v, int) or _is_identity(c) for c, v in row["pk"].items())
+    ):
         return row["pk"]
     return {c: v for c, v in row["key"].items() if c == "_rowid_"}
 
@@ -603,17 +607,20 @@ def _refs_in(row: dict) -> set[int]:
     return {ref for cell in row["cells"].values() for span in cell["spans"] for ref in span[2]}
 
 
+def _block_entry(row: dict, column: str, why: str, refs) -> dict:
+    return {"table": row["table"], "column": column, "row": _row_name(row), "why": why, "values": sorted(refs)}
+
+
 class _Planner:
     """Turns the rows that hold a chosen value into plan rows, or into named refusals."""
 
     def __init__(self, conn, known: KnownValues, key: bytes) -> None:
         self.conn, self.known, self.key = conn, known, key
-        self.rows, self.blocked, self.blocked_rows = [], Counter(), []
+        self.rows, self.blocked, self.blocked_rows, self.held = [], Counter(), [], []
 
     def block(self, row, column, why, refs, places=1):
         self.blocked[f"{row['table']}.{column}"] += places
-        entry = {"table": row["table"], "column": column, "row": _row_name(row), "why": why, "values": sorted(refs)}
-        self.blocked_rows.append(entry)
+        self.blocked_rows.append(_block_entry(row, column, why, refs))
 
     def add(self, table, columns, keys, key, texts, needles):
         texts, key = dict(zip(columns, texts)), dict(zip(keys, key))
@@ -622,19 +629,34 @@ class _Planner:
             return
         row = {"table": table, "key": key, "pk": _anchor(self.conn, table, key, spans), "cells": {}}
         refs = {ref for found in spans.values() for span in found for ref in span.refs}
+        cells, reasons = {}, {}
         for column, found in spans.items():
-            cell = self.cell(texts[column], found)
+            cells[column] = cell = self.cell(texts[column], found)
             why = _why_blocked(column, keys, texts[column], cell.pop("text"))
             if why:
+                reasons[column] = why
                 self.block(row, column, why, refs, len(found))
             else:
                 row["cells"][column] = cell
+        if reasons:
+            self.hold({**row, "cells": cells, "reasons": reasons}, texts)
         # A row whose own id holds a value has no name the plan may keep; it is blocked above.
         if row["cells"] and not any(_is_identity(c) or c in keys for c in spans):
             row["group"] = _group(table, texts)
             if _known_by_number(row):
                 row["others"] = self.others(row, texts)
             self.rows.append(row)
+
+    def hold(self, row, texts):
+        """Keep all that is known of a blocked row: leaving a value out can lift the block."""
+        row["group"] = _group(row["table"], texts)
+        if _known_by_number(row):
+            row["others"] = self.others(row, texts)
+        if row["group"] and _OWNER[row["table"]][1] in row["cells"]:
+            row.update(group=None, group_id=_mac(self.key, row["group"]))  # the name holds a value
+        if any(column in row["cells"] for column in row["key"]):
+            row["key"] = {}  # so does the key
+        self.held.append(row)
 
     def others(self, row, texts) -> str:
         """Hash of the columns that stay, so that apply knows this row from one with its old number."""
@@ -800,6 +822,7 @@ def _prepare(path, kind, key, progress):
             **timing,
         },
         "rows": planner.rows,
+        "held_rows": planner.held,
     }
     text = json.dumps(plan)
     if known.spans(text):
@@ -815,10 +838,78 @@ def _name_values(values: list[dict]) -> list[dict]:
     return [{"number": v["ref"], "kind": v["provider"], "tables": v["tables"]} for v in values]
 
 
-def _leave_out(plan: dict, numbers) -> dict:
+def _without(row: dict, out: set) -> tuple[dict, dict]:
+    """The cells that still hold a value to mask, and the old hashes of those that no longer do."""
+    cells, untouched = {}, {}
+    for column, cell in row["cells"].items():
+        spans = [span for span in cell["spans"] if not out.issuperset(span[2])]
+        if not spans:
+            untouched[column] = cell["old"]
+        elif len(spans) == len(cell["spans"]):
+            cells[column] = cell
+        else:
+            cells[column] = {"old": cell["old"], "new": None, "spans": spans}  # hashed once located
+    return cells, untouched
+
+
+def _owner_now(conn, at) -> str:
+    owner, column = _OWNER[at.row["table"]]
+    return f"{owner}:{_typed(conn, at.row['table'], [column], at.where, at.params)[0][column]}"
+
+
+class _Replanner:
+    """Plans rows again for the values that remain, with the rules and the text prepare had."""
+
+    def __init__(self, conn, key: bytes) -> None:
+        self.conn, self.key, self.taken = conn, key, set()
+        self.keys = {table: keys for table, _, _, keys in _tables(conn)}
+        self.rows, self.blocked, self.groups = [], [], {}
+
+    def block(self, row, cells, reasons):
+        refs = _refs_in({"cells": cells})
+        self.blocked += [_block_entry(row, column, why, refs) for column, why in reasons.items()]
+
+    def add(self, row, cells, untouched):
+        keys = self.keys.get(row["table"], [])
+        in_id = {column: "inside-an-id" for column in cells if _is_identity(column) or column in keys}
+        if in_id or not row["key"]:  # without its key the row cannot be found again
+            return self.block(row, cells, in_id or dict.fromkeys(cells, "inside-an-id"))
+        again = {**row, "cells": cells, "untouched": untouched}
+        if any(map(_is_identity, untouched)):
+            again["id_holds_value"] = True  # one that stays readable, but no output shows it
+        at = _find(self.conn, row, "old", self.key, self.taken)
+        if at is None:  # it changed since prepare: apply skips and names it
+            self.rows.append(again)
+            return None
+        reasons = {}
+        for column, cell in cells.items():
+            old = at.texts[column]
+            new = _splice(old, [(span[0], span[1], span[4]) for span in cell["spans"]])
+            if why := _why_blocked(column, keys, old, new):
+                reasons[column] = why
+            cells[column] = {**cell, "new": _mac(self.key, new)}
+        if reasons:
+            return self.block(row, cells, reasons)
+        if "reasons" in row:
+            place = row["key"] if at.rowid is None else {"_rowid_": at.rowid}
+            again["pk"] = _anchor(self.conn, row["table"], place, cells)
+        if "group_id" in row:
+            again["group"] = self.groups[row["group_id"]] = _owner_now(self.conn, at)
+        self.rows.append(again)
+        return None
+
+    def finish(self):
+        """A copy that changed takes its whole group along, also when only the others gave the name."""
+        for row in self.rows:
+            if row["group"] is None and "group_id" in row:
+                row["group"] = self.groups.get(row["group_id"])
+
+
+def _leave_out(conn, plan: dict, numbers, key: bytes) -> dict:
     """The plan as if the values with these numbers had not been chosen.
 
-    A place that another value shares is still masked, because it holds that one too.
+    A place that another value shares is still masked, because it holds that one too. What was
+    blocked is worked out again: two entries may no longer become one, or an id stays as it is.
     """
     out = set(numbers)
     if out - {value["ref"] for value in plan["values"]}:
@@ -827,25 +918,37 @@ def _leave_out(plan: dict, numbers) -> dict:
     plan = {**plan, "left_out": left_out, "values": [v for v in plan["values"] if v["ref"] not in out]}
     if not out:
         return plan
-    rows = []
-    for row in plan["rows"]:
-        cells, untouched = {}, {}
-        for column, cell in row["cells"].items():
-            spans = [span for span in cell["spans"] if not out.issuperset(span[2])]
-            if not spans:
-                untouched[column] = cell["old"]
-            elif len(spans) == len(cell["spans"]):
-                cells[column] = cell
-            else:
-                cells[column] = {"old": cell["old"], "new": None, "spans": spans}  # hashed once located
-        if cells:
-            rows.append({**row, "cells": cells, "untouched": untouched})
-    blocked = [row for row in plan["summary"]["blocked_rows"] if not out.issuperset(row["values"])]
-    return {**plan, "rows": rows, "summary": {**plan["summary"], "blocked_rows": blocked}}
+    again, held = _Replanner(conn, key), {(r["table"], repr(r["key"])) for r in plan["held_rows"]}
+    rows = [row for row in plan["rows"] if (row["table"], repr(row["key"])) not in held]
+    for row in [*rows, *plan["held_rows"]]:
+        cells, untouched = _without(row, out)
+        if cells == row["cells"] and "reasons" not in row:
+            again.rows.append(row)
+        elif cells == row["cells"]:
+            again.block(row, cells, row["reasons"])
+        elif cells:
+            again.add(row, cells, untouched)
+    again.finish()
+    return {**plan, "rows": again.rows, "summary": {**plan["summary"], "blocked_rows": again.blocked}}
+
+
+def _require_unblocked(plan) -> None:
+    if plan["summary"]["blocked_rows"]:
+        raise ScrubAtRestError("a value stands where it cannot be masked", reason="blocked-places")
+
+
+NEW_ROWS_NOTE = (
+    "The counts of new rows are a minimum: a new row can carry the number of a deleted one. "
+    "Whether a value is left, only a new prepare can tell."
+)
 
 
 def _look_at_new_rows(conn, plan, ready, key) -> dict:
-    """Count rows that arrived since prepare began, hold a value and are not about to change."""
+    """Count rows above the plan's row numbers that hold a value and are not about to change.
+
+    A minimum, and never a proof that nothing is left: SQLite gives the number of a deleted
+    last row out again, so a new row can stand below the mark.
+    """
     marks, select = plan["marks"], KINDS[plan["kind"]]
     planned = {(at.row["table"], at.rowid) for at in ready}
     values = set(_values_in(ready, plan, key))
@@ -870,12 +973,9 @@ def _look_at_new_rows(conn, plan, ready, key) -> dict:
         "rows_since_prepare": looked,
         "new_rows_with_a_value": dict(sorted((+holding).items())),
         "values_not_in_plan": len(fresh),
-        "row_numbers_may_have_moved": marks["schema_version"] != _schema_version(conn),
+        "store_rebuilt_since_prepare": marks["schema_version"] != _schema_version(conn),
+        "new_rows_note": NEW_ROWS_NOTE,
     }
-
-
-def _saw_nothing_new(report: dict) -> bool:
-    return not report["new_rows_with_a_value"] and not report["row_numbers_may_have_moved"]
 
 
 # ── Files ───────────────────────────────────────────────────────────────
@@ -1118,7 +1218,9 @@ def _skip_report(skipped) -> dict:
     """Counts by table, and each skipped chunk or row once, by its id."""
     names = {}
     for row, changed in skipped:
-        table, name = (_OWNER[row["table"]][0], {"id": _owner_id(row)}) if row["group"] else (None, None)
+        table, name = (None, None)
+        if row["group"] and not row.get("id_holds_value"):
+            table, name = _OWNER[row["table"]][0], {"id": _owner_id(row)}
         entry = {"table": table or row["table"], "row": name or _row_name(row), "changed": changed}
         names[json.dumps(entry)] = entry
     return {"skipped_rows": _by_table(row for row, _ in skipped), "skipped": list(names.values())}
@@ -1329,14 +1431,6 @@ def _values_in(ready, plan, key) -> list[str]:
     return sorted(value for value in found if not out or _mac(key, value) not in out)
 
 
-def _hash_new_texts(ready, key) -> None:
-    """Prepare hashed the text with every value masked; a cell that keeps one needs its own hash."""
-    for at in ready:
-        for column, text in _masked(at).items():
-            cell = at.row["cells"][column]
-            cell["new"] = cell["new"] or _mac(key, text)
-
-
 def _derived(conn, at: _Located, new: dict) -> tuple[dict, dict]:
     """Fields computed from chunk content: for the new text, and as they stand now."""
     table = at.row["table"]
@@ -1375,6 +1469,8 @@ def _mask_row(store, watch, at: _Located, vectors, report) -> dict:
         "texts": at.texts,
         "fields": old_fields,
     }
+    if at.row.get("id_holds_value"):
+        entry["id_holds_value"] = True
     if _embedding_changed(at, new):
         chunk_id = _chunk_of(at.row)
         entry["vectors"] = _mask_vectors(store, watch, chunk_id, vectors.get(chunk_id), report)
@@ -1409,14 +1505,15 @@ def _require_distinct(conn, ready) -> None:
         raise ScrubAtRestError("two entries would become one", reason="entries-would-merge")
 
 
-def _apply_plan(path, plan, key, undo_path, vectors, expect_rows, outcome, about):
+def _apply_plan(path, plan, leave_out, key, undo_path, vectors, expect_rows, outcome, about):
     report = {"rows": Counter(), "vectors_replaced": 0, "vectors_removed": 0, "vectors_kept": 0}
     with _transaction(path, outcome) as (store, watch):
         conn = store.conn
+        plan = _leave_out(conn, plan, leave_out, key)  # again: only now can nothing change any more
+        _require_unblocked(plan)
         ready, skipped = _sort_rows(store, plan["rows"], "old", key)
         _require_ready(ready, expect_rows)
         _require_distinct(conn, ready)  # a name may have been taken since the check before the stop
-        _hash_new_texts(ready, key)
         report.update(_look_at_new_rows(conn, plan, ready, key))  # nothing can arrive while we hold the lock
         entries = [_mask_row(store, watch, at, vectors, report) for at in ready]
         changed = {at.row["table"] for at in ready} | set(plan["sampled_tables"])
@@ -1594,7 +1691,9 @@ def apply_plan(
         same_store()
         undo_file = _private_target(undo_path, "undo")
         key = _read_key(undo_file, plan)
-        plan = _leave_out(plan, leave_out)
+        whole_plan = plan
+        with ReadonlyStore(path) as store:
+            plan = _leave_out(store.conn, whole_plan, leave_out, key)
         left_out = _name_values(plan["left_out"])
         blocked = plan["summary"]["blocked_rows"]
         if not apply:
@@ -1612,8 +1711,7 @@ def apply_plan(
             )
         live = _require_approval(path, live_approval)
         _require_expected_rows(expect_rows)
-        if blocked:
-            raise ScrubAtRestError("a value stands where it cannot be masked", reason="blocked-places")
+        _require_unblocked(plan)
         if live:
             config = maintenance.MaintenanceConfig(db_path=path, backup_reuse_max_age_hours=24)
             _live_requirements(config)
@@ -1629,7 +1727,7 @@ def apply_plan(
             path,
             same_store,
             live,
-            lambda: _apply_plan(path, plan, key, undo_file, vectors, expect_rows, outcome, about),
+            lambda: _apply_plan(path, whole_plan, leave_out, key, undo_file, vectors, expect_rows, outcome, about),
             queue_outcome=outcome,
         )
         return {
@@ -1637,7 +1735,7 @@ def apply_plan(
             **outcome,
             **report,
             "left_out": left_out,
-            "complete": not report["skipped_rows"] and _saw_nothing_new(report),
+            "whole_plan_applied": not report["skipped_rows"],  # says nothing about newer rows
             "window_seconds": round(time.monotonic() - started, 3),
             "undo_file_warning": UNDO_WARNING,
         }
