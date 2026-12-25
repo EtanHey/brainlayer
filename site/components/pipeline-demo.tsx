@@ -604,7 +604,7 @@ export function PipelineDemo() {
             className="flex min-h-[360px] flex-col transition-opacity duration-600 md:flex-row"
           >
             {/* Left: Terminal pane */}
-            <div className="flex flex-[0_0_58%] flex-col border-b border-white/[0.05] md:border-r md:border-b-0">
+            <div className="flex min-w-0 flex-[0_0_58%] flex-col border-b border-white/[0.05] md:border-r md:border-b-0">
               <div className="flex items-center justify-between border-b border-white/[0.04] px-4 py-2 font-mono text-[11px] text-text-dim">
                 <span
                   ref={sessionLabelRef}
@@ -618,7 +618,10 @@ export function PipelineDemo() {
               </div>
               <div
                 ref={terminalRef}
-                className="demo-terminal flex-1 overflow-hidden px-[18px] py-4 font-mono text-[12.5px] leading-[1.8]"
+                role="region"
+                aria-label="Pipeline demo output"
+                tabIndex={0}
+                className="demo-terminal min-w-0 flex-1 overflow-x-auto overflow-y-hidden whitespace-pre px-[18px] py-4 font-mono text-[12.5px] leading-[1.8]"
               />
             </div>
 

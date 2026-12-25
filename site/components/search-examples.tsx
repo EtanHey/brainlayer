@@ -290,7 +290,7 @@ export function SearchExamples() {
             role="region"
             aria-label="Example search output"
             tabIndex={0}
-            className="px-[22px] pt-5 pb-4 font-mono text-[13px] leading-[1.85] h-[340px] overflow-y-auto whitespace-pre-wrap"
+            className="px-[22px] pt-5 pb-4 font-mono text-[13px] leading-[1.85] h-[340px] overflow-auto whitespace-pre"
             style={{
               scrollbarWidth: "thin",
               scrollbarColor: "#333338 transparent",
