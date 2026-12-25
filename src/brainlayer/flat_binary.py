@@ -364,6 +364,7 @@ def _search(conn: apsw.Connection, raw_query: bytes, lookup: _Lookup) -> tuple[l
             rows_read = changed
 
         def candidates(k: int) -> str:
+            global _snapshot
             winners = matrix.nearest(query, k)
             # A broken shadow mapping must not look like a legitimate filter
             # miss. Check just the K rowid probes, before applying predicates.
@@ -375,6 +376,7 @@ def _search(conn: apsw.Connection, raw_query: bytes, lookup: _Lookup) -> tuple[l
                 (winners,),
             ).fetchone()[0]
             if count != min(k, matrix.live):
+                _snapshot = None  # a refresh would trust the rest of this matrix, so read it all again
                 raise _Unavailable("mapping")
             return winners
 

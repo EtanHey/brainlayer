@@ -232,6 +232,18 @@ def test_a_refresh_that_breaks_off_leaves_no_half_matrix(make, monkeypatch):
     assert store.check() == 1500
 
 
+def test_a_copy_that_fails_its_own_check_is_read_again(make):
+    store = make(1500)
+    store.check()
+    question = store.question()
+    expected = store.native(50, question)
+    rowids = flat_binary._snapshot.matrix.rowids
+    rowids[rowids == expected[0][0]] = -1  # a row id that is in no table
+    assert store.flat(50, question)[0::2] == (None, "mapping")
+    # Nothing was written in between, so only the failed check can cause this full read.
+    assert store.flat(50, question) == (expected, 1500, None)
+
+
 def test_vacuum_and_a_rebuilt_table_with_the_same_ids_are_read_again(make):
     store = make(1500)
     store.check()
