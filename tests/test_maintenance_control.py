@@ -273,3 +273,32 @@ def test_lease_block_is_visible_and_restart_fails(control):
         state = control[2]()["components"]["watch"]
         assert state["pid"] is None and state["error"] == "maintenance lease held"
     native_tests.eventually(lambda: bool(control[2]()["components"]["watch"]["pid"]))
+
+
+def test_a_live_run_stops_real_components_and_brainbar_and_brings_both_back(control, monkeypatch):
+    from brainlayer import maintenance
+    from brainlayer.scrub_at_rest import LIVE_SERVICES
+
+    _, _, query, initial = control
+    brainbar = {"com.brainlayer.brainbar", "com.brainlayer.brainbar-daemon"}
+    jobs = set(brainbar)
+
+    def launchctl(args, **options):  # Only launchd is made up; the supervisor and its children are real.
+        label = args[-1].rsplit("/", 1)[-1].removesuffix(".plist")
+        found = label in jobs
+        {"bootout": jobs.discard, "bootstrap": jobs.add}.get(args[1], lambda name: None)(label)
+        missing = args[1] != "bootstrap" and not found
+        return subprocess.CompletedProcess(args, 113 if missing else 0, "", "Could not find service" if missing else "")
+
+    monkeypatch.setattr(maintenance, "run_command", launchctl)
+    monkeypatch.setattr(maintenance, "PAUSE_SENTINEL_PATH", control[0] / "pause")
+    stopped = {}
+    try:
+        maintenance._quiesce_services(LIVE_SERVICES, stopped)
+        assert not any(maintenance._service_is_loaded(service) for service in LIVE_SERVICES) and not jobs
+        assert all(value["pid"] is None for value in query()["components"].values())
+    finally:
+        failures = maintenance._resume_services(control[0], tuple(reversed(LIVE_SERVICES)), stopped)
+    assert failures == [] and jobs == brainbar
+    running = {name for name, value in initial.items() if value["pid"]}
+    assert running and not any(query()["components"][name]["paused"] for name in running)

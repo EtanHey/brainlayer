@@ -471,7 +471,11 @@ def _service_is_loaded(service: str, *, timeout: float | None = None) -> bool:
     if os.environ.get("BRAINLAYER_SUPERVISOR_SOCKET"):
         from .maintenance_control import service_loaded
 
-        return service_loaded(service)
+        return service_loaded(service, timeout=timeout)
+    return _launchd_service_is_loaded(service, timeout=timeout)
+
+
+def _launchd_service_is_loaded(service: str, *, timeout: float | None = None) -> bool:
     try:
         state = is_launchd_label_loaded(
             _launchd_label(service),
@@ -638,19 +642,40 @@ def sigterm_cleanup():
         signal.signal(signal.SIGTERM, previous)
 
 
+def _stop_launchd_service(service: str, booted_out: dict[str, Any]) -> None:
+    try:
+        booted_out[service] = bool(_bootout_service(service))
+    except Exception as exc:
+        raise MaintenanceAbort(
+            f"failed to quiesce launchd service {service} ({type(exc).__name__})",
+            detail=f"bootout:{_launchd_label(service)}",
+        ) from None
+    if not booted_out[service] and _service_is_loaded(service):
+        raise MaintenanceAbort(
+            f"failed to quiesce launchd service {service}; it remains loaded",
+            detail=f"bootout:{_launchd_label(service)}",
+        )
+    _wait_for_service_exit(service)
+
+
 def _quiesce_services(services: Sequence[str], booted_out: dict[str, Any], now_fn=None, window=None) -> None:
     if not services:
         return
     if os.environ.get("BRAINLAYER_SUPERVISOR_SOCKET"):
         # All configured components pause, including in burn/FTS modes: ticks can revive writers.
-        from .maintenance_control import DEFAULT_WINDOW, HoldWindowClosed, MaintenanceHold
+        from .maintenance_control import DEFAULT_WINDOW, HoldWindowClosed, MaintenanceHold, service_owner
 
+        # Before anything stops: a name without an owner is refused here.
+        in_launchd = [service for service in services if service_owner(service) == "launchd"]
         hold = MaintenanceHold(now_fn=now_fn, window=window or DEFAULT_WINDOW)  # Window-bound with a clock.
         booted_out["_supervisor_hold"] = hold
         try:
             hold.__enter__()
         except HoldWindowClosed as exc:
             raise MaintenanceAbort(str(exc), code=EXIT_DEFERRED) from None
+        # The supervisor does not own BrainBar's jobs, and now nothing is left that could revive them.
+        for service in in_launchd:
+            _stop_launchd_service(service, booted_out)
         return
     path = _watchdog_hold_path()
     with _watchdog_hold_lock(path):
@@ -688,19 +713,7 @@ def _quiesce_services(services: Sequence[str], booted_out: dict[str, Any], now_f
                 ) from None
     services = ("fleet-watchdog", *(service for service in services if service != "fleet-watchdog"))
     for service in services:
-        try:
-            booted_out[service] = bool(_bootout_service(service))
-        except Exception as exc:
-            raise MaintenanceAbort(
-                f"failed to quiesce launchd service {service} ({type(exc).__name__})",
-                detail=f"bootout:{_launchd_label(service)}",
-            ) from None
-        if not booted_out[service] and _service_is_loaded(service):
-            raise MaintenanceAbort(
-                f"failed to quiesce launchd service {service}; it remains loaded",
-                detail=f"bootout:{_launchd_label(service)}",
-            )
-        _wait_for_service_exit(service)
+        _stop_launchd_service(service, booted_out)
         if service == "fleet-watchdog" and not disabled:
             booted_out[service] = True  # An owned hold must restore even an already-absent supervisor.
 
@@ -854,10 +867,16 @@ def _resume_services(
 ) -> list[tuple[str, Exception]]:
     failures: list[tuple[str, Exception]] = []
     if loaded_before is not None and (hold := loaded_before.get("_supervisor_hold")):
+        stopped = {service: True for service in services if loaded_before.get(service)}
         try:
-            hold.close()
-        except Exception as exc:
-            failures.append(("supervisor", exc))
+            # What launchd owns comes back first, while no watchdog can start it at the same moment.
+            if stopped:
+                failures += _resume_services(repo_root, tuple(stopped), stopped)
+        finally:
+            try:
+                hold.close()
+            except Exception as exc:
+                failures.append(("supervisor", exc))
         return failures
     keep_down = _maintenance_keep_down_services()
     held = loaded_before is not None and _WATCHDOG_DISABLED_BEFORE in loaded_before

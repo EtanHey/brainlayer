@@ -7,10 +7,13 @@ The scrubber is deliberately two-mode:
 
 from __future__ import annotations
 
+import base64
 import bisect
 import itertools
+import json
 import math
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
 from ..number_mask import mask_for_storage, mask_tags_for_storage
@@ -49,6 +52,33 @@ class SecretScrubResult:
 class _ProviderPattern:
     provider: str
     regex: re.Pattern[str]
+    accepts: Callable[[str], bool] | None = None
+
+
+# A signed web token (JWT) says in its own readable body what it is for. Supabase issues
+# one that opens everything (role "service_role") and one that every web page carries
+# (role "anon"). The issuer "supabase-demo" signs the two that are printed in its docs.
+_WEB_TOKEN_RE = re.compile(r"eyJ[A-Za-z0-9_-]{8,512}\.(eyJ[A-Za-z0-9_-]{8,2048})\.[A-Za-z0-9_-]{16,}")
+
+
+def web_token_kind(value: str) -> str | None:
+    """What a web token's own body says it is: ``secret``, ``public`` or None.
+
+    None is also the answer for a body that cannot be read or names another role:
+    then only a label can tell whether the value is a secret.
+    """
+    token = _WEB_TOKEN_RE.fullmatch(value)
+    if token is None:
+        return None
+    body = token[1]
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+    except (ValueError, RecursionError):
+        return None
+    role = claims.get("role") if isinstance(claims, dict) else None
+    if role == "anon" or (role == "service_role" and claims.get("iss") == "supabase-demo"):
+        return "public"
+    return "secret" if role == "service_role" else None
 
 
 # EXA credentials are UUIDs: require an exa segment and key in the ASCII label.
@@ -92,11 +122,38 @@ _PROVIDER_PATTERNS = (
             r"AA(?=[a-z_-]{0,32}[A-Z0-9])[A-Za-z0-9_-]{33}(?![A-Za-z0-9_-])"
         ),
     ),
+    _ProviderPattern("service_role", _WEB_TOKEN_RE, lambda value: web_token_kind(value) == "secret"),
 )
-# A bot token has a fixed length, so one cut short by a scan window could look
-# complete. It is matched on the whole text; every other family is windowed.
-_BOT_PATTERNS = tuple(p for p in _PROVIDER_PATTERNS if p.provider == "telegram_bot")
-_WINDOWED_PATTERNS = tuple(p for p in _PROVIDER_PATTERNS if p.provider != "telegram_bot")
+# One of these stands in every match of a family, so a plain search rules most texts out.
+# exa_labeled is missing on purpose: without its label its shape is an ordinary UUID.
+_STARTS = {
+    "context7": ("ctx7sk-",),
+    "anthropic": ("sk-ant-",),
+    "stripe": ("k_live_", "k_test_", "whsec_"),
+    "openai": ("sk-",),
+    "aws": ("AKIA", "ASIA"),
+    "github": ("gho_", "ghp_", "ghu_", "ghs_", "ghr_", "github_pat_"),
+    "slack": ("xox",),
+    "google": ("AIza",),
+    "google_oauth_access": ("ya29.",),
+    "google_oauth_refresh": ("1//",),
+    "google_client_secret": ("GOCSPX-",),
+    "gitlab": ("glpat-",),
+    "supabase": ("sbp_", "sb_secret_"),
+    "sendgrid": ("SG.",),
+    "groq": ("gsk_",),
+    "tailscale": ("tskey-",),
+    "vercel": ("vck_", "vcp_", "vci_"),
+    "notion": ("ntn_", "secret_"),
+    "telegram_bot": (":AA",),
+    "service_role": ("eyJ",),
+}
+# A bot token has a fixed length, and a web token must be read to its end, so one cut
+# short by a scan window could look complete. These two are matched on the whole text;
+# every other family is windowed.
+_WHOLE_TEXT = frozenset({"telegram_bot", "service_role"})
+_WHOLE_TEXT_PATTERNS = tuple(p for p in _PROVIDER_PATTERNS if p.provider in _WHOLE_TEXT)
+_WINDOWED_PATTERNS = tuple(p for p in _PROVIDER_PATTERNS if p.provider not in _WHOLE_TEXT)
 
 _LABEL_KEYWORD = r"(?:key|token|secret|password|api|auth|access)"
 # The label is one whole run of label characters. The lookbehind stops a match
@@ -156,16 +213,16 @@ def scrub_secrets(text: str, *, providers: frozenset[str] | None = None) -> Secr
     spans: list[SecretRedaction] = []
     for start, end in windows:
         spans.extend(_provider_redactions(text[start:end], offset=start, patterns=_WINDOWED_PATTERNS))
-    bot_tokens = _provider_redactions(text, patterns=_BOT_PATTERNS)
+    whole_tokens = _provider_redactions(text, patterns=_WHOLE_TEXT_PATTERNS)
     if providers is not None:
-        spans = [span for span in [*spans, *bot_tokens] if span.provider in providers]
+        spans = [span for span in [*spans, *whole_tokens] if span.provider in providers]
         spans = _without_overlaps(sorted(spans, key=lambda item: (item.start, -item.end)))
     else:
         found, spans = spans, _with_assignments(text, spans)
-        if bot_tokens:
-            # A bot token inside a longer labelled value must not split it, so a
-            # token only adds to what is masked without the bot-token rule.
-            spans = _union(text, spans, _with_assignments(text, [*found, *bot_tokens]))
+        if whole_tokens:
+            # Such a token inside a longer labelled value must not split it, so a
+            # token only adds to what is masked without its rule.
+            spans = _union(text, spans, _with_assignments(text, [*found, *whole_tokens]))
 
     scrubbed = _apply_redactions(text, spans) if spans else text
     if providers is not None:
@@ -207,16 +264,16 @@ def _with_assignments(text: str, provider_spans: list[SecretRedaction]) -> list[
 def _union(text: str, first: list[SecretRedaction], second: list[SecretRedaction]) -> list[SecretRedaction]:
     """Mask every character either list masks. The wider span gives its name.
 
-    On an identical span the bot token does; where two only partly overlap, the
-    other rule does.
+    On an identical span the whole-text family does; where two only partly overlap,
+    the other rule does.
     """
     merged: list[SecretRedaction] = []
-    for span in sorted([*first, *second], key=lambda item: (item.start, -item.end, item.provider != "telegram_bot")):
+    for span in sorted([*first, *second], key=lambda item: (item.start, -item.end, item.provider not in _WHOLE_TEXT)):
         if not merged or span.start >= merged[-1].end:
             merged.append(span)
         elif span.end > merged[-1].end:
             start = merged[-1].start
-            named = span if merged[-1].provider == "telegram_bot" else merged[-1]
+            named = span if merged[-1].provider in _WHOLE_TEXT else merged[-1]
             merged[-1] = replace(named, original=text[start : span.end], start=start, end=span.end)
     return merged
 
@@ -252,6 +309,8 @@ def _provider_redactions(
             pattern = re.compile(pattern.pattern.replace(r"\b", ""), pattern.flags)
         for match in pattern.finditer(text):
             group = "value" if provider_pattern.provider == "exa_labeled" else 0
+            if provider_pattern.accepts and not provider_pattern.accepts(match.group(group)):
+                continue
             redactions.append(
                 SecretRedaction(
                     provider=provider_pattern.provider,
@@ -262,6 +321,14 @@ def _provider_redactions(
                 )
             )
     return redactions
+
+
+def provider_tokens(text: str) -> list[SecretRedaction]:
+    """Values that a known provider's shape gives away with no label, without overlaps."""
+    patterns = tuple(p for p in _PROVIDER_PATTERNS if any(start in text for start in _STARTS.get(p.provider, ())))
+    if not patterns:
+        return []
+    return _without_overlaps(sorted(_provider_redactions(text, patterns=patterns), key=lambda r: (r.start, -r.end)))
 
 
 def _assignment_redactions(

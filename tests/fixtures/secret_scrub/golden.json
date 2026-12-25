@@ -1,5 +1,5 @@
 {
-  "_comment": "Shared golden fixture for the secret scrubber. Asserted by tests/test_secret_scrub_golden.py (Python) and brain-bar/Tests/BrainBarTests/SecretScrubberGoldenTests.swift (Swift) so the two implementations cannot drift. Every token here is synthetic: zeros or an alphabet walk. Any run of 16+ identical characters is written {{c*N}} and expanded by both harnesses before use, so no token-shaped literal is committed (GitHub push protection rightly blocks even all-zero ones). The file is ASCII-escaped so invisible characters (ZWJ, U+001C, combining marks) stay visible in review. Regenerate only together with a deliberate rule change in BOTH implementations.",
+  "_comment": "Shared golden fixture for the secret scrubber. Asserted by tests/test_secret_scrub_golden.py (Python) and brain-bar/Tests/BrainBarTests/SecretScrubberGoldenTests.swift (Swift) so the two implementations cannot drift. Every token here is synthetic: zeros or an alphabet walk. Any run of 16+ identical characters is written {{c*N}} and expanded by both harnesses before use, so no token-shaped literal is committed (GitHub push protection rightly blocks even all-zero ones). {{claims:ISSUER/ROLE}} stands for the unpadded base64url form of {\"iss\":\"ISSUER\",\"role\":\"ROLE\"}, the readable middle of a web token. The file is ASCII-escaped so invisible characters (ZWJ, U+001C, combining marks) stay visible in review. Regenerate only together with a deliberate rule change in BOTH implementations.",
   "cases": [
     {
       "name": "stable-key-names",
@@ -2236,6 +2236,136 @@
       "expected_text": "stable_key=quiet-winter-token-dashboard-mockup-file {\"stable_key\": \"quiet-winter-token-dashboard-mockup-file\"} \"{\\\"stable_key\\\": \\\"quiet-winter-token-dashboard-mockup-file\\\"}\"",
       "expected_providers": [],
       "expected_quarantine_count": 3
+    },
+    {
+      "name": "service-role-bare",
+      "input": "use eyJhbGciOiJub25lIn0.{{claims:supabase/service_role}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA now",
+      "expected_text": "use [REDACTED:service_role] now",
+      "expected_providers": [
+        "service_role"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "service-role-short-issuer",
+      "input": "use eyJhbGciOiJub25lIn0.{{claims:a/service_role}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA and eyJhbGciOiJub25lIn0.{{claims:ab/service_role}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA and eyJhbGciOiJub25lIn0.{{claims:abc/service_role}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA now",
+      "expected_text": "use [REDACTED:service_role] and [REDACTED:service_role] and [REDACTED:service_role] now",
+      "expected_providers": [
+        "service_role",
+        "service_role",
+        "service_role"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "service-role-bearer",
+      "input": "-H 'Authorization: Bearer eyJhbGciOiJub25lIn0.{{claims:supabase/service_role}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA'",
+      "expected_text": "-H 'Authorization: Bearer [REDACTED:service_role]'",
+      "expected_providers": [
+        "service_role"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "service-role-weak-label",
+      "input": "cache_id=eyJhbGciOiJub25lIn0.{{claims:supabase/service_role}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA",
+      "expected_text": "cache_id=[REDACTED:service_role]",
+      "expected_providers": [
+        "service_role"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "service-role-labelled",
+      "input": "SUPABASE_KEY=eyJhbGciOiJub25lIn0.{{claims:supabase/service_role}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA {\"token\": \"eyJhbGciOiJub25lIn0.{{claims:supabase/service_role}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA\"}",
+      "expected_text": "SUPABASE_KEY=[REDACTED:service_role] {\"token\": \"[REDACTED:service_role]\"}",
+      "expected_providers": [
+        "service_role",
+        "service_role"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "service-role-escaped",
+      "input": "set\\neyJhbGciOiJub25lIn0.{{claims:supabase/service_role}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA\\nnow {\\\"text\\\": \\\"eyJhbGciOiJub25lIn0.{{claims:supabase/service_role}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA\\\"}",
+      "expected_text": "set\\n[REDACTED:service_role]\\nnow {\\\"text\\\": \\\"[REDACTED:service_role]\\\"}",
+      "expected_providers": [
+        "service_role",
+        "service_role"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "service-role-inside-longer-value",
+      "input": "key=aB3dE5gH7jK9mN1p:eyJhbGciOiJub25lIn0.{{claims:supabase/service_role}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA end",
+      "expected_text": "key=[REDACTED:assignment] end",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "service-role-joined",
+      "input": "use eyJhbGciOiJub25lIn0.{{claims:supabase/service_role}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA:eyJhbGciOiJub25lIn0.{{claims:supabase/service_role}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA now",
+      "expected_text": "use [REDACTED:service_role]:[REDACTED:service_role] now",
+      "expected_providers": [
+        "service_role",
+        "service_role"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "service-role-window-edge",
+      "input": "{{a*131000}} eyJhbGciOiJub25lIn0.{{claims:supabase/service_role}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA end",
+      "expected_text": "{{a*131000}} [REDACTED:service_role] end",
+      "expected_providers": [
+        "service_role"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "service-role-kept-anon",
+      "input": "use eyJhbGciOiJub25lIn0.{{claims:supabase/anon}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA now",
+      "expected_text": "use eyJhbGciOiJub25lIn0.{{claims:supabase/anon}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA now",
+      "expected_providers": [],
+      "expected_quarantine_count": 1
+    },
+    {
+      "name": "service-role-kept-demo",
+      "input": "use eyJhbGciOiJub25lIn0.{{claims:supabase-demo/service_role}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA now",
+      "expected_text": "use eyJhbGciOiJub25lIn0.{{claims:supabase-demo/service_role}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA now",
+      "expected_providers": [],
+      "expected_quarantine_count": 1
+    },
+    {
+      "name": "service-role-kept-other-role",
+      "input": "use eyJhbGciOiJub25lIn0.{{claims:somebody/authenticated}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA now",
+      "expected_text": "use eyJhbGciOiJub25lIn0.{{claims:somebody/authenticated}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA now",
+      "expected_providers": [],
+      "expected_quarantine_count": 1
+    },
+    {
+      "name": "service-role-kept-unreadable",
+      "input": "use eyJhbGciOiJub25lIn0.eyJ{{0*40}}.{{0*16}}abcdefghijklmnopq now",
+      "expected_text": "use eyJhbGciOiJub25lIn0.eyJ{{0*40}}.{{0*16}}abcdefghijklmnopq now",
+      "expected_providers": [],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "service-role-anon-labelled",
+      "input": "key=eyJhbGciOiJub25lIn0.{{claims:supabase/anon}}.{{0*16}}abcdefghijklmnopqrstuvwxyzA end",
+      "expected_text": "key=[REDACTED:assignment] end",
+      "expected_providers": [
+        "assignment"
+      ],
+      "expected_quarantine_count": 0
+    },
+    {
+      "name": "service-role-signature-too-short",
+      "input": "use eyJhbGciOiJub25lIn0.{{claims:supabase/service_role}}.{{0*15}} now",
+      "expected_text": "use eyJhbGciOiJub25lIn0.{{claims:supabase/service_role}}.{{0*15}} now",
+      "expected_providers": [],
+      "expected_quarantine_count": 1
     }
   ]
 }

@@ -1,5 +1,6 @@
 """Masking chosen stored values in place: synthetic values on synthetic stores only."""
 
+import base64
 import fcntl
 import json
 import os
@@ -156,15 +157,138 @@ def test_only_strongly_labelled_values_are_chosen(text, chosen):
     assert [item.value for item in found] == ([VALUE] if chosen else [])
 
 
-def test_a_provider_token_needs_a_label_too():
-    token = made_up(4, 36, "ghp_")
-    assert mask.scrub_secrets(f"blob = {token}").redactions
-    assert not mask.select_credentials(f"blob = {token}")
-    assert [item.value for item in mask.select_credentials(f"blob = {token}; my_token = {VALUE}")] == [VALUE]
-    assert [item.value for item in mask.select_credentials(f"my_token = {token}")] == [token]
+def shaped(seed: int, start: str, alphabet: str, length: int) -> str:
+    """A made-up value of a provider's shape, never checked for randomness."""
+    return start + "".join(random.Random(seed).choices(alphabet, k=length))
+
+
+ALNUM, HEX = string.ascii_letters + string.digits, "0123456789abcdef"
+# Provider, start, alphabet, length. The starts are put together at run time.
+SHAPES = {
+    "context7": ("ctx7sk" + "-", HEX, 32),
+    "anthropic": ("sk-" + "ant-api03-", ALNUM, 90),
+    "stripe": ("sk_" + "live_", ALNUM, 24),
+    "stripe short": ("rk_" + "live_", string.ascii_lowercase + string.digits, 16),
+    "stripe test mode": ("sk_" + "test_", ALNUM, 24),
+    "openai": ("sk-" + "proj-", ALNUM, 48),
+    "openai hex": ("sk" + "-", HEX, 32),
+    "aws": ("AK" + "IA", string.ascii_uppercase + "234567", 16),
+    "github": ("gh" + "p_", ALNUM, 36),
+    "slack": ("xox" + "b-1029384756-", ALNUM, 24),
+    "google": ("AI" + "zaSy", ALNUM, 33),
+    "google_oauth_access": ("ya" + "29.a0", ALNUM, 60),
+    "google_oauth_refresh": ("1/" + "/0", ALNUM, 60),
+    "google_client_secret": ("GOC" + "SPX-", ALNUM, 28),
+    "gitlab": ("gl" + "pat-", ALNUM, 20),
+    "supabase": ("sb" + "p_", HEX, 40),
+    "supabase secret": ("sb_" + "secret_", ALNUM, 31),
+    "sendgrid": ("S" + "G.aB3dE5gH7jK9mN1pQ2rS4t.", ALNUM, 43),
+    "groq": ("gs" + "k_", ALNUM, 52),
+    "tailscale": ("ts" + "key-auth-k7Rt2mQx9CNTRL-", ALNUM, 32),
+    "vercel": ("vc" + "p_", ALNUM, 24),
+    "notion": ("nt" + "n_", ALNUM, 46),
+    "telegram_bot": ("918273645" + ":AA", ALNUM, 33),
+}
+
+
+def web_token(seed: int = 40, **claims) -> str:
+    """A made-up web token whose body holds these claims. Its signature is random text."""
+    parts = ({"alg": "HS256", "typ": "JWT"}, claims)
+    head = [base64.urlsafe_b64encode(json.dumps(p).encode()).decode().rstrip("=") for p in parts]
+    return ".".join([*head, made_up(seed, 43)])
+
+
+def values_chosen(text):
+    return [item.value for item in mask.select_credentials(text)]
+
+
+@pytest.mark.parametrize("text", ["the note says {v} and no more", "cache_id = {v}", "https://x.test/?q={v}&n=1"])
+@pytest.mark.parametrize("name", SHAPES)
+def test_a_known_provider_shape_needs_no_label_and_no_randomness(name, text):
+    for seed in range(20):
+        start, alphabet, length = SHAPES[name]
+        value = shaped(seed, start, alphabet, length)
+        assert values_chosen(text.format(v=value)) == [value]
+
+
+def test_every_provider_family_can_be_chosen_without_a_label():
+    from brainlayer.pipeline import secret_scrub
+
+    families = {p.provider for p in secret_scrub._PROVIDER_PATTERNS} - {"exa_labeled"}  # an ordinary UUID
+    assert set(secret_scrub._STARTS) == families
+    assert {name.split()[0] for name in SHAPES} | {"service_role"} == families
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "gh" + "p_" + "0" * 36,
+        "gh" + "p_" + "x" * 36,
+        "gh" + "p_" + "abc1" * 9,
+        "sk" + "-" + "1234567890" + "abcdef" + "1234567890" + "abcdef",
+        "sk-" + "proj-" + "your-key-goes-right-here-please",
+        "sk-" + "ant-api03-" + "example" + "aB3dE5gH7jK9mN1pQ2rS",
+        "AK" + "IA" + "IOSFODNN7" + "EXAMPLE",
+        "sk" + "-estimator-doc-link-fitted",
+        "sk" + "-toggleable__content--fitted",
+        "sk" + "-container-id-10-parallel-item",
+        "1/" + "/some-folder-with-a-long-name",
+        "1/" + "/0f3a9c1e-1b2c-4d5e-8f90-a1b2c3d4e5f7",
+        "pk_" + "live_" + "aB3dE5gH7jK9mN1pQ2rS4tU6",
+        "sb_" + "publishable_" + "aB3dE5gH7jK9mN1pQ2rS4tU6",
+    ],
+)
+@pytest.mark.parametrize("text", ["see {v} there", "api_key = {v}"])
+def test_examples_names_and_public_values_stay_out(value, text):
+    assert values_chosen(text.format(v=value)) == []
+
+
+@pytest.mark.parametrize(
+    "claims,bare,weak_label,secret_label",
+    [
+        ({"iss": "supabase", "role": "service_role"}, True, True, True),
+        ({"iss": "supabase", "role": "anon"}, False, False, False),
+        ({"iss": "supabase-demo", "role": "service_role"}, False, False, False),  # printed in Supabase's docs
+        ({"iss": "somebody", "role": "authenticated"}, False, False, True),
+        ({"iss": "somebody", "sub": "service_role"}, False, False, True),
+    ],
+)
+def test_a_web_token_is_chosen_by_its_own_role(claims, bare, weak_label, secret_label):
+    token = web_token(**claims)
+    for text, expected in (
+        (f"here {token} stands", bare),
+        (f"api={token}", weak_label),
+        (f"api_key={token}", secret_label),
+    ):
+        assert values_chosen(text) == ([token] if expected else [])
+
+
+def test_a_web_token_with_an_unreadable_body_needs_a_label_that_names_a_secret():
+    head, _, signature = web_token(role="service_role").split(".")
+    broken = f"{head}.eyJ{made_up(41, 60)}.{signature}"
+    assert values_chosen(f"here {broken} stands") == [] and values_chosen(f"cache_key={broken}") == []
+    assert values_chosen(f"access_token={broken}") == [broken]
+
+
+def test_an_unlabelled_provider_key_is_masked_verified_and_put_back(db):
+    keys = [shaped(50, *SHAPES["stripe"]), shaped(51, *SHAPES["supabase"]), web_token(role="service_role")]
+    public = web_token(43, role="anon")
+    for number, key in enumerate([*keys, public]):
+        add(db, f"c{number}", f"the note holds {key} here")
+    before = dump(db)
+    at, summary, _ = run(db)
+    assert summary["values"] == 3
+    assert [content(db, f"c{n}") for n in range(3)] == [
+        f"the note holds [REDACTED:{kind}] here" for kind in ("stripe", "supabase", "service_role")
+    ]
+    assert content(db, "c3") == f"the note holds {public} here"
+    assert mask.verify(db.db_path, at.undo)["clean"]
+    assert undo(db, at, summary["rows"])["complete"] and dump(db) == before
 
 
 def test_the_quick_filter_never_hides_a_choice(monkeypatch):
+    from brainlayer.pipeline import secret_scrub
+
     samples = [
         made_up(3, 24, "sk_live_"),
         made_up(4, 36, "ghp_"),
@@ -177,6 +301,7 @@ def test_the_quick_filter_never_hides_a_choice(monkeypatch):
     quick = [mask.select_credentials(text) for text in texts]
     monkeypatch.setattr(mask, "_VALUE_AFTER_SEPARATOR", mask.re.compile(""))
     monkeypatch.setattr(mask, "_LABELLED_VALUE", mask.re.compile("(?s)^.*$"))
+    monkeypatch.setattr(secret_scrub, "_STARTS", {family: ("",) for family in secret_scrub._STARTS})
     assert quick == [mask.select_credentials(text + " A1----") for text in texts]
     assert all(len(found) == 1 for found in quick)
 
@@ -1157,7 +1282,7 @@ def test_text_that_ends_in_a_public_start_is_left_alone(db, start, length):
 
 
 def test_a_jwt_header_alone_is_neither_chosen_nor_masked(db):
-    header = mask.base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').decode().rstrip("=")
+    header = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').decode().rstrip("=")
     add(db, "c", f"access_token={header}.{made_up(23)}.{made_up(24)}")
     add(db, "header", f"auth_token={header}")
     harmless = f"Every HS256 JWT starts with {header}"
@@ -1185,6 +1310,10 @@ def test_a_longer_copy_of_a_cut_off_value_leaves_no_end(db):
 SECOND = made_up(12)
 
 
+def without_numbers(summary):
+    return [{part: value for part, value in row.items() if part != "values"} for row in summary["blocked_rows"]]
+
+
 @pytest.mark.parametrize(
     "columns,table,column",
     [
@@ -1203,7 +1332,8 @@ def test_entries_that_would_become_one_are_named_and_block(db, columns, table, c
     at, summary = prepare(db)
     assert refusal(apply, db, at, summary["rows"]) == "blocked-places" and dump(db) == before
     row = {"chunk_id": "c"} if table == "chunk_tags" else {"id": "c"}
-    assert {"table": table, "column": column, "row": row, "why": "entries-would-merge"} in summary["blocked_rows"]
+    named = {"table": table, "column": column, "row": row, "why": "entries-would-merge"}
+    assert named in without_numbers(summary)
     if table == "chunk_tags":  # the list the chunk itself keeps is a second place
         assert {**summary["blocked_rows"][0], "table": "chunks", "column": "tags", "row": {"id": "c"}} in summary[
             "blocked_rows"
@@ -1265,7 +1395,8 @@ def test_masked_json_keeps_every_other_member(db):
 def test_a_value_in_an_id_and_its_text_is_located_without_showing_it(db):
     add(db, f"note-{VALUE}", f"api_key={VALUE}", tags=json.dumps([VALUE]))
     at, summary = prepare(db)
-    assert {"table": "chunks", "column": "id", "row": {"_rowid_": 1}, "why": "inside-an-id"} in summary["blocked_rows"]
+    named = {"table": "chunks", "column": "id", "row": {"_rowid_": 1}, "why": "inside-an-id"}
+    assert named in without_numbers(summary)
     assert VALUE[:6] not in at.plan.read_text() + json.dumps(summary)
     assert refusal(apply, db, at, summary["rows"]) == "blocked-places"
 
@@ -1364,7 +1495,7 @@ def test_a_field_that_would_stop_being_json_blocks(db, monkeypatch):
     monkeypatch.setattr(mask.KnownValues, "spans", one_too_far)
     at, summary = prepare(db)
     assert summary["blocked_rows"] == [
-        {"table": "chunks", "column": "metadata", "row": {"id": "c"}, "why": "breaks-json"}
+        {"table": "chunks", "column": "metadata", "row": {"id": "c"}, "why": "breaks-json", "values": [0]}
     ]
 
 
@@ -1515,3 +1646,192 @@ def test_a_live_run_is_refused_while_memories_wait(db, live_guard, monkeypatch, 
     assert VALUE in content(db, "k") and not at.undo.exists()
     kinds = [event[0] for event in live_guard.events if isinstance(event, tuple)]
     assert ("resume" in kinds) if where == "queue after the stop" else not kinds
+
+
+# ── Leaving a value out, new rows, the store queue, and the end of the undo file ──
+
+STRIPE = shaped(60, *SHAPES["stripe"])
+
+
+def number_of(summary, kind):
+    (number,) = [value["number"] for value in summary["numbered_values"] if value["kind"] == kind]
+    return number
+
+
+def test_a_value_is_left_out_by_its_number_only(db):
+    add(db, "both", f"api_key={VALUE} and {STRIPE}", vector=True)
+    add(db, "kept", f"only {STRIPE} here", tags=json.dumps([STRIPE]))
+    db.conn.execute("CREATE TABLE some_log(first TEXT, second TEXT)")
+    db.conn.execute("INSERT INTO some_log VALUES(?,?)", (f"a {STRIPE}", f"b {VALUE}"))
+    before = dump(db)
+    at, summary = prepare(db)
+    named = {value["kind"]: value for value in summary["numbered_values"]}
+    assert named["stripe"].keys() == {"number", "kind", "tables"}
+    assert named["stripe"]["tables"]["chunks"] == 3 and named["assignment"]["tables"]["some_log"] == 1
+    out = (number_of(summary, "stripe"),)
+    dry = mask.apply_plan(db.db_path, at.plan, at.undo, leave_out=out)
+    assert dry["left_out"] == [named["stripe"]] and 0 < dry["expect_rows"] < summary["rows"]
+    result = apply(db, at, dry["expect_rows"], leave_out=out)
+    assert result["complete"] and result["left_out"] == [named["stripe"]]
+    assert content(db, "both") == f"api_key=[REDACTED:assignment] and {STRIPE}"
+    assert content(db, "kept") == f"only {STRIPE} here"
+    assert list(db.conn.execute("SELECT * FROM some_log")) == [(f"a {STRIPE}", "b [REDACTED:assignment]")]
+    assert mask.verify(db.db_path, at.undo)["clean"]
+    shown = json.dumps([summary, dry, result])
+    assert not any(part in shown for value in (VALUE, STRIPE) for part in (value[:12], value[-8:]))
+    assert STRIPE not in json.dumps(json.loads(at.undo.read_text())["values"])
+    assert undo(db, at, dry["expect_rows"])["complete"] and dump(db) == before
+
+
+def test_a_number_the_plan_does_not_have_is_refused(db):
+    add(db, "c", f"api_key={VALUE}")
+    at, summary = prepare(db)
+    before = dump(db)
+    assert refusal(apply, db, at, summary["rows"], leave_out=(99,)) == "unknown-value-number"
+    assert dump(db) == before and not at.undo.exists()
+
+
+def test_a_row_edited_in_the_column_that_was_left_out_is_not_masked(db):
+    db.conn.execute("CREATE TABLE some_log(first TEXT, second TEXT)")
+    db.conn.execute("INSERT INTO some_log VALUES(?,?)", (f"a {STRIPE}", f"b {VALUE}"))
+    add(db, "labels", f"api_key={VALUE}")
+    at, summary = prepare(db)
+    db.conn.execute("UPDATE some_log SET first='edited'")
+    dry = mask.apply_plan(db.db_path, at.plan, at.undo, leave_out=(number_of(summary, "stripe"),))
+    assert [item["table"] for item in dry["skipped"]] == ["some_log"]
+
+
+def test_leaving_out_a_value_lifts_the_block_it_caused(db):
+    add(db, "c", f"api_key={VALUE}")
+    add(db, f"id-{STRIPE}", "ordinary")
+    at, summary = prepare(db)
+    assert refusal(apply, db, at, summary["rows"]) == "blocked-places"
+    out = (number_of(summary, "stripe"),)
+    dry = mask.apply_plan(db.db_path, at.plan, at.undo, leave_out=out)
+    assert dry["blocked_rows"] == []
+    assert apply(db, at, dry["expect_rows"], leave_out=out)["complete"]
+    assert content(db, "c") == "api_key=[REDACTED:assignment]"
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_a_note_that_arrives_after_prepare_is_counted(db, known):
+    add(db, "old", f"api_key={VALUE}")
+    at, summary = prepare(db)
+    add(db, "plain", "nothing to hide")
+    add(db, "new", f"api_key={VALUE}" if known else f"api_key={made_up(61)}")
+    dry = mask.apply_plan(db.db_path, at.plan, at.undo)
+    assert dry["new_rows_with_a_value"]["chunks"] == 1 and dry["values_not_in_plan"] == (0 if known else 1)
+    result = apply(db, at, summary["rows"])
+    assert result["committed"] and not result["complete"] and result["new_rows_with_a_value"]["chunks"] == 1
+    assert result["rows_since_prepare"] >= 2 and "[REDACTED" not in content(db, "new")
+
+
+def test_a_note_that_arrives_just_before_the_lock_is_counted(db, monkeypatch):
+    add(db, "old", f"api_key={VALUE}")
+    at, summary = prepare(db)
+    real = mask._new_vectors
+
+    def meanwhile(*args):
+        add(db, "new", f"password={made_up(62)}")
+        return real(*args)
+
+    monkeypatch.setattr(mask, "_new_vectors", meanwhile)
+    result = apply(db, at, summary["rows"])
+    assert not result["complete"] and result["new_rows_with_a_value"]["chunks"] == 1
+
+
+def test_new_notes_without_a_value_or_with_one_left_out_do_not_spoil_the_run(db):
+    add(db, "old", f"api_key={VALUE} {STRIPE}")
+    at, summary = prepare(db)
+    add(db, "plain", "nothing to hide")
+    add(db, "kept", f"again {STRIPE}")
+    out = (number_of(summary, "stripe"),)
+    rows = mask.apply_plan(db.db_path, at.plan, at.undo, leave_out=out)["expect_rows"]
+    result = apply(db, at, rows, leave_out=out)
+    assert result["complete"] and result["rows_since_prepare"] >= 2 and result["new_rows_with_a_value"] == {}
+
+
+def test_only_rows_after_the_plan_are_read_again(db):
+    for number in range(300):
+        add(db, f"filler-{number}", "ordinary text")
+    add(db, "c", f"api_key={VALUE}")
+    at, _ = prepare(db)
+    assert mask.apply_plan(db.db_path, at.plan, at.undo)["rows_since_prepare"] == 0
+
+
+def test_a_rebuilt_store_is_never_reported_as_complete(db):
+    add(db, "c", f"api_key={VALUE}")
+    at, _ = prepare(db)
+    db.conn.execute("CREATE TABLE made_after_prepare(x TEXT)")
+    dry = mask.apply_plan(db.db_path, at.plan, at.undo)
+    assert dry["row_numbers_may_have_moved"]
+    assert not apply(db, at, dry["expect_rows"])["complete"]
+
+
+def test_waiting_store_files_are_counted(db, live_guard):  # noqa: F811
+    add(db, "k", f"api_key={VALUE}")
+    at, summary = prepare(db)
+    folder = mask.maintenance.MaintenanceConfig(db_path=db.db_path).queue_dir
+    folder.mkdir(parents=True, exist_ok=True)
+    assert mask.apply_plan(db.db_path, at.plan, at.undo)["queue_files_waiting"] == 0
+    for name in ("one.jsonl", "two.jsonl"):
+        (folder / name).write_text("{}\n")
+    (db.db_path.parent / "pending-stores.jsonl").write_text("{}\n")
+    assert mask.apply_plan(db.db_path, at.plan, at.undo)["queue_files_waiting"] == 3
+    with pytest.raises(ScrubAtRestError) as refused:
+        apply(db, at, summary["rows"], live_approval=APPROVAL)
+    assert refused.value.reason == "queue-not-empty" and refused.value.outcome["queue_files_waiting"] == 3
+
+
+def test_the_undo_file_goes_only_when_the_owner_says_so(db):
+    add(db, "c", f"api_key={VALUE}")
+    at, summary, result = run(db)
+    key = mask._key_path(at.undo)
+    assert result["undo_file"] == str(at.undo) and at.undo.exists() and key.exists()
+    dry = mask.forget_undo(at.undo)
+    assert dry["dry_run"] and dry["files"] == [str(at.undo), str(key)] and dry["holds_values"] == 1
+    for approval in (None, "", "yes"):
+        assert refusal(mask.forget_undo, at.undo, apply=True, owner_approval=approval) == "owner-approval-required"
+    assert at.undo.exists() and key.exists()
+    done = mask.forget_undo(at.undo, apply=True, owner_approval=APPROVAL)
+    assert done["removed"] == [str(at.undo), str(key)] and not at.undo.exists() and not key.exists()
+    assert at.plan.exists() and content(db, "c") == "api_key=[REDACTED:assignment]"
+    assert VALUE[:8] not in json.dumps([dry, done])
+
+
+def test_only_an_undo_file_and_its_own_key_are_removed(db, tmp_path):
+    add(db, "c", f"api_key={VALUE}")
+    at, _, _ = run(db)
+    options = {"apply": True, "owner_approval": APPROVAL}
+    assert refusal(mask.forget_undo, at.plan, **options) == "invalid-file" and at.plan.exists()
+    link = tmp_path / "link.json"
+    link.symlink_to(at.undo)
+    assert refusal(mask.forget_undo, link, **options) and at.undo.exists()
+    key = mask._key_path(at.undo)
+    key.write_text(json.dumps({**json.loads(key.read_text()), "key": "of another run"}))
+    assert mask.forget_undo(at.undo, **options)["removed"] == [str(at.undo)] and key.exists()
+
+
+def test_the_command_line_says_what_was_left_and_where_the_undo_is(db):
+    add(db, "c", f"api_key={VALUE} {STRIPE}")
+    at = files(db)
+    out = []
+
+    def cli(*args, code=0):
+        result = CliRunner().invoke(app, ["mask-at-rest", *map(str, args)])
+        out.append(result.output)
+        assert result.exit_code == code, result.output
+        return json.loads(result.stdout.strip().splitlines()[-1])
+
+    base = ["--db", db.db_path, "--plan", at.plan, "--undo-file", at.undo]
+    number = number_of(cli("prepare", *base), "stripe")
+    add(db, "new", f"api_key={made_up(63)}")
+    rows = cli("apply", *base, "--leave-out", number)["expect_rows"]
+    assert cli("apply", *base, "--leave-out", number, "--apply", "--expect-rows", rows)["committed"]
+    assert "rows arrived after prepare and hold a key" in out[-1]
+    assert str(at.undo) in out[-1] and "brainlayer mask-at-rest forget-undo" in out[-1]
+    assert content(db, "c") == f"api_key=[REDACTED:assignment] {STRIPE}"
+    assert cli("forget-undo", "--undo-file", at.undo)["dry_run"] and at.undo.exists()
+    assert cli("forget-undo", "--undo-file", at.undo, "--apply", code=1)["reason"] == "owner-approval-required"
+    assert cli("forget-undo", "--undo-file", at.undo, "--apply", "--owner-approval", APPROVAL)["removed"]
+    assert not at.undo.exists() and VALUE[:8] not in "".join(out) and STRIPE[:14] not in "".join(out)

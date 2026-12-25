@@ -3488,6 +3488,16 @@ def _mask_progress(line: str) -> None:
     typer.echo(line, err=True)
 
 
+def _mask_warnings(result: dict):
+    """What apply saw but does not change, by count only."""
+    if new := sum(result["new_rows_with_a_value"].values()):
+        yield f"{new} rows arrived after prepare and hold a key: they stay readable. Prepare and apply again for them."
+    if result["row_numbers_may_have_moved"]:
+        yield "The store was rebuilt or its tables changed since prepare, so new rows cannot be told apart. Run verify."
+    if waiting := result.get("queue_files_waiting"):
+        yield f"{waiting} files wait in the store queue. Apply refuses until they are stored."
+
+
 @mask_app.command("prepare")
 def mask_prepare(
     db_path: Path = _MASK_DB,
@@ -3497,7 +3507,7 @@ def mask_prepare(
     ),
     kind: str = typer.Option("credentials", "--kind", help="What to mask: credentials."),
 ) -> None:
-    """Read-only: choose labelled values and list every place they stand."""
+    """Read-only: choose keys, tokens and passwords, number them, and list every place they stand."""
     from ..mask_at_rest import prepare
 
     try:
@@ -3518,6 +3528,9 @@ def mask_apply(
     drop_vectors: bool = typer.Option(
         False, "--drop-vectors", help="Delete the vectors of changed chunks instead of computing new ones."
     ),
+    leave_out: list[int] = typer.Option(
+        [], "--leave-out", help="Number of a value in the plan that stays readable. Repeat it for more."
+    ),
 ) -> None:
     """Mask the planned rows in one transaction and write the undo file."""
     from ..mask_at_rest import UNDO_WARNING, apply_plan
@@ -3531,6 +3544,7 @@ def mask_apply(
             expect_rows=expect_rows,
             live_approval=live_approval,
             drop_vectors=drop_vectors,
+            leave_out=tuple(leave_out),
         )
     except Exception as exc:
         if getattr(exc, "outcome", {}).get("undo_file_written"):
@@ -3538,6 +3552,8 @@ def mask_apply(
         _refuse_at_rest(exc, "masking")
     if not result["dry_run"]:
         typer.echo(f"{UNDO_WARNING} {result['undo_file']}", err=True)
+    for line in _mask_warnings(result):
+        typer.echo(line, err=True)
     typer.echo(json.dumps(result, sort_keys=True))
 
 
@@ -3566,6 +3582,24 @@ def mask_undo(
             live_approval=live_approval,
             restored_store=restored_store,
         )
+    except Exception as exc:
+        _refuse_at_rest(exc, "masking")
+    typer.echo(json.dumps(result, sort_keys=True))
+
+
+@mask_app.command("forget-undo")
+def mask_forget_undo(
+    undo_path: Path = _MASK_UNDO,
+    apply: bool = typer.Option(False, "--apply", help="Remove. Without it the command only says what would go."),
+    owner_approval: str | None = typer.Option(
+        None, "--owner-approval", help="Who said the undo is no longer needed, when and where. Refused without it."
+    ),
+) -> None:
+    """Remove the undo file, which holds the old values, and its key. There is no undo and no verify after it."""
+    from ..mask_at_rest import forget_undo
+
+    try:
+        result = forget_undo(undo_path, apply=apply, owner_approval=owner_approval)
     except Exception as exc:
         _refuse_at_rest(exc, "masking")
     typer.echo(json.dumps(result, sort_keys=True))

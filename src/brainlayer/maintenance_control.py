@@ -185,13 +185,38 @@ def control_client():
     return client
 
 
-def service_loaded(service):
-    client = control_client()
-    label = "com.etanhey.brainlayer-fleet-watchdog" if service == "fleet-watchdog" else f"com.brainlayer.{service}"
+def service_owner(service):
+    """Who starts this service while the supervisor runs: ``supervisor``, ``launchd`` or ``calendar``.
+
+    Archived jobs run only as calendar steps, or not at all. A name in no table is refused:
+    nobody could say whether it stopped.
+    """
+    from .consolidation_plan import UNMANAGED
+    from .maintenance import MaintenanceAbort, _launchd_label
+    from .supervisor_adapters import ALIASES, ARCHIVED
+
+    label = _launchd_label(service)
+    for owner, labels in (("supervisor", ALIASES), ("launchd", UNMANAGED), ("calendar", ARCHIVED)):
+        if label in labels:
+            return owner
+    raise MaintenanceAbort(f"no known owner for service {service}", detail=f"state:{label}")
+
+
+def service_loaded(service, *, timeout=None):
+    """Ask the owner of a service whether it can run now."""
+    from .maintenance import _launchd_label, _launchd_service_is_loaded
+
+    owner = service_owner(service)
     if service == "index":
         return False  # Calendar step, never an archived resident plist.
-    state = client.request()[client.aliases[label]]
-    return state["configured"] and not state["paused"]
+    if owner == "supervisor":
+        client = control_client()
+        state = client.request().get(client.aliases[_launchd_label(service)])
+        if state is not None:
+            return state["configured"] and not state["paused"]
+    # BrainBar's two jobs, a job this supervisor was never given, or an archived job:
+    # only launchd could be running it.
+    return _launchd_service_is_loaded(service, timeout=timeout)
 
 
 class MaintenanceHold:

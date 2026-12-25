@@ -674,7 +674,7 @@ Failures retain value-free causal error categories and cleanup notes.
 
 ### Mask chosen values in place
 
-`brainlayer mask-at-rest` replaces labelled credentials with `[REDACTED:...]` in the
+`brainlayer mask-at-rest` replaces keys, tokens and passwords with `[REDACTED:...]` in the
 store itself, everywhere the same value stands, with or without a label. It is separate
 from `scrub-at-rest`: rows are chosen by value, vectors change too, and it can be undone.
 
@@ -685,7 +685,25 @@ brainlayer mask-at-rest apply   --db /path/to/copy.db --plan plan.json --undo-fi
 brainlayer mask-at-rest verify  --db /path/to/copy.db --undo-file undo.json
 brainlayer mask-at-rest undo    --db /path/to/copy.db --undo-file undo.json
 brainlayer mask-at-rest undo    --db /path/to/copy.db --undo-file undo.json --apply --expect-rows M
+brainlayer mask-at-rest forget-undo --undo-file undo.json --apply --owner-approval "who, when, where"
 ```
+
+- **What is chosen.** A value in the form of a known provider's key is chosen wherever it
+  stands, without a label. Any other value needs a label that names a secret (`api_key=`,
+  `password:`) and has to look random. Placeholders and examples stay: a key with fewer than
+  8 different characters after its start, a typed row such as `12345678`, or one made of
+  words only.
+- **Signed web tokens (JWT)** are chosen by the role in their own readable part:
+  `service_role` always, `anon` never, because every page that uses it shows it. With another
+  role, or a part that cannot be read, only a label that names a secret can tell.
+- **Public values stay**, also with a label: Stripe's publishable keys (`pk_live_`,
+  `pk_test_`), Supabase's `sb_publishable_`, PostHog's `phc_`, Mapbox's `pk.eyJ`, and the
+  `service_role` token of the issuer `supabase-demo`, which Supabase prints in its docs. A
+  Stripe test-mode secret key is masked: it opens the test account.
+- **Leaving a value out.** `prepare` numbers the values and lists each one's kind and how many
+  places it has per table (`numbered_values`), never the value. `apply --leave-out 3` keeps
+  value 3 readable; repeat it for more, in the dry run and in the real one. A place that
+  another chosen value shares is still masked.
 
 - **prepare** only reads, in short pages, so services can keep running. The plan holds row
   ids, positions, shapes, counts and keyed hashes, never a value. The key is a separate
@@ -715,20 +733,34 @@ brainlayer mask-at-rest undo    --db /path/to/copy.db --undo-file undo.json --ap
   or entity, and that is compared instead. A row that was only updated since prepare is
   skipped too. Two such tables are updated in normal use: `session_enrichments`, when a
   session is analysed again, and an internal clock that holds no text to mask.
+- **What arrived after prepare** is not masked, and apply says so by count. It reads the rows
+  that are newer than the plan, once more while nothing else can write:
+  `rows_since_prepare`, `new_rows_with_a_value` per table and `values_not_in_plan`. `complete`
+  is false while such a row holds a value, so prepare and apply again. An older row that was
+  edited after prepare is not in these counts, nor is a table without row numbers. If the
+  store was rebuilt or its tables changed, new rows cannot be told apart, and
+  `row_numbers_may_have_moved` says so.
 - **undo** puts a row back only if it still stands as apply left it. A chunk that was
   edited, archived, superseded, merged or lost its vectors since is skipped as a whole and
   named by its id, with what changed. Undo works on the store that apply changed. For a
   masked store that was put back from a backup, add `--restored-store`.
 - **The undo file holds the old values in readable form.** It is on disk before the
-  commit. If a run is refused after that, the message names the file. Nothing deletes it:
-  delete it and its `.key` yourself once the undo is no longer needed.
+  commit, and apply names it in its output (`undo_file`), also if the run is refused after
+  that. Nothing deletes it by itself. `forget-undo` shows what would go, and removes the file
+  and its key with `--apply --owner-approval "who, when, where"`. After that neither undo nor
+  verify can run for this masking.
 - Plan, key and undo file are mode 0600 and are refused where git could pick them up.
 - **verify** only reads. It searches every text column and SQLite's own samples for the
   values in the undo file, with two separate matchers, and exits 1 unless neither finds one.
 - **The live store** is refused without `--live-approval "who, when, where"`. With it,
   apply and undo pass the same gates as `scrub-at-rest` (maintenance lock, backup no older
   than 24 hours, quiet window, services stopped and resumed) and also hold the backup lock.
-  Apply also refuses while memories still wait in the queue folder.
+  Apply also refuses while memories still wait to be stored and says how many files do
+  (`queue_files_waiting`).
+- **Under the supervisor**, name its socket in `BRAINLAYER_SUPERVISOR_SOCKET`; without it the
+  live run is refused. The supervisor is asked about its own parts, launchd about BrainBar's
+  two jobs, which are stopped after the pause begins and started again before it ends. A
+  service that no table names an owner for is refused before anything stops.
 
 Limits:
 

@@ -51,18 +51,28 @@ final class SecretScrubberGoldenTests: XCTestCase {
     }
 
     // The fixture writes any run of 16+ identical characters as {{c*N}}, so no
-    // token-shaped literal is committed. tests/test_secret_scrub_golden.py
-    // expands it the same way.
+    // token-shaped literal is committed, and the readable middle of a web token as
+    // {{claims:issuer/role}}. tests/test_secret_scrub_golden.py expands both the same way.
     private static func expand(_ text: String) -> String {
-        let pattern = try! NSRegularExpression(pattern: #"\{\{([A-Za-z0-9])\*(\d+)\}\}"#)
+        let runs = replacing(#"\{\{claims:([a-z-]+)/([a-z_]+)\}\}"#, in: text) { issuer, role in
+            Data(#"{"iss":"\#(issuer)","role":"\#(role)"}"#.utf8).base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "=", with: "")
+        }
+        return replacing(#"\{\{([A-Za-z0-9])\*(\d+)\}\}"#, in: runs) { character, count in
+            String(repeating: character, count: Int(count) ?? 0)
+        }
+    }
+
+    private static func replacing(_ regex: String, in text: String, with make: (String, String) -> String) -> String {
+        let pattern = try! NSRegularExpression(pattern: regex)
         let source = text as NSString
         var output = ""
         var cursor = 0
         for match in pattern.matches(in: text, range: NSRange(location: 0, length: source.length)) {
             output += source.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
-            let character = source.substring(with: match.range(at: 1))
-            let count = Int(source.substring(with: match.range(at: 2))) ?? 0
-            output += String(repeating: character, count: count)
+            output += make(source.substring(with: match.range(at: 1)), source.substring(with: match.range(at: 2)))
             cursor = match.range.location + match.range.length
         }
         output += source.substring(from: cursor)
@@ -153,6 +163,21 @@ final class SecretScrubberGoldenTests: XCTestCase {
             _ = SecretScrubber.scrub(text)
             XCTAssertLessThan(Date().timeIntervalSince(started), 2.0, unit)
         }
+    }
+
+    func testWebTokenRunsAreFast() {
+        let run = String(repeating: "eyJ", count: 170)
+        let size = 128 * 1024
+        for unit in ["eyJ", "eyJaaaaaaaa.eyJ", run + ".", run + "." + String(repeating: "eyJ", count: 680) + "!"] {
+            let text = String(String(repeating: unit, count: size / unit.count + 1).prefix(size))
+            let started = Date()
+            _ = SecretScrubber.scrub(text)
+            let elapsed = Date().timeIntervalSince(started)
+            print("128 KiB web token runs of \(unit.count) \(elapsed) seconds")
+            XCTAssertLessThan(elapsed, 2.0, "runs of \(unit.count)")
+        }
+        let token = "eyJhbGciOiJIUzI1NiJ9.eyJhYWFhYWFhYWFh." + String(repeating: "a", count: 1_048_576)
+        XCTAssertEqual(SecretScrubber.scrub(token).providers, [])
     }
 
     func testLongAssignmentsAcrossWindows() {

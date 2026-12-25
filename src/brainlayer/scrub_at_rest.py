@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import time
 import traceback
@@ -17,6 +18,7 @@ from .dedupe import BUSY_RETRY_ATTEMPTS, _busy_retry_delay, compute_dedupe_field
 from .maintenance import _maintenance_lock, _remaining_quiet_window_seconds
 from .pipeline.secret_scrub import scrub_secrets
 from .runtime_store import ReadonlyStore, WriterRuntimeStore
+from .supervisor_adapters import supervisor_owns_jobs
 from .vector_store import value_free_sqlite_logging
 from .wal_checkpoint import checkpoint_guard
 
@@ -374,6 +376,12 @@ def _check_run_budget(config):
         raise ScrubAtRestError("quiet-window run budget exhausted", reason="quiet-window-budget")
 
 
+def _require_supervisor_socket():
+    """Without its socket the supervisor's jobs look absent to launchd, and would keep running."""
+    if not os.environ.get("BRAINLAYER_SUPERVISOR_SOCKET") and supervisor_owns_jobs():
+        raise ScrubAtRestError("the supervisor's socket is not named", reason="supervisor-socket-required")
+
+
 def _check_no_brainbar_processes():
     # An unregistered UI can open the daemon bundle even after its job is booted out.
     try:
@@ -455,6 +463,7 @@ def _guarded_apply(path, batch_size, expect_rows, selected=PROVIDERS):
 @maintenance.sigterm_cleanup()
 def _guarded_window(config, body):
     """Run ``body`` with every live gate passed and all writer services stopped, then resume them."""
+    _require_supervisor_socket()
     _live_requirements(config)
     maintenance._run_gates(config)
     # Last check before quiescing: gates and the lock wait both spend window time.
