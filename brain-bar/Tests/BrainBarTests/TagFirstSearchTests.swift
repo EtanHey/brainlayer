@@ -134,6 +134,27 @@ final class TagFirstSearchTests: XCTestCase {
         XCTAssertGreaterThan(withNotes, 150)
     }
 
+    /// JSON may write any character as `\u0062`. The filter here is a LIKE on the stored text, not on the
+    /// decoded tag, so a note whose tag is spelled that way is no answer in either way of searching, and
+    /// the text index, which holds the same stored text, cannot lose one.
+    func testTagsInOtherJSONSpellingsAnswerLikeTheRankedStatement() throws {
+        let spellings = [
+            #"["abc"]"#, #"["a\u0062c"]"#, #"["\u0061bc"]"#, #"["ABC"]"#, #"["x","abc"]"#, #"[ "abc" ]"#,
+            #"["area/api"]"#, #"["area\/api"]"#, #"["תגית"]"#, #"["\u05ea\u05d2\u05d9\u05ea"]"#, #"["\u05eaגית"]"#,
+            #"["תג\u05D9\u05EA"]"#, #"["a\\b"]"#, #"["q\"x"]"#, "[true]", "[1.50]", #"[["abc"]]"#, #""abc""#,
+        ]
+        insert(spellings.enumerated().map { ("s\($0.offset)", "timeout note", $0.element, "p", 5) })
+        var found: [String: Set<String>] = [:]
+        for tag in ["abc", "a\\u0062c", "u0062c", "area/api", "area\\/api", "תגית", "\\u05ea\\u05d2\\u05d9\\u05ea", "a\\b", "a\\\\b", "q\"x", "q\\\"x", "1", "1.5", "true"] {
+            let now = try answer("timeout", tag: tag, limit: 40)
+            XCTAssertEqual(now, try ranked { try answer("timeout", tag: tag, limit: 40) }, "tag '\(tag)'")
+            found[tag] = Set(now.ids)
+        }
+        XCTAssertEqual(found["abc"], ["s0", "s3", "s4", "s5", "s16", "s17"])
+        XCTAssertEqual(found["תגית"], ["s8"])
+        XCTAssertEqual(found["a\\u0062c"], ["s1"])
+    }
+
     func testMoreMatchesThanTheLimitAnswerTheSame() throws {
         insert((0..<50).map { ("n\($0)", "timeout note \($0)", "[\"fix\"]", "p", 5) })
         let expected = try answer("timeout", tag: "fix")

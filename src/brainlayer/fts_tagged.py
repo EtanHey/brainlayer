@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import heapq
 import json
+import re
 import unicodedata
 from typing import Callable
 
@@ -20,6 +21,10 @@ from .fts_parts import ClockStopped
 # Notes read at once, as a multiple of the list's length. Other filters may still drop some of them.
 _FIRST_BATCH = 4
 _BATCH_GROWTH = 4
+# JSON values that are no text and are written in another way than their tag: 1.50 is the tag "1.5", true is "1".
+_MAY_NOT_BE_TEXT = re.compile(r"[01]|-?(\d+\.\d+(e[+-]\d+)?|Inf)|[\[{].*", re.DOTALL)
+# At how many characters outside ASCII a change is looked for.
+_MAX_CHANGES = 8
 
 Row = tuple
 
@@ -30,17 +35,41 @@ def index_supports_tags(create_sql: str | None) -> bool:
     return "tags" in sql and "trigram" not in sql
 
 
+def _written(text: str, escaped: bool) -> str:
+    """How JSON writers put this text between the quotes: letters outside ASCII as \\uXXXX, or as themselves."""
+    return json.dumps(text, ensure_ascii=escaped)[1:-1]
+
+
+def _quoted(phrase: str) -> str:
+    return '"' + phrase.replace('"', '""') + '"'
+
+
 def tag_match(tag: str) -> str | None:
     """An FTS5 expression that every row with this tag matches, and some others. None if there is none.
 
-    The index holds the tags as JSON text, where a letter outside ASCII is written as itself or as \\uXXXX.
+    The index holds the tags as JSON text, and JSON may write any character as itself or as \\uXXXX. So a
+    row with the tag is one of these: written one way throughout; written with an escape for an ASCII
+    character, which no usual writer does; or it changes from one way to the other at some character. Up
+    to there it is written one way, so that much and the character are looked up, for each place.
     """
     # Unicode 3.2 letters and digits are token characters in every FTS5. A tag without one, such as an
     # emoji, leaves no word in the index.
     if "\0" in tag or not any(unicodedata.ucd_3_2_0.category(char)[0] in "LN" for char in tag):
         return None
-    forms = dict.fromkeys(json.dumps(tag, ensure_ascii=ascii_only)[1:-1] for ascii_only in (False, True))
-    return "{tags} : (" + " OR ".join('"' + form.replace('"', '""') + '"' for form in forms) + ")"
+    if _MAY_NOT_BE_TEXT.fullmatch(tag):
+        return None
+    changing = [place for place, char in enumerate(tag) if _written(char, True) != _written(char, False)]
+    phrases = []
+    for escaped in (False, True):
+        for place in changing[1:_MAX_CHANGES]:
+            phrases.append(_quoted(_written(tag[:place], escaped) + _written(tag[place], not escaped)) + " *")
+        if len(changing) > _MAX_CHANGES:  # The start of a long tag stands for the rest.
+            phrases.append(_quoted(_written(tag[: changing[_MAX_CHANGES]], escaped)) + " *")
+        else:
+            phrases.append(_quoted(_written(tag, escaped)))
+    # An escape starts a word. Its first three digits are enough here, and few: "rare" needs u006 and u007.
+    phrases += sorted({f'"u{ord(char):04x}'[:-1] + '" *' for char in tag if char.isascii()})
+    return "{tags} : (" + " OR ".join(dict.fromkeys(phrases)) + ")"
 
 
 def rank_tagged(

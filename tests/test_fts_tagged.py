@@ -1,5 +1,6 @@
 """A search inside a tag starts from the notes that hold both, and still gives the whole ranking's answer."""
 
+import itertools
 import json
 import random
 
@@ -96,6 +97,20 @@ def test_a_tag_nobody_uses_reads_no_note(store):
     assert visits < NOTES / 4
 
 
+def _spellings(char):
+    """Every way JSON may write this character."""
+    pairs = char.encode("utf-16-be")
+    escaped = "".join(f"\\u{pairs[i] * 256 + pairs[i + 1]:04x}" for i in range(0, len(pairs), 2))
+    short = {'"': '\\"', "\\": "\\\\", "/": "\\/", "\n": "\\n", "\t": "\\t"}
+    itself = [char] if char not in '"\\\n\t' else []
+    return [*itself, escaped, escaped.upper().replace("U", "u"), *([short[char]] if char in short else [])]
+
+
+def _spelled(rng, tags):
+    """A JSON list as some writer may have left it."""
+    return "[" + ", ".join('"' + "".join(rng.choice(_spellings(c)) for c in tag) + '"' for tag in tags) + "]"
+
+
 TAGS = ["rare", "two words", "area/api", "C++", "Rare", "תגית", "ענף-צד", "naïve", 'say "x"', "x_1", "🔥", "a\\b", "7"]
 
 
@@ -110,7 +125,9 @@ def test_random_searches_equal_the_whole_ranking(store, helper):
             {
                 "id": f"note-{rng.getrandbits(48):012x}",
                 "content": " ".join(rng.choices(words, k=rng.randint(3, 30))),
-                "tags": json.dumps(rng.sample(TAGS, rng.randint(0, 3)), ensure_ascii=rng.random() < 0.5),
+                "tags": rng.choice(
+                    [json.dumps, lambda tags: json.dumps(tags, ensure_ascii=False), lambda tags: _spelled(rng, tags)]
+                )(rng.sample(TAGS, rng.randint(0, 3))),
                 "project": rng.choice([None, "desk", "aviary"]),
                 "source": rng.choice(["manual", "claude_code"]),
                 "importance": rng.choice([None, 2, 5, 9]),
@@ -153,6 +170,68 @@ def test_every_tag_form_is_found_by_its_expression(tag, ascii_only):
         assert match is None  # No word in the index: the caller ranks as before.
     else:
         assert db.execute("SELECT count(*) FROM f WHERE f MATCH ?", (match,)).fetchall() == [(1,)]
+
+
+@pytest.mark.parametrize(
+    "tag",
+    [
+        "abc",
+        "תגית",
+        "éß",
+        "a/b",
+        'q"x',
+        "a\\b",
+        "x ת",
+        "ת x ג",
+        "a\tb",
+        "🔥תג",
+        "ג🔥b",
+        "1.6.37",
+        "אבגדהוזחטיכ",
+        "é\x7fz",
+    ],
+)
+def test_every_spelling_of_a_tag_is_found(tag):
+    """JSON lets a writer use an escape for any character. SQLite's own decoder says that each is the tag."""
+    ways = [_spellings(char) for char in tag]
+    if len(tag) < 6:
+        texts = ["".join(way) for way in itertools.product(*ways)]
+    else:  # Up to some character one way, from there on the other, and a few hundred at random.
+        rng = random.Random(3)
+        texts = ["".join(rng.choice(way) for way in ways) for _ in range(300)]
+        for change, first in itertools.product(range(len(tag)), (0, 1)):
+            texts.append("".join(way[first if place < change else 1 - first] for place, way in enumerate(ways)))
+    db = apsw.Connection(":memory:")
+    db.execute("CREATE VIRTUAL TABLE f USING fts5(content, tags)")
+    db.executemany("INSERT INTO f VALUES ('x', ?)", [(f'["other", "{text}"]',) for text in texts])
+    decoded = db.execute("SELECT count(*) FROM f, json_each(f.tags) WHERE value = ?", (tag,)).fetchone()[0]
+    assert decoded == len(texts)
+
+    found = db.execute("SELECT count(*) FROM f WHERE f MATCH ?", (fts_tagged.tag_match(tag),)).fetchone()[0]
+    assert found == len(texts)
+
+
+@pytest.mark.parametrize(
+    ("tags", "tag"),
+    [
+        (r'["a\u0062c"]', "abc"),
+        (r'["\u0061\u0062\u0063"]', "abc"),
+        (r'["\u05EAגית"]', "תגית"),
+        ("[true]", "1"),
+        ("[1.50]", "1.5"),
+        ("[1e2]", "100.0"),
+        (r'[["a\u0062"]]', r'["a\u0062"]'),
+    ],
+)
+def test_a_note_is_found_by_its_tag_however_the_store_spells_it(store, tags, tag):
+    _add(
+        store, [{"id": "spelled", "content": "timeout", "tags": tags}, {"id": "o", "content": "timeout", "tags": "[]"}]
+    )
+    assert store.conn.cursor().execute("SELECT tag FROM chunk_tags").fetchall() == [(tag,)]
+
+    ids, stages = _search(store, "timeout", tag)
+
+    assert ids == ["spelled"] and "ftsInterrupted" not in stages
 
 
 @pytest.mark.parametrize("stop_at", ["matches", "scores", "notes", "later notes"])

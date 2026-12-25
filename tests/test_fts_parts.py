@@ -625,6 +625,105 @@ def test_scores_come_from_fts5_when_a_lookup_cannot_be_trusted(store, monkeypatc
     assert walked == [list(ranks)]
 
 
+HALF = 1_250_000
+
+
+@pytest.fixture(scope="module")
+def word_on_almost_half():
+    """2,500,001 tiny rows: "mid" is on one row less than half, so its weight is above zero and below 1e-6.
+
+    No text is kept, so this takes about two seconds.
+    """
+    db = apsw.Connection(":memory:")
+    db.execute("CREATE VIRTUAL TABLE t USING fts5(body, content='')")
+    db.execute(
+        """
+        WITH RECURSIVE c(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM c WHERE i < 2 * :half + 1)
+        INSERT INTO t(rowid, body) SELECT i, CASE
+            WHEN i = 1 THEN 'gate mid mid' WHEN i = 2 THEN 'gate mid low' WHEN i <= :half THEN 'mid low pad'
+            WHEN i <= :half + 49 THEN 'gate gate gate' ELSE 'low pad pad' END FROM c
+        """,
+        {"half": HALF},
+    )
+    return db
+
+
+def _weight_in_sqlite(db, word):
+    """What FTS5 multiplies this word with: the score of a row that holds it once, without the length part."""
+    from brainlayer import fts_parts
+
+    db.register_fts5_function("hits", fts_parts.read_hits)
+    rank, found = db.execute("SELECT rank, hits(t) FROM t WHERE t MATCH ? LIMIT 1", (word,)).fetchone()
+    hits = fts_parts.Hits(0, *json.loads(found))
+    return rank / fts_parts._bm25([1.0], hits, 1, 0)
+
+
+@pytest.mark.parametrize(("rows", "held"), [(10, 4), (10, 5), (10, 6), (11, 5), (11, 6), (11, 11), (11, 1)])
+def test_a_word_weighs_what_it_weighs_in_sqlite(rows, held):
+    from brainlayer import fts_parts
+
+    db = apsw.Connection(":memory:")
+    db.execute("CREATE VIRTUAL TABLE t USING fts5(body)")
+    db.executemany("INSERT INTO t VALUES (?)", [("word",)] * held + [("other",)] * (rows - held))
+    assert fts_parts._idf(held, rows) == pytest.approx(_weight_in_sqlite(db, "word"), rel=1e-9)
+
+
+def test_a_word_on_almost_half_of_two_million_rows_weighs_what_it_weighs_in_sqlite(word_on_almost_half):
+    """FTS5 raises only weights of zero and less to 1e-6. This one is 8e-7 and stays so."""
+    from brainlayer import fts_parts
+
+    weight = _weight_in_sqlite(word_on_almost_half, "mid")
+    assert 0 < weight < 1e-6
+    assert fts_parts._idf(HALF, 2 * HALF + 1) == pytest.approx(weight, rel=1e-9)
+    assert fts_parts._idf(HALF + 1, 2 * HALF + 1) == 1e-6
+
+
+def test_the_last_place_goes_to_the_right_note_with_a_word_on_almost_half(word_on_almost_half, monkeypatch):
+    """Rows 1 and 2 are 1e-7 apart, for the 50th place. With 1e-6 for "mid" the wrong one gets it."""
+    from brainlayer import fts_parts
+
+    # Scores are summed here on every platform, also where FTS5 rounds in another way than Python can.
+    # The last bit does not matter: the two rows are a hundred million times further apart.
+    monkeypatch.setattr(fts_parts, "_bm25_rounding", lambda terms: (terms, 0))
+    db, looked_up = word_on_almost_half, []
+    db.register_fts5_function("hits", fts_parts.read_hits)
+
+    def ask(sql, *bindings):
+        return db.execute(sql, bindings).fetchall()
+
+    def rank(match, low, n):
+        sql = "SELECT rank, rowid FROM t WHERE t MATCH ? AND rowid >= ? ORDER BY +rank, rowid LIMIT ?"
+        return ask(sql, match, low or 0, n)
+
+    def first(match, cap):
+        sql = "SELECT count(*), max(rowid) FROM (SELECT rowid FROM t WHERE t MATCH ? ORDER BY rowid LIMIT ?)"
+        return ask(sql, match, cap)[0]
+
+    def count(match, above, to):
+        sql = "SELECT count(*) FROM t WHERE t MATCH ? AND rowid > ? AND rowid <= ?"
+        return ask(sql, match, above, to or 10**9)[0][0]
+
+    def hits(match, rowids):
+        looked_up.extend(rowids)
+        sql = "SELECT rowid, hits(t) FROM t WHERE t MATCH ? AND rowid IN (SELECT value FROM json_each(?))"
+        rows = ask(sql, match, json.dumps(rowids))
+        return [fts_parts.Hits(rowid, *json.loads(found)) for rowid, found in rows]
+
+    index = SimpleNamespace(
+        rows=lambda: 2 * HALF + 1,
+        first=first,
+        count=count,
+        rank=rank,
+        notes=lambda rowids, late: {rowid: (rowid, None) for rowid in rowids},
+        hits=hits,
+    )
+    terms = ["gate", "mid", "mid", "mid", "low"]
+    ranked, complete = fts_parts.rank_in_parts(terms, 50, 20_000, index)
+
+    assert complete and {1, 2} <= set(looked_up)
+    assert [row[0] for row in ranked] == [rowid for _, rowid in rank(" OR ".join(terms), 0, 50)]
+
+
 def test_ceiling_is_never_below_a_real_score():
     from brainlayer import fts_parts
 

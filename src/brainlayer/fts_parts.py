@@ -4,7 +4,7 @@ Finding the rows that hold a word is cheap in FTS5. Scoring a row costs about tw
 FTS5 sorts every scored row before it hands back the first. So a question with a few common words spends
 nearly all its time on rows that cannot win. Here:
 
-* A word on at least half of the rows has FTS5's smallest weight and moves a score by 0.0000022 at most.
+* A word on at least half of the rows has a weight of 0.000001 in FTS5 and moves a score by 0.0000022 at most.
   Rows are ranked without such words. Rows closer together than those words could move them are then put
   in order by their exact scores.
 * The rows holding the rarest words are ranked first. Often that settles the list: FTS5 caps what one word
@@ -32,7 +32,7 @@ import apsw
 # FTS5's bm25() gives one word at most idf * (k1 + 1), with k1 = 1.2, b = 0.75 and column weights of 1.
 _K1, _B = 1.2, 0.75
 _MAX_TERM_WEIGHT = 2.2
-_MIN_IDF = 1e-6
+_MIN_IDF = 1e-6  # What FTS5 puts in place of a weight of zero or less.
 # Up to this many parts' worth of matches, one statement costs less than ranking in parts.
 _SMALL_QUERY_PARTS = 4
 # Up to this many parts' worth of matches one statement usually fits the clock, so nothing is ranked before it.
@@ -92,7 +92,10 @@ def _any(terms: list[str]) -> str:
 
 
 def _idf(size: int, index_rows: int) -> float:
-    return max(_MIN_IDF, math.log((max(index_rows - size, 0) + 0.5) / (size + 0.5)))
+    """FTS5's own weight of a word. Only zero and less become ``_MIN_IDF``: a word on just under half of
+    more than two million rows weighs less than that, and FTS5 keeps it so."""
+    weight = math.log((max(index_rows - size, 0) + 0.5) / (size + 0.5))
+    return weight if weight > 0 else _MIN_IDF
 
 
 def _score_ceiling(terms: list[str], sizes: dict[str, int], index_rows: int) -> float:
@@ -226,7 +229,7 @@ class _Ranking:
     # Counting.
 
     def is_light(self, term: str) -> bool:
-        """Whether FTS5 gives this word its smallest weight."""
+        """Whether FTS5 gives this word ``_MIN_IDF`` for a weight."""
         return 2 * self.sizes[term] >= self.index_rows
 
     def weighty(self) -> list[str]:
