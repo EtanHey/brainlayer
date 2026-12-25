@@ -649,6 +649,27 @@ map_changed_files_to_pytests() {
           done
         fi
         ;;
+      src/brainlayer/enrichment_replay.py|src/brainlayer/hooks/indexer.py|src/brainlayer/kg_repo.py|src/brainlayer/pipeline/agent_enrichment.py|src/brainlayer/pipeline/digest.py)
+        # None has a test_<module>.py, so the v1.6.35 tag push ran the full suite for them and was
+        # refused after 78 minutes. The owners were chosen by measuring which suites execute each
+        # file's function bodies. All must exist to count as mapped; a missing one escalates.
+        case "$changed" in
+          src/brainlayer/enrichment_replay.py) owner_tests=(test_provenance_integration.py test_enrichment_controller.py test_enrichment_preserves_chunk_origin.py test_writer_telemetry_misc_paths.py test_deferred_mcp_provenance_guard.py test_enrichment_v2.py test_number_mask.py test_chunk_origin_provenance.py test_transport_replay_attribution.py test_enrichment_replay_local.py test_chunk_write_contract.py test_retirement_controller_import_guard.py) ;;
+          src/brainlayer/hooks/indexer.py) owner_tests=(test_realtime_hooks.py test_hook_write_scrub.py test_number_mask.py) ;;
+          src/brainlayer/kg_repo.py) owner_tests=(test_phase3_digest.py test_kg_hybrid_retrieval.py test_kg_standard.py test_kg_schema.py test_entity_fact_correction_judge.py test_entity_type_sync.py test_entity_parent_relations.py test_kg_promotion.py test_precompact_chunk_origin.py test_search_gaps.py test_entity_contracts.py test_entity_dedup.py test_linkedin_import.py test_hebrew_alias.py test_6pm_entity_upgrades.py test_kg_extraction.py test_kg_quality.py test_kg_rebuild.py test_audit_recursion_filter.py test_smart_search_entity_dedup.py test_search_implicit_entity_recall.py test_number_mask.py) ;;
+          src/brainlayer/pipeline/agent_enrichment.py) owner_tests=(test_number_mask.py) ;;
+          src/brainlayer/pipeline/digest.py) owner_tests=(test_phase3_digest.py test_digest_pipeline_v2.py test_digest_connect.py test_digest_enrichment.py test_retired_digest_ner.py test_retired_digest_callback.py test_retired_digest_facets.py test_entity_contracts.py test_entity_fact_correction_judge.py test_kg_promotion.py test_smart_search_entity_dedup.py test_hebrew_alias.py test_6pm_entity_upgrades.py test_number_mask.py test_secret_scrub_at_rest.py test_scrub_before_cloud.py) ;;
+        esac
+        mapped=1
+        for rel in "${owner_tests[@]}"; do
+          [ -f "$TEST_ROOT/$rel" ] || mapped=0
+        done
+        if [ "$mapped" -eq 1 ]; then
+          for rel in "${owner_tests[@]}"; do
+            append_unique "$TEST_ROOT/$rel"
+          done
+        fi
+        ;;
       src/brainlayer/*.py)
         module_name="$(basename "$changed" .py)"
         test_path="$TEST_ROOT/test_${module_name}.py"

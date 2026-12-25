@@ -2774,3 +2774,106 @@ def _assert_zst_owner_mapping(tmp_path, source, owners, missing):
 
 def test_cli_mapping_before_later_zst_owners_exist(tmp_path):
     _assert_zst_owner_mapping(tmp_path, "cli/__init__.py", CLI_ROOT_SUITES, False)
+
+
+MEASURED_OWNER_MAPPINGS = (
+    (
+        "enrichment_replay",
+        (
+            "test_provenance_integration.py",
+            "test_enrichment_controller.py",
+            "test_enrichment_preserves_chunk_origin.py",
+            "test_writer_telemetry_misc_paths.py",
+            "test_deferred_mcp_provenance_guard.py",
+            "test_enrichment_v2.py",
+            "test_number_mask.py",
+            "test_chunk_origin_provenance.py",
+            "test_transport_replay_attribution.py",
+            "test_enrichment_replay_local.py",
+            "test_chunk_write_contract.py",
+            "test_retirement_controller_import_guard.py",
+        ),
+    ),
+    ("hooks/indexer", ("test_realtime_hooks.py", "test_hook_write_scrub.py", "test_number_mask.py")),
+    (
+        "kg_repo",
+        (
+            "test_phase3_digest.py",
+            "test_kg_hybrid_retrieval.py",
+            "test_kg_standard.py",
+            "test_kg_schema.py",
+            "test_entity_fact_correction_judge.py",
+            "test_entity_type_sync.py",
+            "test_entity_parent_relations.py",
+            "test_kg_promotion.py",
+            "test_precompact_chunk_origin.py",
+            "test_search_gaps.py",
+            "test_entity_contracts.py",
+            "test_entity_dedup.py",
+            "test_linkedin_import.py",
+            "test_hebrew_alias.py",
+            "test_6pm_entity_upgrades.py",
+            "test_kg_extraction.py",
+            "test_kg_quality.py",
+            "test_kg_rebuild.py",
+            "test_audit_recursion_filter.py",
+            "test_smart_search_entity_dedup.py",
+            "test_search_implicit_entity_recall.py",
+            "test_number_mask.py",
+        ),
+    ),
+    ("pipeline/agent_enrichment", ("test_number_mask.py",)),
+    (
+        "pipeline/digest",
+        (
+            "test_phase3_digest.py",
+            "test_digest_pipeline_v2.py",
+            "test_digest_connect.py",
+            "test_digest_enrichment.py",
+            "test_retired_digest_ner.py",
+            "test_retired_digest_callback.py",
+            "test_retired_digest_facets.py",
+            "test_entity_contracts.py",
+            "test_entity_fact_correction_judge.py",
+            "test_kg_promotion.py",
+            "test_smart_search_entity_dedup.py",
+            "test_hebrew_alias.py",
+            "test_6pm_entity_upgrades.py",
+            "test_number_mask.py",
+            "test_secret_scrub_at_rest.py",
+            "test_scrub_before_cloud.py",
+        ),
+    ),
+)
+
+
+@pytest.mark.parametrize("module,expected", MEASURED_OWNER_MAPPINGS)
+def test_changed_only_scope_runs_exactly_the_measured_owners_or_escalates(tmp_path: Path, module, expected) -> None:
+    """Unmapped, these five made the v1.6.35 tag push run the full suite."""
+    changed = f"src/brainlayer/{module}.py"
+    test_root = tmp_path / "tests"
+    test_root.mkdir()
+    for name in (*expected, "test_unrelated.py"):
+        (test_root / name).write_text("test placeholder\n")
+    env, pytest_log = _cli_root_env(tmp_path, test_root)
+    env["BRAINLAYER_CHANGED_FILES"] = changed
+    result = _run_cli_root_script(env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    logged = pytest_log.read_text()
+    for name in expected:
+        assert str(test_root / name) in logged
+    assert "test_unrelated.py" not in logged
+    assert f"unmapped: {changed}" not in result.stdout
+    assert f"{test_root}/ -v" not in logged
+
+    # The same change on a tag push, with one owner renamed away: the release gate runs everything.
+    (test_root / expected[-1]).unlink()
+    (tmp_path / "missing").mkdir()
+    escalated, escalated_log = _cli_root_env(tmp_path / "missing", test_root)
+    escalated["BRAINLAYER_CHANGED_FILES"] = changed
+    _expose_pytest_stub_as_module(tmp_path / "missing", escalated)
+    escalated["BRAINLAYER_PREPUSH_TAG"] = "v9.9.9"
+    result = _run_cli_root_script(escalated)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"unmapped: {changed}" in result.stdout
+    assert f"{test_root}/ -v" in escalated_log.read_text()
