@@ -1845,19 +1845,24 @@ final class SocketIntegrationTests: XCTestCase {
 
     /// One client subscribed to `tags`, and one that stores.
     private func subscriberAndPublisher(tags: [String]) throws -> (subscriber: Int32, publisher: Int32) {
+        let subscriber = try subscribe(agent: "agent-outgoing", tags: tags)
+        let publisher = try connectClient()
+        try initializeClient(fd: publisher, name: "publisher")
+        return (subscriber, publisher)
+    }
+
+    private func subscribe(agent: String, tags: [String]) throws -> Int32 {
         let subscriber = try connectClient()
         try initializeClient(fd: subscriber, name: "subscriber")
         try sendMCPRequest(on: subscriber, request: [
             "jsonrpc": "2.0", "id": 2, "method": "tools/call",
             "params": [
                 "name": "brain_subscribe",
-                "arguments": ["agent_id": "agent-outgoing", "tags": tags] as [String: Any],
+                "arguments": ["agent_id": agent, "tags": tags] as [String: Any],
             ],
         ])
         XCTAssertNil(try readMCPMessage(fd: subscriber)["error"])
-        let publisher = try connectClient()
-        try initializeClient(fd: publisher, name: "publisher")
-        return (subscriber, publisher)
+        return subscriber
     }
 
     private func store(on fd: Int32, id: Int, content: String, tags: [String], importance: Int = 5) throws -> [String: Any] {
@@ -1871,12 +1876,14 @@ final class SocketIntegrationTests: XCTestCase {
         return try XCTUnwrap(try readMCPMessage(fd: fd)["result"] as? [String: Any])
     }
 
-    /// Checks the next channel notification, and that it says what its row says.
+    /// Checks the next channel notification, and that it says what its row says. A repeated note
+    /// has no row of its own, so `rowTags` names the tags of the row it repeats.
     private func assertNextNotification(
         on fd: Int32,
         content: String,
         tags: [String],
         importance: Int = 5,
+        rowTags: [String]? = nil,
         file: StaticString = #filePath,
         line: UInt = #line
     ) throws {
@@ -1894,7 +1901,7 @@ final class SocketIntegrationTests: XCTestCase {
         let rowID = try XCTUnwrap((meta["rowid"] as? String).flatMap(Int64.init), file: file, line: line)
         XCTAssertEqual(
             try db.storedChunkDetails(chunkID: chunkID, rowID: rowID),
-            BrainDatabase.StoredChunkDetails(content: content, tags: tags, importance: importance),
+            BrainDatabase.StoredChunkDetails(content: content, tags: rowTags ?? tags, importance: importance),
             "the row itself", file: file, line: line
         )
     }
@@ -1976,7 +1983,7 @@ final class SocketIntegrationTests: XCTestCase {
         )
     }
 
-    /// A repeated note writes no row, so its own tags are stored nowhere: the push is about the row.
+    /// A repeated note writes no row: the text and importance are the row's, the tags are its own.
     func testSubscriberIsSentTheRowOfARepeatedNote() throws {
         let clients = try subscriberAndPublisher(tags: ["first", "second"])
         defer { close(clients.subscriber); close(clients.publisher) }
@@ -1985,7 +1992,126 @@ final class SocketIntegrationTests: XCTestCase {
         try assertNextNotification(on: clients.subscriber, content: "said twice", tags: ["first"], importance: 7)
         let repeated = try store(on: clients.publisher, id: 4, content: "said twice", tags: ["second"], importance: 2)
         XCTAssertEqual(repeated["status"] as? String, "DUPLICATE")
-        try assertNextNotification(on: clients.subscriber, content: "said twice", tags: ["first"], importance: 7)
+        try assertNextNotification(
+            on: clients.subscriber, content: "said twice", tags: ["second"], importance: 7, rowTags: ["first"]
+        )
+    }
+
+    /// Agents A and B, one publisher, and a last note to both: whatever `body` sent too much
+    /// comes before that note, and whatever it did not send is missing from the front.
+    private func withTwoAgents(
+        _ body: (_ a: Int32, _ b: Int32, _ publisher: Int32, _ queueFile: URL) throws -> Void
+    ) throws {
+        try withServerOpeningItsOwnStore { queue in
+            let a = try subscribe(agent: "agent-a", tags: ["to-a"])
+            let b = try subscribe(agent: "agent-b", tags: ["to-b"])
+            let publisher = try connectClient()
+            defer { close(a); close(b); close(publisher) }
+            try initializeClient(fd: publisher, name: "publisher")
+            try body(a, b, publisher, queue)
+            _ = try store(on: publisher, id: 99, content: "last note", tags: ["to-a", "to-b"])
+            try assertNextNotification(on: a, content: "last note", tags: ["to-a", "to-b"])
+            try assertNextNotification(on: b, content: "last note", tags: ["to-a", "to-b"])
+        }
+    }
+
+    func testARepeatedNoteReachesOnlyTheAgentItIsAddressedTo() throws {
+        try withTwoAgents { a, b, publisher, _ in
+            _ = try store(on: publisher, id: 3, content: "please continue", tags: ["to-a"])
+            for (id, tags) in [(4, ["to-b", madeUpToken]), (5, [])] {
+                let repeated = try store(on: publisher, id: id, content: "please continue", tags: tags)
+                XCTAssertEqual(repeated["status"] as? String, "DUPLICATE")
+            }
+
+            try assertNextNotification(on: a, content: "please continue", tags: ["to-a"])
+            try assertNextNotification(
+                on: b, content: "please continue", tags: ["to-b", "[REDACTED:github]"], rowTags: ["to-a"]
+            )
+        }
+    }
+
+    /// The same sequence out of the queue file, in one replay. The last line is a retry of the second.
+    func testAReplayedRepeatReachesOnlyTheAgentItIsAddressedTo() throws {
+        try withTwoAgents { a, b, publisher, queue in
+            var lines = Data()
+            for (index, tags) in [["to-a"], ["to-b", madeUpToken], [], ["to-b", madeUpToken]].enumerated() {
+                lines.append(try JSONSerialization.data(withJSONObject: [
+                    "content": "please continue", "tags": tags, "importance": 5, "source": "mcp",
+                    "queue_id": "repeat-\(index)", "conversation_id": "one-conversation",
+                ] as [String: Any]))
+                lines.append(0x0A)
+            }
+            try lines.write(to: queue)
+
+            let trigger = try store(on: publisher, id: 3, content: "this one starts the replay", tags: ["unrelated"])
+            XCTAssertEqual(trigger["flushed_count"] as? Int, 4)
+
+            try assertNextNotification(on: a, content: "please continue", tags: ["to-a"])
+            try assertNextNotification(
+                on: b, content: "please continue", tags: ["to-b", "[REDACTED:github]"], rowTags: ["to-a"]
+            )
+        }
+    }
+
+    func testARepeatReplayedInTheBackgroundReachesOnlyTheAgentItIsAddressedTo() throws {
+        try withTwoAgents { a, b, publisher, _ in
+            _ = try store(on: publisher, id: 3, content: "please continue", tags: ["to-a"])
+            db.failNextStoreWithBusyForTesting = true
+            let deferred = try store(on: publisher, id: 4, content: "please continue", tags: ["to-b"])
+            XCTAssertEqual(deferred["status"] as? String, "DEFERRED")
+
+            try assertNextNotification(on: b, content: "please continue", tags: ["to-b"], rowTags: ["to-a"])
+            try assertNextNotification(on: a, content: "please continue", tags: ["to-a"])
+        }
+    }
+
+    /// SQLite refuses to read one column that a repeated store does not need, so only the read
+    /// for the push fails.
+    func testAPushWhoseRowCannotBeReadIsLoggedByIDAndCode() throws {
+        let clients = try subscriberAndPublisher(tags: ["agent-message"])
+        defer { close(clients.subscriber); close(clients.publisher) }
+        let first = try store(on: clients.publisher, id: 3, content: "unreadable note", tags: ["elsewhere"])
+        let chunkID = try XCTUnwrap(first["chunk_id"] as? String)
+        try db.withSQLiteHandleForTesting { handle in
+            _ = sqlite3_set_authorizer(handle, { _, action, _, column, _, _ in
+                guard action == SQLITE_READ, let column, String(cString: column) == "importance" else { return SQLITE_OK }
+                return SQLITE_DENY
+            }, nil)
+        }
+
+        let log = try standardError {
+            for (id, tags) in [(4, ["agent-message"]), (5, [])] {
+                let repeated = try store(on: clients.publisher, id: id, content: "unreadable note", tags: tags)
+                XCTAssertEqual(repeated["status"] as? String, "DUPLICATE")
+            }
+        }
+        try db.withSQLiteHandleForTesting { handle in _ = sqlite3_set_authorizer(handle, nil, nil) }
+
+        let lines = log.split(separator: "\n").filter { $0.contains("not pushed") }
+        XCTAssertEqual(lines.count, 1, "one for the addressed note, none for the untagged one")
+        XCTAssertTrue(
+            lines.first?.hasSuffix(
+                "[BrainBar] Note \(chunkID) not pushed: its row could not be read, SQLite code \(SQLITE_AUTH)"
+            ) == true,
+            String(lines.first ?? "")
+        )
+
+        _ = try store(on: clients.publisher, id: 6, content: "readable again", tags: ["agent-message"])
+        try assertNextNotification(on: clients.subscriber, content: "readable again", tags: ["agent-message"])
+    }
+
+    /// What the process writes to standard error, where NSLog goes, while `body` runs.
+    private func standardError(during body: () throws -> Void) throws -> String {
+        let file = brainBarTestTemporaryDirectory().appendingPathComponent("stderr-\(UUID().uuidString).txt")
+        XCTAssertTrue(FileManager.default.createFile(atPath: file.path, contents: nil))
+        defer { try? FileManager.default.removeItem(at: file) }
+        let output = open(file.path, O_WRONLY | O_APPEND)
+        let saved = dup(STDERR_FILENO)
+        XCTAssertGreaterThanOrEqual(min(output, saved), 0)
+        dup2(output, STDERR_FILENO)
+        defer { close(output); close(saved) }
+        do { defer { dup2(saved, STDERR_FILENO) }; try body() }
+        return try String(contentsOf: file, encoding: .utf8)
     }
 
     /// Older builds queued raw text, and the next store replays it. The line is written after the

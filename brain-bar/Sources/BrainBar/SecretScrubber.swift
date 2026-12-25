@@ -306,6 +306,11 @@ enum SecretScrubber {
         )
     }
 
+    /// A caller's tags as the store would write them.
+    static func tagsForStorage(_ tags: [String]) -> [String] {
+        scrubForStorage(content: "", tags: tags, metadata: [:]).tags
+    }
+
     static func mergeScrubMetadata(
         _ metadata: [String: Any],
         providers: Set<String>,

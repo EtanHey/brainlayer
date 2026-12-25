@@ -758,9 +758,8 @@ final class BrainDatabase: @unchecked Sendable {
 
     struct FlushedPendingStore: Sendable {
         let storedChunk: StoredChunk
-        let content: String
+        /// The queued item's own tags, scrubbed and masked. A repeat's row can hold others.
         let tags: [String]
-        let importance: Int
     }
 
     enum StoreWriteOutcome: Sendable, Equatable {
@@ -2248,9 +2247,7 @@ final class BrainDatabase: @unchecked Sendable {
                         flushed.append(
                             FlushedPendingStore(
                                 storedChunk: stored,
-                                content: item.content,
-                                tags: item.tags,
-                                importance: item.importance
+                                tags: item.tags
                             )
                         )
                     } catch {
@@ -2554,7 +2551,9 @@ final class BrainDatabase: @unchecked Sendable {
         defer { sqlite3_finalize(stmt) }
         bindText(chunkID, to: stmt, index: 1)
         sqlite3_bind_int64(stmt, 2, rowID)
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        let stepRC = sqlite3_step(stmt)
+        guard stepRC != SQLITE_DONE else { return nil }
+        guard stepRC == SQLITE_ROW else { throw DBError.step(stepRC) }
 
         let contentUTF8 = columnData(stmt, 0) ?? Data()
         let content = String(decoding: contentUTF8, as: UTF8.self)

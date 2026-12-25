@@ -143,7 +143,7 @@ final class StoreSecretScrubTests: XCTestCase {
 
         let flushed = db.flushPendingStores()
         XCTAssertEqual(flushed.map(\.storedChunk.chunkID), [queued.chunkID])
-        assertNoToken(flushed.map { $0.content + $0.tags.joined() }.joined(), "flushed receipt")
+        assertNoToken(flushed.flatMap(\.tags).joined(), "flushed receipt")
         let row = try XCTUnwrap(try rows("SELECT content, metadata FROM chunks WHERE id = '\(queued.chunkID)'").first)
         assertNoToken(row.joined(separator: "|"), "replayed row")
         XCTAssertTrue(row[1].contains("secret_scrub_redactions"), row[1])
