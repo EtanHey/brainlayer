@@ -847,7 +847,7 @@ def test_an_upload_run_raises_nothing_but_its_verified_copy_clears(mac, run, mon
     assert showing() is None
 
 
-def _health_tick(mac):
+def _health_tick(mac, coverage=None):
     return health_check.run_health_check(
         health_check.HealthCheckConfig(
             db_path=mac.home / "brainlayer.db",
@@ -856,6 +856,7 @@ def _health_tick(mac):
             backup_log_path=mac.home / "backup-daily.log",
             backup_staging_dir=mac.home,
             jsonl_backup_log_path=mac.home / "jsonl-backup.log",
+            session_coverage_path=coverage or mac.home / "session-coverage.json",
             source_jsonl_globs=[],
             queue_dir=mac.home / "queue",
             pending_stores_path=mac.home / "pending-stores.jsonl",
@@ -878,6 +879,26 @@ def test_the_health_check_shows_the_alarm_and_clears_it_when_no_run_is_left_to(m
     assert LOCK_BUSY in shown[f"job_alert_{ALERT}"]
     verified(mac, hours_old=0)  # Another process made the backup, then died before clearing.
     assert f"job_alert_{ALERT}" not in {issue.code for issue in _health_tick(mac).issues}
+    assert showing() is None
+
+
+def test_the_alarm_and_the_session_coverage_check_do_not_touch_each_other(mac):
+    """Two backups, two logs: a database backup ends the alarm only, and a coverage gap raises nothing here."""
+    coverage = mac.home / "session-coverage.json"
+    coverage.write_text(json.dumps({"schema_version": 1, "error": "OSError"}))
+    (mac.home / "jsonl-backup.log").write_text(json.dumps({"session_coverage_schema": 1, "error": "no space"}) + "\n")
+
+    def tick():
+        return {issue.code for issue in _health_tick(mac, coverage).issues}
+
+    verified(mac, hours_old=1)
+    assert "session_coverage_gap" in tick() and showing() is None
+    mac.seconds += 26 * 3600
+    overdue.raise_alarm("backup-daily")
+    assert {"session_coverage_gap", f"job_alert_{ALERT}"} <= tick()
+    verified(mac, hours_old=0)
+    codes = tick()
+    assert "session_coverage_gap" in codes and f"job_alert_{ALERT}" not in codes
     assert showing() is None
 
 

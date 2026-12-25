@@ -39,6 +39,7 @@ from .migration_journal import archive_replace as update
 from .migration_journal import recover_staging
 from .migration_journal import sync_directory as sync
 from .migration_runtime import LaunchdRuntime, deadline_after, pid_alive, supervisor_ready_grace, wait_supervisor
+from .policy_reconcile import apply_templates as apply_policy_templates
 from .policy_reconcile import log_diff
 from .policy_reconcile import plan as policy_plan
 from .policy_reconcile import versions as policy_versions
@@ -816,7 +817,8 @@ def _migrate(
     wait_custody(control, clock=clock)
     wait_custody(control / "calendar", clock=clock)
     snapshot = snapshot_legacy(agents, env_file, domain, run)
-    components = snapshot["components"]
+    # Legacy plists may predate this keg's policy; "files" keeps their exact bytes for rollback.
+    components = apply_policy_templates(snapshot["components"], templates)
     files = {name: bytes.fromhex(raw) for name, raw in snapshot["files"].items()}
     states = snapshot["states"]
     refused = [

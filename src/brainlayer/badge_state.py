@@ -26,6 +26,7 @@ DATA_LOSS_CODES = frozenset(
         "jsonl_backup_attempt_invalid",
         "jsonl_backup_attempt_missing",
         "jsonl_backup_attempt_stale",
+        "session_coverage_gap",
     }
 )
 
