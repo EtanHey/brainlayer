@@ -17,8 +17,8 @@ class FakeEmbeddingModel:
 
 
 class FakeSearchStore:
-    def count(self):
-        return 1
+    def has_chunks(self):
+        return True
 
     def hybrid_search(self, **_kwargs):
         return {
