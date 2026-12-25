@@ -4,7 +4,8 @@ import BrainBarLifecycle
 // "Reconnect Google Drive" (Etan: "click once and never again"). BrainBar reads and renews the
 // Drive access that BrainLayer's backups use ONLY through the backend's CLI contract:
 //   brainlayer backup auth --status --json → {"state":"valid"|"expiring"|"missing"|"invalid"|"unknown",
-//                                            "reason":…, "expires_at":…, "days_left":…}
+//                                            "reason":…, "expires_at":…, "days_left":…,
+//                                            "saved_inode":…|null}  (saved_inode: healthy answers only)
 //   brainlayer backup auth --json          → {"status":"ok"|"cancelled"|"timeout"|"error", "reason":…}
 // It only stats the token file; it never reads its contents and never shows a token.
 
@@ -51,6 +52,22 @@ struct DriveAuthStatus: Equatable, Sendable {
 
     static func unknown(_ reason: String) -> DriveAuthStatus {
         DriveAuthStatus(state: .unknown, reason: reason, expiresAt: nil)
+    }
+}
+
+/// What a finished status check did to the token file.
+enum DriveTokenSave: Equatable, Sendable {
+    case nothing
+    /// The check replaced the file; this is the replacement's inode.
+    case inode(UInt64)
+    /// A command line from before `saved_inode`: every healthy check may have saved a new token.
+    case unreported
+
+    static func parse(_ result: BrainLayerCLIResult?) -> DriveTokenSave {
+        guard let result, let object = DriveAuthJSON.lastObject(in: result.stdout) else { return .nothing }
+        if let saved = object["saved_inode"] { return (saved as? NSNumber).map { DriveTokenSave.inode($0.uint64Value) } ?? .nothing }
+        // It saves only after Google accepted the sign-in; every other answer leaves the file alone.
+        return ["valid", "expiring"].contains(object["state"] as? String) ? .unreported : .nothing
     }
 }
 
@@ -433,6 +450,8 @@ final class BrainBarDriveAuthModel: ObservableObject {
     /// Bumped by every status read; a read that a newer one has overtaken is dropped.
     private var statusGeneration = 0
     private var staleRefreshInFlight = false
+    /// Told about every check, whoever asked for it, so it never takes a check's own save for news.
+    private weak var tokenSampler: DriveTokenStatusSampler?
 
     nonisolated static let statusArguments = ["backup", "auth", "--status", "--json"]
     nonisolated static let reconnectArguments = ["backup", "auth", "--json"]
@@ -450,6 +469,14 @@ final class BrainBarDriveAuthModel: ObservableObject {
         self.runner = runner
     }
 
+    /// The token-file watch that belongs to this model; the caller keeps it alive and samples it.
+    func makeTokenSampler(readStamp: @escaping () -> DriveTokenStatusSampler.Stamp?,
+                          now: @escaping () -> Date = Date.init) -> DriveTokenStatusSampler {
+        let sampler = DriveTokenStatusSampler(readStamp: readStamp, now: now) { [weak self] in await self?.refreshStatus() }
+        tokenSampler = sampler
+        return sampler
+    }
+
     func refreshStatus() async {
         guard let runner else {
             status = .unknown("Drive status is not checked in this process")
@@ -457,9 +484,12 @@ final class BrainBarDriveAuthModel: ObservableObject {
         }
         statusGeneration += 1
         let generation = statusGeneration
+        let sampler = tokenSampler
+        sampler?.checkBegan()
         let result = await Task.detached(priority: .utility) {
             runner.run(Self.statusArguments, timeout: Self.statusTimeout)
         }.value
+        sampler?.checkEnded(DriveTokenSave.parse(result))
         // An older read (say, one begun before a reconnect) never overwrites a newer one.
         guard generation == statusGeneration else { return }
         status = DriveAuthStatus.parse(result)
@@ -513,6 +543,8 @@ final class BrainBarDriveAuthModel: ObservableObject {
 
 /// Metadata-only sampling survives atomic replacement and absent parent directories. A change
 /// must settle for one second before requesting status; unchanged/missing files do no CLI work.
+/// A status check may itself save the file. That save is not news: following it would start a check
+/// that saves again, without end. So nothing is decided while a check runs, and its own save is skipped.
 @MainActor
 final class DriveTokenStatusSampler {
     struct Stamp: Equatable {
@@ -540,6 +572,8 @@ final class DriveTokenStatusSampler {
     private let refresh: () async -> Void
     private var previous: Stamp?
     private var changedAt: Date?
+    private var checksRunning = 0
+    private var ownSaves: Set<UInt64> = []
 
     init(readStamp: @escaping () -> Stamp?, now: @escaping () -> Date = Date.init,
          refresh: @escaping () async -> Void) {
@@ -549,12 +583,29 @@ final class DriveTokenStatusSampler {
         previous = readStamp()
     }
 
+    func checkBegan() { checksRunning += 1 }
+
+    func checkEnded(_ save: DriveTokenSave) {
+        checksRunning -= 1
+        switch save {
+        case .nothing: break
+        case let .inode(inode): ownSaves.insert(inode)
+        case .unreported:
+            // Its save hides any earlier change, but it read the file just before saving, so its answer covers that.
+            previous = readStamp()
+            changedAt = nil
+        }
+    }
+
     func sample() async {
+        guard checksRunning == 0 else { return }
         let current = readStamp()
         if current != previous {
             previous = current
-            changedAt = now()
+            // Someone else's later replacement has another inode and is still followed.
+            changedAt = current.map { ownSaves.contains($0.inode) } == true ? nil : now()
         }
+        ownSaves.removeAll()
         guard let changedAt, now().timeIntervalSince(changedAt) >= 1 else { return }
         self.changedAt = nil
         await refresh()

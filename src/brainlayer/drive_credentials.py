@@ -93,7 +93,8 @@ def _read_object(path: Path, *, private: bool) -> dict[str, Any]:
             os.close(fd)
 
 
-def _atomic_write(path: Path, payload: dict[str, Any]) -> None:
+def _atomic_write(path: Path, payload: dict[str, Any]) -> int:
+    """Replace ``path`` and return the inode of the file written, which a later replacement never shares."""
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
@@ -103,7 +104,9 @@ def _atomic_write(path: Path, payload: dict[str, Any]) -> None:
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
+            inode = os.fstat(stream.fileno()).st_ino
         os.replace(name, path)
+        return inode
     finally:
         # Only an uncommitted temporary file is removable; a token is never deleted.
         if os.path.exists(name):
@@ -198,11 +201,15 @@ def load_credentials(
     request_factory: Any = None,
     migrate: bool = True,
     persist_refresh: bool = True,
+    persist_access: bool = True,
     force_refresh: bool = False,
     now: dt.datetime | None = None,
     alert_reporter: Any = job_alerts.report,
 ):
-    """Read/refresh under one lock; never erase the prior token on any failure."""
+    """Read/refresh under one lock; never erase the prior token on any failure.
+
+    ``persist_access=False`` saves only a changed grant deadline, not the short-lived access token.
+    """
     if credentials_class is None:
         from google.oauth2.credentials import Credentials
 
@@ -242,6 +249,7 @@ def load_credentials(
             )
         except (KeyError, TypeError, ValueError, DriveCredentialError):
             raise DriveCredentialError("Google OAuth client or BrainLayer token is invalid") from None
+        saved_inode = None
         refresh_before = dt.datetime.now(dt.UTC).replace(tzinfo=None) + dt.timedelta(hours=2)
         if force_refresh or creds.expired or not creds.valid or (creds.expiry and creds.expiry < refresh_before):
             try:
@@ -273,7 +281,11 @@ def load_credentials(
                 and observed.token_response.get("refresh_token_expires_in") is not None
             ):
                 lifetime = _grant_metadata(observed.token_response, now or dt.datetime.now(dt.UTC))
-                if lifetime is not None:
+                # Google reports seconds left, so an unchanged deadline still shifts a little per reply.
+                if lifetime is not None and (
+                    expires is None
+                    or abs((_consent_deadline({"refresh_expires_at": lifetime}) - expires).total_seconds()) > 60
+                ):
                     token_data["refresh_expires_at"] = lifetime
             if persist_refresh:
                 previous_expiry = _expiry(token_data)
@@ -282,19 +294,26 @@ def load_credentials(
                     if creds.expiry is None or previous_expiry is None
                     else abs((creds.expiry - previous_expiry).total_seconds()) > 60
                 )
-                if creds.token != token_data.get("access_token") or expiry_changed:
+                if persist_access and (creds.token != token_data.get("access_token") or expiry_changed):
                     token_data["access_token"] = creds.token
                     token_data["expiry"] = creds.expiry.isoformat() if creds.expiry else None
                 if token_data != original_token_data:
-                    _atomic_write(token, token_data)
+                    saved_inode = _atomic_write(token, token_data)
         creds.brainlayer_refresh_expires_at = token_data.get("refresh_expires_at")
+        creds.brainlayer_saved_inode = saved_inode
         # Upcoming expiry is credential_status's advisory, not a failed job.
         _report_consent(alert_reporter, None)
         return creds
 
 
 def credential_status(*, now: dt.datetime | None = None, **kwargs: Any) -> dict[str, Any]:
-    """Probe the owned grant without migration; persist only changed refresh facts."""
+    """Ask Google whether the owned grant still works, without migration.
+
+    The probe always refreshes, but saves only a changed grant deadline. BrainBar re-checks when the
+    token file changes, so saving each new access token made every check start the next one. The
+    backup jobs refresh their own access token. ``saved_inode`` names the file this check wrote (or
+    None), so BrainBar can tell its own save from someone else's.
+    """
     from google.auth.exceptions import TransportError
 
     token, _, _ = _paths(kwargs.get("token_path"), kwargs.get("client_path"), None)
@@ -315,7 +334,7 @@ def credential_status(*, now: dt.datetime | None = None, **kwargs: Any) -> dict[
             reason = f"Drive access expired at {expires.isoformat()}: Reconnect in BrainBar"
             _report_consent(kwargs.get("alert_reporter", job_alerts.report), reason)
             return {"state": "invalid", "reason": reason, **timing}
-        creds = load_credentials(**kwargs, migrate=False, persist_refresh=True, force_refresh=True, now=now)
+        creds = load_credentials(**kwargs, migrate=False, persist_access=False, force_refresh=True, now=now)
         expires = _consent_deadline({"refresh_expires_at": creds.brainlayer_refresh_expires_at})
         days_left = max(0.0, (expires - current).total_seconds() / 86400) if expires else None
         timing = {"expires_at": expires.isoformat() if expires else None, "days_left": days_left}
@@ -329,6 +348,7 @@ def credential_status(*, now: dt.datetime | None = None, **kwargs: Any) -> dict[
         return {"state": "unknown", "reason": reason, **timing}
     except DriveCredentialError as exc:
         return {"state": "invalid", "reason": str(exc), "expires_at": None, "days_left": None}
+    timing["saved_inode"] = creds.brainlayer_saved_inode
     if days_left is not None and days_left <= 2:
         return {
             "state": "expiring",

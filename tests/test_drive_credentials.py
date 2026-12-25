@@ -915,7 +915,7 @@ def test_token_response_observer_never_fails_the_refresh_on_an_unreadable_body()
 @pytest.mark.parametrize("reported", ["private-invalid-lifetime", [], {}, 1e300, float("nan"), float("inf"), True])
 def test_bad_lifetime_metadata_does_not_break_or_reclassify_real_refresh(tmp_path, caplog, reported):
     status, stored, deadline = _refresh_with_known_grant(tmp_path, {"refresh_token_expires_in": reported})
-    assert stored["access_token"] == "new"
+    assert stored["access_token"] == "old"  # a check asks Google but leaves the access token to the jobs
     assert stored["refresh_expires_at"] == deadline
     assert status["state"] == "valid" and status["expires_at"] == deadline
     assert "private-invalid-lifetime" not in caplog.text
@@ -924,14 +924,14 @@ def test_bad_lifetime_metadata_does_not_break_or_reclassify_real_refresh(tmp_pat
 @pytest.mark.parametrize("response", [{}, {"refresh_token_expires_in": None}])
 def test_refresh_without_reported_lifetime_preserves_google_deadline(tmp_path, response):
     status, stored, deadline = _refresh_with_known_grant(tmp_path, response)
-    assert stored["access_token"] == "new"
+    assert stored["access_token"] == "old"  # a check asks Google but leaves the access token to the jobs
     assert stored["refresh_expires_at"] == deadline
     assert status["state"] == "valid" and status["expires_at"] == deadline
 
 
 def test_explicit_refresh_lifetime_still_replaces_the_known_deadline(tmp_path):
     status, stored, deadline = _refresh_with_known_grant(tmp_path, {"refresh_token_expires_in": 3600})
-    assert stored["access_token"] == "new"
+    assert stored["access_token"] == "old"  # a check asks Google but leaves the access token to the jobs
     assert stored["refresh_expires_at"] != deadline
     assert status["state"] == "expiring" and status["days_left"] == 3600 / 86400
 

@@ -1,7 +1,11 @@
 """Refresh persistence uses fake Google replies, never live credentials."""
 
 import json
+import subprocess
+import sys
+import threading
 from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
 import pytest
@@ -51,6 +55,8 @@ def test_refresh_replaces_file_only_for_changed_access_facts(
             }
         )
     )
+    if entry == "status" and changed != "lifetime":
+        should_write = False  # A check saves only the grant's deadline: BrainBar re-checks on every replacement.
     before = token.read_bytes(), token.stat().st_ino, token.stat().st_mtime_ns
     calls = []
 
@@ -80,7 +86,9 @@ def test_refresh_replaces_file_only_for_changed_access_facts(
         if entry == "loader":
             load_credentials(**kwargs, force_refresh=True, persist_refresh=True)
         else:
-            assert credential_status(**kwargs)["state"] in {"valid", "expiring"}
+            status = credential_status(**kwargs)
+            assert status["state"] in {"valid", "expiring"}
+            assert status["saved_inode"] == (token.stat().st_ino if should_write and first is None else None)
         stamp = token.read_bytes(), token.stat().st_ino, token.stat().st_mtime_ns
         if first is None:
             first = stamp
@@ -156,3 +164,134 @@ def test_live_clock_same_token_shrinking_lifetime_never_rewrites(tmp_path, monke
     assert len(replies) == 3 and replies[0] > replies[1] > replies[2]
     assert writes == []
     assert (token.read_bytes(), token.stat().st_ino, token.stat().st_mtime_ns) == before
+
+
+@pytest.fixture
+def fake_google(tmp_path):
+    """A token endpoint on loopback for the unpatched command: a new access token per request."""
+    state = SimpleNamespace(requests=0, extra=lambda: {}, on_request=lambda number: None)
+    counter = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            with counter:
+                state.requests += 1
+                number = state.requests
+            state.on_request(number)
+            body = json.dumps({"access_token": f"invented-{number}", "expires_in": 3599, **state.extra()}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    state.token, state.client = tmp_path / "token.json", tmp_path / "client.json"
+    state.token.write_text(json.dumps({"access_token": "invented-0", "refresh_token": "invented-refresh"}))
+    state.token.chmod(0o600)
+    installed = {
+        "token_uri": f"http://127.0.0.1:{server.server_port}/token",
+        "client_id": "invented-id",
+        "client_secret": "invented-secret",
+    }
+    state.client.write_text(json.dumps({"installed": installed}))
+    yield state
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.mark.parametrize("time_limited_grant", [False, True])
+def test_the_status_command_leaves_a_healthy_token_file_alone(fake_google, tmp_path, monkeypatch, time_limited_grant):
+    """BrainBar re-runs this command whenever the file is replaced, so a save per check is an endless loop."""
+    deadline = datetime.now(UTC) + timedelta(days=5)
+    if time_limited_grant:  # Google counts the seconds down, so the computed deadline moves a little each time.
+        fake_google.extra = lambda: {"refresh_token_expires_in": int((deadline - datetime.now(UTC)).total_seconds())}
+    monkeypatch.setenv("BRAINLAYER_DRIVE_TOKEN_PATH", str(fake_google.token))
+    monkeypatch.setenv("BRAINLAYER_DRIVE_CLIENT_PATH", str(fake_google.client))
+    monkeypatch.setenv("BRAINLAYER_JOB_ALERT_PATH", str(tmp_path / "job-alerts.json"))
+    stamps, saved = [], []
+    for _ in range(3):
+        done = subprocess.run(
+            [sys.executable, "-c", "from brainlayer.cli import app; app()", "backup", "auth", "--status", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert done.returncode == 0, done.stderr
+        status = json.loads(done.stdout)
+        assert status["state"] == "valid"
+        saved.append(status.get("saved_inode"))
+        stamps.append((fake_google.token.stat().st_ino, fake_google.token.stat().st_mtime_ns))
+    assert fake_google.requests == 3  # every check still asks Google
+    assert stamps[0] == stamps[1] == stamps[2]
+    assert saved == [stamps[0][0] if time_limited_grant else None, None, None]
+    assert json.loads(fake_google.token.read_text())["access_token"] == "invented-0"
+
+
+def _hold_first_request(fake_google):
+    asked, release = threading.Event(), threading.Event()
+
+    def hold(number):
+        if number == 1:
+            asked.set()
+            assert release.wait(30)
+
+    fake_google.on_request = hold
+    return asked, release
+
+
+@pytest.mark.parametrize("check_first", [True, False])
+def test_a_check_and_a_backup_job_at_once_keep_the_jobs_token(fake_google, check_first):
+    """The token lock runs them one after the other; the check never replaces what the job saved."""
+    from brainlayer.drive_credentials import credential_status, load_credentials
+
+    kwargs = dict(token_path=fake_google.token, client_path=fake_google.client, alert_reporter=lambda *_: None)
+    asked, release = _hold_first_request(fake_google)
+    results = {}
+
+    def job():
+        results["job"] = load_credentials(**kwargs, force_refresh=True).token
+
+    def check():
+        results["check"] = credential_status(**kwargs)
+
+    first, second = (check, job) if check_first else (job, check)
+    threads = [threading.Thread(target=first), threading.Thread(target=second)]
+    threads[0].start()
+    assert asked.wait(30)
+    threads[1].start()
+    release.set()
+    for thread in threads:
+        thread.join(30)
+    assert fake_google.requests == 2
+    assert results["check"]["state"] == "valid"
+    assert json.loads(fake_google.token.read_text())["access_token"] == results["job"]
+
+
+def test_a_reconnect_during_a_check_survives_it_and_is_not_reported_as_the_checks_save(fake_google):
+    from brainlayer.drive_credentials import _atomic_write, _token_lock, credential_status
+
+    fake_google.extra = lambda: {"refresh_token_expires_in": 5 * 86400}
+    asked, release = _hold_first_request(fake_google)
+    kwargs = dict(token_path=fake_google.token, client_path=fake_google.client, alert_reporter=lambda *_: None)
+    result = {}
+
+    def reconnect():
+        with _token_lock(fake_google.token):  # as authorize() saves
+            _atomic_write(fake_google.token, {"access_token": "reconnected", "refresh_token": "new-refresh"})
+
+    check = threading.Thread(target=lambda: result.update(credential_status(**kwargs)))
+    other = threading.Thread(target=reconnect)
+    check.start()
+    assert asked.wait(30)
+    other.start()
+    release.set()
+    check.join(30)
+    other.join(30)
+    assert json.loads(fake_google.token.read_text())["access_token"] == "reconnected"
+    assert result["saved_inode"] not in (None, fake_google.token.stat().st_ino)

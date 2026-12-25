@@ -162,9 +162,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // reconnect deadline appears at least 48 hours before expiry without opening Backups.
         runtime.driveAuth.install(runner: ProcessBrainLayerCLIRunner())
         let tokenURL = DriveTokenStatusSampler.tokenURL()
-        let tokenSampler = DriveTokenStatusSampler(readStamp: { DriveTokenStatusSampler.stamp(url: tokenURL) }) {
-            [driveAuth = runtime.driveAuth] in await driveAuth.refreshStatus()
-        }
+        let tokenSampler = runtime.driveAuth.makeTokenSampler(readStamp: { DriveTokenStatusSampler.stamp(url: tokenURL) })
         driveTokenSamplingTask = Task {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(2)) } catch { return }
