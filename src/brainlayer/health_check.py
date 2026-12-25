@@ -285,6 +285,7 @@ class HealthCheckResult:
     jsonl_backup: JsonlBackupHealth | None = None
     session_coverage: dict[str, Any] | None = None  # the backup job's last measurement; None: none yet
     session_coverage_notes: list[str] = field(default_factory=list)  # shown, but not a fault
+    fast_search_note: str | None = None  # shown, but not a fault: an issue would hold a tripped heal for months
     unindexed_agents: list[str] | None = None  # found this check; None: the process table was not read
     agent_census_incomplete: list[str] = field(default_factory=list)  # agents not measured this check
 
@@ -738,6 +739,19 @@ def sample_missing_embeddings(
         age_seconds=max(0, monotonic_fn() - started) if measured else None,
         reason=reason,
     )
+
+
+def _fast_search_note(db_path: Path) -> str | None:
+    from .flat_binary import limit_note
+
+    try:
+        conn = sqlite3.connect(f"file:{db_path.expanduser()}?mode=ro", uri=True, timeout=0.05)
+        try:
+            return limit_note(conn)
+        finally:
+            conn.close()
+    except Exception as exc:
+        return f"Could not check how full fast search is: {exc}"
 
 
 def _hotlane_progress_sample(state: dict[str, Any], count: int | None, now: datetime) -> tuple[bool, bool]:
@@ -1886,6 +1900,8 @@ def _run_health_check_locked(
             f"At least {scan.missing:,} checked {'chunk is' if scan.missing == 1 else 'chunks are'} waiting for vectors. "
             "See Vector backlog for the latest full count.",
         )
+
+    result.fast_search_note = _fast_search_note(config.db_path)
 
     hotlane_sample_advanced, hotlane_progressed = _hotlane_progress_sample(state, result.missing_vectors, now)
     if hotlane_progressed:

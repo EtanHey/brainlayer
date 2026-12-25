@@ -20,7 +20,10 @@ from .readonly_snapshot import _source_matches
 
 _logger = logging.getLogger(__name__)
 _WIDTH = 128  # BIT[1024]
-_MAX_ROWS = 2_621_440  # 340 MiB including int64 rowids, about 259 MiB at 2M rows
+# 136 bytes a row, only for rows that exist: 952 MiB when full. Two stores merged
+# (2.5M rows, 12,000 more a day) fit for over a year.
+_MAX_ROWS = 7_340_032
+_WARN_AT = 0.85
 _WORDS = _WIDTH // 8
 _BLOCK = 16_384
 _DEAD = 0xFFFF  # above every real distance
@@ -154,6 +157,26 @@ def _directory(conn: apsw.Connection) -> tuple[np.ndarray, np.ndarray, np.ndarra
             raise _Unavailable("capacity")
     bitmap = np.frombuffer(b"".join(bitmaps), np.uint8).reshape(-1, 128)
     return np.array(ids, np.int64), bitmap, np.array(counts, np.int64)
+
+
+def limit_note(conn) -> str | None:
+    """What to tell the owner once the table nears or passes the limit, by the same count as ``_directory``."""
+    if not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='chunk_vectors_binary_chunks'").fetchone():
+        return None
+    rows = room = 0
+    for (valid,) in conn.execute("SELECT validity FROM main.chunk_vectors_binary_chunks"):
+        rows += int.from_bytes(valid, "little").bit_count()
+        room += 1024
+    share = max(rows / _MAX_ROWS, room / (2 * _MAX_ROWS))
+    if share < _WARN_AT:
+        return None
+    if 2 * rows >= room:
+        used = f"{rows:,} of at most {_MAX_ROWS:,} notes"
+    else:
+        used = f"{room:,} of at most {2 * _MAX_ROWS:,} places in its table, more than half of them empty"
+    if share > 1:
+        return f"Fast search is off: {used}. Searches find the same notes, but each takes seconds."
+    return f"Fast search is {int(share * 100)}% full: {used}. Past that, each search takes seconds."
 
 
 def _read_rows(conn: apsw.Connection, matrix: _Matrix, first: int) -> int:
