@@ -17,9 +17,12 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
+from safetensors import safe_open
+from tokenizers import Tokenizer
 from torch import nn
 
-from .bge_folder import MAX_TOKENS, NORM_EPSILON, PAD_ID, PAD_TOKEN, KnownModel, weight_shapes
+from .bge_folder import MAX_TOKENS, NORM_EPSILON, PAD_ID, PAD_TOKEN, KnownModel
+from .embeddings import guard_embedding_model_load
 
 
 # torch fills a new layer with random numbers. Here every weight comes from the file, and only
@@ -147,9 +150,7 @@ class DirectBGE:
     """The loaded model."""
 
     def __init__(self, folder: Path, device: str, known: KnownModel):
-        from safetensors import safe_open
-        from tokenizers import Tokenizer
-
+        guard_embedding_model_load(known.name)
         tokenizer = Tokenizer.from_file(os.fspath(folder / "tokenizer.json"))
         tokenizer.enable_truncation(MAX_TOKENS)
         tokenizer.enable_padding(pad_id=PAD_ID, pad_token=PAD_TOKEN)
@@ -158,7 +159,7 @@ class DirectBGE:
             network = _Network(known)
         with safe_open(os.fspath(folder / "model.safetensors"), framework="pt", device="cpu") as weights:
             # assign: on the processor the weights stay a clean mapping of the file.
-            network.load_state_dict({name: weights.get_tensor(name) for name in weight_shapes(known)}, assign=True)
+            network.load_state_dict({name: weights.get_tensor(name) for name in network.state_dict()}, assign=True)
         self.device = torch.device(device)
         self._transformer = _Transformer(network.requires_grad_(False).to(self.device), tokenizer)
 

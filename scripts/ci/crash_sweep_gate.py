@@ -221,9 +221,8 @@ def sweep_dependencies(root=ROOT, revision=None):
         "google-api-python-client": ("googleapiclient",),
         "pyyaml": ("yaml",),
         "scikit-learn": ("sklearn",),
-        # sentence-transformers brings torch, and tokenizers and safetensors through transformers; the
-        # selector must not install/load model runtimes.
-        "sentence-transformers": ("sentence_transformers", "torch", "tokenizers", "safetensors"),
+        # sentence-transformers declares torch; the selector must not install/load model runtimes.
+        "sentence-transformers": ("sentence_transformers", "torch"),
     }
     declared = set()
     for requirement in requirements:

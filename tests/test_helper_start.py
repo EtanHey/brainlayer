@@ -15,11 +15,11 @@ from pathlib import Path
 
 from brainlayer.bge_folder import KnownModel
 from brainlayer.vector_store import VectorStore
-from tests.test_bge_direct import NAME, WORDS, write_model
+from tests.test_bge_direct import NAME, PUBLISHED, WORDS, write_model
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 # As wide as the vectors in the store, otherwise as small as it gets.
-MODEL = KnownModel(NAME, hidden=1024, layers=1, heads=16, feed_forward=16, vocabulary=104 + len(WORDS))
+MODEL = KnownModel(NAME, **PUBLISHED, hidden=1024, layers=1, heads=16, feed_forward=16, vocabulary=104 + len(WORDS))
 HEAVY = ("sentence_transformers", "transformers", "sympy", "scipy", "mcp", "mcp.types", "mcp_types")
 
 START = """

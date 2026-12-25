@@ -6,9 +6,11 @@ ones compare the real model with sentence_transformers, byte for byte.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import shutil
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -17,11 +19,10 @@ import numpy as np
 import pytest
 
 from brainlayer import bge_folder, embeddings
-from brainlayer.bge_folder import KnownModel, NotThisModel, checked_folder, weight_shapes
+from brainlayer.bge_folder import KnownModel, NotThisModel, checked_folder
 
 NAME = embeddings.DEFAULT_MODEL
 WORDS = ["the", "search", "helper", "answers", "note", "##s", "a", "b", "c", "."]
-TINY = KnownModel(NAME, hidden=8, layers=3, heads=2, feed_forward=16, vocabulary=104 + len(WORDS))
 TEXTS = ["the helper answers", "", "   ", "notes " * 700, "a b c.", "the search helper answers notes. " * 9]
 
 
@@ -78,12 +79,23 @@ def _tokenizer() -> dict:
     }
 
 
+PUBLISHED = {
+    "revision": "a19" * 13 + "0",
+    "tokenizer_sha256": hashlib.sha256(json.dumps(_tokenizer()).encode()).hexdigest(),
+}
+TINY = KnownModel(NAME, **PUBLISHED, hidden=8, layers=3, heads=2, feed_forward=16, vocabulary=104 + len(WORDS))
+
+
 def _save_weights(folder: Path, change=None, known: KnownModel = TINY) -> None:
     import torch
     from safetensors.torch import save_file
 
+    from brainlayer.bge_direct import _Network
+
     torch.manual_seed(19)
-    weights = {name: torch.randn(shape) for name, shape in weight_shapes(known).items()}
+    with torch.device("meta"):
+        names = _Network(known).state_dict()
+    weights = {name: torch.randn(weight.shape) for name, weight in names.items()}
     weights["pooler.dense.weight"] = torch.zeros(known.hidden, known.hidden)  # the real file has a pooler nobody uses
     if change is not None:
         change(weights)
@@ -94,8 +106,8 @@ def write_model(home: Path, known: KnownModel = TINY) -> Path:
     """An invented model in the cache of this HOME, in the layout of the real one."""
     repository = home / ".cache/huggingface/hub" / f"models--{NAME.replace('/', '--')}"
     (repository / "refs").mkdir(parents=True)
-    (repository / "refs/main").write_text("abc")
-    folder = repository / "snapshots/abc"
+    (repository / "refs/main").write_text(known.revision)
+    folder = repository / "snapshots" / known.revision
     _write(
         folder / "config.json",
         {
@@ -176,108 +188,104 @@ def general(monkeypatch) -> list[dict]:
 # --- the way back ---------------------------------------------------------------------------------
 
 
-def _edit(name: str, **changes):
-    def edit(folder: Path) -> None:
-        path = folder / name
-        _write(path, {**json.loads(path.read_text()), **changes})
+def _loads_the_general_way(general, caplog) -> str:
+    """Load the model; the one line that says why it went the general way."""
+    with caplog.at_level(logging.WARNING, logger="brainlayer"):
+        embeddings.EmbeddingModel(device="cpu")._load_model()
 
-    return edit
+    assert general == [{"model": NAME, "device": "cpu"}]
+    (line,) = [record.getMessage() for record in caplog.records]
+    assert NAME in line
+    return line
 
 
-def _edit_tokenizer(part: str, **changes):
-    def edit(folder: Path) -> None:
-        path = folder / "tokenizer.json"
-        content = json.loads(path.read_text())
-        content[part].update(changes)
-        _write(path, content)
+def _another_revision(folder: Path) -> Path:
+    """The model's owner publishes a revision, and a download puts it beside the known one."""
+    other = folder.with_name("b20" * 13 + "0")
+    shutil.copytree(folder, other)
+    (folder.parents[1] / "refs/main").write_text(other.name)
+    return other
 
-    return edit
+
+CLS_ID = {"id": "[CLS]", "ids": [100], "tokens": ["[CLS]"]}
+# Settings that change the vectors, or would in some version of the libraries, and that a check of
+# the settings one by one let through: the review of #2045 found them. A new revision may hold any.
+CHANGED_SETTINGS = {
+    "half precision": ("config.json", ["dtype"], "float16"),
+    "double precision": ("config.json", ["dtype"], "float64"),
+    "another attention": ("config.json", ["attn_implementation"], "eager"),
+    "padding on the left": ("tokenizer_config.json", ["padding_side"], "left"),
+    "cutting on the left": ("tokenizer_config.json", ["truncation_side"], "left"),
+    "special tokens split": ("tokenizer_config.json", ["split_special_tokens"], True),
+    "more special tokens": ("tokenizer_config.json", ["additional_special_tokens"], ["note"]),
+    "its own cut": ("tokenizer.json", ["truncation"], {"max_length": 8, "stride": 0}),
+    "its own padding": ("tokenizer.json", ["padding"], {"pad_id": 1, "direction": "Left"}),
+    "another id for [CLS]": ("tokenizer.json", ["post_processor", "special_tokens", "[CLS]"], CLS_ID),
+    "another kind of model": ("config_sentence_transformers.json", ["model_type"], "SparseEncoder"),
+    "another input to normalise": ("2_Normalize/config.json", ["module_input_name"], "token_embeddings"),
+}
+
+
+@pytest.mark.parametrize("change", CHANGED_SETTINGS)
+def test_another_revision_loads_the_general_way_whatever_it_changed(folder, general, caplog, change):
+    name, keys, value = CHANGED_SETTINGS[change]
+    other = _another_revision(folder)
+    content = json.loads((other / name).read_text()) if (other / name).exists() else {}
+    part = content
+    for key in keys[:-1]:
+        part = part[key]
+    part[keys[-1]] = value
+    _write(other / name, content)
+
+    assert f"revision '{other.name}', not {TINY.revision}" in _loads_the_general_way(general, caplog)
+
+
+def test_another_revision_with_the_same_files_loads_the_general_way(folder, general, caplog):
+    other = _another_revision(folder)
+    assert f"revision '{other.name}', not {TINY.revision}" in _loads_the_general_way(general, caplog)
+
+
+def _without(name: str):
+    return lambda folder: (folder / name).unlink()
+
+
+def _cut(name: str):
+    return lambda folder: os.truncate(folder / name, (folder / name).stat().st_size // 2)
 
 
 def _weights(change):
     return lambda folder: _save_weights(folder, change)
 
 
-def _half_precision(weights) -> None:
-    weights["encoder.layer.1.output.dense.bias"] = weights["encoder.layer.1.output.dense.bias"].half()
-
-
 def _other_shape(weights) -> None:
     weights["embeddings.LayerNorm.bias"] = weights["embeddings.LayerNorm.bias"][:4].clone()
 
 
-def _without_normalising(folder: Path) -> None:
-    _write(folder / "modules.json", json.loads((folder / "modules.json").read_text())[:2])
-
-
-def _without_mask_token(folder: Path) -> None:
-    content = _tokenizer()
-    content["added_tokens"].pop()
-    _write(folder / "tokenizer.json", content)
-
-
-REASONS = {
-    "another type": (_edit("config.json", model_type="roberta"), "config.json model_type is 'roberta'"),
-    "another activation": (_edit("config.json", hidden_act="relu"), "config.json hidden_act is 'relu'"),
-    "more layers": (_edit("config.json", num_hidden_layers=4), "config.json num_hidden_layers is '4'"),
-    "another norm epsilon": (_edit("config.json", layer_norm_eps=1e-5), "config.json layer_norm_eps"),
-    "relative positions": (_edit("config.json", position_embedding_type="relative_key"), "position_embedding_type"),
-    "no config": (lambda folder: (folder / "config.json").unlink(), "config.json is missing"),
-    "broken config": (lambda folder: (folder / "config.json").write_text("{"), "config.json cannot be read"),
-    "a config that is no object": (lambda folder: _write(folder / "config.json", []), "AttributeError"),
-    "an adapter": (lambda folder: _write(folder / "adapter_config.json", {}), "adapter"),
-    "no normalising step": (_without_normalising, "modules.json is"),
-    "another length cut": (_edit("sentence_bert_config.json", max_seq_length=256), "sentence_bert_config.json is"),
-    "a default prompt": (
-        _edit("config_sentence_transformers.json", default_prompt_name="query"),
-        "config_sentence_transformers.json sets default_prompt_name",
-    ),
-    "a shorter vector": (_edit("config_sentence_transformers.json", truncate_dim=4), "sets truncate_dim"),
-    "mean pooling": (
-        _edit("1_Pooling/config.json", pooling_mode_cls_token=False, pooling_mode_mean_tokens=True),
-        "pooling is",
-    ),
-    "two poolings": (_edit("1_Pooling/config.json", pooling_mode_max_tokens=True), "pooling is"),
-    "a cased tokenizer": (_edit("tokenizer_config.json", do_lower_case=False), "tokenizer_config.json do_lower_case"),
-    "another normalizer": (_edit_tokenizer("normalizer", strip_accents=False), "tokenizer.json normalizer"),
-    "another pre-tokenizer": (_edit_tokenizer("pre_tokenizer", type="Whitespace"), "tokenizer.json pre-tokenizer"),
-    "another template": (_edit_tokenizer("post_processor", single=[]), "tokenizer.json template"),
-    "another tokenizer model": (_edit_tokenizer("model", type="BPE"), "tokenizer.json model"),
-    "another vocabulary": (_edit_tokenizer("model", vocab={"[PAD]": 0}), "tokenizer.json vocabulary size"),
-    "fewer special tokens": (_without_mask_token, "tokenizer.json added tokens"),
-    "no weights file": (lambda folder: (folder / "model.safetensors").unlink(), "model.safetensors is missing"),
-    "a cut-off weights file": (
-        lambda folder: (folder / "model.safetensors").write_bytes(b"abc"),
-        "model.safetensors cannot be read",
-    ),
-    "not a weights file": (
+# The right revision, but not whole: a download that stopped, or a file that was damaged since.
+DAMAGED = {
+    "no snapshot folder": (lambda folder: folder.rename(folder.with_name("moved")), "tokenizer.json cannot be read"),
+    "no tokenizer": (_without("tokenizer.json"), "tokenizer.json cannot be read (FileNotFoundError)"),
+    "a cut tokenizer": (_cut("tokenizer.json"), "tokenizer.json is damaged"),
+    "no weights": (_without("model.safetensors"), "model.safetensors"),
+    "cut weights": (_cut("model.safetensors"), "SafetensorError"),
+    "weights that are none": (
         lambda folder: (folder / "model.safetensors").write_bytes(b"\xff" * 64),
-        "model.safetensors has no readable header",
+        "SafetensorError",
     ),
     "a missing weight": (
         _weights(lambda weights: weights.pop("encoder.layer.2.output.dense.weight")),
-        "weight encoder.layer.2.output.dense.weight is 'None'",
+        "encoder.layer.2.output.dense.weight",
     ),
-    "a weight of another shape": (_weights(_other_shape), "weight embeddings.LayerNorm.bias is"),
-    "a weight of another precision": (_weights(_half_precision), "weight encoder.layer.1.output.dense.bias is"),
-    "an unknown weight": (
-        _weights(lambda weights: weights.update({"extra.gate": weights["embeddings.LayerNorm.bias"].clone()})),
-        "1 unknown weights, first extra.gate",
-    ),
+    "a weight of another shape": (_weights(_other_shape), "embeddings.LayerNorm.bias"),
 }
 
 
-@pytest.mark.parametrize("reason", REASONS)
-def test_any_difference_loads_the_general_way_and_one_line_says_why(folder, general, caplog, reason):
-    change, words = REASONS[reason]
+@pytest.mark.parametrize("damage", DAMAGED)
+def test_a_damaged_download_loads_the_general_way(folder, general, caplog, damage):
+    change, words = DAMAGED[damage]
     change(folder)
 
-    with caplog.at_level(logging.WARNING, logger="brainlayer"):
-        embeddings.EmbeddingModel(device="cpu")._load_model()
-
-    assert general == [{"model": NAME, "device": "cpu"}]
-    lines = [record.getMessage() for record in caplog.records]
-    assert len(lines) == 1 and words in lines[0] and NAME in lines[0], lines
+    assert words in _loads_the_general_way(general, caplog)
 
 
 def test_a_model_that_is_not_on_the_disk_yet_is_still_downloaded(general, caplog):
@@ -285,12 +293,6 @@ def test_a_model_that_is_not_on_the_disk_yet_is_still_downloaded(general, caplog
 
     assert general == [{"model": NAME, "device": "cpu"}], "local_files_only would stop the download"
     assert "the model is not on this disk yet" in caplog.text
-
-
-def test_a_download_without_its_files_counts_as_not_on_the_disk(folder):
-    (folder.parents[1] / "refs/main").write_text("another")
-    with pytest.raises(NotThisModel, match="not on this disk yet"):
-        checked_folder(NAME, TINY)
 
 
 def test_another_model_name_loads_the_general_way(folder, general, caplog):
@@ -344,6 +346,13 @@ def test_the_known_folder_loads_without_sentence_transformers(folder, general, c
 def test_the_guard_against_model_loads_holds(folder):
     with pytest.raises(RuntimeError, match="[Ee]mbedding"):
         embeddings.EmbeddingModel(device="cpu")._load_model()
+
+
+def test_the_guard_holds_for_the_model_itself(folder):
+    from brainlayer.bge_direct import DirectBGE
+
+    with pytest.raises(RuntimeError, match=embeddings.FORBID_MODEL_LOAD_ENV):
+        DirectBGE(folder, "cpu", TINY)
 
 
 def test_the_memory_cap_is_set_before_the_weights_load(folder, general, monkeypatch):
