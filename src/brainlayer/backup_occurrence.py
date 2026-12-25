@@ -78,6 +78,32 @@ def verified_upload(due, now):
     return backup_facts(_upload_receipts(due, now), as_of=now).offsite_verified_at is not None
 
 
+def finished_snapshot(due, now):
+    """Proof that an interrupted run already took this occurrence's snapshot, or None.
+
+    Metadata only: the upload child checks the archive's hash under its own staging lock.
+    """
+    staging = Path(os.environ.get("BRAINLAYER_BACKUP_STAGING_DIR", str(backup.DEFAULT_STAGING_DIR))).expanduser()
+    try:
+        receipts = [
+            row for row in _upload_receipts(due, now) if dt.datetime.fromisoformat(row["snapshot_created_at"]) >= due
+        ]
+        facts = backup_facts(receipts, as_of=now)
+        if facts.offsite_verified_at is not None:
+            return {"snapshot_created_at": facts.offsite_verified_at.isoformat(), "offsite_verified": True}
+        if facts.local_archive is None:
+            return None
+        path, created = Path(facts.local_archive[0]), facts.local_archive[1]
+        artifact = next(row["local_artifact"] for row in reversed(receipts) if row.get("snapshot") == str(path))
+        identity = priority.archive_identity(path)
+        if path.parent.resolve() != staging.resolve() or identity is None or identity[2] != artifact["size"]:
+            return None
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+        LOG.warning("Interrupted backup's snapshot could not be confirmed: %s", type(exc).__name__)
+        return None
+    return {"snapshot_created_at": created.isoformat(), "offsite_verified": False}
+
+
 def recovered_upload_proof(entry, now, target):
     """Bind dedicated Drive recovery to the admitted DB and local date, even after a time edit."""
     if not entry or not target or entry.get("database") != priority.database_identity():

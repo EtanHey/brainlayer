@@ -1266,7 +1266,7 @@ async def run_calendar(
     # Recovery owes only its selected steps; a nightly owes its plan even if startup fails.
     expected_steps = () if recovery or dispatch else (steps.candidates if planned else steps)
     dated_snapshot = snapshot_schedule or snapshot_recovery
-    occurrence = None
+    occurrence, finished_snapshot = None, None
     loop = asyncio.get_running_loop()
     try:
         await _blocking(custody.recover, min(1, shutdown_timeout / 2))
@@ -1333,6 +1333,10 @@ async def run_calendar(
             steps = tuple(step for step in steps.candidates if step.name == "backup-snapshot")
         elif dispatch:
             steps = job_schedules.selected_steps(plan, due)
+            database = job_schedules.DATABASE
+            if not dated_snapshot and database in due and job_schedules.interrupted(entries.get(database)):
+                # The dated occurrence proves this on the primary host. Elsewhere, read the receipts.
+                finished_snapshot = await _blocking(backup_occurrence.finished_snapshot, due[database], now_fn())
         elif planned and not failed_recovery:
             marker = dt.date.fromisoformat(state["last_weekly"]) if state.get("last_weekly") else None
             steps = steps.select(marker)
@@ -1426,7 +1430,8 @@ async def run_calendar(
                 await _blocking(job_schedules.mark, directory, entries, job_id, job_due, "ok", "satisfied-by-weekly")
                 continue
             tracked = dated_snapshot and step.name == "backup-snapshot"
-            reused = tracked and occurrence is not None and occurrence["snapshot_created_at"] is not None
+            captured = occurrence if tracked else finished_snapshot if step.name == "backup-snapshot" else None
+            reused = captured is not None and captured["snapshot_created_at"] is not None
             try:
                 if failed_recovery:
                     blocked, window, window_reason = await _blocking(
@@ -1457,8 +1462,8 @@ async def run_calendar(
                         directory,
                         event="snapshot-reused",
                         scheduled_date=date.isoformat(),
-                        snapshot_created_at=occurrence["snapshot_created_at"],
-                        offsite_verified=occurrence["offsite_verified"],
+                        snapshot_created_at=captured["snapshot_created_at"],
+                        offsite_verified=captured["offsite_verified"],
                     )
                     code = 0
                 elif tracked and occurrence is None:
@@ -1541,7 +1546,7 @@ async def run_calendar(
                                         code, reason = 75, "database-reservation"
                                     else:
                                         if job_due:
-                                            # Claim before spawn. A vanished child may have effected the change.
+                                            # Claim before spawn. If this runner vanishes, due_jobs retries, with a limit.
                                             await _blocking(
                                                 job_schedules.mark, directory, entries, job_id, job_due, "running"
                                             )

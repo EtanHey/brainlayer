@@ -27,6 +27,8 @@ HELD_STEPS = frozenset({"maintenance-nightly", "maintenance-weekly", "repair-fts
 WEEKLY = {"maintenance-weekly", "decay", "repair-fts"}
 RESIDENT = {"watch": "Read", "hotlane": "Keep search ready", "drain": "Save queue"}
 INTERNAL = {"index", "p0-counter"}
+# Retries after a cut, per occurrence. The upload recovery uses it for attempts without progress.
+RECOVERY_ATTEMPTS = 2
 INDEPENDENT_REASON = "Jobs have independent schedules. Use the updated Jobs page to change them."
 
 
@@ -162,6 +164,48 @@ def hold_retry_at(row, now):
     return retry
 
 
+def owner_gone(entry):
+    """True only if the runner that claimed this entry cannot still be alive. Unknown is False."""
+    from .supervisor_guard import start_time
+
+    pid, birth = entry.get("pid"), entry.get("birth")
+    if type(pid) is not int or pid <= 0:
+        return False
+    try:
+        actual = start_time(pid)
+    except (OSError, RuntimeError):
+        return False
+    if actual is not None:
+        return bool(birth) and actual != birth
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, PermissionError):
+        # No such process, or one of another user: after a restart a root daemon can hold the
+        # pid, and its birth is unreadable to us. The runner had our uid, so it is gone too.
+        return True
+    except (OSError, OverflowError):
+        return False
+    return False
+
+
+def interrupted(entry):
+    """The last attempt was cut off (restart, kill, stop signal) before it could finish."""
+    return bool(entry) and (entry["state"] == "stopped" or (entry["state"] == "running" and owner_gone(entry)))
+
+
+def _interruptions(entry):
+    count = entry.get("interruptions", 0)
+    return count if type(count) is int and count >= 0 else RECOVERY_ATTEMPTS  # Damage never adds attempts.
+
+
+def _retryable(last, date):
+    if last.get("upload_pending") or last.get("snapshot_pending") or last["due_at"] != date.isoformat():
+        return False
+    if last["state"] == "deferred":
+        return True
+    return _interruptions(last) < RECOVERY_ATTEMPTS and interrupted(last)
+
+
 def due_jobs(rows, entries, now):
     due = {}
     for name, row in rows.items():
@@ -172,16 +216,7 @@ def due_jobs(rows, entries, now):
         if row.get("legacy_quiet_window") and not legacy_hold_eligible(row, now):
             continue
         last = entries.get(name)
-        if (
-            last
-            and dt.date.fromisoformat(last["due_at"][:10]) >= date.date()
-            and (
-                last.get("upload_pending")
-                or last.get("snapshot_pending")
-                or last["state"] != "deferred"
-                or last["due_at"] != date.isoformat()
-            )
-        ):
+        if last and dt.date.fromisoformat(last["due_at"][:10]) >= date.date() and not _retryable(last, date):
             continue
         due[name] = date
     return due
@@ -203,7 +238,13 @@ def mark(
     from .migration_journal import sync_directory
     from .supervisor_guard import start_time
 
+    # Count a cut when its entry is replaced, by whatever comes next, so a deferral cannot reset it.
+    last, interruptions = entries.get(name), 0
+    if last and last["due_at"] == due.isoformat():
+        interruptions = _interruptions(last) + interrupted(last)
     entries[name] = {"due_at": due.isoformat(), "state": status, "reason": reason}
+    if interruptions:
+        entries[name]["interruptions"] = interruptions
     if retry_at is not None:
         entries[name]["retry_at"] = retry_at.isoformat()
     if name == DATABASE:
@@ -281,11 +322,8 @@ def scheduled_row(name, row, now, entries, due):
         # Moving an already attempted row later today does not create another occurrence.
         next_date = occurrence(row, next_date, future=True)
     state = last.get("state", "scheduled")
-    if state == "running":
-        from .supervisor_guard import start_time
-
-        if not last.get("birth") or start_time(last["pid"]) != last["birth"]:
-            state = "interrupted"
+    if state == "running" and owner_gone(last):
+        state = "interrupted"
     if not row["enabled"]:
         state = "off"
     elif name in due:

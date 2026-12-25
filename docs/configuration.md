@@ -349,6 +349,14 @@ backup's daily calendar trigger. Sleep or writer contention can delay a job. The
 `due_at`, `execution_state` and `last_attempt` fields report due work and dispatch outcomes.
 Database backup requires a verified local snapshot before upload.
 
+A job cut off by a restart, a kill or a stop signal is due again for the same occurrence, under the
+same reservation and quiet-window rules as any late run. This applies when `last_attempt.state` is
+`stopped`, or `running` with a recorded process that no longer exists. A live process, or one that
+cannot be identified, still blocks. Each occurrence gets two such retries, counted in
+`last_attempt.interruptions`. After that the job waits for its next scheduled time, and a cut-off
+run shows as `interrupted`. The hourly transcript and upload recoveries keep their own rules. If the
+database snapshot was already verified before the cut, the retry goes straight to the upload.
+
 The nightly check-up and weekly clean check for queue writes in the last
 three minutes before pausing other jobs and again after the pause. If the settings file is
 ambiguous or unreadable, the calendar skips the queue check and the job decides for itself

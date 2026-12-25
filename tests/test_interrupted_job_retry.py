@@ -1,0 +1,372 @@
+"""A job cut off by a restart is due again the same day; a live or unreadable owner still blocks it."""
+
+import asyncio
+import datetime as dt
+import json
+import os
+import signal
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from brainlayer import backup_daily, job_schedule_api, job_schedules
+from brainlayer import maintenance_calendar as calendar
+from brainlayer.migration_runtime import LaunchdRuntime
+from brainlayer.supervisor_guard import start_time
+from tests import test_backup_schedule as legacy
+from tests import test_job_schedules as schedules
+from tests.test_consolidation_plan import DOMAIN
+
+setup = legacy.setup
+job_app_host = legacy.job_app_host
+installed = legacy.installed
+
+GONE = 2147483647
+NOON = dt.datetime(2026, 12, 6, 12, tzinfo=dt.UTC)  # A Sunday, so every weekly row is due too.
+
+
+def schedule_row(name, wall="10:00"):
+    row = dict(enabled=True, time=wall, weekday=7 if name in job_schedules.WEEKLY else None)
+    if name in job_schedules.HELD_STEPS:
+        row["legacy_quiet_window"] = False
+    return row | dict(source="setting", revision="one", effective_at="2026-11-01T00:00:00+00:00")
+
+
+def running(due, pid=GONE, birth="earlier-process", **extra):
+    return dict(due_at=due.isoformat(), state="running", reason=None, pid=pid, birth=birth) | extra
+
+
+def is_due(name, entry, now=NOON):
+    return name in job_schedules.due_jobs({name: schedule_row(name)}, {name: entry}, now)
+
+
+@pytest.mark.parametrize("name", job_schedules.JOBS)
+def test_every_job_whose_owner_is_gone_is_due_again_the_same_day(name):
+    due = NOON.replace(hour=10)
+    assert is_due(name, running(due))
+    assert is_due(name, dict(due_at=due.isoformat(), state="stopped", reason=None))
+    assert not is_due(name, running(due, os.getpid(), start_time(os.getpid())))
+    for finished in ("ok", "failed"):
+        assert not is_due(name, dict(due_at=due.isoformat(), state=finished, reason=None))
+
+
+@pytest.mark.parametrize("name", sorted(job_schedules.HELD_STEPS))
+def test_interrupted_held_job_waits_for_its_quiet_window(name):
+    row = schedule_row(name, "04:00") | {"legacy_quiet_window": True}
+    due = NOON.replace(hour=4)
+    entries = {name: running(due)}
+    assert not job_schedules.due_jobs({name: row}, entries, NOON)
+    assert job_schedules.due_jobs({name: row}, entries, NOON.replace(hour=4, minute=5)) == {name: due}
+
+
+@pytest.mark.parametrize(
+    ("owner", "retried"),
+    [("reused-pid", True), ("other-user-pid", True), ("live", False), ("unreadable", False), ("no-birth", False)],
+)
+def test_only_a_provably_gone_owner_is_retried(monkeypatch, owner, retried):
+    due = NOON.replace(hour=10)
+    pid, birth = os.getpid(), start_time(os.getpid())
+    if owner == "reused-pid":
+        birth = "earlier-process"
+    elif owner == "other-user-pid":
+        if os.getuid() == 0:
+            pytest.skip("Every process is readable as root")
+        pid, birth = 1, "earlier-process"  # A restart often hands a low pid to a root daemon.
+    elif owner == "no-birth":
+        birth = None
+    elif owner == "unreadable":
+        monkeypatch.setattr("brainlayer.supervisor_guard.start_time", lambda _pid: None)
+    entry = running(due, pid, birth)
+    assert is_due("decay", entry) is retried
+    row = schedule_row("decay")
+    state = job_schedules.scheduled_row("decay", row, NOON, {"decay": entry}, {})["execution_state"]
+    assert state == ("interrupted" if retried else "running")
+
+
+def test_a_job_that_keeps_dying_stops_after_the_recovery_attempt_limit(tmp_path):
+    due, entries, starts = NOON.replace(hour=10), {}, 0
+    while is_due("decay", entries.get("decay", dict(due_at="2026-12-01T10:00:00+00:00", state="ok"))):
+        # A deferral between two cuts must not hand out fresh attempts.
+        job_schedules.mark(tmp_path, entries, "decay", due, "deferred", "supervisor-status-unavailable")
+        job_schedules.mark(tmp_path, entries, "decay", due, "running")
+        entries["decay"].update(pid=GONE)
+        starts += 1
+        assert starts < 10
+    assert starts == 1 + job_schedules.RECOVERY_ATTEMPTS == 3
+    assert job_schedules.ledger(tmp_path)["decay"]["interruptions"] == job_schedules.RECOVERY_ATTEMPTS
+    row = schedule_row("decay")
+    assert job_schedules.scheduled_row("decay", row, NOON, entries, {})["execution_state"] == "interrupted"
+    following = NOON + dt.timedelta(weeks=1)
+    assert is_due("decay", entries["decay"], following)
+    job_schedules.mark(tmp_path, entries, "decay", following.replace(hour=10), "running")
+    assert "interruptions" not in entries["decay"]
+
+
+@pytest.mark.parametrize("count", [None, "1", -1, True, 1.0])
+def test_a_damaged_attempt_count_blocks_instead_of_resetting(count):
+    assert not is_due("decay", running(NOON.replace(hour=10), interruptions=count))
+
+
+def test_own_claim_is_not_counted_as_an_interruption(tmp_path):
+    due, entries = NOON.replace(hour=10), {}
+    for status in ("running", "running", "ok"):  # The database job claims for its snapshot, then its upload.
+        job_schedules.mark(tmp_path, entries, "backup-daily", due, status)
+        assert "interruptions" not in entries["backup-daily"]
+
+
+@pytest.fixture
+def lane(installed, monkeypatch):
+    """A made-up home with one due job, a recording child and no real supervisor."""
+    home, runner = installed
+    log = home / "backup.jsonl"
+    for name, value in {
+        "HOME": home,
+        "BRAINLAYER_DB": home / "fixture.db",
+        "BRAINLAYER_ENV_FILE": home / "test.env",
+        "BRAINLAYER_JOB_ALERT_PATH": home / "alerts.json",
+        "BRAINLAYER_MACHINE_ID": "test-machine",
+        "BRAINLAYER_BACKUP_LOG_PATH": log,
+        "BRAINLAYER_BACKUP_LOG_PROVENANCE": "real",
+        "BRAINLAYER_BACKUP_STAGING_DIR": home,
+        "BRAINLAYER_BACKUP_SNAPSHOT_TIMEOUT_SECONDS": "120",
+    }.items():
+        monkeypatch.setenv(name, str(value))
+    monkeypatch.setattr(calendar.maintenance_control, "control_client", lambda: fixture_client(home))
+    runtime = LaunchdRuntime(DOMAIN, runner)
+    assert legacy.set_time(home, runner, off=True)["status"] == "ok"
+    rows = schedules.indexed(job_schedule_api.list_jobs(home, runtime))
+    now = dt.datetime.now().astimezone().replace(hour=14, minute=5, second=0, microsecond=0) + dt.timedelta(days=1)
+    lib = home / "fake-lib"
+    lib.mkdir()
+    child = lib / "brainlayer-env-run.sh"
+    child.write_text(
+        "#!/bin/sh\n"
+        'job="$BRAINLAYER_LAUNCHD_SERVICE"\n'
+        'if [ "$job" = backup-daily ]; then job="$BRAINLAYER_BACKUP_PHASE"; fi\n'
+        # Use up the marker before reporting the start: the test kills as soon as it sees the start.
+        'hang=; if [ -f "$HOME/hang-$job" ]; then rm "$HOME/hang-$job"; hang=1; fi\n'
+        'echo "$job" >> "$HOME/started"\n'
+        'if [ -n "$hang" ]; then exec sleep 60; fi\n'
+    )
+    child.chmod(0o755)
+
+    def enable(name):
+        with monkeypatch.context() as clock:
+            clock.setattr(job_schedule_api, "local_now", lambda: now.replace(hour=0, minute=0))
+            saved = schedules.change(home, runtime, name, rows[name], time="14:00", on=True)
+        assert saved["status"] == "ok"
+
+    directory = job_schedules.directory_for(home)
+    plan = calendar.calendar_steps(sys.executable, "inert", lib, now.date())
+    value = SimpleNamespace(home=home, now=now, directory=directory, lib=lib, plan=plan, enable=enable, log=log)
+    value.started = lambda: (home / "started").read_text().split() if (home / "started").exists() else []
+    value.ledger = lambda: job_schedules.ledger(directory)
+    value.events = lambda: [json.loads(line) for line in (directory / "runs.jsonl").read_text().splitlines()]
+    value.tick = lambda now=now, **options: asyncio.run(
+        calendar.run_calendar(plan, directory, home / "logs", per_job=True, now_fn=lambda: now, **options)
+    )
+    return value
+
+
+def fixture_client(home):
+    return SimpleNamespace(path=Path(home) / "socket", request=lambda: {}, _disabled=lambda *_a, **_k: set())
+
+
+RUNNER = """
+    import asyncio, datetime as dt, os, signal, sys
+    from pathlib import Path
+    from types import SimpleNamespace
+    from brainlayer import job_schedules
+    from brainlayer import maintenance_calendar as calendar
+
+    home, now, die_before = Path(sys.argv[1]), dt.datetime.fromisoformat(sys.argv[2]), sys.argv[3]
+    calendar.maintenance_control.control_client = lambda: SimpleNamespace(
+        path=home / "socket", request=lambda: {}, _disabled=lambda *a, **k: set()
+    )
+    mark = job_schedules.mark
+
+    def dying(directory, entries, name, due, status, *args, **kwargs):
+        if status == die_before:
+            os.kill(os.getpid(), signal.SIGKILL)
+        return mark(directory, entries, name, due, status, *args, **kwargs)
+
+    job_schedules.mark = dying
+    plan = calendar.calendar_steps(sys.executable, "inert", home / "fake-lib", now.date())
+    sys.exit(
+        asyncio.run(
+            calendar.run_calendar(
+                plan, job_schedules.directory_for(home), home / "logs",
+                per_job=True, now_fn=lambda: now, install_signals=True,
+            )
+        )
+    )
+"""
+
+
+def cut(lane, *, hang=None, sig=None, die_before="never"):
+    """Run a real dispatcher process and end it the way a restart does."""
+    seen = len(lane.started())
+    if hang:
+        (lane.home / f"hang-{hang}").touch()
+    runner = subprocess.Popen(
+        [sys.executable, "-c", textwrap.dedent(RUNNER), str(lane.home), lane.now.isoformat(), die_before]
+    )
+    try:
+        if hang:
+            deadline = time.monotonic() + 30
+            while hang not in lane.started()[seen:]:
+                assert runner.poll() is None and time.monotonic() < deadline
+                time.sleep(0.05)
+            runner.send_signal(sig)
+        code = runner.wait(30)
+    finally:
+        if runner.poll() is None:
+            runner.kill()
+            runner.wait()
+    # The guard reaps the child and only then lets go of the calendar lock.
+    deadline = time.monotonic() + 40
+    while not calendar._probe_calendar_custody(lane.directory):
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    return code
+
+
+@pytest.mark.parametrize("sig", [signal.SIGKILL, signal.SIGTERM])
+def test_job_cut_off_by_a_restart_runs_again_the_same_day(lane, sig):
+    lane.enable("jsonl-backup")
+    cut(lane, hang="jsonl-backup", sig=sig)
+    assert lane.ledger()["jsonl-backup"]["state"] == ("running" if sig == signal.SIGKILL else "stopped")
+    assert lane.tick() == 0
+    assert lane.started() == ["jsonl-backup"] * 2
+    assert lane.ledger()["jsonl-backup"]["state"] == "ok"
+    assert lane.tick() == 0
+    assert lane.started() == ["jsonl-backup"] * 2
+
+
+def test_stop_during_the_snapshot_leaves_a_claim_that_is_retried(lane):
+    """The 24 Dec shape: the runner exits in order, yet nothing replaces the snapshot's claim."""
+    lane.enable("backup-daily")
+    assert cut(lane, hang="snapshot", sig=signal.SIGTERM) == 1
+    rows = [row for row in lane.events() if row["event"] in {"finished", "summary"}]
+    assert [(row["event"], row.get("status")) for row in rows] == [
+        ("finished", "stopped"),
+        ("finished", "skipped"),
+        ("summary", None),
+    ]
+    assert lane.ledger()["backup-daily"]["state"] == "running"
+    lane.tick()
+    assert lane.started() == ["snapshot", "snapshot", "upload"]
+
+
+def test_restart_between_step_end_and_ledger_write_is_retried(lane):
+    lane.enable("jsonl-backup")
+    assert cut(lane, die_before="ok") == -signal.SIGKILL
+    assert [row["status"] for row in lane.events() if row["event"] == "finished"] == ["ok"]
+    assert lane.ledger()["jsonl-backup"]["state"] == "running"
+    assert lane.tick() == 0
+    assert lane.started() == ["jsonl-backup"] * 2
+    assert lane.ledger()["jsonl-backup"]["state"] == "ok"
+
+
+def test_two_dispatchers_at_once_start_one_run(lane, monkeypatch):
+    lane.enable("jsonl-backup")
+    due = lane.now.replace(minute=0)
+    lane.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (lane.directory / "job-occurrences.json").write_text(json.dumps({"jsonl-backup": running(due)}))
+    (lane.directory / "job-occurrences.json").chmod(0o600)
+    both_saw_it_due, admit, local = threading.Barrier(2, timeout=20), calendar._admit_calendar, threading.local()
+
+    async def together(*args, **kwargs):
+        # Both have read the ledger and found the job due; neither has the lock yet.
+        assert not getattr(local, "met", False)
+        local.met = True
+        await asyncio.to_thread(both_saw_it_due.wait)
+        return await admit(*args, **kwargs)
+
+    monkeypatch.setattr(calendar, "_admit_calendar", together)
+    codes = []
+    threads = [threading.Thread(target=lambda: codes.append(lane.tick())) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+    assert codes == [0, 0]
+    assert lane.started() == ["jsonl-backup"]
+    assert lane.ledger()["jsonl-backup"]["state"] == "ok"
+
+
+def finished_receipt(lane, *, minutes=2, **extra):
+    archive = lane.home / f"{lane.now.date()}.db.zst"
+    archive.write_bytes(b"verified archive")
+    created = (lane.now.replace(minute=0) + dt.timedelta(minutes=minutes)).isoformat()
+    row = dict(
+        db=str(lane.home / "fixture.db"),
+        snapshot=str(archive),
+        snapshot_created_at=created,
+        attempted_at=created,
+        machine_id="test-machine",
+        drive_folder="/".join(backup_daily.default_drive_folder_parts("test-machine")),
+        backup_log_provenance="real",
+        local_verified=True,
+        local_integrity="ok",
+        local_integrity_pragma="integrity_check",
+        local_artifact=backup_daily._upload_identity(archive),
+        uploaded=False,
+        verified=False,
+    )
+    lane.log.write_text(json.dumps(row | extra) + "\n")
+    return archive
+
+
+@pytest.mark.parametrize("dated", [False, True], ids=["m1", "m4"])
+@pytest.mark.parametrize("hours", [0, 8])
+def test_cut_after_the_snapshot_continues_with_the_upload(lane, dated, hours):
+    """Also after a long outage: the backup's own reuse check stops at six hours."""
+    lane.enable("backup-daily")
+    cut(lane, hang="upload", sig=signal.SIGKILL)
+    assert lane.started() == ["snapshot", "upload"]
+    finished_receipt(lane)
+    lane.tick(now=lane.now + dt.timedelta(hours=hours), snapshot_schedule=dated)
+    assert lane.started() == ["snapshot", "upload", "upload"]
+    assert [row["event"] for row in lane.events()].count("snapshot-reused") == 1
+    # No Drive proof was written, so the hourly upload recovery owns the rest.
+    assert lane.ledger()["backup-daily"]["upload_pending"]
+
+
+def test_cut_after_the_drive_copy_was_verified_takes_no_new_snapshot(lane):
+    lane.enable("backup-daily")
+    cut(lane, hang="upload", sig=signal.SIGKILL)
+    finished_receipt(lane, uploaded=True, verified=True, local_removed=True).unlink()
+    assert lane.tick() == 0
+    assert "snapshot" not in lane.started()[2:]
+    assert lane.ledger()["backup-daily"]["state"] == "ok"
+
+
+@pytest.mark.parametrize("proof", ["missing", "truncated", "before-the-slot", "revoked", "unreadable"])
+def test_unproven_snapshot_is_taken_again(lane, proof):
+    lane.enable("backup-daily")
+    cut(lane, hang="upload", sig=signal.SIGKILL)
+    archive = finished_receipt(
+        lane,
+        minutes=-60 if proof == "before-the-slot" else 2,
+        **({"verification_error": "fixture"} if proof == "revoked" else {}),
+    )
+    if proof == "missing":
+        archive.unlink()
+    elif proof == "truncated":
+        archive.write_bytes(b"verified")
+    elif proof == "unreadable":
+        lane.log.write_text('{"snapshot": \n')
+    if proof == "unreadable":
+        # Drive proof cannot be read either, so the run still ends in an error, as before.
+        with pytest.raises(backup_daily.BackupReceiptUnreadableError):
+            lane.tick()
+    else:
+        lane.tick()
+    assert lane.started()[2:] == ["snapshot", "upload"]
