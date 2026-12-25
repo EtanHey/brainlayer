@@ -122,6 +122,13 @@ EXCEPTIONS: tuple[CoverageException, ...] = (
         f"{_APP_SUPPORT}/Codex/artifact-sessions/runtime-generations/generation-??????/runtime/node_modules",
         "installed packages of the Codex app's runtime",
     ),
+    CoverageException(".codex/.tmp/marketplaces", "checked-out copies of plugin repositories"),
+    CoverageException(
+        ".local/share/skill-creator-evals", "test runs with invented memories; the results are in that repository"
+    ),
+    CoverageException(
+        f"{_APP_SUPPORT}/Grok Bot/dune-reliability", "the app's own crash and restart records, no conversations"
+    ),
     CoverageException(f"{_APP_SUPPORT}/com.apple.*", "macOS data; reading it can ask for permission"),
     CoverageException(f"{_APP_SUPPORT}/AddressBook", "contacts; reading them asks for permission"),
     CoverageException(f"{_APP_SUPPORT}/CallHistory*", "phone calls; reading them asks for permission"),
@@ -145,7 +152,7 @@ class PendingDecision:
     """A known store that is not backed up until someone decides how. Always shown, never green."""
 
     name: str
-    pattern: str  # home-relative
+    pattern: str  # home-relative, a store or a whole folder
     reason: str
 
 
@@ -159,6 +166,16 @@ PENDING: tuple[PendingDecision, ...] = (
         "cursor app database",
         f"{_APP_SUPPORT}/Cursor/User/globalStorage/state.vscdb",
         "keeps the account's login tokens in the same file as its chats",
+    ),
+    PendingDecision(
+        "codex thread history",
+        ".codex/thread_history_*.sqlite",
+        "holds session content that Codex seems to build from its session files, which is not tested yet",
+    ),
+    PendingDecision(
+        "t3 attachments",
+        ".t3/userdata/attachments",
+        "files attached to T3 messages; decided together with T3's database",
     ),
 )
 

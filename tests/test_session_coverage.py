@@ -170,22 +170,45 @@ NOT_SESSIONS = (
     f"{TOKENLAYER_BACKUP}/ratchet-live/tests/fixtures/cursor/native.jsonl",
     f"{CODEX_RUNTIME}/runtime/node_modules/@scope/package/package.json",
     f"{APP_SUPPORT}/FaceTime/Chats/calls.json",
+    ".codex/.tmp/marketplaces/a/plugin/threads/checks.json",
+    ".local/share/skill-creator-evals/run/sessions/a.jsonl",
+    f"{APP_SUPPORT}/Grok Bot/dune-reliability/sessions/a.clean.json",
 )
-# Nobody has decided about these yet.
-NOT_JUDGED = {
-    ".t3/userdata/attachments/a.jsonl": ".t3",
-    ".codex/other/sessions/a.jsonl": ".codex",
-    ".config/skill-creator-evals/sessions/a.jsonl": "skill-creator-evals",
-    f"{APP_SUPPORT}/Grok Bot/dune-reliability/sessions/a.clean.json": "Grok Bot",
-}
 
 
-def test_source_copies_and_app_parts_are_left_out_and_what_nobody_judged_stays_red(home):
-    for relative in (*NOT_SESSIONS, *NOT_JUDGED, ".gemini/antigravity-cli/history.jsonl"):
-        put(home, relative)
+@pytest.mark.parametrize("relative", NOT_SESSIONS)
+def test_copies_test_runs_and_app_records_are_left_out(home, relative):
+    put(home, relative)
+
+    assert red(measured(home)) == []
+
+
+def test_antigravitys_history_and_summaries_are_in_the_table(home):
+    put(home, ".gemini/antigravity-cli/history.jsonl")
     store(home, ".gemini/antigravity-cli/conversation_summaries.db", "conversation_summaries")
 
-    assert measured(home)["uncovered"] == dict.fromkeys(NOT_JUDGED.values(), 1)
+    assert red(measured(home)) == []
+
+
+def test_a_codex_thread_store_waits_for_a_decision_also_when_it_cannot_be_read(home, tmp_path):
+    path = put(home, ".codex/thread_history_1.sqlite", b"SQLite format 3\0" + b"damaged" * 1000)
+    memory = tmp_path / "memory.json"
+    assert red(measured(home, pending=[], memory_path=memory)) == ["could not be checked: .codex 1"]
+
+    document = measured(home, memory_path=memory)
+    assert red(document) == []
+    assert list(document["decision_pending"]) == ["codex thread history"]
+    assert path.as_posix() not in memory.read_text()
+
+
+def test_t3_attachments_wait_for_a_decision_as_a_whole_folder(home, tmp_path):
+    put(home, ".t3/userdata/attachments/thread/a.jsonl")
+    memory = tmp_path / "memory.json"
+    assert red(measured(home, pending=[], memory_path=memory)) == ["not in the backup: .t3 1"]
+
+    document = measured(home, memory_path=memory)
+    assert red(document) == [], "the gap an earlier night remembered ends too"
+    assert list(document["decision_pending"]) == ["t3 attachments"]
 
 
 @pytest.mark.parametrize(
@@ -208,6 +231,14 @@ def test_source_copies_and_app_parts_are_left_out_and_what_nobody_judged_stays_r
         (f"{CODEX_RUNTIME}/a.json", "Codex"),
         (f"{CODEX_RUNTIME}/runtime/sessions/a.json", "Codex"),
         (f"{APP_SUPPORT}/FaceTime Agent/sessions/a.json", "FaceTime Agent"),
+        (".codex/.tmp/sessions/a.jsonl", ".codex"),
+        (".codex/marketplaces/sessions/a.jsonl", ".codex"),
+        (".codex/thread_history_1.jsonl", ".codex"),
+        (".local/share/skill-creator/sessions/a.jsonl", "skill-creator"),
+        (".local/share/skill-creator-evals-app/sessions/a.jsonl", "skill-creator-evals-app"),
+        (f"{APP_SUPPORT}/Grok Bot/sessions/a.json", "Grok Bot"),
+        (f"{APP_SUPPORT}/Grok Bot/dune/sessions/a.json", "Grok Bot"),
+        (".t3/userdata/sessions/a.jsonl", ".t3"),
     ],
 )
 def test_a_session_beside_a_left_out_copy_is_still_found(home, relative, name):
@@ -246,6 +277,7 @@ def test_a_finished_session_in_no_archive_turns_the_row_red(home):
     "relative, name",
     [
         (".t3/userdata/statev2.sqlite", "t3 database"),
+        (".codex/thread_history_1.sqlite", "codex thread history"),
         (f"{APP_SUPPORT}/Cursor/User/globalStorage/state.vscdb", "cursor app database"),
     ],
 )
