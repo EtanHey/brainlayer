@@ -1618,6 +1618,7 @@ def health_check_command(
         health_event_logging,
         run_health_check,
     )
+    from ..session_coverage import coverage_lines
 
     resolved_db_path = db or get_db_path()
 
@@ -1665,6 +1666,10 @@ def health_check_command(
             rprint(f"[red]{issue.severity}[/] {issue.code}: {issue.message}")
         for action in result.actions:
             rprint(f"[yellow]action[/] {action}")
+        for note in result.session_coverage_notes:
+            rprint(f"[yellow]note[/] {note}")
+        for line in coverage_lines(result.session_coverage):
+            typer.echo(line)
     raise typer.Exit(0 if result.ok else 1)
 
 

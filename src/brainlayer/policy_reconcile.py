@@ -38,11 +38,8 @@ def transition(old, new):
     )
 
 
-def plan(previous, templates):
-    old = bytes.fromhex(previous["manifest_bytes"])
-    if hashlib.sha256(old).hexdigest() != previous["manifest_sha256"]:
-        raise ValueError("invalid manifest custody hash")
-    document = json.loads(old)
+def apply_templates(document, templates):
+    """Give each installed component the resource policy of this keg's template, in place."""
     for label, record in document.items():
         try:
             raw = read_owned(templates / f"{label}.plist")
@@ -61,6 +58,14 @@ def plan(previous, templates):
         for key in RESOURCE_POLICY_KEYS:
             record["plist"].pop(key, None)
         record["plist"].update(requested)
+    return document
+
+
+def plan(previous, templates):
+    old = bytes.fromhex(previous["manifest_bytes"])
+    if hashlib.sha256(old).hexdigest() != previous["manifest_sha256"]:
+        raise ValueError("invalid manifest custody hash")
+    document = apply_templates(json.loads(old), templates)
     result = transition(old, json.dumps(document).encode())
     return result if result["diff"] else None
 

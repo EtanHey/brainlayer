@@ -393,6 +393,30 @@ def test_embedding_daemon_evidence_reaches_evaluate_only_for_1686_observations()
     assert "embedding_activity" not in ops[4]["facts"]
 
 
+def test_transcripts_replay_tells_no_measurement_from_no_gap():
+    """#2021: a lost coverage measurement is UNOBSERVED, or red once a night is logged; never "no gap"."""
+
+    def state(tick, rec, cov, due="FALSE", ver="0"):
+        return {
+            "now": tick,
+            "lastTick": tick,
+            "ver": ver,
+            "st": '[transcripts |-> "red"]',
+            "lastObs": f'[rec |-> "{rec}", cov |-> "{cov}", due |-> {due}]',
+        }
+
+    steps = [("seen", "gap"), ("seen", "none"), ("unobs", "clean", "TRUE"), ("unobs", "none", "TRUE")]
+    states = [state("-1", "unobs", "none")] + [state(str(i), *step) for i, step in enumerate(steps)]
+    ops = replay.pipe_ops(states, "transcripts")
+    assert [op["facts"]["transcripts_uncovered"] for op in ops] == [
+        ["bool", True],
+        ["unobs"],
+        ["bool", False],
+        ["bool", True],
+    ]
+    assert [op["facts"]["transcripts_verified_at"] for op in ops] == [["at", 0], ["at", 0], ["unobs"], ["unobs"]]
+
+
 def _ci_filter(name: str) -> set[str]:
     """The paths-filter globs CI uses to decide whether the backup-verdict job runs."""
     lines = (checker.REPO / ".github" / "workflows" / "ci.yml").read_text().splitlines()

@@ -55,6 +55,8 @@
     "slow_check_stage",
     "t3_health",
     "jsonl_backup",
+    "session_coverage",
+    "session_coverage_notes",
     "unindexed_agents",
     "agent_census_incomplete"
   ],

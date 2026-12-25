@@ -20,11 +20,11 @@
         <string>__CONFIG__</string>
     </array>
     <key>StartInterval</key>
-    <integer>300</integer>
+    <integer>120</integer>
     <key>RunAtLoad</key>
     <true/>
     <key>ProcessType</key>
-    <string>Background</string>
+    <string>Standard</string>
     <key>StandardErrorPath</key>
     <string>__LOG_DIR__/health-relay.err.log</string>
 </dict>
