@@ -1,5 +1,6 @@
 """A text search that runs out of time keeps what it ranked, and a finished one is unchanged."""
 
+import json
 import random
 from types import SimpleNamespace
 
@@ -31,17 +32,21 @@ def _note(store, text, kind="note", **kwargs):
     return store_memory(store, None, text, kind, **kwargs)["id"]
 
 
-def _search(store, query, **kwargs):
+def _search(store, query, n_results=5, **kwargs):
     with search_profile.collect() as stages:
         ids = store.hybrid_search(
             query_embedding=None,
             query_text=query,
-            n_results=5,
+            n_results=n_results,
             brainbar_helper_fast_profile=True,
             warm_rrf=True,
             **kwargs,
         )["ids"][0]
     return ids, stages
+
+
+def _ranks_rows(sql):
+    return "ORDER BY f.rank" in sql or "ORDER BY +rank" in sql
 
 
 def _clock_by_ranked_rows(store, monkeypatch, rows_per_budget):
@@ -55,11 +60,10 @@ def _clock_by_ranked_rows(store, monkeypatch, rows_per_budget):
     monkeypatch.setattr(search_repo, "time", SimpleNamespace(monotonic=lambda: clock.now, time=search_repo.time.time))
 
     def charge(_cursor, sql, bindings):
-        if "ORDER BY f.rank" in sql:
-            limits = [op for op in (">=", "<") if f"f.rowid {op} ?" in sql]
-            where = "".join(f" AND rowid {op} ?" for op in limits)
+        if _ranks_rows(sql):
+            low = bindings[1] if "rowid >= ?" in sql else 0
             matches = side.execute(
-                f"SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH ?{where}", bindings[: 1 + len(limits)]
+                "SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH ? AND rowid >= ?", (bindings[0], low)
             ).fetchall()[0][0]
             clock.ranked.append(matches)
             clock.now += matches * clock.cost
@@ -80,8 +84,13 @@ def _clock_by_ranked_rows(store, monkeypatch, rows_per_budget):
 
 def _whole_ranking(store, query, **kwargs):
     """The same search as one FTS5 statement with no clock."""
+    from brainlayer import fts_parts
+
+    def one_statement(terms, limit, _part_rows, index, **_kwargs):
+        return index.stream(" OR ".join(terms), limit), True
+
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(search_repo, "_BRAINBAR_HELPER_FTS_PART_ROWS", 10**9, raising=False)
+        patch.setattr(fts_parts, "rank_in_parts", one_statement)
         patch.setattr(search_repo, "_BRAINBAR_HELPER_FTS_BUDGET_MS", 60_000)
         ids, stages = _search(store, query, **kwargs)
     assert "ftsInterrupted" not in stages
@@ -125,7 +134,7 @@ def test_stopped_clock_keeps_the_rare_note_of_a_short_query(store, monkeypatch, 
     ids, stages = _search(store, f"{COMMON} kestrel")
 
     assert ids[0] == note
-    assert clock.ranked[:2] == [1, 3 * (PART_ROWS - 1) + 1]  # The first step costs one note.
+    assert clock.ranked[:2] == [PART_ROWS, 3 * (PART_ROWS - 1) + 1]  # The first step costs one part.
     assert ("ftsInterrupted" in stages) is (budget == 10)
 
 
@@ -133,6 +142,7 @@ def test_stopped_clock_keeps_the_rare_notes_when_ranking_them_in_full_is_too_dea
     """Scoring the rare notes on every word has to read the common words, which can take all the time."""
     note = _note(store, f"kestrel {COMMON}")
     _add_common_notes(store, COMMON, 40)
+    _add_common_notes(store, "other", 60, name="other")  # So that the common words still count for something.
     clock = _clock_by_ranked_rows(store, monkeypatch, 10)
     charged = store._read_cursor
 
@@ -140,7 +150,7 @@ def test_stopped_clock_keeps_the_rare_notes_when_ranking_them_in_full_is_too_dea
         cursor = charged()
 
         def execute(sql, *bindings):
-            if "ORDER BY f.rank" in sql and " AND " in bindings[0][0]:
+            if _ranks_rows(sql) and " AND " in bindings[0][0]:
                 clock.now += 1  # Longer than the whole budget.
             return cursor.execute(sql, *bindings)
 
@@ -265,7 +275,8 @@ def test_a_word_on_most_notes_keeps_its_order(store, monkeypatch):
     _search(store, "plan")
 
     assert "weaker-0" not in expected
-    assert [([row[0] for row in rows], complete) for rows, complete in lists] == [(expected, True)]
+    rows, complete = lists[0]  # The second is the lookup of an exact opening.
+    assert complete and [row[0] for row in rows] == expected
 
 
 def _snapshot_store(store, monkeypatch):
@@ -370,7 +381,7 @@ def test_the_snapshot_is_released_when_a_statement_does_not_finish(store, monkey
         execute = cursor.execute
 
         def watched(sql, *bindings):
-            if "ORDER BY f.rank" in sql:
+            if _ranks_rows(sql):
                 seen.append(reader.in_transaction)
                 if failure == "error":
                     raise apsw.CorruptError("damaged page")
@@ -405,83 +416,108 @@ def _random_index(rng):
     return db, words
 
 
-def test_a_finished_list_is_one_ranking_and_every_stop_keeps_true_matches():
-    """The same notes in the same order, except among notes whose scores are equal to within float noise."""
+def test_a_finished_list_is_one_ranking_and_every_stop_keeps_true_matches(monkeypatch):
+    """The same notes in the same order as one FTS5 statement, whatever the filters drop."""
     from brainlayer import fts_parts
 
-    rng = random.Random(20261224)
-    seen = {"settled in parts": 0, "scored again": 0}
+    monkeypatch.setattr(fts_parts, "_DEPTHS", (40, 90))
+    rng = random.Random(20261225)
+    seen = dict.fromkeys(["fewer rows scored", "exact scores", "looked up", "walked", "streamed"], 0)
     for trial in range(400):
         db, words = _random_index(rng)
         terms = [f'"{word}"' for word in rng.choices([*words, "absent", "w8 w7", "w8-w8"], k=rng.randint(1, 9))]
         limit, part_rows = rng.randint(1, 30), rng.randint(1, 60)
-        _check_ranking(fts_parts, db, terms, limit, part_rows, seen, check_stops=trial < 100)
-    assert seen["settled in parts"] > 20 and seen["scored again"] > 2
-    _check_ranking(fts_parts, _unseen_tie_index(), ['"a"', '"x"', '"b"'], 150, 20_000, seen, check_stops=False)
+        dropped = {rowid for rowid in range(1, 250) if rng.random() < rng.choice([0, 0, 0.2, 0.9])}
+        can_look_up = rng.random() < 0.7
+        _check_ranking(fts_parts, db, terms, limit, part_rows, dropped, can_look_up, seen, check_stops=trial < 100)
+    print(seen)
+    assert seen["fewer rows scored"] > 30 and seen["exact scores"] > 50 and seen["walked"] > 10
+    assert seen["streamed"] > 2
 
 
-def _unseen_tie_index():
-    """Row 152 ties with the 151 rows before it, up to float noise that a ranking without x does not show."""
-    db = apsw.Connection(":memory:")
-    db.execute("CREATE VIRTUAL TABLE t USING fts5(body, note, chunk_id UNINDEXED)")
-    notes = ["a b b b b"] * 151 + ["b a a a a"]
-    rows = (("x", notes[i] if i < len(notes) else None, f"c{i}") for i in range(20_001))
-    db.executemany("INSERT INTO t VALUES (?, ?, ?)", rows)
-    return db
-
-
-def _check_ranking(fts_parts, db, terms, limit, part_rows, seen, *, check_stops):
-    top = db.execute("SELECT max(id) FROM t_docsize").fetchone()[0]
+def _check_ranking(fts_parts, db, terms, limit, part_rows, dropped, can_look_up, seen, *, check_stops):
     whole = " OR ".join(terms)
-    true_score = dict(db.execute("SELECT chunk_id, rank FROM t WHERE t MATCH ?", (whole,)))
-    expected = [
-        row[0] for row in db.execute("SELECT rank FROM t WHERE t MATCH ? ORDER BY rank LIMIT ?", (whole, limit))
-    ]
-    ranked, counted = [], []
+    everything = db.execute("SELECT rank, chunk_id, rowid FROM t WHERE t MATCH ? ORDER BY +rank, rowid", (whole,))
+    everything = everything.fetchall()
+    true_score = {chunk_id: rank for rank, chunk_id, _ in everything}
+    expected = [chunk_id for _, chunk_id, rowid in everything if rowid not in dropped][:limit]
+    scored, counted, used = [], [], []
+    if can_look_up and hasattr(db, "register_fts5_function"):
+        db.register_fts5_function("hits", fts_parts.read_hits)
 
     def run(stop_after):
         calls = 0
-        ranked.clear()
-        counted.clear()
+        for log in (scored, counted, used):
+            log.clear()
 
-        def tick():
+        def execute(sql, *bindings):
             nonlocal calls
             calls += 1
             if calls > stop_after:
                 raise fts_parts.ClockStopped
+            return db.execute(sql, bindings).fetchall()
 
-        def count(match, above, cap):
-            tick()
-            sql = "SELECT rowid FROM t WHERE t MATCH ? AND rowid > ? ORDER BY rowid LIMIT ?"
-            rowids = [row[0] for row in db.execute(sql, (match, above, -1 if cap is None else cap))]
+        def first(match, cap):
+            rowids = [
+                row[0] for row in execute("SELECT rowid FROM t WHERE t MATCH ? ORDER BY rowid LIMIT ?", match, cap)
+            ]
             counted.extend((match, rowid) for rowid in rowids)
             return len(rowids), max(rowids, default=None)
 
+        def count(match, above, to):
+            sql = "SELECT rowid FROM t WHERE t MATCH ? AND rowid > ? AND rowid <= ?"
+            rowids = [row[0] for row in execute(sql, match, above, 10**9 if to is None else to)]
+            counted.extend((match, rowid) for rowid in rowids)
+            return len(rowids)
+
         def edge(match, n):
-            tick()
-            sql = "SELECT rowid FROM t WHERE t MATCH ? ORDER BY rowid DESC LIMIT 1 OFFSET ?"
-            row = db.execute(sql, (match, n - 1)).fetchone()
-            return row[0] if row else None
+            rows = execute("SELECT rowid FROM t WHERE t MATCH ? ORDER BY rowid DESC LIMIT 1 OFFSET ?", match, n - 1)
+            return rows[0][0] if rows else None
 
-        def fetch(match, low, high, n):
-            tick()
-            ranked.append((match, low))
-            sql = "SELECT chunk_id, rank, body, rowid FROM t WHERE t MATCH ?"
-            sql += " AND rowid >= ? AND rowid < ? ORDER BY rank LIMIT ?"
-            return db.execute(sql, (match, low or 0, high or top + 1, n)).fetchall()
+        def rank(match, low, n):
+            sql = "SELECT rank, rowid FROM t WHERE t MATCH ? AND rowid >= ? ORDER BY +rank, rowid"
+            rows = execute(sql, match, low or 0)
+            scored.append((match, low, len(rows)))
+            return rows[:n]
 
-        rows, complete = fts_parts.rank_in_parts(terms, limit, top, part_rows, count=count, edge=edge, fetch=fetch)
-        return rows, complete, calls
+        def notes(rowids, late):
+            assert len(set(rowids)) == len(rowids)
+            sql = "SELECT rowid, chunk_id, body FROM t WHERE rowid IN (SELECT value FROM json_each(?))"
+            rows = db.execute(sql, (json.dumps(rowids),)).fetchall() if late else execute(sql, json.dumps(rowids))
+            return {rowid: (chunk_id, None, body) for rowid, chunk_id, body in rows if rowid not in dropped}
 
-    rows, complete, calls = run(10**9)
+        def hits(match, rowids):
+            if not can_look_up:
+                return None
+            used.append("looked up")
+            sql = "SELECT rowid, hits(t) FROM t WHERE t MATCH ? AND rowid IN (SELECT value FROM json_each(?))"
+            rows = execute(sql, match, json.dumps(rowids))
+            return [fts_parts.Hits(rowid, *json.loads(found)) for rowid, found in rows]
+
+        def rescore(match, rowids):
+            used.append("walked")
+            return {rowid: score for score, rowid in rank(match, None, None) if rowid in set(rowids)}
+
+        def stream(match, n):
+            used.append("streamed")
+            rows = execute("SELECT rank, chunk_id, rowid FROM t WHERE t MATCH ? ORDER BY +rank, rowid", match)
+            return [(chunk_id, score, "") for score, chunk_id, rowid in rows if rowid not in dropped][:n]
+
+        def rows():
+            return execute("SELECT count(*) FROM t_docsize")[0][0]
+
+        index = fts_parts.Index(rows, first, count, edge, rank, notes, hits, rescore, stream)
+        ranked, complete = fts_parts.rank_in_parts(terms, limit, part_rows, index)
+        return ranked, complete, calls
+
+    ranked, complete, calls = run(10**9)
     assert complete
-    # Place by place, the note there scores what the one ranking's note there scores.
-    assert len({row[0] for row in rows}) == len(rows) == len(expected)
-    assert [true_score[row[0]] for row in rows] == pytest.approx(expected, rel=1e-12, abs=0)
+    assert [row[0] for row in ranked] == expected
     assert len(set(counted)) == len(counted)  # No match of a word is counted twice.
-    if ranked[-1] != (whole, None):
-        seen["settled in parts"] += 1
-        seen["scored again"] += any(match == whole for match, _low in ranked)
+    seen["fewer rows scored"] += sum(n for _, _, n in scored) < len(everything) and "streamed" not in used
+    seen["exact scores"] += "looked up" in used or "walked" in used
+    for way in set(used):
+        seen[way] += 1
     for stop_after in range(calls if check_stops else 0):
         partial, complete, _ = run(stop_after)
         assert not complete
@@ -489,14 +525,88 @@ def _check_ranking(fts_parts, db, terms, limit, part_rows, seen, *, check_stops)
         assert all(row[1] >= true_score[row[0]] - 1e-7 for row in partial)
 
 
-@pytest.mark.parametrize("padding, places", [(10, [0, 1]), (600_000, [])])
-def test_ties_between_very_long_notes_are_not_told_apart(padding, places):
-    """Reading 151 long notes with one score took seconds past the clock."""
+def test_a_word_that_could_still_win_is_ranked_before_the_list_is_accepted():
+    """The rare word fills the list, but notes full of the other word, asked for twice, score higher."""
     from brainlayer import fts_parts
 
-    rows = [(word, -1.0, f"{word} " + "x" * padding, rowid) for rowid, word in enumerate(["blue", "green"])]
+    db = apsw.Connection(":memory:")
+    db.execute("CREATE VIRTUAL TABLE t USING fts5(body, chunk_id UNINDEXED)")
+    bodies = ["rare" + " pad" * 30] * 5 + ["mid mid mid mid"] * 40 + ["pad pad pad pad"] * 105
+    db.executemany("INSERT INTO t VALUES (?, ?)", [(body, f"c{i}") for i, body in enumerate(bodies)])
+    seen = dict.fromkeys(["fewer rows scored", "exact scores", "looked up", "walked", "streamed"], 0)
 
-    assert fts_parts._unsure(rows, ["blue", "green"], {"blue": 900, "green": 900}, 20_000) == places
+    _check_ranking(fts_parts, db, ['"mid"', '"rare"', '"mid"'], 4, 5, set(), False, seen, check_stops=True)
+
+
+def _question_of_common_words(store):
+    """100 notes. Three words are on most of them, one on ten, and only two are left out of each question."""
+    _add_common_notes(store, COMMON, 55)
+    _add_common_notes(store, f"{COMMON} cobalt", 10, name="cobalt")
+    _add_common_notes(store, "other", 35, name="other")
+    return f"{COMMON} cobalt"
+
+
+def test_a_question_scores_only_the_notes_that_can_reach_the_list(store, monkeypatch):
+    """Scoring is what costs time. A word on most notes weighs next to nothing, so its notes need no score."""
+    monkeypatch.setattr(search_repo, "_MMR_CANDIDATE_LIMIT", 3)
+    query = _question_of_common_words(store)
+    clock = _clock_by_ranked_rows(store, monkeypatch, 10_000)
+
+    ids, stages = _search(store, query.replace("cobalt", "cobalt filler3"), n_results=2)
+
+    assert "ftsInterrupted" not in stages and "cobalt-3" in ids
+    assert sum(clock.ranked) < 40  # One FTS5 statement scores 65.
+
+
+def test_notes_with_only_common_words_fill_a_list_that_would_be_short(store):
+    query = _question_of_common_words(store)
+    expected = _whole_ranking(store, query, n_results=30)
+
+    ids, _stages = _search(store, query, n_results=30)
+
+    assert ids == expected and len(ids) == 30
+
+
+def test_filters_that_drop_nearly_every_note_still_find_the_rest(store, monkeypatch):
+    from brainlayer import fts_parts
+
+    monkeypatch.setattr(fts_parts, "_DEPTHS", (5, 20))
+    query = _question_of_common_words(store)
+    _add_common_notes(store, "cobalt " * 9, 60, name="noise")
+    wanted = [_note(store, f"cobalt plan aviary {'x ' * i}", project="aviary") for i in range(3)]
+    expected = _whole_ranking(store, query, project_filter="aviary")
+
+    ids, _stages = _search(store, query, project_filter="aviary")
+
+    assert ids == expected and set(ids) == set(wanted)
+
+
+@pytest.mark.parametrize("answer", ["none", "other sizes", "a row missing"])
+def test_scores_come_from_fts5_when_a_lookup_cannot_be_trusted(store, monkeypatch, answer):
+    from brainlayer import fts_parts
+
+    monkeypatch.setattr(fts_parts, "_bm25_rounding", lambda terms: (terms, 0))
+    db = apsw.Connection(":memory:")
+    db.execute("CREATE VIRTUAL TABLE t USING fts5(body)")
+    db.executemany(
+        "INSERT INTO t VALUES (?)", [("plan " * (i % 7 + 1) + "kestrel",) for i in range(9)] + [("plan",)] * 9
+    )
+    walked = []
+
+    def hits(_match, rowids):
+        found = [fts_parts.Hits(rowid, 18 + (answer == "other sizes"), 60, 4, [1, 1]) for rowid in rowids]
+        return {"none": None, "other sizes": found, "a row missing": found[1:]}[answer]
+
+    def rescore(match, rowids):
+        walked.append(rowids)
+        return dict(db.execute("SELECT rowid, rank FROM t WHERE t MATCH ? ORDER BY rowid", (match,)))
+
+    ranking = fts_parts._Ranking(['"plan"', '"kestrel"'], 5, 20, SimpleNamespace(hits=hits, rescore=rescore), True)
+    ranking.index_rows, ranking.margin, ranking.sizes = 18, 2.2e-6, {'"plan"': 18, '"kestrel"': 9}
+    ranks = dict(db.execute("SELECT rowid, rank FROM t WHERE t MATCH 'kestrel'"))
+
+    ranking.exact_ranks(ranks)
+    assert walked == [list(ranks)]
 
 
 def test_ceiling_is_never_below_a_real_score():
@@ -507,7 +617,7 @@ def test_ceiling_is_never_below_a_real_score():
         db, words = _random_index(rng)
         terms = [f'"{word}"' for word in rng.choices(words, k=3)]
         sizes = {t: db.execute("SELECT count(*) FROM t WHERE t MATCH ?", (t,)).fetchone()[0] for t in terms}
-        top = db.execute("SELECT max(id) FROM t_docsize").fetchone()[0]
+        top = db.execute("SELECT count(*) FROM t_docsize").fetchone()[0]
         best = db.execute("SELECT -min(rank) FROM (SELECT rank FROM t WHERE t MATCH ?)", (" OR ".join(terms),))
         assert (best.fetchone()[0] or 0) < fts_parts._score_ceiling(terms, sizes, top)
 
