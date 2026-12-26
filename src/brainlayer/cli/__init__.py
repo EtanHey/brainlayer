@@ -2029,7 +2029,9 @@ def _status_count_pending_store_lines(db_path: Path) -> int | None:
     try:
         if not pending_path.exists():
             return 0
-        return len([line for line in pending_path.read_text(encoding="utf-8").splitlines() if line.strip()])
+        # Replay retains damaged records. Count them without decoding or rewriting them.
+        with pending_path.open("rb") as handle:
+            return sum(1 for line in handle if line.strip())
     except OSError:
         return None
 
@@ -5438,7 +5440,7 @@ def flush(
 ) -> None:
     """Flush pending store queues and the unified arbitration queue."""
     from ..drain import drain_once
-    from ..mcp.store_handler import _atomic_rewrite_pending_store, _pending_store_file_lock
+    from ..mcp.store_handler import _atomic_rewrite_pending_store, _pending_store_file_lock, _pending_store_lines
     from ..paths import get_db_path
     from ..queue_io import enqueue_store, get_queue_dir
 
@@ -5449,7 +5451,7 @@ def flush(
     try:
         with _pending_store_file_lock(queue_path):
             if queue_path.exists():
-                lines = queue_path.read_text().strip().splitlines()
+                lines = _pending_store_lines(queue_path)
                 remaining = []
                 for line in lines:
                     if not line.strip():
@@ -5460,7 +5462,7 @@ def flush(
                         skipped += 1
                         remaining.append(line)
                         continue
-                    content = item.get("content")
+                    content = item.get("content") if isinstance(item, dict) else None
                     if not content:
                         skipped += 1
                         remaining.append(line)

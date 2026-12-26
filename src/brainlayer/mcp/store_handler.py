@@ -451,6 +451,12 @@ def _get_pending_store_path():
     return get_db_path().parent / "pending-stores.jsonl"
 
 
+def _pending_store_lines(path) -> list[str]:
+    # BrainBar writes raw U+2028 and U+2029 inside JSON strings. Only LF frames records.
+    text = path.read_bytes().decode("utf-8").strip(" \t\r\n")
+    return text.split("\n") if text else []
+
+
 def _atomic_rewrite_pending_store(path, lines: list[str]) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     with open(tmp, "w") as f:
@@ -798,7 +804,7 @@ def _flush_pending_stores(store, embed_fn) -> int:
             return 0
 
         try:
-            lines = path.read_text().strip().splitlines()
+            lines = _pending_store_lines(path)
         except Exception:
             logger.warning("Failed to read pending stores file: %s", path)
             return 0

@@ -20,6 +20,10 @@
       "statements": 7,
       "decision": "identity: names, aliases, paths, ids and plan names must stay equal to what they point at"
     },
+    "brain-bar/Sources/BrainBar/BrainDatabase.swift brainbar_deferred_receipts": {
+      "statements": 1,
+      "decision": "no text: receipt, queue and chunk ids only"
+    },
     "brain-bar/Sources/BrainBar/BrainDatabase.swift brainbar_subscriptions": {
       "statements": 1,
       "decision": "identity: names, aliases, paths, ids and plan names must stay equal to what they point at"

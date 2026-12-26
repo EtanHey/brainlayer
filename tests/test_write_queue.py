@@ -1565,14 +1565,16 @@ class TestFlushPendingStores:
     def test_flush_defaults_brainbar_pending_line_without_memory_type_to_note(self, tmp_path):
         """BrainBar pending-store lines omit memory_type but must still replay through Python."""
         pending_path = tmp_path / "pending-stores.jsonl"
+        content = "queued\u2028from\u2029BrainBar"
         pending_path.write_text(
             json.dumps(
                 {
                     "chunk_id": "manual-brainbar1234",
-                    "content": "queued from BrainBar",
+                    "content": content,
                     "project": "brainlayer",
                     "source": "manual",
-                }
+                },
+                ensure_ascii=False,
             )
             + "\n"
         )
@@ -1587,6 +1589,7 @@ class TestFlushPendingStores:
 
         assert flushed == 1
         assert mock_store_memory.call_args.kwargs["memory_type"] == "note"
+        assert mock_store_memory.call_args.kwargs["content"] == content
         assert not pending_path.exists()
 
     def test_flush_preserves_legacy_pending_created_at_and_project(self, tmp_path):

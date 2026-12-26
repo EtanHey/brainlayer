@@ -88,7 +88,12 @@ def _fake_doctor_config():
     )
 
 
-def test_status_json_surfaces_external_coverage_and_backlog_truth(tmp_path):
+@pytest.mark.parametrize(
+    ("pending", "expected_lines"),
+    [(b'{"content":"pending"}\n', 1), (b'\xc3(\n \t\r\n{"content":"pending"}', 2)],
+    ids=["valid", "damaged"],
+)
+def test_status_json_surfaces_external_coverage_and_backlog_truth(tmp_path, pending, expected_lines):
     db_path = tmp_path / "brainlayer.db"
     queue_dir = tmp_path / "queue"
     fallback_root = tmp_path / "gits"
@@ -99,7 +104,7 @@ def test_status_json_surfaces_external_coverage_and_backlog_truth(tmp_path):
     queue_dir.mkdir()
     (queue_dir / "watcher-1.jsonl").write_text("{}\n")
     (queue_dir / "enrichment-1.jsonl").write_text("{}\n")
-    pending_stores.write_text('{"content":"pending"}\n')
+    pending_stores.write_bytes(pending)
     watcher_health.write_text(
         json.dumps(
             {
@@ -135,7 +140,8 @@ def test_status_json_surfaces_external_coverage_and_backlog_truth(tmp_path):
     assert payload["operational_green"] is False
     assert payload["queue_depth"] == 2
     assert payload["queue_depth_by_source"] == {"enrichment": 1, "watcher": 1}
-    assert payload["pending_store_lines"] == 1
+    assert payload["pending_store_lines"] == expected_lines
+    assert pending_stores.read_bytes() == pending
     assert payload["fallback_replay"]["green"] is True
     assert payload["unembedded_chunks"] == 1
     assert payload["watcher_missing_providers"] == ["cursor-agent-transcripts"]
