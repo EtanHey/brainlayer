@@ -507,8 +507,8 @@ def test_the_inventory_walk_resolves_each_repo_root_once(tmp_path):
         fr.subprocess.check_output = real
 
     assert len(inventory.structured) == 6
-    # One resolution for the single decisions/ directory, not one per file.
-    assert calls["n"] == 1
+    # Two listings of the repo (its notes, and all tracked names), however many notes it holds.
+    assert calls["n"] == 2
 
 
 def test_the_git_root_cache_does_not_leak_between_walks(tmp_path):

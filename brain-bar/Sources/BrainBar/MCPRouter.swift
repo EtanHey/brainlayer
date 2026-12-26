@@ -2236,7 +2236,7 @@ final class MCPRouter: @unchecked Sendable {
         ],
         [
             "name": "brain_store",
-            "description": "Store a decision, correction, bug cause or learning so future sessions find it. STORED|DUPLICATE|MERGED|DEFERRED = success, do NOT re-store (DEFERRED is queued and will be stored). REJECTED|ERROR store nothing, no status or chunk_id. Append lock timeout means ERROR. Use brain_digest for long text.",
+            "description": "Store a decision, correction, bug cause or learning so future sessions find it. STORED|DUPLICATE|MERGED|DEFERRED = success, do NOT re-store (DEFERRED is queued and will be stored). REJECTED|ERROR store nothing, no `status` or chunk_id. Append lock timeout means ERROR. Use brain_digest for long text.",
             "annotations": MCPRouter.writeAnnotations,
             "inputSchema": MCPRouter.limitedInputSchema([
                 "type": "object",
