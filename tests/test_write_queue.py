@@ -2965,7 +2965,7 @@ def test_burn_drain_marks_fallbacks_for_queue_files_deleted_before_cleanup_failu
     monkeypatch.setenv("BRAINLAYER_DRAIN_EMBED", "0")
     marked_paths: list[Path] = []
 
-    def record_markers(markers, _log_path):
+    def record_markers(markers, _log_path, *, git_cache):
         marked_paths.extend(marker.path for marker in markers)
 
     real_unlink = Path.unlink

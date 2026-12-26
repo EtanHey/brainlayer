@@ -2392,6 +2392,11 @@ def status_command(
         f"{fallback_replay.get('pending_count', 'unknown')} pending structured, "
         f"{fallback_replay.get('legacy_count', 'unknown')} legacy"
     )
+    if fallback_replay.get("held_count"):
+        typer.echo(f"{fallback_replay['held_count']} held fallback paths")
+        for path, reason in fallback_replay["held"].items():
+            typer.echo(f"HELD {path!r} ({reason})")
+        typer.echo(fallback_replay["held_action"])
     rprint(f"[bold]Unembedded chunks:[/] {unembedded if unembedded is not None else 'unknown'}")
     if watcher_missing_providers:
         rprint(f"[bold]Watcher missing providers:[/] {', '.join(watcher_missing_providers)}")

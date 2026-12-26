@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -454,6 +455,7 @@ def run_fallback_replay_scenario(
         root = Path(tmp) / "sample-repo"
         decisions = root / "docs.local" / "decisions"
         decisions.mkdir(parents=True)
+        subprocess.run(["/usr/bin/git", "init", "-q", str(root)], check=True, env={"PATH": "/usr/bin:/bin"})
         scope_map = load_scope_map()
         store = VectorStore(db_path)
         try:

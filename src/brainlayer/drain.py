@@ -850,10 +850,14 @@ def _fallback_replay_marker(event: dict[str, Any], chunk_id: str) -> FallbackRep
     )
 
 
-def _mark_fallback_replays(markers: list[FallbackReplayMarker], log_path: Path) -> None:
+def _mark_fallback_replays(
+    markers: list[FallbackReplayMarker], log_path: Path, *, git_cache: dict[Path, dict[Path, str]]
+) -> None:
     if not markers:
         return
-    from .fallback_replay import mark_fallback_stored
+    from .fallback_replay import load_scope_map, mark_fallback_stored
+
+    scope_map = load_scope_map()
 
     seen: set[tuple[Path, str]] = set()
     for marker in markers:
@@ -867,14 +871,18 @@ def _mark_fallback_replays(markers: list[FallbackReplayMarker], log_path: Path) 
                 chunk_id=marker.chunk_id,
                 project=marker.project,
                 origin_repo_path=marker.origin_repo_path,
+                git_cache=git_cache,
+                scope_map=scope_map,
             )
         except Exception as exc:
             _log(log_path, f"WARN: stored fallback chunk {marker.chunk_id} but could not mark {marker.path}: {exc}")
 
 
-def _mark_fallback_replays_best_effort(markers: list[FallbackReplayMarker], log_path: Path) -> None:
+def _mark_fallback_replays_best_effort(
+    markers: list[FallbackReplayMarker], log_path: Path, *, git_cache: dict[Path, dict[Path, str]]
+) -> None:
     try:
-        _mark_fallback_replays(markers, log_path)
+        _mark_fallback_replays(markers, log_path, git_cache=git_cache)
     except Exception as exc:
         message = f"WARN: post-commit fallback replay marker update failed: {exc}"
         try:
@@ -1973,7 +1981,7 @@ def burn_drain_once(
                 fallback_markers_to_apply.extend(fallback_markers_by_path.get(path, []))
             except OSError as exc:
                 _log(log_path, f"burn drain committed but could not unlink {path}: {exc}")
-        _mark_fallback_replays_best_effort(fallback_markers_to_apply, log_path)
+        _mark_fallback_replays_best_effort(fallback_markers_to_apply, log_path, git_cache={})
         if result.applied_events or result.skipped_verified_stale:
             _log(
                 log_path,
@@ -2016,6 +2024,8 @@ def drain_once(
 
         drained = 0
         collisions_dropped = 0
+        # Each file commits separately. Share Git observations only for this drain pass.
+        git_cache: dict[Path, dict[Path, str]] = {}
         for path in files:
             try:
                 events = _read_events(path)
@@ -2159,7 +2169,7 @@ def drain_once(
                     else:
                         queue_cleanup_succeeded = _unlink_processed_file(path, log_path)
                     if queue_cleanup_succeeded:
-                        _mark_fallback_replays_best_effort(fallback_markers, log_path)
+                        _mark_fallback_replays_best_effort(fallback_markers, log_path, git_cache=git_cache)
                     yield_seconds = _post_commit_yield_seconds()
                     if yield_seconds > 0:
                         _sleep(yield_seconds)

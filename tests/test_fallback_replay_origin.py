@@ -1,0 +1,282 @@
+"""Fallback replay admits local notes and explicitly mapped tracked notes."""
+
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+
+from brainlayer import drain
+from brainlayer import fallback_replay as replay
+from brainlayer.vector_store import VectorStore
+from scripts import replay_brain_store_fallbacks as manual
+
+
+def git(repo, *args):
+    subprocess.run(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", *args],
+        cwd=repo,
+        check=True,
+        env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"},
+    )
+
+
+def note(repo, name, project="local"):
+    path = repo / "docs.local" / "decisions" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"---\nintended_brain_store: true\nproject: {project}\n---\nA distinct decision for {name}.\n")
+    return path
+
+
+@pytest.fixture
+def checkout(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    git(source, "init", "-q")
+    tracked = note(source, "tracked.md", "bankapp")
+    git(source, "add", "-f", str(tracked))
+    git(source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture")
+    repo = tmp_path / "repos" / "useful-tool"
+    git(tmp_path, "clone", "-q", str(source), str(repo))
+    return repo
+
+
+def run_manual(repo, monkeypatch, capsys, *args):
+    db = repo.parent.parent / "copy.db"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "replay",
+            "--apply",
+            "--json",
+            "--db",
+            str(db),
+            "--gits-root",
+            str(repo.parent),
+            "--scopes",
+            str(db.parent / "scopes.yaml"),
+            *args,
+        ],
+    )
+    assert manual.main() == 0
+    return json.loads(capsys.readouterr().out)
+
+
+def test_only_local_note_is_stored_without_an_exact_scope(checkout, tmp_path, monkeypatch, capsys):
+    tracked = checkout / "docs.local/decisions/tracked.md"
+    before = tracked.read_bytes()
+    note(checkout, "owner.md")
+    (tmp_path / "scopes.yaml").write_text(f"scopes:\n  {checkout.parent}: parent\n  {tracked.parent}: child\n")
+    receipt = run_manual(checkout, monkeypatch, capsys, "--direct-db-write")
+    with VectorStore(tmp_path / "copy.db") as store:
+        rows = list(store.conn.cursor().execute("SELECT project FROM chunks ORDER BY project"))
+    assert rows == [("local",)]
+    assert receipt["held_count"] == 1
+    assert str(tracked) in receipt["held"]
+    assert "scopes.yaml" in receipt["held_action"]
+    assert tracked.read_bytes() == before
+
+
+def test_drain_names_all_held_notes_and_queues_ignored_local_note(checkout, tmp_path, monkeypatch):
+    queue = tmp_path / "queue"
+    log = tmp_path / "drain.log"
+    monkeypatch.setenv("BRAINLAYER_FALLBACK_GITS_ROOT", str(checkout.parent))
+    monkeypatch.setenv("BRAINLAYER_FALLBACK_REPLAY_ON_START", "1")
+    monkeypatch.setenv("BRAINLAYER_QUEUE_DIR", str(queue))
+    tracked = [checkout / "docs.local/decisions/tracked.md"]
+    tracked.extend(note(checkout, f"decision-{i}.md") for i in range(58))
+    git(checkout, "add", "-f", "docs.local")
+    (checkout / ".gitignore").write_text("docs.local/\n")
+    owner = note(checkout, "ignored local.md")
+    summary = drain.replay_fallbacks_on_start(log_path=log)
+    assert summary["held_count"] == 59
+    assert set(summary["held"]) == {str(path) for path in tracked}
+    assert summary["queued"] == summary["attempted"] == 1
+    assert summary["remaining"] == 0
+    logged = log.read_text()
+    assert "scopes.yaml" in logged and all(str(path) in logged for path in tracked)
+    (event,) = [json.loads(p.read_text()) for p in queue.glob("*.jsonl")]
+    assert event["project"] == "local"
+    assert owner.name in event["content"]
+    assert not list(owner.parent.glob(".decision-*.lock"))
+
+
+def test_scope_applies_to_tracked_files_only_and_one_git_call_covers_legacy(checkout, tmp_path, monkeypatch, capsys):
+    legacy = checkout / "docs.local/brain-store-fallback/old/legacy.md"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text("An old note.\n")
+    git(checkout, "add", "-f", str(legacy))
+    before = legacy.read_bytes()
+    receipt = run_manual(checkout, monkeypatch, capsys, "--legacy")
+    assert receipt["held_count"] == 2
+    assert not receipt["replayed"] and not receipt["legacy_replayed"]
+    assert legacy.read_bytes() == before
+    entry = replay.legacy_entry_from_path(legacy, scope_map={})
+    assert replay.queue_legacy_entry(entry, enqueue_func=pytest.fail, replayed_by="test").outcome == "held"
+    assert replay.replay_entry(entry, store_func=pytest.fail, replayed_by="test").outcome == "held"
+    (tmp_path / "scopes.yaml").write_text(f"scopes:\n  {checkout}: mapped\n")
+    note(checkout, "local.md")
+    calls = []
+    original = subprocess.check_output
+
+    def count(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "check_output", count)
+    receipt = run_manual(checkout, monkeypatch, capsys, "--legacy")
+    assert len(calls) == 1
+    assert receipt["held_count"] == 0
+    assert receipt["outcome_counts"] == {"deferred": 3}
+    events = [json.loads(p.read_text()) for p in (tmp_path / "queue").glob("*.jsonl")]
+    assert sorted(e["project"] for e in events) == ["local", "mapped", "mapped"]
+    assert "project: mapped" in (checkout / "docs.local/decisions/tracked.md").read_text()
+
+
+def test_no_git_does_not_inherit_an_enclosing_checkout(tmp_path):
+    git(tmp_path, "init", "-q")
+    path = note(tmp_path / "repo", "pending.md")
+    inventory = replay.inventory_fallbacks(tmp_path, scope_map={str(tmp_path / "repo"): "named"})
+    assert not inventory.pending and str(path) in inventory.held
+
+
+@pytest.mark.parametrize("kind", ["nested", "submodule"])
+def test_nested_checkouts_are_held_even_when_outer_repo_is_named(tmp_path, kind):
+    repo = tmp_path / "gits" / "repo"
+    repo.mkdir(parents=True)
+    git(repo, "init", "-q")
+    nested = repo / "docs.local/decisions"
+    nested.mkdir(parents=True)
+    git(nested, "init", "-q")
+    path = note(repo, "nested.md")
+    if kind == "submodule":
+        git(nested, "add", "-f", path.name)
+        git(nested, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "note")
+        git(repo, "add", "-f", "docs.local/decisions")
+        git(repo, "config", "-f", ".gitmodules", "submodule.notes.path", "docs.local/decisions")
+        git(repo, "submodule", "absorbgitdirs")
+        assert (nested / ".git").is_file()
+    inventory = replay.inventory_fallbacks(repo.parent, scope_map={str(repo): "named"})
+    assert not inventory.pending and str(path) in inventory.held
+
+
+@pytest.mark.parametrize("component", ["docs.local", "docs.local/decisions", "docs.local/decisions/tracked.md"])
+def test_symlinks_are_held_without_following_them(checkout, tmp_path, component):
+    path = checkout / component
+    target = tmp_path / "elsewhere"
+    path.rename(target)
+    path.symlink_to(target)
+    inventory = replay.inventory_fallbacks(checkout.parent, scope_map={str(checkout): "named"})
+    assert not inventory.pending and str(path) in inventory.held
+
+
+@pytest.mark.parametrize(
+    "failure", [FileNotFoundError(), subprocess.CalledProcessError(1, "git"), subprocess.TimeoutExpired("git", 2)]
+)
+def test_git_failure_holds_the_whole_repo(checkout, monkeypatch, failure):
+    note(checkout, "local.md")
+
+    def fail(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(subprocess, "check_output", fail)
+    inventory = replay.inventory_fallbacks(checkout.parent, scope_map={str(checkout): "named"})
+    assert not inventory.pending and len(inventory.held) == 2
+
+
+def test_git_is_pinned_and_repo_programs_disabled(checkout, tmp_path, monkeypatch):
+    signal = tmp_path / "invoked"
+    program = tmp_path / "monitor"
+    program.write_text(f"#!/bin/sh\ntouch '{signal}'\n")
+    program.chmod(0o700)
+    git(checkout, "config", "core.fsmonitor", str(program))
+    git(checkout, "config", "core.pager", str(program))
+    original = subprocess.check_output
+    calls = []
+
+    def inspect(args, **kwargs):
+        calls.append(args)
+        assert args[0] == "/usr/bin/git"
+        assert {"--no-pager", "core.hooksPath=/dev/null", "core.fsmonitor=false"} <= set(args)
+        assert 0 < kwargs["timeout"] <= 5
+        assert "GIT_INDEX_FILE" not in kwargs["env"]
+        return original(args, **kwargs)
+
+    monkeypatch.setenv("GIT_INDEX_FILE", str(tmp_path / "other"))
+    monkeypatch.setattr(subprocess, "check_output", inspect)
+    inventory = replay.inventory_fallbacks(checkout.parent, scope_map={str(checkout): "named"})
+    assert len(calls) == 1 and not signal.exists()
+    assert [entry.project for entry in inventory.pending] == ["named"]
+
+
+def test_status_names_held_note_and_explains_the_scope(checkout, tmp_path):
+    from typer.testing import CliRunner
+
+    from brainlayer.cli import app
+
+    args = [
+        "status",
+        "--db",
+        str(tmp_path / "copy.db"),
+        "--queue-dir",
+        str(tmp_path / "queue"),
+        "--fallback-gits-root",
+        str(checkout.parent),
+        "--fallback-scopes",
+        str(tmp_path / "scopes.yaml"),
+    ]
+    result = CliRunner().invoke(app, [*args, "--json"])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    debt = payload["fallback_replay"]
+    assert not payload["operational_green"] and not debt["green"]
+    assert debt["held_count"] == 1 and debt["pending_count"] == 0
+    assert str(checkout / "docs.local/decisions/tracked.md") in debt["held"]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0
+    assert "1 held" in result.output and "tracked.md" in result.output and "scopes.yaml" in result.output
+
+
+def test_missing_index_is_not_a_local_note(checkout):
+    (checkout / ".git/index").rename(checkout / ".git/index.saved")
+    inventory = replay.inventory_fallbacks(checkout.parent, scope_map={})
+    assert not inventory.pending
+    assert str(checkout / "docs.local/decisions/tracked.md") in inventory.held
+
+
+def test_named_repo_reaches_drain_and_is_marked_once(checkout, tmp_path, monkeypatch):
+    from pathlib import Path
+
+    queue = tmp_path / "queue"
+    log = tmp_path / "drain.log"
+    db = tmp_path / "copy.db"
+    monkeypatch.setenv("BRAINLAYER_FALLBACK_GITS_ROOT", str(checkout.parent))
+    monkeypatch.setenv("BRAINLAYER_FALLBACK_REPLAY_ON_START", "1")
+    monkeypatch.setenv("BRAINLAYER_QUEUE_DIR", str(queue))
+    monkeypatch.setenv("BRAINLAYER_DRAIN_EMBED", "0")
+    scopes = Path.home() / ".config/brainlayer/scopes.yaml"
+    scopes.parent.mkdir(parents=True, exist_ok=True)
+    scopes.write_text(f"scopes:\n  {checkout}: mapped\n")
+    note(checkout, "owner.md")
+    calls = []
+    original = subprocess.check_output
+
+    def count(*args, **kwargs):
+        if "ls-files" in args[0]:
+            calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "check_output", count)
+    assert drain.replay_fallbacks_on_start(log_path=log)["queued"] == 2
+    assert len(calls) == 1
+    calls.clear()
+    assert drain.drain_once(db_path=db, queue_dir=queue, log_path=log, pause_sentinel_path=tmp_path / "pause") == 2
+    assert len(calls) == 1
+    with VectorStore(db) as store:
+        assert list(store.conn.cursor().execute("SELECT project FROM chunks ORDER BY project")) == [
+            ("local",),
+            ("mapped",),
+        ]
+    assert drain.replay_fallbacks_on_start(log_path=log)["pending_before"] == 0

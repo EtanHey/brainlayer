@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pytest
 
+from brainlayer.fallback_replay import FallbackInventory
+
 
 class ClosableStoreStub:
     """Stand-in for `VectorStore` in CLI tests: records that the caller closed it.
@@ -311,6 +313,8 @@ def test_inventory_fallbacks_reports_structured_pending_and_legacy_debt(tmp_path
 
     structured_repo = tmp_path / "structured"
     legacy_repo = tmp_path / "legacy"
+    _git_init(structured_repo)
+    _git_init(legacy_repo)
     pending = _pending_file(structured_repo, "docs.local/decisions/pending.md")
     replayed = _pending_file(structured_repo, "docs.local/decisions/replayed.md")
     replayed.write_text(replayed.read_text(encoding="utf-8").replace("chunk_id:\n", "chunk_id: manual-existing\n"))
@@ -978,17 +982,15 @@ def test_replay_cli_apply_exits_nonzero_when_any_replay_errors(tmp_path, monkeyp
     from brainlayer.fallback_replay import parse_fallback_file
 
     repo = tmp_path / "systems"
+    _git_init(repo)
     path = _pending_file(repo, "docs.local/decisions/failing.md")
     entry = parse_fallback_file(path)
 
     monkeypatch.setattr(module, "load_scope_map", lambda _path: {})
 
-    class DummyInventory:
-        structured = [entry]
-        legacy = []
-        pending = [entry]
+    inventory = FallbackInventory(structured=[entry], legacy=[])
 
-    monkeypatch.setattr(module, "inventory_fallbacks", lambda _root, *, scope_map: DummyInventory())
+    monkeypatch.setattr(module, "inventory_fallbacks", lambda _root, *, scope_map: inventory)
     monkeypatch.setattr(module, "VectorStore", lambda _db: ClosableStoreStub())
     monkeypatch.setattr(module, "store_memory", lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("store failed")))
     monkeypatch.setattr(
@@ -1010,17 +1012,15 @@ def test_replay_cli_apply_queues_by_default(tmp_path, monkeypatch):
     from brainlayer.fallback_replay import parse_fallback_file
 
     repo = tmp_path / "systems"
+    _git_init(repo)
     path = _pending_file(repo, "docs.local/decisions/default-queue.md")
     entry = parse_fallback_file(path)
     calls = []
 
-    class DummyInventory:
-        structured = [entry]
-        legacy = []
-        pending = [entry]
+    inventory = FallbackInventory(structured=[entry], legacy=[])
 
     monkeypatch.setattr(module, "load_scope_map", lambda _path: {})
-    monkeypatch.setattr(module, "inventory_fallbacks", lambda _root, *, scope_map: DummyInventory())
+    monkeypatch.setattr(module, "inventory_fallbacks", lambda _root, *, scope_map: inventory)
     monkeypatch.setattr(module, "VectorStore", lambda _db: (_ for _ in ()).throw(AssertionError("direct DB open")))
     monkeypatch.setattr(module, "enqueue_store", lambda **kwargs: calls.append(kwargs))
     monkeypatch.setattr(sys, "argv", ["replay_brain_store_fallbacks.py", "--apply", "--gits-root", str(tmp_path)])
@@ -1040,18 +1040,16 @@ def test_replay_cli_apply_uses_custom_db_queue_dir_for_queued_replay(tmp_path, m
     from brainlayer.fallback_replay import parse_fallback_file
 
     repo = tmp_path / "systems"
+    _git_init(repo)
     path = _pending_file(repo, "docs.local/decisions/custom-db-queue.md")
     entry = parse_fallback_file(path)
     db_path = tmp_path / "sandbox" / "brainlayer.db"
     calls = []
 
-    class DummyInventory:
-        structured = [entry]
-        legacy = []
-        pending = [entry]
+    inventory = FallbackInventory(structured=[entry], legacy=[])
 
     monkeypatch.setattr(module, "load_scope_map", lambda _path: {})
-    monkeypatch.setattr(module, "inventory_fallbacks", lambda _root, *, scope_map: DummyInventory())
+    monkeypatch.setattr(module, "inventory_fallbacks", lambda _root, *, scope_map: inventory)
     monkeypatch.setattr(module, "enqueue_store", lambda **kwargs: calls.append(kwargs))
     monkeypatch.setattr(
         sys,
@@ -1266,14 +1264,11 @@ def test_replay_cli_receipt_counts_outcomes_and_persists_to_disk(tmp_path, monke
         seen.append(outcome)
         return {"id": f"chunk-{outcome}", "outcome": outcome}
 
-    class DummyInventory:
-        structured = [stored, duplicate]
-        legacy = []
-        pending = [stored, duplicate]
+    inventory = FallbackInventory(structured=[stored, duplicate], legacy=[])
 
     receipt_path = tmp_path / "receipts" / "replay.json"
     monkeypatch.setattr(module, "load_scope_map", lambda _path: {})
-    monkeypatch.setattr(module, "inventory_fallbacks", lambda _root, *, scope_map: DummyInventory())
+    monkeypatch.setattr(module, "inventory_fallbacks", lambda _root, *, scope_map: inventory)
     monkeypatch.setattr(module, "VectorStore", lambda _db: ClosableStoreStub())
     monkeypatch.setattr(module, "store_memory", fake_store)
     monkeypatch.setattr(
@@ -1491,14 +1486,11 @@ def test_replay_cli_exits_nonzero_and_records_unresolved_in_the_receipt(tmp_path
     _git_init(repo)
     entry = parse_fallback_file(_pending_file(repo, "docs.local/decisions/weird.md"))
 
-    class DummyInventory:
-        structured = [entry]
-        legacy = []
-        pending = [entry]
+    inventory = FallbackInventory(structured=[entry], legacy=[])
 
     receipt_path = tmp_path / "receipts" / "unresolved.json"
     monkeypatch.setattr(module, "load_scope_map", lambda _path: {})
-    monkeypatch.setattr(module, "inventory_fallbacks", lambda _root, *, scope_map: DummyInventory())
+    monkeypatch.setattr(module, "inventory_fallbacks", lambda _root, *, scope_map: inventory)
     monkeypatch.setattr(module, "VectorStore", lambda _db: ClosableStoreStub())
     monkeypatch.setattr(module, "store_memory", lambda **_kwargs: {"id": "chunk-w", "outcome": "banana"})
     monkeypatch.setattr(
@@ -1573,13 +1565,10 @@ def test_replay_cli_allows_a_noncanonical_db_with_a_matching_gits_root(tmp_path,
     _git_init(repo)
     entry = parse_fallback_file(_pending_file(repo, "docs.local/decisions/copy.md"))
 
-    class DummyInventory:
-        structured = [entry]
-        legacy = []
-        pending = [entry]
+    inventory = FallbackInventory(structured=[entry], legacy=[])
 
     monkeypatch.setattr(module, "load_scope_map", lambda _path: {})
-    monkeypatch.setattr(module, "inventory_fallbacks", lambda _root, *, scope_map: DummyInventory())
+    monkeypatch.setattr(module, "inventory_fallbacks", lambda _root, *, scope_map: inventory)
     monkeypatch.setattr(module, "VectorStore", lambda _db: ClosableStoreStub())
     monkeypatch.setattr(module, "store_memory", lambda **_kwargs: {"id": "chunk-copy", "outcome": "stored"})
     monkeypatch.setattr(
@@ -1613,13 +1602,10 @@ def test_replay_cli_allows_the_canonical_db_with_the_real_gits_root(tmp_path, mo
     _git_init(repo)
     entry = parse_fallback_file(_pending_file(repo, "docs.local/decisions/prod.md"))
 
-    class DummyInventory:
-        structured = [entry]
-        legacy = []
-        pending = [entry]
+    inventory = FallbackInventory(structured=[entry], legacy=[])
 
     monkeypatch.setattr(module, "load_scope_map", lambda _path: {})
-    monkeypatch.setattr(module, "inventory_fallbacks", lambda _root, *, scope_map: DummyInventory())
+    monkeypatch.setattr(module, "inventory_fallbacks", lambda _root, *, scope_map: inventory)
     monkeypatch.setattr(module, "VectorStore", lambda _db: ClosableStoreStub())
     monkeypatch.setattr(module, "store_memory", lambda **_kwargs: {"id": "chunk-prod", "outcome": "stored"})
     monkeypatch.setattr(module, "DEFAULT_DB_PATH", tmp_path / "canonical.db")
@@ -1890,15 +1876,12 @@ def test_main_allows_the_production_drain_shape_end_to_end(tmp_path, monkeypatch
     canonical.write_text("db", encoding="utf-8")
     entry = parse_fallback_file(_pending_file(repo, "docs.local/decisions/prod.md"))
 
-    class DummyInventory:
-        structured = [entry]
-        legacy = []
-        pending = [entry]
+    inventory = FallbackInventory(structured=[entry], legacy=[])
 
     monkeypatch.setattr(module.Path, "home", staticmethod(lambda: fake_home))
     monkeypatch.setattr(module, "get_canonical_db_path", lambda: canonical)
     monkeypatch.setattr(module, "load_scope_map", lambda _path: {})
-    monkeypatch.setattr(module, "inventory_fallbacks", lambda _root, *, scope_map: DummyInventory())
+    monkeypatch.setattr(module, "inventory_fallbacks", lambda _root, *, scope_map: inventory)
     monkeypatch.setattr(module, "VectorStore", lambda _db: ClosableStoreStub())
     monkeypatch.setattr(module, "store_memory", lambda **_kwargs: {"id": "chunk-prod", "outcome": "stored"})
     monkeypatch.setattr(

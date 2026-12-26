@@ -8,8 +8,10 @@ import os
 import re
 import subprocess
 import threading
+import uuid
+from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -27,11 +29,12 @@ class FallbackEntry:
     body: str
     origin_repo_path: Path
     project: str
+    hold_reason: str | None = None
 
 
-# The brain_store outcome vocabulary (AGENTS.md #725), plus the two states only a
-# replay can be in: SKIPPED for a file that was already stored, and ERROR for a
-# store that raised. STORED/DUPLICATE/MERGED/DEFERRED are all success — a receipt
+# The brain_store outcomes (AGENTS.md #725), plus HELD for an unverified origin,
+# SKIPPED for an already stored file and ERROR for a store that raised.
+# STORED/DUPLICATE/MERGED/DEFERRED are all success — a receipt
 # that collapses them into "replayed" cannot tell a fresh insert from a no-op.
 OUTCOME_STORED = "stored"
 OUTCOME_DUPLICATE = "duplicate"
@@ -39,6 +42,7 @@ OUTCOME_MERGED = "merged"
 OUTCOME_DEFERRED = "deferred"
 OUTCOME_REJECTED = "rejected"
 OUTCOME_ERROR = "error"
+OUTCOME_HELD = "held"
 OUTCOME_SKIPPED = "skipped"
 # A store that came back with a chunk id but described the write in a word outside
 # {stored, duplicate, merged}. `stored` is the strongest claim in the vocabulary and this row has
@@ -61,6 +65,21 @@ class ReplayResult:
 class FallbackInventory:
     structured: list[FallbackEntry]
     legacy: list[Path]
+    legacy_entries: list[FallbackEntry] = field(default_factory=list)
+    legacy_errors: list[ReplayResult] = field(default_factory=list)
+    held: dict[str, str] = field(default_factory=dict)
+
+    def held_summary(self) -> dict[str, Any]:
+        return {
+            "held_count": len(self.held),
+            "held": self.held,
+            "held_action": (
+                "For tracked notes, name the exact repository folder and project in ~/.config/brainlayer/scopes.yaml. "
+                "For unverified paths, check Git and use a regular file inside a single checkout."
+            )
+            if self.held
+            else None,
+        }
 
     @property
     def pending(self) -> list[FallbackEntry]:
@@ -69,7 +88,8 @@ class FallbackInventory:
     def summary(self, *, sample_limit: int = 20) -> dict[str, Any]:
         pending = self.pending
         return {
-            "green": len(pending) == 0 and len(self.legacy) == 0,
+            "green": not pending and not self.legacy and not self.held,
+            **self.held_summary(),
             "structured_count": len(self.structured),
             "pending_count": len(pending),
             "legacy_count": len(self.legacy),
@@ -84,63 +104,193 @@ def load_scope_map(scopes_path: Path | None = None) -> dict[str, str]:
         return {}
     data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     scopes = data.get("scopes") or {}
-    return {str(Path(prefix).expanduser().resolve()): str(project) for prefix, project in scopes.items()}
+    return {
+        str(Path(prefix).expanduser().resolve()): project.strip()
+        for prefix, project in scopes.items()
+        if isinstance(prefix, str) and prefix.strip() and isinstance(project, str) and project.strip()
+    }
+
+
+def _git_files(repo: Path) -> dict[Path, str]:
+    """One positive classification per file. Absence is never proof of local authorship.
+
+    --others without exclusion rules includes our ignored local notes. --cached still
+    identifies tracked files even if the directory is now ignored. Pin both roots so
+    Git cannot discover an enclosing checkout or redirect via core.worktree.
+    """
+    git_dir = repo / ".git"
+    if repo.is_symlink() or git_dir.is_symlink() or not git_dir.is_dir():
+        return {}
+    try:
+        index = git_dir / "index"
+        if index.is_symlink() or (git_dir / "index.lock").exists():
+            return {}
+        # A fresh git init has no index. A populated checkout missing its index
+        # cannot tell us which notes are local.
+        if not index.is_file() and (
+            any((git_dir / "refs/heads").iterdir())
+            or (git_dir / "packed-refs").exists()
+            or (git_dir / "logs/HEAD").exists()
+        ):
+            return {}
+        output = subprocess.check_output(
+            [
+                "/usr/bin/git",
+                "--no-pager",
+                "--git-dir=.git",
+                "--work-tree=.",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.untrackedCache=false",
+                "-c",
+                "core.preloadIndex=false",
+                "ls-files",
+                "-z",
+                "-t",
+                "--stage",
+                "--cached",
+                "--others",
+                "--",
+                "docs.local/decisions",
+                "docs.local/brain-store-fallback",
+            ],
+            cwd=repo,
+            env={
+                "PATH": "/usr/bin:/bin",
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_OPTIONAL_LOCKS": "0",
+                "GIT_ALLOW_PROTOCOL": "",
+            },
+            stdin=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    files = {}
+    for record in output.split(b"\0")[:-1]:
+        if record.startswith(b"? "):
+            files[repo / os.fsdecode(record[2:])] = "local"
+        elif record.startswith((b"H 100644 ", b"H 100755 ")):
+            header, _, name = record.partition(b"\t")
+            if header.endswith(b" 0"):
+                files[repo / os.fsdecode(name)] = "tracked"
+    return files
+
+
+def _safe_note_path(path: Path, repo: Path) -> bool:
+    if repo.is_symlink() or path.is_symlink() or not path.is_file():
+        return False
+    for parent in path.parents:
+        if parent == repo:
+            return True
+        if parent.is_symlink() or os.path.lexists(parent / ".git"):
+            return False
+    return False
+
+
+def _note_paths(repo: Path, inventory: FallbackInventory) -> Iterator[tuple[Path, bool]]:
+    docs = repo / "docs.local"
+    if repo.is_symlink() or docs.is_symlink():
+        inventory.held[str(repo if repo.is_symlink() else docs)] = "symlink"
+        return
+    for folder, pattern in (("decisions", "*.md"), ("brain-store-fallback", "**/*.md")):
+        directory = docs / folder
+        if directory.is_symlink():
+            inventory.held[str(directory)] = "symlink"
+            continue
+        for path in sorted(directory.glob(pattern)):
+            if not _safe_note_path(path, repo):
+                inventory.held[str(path)] = "unverified note path"
+                continue
+            yield path, folder == "brain-store-fallback"
 
 
 def inventory_fallbacks(gits_root: Path, *, scope_map: dict[str, str]) -> FallbackInventory:
-    structured: list[FallbackEntry] = []
-    legacy: list[Path] = []
+    inventory = FallbackInventory(structured=[], legacy=[])
     if not gits_root.exists():
-        return FallbackInventory(structured=structured, legacy=legacy)
-
-    # One cache for this walk only: see _git_root. Not module state, so nothing survives to hand a
-    # stale repo root to a later walk or to another test.
-    git_root_cache: dict[Path, Path] = {}
+        return inventory
 
     for repo in sorted(path for path in gits_root.iterdir() if path.is_dir()):
-        for path in sorted((repo / "docs.local" / "decisions").glob("*.md")):
-            try:
-                entry = parse_fallback_file(path, scope_map=scope_map, git_root_cache=git_root_cache)
-            except Exception:
-                legacy.append(path)
-                continue
-            if entry.frontmatter.get("intended_brain_store"):
-                structured.append(entry)
+        paths = list(_note_paths(repo, inventory))
+        if not paths:
+            continue
+        files = _git_files(repo)
+        origin = repo.resolve()
+        for path, legacy in paths:
+            _inventory_note(inventory, path, origin, files.get(path), scope_map, legacy=legacy)
+    return inventory
 
-        fallback_dir = repo / "docs.local" / "brain-store-fallback"
-        if fallback_dir.exists():
-            for path in sorted(path for path in fallback_dir.rglob("*.md") if path.is_file()):
-                try:
-                    entry = legacy_entry_from_path(path, scope_map=scope_map, git_root_cache=git_root_cache)
-                except Exception:
-                    legacy.append(path)
-                    continue
-                if entry.frontmatter.get("intended_brain_store") and not is_pending_entry(entry):
-                    continue
-                legacy.append(path)
 
-    return FallbackInventory(structured=structured, legacy=legacy)
+def _inventory_note(
+    inventory: FallbackInventory, path: Path, origin: Path, kind: str | None, scope_map: dict[str, str], *, legacy: bool
+) -> None:
+    reason = _hold_reason(kind, origin, scope_map)
+    try:
+        entry = _parse_note(path, origin, kind, scope_map, reason)
+        if legacy:
+            entry = _as_legacy(entry)
+    except Exception as exc:
+        if reason:
+            inventory.held[str(path)] = reason
+        else:
+            inventory.legacy.append(path)
+            inventory.legacy_errors.append(
+                ReplayResult(path, True, None, error=f"legacy parse failed: {exc}", outcome=OUTCOME_ERROR)
+            )
+        return
+
+    if not legacy and not entry.frontmatter.get("intended_brain_store"):
+        return
+    if reason:
+        inventory.held[str(path)] = reason
+    elif not legacy:
+        inventory.structured.append(entry)
+    elif not entry.frontmatter.get("intended_brain_store") or is_pending_entry(entry):
+        inventory.legacy.append(path)
+        inventory.legacy_entries.append(entry)
+
+
+def _hold_reason(kind: str | None, origin: Path, scope_map: dict[str, str]) -> str | None:
+    if kind == "tracked":
+        return None if scope_map.get(str(origin)) else "tracked file in an unnamed repository"
+    if kind != "local":
+        return "Git could not verify the note path"
+    return None
+
+
+def _parse_note(
+    path: Path, origin: Path, kind: str | None, scope_map: dict[str, str], reason: str | None
+) -> FallbackEntry:
+    frontmatter, body = _split_frontmatter(path.read_text(encoding="utf-8"))
+    if kind == "tracked" and not reason:
+        project = scope_map[str(origin)]
+    else:
+        project = _resolve_project(path, frontmatter=frontmatter, origin_repo_path=origin, scope_map=scope_map)
+    return FallbackEntry(path, frontmatter, body, origin, project, reason)
 
 
 def parse_fallback_file(
     path: Path,
     *,
     scope_map: dict[str, str] | None = None,
-    git_root_cache: dict[Path, Path] | None = None,
+    git_cache: dict[Path, dict[Path, str]] | None = None,
 ) -> FallbackEntry:
-    text = path.read_text(encoding="utf-8")
-    frontmatter, body = _split_frontmatter(text)
-    origin_repo_path = _git_root(path, cache=git_root_cache)
-    project = _resolve_project(
-        path, frontmatter=frontmatter, origin_repo_path=origin_repo_path, scope_map=scope_map or {}
-    )
-    return FallbackEntry(
-        path=path,
-        frontmatter=frontmatter,
-        body=body,
-        origin_repo_path=origin_repo_path,
-        project=project,
-    )
+    repo = _heuristic_repo_root(path)
+    if not _safe_note_path(path, repo):
+        raise ValueError("unverified fallback note path")
+    if git_cache is None:
+        git_cache = {}
+    if repo not in git_cache:
+        git_cache[repo] = _git_files(repo)
+    kind = git_cache[repo].get(path)
+    origin = repo.resolve()
+    scopes = load_scope_map() if scope_map is None else scope_map
+    return _parse_note(path, origin, kind, scopes, _hold_reason(kind, origin, scopes))
 
 
 def is_pending_entry(entry: FallbackEntry) -> bool:
@@ -163,6 +313,8 @@ def replay_entry(
     store_func: Callable[..., Any],
     replayed_by: str,
 ) -> ReplayResult:
+    if entry.hold_reason:
+        return ReplayResult(entry.path, False, None, error=entry.hold_reason, outcome=OUTCOME_HELD)
     try:
         store_kwargs = {
             "content": entry.body,
@@ -250,6 +402,8 @@ def queue_entry(
     replayed_by: str,
     source: str = "fallback-replay",
 ) -> ReplayResult:
+    if entry.hold_reason:
+        return ReplayResult(entry.path, False, None, error=entry.hold_reason, outcome=OUTCOME_HELD)
     with _fallback_marker_file_lock(entry.path):
         latest = _latest_entry(entry)
         chunk_id = _fallback_chunk_id(latest)
@@ -347,6 +501,7 @@ def enqueue_pending_fallbacks(
     skipped = sum(1 for result in results if result.outcome == OUTCOME_SKIPPED and not result.error)
 
     return {
+        **inventory.held_summary(),
         "pending_before": len(pending),
         # Pending, but the drain already owes the commit: not this sweep's work.
         "already_queued": len(pending) - len(awaiting),
@@ -368,23 +523,19 @@ def legacy_entry_from_path(
     path: Path,
     *,
     scope_map: dict[str, str] | None = None,
-    git_root_cache: dict[Path, Path] | None = None,
 ) -> FallbackEntry:
-    entry = parse_fallback_file(path, scope_map=scope_map or {}, git_root_cache=git_root_cache)
+    return _as_legacy(parse_fallback_file(path, scope_map=scope_map))
+
+
+def _as_legacy(entry: FallbackEntry) -> FallbackEntry:
     frontmatter = dict(entry.frontmatter)
     frontmatter.setdefault("intended_brain_store", True)
     frontmatter["legacy_brain_store_fallback"] = True
     frontmatter.setdefault("importance", _infer_legacy_importance(entry.body))
     frontmatter.setdefault("tags", ["legacy-fallback", "brain-store-fallback", entry.project])
-    frontmatter.setdefault("timestamp", _infer_legacy_timestamp(path))
+    frontmatter.setdefault("timestamp", _infer_legacy_timestamp(entry.path))
     frontmatter.setdefault("reason", "legacy_brain_store_fallback")
-    return FallbackEntry(
-        path=entry.path,
-        frontmatter=frontmatter,
-        body=entry.body,
-        origin_repo_path=entry.origin_repo_path,
-        project=entry.project,
-    )
+    return replace(entry, frontmatter=frontmatter)
 
 
 def queue_legacy_entry(
@@ -421,35 +572,29 @@ def mark_fallback_stored(
     chunk_id: str,
     project: str | None = None,
     origin_repo_path: Path | None = None,
+    scope_map: dict[str, str] | None = None,
+    git_cache: dict[Path, dict[Path, str]] | None = None,
 ) -> None:
-    entry = legacy_entry_from_path(path) if _is_legacy_fallback_path(path) else parse_fallback_file(path)
-    if project is not None or origin_repo_path is not None:
-        entry = FallbackEntry(
-            path=entry.path,
-            frontmatter=entry.frontmatter,
-            body=entry.body,
-            origin_repo_path=origin_repo_path or entry.origin_repo_path,
-            project=project or entry.project,
-        )
+    entry = parse_fallback_file(path, scope_map=scope_map, git_cache=git_cache)
+    if _is_legacy_fallback_path(path):
+        entry = _as_legacy(entry)
+    if entry.hold_reason:
+        raise ValueError(entry.hold_reason)
+    entry = replace(
+        entry, origin_repo_path=origin_repo_path or entry.origin_repo_path, project=project or entry.project
+    )
     _write_replay_attempt(entry, chunk_id=chunk_id)
 
 
 def _latest_entry(entry: FallbackEntry) -> FallbackEntry:
-    try:
-        latest = parse_fallback_file(entry.path)
-    except Exception:
-        return entry
-    frontmatter = dict(latest.frontmatter)
+    # Refresh only the editable fields. The walk already verified the origin and project.
+    if not _safe_note_path(entry.path, _heuristic_repo_root(entry.path)):
+        raise ValueError("unverified fallback note path")
+    frontmatter, body = _split_frontmatter(entry.path.read_text(encoding="utf-8"))
     if _is_legacy_fallback_path(entry.path):
         for key, value in entry.frontmatter.items():
             frontmatter.setdefault(key, value)
-    return FallbackEntry(
-        path=latest.path,
-        frontmatter=frontmatter,
-        body=latest.body,
-        origin_repo_path=entry.origin_repo_path,
-        project=entry.project,
-    )
+    return replace(entry, frontmatter=frontmatter, body=body)
 
 
 def _stored_chunk_id(frontmatter: dict[str, Any]) -> str:
@@ -560,7 +705,7 @@ def _fallback_marker_file_lock(path: Path):
 
 def _frontmatter_with_resolved_project(entry: FallbackEntry) -> dict[str, Any]:
     updated = dict(entry.frontmatter)
-    if entry.project and not updated.get("project"):
+    if entry.project:
         updated["project"] = entry.project
     return updated
 
@@ -626,61 +771,10 @@ def _raw_frontmatter_scalar(frontmatter_text: str, key: str) -> str | None:
     return None
 
 
-def _git_root(path: Path, *, cache: dict[Path, Path] | None = None) -> Path:
-    """Resolve the repo root for `path`, memoized per DIRECTORY within one walk.
-
-    Every fallback file in a repo lives in the same `docs.local/decisions`, so resolving per file
-    shelled out to `git rev-parse` once per file: 412 subprocesses and ~2.6 s on the real tree, on
-    every KeepAlive restart, before the first drain cycle could run. The cache is owned by the caller
-    and lives only as long as one walk, so a stale root can never outlive it.
-    """
-    key = path.parent
-    if cache is not None and key in cache:
-        return cache[key]
-    resolved = _git_root_uncached(path)
-    if cache is not None:
-        cache[key] = resolved
-    return resolved
-
-
-def _git_root_uncached(path: Path) -> Path:
-    try:
-        output = subprocess.check_output(
-            ["git", "-C", str(path.parent), "rev-parse", "--show-toplevel"],
-            env=_git_env(),
-            text=True,
-            stderr=subprocess.DEVNULL,
-        ).strip()
-        if output:
-            return Path(output).resolve()
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        pass
-    return _heuristic_repo_root(path)
-
-
-def _git_env() -> dict[str, str]:
-    return {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-
-
 def _heuristic_repo_root(path: Path) -> Path:
-    current = path.resolve()
-    docs_local_root: Path | None = None
-    for parent in [current.parent, *current.parents]:
-        if parent.name == "docs.local":
-            docs_local_root = parent.parent
-            continue
-        if parent.name in {"decisions", "brain-store-fallback"}:
-            continue
-        if (parent / ".git").exists():
-            return parent
-    if docs_local_root is not None:
-        return docs_local_root
-    parts = current.parts
-    if "Gits" in parts:
-        index = parts.index("Gits")
-        if len(parts) > index + 1:
-            return Path(*parts[: index + 2])
-    return current.parent
+    # Anchor at docs.local even for a missing or nested checkout. Never walk up to
+    # a different repository to infer permission.
+    return next((parent.parent for parent in path.parents if parent.name == "docs.local"), path.parent)
 
 
 def _resolve_project(
@@ -694,7 +788,9 @@ def _resolve_project(
     if explicit:
         return str(explicit)
 
-    candidates = [str(origin_repo_path.resolve()), str(path.resolve())]
+    if not scope_map:
+        return origin_repo_path.name
+    candidates = [str(origin_repo_path), str(path.resolve())]
     matches: list[tuple[int, str]] = []
     for prefix, project in scope_map.items():
         expanded = str(Path(prefix).expanduser().resolve())
@@ -758,6 +854,7 @@ def _extract_chunk_id(result: Any) -> str | None:
 
 def _write_frontmatter(path: Path, frontmatter: dict[str, Any], body: str) -> None:
     rendered = yaml.safe_dump(frontmatter, sort_keys=False, allow_unicode=True).strip()
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    tmp_path.write_text(f"---\n{rendered}\n---\n{body}", encoding="utf-8")
+    tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    with tmp_path.open("x", encoding="utf-8") as stream:
+        stream.write(f"---\n{rendered}\n---\n{body}")
     tmp_path.replace(path)
