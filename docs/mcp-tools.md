@@ -61,6 +61,8 @@ Unified semantic search — pass `query`, `file_path`, `chunk_id`, or filters. A
 
 *At least one of `query`, `file_path`, or `chunk_id` typically used; filters apply when relevant.
 
+A bench or a test sets `params._meta["brainlayer/unrecorded"]` to JSON `true`, so the [record of agents' questions](configuration.md#record-the-questions-agents-ask) leaves it out; the answer is the same.
+
 **Returns:** Markdown with matched chunks, context, or timeline depending on input.
 
 **Annotations:** `readOnlyHint: true`

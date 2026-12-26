@@ -66,8 +66,10 @@ register_jobs_commands(app, jobs_app)
 register_schedule(schedule_app)
 
 from ..cli_drive_archive import register as register_drive_archive_commands
+from ..cli_question_record import register as register_question_record_commands
 
 register_drive_archive_commands(app)
+register_question_record_commands(app)
 
 
 @app.command("disk")

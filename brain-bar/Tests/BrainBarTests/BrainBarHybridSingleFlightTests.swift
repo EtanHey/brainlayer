@@ -168,6 +168,35 @@ final class BrainBarHybridSingleFlightTests: XCTestCase {
         XCTAssertTrue(helper.requests.allSatisfy { $0["_meta"] == nil })
     }
 
+    /// `question_record.py` leaves a marked search out of the record; the answer must not show it.
+    func testAMeasuringRunIsMarkedForTheHelperAndAnsweredTheSame() throws {
+        let path = brainBarTestTemporaryPath() + "unrecorded-\(UUID().uuidString).db"
+        defer { removeBrainBarTestDatabase(path) }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let helper = RecordingHybridSearchClient(response: .init(text: "hit", metadata: [:]))
+        let router = MCPRouter(profile: "full", hybridSearchClient: helper)
+        router.setDatabases(write: db, read: db)
+        let cases: [(meta: String, arguments: [String: Any], marked: Bool)] = [
+            ("{}", [:], false), (#"{"brainlayer/unrecorded":true}"#, [:], true),
+            (#"{"brainlayer/timing":true}"#, [:], true), (#"{"brainlayer/unrecorded":1}"#, [:], false),
+            (#"{"brainlayer/unrecorded":"true"}"#, [:], false), (#"{"brainlayer/unrecorded":false}"#, [:], false),
+            ("{}", ["_unrecorded": true], false),
+        ]
+        var replies: [Data] = []
+        for (meta, extra, marked) in cases {
+            let reply = router.handle(["jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": [
+                "name": "brain_search", "_meta": try JSONSerialization.jsonObject(with: Data(meta.utf8)),
+                "arguments": extra.merging(["query": "fixture"]) { $1 },
+            ]])
+            XCTAssertEqual(helper.requests.last?["_unrecorded"] as? Bool, marked ? true : nil, meta)
+            if !meta.contains("timing") {
+                replies.append(try JSONSerialization.data(withJSONObject: reply, options: [.sortedKeys]))
+            }
+        }
+        XCTAssertEqual(Set(replies).count, 1)
+    }
+
     func testSearchObservationsAreOptInAndAllowlisted() throws {
         let path = brainBarTestTemporaryPath() + "observations-\(UUID().uuidString).db"
         defer { removeBrainBarTestDatabase(path) }

@@ -569,6 +569,9 @@ map_changed_files_to_pytests() {
           if [ -f "$TEST_ROOT/$rel" ]; then append_unique "$TEST_ROOT/$rel"; else mapped=0; fi
         done
         ;;
+      src/brainlayer/cli_question_record.py)
+        if [ -f "$TEST_ROOT/test_question_record.py" ]; then append_unique "$TEST_ROOT/test_question_record.py"; mapped=1; fi
+        ;;
       src/brainlayer/personal_numbers.py)
         mapped=1
         for rel in test_scrub_cli.py test_number_mask.py; do

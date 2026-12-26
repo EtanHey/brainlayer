@@ -1336,6 +1336,8 @@ def test_changed_only_scope_maps_package_init_to_version_consistency_tests(
     [
         ("src/brainlayer/__main__.py", "test_hook_python.py"),
         ("src/brainlayer/personal_numbers.py", "test_scrub_cli.py"),
+        ("src/brainlayer/cli_question_record.py", "test_question_record.py"),
+        ("src/brainlayer/question_record.py", "test_question_record.py"),
         ("scripts/launchd/install.sh", "test_launchd_hygiene.py"),
     ],
 )

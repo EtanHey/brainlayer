@@ -616,6 +616,16 @@
         "target": "self.request"
       }
     },
+    "171037fad7576955092d4d4ece72bb31cf063930e69c0cc4e66fc26d46d9328a": {
+      "non_cloud_purpose": "Local macOS fsetxattr on an already open file, to keep the question record out of Time Machine; no network, model or sender.",
+      "site": {
+        "call_sha256": "1b03458336227cf0b3f33d565f4b2159083ee3806ecfe2c08ede3b75e09f76cd",
+        "kind": "callable_reference",
+        "owner": "<module>._keep_out_of_time_machine",
+        "path": "src/brainlayer/question_record.py",
+        "target": "ctypes.c_uint32"
+      }
+    },
     "173e9620a1d9550317249f865995fc7d46ed3819b212f22d00fb5005907734e9": {
       "non_cloud_purpose": "Local launchctl argv supplied by the checked launchd migration/revert runtime; owned OS child is settled/reaped before recovery, or a CompletedProcess result container. No cloud/model subprocess or network sender.",
       "site": {
@@ -1574,6 +1584,16 @@
         "target": "subprocess.check_output"
       }
     },
+    "3435f842800d07e243bc15efe7ee9caf5e3f3eb6b66c815ae49a3dfe4992277b": {
+      "non_cloud_purpose": "Local macOS fsetxattr on an already open file, to keep the question record out of Time Machine; no network, model or sender.",
+      "site": {
+        "call_sha256": "355f4fb7cbc24ec6cb2f1da98e27d8e18eef101677d6035fb1fa7ee8d80c0033",
+        "kind": "callable_reference",
+        "owner": "<module>._keep_out_of_time_machine",
+        "path": "src/brainlayer/question_record.py",
+        "target": "ctypes.c_size_t"
+      }
+    },
     "347a67e5cfb508278af356bc86e03036fa38fdb81aa0f9667a671dddba0f25a3": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: scripts/build_observability_fixture.py <module>.build_fixture_bundle",
       "site": {
@@ -2090,6 +2110,16 @@
         "owner": "<module>.AppSocket.__init__",
         "path": "scripts/harness_probe_native.py",
         "target": "self.sock.sendall"
+      }
+    },
+    "4366c90a917e97800bed0f6f4f6baf82d96ec9570f22a9289c9e5bca2f378fe2": {
+      "non_cloud_purpose": "Local macOS fsetxattr on an already open file, to keep the question record out of Time Machine; no network, model or sender.",
+      "site": {
+        "call_sha256": "669c8db7bfb9b4e64a7aa5f9239cbd229a5c460f228936e83d225f5ab2176b82",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/question_record.py",
+        "target": "import ctypes"
       }
     },
     "43a15a48a9eb1f821a37dc820b4f0457b53913e58da5c01e0227564a4b626fb3": {
@@ -2760,6 +2790,16 @@
         "owner": "<module>._database_logical_size_bytes",
         "path": "src/brainlayer/backup_daily.py",
         "target": "sqlite3.connect"
+      }
+    },
+    "590f202f6603648ded0ebc1f9d89ecc05791557b1475eeb618645d785bc2c232": {
+      "non_cloud_purpose": "Local macOS fsetxattr on an already open file, to keep the question record out of Time Machine; no network, model or sender.",
+      "site": {
+        "call_sha256": "d693cc601e1c8cea5d852e5a74ef971b84626342f528b60bc7484c130f5132fc",
+        "kind": "callable_reference",
+        "owner": "<module>._keep_out_of_time_machine",
+        "path": "src/brainlayer/question_record.py",
+        "target": "ctypes.c_int"
       }
     },
     "59e1f0d35eb41868da718ffa8d4500a91f74643b7e6b17bb51d1c5dc811ff9bd": {
@@ -4404,6 +4444,16 @@
         "owner": "<module>",
         "path": "scripts/brainbar_no_enrichment_ratchet.py",
         "target": "import subprocess"
+      }
+    },
+    "8b38dcac0ed2eee7930ea6157971f3927d48249d338535db3cf52e80eda6a637": {
+      "non_cloud_purpose": "Local macOS fsetxattr on an already open file, to keep the question record out of Time Machine; no network, model or sender.",
+      "site": {
+        "call_sha256": "2745bec3c5c9f7f277b9d4155a6e9a12581b6eb4c42ac8751f8633b8b590b8df",
+        "kind": "callable_reference",
+        "owner": "<module>._keep_out_of_time_machine",
+        "path": "src/brainlayer/question_record.py",
+        "target": "ctypes.c_char_p"
       }
     },
     "8b747a5fbcc43e532d8cadb9fae8e97b1ac35871f74250a0f2c5cd7b41f7f2b8": {
@@ -6122,6 +6172,16 @@
         "target": "importlib.util.resolve_name"
       }
     },
+    "bcd1370af345f2282ccb42e4b4dfc4550e74a35076faa32ed03d8157e94e34d7": {
+      "non_cloud_purpose": "Local macOS fsetxattr on an already open file, to keep the question record out of Time Machine; no network, model or sender.",
+      "site": {
+        "call_sha256": "fd2e5768445f456ee386121be506cc6f812ec53016700424fc3cbf65351ee7d7",
+        "kind": "dynamic_code_or_import",
+        "owner": "<module>._keep_out_of_time_machine",
+        "path": "src/brainlayer/question_record.py",
+        "target": "ctypes.CDLL"
+      }
+    },
     "bcd5b1258d871efc6bb5be61f65ccaa77b5a624bf8da242cfb262803c88b6814": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: hooks/brainlayer-prompt-search.py <module>.main",
       "site": {
@@ -6548,6 +6608,16 @@
         "owner": "<module>.environment_ready.get",
         "path": "scripts/golems_approve_release.py",
         "target": "subprocess.run"
+      }
+    },
+    "c985452321b33f4eed2b4520540ec690fc5f389508bdf42918dd633ff68adb81": {
+      "non_cloud_purpose": "Local macOS fsetxattr on an already open file, to keep the question record out of Time Machine; no network, model or sender.",
+      "site": {
+        "call_sha256": "b037058c64dab853f827856d2585d3484b629d9cd4ba21b222a5a772db393c35",
+        "kind": "transport_call",
+        "owner": "<module>._keep_out_of_time_machine",
+        "path": "src/brainlayer/question_record.py",
+        "target": "ctypes.get_errno"
       }
     },
     "c98f29f793d01a0164f4089f416fa6d96e10df46b28f8226a6f8ce46006cdf95": {

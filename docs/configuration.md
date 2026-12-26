@@ -831,6 +831,48 @@ unmasked row can stay beside the new one. Two memories that differ only in a mas
 Python write queue can hold unmasked text until the drain runs, but never unmasked tags: they are masked
 before the file is written.
 
+### Record the questions agents ask
+
+Off by default. It keeps a sample of agents' real `brain_search` questions for a few days, on one Mac, so
+a search change can be tested on them. Add both lines to `~/.config/brainlayer/brainlayer.env`:
+
+```bash
+BRAINLAYER_RECORD_QUESTIONS=on
+BRAINLAYER_RECORD_QUESTIONS_UNTIL=2027-01-11
+```
+
+`BRAINLAYER_RECORD_QUESTIONS` takes `on`, `1`, `true` or `yes`; anything else is off. The second line is the
+last day recorded, as `YYYY-MM-DD` on that Mac's clock. Without a valid last day nothing is recorded, and
+after it recording stops by itself. The search helper looks at the file again for every search, so a change
+needs no restart. BrainBar is started without these names in its environment, so the env file is the place
+for them; it also wins over the environment. An env file that cannot be read means off.
+
+**What is kept.** One JSON line per search in `question-record/questions.ndjson` beside the store: a number,
+the time, the question, the filters (project, tag, source, content class, lowest importance, dates), how many
+notes came back, their ids, and whether the search was cut short. Never the text of a note or of an answer.
+
+**Cleaned first.** Credentials, passwords, long random tokens and labelled ID and bank account numbers are
+taken out of the question and of every filter before the line is written, whatever
+`BRAINLAYER_MASK_PERSONAL_NUMBERS` says. If cleaning fails, nothing is written and the search counts as
+failed. The rules would rather remove too much: an ordinary word right after "password is" goes too. Names of
+people and other private words in a question stay, so treat the file as private.
+
+**Never in the way.** The answer leaves first; a thread of its own writes the line. At most 64 searches wait,
+and more are dropped and counted. The file stops at 50 MB. The folder is `0700` and the file `0600`, links are
+refused, and neither Time Machine, the nightly backup nor the watcher picks them up.
+
+**What is missing.** Only searches that reach the search helper are seen. Searches with `agent_id`,
+`subscriber_id`, `unread_only` or `include_hidden_source_classes`, and those BrainBar answers itself while the
+helper starts, is busy or updates, are not in the file. When BrainBar answers itself after asking the helper
+(the helper was too slow or found nothing), the line describes the helper's answer, not the one the agent got.
+
+Benches and tests are left out when they send [`brainlayer/unrecorded`](mcp-tools.md#brain_search) or ask for
+timings. The health check's own search is left out too.
+
+`brainlayer questions-record status` (or `--json`) prints on or off, the last day and how many were written,
+dropped, failed or left out. It never prints a question. To delete the record, turn it off and remove the
+`question-record` folder.
+
 ### Filter command output before sharing
 
 Pipe output through `brainlayer-scrub` to apply the existing provider and labelled-secret

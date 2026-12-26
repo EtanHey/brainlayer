@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import search_profile
+from .question_record import QuestionRecord
 
 # A profile id is only ever the shape search_profile.new_query_id() (and BrainBar's
 # SearchProfileLogger.newQueryID()) generates; anything else is client-chosen text.
@@ -532,6 +533,7 @@ class HybridSearchHelper:
     ):
         self.socket_path = socket_path
         self.db_path = db_path
+        self._question_record = QuestionRecord(db_path)
         self.idle_unload_seconds = _positive_env_seconds(
             "BRAINLAYER_HYBRID_IDLE_UNLOAD_S", _DEFAULT_IDLE_UNLOAD_SECONDS
         )
@@ -886,7 +888,8 @@ class HybridSearchHelper:
         try:
             conn.sendall(payload)
         except OSError:
-            return
+            pass  # Nobody is left to answer; the question was still asked.
+        self._question_record.offer(request, response)
 
     @staticmethod
     def _accepted_profile_query_id(raw: object) -> str | None:
