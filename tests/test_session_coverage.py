@@ -155,6 +155,152 @@ def test_an_exception_silences_a_tool_only_with_a_written_reason(home):
             CoverageException(".newagent", blank)
 
 
+SHA = "0123456789abcdef0123456789abcdef01234567"
+T3_COPY = f".t3/source/{SHA}"
+TOKENLAYER = ".config/tokenlayer"
+TOKENLAYER_BACKUP = f"{TOKENLAYER}/backups/after-merge-20261212T051933Z"
+CODEX_RUNTIME = f"{APP_SUPPORT}/Codex/artifact-sessions/runtime-generations/generation-Ab1Cd2"
+# What the first night on a real Mac called sessions, one file of each kind.
+NOT_SESSIONS = (
+    f"{T3_COPY}/apps/server/src/orchestration-v2/testkit/fixtures/a.ndjson",
+    f"{T3_COPY}/evals/mcp-tool-use/cases/a.ndjson",
+    f"{T3_COPY}/.repos/effect/packages/chat/slack/package.json",
+    f"{TOKENLAYER}/app/{SHA}/tests/fixtures/cursor/native.jsonl",
+    f"{TOKENLAYER}/ratchet-live/tests/fixtures/cursor/native.jsonl",
+    f"{TOKENLAYER_BACKUP}/ratchet-live/tests/fixtures/cursor/native.jsonl",
+    f"{CODEX_RUNTIME}/runtime/node_modules/@scope/package/package.json",
+    f"{APP_SUPPORT}/FaceTime/Chats/calls.json",
+    ".codex/.tmp/marketplaces/a/plugin/threads/checks.json",
+    ".local/share/skill-creator-evals/run/sessions/a.jsonl",
+    f"{APP_SUPPORT}/Grok Bot/dune-reliability/sessions/a.clean.json",
+)
+
+
+@pytest.mark.parametrize("relative", NOT_SESSIONS)
+def test_copies_test_runs_and_app_records_are_left_out(home, relative):
+    put(home, relative)
+
+    assert red(measured(home)) == []
+
+
+def test_a_codex_thread_store_waits_for_a_decision_also_when_it_cannot_be_read(home, tmp_path):
+    path = put(home, ".codex/thread_history_1.sqlite", b"SQLite format 3\0" + b"damaged" * 1000)
+    memory = tmp_path / "memory.json"
+    assert red(measured(home, pending=[], memory_path=memory)) == ["could not be checked: .codex 1"]
+
+    document = measured(home, memory_path=memory)
+    assert red(document) == []
+    assert list(document["decision_pending"]) == ["codex thread history"]
+    assert path.as_posix() not in memory.read_text()
+
+
+def test_t3_attachments_wait_for_a_decision_as_a_whole_folder(home, tmp_path):
+    put(home, ".t3/userdata/attachments/thread/a.jsonl")
+    memory = tmp_path / "memory.json"
+    assert red(measured(home, pending=[], memory_path=memory)) == ["not in the backup: .t3 1"]
+
+    document = measured(home, memory_path=memory)
+    assert red(document) == [], "the gap an earlier night remembered ends too"
+    assert list(document["decision_pending"]) == ["t3 attachments"]
+
+
+@pytest.mark.parametrize(
+    "relative, name",
+    [
+        (".t3/source/sessions/a.jsonl", ".t3"),
+        (f".t3/source/{SHA[:12]}/sessions/a.jsonl", ".t3"),
+        (f".t3/source/notes-{SHA}/sessions/a.jsonl", ".t3"),
+        (f".t3/{SHA}/sessions/a.jsonl", ".t3"),
+        (f"{TOKENLAYER}/sessions/a.jsonl", "tokenlayer"),
+        (f"{TOKENLAYER}/app/sessions/a.jsonl", "tokenlayer"),
+        (f"{TOKENLAYER}/app/{SHA}/sessions/a.jsonl", "tokenlayer"),
+        (f"{TOKENLAYER}/app/notes/tests/a.jsonl", "tokenlayer"),
+        (f"{TOKENLAYER}/backups/notes/ratchet-live/tests/a.jsonl", "tokenlayer"),
+        (f"{TOKENLAYER}/ratchet-live/sessions/a.jsonl", "tokenlayer"),
+        (f"{TOKENLAYER}/backups/sessions/a.jsonl", "tokenlayer"),
+        (f"{TOKENLAYER_BACKUP}/ratchet-live/sessions/a.jsonl", "tokenlayer"),
+        (f"{APP_SUPPORT}/Codex/artifact-sessions/a.json", "Codex"),
+        (f"{APP_SUPPORT}/Codex/artifact-sessions/runtime-generations/a.json", "Codex"),
+        (f"{CODEX_RUNTIME}/a.json", "Codex"),
+        (f"{CODEX_RUNTIME}/runtime/sessions/a.json", "Codex"),
+        (f"{APP_SUPPORT}/FaceTime Agent/sessions/a.json", "FaceTime Agent"),
+        (".codex/.tmp/sessions/a.jsonl", ".codex"),
+        (".codex/marketplaces/sessions/a.jsonl", ".codex"),
+        (".codex/thread_history_1.jsonl", ".codex"),
+        (".local/share/skill-creator/sessions/a.jsonl", "skill-creator"),
+        (".local/share/skill-creator-evals-app/sessions/a.jsonl", "skill-creator-evals-app"),
+        (f"{APP_SUPPORT}/Grok Bot/sessions/a.json", "Grok Bot"),
+        (f"{APP_SUPPORT}/Grok Bot/dune/sessions/a.json", "Grok Bot"),
+        (".t3/userdata/sessions/a.jsonl", ".t3"),
+    ],
+)
+def test_a_session_beside_a_left_out_copy_is_still_found(home, relative, name):
+    for left_out in NOT_SESSIONS:
+        put(home, left_out)
+    put(home, relative)
+
+    assert red(measured(home)) == [f"not in the backup: {name} 1"]
+
+
+@pytest.mark.parametrize(
+    "relative, name",
+    [
+        (".codex/thread_history_other/sessions/real.sqlite", ".codex"),
+        (".t3/userdata/state-old/sessions/real.sqlite", ".t3"),
+        (".claude/notes/sessions/a.json", ".claude"),
+        (".claude/sessions/saved/a.json", ".claude"),
+        (".claude/notes/projects/sessions/a.json", ".claude"),
+        (f"{TOKENLAYER}/backups/after-merge-2026/212T051933Z/ratchet-live/tests/sessions/a.jsonl", "tokenlayer"),
+        (
+            f"{APP_SUPPORT}/Codex/artifact-sessions/runtime-generations/generation-Ab/Cd2/runtime/node_modules/a.json",
+            "Codex",
+        ),
+    ],
+)
+def test_a_wildcard_does_not_reach_into_the_folders_below(home, relative, name):
+    put(home, relative)
+
+    document = measured(home)
+    assert red(document) == [f"not in the backup: {name} 1"]
+    assert document["decision_pending"] == {}
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        item.pattern
+        for item in (*session_coverage.EXCEPTIONS, *session_coverage.PENDING)
+        if set("*?") & set(item.pattern) and "**" not in item.pattern
+    ],
+)
+def test_no_written_pattern_with_a_wildcard_matches_across_a_folder(home, pattern):
+    search = session_coverage._Search(
+        home, set(), [CoverageException(pattern, "test")], 0, session_coverage._Memory(), home / "scratch"
+    )
+    relative = pattern.replace("[0-9a-f]", "a")
+    assert search.excepted(relative.replace("*", "a").replace("?", "a"))
+    for place, letter in enumerate(relative):
+        if letter in "*?":
+            crossing = relative[:place] + ("a/b" if letter == "*" else "/") + relative[place + 1 :]
+            assert not search.excepted(crossing.replace("*", "a").replace("?", "a")), crossing
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        ".claude/sessions/1.json",
+        ".claude/projects/sessions.json",
+        ".claude-work/projects/repo/s/subagents/sessions/agent.meta.json",
+        f"{APP_SUPPORT}/Claude/sessions.json",
+        f"{APP_SUPPORT}/Claude/local-agent-mode-sessions/a/b/label.json",
+    ],
+)
+def test_claudes_window_lists_and_labels_stay_left_out_at_every_depth_they_are_written(home, relative):
+    put(home, relative)
+
+    assert red(measured(home)) == []
+
+
 def test_the_written_exceptions_never_hide_a_source_the_backup_takes(home):
     """An exception is for what the table leaves out; one that matches a covered file would lie."""
     from tests.test_session_sources import ADDED_SESSIONS
@@ -182,8 +328,11 @@ def test_a_finished_session_in_no_archive_turns_the_row_red(home):
 @pytest.mark.parametrize(
     "relative, name",
     [
-        (".t3/userdata/statev2.sqlite", "t3 database"),
-        (f"{APP_SUPPORT}/Cursor/User/globalStorage/state.vscdb", "cursor app database"),
+        pytest.param(".t3/userdata/statev2.sqlite", "t3 database", id="t3-same-as-in-1.6.36"),
+        pytest.param(
+            f"{APP_SUPPORT}/Cursor/User/globalStorage/state.vscdb", "cursor app database", id="cursor-same-as-in-1.6.36"
+        ),
+        pytest.param(".codex/thread_history_1.sqlite", "codex thread history", id="codex-new-after-1.6.36"),
     ],
 )
 def test_a_store_waiting_for_a_decision_is_said_out_loud_and_never_silently_green(home, relative, name):
