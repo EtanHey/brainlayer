@@ -264,6 +264,39 @@ class T3SchemaError(RuntimeError):
         )
 
 
+@dataclass
+class _Selection:
+    message_ids: set[str]
+    thread_ids: set[str]
+    # Thread metadata always uses thread_ids, including rename-only events.
+    narrowed: set[str] = field(default_factory=set)
+
+
+def _ownership(destination, catalog, side):
+    from .t3_ownership import ownership_facts
+
+    if not catalog or not side.get("all_provider_threads") or side.get("invalid_provider_payloads"):
+        return {}
+    conn = sqlite3.connect(f"{destination.absolute().as_uri()}?mode=ro", uri=True, timeout=5.0)
+    try:
+        conn.execute("PRAGMA query_only=ON")
+        return ownership_facts(conn, catalog)
+    finally:
+        conn.close()
+
+
+def _coverage_key(fact):
+    # Water alone cannot detect a covered text disappearing below the same watermark.
+    if fact is None:
+        return "t3"
+    digest = hashlib.sha256(str(fact.high_water).encode())
+    for text in fact.texts:
+        data = text.encode()
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
+    return digest.hexdigest()
+
+
 class T3Reader:
     """Read T3 projection rows without ever opening the source for writing."""
 
@@ -305,29 +338,31 @@ class T3Reader:
                     )
                     if self._bookmark_info["mode"] in ("incremental", "bounded"):
                         tids.update(self._previous_bookmark.get("held_threads", ()))
-                        selection = (mids, tids)
+                        selection = _Selection(mids, tids)
                         if getattr(self, "_include_message_identities", False):
                             # Legacy precedence needs all V2 owners, not just touched threads.
                             # Read IDs only, in the same snapshot as the event window.
                             self._message_identities = set(
                                 conn.execute("SELECT thread_id, message_id FROM orchestration_v2_projection_messages")
                             )
-            threads = (
-                self._read_v2_snapshot(conn, selection) if self.projection_version == 2 else self._read_snapshot(conn)
-            )
             request = getattr(self, "_catalog_request", None)
             if self.projection_version == 2 and request is not None:
-                # Same snapshot as the chunk read. Only an incremental window touches a
-                # known thread set; a bounded window misses rename-only threads, so every
-                # other mode (and an empty side table) rebuilds the whole catalog.
                 incremental = getattr(self, "_bookmark_info", {}).get("mode") == "incremental"
-                ids = {thread.thread_id for thread in threads} if request == "touched" and incremental else None
+                ids = selection.thread_ids.copy() if request == "touched" and incremental else None
                 if ids is not None:
-                    # Watcher-only arrivals produce no T3 event. Retry unresolved
-                    # eligible sessions without expanding the chunk/event selection.
+                    # Watcher-only retries refresh the catalog, never the message bookmark.
                     ids.update(getattr(self, "_catalog_retry_ids", ()))
                 self._catalog, self._catalog_info = _read_v2_catalog(conn, str(self.state_db_path), ids)
                 self._catalog_info["scope"] = "touched" if ids is not None else "all"
+                if incremental:
+                    touched = selection.thread_ids & {entry.thread_id for entry in self._catalog}
+                    if ids is not None and hasattr(self, "_ownership_db") and touched:
+                        selection = self._incremental_selection(conn, selection, touched)
+                    self._catalog_info["narrow_threads"] = len(selection.narrowed)
+                    self._catalog_info["full_threads"] = len(touched - selection.narrowed)
+            threads = (
+                self._read_v2_snapshot(conn, selection) if self.projection_version == 2 else self._read_snapshot(conn)
+            )
         except BrainLayerAlarm:
             raise
         except T3PayloadError as error:
@@ -380,6 +415,73 @@ class T3Reader:
                 conn.close()
 
         raise AssertionError("T3 reader failure path must raise")
+
+    def _incremental_selection(self, conn, selection, touched):
+        previous = self._previous_bookmark
+        keys = previous.get("coverage")
+        if (
+            not isinstance(keys, dict)
+            or self._has_pending_chunks
+            or "pending_to" in previous
+            or "updated_at" not in _table_columns(conn, "orchestration_v2_projection_messages")
+            or not {"payload_json", "event_type"} <= _table_columns(conn, "orchestration_events")
+        ):
+            return selection
+        narrow = touched.intersection(keys).difference(previous.get("held_threads", ()))
+        if not narrow:
+            return selection
+        # Use the same evidence for selecting and classifying messages. The
+        # destination read closes before any writer opens. Keep its cost out
+        # of read_ms, which measures source selection and projection reads.
+        started = perf_counter()
+        self._facts = _ownership(self._ownership_db, self._catalog, self._catalog_info)
+        self._ownership_ms = (perf_counter() - started) * 1000
+        narrow = {tid for tid in narrow if keys[tid] == _coverage_key(self._facts.get(tid))}
+        if not narrow:
+            return selection
+
+        # T3's message.updated projector upserts payload.id, even for backdated
+        # edits and streaming completion. Never infer ordering from wall time.
+        # Ignore only known non-message activity. An unfamiliar replay/import
+        # event or an unusable message identity needs the whole thread.
+        rows = conn.execute(
+            """
+            SELECT stream_id, CASE WHEN event_type='message.updated' AND json_valid(payload_json)
+                THEN CASE WHEN json_type(payload_json, '$.id')='text'
+                          THEN json_extract(payload_json, '$.id') END END
+            FROM orchestration_events WHERE sequence > ? AND sequence <= ?
+              AND (event_type IS NULL OR event_type NOT IN (
+                'thread.metadata-updated', 'thread.visit-recorded', 'thread.visited',
+                'thread.archived', 'thread.unarchived', 'thread.settled', 'thread.unsettled',
+                'thread.snoozed', 'thread.unsnoozed', 'thread.pull-request-link-updated',
+                'thread.pull-request-synced', 'thread.issue-synced', 'thread.tags-updated',
+                'thread.model-selection-updated', 'thread.interaction-mode-updated',
+                'thread.runtime-mode-updated', 'thread.provider-switched',
+                'run.created', 'run.updated', 'run.output-submitted', 'run.background-work-cancelled',
+                'run-attempt.created', 'run-attempt.updated', 'node.updated', 'subagent.updated',
+                'provider-session.attached', 'provider-session.updated', 'provider-session.detached',
+                'provider-thread.updated', 'provider-turn.updated', 'runtime-request.updated',
+                'plan.updated', 'turn-item.updated', 'checkpoint-scope.created', 'checkpoint.captured',
+                'context-handoff.updated', 'context-transfer.created', 'context-transfer.updated'
+              ))
+            """,
+            (previous["last_sequence"], self._next_bookmark["last_sequence"]),
+        )
+        changed = set()
+        for tid, mid in rows:
+            if not isinstance(mid, str) or not mid:
+                narrow.discard(tid)
+            elif tid in narrow:
+                changed.add(mid)
+        narrow.difference_update(
+            row[0]
+            for row in conn.execute(
+                "SELECT DISTINCT thread_id FROM orchestration_v2_projection_messages "
+                "WHERE thread_id IN (SELECT value FROM json_each(?)) AND julianday(updated_at) IS NULL",
+                (json.dumps(sorted(narrow)),),
+            )
+        )
+        return _Selection(changed, selection.thread_ids, narrow)
 
     def _connect(self) -> sqlite3.Connection:
         if not self.state_db_path.is_file():
@@ -472,10 +574,17 @@ class T3Reader:
         params = []
         clauses = []
         if selection is not None:
-            for column, ids in zip(("message_id", "thread_id"), selection):
-                if ids:
-                    clauses.append(f"{column} IN (SELECT value FROM json_each(?))")
-                    params.append(json.dumps(sorted(ids)))
+            if selection.message_ids:
+                clause = "message_id IN (SELECT value FROM json_each(?))"
+                params.append(json.dumps(sorted(selection.message_ids)))
+                if selection.narrowed:
+                    clause += " AND thread_id IN (SELECT value FROM json_each(?))"
+                    params.append(json.dumps(sorted(selection.narrowed)))
+                clauses.append(clause)
+            full = selection.thread_ids - selection.narrowed
+            if full:
+                clauses.append("thread_id IN (SELECT value FROM json_each(?))")
+                params.append(json.dumps(sorted(full)))
         selected = "" if selection is None else " AND (" + (" OR ".join(clauses) or "0") + ")"
         message_rows = conn.execute(
             "SELECT message_id, thread_id, role, created_at, payload_json "
@@ -487,7 +596,7 @@ class T3Reader:
         thread_filter = ""
         thread_params = ()
         if selection is not None:
-            touched = selection[1] | {row[1] for row in message_rows}
+            touched = selection.thread_ids | {row[1] for row in message_rows}
             thread_filter = "WHERE t.thread_id IN (SELECT value FROM json_each(?))"
             thread_params = (json.dumps(sorted(touched)),)
         thread_rows = conn.execute(
@@ -951,6 +1060,8 @@ def ingest_t3(
                 source_reader._previous_bookmark = {} if pending_unknown else previous
                 source_reader._has_pending_chunks = bool(pending_ids)
                 if side["state"] in ("empty", "populated"):
+                    if sum(v == 2 for _, v in sources) == 1:
+                        source_reader._ownership_db = destination
                     source_reader._catalog_request = "all" if side["state"] == "empty" else "touched"
                     source_reader._catalog_retry_ids = unresolved.get(str(path), set())
             else:
@@ -1004,7 +1115,7 @@ def ingest_t3(
                     messages.append(message)
             threads.append((path, replace(thread, messages=tuple(messages))))
         seen_messages.update(getattr(source_reader, "_message_identities", ()))
-    reader._timings["read_ms"] = (perf_counter() - read_started) * 1000
+    reader._timings["read_ms"] = (perf_counter() - read_started) * 1000 - getattr(reader, "_ownership_ms", 0)
     result = T3IngestionResult(
         **getattr(reader, "_bookmark_info", {}),
         threads_seen=len({thread.thread_id for _, thread in threads}),
@@ -1014,21 +1125,26 @@ def ingest_t3(
     )
     chunks = []
     batches = {}
-    facts = {}
+    facts = reader._facts if hasattr(reader, "_facts") else _ownership(destination, catalog.values(), side)
+    # Only a complete, successfully committed read can establish coverage.
+    # Pruning, frozen replay and multiple V2 sources cannot certify skipped rows.
     if (
-        catalog
-        and side["state"] in ("empty", "populated")
-        and side.get("all_provider_threads")
-        and not side.get("invalid_provider_payloads")
+        hasattr(reader, "_ownership_db")
+        and hasattr(reader, "_next_bookmark")
+        and reader._bookmark_info["mode"] != "bounded"
+        and not pending_ids
+        and "pending_to" not in reader._previous_bookmark
     ):
-        from .t3_ownership import ownership_facts
-
-        conn = sqlite3.connect(f"{destination.absolute().as_uri()}?mode=ro", uri=True, timeout=5.0)
-        try:
-            conn.execute("PRAGMA query_only=ON")
-            facts = ownership_facts(conn, catalog.values())
-        finally:
-            conn.close()
+        previous_keys = reader._previous_bookmark.get("coverage")
+        keys = (
+            dict(previous_keys)
+            if result.mode == "incremental" and side["state"] == "populated" and isinstance(previous_keys, dict)
+            else {}
+        )
+        for path, thread in threads:
+            if path == reader.state_db_path:
+                keys[thread.thread_id] = _coverage_key(facts.get(thread.thread_id))
+        reader._next_bookmark["coverage"] = keys
     held_threads_by_source = {}
     with _timed_phase(reader._timings, "chunk_ms"):
         for path, thread in threads:
