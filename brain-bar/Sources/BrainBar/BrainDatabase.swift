@@ -3377,6 +3377,7 @@ final class BrainDatabase: @unchecked Sendable {
         return epoch >= cutoffEpoch ? epoch : nil
     }
 
+    /// `unixepoch(..., 'subsec')` needs SQLite 3.42; macOS 14, BrainBar's floor, ships 3.43.
     private static func normalizedUnixEpochSQL(for column: String, subsecond: Bool = false) -> String {
         let subsec = subsecond ? ", 'subsec'" : ""
         return """

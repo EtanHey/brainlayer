@@ -105,6 +105,8 @@ final class BrainBarAgentStoreWritesTests: XCTestCase {
             "2026-09-29T02:00:00.500000-10:00", "2026-09-30T08:00:00",
             "2026-09-30T12:00:00.500Z", "2026-09-30T12:00:00.501Z",
             "2026-09-30T12:00:00.123456+00:00", "malformed",
+            // Inside the window, but its text sorts before the window's own start.
+            "2026-09-28T23:00:00-14:00",
         ]
         for (i, date) in dates.enumerated() {
             try insert("epoch-\(i)", source: "mcp", createdAt: date)
