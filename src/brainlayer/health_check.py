@@ -744,7 +744,7 @@ def sample_missing_embeddings(
 def _fast_search_note(
     db_path: Path, *, deadline_at: float, monotonic_fn: Callable[[], float] = time.monotonic
 ) -> str | None:
-    """Advisory, so it has at most half a second and never the time kept for the canary."""
+    """Advisory: about half a second before the canary's reserve, plus at most one 50 ms lock wait."""
     from .flat_binary import limit_note
 
     unknown = "Could not check how full fast search is: "

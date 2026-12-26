@@ -136,6 +136,17 @@ def test_a_damaged_table_is_never_called_full_or_fine(tmp_path, bad):
     assert [(i.code, i.message) for i in result.issues] == [("fast_search_limit_check_failed", f"c{said}")]
 
 
+@pytest.mark.parametrize("bad", ["x" * 128 + "\0" + "x" * 100_000, "x" * 128, b"\xff" * 100_000])
+def test_only_a_bitmap_ever_crosses_into_python(tmp_path, bad):
+    # SQLite's length() stops at a zero character in a text, so length alone lets the first one through.
+    conn, crossed = chunk_table(tmp_path / "chunks.db", [bytes(128), bad]), []
+    conn.row_factory = lambda _cursor, row: (crossed.append(row), row)[1]
+    with pytest.raises(ValueError, match="damaged"):
+        flat_binary.limit_note(conn)
+    assert [row for row in crossed if len(row) == 2] == [(1, bytes(128)), (2, None)]
+    conn.close()
+
+
 @pytest.mark.parametrize("bitmap, needed", [(b"\xff" * 128, 3), (bytes(128), 5)])
 def test_reading_stops_once_the_limit_is_proven_passed(tmp_path, monkeypatch, bitmap, needed):
     monkeypatch.setattr(flat_binary, "_MAX_ROWS", 2048)

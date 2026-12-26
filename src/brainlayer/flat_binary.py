@@ -143,7 +143,7 @@ def _chunks(conn) -> Iterator[tuple[int, bytes, int]]:
     # The default vec0 layout uses 1024 slots. Bound BLOB sizes before they
     # cross into Python, including on a damaged or incompatible shadow table.
     for chunk_id, valid in conn.execute("""
-        SELECT chunk_id, CASE WHEN length(validity)=128 THEN validity END
+        SELECT chunk_id, CASE WHEN typeof(validity)='blob' AND length(validity)=128 THEN validity END
         FROM main.chunk_vectors_binary_chunks ORDER BY chunk_id
     """):
         if not isinstance(valid, bytes):
