@@ -836,8 +836,11 @@ def test_only_finishing_trace_is_removed(tmp_path, monkeypatch, outer_first):
     )
 
 
-def test_trace_cleanup_on_exception_and_closed_connection(tmp_path, monkeypatch):
+def test_trace_cleanup_on_exception_and_closed_connection(tmp_path, monkeypatch, caplog):
+    from brainlayer import writer_telemetry as telemetry
+
     log_path, _ = _configure_paths(monkeypatch, tmp_path)
+    telemetry._warn_trace_removal_failed.cache_clear()
     conn = apsw.Connection(":memory:")
     with pytest.raises(RuntimeError, match="aborted"), _test_span(conn, tmp_path) as span:
         conn.execute("SELECT 1").fetchall()
@@ -847,6 +850,8 @@ def test_trace_cleanup_on_exception_and_closed_connection(tmp_path, monkeypatch)
     with _test_span(conn, tmp_path):
         conn.close()
     assert [row["outcome"] for row in _events(log_path) if row["event"] == "txn_finished"] == ["error", "completed"]
+    # A normal close must not use up the one warning about a real failure.
+    assert "Writer trace removal failed" not in caplog.text
 
 
 def test_trace_removal_failure_warns_once_and_preserves_writer_result(tmp_path, monkeypatch, caplog):
