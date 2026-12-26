@@ -192,7 +192,7 @@ def fixture_client(home):
 
 
 RUNNER = """
-    import asyncio, datetime as dt, os, signal, sys
+    import asyncio, datetime as dt, os, signal, sys, time
     from pathlib import Path
     from types import SimpleNamespace
     from brainlayer import job_schedules
@@ -207,6 +207,7 @@ RUNNER = """
     def dying(directory, entries, name, due, status, *args, **kwargs):
         if status == die_before:
             os.kill(os.getpid(), signal.SIGKILL)
+            time.sleep(60)  # The kill can land a moment later: never reach the write.
         return mark(directory, entries, name, due, status, *args, **kwargs)
 
     job_schedules.mark = dying
