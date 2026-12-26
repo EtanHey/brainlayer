@@ -385,7 +385,7 @@ def a_pipe(monkeypatch, folder):
 def test_trouble_with_the_file_costs_the_question_and_one_log_line(
     trouble, helper, db_path, switched_on, monkeypatch, caplog
 ):
-    (db_path.parent / "victim").write_text("")
+    (db_path.parent / "victim").touch(mode=0o600)  # Private, so only the link itself is wrong.
     trouble(monkeypatch, db_path.parent / "question-record")
     expected = json.dumps(ANSWER, separators=(",", ":")).encode() + b"\n"
     for _ in range(3):
@@ -397,6 +397,17 @@ def test_trouble_with_the_file_costs_the_question_and_one_log_line(
     assert "harbour" not in caplog.text
     for path in db_path.parent.parent.rglob("*"):
         assert not path.is_file() or path.name == "brainlayer.env" or b"harbour" not in path.read_bytes()
+
+
+def test_a_question_that_cannot_be_taken_never_raises_into_the_search(db_path, switched_on, caplog):
+    record = QuestionRecord(db_path)
+    record.offer(search("harbour " * 1_001), ANSWER)  # Too long.
+    record.offer(search("harbour plan"), {"ok": True, "metadata": {"structuredContent": {"results": ["harbour"]}}})
+    record.offer({"method": "brain_search", "arguments": ["harbour"]}, ANSWER)
+    ask(record, search("a plain one"))
+    assert [row["query"] for row in rows(db_path)] == ["a plain one"]
+    assert counts(db_path) == {"written": 1, "failed": 3}
+    assert "harbour" not in caplog.text
 
 
 def test_counts_that_could_not_be_written_come_with_the_next_question(db_path, switched_on, monkeypatch):
