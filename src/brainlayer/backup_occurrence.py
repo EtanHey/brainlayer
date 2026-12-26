@@ -56,6 +56,13 @@ def _recorded_by(row: dict, cutoff: dt.datetime, *, closed: bool) -> bool:
     return recorded < cutoff if closed else recorded <= cutoff
 
 
+def _for_destination(row: dict, context: dict) -> dict:
+    """A receipt for another machine or Drive folder proves nothing about the backup in use now."""
+    if all(row.get(key) == value for key, value in context.items()):
+        return row
+    return row | {"local_verified": False, "uploaded": False, "verified": False}
+
+
 def _upload_receipts(due, now, snapshot_path=None):
     try:
         dated = backup.read_dated_backup_receipts(resolve_db_path())
@@ -63,8 +70,9 @@ def _upload_receipts(due, now, snapshot_path=None):
         return []
     closed = due.date() < now.date()
     cutoff = dt.datetime.combine(due.date() + dt.timedelta(days=1), dt.time(), tzinfo=due.tzinfo) if closed else now
+    context = backup.active_destination()
     return [
-        row
+        _for_destination(row, context)
         for created, row in dated
         if created.astimezone(due.tzinfo).date() == due.date()
         and (snapshot_path is None or row.get("snapshot") == str(snapshot_path))
@@ -81,7 +89,7 @@ def verified_upload(due, now):
 def finished_snapshot(due, now):
     """Proof that an interrupted run already took this occurrence's snapshot, or None.
 
-    Metadata only: the upload child checks the archive's hash under its own staging lock.
+    The archive must hold the exact bytes of its receipt. The upload child checks them again.
     """
     staging = Path(os.environ.get("BRAINLAYER_BACKUP_STAGING_DIR", str(backup.DEFAULT_STAGING_DIR))).expanduser()
     try:
@@ -94,9 +102,8 @@ def finished_snapshot(due, now):
         if facts.local_archive is None:
             return None
         path, created = Path(facts.local_archive[0]), facts.local_archive[1]
-        artifact = next(row["local_artifact"] for row in reversed(receipts) if row.get("snapshot") == str(path))
-        identity = priority.archive_identity(path)
-        if path.parent.resolve() != staging.resolve() or identity is None or identity[2] != artifact["size"]:
+        receipt = next(row for row in reversed(receipts) if row.get("snapshot") == str(path))
+        if backup.verify_dated_local_archive(receipt, staging) is None:
             return None
     except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
         LOG.warning("Interrupted backup's snapshot could not be confirmed: %s", type(exc).__name__)
@@ -121,7 +128,7 @@ def recovered_upload_proof(entry, now, target):
 
 
 def _proof_receipts(
-    receipts: list[tuple[dt.datetime, dict]], occurrence: dict, now: dt.datetime, *, closed: bool
+    receipts: list[tuple[dt.datetime, dict]], occurrence: dict, now: dt.datetime, *, closed: bool, context: dict
 ) -> tuple[list[dict], dict[tuple[str, dt.datetime], dict], dt.datetime | None]:
     day = dt.datetime.fromisoformat(occurrence["due"]).date()
     cutoff = dt.datetime.combine(day + dt.timedelta(days=1), dt.time()).astimezone(dt.UTC) if closed else now
@@ -139,6 +146,7 @@ def _proof_receipts(
             row = _legacy_closed_receipt(row, created, occurrence)
         if not _recorded_by(row, cutoff, closed=closed):
             continue
+        row = _for_destination(row, context)
         if row.get("local_verified") is True:
             earliest = created if earliest is None else min(earliest, created)
             path_name = row.get("snapshot")
@@ -204,9 +212,11 @@ def _refresh_proof(occurrence: dict, now: dt.datetime, *, closed: bool = False) 
     occurrence = _bind_database(occurrence, priority.database_identity(db))
     try:
         receipts = backup.read_dated_backup_receipts(db)
-    except FileNotFoundError:
+        # A closed day keeps the proof of the place that was in use then.
+        context = {} if closed else backup.active_destination()
+    except (FileNotFoundError, backup.InvalidMachineIdError):
         return _without_dated_receipts(occurrence, closed=closed)
-    dated, archives, earliest = _proof_receipts(receipts, occurrence, now, closed=closed)
+    dated, archives, earliest = _proof_receipts(receipts, occurrence, now, closed=closed, context=context)
     if not dated:
         return _without_dated_receipts(occurrence, closed=closed)
     proof = backup_facts(dated)

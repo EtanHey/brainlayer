@@ -46,7 +46,7 @@ def is_due(name, entry, now=NOON):
     return name in job_schedules.due_jobs({name: schedule_row(name)}, {name: entry}, now)
 
 
-@pytest.mark.parametrize("name", job_schedules.JOBS)
+@pytest.mark.parametrize("name", [name for name in job_schedules.JOBS if name != "index"])
 def test_every_job_whose_owner_is_gone_is_due_again_the_same_day(name):
     due = NOON.replace(hour=10)
     assert is_due(name, running(due))
@@ -54,6 +54,17 @@ def test_every_job_whose_owner_is_gone_is_due_again_the_same_day(name):
     assert not is_due(name, running(due, os.getpid(), start_time(os.getpid())))
     for finished in ("ok", "failed"):
         assert not is_due(name, dict(due_at=due.isoformat(), state=finished, reason=None))
+
+
+def test_a_cut_index_waits_for_its_next_scheduled_time():
+    """A second pass over a batch that was already committed counts its sightings again."""
+    due = NOON.replace(hour=10)
+    for entry in (running(due), dict(due_at=due.isoformat(), state="stopped", reason=None)):
+        assert not is_due("index", entry)
+        assert is_due("index", entry, NOON + dt.timedelta(days=1))
+    shown = job_schedules.scheduled_row("index", schedule_row("index"), NOON, {"index": running(due)}, {})
+    assert shown["execution_state"] == "interrupted"
+    assert is_due("index", dict(due_at=due.isoformat(), state="deferred", reason=None))
 
 
 @pytest.mark.parametrize("name", sorted(job_schedules.HELD_STEPS))
@@ -153,6 +164,8 @@ def lane(installed, monkeypatch):
         'hang=; if [ -f "$HOME/hang-$job" ]; then rm "$HOME/hang-$job"; hang=1; fi\n'
         'echo "$job" >> "$HOME/started"\n'
         'if [ -n "$hang" ]; then exec sleep 60; fi\n'
+        # Same size, other bytes: what a damaged archive looks like when the upload reads it.
+        'if [ -f "$HOME/spoil-$job" ]; then for f in "$HOME"/*.db.zst; do printf "damaged!!archive" > "$f"; done; fi\n'
     )
     child.chmod(0o755)
 
@@ -264,6 +277,15 @@ def test_stop_during_the_snapshot_leaves_a_claim_that_is_retried(lane):
     assert lane.started() == ["snapshot", "snapshot", "upload"]
 
 
+def test_stop_during_the_upload_leaves_the_rest_to_the_hourly_upload(lane):
+    lane.enable("backup-daily")
+    assert cut(lane, hang="upload", sig=signal.SIGTERM) == 1
+    entry = lane.ledger()["backup-daily"]
+    assert entry["state"] == "stopped" and entry["upload_pending"] is True
+    assert lane.tick() == 0
+    assert lane.started() == ["snapshot", "upload"]
+
+
 def test_restart_between_step_end_and_ledger_write_is_retried(lane):
     lane.enable("jsonl-backup")
     assert cut(lane, die_before="ok") == -signal.SIGKILL
@@ -348,7 +370,7 @@ def test_cut_after_the_drive_copy_was_verified_takes_no_new_snapshot(lane):
     assert lane.ledger()["backup-daily"]["state"] == "ok"
 
 
-@pytest.mark.parametrize("proof", ["missing", "truncated", "before-the-slot", "revoked", "unreadable"])
+@pytest.mark.parametrize("proof", ["missing", "truncated", "same-size", "before-the-slot", "revoked", "unreadable"])
 def test_unproven_snapshot_is_taken_again(lane, proof):
     lane.enable("backup-daily")
     cut(lane, hang="upload", sig=signal.SIGKILL)
@@ -361,6 +383,8 @@ def test_unproven_snapshot_is_taken_again(lane, proof):
         archive.unlink()
     elif proof == "truncated":
         archive.write_bytes(b"verified")
+    elif proof == "same-size":
+        archive.write_bytes(b"damaged!!archive")
     elif proof == "unreadable":
         lane.log.write_text('{"snapshot": \n')
     if proof == "unreadable":
@@ -370,3 +394,42 @@ def test_unproven_snapshot_is_taken_again(lane, proof):
     else:
         lane.tick()
     assert lane.started()[2:] == ["snapshot", "upload"]
+
+
+@pytest.mark.parametrize("dated", [False, True], ids=["m1", "m4"])
+@pytest.mark.parametrize("place", ["drive_folder", "machine_id"])
+@pytest.mark.parametrize("uploaded", [False, True], ids=["local-only", "uploaded-and-removed"])
+def test_a_backup_for_another_place_is_not_todays_backup(lane, dated, place, uploaded):
+    lane.enable("backup-daily")
+    cut(lane, hang="upload", sig=signal.SIGKILL)
+    done = dict(uploaded=True, verified=True, local_removed=True) if uploaded else {}
+    archive = finished_receipt(lane, **{place: "earlier"}, **done)
+    if uploaded:
+        archive.unlink()
+    lane.tick(snapshot_schedule=dated)
+    assert lane.started()[2:4] == ["snapshot", "upload"][: 1 if dated else 2]
+    assert lane.ledger()["backup-daily"]["state"] != "ok"
+
+
+def test_archive_damaged_after_it_was_chosen_leads_to_a_new_snapshot(lane):
+    lane.enable("backup-daily")
+    cut(lane, hang="upload", sig=signal.SIGKILL)
+    finished_receipt(lane)
+    (lane.home / "spoil-upload").touch()
+    lane.tick()
+    assert lane.started()[2:] == ["upload"]
+    entry = lane.ledger()["backup-daily"]
+    assert (entry["state"], entry["reason"]) == ("deferred", "backup-archive-changed")
+    assert "upload_pending" not in entry
+    lane.tick()
+    assert lane.started()[3:] == ["snapshot", "upload"]
+
+
+def test_archives_that_keep_getting_damaged_stop_at_the_retry_limit(lane):
+    lane.enable("backup-daily")
+    cut(lane, hang="upload", sig=signal.SIGKILL)
+    (lane.home / "spoil-upload").touch()
+    for _ in range(5):
+        finished_receipt(lane)  # Good again before every run, damaged again before every upload.
+        lane.tick()
+    assert lane.started()[2:] == ["upload"] * job_schedules.RECOVERY_ATTEMPTS

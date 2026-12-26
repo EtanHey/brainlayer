@@ -1608,6 +1608,10 @@ async def run_calendar(
                     verified = job_due and await _blocking(backup_occurrence.verified_upload, job_due, now_fn())
                 if job_due and not verified:
                     code, reason = 75, "dated-upload-unconfirmed"
+                    if finished_snapshot and not await _blocking(
+                        backup_occurrence.finished_snapshot, job_due, now_fn()
+                    ):
+                        reason = job_schedules.ARCHIVE_LOST
             if code not in (0, 75) and not stopped:
                 results[step.name] = "failed"  # Retain the child failure even if completion is cancelled.
             results[step.name] = await _finish_step(
@@ -1651,6 +1655,7 @@ async def run_calendar(
                     upload_pending=(
                         job_id == job_schedules.DATABASE
                         and code != 0
+                        and reason != job_schedules.ARCHIVE_LOST
                         and (upload_recovery or results.get("backup-snapshot") == "ok")
                     ),
                 )

@@ -18,14 +18,7 @@ def pending_upload_step(plan, directory):
     db = get_db_path()
     log = backup._backup_log_path(None, db_path=db)
     staging = Path(os.environ.get("BRAINLAYER_BACKUP_STAGING_DIR", str(backup.DEFAULT_STAGING_DIR))).resolve()
-    machine = backup.resolve_machine_id()
-    folder = os.environ.get("BRAINLAYER_BACKUP_DRIVE_FOLDER", os.environ.get("BRAINLAYER_BACKUP_DRIVE_PATH"))
-    context = dict(
-        db=str(db),
-        machine_id=machine,
-        drive_folder=folder or "/".join(backup.default_drive_folder_parts(machine)),
-        backup_log_provenance=backup._backup_log_provenance(),
-    )
+    context = backup.active_destination() | dict(db=str(db), backup_log_provenance=backup._backup_log_provenance())
     receipts = backup._read_backup_receipts(log, strict=True) if log.exists() else []
     latest = {r["snapshot"]: r for r in receipts if isinstance(r.get("snapshot"), str)}
     state_path = directory / "upload-recovery.json"

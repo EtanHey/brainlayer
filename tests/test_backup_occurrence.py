@@ -143,6 +143,7 @@ def deployment(tmp_path, monkeypatch):
     monkeypatch.setenv("BRAINLAYER_MACHINE_ID", "m4-fixture")
     monkeypatch.setenv("BRAINLAYER_DB", str(db))
     monkeypatch.setenv("BRAINLAYER_ENV_FILE", str(env))
+    monkeypatch.setenv("BRAINLAYER_BACKUP_DRIVE_FOLDER", "BrainLayer/fixture")
     return home, calendar, alerts, inbox, log, db
 
 
@@ -162,6 +163,8 @@ def receipt(log, db, created, *, verified=False, recorded=None, name=None):
         "snapshot_created_at": created.isoformat(),
         "attempted_at": created.isoformat(),
         "recorded_at": (recorded or created).isoformat(),
+        "machine_id": "m4-fixture",
+        "drive_folder": "BrainLayer/fixture",
         "backup_log_provenance": "real",
         "local_verified": True,
         "local_integrity": "ok",
@@ -1171,3 +1174,30 @@ def test_unrepresentable_drive_late_threshold_falls_back_without_breaking_reconc
     assert work.drive_late_hours() == 6.0
     work.reconcile(calendar, clock(20, 30))
     assert _active(alerts)["backup-drive-late"].endswith("unconfirmed 6 h later.")
+
+
+@pytest.mark.parametrize("setting", ["BRAINLAYER_BACKUP_DRIVE_FOLDER", "BRAINLAYER_MACHINE_ID"])
+def test_a_new_destination_needs_its_own_proof_and_leaves_closed_days_alone(deployment, monkeypatch, setting):
+    from brainlayer import backup_occurrence as work
+
+    _, calendar, _, inbox, log, db = deployment
+    receipt(log, db, clock(14, 10), verified=True)
+    assert work.reconcile(calendar, clock(14, 20))["offsite_verified"]
+    monkeypatch.setenv(setting, "another-place")
+    moved = work.reconcile(calendar, clock(14, 30))
+    assert moved["snapshot_created_at"] is None and not moved["offsite_verified"]
+    assert not work.verified_upload(clock(14), clock(14, 30))
+    # The day itself was backed up to the place in use then, so midnight reports nothing missed.
+    before = inbox.read_text()
+    work.reconcile(calendar, clock(1, day=DAY + dt.timedelta(days=1)))
+    assert inbox.read_text() == before
+
+
+def test_unknown_machine_name_keeps_the_known_proof(deployment, monkeypatch):
+    from brainlayer import backup_occurrence as work
+
+    _, calendar, _, _, log, db = deployment
+    receipt(log, db, clock(14, 10), verified=True)
+    known = work.reconcile(calendar, clock(14, 20))
+    monkeypatch.setenv("BRAINLAYER_MACHINE_ID", "")
+    assert work.reconcile(calendar, clock(14, 30)) == known

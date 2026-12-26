@@ -350,12 +350,27 @@ backup's daily calendar trigger. Sleep or writer contention can delay a job. The
 Database backup requires a verified local snapshot before upload.
 
 A job cut off by a restart, a kill or a stop signal is due again for the same occurrence, under the
-same reservation and quiet-window rules as any late run. This applies when `last_attempt.state` is
+same reservation and quiet-window rules as any late run. The one exception is `index`: a second pass
+can count the same notes twice, so it waits for its next scheduled time. The rule applies when `last_attempt.state` is
 `stopped`, or `running` with a recorded process that no longer exists. A live process, or one that
 cannot be identified, still blocks. Each occurrence gets two such retries, counted in
 `last_attempt.interruptions`. After that the job waits for its next scheduled time, and a killed
-run keeps `execution_state` `interrupted`. The hourly transcript and upload recoveries keep their own rules. If the
-database snapshot was already verified before the cut, the retry goes straight to the upload.
+run keeps `execution_state` `interrupted`. The hourly transcript and upload recoveries keep their own rules.
+BrainLayer versions before this rule do not keep `last_attempt.interruptions`: if one of them replaces
+the entry, the count starts again from zero after the next upgrade.
+
+For the database backup, the step that was cut off decides what happens:
+
+- During the snapshot, by a stop signal or a kill: the retry above takes a new snapshot.
+- During the upload, by a stop signal: `last_attempt.upload_pending` is set. The dispatcher does not run the
+  job again. The hourly upload recovery sends the kept archive.
+- During the upload, by a kill: the retry above goes straight to the upload, but only if the archive still has
+  the exact bytes of its receipt. Otherwise it takes a new snapshot. If the archive changes after that check,
+  the reason is `backup-archive-changed` and the next retry takes a new snapshot.
+
+A backup made by another machine name or for another Drive folder does not count as today's backup. A same-day
+archive that no longer matches its receipt is renamed to `<name>.damaged-<id>` when a new snapshot needs its
+name. BrainLayer never deletes it.
 
 The nightly check-up and weekly clean check for queue writes in the last
 three minutes before pausing other jobs and again after the pause. If the settings file is

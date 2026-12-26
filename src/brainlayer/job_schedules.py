@@ -29,6 +29,10 @@ RESIDENT = {"watch": "Read", "hotlane": "Keep search ready", "drain": "Save queu
 INTERNAL = {"index", "p0-counter"}
 # Retries after a cut, per occurrence. The upload recovery uses it for attempts without progress.
 RECOVERY_ATTEMPTS = 2
+# Not run again after a cut: a batch committed before its progress was saved would be counted twice.
+NO_RETRY = {"index"}
+# The reused archive changed before the upload read it, so the occurrence needs a new snapshot. Counts as a cut.
+ARCHIVE_LOST = "backup-archive-changed"
 INDEPENDENT_REASON = "Jobs have independent schedules. Use the updated Jobs page to change them."
 
 
@@ -190,7 +194,11 @@ def owner_gone(entry):
 
 def interrupted(entry):
     """The last attempt was cut off (restart, kill, stop signal) before it could finish."""
-    return bool(entry) and (entry["state"] == "stopped" or (entry["state"] == "running" and owner_gone(entry)))
+    return bool(entry) and (
+        entry["state"] == "stopped"
+        or (entry["state"] == "deferred" and entry.get("reason") == ARCHIVE_LOST)
+        or (entry["state"] == "running" and owner_gone(entry))
+    )
 
 
 def _interruptions(entry):
@@ -198,12 +206,12 @@ def _interruptions(entry):
     return count if type(count) is int and count >= 0 else RECOVERY_ATTEMPTS  # Damage never adds attempts.
 
 
-def _retryable(last, date):
+def _retryable(name, last, date):
     if last.get("upload_pending") or last.get("snapshot_pending") or last["due_at"] != date.isoformat():
         return False
-    if last["state"] == "deferred":
+    if last["state"] == "deferred" and last.get("reason") != ARCHIVE_LOST:
         return True
-    return _interruptions(last) < RECOVERY_ATTEMPTS and interrupted(last)
+    return name not in NO_RETRY and _interruptions(last) < RECOVERY_ATTEMPTS and interrupted(last)
 
 
 def due_jobs(rows, entries, now):
@@ -216,7 +224,7 @@ def due_jobs(rows, entries, now):
         if row.get("legacy_quiet_window") and not legacy_hold_eligible(row, now):
             continue
         last = entries.get(name)
-        if last and dt.date.fromisoformat(last["due_at"][:10]) >= date.date() and not _retryable(last, date):
+        if last and dt.date.fromisoformat(last["due_at"][:10]) >= date.date() and not _retryable(name, last, date):
             continue
         due[name] = date
     return due

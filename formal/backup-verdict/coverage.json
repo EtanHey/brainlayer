@@ -16,7 +16,7 @@
     },
     "src/brainlayer/backup_daily.py": {
       "sha": "#2026 (fix/backup-load-limit), re-read 2026-12-25: main(), its body now in _admit_and_run(): however a run ends, main() re-checks and raises the overdue job alert. _append_json_log adds the run_id of the run that writes, which no reader but that alert uses. No verification or verdict change; see backup_overdue_note.",
-      "sha256": "083cfba2b7cb69a7c4d3e5e017ab07657c2e5158a4bb2889abe4768387c0a2e0"
+      "sha256": "19b85704b376efcb102056d3c23ed00b5228bbf21756bb3bc7198e08de92bb07"
     },
     "src/brainlayer/backup_heavy_gate.py": {
       "sha": "#2026 (fix/backup-load-limit), re-read 2026-12-25: load limit per core on the 5-minute average; the age read under the lock decides the pressure waiver and its own job alert; the deadline is checked last, after the alert bookkeeping; a bad number uses the default. No receipt, verification or verdict change; see backup_overdue_note.",
@@ -28,7 +28,7 @@
     },
     "src/brainlayer/maintenance_calendar.py": {
       "sha": "HEAD",
-      "sha256": "5adfe986fff2ff2d35c42420af4d82827d80d2fba187769a467c671ec1a6b627"
+      "sha256": "5e5b717afa2fd226d78e8d8e7756aa0125a9c9bf5cdf2823ff7a51f180143091"
     },
     "src/brainlayer/job_alerts.py": {
       "sha": "40f6e6da (atomic opt-in reason refresh)",
@@ -71,7 +71,7 @@
         "src/brainlayer/backup_daily.py:4333-4356 (core terminal receipt precedes optional observations; changed observation is appended even without deletion)"
       ],
       "Abandon": [
-        "src/brainlayer/backup_daily.py:4130-4192 (_local_upload_receipt, upload_state abandoned at 4179; #1995 checks uploaded+verified first, so only local_verified receipts that are not uploaded+verified reach the abandon branch, as before)"
+        "src/brainlayer/backup_daily.py:4140-4202 (_local_upload_receipt, upload_state abandoned at 4189; #1995 checks uploaded+verified first, so only local_verified receipts that are not uploaded+verified reach the abandon branch, as before)"
       ],
       "Supersede": [
         "src/brainlayer/backup_daily.py:3422-3462 (_reclaim_superseded_local: close abandoned receipt episodes after newer verified result, retain local bytes; no unlink)"
@@ -100,7 +100,7 @@
         "src/brainlayer/backup_daily.py:3272-3298 (_recent_local_verified_backup: strict read since #1685; latest receipt per snapshot; excludes md5 mismatch, local_removed, abandoned, superseded)",
         "src/brainlayer/maintenance_calendar.py:917 (exit75 is deferred)",
         "src/brainlayer/maintenance_calendar.py:1577-1583 (HoldWindowClosed, QueueBusy and HoldBusy defer with 75)",
-        "src/brainlayer/maintenance_calendar.py:1659-1661 (last_weekly only on three ok results)"
+        "src/brainlayer/maintenance_calendar.py:1664-1666 (last_weekly only on three ok results)"
       ],
       "Damage": [
         "src/brainlayer/backup_daily.py:315-370 (_scan_backup_receipts / _read_backup_receipts: an uncertain line raises under strict)",
@@ -252,6 +252,7 @@
   "watcher_activity_note": "PR #1942: PipeVerdict consumes the observed work heartbeat, grace and evidence hold; IngestCoverage models the producer distinction between activity-only snapshots, confirmed progress and completion. Backup receipt, removal and VACUUM transitions are unchanged.",
   "dated_m4_occurrence_note": "2026-12-04: The receipt timestamps support the calendar's new day-close observer, which the verdict model does not cover. Calendar ordering, same-day retry, and missed-day inbox idempotence are exercised separately through isolated processes. TakeSnapshot, Upload, RemoveAfterUpload, and WeeklyRun retain their receipt and weekly-result conditions. 2026-12-05: A later closed occurrence with dated Drive proof retires the current missed-day warning. The dated inbox history and the receipt and weekly-result conditions are unchanged.",
   "interrupted_retry_note": "2026-12-25 fix/interrupted-job-retry: a claim whose runner is gone, or that was stopped, is due again for the same occurrence, at most RECOVERY_ATTEMPTS times. The retry enters the same custody, guard and hold protocol as any due occurrence, so guard, journal and terminal-summary transitions are unchanged. An already verified snapshot of that occurrence is reused; dated Drive proof is still required for completion, and last_weekly still needs three ok results. The occurrence ledger is not modeled here; tests/test_interrupted_job_retry.py covers it with real runner processes and a forced two-dispatcher race.",
+  "interrupted_retry_round1_note": "2026-12-26 #2031 round 1: `index` is out of the same-day retry. A reused snapshot must match the bytes of its receipt, and only receipts for the machine and Drive folder in use now count for an open day; a closed day keeps its proof. The snapshot child writes a new local-only receipt when the same proven bytes belong to another destination, and renames a damaged same-day archive aside before a new snapshot (no unlink). These are the existing LocalOnly and abandoned receipts; verified, removal and weekly-result conditions, and guard, custody and journal ordering, are unchanged. No model or property change. Destination and archive bytes are not modeled; tests/test_interrupted_job_retry.py, test_backup_same_date.py and test_backup_occurrence.py cover them.",
   "independent_schedule_note": "Each due occurrence enters the existing guarded child and bounded writer-hold protocol. A dispatcher tick and its local occurrence ledger confer no snapshot or offsite proof. The weekly VACUUM still requires verified local evidence. The legacy three-step weekly marker is distinct from per-job occurrence completion. These models cover guard and backup facts; independent selection, stale Saves, retries and weekly rollover are covered by the scheduler regressions. Inherited writer windows narrow dispatch admission; guard custody, dated backup proof and snapshot-before-upload ordering are unchanged. The dated upload helper moved to backup_occurrence with identical receipt selection and time boundaries. Sibling admission rechecks the database reservation after status and before claim; a recovered upload completes only its admitted database, local day and selected archive after dated verification.",
   "backup_gate_due_window_note": "2026-12-07 w1207b: re-read BackupVerdict.TakeSnapshot/AddReceipt and DotTable.Run/Jobs1. Neither model encodes heavy-gate pressure timing: TakeSnapshot is freely enabled by receipt kind, and Run permits success/failure without an admission clock. Convert the validated dated M4 occurrence due time once to a monotonic pressure deadline, clamped to [started, started + window]. No-due runs retain gate-start timing. Swap/load alone are waived past the deadline; disk, foreign lock, occurrence revalidation and the hard admission deadline remain. This changes no snapshot, verification or alert-membership facts, so no model/config/invariant change is required. No action line anchor references backup_heavy_gate.py; refresh only its digest. Calendar Guard pins no changed file. Fail-first gate tests cover overdue, recent, exact-boundary and boundary-crossing retries plus disk and custody controls. Same-lane amendment: darwin admission now reads kern.memorystatus_vm_pressure_level and refuses at PRESSURE_LEVEL (default 2), preserving load and non-darwin swap checks. Unreadable/unknown levels refuse with a reason. The models abstract the admission signal as well as its timing; this adds no receipt or alert-membership facts and moves no mapped action anchor. Injected-reader fail-first tests cover kernel normal with sticky swap, warning/critical, configurable threshold, load, unreadable level and non-darwin controls.",
   "backup_gate_round2_note": "2026-12-07 #1978 round 2: unify non-finite and past-window log terminology with memory pressure; prove subprocess failure/missing sysctl fail closed. BrainBar plainReason recognizes the new kernel-level reason including Python general-format limits, retains legacy swap parsing, and leaves unavailable-level reasons visible. These diagnostic/menu-only fixes do not change modeled admission, receipts, alert membership or verification facts. Refresh the gate digest; no gate action anchors or Calendar Guard pins move. No model/config/property changes.",
