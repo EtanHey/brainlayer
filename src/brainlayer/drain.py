@@ -1373,10 +1373,13 @@ def _apply_hook(conn: apsw.Connection, event: dict[str, Any], probe: _DuplicateP
         source_file=source_file,
         reject_precompact=True,
     )
-    # Stop carries assistant prose, which can quote the protocol or describe an outage.
+    # Stop carries a session's own answer, which can quote the protocol, an outage or a judge's fields.
+    # The hook that wrote the store itself kept those answers.
     quoted_by_stop = event.get("stop_turn") is True and recursive_reason in (
         "jsonrpc_message",
+        "invalid_jsonrpc_mcp_output",
         "brainlayer_mcp_unavailable_diagnostic",
+        "rt-agent judge notes",
     )
     if recursive_reason and not quoted_by_stop:
         logger.warning("Skipping recursive MCP hook event: %s", recursive_reason)

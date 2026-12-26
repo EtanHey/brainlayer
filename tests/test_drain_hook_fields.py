@@ -102,3 +102,33 @@ def test_only_explicit_stop_turns_can_quote_mcp(tmp_path, monkeypatch):
     drain_once(db_path=db, queue_dir=queue, log_path=tmp_path / "log")
     with sqlite3.connect(db) as conn:
         assert conn.execute("SELECT content FROM chunks").fetchall() == [(lines[-1]["content"],)]
+
+
+def test_a_stop_turn_may_quote_what_other_hook_lines_may_not(tmp_path, monkeypatch):
+    from brainlayer.drain import burn_drain_once, drain_once
+    from brainlayer.vector_store import VectorStore
+
+    monkeypatch.setenv("BRAINLAYER_DRAIN_EMBED", "0")
+    kept = [
+        'Assistant: The server answers {"jsonrpc": "2.0"} on this socket',
+        "Assistant: The log said MCP brainlayer memory: invalid JSON-RPC message twice today",
+        "Assistant: BrainLayer unavailable for this request, so I read the files",
+        "Assistant: The table lists qid=7 and its judge_reasoning column",
+    ]
+    box = "┌─ brain_search: a pasted result box"
+    for name, drain in (("drain", drain_once), ("burn", burn_drain_once)):
+        db = tmp_path / f"{name}.db"
+        VectorStore(db).close()
+        queue = tmp_path / name
+        queue.mkdir()
+        lines = [
+            dict(kind="hook_chunk", session_id=f"s-{i}", timestamp=1700000000 + i, content=text, stop_turn=stop)
+            for i, (text, stop) in enumerate([(text, stop) for text in (*kept, box) for stop in (True, False)])
+        ]
+        (queue / "turns.jsonl").write_text("".join(json.dumps(line) + "\n" for line in lines))
+        for _ in lines:  # one round takes a few lines, the rest stays queued
+            drain(db_path=db, queue_dir=queue, log_path=tmp_path / f"{name}.log")
+        assert not list(queue.glob("*.jsonl")), name
+        with sqlite3.connect(db) as conn:
+            rows = conn.execute("SELECT content, json_extract(metadata, '$.session_id') FROM chunks").fetchall()
+        assert sorted(rows) == sorted((text, f"s-{2 * i}") for i, text in enumerate(kept)), name
