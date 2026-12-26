@@ -606,7 +606,7 @@ final class StatsCollector: ObservableObject {
     func setShowsTextCoverage(_ shown: Bool) {
         guard showsTextCoverage != shown else { return }
         showsTextCoverage = shown
-        if shown, lastDataFetchedAt != nil { requestSignalCoverageRefresh(force: false) }
+        if shown, !stats.textCoverageIsAvailable, lastDataFetchedAt != nil { requestSignalCoverageRefresh(force: false) }
     }
 
     private func requestSignalCoverageRefresh(force: Bool) {

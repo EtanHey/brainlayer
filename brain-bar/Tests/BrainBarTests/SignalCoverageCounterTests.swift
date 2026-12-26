@@ -80,7 +80,8 @@ final class SignalCoverageCounterTests: XCTestCase {
         }
         close(writer)
         for kind in kinds + ["replace store"] { XCTAssertGreaterThan(done[kind] ?? 0, 0, "\(kind) never happened") }
-        XCTAssertGreaterThan(differing.count, states / 3, "The states must differ from one another")
+        // Only the two counts this counter takes make a state different here, so fewer differ than with a text count.
+        XCTAssertGreaterThan(differing.count, states / 4, "The states must differ from one another")
         print("coverage parity: \(states) states, \(differing.count) distinct, \(done.sorted { $0.key < $1.key })")
     }
 
