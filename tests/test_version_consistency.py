@@ -466,13 +466,38 @@ def test_stable_version_stanza_overrides_url(tmp_path):
 
 
 @pytest.mark.parametrize("actual", ["0.0.1", "99.0.0", "unknown"])
-def test_before_formula_update_only_allows_older_formula(tmp_path, actual):
+def test_before_tap_update_only_allows_older_formula(tmp_path, actual):
     root, tap, version = _copy_version_fixture(tmp_path)
     _write_formula(tap, actual)
-    result = _run(root, tap, git_tag=f"v{version}", args=("--before-formula-update",))
+    result = _run(root, tap, git_tag=f"v{version}", args=("--before-tap-update",))
     if actual == "0.0.1":
         assert result.returncode == 0
-        assert "PASS: --before-formula-update only" in result.stdout
+        assert "PASS: --before-tap-update only" in result.stdout
         assert "WARN" in result.stdout
     else:
         assert result.returncode == 1
+
+
+@pytest.mark.parametrize("cask", ["0.0.1", "99.0.0"])
+def test_before_tap_update_allows_formula_and_cask_to_be_older(tmp_path, cask):
+    # The app is built from the tag, so both tap files are still old in every normal release.
+    root, tap, version = _copy_version_fixture(tmp_path)
+    _write_formula(tap, "0.0.1")
+    _write_cask_version(tap, cask)
+    assert _run(root, tap, git_tag=f"v{version}").returncode == 1
+    result = _run(root, tap, git_tag=f"v{version}", args=("--before-tap-update",))
+    if cask == "0.0.1":
+        assert result.returncode == 0
+        assert result.stdout.count("WARN") == 2
+    else:
+        assert result.returncode == 1
+        assert f"Casks/brainbar.rb version is '{cask}'" in result.stderr
+
+
+def test_commented_formula_line_does_not_count(tmp_path):
+    root, tap, version = _copy_version_fixture(tmp_path)
+    _write_formula(tap, "0.0.1")
+    formula = tap / "Formula/brainlayer.rb"
+    good = f'  # url "https://example.invalid/brainlayer-{version}.tar.gz"\n'
+    formula.write_text(formula.read_text().replace("  url", good + "  url", 1))
+    assert _run(root, tap, git_tag=f"v{version}").returncode == 1

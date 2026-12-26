@@ -295,9 +295,9 @@ if [[ ! "$plist_bundle_version" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
     FAILED=1
 fi
 formula_version="$(extract_formula_version "$FORMULA_PATH")"
-if [[ "${1:-}" == "--before-formula-update" ]] && \
+if [[ "${1:-}" == "--before-tap-update" ]] && \
     [[ "$(compare_versions "$formula_version" "$canonical_version" 2>/dev/null)" == "-1" ]]; then
-    warn "--before-formula-update: Formula/brainlayer.rb is $formula_version (package $canonical_version). Recheck after the tap update."
+    warn "--before-tap-update: Formula/brainlayer.rb is $formula_version (package $canonical_version). Recheck after the tap update."
 else
     require_equal "Formula/brainlayer.rb version" "$formula_version" "$canonical_version"
 fi
@@ -307,6 +307,10 @@ expected_reason="no BrainBar release for $canonical_version"
 cask_lag_allowed=0
 if [[ "$cask_version" == "$canonical_version" ]]; then
     :
+elif [[ "${1:-}" == "--before-tap-update" ]] && \
+    [[ "$(compare_versions "$cask_version" "$canonical_version" 2>/dev/null)" == "-1" ]]; then
+    # The app's archive is built from the tag, so its cask cannot be raised before it.
+    warn "--before-tap-update: Casks/brainbar.rb is $cask_version (package $canonical_version). Recheck after the tap update."
 elif [[ "$cask_lag_reason" == "$expected_reason" ]] && cask_order="$(compare_versions "$cask_version" "$canonical_version" 2>/dev/null)" \
     && [[ "$cask_order" == "-1" ]]; then
     # BrainBar.app ships as its own GitHub-release artifact, so the cask may
@@ -328,8 +332,8 @@ if [[ "$FAILED" -ne 0 ]]; then
     exit 1
 fi
 
-if [[ "${1:-}" == "--before-formula-update" ]]; then
-    printf '[brainlayer-version-check] PASS: --before-formula-update only (package %s, formula %s, cask %s). Rerun without the flag after publication.\n' \
+if [[ "${1:-}" == "--before-tap-update" ]]; then
+    printf '[brainlayer-version-check] PASS: --before-tap-update only (package %s, formula %s, cask %s). Rerun without the flag after publication.\n' \
         "$canonical_version" "$formula_version" "$cask_version"
 elif [[ "$cask_lag_allowed" -eq 1 ]]; then
     printf '[brainlayer-version-check] PASS: BrainLayer/BrainBar %s release metadata is consistent (cask %s lag allowed: %s)\n' \

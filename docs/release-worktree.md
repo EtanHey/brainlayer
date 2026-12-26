@@ -9,16 +9,18 @@ python3 scripts/bump_release_version.py 1.6.27
 This updates `pyproject.toml`, the Python package version, BrainBar's bundle short
 version, and both registry manifest versions together. Review and commit those edits.
 
-At tag time, run `scripts/brainlayer-version-check.sh --before-formula-update`
-with `BRAINLAYER_VERSION_CHECK_TAP_ROOT` pointing to the prepared tap. This warns
-if the formula is older because the tap PR follows PyPI publication. An ahead,
-missing or unreadable formula still fails. The cask must match unless it is older
-and `BRAINLAYER_VERSION_CHECK_CASK_LAG_REASON` is exactly
-`no BrainBar release for <ver>` with the package version in place of `<ver>`.
+Create the tag locally, then run
+`scripts/brainlayer-version-check.sh --before-tap-update` before pushing it, with
+`BRAINLAYER_VERSION_CHECK_TAP_ROOT` pointing to the prepared tap. An older formula
+and an older cask only warn here: the package is published and the app is built
+from the pushed tag, and the tap PR follows both. A newer, missing or unreadable
+one still fails.
 
 After the tap PR lands, rerun `scripts/brainlayer-version-check.sh` without the
 flag against the updated tap. The stable version in `Formula/brainlayer.rb`
-must match the package even when the cask may lag. Installed doctor uses
+must match the package. The cask must match too, unless it is older and
+`BRAINLAYER_VERSION_CHECK_CASK_LAG_REASON` is exactly
+`no BrainBar release for <ver>` with the package version in place of `<ver>`. Installed doctor uses
 `--installed` to compare the installed package and app independently of the tap.
 
 Use the tracked runner instead of a fresh repository clone for a local release step:
