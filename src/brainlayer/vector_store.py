@@ -388,6 +388,15 @@ class WriterInUseError(RuntimeError):
     """Raised when a live process already owns the writer pidfile."""
 
 
+@contextmanager
+def _open_cleanup_step():
+    """Keep cleanup failures visible without replacing the original open error."""
+    try:
+        yield
+    except BaseException:
+        logger.warning("Failed store-open cleanup step", exc_info=True)
+
+
 class VectorStore(SearchMixin, KGMixin, SessionMixin):
     """SQLite-vec based vector store.
 
@@ -408,19 +417,43 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
 
     def __init__(self, db_path: Path, readonly: bool = False):
         self._initialize_instance_state(db_path, readonly=readonly, create_parent=not readonly)
-        if self._readonly:
-            self._init_readonly_db()
-        else:
-            self._acquire_writer_pidfile()
-            try:
+        with self._guard_open():
+            if self._readonly:
+                self._init_readonly_db()
+            else:
+                self._acquire_writer_pidfile()
                 with self._init_db_thread_lock():
                     self._init_db_with_retry()
                     # Repair checkpoints and starts its own transaction after init commits.
                     if os.environ.get("BRAINLAYER_REPAIR") == "1":
                         self.repair_fts(rebuild_trigram=True)
-            except Exception:
+
+    @contextmanager
+    def _guard_open(self):
+        """Release only this opener's resources, including on interruption."""
+        try:
+            yield
+        except BaseException:
+            self._discard_open_connection()
+            with _open_cleanup_step():
                 self._release_writer_pidfile()
-                raise
+            raise
+
+    def _discard_open_connection(self) -> None:
+        conn = getattr(self, "conn", None)
+        if conn is None:
+            return
+        del self.conn
+        # The audit normally rolls back, but its own schema read or COMMIT can fail.
+        with _open_cleanup_step():
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+        with _open_cleanup_step():
+            try:
+                conn.close()
+            except BaseException:
+                # A dependent cursor may itself fail during close.
+                conn.close(force=True)
 
     def _initialize_instance_state(self, db_path: Path, *, readonly: bool, create_parent: bool) -> None:
         self.db_path = db_path
@@ -797,12 +830,16 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                 self._finish_init_writer_telemetry("completed")
                 self._restore_default_write_busy_timeout()
                 return
-            except apsw.Error as e:
-                self._finish_init_writer_telemetry("error", error=f"{type(e).__name__}: {e}")
-                self._record_runtime_ddl_failure(e, retryable=_is_retryable_init_error(e))
-                if not _is_retryable_init_error(e):
+            except BaseException as exc:
+                retryable = _is_retryable_init_error(exc)
+                with _open_cleanup_step():
+                    self._finish_init_writer_telemetry("error", error=f"{type(exc).__name__}: {exc}")
+                with _open_cleanup_step():
+                    self._record_runtime_ddl_failure(exc, retryable=retryable)
+                self._discard_open_connection()
+                if not retryable:
                     raise
-                last_err = e
+                last_err = exc
                 delay = min(self._INIT_BASE_DELAY * (2**attempt), self._INIT_MAX_DELAY)
                 import sys
 
@@ -817,11 +854,6 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                     if remaining <= 0 or delay >= remaining:
                         raise last_err
                 _sleep(delay)
-            except BaseException as exc:
-                self._finish_init_writer_telemetry("error", error=f"{type(exc).__name__}: {exc}")
-                if isinstance(exc, Exception):
-                    self._record_runtime_ddl_failure(exc, retryable=False)
-                raise
         raise last_err  # type: ignore[misc]
 
     def _finish_init_writer_telemetry(self, outcome: str, *, error: str | None = None) -> None:
