@@ -2,7 +2,8 @@
 
 import logging
 import time
-from dataclasses import dataclass, replace
+from collections import deque
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, List, Optional
 
@@ -12,7 +13,7 @@ from .agent_provenance import is_hidden_source_class, resolve_source_class
 from .claude_paths import extract_claude_conversation_id as _extract_claude_conversation_id
 from .dedupe import find_duplicate, normalized_exact_hash
 from .embeddings import EmbeddedChunk, embed_chunks
-from .hotlane_budget import backlog_yield_reason
+from .hotlane_budget import BACKLOG_MAX_WAIT_S, backlog_yield_reason
 from .number_mask import masked_fields
 from .pipeline.chunk import Chunk
 from .pipeline.secret_scrub import scrub_for_storage
@@ -32,6 +33,9 @@ def _scrubbed_chunk(chunk: Chunk, *, numbers: bool = True) -> Chunk:
     return replace(chunk, content=content, metadata=metadata, char_count=len(content))
 
 
+_sleep = time.sleep
+
+
 class IndexLoadDeferred(Exception):
     """Leave this batch unconsumed without counting a file failure."""
 
@@ -43,6 +47,27 @@ class CalendarEmbeddings:
     checked: int = 0
     current: int = 0
     watcher: int = 0
+    next_turn: float = field(default_factory=lambda: time.monotonic() + BACKLOG_MAX_WAIT_S)
+    pending: deque = field(default_factory=deque)
+
+    def yield_reason(self):
+        reason = backlog_yield_reason(self.db_path, self.max_load)
+        if reason == "high load" and time.monotonic() >= self.next_turn:
+            return ""
+        return reason
+
+    def files(self, paths, deadline):
+        # Scan every file once. Only reparse a deferred file when a batch can run.
+        yield from enumerate(paths)
+        while self.pending:
+            reason = self.yield_reason()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise IndexLoadDeferred(reason or "work deadline")
+            if reason:
+                _sleep(min(30, remaining))
+            else:
+                yield self.pending.popleft()
 
     def needs_vector(self, store: VectorStore, row: dict) -> bool:
         # This is only a hint. Never skip an upsert or carry a canonical id
@@ -263,12 +288,13 @@ def index_chunks_to_sqlite(
             if calendar_embeddings.needs_vector(store, row):
                 indices.append(i)
         if indices:
-            reason = backlog_yield_reason(calendar_embeddings.db_path, calendar_embeddings.max_load)
+            reason = calendar_embeddings.yield_reason()
             # The last lookup can itself use up the remaining work budget.
             if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
                 raise IndexDeadlineExceeded(processed_count=0)
             if reason:
                 raise IndexLoadDeferred(reason)
+            calendar_embeddings.next_turn = time.monotonic() + BACKLOG_MAX_WAIT_S
 
     pending = [filtered_chunks[i] for i in indices]
     embedded_chunks = precomputed_embeddings

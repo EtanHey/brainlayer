@@ -31,7 +31,7 @@ import sqlite_vec
 
 from brainlayer._helpers import serialize_f32
 from brainlayer.embeddings import get_embedding_model
-from brainlayer.hotlane_budget import HotlaneCpuSampler
+from brainlayer.hotlane_budget import BACKLOG_MAX_WAIT_S, HotlaneCpuSampler
 from brainlayer.hotlane_budget import backlog_max_load as _backlog_max_load
 from brainlayer.hotlane_budget import backlog_yield_reason as _backlog_yield_reason
 from brainlayer.paths import get_db_path
@@ -1499,7 +1499,7 @@ def run(
         if "BRAINLAYER_HOTLANE_BACKLOG_FLOOR_SECONDS" in os.environ
         else "BRAINLAYER_HOTLANE_BACKLOG_MAX_WAIT_SECONDS"
     )
-    backlog_floor_seconds = min(300.0, _positive_seconds(floor_setting, 300))
+    backlog_floor_seconds = min(BACKLOG_MAX_WAIT_S, _positive_seconds(floor_setting, BACKLOG_MAX_WAIT_S))
     backlog_stall_seconds = _positive_seconds("BRAINLAYER_HOTLANE_BACKLOG_STALL_SECONDS", 900)
     backlog_budget_seconds = _positive_seconds("BRAINLAYER_HOTLANE_BACKLOG_BUDGET_SECONDS", 120)
     last_backlog_duty = last_backlog + backlog_interval
@@ -1537,7 +1537,7 @@ def run(
             if reason == "high load":
                 if backlog_yield_since is None:
                     backlog_yield_since = now
-                if min(backlog_yield_since + backlog_floor_seconds, last_backlog_duty + 300) <= now:
+                if min(backlog_yield_since + backlog_floor_seconds, last_backlog_duty + BACKLOG_MAX_WAIT_S) <= now:
                     # Reserve the existing backlog lane; never lift store-queue backpressure.
                     forced_turn = True
                     reason = ""
@@ -1547,7 +1547,10 @@ def run(
                 backlog_yield_since = None
             if cpu_sampler is not None:
                 cpu_sampler.set_backlog_floor(
-                    max(0, min(backlog_yield_since + backlog_floor_seconds, last_backlog_duty + 300) - now)
+                    max(
+                        0,
+                        min(backlog_yield_since + backlog_floor_seconds, last_backlog_duty + BACKLOG_MAX_WAIT_S) - now,
+                    )
                     if reason == "high load" and backlog_yield_since is not None
                     else None
                 )

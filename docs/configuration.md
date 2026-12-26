@@ -127,10 +127,11 @@ checks its own `BRAINLAYER_LAUNCHD_*_ENABLED` gate before exec.
 On macOS the hotlane sets its own CPU nice value to 20, without changing disk I/O policy.
 `BRAINLAYER_HOTLANE_THREADS` caps torch and BLAS threads (default 1 on Apple M1, 2 otherwise).
 `BRAINLAYER_HOTLANE_BACKLOG_MAX_LOAD` sets the one-minute load ceiling (default twice the performance-core count).
-The scheduled index checks this same ceiling before embedding each batch. High or unavailable
-load, or a `hotlane.pause` file beside the database, defers a batch that needs model work
-(exit 75). The next run resumes at the last checkpoint. Batches with all vectors present
-still record sightings. In the `INDEX_VECTORS` line, `current` counts exact text matches
+The scheduled index checks this ceiling before embedding each batch. It saves its place and
+checks later files when busy, allowing one batch every five minutes under sustained high load.
+Unknown load or `hotlane.pause` beside the database prevents even that batch. Batches with all
+vectors present still record sightings. The job rechecks until its work deadline and returns
+75 for load only if it consumed nothing. In the `INDEX_VECTORS` line, `current` counts exact text matches
 with a vector and `watcher_current` counts the watcher subset. Divide by `checked` for
 the share of inspected inputs, including any deferred batch. The interactive index is unchanged.
 

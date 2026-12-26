@@ -4609,7 +4609,7 @@ def index_fast(
 
         import apsw
 
-        from ..hotlane_budget import backlog_max_load
+        from ..hotlane_budget import index_max_load
         from ..index_admission import AdmissionBackoff, IndexAdmissionExhausted
         from ..index_budget import CALENDAR_INDEX_UNWIND_S, calendar_index_work_budget_s
         from ..index_new import CalendarEmbeddings, IndexLoadDeferred, index_chunks_to_sqlite
@@ -4702,7 +4702,7 @@ def index_fast(
 
             if calendar:
                 jsonl_files.sort()
-                calendar_embeddings = CalendarEmbeddings(get_db_path(), backlog_max_load())
+                calendar_embeddings = CalendarEmbeddings(get_db_path(), index_max_load())
                 checkpoint = _CalendarIndexCheckpoint(get_db_path(), source, project, force)
                 checkpoint.begin(jsonl_files, watchdog.raise_if_expired)
                 # Inventory counts, never embeddings, within the same watchdog budget.
@@ -4784,7 +4784,8 @@ def index_fast(
             )
             task = progress.add_task("Processing files...", total=len(jsonl_files))
 
-            for i, jsonl_file in enumerate(jsonl_files):
+            work = calendar_embeddings.files(jsonl_files, deadline_monotonic) if calendar else enumerate(jsonl_files)
+            for i, jsonl_file in work:
                 current_file = jsonl_file
                 watchdog.set_phase(f"parse:{jsonl_file.name}")
                 watchdog.raise_if_expired()
@@ -4900,6 +4901,9 @@ def index_fast(
                     files_completed = i + 1
                     watchdog.note_progress()
                     watchdog.raise_if_expired()
+                except IndexLoadDeferred:
+                    calendar_embeddings.pending.append((i, jsonl_file))
+                    continue
                 except (ValueError, RuntimeError, OSError, MemoryError) as exc:
                     if (
                         not checkpoint
@@ -4949,9 +4953,10 @@ def index_fast(
         raise
     except Exception as e:
         if calendar and isinstance(e, IndexLoadDeferred):
-            pass_deferred = True
-            rprint(f"INDEX_DEFERRED embedding reason={e} committed_chunks={total_chunks} {checkpoint.delta_summary()}")
-            raise typer.Exit(75) from e
+            pass_deferred = not (total_chunks or checkpoint.pass_consumed)
+            label = "INDEX_DEFERRED" if pass_deferred else "INDEX_CHECKPOINTED"
+            rprint(f"{label} embedding reason={e} committed_chunks={total_chunks} {checkpoint.delta_summary()}")
+            raise typer.Exit(75 if pass_deferred else 0) from e
         if calendar and isinstance(e, IndexAdmissionExhausted):
             # rc75 means exactly this: the budget ran out without a writer-idle window.
             pass_deferred = True

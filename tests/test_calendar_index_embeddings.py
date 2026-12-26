@@ -2,6 +2,7 @@
 
 import json
 import os
+import struct
 
 import pytest
 from typer.testing import CliRunner
@@ -10,10 +11,15 @@ import brainlayer.cli as cli
 import brainlayer.index_new as adapter
 from brainlayer.dedupe import normalized_exact_hash
 from brainlayer.embeddings import EmbeddedChunk
+from brainlayer.index_budget import calendar_index_work_budget_s
 from brainlayer.vector_store import VectorStore
 from brainlayer.watcher_bridge import _realtime_chunk_id
 
 STAMP = "2026-01-01T00:00:00Z"
+
+
+def vector(text):
+    return list(text.encode()[:1024].ljust(1024, b"\0"))
 
 
 def message(i):
@@ -39,7 +45,7 @@ def calendar(tmp_path, monkeypatch):
 
     def embed(chunks, **kwargs):
         encoded.extend(c.content for c in chunks)
-        return [EmbeddedChunk(c, [1.0] * 1024) for c in chunks]
+        return [EmbeddedChunk(c, vector(c.content)) for c in chunks]
 
     monkeypatch.setattr(adapter, "embed_chunks", embed)
     return path, db, encoded
@@ -62,7 +68,7 @@ def seed(path, db, n):
         )
     with VectorStore(db) as store:
         if rows:
-            store.upsert_chunks(rows, [[1.0] * 1024] * n)
+            store.upsert_chunks(rows, [vector(r["content"]) for r in rows])
 
 
 def run(path):
@@ -91,6 +97,8 @@ def test_watcher_replay(calendar, existing):
             if source == "realtime_watcher"
         )
         assert store.conn.execute("SELECT COUNT(*) FROM chunk_vectors").fetchone() == (64,)
+        for text, blob in store.conn.execute("SELECT content,embedding FROM chunks JOIN chunk_vectors ON chunk_id=id"):
+            assert list(struct.unpack("1024f", blob)) == vector(text)
     with path.open("a") as f:
         f.write(line(64))
     checkpoint = cli._CalendarIndexCheckpoint(db, path.parent, None, False)
@@ -107,7 +115,7 @@ def hotlane(db):
 
     def encode(text):
         encoded.append(text)
-        return [1.0] * 1024
+        return vector(text)
 
     _run_split_cycle(
         db_path=db,
@@ -146,8 +154,79 @@ def test_stale_hint_rechecks_under_lock_and_hotlane_repairs(calendar, monkeypatc
         assert store.conn.execute("SELECT COUNT(*) FROM chunk_id_alias").fetchone() == (0,)
 
 
+@pytest.fixture
+def elapsed(monkeypatch):
+    seconds = [0.0]
+
+    def sleep(delay):
+        assert 0 < delay <= 30
+        seconds[0] += delay
+
+    monkeypatch.setattr(cli.time, "monotonic", lambda: seconds[0])
+    monkeypatch.setattr(adapter, "_sleep", sleep)
+    return seconds
+
+
+def test_busy_pass_skips_ahead_then_paces_batches(calendar, monkeypatch, elapsed):
+    path, db, encoded = calendar
+    later = path.with_name("22345678-1234-1234-1234-123456789abc.jsonl")
+    path.write_text(line(128))
+    later.write_text("".join(map(line, range(128))))
+    seed(later, db, 128)
+    monkeypatch.setenv("BRAINLAYER_HOTLANE_BACKLOG_MAX_LOAD", "8")
+    monkeypatch.setattr(os, "getloadavg", lambda: (30, 0, 0))
+    result = run(path)
+    assert result.exit_code == 0 and not encoded, result.output
+    assert "committed_chunks=128" in result.output
+    assert not json.loads(next(db.parent.glob("index-backlog-*.json")).read_text())["deferred"]
+    path.write_text("".join(map(line, range(128, 576))))
+    elapsed[0] = 0
+    turns = []
+    encode = adapter.embed_chunks
+
+    def record(chunks, **kw):
+        turns.append(elapsed[0])
+        return encode(chunks, **kw)
+
+    monkeypatch.setattr(adapter, "embed_chunks", record)
+    monkeypatch.setattr(cli, "_calendar_index_budget_s", lambda: 1800)
+    result = run(path)
+    assert result.exit_code == 0, result.output
+    assert elapsed[0] == calendar_index_work_budget_s(1800)
+    assert turns == [300, 600, 900, 1200, 1500]
+    assert len(encoded) == 5 * 64
+    assert encoded == [message(i) for i in range(128, 448)]
+    monkeypatch.setattr(os, "getloadavg", lambda: (1, 0, 0))
+    assert run(path).exit_code == 0
+    assert encoded == [message(i) for i in range(128, 576)]
+
+
+def test_pause_spends_budget_before_scheduler_retry(calendar, monkeypatch, elapsed):
+    import datetime as dt
+
+    from brainlayer.job_schedules import dispatch_due, mark
+
+    path, db, encoded = calendar
+    path.write_text(line(0))
+    seed(path, db, 0)
+    (db.parent / "hotlane.pause").touch()
+    monkeypatch.setattr(cli, "_calendar_index_budget_s", lambda: 1800)
+    due = dt.datetime.fromisoformat("2026-12-26T14:00:00+02:00")
+    rows = {"index": dict(enabled=True, effective_at=due.isoformat(), weekday=None, time="14:00")}
+    entries = {}
+    mark(db.parent, entries, "index", due, "running")
+    result = run(path)
+    assert result.exit_code == 75 and not encoded, result.output
+    assert elapsed[0] == calendar_index_work_budget_s(1800)
+    for minute in range(1, 30):
+        assert not dispatch_due(rows, entries, due + dt.timedelta(minutes=minute))
+    mark(db.parent, entries, "index", due, "deferred")
+    assert "index" in dispatch_due(rows, entries, due + dt.timedelta(seconds=elapsed[0] + 60))
+    assert json.loads(next(db.parent.glob("index-backlog-*.json")).read_text())["deferred"]
+
+
 @pytest.mark.parametrize("reason", ["high load", "pause marker", "load unavailable"])
-def test_yield_before_first_missing_vector_and_resume(calendar, monkeypatch, reason):
+def test_yield_before_first_missing_vector_and_resume(calendar, monkeypatch, reason, elapsed):
     path, db, encoded = calendar
     path.write_text("".join(map(line, range(65))))
     seed(path, db, 64)
@@ -164,7 +243,7 @@ def test_yield_before_first_missing_vector_and_resume(calendar, monkeypatch, rea
 
             m.setattr(os, "getloadavg", unavailable)
         result = run(path)
-    assert result.exit_code == 75 and f"reason={reason}" in result.output, result.output
+    assert result.exit_code == 0 and f"reason={reason}" in result.output, result.output
     assert not encoded
     files = json.loads(next(db.parent.glob("index-checkpoint-*.json")).read_text())["files"]
     assert files[str(path.resolve())]["next_chunk"] == 64
@@ -175,26 +254,45 @@ def test_yield_before_first_missing_vector_and_resume(calendar, monkeypatch, rea
         assert store.conn.execute("SELECT sum(seen_count) FROM chunks").fetchone() == (129,)
 
 
-def test_rewrite_replaces_vector_and_reuses_unchanged_position(calendar, monkeypatch):
+@pytest.mark.parametrize("value", ["abc", "nan", "-1", "", None])
+def test_bad_load_setting_uses_default(calendar, monkeypatch, value):
+    from brainlayer import hotlane_budget
+
+    path, db, encoded = calendar
+    path.write_text(line(0))
+    seed(path, db, 0)
+    name = "BRAINLAYER_HOTLANE_BACKLOG_MAX_LOAD"
+
+    def cores():
+        if value is None:
+            raise OSError("sysctl failed")
+        return 4
+
+    monkeypatch.setattr(hotlane_budget, "_performance_cores", cores)
+    monkeypatch.setattr(os, "cpu_count", lambda: 4)
+    monkeypatch.setattr(os, "getloadavg", lambda: (8, 0, 0))
+    if value is None:
+        monkeypatch.delenv(name)
+    else:
+        monkeypatch.setenv(name, value)
+    result = run(path)
+    assert result.exit_code == 0 and encoded == [message(0)], result.output
+    assert result.output.count(name) == 1 and "using default 8" in result.output
+
+
+def test_rewrite_replaces_vector_and_reuses_unchanged_position(calendar):
     path, db, encoded = calendar
     path.write_text(line(0) + line(1))
     seed(path, db, 0)
     assert run(path).exit_code == 0
     path.write_text(line(0) + line(1234))
 
-    def changed(chunks, **kw):
-        encoded.extend(c.content for c in chunks)
-        return [EmbeddedChunk(c, [2.0] * 1024) for c in chunks]
-
-    monkeypatch.setattr(adapter, "embed_chunks", changed)
     assert run(path).exit_code == 0
     assert encoded == [message(0), message(1), message(1234)]
     with VectorStore(db, readonly=True) as store:
-        import struct
-
         vectors = dict(store.conn.execute("SELECT chunk_id,embedding FROM chunk_vectors"))
-        assert struct.unpack_from("f", vectors[f"{path}:0"])[0] == 1
-        assert struct.unpack_from("f", vectors[f"{path}:1"])[0] == 2
+        assert list(struct.unpack("1024f", vectors[f"{path}:0"])) == vector(message(0))
+        assert list(struct.unpack("1024f", vectors[f"{path}:1"])) == vector(message(1234))
 
 
 def test_missing_watcher_vector_and_incomplete_encoder(calendar, monkeypatch):
@@ -205,7 +303,7 @@ def test_missing_watcher_vector_and_incomplete_encoder(calendar, monkeypatch):
         target = store.conn.execute("SELECT id FROM chunks WHERE content=?", (message(1),)).fetchone()[0]
         store._delete_chunk_vector(store.conn.cursor(), target)
     with monkeypatch.context() as m:
-        m.setattr(adapter, "embed_chunks", lambda chunks, **kw: [EmbeddedChunk(chunks[0], [1.0] * 1024)])
+        m.setattr(adapter, "embed_chunks", lambda chunks, **kw: [EmbeddedChunk(chunks[0], vector(chunks[0].content))])
         result = run(path)
         assert result.exit_code == 1 and "embeddings do not match" in result.output
     assert run(path).exit_code == 0
@@ -230,7 +328,8 @@ import brainlayer.index_new as adapter
 from brainlayer.embeddings import EmbeddedChunk
 cli.get_db_path = lambda: Path(sys.argv[2])
 cli._calendar_index_budget_s = lambda: 90
-adapter.embed_chunks = lambda chunks, **kw: [EmbeddedChunk(c, [1.0]*1024) for c in chunks]
+from tests.test_calendar_index_embeddings import vector
+adapter.embed_chunks = lambda chunks, **kw: [EmbeddedChunk(c, vector(c.content)) for c in chunks]
 save = cli._CalendarIndexCheckpoint.save
 def stop(self, *args, **kwargs):
     save(self, *args, **kwargs)
