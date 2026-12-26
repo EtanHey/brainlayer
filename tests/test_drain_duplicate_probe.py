@@ -43,7 +43,7 @@ def test_concurrent_commit_after_probe(queue, monkeypatch, change):
 
     def gate(conn, events):
         result = probe(conn, events)
-        assert conn.get_autocommit()
+        assert conn.txn_state("main") == apsw.SQLITE_TXN_NONE
         with drain._open_connection(db) as other:
             if change == "archive":
                 other.execute("UPDATE chunks SET archived_at='gone' WHERE id='original'")
@@ -149,7 +149,7 @@ def test_unrelated_watcher_searches_finish_before_lock(queue, monkeypatch):
     assert states == [apsw.SQLITE_TXN_READ, apsw.SQLITE_TXN_READ]
 
 
-def test_same_file_rechecks_moved_winner_and_new_alias(queue):
+def test_same_file_rechecks_moved_winner_before_folding_later_notes(queue):
     db, run = queue
     assert run(watcher("old", "original words"), watcher("other", "other text")) == 2
     assert (
@@ -166,3 +166,82 @@ def test_same_file_rechecks_moved_winner_and_new_alias(queue):
     assert list(
         c.execute("SELECT chunk_id_kept, mechanism FROM dedupe_audit WHERE chunk_id_dropped='alias' ORDER BY rowid")
     ) == [("other", "sha256"), ("other", "alias")]
+
+
+@pytest.mark.parametrize("action", ["supersede", "rewind"])
+def test_same_file_retirement_invalidates_winner(queue, action):
+    db, run = queue
+    original = dict(watcher("old"), source_file="fixture", conversation_id="chat", source_end_offset=90, queued_at=10)
+    assert run(original) == 1
+    if action == "supersede":
+        retire = dict(
+            kind="store_memory",
+            chunk_id="new",
+            content="replacement",
+            memory_type="note",
+            supersedes="old",
+            created_at=WHEN,
+        )
+    else:
+        retire = dict(
+            kind="rewind_archive",
+            source_file="fixture",
+            conversation_id="chat",
+            old_offset=100,
+            new_offset=50,
+            rewind_detected_at=20,
+        )
+    assert run(retire, watcher("later")) == 2
+    c = apsw.Connection(str(db))
+    assert c.execute(
+        "SELECT id FROM chunks WHERE id='later' AND superseded_by IS NULL AND archived_at IS NULL"
+    ).fetchone() == ("later",)
+
+
+def test_same_file_shared_band_finds_near_twin(queue):
+    db, run = queue
+    assert run(watcher("first"), watcher("second", TEXT + "blue")) == 2
+    c = apsw.Connection(str(db))
+    assert list(c.execute("SELECT id FROM chunks")) == [("first",)]
+    assert c.execute("SELECT mechanism FROM dedupe_audit").fetchone() == ("simhash",)
+
+
+def test_same_file_repeated_id_uses_first_alias(queue):
+    db, run = queue
+    assert run(watcher("k", "orchard"), watcher("m", "lighthouse")) == 2
+    assert run(watcher("x", "orchard"), watcher("x", "lighthouse")) == 2
+    c = apsw.Connection(str(db))
+    assert list(c.execute("SELECT chunk_id_kept FROM dedupe_audit WHERE chunk_id_dropped='x' ORDER BY rowid")) == [
+        ("k",),
+        ("k",),
+    ]
+
+
+def test_same_file_existing_alias_sees_reactivated_target(queue):
+    db, run = queue
+    target = dict(watcher("target", "orchard"), source_end_offset=100, source_file="fixture")
+    assert run(target, watcher("alias", "orchard")) == 2
+    c = apsw.Connection(str(db))
+    c.execute("UPDATE chunks SET archived_at='gone' WHERE id='target'")
+    assert run(target, watcher("alias", "lighthouse")) == 2
+    assert list(c.execute("SELECT id FROM chunks WHERE archived_at IS NULL")) == [("target",)]
+
+
+def test_near_lookup_preserves_different_numbers(queue):
+    db, run = queue
+    prefix = "orchard " * 20
+    left, right = prefix + "1", prefix + "2"
+    assert dedupe.hamming_distance(dedupe.simhash64(left), dedupe.simhash64(right)) <= dedupe.SIMHASH_THRESHOLD
+    assert run(watcher("one", left)) == 1
+    assert run(watcher("two", right)) == 1
+    assert list(apsw.Connection(str(db)).execute("SELECT id FROM chunks ORDER BY id")) == [("one",), ("two",)]
+
+
+def test_near_lookup_tie_prefers_oldest(queue):
+    db, run = queue
+    assert run(watcher("a", TEXT + "blue")) == 1
+    c = apsw.Connection(str(db))
+    c.execute("""INSERT INTO chunks(id,content,metadata,source_file,created_at,content_type,simhash,simhash_band_0,simhash_band_1,simhash_band_2,simhash_band_3)
+        SELECT 'z',content,metadata,source_file,'2026-12-21',content_type,simhash,simhash_band_0,simhash_band_1,simhash_band_2,simhash_band_3 FROM chunks WHERE id='a'""")
+    assert run(watcher("incoming")) == 1
+    assert c.execute("SELECT chunk_id_kept FROM dedupe_audit").fetchone() == ("z",)

@@ -2081,7 +2081,7 @@ def drain_once(
                     _ensure_watcher_liveness_schema(conn)
                     _ensure_rewind_archive_schema(conn)
                     ensure_dedupe_schema(conn)
-                    version, probes = _probe_duplicates(conn, events_to_apply)
+                    version, probes = metrics.run("duplicate_probe", _probe_duplicates, conn, events_to_apply)
                     metrics.run("begin", conn.execute, "BEGIN IMMEDIATE")
                     # Same connection, fresh snapshot, no writer can commit past here.
                     if probes and conn.pragma("data_version") != version:

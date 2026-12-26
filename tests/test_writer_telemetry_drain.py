@@ -247,7 +247,7 @@ def test_ingest_stage_timings_separate_queue_encode_begin_apply_commit_and_check
             return getattr(self.connection, name)
 
         def execute(self, sql, *args):
-            clock[0] += {"BEGIN IMMEDIATE": 0.02, "COMMIT": 0.04}.get(sql, 0)
+            clock[0] += {"BEGIN": 0.007, "BEGIN IMMEDIATE": 0.02, "COMMIT": 0.04}.get(sql, 0)
             return self.connection.execute(sql, *args)
 
     def apply(*args):
@@ -290,12 +290,13 @@ def test_ingest_stage_timings_separate_queue_encode_begin_apply_commit_and_check
     ][-1]
     assert result["encode_ms"] == pytest.approx(15 if encoding else 0)
     assert result["open_ms"] == pytest.approx(10)
+    assert result["duplicate_probe_ms"] == pytest.approx(7)
     assert result["begin_ms"] == pytest.approx(20)
     assert result["apply_ms"] == pytest.approx(30)
     assert result["commit_ms"] == pytest.approx(40)
     assert result["checkpoint_ms"] == pytest.approx(50)
     assert result["queue_wait_ms"] == pytest.approx(10000)
-    assert result["queue_to_commit_ms"] == pytest.approx(10115 if encoding else 10100)
+    assert result["queue_to_commit_ms"] == pytest.approx(10122 if encoding else 10107)
 
 
 def test_ingest_watermarks_follow_line_queue_fts_and_vector_commit(tmp_path, monkeypatch):

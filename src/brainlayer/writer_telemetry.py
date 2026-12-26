@@ -21,9 +21,7 @@ import apsw
 
 _MONOTONIC = time.monotonic
 _WALL_TIME = time.time
-_INGEST_STAGES = (
-    "encode open prepare begin apply commit checkpoint candidate write provenance classify chunk scrub publish".split()
-)
+_INGEST_STAGES = "encode open prepare duplicate_probe begin apply commit checkpoint candidate write provenance classify chunk scrub publish".split()
 _FALSE_VALUES = {"0", "false", "no", "off"}
 _DEFAULT_MAX_BYTES = 10 * 1024 * 1024
 _DEFAULT_BACKUPS = 3
