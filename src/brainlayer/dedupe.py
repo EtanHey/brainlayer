@@ -391,9 +391,16 @@ def find_duplicate(
         placeholders = ", ".join("?" for _ in exclude_sources)
         scope_sql += f" AND (source IS NULL OR source NOT IN ({placeholders}))"
         scope_params.extend(exclude_sources)
+    # Without statistics SQLite can scan the entire content-type index.
+    # Every equal hash still needs a lifecycle/scope check and an age comparison.
+    hash_index = ""
+    if cursor.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_chunks_dedupe_hash' AND tbl_name='chunks'"
+    ).fetchone():
+        hash_index = "INDEXED BY idx_chunks_dedupe_hash"
     exact = cursor.execute(
         f"""
-        SELECT id FROM chunks
+        SELECT id FROM chunks {hash_index}
         WHERE dedupe_hash = ?
           AND id != ?
           AND {_active_clause(conn)}
@@ -445,7 +452,7 @@ def find_duplicate(
         predicate = f"{window} AND rowid IN ({' UNION ALL '.join(band_queries)})"
     candidates = cursor.execute(
         f"""
-        SELECT id, simhash, content, created_at FROM chunks NOT INDEXED
+        SELECT id, simhash, rowid, created_at FROM chunks NOT INDEXED
         WHERE id != ?
           AND {_active_clause(conn)}
           AND {scope_sql}
@@ -457,14 +464,20 @@ def find_duplicate(
     )
     best: DuplicateHit | None = None
     incoming_week = _week_bucket(created_at)
-    for candidate_id, candidate_simhash, candidate_content, candidate_created_at in candidates:
+    for candidate_id, candidate_simhash, candidate_rowid, candidate_created_at in candidates:
         if _week_bucket(candidate_created_at) != incoming_week:
             continue
-        if _numeric_tokens_conflict(content, str(candidate_content)):
-            continue
         distance = hamming_distance(fields.simhash, candidate_simhash)
-        if distance <= SIMHASH_THRESHOLD and (best is None or distance < best.hamming_distance):
+        if distance > SIMHASH_THRESHOLD or (best is not None and distance >= best.hamming_distance):
+            continue
+        # Keep the ordered cursor open so this seek shares its read snapshot.
+        (candidate_content,) = (
+            conn.cursor().execute("SELECT content FROM chunks WHERE rowid=?", (candidate_rowid,)).fetchone()
+        )
+        if not _numeric_tokens_conflict(content, str(candidate_content)):
             best = DuplicateHit(str(candidate_id), "simhash", distance)
+            if distance == 0:
+                break
     return best, fields
 
 

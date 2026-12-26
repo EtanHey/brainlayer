@@ -832,7 +832,7 @@ class TestQueueStore:
         """Merged hook events should embed the canonical row, not the duplicate ID."""
         from brainlayer import drain
 
-        def fake_insert_or_merge(_conn, _row):
+        def fake_insert_or_merge(_conn, _row, _probe):
             return "rt-canonical"
 
         monkeypatch.setattr(drain, "_insert_or_merge_chunk", fake_insert_or_merge)
@@ -1283,7 +1283,7 @@ class TestFlushPendingStores:
             encoding="utf-8",
         )
         monkeypatch.setenv("BRAINLAYER_DRAIN_EMBED", "0")
-        monkeypatch.setattr(drain, "_insert_or_merge_chunk", lambda _conn, _values: "canonical-existing")
+        monkeypatch.setattr(drain, "_insert_or_merge_chunk", lambda _conn, _values, _probe: "canonical-existing")
 
         assert drain.drain_once(db_path=db_path, queue_dir=queue_dir, batch_size=1, log_path=log_path) == 1
 

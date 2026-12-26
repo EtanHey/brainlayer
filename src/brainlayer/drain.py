@@ -25,6 +25,8 @@ from .chunk_origin import detect_chunk_origin
 from .chunk_write import canonical_content_hash, insert_canonical_chunk
 from .content_class import classify_content_class
 from .dedupe import (
+    DedupeFields,
+    DuplicateHit,
     ensure_dedupe_schema,
     find_duplicate,
     merge_duplicate_chunk,
@@ -554,7 +556,113 @@ def _insert_chunk(conn: apsw.Connection, values: dict[str, Any]) -> None:
     insert_canonical_chunk(conn, values, on_conflict="ignore")
 
 
-def _insert_or_merge_chunk(conn: apsw.Connection, values: dict[str, Any]) -> str:
+@dataclass
+class _DuplicateProbe:
+    arguments: dict[str, Any]
+    hit: DuplicateHit | None
+    fields: DedupeFields
+
+
+def _probe_event(conn: apsw.Connection, event: dict[str, Any]) -> _DuplicateProbe | None:
+    """Speculate only on stable queue inputs. Apply checks the actual arguments again."""
+    event = _event_payload(event)
+    kind = event["kind"]
+    chunk_id = event.get("chunk_id")
+    content = str(event.get("content") or "").strip()
+    created_at = event.get("created_at")
+    hidden = False
+    if not isinstance(chunk_id, str) or not chunk_id or not content:
+        return None
+    if kind == "watcher_chunk":
+        if "content" not in (event.get(MASKED_FIELDS_KEY) or ()):
+            content = mask_for_storage(content)
+        content_type = event.get("content_type") or "assistant_text"
+        hidden = is_hidden_source_class(normalize_source_class(event.get("source_class")))
+    elif kind in ("store_memory", "hook_chunk"):
+        content = scrub_for_storage(content)[0].strip()
+        if kind == "store_memory":
+            created_at = _event_created_at(event)
+            content_type = event.get("memory_type", "note")
+        else:
+            content_type = "assistant_text"
+            if not created_at and event.get("timestamp") is not None:
+                created_at = datetime.fromtimestamp(float(event["timestamp"]), timezone.utc).isoformat()
+    else:
+        return None
+    if not created_at:
+        return None
+    arguments = dict(
+        chunk_id=chunk_id,
+        content=content,
+        created_at=created_at,
+        project=event.get("project"),
+        content_type=content_type,
+        hidden=hidden,
+        exclude_sources=("t3",),
+    )
+    return _DuplicateProbe(arguments, *find_duplicate(conn, **arguments))
+
+
+def _probe_duplicates(conn: apsw.Connection, events: list[dict[str, Any]]) -> tuple[int, list[_DuplicateProbe | None]]:
+    if not any(
+        _event_payload(event).get("kind") in ("watcher_chunk", "store_memory", "hook_chunk") for event in events
+    ):
+        return 0, []
+    conn.execute("BEGIN")
+    version = conn.pragma("data_version")
+    probes = []
+    for event in events:
+        try:
+            # An alias can acquire a newly active target even on a previous
+            # miss. Always resolve existing aliases in order after the first event.
+            if (
+                probes
+                and event.get("chunk_id")
+                and conn.execute("SELECT 1 FROM chunk_id_alias WHERE old_chunk_id=?", (event["chunk_id"],)).fetchone()
+            ):
+                probes.append(None)
+            else:
+                probes.append(_probe_event(conn, event))
+        except (TypeError, ValueError, OverflowError, OSError, apsw.BindingsError):
+            # Leave malformed inputs to the normal per-event savepoint and error handling.
+            probes.append(None)
+    conn.execute("END")
+    return version, probes
+
+
+def _invalidate_probes(
+    conn: apsw.Connection, probes: list[_DuplicateProbe | None], start: int, event: dict[str, Any], result: ApplyResult
+) -> None:
+    if start >= len(probes):
+        return
+    # A watcher changes at most its returned canonical row and its input alias.
+    # Other event types (rewind, supersession, hooks) can have wider effects.
+    if event.get("kind") != "watcher_chunk" or not isinstance(event.get("chunk_id"), str):
+        probes.clear()
+        return
+    if not result.chunk_id:
+        return
+    row = conn.execute(
+        "SELECT dedupe_hash, simhash_band_0, simhash_band_1, simhash_band_2, simhash_band_3 FROM chunks WHERE id=?",
+        (result.chunk_id,),
+    ).fetchone()
+    for i in range(start, len(probes)):
+        probe = probes[i]
+        if probe is None:
+            continue
+        # Re-read for a new alias, a lost winner or a possible new candidate.
+        # Read back the persisted bands because merges and scrubbing can move them.
+        if (
+            not row
+            or probe.arguments["chunk_id"] in (event["chunk_id"], result.chunk_id)
+            or (probe.hit and probe.hit.canonical_chunk_id == result.chunk_id)
+            or row[0] == probe.fields.dedupe_hash
+            or any(a == b for a, b in zip(row[1:], probe.fields.bands, strict=True))
+        ):
+            probes[i] = None
+
+
+def _insert_or_merge_chunk(conn: apsw.Connection, values: dict[str, Any], probe: _DuplicateProbe | None = None) -> str:
     if "content" in values and "content_class" not in values:
         values = {
             **values,
@@ -568,8 +676,7 @@ def _insert_or_merge_chunk(conn: apsw.Connection, values: dict[str, Any]) -> str
             ),
         }
     chunk_id = values["id"]
-    duplicate, _ = find_duplicate(
-        conn,
+    arguments = dict(
         chunk_id=chunk_id,
         content=str(values["content"]),
         created_at=values.get("created_at"),
@@ -578,6 +685,10 @@ def _insert_or_merge_chunk(conn: apsw.Connection, values: dict[str, Any]) -> str
         hidden=is_hidden_source_class(values.get("source_class")),
         exclude_sources=("t3",),
     )
+    if probe is not None and probe.arguments == arguments:
+        duplicate, fields = probe.hit, probe.fields
+    else:
+        duplicate, fields = find_duplicate(conn, **arguments)
     if duplicate is not None:
         _merge_watcher_source_position(conn, chunk_id=duplicate.canonical_chunk_id, incoming=values)
         merge_duplicate_chunk(
@@ -598,6 +709,13 @@ def _insert_or_merge_chunk(conn: apsw.Connection, values: dict[str, Any]) -> str
     if existing:
         merge_existing_chunk_content(conn, chunk_id=chunk_id, incoming=values, ensure_schema=False)
         return chunk_id
+    # Canonical insertion discards supplied fingerprints if scrubbing changes text.
+    values = dict(
+        values,
+        dedupe_hash=fields.dedupe_hash,
+        simhash=fields.simhash,
+        **{f"simhash_band_{i}": band for i, band in enumerate(fields.bands)},
+    )
     _insert_chunk(conn, values)
     return chunk_id
 
@@ -923,7 +1041,7 @@ def _apply_store_supersedes(conn: apsw.Connection, old_chunk_id: str | None, new
             conn.execute(f"DELETE FROM {vector_table} WHERE chunk_id = ?", (old_chunk_id,))
 
 
-def _apply_store(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
+def _apply_store(conn: apsw.Connection, event: dict[str, Any], probe: _DuplicateProbe | None = None) -> ApplyResult:
     raw_content = event.get("content")
     if raw_content is None:
         logger.warning("Skipping malformed store event without content")
@@ -1018,6 +1136,7 @@ def _apply_store(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
             "chunk_origin": detect_chunk_origin(content, explicit_chunk_origin),
             **masked_fields("content", "summary", "tags"),
         },
+        probe,
     )
     _apply_store_supersedes(conn, supersedes, stored_chunk_id)
     entity_id = event.get("entity_id") or metadata.get("entity_id")
@@ -1037,7 +1156,7 @@ def _apply_store(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
     return ApplyResult(chunk_id=stored_chunk_id, fallback_markers=(marker,) if marker else ())
 
 
-def _apply_watcher(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
+def _apply_watcher(conn: apsw.Connection, event: dict[str, Any], probe: _DuplicateProbe | None = None) -> ApplyResult:
     chunk_id = event.get("chunk_id")
     raw_content = event.get("content")
     if not chunk_id or raw_content is None:
@@ -1110,6 +1229,7 @@ def _apply_watcher(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
     stored_chunk_id = _insert_or_merge_chunk(
         conn,
         values,
+        probe,
     )
     _refresh_realtime_watcher_ingested_at(conn, stored_chunk_id, ingested_at)
     _record_watcher_liveness(conn, stored_chunk_id, ingested_at)
@@ -1153,7 +1273,7 @@ def _apply_rewind_archive(conn: apsw.Connection, event: dict[str, Any]) -> Apply
     return ApplyResult()
 
 
-def _apply_hook(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
+def _apply_hook(conn: apsw.Connection, event: dict[str, Any], probe: _DuplicateProbe | None = None) -> ApplyResult:
     raw_content = event.get("content")
     if raw_content is None:
         logger.warning("Skipping malformed hook event without content")
@@ -1209,6 +1329,7 @@ def _apply_hook(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
             "chunk_origin": detect_chunk_origin(content, event.get("chunk_origin")),
             **masked_fields("content"),
         },
+        probe,
     )
     return ApplyResult(chunk_id=stored_chunk_id)
 
@@ -1306,15 +1427,15 @@ def _apply_enrichment(conn: apsw.Connection, event: dict[str, Any]) -> None:
     )
 
 
-def _apply_event(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
+def _apply_event(conn: apsw.Connection, event: dict[str, Any], probe: _DuplicateProbe | None = None) -> ApplyResult:
     event = _event_payload(event)
     kind = event.get("kind")
     if kind == "store_memory":
-        return _apply_store(conn, event)
+        return _apply_store(conn, event, probe)
     elif kind == "watcher_chunk":
-        return _apply_watcher(conn, event)
+        return _apply_watcher(conn, event, probe)
     elif kind == "hook_chunk":
-        return _apply_hook(conn, event)
+        return _apply_hook(conn, event, probe)
     elif kind == "enrichment_update":
         _apply_enrichment(conn, event)
     elif kind == "rewind_archive":
@@ -1322,11 +1443,13 @@ def _apply_event(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
     return ApplyResult()
 
 
-def _apply_watcher_batch_event(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult | None:
+def _apply_watcher_batch_event(
+    conn: apsw.Connection, event: dict[str, Any], probe: _DuplicateProbe | None = None
+) -> ApplyResult | None:
     """Isolate event data errors while preserving retry on database or storage failures."""
     conn.execute("SAVEPOINT watcher_queue_event")
     try:
-        result = _apply_event(conn, event)
+        result = _apply_event(conn, event, probe)
     except (TypeError, ValueError, OverflowError, apsw.BindingsError, apsw.ConstraintError) as error:
         conn.execute("ROLLBACK TO watcher_queue_event")
         logger.error("Watcher event %s remains queued: %s", event.get("chunk_id"), error)
@@ -1958,12 +2081,22 @@ def drain_once(
                     _ensure_watcher_liveness_schema(conn)
                     _ensure_rewind_archive_schema(conn)
                     ensure_dedupe_schema(conn)
+                    version, probes = _probe_duplicates(conn, events_to_apply)
                     metrics.run("begin", conn.execute, "BEGIN IMMEDIATE")
-                    for event in events_to_apply:
-                        result = metrics.run("apply", apply_event, conn, event)
+                    # Same connection, fresh snapshot, no writer can commit past here.
+                    if probes and conn.pragma("data_version") != version:
+                        probes.clear()
+                    for index, event in enumerate(events_to_apply):
+                        probe = probes[index] if probes else None
+                        result = (
+                            metrics.run("apply", apply_event, conn, event, probe)
+                            if probe
+                            else metrics.run("apply", apply_event, conn, event)
+                        )
                         if result is None:
                             failed_events.append(event)
                             continue
+                        _invalidate_probes(conn, probes, index + 1, event, result)
                         if result.chunk_id:
                             committed_events.append(event)
                             store_chunk_ids.append(result.chunk_id)
