@@ -7,7 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from brainlayer.watcher import JSONLWatcher, WatchRoot
+from brainlayer.queue_io import WatcherQueuePublishError
+from brainlayer.watcher import BatchIndexer, JSONLWatcher, WatchRoot
 from brainlayer.watcher_bridge import FlushWatermarks
 
 
@@ -90,7 +91,7 @@ def test_sustained_deferral(tmp_path):
     assert json.loads(watcher.health_path.read_text())["catch_up"]["deferred"]["entries"] == 0
 
 
-@pytest.mark.parametrize("change", ["restart", "rewind", "replace"])
+@pytest.mark.parametrize("change", ["restart", "rewind", "replace", "rewrite"])
 def test_deferred_source_changes(tmp_path, change):
     source = tmp_path / "session.jsonl"
     stored = []
@@ -127,6 +128,9 @@ def test_deferred_source_changes(tmp_path, change):
         replacement = tmp_path / "new"
         append(replacement, "second")
         replacement.replace(source)
+    elif change == "rewrite":
+        source.write_text(source.read_text().replace(original, "other" * 100))
+        os.utime(source, (time.time() + 5,) * 2)
     else:
         source.write_text("")
         append(source, "second")
@@ -136,7 +140,7 @@ def test_deferred_source_changes(tmp_path, change):
     offline = False
     watcher.poll_once()
     watcher.poll_once()
-    assert stored == [original, "second"]
+    assert stored == [original, "other" * 100 if change == "rewrite" else "second"]
     assert watcher.registry.get(str(source))[0] == source.stat().st_size
 
 
@@ -176,3 +180,61 @@ def test_catch_up_flushes_do_not_retry_the_held_file(tmp_path):
     watcher.poll_once()
     assert watcher.registry.get(str(fast))[0] == fast.stat().st_size
     assert len(attempts) == 1
+
+
+@pytest.mark.parametrize("second_raises", [True, False])
+def test_isolation_cannot_confirm_past_a_waiting_entry(second_raises):
+    first, second = ({"_source_file": "f", "_line_end_offset": end} for end in (10, 20))
+    neighbour = {"_source_file": "g", "_line_end_offset": 30}
+    confirmed = {}
+    broken = True
+
+    def flush(items):
+        if broken and (len(items) > 1 or (second_raises and items == [second])):
+            raise RuntimeError("isolate failed batch")
+        if first in items:
+            return FlushWatermarks(deferred_entries=items)
+        return FlushWatermarks({i["_source_file"]: i["_line_end_offset"] for i in items})
+
+    indexer = BatchIndexer(flush, batch_size=2, on_confirm_batch=lambda marks, items: confirmed.update(marks))
+    indexer.add([first, second])
+    broken = False
+    indexer.add([neighbour, neighbour.copy()])
+    assert confirmed == {"g": 30}
+    assert indexer.deferred_health()["entries"] == 2
+
+
+def test_busy_neighbour_does_not_postpone_retry(monkeypatch):
+    now = 0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    calls = []
+
+    def flush(items):
+        calls.append(items[0]["_source_file"])
+        return FlushWatermarks(deferred_entries=items if calls[-1] == "waiting" else [])
+
+    indexer = BatchIndexer(flush, batch_size=1, flush_interval_ms=1000)
+    indexer.add([{"_source_file": "waiting"}])
+    now = 0.9
+    indexer.add([{"_source_file": "busy"}])
+    now = 1
+    indexer.tick()
+    assert calls == ["waiting", "busy", "waiting"]
+
+
+def test_held_publication_retries_the_same_batch():
+    calls = []
+
+    def flush(items):
+        calls.append([i["_source_file"] for i in items])
+        if len(calls) == 2:
+            raise WatcherQueuePublishError("queue unavailable")
+        return FlushWatermarks(deferred_entries=items if len(calls) == 1 else [])
+
+    indexer = BatchIndexer(flush, batch_size=1)
+    indexer.add([{"_source_file": "waiting"}])
+    indexer.add([{"_source_file": "publishing"}])
+    assert indexer.batch_held
+    indexer.flush()
+    indexer.flush()
+    assert calls == [["waiting"], ["publishing"], ["publishing"], ["waiting"]]

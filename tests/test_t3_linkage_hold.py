@@ -223,8 +223,8 @@ def test_a_held_session_still_unconfirmed_past_the_window_is_lag_and_reaches_red
     assert "red" in states
 
 
-def test_a_partly_read_held_file_still_counts_its_unread_bytes_as_lag(tmp_path, monkeypatch):
-    """Only bytes already read and held for linkage leave the lag; unread bytes are ordinary lag."""
+def test_unread_linkage_bytes_are_held_only_while_paused(tmp_path, monkeypatch):
+    """A linkage pause blocks catch-up. Without the pause the unread tail is drainable."""
     session = _uuid7(time.time() - 60)
     source = _rollout(tmp_path, session, lines=400)
     _env(monkeypatch, tmp_path, _projection(tmp_path, linked=[]))
@@ -239,7 +239,15 @@ def test_a_partly_read_held_file_still_counts_its_unread_bytes_as_lag(tmp_path, 
     assert 0 < read < size
     health = json.loads(watcher.health_path.read_text())
     assert health["catch_up"]["held_for_linkage"]["bytes"] == read
-    assert health["catch_up"]["bytes_behind"] == size - read
+    assert health["catch_up"]["bytes_behind"] == 0
+    assert health["catch_up"]["held_for_linkage"]["unread_bytes"] == size - read
+
+    # Same partial read and linkage tag, but a reader free to take the next slice.
+    monkeypatch.setattr(watcher.indexer, "has_deferred_source", lambda path: False)
+    lag, offsets, held = watcher._split_linkage_holds({str(source): size})
+    assert lag == {str(source): size - read}
+    assert offsets == {str(source): read}
+    assert held["bytes"] == read and held["unread_bytes"] == 0
 
 
 def test_the_hold_clock_is_the_sessions_own_start_and_the_window_is_tunable(tmp_path, monkeypatch):

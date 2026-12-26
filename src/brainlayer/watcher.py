@@ -1970,7 +1970,13 @@ class BatchIndexer:
         confirmed: dict[str, int] = {}
         outputs = 0
         failed_inputs = 0
+        waiting: set[str] = set()
         for item in batch:
+            source = item.get("_source_file")
+            # A later singleton must never confirm past a deferred line on this source.
+            if isinstance(source, str) and source in waiting:
+                deferred.append(item)
+                continue
             try:
                 result = self.on_flush([item])
             except WatcherQueuePublishError as error:
@@ -1991,6 +1997,8 @@ class BatchIndexer:
                 confirmed[source_file] = max(confirmed.get(source_file, 0), offset)
             deferred.extend(deferred_entries)
             if deferred_entries:
+                if isinstance(source, str):
+                    waiting.add(source)
                 outputs += getattr(result, "inserted", 0)
                 continue
             confirmed_items.append(item)
@@ -3043,8 +3051,8 @@ class JSONLWatcher:
         until T3 links it or its hold window (t3_linkage_hold_window_s) ends, when the flush
         indexes it as t3-unlinked. Inside the window those read bytes are not a stall: no catch-up
         round can drain them and nobody can act on them, so they are published as
-        catch_up.held_for_linkage and never as lag. Bytes not read yet stay ordinary lag, measured
-        from the read offset (returned so the progress check uses it). A hold past its window is
+        catch_up.held_for_linkage. A paused source reports its unread tail separately there.
+        Otherwise the tail is lag measured from the read offset. A hold past its window is
         not taken out: whatever keeps it unconfirmed is a real fault and stays offset_lag.
         """
         from .t3_provenance import t3_linkage_hold_window_s
@@ -3056,6 +3064,7 @@ class JSONLWatcher:
         read_offsets: dict[str, int] = {}
         held_files = 0
         held_bytes = 0
+        held_unread = 0
         oldest_age: float | None = None
         for filepath, started in holds.items():
             lag = drainable.get(filepath)
@@ -3078,14 +3087,16 @@ class JSONLWatcher:
             held_bytes += held
             age = max(0.0, wall_now - started)
             oldest_age = age if oldest_age is None else max(oldest_age, age)
-            if size > read:
+            if size > read and not self.indexer.has_deferred_source(filepath):
                 drainable[filepath] = size - read
                 read_offsets[filepath] = read
             else:
+                held_unread += size - read
                 drainable.pop(filepath)
         summary = {
             "files": held_files,
             "bytes": held_bytes,
+            "unread_bytes": held_unread,
             "oldest_age_s": round(oldest_age, 1) if oldest_age is not None else None,
             "window_s": window,
         }
@@ -3694,6 +3705,7 @@ class JSONLWatcher:
         self._fork_parent_held = {}
         self.last_poll_made_progress = False
         completed = False
+        paused: set[str] = set()
 
         try:
             files = self._discover_jsonl_files()
@@ -3722,7 +3734,6 @@ class JSONLWatcher:
                 if compressed:
                     if not self._admit_archive_read(filepath, zst_files, zst_bytes):
                         continue
-                    zst_files -= 1
                 if self._denylisted(filepath):
                     self._vanished_sources.discard(filepath)
                     self._drop_tailer(filepath)
@@ -3780,8 +3791,11 @@ class JSONLWatcher:
                                 filepath, tailer.rewind_old_offset, tailer.rewind_new_offset, tailer.get_inode()
                             )
                             tailer.rewound = False
+                        paused.add(filepath)
                         continue
-                    if not compressed:
+                    if compressed:
+                        zst_files -= 1
+                    else:
                         tailer.skip_record = self._fork_copy_skipper(filepath)
                     lines_before = getattr(tailer, "lines_read_total", 0)
                     neutral_before = getattr(tailer, "neutral_lines_total", 0)
@@ -3940,7 +3954,11 @@ class JSONLWatcher:
                     self._record_file_ingestion_failure(filepath, error)
 
             if not self.indexer.batch_held:
+                flushed = self.indexer.total_flushed
                 self.indexer.tick()
+                # A release can unblock the next slice even on a poll with no new reads.
+                if self.indexer.total_flushed > flushed:
+                    self.last_poll_made_progress = True
             self._report_checkpoint_hold()
             self._retry_discarded_progress()
             if self.on_tick:
@@ -3958,10 +3976,14 @@ class JSONLWatcher:
                     self._prune_persisted_growth_backfill()
                 self._last_registry_flush = now
 
-            # Remember what we saw this pass so the next poll can skip files whose bytes
-            # cannot have moved. Safe to record unconditionally: _can_skip_unchanged still
-            # refuses when the tailer is behind the recorded size.
-            self._observed_file_stats = dict(self._current_file_stats)
+            # A stat seen during a pause cannot certify a same-length rewrite as read.
+            observed = dict(self._current_file_stats)
+            for path in paused:
+                if path in self._observed_file_stats:
+                    observed[path] = self._observed_file_stats[path]
+                else:
+                    observed.pop(path, None)
+            self._observed_file_stats = observed
 
             if completed:
                 self.poll_count += 1
