@@ -12,11 +12,12 @@ from pathlib import Path
 from xml.parsers.expat import ExpatError
 
 from .brainbar_identity import JOBS, running_bundle_matches
+from .brainbar_stray_copy import IdentityUnknown, end_stray_copies
 from .setup import get_current_mcp_bridge_bin, verify_mcp_transport
 
 
 def _activate(agents: Path, *, timeout_seconds: float = 90.0, verify: bool = True, automatic: bool = False) -> dict:
-    """Replace only the cask's two labels; unload attempts on failure, never relaunch."""
+    """Replace the cask's two labels, after a copy outside them has quit; unload attempts on failure, never relaunch."""
     attempted = []
     mutated = False
     stage = "preflight"
@@ -99,6 +100,20 @@ def _activate(agents: Path, *, timeout_seconds: float = 90.0, verify: bool = Tru
                     raise RuntimeError("active Homebrew run; automatic activation deferred")
 
         brew_guard()
+        # The supervisor must not close an app that a person opened: only an activation somebody started asks.
+        if not automatic:
+            stage = "stray_copy"
+            label, binary = JOBS[1]
+            try:
+                # Before any launchd change: if the copy does not quit, the running service stays as it is.
+                ended = end_stray_copies(
+                    next(iter(bundles)) / "Contents/MacOS" / binary, label, timeout=min(10, remaining())
+                )
+                if ended:
+                    report["stray_copies_ended"] = ended
+            except IdentityUnknown as exc:
+                # In doubt nothing is stopped, and activation goes on as it would without this step.
+                report["stray_copies_unknown"] = str(exc)
         for label, _ in JOBS:
             brew_guard()
             stage = f"launch:{label}"

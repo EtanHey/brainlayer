@@ -32,6 +32,16 @@
         "target": "sqlite3.connect"
       }
     },
+    "00bc639efefbfe13ddcc7971df969599b917292916f79584f67af9eb7440d54f": {
+      "non_cloud_purpose": "Local BrainBar identity check before activation: reads this Mac's process table through libproc (path, owner, start time), so that only a copy outside our LaunchAgent is asked to quit; binding only, no network and no model call.",
+      "site": {
+        "call_sha256": "669c8db7bfb9b4e64a7aa5f9239cbd229a5c460f228936e83d225f5ab2176b82",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/brainbar_stray_copy.py",
+        "target": "import ctypes"
+      }
+    },
     "00db5ec85f9abd52c6d5d9ff6ed45c08d7a6b8cc3151b4371a1965a59c0c6dc3": {
       "non_cloud_purpose": "Private retirement guard/probe: capture original callables or blocked controls, local package metadata, and synthetic SQLite only; no candidate send admitted. Site: scripts/retirement_probe.py <module>.controls socket.socket.",
       "site": {
@@ -896,6 +906,16 @@
         "target": "subprocess.run"
       }
     },
+    "207514dbf441f6c26d9a868c00dbf6509337604941012be818b33b5b0f9f543a": {
+      "non_cloud_purpose": "Local BrainBar identity check before activation: reads this Mac's process table through libproc (path, owner, start time), so that only a copy outside our LaunchAgent is asked to quit; allocates the process ID list.",
+      "site": {
+        "call_sha256": "c5acd116c042cd0b6542d89bb38d44a28b8a291ad999eed4a42da4bf36d8e28f",
+        "kind": "transport_call",
+        "owner": "<module>.all_pids",
+        "path": "src/brainlayer/brainbar_stray_copy.py",
+        "target": "ctypes.c_int * (max(lib.proc_listallpids(None, 0), 0) + 256)"
+      }
+    },
     "20797ab7cdc02149f2c24b2428930d8b1baf000a12218480d524d52d0ff20197": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/mcp/_shared.py <module>._initialize_search_vector_store_pool",
       "site": {
@@ -1474,6 +1494,16 @@
         "target": "sqlite3.connect"
       }
     },
+    "327345b93eccdb36e9a419a40f837ee57bf99c452cce477ae7e60af2c5f7fac2": {
+      "non_cloud_purpose": "Local BrainBar identity check before activation: reads this Mac's process table through libproc (path, owner, start time), so that only a copy outside our LaunchAgent is asked to quit; integer type for the process ID list.",
+      "site": {
+        "call_sha256": "d693cc601e1c8cea5d852e5a74ef971b84626342f528b60bc7484c130f5132fc",
+        "kind": "callable_reference",
+        "owner": "<module>.all_pids",
+        "path": "src/brainlayer/brainbar_stray_copy.py",
+        "target": "ctypes.c_int"
+      }
+    },
     "32f9cffe207574aebcb79b61475c5485087475ebc67ab7888bebdb3f7146c02c": {
       "non_cloud_purpose": "Local zstd compressor child for drive-archive pack (tar stream on stdin, archive file out); no network, not a model endpoint. Site: src/brainlayer/drive_archive.py <module>._write_tar_zst subprocess.Popen.",
       "site": {
@@ -1960,6 +1990,16 @@
         "owner": "<module>.agy_auth_error",
         "path": "scripts/harness_probe_native.py",
         "target": "subprocess.run"
+      }
+    },
+    "3e9e5b45af45e4becd59db0209f8ca75b911d327cb259c9ead69ef81a7b4d8d7": {
+      "non_cloud_purpose": "Local BrainBar identity check before activation: reads this Mac's process table through libproc (path, owner, start time), so that only a copy outside our LaunchAgent is asked to quit; exception reference for a failed launchctl read; it does not send.",
+      "site": {
+        "call_sha256": "cc683a58fabd9cf77fdd68bfe74e2a582706ccd4edb71e3d47fa4b6254b91911",
+        "kind": "callable_reference",
+        "owner": "<module>.job_pids",
+        "path": "src/brainlayer/brainbar_stray_copy.py",
+        "target": "subprocess.SubprocessError"
       }
     },
     "3f6b2413a51f5ce41ba4ba9a57b93a327537f217453b58a316a49f2d78082e91": {
@@ -2782,6 +2822,16 @@
         "target": "client.request"
       }
     },
+    "5b6516a52546114b66bc3a871728ca2bbd26a809fbd7a8325ee3949d16832206": {
+      "non_cloud_purpose": "Local BrainBar identity check before activation: reads this Mac's process table through libproc (path, owner, start time), so that only a copy outside our LaunchAgent is asked to quit; allocates the buffer for one kernel answer.",
+      "site": {
+        "call_sha256": "aef6bf10a9f68d6a6b540186fa5be44d785ebc76c1384de6389197a9d0b9cf88",
+        "kind": "transport_call",
+        "owner": "<module>.process",
+        "path": "src/brainlayer/brainbar_stray_copy.py",
+        "target": "ctypes.create_string_buffer"
+      }
+    },
     "5bbb0cda3cd45afe2ee0c349bd0a3b36d68eb1a26bfeb45c43d8ea124916c439": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: hooks/brainlayer-prompt-search.py <module>.run_fts_search",
       "site": {
@@ -3060,6 +3110,16 @@
         "owner": "<module>.AutoActivator._activate",
         "path": "src/brainlayer/brainbar_auto_activation.py",
         "target": "subprocess.SubprocessError"
+      }
+    },
+    "64a87f766f2529d289bbac86af7ad293955b9d2adfe66ea8871cad7f4bb28392": {
+      "non_cloud_purpose": "Local BrainBar identity check before activation: reads this Mac's process table through libproc (path, owner, start time), so that only a copy outside our LaunchAgent is asked to quit; binding only for the exception classes; the module starts no process itself.",
+      "site": {
+        "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/brainbar_stray_copy.py",
+        "target": "import subprocess"
       }
     },
     "64e385b7c16a15500e8da69f55a524fd0ba589fd6a21509c08f1a71f681df1d2": {
@@ -3870,6 +3930,16 @@
         "owner": "<module>",
         "path": "src/brainlayer/supervisor_guard.py",
         "target": "import ctypes"
+      }
+    },
+    "796d6638ffae00886c20f8d2193e95a1b366c7cfe30ad6eb16fd57add8088989": {
+      "non_cloud_purpose": "Local BrainBar identity check before activation: reads this Mac's process table through libproc (path, owner, start time), so that only a copy outside our LaunchAgent is asked to quit; allocates the buffer for one kernel answer.",
+      "site": {
+        "call_sha256": "29f63178e9f1315c8155ab58b4ae60ae6f48134e240f9e1eca84e4d88b39e1f1",
+        "kind": "transport_call",
+        "owner": "<module>.executable_path",
+        "path": "src/brainlayer/brainbar_stray_copy.py",
+        "target": "ctypes.create_string_buffer"
       }
     },
     "7a8bb12e818170ca589287e033d8c74657b8646a9c413d341ccf273fbf99a19c": {
@@ -5066,6 +5136,16 @@
         "target": "subprocess.run"
       }
     },
+    "a12993080f6ceabe265000a666d1bf2b76f3b4f76355360ffe8c5da773c69ca2": {
+      "non_cloud_purpose": "Local BrainBar identity check before activation: reads this Mac's process table through libproc (path, owner, start time), so that only a copy outside our LaunchAgent is asked to quit; reads errno after a failed kernel read, so that only a missing process or another user's counts as gone; it does not send.",
+      "site": {
+        "call_sha256": "b037058c64dab853f827856d2585d3484b629d9cd4ba21b222a5a772db393c35",
+        "kind": "transport_call",
+        "owner": "<module>.process",
+        "path": "src/brainlayer/brainbar_stray_copy.py",
+        "target": "ctypes.get_errno"
+      }
+    },
     "a19f15c518ba4a9d9e5d70747f377879d8050b298da3efbe74d440d24c2ffce1": {
       "non_cloud_purpose": "Local inherited anonymous Unix socketpair and SCM_RIGHTS writer-lease transfer to the guardian; private acknowledgement and process-group custody, no TCP, public socket or cloud/model sender.",
       "site": {
@@ -6162,6 +6242,16 @@
         "target": "requests.exceptions.ChunkedEncodingError"
       }
     },
+    "bda56ae5833642d90e75163fd7bd4ee64915f8a1f3346578a9ba396784e44aa6": {
+      "non_cloud_purpose": "Local BrainBar identity check before activation: reads this Mac's process table through libproc (path, owner, start time), so that only a copy outside our LaunchAgent is asked to quit; clears errno before one kernel read; it does not send.",
+      "site": {
+        "call_sha256": "a193054982dec76866734ed885d369a96b077cfe1d00402ebbe226d9959b594a",
+        "kind": "transport_call",
+        "owner": "<module>.process",
+        "path": "src/brainlayer/brainbar_stray_copy.py",
+        "target": "ctypes.set_errno"
+      }
+    },
     "bdc0d591f1446f10db50820e0125ce44f106be0547f408158836b6396c39ca1c": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: hooks/brainlayer-session-start.py <module>.main",
       "site": {
@@ -6418,6 +6508,16 @@
         "owner": "<module>.ReadOnlyBackfillStore.__init__",
         "path": "src/brainlayer/cloud_backfill.py",
         "target": "sqlite3.connect"
+      }
+    },
+    "c5b8188b739dc5ceb513b4d3171bc2cdd8df3e8f702f222bcb2e62ae35232b09": {
+      "non_cloud_purpose": "Local BrainBar identity check before activation: reads this Mac's process table through libproc (path, owner, start time), so that only a copy outside our LaunchAgent is asked to quit; size of the process ID list.",
+      "site": {
+        "call_sha256": "3e5bdcd4899523861cb7cfd9480a9d1ade0da10cf142c5089864c20ccc52d7af",
+        "kind": "transport_call",
+        "owner": "<module>.all_pids",
+        "path": "src/brainlayer/brainbar_stray_copy.py",
+        "target": "ctypes.sizeof"
       }
     },
     "c5f4e312874fdb4f9ab464de66c23b53b5bd72fa98c548fef2c29d1d294e201b": {
@@ -7288,6 +7388,16 @@
         "owner": "<module>.probe",
         "path": "scripts/harness_probe.py",
         "target": "subprocess.Popen"
+      }
+    },
+    "e5af14daee9966781aa6059c11b686be848c1175dc900953149871c16eaf7cc0": {
+      "non_cloud_purpose": "Local BrainBar identity check before activation: reads this Mac's process table through libproc (path, owner, start time), so that only a copy outside our LaunchAgent is asked to quit; loads only the system libproc library.",
+      "site": {
+        "call_sha256": "00bdfee16be0c5560e1431a166d6d5e8fbd176e1bc66a646408c1fcebebe16e7",
+        "kind": "dynamic_code_or_import",
+        "owner": "<module>._libproc",
+        "path": "src/brainlayer/brainbar_stray_copy.py",
+        "target": "ctypes.CDLL"
       }
     },
     "e5e8028f85119139fa276395b4258dd799409f3924fbc88982b2168985dce3c3": {
