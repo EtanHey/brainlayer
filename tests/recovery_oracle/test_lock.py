@@ -107,9 +107,9 @@ def test_oracles_reject_broken_variants(world, monkeypatch, broken):
 
         original = drain._apply_event
 
-        def slow(conn, event):
+        def slow(conn, event, *probe):
             time.sleep(0.6)
-            return original(conn, event)
+            return original(conn, event, *probe)
 
         monkeypatch.setattr(drain, "_apply_event", slow)
     if broken != "skip_replay":

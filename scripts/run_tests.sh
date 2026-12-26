@@ -360,7 +360,9 @@ map_changed_files_to_pytests() {
         fi
         ;;
       src/brainlayer/mcp/store_handler.py|src/brainlayer/queue_io.py|src/brainlayer/drain.py|src/brainlayer/store.py)
-        for rel in test_store_handler.py test_write_queue.py test_brainstore.py; do
+        # The recovery oracle replaces drain functions, so a changed signature breaks only there.
+        for rel in test_store_handler.py test_write_queue.py test_brainstore.py \
+          recovery_oracle/test_lock.py recovery_oracle/test_faults.py; do
           test_path="$TEST_ROOT/$rel"
           if [ -f "$test_path" ] && ! is_real_db_test_file "$test_path"; then
             append_unique "$test_path"
