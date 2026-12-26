@@ -41,7 +41,7 @@ final class BrainBarMenuLiveCaptureTests: XCTestCase {
         "backupDailyFailures": "mapped from observations.backupDaily.calendarConsecutiveFailures with calendarHistoryDamaged != true; unknown remains nil",
         "backupDailyNextRunAt": "mapped from observations.backupDaily.nextRunAt",
         "jsonlBackupFailures": "mapped from observations.jsonlBackup.calendarConsecutiveFailures with calendarHistoryDamaged != true; unknown remains nil",
-        "keywordCoverage": "mapped from collector.stats.ftsCoveragePercent / 100 when signalCoverageIsAvailable",
+        "keywordCoverage": "mapped from collector.stats.ftsCoveragePercent / 100 when textCoverageIsAvailable",
     ]
 
     static func fieldNames() -> Set<String> {

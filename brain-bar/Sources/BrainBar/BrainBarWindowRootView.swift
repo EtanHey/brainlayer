@@ -1797,6 +1797,10 @@ private struct BrainBarDashboardView: View {
             ) {
                 VStack(alignment: .leading, spacing: 14) {
                     signalCoveragePanel(layout: layout)
+                        .onChange(of: panelState.detailsExpanded, initial: true) { _, shown in
+                            collector.setShowsTextCoverage(shown)
+                        }
+                        .onDisappear { collector.setShowsTextCoverage(false) }
                     if layout.diagnosticColumns == 2 {
                         HStack(alignment: .top, spacing: 24) {
                             BrainBarDefinitionList(title: "Activity", rows: activityRows)
@@ -2442,7 +2446,7 @@ private struct BrainBarSignalCoveragePanel: View {
                 totalCount: stats.ftsEligibleChunkCount,
                 backlogCount: stats.ftsBacklogCount,
                 coveragePercent: stats.ftsCoveragePercent,
-                isAvailable: stats.signalCoverageIsAvailable,
+                isAvailable: stats.textCoverageIsAvailable,
                 isRefreshing: isRefreshing,
                 lastError: lastError,
                 locale: locale,
@@ -2457,7 +2461,7 @@ private struct BrainBarSignalCoveragePanel: View {
                 totalCount: stats.ftsEligibleChunkCount,
                 backlogCount: stats.trigramBacklogCount,
                 coveragePercent: stats.trigramCoveragePercent,
-                isAvailable: stats.signalCoverageIsAvailable,
+                isAvailable: stats.textCoverageIsAvailable,
                 isRefreshing: isRefreshing,
                 lastError: lastError,
                 locale: locale,

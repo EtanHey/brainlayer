@@ -91,7 +91,7 @@ private final class BlockingSignalCoverageProvider: @unchecked Sendable {
         self.snapshot = snapshot
     }
 
-    func fetch() -> BrainDatabase.SignalCoverageSnapshot {
+    func fetch(_: Bool) -> BrainDatabase.SignalCoverageSnapshot {
         lock.lock()
         calls += 1
         lock.unlock()
@@ -127,7 +127,7 @@ private final class FailingSignalCoverageProvider: @unchecked Sendable {
         return calls
     }
 
-    func fetch() throws -> BrainDatabase.SignalCoverageSnapshot {
+    func fetch(_: Bool) throws -> BrainDatabase.SignalCoverageSnapshot {
         lock.lock()
         calls += 1
         lock.unlock()
@@ -337,7 +337,7 @@ final class StatsCollectorTests: XCTestCase {
         let state = dir.appendingPathComponent("vector-backlog-state.json")
         func collector() -> StatsCollector {
             StatsCollector(dbPath: db, daemonMonitor: DaemonHealthMonitor(targetPID: ProcessInfo.processInfo.processIdentifier),
-                agentActivityMonitor: .synthetic, signalCoverageProvider: {
+                agentActivityMonitor: .synthetic, signalCoverageProvider: { _ in
                     .init(eligibleChunkCount: 3, vectorIndexedChunkCount: 1, ftsIndexedChunkCount: 3, trigramIndexedChunkCount: 3)
                 }, signalCoverageStartDelay: 0)
         }
@@ -1066,7 +1066,7 @@ private final class SucceedOnceCoverageProvider: @unchecked Sendable {
     let releaseRetry = DispatchSemaphore(value: 0)
     private let lock = NSLock()
     private var calls = 0
-    func fetch() throws -> BrainDatabase.SignalCoverageSnapshot {
+    func fetch(_: Bool) throws -> BrainDatabase.SignalCoverageSnapshot {
         lock.lock()
         defer { lock.unlock() }
         calls += 1

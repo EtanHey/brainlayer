@@ -1073,6 +1073,9 @@ def test_archiving_canonical_duplicate_retargets_existing_aliases(tmp_path):
 
     aliases = dict(cursor.execute("SELECT old_chunk_id, canonical_chunk_id FROM chunk_id_alias ORDER BY old_chunk_id"))
     assert aliases == {"chain-a": "chain-c", "chain-b": "chain-c"}
+    lifecycle = cursor.execute("SELECT status, superseded_by, archived_at IS NOT NULL FROM chunks WHERE id = 'chain-a'")
+    assert lifecycle.fetchone() == ("superseded", "chain-c", 1)
+    assert cursor.execute("SELECT status FROM chunks WHERE id = 'chain-c'").fetchone() == ("active",)
     assert store.resolve_chunk_id("chain-b") == "chain-c"
     store.close()
 

@@ -14,7 +14,7 @@ private final class L0CountingCoverageProvider: @unchecked Sendable {
         return calls
     }
 
-    func fetch() -> BrainDatabase.SignalCoverageSnapshot {
+    func fetch(_: Bool) -> BrainDatabase.SignalCoverageSnapshot {
         lock.lock()
         calls += 1
         lock.unlock()
