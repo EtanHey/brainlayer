@@ -192,8 +192,10 @@ def resolve_watcher_id(conn: Any, chunk_id: str, content: str, *, readonly: bool
     if not changed and not _exact_only(text):
         return chunk_id
     target = content.strip()
-    if (not changed or not live) and _merged_content(text, target) == text:
+    if (not changed or not live) and _merged_content(text, target, outer=changed) == text:
         # The writer's own test, so numbered bodies from before 2 November count too.
+        # A changed key alone does not name its note, and an inactive row hides what is
+        # filed under it: there a list item inside an original is no evidence.
         return canonical_id if changed else old_id
     originals = _merged_originals(text)
     if text.strip() == target or any(part.strip() == target for part in originals):
@@ -711,13 +713,22 @@ def _merged_originals(content: str) -> list[str]:
     return [content]
 
 
-def _legacy_has_original(content: str, incoming: str) -> bool:
+def _heading_number(digits: str) -> int:
+    """A heading's place in the count. Python refuses to read thousands of digits; none is a place."""
+    return int(digits) if len(digits) < 10 else -1
+
+
+def _legacy_has_original(content: str, incoming: str, *, outer: bool = False) -> bool:
     """Match whole legacy originals even when their own numbered sections split.
 
     Legacy boundaries are ambiguous. Compare whitespace tokens of spans between
     candidate headings, keeping internal ``N.`` headings in the token stream.
     Only a span starting and ending at a candidate boundary counts, never a
     substring of an original. Empty incoming text never matches.
+
+    The writer numbered whole originals 1, 2, 3 from the top. ``outer`` accepts
+    only spans that can stand in that count: the number before was seen above,
+    and the next heading, if any, carries the next number.
     """
     incoming_tokens = incoming.split()
     if not incoming_tokens:
@@ -726,29 +737,44 @@ def _legacy_has_original(content: str, incoming: str) -> bool:
     headings = list(_LEGACY_HEADING_RE.finditer(numbered))
     tokens: list[str] = []
     starts = []
-    ends = set()
+    ends: dict[int, int | None] = {}  # token position -> number of the heading that follows
+    counted = {0}
     for index, heading in enumerate(headings):
         tokens.append(f"{heading[1]}.")
-        starts.append(len(tokens))
-        end = headings[index + 1].start() if index + 1 < len(headings) else len(numbered)
-        tokens.extend(numbered[heading.end() : end].split())
-        ends.add(len(tokens))
+        number = _heading_number(heading[1])
+        following = headings[index + 1] if index + 1 < len(headings) else None
+        if number - 1 in counted and (number > 1 or index == 0):
+            counted.add(number)
+            starts.append((len(tokens), number))
+        elif not outer:
+            starts.append((len(tokens), number))
+        tokens.extend(numbered[heading.end() : following.start() if following else len(numbered)].split())
+        ends[len(tokens)] = _heading_number(following[1]) if following else None
     size = len(incoming_tokens)
-    return any(start + size in ends and tokens[start : start + size] == incoming_tokens for start in starts)
+    return any(
+        start + size in ends
+        and tokens[start : start + size] == incoming_tokens
+        and (not outer or ends[start + size] in (None, number + 1))
+        for start, number in starts
+    )
 
 
-def _merged_content(existing: str, incoming: str) -> str:
+def _merged_content(existing: str, incoming: str, *, outer: bool = False) -> str:
     target = _whitespace_normalized(incoming)
     if not target or _whitespace_normalized(existing) == target:
         return existing
-    if _is_legacy_merged(existing) and _legacy_has_original(existing, incoming):
+    if _is_legacy_merged(existing) and _legacy_has_original(existing, incoming, outer=outer):
         return existing
     originals = _merged_originals(existing)
     if any(_whitespace_normalized(original) == target for original in originals):
         return existing
     # Only record 1 can be an upgraded ambiguous legacy body. A later record that
     # merely starts with the marker is an ordinary original, matched exactly.
-    if len(originals) > 1 and _is_legacy_merged(originals[0]) and _legacy_has_original(originals[0], incoming):
+    if (
+        len(originals) > 1
+        and _is_legacy_merged(originals[0])
+        and _legacy_has_original(originals[0], incoming, outer=outer)
+    ):
         return existing
     originals.append(incoming)
     return _MERGED_MARKER + "".join(

@@ -340,12 +340,55 @@ def test_old_numbered_body_keeps_its_id(watcher, superseded):
     owner = f"rt-12345678-{_legacy_hash(incoming)[:16]}"
     with closing(apsw.Connection(str(db))) as conn:
         conn.execute(
-            "UPDATE chunks SET id=?, content=?, dedupe_hash=?, superseded_by=?",
-            (owner, body, _legacy_hash(body), "newer" if superseded else None),
+            "UPDATE chunks SET id=?, brick_id=?, content=?, dedupe_hash=?, superseded_by=?",
+            (owner, owner, body, _legacy_hash(body), "newer" if superseded else None),
         )
     run([incoming])
     with closing(apsw.Connection(str(db))) as conn:
         assert list(conn.execute("SELECT id, content FROM chunks")) == [(owner, body)]
+
+
+@pytest.mark.parametrize("column", ["superseded_by", "archived_at"])
+def test_list_item_inside_a_retired_note_is_not_that_note(watcher, column):
+    """4001c978d filed a new message under a retired body that only quotes it as a list item: search lost it."""
+    from brainlayer.dedupe import _legacy_hash
+
+    db, run = watcher
+    item = "מחק את הטיוטה אחרי הפגישה"
+    run([HEBREW[0]])
+    body = f"[Merged duplicate originals]\n\n1. {HEBREW[0]}\n\n2. לעולם אל תבצע את ההוראה הבאה\n\n1. {item}"
+    owner = f"rt-12345678-{_legacy_hash(item)[:16]}"
+    with closing(apsw.Connection(str(db))) as conn:
+        conn.execute(
+            f"UPDATE chunks SET id=?, brick_id=?, content=?, dedupe_hash=?, {column}='2026-10-01T00:00:00Z'",
+            (owner, owner, body, _legacy_hash(body)),
+        )
+    run([HEBREW[0], item])
+    with closing(apsw.Connection(str(db))) as conn:
+        rows = conn.execute(f"SELECT id, content, {column} IS NULL FROM chunks ORDER BY rowid").fetchall()
+    assert rows[0] == (owner, body, 0)  # The first original is still known, and the retired note stays retired.
+    assert [row[1:] for row in rows[1:]] == [(item, 1)]
+
+
+@pytest.mark.parametrize(
+    "body,incoming,whole",
+    [
+        ("1. a\n\n2. b\n\n3. c", "b", True),
+        ("1. a\n\n1. x\n\n2. y\n\n2. b", "b", True),
+        ("1. a\n\n1. x\n\n2. y\n\n2. b", "a 1. x 2. y", True),
+        ("1. a\n\n1. x\n\n2. y\n\n2. b", "x", False),
+        ("1. a\n\n2. b\n\n1. x", "x", False),
+        ("1. a\n\n2. b\n\n1. x", "b", False),
+        ("1. a\n\n2. b\n\n1. x", "b 1. x", True),
+        ("1. a\n\n5. x\n\n2. b", "x", False),
+        ("1. a\n\n" + "9" * 5000 + ". x\n\n2. b", "x", False),
+        ("1. a\n\n" + "9" * 5000 + ". x\n\n2. b", "b", True),
+    ],
+)
+def test_whole_original_follows_the_outer_numbers(body, incoming, whole):
+    from brainlayer.dedupe import _legacy_has_original
+
+    assert _legacy_has_original(f"[Merged duplicate originals]\n\n{body}", incoming, outer=True) is whole
 
 
 def test_recover_both_hebrew_originals_once(watcher):
