@@ -356,7 +356,7 @@ def test_a_late_link_after_release_relabels_in_place_with_no_duplicate_and_no_lo
 def test_the_hold_never_confirms_a_byte_the_reader_has_not_consumed(tmp_path, monkeypatch):
     """Neither the hold nor its release may move a confirmed offset past what the reader consumed.
 
-    Inside the window nothing is confirmed while the reader advances; after it, each poll confirms
+    Inside the window nothing is confirmed and the reader pauses; after it, each poll confirms
     exactly the line ends it read, slice by slice, never the file's size ahead of the reader.
     """
     held_source = _rollout(tmp_path / "held", _uuid7(time.time() - 60), lines=400)
@@ -382,10 +382,15 @@ def test_the_hold_never_confirms_a_byte_the_reader_has_not_consumed(tmp_path, mo
                 assert confirmed >= previous
                 previous = confirmed
             else:
-                assert confirmed == 0  # held: nothing confirmed while the reader advances
+                assert confirmed == 0
+                assert 0 < read < size
+                if previous:
+                    assert read == previous
+                previous = read
             if read == size:
                 break
-        assert watcher._tailers[str(source)].offset == size
+        if releases:
+            assert watcher._tailers[str(source)].offset == size
 
 
 def _append_no_entry_tail(source: Path, records: int) -> None:
