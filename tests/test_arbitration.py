@@ -2039,7 +2039,9 @@ def test_flush_pending_only_migrates_legacy_pending_stores_without_draining_queu
     queue_dir = tmp_path / "queue"
     _create_minimal_db(db_path)
     pending_path = db_path.parent / "pending-stores.jsonl"
-    pending_path.write_text('{"content":"pending only memory","memory_type":"note","project":"arbitration-test"}\n')
+    content = "pending\u2028only\u2029memory"
+    item = {"content": content, "memory_type": "note", "project": "arbitration-test"}
+    pending_path.write_text(json.dumps(item, ensure_ascii=False) + "\n")
 
     def fail_drain_once(**kwargs):
         raise AssertionError("pending-only flush must not drain the unified queue")
@@ -2051,4 +2053,5 @@ def test_flush_pending_only_migrates_legacy_pending_stores_without_draining_queu
     flush(pending_only=True)
 
     assert not pending_path.exists()
-    assert len(list(queue_dir.glob("pending-*.jsonl"))) == 1
+    (queued,) = queue_dir.glob("pending-*.jsonl")
+    assert json.loads(queued.read_text())["content"] == content

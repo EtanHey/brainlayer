@@ -1099,7 +1099,7 @@ final class SocketIntegrationTests: XCTestCase {
         XCTAssertEqual(idleInfo?["backupSnapshotInProgress"] as? Bool, false)
     }
 
-    private func assertStoreCanRetryWhileQueueLocked(on fd: Int32, queue: URL) throws {
+    private func assertStoreWhileQueueLocked(on fd: Int32, queue: URL, duringBackup: Bool = false) throws {
         let path = queue.deletingLastPathComponent().appendingPathComponent(".\(queue.lastPathComponent).lock")
         let lock = open(path.path, O_CREAT | O_RDWR, 0o600)
         guard lock >= 0 else { return XCTFail("cannot open queue lock") }
@@ -1109,17 +1109,23 @@ final class SocketIntegrationTests: XCTestCase {
             guard errno == EWOULDBLOCK, DispatchTime.now() < deadline else { return XCTFail("cannot hold queue lock") }
             Thread.sleep(forTimeInterval: 0.002)
         }
-        try assertStoreCanRetry(on: fd)
+        try assertStoreWithBusyQueue(on: fd, duringBackup: duringBackup)
     }
 
-    private func assertStoreCanRetry(on fd: Int32) throws {
+    private func assertStoreWithBusyQueue(on fd: Int32, duringBackup: Bool = false) throws {
         try sendMCPRequest(on: fd, request: [
             "jsonrpc": "2.0", "id": 76, "method": "tools/call",
             "params": ["name": "brain_store", "arguments": ["content": "blocked store"]],
         ])
-        XCTAssertTrue(BrainBarLifecycleWatchdog.socketAnswersPing(path: testSocketPath, timeout: 1))
-        let response = try readMCPMessage(fd: fd, timeout: 1)
+        XCTAssertTrue(BrainBarLifecycleWatchdog.socketAnswersPing(path: testSocketPath, timeout: duringBackup ? 4 : 1))
+        let response = try readMCPMessage(fd: fd, timeout: duringBackup ? 4 : 1)
         let result = try XCTUnwrap(response["result"] as? [String: Any])
+        if !duringBackup {
+            XCTAssertEqual(result["status"] as? String, "STORED")
+            XCTAssertNotNil(result["chunk_id"])
+            return
+        }
+        // The backup forbids SQLite writes and this test never releases the append lock.
         XCTAssertEqual(result["isError"] as? Bool, true)
         XCTAssertNil(result["status"])
         XCTAssertNil(result["chunk_id"])
@@ -1154,7 +1160,7 @@ final class SocketIntegrationTests: XCTestCase {
                 database.pendingStoreSyncForTesting = nil
             }
             XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
-            try assertStoreCanRetry(on: fd)
+            try assertStoreWithBusyQueue(on: fd)
         }
     }
 
@@ -1163,15 +1169,22 @@ final class SocketIntegrationTests: XCTestCase {
             let fd = try connectClient()
             defer { close(fd) }
             try initializeClient(fd: fd, name: "lock-test")
-            try assertStoreCanRetryWhileQueueLocked(on: fd, queue: queue)
+            try assertStoreWhileQueueLocked(on: fd, queue: queue)
             XCTAssertFalse(FileManager.default.fileExists(atPath: queue.path))
-            XCTAssertEqual(try queryString("SELECT COUNT(*) FROM chunks", on: db.dbHandle), "0")
+            XCTAssertEqual(try queryString("SELECT COUNT(*) FROM chunks", on: db.dbHandle), "1")
+        }
+    }
 
+    func testCommittedStoreHandsOffContendedDrain() throws {
+        try withServerOpeningItsOwnStore { queue in
+            let fd = try connectClient()
+            defer { close(fd) }
+            try initializeClient(fd: fd, name: "post-commit-lock-test")
             // Take the lock after the preflight, before the post-commit drain.
             let subscriber = try subscribe(agent: "after-commit", tags: ["waiting"])
             defer { close(subscriber) }
             let lock = open(queue.deletingLastPathComponent().appendingPathComponent(".pending-stores.jsonl.lock").path,
-                            O_RDWR)
+                            O_CREAT | O_RDWR, 0o600)
             defer { close(lock) }
             let pending = Data(#"{"content":"still waiting","tags":["waiting"],"importance":5,"source":"mcp"}"#.utf8)
             db.onStoreTransactionForTesting = {
@@ -1244,7 +1257,7 @@ final class SocketIntegrationTests: XCTestCase {
         let storeFD = try connectClient()
         defer { close(storeFD) }
         try initializeClient(fd: storeFD, name: "snapshot-store-client")
-        try assertStoreCanRetryWhileQueueLocked(on: storeFD, queue: writeDatabase.pendingStoreQueuePathForReceipt())
+        try assertStoreWhileQueueLocked(on: storeFD, queue: writeDatabase.pendingStoreQueuePathForReceipt(), duringBackup: true)
         let content = "store during snapshot \(UUID().uuidString)"
         let storeRequest: [String: Any] = [
             "jsonrpc": "2.0", "id": 81, "method": "tools/call",

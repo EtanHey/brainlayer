@@ -2323,6 +2323,49 @@ No results found.
 
     // MARK: - brain_store queue fallback
 
+    func testStoresDuringHundredNoteDrainAreKeptExactlyOnce() throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("brainbar.db").path
+        let queue = dir.appendingPathComponent("pending-stores.jsonl")
+        let restore = setPendingStoreQueuePath(queue)
+        defer { restore() }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let backlog = (0..<100).map { "waiting-\($0)" }
+        let incoming = (0..<25).map { "incoming-\($0)" }
+        let lines = backlog.map { #"{"content":"\#($0)","chunk_id":"id-\#($0)","tags":[],"importance":5,"source":"mcp"}"# }
+        try (lines.joined(separator: "\n") + "\n").write(to: queue, atomically: true, encoding: .utf8)
+
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        db.pendingStoreReplayDurabilityBarrierForTesting = { [unowned db] in
+            entered.signal()
+            XCTAssertEqual(release.wait(timeout: .now() + 30), .success)
+            try db.syncCommittedWritesToStableStorage()
+        }
+        let drains = DispatchQueue(label: "test.hundred-note-drain")
+        let router = MCPRouter(profile: "full", pendingStoreDrainQueue: drains)
+        defer {
+            release.signal()
+            XCTAssertTrue(router.stopPendingStoreDrains())
+        }
+        router.setDatabase(db)
+        guard entered.wait(timeout: .now() + 10) == .success else { return XCTFail("drain never reached barrier") }
+        for (index, content) in incoming.enumerated() {
+            let request = toolCall(id: index + 1, name: "brain_store", arguments: ["content": content])
+            let result = try XCTUnwrap(router.handle(request)["result"] as? [String: Any])
+            XCTAssertTrue(["STORED", "DEFERRED"].contains(result["status"] as? String ?? ""), content)
+            XCTAssertNotNil(result["chunk_id"])
+        }
+        release.signal()
+        drains.sync {}
+        db.pendingStoreReplayDurabilityBarrierForTesting = nil
+        _ = db.flushPendingStores()
+        XCTAssertEqual(db.pendingStoreQueueSnapshot().depth, 0)
+        XCTAssertEqual(try chunkContents(path: path).sorted(), (backlog + incoming).sorted())
+    }
+
     func testBrainStoreRejectsNULBeforeAcceptanceAndKeepsOldLine() throws {
         let dir = makeTempTestDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -2350,7 +2393,9 @@ No results found.
         let response = router.handle(toolCall(id: 2, name: "brain_store", arguments: ["content": "whole"]))
         XCTAssertEqual((response["result"] as? [String: Any])?["status"] as? String, "STORED")
         XCTAssertEqual(try chunkContents(path: path), ["whole"])
-        XCTAssertEqual(try Data(contentsOf: queue), legacy + Data([10]))
+        XCTAssertEqual(try Data(contentsOf: queue), legacy)
+        db.pendingStoreSyncForTesting = { _ in XCTFail("unchanged recovery line must not be rewritten") }
+        XCTAssertTrue(db.flushPendingStores().isEmpty)
     }
 
     func testDeferredAppendAfterTornTailCanReplay() throws {
@@ -3077,6 +3122,20 @@ No results found.
             1,
             "retrying a durable DEFERRED receipt must not create a second chunk"
         )
+    }
+
+    func testDirectStoresAndRealChunkIDsDoNotRequireReceiptColumns() throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let db = BrainDatabase(path: dir.appendingPathComponent("brainbar.db").path)
+        defer { db.close() }
+        let broken = "CREATE TABLE brainbar_deferred_receipts (unrelated TEXT)"
+        XCTAssertEqual(sqlite3_exec(db.dbHandle, broken, nil, nil, nil), SQLITE_OK)
+        let stored = try db.store(content: "real note", tags: [], importance: 5, source: "mcp")
+        XCTAssertEqual(try db.getChunk(id: stored.chunkID)?["content"] as? String, "real note")
+        XCTAssertEqual(try db.updateChunk(id: stored.chunkID, tags: ["real"]), ["real"])
+        XCTAssertTrue(try db.archiveChunk(id: stored.chunkID))
+        XCTAssertThrowsError(try db.getChunk(id: "missing"))
     }
 
     func testDeferredRepeatUnderSQLiteLockStillResolvesAfterBarrierFailureAndRestart() throws {

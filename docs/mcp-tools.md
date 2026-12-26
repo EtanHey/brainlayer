@@ -86,12 +86,13 @@ Issue type supports lifecycle tracking: status (open→in_progress→done→arch
 **Returns:** An explicit outcome word plus, on success, the chunk ID and related existing memories.
 
 - `STORED`, `DUPLICATE`, `MERGED`, `DEFERRED` — **all four are success. Do not re-store.**
-  `DEFERRED` means the write is queued and will be persisted. When replay finds a repeat, BrainBar
+  `DEFERRED` means the write is queued and will be persisted. When BrainBar replays a repeat, it
   keeps a link from the receipt ID to the existing chunk. Use either ID with `brain_expand`.
   Different tag sets on the same queued note address separate deliveries.
 - `REJECTED`, `ERROR` — nothing was stored. Both return **no `status` field and no `chunk_id`**.
   `REJECTED` includes content containing NUL (U+0000). Remove it before sending the note again.
-  `ERROR` is worth one retry, including when the pending queue lock times out before the write.
+  A busy queue still allows a direct SQLite write. If SQLite cannot take the note, BrainBar waits
+  up to two seconds for the append lock. A timeout then means `ERROR` and nothing was kept. Retry once.
 
 Once a row is committed the handler can no longer answer `REJECTED` or `ERROR`, so a durable write is
 never reported as "nothing was stored" ([#725](https://github.com/EtanHey/brainlayer/pull/725)).

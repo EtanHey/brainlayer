@@ -583,18 +583,8 @@ final class MCPRouter: @unchecked Sendable {
                     )
                     return
                 }
-                var scheduledAny = false
-                for identity in snapshot.identityKeys where identity.hasPrefix("chunk:") {
-                    scheduledAny = true
-                    Self.schedulePendingStoreDrain(
-                        scheduler: scheduler,
-                        db: db,
-                        chunkID: String(identity.dropFirst("chunk:".count)),
-                        delay: Self.pendingStoreDrainInitialDelay
-                    )
-                }
-                if !scheduledAny && snapshot.depth > 0 {
-                    Self.scheduleIdentitylessLegacyFlush(
+                if snapshot.depth > 0 {
+                    Self.scheduleScannedQueueFlush(
                         scheduler: scheduler,
                         db: db,
                         delay: Self.pendingStoreDrainInitialDelay
@@ -604,10 +594,9 @@ final class MCPRouter: @unchecked Sendable {
         }
     }
 
-    /// Legacy entries written by older builds may lack chunk_id and thus have no
-    /// identity for the normal per-chunk drain; flush with capped-backoff retries
-    /// until the queue empties so a busy DB at startup cannot strand them.
-    private static func scheduleIdentitylessLegacyFlush(
+    /// One flush visits the entire scan, including legacy entries without chunk IDs.
+    /// Retry while any work remains, even if the first identity was already drained.
+    private static func scheduleScannedQueueFlush(
         scheduler: PendingStoreDrainScheduler,
         db: BrainDatabase,
         delay: TimeInterval
@@ -624,7 +613,7 @@ final class MCPRouter: @unchecked Sendable {
                     scheduler.onFlushed?(flushedStores)
                 }
                 guard let after = db.pendingStoreQueueSnapshotIfReadable() else {
-                    scheduleIdentitylessLegacyFlush(
+                    scheduleScannedQueueFlush(
                         scheduler: scheduler,
                         db: db,
                         delay: min(delay * 2, 60)
@@ -632,7 +621,7 @@ final class MCPRouter: @unchecked Sendable {
                     return
                 }
                 if after.depth > 0 {
-                    scheduleIdentitylessLegacyFlush(
+                    scheduleScannedQueueFlush(
                         scheduler: scheduler,
                         db: db,
                         delay: min(delay * 2, 60)
@@ -1347,7 +1336,7 @@ final class MCPRouter: @unchecked Sendable {
                 callerModel: callerModel
             )
         }
-        let hadPendingStoresBeforeAttempt = try db.hasPendingStoresForRequest()
+        let preflight = db.pendingStorePreflight()
         let retryDrain = { self.scheduleDrainForExistingPendingStores(db: db) }
         do {
             switch try db.storeOrQueueWithinBudget(
@@ -1362,7 +1351,13 @@ final class MCPRouter: @unchecked Sendable {
                 retries: Self.mcpStoreRetries
             ) {
             case .stored(let stored):
-                let flushedStores = db.flushPendingStores(onRequestLockFailure: retryDrain)
+                let flushedStores: [BrainDatabase.FlushedPendingStore]
+                if preflight == .contended {
+                    retryDrain()
+                    flushedStores = []
+                } else {
+                    flushedStores = db.flushPendingStores(onRequestLockFailure: retryDrain)
+                }
                 announceFlushed(flushedStores)
                 return ToolOutput(
                     text: Formatters.formatStoreResult(
@@ -1394,7 +1389,8 @@ final class MCPRouter: @unchecked Sendable {
                 // busy DB, drain the existing backlog so prior writes are not stranded.
                 // Exclude the just-queued chunk so it is not immediately re-replayed /
                 // double-stored before its own deferred drain runs.
-                let flushedStores = hadPendingStoresBeforeAttempt
+                if preflight == .contended { retryDrain() }
+                let flushedStores = preflight == .pending
                     ? db.flushPendingStores(
                         excludingChunkIDs: [chunkID],
                         busyTimeoutMillis: Self.mcpStoreBusyTimeoutMillis,
@@ -1580,7 +1576,7 @@ final class MCPRouter: @unchecked Sendable {
             conversationID: conversationID,
             callerModel: callerModel,
             reason: reason,
-            lockDeadline: BrainDatabase.requestQueueDeadline
+            lockTimeout: BrainDatabase.appendLockTimeout
         )
         return queuedBrainStoreOutput(
             queueID: queued.queueID,
@@ -2236,7 +2232,7 @@ final class MCPRouter: @unchecked Sendable {
         ],
         [
             "name": "brain_store",
-            "description": "Store a decision, correction, bug cause, or learning so future sessions find it. status STORED|DUPLICATE|MERGED|DEFERRED all = success, do NOT re-store (DEFERRED is queued and will be stored); REJECTED|ERROR store nothing and return no `status` or chunk_id. For long raw text use brain_digest.",
+            "description": "Store a decision, correction, bug cause or learning. STORED|DUPLICATE|MERGED|DEFERRED = success, do NOT re-store (DEFERRED is queued and will be stored). REJECTED|ERROR store nothing, no status or chunk_id. A busy queue allows direct writes. Append lock timeout means ERROR. Use brain_digest for long text.",
             "annotations": MCPRouter.writeAnnotations,
             "inputSchema": MCPRouter.limitedInputSchema([
                 "type": "object",
