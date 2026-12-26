@@ -531,8 +531,19 @@ def test_restart_cannot_give_back_the_last_snapshot_start(lane):
     assert lane.ledger()[name]["snapshot_attempts"] == 3
 
 
-@pytest.mark.parametrize("failures", [(50,), (-5, 10)])
-def test_late_failure_gets_one_last_same_day_backup(lane, failures):
+@pytest.mark.parametrize("failures", [(5,), (-10, 5)])
+def test_late_failure_gets_one_last_same_day_backup(lane, failures, monkeypatch):
+    monkeypatch.setenv("BRAINLAYER_BACKUP_SNAPSHOT_TIMEOUT_SECONDS", "5400")
+    child = lane.lib / "brainlayer-env-run.sh"
+    child.write_text(
+        child.read_text().replace(
+            'echo "$job"',
+            """if [ "$job" = snapshot ]; then
+    [ "$BRAINLAYER_BACKUP_TIMEOUT_SECONDS" -ge 2400 ] || exit 75
+fi
+echo "$job" """,
+        )
+    )
     name = job_schedules.DATABASE
     lane.enable(name)
     refusal = lane.home / "refuse-snapshot"
@@ -541,42 +552,63 @@ def test_late_failure_gets_one_last_same_day_backup(lane, failures):
     for minute in failures:
         lane.tick(evening + dt.timedelta(minutes=minute))
     refusal.unlink()
-    lane.tick(evening.replace(minute=57))
+    lane.tick(evening.replace(minute=17))
     assert lane.started() == ["snapshot"] * len(failures)
-    finished_receipt(lane, minutes=9 * 60 + 58, uploaded=True, verified=True)
-    lane.tick(evening.replace(minute=58))
+    finished_receipt(lane, minutes=9 * 60 + 18, uploaded=True, verified=True)
+    lane.tick(evening.replace(minute=18))
     assert lane.started() == ["snapshot"] * (len(failures) + 1) + ["upload"]
     entry = lane.ledger()[name]
     assert entry["state"] == "ok"
     assert entry["due_at"] == lane.now.replace(minute=0).isoformat()
 
 
-def test_failure_too_late_for_another_wake_is_terminal(lane):
-    lane.enable(job_schedules.DATABASE)
+@pytest.mark.parametrize("minute", [19, 45, 59])
+def test_missed_retry_preserves_failure_and_waits_for_next_schedule(lane, minute, monkeypatch):
+    from brainlayer import job_alerts
+
+    monkeypatch.setenv("BRAINLAYER_BACKUP_SNAPSHOT_TIMEOUT_SECONDS", "5400")
+    name = job_schedules.DATABASE
+    lane.enable(name)
     (lane.home / "refuse-snapshot").touch()
-    lane.tick(lane.now.replace(hour=23, minute=58))
+    lane.tick(lane.now.replace(hour=22, minute=50))
+    failure = "Database backup failed; check the backup log"
+    job_alerts.report("backup-snapshot", failure, replace_reason=True)
+    late = lane.now.replace(hour=23, minute=minute)
+    lane.tick(late)
+    lane.tick(late.replace(minute=59))
     assert lane.started() == ["snapshot"]
-    entry = lane.ledger()[job_schedules.DATABASE]
+    assert job_alerts.active_alerts()["backup-snapshot"] == failure
+    entry = lane.ledger()[name]
     assert entry["state"] == "failed" and "retry_at" not in entry
+    assert "next scheduled backup" in entry["reason"]
+    assert name not in job_schedules.dispatch_inputs(lane.home, lane.directory, late.replace(minute=59))[2]
 
 
-def test_nonprimary_snapshot_cannot_spend_receipt_reserve_past_midnight(lane):
-    lane.enable(job_schedules.DATABASE)
-    lane.tick(lane.now.replace(hour=23, minute=59))
-    assert lane.started() == []
-    assert lane.ledger()[job_schedules.DATABASE]["state"] == "deferred"
+def test_retry_tracks_configured_snapshot_work(monkeypatch):
+    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_EXPECTED_SNAPSHOT_SECONDS", "3000")
+    due = NOON.replace(hour=14)
+    failed = due.replace(hour=23, minute=1)
+    assert job_schedules._snapshot_retry_at(due, failed, 1) == failed.replace(minute=8)
 
 
-def test_retry_on_clock_change_day_uses_local_midnight(tmp_path):
+@pytest.mark.parametrize("day", [dt.date(2026, 10, 25), dt.date(2027, 3, 26)])
+@pytest.mark.parametrize(
+    "hour,minute,retry", [(22, 50, (23, 5)), (23, 5, (23, 18)), (23, 18, None), (23, 19, None), (23, 45, None)]
+)
+def test_retry_on_clock_change_day_uses_local_midnight(tmp_path, day, hour, minute, retry):
     from zoneinfo import ZoneInfo
 
-    due = dt.datetime(2026, 10, 25, 0, tzinfo=ZoneInfo("Asia/Jerusalem"))
+    due = dt.datetime.combine(day, dt.time(), ZoneInfo("Asia/Jerusalem"))
     name, entries = job_schedules.DATABASE, {}
     job_schedules.mark(tmp_path, entries, name, due, "running", claim_snapshot=True)
-    failed = due.replace(hour=23, minute=50)
+    failed = due.replace(hour=hour, minute=minute)
     assert failed.utcoffset() != due.utcoffset()
     job_schedules.mark(tmp_path, entries, name, due, "deferred", snapshot_failed_at=failed)
-    assert entries[name]["retry_at"] == failed.replace(minute=58).isoformat()
+    if retry:
+        assert entries[name]["retry_at"] == failed.replace(hour=retry[0], minute=retry[1]).isoformat()
+    else:
+        assert entries[name]["state"] == "failed" and "retry_at" not in entries[name]
+        assert "next scheduled backup" in entries[name]["reason"]
 
 
 @pytest.mark.parametrize("intact", [True, False])
@@ -626,8 +658,10 @@ def test_dispatch_passes_local_due_to_nonprimary_snapshot(lane, monkeypatch):
     monkeypatch.delenv(calendar.OCCURRENCE_ENV, raising=False)
     lane.enable(job_schedules.DATABASE)
     child = lane.lib / "brainlayer-env-run.sh"
-    child.write_text('#!/bin/sh\necho "$BRAINLAYER_BACKUP_PHASE:$BRAINLAYER_SCHEDULED_BACKUP_DUE" >> "$HOME/started"\n')
+    child.write_text(
+        '#!/bin/sh\necho "$BRAINLAYER_BACKUP_PHASE:$BRAINLAYER_SCHEDULED_BACKUP_DUE:$BRAINLAYER_SNAPSHOT_RECOVERY" >> "$HOME/started"\n'
+    )
     lane.tick()
     due = lane.now.replace(minute=0, tzinfo=None)
     assert backup_priority.schedule(lane.home)[0] == due.time()
-    assert lane.started() == [f"snapshot:{due.isoformat()}", "upload:"]
+    assert lane.started() == [f"snapshot:{due.isoformat()}:0", "upload::"]

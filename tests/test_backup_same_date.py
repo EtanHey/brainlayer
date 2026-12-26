@@ -438,3 +438,34 @@ def test_snapshot_rejects_unmatched_drive_receipt(same_date, monkeypatch, change
     with pytest.raises(backup.BackupTargetConflictError):
         backup.run_backup(db_path=lane.db, staging_dir=lane.staging, log_path=lane.log, phase="snapshot")
     assert lane.archive.read_bytes() == b"verified archive"
+
+
+@pytest.mark.parametrize("damage", [b"verified", b"verified archivX"], ids=["cut-short", "same-size"])
+def test_damaged_archive_with_drive_receipt_is_not_a_backup_today(same_date, monkeypatch, damage):
+    lane = same_date
+    early = (lane.now - dt.timedelta(hours=8)).isoformat()
+    backup._append_json_log(lane.log, lane.receipt | dict(snapshot_created_at=early, attempted_at=early))
+    lane.archive.write_bytes(damage)
+
+    def conflict(*args, **kwargs):
+        raise backup.BackupTargetConflictError("Retaining existing archive without reuse proof")
+
+    monkeypatch.setattr(backup, "create_sqlite_backup_artifact", conflict)
+    with pytest.raises(backup.BackupTargetConflictError):
+        backup.run_backup(db_path=lane.db, staging_dir=lane.staging, log_path=lane.log, phase="snapshot")
+    assert lane.archive.read_bytes() == damage
+
+
+def test_new_snapshot_records_its_start(same_date, monkeypatch):
+    lane = same_date
+    lock = lane.staging / ".backup.lock"
+    lock.write_text("previous start")
+
+    def started(*args, **kwargs):
+        assert dt.datetime.fromisoformat(lock.read_text().strip()) == lane.now
+        raise RuntimeError("start seen")
+
+    lane.archive.unlink()
+    monkeypatch.setattr(backup, "create_sqlite_backup_artifact", started)
+    with pytest.raises(RuntimeError, match="start seen"):
+        backup.run_backup(db_path=lane.db, staging_dir=lane.staging, log_path=lane.log, phase="snapshot")

@@ -20,16 +20,16 @@
       "sha256": "ec15c5ca894026c9bc92900d0f545822f733b2b1a1ff4a57074b068f1c006288"
     },
     "src/brainlayer/backup_heavy_gate.py": {
-      "sha": "M1 backup 2026-12-26, re-read mapped actions. Admission timing and obsolete reservation removal leave alert set and clear actions unchanged.",
-      "sha256": "bd1c67479a94d634da21025f6c09907fa14dd4e1310ba33234a3e18633a101ee"
+      "sha": "M1 backup 2026-12-26, re-read mapped actions. Round 2 shares the expected phase duration with the scheduler. Gate alert set and clear actions are unchanged.",
+      "sha256": "004f0373abaa642228e79bfebb231578a1ef1f84fa718d433435ecf9533626d8"
     },
     "src/brainlayer/maintenance.py": {
       "sha": "#2048, re-read 2026-12-26: the weekly VACUUM gate, _store_roundtrip and _main are byte-identical to main, 17 lines further down. The change is in how services are stopped and started again around them. A run refused because a launchd job is not back yet ends with 70, never 75: DotTable.Run failed, and last_weekly does not advance.",
       "sha256": "afb326cdab1aa41608a44911242545f5b581b8e537d874ed67e5d29aa193626f"
     },
     "src/brainlayer/maintenance_calendar.py": {
-      "sha": "M1 backup 2026-12-26, re-read mapped actions. The dispatcher passes local due time to the snapshot. Exit 75, hold deferrals and weekly advancement retain their conditions.",
-      "sha256": "993d0d1d2478bdc216cce7c0aa55216c9713f382f3c8941ca39018034b71d08d"
+      "sha": "M1 backup 2026-12-26, re-read mapped actions. Round 2 defers an expired snapshot before spawning and closes its ledger entry. Exit 75, hold deferrals and weekly advancement retain their conditions.",
+      "sha256": "b4e5fc5aae60386854e59bf65d4a132f3396b48e474bd72d81775e8e1d961be9"
     },
     "src/brainlayer/job_alerts.py": {
       "sha": "40f6e6da (atomic opt-in reason refresh)",
@@ -100,8 +100,8 @@
         "src/brainlayer/maintenance.py:1434-1457 (freelist gate; an EXIT_DEFERRED abort is vacuum deferred, #1641)",
         "src/brainlayer/backup_daily.py:3673-3699 (_recent_local_verified_backup: strict read since #1685; latest receipt per snapshot; excludes md5 mismatch, local_removed, abandoned, superseded)",
         "src/brainlayer/maintenance_calendar.py:917 (exit75 is deferred)",
-        "src/brainlayer/maintenance_calendar.py:1607-1613 (HoldWindowClosed, QueueBusy and HoldBusy defer with 75)",
-        "src/brainlayer/maintenance_calendar.py:1708-1710 (last_weekly only on three ok results)"
+        "src/brainlayer/maintenance_calendar.py:1615-1621 (HoldWindowClosed, QueueBusy and HoldBusy defer with 75)",
+        "src/brainlayer/maintenance_calendar.py:1720-1722 (last_weekly only on three ok results)"
       ],
       "Damage": [
         "src/brainlayer/backup_daily.py:329-384 (_scan_backup_receipts / _read_backup_receipts: an uncertain line raises under strict)",

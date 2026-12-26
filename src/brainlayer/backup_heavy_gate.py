@@ -249,8 +249,8 @@ def _upload_staging_reason() -> str | None:
     return None
 
 
-def expected_phase_seconds() -> float:
-    phase = os.environ.get("BRAINLAYER_BACKUP_PHASE", "all")
+def expected_phase_seconds(phase: str | None = None) -> float:
+    phase = phase or os.environ.get("BRAINLAYER_BACKUP_PHASE", "all")
     defaults = {"snapshot": 2400, "upload": 1800, "all": 4200}
     if phase not in defaults:
         raise ValueError("backup phase must be all, snapshot, or upload")
