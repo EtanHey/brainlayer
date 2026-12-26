@@ -365,6 +365,18 @@ def session_suffix(path: Path) -> str:
     return ".jsonl.zst" if path.name.endswith(".jsonl.zst") else path.suffix
 
 
+def source_identity(path: Path, info: os.stat_result, *, store: bool) -> tuple[int, ...]:
+    """A replacement or a rewrite with restored mtime invalidates the cheap comparison."""
+    identity = (info.st_dev, info.st_ino, info.st_ctime_ns)
+    if store:
+        try:
+            wal = Path(f"{path}-wal").stat()
+        except FileNotFoundError:
+            return identity
+        identity += (wal.st_dev, wal.st_ino, wal.st_ctime_ns)
+    return identity
+
+
 @dataclass(frozen=True)
 class SourceFile:
     root_index: int
@@ -375,6 +387,7 @@ class SourceFile:
     size: int
     # The first row to reach these bytes archives them; a second path to them is only counted.
     first: bool
+    identity: tuple[int, ...]
 
     @property
     def tool(self) -> str:
@@ -394,6 +407,7 @@ class Skipped:
     links_outside: Counter[str] = field(default_factory=Counter)
     folder_names: Counter[str] = field(default_factory=Counter)  # below one of PRUNED_FOLDERS
     paths: set[str] = field(default_factory=set)
+    unreadable_roots: set[str] = field(default_factory=set)
 
     def add(self, kind: Counter[str], tool: str, path: Path, resolved: Path) -> None:
         kind[tool] += 1
@@ -408,13 +422,27 @@ def iter_source_files(roots: Sequence[Path | BackupSourceRoot], skipped: Skipped
     for index, given in enumerate(roots):
         root = given if isinstance(given, BackupSourceRoot) else BackupSourceRoot(Path(given))
         base = root.path.expanduser()
-        if not base.exists():
+        try:
+            base.stat()  # exists() can turn a denied parent into an absent root.
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except BackupTimeoutError:
+            raise
+        except OSError:
+            skipped.unreadable_roots.add(root.tool)
             continue
         root = replace(root, path=base)
         home = Path(os.path.realpath(root.home)) if root.home is not None else None
         real_base = Path(os.path.realpath(base))
         for pattern in root.include_globs:
-            for path in sorted(base.glob(pattern)):
+            try:
+                matches = sorted(base.glob(pattern))
+            except BackupTimeoutError:
+                raise
+            except OSError:
+                skipped.unreadable_roots.add(root.tool)
+                continue
+            for path in matches:
                 if path in seen_paths:
                     continue
                 try:
@@ -427,6 +455,7 @@ def iter_source_files(roots: Sequence[Path | BackupSourceRoot], skipped: Skipped
                     resolved = path.resolve()
                     store = root.added and path.name.endswith(SQLITE_SUFFIXES)
                     info = resolved.stat()
+                    identity = source_identity(resolved, info, store=store)
                     mtime, size = live_stat(resolved) if store else (info.st_mtime, info.st_size)
                 except BackupTimeoutError:
                     raise
@@ -439,7 +468,7 @@ def iter_source_files(roots: Sequence[Path | BackupSourceRoot], skipped: Skipped
                 if _holds_logins(root, path, resolved, linked=real_base not in resolved.parents):
                     skipped.add(skipped.login_names, root.label(path), path, resolved)
                     continue
-                yield SourceFile(index, root, path, resolved, mtime, size, resolved not in seen_bytes)
+                yield SourceFile(index, root, path, resolved, mtime, size, resolved not in seen_bytes, identity)
                 seen_bytes.add(resolved)
 
 
@@ -477,6 +506,9 @@ def second_account_link(home: Path | None = None) -> str:
     """Whether the second Claude account's session folder is a link: ``yes``, ``no`` or ``absent``."""
     home = Path(os.path.realpath(Path.home() if home is None else home))
     second = home / ".claude-secondary" / "projects"
-    if not second.exists():
-        return "absent"
+    try:
+        if not second.exists():
+            return "absent"
+    except PermissionError:
+        return "unknown"
     return "no" if os.path.realpath(second) == str(second) else "yes"

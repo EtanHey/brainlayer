@@ -532,19 +532,62 @@ def test_the_nightly_logs_last_row_stays_the_nightly_run(home, job):
     assert issue is None
 
 
-def test_coverage_that_cannot_be_saved_raises_an_alert_and_leaves_the_backup_result_alone(home, job, monkeypatch):
+def test_coverage_that_cannot_be_saved_raises_an_alert_and_leaves_the_backup_result_alone(
+    home, job, monkeypatch, tmp_path
+):
+    import errno
+    from types import SimpleNamespace
+
     from brainlayer import session_coverage
+    from brainlayer.health_check import HealthCheckConfig, run_health_check
+    from brainlayer.health_verdict import GREEN, RED
     from brainlayer.job_alerts import active_alerts
+    from tests.test_stability_health_check import _make_db, _ok_canary
 
     put(home, ".claude/projects/repo/s.jsonl")
+    path = session_coverage.coverage_path()
+    config = HealthCheckConfig(
+        db_path=tmp_path / "fixture.db",
+        state_path=tmp_path / "health.json",
+        session_coverage_path=path,
+        jsonl_backup_log_path=job.log,
+        source_jsonl_globs=[],
+    )
+    _make_db(config.db_path, total=1, vector_rows=1)
 
-    def full_disk(*args):
-        raise OSError("no space at /secret/path")
+    def sweep():
+        run_health_check(
+            config,
+            ps_output_fn=lambda: "",
+            socket_request_fn=_ok_canary,
+            command_runner=lambda args: SimpleNamespace(returncode=0, stdout="", stderr=""),
+        )
+        return json.loads(config.state_path.read_text())["verdict"]["checks"]["transcripts"]["state"]
+
+    assert jsonl_backup.main() == 0
+    first = job.coverage()
+    assert sweep() == GREEN
+    gap = put(home, ".another/sessions/a.jsonl")
+    write = session_coverage.write
+    pending = []
+
+    def full_disk(target, document):
+        if target == path:
+            pending.append((document["uncovered"], session_coverage.read_nightly(path, job.log)))
+            raise OSError(errno.ENOSPC, "no space at /secret/path")
+        write(target, document)
 
     with monkeypatch.context() as broken:
         broken.setattr(session_coverage, "write", full_disk)
         assert jsonl_backup.main() == 0
     assert active_alerts()["session-coverage"] == "Session coverage could not be saved (OSError)"
+    assert pending == [({".another": 1}, (first, True))]
+    assert job.coverage() == first
+    assert sweep() == RED
+    assert first["run_id"] == job.nightly_rows()[0]["run_id"] != job.nightly_rows()[1]["run_id"]
 
+    gap.unlink()
     assert jsonl_backup.main() == 0
     assert "session-coverage" not in active_alerts()
+    assert job.coverage()["run_id"] == job.nightly_rows()[-1]["run_id"]
+    assert sweep() == GREEN

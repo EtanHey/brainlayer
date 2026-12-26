@@ -1,5 +1,6 @@
 """The coverage check names every agent tool whose sessions the backup does not take."""
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -57,6 +58,7 @@ def state_of(*paths: Path) -> dict:
         path.as_posix(): {
             "mtime": path.stat().st_mtime,
             "size": path.stat().st_size,
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
             "archive": "a.tar.gz",
             "archive_id": "id-1",
             "archive_md5": "md5-1",
@@ -485,7 +487,7 @@ def test_pending_decision_and_exception_lists_are_short_and_explained():
 
 
 @pytest.mark.parametrize("rows", [True, False])
-def test_a_table_name_from_another_tools_store_is_only_ever_a_name(home, rows):
+def test_a_table_name_from_another_tools_store_is_only_ever_a_name(home, rows, tmp_path, monkeypatch):
     """The names come from the other tool's file, so one written as SQL must stay a quoted name."""
     path = home / f"{APP_SUPPORT}/Editor/state.vscdb"
     path.parent.mkdir(parents=True)
@@ -496,7 +498,24 @@ def test_a_table_name_from_another_tools_store_is_only_ever_a_name(home, rows):
         if rows:
             connection.execute(f'INSERT INTO "{quoted}" VALUES (1)')
         connection.commit()
-    assert session_coverage._peek_store(path, home) is rows
+    connect = sqlite3.connect
+
+    def private_copy(database, *args, **kwargs):
+        assert Path(database).resolve().is_relative_to(tmp_path.resolve())
+        assert not Path(database).samefile(path)
+        return connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", private_copy)
+    assert session_coverage._peek_store(path, tmp_path) is rows
+
+
+def test_discovery_copy_limit_includes_plain_stores_and_journals(home, tmp_path, monkeypatch):
+    path = store(home, ".newagent/data.db", "conversations")
+    monkeypatch.setattr(session_coverage, "MAX_STORE_COPY_BYTES", path.stat().st_size - 1)
+    assert red(measured(home, scratch=tmp_path)) == ["could not be checked: .newagent 1"]
+    monkeypatch.setattr(session_coverage, "MAX_STORE_COPY_BYTES", path.stat().st_size)
+    Path(f"{path}-journal").write_bytes(b"x")
+    assert red(measured(home, scratch=tmp_path)) == ["could not be checked: .newagent 1"]
 
 
 def test_a_lost_measurement_does_not_clear_a_known_gap(home, tmp_path):
@@ -567,6 +586,12 @@ def test_a_measurement_that_never_came_is_red_from_the_first_night_that_owes_one
     assert sweep(**owed)[0] == RED
     session_coverage.write(path, measured(home))
     assert sweep(**owed) == (GREEN, [])
+    # Even an abandoned marker from a killed job is no reason to accept a previous report.
+    run_id = "1" * 32
+    session_coverage._marker(receipts, run_id).touch()
+    assert sweep(**owed, run_id=run_id)[0] == RED
+    session_coverage.write(path, {**measured(home), "run_id": run_id})
+    assert sweep(**owed, run_id=run_id) == (GREEN, [])
 
 
 def test_a_first_measurement_that_is_running_is_said_and_one_that_never_finished_is_red(home, tmp_path, monkeypatch):

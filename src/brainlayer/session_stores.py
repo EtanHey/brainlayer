@@ -1,7 +1,7 @@
 """Private copies of other tools' SQLite stores: complete, checked, and without their logins.
 
 A store belongs to a tool that may be writing it right now. BrainLayer never opens such a file with
-SQLite when it has a write-ahead log or an unfinished transaction beside it: it copies the files,
+SQLite. It copies the files, including any write-ahead log or unfinished transaction,
 checks that none of them moved meanwhile, and opens the copy. The copy is thrown away after use.
 """
 
@@ -92,7 +92,7 @@ def _parts(store: Path) -> tuple[Path, Path, Path]:
     return store, Path(f"{store}-wal"), Path(f"{store}-journal")
 
 
-def _identity(store: Path) -> tuple[tuple[int, int, int] | None, ...]:
+def _identity(store: Path) -> tuple[tuple[int, int, int, int] | None, ...]:
     found = []
     for part in _parts(store):
         try:
@@ -100,7 +100,7 @@ def _identity(store: Path) -> tuple[tuple[int, int, int] | None, ...]:
         except FileNotFoundError:
             found.append(None)
         else:
-            found.append((info.st_ino, info.st_size, info.st_mtime_ns))
+            found.append((info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
     if found[0] is None:
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(store))
     return tuple(found)
@@ -139,9 +139,11 @@ def _copy_file(source: Path, target: Path) -> None:
     shutil.copyfile(source, target)
 
 
-def _copy_once(store: Path, target: Path) -> bool:
+def _copy_once(store: Path, target: Path, *, max_copy_bytes: int | None = None) -> bool:
     """Copy a store with its log and journal; False when any of them changed meanwhile."""
     before = _identity(store)
+    if max_copy_bytes is not None and sum(part[1] for part in before if part) > max_copy_bytes:
+        raise LeftOut(TOO_LARGE)
     for part, copy in zip(_parts(store), _parts(target)):
         copy.unlink(missing_ok=True)
         try:
@@ -152,7 +154,7 @@ def _copy_once(store: Path, target: Path) -> bool:
     return _identity(store) == before
 
 
-def _copy_settled(store: Path, target: Path) -> tuple[float, int]:
+def _copy_settled(store: Path, target: Path, *, max_copy_bytes: int | None = None) -> tuple[float, int]:
     """Copy a store between two of its tool's writes; returns ``live_stat`` of what was copied."""
     for wait in _WAITS:
         time.sleep(wait)
@@ -160,7 +162,7 @@ def _copy_settled(store: Path, target: Path) -> tuple[float, int]:
         # Room for the copy and, beside it, the compact file made from it.
         if shutil.disk_usage(target.parent).free < 2 * copied[1] + FREE_FLOOR_BYTES:
             raise LeftOut(NO_ROOM)
-        if _copy_once(store, target):
+        if _copy_once(store, target, max_copy_bytes=max_copy_bytes):
             return copied
     raise LeftOut(CHANGING)
 
@@ -332,16 +334,12 @@ def clean_copy(store: Path, scratch: Path) -> Iterator[CleanCopy]:
 
 @contextmanager
 def reading(store: Path, scratch: Path, *, max_copy_bytes: int) -> Iterator[sqlite3.Connection]:
-    """Read a store someone else may have open. ``immutable`` keeps SQLite from creating files beside it."""
+    """Only connect to a settled private copy, even if the store currently has no journal."""
     with _source_errors():
-        if not any(part.exists() and part.stat().st_size for part in _parts(store)[1:]):
-            with closing(sqlite3.connect(f"{store.absolute().as_uri()}?immutable=1", uri=True)) as connection:
-                yield connection
-            return
         if live_stat(store)[1] > max_copy_bytes:
             raise LeftOut(TOO_LARGE)
         with tempfile.TemporaryDirectory(prefix=COPY_PREFIX, dir=scratch) as folder:
             copy = Path(folder) / "store.db"
-            _copy_settled(store, copy)
+            _copy_settled(store, copy, max_copy_bytes=max_copy_bytes)
             with closing(_connect(copy)) as connection:
                 yield connection

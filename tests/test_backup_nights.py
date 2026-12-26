@@ -60,7 +60,8 @@ def night(job, monkeypatch):
         monkeypatch.setattr(jsonl_backup, "_today", lambda: f"2030-01-{number:02}")
         code = jsonl_backup.main()
         now = datetime.now(UTC) + timedelta(seconds=clock["offset"])
-        red, _notes = session_coverage.judge(job.coverage(), now=now, due=session_coverage.is_due(job.log))
+        document, due = session_coverage.read_nightly(session_coverage.coverage_path(), job.log)
+        red, _notes = session_coverage.judge(document, now=now, due=due)
         return code, red
 
     return run

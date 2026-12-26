@@ -199,7 +199,7 @@ def test_one_bad_file_or_store_in_any_row_never_costs_another_tool_its_night(
     elif fault == "damaged":
         bad.write_bytes(b"SQLite format 3\0" + b"junk" * 500)
     elif fault == "changing":
-        monkeypatch.setattr(session_stores, "_copy_once", lambda *args: False)
+        monkeypatch.setattr(session_stores, "_copy_once", lambda *args, **kwargs: False)
         monkeypatch.setattr(session_stores, "_WAITS", (0, 0))
     elif fault == "no room":
         monkeypatch.setattr(session_stores, "FREE_FLOOR_BYTES", 2**62)

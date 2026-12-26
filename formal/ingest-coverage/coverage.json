@@ -29,9 +29,10 @@
     },
     {
       "path": "src/brainlayer/health_check.py",
-      "sha256": "256d160cbf5938c4459b5b31f731d2b1cecf43f8383fa01ae3ce97217fccfdb3"
+      "sha256": "116ebcd14507c9509a6a7b0b851ea92219cfe6bd9e2a234641fb2941fbe0b0aa"
     }
   ],
+  "transcript_run_note": "2026-12-26 QA3. health_check.py:1792-1797 pairs transcript coverage with the latest completed run. The watcher_stalled emission at 2139 and census, ingest facts, clocks and verdict transitions are unchanged.",
   "actions": {
     "Tick.polls / writes": "watcher.py:3157 _publish_poll_activity retains the last measured updated_at and completed diagnostics; :3534 poll_once keeps the first unfinished start across errors; :3858-3875 completes the poll only when the queue is no longer reporting a publication failure; :3215 publishes the completed snapshot.",
     "Tick.progress (lag, coverage, dbfail, rootgone, drift)": "watcher.py:1803 BatchIndexer._do_flush confirms only callback watermarks and retains failed batches; :2751 _record_file_ingestion_failure records file faults. watcher_bridge.py:create_flush_callback returns watermarks after successful durable queue publication in arbitrated mode; filesystem replay and offsets are verified in tests/test_watcher_durable_flush.py",

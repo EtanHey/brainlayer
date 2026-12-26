@@ -146,6 +146,7 @@ class JsonlCandidate:
     added: bool = False
     # Archived as a clean private copy. ``mtime`` and ``size`` are the live store's, with its log.
     store: bool = False
+    identity: tuple[int, ...] = ()  # Absent when resuming an archive from an earlier run.
 
 
 def _today() -> str:
@@ -258,6 +259,7 @@ def _discover_jsonl_candidates(
             tool=source.tool,
             added=source.root.added,
             store=source.store,
+            identity=source.identity,
         )
         for source in backup_sources.iter_source_files(source_roots, skipped)
         if source.first
@@ -534,13 +536,16 @@ def _select_backup_candidates(
             _state_matches(state_files.get(candidate.path.as_posix()), candidate, surviving_archives, receipts)
             for candidate in backup_unit
         ):
+            # Reuse the digest check just made, including on the first night with pre-identity state.
+            if surviving_archives is not None:
+                for candidate in backup_unit:
+                    state_files[candidate.path.as_posix()]["identity"] = list(candidate.identity)
             covered += len(backup_unit)
             continue
         for candidate in backup_unit:
             entry = state_files.get(candidate.path.as_posix())
             if surviving_archives and _state_matches(entry, candidate):
-                # Same time and size but other bytes, or an archive that is gone. The coverage check
-                # compares time and size only, so the entry must stop vouching for this file.
+                # Same time and size but other bytes, or an archive that is gone.
                 if not _state_matches(entry, candidate, surviving_archives, receipts):
                     entry["mtime"] = None
         readable = [c for c in backup_unit if c.path.exists()]
@@ -2069,6 +2074,8 @@ def _update_state_for_uploaded(
                 entry["archive_md5"] = archive_md5
             digest = (digests or {}).get(candidate.path.as_posix())
             entry["sha256"] = digest if digest else _source_sha256(candidate)
+            if candidate.identity:
+                entry["identity"] = list(candidate.identity)
             if archived_at is not None:
                 entry["archived_at"] = archived_at
             entry.update((logins or {}).get(candidate.path.as_posix(), {}))
@@ -2308,6 +2315,8 @@ def _serialized_by_staging_dir(function):
 @_serialized_by_staging_dir
 def run_backup(
     *,
+    run_id: str | None = None,
+    unreadable_roots: set[str] | None = None,
     source_roots: list[Path | BackupSourceRoot] | None = None,
     state_path: Path = DEFAULT_STATE_PATH,
     staging_dir: Path = DEFAULT_STAGING_DIR,
@@ -2345,6 +2354,8 @@ def run_backup(
         "retention_mode": "trash",
         "retention_deleted": [],
     }
+    if run_id is not None:
+        retention_receipt["run_id"] = run_id
     roots = source_roots or default_source_roots()
     state_path = Path(state_path).expanduser()
     state = _load_state(state_path)
@@ -2354,6 +2365,10 @@ def run_backup(
     already_left_out = set(left_out)
     skipped = backup_sources.Skipped()
     discovered = _discover_jsonl_candidates(roots, skipped)
+    if unreadable_roots is not None:
+        unreadable_roots.update(skipped.unreadable_roots)
+    if skipped.unreadable_roots:
+        retention_receipt["unreadable_roots"] = sorted(skipped.unreadable_roots)
     candidates, waiting = _split_backlog(
         discovered, state, now=now, room=None if backlog else part_bytes, old_files_first=old_files_first
     )
@@ -2828,6 +2843,7 @@ def _run_nightly(settings: dict[str, Any], timeout_seconds: int | None) -> tuple
             "uploaded": False,
             "verified": False,
             "error": f"timed out after {timeout_seconds}s",
+            "run_id": settings["run_id"],
             session_coverage.DUE_FIELD: session_coverage.SCHEMA_VERSION,
         }
         _append_terminal_failure(log_path, result)
@@ -2842,6 +2858,7 @@ def _run_nightly(settings: dict[str, Any], timeout_seconds: int | None) -> tuple
             "verified": False,
             "error": str(exc),
             "traceback": traceback.format_exc(),
+            "run_id": settings["run_id"],
             session_coverage.DUE_FIELD: session_coverage.SCHEMA_VERSION,
         }
         _append_terminal_failure(log_path, result)
@@ -2955,11 +2972,13 @@ def _write_coverage(settings: dict[str, Any], drain: _Drain) -> None:
             document = session_coverage.measure(
                 state,
                 left_out=settings["left_out"],
+                unreadable_roots=settings["unreadable_roots"],
                 memory_path=path.with_name(session_coverage.MEMORY_FILE),
                 scratch=staging_dir,
             )
         except Exception as exc:
             document = session_coverage.not_measured(exc)
+        document["run_id"] = settings["run_id"]
         document["backlog"] = session_coverage.backlog_progress(
             session_coverage.read(path),
             waiting=drain.waiting,
@@ -2971,7 +2990,6 @@ def _write_coverage(settings: dict[str, Any], drain: _Drain) -> None:
         session_coverage.write(path, document)
         report("session-coverage", None)
     except Exception as exc:
-        # Without the file the sweep cannot tell a failure from a first night.
         report("session-coverage", f"Session coverage could not be saved ({type(exc).__name__})")
 
 
@@ -2979,6 +2997,8 @@ def main() -> int:
     started = _monotonic()
     timeout_seconds = _configured_backup_timeout_seconds()
     settings = {
+        "run_id": uuid.uuid4().hex,
+        "unreadable_roots": set(),
         "staging_dir": Path(os.environ.get("BRAINLAYER_JSONL_BACKUP_STAGING_DIR", str(DEFAULT_STAGING_DIR))),
         "state_path": Path(os.environ.get("BRAINLAYER_JSONL_BACKUP_STATE_PATH", str(DEFAULT_STATE_PATH))),
         "log_path": Path(os.environ.get("BRAINLAYER_JSONL_BACKUP_LOG_PATH", str(DEFAULT_LOG_PATH))),
@@ -2988,6 +3008,11 @@ def main() -> int:
         "icloud_dir": _configured_icloud_dir(),
         "left_out": {},
     }
+    with session_coverage.publishing(settings["log_path"], settings["run_id"]):
+        return _run_and_measure(settings, started, timeout_seconds)
+
+
+def _run_and_measure(settings: dict[str, Any], started: float, timeout_seconds: int | None) -> int:
     session_coverage.announce_first_measurement()
     code, result = _run_nightly(settings, timeout_seconds)
     drain = _Drain(result.get("backlog_remaining_file_count", 0))

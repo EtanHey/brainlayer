@@ -246,9 +246,13 @@ The health sweep only reads that file. `brainlayer health-check` prints it.
   - the last Drive listing that worked is more than three nights old, or there never was one;
   - a finished archive has waited three nights for Drive, one was set aside because it failed its own
     check, or three runs in a row moved none of the waiting old files;
-  - three nights in a row did not get to the end of a tool's folder;
-  - the measurement failed, is older than 54 hours, or is missing although a nightly run is in the log.
+  - three nights in a row did not finish a search, including an unreadable shared folder or a depth limit;
+  - the measurement failed, is older than 54 hours, or is missing for the latest completed nightly run.
     "Not measured yet" exists only before the first such run.
+- The nightly log and report share a run ID. During the drain and scan a locked marker beside
+  the log identifies the active run. A leftover marker without its lock cannot excuse an old report.
+  A file whose identity or change time moved since discovery must still match the archived digest,
+  even if the size and modification time match.
 - A known gap is remembered by file. It ends when that file is in a row, has an exception, holds no
   session after all, or is gone. A missing or partial measurement never clears it.
 - **Said, but not red:** old files still waiting, files the next nights still have to look into (one
@@ -260,8 +264,8 @@ The health sweep only reads that file. `brainlayer health-check` prints it.
 The search looks at dot folders in the home folder, `.config`, `.local/share`,
 `Library/Application Support` and T3's provider folder. A file counts as a session when it sits in a
 folder named for sessions, or when its first lines or its table names look like a conversation. A tool
-that keeps sessions in any other shape or place is not found. A store with rows still in its log is read
-through a private copy of at most 2 GiB. A database file that is not plain SQLite, for example an encrypted
+that keeps sessions in any other shape or place is not found. SQLite reads only a settled private copy,
+at most 2 GiB including its log and journal. A database file that is not plain SQLite, for example an encrypted
 one, cannot be looked into. In a folder named for sessions it counts as one and is red; anywhere else it is
 a note with the tool's name.
 

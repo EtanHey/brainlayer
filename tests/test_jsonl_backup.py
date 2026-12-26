@@ -3733,7 +3733,8 @@ def test_recorded_digest_describes_the_bundled_bytes_not_a_later_read(tmp_path, 
     digest against the live file, calls it covered, and the archived version is the one
     nobody can recover.
     """
-    from brainlayer import jsonl_backup
+    from brainlayer import jsonl_backup, session_coverage
+    from brainlayer.backup_sources import BackupSourceRoot
 
     now = time.time()
     source_root = tmp_path / "sessions"
@@ -3769,6 +3770,8 @@ def test_recorded_digest_describes_the_bundled_bytes_not_a_later_read(tmp_path, 
     assert recorded == hashlib.sha256(b'{"v":"aaa"}\n').hexdigest(), (
         "digest must be of the bytes placed in the archive, not of a later re-read"
     )
+    report = session_coverage.measure(state, home=tmp_path, roots=[BackupSourceRoot(source_root, tool="test")])
+    assert report["tools"]["test"] == {"on_disk": 1, "in_backup": 0}
 
     second = jsonl_backup.run_backup(date_stamp="2026-06-06", **kwargs)
     assert second["already_covered_files"] == 0, "the unarchived rewrite must not read as covered"

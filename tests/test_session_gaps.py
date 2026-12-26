@@ -161,6 +161,89 @@ def test_any_listed_file_with_no_archive_for_three_nights_is_red(home, tmp_path,
 # 3. A folder that cannot be listed
 
 
+def test_denied_parent_does_not_stop_the_night(home, job, monkeypatch, tmp_path):
+    monkeypatch.setenv("BRAINLAYER_JOB_ALERT_PATH", str(tmp_path / "alerts.json"))
+    monkeypatch.setenv("BRAINLAYER_QUEUE_DIR", str(tmp_path / "queue"))
+    put(home, ".local/share/opencode/storage/session/a.json")
+    put(home, ".grok/sessions/a.jsonl", b"still readable")
+    parent = home / ".local/share"
+    parent.chmod(0)
+    try:
+        assert jsonl_backup.main() == 0
+        assert list(job.stored().values()) == [b"still readable"]
+        assert job.coverage()["unchecked"] == {"opencode": 1}
+        assert "could not be checked: opencode 1" in said(job)[0]
+    finally:
+        parent.chmod(0o700)
+
+
+@pytest.mark.parametrize("tool", [".config", ".other", ".hidden"])
+def test_every_unfinished_search_counts_for_three_nights(home, job, night, tool):
+    folder = home / tool
+    below = "sub/" * (session_coverage.MAX_DEPTH + 1) if tool == ".other" else "agent/"
+    put(home, f"{tool}/{below}sessions/a.jsonl")
+    if tool != ".other":
+        folder.chmod(0)
+    try:
+        assert night(1) == (0, [])
+        assert tool in job.coverage()["incomplete"]
+        assert night(2) == (0, [])
+        assert night(3) == (0, [f"not searched to the end for three nights: {tool}"])
+    finally:
+        folder.chmod(0o700)
+    if tool != ".other":
+        assert night(4)[1] == [f"not in the backup: {'agent' if tool == '.config' else tool} 1"]
+        assert tool not in job.coverage()["nights_unfinished"]
+
+
+@pytest.mark.parametrize("replace_file", [False, True])
+def test_first_report_checks_bytes_changed_during_upload(home, job, monkeypatch, replace_file):
+    source = put(home, ".grok/sessions/a.jsonl", b"one", age=3 * DAY)
+    original = source.stat()
+
+    def rewrite(*args, **kwargs):
+        receipt = job.upload(*args, **kwargs)
+        if replace_file:
+            source.unlink()
+        source.write_bytes(b"two")
+        os.utime(source, ns=(original.st_atime_ns, original.st_mtime_ns))
+        return receipt
+
+    monkeypatch.setattr(jsonl_backup.backup_daily, "upload_file_to_drive_raw", rewrite)
+    assert jsonl_backup.main() == 0
+    assert list(job.stored().values()) == [b"one"]
+    assert job.coverage()["tools"]["grok"] == {"on_disk": 1, "in_backup": 0}
+    assert said(job)[0] == ["finished sessions in no archive: grok"]
+
+
+@pytest.mark.parametrize("wal", [False, True])
+def test_discovery_connects_only_to_private_copies(home, job, monkeypatch, wal):
+    path = home / ".newagent/data.db"
+    path.parent.mkdir()
+    opened = []
+    connect = sqlite3.connect
+
+    def record(database, *args, **kwargs):
+        opened.append(Path(database).resolve())
+        return connect(database, *args, **kwargs)
+
+    def discover():
+        monkeypatch.setattr(sqlite3, "connect", record)
+        assert jsonl_backup.main() == 0
+        assert said(job)[0] == ["not in the backup: .newagent 1"]
+        assert opened and all(p.is_relative_to(job.staging.resolve()) for p in opened)
+
+    if wal:
+        with tool_with_open_store(path) as execute:
+            execute("CREATE TABLE conversations (body TEXT)")
+            execute("INSERT INTO conversations VALUES ('hello')")
+            discover()
+    else:
+        with closing(connect(path)) as connection:
+            connection.executescript("CREATE TABLE conversations (body TEXT); INSERT INTO conversations VALUES ('hi')")
+        discover()
+
+
 @pytest.mark.parametrize("mode", [0, 0o400], ids=["no permission", "names only"])
 @pytest.mark.parametrize(
     ("folder", "tool"),
