@@ -1,4 +1,5 @@
 {
+  "backup_floor_note": "#681: Re-read health_facts.py CHECK_FOR_CODE and watcher_health_observation. Only the backup note changed, with no ingest transition change.",
   "pinned_at": "fix/ingest merged with main 76f3d13a (#1786 Antigravity)",
   "custody_hold_merge_note": "2026-11-27: merged #1891 and #1895 into #1894. Updater custody defers BrainBar heals without advancing their prior failure counters; after custody release, pressure/state-U holds retain the same counters until a real heal can run. The combined multi-tick regression covers custody plus pressure, pressure after custody release, and the first heal after both clear. Ingest watcher facts, clocks, verdict transitions and the model are unchanged; there is no heal breaker state in this model. Re-pinned the merged health_check.py bytes and re-read its current watcher_stalled anchor at 2045 (historical notes above retain their original references). Local sync-only verification is not a TLC run.",
   "heal_hold_breaker_note": "2026-11-27 on main 39c46ea7: _apply_heals decides deliberate pressure/state-U holds before breaker escalation and preserves the pre-tick heal failure count while held. Actual heal attempts, escalation deduplication and recovery reset keep their existing budget semantics. This changes heal actions/accounting only; the ingest model's watcher facts, stall emission, clocks and verdict transitions are unchanged and the model has no heal breaker state. No model change. Re-pinned health_check.py and moved the watcher_stalled anchor from 1974 to 1981 after confirming the emitted issue is unchanged. Sync-only verification is not a TLC run; full model execution remains a CI check.",
@@ -18,7 +19,7 @@
     },
     {
       "path": "src/brainlayer/health_facts.py",
-      "sha256": "58a7b7c3e946615c33562d2961af8f7da390a034ffdb0951c602d647ab72f9d7"
+      "sha256": "9966ab96c486de1fd17616b42c0f12fce3ff19bd6f42f0914da521ff645bf8ea"
     },
     {
       "path": "src/brainlayer/watcher.py",

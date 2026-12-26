@@ -47,6 +47,7 @@
 - Python now scrubs secrets from store content, tags, project and nested metadata before writing either queue, including agent fallback notes. Fallback appends no longer reread the backlog (#695).
 - BrainBar skips unrelated process details and counts the last 24 hours of agent writes in SQLite during dashboard refreshes.
 - BrainBar no longer scans search indexes while saving, archiving, replacing or replaying notes (#697).
+- Daily backups reject snapshots that lose more than 10% of notes and keep older copies for recovery (#681).
 
 ## [1.6.38] - 2026-12-26
 
