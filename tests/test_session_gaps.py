@@ -108,7 +108,9 @@ def test_a_file_in_use_that_could_not_be_sent_is_tried_every_night_and_red_after
     def in_use(number: int) -> tuple[int, list[str]]:
         put(home, ".claude/projects/repo/long.jsonl")
         os.utime(path, (time.time() + (number - 1) * DAY - 60,) * 2)
-        return night(number)
+        code, lines = night(number)
+        # The archives here carry the real clock, so night 3 also calls them two days old and not sent.
+        return code, [line for line in lines if not line.startswith("finished archives not sent yet")]
 
     job.fail_on = "claude-jsonl-"
     assert in_use(1) == (0, []), "in use for the first time: it can wait for a night"
