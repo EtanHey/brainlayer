@@ -22,7 +22,6 @@ one overdue episode from the next. It clears once a newer verified backup is in 
 from __future__ import annotations
 
 import logging
-import math
 import os
 import re
 from collections.abc import Mapping
@@ -35,6 +34,7 @@ from typing import Any
 
 from . import backup_deferral_alarm as deferral
 from . import job_alerts
+from .backup_budget import setting
 
 LOG = logging.getLogger(__name__)
 
@@ -70,21 +70,6 @@ class Age:
 
 def _now() -> datetime:
     return datetime.now(UTC)
-
-
-def setting(name: str, default: float, *, zero_ok: bool = False) -> float:
-    """A backup setting. A typo in one must not stop every backup, so it logs and uses the default."""
-    raw = os.environ.get(name)
-    if raw is None:
-        return float(default)
-    try:
-        value = float(raw)
-    except ValueError:
-        value = math.nan
-    if math.isfinite(value) and (value > 0 or (zero_ok and value == 0)):
-        return value
-    LOG.warning("%s=%r is not a %s number; using %g", name, raw, "nonnegative" if zero_ok else "positive", default)
-    return float(default)
 
 
 def overdue_hours() -> float:

@@ -6,6 +6,7 @@ import os
 import uuid
 from pathlib import Path
 
+from .backup_budget import SNAPSHOT_RECEIPT_RESERVE_SECONDS, expected_phase_seconds
 from .backup_schedule import PLIST, ScheduleError, parse_time, read_setting, shipped_setting
 from .launcher_policy_reconcile import dispatch_launcher
 from .maintenance_control import DEFAULT_WINDOW, HOLD_WINDOW_RESERVE_S, hold_budget
@@ -259,9 +260,6 @@ def snapshot_stop(due, shutdown_timeout):
 
 
 def last_snapshot_start(due, shutdown_timeout):
-    from .backup_daily import SNAPSHOT_RECEIPT_RESERVE_SECONDS
-    from .backup_heavy_gate import expected_phase_seconds
-
     return snapshot_stop(due, shutdown_timeout) - dt.timedelta(
         seconds=expected_phase_seconds("snapshot") + SNAPSHOT_RECEIPT_RESERVE_SECONDS
     )

@@ -302,6 +302,15 @@ map_changed_files_to_pytests() {
           mapped=1
         fi
         ;;
+      src/brainlayer/backup_budget.py)
+        for budget_test in test_backup_heavy_gate.py test_backup_schedule.py test_interrupted_job_retry.py; do
+          test_path="$TEST_ROOT/$budget_test"
+          if [ -f "$test_path" ]; then
+            append_unique "$test_path"
+            mapped=1
+          fi
+        done
+        ;;
       src/brainlayer/backup_priority.py|src/brainlayer/backup_occurrence.py)
         test_path="$TEST_ROOT/test_backup_occurrence.py"
         if [ -f "$test_path" ]; then

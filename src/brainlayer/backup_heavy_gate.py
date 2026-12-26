@@ -19,6 +19,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import backup_priority as priority
+from .backup_budget import expected_phase_seconds, setting  # noqa: F401  # The backup reads both from here.
 
 
 class BackupGateDeferred(RuntimeError):
@@ -43,8 +44,6 @@ def _escalation(action: str, *args, module=None, **kwargs):
 
 
 def _number(name: str, default: float, *, zero_ok: bool = False) -> float:
-    from .backup_overdue import setting
-
     return setting(f"BRAINLAYER_BACKUP_HEAVY_{name}", default, zero_ok=zero_ok)
 
 
@@ -252,14 +251,6 @@ def _upload_staging_reason() -> str | None:
     except OSError as exc:
         return f"staging lock unavailable: {type(exc).__name__}"
     return None
-
-
-def expected_phase_seconds(phase: str | None = None) -> float:
-    phase = phase or os.environ.get("BRAINLAYER_BACKUP_PHASE", "all")
-    defaults = {"snapshot": 2400, "upload": 1800, "all": 4200}
-    if phase not in defaults:
-        raise ValueError("backup phase must be all, snapshot, or upload")
-    return _number(f"EXPECTED_{phase.upper()}_SECONDS", defaults[phase])
 
 
 def _log(path: Path, action: str) -> None:

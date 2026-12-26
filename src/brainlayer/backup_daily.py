@@ -43,7 +43,7 @@ from xml.parsers.expat import ExpatError
 
 import requests
 
-from . import backup_clone, backup_sleep, backup_vacuum, disk_space, drive_credentials
+from . import backup_budget, backup_clone, backup_sleep, backup_vacuum, disk_space, drive_credentials
 from .paths import get_db_path, resolve_db_path
 from .socket_hygiene import refuse_production_brainbar_socket
 
@@ -93,7 +93,7 @@ SNAPSHOT_TIMEOUT_CEILING_SECONDS = 5400
 DEFAULT_SNAPSHOT_TIMEOUT_SECONDS = SNAPSHOT_TIMEOUT_CEILING_SECONDS
 # The calendar kills at its budget; the backup's own deadline must fire this much earlier so its
 # supervisor (SIGALRM, 10 s grace, SIGKILL) can still write the BackupTimeoutError receipt.
-SNAPSHOT_RECEIPT_RESERVE_SECONDS = 60
+SNAPSHOT_RECEIPT_RESERVE_SECONDS = backup_budget.SNAPSHOT_RECEIPT_RESERVE_SECONDS
 # The supervisor's SIGALRM -> SIGKILL grace, and the slice of the reserve kept for the receipt itself.
 SUPERVISOR_ALARM_GRACE_SECONDS = 10
 SUPERVISOR_RECEIPT_WRITE_SECONDS = 5
