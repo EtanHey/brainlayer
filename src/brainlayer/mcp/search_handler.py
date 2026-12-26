@@ -1,5 +1,7 @@
 """Search and recall MCP handlers."""
 
+from __future__ import annotations
+
 import asyncio
 import contextvars
 import glob
@@ -15,10 +17,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import apsw
-from mcp.types import TextContent
 
 from .. import search_profile, telemetry
 from .._helpers import _escape_fts5_query, _is_sqlite_busy_error
@@ -28,6 +29,9 @@ from ..lexical_defense import _normalize_surface, load_effective_lexical_defense
 from ..search_fanout import run_fan_out
 from ..search_repo import _is_audit_recursion_metadata, _metadata_matches_project_scope
 from ..socket_hygiene import refuse_production_brainbar_socket
+
+if TYPE_CHECKING:
+    from mcp.types import TextContent
 
 # Retry settings for DB lock resilience on reads
 _RETRY_MAX_ATTEMPTS = 3
@@ -58,6 +62,7 @@ from ._shared import (
     _query_signals_recall,
     _query_signals_think,
     _search_store_checkout,
+    _text_content,
     logger,
 )
 from ._shared import (
@@ -364,7 +369,7 @@ def _helper_response_to_search_result(response: dict[str, Any], latency_ms: floa
     structured["via_helper"] = True
     structured["helper_latency_ms"] = round(latency_ms, 3)
     text = str(response.get("text") or "")
-    return ([TextContent(type="text", text=text)], structured)
+    return ([_text_content(text)], structured)
 
 
 _CHUNK_ID_QUERY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:-[A-Za-z0-9_]+)+$")
@@ -372,7 +377,7 @@ _CHUNK_ID_QUERY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:-[A-Za-z0-9_]+)+$")
 
 def _empty_exact_chunk_lookup_result(query: str) -> tuple[list[TextContent], dict]:
     structured: dict[str, Any] = {"query": query, "total": 0, "results": []}
-    return ([TextContent(type="text", text=format_search_results(query, [], 0))], structured)
+    return ([_text_content(format_search_results(query, [], 0))], structured)
 
 
 def _parsed_chunk_tags(chunk: dict[str, Any]) -> list[Any]:
@@ -619,7 +624,7 @@ def _exact_chunk_lookup_result(
 
     structured = {"query": query, "total": 1, "results": structured_results}
     formatted_text = format_search_results(query, structured_results, 1, detail=detail)
-    return ([TextContent(type="text", text=formatted_text)], structured)
+    return ([_text_content(formatted_text)], structured)
 
 
 def _detect_entities(query: str, store: Any) -> list[dict]:
@@ -1051,7 +1056,7 @@ async def _brain_search_dispatch(
             consumer_scope,
         ):
             empty = {"query": query, "total": 0, "results": []}
-            return ([TextContent(type="text", text="No results found.")], empty)
+            return ([_text_content("No results found.")], empty)
         if (
             not include_checkpoints
             and isinstance(chunk, dict)
@@ -1061,22 +1066,22 @@ async def _brain_search_dispatch(
             )
         ):
             empty = {"query": query, "total": 0, "results": []}
-            return ([TextContent(type="text", text="No results found.")], empty)
+            return ([_text_content("No results found.")], empty)
         if (
             not include_audit
             and isinstance(chunk, dict)
             and _is_audit_recursion_metadata({"tags": _parsed_chunk_tags(chunk)}, chunk.get("content"))
         ):
             empty = {"query": query, "total": 0, "results": []}
-            return ([TextContent(type="text", text="No results found.")], empty)
+            return ([_text_content("No results found.")], empty)
         if isinstance(chunk, dict):
             chunk_class = normalize_content_class(chunk.get("content_class"))
             if content_class_filter and chunk_class != normalize_content_class(content_class_filter):
                 empty = {"query": query, "total": 0, "results": []}
-                return ([TextContent(type="text", text="No results found.")], empty)
+                return ([_text_content("No results found.")], empty)
             if not include_operational and content_class_is_default_hidden(chunk_class):
                 empty = {"query": query, "total": 0, "results": []}
-                return ([TextContent(type="text", text="No results found.")], empty)
+                return ([_text_content("No results found.")], empty)
         return await _context(
             chunk_id=chunk_id,
             before=before,
@@ -1391,7 +1396,7 @@ class _EntityCard:
 def _ranked_response(text: str, structured: dict):
     if structured.get("session_enrichment_degraded"):
         text += "\n⚠ Session context unavailable."
-    return ([TextContent(type="text", text=text)], structured)
+    return ([_text_content(text)], structured)
 
 
 def _report_kg_degrade(reason: str, entity_name: str, query: str) -> None:
@@ -1478,7 +1483,7 @@ async def _fan_out_search(
     if structured["degraded"]:
         reasons = "; ".join(f"{item['scope']}: {item['reason']}" for item in structured["degraded_scopes"])
         text += f"\n\n⚠ Fan-out degraded — {reasons}"
-    return ([TextContent(type="text", text=text)], structured)
+    return ([_text_content(text)], structured)
 
 
 def _escape_like_pattern(value: str) -> str:
@@ -1532,7 +1537,7 @@ async def _brain_resume(session_id: str | None = None, lookback_days: int = 7):
         with _vector_store_checkout() as store:
             if not getattr(store, "_has_chunk_origin", True):
                 structured = {"session_id": session_id, "lookback_days": days, "total": 0, "results": []}
-                return ([TextContent(type="text", text="No PreCompact checkpoints found.")], structured)
+                return ([_text_content("No PreCompact checkpoints found.")], structured)
 
             rows = await _execute_resume_query_with_retry(
                 store,
@@ -1569,7 +1574,7 @@ async def _brain_resume(session_id: str | None = None, lookback_days: int = 7):
             "results": structured_results,
         }
         if not structured_results:
-            return ([TextContent(type="text", text="No PreCompact checkpoints found.")], structured)
+            return ([_text_content("No PreCompact checkpoints found.")], structured)
 
         output_parts = [f"## PreCompact Checkpoints ({len(structured_results)})"]
         for index, item in enumerate(structured_results, start=1):
@@ -1580,7 +1585,7 @@ async def _brain_resume(session_id: str | None = None, lookback_days: int = 7):
                 header += f" | session: {item['session_id']}"
             output_parts.append(header)
             output_parts.append(item["content"])
-        return ([TextContent(type="text", text="\n".join(output_parts))], structured)
+        return ([_text_content("\n".join(output_parts))], structured)
     except Exception as exc:
         return _error_result(f"Resume error: {exc}")
 
@@ -2264,7 +2269,7 @@ async def _stats():
             f"FTS5: {fts5_health['severity']} | chunks={fts5_health['chunk_count']:,} "
             f"| fts={fts5_health['fts_count']:,} | desync={fts5_health['desync_pct']:.2f}%"
         )
-        return ([TextContent(type="text", text=output)], structured)
+        return ([_text_content(output)], structured)
     except Exception as e:
         return _error_result(f"Stats error: {str(e)}")
 
@@ -2275,11 +2280,11 @@ async def _list_projects() -> list[TextContent]:
         with _vector_store_checkout() as store:
             stats = store.get_stats()
         if not stats["projects"]:
-            return [TextContent(type="text", text="No projects indexed yet.")]
+            return [_text_content("No projects indexed yet.")]
         output = "## Indexed Projects\n\n"
         for proj in sorted(stats["projects"]):
             output += f"- {proj}\n"
-        return [TextContent(type="text", text=output)]
+        return [_text_content(output)]
     except Exception as e:
         return _error_result(f"Error listing projects: {str(e)}")
 
@@ -2307,7 +2312,7 @@ async def _context(
         if result.get("error"):
             return _error_result(f"Unknown chunk_id '{chunk_id[:20]}...'. Use chunk_id from brainlayer_search results.")
         if not result.get("context"):
-            return [TextContent(type="text", text="No context available for this chunk.")]
+            return [_text_content("No context available for this chunk.")]
         chunks = []
         for chunk in result["context"]:
             chunks.append(
@@ -2321,7 +2326,7 @@ async def _context(
                     "content": chunk.get("content", ""),
                 }
             )
-        return [TextContent(type="text", text=format_recalled_context(chunk_id, chunks))]
+        return [_text_content(format_recalled_context(chunk_id, chunks))]
     except Exception as e:
         return _error_result(f"Context error: {str(e)}")
 
@@ -2339,7 +2344,7 @@ async def _file_timeline(
             interactions = store.get_file_timeline(file_path, project=prefilter_project, limit=limit)
         interactions = _filter_rows_for_consumer_scope(interactions, project, consumer_scope)
         if not interactions:
-            return [TextContent(type="text", text=f"No interactions found for '{file_path}'.")]
+            return [_text_content(f"No interactions found for '{file_path}'.")]
         output_parts = [f"## File Timeline: {file_path}\n", f"Found {len(interactions)} interactions:\n"]
         for i, row in enumerate(interactions):
             ts = row.get("timestamp", "?")
@@ -2348,7 +2353,7 @@ async def _file_timeline(
             proj = row.get("project", "?")
             fp = row.get("file_path", file_path)
             output_parts.append(f"{i + 1}. **{action}** `{fp}` at {ts} (session: {session}, project: {proj})")
-        return [TextContent(type="text", text="\n".join(output_parts))]
+        return [_text_content("\n".join(output_parts))]
     except Exception as e:
         return _error_result(f"File timeline error: {str(e)}")
 
@@ -2359,7 +2364,7 @@ async def _operations(session_id: str) -> list[TextContent]:
         with _vector_store_checkout() as store:
             ops = store.get_session_operations(session_id)
         if not ops:
-            return [TextContent(type="text", text=f"No operations for session '{session_id[:8]}...'.")]
+            return [_text_content(f"No operations for session '{session_id[:8]}...'.")]
         output_parts = [f"## Operations: {session_id[:8]}...\n", f"Found {len(ops)} operations:\n"]
         for i, op in enumerate(ops):
             outcome = op.get("outcome", "unknown")
@@ -2367,7 +2372,7 @@ async def _operations(session_id: str) -> list[TextContent]:
             output_parts.append(
                 f"{i + 1}. **{op.get('operation_type', '?')}** -- {op.get('summary') or '?'} [{outcome}] at {ts}"
             )
-        return [TextContent(type="text", text="\n".join(output_parts))]
+        return [_text_content("\n".join(output_parts))]
     except Exception as e:
         return _error_result(f"Operations error: {str(e)}")
 
@@ -2384,7 +2389,7 @@ async def _regression(
             result = store.get_file_regression(file_path, project=prefilter_project)
         result = _filter_regression_for_consumer_scope(result, project, consumer_scope)
         if not result["timeline"]:
-            return [TextContent(type="text", text=f"No interactions found for '{file_path}'.")]
+            return [_text_content(f"No interactions found for '{file_path}'.")]
         parts = [f"## Regression Analysis: {file_path}\n", f"Timeline: {len(result['timeline'])} interactions\n"]
         if result["last_success"]:
             ls = result["last_success"]
@@ -2399,7 +2404,7 @@ async def _regression(
                 ts = (c["timestamp"] or "?")[:19]
                 branch = c.get("branch") or "?"
                 parts.append(f"{i + 1}. {c['action']} at {ts} (branch: {branch})")
-        return [TextContent(type="text", text="\n".join(parts))]
+        return [_text_content("\n".join(parts))]
     except Exception as e:
         return _error_result(f"Regression error: {str(e)}")
 
@@ -2416,7 +2421,7 @@ async def _plan_links(
                 ctx = None
         if session_id:
             if not ctx:
-                return [TextContent(type="text", text=f"No context for session '{session_id[:8]}'.")]
+                return [_text_content(f"No context for session '{session_id[:8]}'.")]
             parts = [
                 f"## Session {ctx['session_id'][:8]}\n",
                 f"- Branch: {ctx.get('branch') or '?'}",
@@ -2425,14 +2430,14 @@ async def _plan_links(
                 f"- Phase: {ctx.get('plan_phase') or '(none)'}",
                 f"- Story: {ctx.get('story_id') or '(none)'}",
             ]
-            return [TextContent(type="text", text="\n".join(parts))]
+            return [_text_content("\n".join(parts))]
 
         with _vector_store_checkout() as store:
             sessions = store.get_sessions_by_plan(plan_name=plan_name, project=project)
             stats = store.get_plan_linking_stats()
         if not sessions:
             msg = f"No sessions linked to plan '{plan_name}'." if plan_name else "No plan-linked sessions found."
-            return [TextContent(type="text", text=msg)]
+            return [_text_content(msg)]
 
         title = plan_name or "All Plans"
         parts = [f"## Sessions: {title}\n"]
@@ -2445,7 +2450,7 @@ async def _plan_links(
             started = (s.get("started_at") or "")[:19]
             parts.append(f"- {sid} | {plan}/{phase} | {branch} {pr} | {started}")
         parts.append(f"\nTotal: {stats['linked_sessions']}/{stats['total_sessions']} linked")
-        return [TextContent(type="text", text="\n".join(parts))]
+        return [_text_content("\n".join(parts))]
     except Exception as e:
         return _error_result(f"Plan links error: {str(e)}")
 
@@ -2515,7 +2520,7 @@ async def _think(
             "bugs": [_memory_to_dict(i) for i in result.bugs],
             "context": [_memory_to_dict(i) for i in result.context],
         }
-        return ([TextContent(type="text", text=result.format())], structured)
+        return ([_text_content(result.format())], structured)
     except Exception as e:
         return _error_result(f"Think error: {str(e)}")
 
@@ -2582,7 +2587,7 @@ async def _recall(
                 for s in result.session_summaries
             ],
         }
-        return ([TextContent(type="text", text=result.format())], structured)
+        return ([_text_content(result.format())], structured)
     except Exception as e:
         return _error_result(f"Recall error: {str(e)}")
 
@@ -2602,7 +2607,7 @@ async def _sessions(
         with _vector_store_checkout() as store:
             result = sessions(store=store, project=prefilter_project, days=days, limit=limit)
         result = _filter_sessions_for_consumer_scope(result, normalized_project, consumer_scope)
-        return [TextContent(type="text", text=format_sessions(result, days=days))]
+        return [_text_content(format_sessions(result, days=days))]
     except Exception as e:
         return _error_result(f"Sessions error: {str(e)}")
 
@@ -2614,9 +2619,8 @@ async def _session_summary(session_id: str):
             enrichment = store.get_session_enrichment(session_id)
         if not enrichment:
             return [
-                TextContent(
-                    type="text",
-                    text=f"No saved summary for session '{session_id[:8]}...'. Session enrichment has been retired.",
+                _text_content(
+                    f"No saved summary for session '{session_id[:8]}...'. Session enrichment has been retired."
                 )
             ]
         parts = [f"## Session Summary: {session_id[:8]}...\n"]
@@ -2664,7 +2668,7 @@ async def _session_summary(session_id: str):
             parts.append(f"**What failed:** {enrichment['what_failed']}")
         if enrichment.get("topic_tags"):
             parts.append(f"\n**Tags:** {', '.join(enrichment['topic_tags'][:10])}")
-        return [TextContent(type="text", text="\n".join(parts))]
+        return [_text_content("\n".join(parts))]
     except Exception as e:
         return _error_result(f"Session summary error: {str(e)}")
 
@@ -2693,6 +2697,6 @@ async def _current_context(hours: int = 24, project: str | None = None, consumer
                 for s in result.recent_sessions
             ],
         }
-        return ([TextContent(type="text", text=result.format())], structured)
+        return ([_text_content(result.format())], structured)
     except Exception as e:
         return _error_result(f"Current context error: {str(e)}")

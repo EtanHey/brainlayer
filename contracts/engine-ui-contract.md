@@ -23,7 +23,7 @@ Canonical BrainBar tools:
 
 `brain_search`, `brain_store`, `brain_get_person`, `brain_recall`, `brain_entity`, `brain_digest`, `brain_update`, `brain_expand`, `brain_tags`, `brain_supersede`, `brain_archive`, `brain_subscribe`, `brain_unsubscribe`, `brain_ack`, `brain_maintenance_rebuild_trigram`, `brain_backup_vacuum_into`.
 
-Python `src/brainlayer/mcp/` remains a library-only surface with 12 canonical definitions built by `_full_tool_definitions()` in `src/brainlayer/mcp/__init__.py`.
+Python `src/brainlayer/mcp/` remains a library-only surface with 12 canonical definitions built by `_full_tool_definitions()` in `src/brainlayer/mcp/tools.py`.
 
 Differences:
 

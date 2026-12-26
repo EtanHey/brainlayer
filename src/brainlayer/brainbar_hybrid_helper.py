@@ -548,6 +548,7 @@ class HybridSearchHelper:
         self._queued_batches: deque[tuple[socket.socket, dict[str, Any]]] = deque()
         self._warm_called = False
         self._ready = False
+        self._weights_checked = False
         self.keep_warm_interval_seconds = _positive_env_seconds("BRAINLAYER_HYBRID_KEEP_WARM_S", 60.0)
         self.keep_warm_deadline_seconds = _positive_env_seconds("BRAINLAYER_HYBRID_KEEP_WARM_DEADLINE_S", 10.0)
         self.last_keep_warm_cost: dict[str, float] | None = None
@@ -696,6 +697,7 @@ class HybridSearchHelper:
         self._warm_called = True
         os.environ["BRAINLAYER_DB"] = os.fspath(self.db_path)
         import brainlayer.mcp._shared as shared
+        import brainlayer.mcp.search_handler  # noqa: F401  # or the first search would pay for it
         from brainlayer.embeddings import serve_embeddings_locally
 
         # This process IS the per-Mac embed service: never route its own encodes to itself.
@@ -887,6 +889,11 @@ class HybridSearchHelper:
             conn.sendall(payload)
         except OSError:
             return
+        if not self._weights_checked and isinstance(request, dict) and request.get("method") != "status":
+            from brainlayer.bge_folder import check_weights
+
+            self._weights_checked = True  # after the first answer, so that the start does not pay for it
+            threading.Thread(target=check_weights, name="brainlayer-check-weights", daemon=True).start()
 
     @staticmethod
     def _accepted_profile_query_id(raw: object) -> str | None:
@@ -989,6 +996,7 @@ class HybridSearchHelper:
                 self._embedder.serving_canary = False
 
     async def _search_inner(self, arguments: dict[str, Any]) -> tuple[str, dict[str, Any] | None, bool]:
+        from brainlayer.mcp._shared import plain_results
         from brainlayer.mcp.search_handler import _brain_search
 
         query_id = self._accepted_profile_query_id(arguments.get("_profile_query_id"))
@@ -1021,7 +1029,8 @@ class HybridSearchHelper:
             search_kwargs["profile_query_id"] = query_id
             search_kwargs["profile_scope"] = "search.helper"
 
-        result = await _brain_search(**search_kwargs)
+        with plain_results():
+            result = await _brain_search(**search_kwargs)
 
         if isinstance(result, tuple):
             content, structured = result

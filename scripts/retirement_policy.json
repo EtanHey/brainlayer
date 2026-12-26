@@ -2362,6 +2362,16 @@
         "target": "from importlib.machinery import PathFinder"
       }
     },
+    "4bbc6645db14d4ddf526abe06b406e309f1974cd51e8a91bf88cc05cef0c49e2": {
+      "non_cloud_purpose": "Local lazy loading of this package's own modules (brainlayer.mcp.tools and its siblings) by name; no network, socket, cloud or model sender.",
+      "site": {
+        "call_sha256": "0d1f5fc733ee50a5dc06766f12c921af93f817f834c0018245126d34123df732",
+        "kind": "dynamic_code_or_import",
+        "owner": "<module>._Package.__getattr__",
+        "path": "src/brainlayer/mcp/__init__.py",
+        "target": "importlib.import_module"
+      }
+    },
     "4c2d63c91d45ff3e5cff002fc599c7972d353f8df0cf5d6a0305342f752610ab": {
       "non_cloud_purpose": "Local sqlite3.connect to the BrainLayer DB file for a WAL checkpoint (PRAGMA wal_checkpoint); no network, model or cloud call. Call text changed when the guard gained a bounded busy timeout for the post-VACUUM reclaim.",
       "site": {
@@ -2800,6 +2810,16 @@
         "owner": "<module>",
         "path": "scripts/health_relay/health_relay.py",
         "target": "import subprocess"
+      }
+    },
+    "5c0f886505084bee502c66bc14fd1dbac17c8494e491033acba4e5d67242d810": {
+      "non_cloud_purpose": "Local lazy loading of this package's own modules (brainlayer.mcp.tools and its siblings) by name; no network, socket, cloud or model sender.",
+      "site": {
+        "call_sha256": "492fd857f5c243d6c097586781c46d1234ecc5264b69a463b3b239586f4d02e1",
+        "kind": "dynamic_code_or_import",
+        "owner": "<module>._tools",
+        "path": "src/brainlayer/mcp/__init__.py",
+        "target": "importlib.import_module"
       }
     },
     "5ccacf801317d0248eeee6af7f82ef4b4eae917c5659248c222e0b3f38b12774": {
@@ -4656,6 +4676,16 @@
         "target": "urllib.request.urlopen"
       }
     },
+    "94a2d223b470b03a9d7872cd214152e667baeabf60453f20db6231c57b663569": {
+      "non_cloud_purpose": "Local lazy loading of this package's own modules (brainlayer.mcp.tools and its siblings) by name; no network, socket, cloud or model sender.",
+      "site": {
+        "call_sha256": "0b1e5a05c7a1f2dd6c6da5b19eb60fffe4c9c22dc2815f8fadfde74e94cdeb64",
+        "kind": "transport_call",
+        "owner": "<module>._Package.__getattr__",
+        "path": "src/brainlayer/mcp/__init__.py",
+        "target": "importlib.util.find_spec"
+      }
+    },
     "9562e7c85a01e79f3966b00a14c7feb551e6330ad0aa140d938c2935390d236a": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/index_completeness.py <module>.repair_index_completeness",
       "site": {
@@ -4734,6 +4764,16 @@
         "owner": "<module>._detect_git_sha",
         "path": "src/brainlayer/timestamp_iso.py",
         "target": "subprocess.CalledProcessError"
+      }
+    },
+    "975c3e29dc82907e7f15f2ced69a68e89cd6781d82591fa6a6671506c27fd60f": {
+      "non_cloud_purpose": "Local lazy loading of this package's own modules (brainlayer.mcp.tools and its siblings) by name; no network, socket, cloud or model sender.",
+      "site": {
+        "call_sha256": "20dd306b163f704835a4d8a0b38ad62a3a816de1a848abef67a957450ae3afab",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/mcp/__init__.py",
+        "target": "import importlib"
       }
     },
     "9761901f524a5efcae5e5f2e52ba6d1218a1973dd78772ed72bf47d0175ec11f": {
@@ -5800,6 +5840,16 @@
         "owner": "<module>._get_ssl_context",
         "path": "scripts/index_youtube.py",
         "target": "ssl.create_default_context"
+      }
+    },
+    "b50d39d5fb8c80a3c5df3b71f514dfcc45543bbb51af23ae09830fe7f6884d23": {
+      "non_cloud_purpose": "Local lazy loading of this package's own modules (brainlayer.mcp.tools and its siblings) by name; no network, socket, cloud or model sender.",
+      "site": {
+        "call_sha256": "866a97c0a29d398dc2bf8a74409548dccd9bb5221f4bf0f58ad1a37ef83e5260",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/mcp/__init__.py",
+        "target": "import importlib.util"
       }
     },
     "b5370172bcd7be633f6f921a7f3711eac5441176182f0890c7ab7ffa3675781b": {

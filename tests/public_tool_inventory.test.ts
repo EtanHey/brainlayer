@@ -29,7 +29,7 @@ test("public site does not advertise retired tools", () => {
 });
 
 const pythonSource = readFileSync(
-  new URL("../src/brainlayer/mcp/__init__.py", import.meta.url), "utf8",
+  new URL("../src/brainlayer/mcp/tools.py", import.meta.url), "utf8",
 ).split("def _full_tool_definitions()")[1].split("async def list_tools()")[0];
 const pythonNames = [...pythonSource.matchAll(/name="(brain_[a-z_]+)"/g)]
   .map((match) => match[1]).sort();
