@@ -136,13 +136,24 @@ final class BrainDatabase: @unchecked Sendable {
             }
             let cutoff = now.addingTimeInterval(-Double(Self.brainStoreWriteWindowHours) * 3_600)
             // Both window edges at the stored precision, not whole seconds (#1026 review B2).
-            let nowSeconds = now.timeIntervalSince1970
-            let seconds = try indexedTimestampSeconds(
-                column: "created_at",
-                whereClause: Self.brainStoreWriteWhereClause,
-                since: cutoff
-            )
-            return .measured(seconds.filter { $0 <= nowSeconds }.count)
+            let epoch = Self.normalizedUnixEpochSQL(for: "created_at", subsecond: true)
+            let sql = """
+                SELECT COUNT(*) FROM chunks
+                WHERE created_at IS NOT NULL AND created_at >= ?
+                  AND \(Self.brainStoreWriteWhereClause)
+                  AND (\(epoch)) BETWEEN ? AND ?
+                """
+            var stmt: OpaquePointer?
+            let rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+            guard rc == SQLITE_OK else { throw DBError.prepare(rc) }
+            defer { sqlite3_finalize(stmt) }
+            let lowerBound = cutoff.addingTimeInterval(-Self.dashboardTimestampIndexLookbackPaddingSeconds)
+            bindText(Self.dashboardTimestampIndexCutoffFormatter.string(from: lowerBound), to: stmt, index: 1)
+            sqlite3_bind_double(stmt, 2, cutoff.timeIntervalSince1970)
+            sqlite3_bind_double(stmt, 3, now.timeIntervalSince1970)
+            let step = sqlite3_step(stmt)
+            guard step == SQLITE_ROW else { throw DBError.step(step) }
+            return .measured(Int(sqlite3_column_int64(stmt, 0)))
         } catch {
             return .unknown("brain_store count query failed: \(error)")
         }
@@ -3254,35 +3265,10 @@ final class BrainDatabase: @unchecked Sendable {
         since cutoffDate: Date
     ) throws -> [Int64] {
         let cutoffEpoch = Int64(cutoffDate.timeIntervalSince1970)
-        return try indexedTimestampValues(column: column, whereClause: whereClause, since: cutoffDate, subsecond: false) {
-            sqlite3_column_int64($0, 0)
-        }.filter { $0 >= cutoffEpoch }
-    }
-
-    /// `indexedTimestampEpochs` at sub-second precision, for a window whose edges are not whole
-    /// seconds. `unixepoch(..., 'subsec')` needs SQLite 3.42; macOS 14, BrainBar's floor, ships 3.43.
-    private func indexedTimestampSeconds(
-        column: String,
-        whereClause: String?,
-        since cutoffDate: Date
-    ) throws -> [Double] {
-        let cutoff = cutoffDate.timeIntervalSince1970
-        return try indexedTimestampValues(column: column, whereClause: whereClause, since: cutoffDate, subsecond: true) {
-            sqlite3_column_double($0, 0)
-        }.filter { $0 >= cutoff }
-    }
-
-    private func indexedTimestampValues<Value>(
-        column: String,
-        whereClause: String?,
-        since cutoffDate: Date,
-        subsecond: Bool,
-        read: (OpaquePointer?) -> Value
-    ) throws -> [Value] {
         transactionLock.lock()
         defer { transactionLock.unlock() }
         guard let db else { throw DBError.notOpen }
-        let epochSQL = Self.normalizedUnixEpochSQL(for: column, subsecond: subsecond)
+        let epochSQL = Self.normalizedUnixEpochSQL(for: column)
         let indexLowerBound = cutoffDate.addingTimeInterval(-Self.dashboardTimestampIndexLookbackPaddingSeconds)
         let cutoffText = Self.dashboardTimestampIndexCutoffFormatter.string(from: indexLowerBound)
         var predicates = ["\(column) IS NOT NULL", "\(column) >= ?"]
@@ -3302,10 +3288,11 @@ final class BrainDatabase: @unchecked Sendable {
         defer { sqlite3_finalize(stmt) }
         bindText(cutoffText, to: stmt, index: 1)
 
-        var values: [Value] = []
+        var values: [Int64] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
             guard sqlite3_column_type(stmt, 0) != SQLITE_NULL else { continue }
-            values.append(read(stmt))
+            let epoch = sqlite3_column_int64(stmt, 0)
+            if epoch >= cutoffEpoch { values.append(epoch) }
         }
         return values
     }
