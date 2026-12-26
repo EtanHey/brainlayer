@@ -40,7 +40,7 @@ from typing import Any, Callable, Dict, List, Optional
 import apsw
 
 from .chunk_origin import CHUNK_ORIGIN_PRECOMPACT_CHECKPOINT, detect_chunk_origin
-from .chunk_write import canonical_content_hash, insert_canonical_chunk, scrub_chunk_values
+from .chunk_write import canonical_content_hash, insert_canonical_chunk, scrub_chunk_values, sqlite_text
 from .content_class import classify_content_class
 from .dedupe import find_duplicate, merge_duplicate_chunk, merge_existing_chunk_content, merge_existing_chunk_seen
 from .ingest_guard import reject_recursive_mcp_output
@@ -163,7 +163,7 @@ def store_memory(
 
     # Before embedding/dedupe/merge: insertion alone cannot guard UPDATE paths.
     scrubbed = scrub_chunk_values({"content": content, "tags": tags})
-    content = scrubbed["content"]
+    content = sqlite_text(scrubbed["content"])
     tags = scrubbed["tags"]
 
     # Clamp importance

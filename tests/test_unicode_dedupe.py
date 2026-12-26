@@ -26,6 +26,7 @@ PAIRS = [
     ("!" * 22, "?" * 22),
 ]
 EMPTY = hashlib.sha256(b"").hexdigest()
+SIGNS = "⚠️ ❤️ ✔️ ℹ︎ ™ ® © № ² ³ ½ ① 👨‍👩‍👧‍👦 👍🏽"
 
 
 @pytest.fixture
@@ -38,13 +39,14 @@ def watcher(tmp_path, monkeypatch):
     source = tmp_path / "projects" / "fixture" / "12345678-1234-1234-1234-123456789abc.jsonl"
     source.parent.mkdir(parents=True)
 
-    def run(messages):
-        source.write_text(
+    def run(messages, *, other_session=False):
+        path = source.with_name("87654321-1234-1234-1234-123456789abc.jsonl") if other_session else source
+        path.write_text(
             "".join(
                 json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n" for text in messages
             )
         )
-        entries = [dict(json.loads(line), _source_file=str(source)) for line in source.read_text().splitlines()]
+        entries = [dict(json.loads(line), _source_file=str(path)) for line in path.read_text().splitlines()]
         create_flush_callback(db, arbitrated=True)(entries)
         (batch,) = queue.glob("watcher-*.jsonl")
         ids = [json.loads(line)["chunk_id"] for line in batch.read_text().splitlines()]
@@ -140,13 +142,17 @@ def test_legacy_mixed_key_cannot_absorb_latin_or_hide_later_match(tmp_path):
 
 
 def test_latin_fingerprints_and_both_watcher_id_formats():
-    """Aggregate recorded from 4fb1630f9 before changing the tokenizer."""
+    """Aggregate from 4fb1630f9. Adding emoji breaks compatibility on f85c7194e."""
     randomizer = random.Random(42)
     result = hashlib.sha256()
     for i in range(8192):
         prefix = randomizer.choice(["a", "FiX", "the", "64", "2026-02-01T00:00:00Z", "lake and sky"])
         content = prefix + "".join(randomizer.choices(string.printable + "–—“”.…’", k=i % 100))
-        fields = compute_dedupe_fields(content)
+        # Signs separated by whitespace leave the base token stream intact.
+        # Keep the same recorded aggregate, including both watcher ID formats.
+        decorated = SIGNS + " " + content
+        fields = compute_dedupe_fields(decorated)
+        assert fields == compute_dedupe_fields(content)
         ids = [
             _realtime_chunk_id(stem, "proj", fields.dedupe_hash[:16])
             for stem in ("12345678-1234-1234-1234-123456789abc", "rollout-foo")
@@ -235,3 +241,145 @@ def test_legacy_repeat_only_probes_indexed_buckets(tmp_path):
         for sql, params in queries:
             plan = list(conn.execute("EXPLAIN QUERY PLAN " + sql, params))
             assert any("SEARCH chunks USING INDEX idx_chunks_dedupe_hash" in row[3] for row in plan)
+
+
+@pytest.mark.parametrize("mark", ["⚠️", "שלום"])
+def test_split_message_stays_covered_in_ownership_and_audit(tmp_path, monkeypatch, mark):
+    """f85c7194e mixes whole spelling with word lists and reports a gap."""
+    import sqlite3
+
+    from brainlayer.ingest.t3 import T3Message
+    from brainlayer.ingest.t3_audit import audit_t3
+    from brainlayer.ingest.t3_ownership import SessionCoverage, _session_evidence, message_owner
+    from tests.test_t3_thread_tables import _brainlayer_db, _t3_fixture
+
+    monkeypatch.setenv("BRAINLAYER_JOB_ALERT_PATH", str(tmp_path / "alerts.json"))
+    source = _t3_fixture(tmp_path / "t3.sqlite")
+    db = _brainlayer_db(tmp_path / "brain.db")
+    stamp = "2026-11-20T12:00:00Z"
+    pieces = ["The first part, with a note. " * 60 + mark, "The second part is plain English. " * 50]
+    text = "\n\n".join(pieces)
+    with closing(sqlite3.connect(source)) as conn, conn:
+        conn.execute("DELETE FROM orchestration_v2_projection_messages")
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES ('m', 'th-claude', 'user', ?, ?, 0, ?)",
+            (stamp, json.dumps({"text": text}), stamp),
+        )
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.executemany(
+            "UPDATE chunks SET content=? WHERE id=?", [(t, f"s-claude-{i}") for i, t in enumerate(pieces, 1)]
+        )
+        texts, *_ = _session_evidence(conn, "sess-claude", ())
+    message = T3Message("m", "th-claude", "user", text, stamp)
+    owner = message_owner(message, SessionCoverage(10**12, texts, {}, False))
+    result = audit_t3(source, db_path=db, health_path=tmp_path / "health.json", projection_version=2)
+    assert (owner, result["checked"], result["uncovered_new"]) == ("covered", 1, 0)
+
+
+def test_english_with_signs_keeps_base_fingerprints():
+    """f85c7194e changes the hash for presentation marks, ℹ and numeric signs."""
+    for step in range(10):
+        plain = f"Step {step} deploy the release today after checking all packages"
+        decorated = f"{SIGNS} Step {step}️⃣ deploy the release today after checking all packages"
+        assert compute_dedupe_fields(decorated) == compute_dedupe_fields(plain)
+
+
+@pytest.mark.parametrize("left,right", [("1️⃣", "1️⃣⚠️"), ("ℹ", "™"), ("½", "²")])
+def test_sign_only_text_keeps_its_own_identity(left, right):
+    """4fb1630f9 reduces both sides to the same ASCII token list."""
+    assert compute_dedupe_fields(left).dedupe_hash != compute_dedupe_fields(right).dedupe_hash
+
+
+@pytest.mark.parametrize("column", ["superseded_by", "archived_at"])
+@pytest.mark.parametrize("alias", [False, True])
+def test_inactive_old_note_stays_inactive(watcher, column, alias):
+    """f85c7194e misses inactive legacy rows and inserts an active copy."""
+    db, run = watcher
+    run(HEBREW[:1])
+    old = f"rt-12345678-{EMPTY[:16]}"
+    owner = "canonical" if alias else old
+    with closing(apsw.Connection(str(db))) as conn:
+        conn.execute(f"UPDATE chunks SET id=?, dedupe_hash=?, {column}='retired'", (owner, EMPTY))
+        if alias:
+            conn.execute("INSERT INTO chunk_id_alias VALUES (?, ?, '2026-01-01')", (old, owner))
+    run(HEBREW[:1])
+    with closing(apsw.Connection(str(db))) as conn:
+        assert list(conn.execute(f"SELECT id, {column} FROM chunks")) == [(owner, "retired")]
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_english_inside_old_merged_body_keeps_its_id(watcher, alias):
+    """f85c7194e writes a second English row with a -latin suffix."""
+    from brainlayer.dedupe import _legacy_hash, _merged_content
+
+    db, run = watcher
+    latin = "Delete the draft after the meeting"
+    (old,) = run([latin])
+    body = _merged_content(latin, "אל " + latin)
+    owner = "canonical" if alias else old
+    with closing(apsw.Connection(str(db))) as conn:
+        conn.execute("UPDATE chunks SET id=?, content=?, dedupe_hash=?", (owner, body, _legacy_hash(body)))
+        if alias:
+            conn.execute("INSERT INTO chunk_id_alias VALUES (?, ?, '2026-01-01')", (old, owner))
+    run([latin, "אל " + latin])
+    with closing(apsw.Connection(str(db))) as conn:
+        assert list(conn.execute("SELECT id, content FROM chunks")) == [(owner, body)]
+
+
+def test_recover_both_hebrew_originals_once(watcher):
+    """4fb1630f9 cannot separate the two originals on replay."""
+    from brainlayer.dedupe import _merged_content
+
+    db, run = watcher
+    run(HEBREW[:1])
+    body = _merged_content(*HEBREW)
+    with closing(apsw.Connection(str(db))) as conn:
+        conn.execute("UPDATE chunks SET id=?, content=?, dedupe_hash=?", (f"rt-12345678-{EMPTY[:16]}", body, EMPTY))
+        conn.execute(
+            "INSERT INTO chunk_id_alias VALUES (?, ?, '2026-01-01')",
+            (f"rt-87654321-{EMPTY[:16]}", f"rt-12345678-{EMPTY[:16]}"),
+        )
+    for _ in range(2):
+        run(HEBREW[:1])
+        run(HEBREW[1:], other_session=True)
+    with closing(apsw.Connection(str(db))) as conn:
+        assert sorted(row[0] for row in conn.execute("SELECT content FROM chunks")) == sorted([body, *HEBREW])
+
+
+def test_manifest_counts_own_legacy_note_as_own(watcher):
+    """f85c7194e classifies the file's own old row as indexed elsewhere."""
+    from types import SimpleNamespace
+
+    from brainlayer.ingest.codex_manifest import _new_receipt, _plan_window
+
+    db, run = watcher
+    (current,) = run(HEBREW[:1])
+    preview = []
+    receipt = _new_receipt(1)
+    with closing(apsw.Connection(str(db))) as conn:
+        conn.execute("UPDATE chunks SET id=?, dedupe_hash=?", (f"rt-12345678-{EMPTY[:16]}", EMPTY))
+        source, project, kind = conn.execute("SELECT source_file, project, content_type FROM chunks").fetchone()
+
+        def plan(entries):
+            preview.append(
+                dict(chunk_id=current, content=HEBREW[0], source_file=source, project=project, content_type=kind)
+            )
+            return SimpleNamespace(skipped=0, deferred_entries=[])
+
+        _plan_window(plan, [], preview, receipt, conn, False)
+    assert (receipt["would_insert"], receipt["duplicate_content"], receipt["queued"]) == (1, 0, 0)
+
+
+def test_half_emoji_does_not_stop_flush_or_store(watcher, tmp_path):
+    """f85c7194e raises UnicodeEncodeError before the next line reaches the queue."""
+    db, run = watcher
+    broken = HEBREW[0] + " \ud83d"
+    escaped = HEBREW[0] + r" \ud83d"
+    run([broken, HEBREW[1]])
+    with closing(apsw.Connection(str(db))) as conn:
+        assert set(conn.execute("SELECT content FROM chunks")) == {(escaped,), (HEBREW[1],)}
+    with closing(VectorStore(tmp_path / "manual.db")) as store:
+        assert store_memory(store, None, broken, "note")["outcome"] == "stored"
+        assert store.conn.execute("SELECT content FROM chunks").fetchone() == (escaped,)
+    expected = hashlib.sha256(broken.encode("utf-8", "surrogatepass")).hexdigest()
+    assert compute_dedupe_fields(broken).dedupe_hash == expected

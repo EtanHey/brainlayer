@@ -37,7 +37,7 @@ from .agent_provenance import (
 from .agy_attribution import STATE_FILE_NAME, AgyAttributionGate
 from .alarm import BrainLayerAlarm
 from .chunk_origin import detect_chunk_origin
-from .chunk_write import insert_canonical_chunk
+from .chunk_write import insert_canonical_chunk, sqlite_text
 from .claude_paths import extract_claude_conversation_id as _extract_claude_conversation_id
 from .content_class import classify_content_class
 from .dedupe import (
@@ -728,7 +728,7 @@ def create_flush_callback(
                 clean_content = _strip_system_reminders(chunk.content)
                 secret_scrub_result = metrics.run("scrub", scrub_secrets, clean_content)
                 # Before the hash that names the row, so a masked re-read is the same row.
-                clean_content = mask_for_storage(secret_scrub_result.text)
+                clean_content = sqlite_text(mask_for_storage(secret_scrub_result.text))
                 # Carry the sender even across pieces skipped by the storage filter.
                 correction_text = clean_content
                 if machine_message:

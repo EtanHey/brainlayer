@@ -37,6 +37,12 @@ _ISO_TIMESTAMP_RE = re.compile(
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _ASCII_ALNUM = re.compile(r"[a-zA-Z0-9]")
 _NON_ASCII = re.compile(r"[^\x00-\x7f]")
+# SQLite trim defaults to ASCII space. Use the whitespace set of Python str.strip.
+_STRIP_CHARS = (
+    " \t\n\r\v\f\x1c\x1d\x1e\x1f\x85\xa0\u1680"
+    + "".join(map(chr, range(0x2000, 0x200b)))
+    + "\u2028\u2029\u202f\u205f\u3000"
+)
 _STOPWORDS = frozenset(
     {
         "a",
@@ -103,8 +109,17 @@ def _exact_only(content: str) -> bool:
     """
     if not content.isascii():
         for match in _NON_ASCII.finditer(content):
-            if unicodedata.category(match[0])[0] in "LMN":
+            # Emoji presentation, keycaps and the information sign are decoration.
+            # Other numbers (fractions, superscripts, circled digits) are signs,
+            # while decimal digits in another script are part of its writing.
+            char = match[0]
+            if char in "\ufe0e\ufe0f\u20e3ℹ":
+                continue
+            category = unicodedata.category(char)
+            if category[0] in "LM" or category == "Nd":
                 return True
+        if "\u20e3" in content:
+            content = re.sub(r"[0-9][\ufe0e\ufe0f]?\u20e3", "#", content)
     return not _ASCII_ALNUM.search(content) and bool(content.strip())
 
 
@@ -142,7 +157,7 @@ def _numeric_tokens_conflict(left: str, right: str) -> bool:
 
 
 def normalized_exact_hash(content: str) -> str:
-    return hashlib.sha256(normalize_for_exact_hash(content).encode("utf-8")).hexdigest()
+    return hashlib.sha256(normalize_for_exact_hash(content).encode("utf-8", "surrogatepass")).hexdigest()
 
 
 _WATCHER_ID = re.compile(r"(rt-[0-9a-fA-F]{8}|rt2-[0-9a-f]{12})-([0-9a-f]{16})(-queued)?")
@@ -153,23 +168,45 @@ def resolve_watcher_id(conn: Any, chunk_id: str, content: str, *, readonly: bool
     match = _WATCHER_ID.fullmatch(chunk_id)
     if not match:
         return chunk_id
-    if _exact_only(content):
-        # A batch already on disk can carry the old lossy ID. Only replace
-        # that specific suffix, never a reservation made by another producer.
-        if match[2] == _legacy_hash(content)[:16]:
-            return f"{match[1]}-{normalized_exact_hash(content)[:16]}{match[3] or ''}"
-        return chunk_id
+    changed = _exact_only(content)
+    old_id = chunk_id
+    if changed:
+        old_suffix = _legacy_hash(content)[:16]
+        new_suffix = normalized_exact_hash(content)[:16]
+        if match[2] not in (old_suffix, new_suffix):
+            return chunk_id  # Another producer reserved this name.
+        old_id = f"{match[1]}-{old_suffix}{match[3] or ''}"
+        chunk_id = f"{match[1]}-{new_suffix}{match[3] or ''}"
 
-    # An old mixed-language row (or its alias) can occupy a still-valid
-    # English ID. Preserve its identity and give only that collision a new ID.
-    sql = "SELECT content FROM chunks WHERE id = ?1"
+    # Consult the old primary key even for inactive rows. A direct owner wins
+    # over an alias, as in the writer. Older read-only snapshots may lack aliases.
+    active = _active_clause(conn) if changed else "1"
+    sql = f"SELECT id, content, ({active}) FROM chunks WHERE id = ?1"
     if not readonly or conn.execute("SELECT 1 FROM sqlite_master WHERE name='chunk_id_alias'").fetchone():
-        sql += """ UNION ALL SELECT c.content FROM chunk_id_alias a
-                   JOIN chunks c ON c.id=a.canonical_chunk_id WHERE a.old_chunk_id=?1"""
-    for (text,) in conn.execute(sql, (chunk_id,)):
-        if _exact_only(text):
-            return chunk_id + "-latin"
-    return chunk_id
+        sql += f""" UNION ALL SELECT id, content, ({active}) FROM chunks
+                    WHERE id=(SELECT canonical_chunk_id FROM chunk_id_alias WHERE old_chunk_id=?1)"""
+    owner = conn.execute(sql, (old_id,)).fetchone()
+    if not owner:
+        return chunk_id
+    canonical_id, text, live = owner
+    if not changed and not _exact_only(text):
+        return chunk_id
+    target = content.strip()
+    originals = _merged_originals(text)
+    if text.strip() == target or any(part.strip() == target for part in originals):
+        if changed and not live:
+            # An inactive alias cannot win find_duplicate's active-only lookup.
+            return canonical_id
+        if changed and text.strip() != target:
+            # Only split active originals that collided under this lossy key.
+            # A mixed English/Unicode body alone is not evidence of two such notes.
+            if any(
+                part.strip() != target and _exact_only(part) and _legacy_hash(part)[:16] == old_suffix
+                for part in originals
+            ):
+                return chunk_id
+        return old_id
+    return chunk_id if changed else chunk_id + "-latin"
 
 
 def _parse_datetime(value: str | None) -> datetime | None:
@@ -198,7 +235,7 @@ def _week_bucket(created_at: str | None) -> str | None:
 
 
 def _stable_u64(feature: str) -> int:
-    return int.from_bytes(hashlib.blake2b(feature.encode("utf-8"), digest_size=8).digest(), "big")
+    return int.from_bytes(hashlib.blake2b(feature.encode("utf-8", "surrogatepass"), digest_size=8).digest(), "big")
 
 
 def _weighted_features(content: str, created_at: str | None = None) -> Iterable[tuple[str, float]]:
@@ -418,13 +455,21 @@ def _exact_candidate(
     index = "INDEXED BY idx_chunks_dedupe_hash" if indexed else ""
     exact_only = _exact_only(content)
     keys = (digest, _legacy_hash(content)) if exact_only else (digest,)
+    bindings = (chunk_id, *params)
+    length_filter = ""
+    if exact_only:
+        # Filter before sorting the lossy legacy bucket. SQLite length(TEXT)
+        # stops at embedded NUL, so leave those rows to the Python comparison.
+        length_filter = "AND (length(trim(content, ?)) = ? OR instr(content, char(0)))"
+        bindings += (_STRIP_CHARS, len(content.strip()))
     query = f"""
         SELECT id, content FROM chunks {index}
         WHERE dedupe_hash = ? AND id != ? AND {_active_clause(conn)} AND {scope}
+        {length_filter}
         ORDER BY created_at ASC, id ASC
     """
     for key in keys:
-        for candidate_id, text in conn.cursor().execute(query, (key, chunk_id, *params)):
+        for candidate_id, text in conn.cursor().execute(query, (key, *bindings)):
             matches = text.strip() == content.strip() if exact_only else not _exact_only(text)
             if matches:
                 return str(candidate_id)

@@ -124,12 +124,18 @@ def _committed(db_path):
             db.close()
 
 
-def _resolved_candidate(db, row):
+def _resolved_id(db, row):
+    if db is None:
+        return row["chunk_id"]
+    return resolve_watcher_id(db, row["chunk_id"], str(row["content"]).strip(), readonly=True)
+
+
+def _resolved_candidate(db, row, *, resolved_id=None):
     """Resolve read-only in the writer's duplicate-before-reactivation order."""
     if db is None:
         return None
     content = str(row["content"]).strip()
-    row = dict(row, chunk_id=resolve_watcher_id(db, row["chunk_id"], content, readonly=True))
+    row = dict(row, chunk_id=resolved_id if resolved_id is not None else _resolved_id(db, row))
     visibility = _visibility_clause(db, is_hidden_source_class(row.get("source_class")))
     own = db.execute(
         f"SELECT id, source_file, source, archived_at, ({visibility}) FROM chunks "
@@ -208,9 +214,10 @@ def _plan_window(plan, entries, preview, receipt, committed, dry_run):
     if dry_run:
         return
     for row in preview:
-        match = _resolved_candidate(committed, row)
+        resolved_id = _resolved_id(committed, row)
+        match = _resolved_candidate(committed, row, resolved_id=resolved_id)
         if match:
-            if match[0] != row["chunk_id"] or match[1] != row["source_file"]:
+            if match[0] != resolved_id or match[1] != row["source_file"]:
                 receipt["duplicate_content"] += 1
                 receipt["all_duplicate_matches"].append(
                     dict(
