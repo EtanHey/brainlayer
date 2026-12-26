@@ -111,3 +111,65 @@ def test_detect_correction_keeps_true_positives(prompt: str, category: str):
 
 def test_live_correction_cues_match_multiline_direct_correction():
     assert looks_like_live_correction("Some context.\nNo, that's wrong - use the launcher")
+
+
+_SYSTEM_NOTICE = "[SYSTEM NOTIFICATION - NOT USER INPUT]"
+_PR = "#42 (https://example.org/demo/pull/42)"
+_MACHINE_HEADERS = [
+    '[T3 Code: the agent in T3 thread "mcp:launch:abc" sent this message, not the user.]',
+    '[T3 Code: the agent in T3 thread "abc" on linked environment "lab" sent this message, not the user.]',
+    '[T3 Code: scheduled task "timer-1" sent this prompt, not the user typing in this chat.]',
+    'Delegated task "Check output" [completed] in child thread child-1',
+    'Delegated task "Check "output"" [failed] in child thread mcp:launch:abc (…abcd):',
+    'Delegated task "Check output" [interrupted] in child thread child-1 (…1234). Use task_status with taskId task1234 to read the result.',
+    'Delegated task "Check output" [cancelled] in child thread child-2 (…cdef):',
+    _SYSTEM_NOTICE,
+    f"<system-reminder>\n{_SYSTEM_NOTICE}",
+    f"Update on pull request {_PR}, which T3 Code is watching for you:",
+    f"Pull request {_PR} was merged into main by a-bot as abc1234, so T3 Code stopped watching it.",
+    f"Pull request {_PR} was closed without merging, so T3 Code stopped watching it.",
+    f"T3 Code stopped watching pull request {_PR} because it failed to read it from the host 8 times in a row.",
+    f"T3 Code stopped watching pull request {_PR} because the T3 Code server cannot use the host: unavailable.",
+]
+
+
+@pytest.mark.parametrize("header", _MACHINE_HEADERS)
+@pytest.mark.parametrize(
+    ("body", "category"),
+    [
+        ("No, use blue.", "factual"),
+        ("That's wrong.", "factual"),
+        ("Stop.", "preference"),
+        ("That's not right.", "factual"),
+    ],
+)
+def test_machine_envelope_only_suppresses_at_start(header, body, category):
+    message = f"{header}\n\n{body}"
+    if header.startswith("<system-reminder>"):
+        message += "\n</system-reminder>"
+    assert detect_correction(body) == category
+    assert detect_correction(f"I saw this example:\n{message}") == category
+    assert detect_correction(message) is None
+    assert build_correction_tags(message) == []
+
+
+@pytest.mark.parametrize(
+    "opening",
+    [
+        '[T3 Code: the agent in T3 thread "" sent this message, not the user.]',
+        '[T3 Code: scheduled task "" sent this prompt, not the user typing in this chat.]',
+        'Delegated task "Check output" [] in child thread child-1',
+        'Delegated task "Check output" [completed] in child thread ',
+        'Delegated task "Check output" [completed] in child thread child-1 is a quote.',
+        f"Update on pull request {_PR}, which I am watching:",
+        f"Pull request {_PR} was merged into main.",
+        "T3 Code stopped watching pull request #42 yesterday.",
+    ],
+)
+def test_incomplete_machine_header_keeps_correction(opening):
+    assert detect_correction(f"{opening}\nThis is wrong.") == "factual"
+
+
+def test_quoted_notice_does_not_hide_an_independent_reminder():
+    prompt = f"Example: <system-reminder>{_SYSTEM_NOTICE}</system-reminder>\n<system-reminder>wrong</system-reminder>"
+    assert detect_correction(prompt) is None

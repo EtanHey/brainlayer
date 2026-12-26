@@ -17,6 +17,23 @@ _STANDING_RULE_LIVE_CORRECTION = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 
+# T3 emits these headers in the user role. Match the full opening so a
+# correction discussing or quoting a notification still reaches the detector.
+_T3_ID = r'"[^"\s]+"'
+_PR_REF = r"#[0-9]+ \(https?://[^\s)]+\)"
+_MACHINE_HEADER = re.compile(
+    rf"\[T3 Code: the agent in T3 thread {_T3_ID}(?: on linked environment {_T3_ID})? sent this message, not the user\.\]"
+    rf"|\[T3 Code: scheduled task {_T3_ID} sent this prompt, not the user typing in this chat\.\]"
+    r'|Delegated task "[^\r\n]+" \[(?:completed|failed|cancelled|interrupted)\] in child thread [\w:.-]+'
+    r"(?= \(…[^)\r\n]{1,4}\)[.:]|\r?\n|$)"
+    rf"|Update on pull request {_PR_REF}, which T3 Code is watching for you:"
+    rf"|Pull request {_PR_REF} was (?:merged into [^\r\n]+|closed without merging), so T3 Code stopped watching it\."
+    rf"|T3 Code stopped watching pull request {_PR_REF} because "
+    r"(?:it failed to read it from the host [0-9]+ times in a row\.|the T3 Code server cannot use the host:)"
+)
+_SYSTEM_NOTICE = "[SYSTEM NOTIFICATION - NOT USER INPUT]"
+_WRAPPED_NOTICE = re.compile(r"<system-reminder>\s*" + re.escape(_SYSTEM_NOTICE))
+
 _HARNESS_MARKERS = (
     "<system-reminder>",
     "userpromptsubmit hook additional context",
@@ -168,6 +185,9 @@ def should_suppress_correction_detection(prompt: str) -> tuple[bool, str]:
         return (False, "")
     if not prompt:
         return (False, "")
+    opening = prompt.lstrip()
+    if _MACHINE_HEADER.match(opening) or opening.startswith(_SYSTEM_NOTICE) or _WRAPPED_NOTICE.match(opening):
+        return (True, "machine notification")
     if _RELAY_HEADER.search(prompt):
         return (True, "agent-relay header")
     if _FLEET_TICK.search(prompt):
@@ -175,7 +195,9 @@ def should_suppress_correction_detection(prompt: str) -> tuple[bool, str]:
     if is_wrapped_task_notification(prompt):
         return (True, "task-notification wrapper")
 
-    lowered = prompt.lower()
+    # A notice quoted after the user's own words must not trip the generic
+    # reminder marker. Other reminder tags still count.
+    lowered = (_WRAPPED_NOTICE.sub("", prompt) if _SYSTEM_NOTICE in prompt else prompt).lower()
     for marker in _HARNESS_MARKERS:
         if (
             marker in {"<task-notification", "</task-notification>"}
