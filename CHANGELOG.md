@@ -19,8 +19,6 @@
 - Groq rate limiter for enrichment backend (#68)
 
 ### Fixed
-- The search helper now follows a restored database without a restart and refuses to answer while the replacement cannot be opened. BrainBar's own fallback search still needs the restart that the restore steps ask for.
-- `reembed-backfill` now skips notes edited, made ineligible, or given a vector during encoding so an older vector cannot overwrite a newer one.
 - BrainBar's backup busy rejection now carries a structured `error.data.brainlayer_error_code = "backup_snapshot_busy"` (`admitted: false`). The backup client treats that code, the legacy message, or an `isError` tool result that wraps either as busy, so a wrapped rejection no longer unlinks a still-running earlier VACUUM INTO target. `initialize` reports `serverInfo.backupSnapshotInProgress`. An aged, unmarked attempt from the current writer epoch is reclaimed only when BrainBar positively reports no snapshot in progress in that same epoch. A missing, unknown or restarted status keeps the attempt (Refs #1413).
 - `brain_graph.py`: replaced correlated subquery with literal `'claude_code'` — eliminates N+1 subquery on large DBs (PR #62)
 - Removed `tree-sitter>=0.21.0` from core dependencies
@@ -68,6 +66,8 @@
 - BrainBar keeps the last text counts and their time visible during refresh, avoids false gaps when notes arrive, and releases its database read between batches so the write log can reset.
 - Prompt entity cards skip archived, superseded and merged notes. A missing `BRAINLAYER_DB` file now leaves the default database untouched. Paths starting with `~/` resolve under the user’s home folder.
 - Macs without five-minute snapshot recovery retry a failed store snapshot after 15 minutes and then 60 minutes, with at most three attempts per scheduled backup and a last retry by 23:18 local time by default.
+- The search helper now follows a restored database without a restart and refuses to answer while the replacement cannot be opened. BrainBar's own fallback search still needs the restart that the restore steps ask for.
+- `reembed-backfill` now skips notes edited, made ineligible, or given a vector during encoding so an older vector cannot overwrite a newer one.
 
 ## [1.6.38] - 2026-12-26
 
