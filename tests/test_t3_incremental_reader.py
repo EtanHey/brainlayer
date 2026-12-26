@@ -296,3 +296,20 @@ def test_non_append_evidence_reads_whole_thread(lane, change_kind):
     if change_kind == "multiple":
         _event(source, "th-claude")
         assert run().messages_seen == 1
+
+
+@pytest.mark.parametrize("kind", ["no_session_id", "driver_not_watched"])
+def test_thread_that_loses_its_session_is_read_whole(covered, kind):
+    run, source, db = covered
+    column, value = {
+        "no_session_id": ("payload_json", json.dumps({"nativeThreadRef": None})),
+        "driver_not_watched": ("driver", "unwatched"),
+    }[kind]
+    with closing(sqlite3.connect(source)) as conn, conn:
+        conn.execute(
+            f"UPDATE orchestration_v2_projection_provider_threads SET {column}=? WHERE provider_thread_id='pt-claude'",
+            (value,),
+        )
+    _event(source, "th-claude", "provider-thread.updated")
+    run()
+    assert stored(db) == 3
