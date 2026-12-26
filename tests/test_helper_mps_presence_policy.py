@@ -299,7 +299,7 @@ def test_away_release_runs_between_continuous_requests_through_the_real_serve_lo
     unloads_during_request = []
 
     class Model(FakeModel):
-        def embed_texts(self, texts, batch_size=64):
+        def embed_texts(self, texts, batch_size=64, *, between_steps=None):
             in_request.set()
             try:
                 return super().embed_texts(texts, batch_size)
