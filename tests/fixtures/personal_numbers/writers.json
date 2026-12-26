@@ -68,6 +68,10 @@
       "statements": 1,
       "decision": "no text: ids, numbers, dates, hashes, classes, status or fixed words"
     },
+    "scripts/benchmark_search_statistics.py chunks": {
+      "statements": 1,
+      "decision": "other database: generated notes in a temporary SQLite database"
+    },
     "scripts/build_observability_fixture.py chunks": {
       "statements": 6,
       "decision": "other database: a synthetic fixture file"
