@@ -80,7 +80,7 @@ class ScrubAtRestError(RuntimeError):
         # Fixed labels from _CAUSE_CATEGORIES / _MAINTENANCE_GATES only; set by _failure (#1129).
         self.cause = "scrub-refusal"
         self.gate = None
-        self.outcome = {}  # Fixed labels and counts that the refusal prints as well.
+        self.outcome = {"hint": "Check development builds too."} if (self.detail or "").startswith("process:") else {}
 
 
 # Refusal JSON names a wrapped failure only by these fixed labels: never the exception's
@@ -142,6 +142,8 @@ def _failure(exc, cleanup=None):
         error.cause = exc.cause
         error.gate = exc.gate
         error.outcome = dict(exc.outcome)
+        if error.reason == "resume-failed" and (labels := error.outcome.get("resume_failed")):
+            error.args = ("failed to resume services: " + ", ".join(labels),)
         for note in getattr(exc, "__notes__", []):
             error.add_note(note)
     if cleanup is not None:
@@ -498,9 +500,12 @@ def _guarded_window(config, body):
         try:
             resume_failures = maintenance._resume_services(config.repo_root, tuple(reversed(LIVE_SERVICES)), booted_out)
             if resume_failures:
-                waiting = _jobs_waiting(*(exc for _, exc in resume_failures))
+                waiting.update(_jobs_waiting(*(exc for _, exc in resume_failures)))
+                labels = [maintenance._launchd_label(name) for name, _ in resume_failures if name in LIVE_SERVICES]
+                if labels:
+                    waiting["resume_failed"] = labels
                 error = ScrubAtRestError(
-                    f"failed to resume services: count={len(resume_failures)}", reason="resume-failed"
+                    f"failed to resume services: {', '.join(labels) or 'supervisor'}", reason="resume-failed"
                 )
                 if failure is None:
                     failure = error

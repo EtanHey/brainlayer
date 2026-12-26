@@ -22,7 +22,7 @@ def fleet(tmp_path, monkeypatch):
 
     def launchctl(args, **kwargs):
         if args[1] == "disable":
-            assert json.loads(marker.read_text())["pid_start_time"] == "current"
+            assert json.loads(maintenance._watchdog_hold_path().read_text())["pid_start_time"] == "current"
             state["disabled"] = True
         if args[1] == "enable":
             state["disabled"] = False
@@ -32,7 +32,11 @@ def fleet(tmp_path, monkeypatch):
         return subprocess.CompletedProcess(args, 0, "", "")
 
     monkeypatch.setattr(maintenance, "run_command", launchctl)
-    monkeypatch.setattr(maintenance, "is_launchd_label_disabled", lambda *a, **k: state["disabled"])
+    monkeypatch.setattr(
+        maintenance,
+        "is_launchd_label_disabled",
+        lambda label, **k: label.endswith("fleet-watchdog") and state["disabled"],
+    )
     monkeypatch.setattr(maintenance, "_service_is_loaded", lambda *a, **k: state["loaded"])
     monkeypatch.setattr(maintenance, "_bootout_service", lambda _: state.update(loaded=False) or True)
     monkeypatch.setattr(maintenance, "_resume_service", lambda *_: launchctl(["launchctl", "bootstrap"]))
@@ -141,3 +145,110 @@ def test_sigterm_unwinds_guarded_entry_and_restores_handler(fleet, monkeypatch, 
     assert error.value.code == 143
     assert signal.getsignal(signal.SIGTERM) == previous
     assert not state["disabled"] and state["loaded"] and not marker.exists()
+
+
+@pytest.fixture
+def jobs(fleet, monkeypatch):
+    loaded = {"fleet-watchdog", "throughput-watchdog", "tier0-watchdog", "health-check", "watch", "drain"}
+    monkeypatch.setattr(maintenance, "_service_is_loaded", lambda name, **kw: name in loaded)
+    monkeypatch.setattr(maintenance, "_bootout_service", lambda name: loaded.discard(name) or False)
+    monkeypatch.setattr(maintenance, "_resume_service", lambda root, name: loaded.add(name))
+    return loaded
+
+
+def test_revivers_cannot_run_between_stop_and_resume(fleet, jobs):
+    marker, _, _ = fleet
+    before, receipt = jobs.copy(), {}
+    maintenance._quiesce_services(maintenance.DEFAULT_SERVICES, receipt)
+    # Tier 0 can start health-check, which, like throughput-watchdog, can start watch.
+    if jobs & {"throughput-watchdog", "tier0-watchdog", "health-check"}:
+        jobs.add("watch")
+    assert not jobs
+    assert maintenance._resume_services(marker.parent, maintenance.DEFAULT_SERVICES, receipt) == []
+    assert jobs == before
+
+
+def test_error_but_gone_then_later_refusal(fleet, jobs, monkeypatch):
+    marker, _, _ = fleet
+    before, receipt = jobs.copy(), {}
+    stop = maintenance._bootout_service
+
+    def refuse(name):
+        if name == "drain":
+            raise OSError("refused")
+        return stop(name)
+
+    monkeypatch.setattr(maintenance, "_bootout_service", refuse)
+    monkeypatch.setattr(maintenance, "QUIESCE_EXIT_TIMEOUT_SECONDS", 0)
+    with pytest.raises(maintenance.MaintenanceAbort, match="drain"):
+        maintenance._quiesce_services(("watch", "drain"), receipt)
+    assert "watch" not in jobs
+    assert maintenance._resume_services(marker.parent, ("watch", "drain"), receipt) == []
+    assert jobs == before
+
+
+def recovery_runner(jobs):
+    def recover(args):
+        name = args[-1].removesuffix(".plist").split(".")[-1].removeprefix("brainlayer-")
+        if args[1] == "bootstrap":
+            jobs.add(name)
+        if args[1] == "print" and name not in jobs:
+            return subprocess.CompletedProcess(args, 113, "", "Could not find service")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    return recover
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+def test_dead_owner_restores_stopped_jobs_before_next_hold(fleet, jobs, disabled):
+    marker, state, alerts = fleet
+    state["disabled"] = disabled
+    if disabled:
+        jobs.remove("fleet-watchdog")
+    before = jobs.copy()
+    maintenance._quiesce_services(maintenance.DEFAULT_SERVICES, {})
+    marker.write_text(json.dumps(dict(json.loads(marker.read_text()), pid=12345)))
+
+    maintenance.recover_fleet_watchdog_hold(path=marker, command_runner=recovery_runner(jobs), alert_path=alerts)
+    assert jobs == before and not marker.exists()
+
+
+@pytest.mark.parametrize("action", ["quiesce", "resume"])
+def test_operator_during_hold(fleet, jobs, tmp_path, monkeypatch, action):
+    from tests.test_fleet_watchdog import InstallerHarness
+
+    harness = InstallerHarness(tmp_path)
+    setup = harness.run("fleet-watchdog")
+    assert setup.process.returncode == 0, setup.process.stderr
+    monkeypatch.setattr(maintenance, "PAUSE_SENTINEL_PATH", harness.home / ".local/share/brainlayer/pause.sentinel")
+    receipt = {}
+    maintenance._quiesce_services(("watch",), receipt)
+    result = harness.run("fleet-watchdog-" + action)
+    if action == "resume":
+        assert result.process.returncode and "maintenance hold" in result.process.stderr and not result.commands
+    else:
+        assert result.process.returncode == 0, result.process.stderr
+    assert maintenance._resume_services(tmp_path, ("watch",), receipt) == []
+    assert ("fleet-watchdog" in jobs) == (action == "resume")
+    assert "watch" in jobs and not maintenance._watchdog_hold_path().exists()
+
+
+def test_crash_inside_bootout_waits_for_late_exit(fleet, jobs, monkeypatch):
+    marker, _, alerts = fleet
+    before = jobs.copy()
+    stop = maintenance._bootout_service
+
+    def crash(service):
+        if service == "watch":
+            raise SystemExit(9)
+        return stop(service)
+
+    monkeypatch.setattr(maintenance, "_bootout_service", crash)
+    with pytest.raises(SystemExit):
+        maintenance._quiesce_services(("watch",), {})
+    marker.write_text(json.dumps(dict(json.loads(marker.read_text()), pid=12345)))
+    assert "watch" in jobs
+    monkeypatch.setattr(maintenance, "sleep", lambda _: jobs.remove("watch"))
+
+    maintenance.recover_fleet_watchdog_hold(path=marker, command_runner=recovery_runner(jobs), alert_path=alerts)
+    assert jobs == before and not marker.exists()

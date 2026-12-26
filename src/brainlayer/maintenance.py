@@ -54,6 +54,7 @@ from .writer_policy import configure_writer_wal_policy
 PAUSE_SENTINEL_PATH = DEFAULT_PAUSE_SENTINEL_PATH
 
 MAINTENANCE_DATASET = "brainlayer-maintenance"
+_REVIVERS = ("throughput-watchdog", "tier0-watchdog", "health-check")
 DEFAULT_SERVICES = ("watch", "index", "drain")
 REFEED_SERVICES = ("watch", "index")
 EXPECTED_WRITER_PATTERNS = (
@@ -530,12 +531,12 @@ def _watchdog_hold_path() -> Path:
 
 
 @contextmanager
-def _watchdog_hold_lock(path: Path):
+def _watchdog_hold_lock(path: Path, *, wait=False):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(path.with_suffix(".lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         except BlockingIOError:
             raise MaintenanceAbort(
                 "watchdog hold busy", detail=f"hold-active:{_launchd_label('fleet-watchdog')}"
@@ -578,10 +579,68 @@ def _recover_watchdog_hold(path: Path, command_runner=None, alert_path: Path | N
         return False
     if owner_alive:
         raise MaintenanceAbort("watchdog hold owner alive", detail=f"hold-active:{_launchd_label('fleet-watchdog')}")
-    if _watchdog_recovery_paused(path):
-        raise MaintenanceAbort("watchdog recovery paused", detail=f"hold-state:{_launchd_label('fleet-watchdog')}")
+    from .scrub_at_rest import LIVE_SERVICES
+
+    record = json.loads(path.read_text())
+    jobs = record.get("jobs", [])
+    allowed = set(LIVE_SERVICES) - {"fleet-watchdog", "enrichment"}
+    if (
+        not isinstance(jobs, list)
+        or any(name not in allowed for name in jobs)
+        or type(record.get("operator_disabled", False)) is not bool
+    ):
+        raise MaintenanceAbort("unknown jobs in watchdog hold")
     runner = command_runner or (lambda args: run_command(args, check=False))
     target = f"gui/{os.getuid()}"
+    # A crash inside bootout can leave one request in flight. As in
+    # _went_down, give launchd its exit window before trusting "loaded".
+    stopping = record.get("stopping")
+    if stopping is not None:
+        if stopping not in jobs and stopping != "fleet-watchdog":
+            raise MaintenanceAbort("unknown stop in watchdog hold")
+        deadline = monotonic() + QUIESCE_EXIT_TIMEOUT_SECONDS
+        while is_launchd_label_loaded(_launchd_label(stopping), command_runner=runner) is True:
+            if monotonic() >= deadline:
+                break
+            sleep(0.1)
+    payload, active, _ = pause_sentinel_state(path.with_name("pause.sentinel"), strict=True)
+    keep_down = _maintenance_keep_down_services() | set(record.get("keep_down", []))
+    # Replay only jobs observed loaded before their stop. A prior attempt
+    # may already have restored some of them, or died after journaling.
+    failed = []
+    for service in reversed(jobs):
+        label = _launchd_label(service)
+        try:
+            if service in keep_down or (active and pause_applies_to_label(payload, label)):
+                continue
+            loaded = is_launchd_label_loaded(label, command_runner=runner)
+            if loaded is True:
+                continue
+            disabled = is_launchd_label_disabled(label, command_runner=runner)
+            if disabled is True:
+                continue
+            if loaded is False and disabled is False:
+                plist = Path.home() / "Library/LaunchAgents" / f"{label}.plist"
+                runner(["launchctl", "bootstrap", target, str(plist)])
+                if is_launchd_label_loaded(label, command_runner=runner) is True:
+                    continue
+        except Exception:
+            pass
+        failed.append(label)
+    if failed:
+        record["jobs"] = [name for name in jobs if _launchd_label(name) in failed]
+        _write_hold(path, record | {"stopping": None})
+    if not record.get("operator_disabled"):
+        _recover_fleet_service(path, runner, target, alert_path)
+    if failed:
+        raise MaintenanceAbort("could not restore " + ", ".join(failed))
+    path.unlink()
+    return True
+
+
+def _recover_fleet_service(path, runner, target, alert_path):
+    if _watchdog_recovery_paused(path):
+        raise MaintenanceAbort("watchdog recovery paused", detail=f"hold-state:{_launchd_label('fleet-watchdog')}")
     label = _launchd_label("fleet-watchdog")
     plist = Path.home() / "Library/LaunchAgents" / f"{label}.plist"
     for args in (["launchctl", "enable", f"{target}/{label}"], ["launchctl", "bootstrap", target, str(plist)]):
@@ -595,8 +654,6 @@ def _recover_watchdog_hold(path: Path, command_runner=None, alert_path: Path | N
     report(
         "fleet-watchdog-hold", "BrainLayer recovered a stale fleet-watchdog hold; supervisor restored", path=alert_path
     )
-    path.unlink()
-    return True
 
 
 def recover_fleet_watchdog_hold(
@@ -690,20 +747,20 @@ def _quiesce_services(services: Sequence[str], booted_out: dict[str, Any], now_f
             raise MaintenanceAbort(
                 "watchdog disabled state unknown", detail=f"state:{_launchd_label('fleet-watchdog')}"
             )
-        if not disabled:
-            start = _pid_start_time(os.getpid())
-            if not start:
-                raise MaintenanceAbort(
-                    "watchdog owner unknown", detail=f"hold-state:{_launchd_label('fleet-watchdog')}"
-                )
-            _atomic_write(
-                path, {"pid": os.getpid(), "pid_start_time": start, "started_at": dt.datetime.now(dt.UTC).isoformat()}
-            )
-            fd = os.open(path.parent, os.O_RDONLY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+        start = _pid_start_time(os.getpid())
+        if not start:
+            raise MaintenanceAbort("watchdog owner unknown", detail=f"hold-state:{_launchd_label('fleet-watchdog')}")
+        _write_hold(
+            path,
+            dict(
+                pid=os.getpid(),
+                pid_start_time=start,
+                started_at=dt.datetime.now(dt.UTC).isoformat(),
+                operator_disabled=disabled,
+                jobs=[],
+                keep_down=sorted(_maintenance_keep_down_services().intersection((*services, *_REVIVERS))),
+            ),
+        )
         booted_out[_WATCHDOG_DISABLED_BEFORE] = disabled
         if not disabled:
             try:
@@ -714,12 +771,33 @@ def _quiesce_services(services: Sequence[str], booted_out: dict[str, Any], now_f
                 raise MaintenanceAbort(
                     "watchdog hold failed", detail=f"disable:{_launchd_label('fleet-watchdog')}"
                 ) from None
-    services = ("fleet-watchdog", *(service for service in services if service != "fleet-watchdog"))
-    for service in services:
+    # Stop the healers first, including a health tick already past its marker check.
+    for service in dict.fromkeys(("fleet-watchdog", *_REVIVERS, *services)):
         ran_before = _service_is_loaded(service, timeout=QUIESCE_EXIT_TIMEOUT_SECONDS)
+        if service in _REVIVERS and not ran_before:
+            continue
+        if ran_before and service not in {"enrichment", "enrich"}:
+            with _watchdog_hold_lock(path, wait=True):
+                record = json.loads(path.read_text())
+                record["stopping"] = service
+                if service != "fleet-watchdog":
+                    record["jobs"].append(service)
+                _write_hold(path, record)
+            booted_out[service] = True  # SIGTERM inside the call must also unwind this stop.
         _stop_launchd_service(service, booted_out, ran_before=ran_before)
         if service == "fleet-watchdog" and not disabled:
             booted_out[service] = True  # An owned hold must restore even an already-absent supervisor.
+    with _watchdog_hold_lock(path, wait=True):
+        _write_hold(path, json.loads(path.read_text()) | {"stopping": None})
+
+
+def _write_hold(path, record):
+    _atomic_write(path, record)
+    fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def _clean_git_env() -> dict[str, str]:
@@ -879,19 +957,12 @@ def _resume_services(
     keep_down = _maintenance_keep_down_services()
     held = loaded_before is not None and _WATCHDOG_DISABLED_BEFORE in loaded_before
     if held:
-        services = (*(service for service in services if service != "fleet-watchdog"), "fleet-watchdog")
+        services = tuple(service for service in services if service not in _REVIVERS and service != "fleet-watchdog")
+        services += tuple(service for service in reversed(_REVIVERS) if loaded_before.get(service))
     for service in services:
         if service in {"enrich", "enrichment"}:
             print(f"service {service} is retired; leaving it down", file=sys.stderr)
             continue
-        if service == "fleet-watchdog" and held:
-            if loaded_before[_WATCHDOG_DISABLED_BEFORE]:
-                continue  # Never undo an operator disable.
-            try:
-                run_command(["launchctl", "enable", f"gui/{os.getuid()}/{_launchd_label(service)}"], check=True)
-            except Exception as exc:
-                failures.append((service, exc))
-                continue
         if loaded_before is not None and not loaded_before.get(service, False):
             print(f"maintenance did not boot out service {service}; leaving it down", file=sys.stderr)
             continue
@@ -906,10 +977,31 @@ def _resume_services(
             continue
         try:
             _resume_service(repo_root, service)
-            if service == "fleet-watchdog" and held:
-                _watchdog_hold_path().unlink(missing_ok=True)
         except Exception as exc:
             failures.append((service, exc))
+    if held:
+        path = _watchdog_hold_path()
+        try:
+            with _watchdog_hold_lock(path, wait=True):
+                record = json.loads(path.read_text())
+                # Keep only unresolved jobs if a later recovery is needed.
+                paused = not record["operator_disabled"] and _watchdog_recovery_paused(path)
+                if failures or paused:
+                    failed = {name for name, _ in failures}
+                    record["jobs"] = [name for name in record["jobs"] if name in failed]
+                    _write_hold(path, record | {"stopping": None})
+                if paused:
+                    return failures  # Preserve the marker until the pause expires.
+                if not record["operator_disabled"]:
+                    run_command(
+                        ["launchctl", "enable", f"gui/{os.getuid()}/{_launchd_label('fleet-watchdog')}"], check=True
+                    )
+                    if loaded_before.get("fleet-watchdog"):
+                        _resume_service(repo_root, "fleet-watchdog")
+                if not failures:
+                    path.unlink()
+        except Exception as exc:
+            failures.append(("fleet-watchdog", exc))
     return failures
 
 

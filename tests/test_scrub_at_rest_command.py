@@ -517,7 +517,8 @@ def test_live_cli_accepts_verified_backup_older_than_six_hours(db, live_guard):
     assert all(token not in result.output for token in TOKENS.values())
 
 
-def test_resume_failure_is_value_free_and_other_services_still_resume(db, live_guard, monkeypatch):
+@pytest.mark.parametrize("cli", [False, True])
+def test_resume_failure_is_value_free_and_other_services_still_resume(db, live_guard, monkeypatch, cli):
     from brainlayer import maintenance
     from brainlayer import scrub_at_rest as module
 
@@ -529,10 +530,22 @@ def test_resume_failure_is_value_free_and_other_services_still_resume(db, live_g
         resume(root, service)
 
     monkeypatch.setattr(maintenance, "_resume_service", fail_one)
-    with pytest.raises(module.ScrubAtRestError) as error:
-        module.scrub_at_rest(db.db_path, allow_live_db=True, expect_rows=live_guard.total)
-    assert error.value.reason == "resume-failed"
-    assert TOKENS["google_client_secret"] not in str(error.value)
+    if cli:
+        result = CliRunner().invoke(
+            app, ["scrub-at-rest", "--db", str(db.db_path), "--allow-live-db", "--expect-rows", str(live_guard.total)]
+        )
+        assert result.exit_code == 1
+        payload = json.loads(result.stdout)
+        assert payload["reason"] == "resume-failed"
+        assert payload["resume_failed"] == ["com.brainlayer.drain"]
+        assert TOKENS["google_client_secret"] not in result.output
+    else:
+        with pytest.raises(module.ScrubAtRestError) as error:
+            module.scrub_at_rest(db.db_path, allow_live_db=True, expect_rows=live_guard.total)
+        assert error.value.reason == "resume-failed"
+        assert error.value.outcome == {"resume_failed": ["com.brainlayer.drain"]}
+        assert "com.brainlayer.drain" in str(error.value)
+        assert TOKENS["google_client_secret"] not in str(error.value)
     assert ("resume", "brainbar-daemon") in live_guard.events
 
 
@@ -931,6 +944,7 @@ def test_remaining_brainbar_process_names_gate(monkeypatch, name):
     with pytest.raises(module.ScrubAtRestError) as error:
         module._check_no_brainbar_processes()
     assert error.value.detail == "process:" + name
+    assert "development builds" in error.value.outcome["hint"]
 
 
 def test_unknown_launchd_state_names_service(db, live_guard, monkeypatch):
@@ -997,6 +1011,8 @@ def test_daemon_cannot_revive_ui_during_bootout(db, live_guard, monkeypatch):
     assert result["tables"]["chunks"]["rows"] == 1
     stops = [event[1] for event in live_guard.events if isinstance(event, tuple) and event[0] == "stop"]
     assert stops.index("brainbar-daemon") < stops.index("brainbar")
+    resumes = [event[1] for event in live_guard.events if isinstance(event, tuple) and event[0] == "resume"]
+    assert resumes.index("brainbar") < resumes.index("brainbar-daemon")
 
 
 @pytest.mark.parametrize("code", [0, 1, 75])
