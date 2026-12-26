@@ -1188,7 +1188,11 @@ final class SocketIntegrationTests: XCTestCase {
             defer { close(lock) }
             let pending = Data(#"{"content":"still waiting","tags":["waiting"],"importance":5,"source":"mcp"}"#.utf8)
             db.onStoreTransactionForTesting = {
-                XCTAssertEqual(flock(lock, LOCK_EX | LOCK_NB), 0)
+                let deadline = DispatchTime.now() + .seconds(1)
+                while flock(lock, LOCK_EX | LOCK_NB) != 0 {
+                    guard errno == EWOULDBLOCK, DispatchTime.now() < deadline else { return XCTFail("cannot hold queue lock") }
+                    Thread.sleep(forTimeInterval: 0.002)
+                }
                 do { try pending.write(to: queue) } catch { XCTFail("Cannot seed pending line: \(error)") }
             }
             defer { db.onStoreTransactionForTesting = nil }

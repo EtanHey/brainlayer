@@ -2323,6 +2323,83 @@ No results found.
 
     // MARK: - brain_store queue fallback
 
+    func testLockedReplayStopsAtFirstOfTwoHundredNotes() throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("brainbar.db").path
+        let queue = dir.appendingPathComponent("pending-stores.jsonl")
+        let restore = setPendingStoreQueuePath(queue)
+        defer { restore() }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let backlog = (0..<200).map { "waiting-\($0)" }
+        let lines = backlog.map { #"{"content":"\#($0)","chunk_id":"id-\#($0)","tags":[],"importance":5,"source":"mcp"}"# }
+        try (lines.joined(separator: "\n") + "\n").write(to: queue, atomically: true, encoding: .utf8)
+
+        // Isolate the request's pass from startup and deferred retries.
+        let drains = DispatchQueue(label: "test.locked-backlog")
+        let router = MCPRouter(profile: "full", pendingStoreDrainQueue: drains)
+        drains.suspend()
+        defer { drains.resume(); XCTAssertTrue(router.stopPendingStoreDrains()) }
+        router.setDatabase(db)
+        var writer: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(path, &writer, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil), SQLITE_OK)
+        let handle = try XCTUnwrap(writer)
+        defer { sqlite3_close(handle) }
+        XCTAssertEqual(sqlite3_exec(handle, "BEGIN IMMEDIATE", nil, nil, nil), SQLITE_OK)
+        var attempts = 0
+        db.onStoreTransactionForTesting = { attempts += 1 }
+        let request = toolCall(id: 1, name: "brain_store", arguments: ["content": "incoming"])
+        let result = try XCTUnwrap(router.handle(request)["result"] as? [String: Any])
+        db.onStoreTransactionForTesting = nil
+        XCTAssertEqual(result["status"] as? String, "DEFERRED")
+        XCTAssertEqual(attempts, 2, "one direct write and one replay attempt")
+        let pending = try String(contentsOf: queue, encoding: .utf8).split(separator: "\n").map(String.init)
+        XCTAssertEqual(pending.count, 201)
+        XCTAssertEqual(Array(pending.dropFirst().dropLast()), Array(lines.dropFirst()))
+        XCTAssertEqual(sqlite3_exec(handle, "ROLLBACK", nil, nil, nil), SQLITE_OK)
+        _ = db.flushPendingStores()
+        XCTAssertEqual(db.pendingStoreQueueSnapshot().depth, 0)
+        XCTAssertEqual(try chunkContents(path: path).sorted(), (backlog + ["incoming"]).sorted())
+    }
+
+    func testTenContendedStoresShareOneRepeatingScanForDamagedLine() throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let queue = dir.appendingPathComponent("pending-stores.jsonl")
+        let restore = setPendingStoreQueuePath(queue)
+        defer { restore() }
+        let db = BrainDatabase(path: dir.appendingPathComponent("brainbar.db").path)
+        defer { db.close() }
+        try Data("damaged\n".utf8).write(to: queue)
+        let drains = DispatchQueue(label: "test.shared-scan")
+        let router = MCPRouter(profile: "full", pendingStoreDrainQueue: drains)
+        let repeating = DispatchSemaphore(value: 0)
+        let once = DispatchSemaphore(value: 0)
+        router.observeScanScheduledForTesting { ownsRetry in
+            (ownsRetry ? repeating : once).signal()
+        }
+        let lock = open(dir.appendingPathComponent(".pending-stores.jsonl.lock").path, O_CREAT | O_RDWR, 0o600)
+        guard lock >= 0 else { return XCTFail("cannot open queue lock") }
+        drains.suspend()
+        defer { XCTAssertTrue(router.stopPendingStoreDrains()) }
+        do {
+            defer { close(lock); drains.resume() }
+            XCTAssertEqual(flock(lock, LOCK_EX | LOCK_NB), 0)
+            router.setDatabase(db)
+            for id in 1...10 {
+                let request = toolCall(id: id, name: "brain_store", arguments: ["content": "contended-\(id)"])
+                let result = try XCTUnwrap(router.handle(request)["result"] as? [String: Any])
+                XCTAssertEqual(result["status"] as? String, "STORED")
+            }
+        }
+        let deadline = DispatchTime.now() + .seconds(5)
+        // Startup and ten handoffs yield one owner and ten single passes.
+        for _ in 1...10 { XCTAssertEqual(once.wait(timeout: deadline), .success) }
+        XCTAssertEqual(repeating.wait(timeout: deadline), .success)
+        XCTAssertEqual(repeating.wait(timeout: deadline), .success, "damaged line keeps the owner retrying")
+    }
+
     func testStoresDuringHundredNoteDrainAreKeptExactlyOnce() throws {
         let dir = makeTempTestDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }

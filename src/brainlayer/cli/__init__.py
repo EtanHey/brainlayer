@@ -5433,7 +5433,7 @@ def flush(
                         skipped += 1
                         remaining.append(line)
                         continue
-                    content = item.get("content")
+                    content = item.get("content") if isinstance(item, dict) else None
                     if not content:
                         skipped += 1
                         remaining.append(line)

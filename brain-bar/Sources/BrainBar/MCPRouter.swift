@@ -174,6 +174,7 @@ final class MCPRouter: @unchecked Sendable {
         let onFlushed: (@Sendable ([BrainDatabase.FlushedPendingStore]) -> Void)?
         var stopped = false // Accessed only on the serial drain queue.
 #if DEBUG
+        var onScanScheduledForTesting: (@Sendable (Bool) -> Void)?
         var onUnreadableTargetRetryForTesting: (@Sendable (String) -> Void)?
 #endif
 
@@ -362,6 +363,10 @@ final class MCPRouter: @unchecked Sendable {
     }
 
     // Configure before releasing the injected drain queue in a synthetic test.
+    func observeScanScheduledForTesting(_ observer: @escaping @Sendable (Bool) -> Void) {
+        pendingStoreDrainScheduler.onScanScheduledForTesting = observer
+    }
+
     func observeUnreadablePendingStoreRetryForTesting(_ observer: @escaping @Sendable (String) -> Void) {
         pendingStoreDrainScheduler.onUnreadableTargetRetryForTesting = observer
     }
@@ -506,7 +511,7 @@ final class MCPRouter: @unchecked Sendable {
         // replay can hold it across DB writes, so never block the caller
         // (setDatabases runs on BrainBarServer.queue during initialization).
         let scheduler = pendingStoreDrainScheduler
-        Self.scheduleExistingPendingStoreScan(scheduler: scheduler, db: db, delay: 0)
+        Self.scheduleExistingPendingStoreScan(scheduler: scheduler, db: db)
     }
 
     /// Resume durable stores queued while the socket's VACUUM INTO was running.
@@ -565,45 +570,39 @@ final class MCPRouter: @unchecked Sendable {
 
     private static func scheduleExistingPendingStoreScan(
         scheduler: PendingStoreDrainScheduler,
-        db: BrainDatabase,
-        delay: TimeInterval
+        db: BrainDatabase
     ) {
-        scheduler.queue.asyncAfter(deadline: .now() + delay) { [weak scheduler, weak db] in
+        scheduler.queue.async { [weak scheduler, weak db] in
             guard let scheduler, let db, db.isOpen else { return }
             guard !scheduler.stopped else { return }
             scheduler.backupGate.withDrain {
-                guard let snapshot = db.pendingStoreQueueSnapshotIfReadable() else {
-                    scheduleExistingPendingStoreScan(
-                        scheduler: scheduler,
-                        db: db,
-                        delay: min(
-                            pendingStoreDrainMaxDelay,
-                            max(pendingStoreDrainInitialDelay, delay * 2)
-                        )
-                    )
-                    return
-                }
-                if snapshot.depth > 0 {
-                    Self.scheduleScannedQueueFlush(
-                        scheduler: scheduler,
-                        db: db,
-                        delay: Self.pendingStoreDrainInitialDelay
-                    )
-                }
+                guard db.pendingStoreQueueSnapshotIfReadable()?.depth != 0 else { return }
+                // New requests still get a prompt pass during backoff. Only one pass owns retries.
+                let key = "scan:\(ObjectIdentifier(db))"
+                scheduleScannedQueueFlush(
+                    scheduler: scheduler, db: db, delay: pendingStoreDrainInitialDelay,
+                    retryKey: scheduler.registry.insert(key) ? key : nil
+                )
             }
         }
     }
 
-    /// One flush visits the entire scan, including legacy entries without chunk IDs.
-    /// Retry while any work remains, even if the first identity was already drained.
     private static func scheduleScannedQueueFlush(
         scheduler: PendingStoreDrainScheduler,
         db: BrainDatabase,
-        delay: TimeInterval
+        delay: TimeInterval,
+        retryKey: String?
     ) {
+#if DEBUG
+        scheduler.onScanScheduledForTesting?(retryKey != nil)
+#endif
         scheduler.queue.asyncAfter(deadline: .now() + delay) { [weak scheduler, weak db] in
-            guard let scheduler, let db, db.isOpen else { return }
-            guard !scheduler.stopped else { return }
+            guard let scheduler else { return }
+            var rescheduled = false
+            defer {
+                if let retryKey, !rescheduled { scheduler.registry.remove(retryKey) }
+            }
+            guard let db, db.isOpen, !scheduler.stopped else { return }
             scheduler.backupGate.withDrain {
                 let flushedStores = db.flushPendingStores(
                     busyTimeoutMillis: mcpStoreBusyTimeoutMillis,
@@ -612,21 +611,11 @@ final class MCPRouter: @unchecked Sendable {
                 if !flushedStores.isEmpty {
                     scheduler.onFlushed?(flushedStores)
                 }
-                guard let after = db.pendingStoreQueueSnapshotIfReadable() else {
-                    scheduleScannedQueueFlush(
-                        scheduler: scheduler,
-                        db: db,
-                        delay: min(delay * 2, 60)
-                    )
-                    return
-                }
-                if after.depth > 0 {
-                    scheduleScannedQueueFlush(
-                        scheduler: scheduler,
-                        db: db,
-                        delay: min(delay * 2, 60)
-                    )
-                }
+                guard let retryKey, db.isOpen, db.pendingStoreQueueSnapshotIfReadable()?.depth != 0 else { return }
+                scheduleScannedQueueFlush(
+                    scheduler: scheduler, db: db, delay: min(delay * 2, 60), retryKey: retryKey
+                )
+                rescheduled = true
             }
         }
     }
@@ -2232,7 +2221,7 @@ final class MCPRouter: @unchecked Sendable {
         ],
         [
             "name": "brain_store",
-            "description": "Store a decision, correction, bug cause or learning. STORED|DUPLICATE|MERGED|DEFERRED = success, do NOT re-store (DEFERRED is queued and will be stored). REJECTED|ERROR store nothing, no status or chunk_id. A busy queue allows direct writes. Append lock timeout means ERROR. Use brain_digest for long text.",
+            "description": "Store a decision, correction, bug cause or learning so future sessions find it. STORED|DUPLICATE|MERGED|DEFERRED = success, do NOT re-store (DEFERRED is queued and will be stored). REJECTED|ERROR store nothing, no status or chunk_id. Append lock timeout means ERROR. Use brain_digest for long text.",
             "annotations": MCPRouter.writeAnnotations,
             "inputSchema": MCPRouter.limitedInputSchema([
                 "type": "object",

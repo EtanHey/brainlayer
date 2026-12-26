@@ -524,21 +524,6 @@ def _queue_store(item: dict):
             f.flush()
             _fsync(f.fileno())
 
-        # Never trim: every line here was acknowledged with a durably-queued
-        # receipt that forbade the caller keeping a fallback copy, so dropping
-        # the oldest silently deletes an accepted memory. Depth is bounded by
-        # outage length and the replay empties the file once writes recover;
-        # past _QUEUE_MAX_SIZE we only warn.
-        try:
-            lines = _pending_store_lines(path)
-            if len(lines) > _QUEUE_MAX_SIZE:
-                logger.warning(
-                    "Pending store queue depth %d exceeds soft limit %d; retaining all acknowledged entries",
-                    len(lines),
-                    _QUEUE_MAX_SIZE,
-                )
-        except Exception:
-            logger.debug("Queue depth check failed (non-critical)", exc_info=True)
     return path
 
 

@@ -2382,15 +2382,6 @@ final class BrainDatabase: @unchecked Sendable {
                         if try hasStoredQueuedItem(queueID: queueID) {
                             continue
                         }
-                    } catch {
-                        DeferredStoreTelemetry.record("replay_failed", dbPath: self.path, queueID: queueID, chunkID: chunkID,
-                                                     origin: item.telemetry, queuedAt: item.queuedAt)
-                        NSLog("[BrainBar] Failed pending store dedupe lookup for %@: %@", queueID, String(describing: error))
-                        remaining.append(replayLine)
-                        continue
-                    }
-
-                    do {
                         let stored = try store(
                             content: item.content,
                             tags: item.tags,
@@ -2422,6 +2413,12 @@ final class BrainDatabase: @unchecked Sendable {
                                                      origin: item.telemetry, queuedAt: item.queuedAt)
                         NSLog("[BrainBar] Failed to flush pending store item: %@", String(describing: error))
                         remaining.append(replayLine)
+                        // A competing writer blocks the whole pass. Leave the suffix byte-for-byte intact.
+                        if let code = (error as? DBError)?.sqliteCode,
+                           (code & 0xFF) == SQLITE_BUSY || (code & 0xFF) == SQLITE_LOCKED {
+                            remaining.append(contentsOf: lines[(lineIndex + 1)...])
+                            break
+                        }
                     }
                 }
 
