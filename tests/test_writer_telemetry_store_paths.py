@@ -180,3 +180,31 @@ def test_direct_store_memory_emits_interactive_transaction_span(tmp_path, monkey
     assert events[0]["lane"] == "interactive"
     assert events[0]["rows_planned"] == 1
     assert events[0]["outcome"] == "commit"
+
+
+def test_one_note_normalizes_each_sql_text_once(tmp_path, monkeypatch):
+    _configure(monkeypatch, tmp_path)
+    store = VectorStore(tmp_path / "brainlayer.db")
+    writer_telemetry._cached_fingerprint.cache_clear()
+    reports = []
+    replacements = []
+    original = writer_telemetry.fingerprint_sql
+    pattern = writer_telemetry._BLOCK_COMMENT_RE
+
+    def observe(sql):
+        reports.append(sql)
+        return original(sql)
+
+    def count_sub(replacement, sql):
+        replacements.append(sql)
+        return pattern.sub(replacement, sql)
+
+    monkeypatch.setattr(writer_telemetry, "fingerprint_sql", observe)
+    monkeypatch.setattr(writer_telemetry, "_BLOCK_COMMENT_RE", SimpleNamespace(sub=count_sub))
+    try:
+        assert store_memory(store=store, embed_fn=None, content="One invented timing note", memory_type="note")["id"]
+    finally:
+        store.close()
+    assert len(reports) > len(set(reports)) > 1
+    assert len(replacements) == len(set(reports))
+    assert set(replacements) == set(reports)

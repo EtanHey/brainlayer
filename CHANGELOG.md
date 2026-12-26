@@ -21,6 +21,7 @@
 ### Fixed
 - `brew upgrade --cask` opens BrainBar again after the upgrade when the cask quits it. That copy blocked `brainlayer brainbar activate`, which then stopped the daemon too, until a person quit the copy. An activation that somebody starts now asks such a copy to quit first. If the copy does not quit, activation names it and leaves the services as they are.
 - Doctor and nightly vector checks skip setup on healthy stores and still repair outdated search triggers. Full startup skips complete tag and search pointer refills.
+- Python writes reuse SQL fingerprints and stop tracing finished transactions to avoid growing overhead on reused connections.
 - Stop treating T3 agent messages, task results, scheduled prompts, PR watch updates and system notifications as user corrections.
 - Macs without five-minute snapshot recovery retry a failed store snapshot after 15 minutes and then 60 minutes, with at most three attempts per scheduled backup.
 - A scheduled job cut off by a restart is tried again the same day instead of waiting for its next scheduled time, at most twice per run. A backup whose snapshot was already verified continues with the upload.
