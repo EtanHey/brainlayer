@@ -47,7 +47,8 @@ def run_hook(home, prompt=LOOKUP, *, knowledge=False, session_id="card-test", **
             "BRAINLAYER_PROMPT_CLASSIFICATION_LOG",
         }
     }
-    env.update(HOME=str(home), BRAINLAYER_DB=str(home / "fixture.db"), **overrides)
+    env.update(HOME=str(home), BRAINLAYER_DB=str(home / "fixture.db"))
+    env.update(overrides)
     cmd = [sys.executable]
     if knowledge:
         # Today's classifier always promotes any match to entity_lookup. Exercise
@@ -158,3 +159,7 @@ def test_cap_excludes_unshown_chunk_and_leaves_no_placeholder(home):
     assert b"[+1 more" in run_hook(home)
     assert run_hook(home, BRAINLAYER_ENTITY_CARDS="off") == b""
     assert [row["chunk_ids"] for row in events(home)] == [[], []]
+
+
+def test_tilde_override_uses_home(home):
+    assert b"Private card" in run_hook(home, BRAINLAYER_DB="~/fixture.db")

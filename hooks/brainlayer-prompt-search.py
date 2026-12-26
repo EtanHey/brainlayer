@@ -570,7 +570,7 @@ _CANONICAL_DB = os.path.expanduser("~/.local/share/brainlayer/brainlayer.db")
 
 def get_db_path():
     env = os.environ.get("BRAINLAYER_DB")
-    path = env or _CANONICAL_DB
+    path = os.path.expanduser(env) if env else _CANONICAL_DB
     return path if os.path.isfile(path) else None
 
 
