@@ -146,7 +146,7 @@ def _hidden_class_fixture_db() -> sqlite3.Connection:
     conn.executescript(
         """
         CREATE TABLE chunks (id TEXT, content TEXT, importance REAL, project TEXT, tags TEXT, created_at TEXT,
-            content_type TEXT, superseded_by TEXT, aggregated_into TEXT, archived_at TEXT, source_class TEXT);
+            content_type TEXT, superseded_by TEXT, aggregated_into TEXT, archived_at TEXT, source_class TEXT, source TEXT DEFAULT 'mcp');
         CREATE VIRTUAL TABLE chunks_fts USING fts5(chunk_id UNINDEXED, content, tags);
         CREATE TABLE kg_entity_chunks (entity_id TEXT, chunk_id TEXT, relevance REAL);
         """
@@ -161,7 +161,7 @@ def _hidden_class_fixture_db() -> sqlite3.Connection:
         content = f"brainlayer decision HiddenClassNeedle {chunk_id}"
         conn.execute(
             "INSERT INTO chunks (id, content, project, created_at, source_class) "
-            "VALUES (?, ?, 'brainlayer', '2026-11-17', ?)",
+            "VALUES (?, ?, 'brainlayer', datetime('now'), ?)",
             (chunk_id, content, source_class),
         )
         conn.execute("INSERT INTO chunks_fts VALUES (?, ?, '')", (chunk_id, content))

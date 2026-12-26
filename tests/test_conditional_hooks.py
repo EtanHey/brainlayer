@@ -70,6 +70,9 @@ class FakeCursor:
     def __init__(self, rows):
         self._rows = rows
 
+    def __iter__(self):
+        return iter(self._rows)
+
     def fetchall(self):
         return self._rows
 
@@ -87,6 +90,9 @@ class FakeConn:
                 return FakeCursor(rows)
         return FakeCursor([])
 
+    def set_progress_handler(self, callback, interval):
+        pass
+
     def close(self):
         self.closed = True
 
@@ -94,7 +100,7 @@ class FakeConn:
 class QueryErrorConn(FakeConn):
     def execute(self, query, params=()):
         self.executed.append((query, params))
-        if "chunks_fts" in query:
+        if "chunks_fts" in query or "FROM chunks c" in query:
             raise sqlite3.OperationalError("database is locked")
         return FakeCursor([])
 
@@ -138,14 +144,19 @@ class TestSessionStartConditional:
         assert light is False
 
     def test_main_adds_hebrew_style_guidance_for_coach(self, session_start, monkeypatch, capsys):
-        fake_conn = FakeConn({"FROM chunks_fts": []})
+        fake_conn = FakeConn()
+
+        def connect(database, **kwargs):
+            assert database.endswith("?mode=ro") and kwargs["uri"]
+            assert 0 <= kwargs["timeout"] <= session_start.DEADLINE_MS / 1000
+            return fake_conn
 
         monkeypatch.setattr(session_start, "get_db_path", lambda: "/tmp/brainlayer.db")
         monkeypatch.setattr(session_start, "load_scoped_projects", lambda: {})
         monkeypatch.setattr(
             session_start.sqlite3,
             "connect",
-            lambda *args, **kwargs: fake_conn,
+            connect,
         )
         monkeypatch.setattr(
             session_start.sys,
@@ -158,7 +169,6 @@ class TestSessionStartConditional:
 
         output = capsys.readouterr().out
         assert "[Hebrew Style]" in output
-        assert ("PRAGMA busy_timeout=1000", ()) in fake_conn.executed
         assert ("PRAGMA query_only=true", ()) in fake_conn.executed
 
     def test_main_emits_degraded_notice_on_db_connect_error(self, session_start, monkeypatch, capsys):
@@ -870,13 +880,13 @@ def test_hooks_exclude_retired_chunks(session_start, prompt_search, monkeypatch,
     conn.executescript("""
         CREATE TABLE chunks (id TEXT, content TEXT, importance REAL, project TEXT,
             tags TEXT, created_at TEXT, content_type TEXT, superseded_by TEXT,
-            aggregated_into TEXT, archived_at TEXT);
+            aggregated_into TEXT, archived_at TEXT, source TEXT DEFAULT 'mcp');
         CREATE VIRTUAL TABLE chunks_fts USING fts5(chunk_id UNINDEXED, content, tags);
     """)
     for chunk_id in ("active", "retired"):
         content = f"brainlayer decision {chunk_id}"
         conn.execute(
-            "INSERT INTO chunks (id, content, project, created_at) VALUES (?, ?, 'brainlayer', '2026-11-07')",
+            "INSERT INTO chunks (id, content, project, created_at) VALUES (?, ?, 'brainlayer', datetime('now'))",
             (chunk_id, content),
         )
         conn.execute("INSERT INTO chunks_fts VALUES (?, ?, '')", (chunk_id, content))

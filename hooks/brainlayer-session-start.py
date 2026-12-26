@@ -2,8 +2,7 @@
 """
 BrainLayer SessionStart Hook — auto-injects project context at session start.
 
-Queries BrainLayer's SQLite DB (FTS5) for recent decisions and milestones
-relevant to the current project.
+Shows recent notes deliberately saved for the current repository.
 
 Output: plain text to stdout (injected as Claude context).
 Target: <200 tokens, <500ms total.
@@ -213,12 +212,90 @@ def get_project_info(cwd):
     return project_name, search_term
 
 
-def truncate(text, max_chars=150):
-    # Collapse multi-line to single line for compact output
-    text = re.sub(r"\n+", " | ", text.strip())
-    if len(text) <= max_chars:
-        return text
-    return text[:max_chars].rsplit(" ", 1)[0] + "..."
+RECENT_DAYS = 14
+SOURCE_LIMIT = 1200
+STALE_RUN = 16
+SAVED_SOURCES = ("mcp", "manual", "pending", "fallback-replay")
+PRIORITY_TYPES = {"decision", "correction", "ruling"}
+
+
+def recent_notes(conn, columns, active_sql, project, limit):
+    tags = "c.tags" if "tags" in columns else "NULL"
+    if "metadata" in columns:
+        active_sql += (
+            " AND (CASE WHEN json_valid(c.metadata) THEN json_type(c.metadata, '$.benchmark_label') END) IS NULL"
+        )
+    indexes = {row[1] for row in conn.execute("PRAGMA index_list(chunks)").fetchall()}
+    hint = "INDEXED BY idx_chunks_source" if "idx_chunks_source" in indexes else ""
+    # Keep project and lifecycle OUT of WHERE. Every inspected save, even a
+    # rejected one, must consume a slot in this reverse source-index walk.
+    sql = f"""
+        SELECT julianday(c.created_at), date(c.created_at), julianday('now') - julianday(c.created_at),
+               CASE WHEN c.project = ? AND {active_sql} THEN substr(c.content, 1, 800) END,
+               c.id, c.content_type, {tags}
+        FROM chunks c {hint}
+        WHERE c.source = ?
+        ORDER BY c.rowid DESC LIMIT ?
+    """
+    candidates = []
+    for source in SAVED_SOURCES:
+        stale = 0
+        for stamp, day, age, content, chunk_id, kind, raw_tags in conn.execute(sql, (project, source, SOURCE_LIMIT)):
+            # Replays can be backdated. Tolerate isolated late arrivals.
+            if age is not None and age > RECENT_DAYS:
+                stale += 1
+                if stale >= STALE_RUN:
+                    break
+                continue
+            stale = 0
+            if age is None or age < 0 or not content:
+                continue
+            try:
+                tags = json.loads(raw_tags or "[]")
+            except ValueError:
+                tags = []
+            priority = (kind or "").lower() in PRIORITY_TYPES or (
+                isinstance(tags, list) and any(str(tag).lower() in PRIORITY_TYPES for tag in tags)
+            )
+            # The SQL prefix can end inside a word. Discard that fragment.
+            if len(content) == 800:
+                content = re.sub(r"\S+$", "", content)
+            text = " ".join(content.split())
+            candidates.append((day, priority, stamp, chunk_id, text, int(age)))
+
+    # Select by UTC day and priority, then display newest first. Reserve
+    # 19 tokens for the header and 15 per dated bullet within a 199-token card.
+    remaining = 180
+    selected = []
+    seen = set()
+    per_note = 135 if len(candidates) == 1 else 75 if min(limit, len(candidates)) == 2 else 45
+    for day, _, stamp, chunk_id, text, age in sorted(candidates, reverse=True):
+        budget = min(remaining - 15, per_note)
+        if budget < 5:
+            break
+        brief, cost = truncate(text, budget)
+        if not brief or text.casefold() in seen or brief.casefold() in seen:
+            continue
+        seen.update((text.casefold(), brief.casefold()))
+        selected.append((stamp, day, chunk_id, brief, age))
+        remaining -= 15 + cost
+        if len(selected) == limit:
+            break
+    return sorted(selected, reverse=True)
+
+
+def truncate(text, budget):
+    """Estimate word pieces without loading a tokenizer in the startup hook."""
+    words = []
+    used = 0
+    for word in text.split():
+        # Split long words and numbers, count punctuation and Hebrew letters separately.
+        cost = len(re.findall(r"[A-Za-z]{1,6}|[0-9]{1,3}|.", word))
+        if len(word) > 64 or used + cost >= budget:
+            return (" ".join(words) + "..." if words else ""), used + 1
+        words.append(word)
+        used += cost
+    return " ".join(words), used
 
 
 def elapsed_ms(start):
@@ -237,8 +314,11 @@ def main():
     if not activate:
         sys.exit(0)
 
-    cwd = canonical_workspace_path(hook_input.get("cwd", os.getcwd()), timeout=0.2)
-    project, search_term = get_project_info(cwd)
+    original = hook_input.get("cwd", os.getcwd())
+    cwd = canonical_workspace_path(original, repo_root=True, timeout=0.2)
+    project, search_term = get_project_info(original)
+    basename = os.path.basename(os.path.normpath(cwd))
+    repo = load_scoped_projects().get(basename) or PROJECT_ALIASES.get(basename, basename)
 
     db_path = get_db_path()
     if not db_path:
@@ -246,9 +326,11 @@ def main():
         sys.exit(0)
 
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1)
+        conn = sqlite3.connect(
+            f"file:{db_path}?mode=ro", uri=True, timeout=max(0, DEADLINE_MS - elapsed_ms(start)) / 1000
+        )
         # AIDEV-NOTE: WAL already set by Python writer. Don't set on readonly — needs write lock.
-        conn.execute("PRAGMA busy_timeout=1000")
+        conn.set_progress_handler(lambda: elapsed_ms(start) >= DEADLINE_MS, 1000)
         conn.execute("PRAGMA query_only=true")
     except sqlite3.Error:
         emit_degraded("DB error")
@@ -258,10 +340,6 @@ def main():
     injected_chunk_ids = []
     injected_briefs = []
 
-    # Check if this project should be scoped (containerized BrainLayer)
-    basename = os.path.basename(cwd)
-    scope_project = load_scoped_projects().get(basename)
-
     result_limit = 2 if light_mode else 5
 
     try:
@@ -270,48 +348,15 @@ def main():
         if "source_class" in columns:
             # Injection is default search: hidden classes (agents' thinking, desktop, brain-workers) stay out.
             active_sql = f"{active_sql} AND {hidden_source_class_sql('c.source_class')}"
-        # Single combined query: decisions + milestones for this project
-        # Uses both tags: prefix (catches brain_store'd tagged chunks)
-        # and plain content search (catches mentions in conversation)
-        if elapsed_ms(start) < DEADLINE_MS:
-            fts_query = (
-                f'(tags:"{search_term}" OR "{search_term}") '
-                f'AND ("decision" OR "decided" OR "milestone" OR "shipped" OR "merged")'
-            )
-            if scope_project:
-                # Containerized: only show this project's memories
-                rows = conn.execute(
-                    f"""
-                    SELECT c.id, c.content, c.importance, c.created_at, c.content_type
-                    FROM chunks_fts f
-                    JOIN chunks c ON c.id = f.chunk_id
-                    WHERE chunks_fts MATCH ? AND {active_sql} AND c.project = ?
-                    ORDER BY rank
-                    LIMIT ?
-                    """,
-                    (fts_query, scope_project, result_limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    f"""
-                    SELECT c.id, c.content, c.importance, c.created_at, c.content_type
-                    FROM chunks_fts f
-                    JOIN chunks c ON c.id = f.chunk_id
-                    WHERE chunks_fts MATCH ? AND {active_sql}
-                    ORDER BY rank
-                    LIMIT ?
-                    """,
-                    (fts_query, result_limit),
-                ).fetchall()
-
+        if repo and elapsed_ms(start) < DEADLINE_MS:
+            rows = recent_notes(conn, columns, active_sql, repo, result_limit)
             if rows:
-                lines.append(f"[BrainLayer] Recent context for {project}:")
-                for chunk_id, content, importance, created_at, content_type in rows:
-                    date = created_at[:10] if created_at else "?"
-                    imp = f" imp:{importance:.0f}" if importance else ""
-                    lines.append(f"- [{date}{imp}] {truncate(content)}")
+                lines.append(f"[BrainLayer] Recent context for {repo}:")
+                for _, day, chunk_id, brief, age in rows:
+                    ago = "today" if age == 0 else f"{age} day{'s' if age != 1 else ''} ago"
+                    lines.append(f"- [{day}, {ago}] {brief}")
                     injected_chunk_ids.append(chunk_id)
-                    injected_briefs.append(truncate(content, max_chars=80))
+                    injected_briefs.append(brief)
 
     except sqlite3.Error:
         lines.append(degraded_notice("DB error"))
