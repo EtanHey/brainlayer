@@ -123,6 +123,8 @@ Call `expand_palette` or set `BRAINLAYER_MCP_PROFILE=full` for the rest.
 ## Known Issues
 - Historical enrichment writer contention is retired; keep SQLite write/lock safety.
 - WAL can grow to 4.7GB.
+- The fast vector scan (`flat_binary.py`) takes at most 7,340,032 rows. From 85% on, `brainlayer doctor` and the
+  health check's note `fast_search_limit` say so; past it every search uses sqlite-vec's own scan, which takes seconds.
 
 <!-- IDENTITY: brainlayer, owner=EtanHey, purpose=the fleet's memory — see the letter at the top of this file -->
 ## BrainBar Native Tools
