@@ -349,6 +349,30 @@ backup's daily calendar trigger. Sleep or writer contention can delay a job. The
 `due_at`, `execution_state` and `last_attempt` fields report due work and dispatch outcomes.
 Database backup requires a verified local snapshot before upload.
 
+A job cut off by a restart, a kill or a stop signal is due again for the same occurrence, under the
+same reservation and quiet-window rules as any late run. The one exception is `index`: a second pass
+can count the same notes twice, so it waits for its next scheduled time. The rule applies when `last_attempt.state` is
+`stopped`, or `running` with a recorded process that no longer exists. A live process, or one that
+cannot be identified, still blocks. Each occurrence gets two such retries, counted in
+`last_attempt.interruptions`. After that the job waits for its next scheduled time, and a killed
+run keeps `execution_state` `interrupted`. The hourly transcript and upload recoveries keep their own rules.
+BrainLayer versions before this rule do not keep `last_attempt.interruptions`: if one of them replaces
+the entry, the count starts again from zero after the next upgrade.
+
+For the database backup, the step that was cut off decides what happens:
+
+- During the snapshot, by a stop signal or a kill: the retry above takes a new snapshot.
+- During the upload, by a stop signal: `last_attempt.upload_pending` is set. The dispatcher does not run the
+  job again. The hourly upload recovery sends the kept archive.
+- During the upload, by a kill: the retry above goes straight to the upload, but only if the archive still has
+  the exact bytes of its receipt, and that receipt names the machine and Drive folder in use now. On the Mac
+  with the five-minute snapshot recovery, the folder is not part of this check. Otherwise the retry starts the
+  snapshot step again.
+
+The snapshot step never replaces an archive of the same day. If that archive is damaged, the step refuses, the
+file stays where it is, and the day shows an unfinished backup. The day also stays unfinished if the machine
+name or Drive folder changes while that day's archive still waits for the old place.
+
 The nightly check-up and weekly clean check for queue writes in the last
 three minutes before pausing other jobs and again after the pause. If the settings file is
 ambiguous or unreadable, the calendar skips the queue check and the job decides for itself

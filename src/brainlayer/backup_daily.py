@@ -262,6 +262,13 @@ def default_drive_folder_parts(machine_id: str) -> list[str]:
     return [*CANONICAL_FOLDER_PARTS[:-1], f"brainlayer-db-{resolved}"]
 
 
+def active_destination() -> dict[str, str]:
+    """The machine and Drive folder a backup started now would use, as its receipts name them."""
+    machine = resolve_machine_id()
+    folder = os.environ.get("BRAINLAYER_BACKUP_DRIVE_FOLDER", os.environ.get("BRAINLAYER_BACKUP_DRIVE_PATH"))
+    return {"machine_id": machine, "drive_folder": folder or "/".join(default_drive_folder_parts(machine))}
+
+
 def _redact_upload_secrets(value: str) -> str:
     def redact_url(match: re.Match[str]) -> str:
         url = match.group(0)

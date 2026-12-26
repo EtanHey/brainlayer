@@ -5,6 +5,7 @@
 
 import datetime as dt
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -314,6 +315,47 @@ def test_unverified_same_date_file_blocks_without_overwrite(tmp_path, monkeypatc
     with pytest.raises(FileExistsError):
         backup.run_backup(db_path=db, staging_dir=staging, log_path=tmp_path / "receipt.jsonl", phase=phase)
     assert archive.read_bytes() == b"partial"
+
+
+@pytest.mark.parametrize("found_by", ["snapshot", "upload"])
+def test_damaged_same_day_archive_stays_and_blocks_a_second_snapshot(tmp_path, monkeypatch, found_by):
+    import sqlite3
+
+    from tests.test_backup_daily import _create_source_db
+
+    db, staging, log = tmp_path / "source.db", tmp_path / "backups", tmp_path / "receipt.jsonl"
+    _create_source_db(db, chunk_count=1)
+    monkeypatch.setenv("BRAINLAYER_MACHINE_ID", "test-machine")
+    monkeypatch.setenv("BRAINLAYER_JOB_ALERT_PATH", str(tmp_path / "alerts.json"))
+    monkeypatch.setattr(backup, "_brainbar_writer_started_at", lambda *a: 0)
+
+    def vacuum(target, **kwargs):
+        with sqlite3.connect(db) as conn:
+            conn.execute("VACUUM INTO ?", (str(target),))
+
+    monkeypatch.setattr(backup, "request_brainbar_vacuum_into", vacuum)
+    args = dict(db_path=db, staging_dir=staging, log_path=log)
+    archive = Path(backup.run_backup(**args, phase="snapshot")["snapshot"])
+    damaged = bytes(byte ^ 1 for byte in archive.read_bytes())
+    archive.write_bytes(damaged)
+    if found_by == "upload":
+        assert backup.run_backup(**args, phase="upload")["upload_state"] == "nothing_pending"
+    refusal = backup.BackupTargetConflictError if found_by == "upload" else backup.RetainedStalledBackupConflictError
+    with pytest.raises(refusal):
+        backup.run_backup(**args, phase="snapshot")
+    assert archive.read_bytes() == damaged
+    assert [path.name for path in staging.iterdir() if path.name.startswith(archive.name[:10])] == [archive.name]
+
+
+@pytest.mark.parametrize("place", ["drive_folder", "machine_id"])
+def test_snapshot_for_another_place_gets_no_receipt_for_this_one(same_date, place):
+    lane = same_date
+    backup._append_json_log(lane.log, lane.receipt | {place: "earlier", "uploaded": False, "verified": False})
+    backup.run_backup(db_path=lane.db, staging_dir=lane.staging, log_path=lane.log, phase="snapshot")
+    assert {row[place] for row in backup._read_backup_receipts(lane.log)} == {"earlier"}
+    context = {key: lane.receipt[key] for key in ("db", "machine_id", "drive_folder", "backup_log_provenance")}
+    assert backup._local_upload_receipt(lane.log, context, lane.staging) is None
+    assert lane.archive.read_bytes() == b"verified archive"
 
 
 @pytest.mark.parametrize("damage", [b"{torn\n", b"\xff\n"])
