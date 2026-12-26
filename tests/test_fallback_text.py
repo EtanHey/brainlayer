@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 
@@ -70,6 +71,8 @@ def test_stop_fallback(tmp_path, monkeypatch, failure, caplog):
                 "error": "RuntimeError",
             }
             assert not rows
+            assert "Turn of session synthetic not stored" in caplog.text
+            assert SECRET not in caplog.text
             return
         digest = hashlib.sha256(body.encode()).hexdigest()[:16]
         assert event["numbers_masked"] == ["content"]
@@ -109,3 +112,25 @@ def test_t3_alarm_sinks(tmp_path, monkeypatch, capsys, caplog, case):
         assert error == "database is locked"
     elif case == "broken":
         assert "withheld" in error
+
+
+def test_a_crashing_t3_job_prints_no_raw_error(tmp_path, monkeypatch):
+    """The job's stderr is a log file: the traceback above the alarm counts too."""
+    db = tmp_path / "state.sqlite"
+    db.touch()
+    code = (
+        "import sqlite3, sys\n"
+        "sys.path[:0] = [sys.argv[3]]\n"
+        "from brainlayer import t3_sources\n"
+        "def fail_read(path):\n"
+        "    raise sqlite3.DatabaseError('malformed database schema (' + sys.argv[2] + ')')\n"
+        "t3_sources._tables = fail_read\n"
+        "t3_sources.resolve_t3_sources(sys.argv[1])\n"
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+    source = str(Path(t3_sources.__file__).parents[1])
+    run = subprocess.run([sys.executable, "-c", code, str(db), SECRET, source], capture_output=True, text=True)
+    assert run.returncode != 0
+    assert "Traceback" in run.stderr
+    assert "BRAINLAYER_ALARM t3_source_unavailable" in run.stderr
+    assert SECRET not in run.stderr + run.stdout

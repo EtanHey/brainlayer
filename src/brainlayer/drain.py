@@ -1322,6 +1322,13 @@ def _apply_event(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
         _apply_enrichment(conn, event)
     elif kind == "rewind_archive":
         return _apply_rewind_archive(conn, event)
+    elif kind == "hook_refused":
+        logger.warning(
+            "Turn of session %s not stored: the stop hook could not clean its text (%s, %s characters)",
+            event.get("session_id"),
+            event.get("error"),
+            event.get("length"),
+        )
     return ApplyResult()
 
 

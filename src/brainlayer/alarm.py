@@ -46,6 +46,8 @@ class BrainLayerAlarm(BaseException):
                 self.context[key] = clean[:500] if key.endswith("error") else clean
         self.severity = severity
         self.exit_code = exit_code
+        # The error an alarm is raised from holds the raw text; a traceback would print it.
+        self.__suppress_context__ = True
 
     @property
     def details(self) -> dict[str, Any]:
