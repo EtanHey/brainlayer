@@ -1,6 +1,8 @@
 """Contract tests for scripts/run_tests.sh."""
 
+import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -486,6 +488,82 @@ def test_changed_only_transaction_sources_require_both_complete_sweeps(tmp_path:
         assert f"{test_root}/ -v" not in unit
 
 
+def test_scoped_gate_rejects_an_undecided_insert_in_a_mapped_module(tmp_path: Path) -> None:
+    tests = tmp_path / "tests"
+    fixtures = tests / "fixtures/personal_numbers"
+    shutil.copytree(SCRIPT_PATH.parents[1] / "tests/fixtures/personal_numbers", fixtures)
+    shutil.copy2(SCRIPT_PATH.parents[1] / "tests/test_number_mask.py", tests)
+    inventory = fixtures / "writers.json"
+    writers = json.loads(inventory.read_text())
+    writers["decisions"] = {}
+    inventory.write_text(json.dumps(writers))
+    module = tmp_path / "src/brainlayer/new_writer.py"
+    module.parent.mkdir(parents=True)
+    module.write_text('SQL = "INSERT INTO notes VALUES (?)"\n')
+    (tests / "test_new_writer.py").write_text("def test_owner(): pass\n")
+    env, log = _cli_root_env(tmp_path, tests)
+    env["BRAINLAYER_CHANGED_FILES"] = str(module.relative_to(tmp_path))
+    assert _run_cli_root_script(env).returncode == 0
+    unit = log.read_text().splitlines()[0]
+    assert "test_new_writer.py" in unit
+    guard = f"{tests}/test_number_mask.py::test_every_table_a_file_writes_has_a_decision"
+    assert guard in unit
+    # Execute the selected node against the miniature source tree and empty decisions.
+    result = subprocess.run([sys.executable, "-m", "pytest", "-q", guard], capture_output=True, text=True, env=env)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "new_writer.py notes" in result.stdout
+
+
+@pytest.mark.parametrize("directory", ["hooks", "scripts/nested", "src/brainlayer"])
+@pytest.mark.parametrize("operation", ["delete", "rename"])
+def test_scoped_gate_scans_removed_writers(tmp_path, directory, operation):
+    repo = _repo_with_an_empty_head_commit(tmp_path)
+    writer = repo / directory / "old writer.py"
+    writer.parent.mkdir(parents=True, exist_ok=True)
+    writer.write_text("pass\n")
+    _git(repo, "add", directory)
+    _git(repo, "commit", "-qm", "add writer")
+    if operation == "rename":
+        writer.rename(repo / "outside.py")
+    else:
+        writer.unlink()
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", operation)
+    tests = repo / "tests"
+    tests.mkdir()
+    env, log = _cli_root_env(tmp_path, tests)
+    del env["BRAINLAYER_CHANGED_FILES"]
+    result = subprocess.run(["bash", str(repo / "scripts/run_tests.sh")], capture_output=True, text=True, env=env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "test_number_mask.py::test_every_table_a_file_writes_has_a_decision" in log.read_text()
+    if directory == "src/brainlayer":
+        assert "unmapped: src/brainlayer/old writer.py" in result.stdout
+
+
+def test_writer_scan_alone_cannot_narrow_a_release(tmp_path):
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    env, log = _cli_root_env(tmp_path, tests)
+    env.update(BRAINLAYER_CHANGED_FILES="scripts/unowned.py", BRAINLAYER_PREPUSH_TAG="v9.0.0")
+    _expose_pytest_stub_as_module(tmp_path, env)
+    result = _run_cli_root_script(env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "mapped no pytest targets" in result.stdout
+    assert f"{tests}/ -v" in log.read_text()
+
+
+def test_scoped_conftest_change_runs_both_fixture_repositories(tmp_path):
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "conftest.py").touch()
+    env, log = _cli_root_env(tmp_path, tests)
+    env["BRAINLAYER_CHANGED_FILES"] = "tests/conftest.py"
+    assert _run_cli_root_script(env).returncode == 0
+    unit = log.read_text().splitlines()[0]
+    assert "test_app_bundle_hygiene.py" in unit
+    assert "test_git_env_containment.py" in unit
+
+
 def test_changed_only_scope_maps_changed_source_to_targeted_tests(tmp_path: Path) -> None:
     test_root = tmp_path / "tests"
     test_root.mkdir()
@@ -959,7 +1037,17 @@ def test_changed_only_tag_with_mapped_sources_runs_exact_targeted_set(tmp_path: 
     assert result.returncode == 0
     unit_calls = [line for line in pytest_log.read_text().splitlines() if " -m " in line]
     assert len(unit_calls) == 1
-    assert [arg for arg in unit_calls[0].split(" -v", 1)[0].split() if not arg.startswith("--")] == [str(target)]
+    targets = [arg for arg in unit_calls[0].split(" -v", 1)[0].split() if not arg.startswith("--")]
+    assert targets == [
+        str(target),
+        f"{test_root}/test_number_mask.py::test_every_table_a_file_writes_has_a_decision",
+        f"{test_root}/test_chunk_write_contract.py::test_production_inserts_go_through_chunk_write",
+        f"{test_root}/test_chunk_write_contract.py::test_only_one_content_hash_implementation_exists",
+        f"{test_root}/test_chunk_write_contract.py::test_no_unstripped_sha256_is_written_to_content_hash",
+        f"{test_root}/test_chunk_write_contract.py::test_no_truncated_content_hash_schemes_remain_in_production_code",
+        f"{test_root}/test_db_shrink.py::test_no_physical_delete_mechanism_anywhere_in_production_code",
+        f"{test_root}/test_retirement_import_sweep.py",
+    ]
     assert "FULL pytest unit suite" not in result.stdout
     assert "mapped tests plus fixed smoke" not in result.stdout
 
