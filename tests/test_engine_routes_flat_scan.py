@@ -151,18 +151,38 @@ def test_primary_clock_reaches_helper_even_when_texts_merge(store, tmp_path, mon
     request = {"method": "brain_search", "arguments": {"query": query, "consumer": "orchestrator"}}
     assert search_repo._BRAINBAR_HELPER_FTS_BUDGET_MS == 600.0
     monkeypatch.setattr(search_repo, "_BRAINBAR_HELPER_FTS_BUDGET_MS", 0.0)
+    text_only = query.endswith((".py", ".py 42")) or query == "where was i"
     for _ in range(2):
         reply = helper._handle_request(request)
         assert not reply.get("isError"), reply
         metadata = reply["metadata"]
         assert metadata["ms"].get("ftsInterrupted") == 1
-        assert metadata["structuredContent"]["fts_incomplete"] is True
+        if text_only:
+            assert "structuredContent" not in metadata
+            assert reply["text"]
+        else:
+            assert metadata["structuredContent"]["fts_incomplete"] is True
+        assert metadata["fts_incomplete"] is True
         assert "c" not in metadata["ms"]
 
     monkeypatch.setattr(search_repo, "_BRAINBAR_HELPER_FTS_BUDGET_MS", 60_000.0)
+    # Compare the wire answer with the route's own output from the same call.
+    route_answer = {}
+    search = helper._search
+
+    async def capture(arguments):
+        text, structured, error = await search(arguments)
+        route_answer["text"] = text
+        if structured is not None:
+            route_answer["structuredContent"] = structured.copy()
+        return text, structured, error
+
+    monkeypatch.setattr(helper, "_search", capture)
     whole = helper._handle_request(request)
     assert not whole.get("isError") and whole["text"]
-    assert "fts_incomplete" not in whole["metadata"].get("structuredContent", {})
+    assert whole["text"] == route_answer.pop("text")
+    assert ("structuredContent" not in whole["metadata"]) == text_only
+    assert {key: value for key, value in whole["metadata"].items() if key != "ms"} == route_answer
     assert "ftsInterrupted" not in whole["metadata"]["ms"]
     assert "c" not in whole["metadata"]["ms"]
 

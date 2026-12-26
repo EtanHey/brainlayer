@@ -168,39 +168,73 @@ final class BrainBarHybridSingleFlightTests: XCTestCase {
         XCTAssertTrue(helper.requests.allSatisfy { $0["_meta"] == nil })
     }
 
-    func testPrimaryWordCutSurvivesCompactFullEmptyAndMergedRepliesWithoutTiming() throws {
+    func testEmptyPrimaryWordCutReturnsLocalNote() throws {
+        let path = brainBarTestTemporaryPath() + "empty-cut-\(UUID().uuidString).db"
+        defer { removeBrainBarTestDatabase(path) }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        try db.insertChunk(id: "one", content: "lantern from local store", sessionId: "s1",
+                           project: "test", contentType: "assistant_text", importance: 8)
+        let empty: [String: Any] = ["results": [], "total": 0, "fts_incomplete": true]
+        let client = RecordingHybridSearchClient(response: .init(text: "No results found.",
+            metadata: ["structuredContent": empty, "fts_incomplete": true]))
+        let router = MCPRouter(profile: "full", hybridSearchClient: client)
+        router.setDatabases(write: db, read: db)
+        let reply = router.handle(["jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": ["name": "brain_search", "arguments": ["query": "lantern"]]])
+        let result = try XCTUnwrap(reply["result"] as? [String: Any])
+        XCTAssertEqual(result["_meta"] as? [String: String], ["s": "l", "why": "empty_results"])
+        XCTAssertNil(result["structuredContent"])
+        let content = try XCTUnwrap(result["content"] as? [[String: Any]])
+        let text = try XCTUnwrap(content.first?["text"] as? String)
+        XCTAssertTrue(text.contains("lantern from local store"), text)
+        XCTAssertFalse(text.contains("Word search stopped early"))
+        XCTAssertFalse(text.contains("No results found."))
+    }
+
+    func testPrimaryWordCutSurvivesCompactFullAndMergedRepliesWithoutTiming() throws {
         let path = brainBarTestTemporaryPath() + "cut-\(UUID().uuidString).db"
         defer { removeBrainBarTestDatabase(path) }
         let db = BrainDatabase(path: path)
         defer { db.close() }
-        let notice = "Word search stopped early. Results may be incomplete. Try again with fewer, rarer words."
+        let warning = "Word search stopped early. Results may be incomplete."
         let hit: [String: Any] = ["chunk_id": "one", "snippet": "lantern"]
-        let cases: [([String: Any], String)] = [
+        let cases: [([String: Any]?, String)] = [
             (["results": [hit], "total": 1], "full answer"),
-            (["results": [], "total": 0], "fixture - 0 of 0 shown"),
-            ([:], "timeline\nrecall")
+            (["context": [hit], "total": 1], "think answer"),
+            (nil, "timeline\nrecall")
         ]
         for (fields, body) in cases {
+            let rows = fields?["results"] as? [[String: Any]]
+            let notice = warning + (rows == nil ? "" : " Try again with fewer, rarer words.")
             for detail in ["compact", "full"] {
                 for cut in [false, true] {
-                    if !cut && fields["total"] as? Int == 0 { continue } // Existing empty fallback test.
+                    var metadata: [String: Any] = ["ms": ["ftsInterrupted": 1]]
                     var structured = fields
-                    if cut { structured["fts_incomplete"] = true }
-                    let client = RecordingHybridSearchClient(response: .init(text: body, metadata: [
-                        "structuredContent": structured, "ms": ["ftsInterrupted": 1]
-                    ]))
+                    if cut {
+                        structured?["fts_incomplete"] = true
+                        // Exercise both carriers together and each one on its own.
+                        if rows == nil { metadata["fts_incomplete"] = true }
+                    }
+                    if let structured { metadata["structuredContent"] = structured }
+                    let client = RecordingHybridSearchClient(response: .init(text: body, metadata: metadata))
                     let router = MCPRouter(profile: "full", hybridSearchClient: client)
                     router.setDatabases(write: db, read: db)
                     let reply = router.handle(["jsonrpc": "2.0", "id": 1, "method": "tools/call",
                         "params": ["name": "brain_search", "arguments": ["query": "fixture", "detail": detail]]])
                     let result = try XCTUnwrap(reply["result"] as? [String: Any])
                     XCTAssertEqual(result["_meta"] as? [String: String], ["s": "h"])
-                    let payload = try XCTUnwrap(result["structuredContent"] as? [String: Any])
-                    XCTAssertEqual(payload["fts_incomplete"] as? Bool, cut ? true : nil)
+                    XCTAssertNil(result["fts_incomplete"])
+                    if var expectedFields = structured {
+                        if cut { expectedFields["notice"] = notice }
+                        XCTAssertEqual(result["structuredContent"] as? NSDictionary, expectedFields as NSDictionary)
+                    } else {
+                        XCTAssertNil(result["structuredContent"])
+                    }
                     let content = try XCTUnwrap(result["content"] as? [[String: Any]])
                     let text = try XCTUnwrap(content.first?["text"] as? String)
                     var expected = body
-                    if detail == "compact", let rows = fields["results"] as? [[String: Any]] {
+                    if detail == "compact", let rows {
                         expected = TextFormatter.formatSearchResults(
                             query: "fixture", results: rows.map(SearchResult.init(payload:)),
                             total: rows.count, scopedProject: nil

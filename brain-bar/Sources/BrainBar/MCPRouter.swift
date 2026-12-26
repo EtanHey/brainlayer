@@ -1113,13 +1113,21 @@ final class MCPRouter: @unchecked Sendable {
                 rendered = hybridFullText(response, includeKG: args["include_kg"] as? Bool == true)
                 kgSection = ""
             }
-            if structured?["fts_incomplete"] as? Bool == true {
-                textSection = rendered + (rendered.isEmpty ? "" : "\n") + Self.incompleteSearchNotice()
+            let notice: String?
+            if response.metadata["fts_incomplete"] as? Bool == true || structured?["fts_incomplete"] as? Bool == true {
+                let warning = "Word search stopped early. Results may be incomplete."
+                let advice = structured?["results"] is [Any] ? " Try again with fewer, rarer words." : ""
+                notice = warning + advice
+            } else {
+                notice = nil
+            }
+            if let notice {
+                textSection = rendered + (rendered.isEmpty ? "" : "\n") + notice
             } else {
                 textSection = rendered
             }
             timing.formatMS = SearchProfileLogger.durationMS(since: start) - timing.kgMS
-            metadata = sanitizedHybridMetadata(response.metadata)
+            metadata = sanitizedHybridMetadata(response.metadata, notice: notice)
         } else {
             let local = try searchViaBrainBarDatabase(reason: fallback.reason)
             textSection = local.text + fallback.note
@@ -1160,15 +1168,10 @@ final class MCPRouter: @unchecked Sendable {
     }
 
     static func incompleteSearchNotice(
-        _ incomplete: BrainDatabase.SearchOutcome.Incomplete? = nil,
-        shown: Int = 0,
-        timeLimit: TimeInterval = 0
+        _ incomplete: BrainDatabase.SearchOutcome.Incomplete,
+        shown: Int,
+        timeLimit: TimeInterval
     ) -> String {
-        // The helper knows only that word ranking stopped. Vector hits and
-        // merged timelines can still be present, even when no words matched.
-        guard let incomplete else {
-            return "Word search stopped early. Results may be incomplete. Try again with fewer, rarer words."
-        }
         let cause: String
         switch incomplete {
         case .timeLimit: cause = "Search stopped at its \(String(format: "%g", timeLimit)) s limit"
@@ -1181,8 +1184,6 @@ final class MCPRouter: @unchecked Sendable {
 
     private func hybridSearchResponseIsEmpty(_ response: HybridSearchResponse) -> Bool {
         if let structured = response.metadata["structuredContent"] as? [String: Any] {
-            // Keep the helper's explicit warning even when it returned no hits.
-            if structured["fts_incomplete"] as? Bool == true { return false }
             if let total = structured["total"] as? Int {
                 return total == 0
             }
@@ -1273,11 +1274,12 @@ final class MCPRouter: @unchecked Sendable {
     // Wire contract: _meta.s is h (hybrid helper) or l (local lexical fallback).
     // Only fallback includes why; these route values are stable for share measurements.
     // _meta.cut appears only on a fallback that did not finish: time_limit or database_error.
-    private func sanitizedHybridMetadata(_ metadata: [String: Any]) -> [String: Any] {
+    private func sanitizedHybridMetadata(_ metadata: [String: Any], notice: String?) -> [String: Any] {
         var allowed: [String: Any] = [:]
         if var structuredContent = metadata["structuredContent"] as? [String: Any] {
             // The query already appears in the text envelope; send it only once.
             structuredContent.removeValue(forKey: "query")
+            if let notice { structuredContent["notice"] = notice }
             allowed["structuredContent"] = structuredContent
         }
         allowed["_meta"] = ["s": "h"]
