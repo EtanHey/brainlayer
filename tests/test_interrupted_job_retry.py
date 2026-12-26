@@ -528,3 +528,84 @@ def test_restart_cannot_give_back_the_last_snapshot_start(lane):
     lane.tick(lane.now + dt.timedelta(minutes=1))
     assert lane.started() == ["snapshot"] * 3
     assert lane.ledger()[name]["snapshot_attempts"] == 3
+
+
+@pytest.mark.parametrize("failures", [(50,), (-5, 10)])
+def test_late_failure_gets_one_last_same_day_backup(lane, failures):
+    name = job_schedules.DATABASE
+    lane.enable(name)
+    refusal = lane.home / "refuse-snapshot"
+    refusal.touch()
+    evening = lane.now.replace(hour=23, minute=0)
+    for minute in failures:
+        lane.tick(evening + dt.timedelta(minutes=minute))
+    refusal.unlink()
+    lane.tick(evening.replace(minute=57))
+    assert lane.started() == ["snapshot"] * len(failures)
+    finished_receipt(lane, minutes=9 * 60 + 58, uploaded=True, verified=True)
+    lane.tick(evening.replace(minute=58))
+    assert lane.started() == ["snapshot"] * (len(failures) + 1) + ["upload"]
+    entry = lane.ledger()[name]
+    assert entry["state"] == "ok"
+    assert entry["due_at"] == lane.now.replace(minute=0).isoformat()
+
+
+def test_failure_too_late_for_another_wake_is_terminal(lane):
+    lane.enable(job_schedules.DATABASE)
+    (lane.home / "refuse-snapshot").touch()
+    lane.tick(lane.now.replace(hour=23, minute=59))
+    entry = lane.ledger()[job_schedules.DATABASE]
+    assert entry["state"] == "failed" and "retry_at" not in entry
+
+
+def test_retry_on_clock_change_day_uses_local_midnight(tmp_path):
+    from zoneinfo import ZoneInfo
+
+    due = dt.datetime(2026, 10, 25, 0, tzinfo=ZoneInfo("Asia/Jerusalem"))
+    name, entries = job_schedules.DATABASE, {}
+    job_schedules.mark(tmp_path, entries, name, due, "running", claim_snapshot=True)
+    failed = due.replace(hour=23, minute=50)
+    assert failed.utcoffset() != due.utcoffset()
+    job_schedules.mark(tmp_path, entries, name, due, "deferred", snapshot_failed_at=failed)
+    assert entries[name]["retry_at"] == failed.replace(minute=58).isoformat()
+
+
+@pytest.mark.parametrize("intact", [True, False])
+def test_killed_upload_after_third_snapshot_resumes_without_a_fourth(lane, intact):
+    name = job_schedules.DATABASE
+    lane.enable(name)
+    refusal = lane.home / "refuse-snapshot"
+    refusal.touch()
+    lane.tick()
+    lane.tick(lane.now + dt.timedelta(minutes=15))
+    refusal.unlink()
+    lane.now += dt.timedelta(minutes=75)
+    cut(lane, hang="upload", sig=signal.SIGKILL)
+    archive = finished_receipt(lane, minutes=20)
+    if not intact:
+        archive.write_bytes(b"damaged")
+    lane.tick(lane.now + dt.timedelta(minutes=1))
+    assert lane.started() == ["snapshot"] * 3 + ["upload"] * (2 if intact else 1)
+    assert lane.ledger()[name]["snapshot_attempts"] == 3
+
+
+def test_far_future_snapshot_delay_does_not_block_or_reset_limit(lane):
+    name = job_schedules.DATABASE
+    lane.enable(name)
+    (lane.home / "refuse-snapshot").touch()
+    lane.tick()
+    for minute in (1, 2, 3):
+        entries = lane.ledger()
+        entries[name]["retry_at"] = lane.now.replace(year=2999).isoformat()
+        (lane.directory / "job-occurrences.json").write_text(json.dumps(entries))
+        lane.tick(lane.now + dt.timedelta(minutes=minute))
+    assert lane.started() == ["snapshot"] * 3
+
+
+def test_waiting_snapshot_releases_reservation_for_transcripts(lane):
+    lane.enable(job_schedules.DATABASE)
+    (lane.home / "refuse-snapshot").touch()
+    lane.tick()
+    lane.enable("jsonl-backup")
+    lane.tick(lane.now + dt.timedelta(minutes=1))
+    assert lane.started() == ["snapshot", "jsonl-backup"]

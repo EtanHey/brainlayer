@@ -28,7 +28,7 @@
     },
     "src/brainlayer/maintenance_calendar.py": {
       "sha": "HEAD",
-      "sha256": "ef43368cf0a56d4d295f00a621403f734783511091f016469a2ecd0b4ad2bf8e"
+      "sha256": "68b5c78d702a572fa6d9a6c636a2c798a7287786935271a0b0a8110b8fff0da9"
     },
     "src/brainlayer/job_alerts.py": {
       "sha": "40f6e6da (atomic opt-in reason refresh)",

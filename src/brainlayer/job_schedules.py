@@ -208,10 +208,10 @@ def _snapshot_attempts(entry):
     return count if type(count) is int and count > 0 else len(SNAPSHOT_RETRY_MINUTES) + 1
 
 
-def _retryable(name, last, date):
+def _retryable(name, last, date, *, upload_only=False):
     if last.get("upload_pending") or last.get("snapshot_pending") or last["due_at"] != date.isoformat():
         return False
-    if name == DATABASE and _snapshot_attempts(last) > len(SNAPSHOT_RETRY_MINUTES):
+    if name == DATABASE and not upload_only and _snapshot_attempts(last) > len(SNAPSHOT_RETRY_MINUTES):
         return False
     if last["state"] == "deferred":
         return True
@@ -232,6 +232,34 @@ def due_jobs(rows, entries, now):
             continue
         due[name] = date
     return due
+
+
+def interrupted_upload_due(rows, entries, now):
+    """Only a verified upload can proceed once the snapshot budget is spent."""
+    last = entries.get(DATABASE)
+    if (
+        not last
+        or _snapshot_attempts(last) <= len(SNAPSHOT_RETRY_MINUTES)
+        or last["state"] not in {"running", "stopped"}
+    ):
+        return None
+    due = occurrence(rows[DATABASE], now, future=False)
+    if due and due.date() == now.date() and _retryable(DATABASE, last, due, upload_only=True):
+        return due
+    return None
+
+
+def _snapshot_retry_at(due, failed, attempts):
+    if not 1 <= attempts <= len(SNAPSHOT_RETRY_MINUTES):
+        return None
+    # Leave two dispatcher ticks before the occurrence expires. Measure elapsed
+    # time in UTC, but find midnight on the local calendar even across DST.
+    midnight = dt.datetime.combine(due.date() + dt.timedelta(days=1), dt.time(), due.tzinfo)
+    last = midnight.astimezone(dt.UTC) - dt.timedelta(minutes=2)
+    start = failed.astimezone(dt.UTC)
+    if start >= last:
+        return None
+    return min(start + dt.timedelta(minutes=SNAPSHOT_RETRY_MINUTES[attempts - 1]), last).astimezone(due.tzinfo)
 
 
 def mark(
@@ -265,10 +293,8 @@ def mark(
     elif snapshot_deferred:
         attempts -= 1
     elif snapshot_failed_at is not None:
-        if 1 <= attempts <= len(SNAPSHOT_RETRY_MINUTES):
-            wait = dt.timedelta(minutes=SNAPSHOT_RETRY_MINUTES[attempts - 1])
-            retry_at = (snapshot_failed_at.astimezone(dt.UTC) + wait).astimezone(snapshot_failed_at.tzinfo)
-        else:
+        retry_at = _snapshot_retry_at(due, snapshot_failed_at, attempts)
+        if retry_at is None:
             status = "failed"
     entries[name] = {"due_at": due.isoformat(), "state": status, "reason": reason}
     if attempts:
@@ -317,6 +343,8 @@ def dispatch_due(rows, entries, now):
                 retry = dt.datetime.fromisoformat(last["retry_at"]).timestamp()
             except (TypeError, ValueError, OverflowError, OSError):
                 continue  # An unreadable optional delay must not block the other jobs.
+            if name == DATABASE and retry - now.timestamp() > 60 * max(SNAPSHOT_RETRY_MINUTES):
+                continue
             if now.timestamp() < retry:
                 del due[name]
     return due

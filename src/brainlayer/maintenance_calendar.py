@@ -1221,8 +1221,11 @@ async def run_calendar(
     dispatch = per_job and not (transcript_recovery or failed_recovery or snapshot_recovery)
     if dispatch:
         # Read again under custody before selecting any child.
-        _, _, due = await _blocking(job_schedules.dispatch_inputs, Path.home(), directory, now_fn())
-        if not due:
+        now = now_fn()
+        rows, entries, due = await _blocking(job_schedules.dispatch_inputs, Path.home(), directory, now)
+        if not due and (
+            snapshot_schedule or not await _blocking(job_schedules.interrupted_upload_due, rows, entries, now)
+        ):
             return 0
     if failed_recovery and recovery_status:
         return await _failed_recovery_probe(
@@ -1274,6 +1277,14 @@ async def run_calendar(
         if per_job:
             now = now_fn()
             rows, entries, due = await _blocking(job_schedules.dispatch_inputs, Path.home(), directory, now)
+            if dispatch and not dated_snapshot and job_schedules.DATABASE not in due:
+                # Keep the proof we admitted against. A second lookup could lose it
+                # and turn an upload-only retry into a fourth snapshot.
+                upload_due = await _blocking(job_schedules.interrupted_upload_due, rows, entries, now)
+                if upload_due is not None:
+                    finished_snapshot = await _blocking(backup_occurrence.finished_snapshot, upload_due, now)
+                    if finished_snapshot is not None:
+                        due[job_schedules.DATABASE] = upload_due
             if dispatch and not due:
                 return 0
             if dispatch and job_schedules.DATABASE not in due:
@@ -1334,7 +1345,12 @@ async def run_calendar(
         elif dispatch:
             steps = job_schedules.selected_steps(plan, due)
             database = job_schedules.DATABASE
-            if not dated_snapshot and database in due and job_schedules.interrupted(entries.get(database)):
+            if (
+                not dated_snapshot
+                and finished_snapshot is None
+                and database in due
+                and job_schedules.interrupted(entries.get(database))
+            ):
                 # The dated occurrence proves this on the primary host. Elsewhere, read the receipts.
                 finished_snapshot = await _blocking(backup_occurrence.finished_snapshot, due[database], now_fn())
         elif planned and not failed_recovery:
