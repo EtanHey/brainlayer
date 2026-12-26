@@ -305,6 +305,70 @@ def test_a_stop_without_a_clear_answer_is_settled_without_the_supervisor_too(mac
     assert machine.jobs - {"fleet-watchdog"} == before
 
 
+KEEP_DOWN = "BRAINLAYER_MAINTENANCE_KEEP_DOWN"
+
+
+def handed_over(machine, monkeypatch, listed):
+    """A run with this list ends while launchd does not answer. The next process has another environment."""
+    monkeypatch.setenv(KEEP_DOWN, listed)
+
+    def silent(args, **options):
+        if args[1] == "print":
+            return subprocess.CompletedProcess(args, 1, "", "Operation not permitted")
+        return machine.launchctl(args, **options)
+
+    assert refused_run(machine, lambda: machine.use(silent)).outcome == waiting_for(*BRAINBAR)
+    monkeypatch.delenv(KEEP_DOWN)
+    machine.use(machine.launchctl)
+
+
+@pytest.mark.parametrize("listed", ["com.brainlayer.brainbar", " brainbar , made-up,"])
+def test_stay_down_reaches_a_process_that_was_not_told(machine, monkeypatch, listed):
+    handed_over(machine, monkeypatch, listed)
+    assert look_again(machine, monkeypatch) is None
+    assert machine.jobs == {"brainbar-daemon"} and not machine.journal.exists()
+
+
+def test_stay_down_reaches_the_supervisors_parts_too(machine, monkeypatch):
+    monkeypatch.setenv(KEEP_DOWN, "drain")
+    hold = maintenance_control.MaintenanceHold(machine.client).__enter__()
+    hold.gate.__exit__(None, None, None)  # The holder dies: only its journal is left.
+    monkeypatch.delenv(KEEP_DOWN)
+    look_again(machine, monkeypatch)
+    assert {name for name, state in machine.states.items() if state["paused"]} == {"drain"}
+    assert machine.states["drain"]["pause_owner"] == "" and not machine.journal.exists()
+
+
+@pytest.mark.parametrize("later", ["keep-down", "sentinel"])
+def test_a_later_decision_counts_together_with_the_journal(machine, monkeypatch, later):
+    handed_over(machine, monkeypatch, "brainbar")
+    label = "com.brainlayer.brainbar-daemon"
+    if later == "keep-down":
+        monkeypatch.setenv(KEEP_DOWN, label)
+    else:
+        machine.client.pause_path.write_text(json.dumps({"labels": [label]}))
+    look_again(machine, monkeypatch)
+    assert machine.jobs == set() and not machine.journal.exists()
+
+
+def test_a_journal_from_before_the_list_is_recovered(machine, monkeypatch):
+    handed_over(machine, monkeypatch, "")
+    entry = json.loads(machine.journal.read_text())
+    entry.pop("keep_down", None)
+    machine.journal.write_text(json.dumps(entry))
+    look_again(machine, monkeypatch)
+    assert machine.jobs == set(BRAINBAR) and not machine.journal.exists()
+
+
+@pytest.mark.parametrize("listed", [None, "brainbar", {"brainbar": True}, [1], [None], [""]], ids=repr)
+def test_a_journal_with_a_list_nobody_can_read_starts_nothing(machine, monkeypatch, listed):
+    handed_over(machine, monkeypatch, "")
+    machine.journal.write_text(json.dumps(json.loads(machine.journal.read_text()) | {"keep_down": listed}))
+    with pytest.raises(ValueError, match="unknown maintenance hold journal"):
+        look_again(machine, monkeypatch)
+    assert machine.jobs == set() and machine.journal.exists()
+
+
 @pytest.mark.parametrize("decision", ["keep-down", "sentinel", "disabled"])
 def test_brainbar_stays_down_when_somebody_decided_so_during_the_run(machine, monkeypatch, decision):
     label = "com.brainlayer.brainbar"
