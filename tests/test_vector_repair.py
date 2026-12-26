@@ -975,6 +975,78 @@ def test_an_empty_or_damaged_repair_file_is_a_clean_refusal(db, tmp_path, conten
         assert "Refused: the repair file is empty or damaged" in result.output
 
 
+def _apply_cli(db, path, step, *options):
+    from brainlayer.cli import app
+
+    args = ["repair-vectors", step, "--file", str(path), "--db", str(db), "--apply"]
+    if step == "run":
+        args.extend(["--allow-mass-change", "--skip-heavy-ml-check", "--pause-ms", "0"])
+    return CliRunner().invoke(app, [*args, *options])
+
+
+@pytest.mark.parametrize("fault", ["damaged pair", "older copy", "missing listing"])
+def test_cli_refuses_incomplete_undo_before_any_write(db, listed, tmp_path, fault):
+    original = snapshot(db)
+    run(db, listed, limit=2)
+    copy = tmp_path / "copy.db"
+    if fault == "older copy":
+        shutil.copy(listed, copy)
+    run(db, listed)
+    repaired = snapshot(db)
+    if fault != "older copy":
+        shutil.copy(listed, copy)
+        with closing(sqlite3.connect(copy)) as book, book:
+            if fault == "damaged pair":
+                blob = book.execute("SELECT old_float FROM undo WHERE chunk_id='foreign-5'").fetchone()[0]
+                damaged = bytes([blob[0] ^ 1]) + blob[1:]
+                book.execute("UPDATE undo SET old_float=? WHERE chunk_id='foreign-5'", (damaged,))
+            else:
+                book.execute("DELETE FROM listed WHERE chunk_id='foreign-5'")
+            assert book.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    result = _apply_cli(db, copy, "undo")
+    assert result.exit_code == 2, result.output
+    assert "Refused:" in result.output
+    assert snapshot(db) == repaired
+    # The bad row is in the last batch. Checking only as we restore would consume earlier markers.
+    with pytest.raises(VectorRepairError):
+        put_back(db, copy, write_batch=2)
+    assert snapshot(db) == repaired
+    assert put_back(db, listed)["restored"] == 6
+    assert snapshot(db) == original
+
+
+def test_cli_rechecks_disk_after_encoding(db, listed, monkeypatch):
+    usage = namedtuple("usage", "total used free")
+    free = 2**40
+
+    def filling_disk(texts):
+        nonlocal free
+        free = 2**20
+        return embed(texts)
+
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: usage(0, 0, free))
+    monkeypatch.setattr(vector_repair, "_local_embedder", lambda: filling_disk)
+    result = _apply_cli(db, listed, "run", "--write-batch", "2")
+    assert result.exit_code == 2, result.output
+    assert "free disk space" in result.output
+    assert bad(db) == 6
+    with closing(sqlite3.connect(listed)) as book:
+        assert book.execute("SELECT count(*) FROM undo").fetchone() == (0,)
+
+
+def test_cli_limit_skips_rejected_note_on_every_retry(db, listed, monkeypatch):
+    def picky(texts):
+        return [np.zeros(1024) if text == "note foreign-0" else model_vector(text) for text in texts]
+
+    monkeypatch.setattr(vector_repair, "_local_embedder", lambda: picky)
+    for remaining in (5, 4):
+        result = _apply_cli(db, listed, "run", "--limit", "1")
+        assert result.exit_code == 0, result.output
+        assert "rejected: 1" in result.output
+        assert "repaired: 1" in result.output
+        assert bad(db) == remaining
+
+
 def test_a_full_disk_is_a_clean_refusal_and_changes_nothing(db, listed, monkeypatch):
     before = snapshot(db)
 
@@ -1026,10 +1098,9 @@ def test_a_disk_that_fills_up_on_the_way_stops_run_and_undo(db, listed, monkeypa
         asked.append(path)
         return usage(0, 0, 2**40 if len(asked) <= 2 else 2**20)
 
-    small = {"write_batch": 2} if command == "undo" else {"encode_batch": 2}
     monkeypatch.setattr(shutil, "disk_usage", filling_up)
     with pytest.raises(VectorRepairError, match="free disk space"):
-        act(db, listed, **small)
+        act(db, listed, write_batch=2)
     monkeypatch.undo()
     assert 0 < bad(db) < 6
     act(db, listed)

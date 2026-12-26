@@ -1260,7 +1260,10 @@ write.
   dry runs never do. Undo removes the markers and, with the last one, the table. It takes about
   200 bytes per repaired note until then, and nothing else reads it.
 - **Backups and replaced stores.** A copy of the store carries its markers, so undo works on a backup
-  taken after the repair. On a store without this file's markers `undo` changes nothing: it reports the
+  taken after the repair. Before restoring anything, undo checks every saved pair against its census
+  hash and requires a saved pair and census entry for every marker with this repair ID. A damaged pair
+  or an incomplete copy stops undo with all markers intact. Extra saved pairs from interrupted writes
+  are allowed. On a store without this file's markers `undo` changes nothing: it reports the
   notes that already hold their old vectors, or refuses. `run` compares every note with the census first.
 - **One at a time.** A second `run --apply` or `undo --apply` on the same store is refused. The lock
   is the empty file `<store>.repair-vectors.lock`; leave it in place.
@@ -1268,15 +1271,17 @@ write.
   replaced or a vector table is made or removed while it runs.
 - **Mass change:** `run --apply` refuses when the census lists more than 15% of the active notes that
   have a vector. Pass `--allow-mass-change` if you mean it.
-- **Disk space** is checked before every batch of `run` and `undo`: 2 GiB must stay free besides about
-  5 KB for each note still to do, on the store's disk and on the repair file's.
+- **Disk space** is checked before encoding and again before each write batch of `run` or `undo`.
+  Each disk must have 2 GiB free plus about 5 KB per remaining note for each file it holds
+  (the store and the repair file).
 - **Other writers** get the store between writes (`--pause-ms`, default 50). No lock is held while
   the model runs.
 - **Skipped notes:** a note whose text or vector changed after the census is counted as `changed`
   and left alone. Make a new census to pick it up. Archived, superseded and aggregated notes
   (`inactive`), notes without text and doctor's own probe notes are never repaired.
 - **A text the model cannot embed** is counted as `rejected` and skipped. After 64 in a row the run
-  stops, because then the model is the problem.
+  stops, because then the model is the problem. On `run --apply`, only successful repairs count
+  toward `--limit`. A dry run counts eligible notes without loading the model.
 - **Undo** restores the vectors from just before each write, byte for byte, and only where the note has
   this file's marker, is active, and its text, both vectors and their rows are still as the run left
   them. A note changed since is counted as `changed` and stays as it is for good; a note without a
