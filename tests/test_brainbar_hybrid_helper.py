@@ -209,6 +209,41 @@ def test_helper_preserves_brain_search_mcp_error(monkeypatch, tmp_path):
     }
 
 
+@pytest.mark.parametrize("failing", ["first", "second", "both"])
+@pytest.mark.parametrize(
+    "query, first, second",
+    [
+        ("harbour.py", "_file_timeline", "_recall"),
+        ("broke harbour.py", "_regression", "_recall"),
+        ("what am I working on", "_current_context", "_think"),
+    ],
+)
+def test_one_failed_lookup_leaves_the_other_ones_answer(query, first, second, failing, monkeypatch, tmp_path):
+    from brainlayer.mcp import _shared, search_handler
+
+    asked = []
+
+    def lookup(name, position):
+        async def answer(**_):
+            asked.append(name)
+            if failing in (position, "both"):
+                return _shared._error_result(f"{name} error: disk is full")
+            content = [_shared._text_content(f"{position} answer")]
+            return content if name in ("_file_timeline", "_regression") else (content, {"results": []})
+
+        return answer
+
+    monkeypatch.setattr(search_handler, first, lookup(first, "first"))
+    monkeypatch.setattr(search_handler, second, lookup(second, "second"))
+    helper = HybridSearchHelper(socket_path=tmp_path / "helper.sock", db_path=tmp_path / "test.db")
+
+    response = helper._handle_request({"method": "brain_search", "arguments": {"query": query}})
+
+    assert asked == [first, second]
+    assert response["ok"] is True
+    assert response["text"] == {"first": "second answer", "second": "first answer", "both": ""}[failing]
+
+
 def test_content_text_extracts_single_dict_text():
     assert HybridSearchHelper._content_text({"type": "text", "text": "dict text"}) == "dict text"
 
