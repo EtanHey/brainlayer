@@ -57,9 +57,12 @@ Other package jobs retain their own deployment restart/verification procedure.
 
 ### Supervisor recovery and deploy-local-prod step
 
-The formula supervisor checks every five seconds for the installed bundle and both cask
-plists with neither label loaded. Any active brew entrypoint/Homebrew child defers activation;
-the automatic command checks again before launch mutations. The supervised worker has a
+The formula supervisor checks the installed bundle and both cask plists every five seconds,
+but runs the full Python check every three minutes while the same build stays ready and unchanged.
+The supervised worker exits with code 75 when it cannot confirm an already-ready build, so the
+supervisor checks again in five seconds. Automatic activation requires both labels to be unloaded.
+Any active brew entrypoint or Homebrew child defers activation. The automatic command checks
+again before launch mutations. The supervised worker has a
 180-second runtime limit and its activation subprocess a 110-second limit. It records the
 app path, Info.plist GitCommit/version and main executable device/inode in
 `supervisor/brainbar-activation.json` **before** attempting activation, so failure or
