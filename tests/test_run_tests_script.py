@@ -912,6 +912,7 @@ def test_changed_only_scope_maps_source_class_storage_pipeline_to_safe_tests(tmp
         "test_vector_store_readonly.py",
         "test_search_trigram_fts.py",
         "test_precompact_chunk_origin.py",
+        "test_search_repo.py",
         "test_ingest_t3.py",
         "test_t3_ingest_deferred_embedding.py",
         "test_context_pipeline.py",
@@ -3035,7 +3036,7 @@ def test_changed_only_includes_nested_imports_and_patches(tmp_path):
                 ),
             ),
             ("phonetic", ("hebrew_alias", "prompt_hook_work")),
-            ("mcp/_shared", ("vector_store_readonly", "mcp_format", "search_routing")),
+            ("mcp/_shared", ("vector_store_readonly", "mcp_format", "search_routing", "normalize_project", "phase5")),
             ("pipeline/correction_detection", ("correction_detection_gate", "watcher_bridge")),
         ]
         for missing in (None, *owners)

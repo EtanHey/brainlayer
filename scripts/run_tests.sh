@@ -441,7 +441,7 @@ map_changed_files_to_pytests() {
       src/brainlayer/vector_store.py|src/brainlayer/search_repo.py)
         # t3-ingest writes vectorless rows and relies on upsert_chunks dropping a stale vector
         # (#1826), so the deferred-embedding and vector-invalidation suites ride along.
-        for rel in test_source_class.py test_vector_store_schema_flags.py test_vector_store_upsert_transactions.py test_hybrid_search.py test_vector_store_readonly.py test_search_trigram_fts.py test_precompact_chunk_origin.py test_runtime_ddl_ledger.py test_t3_thread_tables.py test_t3_ingest_deferred_embedding.py test_store_vector_invalidation.py; do
+        for rel in test_source_class.py test_vector_store_schema_flags.py test_vector_store_upsert_transactions.py test_hybrid_search.py test_vector_store_readonly.py test_search_trigram_fts.py test_precompact_chunk_origin.py test_runtime_ddl_ledger.py test_t3_thread_tables.py test_t3_ingest_deferred_embedding.py test_store_vector_invalidation.py test_search_repo.py; do
           test_path="$TEST_ROOT/$rel"
           if [ -f "$test_path" ]; then
             append_unique "$test_path"
@@ -755,7 +755,7 @@ map_changed_files_to_pytests() {
         # Require every owner even when the import scan finds other callers.
         case "$changed" in
           src/brainlayer/engine.py) owner_tests=(test_engine_routes_flat_scan.py test_search_profile.py test_consumer_scoping.py test_think_recall_integration.py test_audit_recursion_filter.py test_phase2.py) ;;
-          src/brainlayer/mcp/_shared.py) owner_tests=(test_vector_store_readonly.py test_mcp_format.py test_search_routing.py) ;;
+          src/brainlayer/mcp/_shared.py) owner_tests=(test_vector_store_readonly.py test_mcp_format.py test_search_routing.py test_normalize_project.py test_phase5.py) ;;
           src/brainlayer/pipeline/correction_detection.py) owner_tests=(test_correction_detection_gate.py test_watcher_bridge.py) ;;
           src/brainlayer/phonetic.py) owner_tests=(test_hebrew_alias.py test_prompt_hook_work.py) ;;
           src/brainlayer/enrichment_replay.py) owner_tests=(test_provenance_integration.py test_enrichment_controller.py test_enrichment_preserves_chunk_origin.py test_writer_telemetry_misc_paths.py test_deferred_mcp_provenance_guard.py test_enrichment_v2.py test_number_mask.py test_chunk_origin_provenance.py test_transport_replay_attribution.py test_enrichment_replay_local.py test_chunk_write_contract.py test_retirement_controller_import_guard.py) ;;
