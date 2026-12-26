@@ -554,9 +554,17 @@ def test_late_failure_gets_one_last_same_day_backup(lane, failures):
 def test_failure_too_late_for_another_wake_is_terminal(lane):
     lane.enable(job_schedules.DATABASE)
     (lane.home / "refuse-snapshot").touch()
-    lane.tick(lane.now.replace(hour=23, minute=59))
+    lane.tick(lane.now.replace(hour=23, minute=58))
+    assert lane.started() == ["snapshot"]
     entry = lane.ledger()[job_schedules.DATABASE]
     assert entry["state"] == "failed" and "retry_at" not in entry
+
+
+def test_nonprimary_snapshot_cannot_spend_receipt_reserve_past_midnight(lane):
+    lane.enable(job_schedules.DATABASE)
+    lane.tick(lane.now.replace(hour=23, minute=59))
+    assert lane.started() == []
+    assert lane.ledger()[job_schedules.DATABASE]["state"] == "deferred"
 
 
 def test_retry_on_clock_change_day_uses_local_midnight(tmp_path):
@@ -610,3 +618,16 @@ def test_waiting_snapshot_releases_reservation_for_transcripts(lane):
     lane.enable("jsonl-backup")
     lane.tick(lane.now + dt.timedelta(minutes=1))
     assert lane.started() == ["snapshot", "jsonl-backup"]
+
+
+def test_dispatch_passes_local_due_to_nonprimary_snapshot(lane, monkeypatch):
+    from brainlayer import backup_priority
+
+    monkeypatch.delenv(calendar.OCCURRENCE_ENV, raising=False)
+    lane.enable(job_schedules.DATABASE)
+    child = lane.lib / "brainlayer-env-run.sh"
+    child.write_text('#!/bin/sh\necho "$BRAINLAYER_BACKUP_PHASE:$BRAINLAYER_SCHEDULED_BACKUP_DUE" >> "$HOME/started"\n')
+    lane.tick()
+    due = lane.now.replace(minute=0, tzinfo=None)
+    assert backup_priority.schedule(lane.home)[0] == due.time()
+    assert lane.started() == [f"snapshot:{due.isoformat()}", "upload:"]

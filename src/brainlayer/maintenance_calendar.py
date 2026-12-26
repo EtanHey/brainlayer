@@ -1472,6 +1472,11 @@ async def run_calendar(
                                 RECOVERY_ENV: str(int(snapshot_recovery)),
                             },
                         )
+                    elif job_due:
+                        # The non-primary dispatcher keeps its ledger retries. Pass the
+                        # same local wall time and midnight bound to its snapshot child.
+                        due_wall = job_due.replace(tzinfo=None).isoformat()
+                        step = replace(step, env=step.env | {OCCURRENCE_ENV: due_wall, RECOVERY_ENV: "0"})
                     if not reused:
                         bounded = await _blocking(_bounded_snapshot_step, step, now_fn(), shutdown_timeout, plan)
                 if reused:

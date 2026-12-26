@@ -314,7 +314,8 @@ admission probes it non-blocking and defers with `staging busy` while another ph
 holds it. Upload custody logs default beside the private upload lock, separate from
 the fleet heavy-slot log (`BRAINLAYER_BACKUP_UPLOAD_LOG_PATH` overrides this path).
 
-For a dated M4 snapshot, the pressure window starts at the occurrence's due time.
+On M1 and M4, a dated snapshot checks for a free slot at least every 15 seconds while waiting and counts the pressure window from the scheduled time.
+If today’s archive still matches its verified upload receipt for this database, Mac and Drive folder, the snapshot succeeds without rewriting the archive or receipt.
 A recovery retry after due time plus six hours ignores memory pressure and load immediately,
 even with a short admission deadline. Disk and lock checks, occurrence validation,
 and the admission deadline still apply. Runs without a dated occurrence measure

@@ -262,86 +262,6 @@ def _log(path: Path, action: str) -> None:
         stream.write(f"brainlayer backup_daily {action} {datetime.now():%H:%M}\n")
 
 
-class _M1Reservation:
-    """Cooperate with the fleet's binding .next slot; never reclaim a lock."""
-
-    def __init__(self, lock: Path, job_key: str):
-        self.lock = lock
-        self.path = Path.home() / ".m1-heavy.next"
-        self.content = f"brainlayer-backup {job_key} {os.getpid()} {datetime.now().astimezone().isoformat()}\n".encode()
-        self.free_since: float | None = None
-        self.observed: tuple[bytes, tuple[int, int, int]] | None = None
-
-    def _read(self) -> tuple[bytes, tuple[int, int, int]] | None:
-        try:
-            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except FileNotFoundError:
-            return None
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                raise OSError("reservation is not a regular file")
-            content = stream.read(4097)
-            if len(content) > 4096:
-                raise OSError("reservation is oversized")
-            return content, (info.st_dev, info.st_ino, info.st_mtime_ns)
-
-    def _remove(self, observed: tuple[bytes, tuple[int, int, int]]) -> None:
-        if self._read() == observed:
-            try:
-                info = self.path.lstat()
-            except FileNotFoundError:
-                return
-            if (info.st_dev, info.st_ino, info.st_mtime_ns) == observed[1]:
-                self.path.unlink(missing_ok=True)
-
-    def check(self, *, publish: bool = False) -> str | None:
-        now = time.monotonic()
-        try:
-            observed = self._read()
-            held = self.lock.exists()
-            if held or observed != self.observed:
-                self.free_since = None
-            self.observed = observed
-            if not held and self.free_since is None:
-                self.free_since = now
-            if observed is not None and observed[0].strip() and observed[0] != self.content:
-                if self.free_since is None or now - self.free_since <= 600:
-                    return "M1 next slot reserved by another lane"
-                self._remove(observed)
-                observed = self._read()
-            if observed is None or not observed[0].strip():
-                if observed is not None:
-                    self._remove(observed)
-                if not publish or not held:
-                    return None
-                # Link a complete file exclusively: a competing publisher always wins.
-                with tempfile.NamedTemporaryFile(
-                    dir=self.path.parent, prefix=".m1-heavy.next-", delete=False
-                ) as stream:
-                    temporary = Path(stream.name)
-                    try:
-                        stream.write(self.content)
-                        stream.flush()
-                        os.link(temporary, self.path, follow_symlinks=False)
-                    finally:
-                        temporary.unlink(missing_ok=True)
-            elif observed[0] != self.content:
-                return "M1 next slot changed while reserving"
-        except OSError as exc:
-            return f"M1 next slot unavailable: {type(exc).__name__}"
-        return None
-
-    def release(self) -> None:
-        try:
-            observed = self._read()
-            if observed is not None and observed[0] == self.content:
-                self._remove(observed)
-        except OSError:
-            # An unsafe/replaced path belongs to somebody else; never follow it.
-            pass
-
-
 def _holder_status(lock: Path) -> str:
     """Best-effort diagnostics only. A stale identity never grants custody."""
     from . import supervisor_guard
@@ -437,8 +357,7 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
     waited = False
     previous = {}
     failed_proofs: set[tuple] = set()  # Raw/archive identities whose reclaim proof failed this gate run.
-    reservation = _M1Reservation(lock, job_key) if host == "m1" and not upload else None
-    due = os.environ.get(priority.OCCURRENCE_ENV) if job_key == "backup-snapshot" and host == "m4" else None
+    due = os.environ.get(priority.OCCURRENCE_ENV) if job_key == "backup-snapshot" else None
     lane_busy = f"{'upload' if upload else 'heavy'} lock held by another lane (never cleared by backup)"
 
     def busy_reason() -> str:
@@ -487,17 +406,13 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
             if due and all(os.path.lexists(slot) for slot in slots):
                 reason = busy_reason()  # Avoid disk reclaim while all slots are held.
             else:
-                reason = reservation.check() if reservation is not None else None
+                reason = None
             reason = (
                 reason
                 or (None if upload or past_window or overdue else _pressure_reason(memory_limit, load_limit))
                 or _disk_reason(host, failed_proofs, deadline=deadline)
                 or (_upload_staging_reason() if upload else None)
             )
-            if reason is not None and reservation is not None:
-                reservation.release()
-            if reason is None and reservation is not None:
-                reason = reservation.check()  # A foreign slot may have appeared during a probe.
             if reason is None:
                 mask = signal.pthread_sigmask(signal.SIG_BLOCK, previous)
                 try:
@@ -511,14 +426,10 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                     signal.pthread_sigmask(signal.SIG_SETMASK, mask)
                 if owned_fd is None:
                     reason = busy_reason()
-                if reason is not None and reservation is not None:
-                    reason = reservation.check(publish=True) or reason
                 if owned_fd is not None:
                     # The disk check can take minutes, so the clocks are read after it.
-                    reason = (
-                        (reservation.check() if reservation is not None else None)
-                        or _disk_reason(host, failed_proofs, deadline=deadline)
-                        or (_upload_staging_reason() if upload else None)
+                    reason = _disk_reason(host, failed_proofs, deadline=deadline) or (
+                        _upload_staging_reason() if upload else None
                     )
                     if reason is None and not upload:
                         # One reading both raises the alarm and waives pressure, so neither comes alone.
@@ -531,8 +442,6 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                         _check_scheduled_due_or_clear(due, job_key)
                     # Every probe above, the log read included, can outlast the hard deadline.
                     if reason is None and not late():
-                        if reservation is not None:
-                            reservation.release()
                         admitted = True
                         _log(log, "took")
                         if past_window:
@@ -561,8 +470,6 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                         _release_backup_lock(lock, owned_fd, owner)
                     finally:
                         owned_fd, owner = None, None
-                        if reservation is not None:
-                            reservation.release()
             report(
                 job_key,
                 f"backup waiting behind the heavy-work gate since {since}: {reason}",
@@ -588,12 +495,8 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                 finally:
                     _release_backup_lock(lock, owned_fd, owner)
         finally:
-            try:
-                if reservation is not None:
-                    reservation.release()
-            finally:
-                for signum, handler in previous.items():
-                    signal.signal(signum, handler)
+            for signum, handler in previous.items():
+                signal.signal(signum, handler)
 
 
 def _check_scheduled_due(due: str) -> datetime:

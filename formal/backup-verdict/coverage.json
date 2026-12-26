@@ -16,20 +16,20 @@
       "sha256": "ebef6c6a591c5236a025200bd0026a0f55712e7416a51a8ee995c09e41938ad8"
     },
     "src/brainlayer/backup_daily.py": {
-      "sha": "#2026 (fix/backup-load-limit), re-read 2026-12-25: main(), its body now in _admit_and_run(): however a run ends, main() re-checks and raises the overdue job alert. _append_json_log adds the run_id of the run that writes, which no reader but that alert uses. No verification or verdict change; see backup_overdue_note.",
-      "sha256": "c85b8812461f9c9911dd2d05a98da9e76cd5f166bd1e9913c8ae44a296ffd0d8"
+      "sha": "M1 backup 2026-12-26, re-read mapped actions. A proven same-day archive adds no receipt and changes no archive. The strict reader, verification before reclamation and terminal append on new work are unchanged.",
+      "sha256": "ec15c5ca894026c9bc92900d0f545822f733b2b1a1ff4a57074b068f1c006288"
     },
     "src/brainlayer/backup_heavy_gate.py": {
-      "sha": "#2026 (fix/backup-load-limit), re-read 2026-12-25: load limit per core on the 5-minute average; the age read under the lock decides the pressure waiver and its own job alert; the deadline is checked last, after the alert bookkeeping; a bad number uses the default. No receipt, verification or verdict change; see backup_overdue_note.",
-      "sha256": "820819711e9f42bfd846c0d59fdd893aba880975f3a16499cb814e7de59143bf"
+      "sha": "M1 backup 2026-12-26, re-read mapped actions. Admission timing and obsolete reservation removal leave alert set and clear actions unchanged.",
+      "sha256": "bd1c67479a94d634da21025f6c09907fa14dd4e1310ba33234a3e18633a101ee"
     },
     "src/brainlayer/maintenance.py": {
       "sha": "#2048, re-read 2026-12-26: the weekly VACUUM gate, _store_roundtrip and _main are byte-identical to main, 17 lines further down. The change is in how services are stopped and started again around them. A run refused because a launchd job is not back yet ends with 70, never 75: DotTable.Run failed, and last_weekly does not advance.",
       "sha256": "afb326cdab1aa41608a44911242545f5b581b8e537d874ed67e5d29aa193626f"
     },
     "src/brainlayer/maintenance_calendar.py": {
-      "sha": "HEAD",
-      "sha256": "68b5c78d702a572fa6d9a6c636a2c798a7287786935271a0b0a8110b8fff0da9"
+      "sha": "M1 backup 2026-12-26, re-read mapped actions. The dispatcher passes local due time to the snapshot. Exit 75, hold deferrals and weekly advancement retain their conditions.",
+      "sha256": "993d0d1d2478bdc216cce7c0aa55216c9713f382f3c8941ca39018034b71d08d"
     },
     "src/brainlayer/job_alerts.py": {
       "sha": "40f6e6da (atomic opt-in reason refresh)",
@@ -64,12 +64,12 @@
         "src/brainlayer/maintenance_calendar.py:211-225 (select: backup-snapshot step on every scheduled night)"
       ],
       "Upload": [
-        "src/brainlayer/backup_daily.py:5078 (verified receipt appended before reclamation)"
+        "src/brainlayer/backup_daily.py:5098 (verified receipt appended before reclamation)"
       ],
       "RemoveAfterUpload": [
         "src/brainlayer/backup_daily.py:3867-4030 (_sweep_verified_local_archives: current exact Drive copy, verified local cohort, current MD5 and identity across hashing before unlink; local_sweep is housekeeping only)",
-        "src/brainlayer/backup_daily.py:5078-5079 (verified proof precedes cleanup; newest archive kept)",
-        "src/brainlayer/backup_daily.py:5146-5170 (core terminal receipt precedes optional observations; changed observation is appended even without deletion)"
+        "src/brainlayer/backup_daily.py:5098-5099 (verified proof precedes cleanup; newest archive kept)",
+        "src/brainlayer/backup_daily.py:5166-5190 (core terminal receipt precedes optional observations; changed observation is appended even without deletion)"
       ],
       "Abandon": [
         "src/brainlayer/backup_daily.py:4140-4202 (_local_upload_receipt, upload_state abandoned at 4189; #1995 checks uploaded+verified first, so only local_verified receipts that are not uploaded+verified reach the abandon branch, as before)"
@@ -100,8 +100,8 @@
         "src/brainlayer/maintenance.py:1434-1457 (freelist gate; an EXIT_DEFERRED abort is vacuum deferred, #1641)",
         "src/brainlayer/backup_daily.py:3673-3699 (_recent_local_verified_backup: strict read since #1685; latest receipt per snapshot; excludes md5 mismatch, local_removed, abandoned, superseded)",
         "src/brainlayer/maintenance_calendar.py:917 (exit75 is deferred)",
-        "src/brainlayer/maintenance_calendar.py:1602-1608 (HoldWindowClosed, QueueBusy and HoldBusy defer with 75)",
-        "src/brainlayer/maintenance_calendar.py:1703-1705 (last_weekly only on three ok results)"
+        "src/brainlayer/maintenance_calendar.py:1607-1613 (HoldWindowClosed, QueueBusy and HoldBusy defer with 75)",
+        "src/brainlayer/maintenance_calendar.py:1708-1710 (last_weekly only on three ok results)"
       ],
       "Damage": [
         "src/brainlayer/backup_daily.py:329-384 (_scan_backup_receipts / _read_backup_receipts: an uncertain line raises under strict)",
