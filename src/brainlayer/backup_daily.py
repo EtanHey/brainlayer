@@ -992,7 +992,11 @@ def _sweep_stale_clones(output_dir: Path) -> list[str]:
 def _sweep_clones_before_admission(output_dir: Path, *, first_probe: bool = True) -> None:
     """Reclaim only before admission. A failed cleanup must still reach the disk measurement."""
     try:
-        if not output_dir.exists() or output_dir.is_symlink():
+        if output_dir.is_symlink():
+            if first_probe:
+                backup_vacuum.log_cleanup(f"Backup cleanup skipped in {output_dir}: symlink in staging path")
+            return
+        if not output_dir.exists():
             return
         with ExitStack() as stack:
             try:
@@ -4337,6 +4341,10 @@ def _serialized_backup_run(func: Callable[..., dict[str, Any]]) -> Callable[...,
         with (staging_dir / ".backup.lock").open("a+b") as lock:
             try:
                 admission_deadline = time.monotonic() + BACKUP_LOCK_ADMISSION_TIMEOUT_SECONDS
+                # Keep custody through every slow probe and unlink. Allow one probe budget per candidate.
+                if staging_dir == DEFAULT_STAGING_DIR:
+                    candidates = sum(1 for _ in staging_dir.glob(".brainbar-vacuum-*"))
+                    admission_deadline += candidates * backup_vacuum.SWEEP_WAIT_PER_COPY
                 while True:
                     try:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

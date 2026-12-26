@@ -370,7 +370,13 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
     def disk_reason() -> str | None:
         nonlocal first_probe
         initial, first_probe = first_probe, False
-        return _disk_reason(host, failed_proofs, deadline=deadline, first_probe=initial)
+        from .backup_vacuum import cleanup_log
+
+        token = cleanup_log.set(log)
+        try:
+            return _disk_reason(host, failed_proofs, deadline=deadline, first_probe=initial)
+        finally:
+            cleanup_log.reset(token)
 
     def busy_reason() -> str:
         if len(slots) == 1:
@@ -441,7 +447,6 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                 if owned_fd is not None:
                     # The disk check can take minutes, so the clocks are read after it.
                     reason = disk_reason() or (_upload_staging_reason() if upload else None)
-                    )
                     if reason is None and not upload:
                         # One reading both raises the alarm and waives pressure, so neither comes alone.
                         age = _escalation("raise_alarm", job_key, module=backup_overdue) or backup_overdue.read_age()

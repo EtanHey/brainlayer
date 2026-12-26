@@ -19,7 +19,6 @@
 - Groq rate limiter for enrichment backend (#68)
 
 ### Fixed
-- A failed search check leaves BrainBar running during a live backup copy. A new backup can clear a closed, unfinished copy older than an hour before checking disk space. Retries leave its files in place.
 - BrainBar's backup busy rejection now carries a structured `error.data.brainlayer_error_code = "backup_snapshot_busy"` (`admitted: false`). The backup client treats that code, the legacy message, or an `isError` tool result that wraps either as busy, so a wrapped rejection no longer unlinks a still-running earlier VACUUM INTO target. `initialize` reports `serverInfo.backupSnapshotInProgress`. An aged, unmarked attempt from the current writer epoch is reclaimed only when BrainBar positively reports no snapshot in progress in that same epoch. A missing, unknown or restarted status keeps the attempt (Refs #1413).
 - `brain_graph.py`: replaced correlated subquery with literal `'claude_code'` — eliminates N+1 subquery on large DBs (PR #62)
 - Removed `tree-sitter>=0.21.0` from core dependencies
@@ -44,6 +43,7 @@
 ## [1.6.39] - 2026-12-26
 
 ### Changed
+- A failed search check leaves BrainBar running during a live backup copy. A new backup can clear a closed, unfinished copy older than an hour before checking disk space. Scheduled backups log each cleanup decision in the gate log. Retries leave the files in place.
 - The watcher pauses reads for deferred files while other sessions keep indexing. Watcher health reports retained entries under `catch_up.deferred` and counts unread bytes paused for T3 linkage separately from lag (#672).
 - Python now scrubs secrets from store content, tags, project and nested metadata before writing either queue, including agent fallback notes. Fallback appends no longer reread the backlog (#695).
 - BrainBar skips unrelated process details and counts the last 24 hours of agent writes in SQLite during dashboard refreshes.

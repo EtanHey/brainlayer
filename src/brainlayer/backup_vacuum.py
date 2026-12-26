@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -20,7 +21,13 @@ from .paths import resolve_db_path
 
 # Installed only inside _serialized_backup_run, never inferred from a busy lock.
 custody: ContextVar[tuple[int, float | None] | None] = ContextVar("backup_custody", default=None)
+cleanup_log: ContextVar[Path | None] = ContextVar("backup_cleanup_log", default=None)
 _clock = time.monotonic
+_sleep = time.sleep
+_LSOF = "/usr/sbin/lsof" if sys.platform == "darwin" else "/usr/bin/lsof"
+_LSOF_TIMEOUT = 30
+# Two five-second initialize calls, a three-second pause, lsof and scheduling slack.
+SWEEP_WAIT_PER_COPY = _LSOF_TIMEOUT + 20
 _wall_ns = time.time_ns
 _DIRECTORY = re.compile(r"\.brainbar-vacuum-[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}", re.I | re.ASCII)
 _ATTEMPT = re.compile(r"\.\d{4}-\d{2}-\d{2}\.db\.attempt-[1-9]\d*-[a-f0-9]{32}", re.ASCII)
@@ -55,7 +62,16 @@ def copying(root: Path, limit: int):
     try:
         if not _regular(os.fstat(fd)):
             raise RuntimeError("Unsafe backup copy lock")
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        until = _clock() + 1
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = until - _clock()
+                if remaining <= 0:
+                    raise
+                _sleep(min(0.05, remaining))
         start = _clock()
         end = start + limit
         os.ftruncate(fd, 0)
@@ -120,10 +136,10 @@ def _dead_owner(data: bytes) -> str | None:
 def _only_our_open_files(folder: Path, files: dict[str, int]) -> bool:
     # Positive control: lsof must see every pin we just opened, and no other handle.
     result = subprocess.run(
-        ["lsof", "-nP", "-Fpf", "--", *(str(folder / name) for name in files)],
+        [_LSOF, "-nP", "-Fpf", "--", *(str(folder / name) for name in files)],
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=_LSOF_TIMEOUT,
         check=False,
     )
     lines = result.stdout.splitlines()
@@ -154,7 +170,7 @@ def _unpublished(folder: Path, target: str) -> None:
 
 
 def _inspect(folder: Path, lock: int, stack: ExitStack, *, writer_epoch: Callable[[], float] | None = None):
-    """Pin and verify a stopped writer. Only admission supplies an epoch and requires an aged journal."""
+    """Retry needs the raw. Admission can also finish a previous cleanup with an aged journal."""
     directory = os.open(folder, _READ | os.O_DIRECTORY)
     stack.callback(os.close, directory)
     parent = os.fstat(directory)
@@ -163,7 +179,7 @@ def _inspect(folder: Path, lock: int, stack: ExitStack, *, writer_epoch: Callabl
     if resolve_db_path().resolve().parent == folder:
         raise ValueError("contains the configured database")
     names = set(os.listdir(directory))
-    if "raw.db" not in names or names - {"raw.db", "raw.db-journal", "owner.json"}:
+    if (writer_epoch is None and "raw.db" not in names) or names - {"raw.db", "raw.db-journal", "owner.json"}:
         raise ValueError("receipt, missing raw or unexpected entry")
     if writer_epoch is not None and "raw.db-journal" not in names:
         raise ValueError("missing raw.db-journal")
@@ -189,7 +205,11 @@ def _inspect(folder: Path, lock: int, stack: ExitStack, *, writer_epoch: Callabl
             raise ValueError("writer live or unknown")
         _unpublished(folder, target)
     elif writer_epoch is not None:
-        epoch = writer_epoch()
+        try:
+            epoch = writer_epoch()
+        except (OSError, RuntimeError):
+            _sleep(3)
+            epoch = writer_epoch()
         if not math.isfinite(epoch) or epoch <= newest / 10**9 or epoch > now / 10**9:
             raise ValueError("no later writer")
     else:
@@ -197,7 +217,7 @@ def _inspect(folder: Path, lock: int, stack: ExitStack, *, writer_epoch: Callabl
     if not _only_our_open_files(folder, files):
         raise ValueError("open files or uncertain lsof")
     # SQLite spills pages before writing page one. Never discard a possible finished database.
-    if os.read(files["raw.db"], 100) != bytes(min(100, infos["raw.db"].st_size)):
+    if "raw.db" in files and os.read(files["raw.db"], 100) != bytes(min(100, infos["raw.db"].st_size)):
         raise ValueError("possibly finished raw")
     if (
         not _owns_lock(folder.parent, lock)
@@ -270,8 +290,16 @@ def inventory(root: Path) -> str:
 
 
 def log_cleanup(message: str) -> None:
+    from .backup_heavy_gate import _log
+
+    line = " ".join(message.splitlines())
+    if (path := cleanup_log.get()) is not None:
+        try:
+            _log(path, line)
+        except (OSError, ValueError) as exc:
+            line += f" (gate log unavailable: {type(exc).__name__})"
     try:
-        print(" ".join(message.splitlines()), flush=True)
+        print(line, flush=True)
     except (OSError, ValueError):
         pass  # A closed log pipe cannot turn optional cleanup into a backup failure.
 
@@ -280,7 +308,14 @@ def sweep(root: Path, writer_epoch: Callable[[], float], lock: int | None) -> No
     """Admission only. Keep the copy lock until all unlink operations have finished."""
     from .backup_daily import DEFAULT_STAGING_DIR
 
-    if root != DEFAULT_STAGING_DIR or root.resolve(strict=True) != root or not callable(writer_epoch):
+    if root != DEFAULT_STAGING_DIR:
+        log_cleanup(f"Backup cleanup skipped in {root}: non-default staging directory")
+        return
+    if root.resolve(strict=True) != root:
+        log_cleanup(f"Backup cleanup skipped in {root}: symlink in staging path")
+        return
+    if not callable(writer_epoch):
+        log_cleanup(f"Backup cleanup skipped in {root}: no writer probe")
         return
     for folder in sorted(root.glob(".brainbar-vacuum-*")):
         detail = f"{folder} bytes=unknown"
@@ -300,11 +335,23 @@ def sweep(root: Path, writer_epoch: Callable[[], float], lock: int | None) -> No
                 directory, parent, infos, _ = _inspect(folder, lock, stack, writer_epoch=writer_epoch)
                 if not os.path.samestat(os.fstat(copy), (root / _COPY_LOCK).lstat()):
                     raise ValueError("copy lock changed")
-                for name in ("raw.db", "raw.db-journal", "owner.json"):
+                # Leave the journal until last so even an interrupted cleanup can be rechecked.
+                for name in ("raw.db", "owner.json", "raw.db-journal"):
                     if name in infos:
                         if not _unchanged(infos[name], os.stat(name, dir_fd=directory, follow_symlinks=False)):
                             raise ValueError("entry replaced during cleanup")
-                        os.unlink(name, dir_fd=directory)
+                        # Deliver the gate's stop only after recording the successful unlink.
+                        mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
+                        try:
+                            os.unlink(name, dir_fd=directory)
+                            detail = f"{folder} (cleanup incomplete)"
+                            kind = "interrupted private copy" if name == "raw.db" else "private copy metadata"
+                            log_cleanup(
+                                f"Backup removed {kind}: {folder / name} bytes={infos[name].st_size}"
+                                " (closed, unfinished and older than one hour)"
+                            )
+                        finally:
+                            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
                 if not os.path.samestat(parent, folder.lstat()):
                     raise ValueError("directory replaced during cleanup")
                 folder.rmdir()
@@ -312,7 +359,3 @@ def sweep(root: Path, writer_epoch: Callable[[], float], lock: int | None) -> No
             log_cleanup(f"Backup retained private copy: {detail} (lsof failed: {type(exc).__name__})")
         except Exception as exc:
             log_cleanup(f"Backup retained private copy: {detail} ({type(exc).__name__}: {exc})")
-        else:
-            log_cleanup(
-                f"Backup removed interrupted private copy: {detail} (closed, unfinished and older than one hour)"
-            )
