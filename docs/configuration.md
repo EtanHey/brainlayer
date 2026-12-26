@@ -353,21 +353,26 @@ A job cut off by a restart, a kill or a stop signal is due again for the same oc
 same reservation and quiet-window rules as any late run. The one exception is `index`: a second pass
 can count the same notes twice, so it waits for its next scheduled time. The rule applies when `last_attempt.state` is
 `stopped`, or `running` with a recorded process that no longer exists. A live process, or one that
-cannot be identified, still blocks. Each occurrence gets two such retries, counted in
+cannot be identified, still blocks. Each occurrence allows up to two interruption retries, counted in
 `last_attempt.interruptions`. After that the job waits for its next scheduled time, and a killed
 run keeps `execution_state` `interrupted`. The hourly transcript and upload recoveries keep their own rules.
 BrainLayer versions before this rule do not keep `last_attempt.interruptions`: if one of them replaces
 the entry, the count starts again from zero after the next upgrade.
 
+On Macs without five-minute snapshot recovery, each database backup allows three snapshot starts
+(`last_attempt.snapshot_attempts`), excluding temporary deferrals. After a failure the calendar waits
+15 minutes, then 60 minutes, shortening either wait to retry by 23:58 local time.
+If the last chance has passed or all three starts are spent, a new snapshot waits for the next scheduled backup.
+
 For the database backup, the step that was cut off decides what happens:
 
-- During the snapshot, by a stop signal or a kill: the retry above takes a new snapshot.
+- During the snapshot, by a stop signal or a kill: the retry takes a new snapshot if a start remains.
 - During the upload, by a stop signal: `last_attempt.upload_pending` is set. The dispatcher does not run the
   job again. The hourly upload recovery sends the kept archive.
 - During the upload, by a kill: the retry above goes straight to the upload, but only if the archive still has
   the exact bytes of its receipt, and that receipt names the machine and Drive folder in use now. On the Mac
-  with the five-minute snapshot recovery, the folder is not part of this check. Otherwise the retry starts the
-  snapshot step again.
+  with the five-minute snapshot recovery, the folder is not part of this check. Otherwise the retry needs another
+  available snapshot start.
 
 The snapshot step never replaces an archive of the same day. If that archive is damaged, the step refuses, the
 file stays where it is, and the day shows an unfinished backup. The day also stays unfinished if the machine

@@ -29,6 +29,7 @@ RESIDENT = {"watch": "Read", "hotlane": "Keep search ready", "drain": "Save queu
 INTERNAL = {"index", "p0-counter"}
 # Retries after a cut, per occurrence. The upload recovery uses it for attempts without progress.
 RECOVERY_ATTEMPTS = 2
+SNAPSHOT_RETRY_MINUTES = (15, 60)
 # Not run again after a cut: a batch committed before its progress was saved would be counted twice.
 NO_RETRY = {"index"}
 INDEPENDENT_REASON = "Jobs have independent schedules. Use the updated Jobs page to change them."
@@ -200,8 +201,17 @@ def _interruptions(entry):
     return count if type(count) is int and count >= 0 else RECOVERY_ATTEMPTS  # Damage never adds attempts.
 
 
-def _retryable(name, last, date):
+def _snapshot_attempts(entry):
+    if "snapshot_attempts" not in entry:
+        return 0
+    count = entry["snapshot_attempts"]
+    return count if type(count) is int and count > 0 else len(SNAPSHOT_RETRY_MINUTES) + 1
+
+
+def _retryable(name, last, date, *, upload_only=False):
     if last.get("upload_pending") or last.get("snapshot_pending") or last["due_at"] != date.isoformat():
+        return False
+    if name == DATABASE and not upload_only and _snapshot_attempts(last) > len(SNAPSHOT_RETRY_MINUTES):
         return False
     if last["state"] == "deferred":
         return True
@@ -224,6 +234,34 @@ def due_jobs(rows, entries, now):
     return due
 
 
+def interrupted_upload_due(rows, entries, now):
+    """Only a verified upload can proceed once the snapshot budget is spent."""
+    last = entries.get(DATABASE)
+    if (
+        not last
+        or _snapshot_attempts(last) <= len(SNAPSHOT_RETRY_MINUTES)
+        or last["state"] not in {"running", "stopped"}
+    ):
+        return None
+    due = occurrence(rows[DATABASE], now, future=False)
+    if due and due.date() == now.date() and _retryable(DATABASE, last, due, upload_only=True):
+        return due
+    return None
+
+
+def _snapshot_retry_at(due, failed, attempts):
+    if not 1 <= attempts <= len(SNAPSHOT_RETRY_MINUTES):
+        return None
+    # Leave two dispatcher ticks before the occurrence expires. Measure elapsed
+    # time in UTC, but find midnight on the local calendar even across DST.
+    midnight = dt.datetime.combine(due.date() + dt.timedelta(days=1), dt.time(), due.tzinfo)
+    last = midnight.astimezone(dt.UTC) - dt.timedelta(minutes=2)
+    start = failed.astimezone(dt.UTC)
+    if start >= last:
+        return None
+    return min(start + dt.timedelta(minutes=SNAPSHOT_RETRY_MINUTES[attempts - 1]), last).astimezone(due.tzinfo)
+
+
 def mark(
     directory,
     entries,
@@ -235,16 +273,32 @@ def mark(
     upload_pending=False,
     snapshot_pending=False,
     retry_at=None,
+    claim_snapshot=False,
+    snapshot_deferred=False,
+    snapshot_failed_at=None,
 ):
     from .drive_credentials import _atomic_write
     from .migration_journal import sync_directory
     from .supervisor_guard import start_time
 
     # Count a cut when its entry is replaced, by whatever comes next, so a deferral cannot reset it.
-    last, interruptions = entries.get(name), 0
+    last, interruptions, attempts = entries.get(name), 0, 0
     if last and last["due_at"] == due.isoformat():
         interruptions = _interruptions(last) + interrupted(last)
+        attempts = _snapshot_attempts(last)
+    # Reserve before spawn so a restart cannot give back a start. Only a child
+    # admission deferral returns its reservation. A pre-spawn guard never took one.
+    if claim_snapshot:
+        attempts += 1
+    elif snapshot_deferred:
+        attempts -= 1
+    elif snapshot_failed_at is not None:
+        retry_at = _snapshot_retry_at(due, snapshot_failed_at, attempts)
+        if retry_at is None:
+            status = "failed"
     entries[name] = {"due_at": due.isoformat(), "state": status, "reason": reason}
+    if attempts:
+        entries[name]["snapshot_attempts"] = attempts
     if interruptions:
         entries[name]["interruptions"] = interruptions
     if retry_at is not None:
@@ -275,19 +329,25 @@ def dispatch_inputs(home, directory, now):
     if read_owned(path) != raw:
         raise ScheduleError("The installed maintenance launcher differs from its dispatch record.")
     entries = ledger(directory)
+    return rows, entries, dispatch_due(rows, entries, now)
+
+
+def dispatch_due(rows, entries, now):
     # Keep the Jobs view of delayed work intact. Only dispatch waits, and only for
     # this occurrence. Older ledgers without retry_at remain immediately eligible.
     due = due_jobs(rows, entries, now)
-    for name in HELD_STEPS.intersection(due):
+    for name in (HELD_STEPS | {DATABASE}).intersection(due):
         last = entries.get(name, {})
         if last.get("due_at") == due[name].isoformat() and last.get("retry_at"):
             try:
                 retry = dt.datetime.fromisoformat(last["retry_at"]).timestamp()
             except (TypeError, ValueError, OverflowError, OSError):
                 continue  # An unreadable optional delay must not block the other jobs.
+            if name == DATABASE and retry - now.timestamp() > 60 * max(SNAPSHOT_RETRY_MINUTES):
+                continue
             if now.timestamp() < retry:
                 del due[name]
-    return rows, entries, due
+    return due
 
 
 def selected_steps(plan, due):
