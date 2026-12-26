@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import time
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -34,6 +35,8 @@ _ISO_TIMESTAMP_RE = re.compile(
     re.IGNORECASE,
 )
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+_ASCII_ALNUM = re.compile(r"[a-zA-Z0-9]")
+_NON_ASCII = re.compile(r"[^\x00-\x7f]")
 _STOPWORDS = frozenset(
     {
         "a",
@@ -92,17 +95,40 @@ class ResimhashResult:
     complete: bool
 
 
+def _exact_only(content: str) -> bool:
+    """Keep every code point when ASCII tokenization would erase writing.
+
+    Preserve the original scheme for ASCII words/numbers even with typographic
+    punctuation. A sign-only message needs an identity of its own too.
+    """
+    if not content.isascii():
+        for match in _NON_ASCII.finditer(content):
+            if unicodedata.category(match[0])[0] in "LMN":
+                return True
+    return not _ASCII_ALNUM.search(content) and bool(content.strip())
+
+
 def normalize_for_dedupe(content: str) -> str:
     """Normalize text before SimHash tokenization."""
+    if _exact_only(content):
+        return content.strip()
     without_timestamps = _ISO_TIMESTAMP_RE.sub(" ", content.lower())
     tokens = [token for token in _TOKEN_RE.findall(without_timestamps) if token not in _STOPWORDS]
     return " ".join(tokens)
 
 
-def normalize_for_exact_hash(content: str) -> str:
-    """Normalize exact hashes while preserving timestamp facts."""
+def _legacy_text(content: str) -> str:
     tokens = [token for token in _TOKEN_RE.findall(content.lower()) if token not in _STOPWORDS]
     return " ".join(tokens)
+
+
+def normalize_for_exact_hash(content: str) -> str:
+    """Keep spelling, case and marks together for scripts outside the old alphabet."""
+    return content.strip() if _exact_only(content) else _legacy_text(content)
+
+
+def _legacy_hash(content: str) -> str:
+    return hashlib.sha256(_legacy_text(content).encode()).hexdigest()
 
 
 def _numeric_tokens(content: str) -> set[str]:
@@ -117,6 +143,33 @@ def _numeric_tokens_conflict(left: str, right: str) -> bool:
 
 def normalized_exact_hash(content: str) -> str:
     return hashlib.sha256(normalize_for_exact_hash(content).encode("utf-8")).hexdigest()
+
+
+_WATCHER_ID = re.compile(r"(rt-[0-9a-fA-F]{8}|rt2-[0-9a-f]{12})-([0-9a-f]{16})(-queued)?")
+
+
+def resolve_watcher_id(conn: Any, chunk_id: str, content: str, *, readonly: bool = False) -> str:
+    """Handle both kinds of pre-upgrade watcher IDs without renaming stored rows."""
+    match = _WATCHER_ID.fullmatch(chunk_id)
+    if not match:
+        return chunk_id
+    if _exact_only(content):
+        # A batch already on disk can carry the old lossy ID. Only replace
+        # that specific suffix, never a reservation made by another producer.
+        if match[2] == _legacy_hash(content)[:16]:
+            return f"{match[1]}-{normalized_exact_hash(content)[:16]}{match[3] or ''}"
+        return chunk_id
+
+    # An old mixed-language row (or its alias) can occupy a still-valid
+    # English ID. Preserve its identity and give only that collision a new ID.
+    sql = "SELECT content FROM chunks WHERE id = ?1"
+    if not readonly or conn.execute("SELECT 1 FROM sqlite_master WHERE name='chunk_id_alias'").fetchone():
+        sql += """ UNION ALL SELECT c.content FROM chunk_id_alias a
+                   JOIN chunks c ON c.id=a.canonical_chunk_id WHERE a.old_chunk_id=?1"""
+    for (text,) in conn.execute(sql, (chunk_id,)):
+        if _exact_only(text):
+            return chunk_id + "-latin"
+    return chunk_id
 
 
 def _parse_datetime(value: str | None) -> datetime | None:
@@ -149,6 +202,10 @@ def _stable_u64(feature: str) -> int:
 
 
 def _weighted_features(content: str, created_at: str | None = None) -> Iterable[tuple[str, float]]:
+    if _exact_only(content):
+        # A single whole-message feature also distinguishes a one-word edit
+        # surrounded by arbitrarily many identical shingles.
+        return [(f"text:{content.strip()}", 1.0)]
     tokens = normalize_for_dedupe(content).split()
     if not tokens:
         return []
@@ -216,7 +273,7 @@ def is_near_duplicate(
 ) -> bool:
     if normalized_exact_hash(left) == normalized_exact_hash(right):
         return True
-    if _numeric_tokens_conflict(left, right):
+    if _exact_only(left) or _exact_only(right) or _numeric_tokens_conflict(left, right):
         return False
     return (
         hamming_distance(simhash64(left, created_at=created_at_a), simhash64(right, created_at=created_at_b))
@@ -337,14 +394,41 @@ def active_own_chunk_exists(conn: Any, chunk_id: str) -> bool:
     return conn.cursor().execute(f"SELECT 1 FROM chunks WHERE id=? AND {active}", (chunk_id,)).fetchone() is not None
 
 
-def _existing_alias(conn: Any, chunk_id: str) -> tuple | None:
-    if not conn.cursor().execute("SELECT 1 FROM sqlite_master WHERE name='chunk_id_alias'").fetchone():
+def _existing_alias(conn: Any, chunk_id: str, *, schema_checked: bool = False) -> tuple | None:
+    if (
+        not schema_checked
+        and not conn.cursor().execute("SELECT 1 FROM sqlite_master WHERE name='chunk_id_alias'").fetchone()
+    ):
         return None
     return (
         conn.cursor()
         .execute("SELECT canonical_chunk_id,deprecated_at FROM chunk_id_alias WHERE old_chunk_id=?", (chunk_id,))
         .fetchone()
     )
+
+
+def _exact_candidate(
+    conn: Any, content: str, digest: str, chunk_id: str, scope: str, params: list[Any], *, indexed: bool
+) -> str | None:
+    """Probe the current key and, only for changed texts, the old key.
+
+    Check both directions. Even an ordinary English key may still belong to
+    an older mixed-language row. Never let that row hide a later valid match.
+    """
+    index = "INDEXED BY idx_chunks_dedupe_hash" if indexed else ""
+    exact_only = _exact_only(content)
+    keys = (digest, _legacy_hash(content)) if exact_only else (digest,)
+    query = f"""
+        SELECT id, content FROM chunks {index}
+        WHERE dedupe_hash = ? AND id != ? AND {_active_clause(conn)} AND {scope}
+        ORDER BY created_at ASC, id ASC
+    """
+    for key in keys:
+        for candidate_id, text in conn.cursor().execute(query, (key, chunk_id, *params)):
+            matches = text.strip() == content.strip() if exact_only else not _exact_only(text)
+            if matches:
+                return str(candidate_id)
+    return None
 
 
 def find_duplicate(
@@ -367,8 +451,16 @@ def find_duplicate(
     NULL sources remain eligible for ordinary legacy-session dedupe.
     """
     fields = compute_dedupe_fields(content, created_at)
-    if "t3" in exclude_sources:
-        alias = _existing_alias(conn, chunk_id)
+    cursor = conn.cursor()
+    schema = {
+        row[0]
+        for row in cursor.execute(
+            "SELECT name FROM sqlite_master WHERE name='chunk_id_alias' OR "
+            "(type='index' AND name='idx_chunks_dedupe_hash' AND tbl_name='chunks')"
+        )
+    }
+    if "t3" in exclude_sources and "chunk_id_alias" in schema:
+        alias = _existing_alias(conn, chunk_id, schema_checked=True)
         if alias is not None:
             if active_own_chunk_exists(conn, chunk_id):
                 return None, fields
@@ -384,7 +476,6 @@ def find_duplicate(
             )
             # Existing aliases are identity, not a reason to pick another text twin.
             return (DuplicateHit(str(hit[0]), "alias", 0) if hit else None), fields
-    cursor = conn.cursor()
     scope_sql, scope_params = _scope_clause(project, content_type)
     scope_sql = f"{scope_sql} AND {_visibility_clause(conn, hidden)}"
     if exclude_sources:
@@ -393,27 +484,19 @@ def find_duplicate(
         scope_params.extend(exclude_sources)
     # Without statistics SQLite can scan the entire content-type index.
     # Every equal hash still needs a lifecycle/scope check and an age comparison.
-    hash_index = ""
-    if cursor.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_chunks_dedupe_hash' AND tbl_name='chunks'"
-    ).fetchone():
-        hash_index = "INDEXED BY idx_chunks_dedupe_hash"
-    exact = cursor.execute(
-        f"""
-        SELECT id FROM chunks {hash_index}
-        WHERE dedupe_hash = ?
-          AND id != ?
-          AND {_active_clause(conn)}
-          AND {scope_sql}
-        ORDER BY created_at ASC, id ASC
-        LIMIT 1
-        """,
-        (fields.dedupe_hash, chunk_id, *scope_params),
-    ).fetchone()
+    exact = _exact_candidate(
+        conn,
+        content,
+        fields.dedupe_hash,
+        chunk_id,
+        scope_sql,
+        scope_params,
+        indexed="idx_chunks_dedupe_hash" in schema,
+    )
     if exact:
-        return DuplicateHit(str(exact[0]), "sha256", 0), fields
+        return DuplicateHit(exact, "sha256", 0), fields
 
-    if len(normalize_for_dedupe(content).split()) < MIN_SIMHASH_TOKENS:
+    if _exact_only(content) or len(normalize_for_dedupe(content).split()) < MIN_SIMHASH_TOKENS:
         return None, fields
 
     # The planner can prefer the project index over a multi-index OR and
@@ -474,7 +557,7 @@ def find_duplicate(
         (candidate_content,) = (
             conn.cursor().execute("SELECT content FROM chunks WHERE rowid=?", (candidate_rowid,)).fetchone()
         )
-        if not _numeric_tokens_conflict(content, str(candidate_content)):
+        if not _exact_only(str(candidate_content)) and not _numeric_tokens_conflict(content, str(candidate_content)):
             best = DuplicateHit(str(candidate_id), "simhash", distance)
             if distance == 0:
                 break
@@ -658,6 +741,13 @@ def _changed_merge_fields(
         for (column, value), existing in zip(fingerprints.items(), existing_fingerprints, strict=True)
         if value != existing
     }
+    if (
+        merged_content == existing_content
+        and _exact_only(existing_content)
+        and existing_fingerprints[0] == _legacy_hash(existing_content)
+    ):
+        # A repeat is not a migration. The old hash remains a valid lookup key.
+        updates.pop("dedupe_hash", None)
     if merged_content != existing_content:
         updates.update(
             content=merged_content,
@@ -1142,6 +1232,8 @@ def _add_backfill_index(
     fields = compute_dedupe_fields(content, created_at)
     scope = _scope_key(project, content_type)
     seen_hashes[(*scope, fields.dedupe_hash)] = chunk_id
+    if _exact_only(content):
+        return fields
     fingerprints[chunk_id] = fields.simhash
     numeric_index[chunk_id] = _numeric_tokens(content)
     week_bucket = _week_bucket(created_at)
@@ -1208,12 +1300,16 @@ def backfill_dedupe_database(
                 incoming = row_to_incoming(row)
                 chunk_id = str(incoming["id"])
                 still_active = cursor.execute(
-                    f"SELECT 1 FROM chunks WHERE id = ? AND {_active_clause(conn)}",
+                    f"SELECT dedupe_hash FROM chunks WHERE id = ? AND {_active_clause(conn)}",
                     (chunk_id,),
                 ).fetchone()
                 if not still_active:
                     continue
-                fields = compute_dedupe_fields(str(incoming["content"]), incoming.get("created_at"))
+                content = str(incoming["content"])
+                fields = compute_dedupe_fields(content, incoming.get("created_at"))
+                stored_hash = fields.dedupe_hash
+                if _exact_only(content) and still_active[0] == _legacy_hash(content):
+                    stored_hash = still_active[0]
                 scope = _scope_key(incoming.get("project"), incoming.get("content_type"))
                 incoming_numbers = _numeric_tokens(str(incoming["content"]))
                 cursor.execute(
@@ -1223,14 +1319,14 @@ def backfill_dedupe_database(
                         simhash_band_0 = ?, simhash_band_1 = ?, simhash_band_2 = ?, simhash_band_3 = ?
                     WHERE id = ?
                     """,
-                    (fields.dedupe_hash, fields.simhash, *fields.bands, chunk_id),
+                    (stored_hash, fields.simhash, *fields.bands, chunk_id),
                 )
                 hashed += 1
                 hit: DuplicateHit | None = None
                 hash_key = (*scope, fields.dedupe_hash)
                 if hash_key in seen_hashes:
                     hit = DuplicateHit(seen_hashes[hash_key], "sha256", 0)
-                elif len(normalize_for_dedupe(str(incoming["content"])).split()) >= MIN_SIMHASH_TOKENS:
+                elif not _exact_only(content) and len(normalize_for_dedupe(content).split()) >= MIN_SIMHASH_TOKENS:
                     candidate_ids: set[str] = set()
                     week_bucket = _week_bucket(incoming.get("created_at"))
                     for band in fields.bands:

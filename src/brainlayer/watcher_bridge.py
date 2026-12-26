@@ -45,6 +45,7 @@ from .dedupe import (
     merge_duplicate_chunk,
     merge_existing_chunk_seen,
     normalized_exact_hash,
+    resolve_watcher_id,
 )
 from .ingest_guard import recursive_mcp_output_reason
 from .number_mask import mask_for_storage, masked_fields
@@ -423,6 +424,7 @@ def _archive_reconciliation_stored(
             if held_conn is not None
             else closing(sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True))
         ) as db:
+            chunk_id = resolve_watcher_id(db, chunk_id, content, readonly=True)
             if db.execute("SELECT 1 FROM chunks WHERE id = ?", (chunk_id,)).fetchone():
                 return True
             return (
@@ -861,6 +863,7 @@ def create_flush_callback(
                             metrics.run("begin", cursor.execute, "BEGIN IMMEDIATE")
                             transaction_started = True
                             ensure_direct_liveness_schema()
+                            chunk_id = resolve_watcher_id(store.conn, chunk_id, clean_content)
                             duplicate, dedupe_fields = find_duplicate(
                                 store.conn,
                                 chunk_id=chunk_id,

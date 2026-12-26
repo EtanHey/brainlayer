@@ -9,11 +9,13 @@ from pathlib import Path
 
 from ..dedupe import (
     _active_clause,
+    _exact_candidate,
     _existing_alias,
     _scope_clause,
     _visibility_clause,
     find_duplicate,
     normalized_exact_hash,
+    resolve_watcher_id,
 )
 from ..ingest_denylist import is_denylisted
 from ..source_visibility import is_hidden_source_class
@@ -126,6 +128,8 @@ def _resolved_candidate(db, row):
     """Resolve read-only in the writer's duplicate-before-reactivation order."""
     if db is None:
         return None
+    content = str(row["content"]).strip()
+    row = dict(row, chunk_id=resolve_watcher_id(db, row["chunk_id"], content, readonly=True))
     visibility = _visibility_clause(db, is_hidden_source_class(row.get("source_class")))
     own = db.execute(
         f"SELECT id, source_file, source, archived_at, ({visibility}) FROM chunks "
@@ -175,12 +179,18 @@ def _resolved_candidate(db, row):
         )
         return (*match, "writer_" + hit.mechanism) if match else None
     scope, params = _scope_clause(row.get("project"), row.get("content_type") or "assistant_text")
-    exact = db.execute(
-        f"SELECT id, source_file FROM chunks WHERE dedupe_hash = ? AND {_active_clause(db)} "
-        f"AND {scope} AND {visibility} AND (source IS NULL OR source != 't3') ORDER BY created_at ASC, id ASC LIMIT 1",
-        (normalized_exact_hash(str(row["content"]).strip()), *params),
-    ).fetchone()
-    return (*exact, "exact_hash") if exact else None
+    exact = _exact_candidate(
+        db,
+        content,
+        normalized_exact_hash(content),
+        row["chunk_id"],
+        f"{scope} AND {visibility} AND (source IS NULL OR source != 't3')",
+        params,
+        indexed=bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='idx_chunks_dedupe_hash'").fetchone()),
+    )
+    if exact is None:
+        return None
+    return db.execute("SELECT id, source_file, 'exact_hash' FROM chunks WHERE id=?", (exact,)).fetchone()
 
 
 def _plan_window(plan, entries, preview, receipt, committed, dry_run):

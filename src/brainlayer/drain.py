@@ -32,6 +32,7 @@ from .dedupe import (
     merge_duplicate_chunk,
     merge_existing_chunk_content,
     merge_existing_chunk_seen,
+    resolve_watcher_id,
 )
 from .ingest_guard import recursive_mcp_output_reason
 from .number_mask import (
@@ -559,8 +560,16 @@ def _insert_chunk(conn: apsw.Connection, values: dict[str, Any]) -> None:
 @dataclass
 class _DuplicateProbe:
     arguments: dict[str, Any]
+    resolved_id: str
     hit: DuplicateHit | None
     fields: DedupeFields
+
+
+def _lookup_duplicate(conn: apsw.Connection, arguments: dict[str, Any], *, watcher: bool) -> _DuplicateProbe:
+    chunk_id = arguments["chunk_id"]
+    if watcher:
+        chunk_id = resolve_watcher_id(conn, chunk_id, arguments["content"])
+    return _DuplicateProbe(arguments, chunk_id, *find_duplicate(conn, **dict(arguments, chunk_id=chunk_id)))
 
 
 def _probe_event(conn: apsw.Connection, event: dict[str, Any]) -> _DuplicateProbe | None:
@@ -600,7 +609,7 @@ def _probe_event(conn: apsw.Connection, event: dict[str, Any]) -> _DuplicateProb
         hidden=hidden,
         exclude_sources=("t3",),
     )
-    return _DuplicateProbe(arguments, *find_duplicate(conn, **arguments))
+    return _lookup_duplicate(conn, arguments, watcher=kind == "watcher_chunk")
 
 
 def _probe_duplicates(conn: apsw.Connection, events: list[dict[str, Any]]) -> tuple[int, list[_DuplicateProbe | None]]:
@@ -655,6 +664,7 @@ def _invalidate_probes(
         if (
             not row
             or probe.arguments["chunk_id"] in (event["chunk_id"], result.chunk_id)
+            or probe.resolved_id in (event["chunk_id"], result.chunk_id)
             or (probe.hit and probe.hit.canonical_chunk_id == result.chunk_id)
             or row[0] == probe.fields.dedupe_hash
             or any(a == b for a, b in zip(row[1:], probe.fields.bands, strict=True))
@@ -685,10 +695,12 @@ def _insert_or_merge_chunk(conn: apsw.Connection, values: dict[str, Any], probe:
         hidden=is_hidden_source_class(values.get("source_class")),
         exclude_sources=("t3",),
     )
-    if probe is not None and probe.arguments == arguments:
-        duplicate, fields = probe.hit, probe.fields
-    else:
-        duplicate, fields = find_duplicate(conn, **arguments)
+    if probe is None or probe.arguments != arguments:
+        probe = _lookup_duplicate(conn, arguments, watcher=values.get("source") == "realtime_watcher")
+    duplicate, fields = probe.hit, probe.fields
+    if chunk_id != probe.resolved_id:
+        chunk_id = probe.resolved_id
+        values = dict(values, id=chunk_id)
     if duplicate is not None:
         _merge_watcher_source_position(conn, chunk_id=duplicate.canonical_chunk_id, incoming=values)
         merge_duplicate_chunk(
