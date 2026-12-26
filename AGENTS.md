@@ -386,14 +386,16 @@ brainlayer search "how did I implement authentication"
   ingest as before. Skipped copies are neutral lines and do not count toward `max_lines_per_file`
   (up to 25,000 per read). Health: `fork_copies_skipped_total`, `fork_copy_files` (with the
   parent's confirmed offset and size). Only Claude has a per-entry fork marker; Codex's is header-level.
+- The watcher pauses reads from a deferred source until a retry releases it and reports file
+  count, entry count and oldest entry age under `catch_up.deferred`.
 - **A T3 session T3 never links is held for a bounded window, then indexed.** A T3-origin Codex
   session (`originator: "T3 Code"`) that the T3 projection does not link is held unconfirmed only
   while its own UUIDv7 start is within `BRAINLAYER_T3_LINKAGE_HOLD_S` (default 24 h). Past it, the
   flush indexes it with `provenance_class = 't3-unlinked'` and confirms it normally. Evidence for
   the window (2026-11-19): 0 of 87 M4 sessions that ever raised `t3_runtime_linkage_pending` were
-  linked later, and no linked session ever raised it. Inside the window, the READ held bytes are
-  `catch_up.held_for_linkage {files, bytes, oldest_age_s, window_s}` in `watcher-health.json`,
-  never lag. Unread bytes and holds past the window stay lag (`offset_lag`, red as before). A late
+  linked later, and no linked session ever raised it. Inside the window, `catch_up.held_for_linkage`
+  in `watcher-health.json` counts read bytes in `bytes` and the unread tail in `unread_bytes`
+  only while this linkage hold pauses reading. Other unread bytes and expired holds stay lag. A late
   link: new entries are `t3-app-session` at once; already-indexed rows are relabelled in place by
   `scripts/retag_t3_app_provenance.py --apply` (reversible, lead-run). `tests/test_t3_linkage_hold.py`.
 - **A finished file's no-entry tail is confirmed once the entries before it are.** Bytes after a

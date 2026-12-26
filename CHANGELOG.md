@@ -40,6 +40,11 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.39] - 2026-12-26
+
+### Changed
+- The watcher pauses reads for deferred files while other sessions keep indexing. Watcher health reports retained entries under `catch_up.deferred` and counts unread bytes paused for T3 linkage separately from lag (#672).
+
 ## [1.6.38] - 2026-12-26
 
 ### Changed

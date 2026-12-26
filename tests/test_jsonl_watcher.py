@@ -791,7 +791,8 @@ class TestBatchIndexer:
 
         indexer.add([deferred, failing])
 
-        assert indexer._buffer == [deferred, failing]
+        assert indexer._deferred == [deferred]
+        assert indexer._buffer == [failing]
         assert confirmed == []
         assert indexer.total_failed_inputs == 1
         assert indexer.total_flushed == 0
