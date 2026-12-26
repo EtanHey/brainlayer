@@ -57,6 +57,7 @@
     "jsonl_backup",
     "session_coverage",
     "session_coverage_notes",
+    "fast_search_note",
     "unindexed_agents",
     "agent_census_incomplete"
   ],

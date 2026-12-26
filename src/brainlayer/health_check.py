@@ -285,6 +285,7 @@ class HealthCheckResult:
     jsonl_backup: JsonlBackupHealth | None = None
     session_coverage: dict[str, Any] | None = None  # the backup job's last measurement; None: none yet
     session_coverage_notes: list[str] = field(default_factory=list)  # shown, but not a fault
+    fast_search_note: str | None = None  # shown, but not a fault: an issue would hold a tripped heal for months
     unindexed_agents: list[str] | None = None  # found this check; None: the process table was not read
     agent_census_incomplete: list[str] = field(default_factory=list)  # agents not measured this check
 
@@ -738,6 +739,30 @@ def sample_missing_embeddings(
         age_seconds=max(0, monotonic_fn() - started) if measured else None,
         reason=reason,
     )
+
+
+def _fast_search_note(
+    db_path: Path, *, deadline_at: float, monotonic_fn: Callable[[], float] = time.monotonic
+) -> str | None:
+    """Advisory: about half a second before the canary's reserve, plus at most one 50 ms lock wait."""
+    from .flat_binary import limit_note
+
+    unknown = "Could not check how full fast search is: "
+    deadline_at = min(deadline_at, monotonic_fn() + 0.5)
+    if monotonic_fn() >= deadline_at:
+        return unknown + "no time left in this check."
+    try:
+        conn = sqlite3.connect(f"file:{db_path.expanduser()}?mode=ro", uri=True, timeout=0.05)
+        try:
+            conn.execute("PRAGMA query_only = ON")
+            conn.set_progress_handler(lambda: int(monotonic_fn() >= deadline_at), 100)
+            return limit_note(conn)
+        finally:
+            conn.close()
+    except Exception as exc:
+        if isinstance(exc, sqlite3.OperationalError) and "interrupted" in str(exc).lower():
+            return unknown + "no time left in this check."
+        return f"{unknown}{exc}"
 
 
 def _hotlane_progress_sample(state: dict[str, Any], count: int | None, now: datetime) -> tuple[bool, bool]:
@@ -1832,6 +1857,8 @@ def _run_health_check_locked(
     result.previous_missing_vectors = (
         previous_missing if type(previous_missing) is int and previous_missing >= 0 else None
     )
+    # Reserve a canary plus an equally budgeted recovery ping and finalization.
+    read_deadline_at = deadline_at - 2 * config.socket_timeout_seconds - 1
     try:
         prior_scan = state.get("missing_embedding_scan", {})
         cursor = prior_scan.get("cursor") if isinstance(prior_scan, dict) else None
@@ -1843,8 +1870,7 @@ def _run_health_check_locked(
             page_size=config.missing_embedding_page_size,
             max_pages=config.missing_embedding_max_pages,
             instruction_limit=config.missing_embedding_instruction_limit,
-            # Reserve a canary plus an equally budgeted recovery ping and finalization.
-            deadline_at=deadline_at - 2 * config.socket_timeout_seconds - 1,
+            deadline_at=read_deadline_at,
             monotonic_fn=monotonic_fn,
         )
         if result.missing_embedding_scan.completeness == "complete":
@@ -1886,6 +1912,12 @@ def _run_health_check_locked(
             f"At least {scan.missing:,} checked {'chunk is' if scan.missing == 1 else 'chunks are'} waiting for vectors. "
             "See Vector backlog for the latest full count.",
         )
+
+    result.fast_search_note = _fast_search_note(
+        config.db_path,
+        deadline_at=read_deadline_at,
+        monotonic_fn=monotonic_fn,
+    )
 
     hotlane_sample_advanced, hotlane_progressed = _hotlane_progress_sample(state, result.missing_vectors, now)
     if hotlane_progressed:

@@ -986,6 +986,18 @@ def _check_vector_model(config: DoctorConfig, result: DoctorResult, snapshot: ap
         result.warning("vector_model_check_failed", f"could not check stored vectors: {exc}")
 
 
+def _check_fast_search_limit(config: DoctorConfig, result: DoctorResult, snapshot: apsw.Connection | None) -> None:
+    from .flat_binary import limit_note
+
+    try:
+        with nullcontext(snapshot) if snapshot is not None else closing(_ro_conn(config.db_path)) as conn:
+            note = limit_note(conn)
+        if note:
+            result.warning("fast_search_limit", note)
+    except Exception as exc:
+        result.warning("fast_search_limit_check_failed", f"could not check how full fast search is: {exc}")
+
+
 def _check_index_coverage(config: DoctorConfig, result: DoctorResult, snapshot: apsw.Connection | None) -> None:
     try:
         completeness = _index_completeness(
@@ -1080,6 +1092,7 @@ def _check_database(
     if result.chunk_count and result.chunk_count > 0:
         _check_vector_coverage(config, result, now, snapshot)
         _check_vector_model(config, result, snapshot)
+        _check_fast_search_limit(config, result, snapshot)
         if config.index_completeness_enabled:
             _check_index_coverage(config, result, snapshot)
 

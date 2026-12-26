@@ -1666,7 +1666,7 @@ def health_check_command(
             rprint(f"[red]{issue.severity}[/] {issue.code}: {issue.message}")
         for action in result.actions:
             rprint(f"[yellow]action[/] {action}")
-        for note in result.session_coverage_notes:
+        for note in [*result.session_coverage_notes, *filter(None, [result.fast_search_note])]:
             rprint(f"[yellow]note[/] {note}")
         for line in coverage_lines(result.session_coverage):
             typer.echo(line)
