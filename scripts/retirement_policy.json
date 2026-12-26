@@ -2402,16 +2402,6 @@
         "target": "subprocess.CompletedProcess"
       }
     },
-    "4cfbbba044e834cd9083cbfff425d1a75e5e7edb974d52f5a83d54417641cc3c": {
-      "non_cloud_purpose": "Owner-only local Unix supervisor status and token-owned pause/resume for an inherited maintenance writer lease; subprocess only reads operator launchctl disabled state. No model sender.",
-      "site": {
-        "call_sha256": "2457c632a240c5d04ceca47c88a9aa08fae573cb4a7ba17ada66484a14b8d96b",
-        "kind": "generic_send",
-        "owner": "<module>.MaintenanceHold._restore",
-        "path": "src/brainlayer/maintenance_control.py",
-        "target": "self.client.request"
-      }
-    },
     "4d0804ab4265b75dfa639328f8eb873218858ff3a5bcdfa8ec88133ebb5382a3": {
       "non_cloud_purpose": "Retained module dependency binding: scripts/ci/run_with_deadline.py <module>",
       "site": {
@@ -2790,16 +2780,6 @@
         "owner": "<module>.service_loaded",
         "path": "src/brainlayer/maintenance_control.py",
         "target": "client.request"
-      }
-    },
-    "5b1620f3db3181545a83ec6599125c20b31cb31cdce6e11e264404f6d2ad1ef9": {
-      "non_cloud_purpose": "Exception class only: a local launchctl query, start or stop of BrainBar's own jobs gave no clear answer during a maintenance hold. No network and no model sender.",
-      "site": {
-        "call_sha256": "1b7cb65a24712b797899490ddf718930caed0e6c3b88de8205b76493ee49027d",
-        "kind": "callable_reference",
-        "owner": "<module>._went_down",
-        "path": "src/brainlayer/maintenance.py",
-        "target": "subprocess.TimeoutExpired"
       }
     },
     "5bbb0cda3cd45afe2ee0c349bd0a3b36d68eb1a26bfeb45c43d8ea124916c439": {
@@ -4594,6 +4574,16 @@
         "owner": "<module>._read_sources",
         "path": "scripts/health_relay/health_relay.py",
         "target": "import ctypes"
+      }
+    },
+    "921b44e83b13b4a6fe239cd6ff8972dd921013e699fdd71e43e54d9abaa1ce9a": {
+      "non_cloud_purpose": "Owner-only local Unix supervisor status and token-owned pause/resume for an inherited maintenance writer lease; subprocess only reads operator launchctl disabled state. No model sender.",
+      "site": {
+        "call_sha256": "2ca59a9a197adc236264452700479a3225bcf32e90017df8987b263cfbef8425",
+        "kind": "generic_send",
+        "owner": "<module>.MaintenanceHold._resume_components",
+        "path": "src/brainlayer/maintenance_control.py",
+        "target": "self.client.request"
       }
     },
     "927a85f3b3d2368b5579918e4e1d51caa3da82ceedb1f3d40c5f73423e0cba5e": {
@@ -6750,16 +6740,6 @@
         "target": "import subprocess"
       }
     },
-    "d08208741ef7e73bca425612f5d51e044379dc1c851039e3b6ad93361f898c7a": {
-      "non_cloud_purpose": "Owner-only local Unix supervisor status and token-owned pause/resume for an inherited maintenance writer lease; subprocess only reads operator launchctl disabled state. No model sender.",
-      "site": {
-        "call_sha256": "2ca59a9a197adc236264452700479a3225bcf32e90017df8987b263cfbef8425",
-        "kind": "generic_send",
-        "owner": "<module>.MaintenanceHold._restore",
-        "path": "src/brainlayer/maintenance_control.py",
-        "target": "self.client.request"
-      }
-    },
     "d0a0faf117ea1c5e7002b75b3295c942aa892164c483198c93b78f85d604b8b0": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/health_check.py <module>._brainbar_request",
       "site": {
@@ -7398,6 +7378,16 @@
         "owner": "<module>._detect_git_sha",
         "path": "src/brainlayer/index_completeness.py",
         "target": "subprocess.run"
+      }
+    },
+    "e84b18e10d9a120b29685f0bcc6398eecfdb4572c9dcc1a2c7be1c77b4636802": {
+      "non_cloud_purpose": "Owner-only local Unix supervisor status and token-owned pause/resume for an inherited maintenance writer lease; subprocess only reads operator launchctl disabled state. No model sender.",
+      "site": {
+        "call_sha256": "2457c632a240c5d04ceca47c88a9aa08fae573cb4a7ba17ada66484a14b8d96b",
+        "kind": "generic_send",
+        "owner": "<module>.MaintenanceHold._resume_components",
+        "path": "src/brainlayer/maintenance_control.py",
+        "target": "self.client.request"
       }
     },
     "e927a0456e517fa5c92181e8f0b145e8251042c20ab0088e79c88b035bde3b5b": {

@@ -172,6 +172,26 @@ def jobs_restart_command(
         raise typer.Exit(1)
 
 
+@jobs_app.command("recover")
+def jobs_recover_command() -> None:
+    """Try now to bring back the BrainBar jobs that an ended maintenance run left down; emit a JSON receipt."""
+    from ..maintenance_control import JobsStillDown, control_client, recover_hold
+
+    reason, waiting = "", None
+    try:
+        waiting = recover_hold(control_client().path)
+    except JobsStillDown as exc:
+        waiting = exc.waiting
+    except BlockingIOError:
+        reason = "a maintenance run is still active"
+    except Exception as exc:
+        reason = f"the try failed ({type(exc).__name__}); BRAINLAYER_SUPERVISOR_SOCKET must name the running supervisor"
+    ok = not waiting and not reason
+    typer.echo(json.dumps({"ok": ok, "reason": reason, "jobs_waiting": waiting}, sort_keys=True))
+    if not ok:
+        raise typer.Exit(1)
+
+
 def _version_callback(value: bool) -> None:
     if value:
         typer.echo(f"brainlayer {__version__}")

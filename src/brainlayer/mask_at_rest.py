@@ -879,7 +879,7 @@ class _Replanner:
             again["id_holds_value"] = True  # one that stays readable, but no output shows it
         at = _find(self.conn, row, "old", self.key, self.taken)
         if at is None:  # it changed since prepare: apply skips and names it
-            self.rows.append(again)
+            self.rows.append({**again, "unresolved": True})
             return None
         reasons = {}
         for column, cell in cells.items():
@@ -954,6 +954,7 @@ def _look_at_new_rows(conn, plan, ready, key) -> dict:
     values = set(_values_in(ready, plan, key))
     known = KnownValues([Selection(value, "assignment", "") for value in sorted(values)])
     out = {value["id"] for value in plan["left_out"]}
+    chosen = {value["id"] for value in plan["values"]}
     looked, holding, fresh = 0, Counter(), set()
     for table, columns, _, keys in _tables(conn):
         if keys != ["_rowid_"]:
@@ -967,7 +968,7 @@ def _look_at_new_rows(conn, plan, ready, key) -> dict:
                 texts = [text for text in texts if text]
                 found = {item.value for text in texts for item in select(text)}
                 found = {value for value in found if _mac(key, value) not in out}
-                fresh |= found - values
+                fresh |= {value for value in found if _mac(key, value) not in chosen}
                 holding[table] += bool(found) or any(known.spans(text) for text in texts)
     return {
         "rows_since_prepare": looked,
@@ -1193,7 +1194,8 @@ def _sort_rows(store, rows, expect, key, chunks=None):
     Each skipped row comes with what changed.
     """
     taken: set = set()
-    found = [(row, _find(store.conn, row, expect, key, taken)) for row in rows]
+    # A row that could not be planned again was not checked either: it stays skipped.
+    found = [(row, None if "unresolved" in row else _find(store.conn, row, expect, key, taken)) for row in rows]
     changed = defaultdict(set)
     for index, (row, at) in enumerate(found):
         if at is None:
@@ -1381,6 +1383,17 @@ def _transaction(path, outcome):
             outcome["wal_truncated"] = True
         except Exception:
             outcome["wal_truncated"] = False  # the change is committed; a later checkpoint finishes
+
+
+@contextmanager
+def _snapshot(path):
+    """Read the store as it stands at one moment, whatever others write meanwhile. Takes no write lock."""
+    with ReadonlyStore(path) as store:
+        store.conn.execute("BEGIN")
+        try:
+            yield store
+        finally:
+            store.conn.execute("ROLLBACK")
 
 
 def _masked(at: _Located) -> dict[str, str]:
@@ -1584,7 +1597,7 @@ def _value_free(outcome=None):
             yield
     except (Exception, KeyboardInterrupt, SystemExit) as exc:  # an interrupt names the undo file too
         failure = _failure(exc)
-        failure.outcome = dict(outcome or {})
+        failure.outcome.update(outcome or {})
     if failure is not None:
         raise failure
 
@@ -1692,22 +1705,26 @@ def apply_plan(
         undo_file = _private_target(undo_path, "undo")
         key = _read_key(undo_file, plan)
         whole_plan = plan
-        with ReadonlyStore(path) as store:
+        with _snapshot(path) as store:
             plan = _leave_out(store.conn, whole_plan, leave_out, key)
-        left_out = _name_values(plan["left_out"])
-        blocked = plan["summary"]["blocked_rows"]
-        if not apply:
-            with ReadonlyStore(path) as store:
+            left_out = _name_values(plan["left_out"])
+            if not apply:
                 ready, skipped = _sort_rows(store, plan["rows"], "old", key)
                 merging = [
                     {"table": at.row["table"], "column": column, "row": _row_name(at.row)}
                     for at, column in _would_merge(store.conn, ready)
                 ]
                 arrived = _look_at_new_rows(store.conn, plan, ready, key)
+        if not apply:
             if _is_live(path):
                 arrived["queue_files_waiting"] = _queue_files(maintenance.MaintenanceConfig(db_path=path))
             return _dry_report(
-                ready, skipped, blocked_rows=blocked, rows_that_would_merge=merging, left_out=left_out, **arrived
+                ready,
+                skipped,
+                blocked_rows=plan["summary"]["blocked_rows"],
+                rows_that_would_merge=merging,
+                left_out=left_out,
+                **arrived,
             )
         live = _require_approval(path, live_approval)
         _require_expected_rows(expect_rows)

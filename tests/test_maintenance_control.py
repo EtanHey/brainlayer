@@ -376,7 +376,7 @@ def test_the_supervisor_brings_brainbar_back_when_a_live_run_is_killed(control, 
     end(run, how)  # Nobody runs anything after this.
     native_tests.eventually(lambda: not (path / "maintenance.json").exists(), timeout=15)
     assert launchd.jobs() == set(ran)
-    assert set(journal["launchd"]) == set(ran)
+    assert set(journal["launchd"]) == set(down)  # Only what the run asked to stop.
     assert [line.rsplit("/", 1)[-1] for line in launchd.lines("started")] == [f"{job}.plist" for job in reversed(down)]
     native_tests.eventually(lambda: bool(query()["components"]["watch"]["pid"]))
 

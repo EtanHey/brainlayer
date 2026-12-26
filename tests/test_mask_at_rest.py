@@ -1776,6 +1776,52 @@ def test_a_collision_that_remains_still_blocks_after_another_value_is_left_out(d
     assert refusal(apply, db, at, dry["expect_rows"], leave_out=out) == "blocked-places"
 
 
+def test_a_dry_run_shows_the_store_at_one_moment(db, monkeypatch):
+    """Entries change and a note arrives between its steps: it counts what stood there at the start."""
+    add(db, "labels", f"api_key={VALUE} password={SECOND} {STRIPE}")
+    db.conn.execute("CREATE TABLE sample(tags TEXT)")
+    entries = json.dumps([VALUE, SECOND, STRIPE])
+    db.conn.execute("INSERT INTO sample VALUES(?)", (entries,))
+    at, summary = prepare(db)
+    out = (number_of(summary, "stripe"),)
+    db.conn.execute("UPDATE sample SET tags='[]'")
+    steps, leave, sort = [], mask._leave_out, mask._sort_rows
+
+    def between(*args):
+        plan = leave(*args)
+        db.conn.execute("UPDATE sample SET tags=?", (entries,))
+        add(db, "new", f"api_key={VALUE}")
+        return plan
+
+    def writer_is_free(store, *args):
+        steps.append(store.conn.getautocommit())  # False: still inside the one read transaction.
+        return sort(store, *args)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(mask, "_leave_out", between)
+        patched.setattr(mask, "_sort_rows", writer_is_free)
+        dry = mask.apply_plan(db.db_path, at.plan, at.undo, leave_out=out)
+    assert steps == [False] and dry["would_skip_rows"] == {"sample": 1}
+    assert "sample" not in dry["would_change_rows"] and dry["rows_since_prepare"] == 0
+    after = mask.apply_plan(db.db_path, at.plan, at.undo, leave_out=out)
+    assert after["blocked_rows"] and after["rows_since_prepare"] >= 1
+    assert refusal(apply, db, at, dry["expect_rows"], leave_out=out) == "blocked-places"
+
+
+def test_a_row_that_could_not_be_planned_again_stays_skipped(db):
+    add(db, "labels", f"api_key={VALUE} password={SECOND} {STRIPE}")
+    db.conn.execute("CREATE TABLE sample(tags TEXT)")
+    entries = json.dumps([VALUE, SECOND, STRIPE])
+    db.conn.execute("INSERT INTO sample VALUES(?)", (entries,))
+    at, summary = prepare(db)
+    plan, key = json.loads(at.plan.read_text()), bytes.fromhex(json.loads(mask._key_path(at.undo).read_text())["key"])
+    db.conn.execute("UPDATE sample SET tags='[]'")
+    plan = mask._leave_out(db.conn, plan, (number_of(summary, "stripe"),), key)
+    db.conn.execute("UPDATE sample SET tags=?", (entries,))  # As planned once more, but never checked.
+    ready, skipped = mask._sort_rows(db, plan["rows"], "old", key)
+    assert [row["table"] for row, _ in skipped] == ["sample"] and all(at.row["table"] != "sample" for at in ready)
+
+
 def test_a_row_whose_id_holds_the_value_left_out_is_masked_and_never_named_by_it(db):
     name = f"id-{STRIPE}"
     add(db, name, f"api_key={VALUE}", vector=True, tags=json.dumps(["plain", VALUE]))
@@ -1816,6 +1862,16 @@ def test_a_note_that_arrives_after_prepare_is_counted(db, known):
     result = apply(db, at, summary["rows"])
     assert result["committed"] and result["new_rows_with_a_value"]["chunks"] == 1
     assert result["rows_since_prepare"] >= 2 and "[REDACTED" not in content(db, "new")
+
+
+def test_a_value_of_the_plan_is_known_even_when_none_of_its_rows_is_ready(db):
+    add(db, "a", f"api_key={VALUE}")
+    add(db, "b", f"password={SECOND}")
+    at, _ = prepare(db)
+    db.conn.execute("DELETE FROM chunks WHERE id='a'")
+    add_query(db, f"api_key={VALUE}")
+    dry = mask.apply_plan(db.db_path, at.plan, at.undo)
+    assert dry["new_rows_with_a_value"] == {"injection_events": 1} and dry["values_not_in_plan"] == 0
 
 
 def test_a_note_that_arrives_just_before_the_lock_is_counted(db, monkeypatch):

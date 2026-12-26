@@ -628,26 +628,28 @@ def sigterm_cleanup():
         signal.signal(signal.SIGTERM, previous)
 
 
-def _went_down(service: str, exc: Exception) -> bool:
+def _went_down(service: str) -> bool:
     """After a stop without a clear answer: is the job gone?"""
     try:
-        if not isinstance(exc, subprocess.TimeoutExpired):
-            return not _service_is_loaded(service)
-        _wait_for_service_exit(service)  # launchd got the request and may still be ending the job.
+        _wait_for_service_exit(service)  # launchd may have the request and still be ending the job.
     except MaintenanceAbort as state:
         return state.detail != f"loaded:{_launchd_label(service)}"  # Unknown counts as gone: start it again.
     return True
 
 
 def _stop_launchd_service(service: str, booted_out: dict[str, Any], *, ran_before: bool = False) -> None:
+    failed = None
     try:
         booted_out[service] = bool(_bootout_service(service))
     except Exception as exc:
-        booted_out[service] = ran_before and _went_down(service, exc)
+        booted_out[service], failed = False, type(exc).__name__
+    if ran_before and not booted_out[service]:
+        booted_out[service] = _went_down(service)  # Every answer but a clear success is unclear.
+    if failed:
         raise MaintenanceAbort(
-            f"failed to quiesce launchd service {service} ({type(exc).__name__})",
+            f"failed to quiesce launchd service {service} ({failed})",
             detail=f"bootout:{_launchd_label(service)}",
-        ) from None
+        )
     if not booted_out[service] and _service_is_loaded(service):
         raise MaintenanceAbort(
             f"failed to quiesce launchd service {service}; it remains loaded",
@@ -673,7 +675,7 @@ def _quiesce_services(services: Sequence[str], booted_out: dict[str, Any], now_f
         except HoldWindowClosed as exc:
             raise MaintenanceAbort(str(exc), code=EXIT_DEFERRED) from None
         # The supervisor does not own BrainBar's jobs, and now nothing is left that could revive them.
-        # The hold's journal says which of them ran, and the hold starts exactly those again.
+        # The hold's journal says which of them it stopped, and the hold starts exactly those again.
         for label in hold.jobs:
             hold.note_stop(label)
             _stop_launchd_service(in_launchd[label], booted_out)

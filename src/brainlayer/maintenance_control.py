@@ -31,6 +31,7 @@ HOLD_WINDOW_RESERVE_S = 600.0
 DEFAULT_WINDOW = (4, 120)  # 04:00 for 120 minutes, matching MaintenanceConfig's defaults.
 # launchd can still be ending a job after its bootout was asked for: BrainBar's own limit is 30 s.
 JOB_STOP_SETTLE_S = 45.0
+RECOVER_COMMAND = "brainlayer jobs recover"
 # Boot-scoped, system-wide elapsed clock that counts suspend and ignores wall-clock steps:
 # Darwin CLOCK_MONOTONIC keeps running while asleep; Linux needs CLOCK_BOOTTIME for that.
 _HOLD_CLOCK_ID = time.CLOCK_MONOTONIC if sys.platform == "darwin" else time.CLOCK_BOOTTIME
@@ -42,12 +43,22 @@ class HoldWindowClosed(RuntimeError):
     message = "quiet window leaves no time for a bounded maintenance hold"
 
 
-class JobsStillDown(RuntimeError):
-    """A launchd job this hold stopped does not run yet. The journal keeps it for the next try."""
+class JobsStillDown(MaintenanceAbort):
+    """A launchd job this hold asked to stop is not known to run. The journal keeps it for the next look."""
 
     def __init__(self, labels, *, stopping):
-        super().__init__(f"not started again yet: {', '.join(sorted(labels))}")
-        self.stopping = stopping  # launchd is still ending them, so nothing has failed.
+        # Fixed labels only: this is what every refused or failed run prints.
+        self.waiting = {
+            "jobs": sorted(labels),
+            "journal": "waiting",
+            "supervisor": "tries again by itself while it runs",
+            "try_now": RECOVER_COMMAND,
+        }
+        super().__init__(
+            f"not known to run again: {', '.join(self.waiting['jobs'])}; a maintenance journal is waiting for that; "
+            f"the supervisor {self.waiting['supervisor']}; to try now: {RECOVER_COMMAND}"
+        )
+        self.stopping = stopping  # launchd may still be ending them, so nothing has failed.
 
 
 def hold_clock():
@@ -161,7 +172,10 @@ def enforce_hold_expiry(path, now=None):
 
 
 def recover_hold(path):
-    """Called off the event loop; the free exclusive lease proves no inherited writer remains."""
+    """Called off the event loop; the free exclusive lease proves no inherited writer remains.
+
+    Returns what still waits, if that only needs time.
+    """
     from .pause import DEFAULT_PAUSE_SENTINEL_PATH
     from .supervisor_adapters import SupervisorCommands
 
@@ -183,10 +197,11 @@ def recover_hold(path):
     hold = MaintenanceHold(client)
     try:
         with component_gate(hold.directory, exclusive=True, operation="maintenance-hold"):
-            hold._restore(wait=False)
+            hold._restore()
     except JobsStillDown as exc:
-        if not exc.stopping:  # Otherwise the next tick looks again.
+        if not exc.stopping:
             raise
+        return exc.waiting  # The next tick looks again.
     except BlockingIOError:
         enforce_hold_expiry(path)  # A live owner past its cap is ended; the next tick restores.
         raise
@@ -238,8 +253,8 @@ def _known_jobs(jobs):
     from .consolidation_plan import UNMANAGED
 
     return isinstance(jobs, dict) and all(
-        label in UNMANAGED and (asked_at is None or type(asked_at) in (int, float) and math.isfinite(asked_at))
-        for label, asked_at in jobs.items()
+        label in UNMANAGED and (seen_at is None or type(seen_at) in (int, float) and math.isfinite(seen_at))
+        for label, seen_at in jobs.items()
     )
 
 
@@ -268,27 +283,24 @@ class MaintenanceHold:
             return None
 
     def _job_kept_down(self, label):
-        """Did somebody decide during the hold that this job stays down?"""
+        """Did somebody decide during the hold that this job stays down? None when launchd does not say."""
         from .pause import pause_applies_to_label, pause_sentinel_state
 
         payload, active, _ = pause_sentinel_state(self.client.pause_path, strict=True)
         return (
             label.removeprefix("com.brainlayer.") in _keep_down()
             or bool(active and pause_applies_to_label(payload, label))
-            or is_launchd_label_disabled(label, command_runner=self.client.fallback) is True
+            or is_launchd_label_disabled(label, command_runner=self.client.fallback)
         )
 
-    def _start_job(self, label, settled_at, wait):
-        """Start a job that this hold stopped. True once nothing is left to do for it."""
-        loaded = self._job_loaded(label)
-        # Loaded can mean that launchd is still ending it: a stop outlives a caller that timed
-        # out or died. Only when that time is over does "loaded" mean that it runs.
-        while loaded is not False and hold_clock() < settled_at:
-            if not wait:
-                return False
-            time.sleep(0.1)
-            loaded = self._job_loaded(label)
-        if loaded or (loaded is False and self._job_kept_down(label)):
+    def _start_job(self, label, settled_at):
+        """Look once at a job this hold asked to stop, and start it if it is down. True once it is done."""
+        looked_at, loaded = hold_clock(), self._job_loaded(label)
+        if loaded:
+            return looked_at >= settled_at  # Before that, launchd may still be ending it.
+        if loaded is None or (kept_down := self._job_kept_down(label)) is None:
+            return False  # Unknown is never permission to start it.
+        if kept_down:
             return True
         plist = Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
         try:
@@ -297,24 +309,25 @@ class MaintenanceHold:
             pass  # An unclear answer; what is true now decides.
         return self._job_loaded(label) is True
 
-    def _start_jobs(self, entry, wait):
-        """Start the journaled launchd jobs again. Returns those still down, and if they only need time."""
-        down, stopping = {}, True
-        for label, asked_at in entry.get("launchd", {}).items():
-            if asked_at is None:
-                continue  # It ran, and this hold never asked it to stop.
+    def _start_jobs(self, entry):
+        """Start the journaled launchd jobs again. Returns those that need another look, and if only for time."""
+        waiting, stopping = {}, True
+        for label, seen_at in entry.get("launchd", {}).items():
+            # A stop outlives a caller that timed out or died, and whoever looks first cannot know
+            # when it was sent. So its time starts here, after the call.
+            seen_at = hold_clock() if seen_at is None else seen_at
             # A restart of the Mac ends every stop, and starts the clock anew.
-            settled_at = asked_at + JOB_STOP_SETTLE_S if entry.get("boot") == boot_id() else 0
+            settled_at = seen_at + JOB_STOP_SETTLE_S if entry.get("boot") == boot_id() else 0
             try:
-                started = self._start_job(label, settled_at, wait)
+                done = self._start_job(label, settled_at)
             except Exception:
-                started = False  # This must keep neither the other job nor the supervisor's parts down.
-            if not started:
-                down[label] = asked_at
-                stopping = stopping and hold_clock() < settled_at and self._job_loaded(label) is True
-        return down, stopping
+                done = False  # This must keep neither the other job nor the supervisor's parts down.
+            if not done:
+                waiting[label] = seen_at
+                stopping = stopping and self._job_loaded(label) is True
+        return waiting, stopping
 
-    def _restore(self, *, wait=True):
+    def _restore(self):
         if not self.journal.exists():
             return
         entry = json.loads(self.journal.read_text())
@@ -328,12 +341,26 @@ class MaintenanceHold:
         ):
             raise ValueError("unknown maintenance hold journal")
         # What launchd owns comes back first, while no watchdog can start it at the same moment.
-        down, stopping = self._start_jobs(entry, wait)
-        jobs = dict.fromkeys(entry.get("launchd", {})) | down
-        if jobs != entry.get("launchd", {}):
-            entry["launchd"] = jobs  # What runs again was not asked to stop, if anything below fails.
-            with contextlib.suppress(OSError):  # It only saves the next try from waiting.
+        waiting, stopping = self._start_jobs(entry)
+        if waiting != entry.get("launchd", {}):
+            entry["launchd"] = waiting  # Also if anything below fails.
+            with contextlib.suppress(OSError):  # It only saves the next try from waiting anew.
                 _atomic_write(self.journal, entry)
+        try:
+            self._resume_components(entry)
+        except Exception as exc:
+            if not waiting:
+                raise
+            raise JobsStillDown(waiting, stopping=False) from exc  # It names what is down as well.
+        if waiting:
+            _atomic_write(self.journal, entry | dict(components={}))
+            self._sync_directory()
+            raise JobsStillDown(waiting, stopping=stopping)
+        self.journal.unlink()
+        (self.directory / "maintenance-escalation.json").unlink(missing_ok=True)
+        self._sync_directory()
+
+    def _resume_components(self, entry):
         states = self._states()
         disabled = self.client._disabled(states, include_paused=False)
         labels = {name: label for label, name in self.client.aliases.items()}
@@ -354,13 +381,6 @@ class MaintenanceHold:
                 self.client.request("pause", name, owner="", timeout=state["exit_timeout"] + 5)
                 continue
             self.client.request("resume", name, owner=entry["owner"], timeout=state["exit_timeout"] + 5)
-        if down:
-            _atomic_write(self.journal, entry | dict(components={}, launchd=down))
-            self._sync_directory()
-            raise JobsStillDown(down, stopping=stopping)
-        self.journal.unlink()
-        (self.directory / "maintenance-escalation.json").unlink(missing_ok=True)
-        self._sync_directory()
 
     def _sync_directory(self):
         fd = os.open(self.directory, os.O_RDONLY)
@@ -383,9 +403,9 @@ class MaintenanceHold:
     def note_stop(self, label):
         """Call before asking launchd to stop a job: from here on, whoever recovers starts it again."""
         entry = json.loads(self.journal.read_text())
-        if entry["owner"] != self.token or label not in entry["launchd"]:
+        if entry["owner"] != self.token or label not in self.jobs:
             raise RuntimeError("this hold does not own the job")
-        entry["launchd"][label] = hold_clock()
+        entry["launchd"][label] = None  # Asked to stop, and nobody has looked at it since.
         _atomic_write(self.journal, entry)
         self._sync_directory()
 
@@ -433,7 +453,7 @@ class MaintenanceHold:
                 dict(
                     owner=self.token,
                     components={n: v["configured"] and not v["paused"] for n, v in states.items()},
-                    launchd=dict.fromkeys(self.jobs),  # When each was asked to stop: not yet.
+                    launchd={},  # Jobs asked to stop, each with the first look after that.
                     pid=os.getpid(),
                     pid_start=birth,
                     boot=boot,

@@ -767,13 +767,18 @@ brainlayer mask-at-rest forget-undo --undo-file undo.json --apply --owner-approv
   live run is refused. The supervisor is asked about its own parts, launchd about BrainBar's
   two jobs, which are stopped after the pause begins and started again before it ends. A
   service that no table names an owner for is refused before anything stops.
-- **After a crash.** Before the first stop, the run writes down which of BrainBar's two jobs
-  ran, in the supervisor's maintenance journal. If the run is killed or its terminal closes,
-  the running supervisor starts those jobs again by itself, normally within a few seconds. A job
-  that launchd is still ending is started when it is gone, at most 45 seconds later. If the
-  supervisor is down as well, nothing starts BrainBar until the supervisor runs again or the
-  next maintenance run begins; both read the journal. A job that did not run before, or that
-  someone disabled or paused in between, is not started.
+- **After a crash.** Before each stop, the run writes the BrainBar job it is about to stop into
+  the supervisor's maintenance journal. If the run is killed or its terminal closes, the running
+  supervisor starts those jobs again by itself, normally within a few seconds. If the supervisor
+  is down as well, nothing starts BrainBar until the supervisor runs again or the next maintenance
+  run begins; both read the journal. A job that did not run before, or that someone disabled or
+  paused in between, is not started.
+- **If a job did not come back**, the refusal has a `jobs_waiting` part: which jobs, that a journal
+  is waiting, that the supervisor tries again by itself, and the command that tries now,
+  `brainlayer jobs recover` (with `BRAINLAYER_SUPERVISOR_SOCKET` set). Until those jobs are known
+  to run, later maintenance runs are refused with the same words. A job is started only when
+  launchd says that it is gone and that nobody disabled it. If a stop got no clear answer, a job
+  that still looks loaded is believed only 45 seconds after the first look that followed.
 
 Limits:
 

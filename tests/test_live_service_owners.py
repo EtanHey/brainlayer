@@ -2,12 +2,13 @@
 
 import json
 import subprocess
-import time
 from types import SimpleNamespace
 
 import pytest
+from typer.testing import CliRunner
 
-from brainlayer import maintenance, maintenance_control, scrub_at_rest
+from brainlayer import maintenance, maintenance_control, scrub_at_rest, supervisor_adapters
+from brainlayer.cli import app
 from brainlayer.maintenance import MaintenanceAbort
 from brainlayer.scrub_at_rest import LIVE_SERVICES, ScrubAtRestError
 from brainlayer.supervisor_adapters import ALIASES, SupervisorCommands
@@ -88,7 +89,7 @@ def machine(monkeypatch, tmp_path):
 
 @pytest.fixture
 def clock(monkeypatch):
-    """Time that passes only while the code under test waits; ``at`` runs something at a set time."""
+    """Time that passes only when the test says so; ``at`` runs something at a set time."""
     state = SimpleNamespace(now=1000.0, at={})
 
     def sleep(seconds):
@@ -97,7 +98,7 @@ def clock(monkeypatch):
             state.at.pop(due)()
 
     monkeypatch.setattr(maintenance_control, "hold_clock", lambda: state.now)
-    monkeypatch.setattr(maintenance_control, "time", SimpleNamespace(sleep=sleep, time=time.time))
+    state.sleep = sleep
     return state
 
 
@@ -154,35 +155,130 @@ def test_the_pause_is_released_when_brainbar_cannot_come_back_and_the_next_run_t
     assert not machine.journal.exists()
 
 
+def look_again(machine, monkeypatch):
+    """What the supervisor does about once a second while a journal waits."""
+    monkeypatch.setattr(supervisor_adapters, "SupervisorCommands", lambda *args, **options: machine.client)
+    return maintenance_control.recover_hold(machine.client.path)
+
+
+def refused_run(machine, body=lambda: None):
+    with pytest.raises(ScrubAtRestError) as refused:
+        scrub_at_rest._guarded_window(machine.config, body)
+    return refused.value
+
+
+def waiting_for(*services):
+    """The fixed words a refusal prints about jobs that are not known to run again."""
+    return {
+        "jobs_waiting": {
+            "jobs": sorted(f"com.brainlayer.{service}" for service in services),
+            "journal": "waiting",
+            "supervisor": "tries again by itself while it runs",
+            "try_now": "brainlayer jobs recover",
+        }
+    }
+
+
 @pytest.mark.parametrize("ran", [BRAINBAR, BRAINBAR[:1], BRAINBAR[1:], ()], ids=lambda ran: "+".join(ran) or "none")
 @pytest.mark.parametrize("truth", ["gone at once", "gone later", "never stopped"])
-def test_a_stop_without_an_answer_starts_again_exactly_what_ran(machine, clock, ran, truth):
+@pytest.mark.parametrize("answer", ["none", "error code"])
+def test_a_stop_without_a_clear_answer_starts_again_exactly_what_ran(machine, clock, monkeypatch, ran, truth, answer):
     machine.jobs.intersection_update(ran)
 
-    def answer_lost(args, **options):
+    def unclear(args, **options):
         if args[1] != "bootout":
             return machine.launchctl(args, **options)
+        clock.sleep(45)  # The call takes its whole limit. Only then does the time to settle begin.
         if truth == "gone at once":
             machine.launchctl(args, **options)
         elif truth == "gone later":  # launchd says "loaded" for as long as it is ending the job.
             clock.at[clock.now + 20] = lambda: machine.launchctl(args, **options)
-        raise subprocess.TimeoutExpired(args, 45)
+        if answer == "none":
+            raise subprocess.TimeoutExpired(args, 45)
+        return subprocess.CompletedProcess(args, 5, "", "Input/output error")
 
-    machine.use(answer_lost)
-    body = []
-    if ran:
-        with pytest.raises(ScrubAtRestError) as refused:
-            scrub_at_rest._guarded_window(machine.config, lambda: body.append("ran"))
-        assert refused.value.reason == "quiesce-failed" and not body
-    else:  # Nothing to stop, so nothing is asked of launchd.
-        scrub_at_rest._guarded_window(machine.config, lambda: body.append("ran"))
+    machine.use(unclear)
+    ran_on = answer == "error code" and truth == "gone at once"  # launchd says that every job is gone.
+    if not ran or ran_on:
+        scrub_at_rest._guarded_window(machine.config, lambda: None)
+    else:
+        failure = refused_run(machine, lambda: pytest.fail("ran after an unclear stop"))
+        assert failure.reason == "quiesce-failed"
+        assert failure.outcome == ({} if truth == "gone at once" else waiting_for(ran[0]))
+    asked = ran if ran_on else ran[:1]
+    if ran and truth != "gone at once":
+        assert machine.journal.exists() and machine.jobs == set(ran)
+        clock.sleep(19)
+        assert look_again(machine, monkeypatch) and machine.journal.exists()  # Loaded, but too early to believe it.
+        clock.sleep(30)
+        assert look_again(machine, monkeypatch) is None
     started = [event[1] for event in machine.events if event[0] == "bootstrap"]
-    assert machine.jobs == set(ran) and started == ([] if truth == "never stopped" else list(ran[:1]))
-    assert machine.events[-1] == "release" and not machine.journal.exists()
+    assert machine.jobs == set(ran) and started == ([] if truth == "never stopped" else sorted(asked))
+    assert machine.events[-1] in {"release", ("bootstrap", "".join(ran[:1]))} and not machine.journal.exists()
 
 
+@pytest.mark.parametrize("unknown", ["print", "print-disabled"])
+def test_a_job_that_launchd_does_not_speak_about_is_not_started(machine, monkeypatch, unknown):
+    label = "com.brainlayer.brainbar"
+
+    def silent(args, **options):
+        if args[1] == unknown and (unknown == "print-disabled" or args[-1].endswith(f"/{label}")):
+            return subprocess.CompletedProcess(args, 1, "", "Operation not permitted")
+        return machine.launchctl(args, **options)
+
+    def body():
+        monkeypatch.setenv("BRAINLAYER_MAINTENANCE_KEEP_DOWN", label if unknown == "print" else "")
+        machine.use(silent)
+
+    left = ("brainbar",) if unknown == "print" else BRAINBAR
+    assert refused_run(machine, body).outcome == waiting_for(*left)
+    assert machine.jobs == set(BRAINBAR) - set(left)
+    with pytest.raises(maintenance_control.JobsStillDown):
+        look_again(machine, monkeypatch)
+    assert machine.jobs == set(BRAINBAR) - set(left) and machine.journal.exists()
+    machine.use(machine.launchctl)  # Now it answers.
+    look_again(machine, monkeypatch)
+    assert machine.jobs == ({"brainbar-daemon"} if unknown == "print" else set(BRAINBAR))
+    assert not machine.journal.exists()
+
+
+def test_a_job_that_cannot_come_back_is_named_with_what_happens_next(machine, monkeypatch):
+    def broken(args, **options):
+        if args[1] == "bootstrap":
+            return subprocess.CompletedProcess(args, 5, "", "made up text of launchctl")
+        return machine.launchctl(args, **options)
+
+    machine.use(broken)
+    first = refused_run(machine)
+    later = refused_run(machine, lambda: pytest.fail("ran while a journal waits"))
+    assert (first.reason, later.reason) == ("resume-failed", "quiesce-failed")
+    assert first.outcome == later.outcome == waiting_for(*BRAINBAR)
+    with pytest.raises(MaintenanceAbort, match="com.brainlayer.brainbar, .*supervisor tries again.*jobs recover"):
+        maintenance._quiesce_services(("watch",), {})  # The weekly maintenance and the FTS repair say it too.
+
+    monkeypatch.setattr(supervisor_adapters, "SupervisorCommands", lambda *args, **options: machine.client)
+    monkeypatch.setattr(scrub_at_rest, "scrub_at_rest", lambda *a, **k: refused_run_again())
+
+    def refused_run_again():
+        return scrub_at_rest._guarded_window(machine.config, lambda: None)
+
+    def cli(*args):
+        result = CliRunner().invoke(app, args)
+        assert "made up" not in result.output
+        return result.exit_code, json.loads(result.stdout)
+
+    code, shown = cli("scrub-at-rest", "--db", "copy.db")
+    assert code == 1 and shown["jobs_waiting"] == waiting_for(*BRAINBAR)["jobs_waiting"]
+    code, shown = cli("jobs", "recover")
+    assert code == 1 and shown == {"ok": False, "reason": "", **waiting_for(*BRAINBAR)}
+    machine.use(machine.launchctl)
+    assert cli("jobs", "recover") == (0, {"ok": True, "reason": "", "jobs_waiting": None})
+    assert machine.jobs == set(BRAINBAR) and not machine.journal.exists()
+
+
+@pytest.mark.parametrize("answer", ["none", "error code"])
 @pytest.mark.parametrize("ran", [True, False])
-def test_a_stop_without_an_answer_is_settled_without_the_supervisor_too(machine, monkeypatch, ran):
+def test_a_stop_without_a_clear_answer_is_settled_without_the_supervisor_too(machine, monkeypatch, ran, answer):
     monkeypatch.delenv("BRAINLAYER_SUPERVISOR_SOCKET")
     monkeypatch.setattr(scrub_at_rest, "supervisor_owns_jobs", lambda: False)
     monkeypatch.setattr(maintenance, "_resume_service", lambda root, service: machine.jobs.add(service))
@@ -194,14 +290,19 @@ def test_a_stop_without_an_answer_is_settled_without_the_supervisor_too(machine,
             return subprocess.CompletedProcess(args, 0, "", "")
         result = machine.launchctl(args, **options)
         if args[1:] == ["bootout", f"{machine.client.domain}/com.brainlayer.brainbar"]:
-            raise subprocess.TimeoutExpired(args, 45)
+            if answer == "none":
+                raise subprocess.TimeoutExpired(args, 45)
+            return subprocess.CompletedProcess(args, 5, "", "Input/output error")
         return result
 
     machine.use(answer_lost)
     before = set(machine.jobs)
-    with pytest.raises(ScrubAtRestError) as refused:
-        scrub_at_rest._guarded_window(machine.config, lambda: pytest.fail("ran after an unclear stop"))
-    assert refused.value.reason == "quiesce-failed" and machine.jobs - {"fleet-watchdog"} == before
+    if answer == "error code":  # launchd says that the job is gone, so the run goes on.
+        scrub_at_rest._guarded_window(machine.config, lambda: None)
+    else:
+        failure = refused_run(machine, lambda: pytest.fail("ran after an unclear stop"))
+        assert failure.reason == "quiesce-failed"
+    assert machine.jobs - {"fleet-watchdog"} == before
 
 
 @pytest.mark.parametrize("decision", ["keep-down", "sentinel", "disabled"])
