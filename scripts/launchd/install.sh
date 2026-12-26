@@ -1338,6 +1338,62 @@ install_fleet_watchdog() {
     load_fleet_watchdog "$PLIST_CHANGED"
 }
 
+# fd 9 stays open in this shell through the disable/enable and bootout/bootstrap.
+# The maintenance owner uses the same lock when it releases or recovers a hold.
+guard_watchdog_command() {
+    local root="$HOME/.local/share/brainlayer"
+    mkdir -p "$root"
+    exec 9<>"$root/fleet-watchdog-hold.lock"
+    /usr/bin/python3 - "$1" <<'PY_HOLD'
+import fcntl, json, os, stat, sys, tempfile
+from pathlib import Path
+action = sys.argv[1]
+marker = Path.home() / ".local/share/brainlayer/fleet-watchdog-hold.json"
+lock = os.stat(marker.with_suffix(".lock"), follow_symlinks=False)
+if not stat.S_ISREG(lock.st_mode) or not os.path.samestat(lock, os.fstat(9)):
+    raise SystemExit("invalid maintenance hold lock")
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    raise SystemExit("maintenance hold changing; retry the watchdog command")
+if marker.exists() or marker.is_symlink():
+    if action == "fleet-watchdog-resume" or marker.is_symlink():
+        import subprocess
+        refusal = "maintenance hold present; cannot resume the fleet watchdog"
+        try:
+            if marker.is_symlink():
+                raise ValueError
+            owner = json.loads(marker.read_text())
+            pid, start = owner["pid"], owner["pid_start_time"]
+            if type(pid) is not int or pid <= 0 or not isinstance(start, str) or not start:
+                raise ValueError
+            # Match maintenance's owner identity, including PID reuse.
+            proc = Path(f"/proc/{pid}/stat")
+            if proc.exists():
+                current = proc.read_text().rsplit(")", 1)[1].split()[19]
+            else:
+                result = subprocess.run(["/bin/ps", "-o", "lstart=", "-p", str(pid)],
+                                        capture_output=True, text=True, timeout=2)
+                current = " ".join(result.stdout.split())
+        except (OSError, ValueError, TypeError, KeyError, IndexError, subprocess.SubprocessError):
+            raise SystemExit(f"{refusal}. Check the damaged or unreadable marker at {marker}")
+        if current == start:
+            raise SystemExit(f"{refusal}. Maintenance is active; wait for it to finish.")
+        raise SystemExit(f"{refusal}. Recover the stale hold with brainlayer health-check --heal")
+    record = json.loads(marker.read_text())
+    record["operator_disabled"] = True
+    with tempfile.NamedTemporaryFile(dir=marker.parent, mode="w", delete=False) as out:
+        json.dump(record, out)
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(out.name, marker)
+    directory = os.open(marker.parent, os.O_RDONLY)
+    os.fsync(directory)
+    os.close(directory)
+    print("Maintenance hold will keep the fleet watchdog disabled.", file=sys.stderr)
+PY_HOLD
+}
+
 # The only supported way to make a bootout hold across an upgrade. `launchctl bootout`
 # alone is reverted within 300s (M1 false green, 2026-09-02: 1.5.11 installed, 1.5.10
 # still served, every pid green). `launchctl disable` is what actually holds, because
@@ -1490,9 +1546,11 @@ case "${1:-all}" in
         install_fleet_watchdog
         ;;
     fleet-watchdog-quiesce)
+        guard_watchdog_command "$1" || exit 1
         quiesce_fleet_watchdog
         ;;
     fleet-watchdog-resume)
+        guard_watchdog_command "$1" || exit 1
         resume_fleet_watchdog
         ;;
     hotlane|hotlane-brainbar)

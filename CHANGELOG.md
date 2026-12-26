@@ -48,6 +48,8 @@
 - BrainBar skips unrelated process details and counts the last 24 hours of agent writes in SQLite during dashboard refreshes.
 - BrainBar no longer scans search indexes while saving, archiving, replacing or replaying notes (#697).
 - Daily backups reject snapshots that lose more than 10% of notes and keep older copies for recovery (#681).
+- Tests for concurrent reads, tooltip timing and socket queues now isolate the conditions they check.
+- Nightly maintenance keeps health-check available to restore stopped services after a crash, reports removed jobs once, and preserves an operator’s fleet watchdog pause. Scrub failures name services that could not restart.
 
 ## [1.6.38] - 2026-12-26
 

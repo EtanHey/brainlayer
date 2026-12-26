@@ -1,4 +1,5 @@
 {
+  "release_1639_note": "2026-12-26: Checked deferred watcher progress, stall reporting and maintenance recovery against the merged watcher and health files. No model change.",
   "backup_floor_note": "#681: Re-read health_facts.py CHECK_FOR_CODE and watcher_health_observation. Only the backup note changed, with no ingest transition change.",
   "pinned_at": "fix/ingest merged with main 76f3d13a (#1786 Antigravity)",
   "custody_hold_merge_note": "2026-11-27: merged #1891 and #1895 into #1894. Updater custody defers BrainBar heals without advancing their prior failure counters; after custody release, pressure/state-U holds retain the same counters until a real heal can run. The combined multi-tick regression covers custody plus pressure, pressure after custody release, and the first heal after both clear. Ingest watcher facts, clocks, verdict transitions and the model are unchanged; there is no heal breaker state in this model. Re-pinned the merged health_check.py bytes and re-read its current watcher_stalled anchor at 2045 (historical notes above retain their original references). Local sync-only verification is not a TLC run.",
@@ -31,7 +32,7 @@
     },
     {
       "path": "src/brainlayer/health_check.py",
-      "sha256": "256d160cbf5938c4459b5b31f731d2b1cecf43f8383fa01ae3ce97217fccfdb3"
+      "sha256": "ebe153d058a1b285c1f6788fbf0157075eb74426d8253a03ab3ccb709c324eae"
     }
   ],
   "actions": {
@@ -47,7 +48,7 @@
     "Tick.vNext / goodNext / unk1": "health_verdict.py:702 evaluate, :749-777 unknown, evidence hold, measured catch-up and recovery hysteresis",
     "Tick.res0 (resumed_at)": "health_verdict.py:702 evaluate, :711-736 derives resume from the clock pair or sleep_gap_s",
     "NonGreen (dot ignores unknown)": "health_verdict.py:835-836; badge_state.py:128 badge_on = verdict.dot == RED",
-    "watcher_stalled is context only": "health_check.py:2139 emits it; health_facts.py:49 CHECK_FOR_CODE maps it to ingest context, never state",
+    "watcher_stalled is context only": "health_check.py:2140 emits it; health_facts.py:49 CHECK_FOR_CODE maps it to ingest context, never state",
     "Faults roots": "watcher.py:396 default_watch_roots (claude, codex, cursor, cursor-agent-transcripts, gemini = Antigravity (agy) ~/.gemini/antigravity-cli/brain)",
     "Tick rewrite / rewrite_lossy (Dropping, StallClockIsTruthful)": "watcher.py:1550 JSONLTailer._verify_anchor and :1571 _verify_resumed_offset compare the 256 bytes before the offset and a blake2b digest of the first 4 KiB: a rewrite changing either re-reads from 0 (every record re-ingested; replay checks each); a same-length edit between them is not seen and its records are dropped; no stall code fires",
     "Tick.seen / codesSeen / alertNow": "health_facts.py:251 watcher_health_observation reads updated_at, completed diagnostics and the unfinished clock; :184 watcher_stall_codes validates completed diagnostics. Before first completion, activity can carry a heartbeat with stall codes UNOBSERVED.",

@@ -869,11 +869,20 @@ def test_maintenance_resumes_successful_bootout_even_after_stale_loaded_probe(tm
     def fake_launchctl(args, **_kwargs):
         if args[1] in {"disable", "enable", "print-disabled"}:
             return subprocess.CompletedProcess(args, 0, "", "")
+        if args[1] == "bootstrap":
+            assert args[-1].endswith(".health-check.plist")
+            events.append(("bootstrap", "health-check"))
+            return subprocess.CompletedProcess(args, 0, "", "")
         assert args[:2] == ["launchctl", "print"]
         service = "fleet-watchdog" if args[-1].endswith("fleet-watchdog") else args[-1].rsplit(".", 1)[-1]
         if ("probe", service) not in events:
             events.append(("probe", service))
-        returncode = 113 if service in {"watch", "enrichment"} or ("bootout", service) in events else 0
+        returncode = (
+            113
+            if service in {"watch", "enrichment"}
+            or (("bootout", service) in events and ("bootstrap", service) not in events)
+            else 0
+        )
         stderr = "Could not find service" if returncode else ""
         return maintenance.subprocess.CompletedProcess(args, returncode, "", stderr)
 
@@ -894,9 +903,12 @@ def test_maintenance_resumes_successful_bootout_even_after_stale_loaded_probe(tm
     expected_services = list(maintenance.DEFAULT_SERVICES)
     expected_events = [("probe", service) for service in expected_services]
     expected_events.extend([("probe", "fleet-watchdog"), ("bootout", "fleet-watchdog")])
+    for service in ("throughput-watchdog", "tier0-watchdog", "health-check"):
+        expected_events.extend([("probe", service), ("bootout", service)])
+    expected_events.append(("bootstrap", "health-check"))
     expected_events.extend(("bootout", service) for service in expected_services)
     assert events == expected_events
-    assert resumed == ["index", "drain", "fleet-watchdog"]
+    assert resumed == ["index", "drain", "tier0-watchdog", "throughput-watchdog", "fleet-watchdog"]
     assert "maintenance did not boot out service watch; leaving it down" in capsys.readouterr().err
 
 
