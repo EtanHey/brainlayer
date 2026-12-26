@@ -1688,6 +1688,7 @@ def _run_health_check_locked(
                 path=config.pause_sentinel_path.with_name("fleet-watchdog-hold.json"),
                 command_runner=command_runner,
                 alert_path=config.job_alert_path,
+                on_removed=lambda message: add_issue("maintenance_job_removed", "warning", message),
             )
         except Exception as exc:
             config = replace(config, heal=False)  # Monitor without reviving writers during an owned hold.

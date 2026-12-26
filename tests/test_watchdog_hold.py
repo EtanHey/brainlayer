@@ -153,17 +153,18 @@ def jobs(fleet, monkeypatch):
     monkeypatch.setattr(maintenance, "_service_is_loaded", lambda name, **kw: name in loaded)
     monkeypatch.setattr(maintenance, "_bootout_service", lambda name: loaded.discard(name) or False)
     monkeypatch.setattr(maintenance, "_resume_service", lambda root, name: loaded.add(name))
+    monkeypatch.setattr(maintenance, "run_command", lambda args, **kw: recovery_runner(loaded)(args))
     return loaded
 
 
-def test_revivers_cannot_run_between_stop_and_resume(fleet, jobs):
+def test_only_fresh_health_check_runs_during_hold(fleet, jobs):
     marker, _, _ = fleet
     before, receipt = jobs.copy(), {}
     maintenance._quiesce_services(maintenance.DEFAULT_SERVICES, receipt)
-    # Tier 0 can start health-check, which, like throughput-watchdog, can start watch.
-    if jobs & {"throughput-watchdog", "tier0-watchdog", "health-check"}:
-        jobs.add("watch")
-    assert not jobs
+    assert jobs == {"health-check"}
+    with pytest.raises(maintenance.MaintenanceAbort, match="owner alive"):
+        maintenance.recover_fleet_watchdog_hold(command_runner=recovery_runner(jobs))
+    assert jobs == {"health-check"}
     assert maintenance._resume_services(marker.parent, maintenance.DEFAULT_SERVICES, receipt) == []
     assert jobs == before
 
@@ -248,7 +249,149 @@ def test_crash_inside_bootout_waits_for_late_exit(fleet, jobs, monkeypatch):
         maintenance._quiesce_services(("watch",), {})
     marker.write_text(json.dumps(dict(json.loads(marker.read_text()), pid=12345)))
     assert "watch" in jobs
-    monkeypatch.setattr(maintenance, "sleep", lambda _: jobs.remove("watch"))
+    # launchd returns one last loaded snapshot, then completes the stop
+    # independently of whether recovery waits.
+    run = recovery_runner(jobs)
 
-    maintenance.recover_fleet_watchdog_hold(path=marker, command_runner=recovery_runner(jobs), alert_path=alerts)
+    def late_exit(args):
+        result = run(args)
+        if args[1] == "print" and args[-1].endswith(".watch") and not observed:
+            observed.append(True)
+            jobs.remove("watch")
+        return result
+
+    observed = []
+    monkeypatch.setattr(maintenance, "sleep", lambda _: None)
+
+    maintenance.recover_fleet_watchdog_hold(path=marker, command_runner=late_exit, alert_path=alerts)
     assert jobs == before and not marker.exists()
+
+
+def test_recovery_honors_disabled_paused_and_kept_down_jobs(fleet, jobs, monkeypatch):
+    marker, _, _ = fleet
+    jobs.add("index")
+    monkeypatch.setenv("BRAINLAYER_MAINTENANCE_KEEP_DOWN", "index")
+    maintenance._quiesce_services(maintenance.DEFAULT_SERVICES, {})
+    monkeypatch.delenv("BRAINLAYER_MAINTENANCE_KEEP_DOWN")
+    marker.write_text(json.dumps(dict(json.loads(marker.read_text()), pid=12345)))
+    maintenance.PAUSE_SENTINEL_PATH.write_text(json.dumps({"labels": ["com.brainlayer.watch"]}))
+    monkeypatch.setattr(maintenance, "is_launchd_label_disabled", lambda label, **kw: label.endswith(".drain"))
+    maintenance.recover_fleet_watchdog_hold(command_runner=recovery_runner(jobs))
+    assert not jobs.intersection({"index", "watch", "drain"})
+    assert not marker.exists()
+
+
+def test_failed_resume_and_recovery_keep_only_unresolved_job(fleet, jobs, monkeypatch, tmp_path):
+    marker, _, _ = fleet
+    monkeypatch.setenv("HOME", str(tmp_path))
+    plist = tmp_path / "Library/LaunchAgents/com.brainlayer.drain.plist"
+    plist.parent.mkdir(parents=True)
+    plist.touch()
+    receipt = {}
+    maintenance._quiesce_services(maintenance.DEFAULT_SERVICES, receipt)
+
+    def resume(root, name):
+        if name == "drain":
+            raise OSError("start failed")
+        jobs.add(name)
+
+    monkeypatch.setattr(maintenance, "_resume_service", resume)
+    assert [name for name, _ in maintenance._resume_services(tmp_path, maintenance.DEFAULT_SERVICES, receipt)] == [
+        "drain"
+    ]
+    record = json.loads(marker.read_text())
+    assert record["jobs"] == ["drain"]
+    marker.write_text(json.dumps(dict(record, pid=12345)))
+    run = recovery_runner(jobs)
+
+    def refuse(args):
+        if args[1] == "bootstrap" and args[-1].endswith(".drain.plist"):
+            return subprocess.CompletedProcess(args, 5, "", "start failed")
+        return run(args)
+
+    monkeypatch.setattr(maintenance, "run_command", lambda args, **kw: refuse(args))
+    with pytest.raises(maintenance.MaintenanceAbort, match="com.brainlayer.drain"):
+        maintenance._quiesce_services(maintenance.DEFAULT_SERVICES, {})
+    assert json.loads(marker.read_text())["jobs"] == ["drain"]
+    assert "drain" not in jobs
+    maintenance.recover_fleet_watchdog_hold(command_runner=run)
+    assert "drain" in jobs and not marker.exists()
+
+
+def test_sigterm_inside_bootout_restores_job(fleet, jobs, monkeypatch):
+    marker, _, _ = fleet
+    before, receipt = jobs.copy(), {}
+    stop = maintenance._bootout_service
+
+    def interrupted(name):
+        stop(name)
+        if name == "watch":
+            raise SystemExit(143)
+        return True
+
+    monkeypatch.setattr(maintenance, "_bootout_service", interrupted)
+    with pytest.raises(SystemExit):
+        maintenance._quiesce_services(("watch",), receipt)
+    assert "watch" not in jobs
+    assert maintenance._resume_services(marker.parent, ("watch",), receipt) == []
+    assert jobs == before and not marker.exists()
+
+
+def test_scrub_recovery_excludes_retired_job_and_restores_writers_first(fleet, jobs):
+    from brainlayer.scrub_at_rest import LIVE_SERVICES
+
+    marker, _, _ = fleet
+    jobs.add("enrichment")
+    maintenance._quiesce_services(LIVE_SERVICES, {})
+    record = json.loads(marker.read_text())
+    assert "enrichment" not in record["jobs"] and not jobs
+    marker.write_text(json.dumps(dict(record, pid=12345)))
+    starts = []
+    run = recovery_runner(jobs)
+
+    def track(args):
+        if args[1] == "bootstrap":
+            starts.append(args[-1].removesuffix(".plist").split(".")[-1].removeprefix("brainlayer-"))
+        return run(args)
+
+    maintenance.recover_fleet_watchdog_hold(command_runner=track)
+    assert starts == ["drain", "watch", "health-check", "tier0-watchdog", "throughput-watchdog", "fleet-watchdog"]
+
+
+@pytest.mark.parametrize("service", ["drain", "fleet-watchdog"])
+def test_removed_job_reported_once_then_next_night_runs(fleet, jobs, monkeypatch, tmp_path, service):
+    marker, _, _ = fleet
+    monkeypatch.setenv("HOME", str(tmp_path))
+    maintenance._quiesce_services(maintenance.DEFAULT_SERVICES, {})
+    marker.write_text(json.dumps(dict(json.loads(marker.read_text()), pid=12345)))
+    run = recovery_runner(jobs)
+    label = maintenance._launchd_label(service)
+
+    def missing(args):
+        if args[1] == "bootstrap" and args[-1].endswith(f"/{label}.plist"):
+            return subprocess.CompletedProcess(args, 5, "", "failed")
+        return run(args)
+
+    issues = []
+    assert maintenance.recover_fleet_watchdog_hold(command_runner=missing, on_removed=issues.append)
+    assert not maintenance.recover_fleet_watchdog_hold(command_runner=missing, on_removed=issues.append)
+    assert len(issues) == 1 and label in issues[0]
+    assert service not in jobs and not marker.exists()
+    maintenance._quiesce_services(maintenance.DEFAULT_SERVICES, {})
+
+
+@pytest.mark.parametrize("kind", ["active", "stale", "damaged"])
+def test_resume_refusal_explains_next_step(tmp_path, kind):
+    from brainlayer.pipeline.code_intelligence import _pid_start_time
+    from tests.test_fleet_watchdog import InstallerHarness
+
+    harness = InstallerHarness(tmp_path)
+    assert harness.run("fleet-watchdog").process.returncode == 0
+    marker = harness.home / ".local/share/brainlayer/fleet-watchdog-hold.json"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    start = _pid_start_time(os.getpid()) if kind == "active" else "reused"
+    marker.write_text("{" if kind == "damaged" else json.dumps({"pid": os.getpid(), "pid_start_time": start}))
+    result = harness.run("fleet-watchdog-resume")
+    assert result.process.returncode and not result.commands
+    hint = {"active": "wait for it to finish", "stale": "brainlayer health-check --heal", "damaged": str(marker)}
+    assert hint[kind] in result.process.stderr

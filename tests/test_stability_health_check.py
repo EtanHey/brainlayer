@@ -34,7 +34,12 @@ def test_health_check_recovers_watchdog_hold_only_when_healing(tmp_path, monkeyp
     from brainlayer import maintenance
 
     calls = []
-    monkeypatch.setattr(maintenance, "recover_fleet_watchdog_hold", lambda **kwargs: calls.append(kwargs))
+
+    def recovered(**kwargs):
+        kwargs.pop("on_removed")("removed com.brainlayer.drain")
+        calls.append(kwargs)
+
+    monkeypatch.setattr(maintenance, "recover_fleet_watchdog_hold", recovered)
     db_path = tmp_path / "fixture.db"
     _make_db(db_path, total=1, vector_rows=1)
 
@@ -43,7 +48,7 @@ def test_health_check_recovers_watchdog_hold_only_when_healing(tmp_path, monkeyp
 
     pause = tmp_path / "pause.sentinel"
     alerts = tmp_path / "alerts.json"
-    run_health_check(
+    result = run_health_check(
         HealthCheckConfig(
             db_path=db_path,
             state_path=tmp_path / "health.json",
@@ -56,6 +61,8 @@ def test_health_check_recovers_watchdog_hold_only_when_healing(tmp_path, monkeyp
         socket_request_fn=_ok_canary,
         command_runner=runner,
     )
+    removed = [issue.message for issue in result.issues if issue.code == "maintenance_job_removed"]
+    assert removed == (["removed com.brainlayer.drain"] if heal else [])
     assert calls == (
         [{"path": pause.with_name("fleet-watchdog-hold.json"), "command_runner": runner, "alert_path": alerts}]
         if heal

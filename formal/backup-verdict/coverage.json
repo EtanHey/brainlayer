@@ -24,8 +24,8 @@
       "sha256": "820819711e9f42bfd846c0d59fdd893aba880975f3a16499cb814e7de59143bf"
     },
     "src/brainlayer/maintenance.py": {
-      "sha": "Maintenance holds #1065 #1077 #1078. Re-read and compared the weekly gate, round-trip receipt and exit reporting with 5377817f7. All three mapped ranges are unchanged apart from line numbers. A hold failure remains a failed run.",
-      "sha256": "7baa99d8cc8751fd715d40bcef397c106f01af7ebb8b541e6631a515c66fc7c9"
+      "sha": "Maintenance holds #1065 #1077 #1078. Re-read and compared the weekly gate, round-trip receipt and exit reporting with 5377817f7 and ecbff3a8a. All three mapped ranges are unchanged apart from line numbers. A hold failure remains a failed run.",
+      "sha256": "7ca82b1fd0826ed138c4535cdc87c70f13439b9c33261c93aef98cfea9329744"
     },
     "src/brainlayer/maintenance_calendar.py": {
       "sha": "HEAD",
@@ -97,7 +97,7 @@
         "src/brainlayer/health_verdict.py:711-736 (ticked_at, resumed_at)"
       ],
       "Weekly": [
-        "src/brainlayer/maintenance.py:1526-1549 (freelist gate; an EXIT_DEFERRED abort is vacuum deferred, #1641)",
+        "src/brainlayer/maintenance.py:1560-1583 (freelist gate; an EXIT_DEFERRED abort is vacuum deferred, #1641)",
         "src/brainlayer/backup_daily.py:3673-3699 (_recent_local_verified_backup: strict read since #1685; latest receipt per snapshot; excludes md5 mismatch, local_removed, abandoned, superseded)",
         "src/brainlayer/maintenance_calendar.py:917 (exit75 is deferred)",
         "src/brainlayer/maintenance_calendar.py:1602-1608 (HoldWindowClosed, QueueBusy and HoldBusy defer with 75)",
@@ -134,7 +134,7 @@
         "67d23f14 health_verdict.py:476-507 (ObservedHysteresis=FALSE, replayed by bug-s1a5-* and conform-*-main)"
       ],
       "RoundTrip": [
-        "src/brainlayer/maintenance.py:1694-1724 (_store_roundtrip: every attempt replaces the receipt)",
+        "src/brainlayer/maintenance.py:1728-1758 (_store_roundtrip: every attempt replaces the receipt)",
         "src/brainlayer/health_facts.py:321-356 (receipt write, store_canary_fact)"
       ],
       "VectorsWritten": [
@@ -160,7 +160,7 @@
         "src/brainlayer/health_verdict.py:881-883 (notes_from_job_alerts)"
       ],
       "Run": [
-        "src/brainlayer/maintenance.py:1787-1826 (_main: report on fail / clean / VACUUM-skipped deferral; deferred is exactly exit 75 since #1641)",
+        "src/brainlayer/maintenance.py:1821-1860 (_main: report on fail / clean / VACUUM-skipped deferral; deferred is exactly exit 75 since #1641)",
         "src/brainlayer/job_alerts.py:105-154 (report: set/clear one episode; opt-in text refresh preserves membership)"
       ]
     },
@@ -176,7 +176,7 @@
       "Tick (cov = gap)": [
         "src/brainlayer/session_coverage.py:790-860 (judge: uncovered, unchecked, stale, overdue, failed, damaged, too old, unsent or stuck is red; None is red when due, else silent)",
         "src/brainlayer/session_coverage.py:725-730 (is_due: the field in the backup log; an unreadable log is not due on that tick)",
-        "src/brainlayer/health_check.py:1793-1797 (session_coverage_gap issue; read before any slow exit)",
+        "src/brainlayer/health_check.py:1794-1798 (session_coverage_gap issue; read before any slow exit)",
         "src/brainlayer/health_facts.py:723-728 (a gap issue is True; without one a finished measurement is False and anything else UNOBSERVED)",
         "src/brainlayer/health_verdict.py:586-599 (red with no clock; the persisted uncovered flag holds a known gap while UNOBSERVED)"
       ],

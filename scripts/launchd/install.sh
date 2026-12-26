@@ -1358,7 +1358,28 @@ except BlockingIOError:
     raise SystemExit("maintenance hold changing; retry the watchdog command")
 if marker.exists() or marker.is_symlink():
     if action == "fleet-watchdog-resume" or marker.is_symlink():
-        raise SystemExit("maintenance hold present; cannot resume the fleet watchdog")
+        import subprocess
+        refusal = "maintenance hold present; cannot resume the fleet watchdog"
+        try:
+            if marker.is_symlink():
+                raise ValueError
+            owner = json.loads(marker.read_text())
+            pid, start = owner["pid"], owner["pid_start_time"]
+            if type(pid) is not int or pid <= 0 or not isinstance(start, str) or not start:
+                raise ValueError
+            # Match maintenance's owner identity, including PID reuse.
+            proc = Path(f"/proc/{pid}/stat")
+            if proc.exists():
+                current = proc.read_text().rsplit(")", 1)[1].split()[19]
+            else:
+                result = subprocess.run(["/bin/ps", "-o", "lstart=", "-p", str(pid)],
+                                        capture_output=True, text=True, timeout=2)
+                current = " ".join(result.stdout.split())
+        except (OSError, ValueError, TypeError, KeyError, IndexError, subprocess.SubprocessError):
+            raise SystemExit(f"{refusal}. Check the damaged or unreadable marker at {marker}")
+        if current == start:
+            raise SystemExit(f"{refusal}. Maintenance is active; wait for it to finish.")
+        raise SystemExit(f"{refusal}. Recover the stale hold with brainlayer health-check --heal")
     record = json.loads(marker.read_text())
     record["operator_disabled"] = True
     with tempfile.NamedTemporaryFile(dir=marker.parent, mode="w", delete=False) as out:

@@ -573,7 +573,22 @@ def _watchdog_recovery_paused(path: Path) -> bool:
     )
 
 
-def _recover_watchdog_hold(path: Path, command_runner=None, alert_path: Path | None = None) -> bool:
+def _removed_job(plist, on_removed):
+    # Only a confirmed missing file after a failed start retires a job.
+    # Permission errors and dangling symlinks still need operator attention.
+    try:
+        plist.lstat()
+    except FileNotFoundError:
+        message = f"maintenance skipped removed job {plist.stem} (plist missing)"
+        if on_removed:
+            on_removed(message)
+        else:
+            print(message, file=sys.stderr)
+        return True
+    return False
+
+
+def _recover_watchdog_hold(path: Path, command_runner=None, alert_path: Path | None = None, on_removed=None) -> bool:
     owner_alive = _watchdog_hold_owner_alive(path)
     if owner_alive is None:
         return False
@@ -608,6 +623,7 @@ def _recover_watchdog_hold(path: Path, command_runner=None, alert_path: Path | N
     # Replay only jobs observed loaded before their stop. A prior attempt
     # may already have restored some of them, or died after journaling.
     failed = []
+    removed = False
     for service in reversed(jobs):
         label = _launchd_label(service)
         try:
@@ -622,23 +638,27 @@ def _recover_watchdog_hold(path: Path, command_runner=None, alert_path: Path | N
             if loaded is False and disabled is False:
                 plist = Path.home() / "Library/LaunchAgents" / f"{label}.plist"
                 runner(["launchctl", "bootstrap", target, str(plist)])
-                if is_launchd_label_loaded(label, command_runner=runner) is True:
+                after = is_launchd_label_loaded(label, command_runner=runner)
+                if after is True:
+                    continue
+                if after is False and _removed_job(plist, on_removed):
+                    removed = True
                     continue
         except Exception:
             pass
         failed.append(label)
-    if failed:
+    if failed or removed:
         record["jobs"] = [name for name in jobs if _launchd_label(name) in failed]
         _write_hold(path, record | {"stopping": None})
     if not record.get("operator_disabled"):
-        _recover_fleet_service(path, runner, target, alert_path)
+        _recover_fleet_service(path, runner, target, alert_path, on_removed)
     if failed:
         raise MaintenanceAbort("could not restore " + ", ".join(failed))
     path.unlink()
     return True
 
 
-def _recover_fleet_service(path, runner, target, alert_path):
+def _recover_fleet_service(path, runner, target, alert_path, on_removed):
     if _watchdog_recovery_paused(path):
         raise MaintenanceAbort("watchdog recovery paused", detail=f"hold-state:{_launchd_label('fleet-watchdog')}")
     label = _launchd_label("fleet-watchdog")
@@ -646,8 +666,12 @@ def _recover_fleet_service(path, runner, target, alert_path):
     for args in (["launchctl", "enable", f"{target}/{label}"], ["launchctl", "bootstrap", target, str(plist)]):
         result = runner(args)
         if getattr(result, "returncode", None) != 0:
-            if args[1] == "bootstrap" and is_launchd_label_loaded(label, command_runner=runner) is True:
-                continue  # An interrupted prior recovery may have already restored it.
+            if args[1] == "bootstrap":
+                loaded = is_launchd_label_loaded(label, command_runner=runner)
+                if loaded is True:
+                    continue  # An interrupted prior recovery may have already restored it.
+                if loaded is False and _removed_job(plist, on_removed):
+                    return
             raise MaintenanceAbort("watchdog recovery failed", detail=f"hold-state:{label}")
     from .job_alerts import report
 
@@ -657,14 +681,14 @@ def _recover_fleet_service(path, runner, target, alert_path):
 
 
 def recover_fleet_watchdog_hold(
-    *, path: Path | None = None, command_runner=None, alert_path: Path | None = None
+    *, path: Path | None = None, command_runner=None, alert_path: Path | None = None, on_removed=None
 ) -> bool:
     """Recover only a dead/reused owner's hold; a live or unknown owner refuses."""
     path = path or _watchdog_hold_path()
     if not path.exists():
         return False
     with _watchdog_hold_lock(path):
-        return _recover_watchdog_hold(path, command_runner, alert_path)
+        return _recover_watchdog_hold(path, command_runner, alert_path, on_removed)
 
 
 @contextmanager
@@ -785,6 +809,16 @@ def _quiesce_services(services: Sequence[str], booted_out: dict[str, Any], now_f
                 _write_hold(path, record)
             booted_out[service] = True  # SIGTERM inside the call must also unwind this stop.
         _stop_launchd_service(service, booted_out, ran_before=ran_before)
+        # A fresh tick sees the hold and can recover a dead owner. Scrub
+        # explicitly requires health-check itself to remain stopped.
+        if service == "health-check" and service not in services:
+            if service in _maintenance_keep_down_services() or _service_is_deliberately_paused(service):
+                continue
+            plist = Path.home() / "Library/LaunchAgents" / f"{_launchd_label(service)}.plist"
+            run_command(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(plist)], check=False)
+            if not _service_is_loaded(service):
+                raise MaintenanceAbort("could not restart health-check before stopping writers")
+            booted_out[service] = False
         if service == "fleet-watchdog" and not disabled:
             booted_out[service] = True  # An owned hold must restore even an already-absent supervisor.
     with _watchdog_hold_lock(path, wait=True):
