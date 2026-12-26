@@ -35,8 +35,8 @@
       "sha256": "04e9630b97221b4fe40725804465612496a8cb9552048d018379b209d72971c1"
     },
     "src/brainlayer/health_facts.py": {
-      "sha": "#2021 round 1, re-read 2026-12-24: only the transcripts_uncovered fact changed (a gap issue is True even without a measurement); every other mapped line is unchanged (session_coverage_note).",
-      "sha256": "ac2d307b8d043ce63065303c3c09f1222a1ed4b8bcd25bbbd8738e3c4e46dfdf"
+      "sha": "#2057, re-read 2026-12-26: classify_issues adds one note (fast_search_limit). A note never colours the dot, so no modelled fact changes; the two mapped ranges below it move by 2 lines. Before that: #2021 round 1, 2026-12-24 (session_coverage_note).",
+      "sha256": "58a7b7c3e946615c33562d2961af8f7da390a034ffdb0951c602d647ab72f9d7"
     },
     "src/brainlayer/backup_sleep.py": {
       "sha": "887b6fd4932ac8d863fa997479e7bc25fd79bf31 (clock routing and note coalescing R1)",
@@ -126,7 +126,7 @@
         "src/brainlayer/health_verdict.py:615-629 (R11: _stall_age severity, activity only on amber/red; red softens to amber for progress or machine-load pause, retaining clock/grace)",
         "src/brainlayer/health_verdict.py:803-810 (evaluate retains the age-derived clock and grace record)",
         "src/brainlayer/health_facts.py:410-444 (#1686 embedding_activity: fresh hotlane-cpu.json evidence for this DB; progress or a load pause)",
-        "src/brainlayer/health_facts.py:671-680 (R11: recent progress or load pause is evidence only for a non-empty queue; progress does not reset the stall start; only net queue shrink resets it)"
+        "src/brainlayer/health_facts.py:673-682 (R11: recent progress or load pause is evidence only for a non-empty queue; progress does not reset the stall start; only net queue shrink resets it)"
       ],
       "Hold": [
         "src/brainlayer/health_verdict.py:749-777 (a prior) severity holds without evidence and recovery uses consecutive good reads)",
@@ -175,8 +175,8 @@
       "Tick (cov = gap)": [
         "src/brainlayer/session_coverage.py:745-815 (judge: uncovered, unchecked, stale, overdue, failed, damaged, too old, unsent or stuck is red; None is red when due, else silent)",
         "src/brainlayer/session_coverage.py:680-685 (is_due: the field in the backup log; an unreadable log is not due on that tick)",
-        "src/brainlayer/health_check.py:1768-1772 (session_coverage_gap issue; read before any slow exit)",
-        "src/brainlayer/health_facts.py:721-726 (a gap issue is True; without one a finished measurement is False and anything else UNOBSERVED)",
+        "src/brainlayer/health_check.py:1793-1797 (session_coverage_gap issue; read before any slow exit)",
+        "src/brainlayer/health_facts.py:723-728 (a gap issue is True; without one a finished measurement is False and anything else UNOBSERVED)",
         "src/brainlayer/health_verdict.py:586-599 (red with no clock; the persisted uncovered flag holds a known gap while UNOBSERVED)"
       ],
       "Tick (clock)": [
