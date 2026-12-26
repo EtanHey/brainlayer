@@ -90,6 +90,7 @@ def test_write_contention_preserves_completed_checkpoint_for_next_pass(tmp_path,
 
 
 def test_real_sqlite_write_lock_defers_and_then_indexes(tmp_path, monkeypatch):
+    monkeypatch.setenv("BRAINLAYER_HOTLANE_BACKLOG_MAX_LOAD", "100000")
     real_open = runtime.open_writer_store
     source, _, _ = prepare(tmp_path, monkeypatch)
     db = tmp_path / "brainlayer.db"

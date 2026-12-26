@@ -4539,6 +4539,7 @@ def index_fast(
     """Index using new fast sqlite-vec backend."""
     watchdog = None
     checkpoint = None
+    calendar_embeddings = None
     skipped_empty_chunks = 0
     rejected_chunks = 0
     pass_deferred = False
@@ -4608,9 +4609,10 @@ def index_fast(
 
         import apsw
 
+        from ..hotlane_budget import index_max_load
         from ..index_admission import AdmissionBackoff, IndexAdmissionExhausted
         from ..index_budget import CALENDAR_INDEX_UNWIND_S, calendar_index_work_budget_s
-        from ..index_new import index_chunks_to_sqlite
+        from ..index_new import CalendarEmbeddings, IndexLoadDeferred, index_chunks_to_sqlite
         from ..index_watchdog import IndexWatchdog
         from ..pipeline.chunk import chunk_content
         from ..pipeline.classify import classify_content
@@ -4700,6 +4702,7 @@ def index_fast(
 
             if calendar:
                 jsonl_files.sort()
+                calendar_embeddings = CalendarEmbeddings(get_db_path(), index_max_load())
                 checkpoint = _CalendarIndexCheckpoint(get_db_path(), source, project, force)
                 checkpoint.begin(jsonl_files, watchdog.raise_if_expired)
                 # Inventory counts, never embeddings, within the same watchdog budget.
@@ -4781,7 +4784,8 @@ def index_fast(
             )
             task = progress.add_task("Processing files...", total=len(jsonl_files))
 
-            for i, jsonl_file in enumerate(jsonl_files):
+            work = calendar_embeddings.files(jsonl_files, deadline_monotonic) if calendar else enumerate(jsonl_files)
+            for i, jsonl_file in work:
                 current_file = jsonl_file
                 watchdog.set_phase(f"parse:{jsonl_file.name}")
                 watchdog.raise_if_expired()
@@ -4845,6 +4849,7 @@ def index_fast(
                                         deadline_monotonic=deadline_monotonic,
                                         store=runtime_store,
                                         start_position=start,
+                                        calendar_embeddings=calendar_embeddings,
                                         on_skipped_empty=note_skipped_empty,
                                         on_rejected=note_rejected,
                                         on_busy=admission.wait if admission is not None else None,
@@ -4896,6 +4901,9 @@ def index_fast(
                     files_completed = i + 1
                     watchdog.note_progress()
                     watchdog.raise_if_expired()
+                except IndexLoadDeferred:
+                    calendar_embeddings.pending.append((i, jsonl_file))
+                    continue
                 except (ValueError, RuntimeError, OSError, MemoryError) as exc:
                     if (
                         not checkpoint
@@ -4944,6 +4952,11 @@ def index_fast(
     except typer.Exit:
         raise
     except Exception as e:
+        if calendar and isinstance(e, IndexLoadDeferred):
+            pass_deferred = not (total_chunks or checkpoint.pass_consumed)
+            label = "INDEX_DEFERRED" if pass_deferred else "INDEX_CHECKPOINTED"
+            rprint(f"{label} embedding reason={e} committed_chunks={total_chunks} {checkpoint.delta_summary()}")
+            raise typer.Exit(75 if pass_deferred else 0) from e
         if calendar and isinstance(e, IndexAdmissionExhausted):
             # rc75 means exactly this: the budget ran out without a writer-idle window.
             pass_deferred = True
@@ -5006,6 +5019,11 @@ def index_fast(
         raise typer.Exit(1)
     finally:
         try:
+            if calendar_embeddings is not None:
+                rprint(
+                    f"INDEX_VECTORS checked={calendar_embeddings.checked} current={calendar_embeddings.current} "
+                    f"watcher_current={calendar_embeddings.watcher}"
+                )
             rprint(f"Index admission: skipped_empty_chunks={skipped_empty_chunks} rejected_chunks={rejected_chunks}")
             finalize_checkpoint()
         finally:

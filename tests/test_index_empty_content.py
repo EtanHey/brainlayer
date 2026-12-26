@@ -53,6 +53,7 @@ def test_index_pass_survives_trailing_empty_paragraph(tmp_path, monkeypatch, syn
     with VectorStore(db):
         pass
     monkeypatch.setattr(cli, "get_db_path", lambda: db)
+    monkeypatch.setenv("BRAINLAYER_HOTLANE_BACKLOG_MAX_LOAD", "100000")
     monkeypatch.setenv("BRAINLAYER_LAUNCHD_SERVICE", "index" if calendar else "interactive")
     monkeypatch.setattr(cli, "_calendar_index_budget_s", lambda: 120)
     result = CliRunner().invoke(cli.app, ["index", str(source)])
