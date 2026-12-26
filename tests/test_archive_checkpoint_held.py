@@ -155,3 +155,25 @@ def test_a_hold_gives_back_the_failure_it_covered(tmp_path, monkeypatch):
     instance._report_checkpoint_hold()
     assert source not in instance._file_ingestion_failures
     instance.stop()
+
+
+def test_failed_archive_does_not_spend_the_next_polls_only_decode_slot(compress, tmp_path, monkeypatch):
+    instance, accepted = watcher(tmp_path, monkeypatch, cap=1, max_lines=2)
+    data = rollout(ARCHIVED)
+    blocked = compress("held.jsonl.zst", data + data.splitlines(keepends=True)[1] * 5)
+    accept = instance.indexer.on_flush
+
+    def fail_held(items):
+        if items[0]["_source_file"] == str(blocked.with_suffix("")):
+            raise ValueError("fixture failure")
+        return accept(items)
+
+    instance.indexer.on_flush = fail_held
+    try:
+        instance.poll_once()
+        assert instance.indexer.retained_failed_input_count() > 0
+        other = compress("other.jsonl.zst", rollout("Another archive has a note to read this poll."))
+        instance.poll_once()
+        assert [entry["_source_file"] for entry in accepted] == [str(other.with_suffix(""))]
+    finally:
+        instance.stop()

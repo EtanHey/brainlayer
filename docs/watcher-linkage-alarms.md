@@ -25,11 +25,14 @@ When a flush fails, `watcher-health.json` reports the number of affected files i
 `flush_failure_count`. The `flush_failures` list shows up to 100 file paths with the
 most retained records. Each `retained_count` includes the failed record and any
 later records already read from that file. Unread bytes stay on disk. No note
-text appears in this list.
+text appears in this list. A held record raises `file_ingestion_failure` immediately.
+The health file counts plain-text recoveries after classification or chunking errors
+in `plain_text_fallbacks_total` since startup.
 
-Fix the failing masker, scrubber or writer and leave the transcript and offsets
-intact. The watcher retries on the next poll and clears the diagnostic after
-success. A restart resumes at the last durable checkpoint. A failure in one
+Keep the transcript and offsets intact because deleting or replacing the source can
+lose the only copy of a held note after restart. The watcher retries transient faults
+on the next poll, but a code fix needs an update and a watcher restart from the last
+durable checkpoint, and there is no way to skip a single note. A failure in one
 record lets other files proceed. A queue publication failure holds the entire
 batch and leaves the heartbeat unchanged. Before the first confirmed progress
 or completed poll there is no heartbeat file to update.

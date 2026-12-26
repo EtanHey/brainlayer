@@ -545,3 +545,118 @@ def line_end_offsets(source: Path):
     for line in source.read_bytes().splitlines(keepends=True):
         offset += len(line)
         yield offset
+
+
+def test_busy_neighbour_keeps_batches_while_held_file_alerts_then_clears(paths, tmp_path, monkeypatch, caplog):
+    _root, source, queue, _db = paths
+    watcher = make_watcher(paths, tmp_path)
+    original = watcher_bridge.mask_for_storage
+
+    def fail_first(text):
+        if text == MESSAGES[0]:
+            raise ValueError(text)
+        return original(text)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(watcher_bridge, "mask_for_storage", fail_first)
+        watcher.poll_once()
+        first = json.loads(watcher.health_path.read_text())["file_ingestion_failures"][0]
+        busy = source.with_name("busy.jsonl")
+        for poll in range(2):
+            before = len(list(queue.glob("watcher-*.jsonl")))
+            with busy.open("a") as stream:
+                for i in range(30):
+                    text = f"{MESSAGES[1]} Neighbour {poll} record {i}."
+                    stream.write(json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n")
+            assert watcher.poll_once() == 30
+            assert len(list(queue.glob("watcher-*.jsonl"))) - before == 1
+            assert watcher.registry.get(str(busy))[0] == busy.stat().st_size
+            health = json.loads(watcher.health_path.read_text())
+            assert health["alerting"] and "file_ingestion_failure" in health["alert_reasons"]
+            assert health["file_ingestion_failure_count"] == 1
+            assert health["file_ingestion_failures"] == [
+                {
+                    "file_path": str(source),
+                    "first_seen_at": first["first_seen_at"],
+                    "error_type": "ValueError",
+                    "retained_count": 3,
+                }
+            ]
+            assert MESSAGES[0] not in json.dumps(health) + caplog.text
+    watcher.poll_once()
+    assert watcher.registry.get(str(source))[0] == source.stat().st_size
+    health = json.loads(watcher.health_path.read_text())
+    assert not health["alerting"] and health["file_ingestion_failures"] == []
+
+
+@pytest.mark.parametrize("role", ["user", "assistant"])
+@pytest.mark.parametrize("stage", ["classify", "chunk"])
+def test_plain_text_fallback_reaches_queue_and_drain(paths, tmp_path, monkeypatch, caplog, role, stage):
+    _root, source, queue, db = paths
+    VectorStore(db).close()
+    raw = MESSAGES[0] + " scrub-marker mask-marker"
+    expected = MESSAGES[0] + " scrubbed masked"
+    source.write_text(json.dumps({"type": role, "message": {"role": role, "content": raw}}) + "\n")
+    scrub = watcher_bridge.scrub_secrets
+
+    def fail(_item):
+        raise ValueError(raw)
+
+    monkeypatch.setattr(watcher_bridge, f"{stage}_content", fail)
+    monkeypatch.setattr(watcher_bridge, "scrub_secrets", lambda text: scrub(text.replace("scrub-marker", "scrubbed")))
+    monkeypatch.setattr(watcher_bridge, "mask_for_storage", lambda text: text.replace("mask-marker", "masked"))
+    watcher = make_watcher(paths, tmp_path)
+    assert watcher.poll_once() == 1
+    assert watcher.registry.get(str(source))[0] == source.stat().st_size
+    [publication] = queue.glob("watcher-*.jsonl")
+    assert json.loads(publication.read_text())["content"] == expected
+    assert json.loads(watcher.health_path.read_text())["plain_text_fallbacks_total"] == 1
+    assert MESSAGES[0] not in watcher.health_path.read_text() + caplog.text
+    assert drain_once(db_path=db, queue_dir=queue) == 1
+    with closing(sqlite3.connect(db)) as conn:
+        [(content, metadata)] = conn.execute("SELECT content, metadata FROM chunks").fetchall()
+    assert content == expected
+    assert json.loads(metadata)["plain_text_fallback"] == {"stage": stage, "error_type": "ValueError"}
+
+
+def test_failed_plain_text_fallback_still_holds_the_checkpoint(paths, tmp_path, monkeypatch):
+    _root, source, queue, _db = paths
+    watcher = make_watcher(paths, tmp_path)
+
+    def fail(_item):
+        raise ValueError("fixture failure")
+
+    monkeypatch.setattr(watcher_bridge, "classify_content", fail)
+    with monkeypatch.context() as fault:
+        fault.setattr(watcher_bridge, "mask_for_storage", fail)
+        watcher.poll_once()
+        assert watcher.registry.get(str(source))[0] == 0
+        assert not list(queue.glob("*.jsonl"))
+        assert watcher.indexer.retained_failed_input_count() == len(MESSAGES)
+        assert json.loads(watcher.health_path.read_text())["plain_text_fallbacks_total"] == 0
+    watcher.poll_once()
+    assert watcher.registry.get(str(source))[0] == source.stat().st_size
+    assert json.loads(watcher.health_path.read_text())["plain_text_fallbacks_total"] == len(MESSAGES)
+
+
+def test_shrink_starts_a_new_generation_while_old_note_is_held(paths, tmp_path, monkeypatch):
+    _root, source, _queue, _db = paths
+    watcher = make_watcher(paths, tmp_path)
+    rewinds = []
+    watcher.on_rewind = lambda *args: rewinds.append(args)
+    mask = watcher_bridge.mask_for_storage
+
+    def fail_first(text):
+        if text == MESSAGES[0]:
+            raise ValueError("fixture failure")
+        return mask(text)
+
+    monkeypatch.setattr(watcher_bridge, "mask_for_storage", fail_first)
+    watcher.poll_once()
+    assert watcher.registry.get(str(source))[0] == 0
+    source.write_text(source.read_text().splitlines()[1] + "\n")
+    watcher.poll_once()
+    watcher.poll_once()
+    assert len(rewinds) == 1
+    assert watcher.registry.get(str(source))[0] == source.stat().st_size
+    assert watcher.indexer.retained_failed_input_count() == 3

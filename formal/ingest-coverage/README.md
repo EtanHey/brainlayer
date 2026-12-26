@@ -133,7 +133,7 @@ the bounds. That is up to about 40,000 distinct states each.
 Before the fix, the `before-fix-coverage` counterexample is three states: the fault starts, the
 heartbeat stays fresh every tick, and `v` is still green at stall 3. The fixed traces
 (`traces/{lag,coverage,dbfail,rootgone}.json`, matched by the real code for all five agents) read:
-lag amber on the first fault tick; coverage, dbfail and rootgone amber on the 2nd (the watcher's
+lag and dbfail amber on the first fault tick, coverage and rootgone amber on the 2nd (the watcher's
 300 s debounce); red on the 6th alert check; then red → recovering → green on the 2 good ticks after
 the fault. `alert-across-sleep` (Codex r1 #4): an alert from before a 30 min lid close, re-read
 before the first poll after wake, holds amber without escalating, then clears on the next new

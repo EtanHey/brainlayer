@@ -411,7 +411,8 @@ class TestFlushCallback:
         result = flush([poison, healthy])
 
         assert result[source_file] == 30
-        assert result.skipped == 1
+        assert result.skipped == 0
+        assert result.fallbacks == 1
         conn = sqlite3.connect(str(db_path))
         rows = conn.execute("SELECT COUNT(*) FROM chunks WHERE source = 'realtime_watcher'").fetchone()
         conn.close()

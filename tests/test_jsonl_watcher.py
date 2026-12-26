@@ -761,7 +761,7 @@ class TestBatchIndexer:
         # Should not raise, and buffer should be retained for retry
         indexer.add([{"a": 1}])
         assert indexer.total_flushed == 0
-        assert len(indexer._buffer) == 1  # Retained for retry
+        assert indexer.retained_failed_input_count() == 1
 
     def test_failure_isolation_retains_deferred_entry_without_confirming_its_gap(self):
         deferred = {
@@ -797,7 +797,7 @@ class TestBatchIndexer:
         indexer.add([deferred, failing, after_failure, independent, after_deferral])
 
         assert indexer._deferred == [deferred, after_deferral]
-        assert indexer._buffer == [failing, after_failure]
+        assert list(indexer.failed_sources.values()) == [[failing, after_failure]]
         assert confirmed == [{"/tmp/ok.jsonl": 80}]
         assert indexer.total_failed_inputs == 1
         assert indexer.total_flushed == 1
@@ -1550,7 +1550,7 @@ class TestJSONLWatcher:
         )
         watcher.poll_once()
         assert watcher.registry.get(str(rollout)) == (0, 0)
-        assert len(watcher.indexer._buffer) == 20
+        assert watcher.indexer.retained_failed_input_count() == 20
 
         replacement = sessions / "replacement.jsonl"
         replacement.write_text(
@@ -1699,7 +1699,7 @@ class TestJSONLWatcher:
                 break
         watcher.indexer.flush()
         assert watcher.registry.get(str(rollout)) == (0, 0)
-        assert len(watcher.indexer._buffer) == 2
+        assert watcher.indexer.retained_failed_input_count() == 2
 
     def test_poll_does_not_checkpoint_past_partially_confirmed_watermark(self, tmp_path, monkeypatch):
         sessions = tmp_path / "codex" / "sessions"

@@ -650,3 +650,30 @@ def test_a_red_check_steps_down_to_amber_during_a_genuine_catch_up_and_back_to_r
     checks = _verdicts(_config(tmp_path), [S] * 6 + [C] * 3 + [S])
     assert [c.state for c in checks] == ["amber"] * 5 + ["red"] + ["amber"] * 3 + ["red"]
     assert "about 12 min left" in checks[6].note
+
+
+def test_a_held_source_does_not_stop_a_neighbours_catch_up_rounds(tmp_path):
+    sessions = _sessions(tmp_path)
+    held, big = sessions / "held.jsonl", sessions / "big.jsonl"
+    _write_lines(held, "held", 0, 100)
+    flushed = []
+    watcher = _watcher(tmp_path, sessions, flushed, catch_up_budget_s=30)
+    confirm = watcher.indexer.on_flush
+    attempts = []
+
+    def fail_one(items):
+        if any(item["_source_file"] == str(held) for item in items):
+            attempts.append(len(items))
+            raise RuntimeError("fixture failure")
+        return confirm(items)
+
+    watcher.indexer.on_flush = fail_one
+    watcher.poll_once()
+    attempts.clear()
+    _write_lines(big, "big", 0, 12000)
+    assert watcher.poll_once() == 12000
+    assert watcher._catch_up_rounds > 0
+    assert watcher.registry.get(str(big))[0] == big.stat().st_size
+    assert _texts(flushed, "big") == [str(i) for i in range(12000)]
+    assert watcher.registry.get(str(held))[0] == 0
+    assert attempts == [1]
