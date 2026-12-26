@@ -1025,3 +1025,42 @@ def test_busy_activation_and_brew_are_not_ready(ready_check, monitor, monkeypatc
     monkeypatch.setattr(auto, "brew_processes", lambda: ["brew"])
     assert not worker.tick()
     assert not calls
+
+
+@pytest.mark.parametrize("case", ["ready", "brew", "failed", "busy"])
+def test_main_reports_only_confirmed_ready_builds(monitor, monkeypatch, case):
+    worker, info, calls, _ = monitor
+    app = info.parents[1]
+    stage = "failed" if case == "failed" else "ready"
+    worker.state.write_text(json.dumps({"identity": {"app": str(app), **auto.app_identity(app)}, "stage": stage}))
+    if case == "brew":
+        monkeypatch.setattr(auto, "brew_processes", lambda: ["brew"])
+    # Give the CLI only the invented worker and a private environment. The
+    # process-wide socket guard remains in force for this test and its children.
+    monkeypatch.setattr(auto, "AutoActivator", lambda agents, state: worker)
+    monkeypatch.setattr(auto, "os", SimpleNamespace(environ={}))
+    argv = ["activation", "--state", str(worker.state)]
+    with worker.state.with_suffix(".lock").open("a") as lock:
+        if case == "busy":
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        monkeypatch.setattr(sys, "argv", argv)
+        assert auto.main() is None
+        monkeypatch.setattr(sys, "argv", [*argv, "--report-ready"])
+        if case == "ready":
+            assert auto.main() is None
+        else:
+            with pytest.raises(SystemExit) as result:
+                auto.main()
+            assert result.value.code == 75
+    assert not calls
+
+
+def test_activation_rewrite_with_restored_size_and_mtime(ready_check, monitor):
+    _, info, _, _ = monitor
+    before = info.stat()
+    info.write_bytes(info.read_bytes().replace(b"1.5.99", b"1.6.00"))
+    os.utime(info, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = info.stat()
+    assert (after.st_ino, after.st_size, after.st_mtime_ns) == (before.st_ino, before.st_size, before.st_mtime_ns)
+    assert after.st_ctime_ns != before.st_ctime_ns
+    assert not ready_check.skip()

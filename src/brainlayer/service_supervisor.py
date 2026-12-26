@@ -544,6 +544,8 @@ class Supervisor:
             if action != "pause" and not self.stop.is_set():
                 for child in selected:
                     child.paused, child.retry_at, child.pause_owner = False, 0, ""
+                    if child.activation_check:
+                        child.activation_check.ready = False
                     self._schedule_start(child)
                     await self._wait_start(child)
                 if action == "restart" and any(c.process is None for c in selected):
