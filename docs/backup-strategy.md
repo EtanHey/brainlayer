@@ -18,6 +18,8 @@ Schedule:
 
 Daily at 03:17 local time via `com.brainlayer.backup-daily`.
 
+After the first verified upload for this database, machine and Drive folder, a snapshot below 90% of its previous verified note count fails and stays local for inspection unless you approve an intentional removal for that invocation with `BRAINLAYER_BACKUP_ALLOW_NOTE_DROP=YYYY-MM-DD:previous_count:new_count`.
+
 Retention (owner ruling, 2026-11-22):
 
 **Drive backups stay unchanged.** Nothing on Drive is trashed, moved, renamed or

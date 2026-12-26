@@ -16,8 +16,8 @@
       "sha256": "ebef6c6a591c5236a025200bd0026a0f55712e7416a51a8ee995c09e41938ad8"
     },
     "src/brainlayer/backup_daily.py": {
-      "sha": "#2026 (fix/backup-load-limit), re-read 2026-12-25: main(), its body now in _admit_and_run(): however a run ends, main() re-checks and raises the overdue job alert. _append_json_log adds the run_id of the run that writes, which no reader but that alert uses. No verification or verdict change; see backup_overdue_note.",
-      "sha256": "c85b8812461f9c9911dd2d05a98da9e76cd5f166bd1e9913c8ae44a296ffd0d8"
+      "sha": "#681: The note count check at 4979 precedes local proof. Rejection proves no new copy (Run failed), and verification_error for a pending copy uses Revoke. Retention still requires Drive proof. Re-read the moved anchors. No new verdict outcome.",
+      "sha256": "fe2c679c2e8b8f5a5de301aeaa11e68157897c0ff4ace3d40773c9510d7531ba"
     },
     "src/brainlayer/backup_heavy_gate.py": {
       "sha": "#2026 (fix/backup-load-limit), re-read 2026-12-25: load limit per core on the 5-minute average; the age read under the lock decides the pressure waiver and its own job alert; the deadline is checked last, after the alert bookkeeping; a bad number uses the default. No receipt, verification or verdict change; see backup_overdue_note.",
@@ -36,8 +36,8 @@
       "sha256": "04e9630b97221b4fe40725804465612496a8cb9552048d018379b209d72971c1"
     },
     "src/brainlayer/health_facts.py": {
-      "sha": "#2057, re-read 2026-12-26: classify_issues adds one note (fast_search_limit). A note never colours the dot, so no modelled fact changes; the two mapped ranges below it move by 2 lines. Before that: #2021 round 1, 2026-12-24 (session_coverage_note).",
-      "sha256": "58a7b7c3e946615c33562d2961af8f7da390a034ffdb0951c602d647ab72f9d7"
+      "sha": "#681: A count drop adds a display note to backup_local. Receipt clocks, states and grace are unchanged.",
+      "sha256": "e3270708f212bf696d29e0041595932cbea797cde50b370d6779213133398f70"
     },
     "src/brainlayer/backup_sleep.py": {
       "sha": "887b6fd4932ac8d863fa997479e7bc25fd79bf31 (clock routing and note coalescing R1)",
@@ -60,22 +60,22 @@
   "actions": {
     "BackupVerdict": {
       "TakeSnapshot": [
-        "src/brainlayer/backup_daily.py:3673-3699 (_recent_local_verified_backup: strict read since #1685; latest receipt per snapshot; excludes md5 mismatch, local_removed, abandoned, superseded)",
+        "src/brainlayer/backup_daily.py:3750-3776 (_recent_local_verified_backup: strict read since #1685; latest receipt per snapshot; excludes md5 mismatch, local_removed, abandoned, superseded)",
         "src/brainlayer/maintenance_calendar.py:211-225 (select: backup-snapshot step on every scheduled night)"
       ],
       "Upload": [
-        "src/brainlayer/backup_daily.py:5078 (verified receipt appended before reclamation)"
+        "src/brainlayer/backup_daily.py:5186 (verified receipt appended before reclamation)"
       ],
       "RemoveAfterUpload": [
-        "src/brainlayer/backup_daily.py:3867-4030 (_sweep_verified_local_archives: current exact Drive copy, verified local cohort, current MD5 and identity across hashing before unlink; local_sweep is housekeeping only)",
-        "src/brainlayer/backup_daily.py:5078-5079 (verified proof precedes cleanup; newest archive kept)",
-        "src/brainlayer/backup_daily.py:5146-5170 (core terminal receipt precedes optional observations; changed observation is appended even without deletion)"
+        "src/brainlayer/backup_daily.py:3944-4107 (_sweep_verified_local_archives: current exact Drive copy, verified local cohort, current MD5 and identity across hashing before unlink; local_sweep is housekeeping only)",
+        "src/brainlayer/backup_daily.py:5186-5187 (verified proof precedes cleanup; newest archive kept)",
+        "src/brainlayer/backup_daily.py:5254-5278 (core terminal receipt precedes optional observations; changed observation is appended even without deletion)"
       ],
       "Abandon": [
-        "src/brainlayer/backup_daily.py:4140-4202 (_local_upload_receipt, upload_state abandoned at 4189; #1995 checks uploaded+verified first, so only local_verified receipts that are not uploaded+verified reach the abandon branch, as before)"
+        "src/brainlayer/backup_daily.py:4233-4295 (_local_upload_receipt, upload_state abandoned at 4282; #1995 checks uploaded+verified first, so only local_verified receipts that are not uploaded+verified reach the abandon branch, as before)"
       ],
       "Supersede": [
-        "src/brainlayer/backup_daily.py:4097-4137 (_reclaim_superseded_local: close abandoned receipt episodes after newer verified result, retain local bytes; no unlink)"
+        "src/brainlayer/backup_daily.py:4192-4230 (_reclaim_superseded_local: close abandoned receipt episodes after newer verified result, retain local bytes; no unlink)"
       ],
       "Revoke": [
         "src/brainlayer/health_verdict.py:971-974 (verification_error or drive_md5_match False)"
@@ -98,7 +98,7 @@
       ],
       "Weekly": [
         "src/brainlayer/maintenance.py:1417-1440 (freelist gate; an EXIT_DEFERRED abort is vacuum deferred, #1641)",
-        "src/brainlayer/backup_daily.py:3673-3699 (_recent_local_verified_backup: strict read since #1685; latest receipt per snapshot; excludes md5 mismatch, local_removed, abandoned, superseded)",
+        "src/brainlayer/backup_daily.py:3750-3776 (_recent_local_verified_backup: strict read since #1685; latest receipt per snapshot; excludes md5 mismatch, local_removed, abandoned, superseded)",
         "src/brainlayer/maintenance_calendar.py:917 (exit75 is deferred)",
         "src/brainlayer/maintenance_calendar.py:1602-1608 (HoldWindowClosed, QueueBusy and HoldBusy defer with 75)",
         "src/brainlayer/maintenance_calendar.py:1703-1705 (last_weekly only on three ok results)"
@@ -127,7 +127,7 @@
         "src/brainlayer/health_verdict.py:615-629 (R11: _stall_age severity, activity only on amber/red; red softens to amber for progress or machine-load pause, retaining clock/grace)",
         "src/brainlayer/health_verdict.py:803-810 (evaluate retains the age-derived clock and grace record)",
         "src/brainlayer/health_facts.py:410-444 (#1686 embedding_activity: fresh hotlane-cpu.json evidence for this DB; progress or a load pause)",
-        "src/brainlayer/health_facts.py:673-682 (R11: recent progress or load pause is evidence only for a non-empty queue; progress does not reset the stall start; only net queue shrink resets it)"
+        "src/brainlayer/health_facts.py:677-686 (R11: recent progress or load pause is evidence only for a non-empty queue; progress does not reset the stall start; only net queue shrink resets it)"
       ],
       "Hold": [
         "src/brainlayer/health_verdict.py:749-777 (a prior) severity holds without evidence and recovery uses consecutive good reads)",
@@ -177,7 +177,7 @@
         "src/brainlayer/session_coverage.py:790-860 (judge: uncovered, unchecked, stale, overdue, failed, damaged, too old, unsent or stuck is red; None is red when due, else silent)",
         "src/brainlayer/session_coverage.py:725-730 (is_due: the field in the backup log; an unreadable log is not due on that tick)",
         "src/brainlayer/health_check.py:1793-1797 (session_coverage_gap issue; read before any slow exit)",
-        "src/brainlayer/health_facts.py:723-728 (a gap issue is True; without one a finished measurement is False and anything else UNOBSERVED)",
+        "src/brainlayer/health_facts.py:729-734 (a gap issue is True; without one a finished measurement is False and anything else UNOBSERVED)",
         "src/brainlayer/health_verdict.py:586-599 (red with no clock; the persisted uncovered flag holds a known gap while UNOBSERVED)"
       ],
       "Tick (clock)": [

@@ -1018,6 +1018,14 @@ def _reclaim_verified_raws_before_admission(output_dir: Path, failed_proofs: set
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return []
+        if _backup_log_provenance() == "real":
+            db = get_db_path()
+            try:
+                context = dict(db=str(db), backup_log_provenance="real", **active_destination())
+                if _previous_verified_chunks(_backup_log_path(None, db_path=db), context) is not None:
+                    return []  # Wait for the completed snapshot before removing older raw copies.
+            except (OSError, ValueError, RuntimeError):
+                return []
         deleted, _ = _cleanup_raw_snapshots(output_dir, failed_proofs=failed_proofs)
     finally:
         os.close(fd)
@@ -2050,6 +2058,7 @@ def create_sqlite_backup_artifact(
     integrity_full: bool | None = None,
     integrity_status_callback: Callable[[str, str, float], None] | None = None,
     snapshot_telemetry_callback: Callable[[dict[str, Any]], None] | None = None,
+    defer_raw_cleanup: bool = False,
     _vacuum_fallback_reason: str | None = None,
     _sleep_tracker: backup_sleep.SleepTracker | None = None,
 ) -> SQLiteBackupArtifact:
@@ -2101,7 +2110,10 @@ def create_sqlite_backup_artifact(
         f"fallback={reclaim_fallback or 'none'}; {'clone' if clone_mode else 'streaming' if reclaim_raw else 'legacy'} peak budget",
         flush=True,
     )
-    deleted, retained_raw = _cleanup_raw_snapshots(output_dir)
+    if defer_raw_cleanup:
+        deleted, retained_raw = [], _retained_raw_snapshot_names(output_dir)
+    else:
+        deleted, retained_raw = _cleanup_raw_snapshots(output_dir)
     for name, size in _owned_temp_inventory(output_dir):
         print(f"Backup crash remnant: name={name} bytes={size}; retained until a newer backup verifies", flush=True)
     writer_probe_error: str | None = None
@@ -2449,6 +2461,7 @@ def create_sqlite_backup_artifact(
                 integrity_full,
                 integrity_status_callback,
                 snapshot_telemetry_callback=snapshot_telemetry_callback,
+                defer_raw_cleanup=defer_raw_cleanup,
                 _vacuum_fallback_reason=str(exc),
                 _sleep_tracker=sleep_tracker,
             )
@@ -3555,6 +3568,75 @@ def _resume_fresh_enough(receipt: Mapping[str, Any], now: dt.datetime) -> bool:
     return created is not None and dt.timedelta(0) <= now - created < dt.timedelta(hours=hours)
 
 
+def _same_backup_destination(receipt: Mapping[str, Any], context: Mapping[str, Any]) -> bool:
+    return all(receipt.get(k) == context.get(k) for k in ("db", "machine_id", "drive_folder", "backup_log_provenance"))
+
+
+def _previous_verified_chunks(log: Path, context: Mapping[str, Any]) -> int | None:
+    """Only completed real uploads set the baseline. A pending upload must never prove itself."""
+    if context["backup_log_provenance"] != "real":
+        return None
+    try:
+        receipts = _read_backup_receipts(log, strict=True)
+    except FileNotFoundError:
+        if log.is_symlink():
+            raise
+        return None
+    # Later verification errors revoke that snapshot. Ignore housekeeping and failures
+    # of other attempts, and don't let a delayed upload of an older day lower the floor.
+    revoked = set()
+    damaged = False
+    latest = None
+    for row in reversed(receipts):
+        if not _same_backup_destination(row, context):
+            continue
+        if row.get("error_type") == "BackupReceiptUnreadableError":
+            damaged = True  # Appending the error itself can make an empty journal parseable.
+        name = row.get("snapshot")
+        if row.get("verification_error") or row.get("drive_md5_match") is False:
+            if isinstance(name, str):
+                revoked.add(name)
+            continue
+        if row.get("uploaded") is not True or row.get("verified") is not True or row.get("error_type"):
+            continue
+        if isinstance(name, str) and name in revoked:
+            continue
+        created = _snapshot_created_time(row)
+        if latest is None or (created and latest[0] and created > latest[0]):
+            latest = (created, row)
+    if latest is None:
+        if damaged:
+            raise BackupReceiptUnreadableError(
+                log, error_code="backup_receipt_unreadable", detail="has no verified baseline after journal damage"
+            )
+        return None
+    count = latest[1].get("sentinel_snapshot_chunks")
+    if type(count) is not int or count < 1:
+        raise RuntimeError("Last verified backup has no valid note count. Check the backup receipt journal.")
+    return count
+
+
+def _check_snapshot_floor(result: dict[str, Any], previous: int | None, snapshot: Path, count: int) -> None:
+    result["previous_verified_chunks"] = previous
+    if previous is None:
+        result["snapshot_floor"] = "first_run"
+        return
+    if type(count) is not int or count < 1:
+        raise RuntimeError("Backup snapshot has no valid note count")
+    if count * 100 >= previous * 90:
+        result["snapshot_floor"] = "passed"
+        return
+    # Scope approval to these counts and this dated artifact, even if left in an environment file.
+    approval = f"{snapshot.name[:10]}:{previous}:{count}"
+    if os.environ.get("BRAINLAYER_BACKUP_ALLOW_NOTE_DROP") == approval:
+        result.update(snapshot_floor="overridden", note_drop_override=approval)
+        return
+    result["snapshot_floor"] = "failed"
+    message = f"Backup note count fell to {count}, below 90% of the last verified backup ({previous} notes)"
+    result["verification_error"] = message
+    raise RuntimeError(message)
+
+
 def _recent_verified_backup_for_reuse(
     log_path: Path,
     db_path: Path,
@@ -3587,12 +3669,7 @@ def _recent_verified_backup_for_reuse(
         drive_file = receipt.get("drive_file")
         if (
             receipt.get("db") == str(db_path)
-            and (
-                context is None
-                or all(
-                    receipt.get(k) == context.get(k) for k in ("machine_id", "drive_folder", "backup_log_provenance")
-                )
-            )
+            and (context is None or _same_backup_destination(receipt, context))
             and (snapshot_names is None or receipt.get("snapshot") in snapshot_names)
             and receipt.get("uploaded") is True
             and receipt.get("verified") is True
@@ -3772,7 +3849,7 @@ def _early_rotation_local_candidate(receipt: Mapping[str, Any], context: Mapping
     path = Path(receipt["snapshot"])
     artifact = receipt.get("local_artifact")
     return (
-        all(receipt.get(k) == context.get(k) for k in ("db", "machine_id", "drive_folder", "backup_log_provenance"))
+        _same_backup_destination(receipt, context)
         and path.parent.resolve() == staging.resolve()
         and _parse_snapshot_date(path.name) is not None
         and path.name == f"{path.name[:10]}{_snapshot_suffix(path.name)}"
@@ -4061,7 +4138,25 @@ def _rotate_verified_archives_before_upload(
             return []
         # Validate local policy and the journal before any network request.
         _local_retention_keep()
-        _read_backup_receipts(log, strict=True)
+        receipts = _read_backup_receipts(log, strict=True)
+        if (
+            context["backup_log_provenance"] == "real"
+            and active_destination()["drive_folder"] != context["drive_folder"]
+        ):
+            return []
+        previous = _previous_verified_chunks(log, context)
+        if previous is not None:
+            # Any pending archive could displace an older local copy in the cohort below.
+            latest = {r["snapshot"]: r for r in receipts if isinstance(r.get("snapshot"), str)}
+            for pending in latest.values():
+                if (
+                    _same_backup_destination(pending, context)
+                    and pending.get("local_verified") is True
+                    and pending.get("verified") is not True
+                ):
+                    _check_snapshot_floor(
+                        context, previous, Path(pending["snapshot"]), pending.get("sentinel_snapshot_chunks")
+                    )
         if _weekly_pin_protection(staging_dir)[1] == "pin_unreadable":
             raise ValueError("Cannot read weekly pin; retaining all local archives")
         check_deadline()
@@ -4110,9 +4205,7 @@ def _reclaim_superseded_local(log_path: Path, result: dict[str, Any], staging_di
         if (
             receipt.get("upload_state") != "abandoned"
             or receipt.get("local_verified") is True
-            or any(
-                receipt.get(k) != result.get(k) for k in ("db", "machine_id", "drive_folder", "backup_log_provenance")
-            )
+            or not _same_backup_destination(receipt, result)
             or path.parent.resolve() != staging_dir.resolve()
             or path.name in protected
             or created is None
@@ -4157,7 +4250,7 @@ def _local_upload_receipt(
     for receipt in sorted(
         latest.values(), key=lambda r: _snapshot_created_time(r) or dt.datetime.min.replace(tzinfo=dt.UTC), reverse=True
     ):
-        if any(receipt.get(k) != context.get(k) for k in ("db", "machine_id", "drive_folder", "backup_log_provenance")):
+        if not _same_backup_destination(receipt, context):
             continue
         path = Path(receipt["snapshot"])
         if path.parent.resolve() != staging_dir.resolve() or (
@@ -4603,6 +4696,9 @@ def run_backup(
         # The receipt records THIS run's process policy (S3); an earlier run's must not leak in.
         dropped = {
             "backup_invocation_id",
+            "note_drop_override",
+            "previous_verified_chunks",
+            "snapshot_floor",
             "drive_auth_probe",
             "drive_retention_report",
             "retention_error",
@@ -4629,6 +4725,7 @@ def run_backup(
                 "machine_id": resolved_machine_id,
             }
         )
+        previous = _previous_verified_chunks(resolved_log_path, result)
         # The weekly wrapper is opt-in; ordinary nightly phases also need same-date reuse.
         remote = _recent_verified_backup_for_reuse(
             resolved_log_path,
@@ -4642,7 +4739,7 @@ def run_backup(
         )
         if remote is not None and phase == "all":
             return reuse(remote)
-        if upload and resolved_log_path.exists():
+        if previous is None and upload and resolved_log_path.exists():
             live_folder_id, live_files = refresh_drive_inventory()
         result["local_gzip_retention_deleted"] = (
             _sweep_verified_local_archives(
@@ -4696,7 +4793,14 @@ def run_backup(
             created = _snapshot_created_time(local)
             now = dt.datetime.fromisoformat(result["attempted_at"])
             if created and local_backup_date(created) == local_backup_date(now) and _local_snapshot_intact(local):
-                return reuse(local)
+                if _same_backup_destination(local, result):
+                    result.update(
+                        snapshot=local["snapshot"], sentinel_snapshot_chunks=local.get("sentinel_snapshot_chunks")
+                    )
+                    _check_snapshot_floor(
+                        result, previous, Path(local["snapshot"]), local.get("sentinel_snapshot_chunks")
+                    )
+                    return reuse(local)
         if phase == "upload":
             expected_sha = os.environ.get("BRAINLAYER_BACKUP_UPLOAD_SHA256")
             if local is None or (local.get("uploaded") is True and local.get("verified") is True):
@@ -4735,7 +4839,7 @@ def run_backup(
 
         def prepare_artifact(resume: dict[str, Any] | None) -> SQLiteBackupArtifact:
             if resume is not None:
-                raw_deleted, _ = _cleanup_raw_snapshots(Path(staging_dir))
+                raw_deleted = _cleanup_raw_snapshots(Path(staging_dir))[0] if previous is None else []
                 return SQLiteBackupArtifact(
                     gzip_path=Path(resume["snapshot"]),
                     uncompressed_path=None,
@@ -4778,6 +4882,7 @@ def run_backup(
                     integrity_full=True if phase == "snapshot" else None,
                     integrity_status_callback=record_integrity,
                     snapshot_telemetry_callback=record_snapshot_sleep,
+                    defer_raw_cleanup=previous is not None,
                 )
             except RuntimeError as exc:
                 from .backup_heavy_gate import BackupGateDeferred
@@ -4871,6 +4976,9 @@ def run_backup(
                 os.fsync(directory_fd)
             finally:
                 os.close(directory_fd)
+            _check_snapshot_floor(result, previous, snapshot, artifact.sentinel_chunks)
+            if previous is not None:
+                result["local_retention_deleted"].extend(_cleanup_raw_snapshots(snapshot.parent)[0])
             if resume is not None:
                 for key in ("uploaded", "drive_file", "resumable_upload"):
                     if key in resume:
