@@ -5,7 +5,7 @@ from pathlib import Path
 import yaml
 
 from scripts import ci_ratchet_table as ratchet
-from scripts.retirement_inventory import check_policy
+from tests.repository_transport_scan import rendered_repository_policy, repository_policy_report
 from tests.test_ci_ratchet_table import HEAD, retirement_receipt
 
 
@@ -39,12 +39,10 @@ def test_workflow_has_unconditional_failure_handoff():
 
 
 def test_repository_transport_sites_are_explicitly_classified():
-    report = check_policy(Path(__file__).resolve().parents[1])
+    report = repository_policy_report()
     assert report["sites"] and not report["unclassified"], report["unclassified"]
 
 
 def test_repository_policy_generator_is_current():
-    from scripts.retirement_policy_generate import render
-
     root = Path(__file__).resolve().parents[1]
-    assert render(root) == (root / "scripts/retirement_policy.json").read_text()
+    assert rendered_repository_policy() == (root / "scripts/retirement_policy.json").read_text()

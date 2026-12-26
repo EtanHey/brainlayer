@@ -6,7 +6,11 @@ import unittest
 from pathlib import Path
 
 from scripts.retirement_inventory import check_policy, inventory, python_sites
-from scripts.retirement_policy_generate import render
+from tests.repository_transport_scan import (
+    rendered_repository_policy,
+    repository_inventory,
+    repository_policy_report,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = {
@@ -46,10 +50,10 @@ class TestASTPortability(unittest.TestCase):
     def test_full_inventory_retains_every_reviewed_identity_and_purpose(self):
         policy = json.loads((ROOT / "scripts/retirement_policy.json").read_text())
         expected = {key: entry["site"] for key, entry in policy["sites"].items()}
-        self.assertEqual(inventory(ROOT), expected)
-        self.assertEqual(check_policy(ROOT)["unclassified"], [])
-        self.assertEqual(render(ROOT), (ROOT / "scripts/retirement_policy.json").read_text())
-        self.assertEqual(render(ROOT), render(ROOT))
+        self.assertEqual(repository_inventory(), expected)
+        self.assertEqual(repository_policy_report()["unclassified"], [])
+        self.assertEqual(rendered_repository_policy(), (ROOT / "scripts/retirement_policy.json").read_text())
+        self.assertEqual(rendered_repository_policy(), rendered_repository_policy())
 
     def test_harmless_edits_preserve_admission(self):
         code = "import httpx\nhttpx.post(endpoint, data=payload())"
