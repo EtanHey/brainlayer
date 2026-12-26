@@ -28,7 +28,7 @@ import subprocess
 import time
 from collections import Counter, defaultdict
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import quote
 
@@ -37,6 +37,7 @@ import apsw
 from . import chunk_origin_wipe, maintenance
 from .embeddings import embedding_input
 from .index_completeness import POINTER_COLUMN
+from .number_mask import personal_number_places
 from .pipeline.secret_scrub import (
     _LABEL_KEYWORD,
     _is_join_key_like,
@@ -61,7 +62,7 @@ from .scrub_at_rest import (
 )
 from .vector_store import serialize_f32, value_free_sqlite_logging
 
-PLAN_FORMAT = "brainlayer-mask-plan-4"
+PLAN_FORMAT = "brainlayer-mask-plan-5"  # 4 could mask a personal number
 UNDO_FORMAT = "brainlayer-mask-undo-2"
 KEY_FORMAT = "brainlayer-mask-key-1"
 UNDO_WARNING = (
@@ -73,6 +74,9 @@ UNDO_WARNING = (
 # there (220-character previews, 1,000-character queries). Counted after the part
 # of a token that is the same for everyone.
 CUT_START_CHARS = 8
+# An ID, bank account, phone or card number can hold nothing else. A start of only these
+# is never proof of a value: it stays readable.
+_IN_A_NUMBER = frozenset("0123456789 -./")
 _PUBLIC_PREFIX = re.compile(
     r"ctx7sk-|sk-ant-(?:[a-z]+[0-9]{2}-)?|sk-(?:proj-|svcacct-|admin-|org-)?|[sr]k_(?:live|test)_|whsec_"
     r"|A(?:KIA|SIA)|gh[opusr]_|github_pat_|xox[baprs]-|AIza(?:Sy)?|ya29\.(?:a0)?|1//0?|GOCSPX-|glpat-|sbp_"
@@ -138,6 +142,13 @@ def _public_chars(value: str) -> int:
     """How many characters at the start say only which provider made the token."""
     found = _PUBLIC_PREFIX.match(value)
     return found.end() if found else 0
+
+
+def _proof_chars(value: str) -> int:
+    """How much of the value must stand at the end of a text to say that it is the value."""
+    public = _public_chars(value)
+    letter = next((at for at in range(public, len(value)) if value[at] not in _IN_A_NUMBER), len(value))
+    return max(public + CUT_START_CHARS, letter + 1)
 
 
 def _mixed(value: str) -> bool:
@@ -250,6 +261,7 @@ class _Needle:
         units = [_unit(c) for c in chosen.value]
         public = _public_chars(chosen.value)
         size = public + CUT_START_CHARS
+        self.missing_proof = _proof_chars(chosen.value) - size
         head = chosen.value[:size]
         self.full = re.compile("".join(units))
         self.head = re.compile("".join(units[:size]))
@@ -264,15 +276,15 @@ class _Needle:
     def may_stand_in(self, text: str) -> bool:
         return self.head_literal in text if self.head_literal else bool(self.head.search(text))
 
-    def cut_start(self, text: str) -> int | None:
-        """Where the value begins if the text ends before the value does."""
+    def cut_start(self, text: str) -> tuple[int, bool] | None:
+        """Where the value begins if the text ends before the value does, and if that much is proof."""
         for found in self.head.finditer(text):
             at = found.end()
-            for unit, plain in self.rest:
+            for more, (unit, plain) in enumerate(self.rest):
                 step = unit.match(text, at)
                 if step is None:
                     if at == len(text) or (not plain and _CUT_UNIT.fullmatch(text, at)):
-                        return found.start()
+                        return found.start(), more >= self.missing_proof
                     break
                 at = step.end()
         return None
@@ -287,6 +299,24 @@ class Span:
     placeholder: str
 
 
+def _touches(place, places) -> bool:
+    return any(place[0] < end and start < place[1] for start, end in places)
+
+
+def _outside(start: int, end: int, numbers) -> list[tuple[int, int]]:
+    """The parts of a place that lie between the numbers in it."""
+    parts = []
+    for first, last in numbers:
+        if first < end and start < last:
+            parts.append((start, first))
+            start = last
+    return [(a, b) for a, b in [*parts, (start, end)] if a < b]
+
+
+def _has_letter(text: str) -> bool:
+    return any(map(str.isalpha, text))
+
+
 class KnownValues:
     """The chosen values of one run. Lives in memory only."""
 
@@ -299,14 +329,53 @@ class KnownValues:
 
     def spans(self, text: str, needles: list[_Needle] | None = None) -> list[Span]:
         """Every place a value stands, merged where places overlap so no tail is left."""
+        return self.look(text, needles)[0]
+
+    def look(self, text: str, needles: list[_Needle] | None = None) -> tuple[list[Span], list[list[int]]]:
+        """The places to mask, and for each number left readable the values it was taken for."""
         found: list[Span] = []
+        whole: list[tuple[int, int]] = []
+        left: list[tuple[int, int, list[int]]] = []
         for needle in self.needles if needles is None else needles:
             for match in needle.full.finditer(text):
+                whole.append(match.span())
                 end = needle.tail.match(text, match.end()).end()
                 found.append(Span(match.start(), end, [needle.ref], "value", needle.placeholder))
             cut = needle.cut_start(text)
-            if cut is not None:
-                found.append(Span(cut, len(text), [needle.ref], "cut", needle.placeholder))
+            if cut and cut[1]:
+                found.append(Span(cut[0], len(text), [needle.ref], "cut", needle.placeholder))
+            elif cut:
+                left.append((cut[0], len(text), [needle.ref]))
+        spans, inside = self._without_numbers(text, self._merged(text, found), whole)
+        kept: list[tuple[int, int, list[int]]] = []
+        for start, end, refs in sorted([*left, *inside]):
+            if _touches((start, end), [(span.start, span.end) for span in spans]):
+                continue  # masked after all, as a part of another value
+            if kept and start < kept[-1][1]:  # one number, taken for several values
+                start, before, others = kept.pop()
+                end, refs = max(before, end), sorted({*others, *refs})
+            kept.append((start, end, refs))
+        return spans, [refs for _, _, refs in kept]
+
+    @staticmethod
+    def _without_numbers(text, spans, whole) -> tuple[list[Span], list[tuple[int, int, list[int]]]]:
+        """Take the personal numbers out of the spans, but never out of a whole copy of a value."""
+        wider = [place for span in spans if (place := (span.start, span.end)) not in whole]
+        if not wider:  # almost every text: only whole copies, and those are never cut up
+            return spans, []
+        numbers = personal_number_places(text, wider)
+        numbers = [number for number in numbers if not _touches(number, whole)]
+        kept, left = [], []
+        for span in spans:
+            inside = [number for number in numbers if _touches(number, [(span.start, span.end)])]
+            left += [(*number, span.refs) for number in inside]
+            for part in _outside(span.start, span.end, inside):
+                if not inside or _touches(part, whole) or _has_letter(text[slice(*part)]):
+                    kept.append(replace(span, start=part[0], end=part[1]))
+        return kept, left
+
+    @staticmethod
+    def _merged(text: str, found: list[Span]) -> list[Span]:
         if not found:
             return []
         # The value may stand inside a longer secret the public rule sees as one: mask all of it.
@@ -617,6 +686,7 @@ class _Planner:
     def __init__(self, conn, known: KnownValues, key: bytes) -> None:
         self.conn, self.known, self.key = conn, known, key
         self.rows, self.blocked, self.blocked_rows, self.held = [], Counter(), [], []
+        self.numbers_left = Counter()  # places by the values they were taken for
 
     def block(self, row, column, why, refs, places=1):
         self.blocked[f"{row['table']}.{column}"] += places
@@ -624,7 +694,12 @@ class _Planner:
 
     def add(self, table, columns, keys, key, texts, needles):
         texts, key = dict(zip(columns, texts)), dict(zip(keys, key))
-        spans = {c: found for c, text in texts.items() if text and (found := self.known.spans(text, needles))}
+        spans = {}
+        for column, text in texts.items():
+            found, left = self.known.look(text, needles) if text else ([], [])
+            self.numbers_left.update(map(tuple, left))
+            if found:
+                spans[column] = found
         if not spans:
             return
         row = {"table": table, "key": key, "pk": _anchor(self.conn, table, key, spans), "cells": {}}
@@ -808,11 +883,13 @@ def _prepare(path, kind, key, progress):
             for ref, item in enumerate(known.chosen)
         ],
         "sampled_tables": sorted(sampled),
+        "numbers_left": [[list(refs), places] for refs, places in sorted(planner.numbers_left.items())],
         "summary": {
             "rows": len(planner.rows),
             "values": len(known.chosen),
             "places": kinds[False],
             "cut_places": kinds[True],
+            "number_places_left": sum(planner.numbers_left.values()),
             "rows_by_table": _by_table(planner.rows),
             "places_by_column": dict(sorted(by_column.items())),
             "blocked_places_by_column": dict(sorted(planner.blocked.items())),
@@ -930,6 +1007,12 @@ def _leave_out(conn, plan: dict, numbers, key: bytes) -> dict:
             again.add(row, cells, untouched)
     again.finish()
     return {**plan, "rows": again.rows, "summary": {**plan["summary"], "blocked_rows": again.blocked}}
+
+
+def _number_places_left(plan) -> int:
+    """How many places prepare left readable because they hold a number and not a value for sure."""
+    out = {value["ref"] for value in plan["left_out"]}
+    return sum(places for refs, places in plan["numbers_left"] if not out.issuperset(refs))
 
 
 def _require_unblocked(plan) -> None:
@@ -1724,6 +1807,7 @@ def apply_plan(
                 blocked_rows=plan["summary"]["blocked_rows"],
                 rows_that_would_merge=merging,
                 left_out=left_out,
+                number_places_left=_number_places_left(plan),
                 **arrived,
             )
         live = _require_approval(path, live_approval)
@@ -1752,6 +1836,7 @@ def apply_plan(
             **outcome,
             **report,
             "left_out": left_out,
+            "number_places_left": _number_places_left(plan),
             "whole_plan_applied": not report["skipped_rows"],  # says nothing about newer rows
             "window_seconds": round(time.monotonic() - started, 3),
             "undo_file_warning": UNDO_WARNING,
@@ -1865,7 +1950,7 @@ class _Spelled:
     """Every spelling of a value written out, so that verify has a matcher of its own as well."""
 
     def __init__(self, value: str) -> None:
-        head = value[: _public_chars(value) + CUT_START_CHARS]
+        head = value[: _proof_chars(value)]
         # Each form, with the shortest start of it that still counts as the value.
         self.forms = {spell(value): spell(head) for spell in _spellings()}
         self.heads = set(self.forms.values())
@@ -1880,21 +1965,32 @@ class _Spelled:
                 yield at, at + len(form)
                 at = text.find(form, at + 1)
 
-    def is_cut(self, text: str) -> bool:
-        return any(
-            text.endswith(form[:size])
+    def cut_start(self, text: str) -> int | None:
+        sizes = [
+            size
             for form, head in self.forms.items()
             for size in range(len(head), min(len(form), len(text) + 1))
-        )
+            if text.endswith(form[:size])
+        ]
+        return len(text) - max(sizes) if sizes else None
 
 
 def _count_left(text: str, needle: _Needle, spelled: _Spelled) -> tuple[int, int]:
-    """Whole places and cut-off starts of one value. A place counts if either matcher sees it."""
+    """Whole places and cut-off starts of one value. A place counts if either matcher sees it.
+
+    What prepare leaves readable, because it is a number and not the value for sure, does not count.
+    """
     whole, reach = 0, 0
     for start, end in sorted([*(m.span() for m in needle.full.finditer(text)), *spelled.spans(text)]):
         whole += start >= reach
         reach = max(reach, end)
-    return whole, int(needle.cut_start(text) is not None or spelled.is_cut(text))
+    cut = needle.cut_start(text)
+    starts = [start for start in (cut[0] if cut and cut[1] else None, spelled.cut_start(text)) if start is not None]
+    if not starts:
+        return whole, 0
+    place = (min(starts), len(text))
+    parts = _outside(*place, personal_number_places(text, [place]))
+    return whole, int(any(part == place or _has_letter(text[slice(*part)]) for part in parts))
 
 
 class _Search:

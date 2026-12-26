@@ -16,7 +16,7 @@ import os
 import re
 from pathlib import Path
 
-from .personal_numbers import LABELLED_KINDS, PersonalNumberFilter
+from .personal_numbers import _IBAN, _MARKER, _RUN, LABELLED_KINDS, PersonalNumberFilter
 
 logger = logging.getLogger(__name__)
 
@@ -118,9 +118,39 @@ def mask_labelled_numbers(text: str, *, kept_fields: frozenset[str] = frozenset(
     """
     if not _FOUR_DIGITS.search(text) or not _LABEL_HINT.search(text):
         return text
-    # Line by line, like brainlayer-scrub: JSON lines inside prose stay valid JSON.
     numbers = PersonalNumberFilter(kinds=LABELLED_KINDS, readable_json=True, kept_fields=kept_fields, tags=tags)
+    return _by_line(numbers, text)
+
+
+def _by_line(numbers: PersonalNumberFilter, text: str) -> str:
+    # Line by line, like brainlayer-scrub: JSON lines inside prose stay valid JSON.
     return "".join(numbers.mask(line) for line in re.findall(r"[^\n]*\n|[^\n]+", text))
+
+
+def personal_number_places(text: str, among: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Where the rule sees a personal number of any kind in or across the places ``among``.
+
+    Changes nothing and does not read the setting. The rule answers with a text, not with places.
+    So its marker is written over one number by hand: if that makes no marker more, the rule
+    puts one there itself. A row of digits counts as a whole, also if only a part of it is personal.
+    """
+
+    def markers(text: str) -> int:
+        return _by_line(PersonalNumberFilter(readable_json=True), text).count(_MARKER)
+
+    total = markers(text)
+    if not total:
+        return []
+    found: list[tuple[int, int]] = []
+    for shape in (_IBAN, _RUN):  # an IBAN first: it can hold rows of digits
+        for start, end in [match.span() for match in shape.finditer(text)]:
+            if (
+                any(start < b and a < end for a, b in among)
+                and not any(start < b and a < end for a, b in found)
+                and markers(text[:start] + _MARKER + text[end:]) <= total
+            ):
+                found.append((start, end))
+    return sorted(found)
 
 
 def mask_for_storage(text: str) -> str:

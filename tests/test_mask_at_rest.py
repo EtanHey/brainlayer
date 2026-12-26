@@ -17,6 +17,7 @@ import pytest
 from typer.testing import CliRunner
 
 from brainlayer import mask_at_rest as mask
+from brainlayer import number_mask, personal_numbers
 from brainlayer.cli import app
 from brainlayer.scrub_at_rest import ScrubAtRestError
 from brainlayer.vector_store import VectorStore, serialize_f32
@@ -1088,11 +1089,12 @@ def test_only_rows_known_by_a_number_need_their_other_columns_unchanged(db):
     assert [item["table"] for item in dry["skipped"]] == ["session_enrichments"]
 
 
-def test_a_plan_from_before_this_check_is_refused(db):
+@pytest.mark.parametrize("version", [2, 4])  # 4: could mask a personal number
+def test_a_plan_from_before_this_check_is_refused(db, version):
     add(db, "c", f"api_key={VALUE}")
     at, summary = prepare(db)
     plan = json.loads(at.plan.read_text())
-    at.plan.write_text(json.dumps({**plan, "format": "brainlayer-mask-plan-2"}))
+    at.plan.write_text(json.dumps({**plan, "format": f"brainlayer-mask-plan-{version}"}))
     assert refusal(apply, db, at, summary["rows"]) == "invalid-file"
 
 
@@ -1317,6 +1319,170 @@ def test_a_longer_copy_of_a_cut_off_value_leaves_no_end(db):
     assert content(db, "path") == "https://x.test/[REDACTED:assignment]/path?a=1"
 
 
+# ── Personal numbers stay readable ──────────────────────────────────────
+
+
+def digits(seed: int, length: int) -> str:
+    return shaped(seed, "", "0123456789", length)
+
+
+def checked(row: str) -> str:
+    """The row of digits with the last digit that an ID or a card number needs."""
+    return next(row + last for last in "0123456789" if personal_numbers._luhn(row + last))
+
+
+def iban() -> str:
+    bank = "NWBK" + digits(63, 14)
+    expanded = "".join(str(int(char, 36)) for char in bank + "GB00")
+    return f"GB{98 - int(expanded) % 97:02d}{bank}"
+
+
+# Made while the tests run, like every other value here.
+NUMBERS = {
+    "ID number": checked(digits(60, 8)),
+    "bank account": digits(61, 8),
+    "account number": digits(62, 9),
+    "IBAN": iban(),
+    "phone": "05" + digits(64, 8),
+    "card": checked("4" + digits(65, 14)),
+}
+
+
+@pytest.mark.parametrize("collision", [True, False], ids=["same start", "unrelated"])
+@pytest.mark.parametrize("place", ["end", "middle"])
+@pytest.mark.parametrize("labelled", [True, False], ids=["label", "no label"])
+@pytest.mark.parametrize("kind", NUMBERS)
+def test_a_personal_number_that_a_password_starts_with_stays_readable(db, kind, labelled, place, collision):
+    number = NUMBERS[kind]
+    line = (f"{kind}: " if labelled else "we wrote down ") + number + (" and more" if place == "middle" else "")
+    password = (number if collision else "") + made_up(66)
+    add(db, "number", line)
+    add_query(db, line)
+    add(db, "password", f"password={password}")
+    before = dump(db)
+    at, summary = prepare(db)
+    dry = mask.apply_plan(db.db_path, at.plan, at.undo)
+    report = apply(db, at, dry["expect_rows"])
+    kept = content(db, "number") == line and queries(db) == [line]
+    assert kept
+    assert content(db, "password") == "password=[REDACTED:assignment]"
+    assert summary["rows"] == dry["expect_rows"] == sum(report["rows"].values())
+    assert mask.verify(db.db_path, at.undo)["clean"]
+    assert undo(db, at, dry["expect_rows"])["complete"]
+    same = dump(db) == before
+    assert same
+
+
+@pytest.mark.parametrize("kept,masked", [(8, False), (10, False), (11, True), (20, True)])
+def test_a_cut_off_password_that_starts_with_digits_needs_its_first_letter(db, kept, masked):
+    password = digits(67, 6) + "-" + digits(68, 3) + made_up(69)
+    while not password[10].isalpha():
+        password = password[:10] + password[11:]
+    add(db, "c", f"password={password}")
+    add_query(db, f"ends in {password[:kept]}")
+    at, summary, report = run(db)
+    right = queries(db) == [f"ends in {'[REDACTED:assignment]' if masked else password[:kept]}"]
+    assert right
+    assert mask.verify(db.db_path, at.undo)["clean"]
+    db.conn.execute("UPDATE injection_events SET query=?", (f"ends in {password[:kept]}",))
+    assert mask.verify(db.db_path, at.undo)["clean"] is not masked  # it sees what prepare would mask
+
+
+@pytest.mark.parametrize("place,left", [("end", 4), ("middle", 0)])  # the chunk, its two search copies, the query
+@pytest.mark.parametrize("kind", ["phone", "IBAN"])
+def test_the_reports_count_the_numbers_that_were_left(db, kind, place, left):
+    line = f"{kind} {NUMBERS[kind]}" + (" and more" if place == "middle" else "")
+    add(db, "number", line)
+    add_query(db, line)
+    add(db, "password", f"password={NUMBERS[kind]}{made_up(66)}")
+    at, summary = prepare(db)
+    dry = mask.apply_plan(db.db_path, at.plan, at.undo)
+    report = apply(db, at, dry["expect_rows"])
+    assert [part["number_places_left"] for part in (summary, dry, report)] == [left] * 3
+
+
+def test_a_number_is_counted_once_and_not_for_a_value_that_is_left_out(db):
+    number = NUMBERS["phone"]
+    add(db, "one", f"password={number}{made_up(70)}")
+    add(db, "two", f"password={number}{made_up(71)}")
+    add_query(db, f"call {number}")
+    at, summary = prepare(db)
+
+    def left(*numbers):
+        return mask.apply_plan(db.db_path, at.plan, at.undo, leave_out=numbers)["number_places_left"]
+
+    assert summary["values"] == 2 and summary["number_places_left"] == 1
+    assert [left(), left(0), left(1), left(0, 1)] == [1, 1, 1, 0]
+
+
+def spoken(text: str, *values) -> str:
+    """The masked text. ``values`` are chosen from labelled text of their own."""
+    chosen = [mask.select_credentials(f"password={value}")[0] for value in values]
+    known = mask.KnownValues(chosen)
+    return mask._splice(text, [(s.start, s.end, s.placeholder) for s in known.spans(text)])
+
+
+# A labelled value with a slash is taken for a path and never chosen; dots are allowed.
+INSIDE = shaped(72, "", ALNUM, 16) + "." + shaped(73, "", ALNUM, 16) + "x"
+GONE = "[REDACTED:assignment]"
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("{v}.{n} id number", GONE + "{n} id number"),  # the tail runs on over a dot
+        ("{v}.{iban}.{more} end", GONE + "{iban}" + GONE + " end"),
+        ("password={v}:{n} id number", "password=" + GONE + "{n} id number"),  # the public rule takes both
+        ('{{"note": "{v}.{n} id number"}}', '{{"note": "' + GONE + '{n} id number"}}'),
+        ("{v}.{iban}", GONE + "{iban}"),
+        ("{v}{n} id number", GONE + " id number"),  # no sign between them: a longer copy
+        ("{v}.{phone}", GONE),  # nothing says that this is a number of a person
+    ],
+    ids=["tail", "tail goes on", "wider", "json", "iban", "joined", "no rule knows it"],
+)
+def test_a_number_behind_a_whole_value(text, expected):
+    more = {"v": INSIDE, "n": NUMBERS["ID number"], "iban": NUMBERS["IBAN"], "phone": NUMBERS["phone"]}
+    more["more"] = shaped(74, "m", ALNUM, 12)
+    right = spoken(text.format(**more), INSIDE) == expected.format(**more)
+    assert right
+
+
+def test_a_whole_password_that_holds_a_number_is_replaced_whole():
+    letters = shaped(75, "", string.ascii_letters, 9)
+    password = f"{letters}.{NUMBERS['ID number']}.{shaped(76, 'x', ALNUM, 20)}"
+    text = f"id number {password} end"
+    inside = [(text.index(password), text.index(password) + len(password))]
+    assert len(number_mask.personal_number_places(text, inside)) == 1  # the rule does see it
+    assert spoken(text, password) == f"id number {GONE} end"
+    # Cut off, the number inside it stays and the rest goes.
+    right = spoken(text[: text.index(password) + 24], password).startswith(f"id number {GONE}{NUMBERS['ID number']}")
+    assert right
+
+
+def test_only_a_key_with_its_label_can_be_digits_alone_and_never_a_cut_copy_of_it():
+    for length in (9, 16, 24, 40):
+        assert values_chosen(f"password={digits(77, length)}") == []
+    row = digits(78, 32)
+    key = "-".join((row[:8], row[8:12], row[12:16], row[16:20], row[20:]))
+    known = mask.KnownValues(mask.select_credentials(f"EXA_API_KEY={key}"))
+    assert len(known.chosen) == 1 and len(known.spans(f"here {key} stands")) == 1
+    for size in range(8, len(key)):
+        spans, left = known.look(f"ID number {key[:size]}")
+        assert spans == [] and left == [[0]]
+
+
+def test_the_places_of_personal_numbers_do_not_depend_on_the_setting(monkeypatch):
+    number = NUMBERS["ID number"]
+    text = json.dumps({"note": f"see \u05d0/ id number {number}", "phone": NUMBERS["phone"]}).replace("/", "\\/")
+    places = [(0, len(text))]
+    found = []
+    for setting in ("off", "labelled"):
+        monkeypatch.setenv(number_mask.SETTING, setting)
+        found.append([text[a:b] == number for a, b in number_mask.personal_number_places(text, places)])
+    assert found == [[True], [True]]
+    assert number_mask.personal_number_places(text, [(0, 5)]) == []
+
+
 # ── No entry is lost ────────────────────────────────────────────────────
 
 SECOND = made_up(12)
@@ -1496,15 +1662,15 @@ def test_a_vector_that_does_not_read_back_aborts_everything(db, monkeypatch):
 
 def test_a_field_that_would_stop_being_json_blocks(db, monkeypatch):
     add(db, "c", "ordinary", metadata=json.dumps({"a": f"api_key={VALUE}"}))
-    real = mask.KnownValues.spans
+    real = mask.KnownValues.look
 
     def one_too_far(self, text, needles=None):
-        found = real(self, text, needles)
+        found, left = real(self, text, needles)
         for span in found if text.startswith("{") else ():
             span.end += 1  # takes the closing quote
-        return found
+        return found, left
 
-    monkeypatch.setattr(mask.KnownValues, "spans", one_too_far)
+    monkeypatch.setattr(mask.KnownValues, "look", one_too_far)
     at, summary = prepare(db)
     assert summary["blocked_rows"] == [
         {"table": "chunks", "column": "metadata", "row": {"id": "c"}, "why": "breaks-json", "values": [0]}

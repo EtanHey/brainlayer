@@ -715,6 +715,12 @@ brainlayer mask-at-rest forget-undo --undo-file undo.json --apply --owner-approv
   end of a field counts when at least 8 characters are there after the public start that
   every token of that provider shares (`sk-proj-`, `github_pat_`, the first part of a JWT).
   A shorter start, or a value cut off elsewhere, is not found.
+- **Personal numbers stay readable.** A cut-off copy counts only if it holds something a number
+  cannot hold: digits, spaces, dashes, dots and slashes alone are never proof of a password.
+  A number that BrainLayer's own rule takes for an ID, bank account, card or IBAN is never
+  replaced as a part of a cut-off or longer copy, whatever `BRAINLAYER_MASK_PERSONAL_NUMBERS`
+  says. A whole password that holds such digits is still replaced whole. `number_places_left`
+  in the reports of `prepare` and `apply` counts the places left for this reason, as a number only.
 - **Blocked rows** are listed by table, column and row id, with the reason: the value is
   inside an id, masking would break a JSON field, or two entries (JSON keys, tags or
   names) would become one. Apply then refuses the whole plan. Repair those rows first, or leave out the value.
