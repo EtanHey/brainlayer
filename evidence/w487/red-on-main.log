@@ -1,0 +1,21 @@
+# w487 red on origin/main 30211972b (BrainBarActivitySharedScaleTests copied onto main, nothing else changed)
+# command: swift test --filter 'BrainBarActivitySharedScaleTests|BrainBarActivityW487RenderTests' (heavy slot, lane=brainbar-ui worker=w487)
+Test Case '-[BrainBarTests.BrainBarActivitySharedScaleTests testThe344MarkIsDrawnTallerThanThe34MarkAndOneLabelledAxisNamesTheScale]' started.
+brain-bar/Tests/BrainBarTests/BrainBarActivitySharedScaleTests.swift:83: error: -[BrainBarTests.BrainBarActivitySharedScaleTests testThe344MarkIsDrawnTallerThanThe34MarkAndOneLabelledAxisNamesTheScale] : XCTAssertGreaterThan failed: ("44.0") is not greater than ("56.0") - 344 session lines draw 44.0 pt, not taller than 34 saves at 56.0 pt
+brain-bar/Tests/BrainBarTests/BrainBarActivitySharedScaleTests.swift:85: error: -[BrainBarTests.BrainBarActivitySharedScaleTests testThe344MarkIsDrawnTallerThanThe34MarkAndOneLabelledAxisNamesTheScale] : XCTAssertEqualWithAccuracy failed: ("111.0") is not equal to ("56.0") +/- ("0.5") - both bars stand on one baseline
+brain-bar/Tests/BrainBarTests/BrainBarActivitySharedScaleTests.swift:86: error: -[BrainBarTests.BrainBarActivitySharedScaleTests testThe344MarkIsDrawnTallerThanThe34MarkAndOneLabelledAxisNamesTheScale] : XCTAssertEqualWithAccuracy failed: ("0.7857142857142857") is not equal to ("10.117647058823529") +/- ("0.6") - the heights keep the counts' ratio
+brain-bar/Tests/BrainBarTests/BrainBarActivitySharedScaleTests.swift:91: error: -[BrainBarTests.BrainBarActivitySharedScaleTests testThe344MarkIsDrawnTallerThanThe34MarkAndOneLabelledAxisNamesTheScale] : XCTAssertGreaterThan failed: ("3.5") is not greater than ("5.0") - 26 session lines draw shorter than 3 saves
+brain-bar/Tests/BrainBarTests/BrainBarActivitySharedScaleTests.swift:101: error: -[BrainBarTests.BrainBarActivitySharedScaleTests testThe344MarkIsDrawnTallerThanThe34MarkAndOneLabelledAxisNamesTheScale] : XCTAssertGreaterThanOrEqual failed: ("4.0") is less than ("5.0") - 26 draws 3.5 pt, shorter than 3 at 5.0 pt
+brain-bar/Tests/BrainBarTests/BrainBarActivitySharedScaleTests.swift:101: error: -[BrainBarTests.BrainBarActivitySharedScaleTests testThe344MarkIsDrawnTallerThanThe34MarkAndOneLabelledAxisNamesTheScale] : XCTAssertGreaterThanOrEqual failed: ("44.5") is less than ("56.0") - 344 draws 44.0 pt, shorter than 34 at 56.0 pt
+brain-bar/Tests/BrainBarTests/BrainBarActivitySharedScaleTests.swift:112: error: -[BrainBarTests.BrainBarActivitySharedScaleTests testThe344MarkIsDrawnTallerThanThe34MarkAndOneLabelledAxisNamesTheScale] : XCTAssertEqualWithAccuracy failed: ("56.0") is not equal to ("44.0") +/- ("1.0") - 344 reads and 344 session lines stand equally high
+brain-bar/Tests/BrainBarTests/BrainBarActivitySharedScaleTests.swift:116: error: -[BrainBarTests.BrainBarActivitySharedScaleTests testThe344MarkIsDrawnTallerThanThe34MarkAndOneLabelledAxisNamesTheScale] : XCTAssertEqual failed: ("[34, 344]") is not equal to ("[344]") - one full-height count for every series, not one per chart
+brain-bar/Tests/BrainBarTests/BrainBarActivitySharedScaleTests.swift:118: error: -[BrainBarTests.BrainBarActivitySharedScaleTests testThe344MarkIsDrawnTallerThanThe34MarkAndOneLabelledAxisNamesTheScale] : XCTAssertEqualWithAccuracy failed: ("67.0") is not equal to ("0.0") +/- ("0.5") - the 344 bar reaches the axis's 344 line
+Test Case '-[BrainBarTests.BrainBarActivitySharedScaleTests testThe344MarkIsDrawnTallerThanThe34MarkAndOneLabelledAxisNamesTheScale]' failed (1.384 seconds).
+	 Executed 1 test, with 9 failures (0 unexpected) in 1.384 (1.384) seconds
+Test Case '-[BrainBarTests.BrainBarActivityW487RenderTests testRenderActivityW487Proof]' started.
+Test Case '-[BrainBarTests.BrainBarActivityW487RenderTests testRenderActivityW487Proof]' passed (5.237 seconds).
+	 Executed 1 test, with 0 failures (0 unexpected) in 5.237 (5.237) seconds
+	 Executed 2 tests, with 9 failures (0 unexpected) in 6.620 (6.621) seconds
+	 Executed 2 tests, with 9 failures (0 unexpected) in 6.620 (6.623) seconds
+	 Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.000) seconds
+	 Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.001) seconds

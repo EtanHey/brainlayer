@@ -1,0 +1,1792 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Persistent memory for AI agents — search, think, recall across every conversation">
+      
+      
+      
+        <link rel="canonical" href="https://etanhey.github.io/brainlayer/search-latency/">
+      
+      
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/logo.svg">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
+    
+    
+      
+        <title>Measuring BrainBar search latency - BrainLayer</title>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+    
+    
+      <link rel="stylesheet" href="../stylesheets/extra.css">
+    
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="slate" data-md-color-primary="custom" data-md-color-accent="custom">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#measuring-brainbar-search-latency" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href=".." title="BrainLayer" class="md-header__button md-logo" aria-label="BrainLayer" data-md-component="logo">
+      
+  <img src="../assets/logo.svg" alt="logo">
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            BrainLayer
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Measuring BrainBar search latency
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+    
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+        <div class="md-search__suggest" data-md-component="search-suggest"></div>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/EtanHey/brainlayer" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M173.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6m-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3m44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9M252.8 8C114.1 8 8 113.3 8 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C436.2 457.8 504 362.9 504 252 504 113.3 391.5 8 252.8 8M105.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1m-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7m32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1m-11.4-14.7c-1.6 1-1.6 3.6 0 5.9s4.3 3.3 5.6 2.3c1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2"/></svg>
+  </div>
+  <div class="md-source__repository">
+    EtanHey/brainlayer
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href=".." title="BrainLayer" class="md-nav__button md-logo" aria-label="BrainLayer" data-md-component="logo">
+      
+  <img src="../assets/logo.svg" alt="logo">
+
+    </a>
+    BrainLayer
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/EtanHey/brainlayer" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M173.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6m-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3m44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9M252.8 8C114.1 8 8 113.3 8 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C436.2 457.8 504 362.9 504 252 504 113.3 391.5 8 252.8 8M105.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1m-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7m32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1m-11.4-14.7c-1.6 1-1.6 3.6 0 5.9s4.3 3.3 5.6 2.3c1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2"/></svg>
+  </div>
+  <div class="md-source__repository">
+    EtanHey/brainlayer
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href=".." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_2" >
+        
+          
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Getting Started
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_2">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Getting Started
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../quickstart/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Quick Start
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_3" >
+        
+          
+          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Reference
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_3">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Reference
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../mcp-tools/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    MCP Tools
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../architecture/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Architecture
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../enrichment/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Retired Enrichment
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../kg-spec/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    KG Specification
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_4" >
+        
+          
+          <label class="md-nav__link" for="__nav_4" id="__nav_4_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Guides
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_4">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Guides
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../data-locations/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Data Locations
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../enrichment-runbook/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Retired Enrichment Runbook
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../local-models-guide/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Local Models
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../mcp-config/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    MCP Config
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_5" >
+        
+          
+          <label class="md-nav__link" for="__nav_5" id="__nav_5_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Decisions
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Decisions
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0000-template/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR Template
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0001-sqlite-vec-over-dedicated-vector-db/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0001: sqlite-vec
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0002-reciprocal-rank-fusion-for-hybrid-search/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0002: RRF Hybrid Search
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../roadmap/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Roadmap
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../contributing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Contributing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#m4-bridge-ratchet" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        M4 bridge ratchet
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#verifying-the-flat-binary-scan" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Verifying the flat binary scan
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Verifying the flat binary scan">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#memory-and-reloads" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Memory and reloads
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#installed-1631-measurement" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Installed 1.6.31 measurement
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Installed 1.6.31 measurement">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#retrieval-quality" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Retrieval quality
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#exploratory-recent-note-check" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Exploratory recent-note check
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#reading-result_metams" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Reading result._meta.ms
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#side-effects" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Side effects
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="measuring-brainbar-search-latency">Measuring BrainBar search latency</h1>
+<p>Run on the Mac whose installed BrainBar you intend to measure. Use a free
+heavy-run slot with no concurrent benchmark. Choose a new private output file.
+Progress and a table go to stderr.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nb">umask</span><span class="w"> </span><span class="m">077</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>heavy-run<span class="w"> </span>--lane<span class="w"> </span>search-latency<span class="w"> </span>--<span class="w"> </span>python3<span class="w"> </span>scripts/search_latency_bench.py<span class="w"> </span>&gt;<span class="w"> </span>run.json
+</code></pre></div>
+<p>One initialized stdio bridge serves 50 sequential questions per pass. Use
+<code>--passes 2</code> to repeat in that session, <code>--timeout 30</code> for each RPC and
+<code>--limit 1800</code> for the session, in seconds. A timeout stops the session with
+a nonzero exit and partial JSON, preserving completed rows. Machine probes
+and cleanup have separate short timeouts.</p>
+<p>Check <code>headline.status</code> before using <code>summary.helper.e2e</code> as the headline. It measures the request through
+reply decoding, excluding initialization and the first query of the run
+(reported as <code>first</code>). Each route and available stage has nearest-rank p50,
+p95, max and sample count. Empty answers, errors, degraded searches and each
+local reason stay out of the headline. Only known uncached answers qualify.
+<code>summary.helper_cached</code> reports cache hits separately. On repeated passes or
+back-to-back runs the cache may serve most questions. The table shows both
+counts and suppresses the helper row below 20 uncached answers, when
+nearest-rank p95 necessarily equals the maximum. JSON keeps the descriptive
+statistics and marks the headline "too few uncached answers". Missing stages
+contribute no sample. Servers such as 1.6.29 still give end-to-end measurements
+under <code>helper_unknown_cache</code>. Missing build identity stays
+unknown or null. Initialization does not expose the chunk count or current
+embedder device. A stats call can open a writable store, so the bench skips it.</p>
+<h2 id="m4-bridge-ratchet">M4 bridge ratchet</h2>
+<p>For a regression check, verify that the installed app's GitCommit and keg's
+BUILD_SHA match the intended revision. Set <code>EXPECTED_SHA</code> to that full
+40-character revision. Run this <strong>instead of</strong> the descriptive command above.
+A preceding run can warm the cache.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="nb">umask</span><span class="w"> </span><span class="m">077</span>
+<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>heavy-run<span class="w"> </span>--lane<span class="w"> </span>search-latency<span class="w"> </span>--<span class="w"> </span>python3<span class="w"> </span>scripts/search_latency_bench.py<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="w">  </span>--ratchet<span class="w"> </span><span class="s2">"</span><span class="si">${</span><span class="nv">EXPECTED_SHA</span><span class="p">:?supply the expected installed revision</span><span class="si">}</span><span class="s2">"</span><span class="w"> </span>&gt;<span class="w"> </span>ratchet.json
+</code></pre></div>
+<p>The ratchet always calls the installed stdio bridge. It accepts one sequential
+pass over the pinned workload in file order. It checks the revision returned by
+initialize, the Apple M4 Max chip, at least 600 seconds of HID idle time at
+both endpoints, and per-request device, away state and retry observations.
+Do not change user presence or device policy to obtain a reading. The server
+revision check cannot establish the keg revision on its own. Hosted tests
+use a synthetic stdio peer and never need a user corpus.</p>
+<p>Read both verdicts in <code>ratchet</code>. The command exits zero only when both are green.</p>
+<ul>
+<li><strong>Comparison</strong> uses the same 40 uncached helper questions as main. Nearest-rank
+  p50 must be at most 3,268.876 ms and p95 at most 3,522.567 ms. The first
+  request, three historical local answers and six absent-tag controls stay
+  outside this cohort. Recovering a local answer changes the descriptive
+  headline but cannot hide a regression in the matched cohort.</li>
+<li><strong>Health</strong> requires 44 nonempty uncached helper answers, including the first,
+  and six verified misses. A nonempty local answer after a helper miss on one
+  of the three historical fallbacks still permits a latency comparison, but
+  health reports <code>DEGRADED</code> and the command exits nonzero. A new failure,
+  unexpected empty, incomplete run or missing required evidence makes the
+  comparison <code>INCOMPARABLE</code>. A green latency check says nothing about relevance.</li>
+</ul>
+<p>The six controls use synthetic absent tags. On this router a completed helper
+miss leads to a local lookup. A verified miss requires the local
+<code>empty_results</code> reason, the complete empty text response, no conflicting
+structured results, and both helper and local times. A busy helper, expired
+budget, interrupted text search, cache hit, error, blank response or invented
+hit fails the control. The check requires all timed stages to sum to the router
+total and rejects overlap. For the text-only file route the bench counts
+bullets in the related knowledge section. That count depends on the text
+format and cannot verify relevance. Unrecognized evidence cannot pass.</p>
+<p><code>all</code> reports the available timings across every completed reply. <code>routes</code>
+includes the first call and any failed attempt. <code>attempted</code>, <code>unattempted</code>
+and <code>failed_attempt</code> account for a stopped session. <code>empty</code> counts observed
+empty replies even when a control fails. <code>expected_empty</code> counts verified
+controls, <code>invalid_controls</code> counts attempted controls without proof, and
+<code>unexpected_empty</code> counts empties on other questions. <code>local_answers</code> counts
+nonempty recoveries after helper misses. Inspect row outcomes and
+<code>missing_stages</code> and <code>missing_observations</code> for gaps. The descriptive command
+can exit zero after receiving degraded replies. Only the ratchet enforces
+the comparison and health checks.</p>
+<h2 id="verifying-the-flat-binary-scan">Verifying the flat binary scan</h2>
+<p>Use the timed bridge replies to check which scan actually ran. Each benchmark
+row records <code>flat</code>. The <code>flat_counts</code> totals cover every attempted request,
+including the first call and local confirmations of helper misses.</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Evidence</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>load</code></td>
+<td>The helper built the matrix from a pinned SQLite view and used it.</td>
+</tr>
+<tr>
+<td><code>reuse</code></td>
+<td>The helper verified an existing matrix and used it again.</td>
+</tr>
+<tr>
+<td><code>fallback</code></td>
+<td>At least one pass fell back to native sqlite-vec MATCH. The reason stays in the helper log.</td>
+</tr>
+<tr>
+<td><code>unknown</code></td>
+<td>No valid observation arrived. This includes a failed request without a reply.</td>
+</tr>
+</tbody>
+</table>
+<p>Look for a <code>load</code> followed by <code>reuse</code> on different uncached questions with
+no intervening database changes. A short vector time alone proves neither.
+The scan observation describes the last successful scan unless any pass
+fell back. Multiple passes count once per request. A native fallback can
+still return valid hits, but makes the ratchet comparison <code>INCOMPARABLE</code>
+even on a control. The same 40 questions still determine the reported
+latencies.</p>
+<p>Read <code>ratchet.flat_comparison</code> for a claim about the scan across the whole
+pass. It mirrors <code>comparison</code> only when every request reports <code>load</code> or
+<code>reuse</code>. Otherwise it is <code>INCOMPARABLE</code>. Older bridges, result cache hits
+and routes outside the fast helper, such as file recall, can lack this
+observation. The original latency verdict and exit status remain usable
+when evidence is missing. A green latency verdict alone cannot establish
+which scan served those requests.</p>
+<h3 id="memory-and-reloads">Memory and reloads</h3>
+<p>The fast helper mirrors the default sqlite-vec 0.1.6 or 0.1.9 binary layout
+in one process-wide matrix. Each active row needs 128 vector bytes and an
+8-byte rowid. At 2 million rows that is about 259 MiB. The limits are
+2,621,440 active rows (340 MiB) and 5,242,880 physical slots, including
+holes. These figures cover the matrix only. The distance array and its
+partition copy each need up to 5 MiB. XOR uses blocks of 16,384 rows
+(2 MiB each), with additional block-sized arithmetic temporaries on NumPy
+1.x. Cutoff ties are read in blocks and at most 4,096 winners reach SQL.</p>
+<p>The helper pins a read view through candidate selection, metadata lookup
+and any retry. It checks file identity and compares each SQLite data version
+on the connection that issued it. A detected commit, even to unrelated
+data, or an unavailable previous reader requires a full reload. The old
+matrix is released before rebuilding. The vector timer includes that work,
+SQL and the second scan on a retry. A busy scan slot, an unsupported layout,
+an exceeded limit or an unsafe current view uses native MATCH. The helper
+creates no persistent index.</p>
+<h2 id="installed-1631-measurement">Installed 1.6.31 measurement</h2>
+<p>On 23 December 2026, each Mac completed one 50-question run through the
+installed 1.6.31 stdio bridge. SHA-256 checks verified that both ran the
+same unchanged benchmark script and workload from main. On each Mac, the
+app's <code>GitCommit</code>, the keg's <code>BUILD_SHA</code> and the bridge's server revision
+matched <code>572a4297cb5b2c63e97f55e930f5288e2a21c08b</code>.</p>
+<p>The machines used different stores and had different idle times. Neither run
+identified the encoder device. The endpoint readings alone cannot establish
+which device served a request.</p>
+<table>
+<thead>
+<tr>
+<th>Accounting</th>
+<th style="text-align: right;">M4 Max</th>
+<th style="text-align: right;">M1 Pro</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Completed / attempted</td>
+<td style="text-align: right;">50 / 50</td>
+<td style="text-align: right;">50 / 50</td>
+</tr>
+<tr>
+<td>First helper call, separate (ms)</td>
+<td style="text-align: right;">3,592.386</td>
+<td style="text-align: right;">903.688</td>
+</tr>
+<tr>
+<td>Eligible uncached helper answers after first</td>
+<td style="text-align: right;">40</td>
+<td style="text-align: right;">41</td>
+</tr>
+<tr>
+<td>Local lookups after helper misses</td>
+<td style="text-align: right;">9</td>
+<td style="text-align: right;">8</td>
+</tr>
+<tr>
+<td>Of those, nonempty local answers</td>
+<td style="text-align: right;">3</td>
+<td style="text-align: right;">1</td>
+</tr>
+<tr>
+<td>Final empties</td>
+<td style="text-align: right;">6</td>
+<td style="text-align: right;">7</td>
+</tr>
+<tr>
+<td>Of those, absent-tag controls</td>
+<td style="text-align: right;">6</td>
+<td style="text-align: right;">6</td>
+</tr>
+<tr>
+<td>Other empties</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">1</td>
+</tr>
+<tr>
+<td>Reported cache hits / errors</td>
+<td style="text-align: right;">0 / 0</td>
+<td style="text-align: right;">0 / 0</td>
+</tr>
+<tr>
+<td>HID idle at start / end (seconds, rounded)</td>
+<td style="text-align: right;">11,816 / 11,963</td>
+<td style="text-align: right;">185 / 211</td>
+</tr>
+</tbody>
+</table>
+<p>Each stage shows nearest-rank p50 / p95 in milliseconds, calculated independently.
+Sample counts follow the column headings unless shown in parentheses. Eligible
+columns exclude the first call and all local routes. Only the M4 cohort sets
+the ratchet.</p>
+<table>
+<thead>
+<tr>
+<th>Stage</th>
+<th style="text-align: right;">M4 all (50)</th>
+<th style="text-align: right;">M4 eligible (40)</th>
+<th style="text-align: right;">M1 all (50)</th>
+<th style="text-align: right;">M1 eligible (41)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>End to end</td>
+<td style="text-align: right;">3,268.876 / 5,127.343</td>
+<td style="text-align: right;">3,268.876 / 3,522.567</td>
+<td style="text-align: right;">426.894 / 903.688</td>
+<td style="text-align: right;">405.281 / 659.809</td>
+</tr>
+<tr>
+<td>Router total (t)</td>
+<td style="text-align: right;">3,265.5 / 5,126.1</td>
+<td style="text-align: right;">3,265.5 / 3,502.6</td>
+<td style="text-align: right;">426.5 / 902.3</td>
+<td style="text-align: right;">404.8 / 659</td>
+</tr>
+<tr>
+<td>Helper wait (w)</td>
+<td style="text-align: right;">0.4 / 2.3</td>
+<td style="text-align: right;">0.4 / 1.4</td>
+<td style="text-align: right;">0.4 / 14.2</td>
+<td style="text-align: right;">0.4 / 14.2</td>
+</tr>
+<tr>
+<td>Embedding (e)</td>
+<td style="text-align: right;">112.8 / 176.1 (49)</td>
+<td style="text-align: right;">120.7 / 212.3 (39)</td>
+<td style="text-align: right;">31.8 / 197.4 (49)</td>
+<td style="text-align: right;">31.9 / 190.7 (40)</td>
+</tr>
+<tr>
+<td>Vector search (k)</td>
+<td style="text-align: right;">2,477.7 / 3,015.8</td>
+<td style="text-align: right;">2,865.4 / 2,964.1</td>
+<td style="text-align: right;">163.6 / 508.6</td>
+<td style="text-align: right;">161.5 / 508.6</td>
+</tr>
+<tr>
+<td>Float rerank (v)</td>
+<td style="text-align: right;">75.1 / 161.4</td>
+<td style="text-align: right;">82.8 / 161.4</td>
+<td style="text-align: right;">40 / 137.8</td>
+<td style="text-align: right;">50.2 / 123.9</td>
+</tr>
+<tr>
+<td>Full-text merge (f)</td>
+<td style="text-align: right;">50.8 / 113.6</td>
+<td style="text-align: right;">55.4 / 113.6</td>
+<td style="text-align: right;">11.2 / 50.3</td>
+<td style="text-align: right;">13.6 / 50.3</td>
+</tr>
+<tr>
+<td>Ranking (r)</td>
+<td style="text-align: right;">21.1 / 88.1</td>
+<td style="text-align: right;">23.1 / 88.1</td>
+<td style="text-align: right;">8.6 / 59.6</td>
+<td style="text-align: right;">9.8 / 59.6</td>
+</tr>
+<tr>
+<td>Other helper work (h)</td>
+<td style="text-align: right;">79.6 / 142.9</td>
+<td style="text-align: right;">75.9 / 128.1</td>
+<td style="text-align: right;">63.9 / 73.4</td>
+<td style="text-align: right;">63.7 / 71.4</td>
+</tr>
+<tr>
+<td>Knowledge graph (g)</td>
+<td style="text-align: right;">3.3 / 23.7</td>
+<td style="text-align: right;">3.5 / 14.9</td>
+<td style="text-align: right;">0.2 / 0.7</td>
+<td style="text-align: right;">0.3 / 0.7</td>
+</tr>
+<tr>
+<td>Formatting (p)</td>
+<td style="text-align: right;">0.3 / 0.4</td>
+<td style="text-align: right;">0.3 / 0.4</td>
+<td style="text-align: right;">0.4 / 0.4</td>
+<td style="text-align: right;">0.4 / 0.4</td>
+</tr>
+<tr>
+<td>Local lookup (l)</td>
+<td style="text-align: right;">19.4 / 7,267.2 (9)</td>
+<td style="text-align: right;">— (0)</td>
+<td style="text-align: right;">8.1 / 1,323 (8)</td>
+<td style="text-align: right;">— (0)</td>
+</tr>
+<tr>
+<td>Unattributed (u)</td>
+<td style="text-align: right;">0 / 0.1</td>
+<td style="text-align: right;">0 / 0.1</td>
+<td style="text-align: right;">0 / 0.1</td>
+<td style="text-align: right;">0 / 0.1</td>
+</tr>
+</tbody>
+</table>
+<p>All 40 eligible M4 calls reported both k and v, consistent with binary KNN
+followed by float reranking. Eleven code and Hebrew questions spent under
+one second in k. Their median k was 686.7 ms, compared with 2,886.9 ms for
+the other 29. Median v was 51.0 and 87.2 ms respectively. A filtered binary
+search can retry with a larger candidate pool inside k. The installed version
+did not report retries, candidate counts or per-request device and presence.
+Run order and question type remain confounded. The timing data alone cannot
+identify which requests retried or explain the difference.</p>
+<p>Each run lacks one eligible embedding time on the file route.
+The receipts also lack per-request result counts and interruption flags.
+The six control empties on each machine are observations only. Neither run
+can certify the misses under the new evidence rules or pass the health check.</p>
+<h3 id="retrieval-quality">Retrieval quality</h3>
+<p>The separate installed M4 agada run on 23 December used 67 original questions.
+All 67 prepared inputs matched July 2026, including wording, filters, labels
+and low-power designations. The recovered July rankings show that <strong>recall@5
+fell from 46% to 14% on the same 25 questions with positive labels</strong>.
+December returned 11 empty replies across all 67 questions. Five of those
+questions had known positives, accounting for 12 relevant question–chunk pairs.</p>
+<p>The standard set excludes 12 low-power questions, leaving 55. A relevant pair
+links a question to a chunk with a label of at least 2.</p>
+<table>
+<thead>
+<tr>
+<th>Standard metric (55 questions)</th>
+<th style="text-align: right;">Installed M4</th>
+<th style="text-align: right;">July</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Recall@5</td>
+<td style="text-align: right;">0.0636</td>
+<td style="text-align: right;">0.2091</td>
+</tr>
+<tr>
+<td>Recall@50</td>
+<td style="text-align: right;">0.0939</td>
+<td style="text-align: right;">0.3448</td>
+</tr>
+<tr>
+<td>MRR</td>
+<td style="text-align: right;">0.0795</td>
+<td style="text-align: right;">0.1742</td>
+</tr>
+<tr>
+<td>P@5</td>
+<td style="text-align: right;">0.0182</td>
+<td style="text-align: right;">0.0873</td>
+</tr>
+</tbody>
+</table>
+<p>The M4 contained all 52 relevant question–chunk pairs in the standard set
+(22 distinct chunks). Excluding questions with missing relevant IDs leaves
+all 55 questions and the same scores. The scorer averages recall per question
+and assigns zero to the 30 without positive labels, so the standard ceiling
+is 25/55. The positive-only view uses the same 52 pairs.</p>
+<table>
+<thead>
+<tr>
+<th>M4 cohort</th>
+<th style="text-align: right;">Questions</th>
+<th style="text-align: right;">Recall@1</th>
+<th style="text-align: right;">Recall@5</th>
+<th style="text-align: right;">Recall@10</th>
+<th style="text-align: right;">Recall@50</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Standard, all retained</td>
+<td style="text-align: right;">55</td>
+<td style="text-align: right;">5.45%</td>
+<td style="text-align: right;">6.36%</td>
+<td style="text-align: right;">6.36%</td>
+<td style="text-align: right;">9.39%</td>
+</tr>
+<tr>
+<td>At least one relevant label</td>
+<td style="text-align: right;">25</td>
+<td style="text-align: right;">12.00%</td>
+<td style="text-align: right;">14.00%</td>
+<td style="text-align: right;">14.00%</td>
+<td style="text-align: right;">20.67%</td>
+</tr>
+</tbody>
+</table>
+<p>Of the 40 relevant pairs in July's top 50 on the standard set, December
+retained eight and gained none. Increasing the December limit to 100 with
+the same arguments recovered <strong>none of the 32 missing pairs</strong>.</p>
+<table>
+<thead>
+<tr>
+<th>December reply</th>
+<th style="text-align: right;">Standard questions</th>
+<th style="text-align: right;">July pairs at 50</th>
+<th style="text-align: right;">December pairs at 50</th>
+<th style="text-align: right;">Missing at 50</th>
+<th style="text-align: right;">Recovered at 100</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Empty</td>
+<td style="text-align: right;">10</td>
+<td style="text-align: right;">12</td>
+<td style="text-align: right;">0</td>
+<td style="text-align: right;">12</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>Nonempty entity card</td>
+<td style="text-align: right;">27</td>
+<td style="text-align: right;">17</td>
+<td style="text-align: right;">2</td>
+<td style="text-align: right;">15</td>
+<td style="text-align: right;">0</td>
+</tr>
+<tr>
+<td>Nonempty hybrid</td>
+<td style="text-align: right;">18</td>
+<td style="text-align: right;">11</td>
+<td style="text-align: right;">6</td>
+<td style="text-align: right;">5</td>
+<td style="text-align: right;">0</td>
+</tr>
+</tbody>
+</table>
+<p>These groups describe the December replies. July's build, executed arguments,
+routing, corpus state and provenance rules remain unverified. The rankings
+cannot explain the losses or establish comparable placebo rates.</p>
+<p>Across all 67 questions, the M4 held all 73 labelled chunks, including all
+23 relevant chunks in the vector index. The M1 held none of the 73, giving
+it zero comparable pairs out of the standard 52. <strong>ID-based recall on the M1
+is unmeasurable.</strong> Presence in the M4 index does not establish eligibility
+under each filter. The quality gate remains red. These results cannot isolate
+a cause or establish a speed improvement.</p>
+<h3 id="exploratory-recent-note-check">Exploratory recent-note check</h3>
+<p>A separate sample covered 40 notes per Mac stored since 9 December 2026.
+Searching by the opening 12 words produced 11/40 mentions on M4 and 27/40
+on M1. One M4 mention had no rank. Requiring the stored ID in ranked results
+leaves <strong>10/40 on M4 and 27/40 on M1</strong>. The all-words control reported 40/40
+on each machine by the original counting method. The samples were local to
+each Mac and did not measure immediate read-after-write behaviour.</p>
+<h2 id="reading-result_metams">Reading result._meta.ms</h2>
+<p>BrainBar measures every search. The bench requests timings on every
+<code>tools/call</code> by setting <code>params._meta["brainlayer/timing"]</code> to JSON <code>true</code>.
+For example, send these params:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="p">{</span><span class="nt">"name"</span><span class="p">:</span><span class="s2">"brain_search"</span><span class="p">,</span><span class="nt">"arguments"</span><span class="p">:{</span><span class="nt">"query"</span><span class="p">:</span><span class="s2">"fixture"</span><span class="p">},</span><span class="nt">"_meta"</span><span class="p">:{</span><span class="nt">"brainlayer/timing"</span><span class="p">:</span><span class="kc">true</span><span class="p">}}</span>
+</code></pre></div>
+<p>Only boolean true opts in. Otherwise the reply costs zero extra bytes and
+keeps exactly <code>{"s":"h"}</code> or <code>{"s":"l","why":"…"}</code> in <code>result._meta</code>.
+A local fallback that did not finish adds <code>"cut":"time_limit"</code> or <code>"cut":"database_error"</code>,
+and its text says the list is incomplete or that nothing was found yet. It stops at about 8 s.
+SQLite checks the time between small steps, so a step that takes long can run over; a search
+that ends late this way is reported as cut too.
+The flag is outside tool arguments. Servers ignoring it yield <code>stages: unavailable</code>.</p>
+<p>The existing s and why fields retain their meanings. Times are milliseconds
+rounded to tenths. Add the following fields to get t (router elapsed before
+MCP serialization). Omitted stages were unavailable or skipped.</p>
+<table>
+<thead>
+<tr>
+<th>Key</th>
+<th>Work</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>w</td>
+<td>Helper admission, transport and waiting outside measured helper work. Includes all waiting if no helper timing returned.</td>
+</tr>
+<tr>
+<td>s</td>
+<td>Finding the project from the working folder, which starts git. Only for a caller without a project whose role needs one</td>
+</tr>
+<tr>
+<td>q</td>
+<td>Exact id lookup and adding known names for the question's words</td>
+</tr>
+<tr>
+<td>e</td>
+<td>Embedding wait, including timeout</td>
+</tr>
+<tr>
+<td>k</td>
+<td>Binary KNN or direct float vector search</td>
+</tr>
+<tr>
+<td>v</td>
+<td>Float rerank after binary KNN</td>
+</tr>
+<tr>
+<td>f</td>
+<td>FTS merge</td>
+</tr>
+<tr>
+<td>r</td>
+<td>Fusion and ranking through MMR and result assembly</td>
+</tr>
+<tr>
+<td>n</td>
+<td>Reading the summaries of the found notes' sessions</td>
+</tr>
+<tr>
+<td>h</td>
+<td>Other helper work, including cache lookup, retries and event loop teardown</td>
+</tr>
+<tr>
+<td>g</td>
+<td>Entity detection, SQL facts and local KG section</td>
+</tr>
+<tr>
+<td>p</td>
+<td>Helper and router formatting</td>
+</tr>
+<tr>
+<td>l</td>
+<td>Local database search on fallback</td>
+</tr>
+<tr>
+<td>u</td>
+<td>Unattributed router time</td>
+</tr>
+</tbody>
+</table>
+<p>With timing enabled, five optional fields sit beside <code>ms</code> in <code>result._meta</code>.
+They never contribute to duration sums.</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Observation</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>d</td>
+<td>Resolved device of the model that encoded the query, <code>cpu</code> or <code>mps</code></td>
+</tr>
+<tr>
+<td>i</td>
+<td>Presence decision from the automatic policy's idle reading, <code>present</code> or <code>away</code></td>
+</tr>
+<tr>
+<td>b</td>
+<td>Any completed binary pass retried with a larger candidate pool (1), or all completed without retry (0)</td>
+</tr>
+<tr>
+<td>x</td>
+<td>A time-limited full-text lookup was interrupted (1), even if semantic results survived</td>
+</tr>
+<tr>
+<td>f</td>
+<td>Binary scan mode, <code>load</code>, <code>reuse</code> or <code>fallback</code>. The separate <code>ms.f</code> still measures full-text time.</td>
+</tr>
+</tbody>
+</table>
+<p>An unavailable device, presence decision or binary retry observation stays
+unknown. In 1.6.32, recognizing a known entity adds
+card details to the ranked search. It no longer starts a separate search
+for notes about that entity. Durations add across passes. A later pass
+cannot clear an earlier retry.
+Without a completed binary pass, <code>b</code> is absent. Device and presence labels
+require consistent observations across encodes. A policy that never reads
+idle time cannot supply a presence decision.</p>
+<p>When <code>x</code> is 1, text matches ranked before the clock stopped are still used.
+That reply is not cached.</p>
+<p>How the helper ranks depends on how many notes each word matches. Totals below
+add up the words, so a note with two of them counts twice.</p>
+<table>
+<thead>
+<tr>
+<th>Query</th>
+<th>Order of work</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Index of up to 20,000 notes, or a reader that cannot report its transaction state</td>
+<td>One statement</td>
+</tr>
+<tr>
+<td>Rarest words match up to 20,000 notes together, and so does the whole query</td>
+<td>One statement</td>
+</tr>
+<tr>
+<td>Same rarest words, whole query up to 80,000</td>
+<td>The rarest words' notes (at least the rarest word, more words up to a quarter of the total), then one statement</td>
+</tr>
+<tr>
+<td>Same rarest words, whole query above 80,000</td>
+<td>All of the rarest words' notes, then only what could still change the list, or one statement</td>
+</tr>
+<tr>
+<td>No word under 20,000, whole query up to 500,000</td>
+<td>One statement</td>
+</tr>
+<tr>
+<td>No word under 20,000, whole query above 500,000</td>
+<td>The rarest word's notes if it matches up to 80,000, otherwise the newest 20,000 matches; then as above</td>
+</tr>
+</tbody>
+</table>
+<p>A query that cannot be split by word (all words required, a phrase, an expanded
+query) counts as one word.</p>
+<p>A stopped search can still have no text matches: when it runs as one statement,
+when the clock stops during counting or the first step, or when a filter
+excludes every note ranked so far. Counting and the first step cost time, so a
+search that one statement would finish just inside the clock can stop.</p>
+<p>A finished list has the same notes in the same order as one statement, except
+among notes whose scores are equal to within float noise (1 part in 10^12).
+Which of those comes first, or takes the last place, may differ.</p>
+<p>The optional c=1 flag marks a hybrid result cache hit and is excluded from
+the sum. The o=1 flag is also excluded. It warns that helper stages exceeded
+the helper total before clamping, at microsecond precision. The bench keeps
+these flags as <code>cached</code> and <code>overlap</code> on individual rows. Embedding may already have run. Timings belong to the current call.
+Aggregate timers are excluded to avoid counting nested work twice. Child
+intervals are capped at the parent after rounding. Background work continuing
+after a timeout contributes only the foreground wait. Detailed JSON logging
+still requires BRAINLAYER_SEARCH_PROFILE=1.</p>
+<p>Encoding the full example reply with MCPFraming adds 102 UTF-8 bytes
+including the comma (measured against the same reply without ms). Actual size
+varies with stage presence and digits. The raw JSON compaction ladder is
+for tools/list. Clients may expose result metadata to the model.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>,"ms":{"t":123.4,"w":2.1,"e":23.4,"k":33.1,"v":4.2,"f":12.3,"r":18.2,"h":27.3,"g":0.1,"p":2.2,"u":0.5}
+</code></pre></div>
+<h2 id="side-effects">Side effects</h2>
+<p>The bench submits ordinary searches without unread delivery. The helper
+uses the read-only pool, which skips retrieval strengthening even on cache
+hits. Local reads do not mark messages delivered. This path does not write
+chunk access counts or injection events. It warms caches, updates transport
+counters and records the latest search in operation-receipts.json (time,
+duration, count and failure state). Existing logging and configured KG
+degradation telemetry still apply. The report keeps question IDs and
+measurements, discarding result content and bridge stderr.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+  <div class="ecosystem-links">
+    <a href="https://brainlayer.etanheyman.com">BrainLayer</a>
+    <span class="sep">/</span>
+    <a href="https://voicelayer.etanheyman.com">VoiceLayer</a>
+    <span class="sep">/</span>
+    <a href="https://cmuxlayer.etanheyman.com">cmuxLayer</a>
+    <span class="sep">/</span>
+    <a href="https://github.com/EtanHey">Golems</a>
+  </div>
+  
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.sections", "navigation.expand", "navigation.top", "content.code.copy", "search.suggest", "search.highlight"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+    
+    
+  
+      <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  <script>
+    // Inject back-to-site link into the header, after the title
+    (function() {
+      var title = document.querySelector('.md-header__title');
+      if (!title) return;
+      var link = document.createElement('a');
+      link.href = 'https://brainlayer.etanheyman.com';
+      link.className = 'header-back';
+      link.innerHTML = '&larr; Site';
+      title.after(link);
+    })();
+  </script>
+
+  </body>
+</html>

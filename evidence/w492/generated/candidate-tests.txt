@@ -1,0 +1,185 @@
+Build complete! (19.63 sec)
+Test Suite 'Selected tests' started at 2026-12-05 09:07:43.921.
+Test Suite 'BrainBarTests.xctest' started at 2026-12-05 09:07:43.923.
+Test Suite 'BrainBarNativeTabSelectionTests' started at 2026-12-05 09:07:43.923.
+Test Case '-[BrainBarTests.BrainBarNativeTabSelectionTests testHoverAfterNativeDragKeepsOnlyTheNativeSelection]' started.
+Test Case '-[BrainBarTests.BrainBarNativeTabSelectionTests testHoverAfterNativeDragKeepsOnlyTheNativeSelection]' passed (0.242 seconds).
+Test Case '-[BrainBarTests.BrainBarNativeTabSelectionTests testIntrinsicWidthUpdatesBeforeExternalLayout]' started.
+Test Case '-[BrainBarTests.BrainBarNativeTabSelectionTests testIntrinsicWidthUpdatesBeforeExternalLayout]' passed (0.012 seconds).
+Test Case '-[BrainBarTests.BrainBarNativeTabSelectionTests testLongHeldSwipeKeepsBackupsSelectedThroughRelease]' started.
+Test Case '-[BrainBarTests.BrainBarNativeTabSelectionTests testLongHeldSwipeKeepsBackupsSelectedThroughRelease]' passed (1.417 seconds).
+Test Case '-[BrainBarTests.BrainBarNativeTabSelectionTests testMidpointWobbleChangesTheShownPageOnlyOnce]' started.
+Test Case '-[BrainBarTests.BrainBarNativeTabSelectionTests testMidpointWobbleChangesTheShownPageOnlyOnce]' passed (0.398 seconds).
+Test Case '-[BrainBarTests.BrainBarNativeTabSelectionTests testNativeClickStillUsesThePagerSpring]' started.
+Test Case '-[BrainBarTests.BrainBarNativeTabSelectionTests testNativeClickStillUsesThePagerSpring]' passed (0.079 seconds).
+Test Case '-[BrainBarTests.BrainBarNativeTabSelectionTests testNativeDragReleaseOnTargetDoesNotStartAnotherSelectionAnimation]' started.
+Test Case '-[BrainBarTests.BrainBarNativeTabSelectionTests testNativeDragReleaseOnTargetDoesNotStartAnotherSelectionAnimation]' passed (0.265 seconds).
+Test Case '-[BrainBarTests.BrainBarNativeTabSelectionTests testNativeDragReleasePastEitherEndSelectsTheNearestTab]' started.
+Test Case '-[BrainBarTests.BrainBarNativeTabSelectionTests testNativeDragReleasePastEitherEndSelectsTheNearestTab]' passed (0.186 seconds).
+Test Case '-[BrainBarTests.BrainBarNativeTabSelectionTests testNativeSelectionThroughSwipesAndActions]' started.
+Test Case '-[BrainBarTests.BrainBarNativeTabSelectionTests testNativeSelectionThroughSwipesAndActions]' passed (1.192 seconds).
+Test Case '-[BrainBarTests.BrainBarNativeTabSelectionTests testRangeAndPageTabsHaveTheSameRestGeometry]' started.
+Test Case '-[BrainBarTests.BrainBarNativeTabSelectionTests testRangeAndPageTabsHaveTheSameRestGeometry]' passed (0.434 seconds).
+Test Case '-[BrainBarTests.BrainBarNativeTabSelectionTests testRestingPageTabsHaveOneNativeSelection]' started.
+Test Case '-[BrainBarTests.BrainBarNativeTabSelectionTests testRestingPageTabsHaveOneNativeSelection]' passed (0.260 seconds).
+Test Case '-[BrainBarTests.BrainBarNativeTabSelectionTests testSwipeEventDeltaUpdatesPagerOffsetAndLensOffscreen]' started.
+Test Case '-[BrainBarTests.BrainBarNativeTabSelectionTests testSwipeEventDeltaUpdatesPagerOffsetAndLensOffscreen]' passed (0.164 seconds).
+Test Case '-[BrainBarTests.BrainBarNativeTabSelectionTests testSwipeInterruptingAJobsClickHighlightsAReachableTab]' started.
+Test Case '-[BrainBarTests.BrainBarNativeTabSelectionTests testSwipeInterruptingAJobsClickHighlightsAReachableTab]' passed (0.094 seconds).
+Test Case '-[BrainBarTests.BrainBarNativeTabSelectionTests testToolbarRebuildDoesNotRestoreAnUnselectedTabRollover]' started.
+Test Case '-[BrainBarTests.BrainBarNativeTabSelectionTests testToolbarRebuildDoesNotRestoreAnUnselectedTabRollover]' passed (0.069 seconds).
+Test Case '-[BrainBarTests.BrainBarNativeTabSelectionTests testWriteNativeTabStateSheets]' started.
+Test Case '-[BrainBarTests.BrainBarNativeTabSelectionTests testWriteNativeTabStateSheets]' passed (2.399 seconds).
+Test Suite 'BrainBarNativeTabSelectionTests' passed at 2026-12-05 09:07:51.137.
+	 Executed 14 tests, with 0 failures (0 unexpected) in 7.213 (7.214) seconds
+Test Suite 'BrainBarPageTabInkTests' started at 2026-12-05 09:07:51.137.
+Test Case '-[BrainBarTests.BrainBarPageTabInkTests testOnlyThePageOfTheShownTabIsLive]' started.
+Test Case '-[BrainBarTests.BrainBarPageTabInkTests testOnlyThePageOfTheShownTabIsLive]' passed (0.000 seconds).
+Test Case '-[BrainBarTests.BrainBarPageTabInkTests testTheToolbarDrawsTheSystemCapsuleWithEvenInkGapsOnOneMaterial]' started.
+Test Case '-[BrainBarTests.BrainBarPageTabInkTests testTheToolbarDrawsTheSystemCapsuleWithEvenInkGapsOnOneMaterial]' passed (1.193 seconds).
+Test Case '-[BrainBarTests.BrainBarPageTabInkTests testTheWindowOnScreenMeasuresTheSameAndWritesTheVisualProof]' started.
+Test Case '-[BrainBarTests.BrainBarPageTabInkTests testTheWindowOnScreenMeasuresTheSameAndWritesTheVisualProof]' skipped (0.006 seconds).
+Test Suite 'BrainBarPageTabInkTests' passed at 2026-12-05 09:07:52.336.
+	 Executed 3 tests, with 1 test skipped and 0 failures (0 unexpected) in 1.199 (1.199) seconds
+Test Suite 'BrainBarRangeSwitchGlassTests' started at 2026-12-05 09:07:52.336.
+Test Case '-[BrainBarTests.BrainBarRangeSwitchGlassTests testAClickOnTheShownRangePublishesNothing]' started.
+Test Case '-[BrainBarTests.BrainBarRangeSwitchGlassTests testAClickOnTheShownRangePublishesNothing]' passed (0.009 seconds).
+Test Case '-[BrainBarTests.BrainBarRangeSwitchGlassTests testAClickSetsTheRangeAtOnce]' started.
+Test Case '-[BrainBarTests.BrainBarRangeSwitchGlassTests testAClickSetsTheRangeAtOnce]' passed (0.170 seconds).
+Test Case '-[BrainBarTests.BrainBarRangeSwitchGlassTests testARangeSetElsewhereMovesTheSelection]' started.
+Test Case '-[BrainBarTests.BrainBarRangeSwitchGlassTests testARangeSetElsewhereMovesTheSelection]' passed (0.113 seconds).
+Test Case '-[BrainBarTests.BrainBarRangeSwitchGlassTests testRangeSwitchRenders]' started.
+Test Case '-[BrainBarTests.BrainBarRangeSwitchGlassTests testRangeSwitchRenders]' passed (0.000 seconds).
+Test Case '-[BrainBarTests.BrainBarRangeSwitchGlassTests testThePageTabsStillCommitAtTrueRest]' started.
+Test Case '-[BrainBarTests.BrainBarRangeSwitchGlassTests testThePageTabsStillCommitAtTrueRest]' passed (0.002 seconds).
+Test Case '-[BrainBarTests.BrainBarRangeSwitchGlassTests testTheRangeSwitchIsTheSystemSegmentedControl]' started.
+Test Case '-[BrainBarTests.BrainBarRangeSwitchGlassTests testTheRangeSwitchIsTheSystemSegmentedControl]' passed (0.008 seconds).
+Test Case '-[BrainBarTests.BrainBarRangeSwitchGlassTests testTheSwitchDrawsEvenEndsOnTheSystemCapsule]' started.
+Test Case '-[BrainBarTests.BrainBarRangeSwitchGlassTests testTheSwitchDrawsEvenEndsOnTheSystemCapsule]' passed (0.888 seconds).
+Test Case '-[BrainBarTests.BrainBarRangeSwitchGlassTests testTheSwitchKeepsItsSizeAcrossSelections]' started.
+Test Case '-[BrainBarTests.BrainBarRangeSwitchGlassTests testTheSwitchKeepsItsSizeAcrossSelections]' passed (0.021 seconds).
+Test Suite 'BrainBarRangeSwitchGlassTests' passed at 2026-12-05 09:07:53.548.
+	 Executed 8 tests, with 0 failures (0 unexpected) in 1.211 (1.211) seconds
+Test Suite 'BrainBarTabLensTests' started at 2026-12-05 09:07:53.548.
+Test Case '-[BrainBarTests.BrainBarTabLensTests testLensHandoffClampingAndReduceMotion]' started.
+Test Case '-[BrainBarTests.BrainBarTabLensTests testLensHandoffClampingAndReduceMotion]' passed (0.052 seconds).
+Test Case '-[BrainBarTests.BrainBarTabLensTests testLensResizesWithTheControlWhileDragging]' started.
+Test Case '-[BrainBarTests.BrainBarTabLensTests testLensResizesWithTheControlWhileDragging]' passed (0.079 seconds).
+Test Case '-[BrainBarTests.BrainBarTabLensTests testLensTravelsWithThePages]' started.
+Test Case '-[BrainBarTests.BrainBarTabLensTests testLensTravelsWithThePages]' passed (0.300 seconds).
+Test Case '-[BrainBarTests.BrainBarTabLensTests testMidpointWobbleMovesOnlyTheLensBackAndForth]' started.
+Test Case '-[BrainBarTests.BrainBarTabLensTests testMidpointWobbleMovesOnlyTheLensBackAndForth]' passed (0.183 seconds).
+Test Case '-[BrainBarTests.BrainBarTabLensTests testWindowMovesKeepTheLensInControlCoordinates]' started.
+Test Case '-[BrainBarTests.BrainBarTabLensTests testWindowMovesKeepTheLensInControlCoordinates]' passed (0.119 seconds).
+Test Suite 'BrainBarTabLensTests' passed at 2026-12-05 09:07:54.281.
+	 Executed 5 tests, with 0 failures (0 unexpected) in 0.733 (0.733) seconds
+Test Suite 'BrainBarTabSwipeTests' started at 2026-12-05 09:07:54.281.
+Test Case '-[BrainBarTests.BrainBarTabSwipeTests testAGestureOutsideThePagesOrOverASidewaysScrollerIsNotASwipe]' started.
+Test Case '-[BrainBarTests.BrainBarTabSwipeTests testAGestureOutsideThePagesOrOverASidewaysScrollerIsNotASwipe]' passed (0.000 seconds).
+Test Case '-[BrainBarTests.BrainBarTabSwipeTests testAPendingSwipeIsNotCarriedAcrossClose]' started.
+Test Case '-[BrainBarTests.BrainBarTabSwipeTests testAPendingSwipeIsNotCarriedAcrossClose]' passed (0.000 seconds).
+Test Case '-[BrainBarTests.BrainBarTabSwipeTests testAPlainMouseWheelIsLeftAlone]' started.
+Test Case '-[BrainBarTests.BrainBarTabSwipeTests testAPlainMouseWheelIsLeftAlone]' passed (0.000 seconds).
+Test Case '-[BrainBarTests.BrainBarTabSwipeTests testASidewaysGestureStartsWithTheAxisLockingDeltaAndAVerticalOneNeverDoes]' started.
+Test Case '-[BrainBarTests.BrainBarTabSwipeTests testASidewaysGestureStartsWithTheAxisLockingDeltaAndAVerticalOneNeverDoes]' passed (0.000 seconds).
+Test Case '-[BrainBarTests.BrainBarTabSwipeTests testASidewaysSwipeKeepsItsEventsAndItsMomentumFromThePage]' started.
+Test Case '-[BrainBarTests.BrainBarTabSwipeTests testASidewaysSwipeKeepsItsEventsAndItsMomentumFromThePage]' passed (0.000 seconds).
+Test Case '-[BrainBarTests.BrainBarTabSwipeTests testASwipeMovesTheSelectedTabWithThePage]' started.
+Test Case '-[BrainBarTests.BrainBarTabSwipeTests testASwipeMovesTheSelectedTabWithThePage]' passed (4.947 seconds).
+Test Case '-[BrainBarTests.BrainBarTabSwipeTests testAVerticalScrollReachesThePageAndNeverChangesPage]' started.
+Test Case '-[BrainBarTests.BrainBarTabSwipeTests testAVerticalScrollReachesThePageAndNeverChangesPage]' passed (0.000 seconds).
+Test Case '-[BrainBarTests.BrainBarTabSwipeTests testOneGestureMovesAtMostOnePageHoweverLong]' started.
+Test Case '-[BrainBarTests.BrainBarTabSwipeTests testOneGestureMovesAtMostOnePageHoweverLong]' passed (0.004 seconds).
+Test Case '-[BrainBarTests.BrainBarTabSwipeTests testSidewaysScrollersAreRecognisedAndVerticalOnesAreNot]' started.
+Test Case '-[BrainBarTests.BrainBarTabSwipeTests testSidewaysScrollersAreRecognisedAndVerticalOnesAreNot]' passed (0.001 seconds).
+Test Case '-[BrainBarTests.BrainBarTabSwipeTests testTheAdapterReadsPhasesMomentumAndDeltasFromRealScrollEvents]' started.
+Test Case '-[BrainBarTests.BrainBarTabSwipeTests testTheAdapterReadsPhasesMomentumAndDeltasFromRealScrollEvents]' passed (0.000 seconds).
+Test Case '-[BrainBarTests.BrainBarTabSwipeTests testTheEndsStopAndNeverWrap]' started.
+Test Case '-[BrainBarTests.BrainBarTabSwipeTests testTheEndsStopAndNeverWrap]' passed (0.004 seconds).
+Test Case '-[BrainBarTests.BrainBarTabSwipeTests testTheMonitorIsRegisteredOnlyWhileTheRetainedWindowIsOpen]' started.
+Test Case '-[BrainBarTests.BrainBarTabSwipeTests testTheMonitorIsRegisteredOnlyWhileTheRetainedWindowIsOpen]' passed (0.000 seconds).
+Test Case '-[BrainBarTests.BrainBarTabSwipeTests testThePagesOwnScrollViewNeverClaimsTheSwipe]' started.
+Test Case '-[BrainBarTests.BrainBarTabSwipeTests testThePagesOwnScrollViewNeverClaimsTheSwipe]' passed (0.829 seconds).
+Test Case '-[BrainBarTests.BrainBarTabSwipeTests testTheReleasePicksByPositionPlusProjectedVelocity]' started.
+Test Case '-[BrainBarTests.BrainBarTabSwipeTests testTheReleasePicksByPositionPlusProjectedVelocity]' passed (0.010 seconds).
+Test Case '-[BrainBarTests.BrainBarTabSwipeTests testTheWindowRootCarriesTheSwipeMonitorWiredToItsStore]' started.
+Test Case '-[BrainBarTests.BrainBarTabSwipeTests testTheWindowRootCarriesTheSwipeMonitorWiredToItsStore]' passed (0.057 seconds).
+Test Suite 'BrainBarTabSwipeTests' passed at 2026-12-05 09:08:00.134.
+	 Executed 15 tests, with 0 failures (0 unexpected) in 5.853 (5.853) seconds
+Test Suite 'BrainBarTabsFollowFingersTests' started at 2026-12-05 09:08:00.134.
+Test Case '-[BrainBarTests.BrainBarTabsFollowFingersTests testAClickDuringASettleCarriesThePresentedPositionAndVelocity]' started.
+Test Case '-[BrainBarTests.BrainBarTabsFollowFingersTests testAClickDuringASettleCarriesThePresentedPositionAndVelocity]' passed (0.000 seconds).
+Test Case '-[BrainBarTests.BrainBarTabsFollowFingersTests testAHardFlickAtTheEndsNeverCrossesTheEnd]' started.
+Test Case '-[BrainBarTests.BrainBarTabsFollowFingersTests testAHardFlickAtTheEndsNeverCrossesTheEnd]' passed (0.000 seconds).
+Test Case '-[BrainBarTests.BrainBarTabsFollowFingersTests testANewSwipeDuringTheResizeLandsTheWindowFirst]' started.
+Test Case '-[BrainBarTests.BrainBarTabsFollowFingersTests testANewSwipeDuringTheResizeLandsTheWindowFirst]' passed (0.489 seconds).
+Test Case '-[BrainBarTests.BrainBarTabsFollowFingersTests testAnOutsideSelectionDuringASettleIsNeverLost]' started.
+Test Case '-[BrainBarTests.BrainBarTabsFollowFingersTests testAnOutsideSelectionDuringASettleIsNeverLost]' passed (0.002 seconds).
+Test Case '-[BrainBarTests.BrainBarTabsFollowFingersTests testEveryScriptMovesSmoothlyAndRestsOnTheSlotWithinHalfASecond]' started.
+Test Case '-[BrainBarTests.BrainBarTabsFollowFingersTests testEveryScriptMovesSmoothlyAndRestsOnTheSlotWithinHalfASecond]' passed (0.003 seconds).
+Test Case '-[BrainBarTests.BrainBarTabsFollowFingersTests testNothingIsBuiltOrPublishedWhileThePagesMove]' started.
+Test Case '-[BrainBarTests.BrainBarTabsFollowFingersTests testNothingIsBuiltOrPublishedWhileThePagesMove]' passed (0.897 seconds).
+Test Case '-[BrainBarTests.BrainBarTabsFollowFingersTests testProgressFollowsScrollDeltasDuringChanged]' started.
+Test Case '-[BrainBarTests.BrainBarTabsFollowFingersTests testProgressFollowsScrollDeltasDuringChanged]' passed (0.057 seconds).
+Test Case '-[BrainBarTests.BrainBarTabsFollowFingersTests testReduceMotionNeverOvershoots]' started.
+Test Case '-[BrainBarTests.BrainBarTabsFollowFingersTests testReduceMotionNeverOvershoots]' passed (0.000 seconds).
+Test Case '-[BrainBarTests.BrainBarTabsFollowFingersTests testTheFixedHeightFollowsOnlyTheTallestPage]' started.
+Test Case '-[BrainBarTests.BrainBarTabsFollowFingersTests testTheFixedHeightFollowsOnlyTheTallestPage]' passed (0.275 seconds).
+Test Case '-[BrainBarTests.BrainBarTabsFollowFingersTests testTheFixedWindowHeightIsTheTallestPagesOnEveryPageAndFrame]' started.
+Test Case '-[BrainBarTests.BrainBarTabsFollowFingersTests testTheFixedWindowHeightIsTheTallestPagesOnEveryPageAndFrame]' passed (1.684 seconds).
+Test Case '-[BrainBarTests.BrainBarTabsFollowFingersTests testTheWindowHeightHoldsWhileTwoPagesShareIt]' started.
+Test Case '-[BrainBarTests.BrainBarTabsFollowFingersTests testTheWindowHeightHoldsWhileTwoPagesShareIt]' passed (0.700 seconds).
+Test Suite 'BrainBarTabsFollowFingersTests' passed at 2026-12-05 09:08:04.244.
+	 Executed 11 tests, with 0 failures (0 unexpected) in 4.109 (4.110) seconds
+Test Suite 'BrainBarTabsFollowSwipeTests' started at 2026-12-05 09:08:04.244.
+Test Case '-[BrainBarTests.BrainBarTabsFollowSwipeTests testVoiceOverHearsTheSelectionOnCommitNotEachFrame]' started.
+Test Case '-[BrainBarTests.BrainBarTabsFollowSwipeTests testVoiceOverHearsTheSelectionOnCommitNotEachFrame]' passed (0.004 seconds).
+Test Suite 'BrainBarTabsFollowSwipeTests' passed at 2026-12-05 09:08:04.248.
+	 Executed 1 test, with 0 failures (0 unexpected) in 0.004 (0.004) seconds
+Test Suite 'BrainBarTabsPressCommitTests' started at 2026-12-05 09:08:04.248.
+Test Case '-[BrainBarTests.BrainBarTabsPressCommitTests testNoArrivalCommitWhileAPressPreviewIsPending]' started.
+Test Case '-[BrainBarTests.BrainBarTabsPressCommitTests testNoArrivalCommitWhileAPressPreviewIsPending]' passed (0.000 seconds).
+Test Case '-[BrainBarTests.BrainBarTabsPressCommitTests testUnderReduceMotionAClickDissolvesStraightToItsTarget]' started.
+Test Case '-[BrainBarTests.BrainBarTabsPressCommitTests testUnderReduceMotionAClickDissolvesStraightToItsTarget]' passed (0.000 seconds).
+Test Case '-[BrainBarTests.BrainBarTabsPressCommitTests testUnderReduceMotionAPreviewThatRoundsToItsOriginKeepsThePage]' started.
+Test Case '-[BrainBarTests.BrainBarTabsPressCommitTests testUnderReduceMotionAPreviewThatRoundsToItsOriginKeepsThePage]' passed (0.000 seconds).
+Test Suite 'BrainBarTabsPressCommitTests' passed at 2026-12-05 09:08:04.249.
+	 Executed 3 tests, with 0 failures (0 unexpected) in 0.000 (0.001) seconds
+Test Suite 'BrainBarTabsSlowSwipeTests' started at 2026-12-05 09:08:04.249.
+Test Case '-[BrainBarTests.BrainBarTabsSlowSwipeTests testATouchDuringMomentumGrabsThePresentedOffset]' started.
+Test Case '-[BrainBarTests.BrainBarTabsSlowSwipeTests testATouchDuringMomentumGrabsThePresentedOffset]' passed (0.003 seconds).
+Test Case '-[BrainBarTests.BrainBarTabsSlowSwipeTests testSlowScrollPhasesKeepThePagesWithinTheFingersAndTheReleaseDestination]' started.
+Test Case '-[BrainBarTests.BrainBarTabsSlowSwipeTests testSlowScrollPhasesKeepThePagesWithinTheFingersAndTheReleaseDestination]' passed (0.014 seconds).
+Test Suite 'BrainBarTabsSlowSwipeTests' passed at 2026-12-05 09:08:04.266.
+	 Executed 2 tests, with 0 failures (0 unexpected) in 0.017 (0.017) seconds
+Test Suite 'GlassTabSelectedLabelContrastTests' started at 2026-12-05 09:08:04.266.
+Test Case '-[BrainBarTests.GlassTabSelectedLabelContrastTests testSelectedSegmentLabelContrastsWithThePill]' started.
+Test Case '-[BrainBarTests.GlassTabSelectedLabelContrastTests testSelectedSegmentLabelContrastsWithThePill]' passed (1.689 seconds).
+Test Suite 'GlassTabSelectedLabelContrastTests' passed at 2026-12-05 09:08:05.955.
+	 Executed 1 test, with 0 failures (0 unexpected) in 1.689 (1.689) seconds
+Test Suite 'GlassTabVisualProofTests' started at 2026-12-05 09:08:05.955.
+Test Case '-[BrainBarTests.GlassTabVisualProofTests testWriteRestingCaptures]' started.
+Test Case '-[BrainBarTests.GlassTabVisualProofTests testWriteRestingCaptures]' skipped (0.000 seconds).
+Test Suite 'GlassTabVisualProofTests' passed at 2026-12-05 09:08:05.956.
+	 Executed 1 test, with 1 test skipped and 0 failures (0 unexpected) in 0.000 (0.001) seconds
+Test Suite 'BrainBarTests.xctest' passed at 2026-12-05 09:08:05.956.
+	 Executed 64 tests, with 2 tests skipped and 0 failures (0 unexpected) in 22.028 (22.032) seconds
+Test Suite 'Selected tests' passed at 2026-12-05 09:08:05.956.
+	 Executed 64 tests, with 2 tests skipped and 0 failures (0 unexpected) in 22.028 (22.035) seconds
+Test Suite 'Selected tests' started at 2026-12-05 09:08:06.140.
+Test Suite 'BrainBarDaemonTests.xctest' started at 2026-12-05 09:08:06.141.
+Test Suite 'BrainBarDaemonTests.xctest' passed at 2026-12-05 09:08:06.141.
+	 Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.000) seconds
+Test Suite 'Selected tests' passed at 2026-12-05 09:08:06.141.
+	 Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.001) seconds
+Test Suite 'Selected tests' started at 2026-12-05 09:09:20.133.
+Test Suite 'BrainBarTests.xctest' started at 2026-12-05 09:09:20.136.
+Test Suite 'BrainBarNativeTabSelectionTests' started at 2026-12-05 09:09:20.136.
+Test Case '-[BrainBarTests.BrainBarNativeTabSelectionTests testWriteNativeTabStateSheets]' started.
+Test Case '-[BrainBarTests.BrainBarNativeTabSelectionTests testWriteNativeTabStateSheets]' passed (2.422 seconds).
+Test Suite 'BrainBarNativeTabSelectionTests' passed at 2026-12-05 09:09:22.558.
+	 Executed 1 test, with 0 failures (0 unexpected) in 2.422 (2.422) seconds
+Test Suite 'BrainBarTests.xctest' passed at 2026-12-05 09:09:22.558.
+	 Executed 1 test, with 0 failures (0 unexpected) in 2.422 (2.423) seconds
+Test Suite 'Selected tests' passed at 2026-12-05 09:09:22.558.
+	 Executed 1 test, with 0 failures (0 unexpected) in 2.422 (2.425) seconds
