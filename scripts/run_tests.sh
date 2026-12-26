@@ -311,6 +311,15 @@ map_changed_files_to_pytests() {
           fi
         done
         ;;
+      src/brainlayer/backup_vacuum.py)
+        for vacuum_test in test_backup_heal.py test_backup_daily.py; do
+          test_path="$TEST_ROOT/$vacuum_test"
+          if [ -f "$test_path" ]; then
+            append_unique "$test_path"
+            mapped=1
+          fi
+        done
+        ;;
       src/brainlayer/backup_priority.py|src/brainlayer/backup_occurrence.py)
         test_path="$TEST_ROOT/test_backup_occurrence.py"
         if [ -f "$test_path" ]; then
