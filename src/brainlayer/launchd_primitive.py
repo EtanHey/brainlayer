@@ -38,6 +38,12 @@ def _command_stderr(result: Any) -> str:
     return str(getattr(result, "stderr", "") or "")
 
 
+def launchd_label(service: str) -> str:
+    if service == "fleet-watchdog":
+        return "com.etanhey.brainlayer-fleet-watchdog"
+    return f"com.brainlayer.{service}"
+
+
 def launchd_target(label: str, *, uid: int | None = None) -> str:
     if not label:
         raise ValueError("launchd label must not be empty")

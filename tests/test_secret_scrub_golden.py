@@ -7,6 +7,7 @@ without the other fails one of the two suites.
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 from pathlib import Path
@@ -20,10 +21,23 @@ GOLDEN = Path(__file__).parent / "fixtures" / "secret_scrub" / "golden.json"
 # The fixture writes any run of 16+ identical characters as {{c*N}}, so no
 # token-shaped literal is committed. The Swift harness expands it the same way.
 _RUN = re.compile(r"\{\{([A-Za-z0-9])\*(\d+)\}\}")
+# {{claims:issuer/role}} is the readable middle of a web token with these two claims. A
+# signer may also write them indented: Supabase's own key generator does.
+_CLAIMS = re.compile(r"\{\{claims(-indented|-spaced|):([a-z-]+)/([a-z_]+)\}\}")
+_FORMS = {
+    "": '{"iss":"%s","role":"%s"}',
+    "-indented": '{\n    "iss": "%s",\n    "role": "%s"\n}',
+    "-spaced": '{  \n    "iss": "%s",\n    "role": "%s"\n}',
+}
+
+
+def _claims(match: re.Match[str]) -> str:
+    body = _FORMS[match.group(1)] % match.group(2, 3)
+    return base64.urlsafe_b64encode(body.encode()).decode().rstrip("=")
 
 
 def _expand(text: str) -> str:
-    return _RUN.sub(lambda match: match.group(1) * int(match.group(2)), text)
+    return _RUN.sub(lambda match: match.group(1) * int(match.group(2)), _CLAIMS.sub(_claims, text))
 
 
 CASES = [

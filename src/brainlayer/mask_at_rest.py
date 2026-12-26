@@ -1,6 +1,6 @@
 """Mask chosen stored values in place, one transaction, with an undo file.
 
-Four separate steps:
+Separate steps:
 
 ``prepare``  read-only, services running. Finds labelled values, then every place each of
              them stands. Writes a plan with row ids, positions, keyed hashes, shapes and
@@ -9,7 +9,8 @@ Four separate steps:
 ``undo``     puts the old fields back where the row still stands as apply left it.
 ``verify``   read-only. Searches every text column for the values themselves.
 
-The undo file is the only thing written that holds the values.
+The undo file is the only thing written that holds the values. ``forget_undo`` removes it
+once the owner says so; nothing else does.
 """
 
 from __future__ import annotations
@@ -25,9 +26,11 @@ import secrets
 import stat
 import subprocess
 import time
+from array import array
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import quote
 
@@ -36,7 +39,16 @@ import apsw
 from . import chunk_origin_wipe, maintenance
 from .embeddings import embedding_input
 from .index_completeness import POINTER_COLUMN
-from .pipeline.secret_scrub import _LABEL_KEYWORD, _shannon_entropy, scrub_secrets
+from .personal_numbers import _IBAN
+from .pipeline.secret_scrub import (
+    _LABEL_KEYWORD,
+    _is_join_key_like,
+    _is_readable_name,
+    _shannon_entropy,
+    provider_tokens,
+    scrub_secrets,
+    web_token_kind,
+)
 from .runtime_store import ReadonlyStore, WriterRuntimeStore
 from .scrub_at_rest import (
     ScrubAtRestError,
@@ -52,17 +64,21 @@ from .scrub_at_rest import (
 )
 from .vector_store import serialize_f32, value_free_sqlite_logging
 
-PLAN_FORMAT = "brainlayer-mask-plan-3"
+PLAN_FORMAT = "brainlayer-mask-plan-6"  # 5 could mask a personal number, or leave the end of a value
 UNDO_FORMAT = "brainlayer-mask-undo-2"
 KEY_FORMAT = "brainlayer-mask-key-1"
 UNDO_WARNING = (
     "THIS FILE HOLDS THE OLD VALUES IN READABLE FORM. Keep it private. "
-    "Nothing deletes it for you: delete it when the undo is no longer needed."
+    "Nothing deletes it for you: once the owner says the undo is no longer needed, "
+    "remove it with `brainlayer mask-at-rest forget-undo`."
 )
 # A start this long, at the very end of a field, is a value that was cut off
 # there (220-character previews, 1,000-character queries). Counted after the part
 # of a token that is the same for everyone.
 CUT_START_CHARS = 8
+# An ID, bank account, phone or card number can hold nothing else. A start of only these
+# is never proof of a value: it stays readable.
+_IN_A_NUMBER = frozenset("0123456789 -./")
 _PUBLIC_PREFIX = re.compile(
     r"ctx7sk-|sk-ant-(?:[a-z]+[0-9]{2}-)?|sk-(?:proj-|svcacct-|admin-|org-)?|[sr]k_(?:live|test)_|whsec_"
     r"|A(?:KIA|SIA)|gh[opusr]_|github_pat_|xox[baprs]-|AIza(?:Sy)?|ya29\.(?:a0)?|1//0?|GOCSPX-|glpat-|sbp_"
@@ -105,6 +121,12 @@ _IDENTIFIER_LABEL = re.compile(
     re.I,
 )
 _WORDS_IN_VALUE = re.compile(r"[-_][a-z]{4,}[-_][a-z]{4,}")
+# Made to be seen by everyone, whatever label stands before them: Stripe and Clerk
+# publishable keys, Supabase publishable keys, PostHog project keys, Mapbox public tokens.
+_PUBLIC_BY_DESIGN = re.compile(r"pk_(?:live|test)_|sb_publishable_|phc_|pk\.eyJ")
+_TYPED_STAND_IN = re.compile(r"12345678|abcdef", re.I)
+_ONLY_WORDS = re.compile(r"[a-z]+(?:[-_]+[a-z]+)*")
+MIN_DIFFERENT_CHARS = 8
 
 
 @dataclass(frozen=True)
@@ -124,20 +146,47 @@ def _public_chars(value: str) -> int:
     return found.end() if found else 0
 
 
+def _proof_chars(value: str) -> int:
+    """How much of the value must stand at the end of a text to say that it is the value."""
+    public = _public_chars(value)
+    letter = next((at for at in range(public, len(value)) if value[at] not in _IN_A_NUMBER), len(value))
+    return max(public + CUT_START_CHARS, letter + 1)
+
+
 def _mixed(value: str) -> bool:
     return bool(re.search("[A-Z]", value) and re.search("[a-z]", value) and re.search("[0-9]", value))
 
 
+def _is_stand_in(value: str, provider: str) -> bool:
+    """A value of a provider's shape that somebody typed to show the shape, or a name in it."""
+    rest = value[_public_chars(value) :]
+    return bool(
+        len(set(rest)) < MIN_DIFFERENT_CHARS
+        or _TYPED_STAND_IN.search(rest)
+        or _ONLY_WORDS.fullmatch(rest)
+        or _WORDS_IN_VALUE.search("-" + rest)
+        or _is_readable_name(rest)
+        # A URL path can hold "1//" before an ordinary id.
+        or (provider == "google_oauth_refresh" and _is_join_key_like(value.removeprefix("1//")))
+    )
+
+
 def _is_credential(value: str, label: str, provider: str) -> bool:
-    """Chosen for masking? Leans towards keeping text: weak labels and identifiers stay."""
-    if not label or _REFERENCE.search(value) or _CONSTANT_NAME.fullmatch(value) or _FILE_NAME.search(value):
+    """Chosen for masking? A provider's shape is enough; anything else needs a label that says secret.
+
+    Leans towards keeping text where only a label speaks: weak labels and identifiers stay.
+    """
+    if _REFERENCE.search(value) or _CONSTANT_NAME.fullmatch(value) or _FILE_NAME.search(value):
+        return False
+    if _PUBLIC_BY_DESIGN.match(value) or web_token_kind(value) == "public":
         return False
     if len(value) - _public_chars(value) < CUT_START_CHARS:
         return False  # hardly more than a public start
     if provider == "exa_labeled":
         return True
     if provider != "assignment":
-        return _mixed(value) and _shannon_entropy(value) >= 3.9
+        # No label and no measure of randomness: real keys fail both (hex, short, in a URL).
+        return not _is_stand_in(value, provider)
     return bool(
         _STRONG_LABEL.search(label)
         and not _IDENTIFIER_LABEL.search(label)
@@ -148,18 +197,22 @@ def _is_credential(value: str, label: str, provider: str) -> bool:
     )
 
 
-def select_credentials(text: str) -> list[Selection]:
+def _may_hold_a_labelled_value(text: str) -> bool:
     if not _VALUE_AFTER_SEPARATOR.search(text):  # by far the cheaper of the two
-        return []
-    if not any(_mixed(run) or run.count("-") >= 4 for run in _LABELLED_VALUE.findall(text)):
-        return []
-    chosen = []
-    for found in scrub_secrets(text).redactions:
-        before = _LABEL_BEFORE.search(text, max(0, found.start - 512), found.start)
+        return False
+    return any(_mixed(run) or run.count("-") >= 4 for run in _LABELLED_VALUE.findall(text))
+
+
+def select_credentials(text: str) -> list[Selection]:
+    chosen, found = [], provider_tokens(text)
+    if _may_hold_a_labelled_value(text):
+        found += [r for r in scrub_secrets(text).redactions if r.provider in {"assignment", "exa_labeled"}]
+    for item in found:
+        before = _LABEL_BEFORE.search(text, max(0, item.start - 512), item.start)
         label = before[1] if before else ""
         word = _LABEL_WORD.search(label)
-        if word and _is_credential(found.original, label, found.provider):
-            chosen.append(Selection(found.original, found.provider, word[0].lower()))
+        if _is_credential(item.original, label, item.provider):
+            chosen.append(Selection(item.original, item.provider, word[0].lower() if word else "none"))
     return chosen
 
 
@@ -210,6 +263,7 @@ class _Needle:
         units = [_unit(c) for c in chosen.value]
         public = _public_chars(chosen.value)
         size = public + CUT_START_CHARS
+        self.missing_proof = _proof_chars(chosen.value) - size
         head = chosen.value[:size]
         self.full = re.compile("".join(units))
         self.head = re.compile("".join(units[:size]))
@@ -224,15 +278,15 @@ class _Needle:
     def may_stand_in(self, text: str) -> bool:
         return self.head_literal in text if self.head_literal else bool(self.head.search(text))
 
-    def cut_start(self, text: str) -> int | None:
-        """Where the value begins if the text ends before the value does."""
+    def cut_start(self, text: str) -> tuple[int, bool] | None:
+        """Where the value begins if the text ends before the value does, and if that much is proof."""
         for found in self.head.finditer(text):
             at = found.end()
-            for unit, plain in self.rest:
+            for more, (unit, plain) in enumerate(self.rest):
                 step = unit.match(text, at)
                 if step is None:
                     if at == len(text) or (not plain and _CUT_UNIT.fullmatch(text, at)):
-                        return found.start()
+                        return found.start(), more >= self.missing_proof
                     break
                 at = step.end()
         return None
@@ -242,9 +296,118 @@ class _Needle:
 class Span:
     start: int
     end: int
-    ref: int
+    refs: list[int]  # the values that stand here; the first one gives the kind
     kind: str  # "value" or "cut"; the plan marks an unencoded value "exact"
     placeholder: str
+
+
+# ── Numbers that stay readable beside a value ────────────────────────────
+
+_BACKSLASH = r"(?:\\|%(?:25)*5[Cc]){1,16}"
+_ESCAPE = re.compile(
+    rf"{_BACKSLASH}(?:u(?P<high>[dD][89abAB][0-9a-fA-F]{{2}}){_BACKSLASH}u(?P<low>[dD][c-fC-F][0-9a-fA-F]{{2}})"
+    r"|u(?P<code>[0-9a-fA-F]{4})|(?P<short>[nrtbf\"'/]))"
+    r"|(?P<bytes>%(?:25)*[c-fC-F][0-9a-fA-F](?:%(?:25)*[89abAB][0-9a-fA-F])+)"
+    r"|%(?:25)*(?P<byte>[0-7][0-9a-fA-F])"
+)
+_SHORT_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f"}
+_VALUE_MARK = "\u05d0"  # a letter that no number holds
+_NOT_GLUED = r"(?<![^\W_])", r"(?![^\W_])"  # no letter or digit directly beside it
+# Only the shape counts, never a label, a checksum or the setting. "+" is how a form writes a space.
+_IBAN_BODY = _IBAN.pattern.removeprefix(r"(?<![\w-])").removesuffix(r"(?![\w-])").replace("[ -]?", "[ +-]?")
+_IBAN_SHAPE = re.compile(f"(?ai:{_IBAN_BODY})".join(_NOT_GLUED))
+_ROW_SHAPE = re.compile(r"(?:[A-Z]{2})?[0-9]+(?:[ ./+-][0-9]+)*".join(_NOT_GLUED))
+_NUMBER_SHAPES = (_IBAN_SHAPE, _ROW_SHAPE)
+_ROW_DIGITS = 6  # an IBAN can hold fewer: its country and its length are the shape
+
+
+def _is_number(row: re.Match[str]) -> bool:
+    return row.re is _IBAN_SHAPE or sum(map(str.isdigit, row[0])) >= _ROW_DIGITS
+
+
+def _unescaped(match: re.Match[str]) -> str:
+    if match["short"]:
+        return _SHORT_ESCAPES.get(match["short"], match["short"])
+    if match["high"]:  # JSON writes a character beyond the first 65,536 as a pair
+        return chr(0x10000 + ((int(match["high"], 16) - 0xD800) << 10) + int(match["low"], 16) - 0xDC00)
+    if match["bytes"]:
+        return bytes.fromhex(re.sub("%(?:25)*", "", match["bytes"])).decode("utf-8", "replace")[0]
+    return chr(int(match["code"] or match["byte"], 16))
+
+
+class _Reading:
+    """A text as a reader sees it: JSON and URL escapes decoded, every whole copy of a value one letter."""
+
+    def __init__(self, text: str, whole) -> None:
+        self.starts = array("q")  # where each character begins in the text
+        parts: list[str] = []
+        cursor = 0
+        for start, end in [*sorted(whole), (len(text), len(text))]:
+            for escape in _ESCAPE.finditer(text, cursor, max(cursor, start)):
+                parts += [text[cursor : escape.start()], _unescaped(escape)]
+                self.starts.extend(range(cursor, escape.start() + 1))
+                cursor = escape.end()
+            if cursor < start:
+                parts.append(text[cursor:start])
+                self.starts.extend(range(cursor, start))
+            if start < end and cursor < end:
+                parts.append(_VALUE_MARK)
+                self.starts.append(max(cursor, start))
+            cursor = max(cursor, end)
+        self.text = "".join(parts)
+        self.starts.append(len(text))
+
+    def says_something(self, start: int, end: int) -> bool:
+        """Is there a letter or a digit in this part of the original text?"""
+        return any(map(str.isalnum, self.text[bisect_left(self.starts, start) : bisect_left(self.starts, end)]))
+
+    def numbers(self, cut: int | None) -> list[tuple[int, int]]:
+        """Every number-shaped row, as places in the original text.
+
+        What follows ``cut``, where a cut-off value begins, belongs to that value. Only a row at
+        its very start can be a number that the value merely begins with.
+        """
+        if cut is None:
+            rows = [row for shape in _NUMBER_SHAPES for row in shape.finditer(self.text)]
+        else:
+            at = bisect_left(self.starts, cut)
+            before = self.text[:at] + _VALUE_MARK
+            rows = [row for shape in _NUMBER_SHAPES for row in shape.finditer(before)]
+            rows += [row for shape in _NUMBER_SHAPES if (row := shape.match(self.text, at))]
+        joined: list[list[int]] = []
+        for start, end in sorted(row.span() for row in rows if _is_number(row)):
+            if joined and start < joined[-1][1]:  # an IBAN can hold rows of digits
+                joined[-1][1] = max(joined[-1][1], end)
+            else:
+                joined.append([start, end])
+        return [(self.starts[start], self.starts[end]) for start, end in joined]
+
+
+def _without_numbers(text: str, places, whole, cut: int | None) -> tuple[list[list], list[list]]:
+    """For each place, the parts to replace and the numbers in it that stay readable.
+
+    ``places`` are in order and do not overlap. ``whole`` are the whole copies of values: always
+    replaced, whatever they hold. ``cut`` is where the first cut-off copy begins. Prepare, apply
+    and verify all ask here, and each text is read once.
+    """
+    if set(whole).issuperset(places):  # almost every text: whole copies with nothing behind them
+        return [[place] for place in places], [[] for _ in places]
+    reading = _Reading(text, whole)
+    numbers, first = reading.numbers(cut), 0
+    replaced, kept = [], []
+    for start, end in places:
+        while first < len(numbers) and numbers[first][1] <= start:
+            first += 1
+        parts, inside, at = [], [], first
+        while at < len(numbers) and numbers[at][0] < end:
+            inside.append(numbers[at])
+            parts.append((start, numbers[at][0]))
+            start = numbers[at][1]
+            at += 1
+        parts.append((start, end))
+        replaced.append([part for part in parts if part[0] < part[1] and reading.says_something(*part)])
+        kept.append(inside)
+    return replaced, kept
 
 
 class KnownValues:
@@ -259,26 +422,57 @@ class KnownValues:
 
     def spans(self, text: str, needles: list[_Needle] | None = None) -> list[Span]:
         """Every place a value stands, merged where places overlap so no tail is left."""
+        return self.look(text, needles)[0]
+
+    def look(self, text: str, needles: list[_Needle] | None = None) -> tuple[list[Span], list[list[int]]]:
+        """The places to mask, and for each number left readable the values it was taken for."""
         found: list[Span] = []
+        whole: list[tuple[int, int]] = []
+        cuts: list[int] = []
+        left: list[tuple[int, int, list[int]]] = []
         for needle in self.needles if needles is None else needles:
             for match in needle.full.finditer(text):
+                whole.append(match.span())
                 end = needle.tail.match(text, match.end()).end()
-                found.append(Span(match.start(), end, needle.ref, "value", needle.placeholder))
+                found.append(Span(match.start(), end, [needle.ref], "value", needle.placeholder))
             cut = needle.cut_start(text)
-            if cut is not None:
-                found.append(Span(cut, len(text), needle.ref, "cut", needle.placeholder))
+            if cut and cut[1]:
+                cuts.append(cut[0])
+                found.append(Span(cut[0], len(text), [needle.ref], "cut", needle.placeholder))
+            elif cut:
+                left.append((cut[0], len(text), [needle.ref]))
+        merged = self._merged(text, found)
+        places = [(span.start, span.end) for span in merged]
+        replaced, numbers = _without_numbers(text, places, whole, min(cuts, default=None))
+        spans = [replace(span, start=a, end=b) for span, parts in zip(merged, replaced) for a, b in parts]
+        if spans:  # an unproven start that is masked after all, as a part of another value
+            left = [place for place in left if place[0] >= spans[-1].end]
+        left += [(*number, span.refs) for span, inside in zip(merged, numbers) for number in inside]
+        kept: list[tuple[int, int, list[int]]] = []
+        for start, end, refs in sorted(left):
+            if kept and start < kept[-1][1]:  # one number, taken for several values
+                start, before, others = kept.pop()
+                end, refs = max(before, end), sorted({*others, *refs})
+            kept.append((start, end, refs))
+        return spans, [refs for _, _, refs in kept]
+
+    @staticmethod
+    def _merged(text: str, found: list[Span]) -> list[Span]:
         if not found:
             return []
         # The value may stand inside a longer secret the public rule sees as one: mask all of it.
-        for wider in scrub_secrets(text).redactions:
-            for span in found:
-                if wider.start < span.end and span.start < wider.end:
-                    span.start, span.end = min(span.start, wider.start), max(span.end, wider.end)
-                    span.placeholder = wider.placeholder
+        longer = scrub_secrets(text).redactions  # in order, and they never overlap
+        ends = [wider.end for wider in longer]
+        for span in found:
+            first, last = bisect_right(ends, span.start), bisect_left(longer, span.end, key=lambda w: w.start)
+            if first < last:
+                span.start, span.end = min(span.start, longer[first].start), max(span.end, longer[last - 1].end)
+                span.placeholder = longer[last - 1].placeholder
         merged: list[Span] = []
         for span in sorted(found, key=lambda s: (s.start, -s.end, s.kind != "value")):
             if merged and span.start < merged[-1].end:
                 merged[-1].end = max(merged[-1].end, span.end)
+                merged[-1].refs += [ref for ref in span.refs if ref not in merged[-1].refs]
             else:
                 merged.append(span)
         return merged
@@ -331,9 +525,9 @@ def _columns(conn, table) -> list[str]:
     return [row[1] for row in conn.execute(f"PRAGMA table_xinfo({_quote(table)})") if not row[6]]
 
 
-def _pages(conn, table, columns, keys, timing):
-    """Rows in key order. Each page is its own read transaction and is cut off at the limit."""
-    size, last = PAGE_ROWS, None
+def _pages(conn, table, columns, keys, timing, last=None):
+    """Rows in key order, after ``last``. Each page is its own read and is cut off at the limit."""
+    size = PAGE_ROWS
     key_sql = ",".join(map(_quote, keys))
     select = f"SELECT {key_sql},{','.join(map(_text_sql, columns))} FROM {_quote(table)}"
     marks = ",".join("?" for _ in keys)
@@ -367,6 +561,21 @@ def _scan(conn, timing, progress):
             yield table, columns, keys, page
         if progress:
             progress(f"{table}: {rows} rows")
+
+
+def _marks(conn) -> dict:
+    """The newest row number of every table. A row above it is new; one below it can be new too."""
+    newest = {}
+    for table, _, _, keys in _tables(conn):
+        if keys == ["_rowid_"]:
+            row = conn.execute(f"SELECT _rowid_ FROM {_quote(table)} ORDER BY _rowid_ DESC LIMIT 1").fetchone()
+            newest[table] = row[0] if row else 0
+    return {"newest": newest, "schema_version": _schema_version(conn)}
+
+
+def _schema_version(conn) -> int:
+    """Changes with every VACUUM, which may hand out all row numbers anew."""
+    return conn.execute("PRAGMA schema_version").fetchone()[0]
 
 
 def _varint(raw: bytes, at: int) -> tuple[int, int]:
@@ -518,7 +727,11 @@ def _choose(conn, select, timing, progress):
 
 def _row_name(row: dict) -> dict:
     """A row's id, or its row number when the id is more than a plain reference."""
-    if row["pk"] and all(isinstance(v, int) or _is_identity(c) for c, v in row["pk"].items()):
+    if (
+        row["pk"]
+        and not row.get("id_holds_value")
+        and all(isinstance(v, int) or _is_identity(c) for c, v in row["pk"].items())
+    ):
         return row["pk"]
     return {c: v for c, v in row["key"].items() if c == "_rowid_"}
 
@@ -542,36 +755,67 @@ def _known_by_number(row: dict) -> bool:
     return all(isinstance(value, int) for value in (row["pk"] or row["key"]).values())
 
 
+def _refs_in(row: dict) -> set[int]:
+    """The numbers of all values that stand in a planned row."""
+    return {ref for cell in row["cells"].values() for span in cell["spans"] for ref in span[2]}
+
+
+def _block_entry(row: dict, column: str, why: str, refs) -> dict:
+    return {"table": row["table"], "column": column, "row": _row_name(row), "why": why, "values": sorted(refs)}
+
+
 class _Planner:
     """Turns the rows that hold a chosen value into plan rows, or into named refusals."""
 
     def __init__(self, conn, known: KnownValues, key: bytes) -> None:
         self.conn, self.known, self.key = conn, known, key
-        self.rows, self.blocked, self.blocked_rows = [], Counter(), []
+        self.rows, self.blocked, self.blocked_rows, self.held = [], Counter(), [], []
+        self.numbers_left = Counter()  # places by the values they were taken for
 
-    def block(self, row, column, why, places=1):
+    def block(self, row, column, why, refs, places=1):
         self.blocked[f"{row['table']}.{column}"] += places
-        self.blocked_rows.append({"table": row["table"], "column": column, "row": _row_name(row), "why": why})
+        self.blocked_rows.append(_block_entry(row, column, why, refs))
 
     def add(self, table, columns, keys, key, texts, needles):
         texts, key = dict(zip(columns, texts)), dict(zip(keys, key))
-        spans = {c: found for c, text in texts.items() if text and (found := self.known.spans(text, needles))}
+        spans = {}
+        for column, text in texts.items():
+            found, left = self.known.look(text, needles) if text else ([], [])
+            self.numbers_left.update(map(tuple, left))
+            if found:
+                spans[column] = found
         if not spans:
             return
         row = {"table": table, "key": key, "pk": _anchor(self.conn, table, key, spans), "cells": {}}
+        refs = {ref for found in spans.values() for span in found for ref in span.refs}
+        cells, reasons = {}, {}
         for column, found in spans.items():
-            cell = self.cell(texts[column], found)
+            cells[column] = cell = self.cell(texts[column], found)
             why = _why_blocked(column, keys, texts[column], cell.pop("text"))
             if why:
-                self.block(row, column, why, len(found))
+                reasons[column] = why
+                self.block(row, column, why, refs, len(found))
             else:
                 row["cells"][column] = cell
+        if reasons:
+            self.hold({**row, "cells": cells, "reasons": reasons}, texts)
         # A row whose own id holds a value has no name the plan may keep; it is blocked above.
         if row["cells"] and not any(_is_identity(c) or c in keys for c in spans):
             row["group"] = _group(table, texts)
             if _known_by_number(row):
                 row["others"] = self.others(row, texts)
             self.rows.append(row)
+
+    def hold(self, row, texts):
+        """Keep all that is known of a blocked row: leaving a value out can lift the block."""
+        row["group"] = _group(row["table"], texts)
+        if _known_by_number(row):
+            row["others"] = self.others(row, texts)
+        if row["group"] and _OWNER[row["table"]][1] in row["cells"]:
+            row.update(group=None, group_id=_mac(self.key, row["group"]))  # the name holds a value
+        if any(column in row["cells"] for column in row["key"]):
+            row["key"] = {}  # so does the key
+        self.held.append(row)
 
     def others(self, row, texts) -> str:
         """Hash of the columns that stay, so that apply knows this row from one with its old number."""
@@ -586,19 +830,19 @@ class _Planner:
         if self.known.spans(new):
             raise ScrubAtRestError("a value would remain after masking", reason="mask-incomplete")
         for s in found:
-            if text[s.start : s.end] == self.known.chosen[s.ref].value:
+            if text[s.start : s.end] == self.known.chosen[s.refs[0]].value:
                 s.kind = "exact"
         return {
             "text": new,
             "old": _mac(self.key, text),
             "new": _mac(self.key, new),
-            "spans": [[s.start, s.end, s.ref, s.kind, s.placeholder] for s in found],
+            "spans": [[s.start, s.end, s.refs, s.kind, s.placeholder] for s in found],
         }
 
     def block_merging_rows(self, store):
         ready, _ = _sort_rows(store, self.rows, "old", self.key)
         for at, column in _would_merge(store.conn, ready):
-            self.block(at.row, column, "entries-would-merge")
+            self.block(at.row, column, "entries-would-merge", _refs_in(at.row))
 
 
 def _unique_keys(conn, table) -> list[list[tuple[str, str]]]:
@@ -687,39 +931,49 @@ def _prepare(path, kind, key, progress):
     timing: dict = {}
     started = time.monotonic()
     with ReadonlyStore(path) as store:
+        marks = _marks(store.conn)  # before the first read: what comes later is new
         known = _choose(store.conn, KINDS[kind], timing, progress)
         chosen_at = time.monotonic()
         planner = _find_places(store, known, key, timing, progress)
         sampled = {table for table, texts in _samples(store.conn) if any(map(known.spans, texts))}
-    places, cuts, by_column = Counter(), Counter(), Counter()
+    kinds, places, cuts, by_column = Counter(), Counter(), Counter(), Counter()
+    tables = defaultdict(Counter)
     for row in planner.rows:
         for column, cell in row["cells"].items():
             by_column[f"{row['table']}.{column}"] += len(cell["spans"])
-            for _, _, ref, span_kind, _ in cell["spans"]:
-                (cuts if span_kind == "cut" else places)[ref] += 1
+            for _, _, refs, span_kind, _ in cell["spans"]:
+                kinds[span_kind == "cut"] += 1
+                for ref in refs:  # a place that two values share counts for each of them
+                    (cuts if span_kind == "cut" else places)[ref] += 1
+                    tables[ref][row["table"]] += 1
     plan = {
         "format": PLAN_FORMAT,
         "kind": kind,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "db": {"path": str(path), **_store_identity(path)},
         "key_id": _key_id(key),
+        "marks": marks,
         "values": [
             {
                 "ref": ref,
+                "id": _mac(key, item.value),
                 "provider": item.provider,
                 "label": item.label_word,
                 "shape": _shape(item.value),
                 "places": places[ref],
                 "cut_places": cuts[ref],
+                "tables": dict(sorted(tables[ref].items())),
             }
             for ref, item in enumerate(known.chosen)
         ],
         "sampled_tables": sorted(sampled),
+        "numbers_left": [[list(refs), places] for refs, places in sorted(planner.numbers_left.items())],
         "summary": {
             "rows": len(planner.rows),
             "values": len(known.chosen),
-            "places": sum(places.values()),
-            "cut_places": sum(cuts.values()),
+            "places": kinds[False],
+            "cut_places": kinds[True],
+            "number_places_left": sum(planner.numbers_left.values()),
             "rows_by_table": _by_table(planner.rows),
             "places_by_column": dict(sorted(by_column.items())),
             "blocked_places_by_column": dict(sorted(planner.blocked.items())),
@@ -729,11 +983,167 @@ def _prepare(path, kind, key, progress):
             **timing,
         },
         "rows": planner.rows,
+        "held_rows": planner.held,
     }
     text = json.dumps(plan)
     if known.spans(text):
         raise ScrubAtRestError("plan would hold a value", reason="plan-holds-value")
     return plan, text
+
+
+# ── Leaving values out, and what came after the plan ────────────────────
+
+
+def _name_values(values: list[dict]) -> list[dict]:
+    """What may be said about a value: its number in the plan, its kind and where it stands."""
+    return [{"number": v["ref"], "kind": v["provider"], "tables": v["tables"]} for v in values]
+
+
+def _without(row: dict, out: set) -> tuple[dict, dict]:
+    """The cells that still hold a value to mask, and the old hashes of those that no longer do."""
+    cells, untouched = {}, {}
+    for column, cell in row["cells"].items():
+        spans = [span for span in cell["spans"] if not out.issuperset(span[2])]
+        if not spans:
+            untouched[column] = cell["old"]
+        elif len(spans) == len(cell["spans"]):
+            cells[column] = cell
+        else:
+            cells[column] = {"old": cell["old"], "new": None, "spans": spans}  # hashed once located
+    return cells, untouched
+
+
+def _owner_now(conn, at) -> str:
+    owner, column = _OWNER[at.row["table"]]
+    return f"{owner}:{_typed(conn, at.row['table'], [column], at.where, at.params)[0][column]}"
+
+
+class _Replanner:
+    """Plans rows again for the values that remain, with the rules and the text prepare had."""
+
+    def __init__(self, conn, key: bytes) -> None:
+        self.conn, self.key, self.taken = conn, key, set()
+        self.keys = {table: keys for table, _, _, keys in _tables(conn)}
+        self.rows, self.blocked, self.groups = [], [], {}
+
+    def block(self, row, cells, reasons):
+        refs = _refs_in({"cells": cells})
+        self.blocked += [_block_entry(row, column, why, refs) for column, why in reasons.items()]
+
+    def add(self, row, cells, untouched):
+        keys = self.keys.get(row["table"], [])
+        in_id = {column: "inside-an-id" for column in cells if _is_identity(column) or column in keys}
+        if in_id or not row["key"]:  # without its key the row cannot be found again
+            return self.block(row, cells, in_id or dict.fromkeys(cells, "inside-an-id"))
+        again = {**row, "cells": cells, "untouched": untouched}
+        if any(map(_is_identity, untouched)):
+            again["id_holds_value"] = True  # one that stays readable, but no output shows it
+        at = _find(self.conn, row, "old", self.key, self.taken)
+        if at is None:  # it changed since prepare: apply skips and names it
+            self.rows.append({**again, "unresolved": True})
+            return None
+        reasons = {}
+        for column, cell in cells.items():
+            old = at.texts[column]
+            new = _splice(old, [(span[0], span[1], span[4]) for span in cell["spans"]])
+            if why := _why_blocked(column, keys, old, new):
+                reasons[column] = why
+            cells[column] = {**cell, "new": _mac(self.key, new)}
+        if reasons:
+            return self.block(row, cells, reasons)
+        if "reasons" in row:
+            place = row["key"] if at.rowid is None else {"_rowid_": at.rowid}
+            again["pk"] = _anchor(self.conn, row["table"], place, cells)
+        if "group_id" in row:
+            again["group"] = self.groups[row["group_id"]] = _owner_now(self.conn, at)
+        self.rows.append(again)
+        return None
+
+    def finish(self):
+        """A copy that changed takes its whole group along, also when only the others gave the name."""
+        for row in self.rows:
+            if row["group"] is None and "group_id" in row:
+                row["group"] = self.groups.get(row["group_id"])
+
+
+def _leave_out(conn, plan: dict, numbers, key: bytes) -> dict:
+    """The plan as if the values with these numbers had not been chosen.
+
+    A place that another value shares is still masked, because it holds that one too. What was
+    blocked is worked out again: two entries may no longer become one, or an id stays as it is.
+    """
+    out = set(numbers)
+    if out - {value["ref"] for value in plan["values"]}:
+        raise ScrubAtRestError("the plan has no value with this number", reason="unknown-value-number")
+    left_out = [value for value in plan["values"] if value["ref"] in out]
+    plan = {**plan, "left_out": left_out, "values": [v for v in plan["values"] if v["ref"] not in out]}
+    if not out:
+        return plan
+    again, held = _Replanner(conn, key), {(r["table"], repr(r["key"])) for r in plan["held_rows"]}
+    rows = [row for row in plan["rows"] if (row["table"], repr(row["key"])) not in held]
+    for row in [*rows, *plan["held_rows"]]:
+        cells, untouched = _without(row, out)
+        if cells == row["cells"] and "reasons" not in row:
+            again.rows.append(row)
+        elif cells == row["cells"]:
+            again.block(row, cells, row["reasons"])
+        elif cells:
+            again.add(row, cells, untouched)
+    again.finish()
+    return {**plan, "rows": again.rows, "summary": {**plan["summary"], "blocked_rows": again.blocked}}
+
+
+def _number_places_left(plan) -> int:
+    """How many places prepare left readable because they hold a number and not a value for sure."""
+    out = {value["ref"] for value in plan["left_out"]}
+    return sum(places for refs, places in plan["numbers_left"] if not out.issuperset(refs))
+
+
+def _require_unblocked(plan) -> None:
+    if plan["summary"]["blocked_rows"]:
+        raise ScrubAtRestError("a value stands where it cannot be masked", reason="blocked-places")
+
+
+NEW_ROWS_NOTE = (
+    "The counts of new rows are a minimum: a new row can carry the number of a deleted one. "
+    "Whether a value is left, only a new prepare can tell."
+)
+
+
+def _look_at_new_rows(conn, plan, ready, key) -> dict:
+    """Count rows above the plan's row numbers that hold a value and are not about to change.
+
+    A minimum, and never a proof that nothing is left: SQLite gives the number of a deleted
+    last row out again, so a new row can stand below the mark.
+    """
+    marks, select = plan["marks"], KINDS[plan["kind"]]
+    planned = {(at.row["table"], at.rowid) for at in ready}
+    values = set(_values_in(ready, plan, key))
+    known = KnownValues([Selection(value, "assignment", "") for value in sorted(values)])
+    out = {value["id"] for value in plan["left_out"]}
+    chosen = {value["id"] for value in plan["values"]}
+    looked, holding, fresh = 0, Counter(), set()
+    for table, columns, _, keys in _tables(conn):
+        if keys != ["_rowid_"]:
+            continue  # no row numbers that tell new from old
+        after = marks["newest"].get(table)
+        for page in _pages(conn, table, columns, keys, {}, None if after is None else (after,)):
+            looked += len(page)
+            for (rowid,), texts in page:
+                if (table, rowid) in planned:
+                    continue
+                texts = [text for text in texts if text]
+                found = {item.value for text in texts for item in select(text)}
+                found = {value for value in found if _mac(key, value) not in out}
+                fresh |= {value for value in found if _mac(key, value) not in chosen}
+                holding[table] += bool(found) or any(known.spans(text) for text in texts)
+    return {
+        "rows_since_prepare": looked,
+        "new_rows_with_a_value": dict(sorted((+holding).items())),
+        "values_not_in_plan": len(fresh),
+        "store_rebuilt_since_prepare": marks["schema_version"] != _schema_version(conn),
+        "new_rows_note": NEW_ROWS_NOTE,
+    }
 
 
 # ── Files ───────────────────────────────────────────────────────────────
@@ -885,13 +1295,18 @@ def _rest(conn, table, cells, where, params, key) -> str:
 
 def _is_planned_row(conn, row, texts, expect, where, params, key) -> bool:
     table, cells = row["table"], row["cells"]
+    untouched = row.get("untouched") or {}  # planned columns whose only value was left out
+    if untouched:
+        now = _typed(conn, table, list(untouched), where, params)[0]
+        if any(not isinstance(now[c], str) or _mac(key, now[c]) != old for c, old in untouched.items()):
+            return False
     if any(not isinstance(texts[c], str) or _mac(key, texts[c]) != cells[c][expect] for c in cells):
         return False
     if row["group"] and _typed(conn, table, [_OWNER[table][1]], where, params) != [{_OWNER[table][1]: _owner_id(row)}]:
         return False
     # Prepare saw the row before the masking and apply after it, so each keeps a hash of its own.
     others = row.get("others" if expect == "old" else "rest")
-    return others is None or others == _rest(conn, table, cells, where, params, key)
+    return others is None or others == _rest(conn, table, {**cells, **untouched}, where, params, key)
 
 
 def _find(conn, row, expect, key, taken) -> _Located | None:
@@ -946,7 +1361,8 @@ def _sort_rows(store, rows, expect, key, chunks=None):
     Each skipped row comes with what changed.
     """
     taken: set = set()
-    found = [(row, _find(store.conn, row, expect, key, taken)) for row in rows]
+    # A row that could not be planned again was not checked either: it stays skipped.
+    found = [(row, None if "unresolved" in row else _find(store.conn, row, expect, key, taken)) for row in rows]
     changed = defaultdict(set)
     for index, (row, at) in enumerate(found):
         if at is None:
@@ -971,7 +1387,9 @@ def _skip_report(skipped) -> dict:
     """Counts by table, and each skipped chunk or row once, by its id."""
     names = {}
     for row, changed in skipped:
-        table, name = (_OWNER[row["table"]][0], {"id": _owner_id(row)}) if row["group"] else (None, None)
+        table, name = (None, None)
+        if row["group"] and not row.get("id_holds_value"):
+            table, name = _OWNER[row["table"]][0], {"id": _owner_id(row)}
         entry = {"table": table or row["table"], "row": name or _row_name(row), "changed": changed}
         names[json.dumps(entry)] = entry
     return {"skipped_rows": _by_table(row for row, _ in skipped), "skipped": list(names.values())}
@@ -1134,6 +1552,17 @@ def _transaction(path, outcome):
             outcome["wal_truncated"] = False  # the change is committed; a later checkpoint finishes
 
 
+@contextmanager
+def _snapshot(path):
+    """Read the store as it stands at one moment, whatever others write meanwhile. Takes no write lock."""
+    with ReadonlyStore(path) as store:
+        store.conn.execute("BEGIN")
+        try:
+            yield store
+        finally:
+            store.conn.execute("ROLLBACK")
+
+
 def _masked(at: _Located) -> dict[str, str]:
     cells = at.row["cells"]
     return {c: _splice(at.texts[c], [(s[0], s[1], s[4]) for s in cell["spans"]]) for c, cell in cells.items()}
@@ -1172,12 +1601,14 @@ def _embedding_changed(at: _Located, new: dict) -> bool:
     return _changes_chunk_text(at.row) and embedding_input(at.texts["content"]) != embedding_input(new["content"])
 
 
-def _values_in(ready, kind) -> list[str]:
+def _values_in(ready, plan, key) -> list[str]:
     """The values themselves, chosen again from the old text, for the undo file and verify.
 
     Not read from the spans: where values overlap, one span stands for several of them.
     """
-    return sorted({item.value for at in ready for text in at.texts.values() for item in KINDS[kind](text)})
+    found = {item.value for at in ready for text in at.texts.values() for item in KINDS[plan["kind"]](text)}
+    out = {value["id"] for value in plan["left_out"]}
+    return sorted(value for value in found if not out or _mac(key, value) not in out)
 
 
 def _derived(conn, at: _Located, new: dict) -> tuple[dict, dict]:
@@ -1218,6 +1649,8 @@ def _mask_row(store, watch, at: _Located, vectors, report) -> dict:
         "texts": at.texts,
         "fields": old_fields,
     }
+    if at.row.get("id_holds_value"):
+        entry["id_holds_value"] = True
     if _embedding_changed(at, new):
         chunk_id = _chunk_of(at.row)
         entry["vectors"] = _mask_vectors(store, watch, chunk_id, vectors.get(chunk_id), report)
@@ -1252,13 +1685,16 @@ def _require_distinct(conn, ready) -> None:
         raise ScrubAtRestError("two entries would become one", reason="entries-would-merge")
 
 
-def _apply_plan(path, plan, key, undo_path, vectors, expect_rows, outcome, about):
+def _apply_plan(path, plan, leave_out, key, undo_path, vectors, expect_rows, outcome, about):
     report = {"rows": Counter(), "vectors_replaced": 0, "vectors_removed": 0, "vectors_kept": 0}
     with _transaction(path, outcome) as (store, watch):
         conn = store.conn
+        plan = _leave_out(conn, plan, leave_out, key)  # again: only now can nothing change any more
+        _require_unblocked(plan)
         ready, skipped = _sort_rows(store, plan["rows"], "old", key)
         _require_ready(ready, expect_rows)
         _require_distinct(conn, ready)  # a name may have been taken since the check before the stop
+        report.update(_look_at_new_rows(conn, plan, ready, key))  # nothing can arrive while we hold the lock
         entries = [_mask_row(store, watch, at, vectors, report) for at in ready]
         changed = {at.row["table"] for at in ready} | set(plan["sampled_tables"])
         report["samples_cleared"] = _clear_samples(conn, watch, changed)
@@ -1276,7 +1712,7 @@ def _apply_plan(path, plan, key, undo_path, vectors, expect_rows, outcome, about
             "key": key.hex(),
             **about,
             "value_count": len(plan["values"]),
-            "values": _values_in(ready, plan["kind"]),
+            "values": _values_in(ready, plan, key),
             "chunks": chunks,
             "rows": entries,
         }
@@ -1328,7 +1764,7 @@ def _value_free(outcome=None):
             yield
     except (Exception, KeyboardInterrupt, SystemExit) as exc:  # an interrupt names the undo file too
         failure = _failure(exc)
-        failure.outcome = dict(outcome or {})
+        failure.outcome.update(outcome or {})
     if failure is not None:
         raise failure
 
@@ -1345,16 +1781,22 @@ def _dry_report(ready, skipped, **more) -> dict:
     }
 
 
-def _require_empty_queue(config) -> None:
-    """Text still waiting to be stored would bring a value back after the services resume."""
+def _queue_files(config) -> int:
+    """How many files of memories still wait to be stored."""
     folder = Path(config.queue_dir)
-    waiting = folder.is_dir() and any(".jsonl" in entry.name for entry in folder.iterdir())
+    waiting = sum(".jsonl" in entry.name for entry in folder.iterdir()) if folder.is_dir() else 0
     fallback = Path(config.db_path).parent / "pending-stores.jsonl"
-    if waiting or (fallback.exists() and fallback.stat().st_size):
+    return waiting + bool(fallback.exists() and fallback.stat().st_size)
+
+
+def _require_empty_queue(config, outcome) -> None:
+    """Text still waiting to be stored would bring a value back after the services resume."""
+    outcome["queue_files_waiting"] = _queue_files(config)
+    if outcome["queue_files_waiting"]:
         raise ScrubAtRestError("memories still wait in the queue", reason="queue-not-empty")
 
 
-def _write(path, same_store, live, body, *, empty_queue=False):
+def _write(path, same_store, live, body, *, queue_outcome=None):
     """Run a write under the existing locks, and under every live gate on the live store."""
     with maintenance._maintenance_lock(path):
         if _is_live(path) != live:
@@ -1365,8 +1807,8 @@ def _write(path, same_store, live, body, *, empty_queue=False):
         config = maintenance.MaintenanceConfig(db_path=path, backup_reuse_max_age_hours=24)
 
         def with_services_stopped():
-            if empty_queue:
-                _require_empty_queue(config)
+            if queue_outcome is not None:
+                _require_empty_queue(config, queue_outcome)
             return body()
 
         with _backup_lock(config):
@@ -1395,6 +1837,7 @@ def prepare(db_path: Path, plan_path: Path, undo_path: Path, *, kind: str = "cre
             **plan["summary"],
             "plan": str(plan_file),
             "key_file": str(key_file),
+            "numbered_values": _name_values(plan["values"]),
             "value_shapes": [
                 {"provider": p, "label": word, "shape": shape, "values": n}
                 for (p, word, shape), n in sorted(shapes.items())
@@ -1411,8 +1854,12 @@ def apply_plan(
     live_approval: str | None = None,
     expect_rows: int | None = None,
     drop_vectors: bool = False,
+    leave_out: tuple[int, ...] = (),
 ) -> dict:
-    """Mask the planned rows. Without ``apply`` it only reports what would change."""
+    """Mask the planned rows. Without ``apply`` it only reports what would change.
+
+    ``leave_out`` names values by their number in the plan. They stay readable where they stand.
+    """
     outcome = {"committed": False, "undo_file_written": False}
     with _value_free(outcome):
         path = _runtime_path(Path(db_path).expanduser().resolve(strict=True))
@@ -1424,42 +1871,57 @@ def apply_plan(
         same_store()
         undo_file = _private_target(undo_path, "undo")
         key = _read_key(undo_file, plan)
-        blocked = plan["summary"]["blocked_rows"]
-        if not apply:
-            with ReadonlyStore(path) as store:
+        whole_plan = plan
+        with _snapshot(path) as store:
+            plan = _leave_out(store.conn, whole_plan, leave_out, key)
+            left_out = _name_values(plan["left_out"])
+            if not apply:
                 ready, skipped = _sort_rows(store, plan["rows"], "old", key)
                 merging = [
                     {"table": at.row["table"], "column": column, "row": _row_name(at.row)}
                     for at, column in _would_merge(store.conn, ready)
                 ]
-            return _dry_report(ready, skipped, blocked_rows=blocked, rows_that_would_merge=merging)
+                arrived = _look_at_new_rows(store.conn, plan, ready, key)
+        if not apply:
+            if _is_live(path):
+                arrived["queue_files_waiting"] = _queue_files(maintenance.MaintenanceConfig(db_path=path))
+            return _dry_report(
+                ready,
+                skipped,
+                blocked_rows=plan["summary"]["blocked_rows"],
+                rows_that_would_merge=merging,
+                left_out=left_out,
+                number_places_left=_number_places_left(plan),
+                **arrived,
+            )
         live = _require_approval(path, live_approval)
         _require_expected_rows(expect_rows)
-        if blocked:
-            raise ScrubAtRestError("a value stands where it cannot be masked", reason="blocked-places")
+        _require_unblocked(plan)
         if live:
             config = maintenance.MaintenanceConfig(db_path=path, backup_reuse_max_age_hours=24)
             _live_requirements(config)
-            _require_empty_queue(config)
+            _require_empty_queue(config, outcome)
         with ReadonlyStore(path) as store:
             ready, _ = _sort_rows(store, plan["rows"], "old", key)
             _require_ready(ready, expect_rows)
             _require_distinct(store.conn, ready)
             vectors = {} if drop_vectors else _new_vectors(store, ready)
         started = time.monotonic()
-        about = {"plan_sha256": plan_sha, "approval": live_approval}
+        about = {"plan_sha256": plan_sha, "approval": live_approval, "left_out": left_out}
         report = _write(
             path,
             same_store,
             live,
-            lambda: _apply_plan(path, plan, key, undo_file, vectors, expect_rows, outcome, about),
-            empty_queue=True,
+            lambda: _apply_plan(path, whole_plan, leave_out, key, undo_file, vectors, expect_rows, outcome, about),
+            queue_outcome=outcome,
         )
         return {
             "dry_run": False,
             **outcome,
             **report,
-            "complete": not report["skipped_rows"],
+            "left_out": left_out,
+            "number_places_left": _number_places_left(plan),
+            "whole_plan_applied": not report["skipped_rows"],  # says nothing about newer rows
             "window_seconds": round(time.monotonic() - started, 3),
             "undo_file_warning": UNDO_WARNING,
         }
@@ -1506,8 +1968,43 @@ def undo(
             **report,
             "complete": not report["skipped_rows"],
             "window_seconds": round(time.monotonic() - started, 3),
+            "undo_file": str(Path(undo_path).expanduser().absolute()),
             "undo_file_warning": UNDO_WARNING,
         }
+
+
+def forget_undo(undo_path: Path, *, apply: bool = False, owner_approval: str | None = None) -> dict:
+    """Remove the undo file and its key for good, once the owner has said so.
+
+    Without ``apply`` it only says what would go. Nothing else in this module calls it.
+    """
+    outcome = {"removed": []}
+    with _value_free(outcome):
+        path = Path(undo_path).expanduser().absolute()
+        data, _ = _read_private(path, UNDO_FORMAT)
+        files, key_path = [path], _key_path(path)
+        if os.path.lexists(key_path) and _read_private(key_path, KEY_FORMAT)[0]["key"] == data["key"]:
+            files.append(key_path)
+        report = {
+            "files": [str(file) for file in files],
+            "holds_values": len(data["values"]),
+            "holds_rows": len(data["rows"]),
+            "note": "After this, undo and verify cannot run for this masking. Older backups and disk snapshots "
+            "can still hold a copy of these files.",
+        }
+        if not apply:
+            return {"dry_run": True, **outcome, **report}
+        if len((owner_approval or "").strip()) < MIN_APPROVAL_CHARS:
+            raise ScrubAtRestError("removing the undo needs the owner's word", reason="owner-approval-required")
+        for file in files:  # the one with the values first
+            os.unlink(file)
+            outcome["removed"].append(str(file))
+        folder = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
+        return {"dry_run": False, **outcome, **report, "approval": owner_approval}
 
 
 _SPECIAL = re.compile(r"[^A-Za-z0-9_.~-]")  # what JSON or URL encoding may change
@@ -1537,7 +2034,7 @@ class _Spelled:
     """Every spelling of a value written out, so that verify has a matcher of its own as well."""
 
     def __init__(self, value: str) -> None:
-        head = value[: _public_chars(value) + CUT_START_CHARS]
+        head = value[: _proof_chars(value)]
         # Each form, with the shortest start of it that still counts as the value.
         self.forms = {spell(value): spell(head) for spell in _spellings()}
         self.heads = set(self.forms.values())
@@ -1552,21 +2049,32 @@ class _Spelled:
                 yield at, at + len(form)
                 at = text.find(form, at + 1)
 
-    def is_cut(self, text: str) -> bool:
-        return any(
-            text.endswith(form[:size])
+    def cut_start(self, text: str) -> int | None:
+        sizes = [
+            size
             for form, head in self.forms.items()
             for size in range(len(head), min(len(form), len(text) + 1))
-        )
+            if text.endswith(form[:size])
+        ]
+        return len(text) - max(sizes) if sizes else None
 
 
 def _count_left(text: str, needle: _Needle, spelled: _Spelled) -> tuple[int, int]:
-    """Whole places and cut-off starts of one value. A place counts if either matcher sees it."""
+    """Whole places and cut-off starts of one value. A place counts if either matcher sees it.
+
+    What prepare leaves readable, because it is a number and not the value for sure, does not count.
+    """
     whole, reach = 0, 0
-    for start, end in sorted([*(m.span() for m in needle.full.finditer(text)), *spelled.spans(text)]):
+    places = sorted([*(m.span() for m in needle.full.finditer(text)), *spelled.spans(text)])
+    for start, end in places:
         whole += start >= reach
         reach = max(reach, end)
-    return whole, int(needle.cut_start(text) is not None or spelled.is_cut(text))
+    cut = needle.cut_start(text)
+    starts = [start for start in (cut[0] if cut and cut[1] else None, spelled.cut_start(text)) if start is not None]
+    if not starts:
+        return whole, 0
+    replaced, _ = _without_numbers(text, [(min(starts), len(text))], places, min(starts))
+    return whole, int(bool(replaced[0]))
 
 
 class _Search:

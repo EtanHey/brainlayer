@@ -112,6 +112,16 @@
         "target": "subprocess.SubprocessError"
       }
     },
+    "04d47ea8f5bdb1ee2c2c433e01a02b659518cc1768e30b65bab2658c5129a5f4": {
+      "non_cloud_purpose": "Exception class only: a local launchctl query, start or stop of BrainBar's own jobs gave no clear answer during a maintenance hold. No network and no model sender.",
+      "site": {
+        "call_sha256": "cc683a58fabd9cf77fdd68bfe74e2a582706ccd4edb71e3d47fa4b6254b91911",
+        "kind": "callable_reference",
+        "owner": "<module>.MaintenanceHold._start_job",
+        "path": "src/brainlayer/maintenance_control.py",
+        "target": "subprocess.SubprocessError"
+      }
+    },
     "062e096a44e8f63c1d329c9ec3500133905d9747ed03d5afac4e26d632cc13c4": {
       "non_cloud_purpose": "Private retirement build/probe/validation harness; positive controls are blocked before sending",
       "site": {
@@ -2392,16 +2402,6 @@
         "target": "subprocess.CompletedProcess"
       }
     },
-    "4cfbbba044e834cd9083cbfff425d1a75e5e7edb974d52f5a83d54417641cc3c": {
-      "non_cloud_purpose": "Owner-only local Unix supervisor status and token-owned pause/resume for an inherited maintenance writer lease; subprocess only reads operator launchctl disabled state. No model sender.",
-      "site": {
-        "call_sha256": "2457c632a240c5d04ceca47c88a9aa08fae573cb4a7ba17ada66484a14b8d96b",
-        "kind": "generic_send",
-        "owner": "<module>.MaintenanceHold._restore",
-        "path": "src/brainlayer/maintenance_control.py",
-        "target": "self.client.request"
-      }
-    },
     "4d0804ab4265b75dfa639328f8eb873218858ff3a5bcdfa8ec88133ebb5382a3": {
       "non_cloud_purpose": "Retained module dependency binding: scripts/ci/run_with_deadline.py <module>",
       "site": {
@@ -4576,6 +4576,16 @@
         "target": "import ctypes"
       }
     },
+    "921b44e83b13b4a6fe239cd6ff8972dd921013e699fdd71e43e54d9abaa1ce9a": {
+      "non_cloud_purpose": "Owner-only local Unix supervisor status and token-owned pause/resume for an inherited maintenance writer lease; subprocess only reads operator launchctl disabled state. No model sender.",
+      "site": {
+        "call_sha256": "2ca59a9a197adc236264452700479a3225bcf32e90017df8987b263cfbef8425",
+        "kind": "generic_send",
+        "owner": "<module>.MaintenanceHold._resume_components",
+        "path": "src/brainlayer/maintenance_control.py",
+        "target": "self.client.request"
+      }
+    },
     "927a85f3b3d2368b5579918e4e1d51caa3da82ceedb1f3d40c5f73423e0cba5e": {
       "non_cloud_purpose": "Catch local sysctl probe failures and defer backup admission; exception type metadata only, no model sender.",
       "site": {
@@ -6730,16 +6740,6 @@
         "target": "import subprocess"
       }
     },
-    "d08208741ef7e73bca425612f5d51e044379dc1c851039e3b6ad93361f898c7a": {
-      "non_cloud_purpose": "Owner-only local Unix supervisor status and token-owned pause/resume for an inherited maintenance writer lease; subprocess only reads operator launchctl disabled state. No model sender.",
-      "site": {
-        "call_sha256": "2ca59a9a197adc236264452700479a3225bcf32e90017df8987b263cfbef8425",
-        "kind": "generic_send",
-        "owner": "<module>.MaintenanceHold._restore",
-        "path": "src/brainlayer/maintenance_control.py",
-        "target": "self.client.request"
-      }
-    },
     "d0a0faf117ea1c5e7002b75b3295c942aa892164c483198c93b78f85d604b8b0": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/health_check.py <module>._brainbar_request",
       "site": {
@@ -7380,6 +7380,16 @@
         "target": "subprocess.run"
       }
     },
+    "e84b18e10d9a120b29685f0bcc6398eecfdb4572c9dcc1a2c7be1c77b4636802": {
+      "non_cloud_purpose": "Owner-only local Unix supervisor status and token-owned pause/resume for an inherited maintenance writer lease; subprocess only reads operator launchctl disabled state. No model sender.",
+      "site": {
+        "call_sha256": "2457c632a240c5d04ceca47c88a9aa08fae573cb4a7ba17ada66484a14b8d96b",
+        "kind": "generic_send",
+        "owner": "<module>.MaintenanceHold._resume_components",
+        "path": "src/brainlayer/maintenance_control.py",
+        "target": "self.client.request"
+      }
+    },
     "e927a0456e517fa5c92181e8f0b145e8251042c20ab0088e79c88b035bde3b5b": {
       "non_cloud_purpose": "Local Git rev-parse --verify commit peeling after the fresh source fetch; equality with the supplied SHA rejects annotated tags, blobs and trees before ancestry/build admission. Explicit bounded argv; no network or model sender.",
       "site": {
@@ -7766,6 +7776,16 @@
         "owner": "<module>",
         "path": "src/brainlayer/eval/phoenix_gate/phoenix_client.py",
         "target": "import urllib.error"
+      }
+    },
+    "f27520b233f29240809021a5353dbf8eb3c46192cb16082ccbc32e3d9d88f6bb": {
+      "non_cloud_purpose": "Exception class only: a local launchctl query, start or stop of BrainBar's own jobs gave no clear answer during a maintenance hold. No network and no model sender.",
+      "site": {
+        "call_sha256": "cc683a58fabd9cf77fdd68bfe74e2a582706ccd4edb71e3d47fa4b6254b91911",
+        "kind": "callable_reference",
+        "owner": "<module>.MaintenanceHold._job_loaded",
+        "path": "src/brainlayer/maintenance_control.py",
+        "target": "subprocess.SubprocessError"
       }
     },
     "f280daab567b90239f3ba6799c15f1a31f403504ba5b9e47d1b00fb6cca32fb7": {
