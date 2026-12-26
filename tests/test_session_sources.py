@@ -497,15 +497,31 @@ def test_a_unit_larger_than_a_part_goes_alone_with_its_size_in_the_log(home, job
     assert (small["bundled_source_bytes"], small["larger_than_one_part"]) == (10, False)
 
 
-def test_a_backlog_part_waits_when_the_disk_has_no_room(home, job):
-    old_files(home, ".grok/sessions", 3, first_age=10 * DAY)
-    job.space = disk_space.DiskSpace(20 * GIB, 20 * GIB, 0, "test", "now")
+@pytest.mark.parametrize(
+    "room",
+    [0, 1_310_720, 2 * 1024**2, None, "available"],
+    ids=["none", "snapshot", "overhead", "during-write", "available"],
+)
+def test_a_backlog_part_waits_when_the_disk_has_no_room(home, job, room, monkeypatch):
+    put(home, ".codex/sessions/new.jsonl.zst", age=5 * DAY)
+    put(home, ".codex/sessions/one.jsonl.zst", os.urandom(1024**2), age=10 * DAY)
+
+    def space(*args, **kwargs):
+        remaining = room
+        if remaining == "available":
+            return disk_space.DiskSpace(20 * GIB, 20 * GIB, 0, "test", "now")
+        if remaining is None:
+            growing = any(p.stat().st_size > 100_000 for p in job.staging.glob(".*backlog*.tmp"))
+            remaining = 0 if growing else GIB
+        return disk_space.DiskSpace(100 * GIB, 2 * GIB + remaining, 98 * GIB - remaining, "test", "now")
+
+    monkeypatch.setattr(disk_space, "measure_disk_space", space)
 
     assert jsonl_backup.main() == 0
 
     assert job.nightly_rows()[-1]["uploaded"] is True
     assert not list(job.staging.glob("*backlog*"))
-    assert job.coverage()["backlog"]["files_waiting"] == 2
+    assert job.coverage()["backlog"]["files_waiting"] == 1
     assert job.coverage()["backlog"]["problem"] == "not enough free disk space for the next part"
 
 

@@ -200,6 +200,13 @@ folder inside every archive ever made, so rows are never moved, removed or inser
   still count by the last listing that worked, and gives its date.
 - **A second run on one date** uses the same archive name. It replaces the first archive only when tonight's
   listing has that very archive, by id and checksum. Otherwise the first one is moved aside and sent again.
+- **Unconfirmed nightly uploads** have a hidden `.pending` marker naming the archive and its SHA-256.
+  Keep the two together. After a successful night, even one with no new files, the job retries those
+  exact bytes. The original archive date on disk counts toward the three-night alarm. A dated file
+  alone, including a local-only backup, does not authorize an upload.
+- Store and coverage copies have private, marked folders. After a day the job removes a leftover
+  folder only when the marker matches that folder and every entry is an expected regular file.
+  It names unmarked or unexpected folders on stderr and leaves them in place.
 
 ### Old files of an added source
 
@@ -214,6 +221,9 @@ parts of older files, newest first, T3's provider folders before all others.
 | Parts per run | 3 | |
 | Time for all parts | 45 min, and never past the job's own limit | `BRAINLAYER_BACKUP_TIMEOUT_SECONDS` |
 | Free disk left after a part | 45 GiB on an M4, 15 GiB elsewhere, and always 2 GiB of raw free space | |
+
+The space check allows for the whole archive, tar and compression overhead, and the largest simultaneous
+copy. It checks raw free space again while writing snapshots and the compressed archive.
 
 Each part is its own archive (`claude-jsonl-backlog-...`), recorded before the next one starts, with a
 row in `jsonl-backup-backlog.log`. A part that fails changes nothing about the nightly run. If its
