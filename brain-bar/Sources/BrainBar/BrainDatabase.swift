@@ -2873,8 +2873,7 @@ final class BrainDatabase: @unchecked Sendable {
         }
     }
 
-    /// The five counts by reading every note five times, in one transaction. The dashboard takes them only while a
-    /// text count is on show. Its other rounds use `SignalCoverageCounter`, whose numbers are tested against these.
+    /// Single-transaction reference for tests. The running dashboard uses SignalCoverageCounter for both modes.
     func dashboardSignalCoverageSnapshot() throws -> SignalCoverageSnapshot {
         try withReadTransaction {
             let counts = try dashboardSignalCoverageCounts()
@@ -2991,6 +2990,13 @@ final class BrainDatabase: @unchecked Sendable {
     }
 
 
+    /// Same routing as the knowledge FTS triggers in vector_store.py, for chunks aliased as c.
+    func knowledgeClassPredicate() throws -> String {
+        try columnNames(of: "chunks").contains("content_class")
+            ? "COALESCE(c.content_class, 'knowledge') NOT IN ('operational', 'test', 'benchmark', 'cold')"
+            : "1"
+    }
+
     private func dashboardSignalCoverageCounts() throws -> (
         eligibleChunkCount: Int,
         ftsEligibleChunkCount: Int,
@@ -3000,13 +3006,8 @@ final class BrainDatabase: @unchecked Sendable {
     ) {
         transactionLock.lock()
         defer { transactionLock.unlock() }
-        guard let db else { throw DBError.notOpen }
         let searchableWhereClause = try searchableChunkWhereClause(alias: "c", includeHiddenSources: true)
-        // Keep this route identical to vector_store.py's knowledge FTS triggers.
-        let columns = try tableColumns(name: "chunks", on: db)
-        let knowledgeWhereClause = columns.contains("content_class")
-            ? searchableWhereClause + " AND COALESCE(c.content_class, 'knowledge') NOT IN ('operational', 'test', 'benchmark', 'cold')"
-            : searchableWhereClause
+        let knowledgeWhereClause = searchableWhereClause + " AND " + (try knowledgeClassPredicate())
         return (
             eligibleChunkCount: try scalarInt("SELECT COUNT(*) FROM chunks AS c WHERE \(searchableWhereClause)"),
             ftsEligibleChunkCount: try scalarInt("SELECT COUNT(*) FROM chunks AS c WHERE \(knowledgeWhereClause)"),

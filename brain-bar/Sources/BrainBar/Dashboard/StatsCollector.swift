@@ -344,12 +344,7 @@ final class StatsCollector: ObservableObject {
         }
         let coverageCounter = SignalCoverageCounter(path: dbPath, openConfiguration: databaseOpenConfiguration)
         self.signalCoverageProvider = signalCoverageProvider ?? { includeTextCounts in
-            guard includeTextCounts else { return try coverageCounter.snapshot() }
-            // All five numbers from one transaction, so that they describe the same moment.
-            let backgroundDatabase = BrainDatabase(path: dbPath, openConfiguration: databaseOpenConfiguration)
-            defer { backgroundDatabase.close() }
-            backgroundDatabase.reopenIfNeeded()
-            return try backgroundDatabase.dashboardSignalCoverageSnapshot()
+            try coverageCounter.snapshot(includeTextCounts: includeTextCounts)
         }
         self.signalCoverageStartDelay = max(0, signalCoverageStartDelay)
         self.signalCoverageRefreshInterval = max(1, signalCoverageRefreshInterval)
@@ -602,7 +597,7 @@ final class StatsCollector: ObservableObject {
         }
     }
 
-    /// The classic window's Details show the two text-index counts; nothing else on screen does.
+    /// The classic window's Details and the stalled-search menu can request text coverage.
     func setShowsTextCoverage(_ shown: Bool) {
         guard showsTextCoverage != shown else { return }
         showsTextCoverage = shown
@@ -620,6 +615,12 @@ final class StatsCollector: ObservableObject {
             return
         }
 
+        // Keep the last vector measurement, but don't advertise text coverage while a new
+        // count is incomplete. Only a successful round can restore the exact-words claim.
+        if includeTextCounts, stats.textCoverageIsAvailable {
+            stats = stats.withSignalCoverage(.init(eligibleChunkCount: stats.signalEligibleChunkCount,
+                                                   vectorIndexedChunkCount: stats.vectorIndexedChunkCount))
+        }
         lastSignalCoverageIncludedText = includeTextCounts
         signalCoverageGeneration += 1
         let generation = signalCoverageGeneration

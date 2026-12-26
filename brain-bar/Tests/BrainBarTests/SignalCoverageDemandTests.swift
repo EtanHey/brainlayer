@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import BrainBar
 
-/// The text counts read every note five times, so they are taken only while something shows them.
+/// The text counts read every note and both indexes, so they are taken only while something shows them.
 @MainActor
 final class SignalCoverageDemandTests: XCTestCase {
     private final class Provider: @unchecked Sendable {
@@ -84,6 +84,40 @@ final class SignalCoverageDemandTests: XCTestCase {
         await refresh(collector, force: true)
         XCTAssertEqual(provider.asked, [false, true, false])
         XCTAssertNil(keywordCoverage(collector), "An old count must not pass for a current one")
+    }
+
+    func testUnfinishedTextRefreshCannotKeepAnOldExactWordsClaim() async {
+        let provider = Provider(), collector = makeCollector(provider)
+        defer { collector.stop() }
+        collector.menuNeedsTextCoverage = { true }
+        await refresh(collector, force: true)
+        XCTAssertEqual(keywordCoverage(collector), 1)
+        provider.textCountsFail = true
+        await refresh(collector, force: true)
+        XCTAssertFalse(collector.stats.textCoverageIsAvailable)
+        XCTAssertNil(keywordCoverage(collector))
+        XCTAssertEqual(collector.stats.vectorBacklogCount, 3)
+        provider.textCountsFail = false
+        await refresh(collector, force: true)
+        XCTAssertEqual(keywordCoverage(collector), 1)
+    }
+
+    func testStopDuringTextCountCancelsAndDiscardsTheResult() async {
+        let provider = Provider(), collector = makeCollector(provider)
+        collector.menuNeedsTextCoverage = { true }
+        provider.duringFirst = {
+            DispatchQueue.main.sync {
+                MainActor.assumeIsolated {
+                    XCTAssertFalse(collector.stats.textCoverageIsAvailable)
+                    collector.stop()
+                }
+            }
+            XCTAssertTrue(Task.isCancelled)
+        }
+        await refresh(collector, force: true)
+        XCTAssertEqual(provider.asked, [true])
+        XCTAssertFalse(collector.stats.textCoverageIsAvailable)
+        XCTAssertNil(collector.lastSignalCoverageMeasuredAt)
     }
 
     func testOpeningTheClassicDetailsDuringACountCountsTheTextIndexesNext() async {
