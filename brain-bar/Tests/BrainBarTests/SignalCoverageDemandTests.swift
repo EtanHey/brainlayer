@@ -92,6 +92,27 @@ final class SignalCoverageDemandTests: XCTestCase {
         XCTAssertEqual(collector.lastSignalCoverageMeasuredAt, clock.now)
     }
 
+    func testATextCountOlderThanAnHourIsNoLongerShown() async {
+        let provider = Provider(), clock = Clock(), collector = makeCollector(provider, clock: clock)
+        defer { collector.stop() }
+        let menu = Menu()
+        collector.menuNeedsTextCoverage = { menu.needsText }
+        await refresh(collector, force: true)
+        menu.needsText = false
+        let countedAt = clock.now
+        clock.now = countedAt + 3_600
+        await refresh(collector, force: true)
+        XCTAssertEqual(keywordCoverage(collector), 1)
+        XCTAssertEqual(collector.lastTextCoverageMeasuredAt, countedAt)
+        clock.now = countedAt + 3_601
+        await refresh(collector, force: true)
+        XCTAssertEqual(provider.asked, [true, false, false])
+        XCTAssertNil(keywordCoverage(collector))
+        XCTAssertNil(collector.lastTextCoverageMeasuredAt)
+        XCTAssertTrue(collector.stats.signalCoverageIsAvailable)
+        XCTAssertEqual(collector.stats.vectorBacklogCount, 3)
+    }
+
     func testTextRecountKeepsTheLastMeasurementUntilFailure() async {
         let provider = Provider(), clock = Clock(), collector = makeCollector(provider, clock: clock)
         defer { collector.stop() }

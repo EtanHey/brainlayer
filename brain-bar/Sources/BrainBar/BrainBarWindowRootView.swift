@@ -2475,6 +2475,12 @@ private struct BrainBarSignalCoveragePanel: View {
         ]
     }
 
+    /// The button's own label replaces what it contains, so the time has to be said here too.
+    private var spokenTitle: String {
+        guard let textMeasuredAt, stats.textCoverageIsAvailable else { return "Signal coverage" }
+        return "Signal coverage, text counted \(textMeasuredAt.formatted(date: .omitted, time: .shortened))"
+    }
+
     private func setVectorDetail(_ open: Bool) {
         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
             isVectorDetailExpanded = open
@@ -2485,7 +2491,7 @@ private struct BrainBarSignalCoveragePanel: View {
         BrainBarDisclosureRow(
             isExpanded: $isExpanded,
             accessibilityIdentifier: "brainbar.dashboard.signal-coverage-disclosure",
-            accessibilityLabel: "Signal coverage",
+            accessibilityLabel: spokenTitle,
             chevronPlacement: .trailing,
             retainsContentWhenCollapsed: true,
             onAnimationCompleted: onAnimationCompleted

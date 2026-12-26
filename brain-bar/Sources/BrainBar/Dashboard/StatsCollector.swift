@@ -626,14 +626,19 @@ final class StatsCollector: ObservableObject {
                                                vectorIndexedChunkCount: stats.vectorIndexedChunkCount))
     }
 
-    private func invalidateReplacedTextCoverage() {
-        guard lastTextCoverageMeasuredAt != nil, textCoverageStore != BrainDatabase.FileIdentity(path: dbPath) else { return }
-        clearTextCoverage()
-        lastSignalCoverageAttemptedAt = nil
+    private func invalidateStaleTextCoverage() {
+        guard let countedAt = lastTextCoverageMeasuredAt else { return }
+        if textCoverageStore != BrainDatabase.FileIdentity(path: dbPath) {
+            clearTextCoverage()
+            lastSignalCoverageAttemptedAt = nil
+        } else if abs(nowProvider().timeIntervalSince(countedAt)) > 3_600 {
+            // The menu shows no time and Details no day, so an old count would pass for a current one.
+            clearTextCoverage()
+        }
     }
 
     private func requestSignalCoverageRefresh(force: Bool) {
-        invalidateReplacedTextCoverage()
+        invalidateStaleTextCoverage()
         guard signalCoverageTask == nil else { return }
         let now = nowProvider()
         let includeTextCounts = needsTextCoverage
@@ -673,7 +678,7 @@ final class StatsCollector: ObservableObject {
         guard !isStopped, generation == signalCoverageGeneration else { return }
         signalCoverageTask = nil
         isSignalCoverageRefreshing = false
-        invalidateReplacedTextCoverage()
+        invalidateStaleTextCoverage()
         lastSignalCoverageAttemptedAt = nowProvider()
         // A replacement can land after the last read, before the main actor publishes it.
         let currentStore = BrainDatabase.FileIdentity(path: dbPath)
@@ -846,7 +851,7 @@ final class StatsCollector: ObservableObject {
             }
             requestSignalCoverageRefresh(force: force)
         case .failure(let error):
-            invalidateReplacedTextCoverage()
+            invalidateStaleTextCoverage()
             stats = applyingWatcherProcessResultIfCurrent(
                 to: stats,
                 candidate: watcherProcess,
@@ -1198,6 +1203,7 @@ final class StatsCollector: ObservableObject {
         collector.heartbeat = heartbeat
         collector.lastDataFetchedAt = lastDataFetchedAt
         collector.lastSignalCoverageMeasuredAt = stats.signalCoverageIsAvailable ? lastDataFetchedAt : nil
+        collector.lastTextCoverageMeasuredAt = stats.textCoverageIsAvailable ? lastDataFetchedAt : nil
         collector.lastFetchError = lastFetchError
         collector.snapshotFreshnessState = snapshotFreshnessState
         return collector

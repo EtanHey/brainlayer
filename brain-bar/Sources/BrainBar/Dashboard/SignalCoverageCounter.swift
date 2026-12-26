@@ -267,12 +267,13 @@ private struct CoverageScan {
         }
     }
 
-    /// Index walks end on a short page. Only the note walk has a fixed upper bound.
+    /// Index walks end on a short page. Only the note walk has a fixed upper bound, so a walk
+    /// that new rows keep ahead of gives up after 20 million rows.
     /// Each statement is finalized (ending its implicit read) before pausing.
     private func rows(_ table: String, through end: Int64 = .max, selecting columns: String,
                       visit: (OpaquePointer) -> Void) throws {
         var next = Int64.min
-        while true {
+        for _ in 0..<10_000 {
             var last: Int64?
             var count = 0
             try database.forEachRow("""
@@ -287,6 +288,7 @@ private struct CoverageScan {
             guard count == limit, let last, last < end else { return }
             next = last + 1
         }
+        throw SignalCoverageCounter.Failure.storeKeepsChanging
     }
 
     /// The vector-only rounds must stay on the small covering indexes. Finish ties by
