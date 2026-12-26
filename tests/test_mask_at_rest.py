@@ -1,5 +1,6 @@
 """Masking chosen stored values in place: synthetic values on synthetic stores only."""
 
+import base64
 import fcntl
 import json
 import os
@@ -9,13 +10,15 @@ import string
 import subprocess
 import sys
 import textwrap
+from collections import Counter
 from types import SimpleNamespace
-from urllib.parse import quote
+from urllib.parse import quote, quote_plus, unquote, unquote_plus
 
 import pytest
 from typer.testing import CliRunner
 
 from brainlayer import mask_at_rest as mask
+from brainlayer import number_mask, personal_numbers
 from brainlayer.cli import app
 from brainlayer.scrub_at_rest import ScrubAtRestError
 from brainlayer.vector_store import VectorStore, serialize_f32
@@ -156,15 +159,150 @@ def test_only_strongly_labelled_values_are_chosen(text, chosen):
     assert [item.value for item in found] == ([VALUE] if chosen else [])
 
 
-def test_a_provider_token_needs_a_label_too():
-    token = made_up(4, 36, "ghp_")
-    assert mask.scrub_secrets(f"blob = {token}").redactions
-    assert not mask.select_credentials(f"blob = {token}")
-    assert [item.value for item in mask.select_credentials(f"blob = {token}; my_token = {VALUE}")] == [VALUE]
-    assert [item.value for item in mask.select_credentials(f"my_token = {token}")] == [token]
+def shaped(seed: int, start: str, alphabet: str, length: int) -> str:
+    """A made-up value of a provider's shape, never checked for randomness."""
+    return start + "".join(random.Random(seed).choices(alphabet, k=length))
+
+
+ALNUM, HEX = string.ascii_letters + string.digits, "0123456789abcdef"
+# Provider, start, alphabet, length. The starts are put together at run time.
+SHAPES = {
+    "context7": ("ctx7sk" + "-", HEX, 32),
+    "anthropic": ("sk-" + "ant-api03-", ALNUM, 90),
+    "stripe": ("sk_" + "live_", ALNUM, 24),
+    "stripe short": ("rk_" + "live_", string.ascii_lowercase + string.digits, 16),
+    "stripe test mode": ("sk_" + "test_", ALNUM, 24),
+    "openai": ("sk-" + "proj-", ALNUM, 48),
+    "openai hex": ("sk" + "-", HEX, 32),
+    "aws": ("AK" + "IA", string.ascii_uppercase + "234567", 16),
+    "github": ("gh" + "p_", ALNUM, 36),
+    "slack": ("xox" + "b-1029384756-", ALNUM, 24),
+    "google": ("AI" + "zaSy", ALNUM, 33),
+    "google_oauth_access": ("ya" + "29.a0", ALNUM, 60),
+    "google_oauth_refresh": ("1/" + "/0", ALNUM, 60),
+    "google_client_secret": ("GOC" + "SPX-", ALNUM, 28),
+    "gitlab": ("gl" + "pat-", ALNUM, 20),
+    "supabase": ("sb" + "p_", HEX, 40),
+    "supabase secret": ("sb_" + "secret_", ALNUM, 31),
+    "sendgrid": ("S" + "G.aB3dE5gH7jK9mN1pQ2rS4t.", ALNUM, 43),
+    "groq": ("gs" + "k_", ALNUM, 52),
+    "tailscale": ("ts" + "key-auth-k7Rt2mQx9CNTRL-", ALNUM, 32),
+    "vercel": ("vc" + "p_", ALNUM, 24),
+    "notion": ("nt" + "n_", ALNUM, 46),
+    "telegram_bot": ("918273645" + ":AA", ALNUM, 33),
+}
+
+
+def web_token(seed: int = 40, form=json.dumps, **claims) -> str:
+    """A made-up web token whose body holds these claims. Its signature is random text."""
+    parts = (json.dumps({"alg": "HS256", "typ": "JWT"}), form(claims))
+    head = [base64.urlsafe_b64encode(p.encode()).decode().rstrip("=") for p in parts]
+    return ".".join([*head, made_up(seed, 43)])
+
+
+def values_chosen(text):
+    return [item.value for item in mask.select_credentials(text)]
+
+
+@pytest.mark.parametrize("text", ["the note says {v} and no more", "cache_id = {v}", "https://x.test/?q={v}&n=1"])
+@pytest.mark.parametrize("name", SHAPES)
+def test_a_known_provider_shape_needs_no_label_and_no_randomness(name, text):
+    for seed in range(20):
+        start, alphabet, length = SHAPES[name]
+        value = shaped(seed, start, alphabet, length)
+        assert values_chosen(text.format(v=value)) == [value]
+
+
+def test_every_provider_family_can_be_chosen_without_a_label():
+    from brainlayer.pipeline import secret_scrub
+
+    families = {p.provider for p in secret_scrub._PROVIDER_PATTERNS} - {"exa_labeled"}  # an ordinary UUID
+    assert set(secret_scrub._STARTS) == families
+    assert {name.split()[0] for name in SHAPES} | {"service_role"} == families
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "gh" + "p_" + "0" * 36,
+        "gh" + "p_" + "x" * 36,
+        "gh" + "p_" + "abc1" * 9,
+        "sk" + "-" + "1234567890" + "abcdef" + "1234567890" + "abcdef",
+        "sk-" + "proj-" + "your-key-goes-right-here-please",
+        "sk-" + "ant-api03-" + "example" + "aB3dE5gH7jK9mN1pQ2rS",
+        "AK" + "IA" + "IOSFODNN7" + "EXAMPLE",
+        "sk" + "-estimator-doc-link-fitted",
+        "sk" + "-toggleable__content--fitted",
+        "sk" + "-container-id-10-parallel-item",
+        "1/" + "/some-folder-with-a-long-name",
+        "1/" + "/0f3a9c1e-1b2c-4d5e-8f90-a1b2c3d4e5f7",
+        "pk_" + "live_" + "aB3dE5gH7jK9mN1pQ2rS4tU6",
+        "sb_" + "publishable_" + "aB3dE5gH7jK9mN1pQ2rS4tU6",
+    ],
+)
+@pytest.mark.parametrize("text", ["see {v} there", "api_key = {v}"])
+def test_examples_names_and_public_values_stay_out(value, text):
+    assert values_chosen(text.format(v=value)) == []
+
+
+@pytest.mark.parametrize(
+    "claims,bare,weak_label,secret_label",
+    [
+        ({"iss": "supabase", "role": "service_role"}, True, True, True),
+        ({"iss": "supabase", "role": "anon"}, False, False, False),
+        ({"iss": "supabase-demo", "role": "service_role"}, False, False, False),  # printed in Supabase's docs
+        ({"iss": "somebody", "role": "authenticated"}, False, False, True),
+        ({"iss": "somebody", "sub": "service_role"}, False, False, True),
+    ],
+)
+@pytest.mark.parametrize(
+    "form",
+    [
+        json.dumps,
+        lambda claims: json.dumps(claims, indent=4),  # Supabase's own key generator signs indented text
+        lambda claims: json.dumps(claims, indent=4).replace("{\n", "{  \n"),
+        lambda claims: json.dumps(claims, indent="\t").replace("\n", "\r\n"),
+        lambda claims: "{\t" + json.dumps(claims)[1:],
+    ],
+    ids=["compact", "indented", "spaced", "windows", "tab"],
+)
+def test_a_web_token_is_chosen_by_its_own_role(claims, bare, weak_label, secret_label, form):
+    token = web_token(form=form, **claims)
+    for text, expected in (
+        (f"here {token} stands", bare),
+        (f"api={token}", weak_label),
+        (f"SERVICE_ROLE_KEY={token}", weak_label),
+        (f"api_key={token}", secret_label),
+    ):
+        assert values_chosen(text) == ([token] if expected else [])
+
+
+def test_a_web_token_with_an_unreadable_body_needs_a_label_that_names_a_secret():
+    head, _, signature = web_token(role="service_role").split(".")
+    broken = f"{head}.eyJ{made_up(41, 60)}.{signature}"
+    assert values_chosen(f"here {broken} stands") == [] and values_chosen(f"cache_key={broken}") == []
+    assert values_chosen(f"access_token={broken}") == [broken]
+
+
+def test_an_unlabelled_provider_key_is_masked_verified_and_put_back(db):
+    keys = [shaped(50, *SHAPES["stripe"]), shaped(51, *SHAPES["supabase"]), web_token(role="service_role")]
+    public = web_token(43, role="anon")
+    for number, key in enumerate([*keys, public]):
+        add(db, f"c{number}", f"the note holds {key} here")
+    before = dump(db)
+    at, summary, _ = run(db)
+    assert summary["values"] == 3
+    assert [content(db, f"c{n}") for n in range(3)] == [
+        f"the note holds [REDACTED:{kind}] here" for kind in ("stripe", "supabase", "service_role")
+    ]
+    assert content(db, "c3") == f"the note holds {public} here"
+    assert mask.verify(db.db_path, at.undo)["clean"]
+    assert undo(db, at, summary["rows"])["complete"] and dump(db) == before
 
 
 def test_the_quick_filter_never_hides_a_choice(monkeypatch):
+    from brainlayer.pipeline import secret_scrub
+
     samples = [
         made_up(3, 24, "sk_live_"),
         made_up(4, 36, "ghp_"),
@@ -177,6 +315,7 @@ def test_the_quick_filter_never_hides_a_choice(monkeypatch):
     quick = [mask.select_credentials(text) for text in texts]
     monkeypatch.setattr(mask, "_VALUE_AFTER_SEPARATOR", mask.re.compile(""))
     monkeypatch.setattr(mask, "_LABELLED_VALUE", mask.re.compile("(?s)^.*$"))
+    monkeypatch.setattr(secret_scrub, "_STARTS", {family: ("",) for family in secret_scrub._STARTS})
     assert quick == [mask.select_credentials(text + " A1----") for text in texts]
     assert all(len(found) == 1 for found in quick)
 
@@ -370,7 +509,7 @@ def test_every_copy_changes_together_and_nothing_else_does(db):
     assert sorted(r[0] for r in db.conn.execute("SELECT tag FROM chunk_tags")) == ["[REDACTED:assignment]", "deploy"]
     assert list(db.conn.execute("SELECT * FROM chunk_fts_rowids ORDER BY chunk_id")) == pointers
     assert repr(list(db.conn.execute("SELECT * FROM chunks WHERE id='other'"))) == untouched
-    assert report["complete"] and report["committed"] and at.undo.stat().st_mode & 0o777 == 0o600
+    assert report["whole_plan_applied"] and report["committed"] and at.undo.stat().st_mode & 0o777 == 0o600
     assert mask.verify(db.db_path, at.undo)["clean"]
 
 
@@ -447,7 +586,7 @@ def test_a_row_changed_after_the_scan_is_skipped_with_its_copies(db):
     assert content(db, "same") == "api_key=[REDACTED:assignment] two"
     assert report["skipped_rows"] == {"chunks": 1, "chunks_fts": 1, "chunks_fts_trigram": 1}
     left = mask.verify(db.db_path, at.undo)
-    assert not report["complete"] and not left["clean"] and left["places_left"]["chunks.content"] == 1
+    assert not report["whole_plan_applied"] and not left["clean"] and left["places_left"]["chunks.content"] == 1
 
 
 def test_a_chunk_and_its_search_copy_never_part(db):
@@ -465,7 +604,7 @@ def test_search_copies_that_moved_are_still_found(db):
     at, summary = prepare(db)
     add(db, "later", "ordinary")
     db.conn.execute("UPDATE chunks SET tags='[\"new\"]' WHERE id='c'")  # rewrites its search copies at new rows
-    assert apply(db, at, summary["rows"])["complete"]
+    assert apply(db, at, summary["rows"])["whole_plan_applied"]
     assert mask.verify(db.db_path, at.undo)["clean"]
 
 
@@ -489,7 +628,7 @@ def test_a_writer_during_the_transaction_waits_and_is_kept(db, monkeypatch):
         real(path, text)
 
     monkeypatch.setattr(mask, "_write_undo", during)
-    assert apply(db, at, summary["rows"])["complete"]
+    assert apply(db, at, summary["rows"])["whole_plan_applied"]
     assert seen["patient"].wait(60) == 0
     after = mask.apsw.Connection(str(db.db_path))
     assert seen["impatient"] and list(after.execute("SELECT query FROM injection_events")) == [("patient",)]
@@ -774,7 +913,7 @@ def test_a_live_run_stops_services_holds_both_locks_and_resumes(db, live_guard, 
 
     monkeypatch.setattr(mask, "_write_undo", during)
     result = apply(db, at, summary["rows"], live_approval=APPROVAL)
-    assert result["complete"] and held == {"stopped": True, "locks": True}
+    assert result["whole_plan_applied"] and held == {"stopped": True, "locks": True}
     assert json.loads(at.undo.read_text())["approval"] == APPROVAL
     stopped = {e[1] for e in live_guard.events if e[0] == "stop"}
     assert stopped and stopped - {"enrichment"} == {e[1] for e in live_guard.events if e[0] == "resume"}
@@ -897,7 +1036,7 @@ def test_apply_leaves_a_new_row_that_reuses_a_row_number(db, numbered):
     assert dry["skipped"] == [{"table": numbered.table, "row": numbered.name, "changed": ["row"]}]
     report = apply(db, at, dry["expect_rows"])
     assert numbered.rows() == [("new", f"api_key={VALUE}")] and content(db, "c") == "api_key=[REDACTED:assignment]"
-    assert report["skipped"] == dry["skipped"] and not report["complete"]
+    assert report["skipped"] == dry["skipped"] and not report["whole_plan_applied"]
 
 
 def test_a_row_replaced_just_before_the_lock_is_not_masked(db, numbered, monkeypatch):
@@ -930,7 +1069,7 @@ def test_a_row_replaced_while_prepare_reads_is_not_masked(db, numbered, monkeypa
 def test_a_planned_row_known_by_a_number_is_masked_and_put_back(db, numbered):
     before = dump(db)
     at, summary, report = run(db)
-    assert report["complete"] and numbered.rows() == [("old", "api_key=[REDACTED:assignment]")]
+    assert report["whole_plan_applied"] and numbered.rows() == [("old", "api_key=[REDACTED:assignment]")]
     assert undo(db, at, summary["rows"])["complete"] and dump(db) == before
 
 
@@ -951,11 +1090,12 @@ def test_only_rows_known_by_a_number_need_their_other_columns_unchanged(db):
     assert [item["table"] for item in dry["skipped"]] == ["session_enrichments"]
 
 
-def test_a_plan_from_before_this_check_is_refused(db):
+@pytest.mark.parametrize("version", [2, 4, 5])  # 4 and 5 could mask a personal number
+def test_a_plan_from_before_this_check_is_refused(db, version):
     add(db, "c", f"api_key={VALUE}")
     at, summary = prepare(db)
     plan = json.loads(at.plan.read_text())
-    at.plan.write_text(json.dumps({**plan, "format": "brainlayer-mask-plan-2"}))
+    at.plan.write_text(json.dumps({**plan, "format": f"brainlayer-mask-plan-{version}"}))
     assert refusal(apply, db, at, summary["rows"]) == "invalid-file"
 
 
@@ -1157,7 +1297,7 @@ def test_text_that_ends_in_a_public_start_is_left_alone(db, start, length):
 
 
 def test_a_jwt_header_alone_is_neither_chosen_nor_masked(db):
-    header = mask.base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').decode().rstrip("=")
+    header = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').decode().rstrip("=")
     add(db, "c", f"access_token={header}.{made_up(23)}.{made_up(24)}")
     add(db, "header", f"auth_token={header}")
     harmless = f"Every HS256 JWT starts with {header}"
@@ -1180,9 +1320,531 @@ def test_a_longer_copy_of_a_cut_off_value_leaves_no_end(db):
     assert content(db, "path") == "https://x.test/[REDACTED:assignment]/path?a=1"
 
 
+# ── Personal numbers stay readable ──────────────────────────────────────
+
+
+def digits(seed: int, length: int) -> str:
+    return shaped(seed, "", "0123456789", length)
+
+
+def checked(row: str) -> str:
+    """The row of digits with the last digit that an ID or a card number needs."""
+    return next(row + last for last in "0123456789" if personal_numbers._luhn(row + last))
+
+
+def iban(row: str) -> str:
+    bank = "NWBK" + row
+    expanded = "".join(str(int(char, 36)) for char in bank + "GB00")
+    return f"GB{98 - int(expanded) % 97:02d}{bank}"
+
+
+def in_fours(row: str) -> str:
+    return " ".join(row[at : at + 4] for at in range(0, len(row), 4))
+
+
+# Made while the tests run, like every other value here.
+NUMBERS = {
+    "ID number": checked(digits(60, 8)),
+    "bank account": digits(61, 8),
+    "account number": digits(62, 9),
+    "IBAN": iban(digits(63, 14)),
+    "phone": "05" + digits(64, 8),
+    "card": checked("4" + digits(65, 14)),
+}
+
+
+@pytest.mark.parametrize("collision", [True, False], ids=["same start", "unrelated"])
+@pytest.mark.parametrize("place", ["end", "middle"])
+@pytest.mark.parametrize("labelled", [True, False], ids=["label", "no label"])
+@pytest.mark.parametrize("kind", NUMBERS)
+def test_a_personal_number_that_a_password_starts_with_stays_readable(db, kind, labelled, place, collision):
+    number = NUMBERS[kind]
+    line = (f"{kind}: " if labelled else "we wrote down ") + number + (" and more" if place == "middle" else "")
+    password = (number if collision else "") + made_up(66)
+    add(db, "number", line)
+    add_query(db, line)
+    add(db, "password", f"password={password}")
+    before = dump(db)
+    at, summary = prepare(db)
+    dry = mask.apply_plan(db.db_path, at.plan, at.undo)
+    report = apply(db, at, dry["expect_rows"])
+    kept = content(db, "number") == line and queries(db) == [line]
+    assert kept
+    assert content(db, "password") == "password=[REDACTED:assignment]"
+    assert summary["rows"] == dry["expect_rows"] == sum(report["rows"].values())
+    assert mask.verify(db.db_path, at.undo)["clean"]
+    assert undo(db, at, dry["expect_rows"])["complete"]
+    same = dump(db) == before
+    assert same
+
+
+@pytest.mark.parametrize("kept,masked", [(8, False), (10, False), (11, True), (20, True)])
+def test_a_cut_off_password_that_starts_with_digits_needs_its_first_letter(db, kept, masked):
+    # The first six digits stand apart from the rest, so they could be a number and stay.
+    password = digits(67, 6) + "-" + digits(68, 3) + made_up(69)
+    while not password[10].isalpha():
+        password = password[:10] + password[11:]
+    add(db, "c", f"password={password}")
+    add_query(db, f"ends in {password[:kept]}")
+    at, summary, report = run(db)
+    right = queries(db) == [f"ends in {password[:6] + '[REDACTED:assignment]' if masked else password[:kept]}"]
+    assert right
+    assert mask.verify(db.db_path, at.undo)["clean"]
+    db.conn.execute("UPDATE injection_events SET query=?", (f"ends in {password[:kept]}",))
+    assert mask.verify(db.db_path, at.undo)["clean"] is not masked  # it sees what prepare would mask
+
+
+@pytest.mark.parametrize("place,left", [("end", 4), ("middle", 0)])  # the chunk, its two search copies, the query
+@pytest.mark.parametrize("kind", ["phone", "IBAN"])
+def test_the_reports_count_the_numbers_that_were_left(db, kind, place, left):
+    line = f"{kind} {NUMBERS[kind]}" + (" and more" if place == "middle" else "")
+    add(db, "number", line)
+    add_query(db, line)
+    add(db, "password", f"password={NUMBERS[kind]}{made_up(66)}")
+    at, summary = prepare(db)
+    dry = mask.apply_plan(db.db_path, at.plan, at.undo)
+    report = apply(db, at, dry["expect_rows"])
+    assert [part["number_places_left"] for part in (summary, dry, report)] == [left] * 3
+
+
+def test_a_number_is_counted_once_and_not_for_a_value_that_is_left_out(db):
+    number = NUMBERS["phone"]
+    add(db, "one", f"password={number}{made_up(70)}")
+    add(db, "two", f"password={number}{made_up(71)}")
+    add_query(db, f"call {number}")
+    at, summary = prepare(db)
+
+    def left(*numbers):
+        return mask.apply_plan(db.db_path, at.plan, at.undo, leave_out=numbers)["number_places_left"]
+
+    assert summary["values"] == 2 and summary["number_places_left"] == 1
+    assert [left(), left(0), left(1), left(0, 1)] == [1, 1, 1, 0]
+
+
+def spoken(text: str, *values) -> str:
+    """The masked text. ``values`` are chosen from labelled text of their own."""
+    chosen = [mask.select_credentials(f"password={value}")[0] for value in values]
+    known = mask.KnownValues(chosen)
+    return mask._splice(text, [(s.start, s.end, s.placeholder) for s in known.spans(text)])
+
+
+# A labelled value with a slash is taken for a path and never chosen; dots are allowed.
+INSIDE = shaped(72, "", ALNUM, 16) + "." + shaped(73, "", ALNUM, 16) + "x"
+GONE = "[REDACTED:assignment]"
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("{v}.{n} id number", GONE + "{n} id number"),  # the tail runs on over a dot
+        ("{v}.{iban}.{more} end", GONE + "{iban}" + GONE + " end"),
+        ("password={v}:{n} id number", "password=" + GONE + "{n} id number"),  # the public rule takes both
+        ('{{"note": "{v}.{n} id number"}}', '{{"note": "' + GONE + '{n} id number"}}'),
+        ("{v}.{iban}", GONE + "{iban}"),
+        ("{v}{n} id number", GONE + " id number"),  # no sign between them: a longer copy
+        ("{v}.{phone}", GONE + "{phone}"),  # only its shape counts
+        ("{v}.12345", GONE),  # too short to be a number of a person
+        ("{v}.2FA", GONE),
+        ("{v}.{n}.5abc end", GONE + "{n}" + GONE + " end"),  # the sign after the number parts it from "5abc"
+        ("{v}-{n}_12345 end", GONE + "{n}" + GONE + " end"),
+        ("{v}-{iban}_{n}", GONE + "{iban}_{n}"),  # a sign alone between two numbers is no secret
+    ],
+    ids=[
+        "tail",
+        "tail goes on",
+        "wider",
+        "json",
+        "iban",
+        "joined",
+        "no label",
+        "five digits",
+        "word",
+        "goes on with a digit",
+        "digits after it",
+        "dash",
+    ],
+)
+def test_a_number_behind_a_whole_value(text, expected):
+    more = {"v": INSIDE, "n": NUMBERS["ID number"], "iban": NUMBERS["IBAN"], "phone": NUMBERS["phone"]}
+    more["more"] = shaped(74, "m", ALNUM, 12)
+    right = spoken(text.format(**more), INSIDE) == expected.format(**more)
+    assert right
+
+
+def test_digits_behind_the_number_that_a_cut_off_password_starts_with_are_replaced():
+    number = NUMBERS["ID number"]
+    password = f"{number}=77{made_up(92, 24)}"
+    right = spoken(f"see {number}=77", password) == f"see {number}{GONE}"
+    assert right
+
+
+def test_a_password_that_holds_a_number_is_replaced_with_it_whole_or_cut_off():
+    letters = shaped(75, "", string.ascii_letters, 9)
+    password = f"{letters}.{NUMBERS['ID number']}.{shaped(76, 'x', ALNUM, 20)}"
+    text = f"id number {password} end"
+    assert spoken(text, password) == f"id number {GONE} end"
+    for size in (12, 19, 20, 24):  # inside the number, at its end and behind it
+        right = spoken(text[: text.index(password) + size], password) == f"id number {GONE}"
+        assert right
+
+
+def test_only_a_key_with_its_label_can_be_digits_alone_and_never_a_cut_copy_of_it():
+    for length in (9, 16, 24, 40):
+        assert values_chosen(f"password={digits(77, length)}") == []
+    row = digits(78, 32)
+    key = "-".join((row[:8], row[8:12], row[12:16], row[16:20], row[20:]))
+    known = mask.KnownValues(mask.select_credentials(f"EXA_API_KEY={key}"))
+    assert len(known.chosen) == 1 and len(known.spans(f"here {key} stands")) == 1
+    for size in range(8, len(key)):
+        spans, left = known.look(f"ID number {key[:size]}")
+        assert spans == [] and left == [[0]]
+
+
+@pytest.mark.parametrize("setting", ["off", "labelled"])
+def test_which_numbers_stay_does_not_depend_on_the_setting(monkeypatch, setting):
+    monkeypatch.setenv(number_mask.SETTING, setting)
+    right = spoken(f"{INSIDE}.{NUMBERS['ID number']} id number", INSIDE) == f"{GONE}{NUMBERS['ID number']} id number"
+    assert right
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "{digit}.{id} id number",
+        "{v}-{id} id number",
+        "{v}.{bank} \u05de\u05e1\u05e4\u05e8 \u05d7\u05e9\u05d1\u05d5\u05df",
+        "{v}.{id}%20id%20number",
+        "{plus}%252B{id}",
+    ],
+    ids=["ends in a digit", "dash", "bank", "encoded label", "encoded sign"],
+)
+def test_a_number_behind_a_password_stays_in_the_chunk_and_its_search_copies(db, line):
+    parts = {"v": INSIDE, "digit": INSIDE + "7", "id": NUMBERS["ID number"], "bank": NUMBERS["bank account"]}
+    parts["plus"] = made_up(90, 20) + "+" + made_up(91, 20)
+    password = parts[line[1 : line.index("}")]]
+    number = parts["bank" if "{bank}" in line else "id"]
+    add(db, "password", f"password={password}")
+    add(db, "line", line.format(**parts))
+    before = dump(db)
+    at, summary = prepare(db)
+    dry = mask.apply_plan(db.db_path, at.plan, at.undo)
+    report = apply(db, at, dry["expect_rows"])
+    copies = [content(db, "line")]
+    copies += [one(db, f"SELECT content FROM {table} WHERE chunk_id='line'") for table in FTS[:2]]
+    assert [(number in copy, INSIDE in copy) for copy in copies] == [(True, False)] * 3
+    assert [part["number_places_left"] for part in (summary, dry, report)] == [3] * 3
+    assert mask.verify(db.db_path, at.undo)["clean"]
+    assert undo(db, at, dry["expect_rows"])["complete"]
+    same = dump(db) == before
+    assert same
+
+
+def test_nothing_of_a_cut_off_password_stays_behind_the_number_inside_it(db):
+    tail = digits(88, 10)
+    password = f"{made_up(89)}.{NUMBERS['IBAN']}.{tail}xY"
+    add(db, "password", f"password={password}")
+    add_query(db, password[:-2])
+    at, summary, _ = run(db)
+    gone = queries(db) == [GONE]
+    assert gone and summary["number_places_left"] == 0 and mask.verify(db.db_path, at.undo)["clean"]
+
+
+# ── Texts put together from known parts ─────────────────────────────────
+
+BETWEEN = ["", " ", ".", "-", "_", "/", ":", "=", "\n"] + ["-", "_", ".", "="]  # more of what a password goes on over
+WORDS = ["report", "see", "3rd", "2FA", "note", "\u05d4\u05e2\u05e8\u05d4"]
+BEFORE = [
+    "",
+    "",
+    "password=",
+    "token: ",
+    "id number ",
+    "ID: ",
+    "\u05de\u05e1\u05e4\u05e8 \u05d7\u05e9\u05d1\u05d5\u05df: ",
+]
+BEHIND = ["", "", " id number", " \u05de\u05e1\u05e4\u05e8 \u05d7\u05e9\u05d1\u05d5\u05df", " \u05ea.\u05d6."]
+FORMS = {
+    "raw": (str, str),
+    "json": (json.dumps, json.loads),
+    "json readable": (lambda text: json.dumps(text, ensure_ascii=False), json.loads),
+    "url": (lambda text: quote(text, safe=""), unquote),
+    "url twice": (lambda text: quote(quote(text, safe=""), safe=""), lambda text: unquote(unquote(text))),
+    "form": (quote_plus, unquote_plus),
+}
+
+
+def a_number(rng) -> str:
+    row = lambda length: "".join(rng.choices(string.digits, k=length))  # noqa: E731
+    letters = lambda length: "".join(rng.choices(string.ascii_uppercase, k=length))  # noqa: E731
+    kind = rng.randrange(11)
+    if kind == 0:
+        return checked(row(8))
+    if kind == 8:
+        return in_fours(iban(row(14)))
+    if kind == 9:  # three to five digits in all
+        return rng.choice((f"LU{row(2)}{row(1)}{letters(15)}", f"BG{row(2)}{letters(4)}{row(3)}{letters(11)}"))
+    if kind == 10:
+        return in_fours(f"LU{row(2)}{row(3)}{letters(13)}")
+    if kind == 1:
+        return row(rng.randint(6, 9))
+    if kind == 2:
+        return f"{row(3)}{rng.choice('-/')}{row(6)}"
+    if kind == 3:
+        return f"{row(2)}-{row(3)}-{row(6)}"
+    if kind == 4:
+        return iban(row(14))
+    if kind == 5:
+        return "IL" + row(21)
+    if kind == 6:
+        return rng.choice(" -").join(row(4) for _ in range(4))
+    return "AB" + row(7)
+
+
+def a_password(rng) -> tuple[str, str, str]:
+    """A value, the number it begins with and the number that stands anywhere in it, if any."""
+    chars = lambda length: "".join(rng.choices(ALNUM, k=length))  # noqa: E731
+    number = a_number(rng).replace(" ", "-")
+    letter = rng.choice(string.ascii_letters)
+    while True:
+        kind = rng.randrange(10)
+        value, first = chars(40), ""
+        if kind == 1:
+            value = chars(16) + rng.choice(".+=") + chars(16) + letter
+        elif kind == 2:
+            value, first = number + rng.choice(".-_=+") + letter + chars(30), number
+        elif kind == 3:
+            first = number.replace("-", "")
+            value = first + letter + chars(30)
+        elif kind == 4:
+            value = chars(12) + letter + "." + number + "." + letter + chars(20)
+        elif kind == 9:
+            number = iban("".join(rng.choices(string.digits, k=14)))
+            value = chars(12) + letter + "." + number + "." + "".join(rng.choices(string.digits, k=9)) + letter
+        elif kind == 5:
+            value = chars(30) + letter + rng.choice(".-") + number
+        elif kind == 6:
+            value = chars(30) + letter + rng.choice(string.digits)
+        elif kind == 7:
+            value = "1/" + "/0" + chars(40)
+        elif kind == 8:
+            value = chars(38) + "=="
+        if values_chosen(f"password={value}") == [value] and not (kind not in (2, 3) and value[:6].isdigit()):
+            return value, first, first or (number if number in value else "")
+
+
+def is_proof(start: str) -> bool:
+    return len(start.removeprefix("1/" + "/0")) >= 8 and any(char not in "0123456789 -./" for char in start)
+
+
+class Composed:
+    """A text of which the test knows every part: what must go, what must stay and how much is counted."""
+
+    def __init__(self, seed: int) -> None:
+        rng = random.Random(f"composed {seed}")
+        passwords = [a_password(rng) for _ in range(rng.choice((1, 1, 2)))]
+        self.values = [value for value, _, _ in passwords]
+        shared = [first for _, first, _ in passwords if first]
+        self.held = [held for _, _, held in passwords if held]
+        self.gone, self.kept, self.words, self.begins = [], [], [], []
+        self.form = rng.choice(list(FORMS))
+        parts = []  # what stands before it, its kind, its text
+        for _ in range(rng.randint(2, 5)):
+            kind = rng.choice(("value", "value", "longer", "number", "number", "number", "word"))
+            text = rng.choice(WORDS)
+            if kind in ("value", "longer"):
+                text = rng.choice(self.values)
+                if kind == "longer":
+                    more = rng.choice(string.ascii_letters) + "".join(rng.choices(ALNUM, k=9))
+                    self.gone.append(more)
+                    text += more
+            elif kind == "number":
+                text = rng.choice(shared) if shared and rng.random() < 0.3 else a_number(rng)
+            parts.append((rng.choice(BETWEEN) if parts else "", kind, text))
+        self.cut = rng.random() < 0.4
+        first = ""
+        if self.cut:
+            value, first, _ = rng.choice(passwords)
+            sizes = [size for size in range(8, len(value)) if is_proof(value[:size])]
+            size = rng.choice(sizes)
+            parts.append((rng.choice(BETWEEN), "cut", value[:size]))
+            start = value[:size]
+            if start[:2].isupper() and start[2:].isdigit() and size >= 8:
+                first = start  # cut inside a number behind two letters: what is there has the shape itself
+            elif size < len(first) or value[len(first)].isalnum() and size > len(first):
+                first = ""  # an IBAN that is cut itself, or a number that goes on as the password
+            rest = start[len(first) + 1 if first else 0 :]
+            self.gone += [rest] if rest else []
+            self.gone_to_the_end = bool(rest)
+        before, behind = rng.choice(BEFORE), "" if self.cut else rng.choice(BEHIND)
+        self.parts = parts
+        for at, (between, kind, text) in enumerate(parts):
+            apart = (between or not at) and (at + 1 == len(parts) or parts[at + 1][0])
+            if kind == "number" and apart:
+                self.kept.append(text)
+            if kind == "cut" and first and apart:
+                self.kept.append(text[: len(first)])
+                self.begins = [text[: len(first)]]
+            alone = (between in (" ", "\n") or not at) and (at + 1 == len(parts) or parts[at + 1][0] in (" ", "\n"))
+            if kind == "word" and alone and self.form != "form":  # a plus sign can belong to a password
+                self.words.append(text)
+        body = "".join(between + text for between, _, text in parts)
+        self.text = FORMS[self.form][0](before + body + behind)
+        if self.cut and self.form.startswith("json"):
+            self.text = self.text[:-1]  # the field ends before the quote
+        # The exact count is known unless a part is joined to its neighbour, a label makes the public
+        # rule reach further, or the text happens to end in what a password starts with.
+        ends_like_a_start = (
+            parts[-1][1] == "number" and not behind and any(v.startswith(parts[-1][2]) for v in self.values)
+        )
+        joined = any(not between for between, _, _ in parts[1:])
+        labelled = mask.scrub_secrets(self.text).redactions  # random letters can spell one too: "KeY...="
+        self.count = None if joined or ends_like_a_start or labelled else self.places(first)
+
+    def read(self, text: str) -> str:
+        if self.cut and self.form.startswith("json"):
+            text += '"'
+        return FORMS[self.form][1](text)
+
+    def leaves_a_part(self, text: str) -> bool:
+        apart = [number for _, kind, number in self.parts if kind == "number"] + self.begins
+        inside = any(text.count(held) > sum(held in number for number in apart) for held in self.held)
+        behind = self.cut and self.gone_to_the_end and not text.endswith("]")
+        for number in apart:  # a password can begin with the same digits
+            text = text.replace(number, " ")
+        # A few letters stand in any word; for them it counts that the text ends in a placeholder.
+        return behind or inside or any(part in text for part in self.gone if len(part) > 4)
+
+    def places(self, first: str) -> int:
+        """How many numbers hang on a whole password, by the signs between, or begin the cut one."""
+        reach, count, before, counted = [], 0, "", False
+        for between, kind, text in self.parts:
+            if self.form == "form":  # there a space is written as a plus sign
+                between, text = between.replace(" ", "+"), text.replace(" ", "+")
+            solid = "NWBK" in before and before[-14:].isdigit()  # an IBAN with no row of digits at its end
+            goes_on = before[-1:].isdigit() and not solid and between in list(" +./-")
+            reach = [signs for signs in reach if between in signs | {"-", "_"}]
+            if kind == "number":
+                counted = counted if goes_on and text[0].isdigit() else False
+                if reach and not counted:
+                    count, counted = count + 1, True
+            before = text if kind == "number" else ""
+            reach = [
+                signs for signs in reach if all(c.isascii() and c.isalnum() or c in signs | {"-", "_"} for c in text)
+            ]
+            if kind in ("value", "longer"):
+                value = max((v for v in self.values if text.startswith(v)), key=len)
+                reach.append(set("./+=:") & set(value.removeprefix("1/" + "/0")))
+            if kind == "cut":
+                count += bool(first)
+        return count
+
+
+COMPOSED = 4000
+
+
+def test_composed_texts_lose_every_password_and_no_number_that_stands_apart():
+    wrong, seen = Counter(), Counter()
+    for seed in range(COMPOSED):
+        made = Composed(seed)
+        known = mask.KnownValues([mask.Selection(value, "assignment", "") for value in made.values])
+        spans, left = known.look(made.text)
+        masked = mask._splice(made.text, [(s.start, s.end, s.placeholder) for s in spans])
+        text = made.read(masked)
+        wrong["a whole password is left"] += any(value in text or value in masked for value in made.values)
+        wrong["a part of a password is left"] += made.leaves_a_part(text)
+        wrong["a number is lost"] += any(text.count(n) < made.kept.count(n) for n in set(made.kept))
+        wrong["a word is lost"] += any(word not in text for word in made.words)
+        wrong["the count is wrong"] += made.count is not None and len(left) != made.count
+        wrong["a second run finds more"] += bool(known.spans(masked))
+        wrong["verify disagrees"] += any(
+            mask._count_left(masked, needle, mask._Spelled(value)) != (0, 0)
+            for needle, value in zip(known.needles, made.values)
+        )
+        seen.update({made.form: 1, "numbers": len(made.kept), "cut": made.cut, "counted": made.count is not None})
+        seen["left"] += made.count or 0
+    assert not +wrong
+    assert min(seen[form] for form in FORMS) > COMPOSED / 10 and seen["cut"] > COMPOSED / 4
+    assert seen["numbers"] > COMPOSED and seen["counted"] > COMPOSED / 5 and seen["left"] > COMPOSED / 8
+
+
+def test_composed_texts_go_through_a_store_and_back(db):
+    texts = []
+    seed = COMPOSED
+    while len(texts) < 20:
+        made, seed = Composed(seed), seed + 1
+        if "password=" not in made.text and "token" not in made.text and made.kept:  # a label chooses the cut itself
+            texts.append(made)
+    for number, made in enumerate(texts):
+        add(db, f"t{number}", made.text)
+        add_query(db, made.text)
+        for ref, value in enumerate(made.values):
+            add(db, f"p{number}-{ref}", f"password={value}")
+    before = dump(db)
+    at, summary = prepare(db)
+    dry = mask.apply_plan(db.db_path, at.plan, at.undo)
+    report = apply(db, at, dry["expect_rows"])
+    assert len({part["number_places_left"] for part in (summary, dry, report)}) == 1
+    assert summary["number_places_left"] > 0 and any(made.cut for made in texts)
+    asked = queries(db)
+    for number, made in enumerate(texts):
+        copies = [content(db, f"t{number}"), asked[number]]
+        copies += [one(db, f"SELECT content FROM {table} WHERE chunk_id=?", f"t{number}") for table in FTS[:2]]
+        for copy in map(made.read, copies):
+            gone = not made.leaves_a_part(copy) and not any(value in copy for value in made.values)
+            stays = all(copy.count(n) >= made.kept.count(n) for n in made.kept)
+            assert gone and stays
+    assert mask.verify(db.db_path, at.undo)["clean"]
+    assert undo(db, at, dry["expect_rows"])["complete"]
+    same = dump(db) == before
+    assert same
+
+
+@pytest.mark.parametrize("sign,letter", [("\U0001f600", False), ("\U00010400", True)], ids=["emoji", "letter"])
+def test_a_character_json_writes_as_a_pair_reads_the_same_in_every_form(sign, letter):
+    known = mask.KnownValues(mask.select_credentials(f"password={INSIDE}"))
+    text = f"{INSIDE}.{NUMBERS['bank account']}{sign}"
+    found = [len(known.look(form(text))[1]) for form, _ in FORMS.values()]
+    assert found == [0 if letter else 1] * len(FORMS)
+
+
+@pytest.mark.parametrize("end", ["\n", " "], ids=["lines", "one line"])
+def test_the_work_grows_in_step_with_the_text(monkeypatch, end):
+    """Counted, not timed: Python lines run and characters read, for a text and one twice as long."""
+    line = f"{INSIDE}.{NUMBERS['ID number']} id number " + "ordinary text " * 5 + end
+    known = mask.KnownValues(mask.select_credentials(f"password={INSIDE}"))
+
+    def work(times):
+        ran = 0
+
+        def step(frame, event, _):
+            nonlocal ran
+            ran += event == "line"
+            return step if "brainlayer" in frame.f_code.co_filename else None
+
+        before = sys.gettrace()
+        sys.settrace(step)
+        try:
+            spans, left = known.look(line * times)
+        finally:
+            sys.settrace(before)
+        assert len(spans) == len(left) == times
+        return ran
+
+    once, twice = work(50), work(100)
+    assert twice < 2.2 * once
+    read, reading = [], mask._Reading
+    monkeypatch.setattr(mask, "_Reading", lambda text, whole: read.append(len(text)) or reading(text, whole))
+    known.look(line * 50)
+    assert read == [len(line) * 50]  # one pass
+
+
 # ── No entry is lost ────────────────────────────────────────────────────
 
 SECOND = made_up(12)
+
+
+def without_numbers(summary):
+    return [{part: value for part, value in row.items() if part != "values"} for row in summary["blocked_rows"]]
 
 
 @pytest.mark.parametrize(
@@ -1203,7 +1865,8 @@ def test_entries_that_would_become_one_are_named_and_block(db, columns, table, c
     at, summary = prepare(db)
     assert refusal(apply, db, at, summary["rows"]) == "blocked-places" and dump(db) == before
     row = {"chunk_id": "c"} if table == "chunk_tags" else {"id": "c"}
-    assert {"table": table, "column": column, "row": row, "why": "entries-would-merge"} in summary["blocked_rows"]
+    named = {"table": table, "column": column, "row": row, "why": "entries-would-merge"}
+    assert named in without_numbers(summary)
     if table == "chunk_tags":  # the list the chunk itself keeps is a second place
         assert {**summary["blocked_rows"][0], "table": "chunks", "column": "tags", "row": {"id": "c"}} in summary[
             "blocked_rows"
@@ -1265,7 +1928,8 @@ def test_masked_json_keeps_every_other_member(db):
 def test_a_value_in_an_id_and_its_text_is_located_without_showing_it(db):
     add(db, f"note-{VALUE}", f"api_key={VALUE}", tags=json.dumps([VALUE]))
     at, summary = prepare(db)
-    assert {"table": "chunks", "column": "id", "row": {"_rowid_": 1}, "why": "inside-an-id"} in summary["blocked_rows"]
+    named = {"table": "chunks", "column": "id", "row": {"_rowid_": 1}, "why": "inside-an-id"}
+    assert named in without_numbers(summary)
     assert VALUE[:6] not in at.plan.read_text() + json.dumps(summary)
     assert refusal(apply, db, at, summary["rows"]) == "blocked-places"
 
@@ -1353,18 +2017,18 @@ def test_a_vector_that_does_not_read_back_aborts_everything(db, monkeypatch):
 
 def test_a_field_that_would_stop_being_json_blocks(db, monkeypatch):
     add(db, "c", "ordinary", metadata=json.dumps({"a": f"api_key={VALUE}"}))
-    real = mask.KnownValues.spans
+    real = mask.KnownValues.look
 
     def one_too_far(self, text, needles=None):
-        found = real(self, text, needles)
+        found, left = real(self, text, needles)
         for span in found if text.startswith("{") else ():
             span.end += 1  # takes the closing quote
-        return found
+        return found, left
 
-    monkeypatch.setattr(mask.KnownValues, "spans", one_too_far)
+    monkeypatch.setattr(mask.KnownValues, "look", one_too_far)
     at, summary = prepare(db)
     assert summary["blocked_rows"] == [
-        {"table": "chunks", "column": "metadata", "row": {"id": "c"}, "why": "breaks-json"}
+        {"table": "chunks", "column": "metadata", "row": {"id": "c"}, "why": "breaks-json", "values": [0]}
     ]
 
 
@@ -1515,3 +2179,352 @@ def test_a_live_run_is_refused_while_memories_wait(db, live_guard, monkeypatch, 
     assert VALUE in content(db, "k") and not at.undo.exists()
     kinds = [event[0] for event in live_guard.events if isinstance(event, tuple)]
     assert ("resume" in kinds) if where == "queue after the stop" else not kinds
+
+
+# ── Leaving a value out, new rows, the store queue, and the end of the undo file ──
+
+STRIPE = shaped(60, *SHAPES["stripe"])
+
+
+def number_of(summary, kind):
+    (number,) = [value["number"] for value in summary["numbered_values"] if value["kind"] == kind]
+    return number
+
+
+def test_a_value_is_left_out_by_its_number_only(db):
+    add(db, "both", f"api_key={VALUE} and {STRIPE}", vector=True)
+    add(db, "kept", f"only {STRIPE} here", tags=json.dumps([STRIPE]))
+    db.conn.execute("CREATE TABLE some_log(first TEXT, second TEXT)")
+    db.conn.execute("INSERT INTO some_log VALUES(?,?)", (f"a {STRIPE}", f"b {VALUE}"))
+    before = dump(db)
+    at, summary = prepare(db)
+    named = {value["kind"]: value for value in summary["numbered_values"]}
+    assert named["stripe"].keys() == {"number", "kind", "tables"}
+    assert named["stripe"]["tables"]["chunks"] == 3 and named["assignment"]["tables"]["some_log"] == 1
+    out = (number_of(summary, "stripe"),)
+    dry = mask.apply_plan(db.db_path, at.plan, at.undo, leave_out=out)
+    assert dry["left_out"] == [named["stripe"]] and 0 < dry["expect_rows"] < summary["rows"]
+    result = apply(db, at, dry["expect_rows"], leave_out=out)
+    assert result["whole_plan_applied"] and result["left_out"] == [named["stripe"]]
+    assert content(db, "both") == f"api_key=[REDACTED:assignment] and {STRIPE}"
+    assert content(db, "kept") == f"only {STRIPE} here"
+    assert list(db.conn.execute("SELECT * FROM some_log")) == [(f"a {STRIPE}", "b [REDACTED:assignment]")]
+    assert mask.verify(db.db_path, at.undo)["clean"]
+    shown = json.dumps([summary, dry, result])
+    assert not any(part in shown for value in (VALUE, STRIPE) for part in (value[:12], value[-8:]))
+    assert STRIPE not in json.dumps(json.loads(at.undo.read_text())["values"])
+    assert undo(db, at, dry["expect_rows"])["complete"] and dump(db) == before
+
+
+def test_a_number_the_plan_does_not_have_is_refused(db):
+    add(db, "c", f"api_key={VALUE}")
+    at, summary = prepare(db)
+    before = dump(db)
+    assert refusal(apply, db, at, summary["rows"], leave_out=(99,)) == "unknown-value-number"
+    assert dump(db) == before and not at.undo.exists()
+
+
+def test_a_row_edited_in_the_column_that_was_left_out_is_not_masked(db):
+    db.conn.execute("CREATE TABLE some_log(first TEXT, second TEXT)")
+    db.conn.execute("INSERT INTO some_log VALUES(?,?)", (f"a {STRIPE}", f"b {VALUE}"))
+    add(db, "labels", f"api_key={VALUE}")
+    at, summary = prepare(db)
+    db.conn.execute("UPDATE some_log SET first='edited'")
+    dry = mask.apply_plan(db.db_path, at.plan, at.undo, leave_out=(number_of(summary, "stripe"),))
+    assert [item["table"] for item in dry["skipped"]] == ["some_log"]
+
+
+def test_leaving_out_a_value_lifts_the_block_it_caused(db):
+    add(db, "c", f"api_key={VALUE}")
+    add(db, f"id-{STRIPE}", "ordinary")
+    at, summary = prepare(db)
+    assert refusal(apply, db, at, summary["rows"]) == "blocked-places"
+    out = (number_of(summary, "stripe"),)
+    dry = mask.apply_plan(db.db_path, at.plan, at.undo, leave_out=out)
+    assert dry["blocked_rows"] == []
+    assert apply(db, at, dry["expect_rows"], leave_out=out)["whole_plan_applied"]
+    assert content(db, "c") == "api_key=[REDACTED:assignment]"
+
+
+def leave_out_all_ways(db, at, out):
+    """Dry run and real run with these numbers left out. Both must say the same, and undo must work."""
+    before = dump(db)
+    dry = mask.apply_plan(db.db_path, at.plan, at.undo, leave_out=out)
+    assert dry["blocked_rows"] == dry["rows_that_would_merge"] == dry["skipped"] == []
+    result = apply(db, at, dry["expect_rows"], leave_out=out)
+    assert result["whole_plan_applied"] and dict(result["rows"]) == dry["would_change_rows"]
+    masked = dump(db)
+    shown = json.dumps([dry, result])
+    assert undo(db, at, dry["expect_rows"])["complete"] and dump(db) == before
+    return masked, shown
+
+
+@pytest.mark.parametrize("left", [VALUE, SECOND], ids=["first", "second"])
+@pytest.mark.parametrize(
+    "columns",
+    [
+        {"tags": json.dumps([VALUE, SECOND, "plain"])},
+        {"metadata": json.dumps({VALUE: 11, SECOND: 22})},
+        {"tags": json.dumps([VALUE, SECOND]), "summary": f"{VALUE} and {SECOND}"},
+    ],
+)
+def test_leaving_one_of_two_out_masks_the_entry_that_no_longer_merges(db, columns, left):
+    add(db, "labels", f"api_key={VALUE} password={SECOND}")
+    add(db, "c", "ordinary", vector=True, **columns)
+    at, summary = prepare(db)
+    assert refusal(apply, db, at, summary["rows"]) == "blocked-places"
+    key = mask._read_key(at.undo, json.loads(at.plan.read_text()))
+    (number,) = [v["ref"] for v in json.loads(at.plan.read_text())["values"] if v["id"] == mask._mac(key, left)]
+    masked, shown = leave_out_all_ways(db, at, (number,))
+    masked_value = SECOND if left == VALUE else VALUE
+    everything = repr(masked)
+    assert masked_value not in everything and left in repr(masked["chunks"]) and VALUE[:12] not in shown
+    if "tags" in columns:
+        assert left in repr(masked["chunk_tags"]) and "[REDACTED:assignment]" in repr(masked["chunk_tags"])
+    for table in FTS[:2] if "tags" in columns else ():
+        assert "[REDACTED:assignment]" in repr([row for row in masked[table] if left in row])
+
+
+def test_a_collision_that_remains_still_blocks_after_another_value_is_left_out(db):
+    add(db, "labels", f"api_key={VALUE} password={SECOND} {STRIPE}")
+    add(db, "c", "ordinary", tags=json.dumps([VALUE, SECOND, STRIPE]))
+    at, summary = prepare(db)
+    out = (number_of(summary, "stripe"),)
+    dry = mask.apply_plan(db.db_path, at.plan, at.undo, leave_out=out)
+    where = {(row["table"], row["column"], row["why"]) for row in dry["blocked_rows"]}
+    assert ("chunks", "tags", "entries-would-merge") in where
+    assert all(out[0] not in row["values"] for row in dry["blocked_rows"])
+    assert refusal(apply, db, at, dry["expect_rows"], leave_out=out) == "blocked-places"
+
+
+def test_a_dry_run_shows_the_store_at_one_moment(db, monkeypatch):
+    """Entries change and a note arrives between its steps: it counts what stood there at the start."""
+    add(db, "labels", f"api_key={VALUE} password={SECOND} {STRIPE}")
+    db.conn.execute("CREATE TABLE sample(tags TEXT)")
+    entries = json.dumps([VALUE, SECOND, STRIPE])
+    db.conn.execute("INSERT INTO sample VALUES(?)", (entries,))
+    at, summary = prepare(db)
+    out = (number_of(summary, "stripe"),)
+    db.conn.execute("UPDATE sample SET tags='[]'")
+    steps, leave, sort = [], mask._leave_out, mask._sort_rows
+
+    def between(*args):
+        plan = leave(*args)
+        db.conn.execute("UPDATE sample SET tags=?", (entries,))
+        add(db, "new", f"api_key={VALUE}")
+        return plan
+
+    def writer_is_free(store, *args):
+        steps.append(store.conn.getautocommit())  # False: still inside the one read transaction.
+        return sort(store, *args)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(mask, "_leave_out", between)
+        patched.setattr(mask, "_sort_rows", writer_is_free)
+        dry = mask.apply_plan(db.db_path, at.plan, at.undo, leave_out=out)
+    assert steps == [False] and dry["would_skip_rows"] == {"sample": 1}
+    assert "sample" not in dry["would_change_rows"] and dry["rows_since_prepare"] == 0
+    after = mask.apply_plan(db.db_path, at.plan, at.undo, leave_out=out)
+    assert after["blocked_rows"] and after["rows_since_prepare"] >= 1
+    assert refusal(apply, db, at, dry["expect_rows"], leave_out=out) == "blocked-places"
+
+
+def test_a_row_that_could_not_be_planned_again_stays_skipped(db):
+    add(db, "labels", f"api_key={VALUE} password={SECOND} {STRIPE}")
+    db.conn.execute("CREATE TABLE sample(tags TEXT)")
+    entries = json.dumps([VALUE, SECOND, STRIPE])
+    db.conn.execute("INSERT INTO sample VALUES(?)", (entries,))
+    at, summary = prepare(db)
+    plan, key = json.loads(at.plan.read_text()), bytes.fromhex(json.loads(mask._key_path(at.undo).read_text())["key"])
+    db.conn.execute("UPDATE sample SET tags='[]'")
+    plan = mask._leave_out(db.conn, plan, (number_of(summary, "stripe"),), key)
+    db.conn.execute("UPDATE sample SET tags=?", (entries,))  # As planned once more, but never checked.
+    ready, skipped = mask._sort_rows(db, plan["rows"], "old", key)
+    assert [row["table"] for row, _ in skipped] == ["sample"] and all(at.row["table"] != "sample" for at in ready)
+
+
+def test_a_row_whose_id_holds_the_value_left_out_is_masked_and_never_named_by_it(db):
+    name = f"id-{STRIPE}"
+    add(db, name, f"api_key={VALUE}", vector=True, tags=json.dumps(["plain", VALUE]))
+    at, _ = prepare(db)
+    out = (number_of({"numbered_values": mask._name_values(json.loads(at.plan.read_text())["values"])}, "stripe"),)
+    assert STRIPE not in at.plan.read_text()
+    masked, shown = leave_out_all_ways(db, at, out)
+    assert VALUE not in repr(masked) and name in repr(masked["chunks"]) and STRIPE[:14] not in shown
+
+
+@pytest.mark.parametrize("edited", ["chunks", "chunk_tags"])
+def test_copies_of_a_row_whose_id_holds_the_value_left_out_are_skipped_together(db, edited):
+    name = f"id-{STRIPE}"
+    add(db, "labels", f"api_key={VALUE}")
+    add(db, name, f"api_key={VALUE}", tags=json.dumps([VALUE]))
+    at, _ = prepare(db)
+    out = (number_of({"numbered_values": mask._name_values(json.loads(at.plan.read_text())["values"])}, "stripe"),)
+    change = {"chunks": "UPDATE chunks SET content='edited' WHERE id=?"}
+    change["chunk_tags"] = "UPDATE chunk_tags SET tag='edited' WHERE chunk_id=?"
+    db.conn.execute(change[edited], (name,))
+    tables = ("chunks", "chunk_tags", *FTS)
+    before = {table: [row for row in dump(db)[table] if STRIPE in row] for table in tables}
+    dry = mask.apply_plan(db.db_path, at.plan, at.undo, leave_out=out)
+    result = apply(db, at, dry["expect_rows"], leave_out=out)
+    assert not result["whole_plan_applied"] and content(db, "labels") == "api_key=[REDACTED:assignment]"
+    assert {table: [row for row in dump(db)[table] if STRIPE in row] for table in tables} == before
+    assert STRIPE[:14] not in json.dumps([dry, result])
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_a_note_that_arrives_after_prepare_is_counted(db, known):
+    add(db, "old", f"api_key={VALUE}")
+    at, summary = prepare(db)
+    add(db, "plain", "nothing to hide")
+    add(db, "new", f"api_key={VALUE}" if known else f"api_key={made_up(61)}")
+    dry = mask.apply_plan(db.db_path, at.plan, at.undo)
+    assert dry["new_rows_with_a_value"]["chunks"] == 1 and dry["values_not_in_plan"] == (0 if known else 1)
+    result = apply(db, at, summary["rows"])
+    assert result["committed"] and result["new_rows_with_a_value"]["chunks"] == 1
+    assert result["rows_since_prepare"] >= 2 and "[REDACTED" not in content(db, "new")
+
+
+def test_a_value_of_the_plan_is_known_even_when_none_of_its_rows_is_ready(db):
+    add(db, "a", f"api_key={VALUE}")
+    add(db, "b", f"password={SECOND}")
+    at, _ = prepare(db)
+    db.conn.execute("DELETE FROM chunks WHERE id='a'")
+    add_query(db, f"api_key={VALUE}")
+    dry = mask.apply_plan(db.db_path, at.plan, at.undo)
+    assert dry["new_rows_with_a_value"] == {"injection_events": 1} and dry["values_not_in_plan"] == 0
+
+
+def test_a_note_that_arrives_just_before_the_lock_is_counted(db, monkeypatch):
+    add(db, "old", f"api_key={VALUE}")
+    at, summary = prepare(db)
+    real = mask._new_vectors
+
+    def meanwhile(*args):
+        add(db, "new", f"password={made_up(62)}")
+        return real(*args)
+
+    monkeypatch.setattr(mask, "_new_vectors", meanwhile)
+    result = apply(db, at, summary["rows"])
+    assert result["committed"] and result["new_rows_with_a_value"]["chunks"] == 1
+
+
+def test_new_notes_without_a_value_or_with_one_left_out_do_not_spoil_the_run(db):
+    add(db, "old", f"api_key={VALUE} {STRIPE}")
+    at, summary = prepare(db)
+    add(db, "plain", "nothing to hide")
+    add(db, "kept", f"again {STRIPE}")
+    out = (number_of(summary, "stripe"),)
+    rows = mask.apply_plan(db.db_path, at.plan, at.undo, leave_out=out)["expect_rows"]
+    result = apply(db, at, rows, leave_out=out)
+    assert result["committed"] and result["rows_since_prepare"] >= 2 and result["new_rows_with_a_value"] == {}
+
+
+def test_only_rows_after_the_plan_are_read_again(db):
+    for number in range(300):
+        add(db, f"filler-{number}", "ordinary text")
+    add(db, "c", f"api_key={VALUE}")
+    at, _ = prepare(db)
+    assert mask.apply_plan(db.db_path, at.plan, at.undo)["rows_since_prepare"] == 0
+
+
+def test_a_rebuilt_store_is_named(db):
+    add(db, "c", f"api_key={VALUE}")
+    at, _ = prepare(db)
+    db.conn.execute("CREATE TABLE made_after_prepare(x TEXT)")
+    dry = mask.apply_plan(db.db_path, at.plan, at.undo)
+    assert dry["store_rebuilt_since_prepare"] and apply(db, at, dry["expect_rows"])["store_rebuilt_since_prepare"]
+
+
+@pytest.mark.parametrize("rebuilt", [False, True])
+@pytest.mark.parametrize("table", ["chunks", "injection_events"])
+def test_nothing_is_claimed_about_a_new_row_that_got_the_number_of_a_deleted_one(db, table, rebuilt):
+    def put(name, text):
+        add(db, name, text) if table == "chunks" else add_query(db, text)
+
+    add(db, "first", f"api_key={VALUE}")
+    put("last", "ordinary")
+    at, summary = prepare(db)
+    number = one(db, f"SELECT max(rowid) FROM {table}")
+    db.conn.execute(f"DELETE FROM {table} WHERE rowid=?", (number,))
+    if rebuilt:
+        db.conn.execute("VACUUM")
+    put("new", f"api_key={made_up(64)}")
+    assert one(db, f"SELECT max(rowid) FROM {table}") == number  # given out again
+    told = [mask.apply_plan(db.db_path, at.plan, at.undo), apply(db, at, summary["rows"])]
+    assert made_up(64) in repr(dump(db)[table]) and told[1].get("complete") is not True
+    for result in told:
+        assert table not in result["new_rows_with_a_value"]  # not counted, so nothing may say all is done
+        assert "complete" not in result and "minimum" in result["new_rows_note"]
+    # What the note says to do does find it.
+    again = mask.prepare(db.db_path, at.plan.with_name("again.json"), at.undo.with_name("again.undo.json"))
+    assert again["values"] == 1 and again["rows_by_table"][table] == 1
+
+
+def test_waiting_store_files_are_counted(db, live_guard):  # noqa: F811
+    add(db, "k", f"api_key={VALUE}")
+    at, summary = prepare(db)
+    folder = mask.maintenance.MaintenanceConfig(db_path=db.db_path).queue_dir
+    folder.mkdir(parents=True, exist_ok=True)
+    assert mask.apply_plan(db.db_path, at.plan, at.undo)["queue_files_waiting"] == 0
+    for name in ("one.jsonl", "two.jsonl"):
+        (folder / name).write_text("{}\n")
+    (db.db_path.parent / "pending-stores.jsonl").write_text("{}\n")
+    assert mask.apply_plan(db.db_path, at.plan, at.undo)["queue_files_waiting"] == 3
+    with pytest.raises(ScrubAtRestError) as refused:
+        apply(db, at, summary["rows"], live_approval=APPROVAL)
+    assert refused.value.reason == "queue-not-empty" and refused.value.outcome["queue_files_waiting"] == 3
+
+
+def test_the_undo_file_goes_only_when_the_owner_says_so(db):
+    add(db, "c", f"api_key={VALUE}")
+    at, summary, result = run(db)
+    key = mask._key_path(at.undo)
+    assert result["undo_file"] == str(at.undo) and at.undo.exists() and key.exists()
+    dry = mask.forget_undo(at.undo)
+    assert dry["dry_run"] and dry["files"] == [str(at.undo), str(key)] and dry["holds_values"] == 1
+    for approval in (None, "", "yes"):
+        assert refusal(mask.forget_undo, at.undo, apply=True, owner_approval=approval) == "owner-approval-required"
+    assert at.undo.exists() and key.exists()
+    done = mask.forget_undo(at.undo, apply=True, owner_approval=APPROVAL)
+    assert done["removed"] == [str(at.undo), str(key)] and not at.undo.exists() and not key.exists()
+    assert at.plan.exists() and content(db, "c") == "api_key=[REDACTED:assignment]"
+    assert VALUE[:8] not in json.dumps([dry, done])
+
+
+def test_only_an_undo_file_and_its_own_key_are_removed(db, tmp_path):
+    add(db, "c", f"api_key={VALUE}")
+    at, _, _ = run(db)
+    options = {"apply": True, "owner_approval": APPROVAL}
+    assert refusal(mask.forget_undo, at.plan, **options) == "invalid-file" and at.plan.exists()
+    link = tmp_path / "link.json"
+    link.symlink_to(at.undo)
+    assert refusal(mask.forget_undo, link, **options) and at.undo.exists()
+    key = mask._key_path(at.undo)
+    key.write_text(json.dumps({**json.loads(key.read_text()), "key": "of another run"}))
+    assert mask.forget_undo(at.undo, **options)["removed"] == [str(at.undo)] and key.exists()
+
+
+def test_the_command_line_says_what_was_left_and_where_the_undo_is(db):
+    add(db, "c", f"api_key={VALUE} {STRIPE}")
+    at = files(db)
+    out = []
+
+    def cli(*args, code=0):
+        result = CliRunner().invoke(app, ["mask-at-rest", *map(str, args)])
+        out.append(result.output)
+        assert result.exit_code == code, result.output
+        return json.loads(result.stdout.strip().splitlines()[-1])
+
+    base = ["--db", db.db_path, "--plan", at.plan, "--undo-file", at.undo]
+    number = number_of(cli("prepare", *base), "stripe")
+    add(db, "new", f"api_key={made_up(63)}")
+    rows = cli("apply", *base, "--leave-out", number)["expect_rows"]
+    assert cli("apply", *base, "--leave-out", number, "--apply", "--expect-rows", rows)["committed"]
+    assert "At least 3 rows arrived after prepare and hold a key" in out[-1] and "only a new prepare" in out[-1]
+    assert str(at.undo) in out[-1] and "brainlayer mask-at-rest forget-undo" in out[-1]
+    assert content(db, "c") == f"api_key=[REDACTED:assignment] {STRIPE}"
+    assert cli("forget-undo", "--undo-file", at.undo)["dry_run"] and at.undo.exists()
+    assert cli("forget-undo", "--undo-file", at.undo, "--apply", code=1)["reason"] == "owner-approval-required"
+    assert cli("forget-undo", "--undo-file", at.undo, "--apply", "--owner-approval", APPROVAL)["removed"]
+    assert not at.undo.exists() and VALUE[:8] not in "".join(out) and STRIPE[:14] not in "".join(out)

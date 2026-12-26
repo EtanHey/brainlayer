@@ -44,6 +44,7 @@
 ## [1.6.38] - 2026-12-26
 
 ### Changed
+- Masking of keys, tokens and passwords in notes that are already stored can be rehearsed, run in small steps and undone; ID and bank account numbers stay readable. Nothing is masked until somebody starts it (#2048).
 - With the supported local BGE model, the search helper gave its first full answer in a median 1.14 seconds, down from 4.60 seconds on 180,000 invented notes in the #2045 benchmark.
 - `brew upgrade --cask` opens BrainBar again after the upgrade when the cask quits it. That copy blocked `brainlayer brainbar activate`, which then stopped the daemon too, until a person quit the copy. An activation that somebody starts now asks such a copy to quit first. If the copy does not quit, activation names it and leaves the services as they are.
 - Doctor and nightly vector checks skip setup on healthy stores and still repair outdated search triggers. Full startup skips complete tag and search pointer refills.
