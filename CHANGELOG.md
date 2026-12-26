@@ -19,14 +19,8 @@
 - Groq rate limiter for enrichment backend (#68)
 
 ### Fixed
-- `brew upgrade --cask` opens BrainBar again after the upgrade when the cask quits it. That copy blocked `brainlayer brainbar activate`, which then stopped the daemon too, until a person quit the copy. An activation that somebody starts now asks such a copy to quit first. If the copy does not quit, activation names it and leaves the services as they are.
-- Doctor and nightly vector checks skip setup on healthy stores and still repair outdated search triggers. Full startup skips complete tag and search pointer refills.
-- Python writes reuse SQL fingerprints and stop tracing finished transactions to avoid growing overhead on reused connections.
 - Stop treating T3 agent messages, task results, scheduled prompts, PR watch updates and system notifications as user corrections.
-- Macs without five-minute snapshot recovery retry a failed store snapshot after 15 minutes and then 60 minutes, with at most three attempts per scheduled backup.
-- A scheduled job cut off by a restart is tried again the same day instead of waiting for its next scheduled time, at most twice per run. A backup whose snapshot was already verified continues with the upload.
 - BrainBar's backup busy rejection now carries a structured `error.data.brainlayer_error_code = "backup_snapshot_busy"` (`admitted: false`). The backup client treats that code, the legacy message, or an `isError` tool result that wraps either as busy, so a wrapped rejection no longer unlinks a still-running earlier VACUUM INTO target. `initialize` reports `serverInfo.backupSnapshotInProgress`. An aged, unmarked attempt from the current writer epoch is reclaimed only when BrainBar positively reports no snapshot in progress in that same epoch. A missing, unknown or restarted status keeps the attempt (Refs #1413).
-- The session check no longer turns red for source copies, test data and runtime packages that T3, tokenlayer and Codex keep on disk, for skill-creator's test runs, Grok Bot's crash records or FaceTime. Codex's thread history store and the files attached to T3 messages are not backed up yet; the check names them as waiting for a decision. The nightly transcript backup now also takes Antigravity's prompt history and conversation summaries.
 - `brain_graph.py`: replaced correlated subquery with literal `'claude_code'` — eliminates N+1 subquery on large DBs (PR #62)
 - Removed `tree-sitter>=0.21.0` from core dependencies
 - `brainlayer serve` docs: removed non-existent `--http` flag
@@ -39,7 +33,6 @@
 - Search validation hardened with backfill coverage (a108aff)
 
 ### Changed
-- BrainBar checks for build changes every five seconds without starting Python each time a ready installation is unchanged.
 - Service JSON compatibility: doctor and drain-liveness alarm details retain retired `enrichment_backlog: null` for one release. Doctor code `queue_paused_enrichment` becomes `legacy_queue_held`; drain-health state `drain_paused` becomes `drain_legacy_queue_held`. Removed codes: `enrichment_unloaded`, `enrichment_idle_with_backlog`, `enrichment_backlog_count_failed`. Enrichment CLI options `--enrichment-label` and `--enrichment-plist-path` are removed; callers must stop passing them.
 - MCP tool count updated from 7 to 8 (brain_expand added)
 - Brain graph clustering documented as Leiden + UMAP (was incorrectly listed as HDBSCAN + UMAP)
@@ -47,6 +40,22 @@
 - `[kg]` optional extra documented in README and Optional Extras section
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
+
+## [1.6.38] - 2026-12-26
+
+### Changed
+- With the supported local BGE model, the search helper gave its first full answer in a median 1.14 seconds, down from 4.60 seconds on 180,000 invented notes in the #2045 benchmark.
+- `brew upgrade --cask` opens BrainBar again after the upgrade when the cask quits it. That copy blocked `brainlayer brainbar activate`, which then stopped the daemon too, until a person quit the copy. An activation that somebody starts now asks such a copy to quit first. If the copy does not quit, activation names it and leaves the services as they are.
+- Doctor and nightly vector checks skip setup on healthy stores and still repair outdated search triggers. Full startup skips complete tag and search pointer refills.
+- BrainBar reads indexes and rechecks changed notes for its search coverage figures, avoiding repeated scans of every note while idle (#2050).
+- BrainBar recognises its own Drive sign-in updates so a status check no longer starts a loop of new checks (#2040).
+- The session check no longer turns red for source copies, test data and runtime packages that T3, tokenlayer and Codex keep on disk, for skill-creator's test runs, Grok Bot's crash records or FaceTime. Codex's thread history store and the files attached to T3 messages are not backed up yet; the check names them as waiting for a decision. The nightly transcript backup now also takes Antigravity's prompt history and conversation summaries.
+- Scoped Python push tests now include source-wide writer checks, including both names of a renamed file (#2049).
+- An eligible scheduled job (excluding indexing) cut off by a restart is tried again the same day instead of waiting for its next scheduled time, at most twice per run. A backup whose snapshot still verifies for the destination continues with the upload.
+- Macs without five-minute snapshot recovery retry a failed store snapshot after 15 minutes and then 60 minutes, with at most three attempts per scheduled backup and a final cutoff at 23:58 local time.
+- Fast search now fits up to 7,340,032 notes. Doctor and BrainBar warn at 85% of either the note limit or the limit on allocated slots (#2057).
+- Python writes reuse SQL fingerprints and stop tracing finished transactions to avoid growing overhead on reused connections.
+- BrainBar checks for build changes every five seconds without starting Python each time a ready installation is unchanged. It repeats the full check within three minutes.
 
 ## [1.6.37] - 2026-12-26
 
