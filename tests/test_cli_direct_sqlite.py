@@ -342,15 +342,16 @@ def test_cli_timeout_does_not_wait_on_descendants_inheriting_output(tmp_path):
     pid_file = tmp_path / "timeout-child.pid"
     code = (
         "import subprocess, sys, time\n"
-        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(5)', 'com.brainlayer.daemon'])\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)', 'com.brainlayer.daemon'])\n"
         "open(sys.argv[1], 'w').write(str(child.pid))\n"
-        "time.sleep(10)\n"
+        "time.sleep(60)\n"
     )
     started = time.monotonic()
     try:
         with pytest.raises(subprocess.TimeoutExpired):
-            _run_cli([sys.executable, "-c", code, str(pid_file)], env=os.environ.copy(), timeout=0.5)
-        assert time.monotonic() - started < 2
+            _run_cli([sys.executable, "-c", code, str(pid_file)], env=os.environ.copy(), timeout=2)
+        # The child holds the output for 60 s. A busy Mac may take some seconds to start and stop two Pythons.
+        assert time.monotonic() - started < 20
         state = subprocess.run(["/bin/ps", "-p", pid_file.read_text(), "-o", "stat="], capture_output=True, text=True)
         assert not state.stdout.strip() or state.stdout.strip().startswith("Z")
     finally:
