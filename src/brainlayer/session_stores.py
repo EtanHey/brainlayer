@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -36,13 +37,63 @@ _WAITS = (0.0, 0.1, 0.3, 1.0, 2.0)  # before each attempt, while the tool keeps 
 _CLONE_BYTES = 64 * 1024 * 1024  # from this size a clone is worth starting a process
 FREE_FLOOR_BYTES = 2 * 1024**3
 _PROGRESS_STEPS = 100_000
-COPY_PREFIX = ".store-"  # a private copy's folder in the staging folder
+COPY_PREFIX = ".store-"
+COVERAGE_PREFIX = ".coverage-"
+_OWNER = ".brainlayer-copy-v1"
 # Errors of our own disk, never the other tool's file: these stop the run.
 OWN_DISK_ERRORS = frozenset({errno.ENOSPC, errno.EDQUOT, errno.EROFS})
 
 
 class LeftOut(Exception):
     """This one store or file cannot go into an archive tonight. ``str()`` is one of the reasons above."""
+
+
+def _owner(path: Path, info: os.stat_result) -> bytes:
+    return f"{path.name} {info.st_dev} {info.st_ino}\n".encode()
+
+
+def remove_copy(path: Path, *, older_than: float | None = None) -> None:
+    """Only remove a complete, recognized scratch layout. Never walk into a child directory."""
+    try:
+        fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            folder = os.fstat(fd)
+            if older_than is not None and folder.st_mtime >= older_than:
+                raise ValueError("recent copy")
+            names = set(os.listdir(fd))
+            databases = ("raw.db", "clean.db") if path.name.startswith(COPY_PREFIX) else ("store.db",)
+            allowed = {_OWNER} | {db + suffix for db in databases for suffix in ("", "-wal", "-shm", "-journal")}
+            if _OWNER not in names:
+                raise ValueError("no ownership marker")
+            for name in names:
+                entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if name not in allowed or not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+                    raise ValueError(f"unexpected entry {name!r}")
+            with os.fdopen(os.open(_OWNER, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd), "rb") as marker:
+                if marker.read(512) != _owner(path, folder):
+                    raise ValueError("ownership marker does not match")
+            for name in names - {_OWNER}:
+                os.unlink(name, dir_fd=fd)
+            os.unlink(_OWNER, dir_fd=fd)
+            if os.path.samestat(folder, path.lstat()):
+                path.rmdir()
+        finally:
+            os.close(fd)
+    except BackupTimeoutError:
+        raise
+    except (OSError, ValueError) as exc:
+        print(f"JSONL scratch kept: {path.name} ({exc})", file=sys.stderr)
+
+
+@contextmanager
+def _copy_folder(scratch: Path, prefix: str) -> Iterator[Path]:
+    folder = Path(tempfile.mkdtemp(prefix=prefix, dir=scratch))
+    try:
+        with (folder / _OWNER).open("xb") as marker:
+            marker.write(_owner(folder, folder.lstat()))
+        yield folder
+    finally:
+        remove_copy(folder)
 
 
 _LOGIN_WORDS = re.compile(
@@ -317,8 +368,8 @@ def clean_copy(store: Path, scratch: Path) -> Iterator[CleanCopy]:
     ``VACUUM INTO`` writes only live rows into a new file, so nothing of a removed login is left in
     free pages. It keeps row ids, the user version and full-text tables.
     """
-    with tempfile.TemporaryDirectory(prefix=COPY_PREFIX, dir=scratch) as folder:
-        raw, clean = Path(folder) / "raw.db", Path(folder) / "clean.db"
+    with _copy_folder(scratch, COPY_PREFIX) as folder:
+        raw, clean = folder / "raw.db", folder / "clean.db"
         with _source_errors():
             mtime, size = _copy_settled(store.resolve(), raw)
             digest = live_digest(raw)
@@ -338,8 +389,8 @@ def reading(store: Path, scratch: Path, *, max_copy_bytes: int) -> Iterator[sqli
     with _source_errors():
         if live_stat(store)[1] > max_copy_bytes:
             raise LeftOut(TOO_LARGE)
-        with tempfile.TemporaryDirectory(prefix=COPY_PREFIX, dir=scratch) as folder:
-            copy = Path(folder) / "store.db"
+        with _copy_folder(scratch, COVERAGE_PREFIX) as folder:
+            copy = folder / "store.db"
             _copy_settled(store, copy, max_copy_bytes=max_copy_bytes)
             with closing(_connect(copy)) as connection:
                 yield connection

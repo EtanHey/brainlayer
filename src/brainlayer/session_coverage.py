@@ -714,9 +714,9 @@ def measure(
         *(CoverageException(item.pattern + end, item.reason) for item in pending for end in ("", *SQLITE_SIDECARS)),
     ]
     covered = {str(source.resolved) for source in sources} | skipped.paths
-    with tempfile.TemporaryDirectory(prefix=".coverage-", dir=scratch) as folder:
-        search = _Search(home, covered, excepted, now, memory, Path(folder), roots)
-        search.run(started + max_seconds)
+    # Each store read owns its marked copy folder. No enclosing tree to remove recursively.
+    search = _Search(home, covered, excepted, now, memory, scratch or Path(tempfile.gettempdir()), roots)
+    search.run(started + max_seconds)
     for tool in skipped.unreadable_roots.union(unreadable_roots or ()):
         search.partial.add(tool)
         search.unchecked[tool] = max(1, search.unchecked[tool])
