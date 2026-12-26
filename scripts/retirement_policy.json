@@ -1374,6 +1374,16 @@
         "target": "sqlite3.connect"
       }
     },
+    "2f749863335e484729b492758f147047bcc29be4021564303508c6d24f750246": {
+      "non_cloud_purpose": "Local read-only SQLite open that counts how full the fast vector scan is; no network. Site: src/brainlayer/health_check.py <module>._fast_search_note sqlite3.connect.",
+      "site": {
+        "call_sha256": "3fbb77487a9ccb9a26c61a4670ecf0f9095e05c17a0b25d32ba49dd1fde20208",
+        "kind": "generic_send",
+        "owner": "<module>._fast_search_note",
+        "path": "src/brainlayer/health_check.py",
+        "target": "sqlite3.connect"
+      }
+    },
     "2f75f7aed7dd55d8c04533361f35720c856b007755a64ccc4578d5f58b6ad11d": {
       "non_cloud_purpose": "Release-prep module binding: scripts/release_changelog_sync.py imports subprocess only for its run() helper; maintainer-run, never imported by the package or any service.",
       "site": {
