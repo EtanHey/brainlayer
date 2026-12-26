@@ -788,6 +788,39 @@ No results found.
         let text = try toolText(response)
         XCTAssertTrue(text.contains("brainlayer live search fallback result from Swift database"), text)
         XCTAssertFalse(text.contains("No results found."), text)
+
+        // A correct empty helper answer must stay empty on the local retry.
+        db.exec("UPDATE chunks SET tags = '[\"axb\"]' WHERE id = 'empty-helper-fallback-result'")
+        let mismatch = try toolText(router.handle(toolCall(id: 180, name: "brain_search", arguments: [
+            "query": "brainlayer", "tag": "a_b"
+        ])))
+        XCTAssertTrue(mismatch.contains("No results found."), mismatch)
+        db.exec("ALTER TABLE chunks ADD COLUMN invalid_at TEXT")
+        db.exec("UPDATE chunks SET invalid_at = '2026-01-01' WHERE id = 'empty-helper-fallback-result'")
+        let retired = try toolText(router.handle(toolCall(id: 181, name: "brain_search", arguments: [
+            "query": "empty-helper-fallback-result"
+        ])))
+        XCTAssertTrue(retired.contains("No results found."), retired)
+        XCTAssertEqual(helper.requests.count, 3)
+    }
+
+    func testBrainTagsSpellingWorksInBrainSearch() throws {
+        let path = brainBarTestTemporaryPath() + "tag-roundtrip-\(UUID().uuidString).db"
+        defer { removeBrainBarTestDatabase(path) }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        try db.insertChunk(id: "public-note", content: "roundtrip needle", sessionId: "s1",
+                           project: "p", contentType: "note", importance: 5, tags: #"["PR-2048"]"#)
+        let router = MCPRouter(profile: "full")
+        router.setDatabase(db)
+        let listed = try toolText(router.handle(toolCall(id: 182, name: "brain_tags", arguments: ["query": "pr-"])))
+        XCTAssertTrue(listed.contains("PR-2048 (1)"), listed)
+        for tag in ["PR-2048", ""] {
+            let text = try toolText(router.handle(toolCall(id: 183, name: "brain_search", arguments: [
+                "query": "needle", "tag": tag
+            ])))
+            XCTAssertTrue(text.contains("public-note"), text)
+        }
     }
 
     func testBrainStoreMCPResultIsPlainAndShowsTagsWithoutContent() throws {

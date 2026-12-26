@@ -3152,7 +3152,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                       {col_or_null("archived_at")}, {archived_expr}, {status_expr},
                       {col_or_null("brick_id")}, {col_or_null("source_uri")},
                       {col_or_null("ingested_at")}, {col_or_null("topic_cluster")},
-                      {chunk_origin_expr}, {col_or_null("content_class")}
+                      {chunk_origin_expr}, {col_or_null("content_class")}, {col_or_null("source_class")}
                FROM chunks WHERE id = ?
                {lifecycle_filter}
             """,
@@ -3185,6 +3185,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             "topic_cluster": r[19],
             "chunk_origin": r[20],
             "content_class": r[21],
+            "source_class": r[22],
         }
 
     def resolve_chunk_id(self, chunk_id: str) -> str:

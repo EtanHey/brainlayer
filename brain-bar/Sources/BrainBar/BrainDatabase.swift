@@ -1790,20 +1790,14 @@ final class BrainDatabase: @unchecked Sendable {
         let allowedTables = ["chunks_fts", "chunks_fts_trigram"]
         guard allowedTables.contains(tableName) else { throw DBError.exec(SQLITE_ERROR, "invalid FTS table") }
 
-        var subscribedTags = subscribedTags
+        let filterTags = tag.map { [$0] } ?? (unreadOnly ? subscribedTags : [])
         let sourceFilter = normalizedSourceFilter(source)
         var conditions = [
             try searchableChunkWhereClause(alias: "c", includeOptInHiddenSources: includeHiddenSourceClasses),
         ]
         if project != nil { conditions.append("(c.project = ? OR c.project IS NULL)") }
         if sourceFilter != nil { conditions.append("c.source = ?") }
-        if let explicitTag = tag {
-            conditions.append("c.tags LIKE ?")
-            subscribedTags = [explicitTag]
-        } else if unreadOnly, !subscribedTags.isEmpty {
-            let tagTerms = Array(repeating: "c.tags LIKE ?", count: subscribedTags.count).joined(separator: " OR ")
-            conditions.append("(\(tagTerms))")
-        }
+        if !filterTags.isEmpty { conditions.append(Self.tagFilter(count: filterTags.count)) }
         if importanceMin != nil { conditions.append("c.importance >= ?") }
         if unreadOnly { conditions.append("c.rowid > ?") }
 
@@ -1822,11 +1816,9 @@ final class BrainDatabase: @unchecked Sendable {
                 bindText(sourceFilter, to: stmt, index: index)
                 index += 1
             }
-            if tag != nil || unreadOnly {
-                for subscribedTag in subscribedTags {
-                    bindText("%\"\(subscribedTag)\"%", to: stmt, index: index)
-                    index += 1
-                }
+            for filterTag in filterTags {
+                bindText(filterTag, to: stmt, index: index)
+                index += 1
             }
             if let importanceMin {
                 sqlite3_bind_double(stmt, index, importanceMin)
@@ -1839,7 +1831,7 @@ final class BrainDatabase: @unchecked Sendable {
             return index
         }
 
-        if !unreadOnly, let tag, let tagMatch = Self.tagMatchExpression(tag),
+        if !unreadOnly, let tag, let tagMatch = Self.tagMatchExpression(tag, trigram: tableName == "chunks_fts_trigram"),
            let found = try runTagFirstSearch(
                on: db, tableName: tableName, matchQuery: matchQuery, tagMatch: tagMatch, limit: limit,
                columns: columns, conditions: conditions, bindFilters: { _ = bindFilters(to: $0, from: 2) },
@@ -1888,14 +1880,23 @@ final class BrainDatabase: @unchecked Sendable {
     /// A negative number always takes that statement; tests compare the two ways with it.
     var tagFirstRowLimit = 200_000
 
+    /// Compare decoded strings in a JSON array. A malformed legacy row has no searchable tags.
+    private static func tagFilter(count: Int) -> String {
+        let placeholders = Array(repeating: "?", count: count).joined(separator: ", ")
+        return """
+            EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(c.tags) THEN c.tags END) AS t
+                    WHERE typeof(t.key) = 'integer' AND t.type = 'text' AND t.value IN (\(placeholders)))
+            """
+    }
+
     /// An FTS5 expression every row with this tag matches, and some others. Nil if there is none.
     /// The quotes around the tag separate words in `chunks_fts` and are part of the text in the trigram
     /// index, which needs three characters.
-    private static func tagMatchExpression(_ tag: String) -> String? {
-        // The filter is a LIKE, where `%` and `_` stand for other text. A tag without a letter or digit
-        // that every FTS5 knows, such as an emoji, leaves no word in the index.
+    private static func tagMatchExpression(_ tag: String, trigram: Bool) -> String? {
+        // Both / and \/ separate unicode61 words. Other short escapes need ranked search.
         let scalars = tag.unicodeScalars
-        guard !scalars.contains(where: { "%_\0".unicodeScalars.contains($0) }), scalars.contains(where: { scalar in
+        guard !scalars.contains(where: { $0.value < 32 || "\"\\".unicodeScalars.contains($0) }),
+              scalars.contains(where: { scalar in
             guard let age = scalar.properties.age, age <= (3, 2) else { return false }
             switch scalar.properties.generalCategory {
             case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter, .decimalNumber:
@@ -1904,8 +1905,25 @@ final class BrainDatabase: @unchecked Sendable {
                 return false
             }
         }) else { return nil }
-        let quoted = tag.replacingOccurrences(of: "\"", with: "\"\"", options: .literal)
-        return "{tags} : \"\"\"\(quoted)\"\"\""
+        // FTS holds raw JSON. A nonliteral spelling must contain a \uXXXX escape for
+        // at least one UTF-16 unit of the tag. The backslash starts a new unicode61
+        // word. Trigrams include it. The exact predicate above rejects false positives.
+        let prefixes = Set(tag.utf16.map { String($0 >> 12, radix: 16) })
+        let escapes = prefixes.sorted().map { trigram ? "\"\\u\($0)\"" : "\"u\($0)\"*" }
+        var alternatives = ["\"\"\"\(tag)\"\"\""] + escapes
+        if trigram, let slash = scalars.firstIndex(of: "/") {
+            // Each slash can be escaped independently. For mixed spellings use
+            // the prefix through the first slash, then check the decoded tag.
+            let prefix = String(scalars[..<slash])
+            let suffix = String(scalars[scalars.index(after: slash)...])
+            if suffix.unicodeScalars.contains("/") {
+                guard !prefix.isEmpty else { return nil }
+                alternatives = ["\"\"\"\(prefix)/\"", "\"\"\"\(prefix)\\/\""] + escapes
+            } else {
+                alternatives.append("\"\"\"\(prefix)\\/\(suffix)\"\"\"")
+            }
+        }
+        return "{tags} : (" + alternatives.joined(separator: " OR ") + ")"
     }
 
     /// The same rows, order and scores as the ranked statement in `runFTSSearch`, starting from the tag.
@@ -2743,14 +2761,13 @@ final class BrainDatabase: @unchecked Sendable {
         defer { transactionLock.unlock() }
         guard let db else { throw DBError.notOpen }
 
-        var conditions = ["rowid > ?"]
+        var conditions = ["c.rowid > ?", try searchableChunkWhereClause(alias: "c")]
         let filterTags = (tags?.isEmpty == false) ? tags! : try subscription(agentID: agentID)?.tags ?? []
         if !filterTags.isEmpty {
-            let tagTerms = Array(repeating: "tags LIKE ?", count: filterTags.count).joined(separator: " OR ")
-            conditions.append("(\(tagTerms))")
+            conditions.append(Self.tagFilter(count: filterTags.count))
         }
 
-        let sql = "SELECT COUNT(*) FROM chunks WHERE \(conditions.joined(separator: " AND "))"
+        let sql = "SELECT COUNT(*) FROM chunks c WHERE \(conditions.joined(separator: " AND "))"
         var stmt: OpaquePointer?
         let rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
         guard rc == SQLITE_OK else { throw DBError.prepare(rc) }
@@ -2760,7 +2777,7 @@ final class BrainDatabase: @unchecked Sendable {
         sqlite3_bind_int64(stmt, paramIdx, ackFloor)
         paramIdx += 1
         for tag in filterTags {
-            bindText("%\"\(tag)\"%", to: stmt, index: paramIdx)
+            bindText(tag, to: stmt, index: paramIdx)
             paramIdx += 1
         }
 
@@ -3094,16 +3111,21 @@ final class BrainDatabase: @unchecked Sendable {
         if columns.contains("archived_at") {
             clauses.append("\(alias).archived_at IS NULL")
         }
+        // Coverage counts indexed rows, including retired history. Only search needs current rows.
+        if !includeHiddenSources && columns.contains("invalid_at") {
+            clauses.append("\(alias).invalid_at IS NULL")
+        }
         if !includeHiddenSources && columns.contains("source_class") {
-            // Same lists as source_visibility.py: desktop apps and agents' thinking are stored but
-            // kept out of default search (the opt-in reveals them); brain-workers never show.
-            let hidden = includeOptInHiddenSources
-                ? Self.alwaysHiddenSourceClasses
-                : Self.optInHiddenSourceClasses + Self.alwaysHiddenSourceClasses
-            let values = hidden.map { "'\($0)'" }.joined(separator: ", ")
-            clauses.append("(\(alias).source_class IS NULL OR \(alias).source_class NOT IN (\(values)))")
+            clauses.append(Self.sourceClassClause(alias: alias, includeOptIn: includeOptInHiddenSources))
         }
         return clauses.isEmpty ? "1 = 1" : clauses.joined(separator: " AND ")
+    }
+
+    private static func sourceClassClause(alias: String, includeOptIn: Bool) -> String {
+        // Same lists as source_visibility.py. Brain-workers stay hidden even with opt-in.
+        let hidden = includeOptIn ? alwaysHiddenSourceClasses : optInHiddenSourceClasses + alwaysHiddenSourceClasses
+        let values = hidden.map { "'\($0)'" }.joined(separator: ", ")
+        return "(\(alias).source_class IS NULL OR \(alias).source_class NOT IN (\(values)))"
     }
 
     private func dashboardLastWriteAt(now: Date) throws -> Date? {
@@ -3898,7 +3920,7 @@ final class BrainDatabase: @unchecked Sendable {
         ]
         if project != nil { conditions.append("(c.project = ? OR c.project IS NULL)") }
         if sourceFilter != nil { conditions.append("c.source = ?") }
-        if tag != nil { conditions.append("c.tags LIKE ?") }
+        if tag != nil { conditions.append(Self.tagFilter(count: 1)) }
         if importanceMin != nil { conditions.append("c.importance >= ?") }
 
         let sql = """
@@ -3926,7 +3948,7 @@ final class BrainDatabase: @unchecked Sendable {
             paramIdx += 1
         }
         if let tag {
-            bindText("%\"\(tag)\"%", to: stmt, index: paramIdx)
+            bindText(tag, to: stmt, index: paramIdx)
             paramIdx += 1
         }
         if let importanceMin {
@@ -3939,15 +3961,17 @@ final class BrainDatabase: @unchecked Sendable {
         }
         guard stepRC == SQLITE_DONE else { throw DBError.step(stepRC) }
 
-        return try chunkExists(id: query) ? [] : nil
+        // A hidden or retired ID is a miss. Ranked search may still find visible references.
+        return try searchableChunkExists(id: query, includeOptIn: includeHiddenSourceClasses) ? [] : nil
     }
 
-    private func chunkExists(id: String) throws -> Bool {
+    private func searchableChunkExists(id: String, includeOptIn: Bool) throws -> Bool {
         transactionLock.lock()
         defer { transactionLock.unlock() }
         guard let db else { throw DBError.notOpen }
         var stmt: OpaquePointer?
-        let sql = "SELECT 1 FROM chunks WHERE id = ? LIMIT 1"
+        let visibility = try searchableChunkWhereClause(alias: "c", includeOptInHiddenSources: includeOptIn)
+        let sql = "SELECT 1 FROM chunks c WHERE c.id = ? AND \(visibility) LIMIT 1"
         let rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
         guard rc == SQLITE_OK else { throw DBError.prepare(rc) }
         defer { sqlite3_finalize(stmt) }
@@ -5963,30 +5987,19 @@ final class BrainDatabase: @unchecked Sendable {
         
         // Use SQL aggregation for better performance with large datasets.
         // json_each extracts individual tags from the JSON array.
-        let sql: String
-        if query != nil {
-            sql = """
-                SELECT LOWER(TRIM(json_each.value)) AS tag, COUNT(*) AS count
-                FROM chunks, json_each(chunks.tags)
-                WHERE json_each.type = 'text'
-                  AND LOWER(TRIM(json_each.value)) LIKE ?
-                  AND TRIM(json_each.value) != ''
-                GROUP BY LOWER(TRIM(json_each.value))
-                ORDER BY count DESC
-                LIMIT ?
-            """
-        } else {
-            sql = """
-                SELECT LOWER(TRIM(json_each.value)) AS tag, COUNT(*) AS count
-                FROM chunks, json_each(chunks.tags)
-                WHERE json_each.type = 'text'
-                  AND TRIM(json_each.value) != ''
-                GROUP BY LOWER(TRIM(json_each.value))
-                ORDER BY count DESC
-                LIMIT ?
-            """
-        }
-        
+        let visible = try searchableChunkWhereClause(alias: "c")
+        let filter = query == nil ? "" : "AND instr(lower(t.value), lower(?)) > 0"
+        let sql = """
+            SELECT t.value AS tag, COUNT(*) AS count
+            FROM chunks c, json_each(CASE WHEN json_valid(c.tags) THEN c.tags END) AS t
+            WHERE typeof(t.key) = 'integer' AND t.type = 'text' AND TRIM(t.value) != ''
+              AND \(visible)
+              \(filter)
+            GROUP BY t.value
+            ORDER BY count DESC, t.value
+            LIMIT ?
+        """
+
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
             throw DBError.prepare(sqlite3_errcode(db))
@@ -5995,7 +6008,7 @@ final class BrainDatabase: @unchecked Sendable {
         
         var paramIdx: Int32 = 1
         if let query {
-            bindText("%\(query.lowercased())%", to: stmt, index: paramIdx)
+            bindText(query, to: stmt, index: paramIdx)
             paramIdx += 1
         }
         sqlite3_bind_int(stmt, paramIdx, Int32(limit))
@@ -6602,6 +6615,7 @@ final class BrainDatabase: @unchecked Sendable {
         transactionLock.lock()
         defer { transactionLock.unlock() }
         guard let db else { throw DBError.notOpen }
+        let visible = try searchableChunkWhereClause(alias: "c")
         let hasContext = context?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
         let sql: String
         if hasContext {
@@ -6610,8 +6624,7 @@ final class BrainDatabase: @unchecked Sendable {
                 FROM kg_entity_chunks ec
                 JOIN chunks c ON c.id = ec.chunk_id
                 WHERE ec.entity_id = ?
-                  AND c.superseded_by IS NULL
-                  AND c.archived_at IS NULL
+                  AND \(visible)
                   AND (c.content LIKE ? OR COALESCE(c.summary, '') LIKE ?)
                 ORDER BY ec.relevance DESC, c.created_at DESC
                 LIMIT ?
@@ -6622,8 +6635,7 @@ final class BrainDatabase: @unchecked Sendable {
                 FROM kg_entity_chunks ec
                 JOIN chunks c ON c.id = ec.chunk_id
                 WHERE ec.entity_id = ?
-                  AND c.superseded_by IS NULL
-                  AND c.archived_at IS NULL
+                  AND \(visible)
                 ORDER BY ec.relevance DESC, c.created_at DESC
                 LIMIT ?
             """

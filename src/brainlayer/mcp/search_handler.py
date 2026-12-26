@@ -23,12 +23,19 @@ import apsw
 
 from .. import search_profile, telemetry
 from .._helpers import _escape_fts5_query, _is_sqlite_busy_error
+from ..archive_lifecycle import lifecycle_active_clauses
 from ..chunk_origin import CHUNK_ORIGIN_PRECOMPACT_CHECKPOINT, is_precompact_checkpoint_content
 from ..content_class import content_class_is_default_hidden, normalize_content_class
 from ..lexical_defense import _normalize_surface, load_effective_lexical_defense_dictionary
 from ..search_fanout import run_fan_out
-from ..search_repo import _is_audit_recursion_metadata, _metadata_matches_project_scope
+from ..search_repo import (
+    _is_audit_recursion_metadata,
+    _metadata_matches_project_scope,
+    _source_class_where,
+    _temporal_current_clause,
+)
 from ..socket_hygiene import refuse_production_brainbar_socket
+from ..source_visibility import is_hidden_source_class
 
 if TYPE_CHECKING:
     from mcp.types import TextContent
@@ -561,6 +568,8 @@ def _exact_chunk_lookup_result(
     chunk = store.get_chunk(candidate)
     if not chunk:
         return None
+    if is_hidden_source_class(chunk.get("source_class")):
+        return None
     if chunk.get("status") not in (None, "active"):
         return None
     if any(chunk.get(field) is not None for field in ("superseded_by", "aggregated_into", "archived_at")):
@@ -721,6 +730,8 @@ def _kg_facts_sql(
     entity_id: str | None = None,
     include_checkpoints: bool = False,
     include_audit: bool = False,
+    include_archived: bool = False,
+    include_hidden_source_classes: bool = False,
 ) -> list[dict] | None:
     """Pure SQL KG fact lookup — no embeddings, no vector search.
 
@@ -743,32 +754,34 @@ def _kg_facts_sql(
                 return []
             entity_id = row[0][0]
 
-        source_chunk_join = ""
-        checkpoint_filter = ""
-        audit_filter = ""
-        params: list[Any] = [entity_id, entity_id]
-        needs_source_chunk = (
-            not include_checkpoints and getattr(store, "_has_chunk_origin", True)
-        ) or not include_audit
-        if needs_source_chunk:
-            source_chunk_join = "LEFT JOIN chunks source_chunk ON r.source_chunk_id = source_chunk.id"
-        if not include_checkpoints and getattr(store, "_has_chunk_origin", True):
-            checkpoint_clause = store._checkpoint_exclusion_clause("source_chunk")
-            checkpoint_filter = f"""
-                     AND (
-                         r.source_chunk_id IS NULL
-                         OR source_chunk.id IS NULL
-                         OR ({checkpoint_clause})
-                     )
-            """
-        if not include_audit:
-            audit_filter = f"""
-                     AND (
-                         r.source_chunk_id IS NULL
-                         OR source_chunk.id IS NULL
-                         OR {store._audit_recursion_exclusion_sql("source_chunk.id", "source_chunk.tags", "source_chunk.content")}
-                     )
-            """
+        # LEFT JOIN leaves unsourced facts visible. Apply the same predicates as
+        # ranked search before LIMIT so hidden facts cannot crowd out visible ones.
+        def visibility_filters(alias: str) -> list[str]:
+            filters = [
+                _source_class_where(store, alias=alias, include_hidden_source_classes=include_hidden_source_classes),
+                _temporal_current_clause(store, alias),
+            ]
+            if not include_checkpoints and getattr(store, "_has_chunk_origin", True):
+                filters.append(store._checkpoint_exclusion_clause(alias))
+            if not include_audit:
+                filters.append(store._audit_recursion_exclusion_sql(f"{alias}.id", f"{alias}.tags", f"{alias}.content"))
+            return [f"({clause})" for clause in filters if clause]
+
+        source_filters = visibility_filters("source_chunk")
+        if not include_archived:
+            # Dedupe retires the source without moving the relation. An alias can
+            # replace its lifecycle check only, never its class or invalidation.
+            active = " AND ".join(lifecycle_active_clauses("source_chunk"))
+            if cursor.execute("SELECT 1 FROM sqlite_master WHERE name='chunk_id_alias'").fetchone():
+                kept = " AND ".join(lifecycle_active_clauses("kept") + visibility_filters("kept"))
+                active = f"""({active}) OR EXISTS (
+                    SELECT 1 FROM chunk_id_alias a JOIN chunks kept ON kept.id = a.canonical_chunk_id
+                    WHERE a.old_chunk_id = r.source_chunk_id AND {kept}
+                )"""
+            source_filters.append(f"({active})")
+        source_filter = ""
+        if source_filters:
+            source_filter = f"AND (source_chunk.id IS NULL OR ({' AND '.join(source_filters)}))"
 
         # Get all semantic relations (exclude co_occurs_with)
         facts_raw = list(
@@ -779,7 +792,7 @@ def _kg_facts_sql(
                    FROM kg_relations r
                    JOIN kg_entities se ON r.source_id = se.id
                    JOIN kg_entities te ON r.target_id = te.id
-                   {source_chunk_join}
+                   LEFT JOIN chunks source_chunk ON r.source_chunk_id = source_chunk.id
                    WHERE (r.source_id = ? OR r.target_id = ?)
                      AND r.relation_type != 'co_occurs_with'
                      AND r.expired_at IS NULL
@@ -787,11 +800,10 @@ def _kg_facts_sql(
                      AND (r.valid_until IS NULL OR julianday(r.valid_until) >= julianday('now'))
                      AND (se.expired_at IS NULL)
                      AND (te.expired_at IS NULL)
-                     {checkpoint_filter}
-                     {audit_filter}
+                     {source_filter}
                    ORDER BY r.confidence DESC
                    LIMIT 20""",
-                params,
+                (entity_id, entity_id),
             )
         )
 
@@ -858,6 +870,8 @@ async def _brain_search(
     fan_out: bool = False,
 ):
     """Unified search dispatcher -- routes to the right internal handler."""
+    if tag == "":
+        tag = None
     if search_profile.enabled() and profile_query_id is None:
         profile_query_id = search_profile.new_query_id()
     profile_started = search_profile.now()
@@ -1048,8 +1062,35 @@ async def _brain_search_dispatch(
         )
 
     if chunk_id is not None:
+        # Context reads a conversation window, not a filtered search result. Never
+        # silently discard constraints on the target or the surrounding chunks.
+        unsupported = {
+            # These roles replace a caller's project with their own scope.
+            "project": requested_project
+            if consumer in ("orchestrator", "coach") and requested_project != project
+            else None,
+            "tag": tag,
+            "date_from": date_from,
+            "date_to": date_to,
+            "importance_min": importance_min,
+            "content_type": content_type,
+            "source": None if source == "all" else source,
+            "intent": intent,
+            "sentiment": sentiment,
+            "source_filter": source_filter,
+            "correction_category": correction_category,
+            "file_path": file_path,
+        }
+        conflicts = [name for name, value in unsupported.items() if value is not None]
+        if conflicts:
+            return _error_result(
+                f"chunk_id context does not support {', '.join(conflicts)}. "
+                "Use the ID as query and omit chunk_id to search with filters."
+            )
         with _vector_store_checkout() as store:
             chunk = store.get_chunk(chunk_id)
+        if content_class_filter and not isinstance(chunk, dict):
+            return _empty_exact_chunk_lookup_result(query)
         if isinstance(chunk, dict) and not _metadata_matches_project_scope(
             {"project": chunk.get("project")},
             project,
@@ -1724,7 +1765,10 @@ async def _brain_recall(
             }
         )
 
-    if project is None and resolved_mode != "sessions":
+    # Context needs the caller's project before role scoping. _brain_search
+    # handles automatic scope for roles that need it.
+    context_search = resolved_mode == "search" and chunk_id is not None
+    if project is None and resolved_mode != "sessions" and not context_search:
         try:
             from ..scoping import resolve_project_scope
 
@@ -1749,7 +1793,7 @@ async def _brain_recall(
             return _error_result("query is required for mode=search")
         return await _brain_search(
             query=query,
-            project=requested_project if fan_out else project,
+            project=requested_project if fan_out or context_search else project,
             consumer=consumer,
             file_path=file_path,
             chunk_id=chunk_id,

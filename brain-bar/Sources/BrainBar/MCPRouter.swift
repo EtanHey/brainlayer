@@ -924,7 +924,7 @@ final class MCPRouter: @unchecked Sendable {
         let limit = min(args["num_results"] as? Int ?? 5, 100)
         let project = args["project"] as? String
         let source = args["source"] as? String
-        let tag = args["tag"] as? String
+        let tag = (args["tag"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let subscriberID = (args["agent_id"] as? String) ?? (args["subscriber_id"] as? String)
         let unreadOnly = args["unread_only"] as? Bool ?? false
         // Unadvertised opt-in (Etan's letter: hidden classes are "opt-in only, and the opt-in
@@ -2342,7 +2342,7 @@ final class MCPRouter: @unchecked Sendable {
         ],
         [
             "name": "brain_tags",
-            "description": "List the tags in use with their counts; filter by substring.",
+            "description": "List tags as stored with separate counts for each spelling. Filter by substring ignoring ASCII case. Use the exact spelling in brain_search.",
             "annotations": MCPRouter.readOnlyAnnotations,
             "inputSchema": MCPRouter.limitedInputSchema([
                 "type": "object",
