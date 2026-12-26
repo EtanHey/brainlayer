@@ -1077,21 +1077,35 @@ final class MCPRouter: @unchecked Sendable {
         let kgSection: String
         if let response = helperAnswer {
             let start = SearchProfileLogger.now()
-            if args["detail"] as? String != "full",
-               let structured = response.metadata["structuredContent"] as? [String: Any],
+            let structured = response.metadata["structuredContent"] as? [String: Any]
+            let rendered: String
+            if args["detail"] as? String != "full", let structured,
                let results = structured["results"] as? [[String: Any]] {
-                textSection = TextFormatter.formatSearchResults(
+                rendered = TextFormatter.formatSearchResults(
                     query: query, results: results.map(SearchResult.init(payload:)),
                     total: structured["total"] as? Int ?? results.count,
                     scopedProject: project
                 ) + hybridSearchNotices(structured)
                 kgSection = localKGSection()
             } else {
-                textSection = hybridFullText(response, includeKG: args["include_kg"] as? Bool == true)
+                rendered = hybridFullText(response, includeKG: args["include_kg"] as? Bool == true)
                 kgSection = ""
             }
+            let notice: String?
+            if response.metadata["fts_incomplete"] as? Bool == true || structured?["fts_incomplete"] as? Bool == true {
+                let warning = "Word search stopped early. Results may be incomplete."
+                let advice = structured?["results"] is [Any] ? " Try again with fewer, rarer words." : ""
+                notice = warning + advice
+            } else {
+                notice = nil
+            }
+            if let notice {
+                textSection = rendered + (rendered.isEmpty ? "" : "\n") + notice
+            } else {
+                textSection = rendered
+            }
             timing.formatMS = SearchProfileLogger.durationMS(since: start) - timing.kgMS
-            metadata = sanitizedHybridMetadata(response.metadata)
+            metadata = sanitizedHybridMetadata(response.metadata, notice: notice)
         } else {
             let local = try searchViaBrainBarDatabase(reason: fallback.reason)
             textSection = local.text + fallback.note
@@ -1238,11 +1252,12 @@ final class MCPRouter: @unchecked Sendable {
     // Wire contract: _meta.s is h (hybrid helper) or l (local lexical fallback).
     // Only fallback includes why; these route values are stable for share measurements.
     // _meta.cut appears only on a fallback that did not finish: time_limit or database_error.
-    private func sanitizedHybridMetadata(_ metadata: [String: Any]) -> [String: Any] {
+    private func sanitizedHybridMetadata(_ metadata: [String: Any], notice: String?) -> [String: Any] {
         var allowed: [String: Any] = [:]
         if var structuredContent = metadata["structuredContent"] as? [String: Any] {
             // The query already appears in the text envelope; send it only once.
             structuredContent.removeValue(forKey: "query")
+            if let notice { structuredContent["notice"] = notice }
             allowed["structuredContent"] = structuredContent
         }
         allowed["_meta"] = ["s": "h"]

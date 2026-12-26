@@ -945,7 +945,14 @@ class HybridSearchHelper:
         with search_profile.collect() as stages:
             text, structured, is_error = asyncio.run(self._search(arguments))
         stages["t"] = search_profile.dur_ms(start)
+        # This request-local collector is always active, even without wire timing.
+        # File and current-context routes merge text and discard inner metadata.
         metadata: dict[str, Any] = {"ms": stages}
+        if stages.pop("primaryFtsIncomplete", None) and not is_error:
+            metadata["fts_incomplete"] = True
+            # Some clients show only structuredContent when present. Keep text-only routes text-only.
+            if structured is not None:
+                structured = {**structured, "fts_incomplete": True}
         if structured is not None:
             metadata["structuredContent"] = structured
         response: dict[str, Any] = {"ok": True, "text": text, "metadata": metadata}
