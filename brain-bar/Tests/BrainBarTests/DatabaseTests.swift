@@ -1297,17 +1297,55 @@ final class DatabaseTests: XCTestCase {
         )
     }
 
-    func testAnalyzePopulatesStatsForSearchIndexes() throws {
-        try db.insertChunk(
-            id: "analyze-1",
-            content: "Cmd K search should use analyzed prefix indexes",
-            sessionId: "session-1",
-            project: "brainbar",
-            contentType: "assistant_text",
-            importance: 7
-        )
+    func testAnalyzeOnlyAtBootstrapAndWhenSamplesAreMissing() throws {
+        let root = URL(fileURLWithPath: brainBarTestTemporaryPath()).appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("notes.db").path
+        let database = BrainDatabase(path: path)
+        database.close()
+        removeBrainBarTestDatabase(path)
+        let log = StatementLog()
+        database.beforeSchemaForTesting = { db in
+            try db.withSQLiteHandleForTesting { handle in
+                XCTAssertEqual(sqlite3_exec(handle, "PRAGMA analysis_limit = 37", nil, nil, nil), SQLITE_OK)
+            }
+            try log.install(on: db)
+        }
+        defer { database.close() }
+        func analyses() -> [String] {
+            log.statements.filter { $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased().hasPrefix("ANALYZE") }
+        }
+        database.reopenIfNeeded()
+        XCTAssertTrue(database.isOpen)
+        XCTAssertEqual(analyses(), ["ANALYZE chunks"])
+        XCTAssertTrue(log.statements.contains("PRAGMA analysis_limit = 1000"))
+        try database.withStatement("PRAGMA analysis_limit") { statement in
+            XCTAssertEqual(sqlite3_step(statement), SQLITE_ROW)
+            XCTAssertEqual(sqlite3_column_int(statement, 0), 37)
+        }
 
-        XCTAssertGreaterThan(try sqliteStatCount(for: ["chunks", "chunks_fts"], path: tempDBPath), 0, "ANALYZE should populate sqlite_stat1 for search tables")
+        try database.insertChunk(id: "original", content: "Original note", sessionId: "session-1",
+                                 project: "brainbar", contentType: "assistant_text", importance: 7)
+        let outcome = try database.storeOrQueueWithinBudget(
+            content: "Replacement note", tags: [], importance: 6, source: "mcp"
+        )
+        guard case let .stored(next) = outcome else { return XCTFail("Expected an immediate store") }
+        XCTAssertTrue(try database.supersedeChunk(oldChunkID: "original", newChunkID: next.chunkID))
+        XCTAssertTrue(try database.archiveChunk(id: next.chunkID))
+        let queued = try database.queuePendingStore(content: "Replay note", tags: [], importance: 5, source: "mcp")
+        XCTAssertEqual(database.flushPendingStores().map { $0.storedChunk.chunkID }, [queued.chunkID])
+        XCTAssertEqual(analyses(), ["ANALYZE chunks"])
+
+        // The empty bootstrap had no samples. Collect them once on a populated open.
+        database.close()
+        database.reopenIfNeeded()
+        XCTAssertEqual(analyses().count, 2)
+        XCTAssertGreaterThan(try sqliteStatCount(for: ["chunks"], path: path), 0)
+        database.close()
+        database.reopenIfNeeded()
+        XCTAssertTrue(database.isOpen)
+        XCTAssertEqual(analyses().count, 2)
     }
 
     func testStoreRetriesThroughTransientWriteLock() throws {
