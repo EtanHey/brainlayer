@@ -509,6 +509,7 @@ def test_helper_opening_cannot_mix_two_commits(store, helper_search):
 def test_warm_opening_shares_the_single_statement_primary_snapshot(
     store, helper_search, monkeypatch, wrapped, caller_owns
 ):
+    monkeypatch.setattr(search_repo, "_WARM_OPENING_FTS_BUDGET_MS", 5000.0)
     _, add_opening = helper_search
     reader = store._get_read_conn()
     if wrapped:
@@ -531,3 +532,19 @@ def test_warm_opening_shares_the_single_statement_primary_snapshot(
     if caller_owns:
         reader.execute("ROLLBACK")
     assert _ranked(store, "red blue green", fast=False)[0] == "new"
+
+
+def test_failed_begin_releases_snapshot(store, monkeypatch):
+    reader = store._get_read_conn()
+    cursor = reader.cursor()
+
+    def execute(sql, *args, **kwargs):
+        result = cursor.execute(sql, *args, **kwargs)
+        if sql == "BEGIN":
+            raise RuntimeError("interrupted after BEGIN")
+        return result
+
+    monkeypatch.setattr(store, "_read_cursor", lambda: SimpleNamespace(execute=execute, get_connection=lambda: reader))
+    with pytest.raises(RuntimeError, match="interrupted after BEGIN"):
+        _ranked(store, fast=False)
+    assert not reader.in_transaction

@@ -2385,8 +2385,8 @@ class SearchMixin:
                 elif not autocommit():
                     yield  # The caller owns this transaction.
                 else:
-                    cursor.execute("BEGIN")
                     try:
+                        cursor.execute("BEGIN")
                         yield
                     finally:
                         # A pooled reader left in a transaction would hold back WAL checkpoints.
