@@ -14,9 +14,10 @@ from scripts import replay_brain_store_fallbacks as manual
 
 
 def git(repo, *args):
-    subprocess.run(
+    return subprocess.run(
         ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", *args],
         cwd=repo,
+        stdout=subprocess.PIPE,
         check=True,
         env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"},
     )
@@ -103,7 +104,7 @@ def test_drain_names_all_held_notes_and_queues_ignored_local_note(checkout, tmp_
     assert not list(owner.parent.glob(".decision-*.lock"))
 
 
-def test_scope_applies_to_tracked_files_only_and_one_git_call_covers_legacy(checkout, tmp_path, monkeypatch, capsys):
+def test_scope_applies_to_tracked_files_only_and_two_git_calls_cover_legacy(checkout, tmp_path, monkeypatch, capsys):
     legacy = checkout / "docs.local/brain-store-fallback/old/legacy.md"
     legacy.parent.mkdir(parents=True)
     legacy.write_text("An old note.\n")
@@ -127,7 +128,7 @@ def test_scope_applies_to_tracked_files_only_and_one_git_call_covers_legacy(chec
 
     monkeypatch.setattr(subprocess, "check_output", count)
     receipt = run_manual(checkout, monkeypatch, capsys, "--legacy")
-    assert len(calls) == 1
+    assert len(calls) == 2
     assert receipt["held_count"] == 0
     assert receipt["outcome_counts"] == {"deferred": 3}
     events = [json.loads(p.read_text()) for p in (tmp_path / "queue").glob("*.jsonl")]
@@ -207,7 +208,7 @@ def test_git_is_pinned_and_repo_programs_disabled(checkout, tmp_path, monkeypatc
     monkeypatch.setenv("GIT_INDEX_FILE", str(tmp_path / "other"))
     monkeypatch.setattr(subprocess, "check_output", inspect)
     inventory = replay.inventory_fallbacks(checkout.parent, scope_map={str(checkout): "named"})
-    assert len(calls) == 1 and not signal.exists()
+    assert len(calls) == 2 and not signal.exists()
     assert [entry.project for entry in inventory.pending] == ["named"]
 
 
@@ -227,15 +228,19 @@ def test_status_names_held_note_and_explains_the_scope(checkout, tmp_path):
         "--fallback-scopes",
         str(tmp_path / "scopes.yaml"),
     ]
+    (tmp_path / "queue").mkdir()
+    (tmp_path / "queue/example.jsonl.held").write_text("{}\n")
     result = CliRunner().invoke(app, [*args, "--json"])
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
+    assert payload["held_queue_files"] == 1 and payload["queue_depth"] == 0
     debt = payload["fallback_replay"]
     assert not payload["operational_green"] and not debt["green"]
     assert debt["held_count"] == 1 and debt["pending_count"] == 0
     assert str(checkout / "docs.local/decisions/tracked.md") in debt["held"]
     result = CliRunner().invoke(app, args)
     assert result.exit_code == 0
+    assert "Held queue files: 1" in result.output
     assert "1 held" in result.output and "tracked.md" in result.output and "scopes.yaml" in result.output
 
 
@@ -270,10 +275,10 @@ def test_named_repo_reaches_drain_and_is_marked_once(checkout, tmp_path, monkeyp
 
     monkeypatch.setattr(subprocess, "check_output", count)
     assert drain.replay_fallbacks_on_start(log_path=log)["queued"] == 2
-    assert len(calls) == 1
+    assert len(calls) == 2
     calls.clear()
     assert drain.drain_once(db_path=db, queue_dir=queue, log_path=log, pause_sentinel_path=tmp_path / "pause") == 2
-    assert len(calls) == 1
+    assert len(calls) == 2
     with VectorStore(db) as store:
         assert list(store.conn.cursor().execute("SELECT project FROM chunks ORDER BY project")) == [
             ("local",),
@@ -288,9 +293,10 @@ def test_folder_spelling(checkout):
     inventory = replay.inventory_fallbacks(checkout.parent, scope_map={str(checkout): "named"})
     assert not inventory.pending
     assert inventory.held
+    assert "rename the folder" in inventory.held_summary()["held_action"]
 
 
-def test_index_and_head_share_one_listing(checkout, monkeypatch):
+def test_index_and_head_in_both_listings(checkout, monkeypatch):
     path = checkout / "docs.local/decisions/tracked.md"
     git(checkout, "rm", "--cached", str(path))
     calls = []
@@ -302,7 +308,8 @@ def test_index_and_head_share_one_listing(checkout, monkeypatch):
 
     monkeypatch.setattr(subprocess, "check_output", count)
     inventory = replay.inventory_fallbacks(checkout.parent, scope_map={})
-    assert len(calls) == 1
+    assert len(calls) == 2 and all("--with-tree=HEAD" in args for args in calls)
+    assert "--" not in calls[1]
     assert not inventory.pending and str(path) in inventory.held
 
 
@@ -372,7 +379,8 @@ def test_drain_counts_and_keeps_held_line(checkout, tmp_path, monkeypatch, burn)
         assert result.applied_events == 0 and result.held_fallback_events == 1
     else:
         assert drain.drain_once(**args) == 0
-    assert queued.read_bytes() == before
+    assert not queued.exists()
+    assert json.loads(queued.with_suffix(".jsonl.held").read_text()) == json.loads(before)
     assert "held_fallback_events=1" in log.read_text()
 
 
@@ -434,6 +442,192 @@ def test_mixed_queue_keeps_only_held_line(checkout, tmp_path, monkeypatch, burn)
         assert result.applied_events == result.held_fallback_events == 1
     else:
         assert drain.drain_once(**args) == 1
-    assert json.loads(queued.read_text()) == held
+    assert not queued.exists()
+    assert json.loads(queued.with_suffix(".jsonl.held").read_text()) == held
     with VectorStore(args["db_path"]) as store:
         assert list(store.conn.cursor().execute("SELECT id FROM chunks")) == [("manual-ready",)]
+
+
+def test_repository_names(checkout):
+    path = note(checkout, "sample.md")
+    blob = git(checkout, "rev-parse", "HEAD:docs.local/decisions/tracked.md").stdout.decode().strip()
+    git(checkout, "config", "core.ignorecase", "false")
+    git(checkout, "update-index", "--add", "--cacheinfo", f"100644,{blob},docs.local/Decisions/SAMPLE.md")
+    inventory = replay.inventory_fallbacks(checkout.parent, scope_map={})
+    assert str(path) in inventory.held and not inventory.pending
+
+
+def test_repository_names_unavailable(checkout, monkeypatch):
+    path = note(checkout, "sample.md")
+    original = subprocess.check_output
+
+    def listing(args, **kwargs):
+        if "--others" in args:
+            return original(args, **kwargs)
+        raise subprocess.CalledProcessError(1, args)
+
+    monkeypatch.setattr(subprocess, "check_output", listing)
+    inventory = replay.inventory_fallbacks(checkout.parent, scope_map={})
+    assert str(path) in inventory.held and not inventory.pending
+
+
+def test_other_paths_still_replay(checkout, monkeypatch):
+    path = note(checkout, "sample.md")
+    listing = b"? docs.local/decisions/sample.md\0? docs.local/decisions/sub/\0S docs.local/decisions/tracked.md\0"
+    monkeypatch.setattr(
+        subprocess,
+        "check_output",
+        lambda args, **kw: listing if "--others" in args else b"docs.local/decisions/tracked.md\0",
+    )
+    inventory = replay.inventory_fallbacks(checkout.parent, scope_map={str(checkout): "named"})
+    assert [entry.path for entry in inventory.pending] == [path]
+    assert str(checkout / "docs.local/decisions/tracked.md") in inventory.held
+
+
+def test_quiet_folders_and_alias(checkout):
+    (checkout.parent / "alias").symlink_to(checkout)
+    for directory in ("Docs.Local/decisions", "docs.local/Decisions"):
+        folder = checkout.parent / ("another-" + directory.split("/")[0]) / directory
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "readme.md").write_text("An ordinary document.")
+    inventory = replay.inventory_fallbacks(checkout.parent, scope_map={str(checkout): "named"})
+    assert not inventory.held and len(inventory.pending) == 1
+
+
+@pytest.mark.parametrize("burn", [False, True])
+def test_first_cycle_after_holds(tmp_path, monkeypatch, burn):
+    from brainlayer.queue_io import enqueue_store
+
+    monkeypatch.setenv("BRAINLAYER_DRAIN_EMBED", "0")
+    queue = tmp_path / "queue"
+    queue.mkdir()
+    for i in range(50):
+        event = {"fallback_source_path": str(tmp_path / f"missing-{i}.md"), "content": "Saved note"}
+        (queue / f"fallback-replay-{i}.jsonl").write_text(json.dumps(event) + "\n")
+    enqueue_store(
+        content="An independent decision.", memory_type="note", source="mcp", queue_dir=queue, chunk_id="manual-ready"
+    )
+    db = tmp_path / "copy.db"
+    log = tmp_path / "drain.log"
+    run = drain.burn_drain_once if burn else drain.drain_once
+    run(db_path=db, queue_dir=queue, batch_size=50, log_path=log, pause_sentinel_path=tmp_path / "pause")
+    assert len(list(queue.glob("*.jsonl.held"))) == 50 and not list(queue.glob("*.jsonl"))
+    assert log.read_text().count("held_fallback_events=") == 50
+    with VectorStore(db) as store:
+        assert list(store.conn.cursor().execute("SELECT id FROM chunks")) == [("manual-ready",)]
+
+
+def test_checked_note_survives_removal(checkout, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("BRAINLAYER_DRAIN_EMBED", "0")
+    path = note(checkout, "sample.md")
+    run_manual(checkout, monkeypatch, capsys)
+    path.unlink()
+    db = tmp_path / "copy.db"
+    assert (
+        drain.drain_once(
+            db_path=db, queue_dir=tmp_path / "queue", log_path=tmp_path / "log", pause_sentinel_path=tmp_path / "pause"
+        )
+        == 1
+    )
+    with VectorStore(db) as store:
+        assert list(store.conn.cursor().execute("SELECT project FROM chunks")) == [("local",)]
+
+
+def test_held_publication_retry(tmp_path, monkeypatch):
+    from brainlayer import queue_io
+
+    path = tmp_path / "mixed.jsonl"
+    held = {"fallback_source_path": str(tmp_path / "missing.md")}
+    ready = {"content": "A separate note"}
+    path.write_text("".join(json.dumps(event) + "\n" for event in [held, ready, held]))
+    replace = queue_io.durable_replace_queue_file
+
+    def interrupt(target, text):
+        if target == path:
+            raise OSError("interrupted")
+        replace(target, text)
+
+    def partition():
+        return drain._partition_fallbacks(path, drain._read_events(path), tmp_path / "log", replay.DrainGitCache())
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue_io, "durable_replace_queue_file", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            partition()
+    saved = path.with_suffix(".jsonl.held")
+    assert drain._read_events(saved) == [held, held]
+    assert drain._read_events(path) == [held, ready, held]
+    partition()
+    assert drain._read_events(saved) == [held, held] and drain._read_events(path) == [ready]
+
+
+def test_queue_budget_after_listing(checkout, monkeypatch):
+    note(checkout, "sample.md")
+    inventory = replay.inventory_fallbacks(checkout.parent, scope_map={})
+    clock = [0]
+    monkeypatch.setattr(replay, "monotonic", lambda: clock[0])
+
+    def list_notes(*args, **kwargs):
+        clock[0] += 20
+        return inventory
+
+    monkeypatch.setattr(replay, "inventory_fallbacks", list_notes)
+    result = replay.enqueue_pending_fallbacks(
+        gits_root=checkout.parent, scope_map={}, enqueue_func=lambda **kw: None, replayed_by="test", limit=50
+    )
+    assert result["queued"] == 1
+
+
+def test_rotating_start(tmp_path, monkeypatch):
+    tick = [0]
+    monkeypatch.setattr(replay, "time", lambda: tick[0])
+    assert not replay.inventory_fallbacks(tmp_path, scope_map={}).held
+    for name in ("a", "b"):
+        (tmp_path / name).mkdir()
+    visited = []
+    monkeypatch.setattr(replay, "_note_paths", lambda repo, *_: visited.append(repo.name) or [])
+    for start in (0, 1):
+        tick[0] = start
+        replay.inventory_fallbacks(tmp_path, scope_map={})
+    assert visited == ["a", "b", "b", "a"]
+
+
+def test_shared_git_budget(checkout, monkeypatch):
+    clock = [0]
+    monkeypatch.setattr(replay, "monotonic", lambda: clock[0])
+    original = subprocess.check_output
+    calls = []
+
+    def listing(args, **kwargs):
+        calls.append(kwargs["timeout"])
+        clock[0] += 2
+        return original(args, **kwargs)
+
+    other = checkout.parent / "other"
+    git(checkout, "clone", "-q", str(checkout), str(other))
+    monkeypatch.setattr(subprocess, "check_output", listing)
+    cache = replay.DrainGitCache()
+    for repo in (checkout, other):
+        replay.parse_fallback_file(repo / "docs.local/decisions/tracked.md", git_cache=cache, scope_map={})
+    assert calls == [2]
+
+
+def test_manual_queue_budget(checkout, tmp_path, monkeypatch):
+    import argparse
+
+    note(checkout, "first.md")
+    note(checkout, "second.md")
+    entries = replay.inventory_fallbacks(checkout.parent, scope_map={}).pending
+    args = argparse.Namespace(db=tmp_path / "copy.db", queue_dir=tmp_path / "queue")
+    clock = [20]
+    monkeypatch.setattr(manual, "monotonic", lambda: clock[0])
+    original = manual.enqueue_store
+
+    def enqueue(**kwargs):
+        clock[0] += 20
+        return original(**kwargs)
+
+    monkeypatch.setattr(manual, "enqueue_store", enqueue)
+    results, _ = manual._replay_via_queue(args, entries, [])
+    assert [item.outcome for item in results] == ["deferred", "held"]
+    assert len(list(args.queue_dir.glob("*.jsonl"))) == 1

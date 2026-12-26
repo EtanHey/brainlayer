@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from pathlib import Path
-from time import monotonic
+from time import monotonic, time
 from typing import Any, Callable
 
 import yaml
@@ -78,7 +78,7 @@ class FallbackInventory:
             "held": self.held,
             "held_action": (
                 "For tracked notes, name the exact repository folder and project in ~/.config/brainlayer/scopes.yaml. "
-                "For unverified paths, check Git and use a regular file inside a single checkout."
+                "For a spelling mismatch, rename the folder. For unverified paths, check Git and use a regular file inside a single checkout."
             )
             if self.held
             else None,
@@ -122,12 +122,7 @@ def _nfc(path: Path) -> Path:
 
 
 def _git_files(repo: Path, *, deadline: float | None = None) -> dict[Path, str]:
-    """One positive classification per file. Absence is never proof of local authorship.
-
-    --others without exclusion rules includes our ignored local notes. --cached still
-    identifies tracked files even if the directory is now ignored. Pin both roots so
-    Git cannot discover an enclosing checkout or redirect via core.worktree.
-    """
+    """Compare note paths with all tracked names. Known limits are in the private report."""
     git_dir = repo / ".git"
     if repo.is_symlink() or git_dir.is_symlink() or not git_dir.is_dir():
         return {}
@@ -135,8 +130,7 @@ def _git_files(repo: Path, *, deadline: float | None = None) -> dict[Path, str]:
         index = git_dir / "index"
         if index.is_symlink() or (git_dir / "index.lock").exists():
             return {}
-        # A fresh git init has no index. A populated checkout missing its index
-        # cannot tell us which notes are local.
+        # Require an index for checkouts with history. Known limits are in the private report.
         has_history = (
             (git_dir / "logs/HEAD").exists()
             or (git_dir / "packed-refs").exists()
@@ -148,54 +142,65 @@ def _git_files(repo: Path, *, deadline: float | None = None) -> dict[Path, str]:
         if "docs.local" not in os.listdir(repo):
             return {}
         folders = os.listdir(repo / "docs.local")
-        timeout = 2 if deadline is None else min(2, deadline - monotonic())
-        if timeout <= 0:
-            return {}
-        output = subprocess.check_output(
-            [
-                "/usr/bin/git",
-                "--no-pager",
-                "--git-dir=.git",
-                "--work-tree=.",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.untrackedCache=false",
-                "-c",
-                "core.preloadIndex=false",
-                "ls-files",
-                "-z",
-                "-t",
-                *(["--with-tree=HEAD"] if has_history else []),
-                "--cached",
-                "--others",
-                "--",
-                "docs.local/decisions",
-                "docs.local/brain-store-fallback",
-            ],
-            cwd=repo,
-            env={
-                "PATH": "/usr/bin:/bin",
-                "GIT_CONFIG_NOSYSTEM": "1",
-                "GIT_CONFIG_GLOBAL": os.devnull,
-                "GIT_OPTIONAL_LOCKS": "0",
-                "GIT_ALLOW_PROTOCOL": "",
-            },
-            stdin=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=timeout,
-        )
+
+        def listing(*options: str) -> bytes:
+            timeout = 2 if deadline is None else min(2, deadline - monotonic())
+            if timeout <= 0:
+                raise TimeoutError
+            return subprocess.check_output(
+                [
+                    "/usr/bin/git",
+                    "--no-pager",
+                    "--git-dir=.git",
+                    "--work-tree=.",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "core.untrackedCache=false",
+                    "-c",
+                    "core.preloadIndex=false",
+                    "ls-files",
+                    "-z",
+                    *(["--with-tree=HEAD"] if has_history else []),
+                    "--cached",
+                    *options,
+                ],
+                cwd=repo,
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "GIT_CONFIG_NOSYSTEM": "1",
+                    "GIT_CONFIG_GLOBAL": os.devnull,
+                    "GIT_OPTIONAL_LOCKS": "0",
+                    "GIT_ALLOW_PROTOCOL": "",
+                },
+                stdin=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=timeout,
+            )
+
+        output = listing("-t", "--others", "--", "docs.local/decisions", "docs.local/brain-store-fallback")
+        names = listing()
     except (OSError, subprocess.SubprocessError):
         return {}
-    if output and not output.endswith(b"\0"):
+    if (output and not output.endswith(b"\0")) or (names and not names.endswith(b"\0")):
         return {}
-    tracked, local = set(), set()
+    folded = set()
+    for raw in names.split(b"\0")[:-1]:
+        name = os.fsdecode(raw)
+        if any(part in ("", ".", "..") for part in name.split("/")):
+            return {}
+        folded.add(str(_nfc(repo / name)).casefold())
+    tracked, local, sparse = set(), set(), set()
     for record in output.split(b"\0")[:-1]:
-        if not record.startswith((b"? ", b"H ", b"M ")):
+        if not record.startswith((b"? ", b"H ", b"M ", b"S ")):
             return {}
         name = os.fsdecode(record[2:])
+        if name in ("docs.local/decisions", "docs.local/brain-store-fallback") or (
+            record.startswith(b"? ") and name.endswith("/")
+        ):
+            continue
         parts = name.split("/")
         if (
             len(parts) < 3
@@ -204,9 +209,12 @@ def _git_files(repo: Path, *, deadline: float | None = None) -> dict[Path, str]:
             or any(part in ("", ".", "..") for part in parts)
         ):
             return {}
-        if parts[1] in folders:
+        if record.startswith(b"S "):
+            sparse.add(_nfc(repo / name))
+        elif parts[1] in folders:
             (local if record.startswith(b"? ") else tracked).add(_nfc(repo / name))
-    folded = {str(path).casefold() for path in tracked}
+    tracked -= sparse
+    folded.update(str(path).casefold() for path in tracked | sparse)
     files = {path: "local" for path in local if str(path).casefold() not in folded}
     files.update(dict.fromkeys(tracked, "tracked"))
     return files
@@ -223,6 +231,17 @@ def _safe_note_path(path: Path, repo: Path) -> bool:
     return False
 
 
+def _has_notes(directory: Path, deadline: float) -> bool:
+    legacy = directory.name.casefold() == "brain-store-fallback"
+    for path in directory.glob("**/*.md" if legacy else "*.md"):
+        if legacy or monotonic() >= deadline or path.is_symlink():
+            return True
+        frontmatter, _ = _split_frontmatter(path.read_text(encoding="utf-8"))
+        if frontmatter.get("intended_brain_store"):
+            return True
+    return False
+
+
 def _note_paths(repo: Path, inventory: FallbackInventory, deadline: float) -> Iterator[tuple[Path, bool]]:
     docs = repo / "docs.local"
     if repo.is_symlink() or docs.is_symlink():
@@ -234,7 +253,8 @@ def _note_paths(repo: Path, inventory: FallbackInventory, deadline: float) -> It
         if name.casefold() == "docs.local" and name != "docs.local":
             actual = repo / name
             if actual.is_dir() and any(
-                p.name.casefold() in ("decisions", "brain-store-fallback") for p in actual.iterdir()
+                p.name.casefold() in ("decisions", "brain-store-fallback") and _has_notes(p, deadline)
+                for p in actual.iterdir()
             ):
                 inventory.held[str(actual)] = "unverified folder spelling"
     if "docs.local" not in names or not docs.is_dir():
@@ -247,7 +267,8 @@ def _note_paths(repo: Path, inventory: FallbackInventory, deadline: float) -> It
             inventory.held[str(directory)] = "symlink"
             continue
         if folder != directory.name:
-            inventory.held[str(directory)] = "unverified folder spelling"
+            if _has_notes(directory, deadline):
+                inventory.held[str(directory)] = "unverified folder spelling"
             continue
         legacy = folder == "brain-store-fallback"
         for path in directory.glob("**/*.md" if legacy else "*.md"):
@@ -269,13 +290,21 @@ def inventory_fallbacks(
     if not gits_root.exists():
         return inventory
 
-    for repo in sorted(path for path in gits_root.iterdir() if path.is_dir()):
+    repos = sorted(path for path in gits_root.iterdir() if path.is_dir())
+    if not repos:
+        return inventory
+    root = gits_root.resolve()
+    targets = {root / repo.name for repo in repos if not repo.is_symlink()}
+    start = int(time()) % len(repos)
+    for repo in repos[start:] + repos[:start]:
+        if repo.is_symlink() and repo.resolve() in targets:
+            continue
         if monotonic() >= deadline:
             inventory.held[str(repo)] = _BUDGET_REASON
             continue
         try:
             paths = sorted(_note_paths(repo, inventory, deadline))
-        except OSError:
+        except (OSError, UnicodeError, yaml.YAMLError):
             inventory.held[str(repo)] = "could not list fallback folders"
             continue
         if not paths:
@@ -342,6 +371,18 @@ def _parse_note(
     return entry
 
 
+class DrainGitCache(dict[Path, dict[Path, str]]):
+    """One Git budget for classification and post-commit marks in a drain cycle."""
+
+    deadline: float | None = None
+
+    def __missing__(self, repo: Path) -> dict[Path, str]:
+        if self.deadline is None:
+            self.deadline = monotonic() + 2
+        self[repo] = _git_files(repo, deadline=self.deadline)
+        return self[repo]
+
+
 def parse_fallback_file(
     path: Path,
     *,
@@ -353,9 +394,11 @@ def parse_fallback_file(
         raise ValueError("unverified fallback note path")
     if git_cache is None:
         git_cache = {}
-    if repo not in git_cache:
-        git_cache[repo] = _git_files(repo)
-    kind = git_cache[repo].get(_nfc(path))
+    try:
+        files = git_cache[repo]
+    except KeyError:
+        files = git_cache[repo] = _git_files(repo)
+    kind = files.get(_nfc(path))
     origin = repo.resolve()
     scopes = load_scope_map() if scope_map is None else scope_map
     return _parse_note(path, origin, kind, scopes, _hold_reason(kind, origin, scopes))
@@ -497,6 +540,7 @@ def queue_entry(
                 source=source,
                 chunk_id=chunk_id,
                 fallback_source_path=str(latest.path),
+                origin_checked=True,
                 origin_repo_path=str(latest.origin_repo_path),
                 replayed_by=replayed_by,
                 chunk_origin=latest.frontmatter.get("chunk_origin"),
@@ -551,6 +595,7 @@ def enqueue_pending_fallbacks(
 
     deadline = monotonic() + 20
     inventory = inventory_fallbacks(gits_root.expanduser(), scope_map=scope_map, deadline=deadline)
+    deadline = monotonic() + 20
     pending = inventory.pending
     # A file stays in `inventory.pending` until the DRAIN marks its chunk_id, so a file already on
     # the queue is still pending. Spending the bound on those would let a head of already-queued

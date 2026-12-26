@@ -3712,16 +3712,6 @@
         "target": "self.send"
       }
     },
-    "7004f16a72a7dfeec72c408fe77b48a9d34f665b40b083437a2e15ce242522ff": {
-      "non_cloud_purpose": "Read the local Git index and HEAD to classify fallback note paths with git ls-files. No remote protocol is enabled.",
-      "site": {
-        "call_sha256": "e9b0ca512e1ecdf7fdf95d8ca849bfffcbb19021fd7d2a16dc6f2befe59ba56b",
-        "kind": "child_process",
-        "owner": "<module>._git_files",
-        "path": "src/brainlayer/fallback_replay.py",
-        "target": "subprocess.check_output"
-      }
-    },
     "70c47ae3aef1f73184f2240e22f866cf2d9051f2cbd234cf516f11847604d1b6": {
       "non_cloud_purpose": "AF_UNIX client of the local BrainBar hybrid helper's embed service (one embedder per Mac); connects only to the socket the helper's embed.sock pointer names beside the local database; not an Internet model endpoint. Site: src/brainlayer/embed_service.py <module>.EmbedServiceClient.request socket.socket().connect.",
       "site": {
@@ -4904,6 +4894,16 @@
         "owner": "<module>.download_audio",
         "path": "scripts/diarize_episodes.py",
         "target": "subprocess.run"
+      }
+    },
+    "97adf46221a5ec5074697db422338cdb21ed8b890e32aa1e2460cdba31a244fd": {
+      "non_cloud_purpose": "List local note paths and repository tracked names with Git for fallback replay.",
+      "site": {
+        "call_sha256": "99a5bb983e5207b082c2ed0c9035afd4695e6c74562252f41116ec81f042dbd5",
+        "kind": "child_process",
+        "owner": "<module>._git_files.listing",
+        "path": "src/brainlayer/fallback_replay.py",
+        "target": "subprocess.check_output"
       }
     },
     "97d36751fea5526ab1950e6dcda87bc1dc45a99e276ee451444e0e23c7080f93": {

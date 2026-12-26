@@ -10,6 +10,7 @@ import logging
 import os
 import time
 import uuid
+from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
@@ -33,6 +34,7 @@ from .dedupe import (
     merge_existing_chunk_content,
     merge_existing_chunk_seen,
 )
+from .fallback_replay import DrainGitCache
 from .ingest_guard import recursive_mcp_output_reason
 from .number_mask import (
     MASKED_FIELDS_KEY,
@@ -852,19 +854,31 @@ def _fallback_replay_marker(event: dict[str, Any], chunk_id: str) -> FallbackRep
 
 
 def _partition_fallbacks(
-    events: list[dict[str, Any]], log_path: Path, git_cache: dict[Path, dict[Path, str]]
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Check fallback origins before encoding or opening a write transaction."""
+    path: Path, events: list[dict[str, Any]], log_path: Path, git_cache: DrainGitCache
+) -> tuple[list[dict[str, Any]], int]:
+    """Publish held lines before retiring their copies from the live queue."""
+    from .fallback_replay import parse_fallback_file
+    from .queue_io import durable_retire_queue_file
+
+    destination = path.with_name(path.name + ".held")
+    previous = [json.loads(line) for line in destination.read_text().splitlines()] if destination.exists() else []
+    # A crash can leave both copies. Match occurrences, including repeated identical lines.
+    published = Counter(json.dumps(event, sort_keys=True) for event in previous)
     ready, held = [], []
+    reason = "previously held"
     for event in events:
+        if published:
+            key = json.dumps(event, sort_keys=True)
+            if published[key]:
+                published[key] -= 1
+                continue
         try:
-            if not (event.get("fallback_source_path") or event.get("metadata")):
+            metadata = event.get("metadata")
+            if isinstance(metadata, dict) and metadata.get("origin_checked") is True:
                 ready.append(event)
                 continue
             marker = _fallback_replay_marker(event, "")
             if marker:
-                from .fallback_replay import parse_fallback_file
-
                 entry = parse_fallback_file(marker.path, git_cache=git_cache)
                 if entry.hold_reason:
                     raise ValueError(entry.hold_reason)
@@ -872,12 +886,18 @@ def _partition_fallbacks(
                     raise ValueError("queued project differs from the mapped repository")
         except Exception as exc:
             held.append(event)
-            _log(log_path, f"fallback line held: {exc}")
+            reason = str(exc)
         else:
             ready.append(event)
-    if held:
-        _log(log_path, f"held_fallback_events={len(held)}")
-    return ready, held
+    count = len(events) - len(ready)
+    if count:
+        _rewrite_events_file(destination, previous + held)
+        if ready:
+            _rewrite_events_file(path, ready)
+        else:
+            durable_retire_queue_file(path)
+        _log(log_path, f"{destination.name} held_fallback_events={count} reason={reason}")
+    return ready, count
 
 
 def _mark_fallback_replays(
@@ -1669,7 +1689,7 @@ def _select_priority_queue_files(files: list[Path], batch_size: int, *, cap_enri
     ordered = sorted(files, key=_queue_file_priority)
     high_priority = [path for path in ordered if not _is_enrichment_queue_file(path)]
     if high_priority:
-        return high_priority[:batch_size]
+        return high_priority  # Both drains count the batch after moving held files.
     enrichment_limit = min(batch_size, _max_enrichment_files_per_cycle()) if cap_enrichment else batch_size
     return ordered[:enrichment_limit]
 
@@ -1693,16 +1713,26 @@ def _preserve_remaining_events(path: Path, events: list[dict[str, Any]]) -> None
 
 
 def _select_burn_batch(
-    files: list[Path], max_events_per_transaction: int
+    files: list[Path],
+    max_events_per_transaction: int,
+    batch_size: int,
+    log_path: Path,
+    git_cache: DrainGitCache,
+    result: BurnDrainResult,
 ) -> tuple[list[tuple[Path, list[dict[str, Any]]]], int]:
     selected: list[tuple[Path, list[dict[str, Any]]]] = []
     scanned = 0
     event_count = 0
     for path in files:
+        if len(selected) >= batch_size:
+            break
         scanned += 1
         try:
-            events = _read_events(path)
-        except (UnicodeDecodeError, OSError) as exc:
+            events, held_count = _partition_fallbacks(path, _read_events(path), log_path, git_cache)
+            result.held_fallback_events += held_count
+            if held_count and not events:
+                continue
+        except (ValueError, OSError) as exc:
             raise RuntimeError(f"failed to read queue file {path.name}: {exc}") from exc
         if not events:
             selected.append((path, []))
@@ -1838,8 +1868,11 @@ def burn_drain_once(
         files = _select_priority_queue_files(list(queue_dir.glob("*.jsonl")), batch_size, cap_enrichment=False)
         if not files:
             return result
+        git_cache = DrainGitCache()
         try:
-            batch, scanned = _select_burn_batch(files, max_events_per_transaction)
+            batch, scanned = _select_burn_batch(
+                files, max_events_per_transaction, batch_size, log_path, git_cache, result
+            )
         except RuntimeError as exc:
             _log(log_path, f"burn drain failed before transaction: {exc}")
             result.failed_files = 1
@@ -1848,14 +1881,10 @@ def burn_drain_once(
         if not batch:
             return result
 
-        git_cache: dict[Path, dict[Path, str]] = {}
         paused_events_by_path: dict[Path, list[dict[str, Any]]] = {}
         apply_batch = []
-        for path, events in batch:
-            ready, held = _partition_fallbacks(events, log_path, git_cache)
-            result.held_fallback_events += len(held)
-            if held and not ready:
-                continue
+        for path, ready in batch:
+            held = []
             if pause_enrichment:
                 held.extend(event for event in ready if _event_payload(event).get("kind") == "enrichment_update")
                 ready = [event for event in ready if _event_payload(event).get("kind") != "enrichment_update"]
@@ -2061,8 +2090,12 @@ def drain_once(
         drained = 0
         collisions_dropped = 0
         # Each file commits separately. Share Git observations only for this drain pass.
-        git_cache: dict[Path, dict[Path, str]] = {}
+        git_cache = DrainGitCache()
+        remaining_files = batch_size
         for path in files:
+            if remaining_files <= 0:
+                break
+            remaining_files -= 1
             try:
                 events = _read_events(path)
             except (UnicodeDecodeError, OSError) as exc:
@@ -2071,9 +2104,15 @@ def drain_once(
             if not events:
                 _unlink_processed_file(path, log_path)
                 continue
-            events, remaining_events = _partition_fallbacks(events, log_path, git_cache)
-            if not events:
+            try:
+                events, _ = _partition_fallbacks(path, events, log_path, git_cache)
+            except (OSError, ValueError) as exc:
+                _log(log_path, f"could not move held lines from {path.name}: {exc}")
                 continue
+            if not events:
+                remaining_files += 1
+                continue
+            remaining_events = []
             watcher_batch = len(events) > 1 and all(
                 _event_payload(event).get("kind") == "watcher_chunk" for event in events
             )

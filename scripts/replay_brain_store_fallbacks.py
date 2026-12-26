@@ -8,6 +8,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from time import monotonic
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC = REPO_ROOT / "src"
@@ -193,14 +194,15 @@ def _replay_via_queue(
             kwargs["queue_dir"] = queue_dir
         return enqueue_store(**kwargs)
 
-    replayed = [
-        queue_entry(entry, enqueue_func=enqueue_for_target, replayed_by="brainlayer-replay-fallbacks")
-        for entry in pending
-    ]
-    legacy_replayed = [
-        queue_legacy_entry(entry, enqueue_func=enqueue_for_target, replayed_by="brainlayer-replay-fallbacks")
-        for entry in legacy_entries
-    ]
+    deadline = monotonic() + 20
+
+    def queue(entry, enqueue):
+        if monotonic() >= deadline:
+            return ReplayResult(entry.path, False, None, error="queueing exceeded 20 s", outcome="held")
+        return enqueue(entry, enqueue_func=enqueue_for_target, replayed_by="brainlayer-replay-fallbacks")
+
+    replayed = [queue(entry, queue_entry) for entry in pending]
+    legacy_replayed = [queue(entry, queue_legacy_entry) for entry in legacy_entries]
     return replayed, legacy_replayed
 
 
