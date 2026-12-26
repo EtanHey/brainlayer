@@ -126,7 +126,7 @@ def _disk_reason(
     floor_gib = host_free_gib(host)
     try:
         staging = Path(os.environ.get("BRAINLAYER_BACKUP_STAGING_DIR", str(backup.DEFAULT_STAGING_DIR))).expanduser()
-        backup._sweep_clones_before_admission(staging, first_probe=first_probe)
+        backup._sweep_clones_before_admission(staging, first_probe=first_probe, deadline=deadline)
         phase = os.environ.get("BRAINLAYER_BACKUP_PHASE", "all")
         full = backup._should_run_full_verify(None)
         if phase == "upload":

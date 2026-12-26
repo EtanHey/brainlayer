@@ -4012,16 +4012,6 @@
         "target": "ctypes.create_string_buffer"
       }
     },
-    "79c4de671eb7c537e8b3a5d74c0d4c48448d1bb77a063fc79425f1a114adc781": {
-      "non_cloud_purpose": "Local lsof only. Check open file descriptors before reclaiming an interrupted private VACUUM copy. Fail closed if the check is unavailable.",
-      "site": {
-        "call_sha256": "dcda352e3ec6b7236754443cc0bea6fa8d2742fdbf84cc922c4d14237e8d8658",
-        "kind": "child_process",
-        "owner": "<module>._only_our_open_files",
-        "path": "src/brainlayer/backup_vacuum.py",
-        "target": "subprocess.run"
-      }
-    },
     "7a8bb12e818170ca589287e033d8c74657b8646a9c413d341ccf273fbf99a19c": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/doctor.py subprocess import for local OS checks and supervisor service-status results; no cloud model transport.",
       "site": {
@@ -6480,6 +6470,16 @@
         "owner": "<module>._ollama_generate",
         "path": "src/brainlayer/pipeline/longitudinal_analyzer.py",
         "target": "import requests"
+      }
+    },
+    "bfe15802dafdcad16a5a1f9f4af81785870a0f564b67dc164adf42ba2415a678": {
+      "non_cloud_purpose": "Local lsof only. Check open file descriptors before reclaiming an interrupted private VACUUM copy. Fail closed if the check is unavailable.",
+      "site": {
+        "call_sha256": "5b4b6c9c9fd687528d5891e0f9e0fe1ef81b66aaaf5cf5b512644d2966fcb900",
+        "kind": "child_process",
+        "owner": "<module>._only_our_open_files",
+        "path": "src/brainlayer/backup_vacuum.py",
+        "target": "subprocess.run"
       }
     },
     "bfec0a38a48228c64a336660377c598a7620f010d630c0183014da9ff51402e8": {

@@ -35,6 +35,33 @@ _READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _COPY_LOCK = ".backup-vacuum.lock"
 
 
+# Leave the gate five seconds for disk checks, lock acquisition and admission.
+_cleanup_until: ContextVar[float | None] = ContextVar("cleanup_until", default=None)
+
+
+class _CleanupExpired(Exception):
+    pass
+
+
+@contextmanager
+def cleanup_budget(deadline: float | None):
+    token = _cleanup_until.set(None if deadline is None else deadline - 5)
+    try:
+        yield
+    finally:
+        _cleanup_until.reset(token)
+
+
+def cleanup_timeout(limit: float | None) -> float | None:
+    until = _cleanup_until.get()
+    if until is None:
+        return limit
+    left = until - time.monotonic()
+    if left <= 0:
+        raise _CleanupExpired
+    return left if limit is None else min(left, limit)
+
+
 def _regular(info: os.stat_result) -> bool:
     return stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
 
@@ -135,11 +162,12 @@ def _dead_owner(data: bytes) -> str | None:
 
 def _only_our_open_files(folder: Path, files: dict[str, int]) -> bool:
     # Positive control: lsof must see every pin we just opened, and no other handle.
+    timeout = cleanup_timeout(_LSOF_TIMEOUT)
     result = subprocess.run(
         [_LSOF, "-nP", "-Fpf", "--", *(str(folder / name) for name in files)],
         capture_output=True,
         text=True,
-        timeout=_LSOF_TIMEOUT,
+        timeout=timeout,
         check=False,
     )
     lines = result.stdout.splitlines()
@@ -208,6 +236,8 @@ def _inspect(folder: Path, lock: int, stack: ExitStack, *, writer_epoch: Callabl
         try:
             epoch = writer_epoch()
         except (OSError, RuntimeError):
+            if cleanup_timeout(8) < 8:  # Pause plus one full initialize.
+                raise _CleanupExpired from None
             _sleep(3)
             epoch = writer_epoch()
         if not math.isfinite(epoch) or epoch <= newest / 10**9 or epoch > now / 10**9:
@@ -320,6 +350,7 @@ def sweep(root: Path, writer_epoch: Callable[[], float], lock: int | None) -> No
     for folder in sorted(root.glob(".brainbar-vacuum-*")):
         detail = f"{folder} bytes=unknown"
         try:
+            cleanup_timeout(None)
             detail = describe(folder)
             if lock is None or custody.get() is not None or not _owns_lock(root, lock):
                 raise ValueError("no staging custody before admission")
@@ -333,6 +364,7 @@ def sweep(root: Path, writer_epoch: Callable[[], float], lock: int | None) -> No
                 except BlockingIOError as exc:
                     raise ValueError("copy lock busy") from exc
                 directory, parent, infos, _ = _inspect(folder, lock, stack, writer_epoch=writer_epoch)
+                cleanup_timeout(None)
                 if not os.path.samestat(os.fstat(copy), (root / _COPY_LOCK).lstat()):
                     raise ValueError("copy lock changed")
                 # Leave the journal until last so even an interrupted cleanup can be rechecked.
@@ -355,7 +387,13 @@ def sweep(root: Path, writer_epoch: Callable[[], float], lock: int | None) -> No
                 if not os.path.samestat(parent, folder.lstat()):
                     raise ValueError("directory replaced during cleanup")
                 folder.rmdir()
+        except _CleanupExpired:
+            log_cleanup("Backup cleanup skipped: admission deadline near, retry on next run")
+            return
         except subprocess.SubprocessError as exc:
+            if (until := _cleanup_until.get()) is not None and time.monotonic() >= until:
+                log_cleanup("Backup cleanup skipped: admission deadline near, retry on next run")
+                return
             log_cleanup(f"Backup retained private copy: {detail} (lsof failed: {type(exc).__name__})")
         except Exception as exc:
             log_cleanup(f"Backup retained private copy: {detail} ({type(exc).__name__}: {exc})")

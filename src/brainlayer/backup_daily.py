@@ -989,7 +989,9 @@ def _sweep_stale_clones(output_dir: Path) -> list[str]:
     return removed
 
 
-def _sweep_clones_before_admission(output_dir: Path, *, first_probe: bool = True) -> None:
+def _sweep_clones_before_admission(
+    output_dir: Path, *, first_probe: bool = True, deadline: float | None = None
+) -> None:
     """Reclaim only before admission. A failed cleanup must still reach the disk measurement."""
     try:
         if output_dir.is_symlink():
@@ -1006,7 +1008,8 @@ def _sweep_clones_before_admission(output_dir: Path, *, first_probe: bool = True
             except OSError:
                 fd = None  # Report retained copies without claiming custody.
             if first_probe:
-                backup_vacuum.sweep(output_dir, _brainbar_writer_started_at, fd)
+                with backup_vacuum.cleanup_budget(deadline):
+                    backup_vacuum.sweep(output_dir, _brainbar_writer_started_at, fd)
             if fd is not None:
                 _sweep_stale_clones(output_dir)
     except Exception as exc:
@@ -2754,12 +2757,15 @@ def _send_brainbar_json_request(
 ) -> dict[str, Any]:
     payload = json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n"
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-        client.settimeout(timeout_seconds)
+        # A cleanup initialize can span multiple socket waits. Share one absolute cutoff.
+        client.settimeout(backup_vacuum.cleanup_timeout(timeout_seconds))
         refuse_production_brainbar_socket(socket_path)
         client.connect(str(socket_path))
+        client.settimeout(backup_vacuum.cleanup_timeout(timeout_seconds))
         client.sendall(payload)
         data = b""
         while not data.endswith(b"\n"):
+            client.settimeout(backup_vacuum.cleanup_timeout(timeout_seconds))
             chunk = client.recv(65_536)
             if not chunk:
                 break

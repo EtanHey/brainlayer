@@ -529,8 +529,7 @@ def test_retry_out_of_space_names_dead_copy_until_next_run(fake_copy, monkeypatc
     assert not folder.exists()
 
 
-@pytest.mark.parametrize("phase", ["all", "snapshot", "upload"])
-def test_admission_once_even_on_disk_recheck_and_again_after_refusal(fake_copy, monkeypatch, phase, capsys):
+def configure_gate(fake_copy, monkeypatch, phase):
     from brainlayer import backup_heavy_gate as gate
     from brainlayer import backup_overdue
 
@@ -552,6 +551,54 @@ def test_admission_once_even_on_disk_recheck_and_again_after_refusal(fake_copy, 
     monkeypatch.setattr(backup_overdue, "read_age", lambda: backup_overdue.Age(None, None, 3600))
     monkeypatch.setattr(backup, "get_db_path", lambda: root / "db")
     monkeypatch.setattr(backup, "_configured_backup_timeout_seconds", lambda: 9000)
+    return staging, root
+
+
+@pytest.mark.parametrize("case", ["slow_lsof", "silent_writer", "fast"])
+def test_recovery_admission_budget(fake_copy, monkeypatch, case):
+    from brainlayer import backup_heavy_gate as gate
+
+    staging, root = configure_gate(fake_copy, monkeypatch, "snapshot")
+    folders = [partial(staging) for _ in range(2 if case == "silent_writer" else 1)]
+    vacuum = backup.backup_vacuum
+    now = 100.0
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    def silent():
+        advance(5)
+        raise TimeoutError
+
+    def slow(command, **kwargs):
+        advance(min(20, kwargs["timeout"]))
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(gate.time, "monotonic", lambda: now)
+    monkeypatch.setattr(vacuum, "_clock", lambda: now)
+    monkeypatch.setattr(vacuum, "_sleep", advance)
+    monkeypatch.setattr(
+        backup.disk_space,
+        "measure_disk_space",
+        lambda *a, **kw: backup.disk_space.DiskSpace(10**12, 10**12, 0, "test", ""),
+    )
+    with monkeypatch.context() as probe:
+        if case == "silent_writer":
+            probe.setattr(backup, "_brainbar_writer_started_at", silent)
+        elif case == "slow_lsof":
+            probe.setattr(vacuum.subprocess, "run", slow)
+        with gate.backup_heavy_gate(deadline=115, job_key="backup-snapshot"):
+            assert now < 115
+    assert [f.exists() for f in folders] == [case != "fast"] * len(folders)
+    assert (root / "log").read_text().count("cleanup skipped: admission deadline") == int(case != "fast")
+    with gate.backup_heavy_gate():
+        assert not any(f.exists() for f in folders)
+
+
+@pytest.mark.parametrize("phase", ["all", "snapshot", "upload"])
+def test_admission_once_even_on_disk_recheck_and_again_after_refusal(fake_copy, monkeypatch, phase, capsys):
+    staging, root = configure_gate(fake_copy, monkeypatch, phase)
     folder = partial(staging)
     now = newest_ns(folder)
     monkeypatch.setattr(backup.backup_vacuum, "_wall_ns", lambda: now)
