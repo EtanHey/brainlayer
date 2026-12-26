@@ -862,9 +862,10 @@ def test_a_credential_in_a_queued_tag_is_still_counted(route, on, store, tmp_pat
     token = "ghp_" + "0" * 36
     event = queued(route, ["passport", ID, token], tmp_path / "queue", monkeypatch)
     assert token not in json.dumps(event)
-    assert event["metadata"]["secret_scrub_redactions"] == ["github"]
     if route == "fallback":
+        assert event["secret_scrub_redactions"] == ["github"]
         return
+    assert event["metadata"]["secret_scrub_redactions"] == ["github"]
     _apply_event(store.conn, event)
     ((metadata,),) = store.conn.execute("SELECT metadata FROM chunks").fetchall()
     assert json.loads(metadata)["secret_scrub_redactions"]

@@ -109,6 +109,7 @@ def store_memory(
     chunk_origin: Optional[str] = None,
     busy_deadline: Optional[float] = None,
     retry_on_busy: bool = True,
+    secret_scrub_redactions: list[str] | None = None,
 ) -> Dict[str, Any]:
     """Persistently store a memory into BrainLayer.
 
@@ -142,6 +143,7 @@ def store_memory(
         replayed_by: Optional replay worker identifier.
         chunk_origin: Optional explicit origin classification preserved from queued fallback metadata.
         busy_deadline: Optional monotonic deadline for internal BusyError retries.
+        secret_scrub_redactions: Providers already removed from a queued note.
         retry_on_busy: Whether store_memory should run its own synchronous BusyError retry loop.
 
     Returns:
@@ -185,6 +187,10 @@ def store_memory(
 
     # Build metadata dict
     meta = {"memory_type": memory_type, **scrubbed.get("metadata", {})}
+    if secret_scrub_redactions:
+        from .pipeline.secret_scrub import merge_scrub_metadata
+
+        meta = merge_scrub_metadata(meta, {"secret_scrub_redactions": secret_scrub_redactions})
     if confidence_score is not None:
         meta["confidence_score"] = confidence_score
     if outcome is not None:
