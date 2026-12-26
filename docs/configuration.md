@@ -1251,7 +1251,8 @@ write.
 
 - **The file** (mode 0600) holds the row list and, once notes are repaired, their old vectors.
   Allow about 5 KB per note. Keep it for as long as you may want to undo. It holds ids, hashes and
-  vectors, no note text.
+  vectors, no note text. Keep a second copy of the file after the last run. If `run --apply` finds
+  markers for this repair missing from the file, it stops. Resume with the newest copy.
 - **Stopping is safe.** Each write replaces the float and binary vectors of up to 16 notes
   (`--write-batch`) in one transaction. Run the same command again to continue.
 - **Whose write it was** is recorded in the store: each repair adds a marker row to the table
@@ -1284,8 +1285,10 @@ write.
   toward `--limit`. A dry run counts eligible notes without loading the model.
 - **Undo** restores the vectors from just before each write, byte for byte, and only where the note has
   this file's marker, is active, and its text, both vectors and their rows are still as the run left
-  them. A note changed since is counted as `changed` and stays as it is for good; a note without a
-  marker is `not_ours`. A crash of `run` or `undo` needs no repair: run the command again.
+  them. Before writing, `undo --apply` checks the repair file with SQLite's `integrity_check`.
+  A changed note counts as `changed`. If only the text hash differs, undo keeps the marker and
+  reports it in `markers_kept`. If the hash in the file was damaged, retry with an intact copy.
+  A note without a marker is `not_ours`. After a crash, run the same command again.
 - **Counts:** `run --apply` and `undo --apply` print the rows written per table and the number of bad
   notes before and after. Each of those two counts is a full `check`.
 - **Memory:** `run --apply` loads its own copy of the model, under `BRAINLAYER_MPS_MEMORY_CAP_GB`.

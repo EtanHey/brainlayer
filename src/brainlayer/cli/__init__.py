@@ -2551,7 +2551,13 @@ def repair_vectors_undo(
     """Put the old vectors back where the repair's are still in place, untouched. Dry run by default."""
     from ..vector_repair import undo
 
-    _repair_vectors(undo, db or get_db_path(), repair_file, apply=apply)
+    _repair_vectors(
+        undo,
+        db or get_db_path(),
+        repair_file,
+        apply=apply,
+        on_integrity_check=lambda: typer.echo("Checking repair file integrity before undo.", err=True),
+    )
 
 
 # Known project renames/aliases - map old names to canonical names

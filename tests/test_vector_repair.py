@@ -984,6 +984,108 @@ def _apply_cli(db, path, step, *options):
     return CliRunner().invoke(app, [*args, *options])
 
 
+def test_retry_undo_with_intact_text_hash(db, listed, tmp_path):
+    original = snapshot(db)
+    run(db, listed)
+    repaired = snapshot(db)
+    copy = tmp_path / "copy.db"
+    shutil.copy(listed, copy)
+    with closing(sqlite3.connect(copy)) as book, book:
+        blob = book.execute("SELECT content_sha FROM listed WHERE chunk_id='foreign-5'").fetchone()[0]
+        damaged = bytes([blob[0] ^ 1]) + blob[1:]
+        book.execute("UPDATE listed SET content_sha=? WHERE chunk_id='foreign-5'", (damaged,))
+        assert book.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    result = _apply_cli(db, copy, "undo")
+    assert result.exit_code == 0, result.output
+    assert "changed: 1" in result.output
+    assert "markers_kept: 1" in result.output
+    assert "intact repair file" in result.output
+    assert snapshot(db) == {**original, "foreign-5": repaired["foreign-5"]}
+    assert put_back(db, listed)["restored"] == 1
+    assert snapshot(db) == original
+
+
+@pytest.mark.parametrize("needle, bit", [(b"foreign-5", 0x40), (b"foreign-4", 0x01)])
+def test_retry_undo_refuses_damaged_index_before_writing(db, listed, tmp_path, needle, bit):
+    original = snapshot(db)
+    run(db, listed)
+    repaired = snapshot(db)
+    with closing(sqlite3.connect(listed)) as book:
+        page = book.execute("SELECT rootpage FROM sqlite_master WHERE name='sqlite_autoindex_undo_1'").fetchone()[0]
+        size = book.execute("PRAGMA page_size").fetchone()[0]
+    data = bytearray(listed.read_bytes())
+    start = (page - 1) * size
+    # Change only the index key to a missing id or a neighbour's id.
+    data[data.index(needle, start, start + size) + len(needle) - 1] ^= bit
+    copy = tmp_path / "copy.db"
+    copy.write_bytes(data)
+    copy.chmod(0o600)
+    assert undo(db, copy, write_batch=1)["would_restore"] == 6
+    result = _apply_cli(db, copy, "undo")
+    assert result.exit_code == 2, result.output
+    assert "Checking repair file integrity" in result.output
+    assert snapshot(db) == repaired
+    assert put_back(db, listed)["restored"] == 6
+    assert snapshot(db) == original
+
+
+def test_retry_undo_after_run_refuses_stale_copy(db, listed, tmp_path):
+    original = snapshot(db)
+    copy = tmp_path / "copy.db"
+    shutil.copy(listed, copy)
+    run(db, listed, limit=2)
+    with pytest.raises(VectorRepairError, match="newest copy"):
+        run(db, copy)
+    assert put_back(db, listed)["restored"] == 2
+    assert snapshot(db) == original
+
+
+def test_retry_undo_dry_run_releases_snapshot_before_paging(db, listed, monkeypatch):
+    run(db, listed)
+    pages = vector_repair._saved_pages
+
+    def concurrent_writer(book, size):
+        with closing(sqlite3.connect(listed, timeout=0)) as writer:
+            writer.execute("BEGIN EXCLUSIVE")
+        yield from pages(book, size)
+
+    monkeypatch.setattr(vector_repair, "_saved_pages", concurrent_writer)
+    assert undo(db, listed)["would_restore"] == 6
+
+
+@pytest.mark.parametrize("key, value", [("repair_id", "zz"), ("active", "x")])
+def test_retry_undo_refuses_bad_metadata(db, listed, key, value):
+    run(db, listed)
+    with closing(sqlite3.connect(listed)) as book, book:
+        book.execute("UPDATE meta SET value=? WHERE key=?", (value, key))
+    with pytest.raises(VectorRepairError):
+        undo(db, listed)
+
+
+def test_retry_undo_rechecks_pairs_on_each_page(db, listed, monkeypatch):
+    run(db, listed)
+    pages = vector_repair._saved_pages
+
+    def change_after_check(book, size):
+        with closing(sqlite3.connect(listed, timeout=0)) as writer, writer:
+            writer.execute("UPDATE undo SET old_float=NULL WHERE chunk_id='foreign-5'")
+        yield from pages(book, size)
+
+    monkeypatch.setattr(vector_repair, "_saved_pages", change_after_check)
+    with pytest.raises(VectorRepairError, match="1 damaged"):
+        undo(db, listed, write_batch=1)
+
+
+def test_retry_undo_counts_all_damaged_pairs(db, listed):
+    run(db, listed)
+    repaired = snapshot(db)
+    with closing(sqlite3.connect(listed)) as book, book:
+        book.execute("UPDATE listed SET pair_sha=NULL WHERE chunk_id IN ('foreign-1', 'foreign-5')")
+    with pytest.raises(VectorRepairError, match="2 damaged"):
+        put_back(db, listed, write_batch=1)
+    assert snapshot(db) == repaired
+
+
 @pytest.mark.parametrize("fault", ["damaged pair", "older copy", "missing listing"])
 def test_cli_refuses_incomplete_undo_before_any_write(db, listed, tmp_path, fault):
     original = snapshot(db)
@@ -1113,7 +1215,7 @@ def test_the_undo_file_reaches_the_drive_itself(db, listed):
     with closing(vector_repair._Store(db, write=False)) as store:
         with closing(vector_repair._open_repair_file(listed, store)) as book:
             assert book.execute("PRAGMA fullfsync").fetchone() == (1,)
-            assert book.execute("PRAGMA synchronous").fetchone() == (2,)
+            assert book.execute("PRAGMA synchronous").fetchone() == (3,)
 
 
 # ── Doctor, CLI and the other doors ─────────────────────────────────
