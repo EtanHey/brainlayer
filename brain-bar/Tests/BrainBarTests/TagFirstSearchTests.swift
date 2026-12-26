@@ -90,6 +90,49 @@ final class TagFirstSearchTests: XCTestCase {
         XCTAssertLessThan(now.visits, 300)
     }
 
+    func testRareSlashTagUsesTheIndexForBothSpellings() throws {
+        insert((0..<600).map { ("n\($0)", "timeout note", #"["other"]"#, "p", 5) })
+        insert([
+            ("literal", "timeout note", #"["area/api"]"#, "p", 5),
+            ("escaped", "timeout note", #"["area\/api"]"#, "p", 5),
+            ("mixed", "timeout note", #"["area\/api/v2"]"#, "p", 5),
+        ])
+        let result = try pageVisits { try answer("timeout", tag: "area/api") }
+        XCTAssertEqual(Set(result.answer.ids), ["literal", "escaped"])
+        XCTAssertLessThan(result.visits, 300)
+        XCTAssertEqual(Set(try answer("imeo", tag: "area/api").ids), ["literal", "escaped"])
+        XCTAssertEqual(try answer("imeo", tag: "area/api/v2").ids, ["mixed"])
+    }
+
+    func testListedSpellingFindsItsOwnNote() throws {
+        insert([
+            ("upper", "needle", #"["PR-2048"]"#, "p", 5),
+            ("lower", "needle", #"["pr-2048"]"#, "p", 5),
+            ("spaced", "needle", #"[" PR-2048 "]"#, "p", 5),
+        ])
+        let expected = ["PR-2048": "upper", "pr-2048": "lower", " PR-2048 ": "spaced"]
+        for query: String? in [nil, "pR-"] {
+            let tags = try db.listTags(query: query)
+            XCTAssertEqual(Set(tags.compactMap { $0["tag"] as? String }), Set(expected.keys))
+            for row in tags {
+                let tag = try XCTUnwrap(row["tag"] as? String)
+                XCTAssertEqual(row["count"] as? Int, 1)
+                XCTAssertEqual(try answer("needle", tag: tag).ids, [try XCTUnwrap(expected[tag])])
+            }
+        }
+    }
+
+    func testHiddenIDStillFindsVisibleReferences() throws {
+        insert([
+            ("desktop-note", "private needle", #"["x"]"#, "p", 5),
+            ("mention-note", "see desktop-note for the plan", #"["x"]"#, "p", 5),
+        ])
+        db.exec("ALTER TABLE chunks ADD COLUMN source_class TEXT")
+        db.exec("UPDATE chunks SET source_class = 'desktop' WHERE id = 'desktop-note'")
+        XCTAssertEqual(try answer("desktop-note", tag: "x").ids, ["mention-note"])
+        XCTAssertEqual(try answer("desktop-note", tag: "x", hidden: true).ids, ["desktop-note"])
+    }
+
     func testAnswersLikeTheRankedStatement() throws {
         var random = SystemRandomNumberGenerator()
         let seed = UInt64.random(in: 0..<1_000_000, using: &random)
@@ -165,6 +208,8 @@ final class TagFirstSearchTests: XCTestCase {
             XCTAssertEqual(try answer("needle", tag: tag).ids, ["good-note"])
             XCTAssertEqual(try ranked { try answer("needle", tag: tag) }.ids, ["good-note"])
         }
+        XCTAssertEqual(try db.unreadCount(agentID: "reader"), 1)
+        XCTAssertEqual(try db.unreadCount(agentID: "reader", tags: ["50%"]), 1)
         let unread = try db.search(query: "needle", limit: 5, subscriberID: "reader", unreadOnly: true)
         XCTAssertEqual(unread.compactMap { $0["chunk_id"] as? String }, ["good-note"])
     }

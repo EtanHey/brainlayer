@@ -1878,9 +1878,9 @@ final class BrainDatabase: @unchecked Sendable {
     /// The quotes around the tag separate words in `chunks_fts` and are part of the text in the trigram
     /// index, which needs three characters.
     private static func tagMatchExpression(_ tag: String, trigram: Bool) -> String? {
-        // Short JSON escapes (e.g. a slash written as \/), or no reliable word: use ranked search.
+        // Both / and \/ separate unicode61 words. Other short escapes need ranked search.
         let scalars = tag.unicodeScalars
-        guard !scalars.contains(where: { $0.value < 32 || "\"\\/".unicodeScalars.contains($0) }),
+        guard !scalars.contains(where: { $0.value < 32 || "\"\\".unicodeScalars.contains($0) }),
               scalars.contains(where: { scalar in
             guard let age = scalar.properties.age, age <= (3, 2) else { return false }
             switch scalar.properties.generalCategory {
@@ -1895,7 +1895,19 @@ final class BrainDatabase: @unchecked Sendable {
         // word. Trigrams include it. The exact predicate above rejects false positives.
         let prefixes = Set(tag.utf16.map { String($0 >> 12, radix: 16) })
         let escapes = prefixes.sorted().map { trigram ? "\"\\u\($0)\"" : "\"u\($0)\"*" }
-        let alternatives = ["\"\"\"\(tag)\"\"\""] + escapes
+        var alternatives = ["\"\"\"\(tag)\"\"\""] + escapes
+        if trigram, let slash = scalars.firstIndex(of: "/") {
+            // Each slash can be escaped independently. For mixed spellings use
+            // the prefix through the first slash, then check the decoded tag.
+            let prefix = String(scalars[..<slash])
+            let suffix = String(scalars[scalars.index(after: slash)...])
+            if suffix.unicodeScalars.contains("/") {
+                guard !prefix.isEmpty else { return nil }
+                alternatives = ["\"\"\"\(prefix)/\"", "\"\"\"\(prefix)\\/\""] + escapes
+            } else {
+                alternatives.append("\"\"\"\(prefix)\\/\(suffix)\"\"\"")
+            }
+        }
         return "{tags} : (" + alternatives.joined(separator: " OR ") + ")"
     }
 
@@ -2728,11 +2740,10 @@ final class BrainDatabase: @unchecked Sendable {
         var conditions = ["rowid > ?"]
         let filterTags = (tags?.isEmpty == false) ? tags! : try subscription(agentID: agentID)?.tags ?? []
         if !filterTags.isEmpty {
-            let tagTerms = Array(repeating: "tags LIKE ?", count: filterTags.count).joined(separator: " OR ")
-            conditions.append("(\(tagTerms))")
+            conditions.append(Self.tagFilter(count: filterTags.count))
         }
 
-        let sql = "SELECT COUNT(*) FROM chunks WHERE \(conditions.joined(separator: " AND "))"
+        let sql = "SELECT COUNT(*) FROM chunks c WHERE \(conditions.joined(separator: " AND "))"
         var stmt: OpaquePointer?
         let rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
         guard rc == SQLITE_OK else { throw DBError.prepare(rc) }
@@ -2742,7 +2753,7 @@ final class BrainDatabase: @unchecked Sendable {
         sqlite3_bind_int64(stmt, paramIdx, ackFloor)
         paramIdx += 1
         for tag in filterTags {
-            bindText("%\"\(tag)\"%", to: stmt, index: paramIdx)
+            bindText(tag, to: stmt, index: paramIdx)
             paramIdx += 1
         }
 
@@ -3081,15 +3092,16 @@ final class BrainDatabase: @unchecked Sendable {
             clauses.append("\(alias).invalid_at IS NULL")
         }
         if !includeHiddenSources && columns.contains("source_class") {
-            // Same lists as source_visibility.py: desktop apps and agents' thinking are stored but
-            // kept out of default search (the opt-in reveals them); brain-workers never show.
-            let hidden = includeOptInHiddenSources
-                ? Self.alwaysHiddenSourceClasses
-                : Self.optInHiddenSourceClasses + Self.alwaysHiddenSourceClasses
-            let values = hidden.map { "'\($0)'" }.joined(separator: ", ")
-            clauses.append("(\(alias).source_class IS NULL OR \(alias).source_class NOT IN (\(values)))")
+            clauses.append(Self.sourceClassClause(alias: alias, includeOptIn: includeOptInHiddenSources))
         }
         return clauses.isEmpty ? "1 = 1" : clauses.joined(separator: " AND ")
+    }
+
+    private static func sourceClassClause(alias: String, includeOptIn: Bool) -> String {
+        // Same lists as source_visibility.py. Brain-workers stay hidden even with opt-in.
+        let hidden = includeOptIn ? alwaysHiddenSourceClasses : optInHiddenSourceClasses + alwaysHiddenSourceClasses
+        let values = hidden.map { "'\($0)'" }.joined(separator: ", ")
+        return "(\(alias).source_class IS NULL OR \(alias).source_class NOT IN (\(values)))"
     }
 
     private func dashboardLastWriteAt(now: Date) throws -> Date? {
@@ -3948,15 +3960,18 @@ final class BrainDatabase: @unchecked Sendable {
         }
         guard stepRC == SQLITE_DONE else { throw DBError.step(stepRC) }
 
-        return try chunkExists(id: query) ? [] : nil
+        // A hidden ID is a miss. Ranked search may still find visible references.
+        return try visibleClassChunkExists(id: query, includeOptIn: includeHiddenSourceClasses) ? [] : nil
     }
 
-    private func chunkExists(id: String) throws -> Bool {
+    private func visibleClassChunkExists(id: String, includeOptIn: Bool) throws -> Bool {
         transactionLock.lock()
         defer { transactionLock.unlock() }
         guard let db else { throw DBError.notOpen }
         var stmt: OpaquePointer?
-        let sql = "SELECT 1 FROM chunks WHERE id = ? LIMIT 1"
+        let visibility = try tableColumns(name: "chunks", on: db).contains("source_class")
+            ? Self.sourceClassClause(alias: "c", includeOptIn: includeOptIn) : "1"
+        let sql = "SELECT 1 FROM chunks c WHERE c.id = ? AND \(visibility) LIMIT 1"
         let rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
         guard rc == SQLITE_OK else { throw DBError.prepare(rc) }
         defer { sqlite3_finalize(stmt) }
@@ -5901,30 +5916,17 @@ final class BrainDatabase: @unchecked Sendable {
         
         // Use SQL aggregation for better performance with large datasets.
         // json_each extracts individual tags from the JSON array.
-        let sql: String
-        if query != nil {
-            sql = """
-                SELECT LOWER(TRIM(json_each.value)) AS tag, COUNT(*) AS count
-                FROM chunks, json_each(chunks.tags)
-                WHERE json_each.type = 'text'
-                  AND LOWER(TRIM(json_each.value)) LIKE ?
-                  AND TRIM(json_each.value) != ''
-                GROUP BY LOWER(TRIM(json_each.value))
-                ORDER BY count DESC
-                LIMIT ?
-            """
-        } else {
-            sql = """
-                SELECT LOWER(TRIM(json_each.value)) AS tag, COUNT(*) AS count
-                FROM chunks, json_each(chunks.tags)
-                WHERE json_each.type = 'text'
-                  AND TRIM(json_each.value) != ''
-                GROUP BY LOWER(TRIM(json_each.value))
-                ORDER BY count DESC
-                LIMIT ?
-            """
-        }
-        
+        let filter = query == nil ? "" : "AND instr(lower(t.value), lower(?)) > 0"
+        let sql = """
+            SELECT t.value AS tag, COUNT(*) AS count
+            FROM chunks c, json_each(CASE WHEN json_valid(c.tags) THEN c.tags END) AS t
+            WHERE typeof(t.key) = 'integer' AND t.type = 'text' AND TRIM(t.value) != ''
+              \(filter)
+            GROUP BY t.value
+            ORDER BY count DESC, t.value
+            LIMIT ?
+        """
+
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
             throw DBError.prepare(sqlite3_errcode(db))
@@ -5933,7 +5935,7 @@ final class BrainDatabase: @unchecked Sendable {
         
         var paramIdx: Int32 = 1
         if let query {
-            bindText("%\(query.lowercased())%", to: stmt, index: paramIdx)
+            bindText(query, to: stmt, index: paramIdx)
             paramIdx += 1
         }
         sqlite3_bind_int(stmt, paramIdx, Int32(limit))

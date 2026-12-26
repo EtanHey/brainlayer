@@ -804,6 +804,25 @@ No results found.
         XCTAssertEqual(helper.requests.count, 3)
     }
 
+    func testBrainTagsSpellingWorksInBrainSearch() throws {
+        let path = brainBarTestTemporaryPath() + "tag-roundtrip-\(UUID().uuidString).db"
+        defer { removeBrainBarTestDatabase(path) }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        try db.insertChunk(id: "public-note", content: "roundtrip needle", sessionId: "s1",
+                           project: "p", contentType: "note", importance: 5, tags: #"["PR-2048"]"#)
+        let router = MCPRouter(profile: "full")
+        router.setDatabase(db)
+        let listed = try toolText(router.handle(toolCall(id: 182, name: "brain_tags", arguments: ["query": "pr-"])))
+        XCTAssertTrue(listed.contains("PR-2048 (1)"), listed)
+        for tag in ["PR-2048", ""] {
+            let text = try toolText(router.handle(toolCall(id: 183, name: "brain_search", arguments: [
+                "query": "needle", "tag": tag
+            ])))
+            XCTAssertTrue(text.contains("public-note"), text)
+        }
+    }
+
     func testBrainStoreMCPResultIsPlainAndShowsTagsWithoutContent() throws {
         let tempDB = brainBarTestTemporaryPath() + "brainbar-store-output-\(UUID().uuidString).db"
         defer { removeBrainBarTestDatabase(tempDB) }

@@ -371,6 +371,10 @@ async def test_brain_search_exact_chunk_id_resolves_recent_alias(monkeypatch):
 def note_store(tmp_path, monkeypatch, isolate_brainlayer_runtime_paths):
     from brainlayer.vector_store import VectorStore
 
+    model = MagicMock()
+    model.embed_query.return_value = None  # Exercise ranked FTS without loading an embedding model.
+    monkeypatch.setattr("brainlayer.mcp.search_handler._get_embedding_model", lambda: model)
+    monkeypatch.setattr("brainlayer.mcp.search_handler._helper_route_enabled", lambda: False)
     with VectorStore(tmp_path / "notes.db") as store:
         monkeypatch.setattr("brainlayer.mcp.search_handler._get_vector_store", lambda: store)
         store.conn.executemany(
@@ -424,10 +428,7 @@ async def test_explicit_context_still_opens_hidden_note(note_store):
 
 
 @pytest.mark.asyncio
-async def test_retired_note_absent_from_id_and_word_search(note_store, monkeypatch):
-    model = MagicMock()
-    model.embed_query.return_value = None  # Use real FTS without loading a model.
-    monkeypatch.setattr("brainlayer.mcp.search_handler._get_embedding_model", lambda: model)
+async def test_retired_note_absent_from_id_and_word_search(note_store):
     note_store.conn.execute("UPDATE chunks SET invalid_at = '2026-01-01' WHERE id = 'public-note'")
     for query in ["public-note", "needle"]:
         _, answer = await _brain_search(query=query, consumer="orchestrator", detail="full", allow_helper_route=False)
@@ -435,3 +436,75 @@ async def test_retired_note_absent_from_id_and_word_search(note_store, monkeypat
         assert "public-note" not in ids
         if query == "needle":
             assert ids == {"decoy-note"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["orchestrator", "coach"])
+async def test_tool_context_preserves_caller_project_only(note_store, monkeypatch, role):
+    from brainlayer.mcp.tools import call_tool
+
+    monkeypatch.setattr("brainlayer.scoping.resolve_project_scope", lambda: "auto-project")
+    note_store.conn.execute("UPDATE chunks SET project='personal' WHERE id='public-note'")
+    args = {"query": "x", "chunk_id": "public-note", "consumer": role}
+    result = await call_tool("brain_search", {**args, "project": "other"})
+    assert result.is_error and "project" in result.content[0].text
+    result = await call_tool("brain_search", args)
+    assert "private needle" in result[0].text
+
+
+@pytest.mark.asyncio
+async def test_tool_context_accepts_only_filters_that_do_not_restrict_notes(note_store):
+    from brainlayer.mcp.tools import call_tool
+
+    args = {"query": "x", "chunk_id": "public-note", "consumer": "orchestrator"}
+    for filters in ({"importance_min": 0}, {"source": "claude_code"}):
+        result = await call_tool("brain_search", {**args, **filters})
+        assert result.is_error and next(iter(filters)) in result.content[0].text
+    result = await call_tool("brain_search", {**args, "source": "all", "tag": ""})
+    assert "private needle" in result[0].text
+
+
+@pytest.mark.asyncio
+async def test_hidden_id_falls_through_to_visible_mentions(note_store):
+    note_store.conn.execute("UPDATE chunks SET content='see desktop-note for the plan' WHERE id='public-note'")
+    _, answer = await _brain_search(query="desktop-note", consumer="orchestrator")
+    assert [row["chunk_id"] for row in answer["results"]] == ["public-note"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retirement", ["archived_at", "superseded_by", "aggregated_into", "invalid_at"])
+async def test_entity_card_uses_search_visibility_before_limit(note_store, retirement):
+    from brainlayer.mcp.search_handler import _kg_facts_sql
+
+    note_store.conn.execute("UPDATE chunks SET content='Zephyrine public needle' WHERE id='public-note'")
+    value = "2026-01-01" if retirement.endswith("_at") else "public-note"
+    note_store.conn.execute(f"UPDATE chunks SET {retirement}=? WHERE id='decoy-note'", (value,))
+    note_store.upsert_entity("e1", "project", "Zephyrine")
+    note_store.upsert_entity("e2", "tool", "Quillon")
+    note_store.link_entity_chunk("e1", "public-note")
+    sources = ["desktop-note", "worker-note", "thinking-note", "decoy-note"] * 5 + ["public-note", None]
+    for i, source in enumerate(sources):
+        note_store.add_relation(
+            f"r{i}",
+            "e1",
+            "e2",
+            f"uses{i}",
+            {"description": source or "unsourced"},
+            confidence=1.0 if i < 20 else 0.5,
+            source_chunk_id=source,
+        )
+
+    _, answer = await _brain_search(query="Zephyrine", consumer="orchestrator")
+    assert {fact["description"] for fact in answer["facts"]} == {"public-note", "unsourced"}
+    facts = _kg_facts_sql(
+        note_store,
+        "Zephyrine",
+        include_hidden_source_classes=True,
+        include_archived=True,
+        include_checkpoints=True,
+        include_audit=True,
+    )
+    expected = {"desktop-note", "thinking-note", "public-note", "unsourced"}
+    if retirement != "invalid_at":
+        expected.add("decoy-note")
+    assert {fact["description"] for fact in facts} == expected
