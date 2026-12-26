@@ -489,12 +489,18 @@ def _pending_store_lock_path(path):
 
 
 def _queue_store(item: dict):
-    """Buffer a store request to JSONL when DB is locked.
+    """Buffer a store request without reading or trimming acknowledged lines."""
+    from ..pipeline.secret_scrub import scrub_nested
 
-    _QUEUE_MAX_SIZE is a soft warning threshold only; acknowledged lines
-    are dropped to make room.
-    """
-    item = dict(item)
+    # Both queue formats persist the payload before store_memory can scrub it.
+    # Keep reserved identifiers intact and never substitute a different target.
+    clean, findings = scrub_nested(item)
+    for key in ("chunk_id", "conversation_id", "supersedes", "entity_id"):
+        if clean.get(key) != item.get(key):
+            raise ValueError("store identifier requires redaction")
+    item = clean
+    if findings.get("secret_scrub_redactions"):
+        item["secret_scrub_redactions"] = findings["secret_scrub_redactions"]
     item["created_at"] = _reservation_created_at(item) or datetime.now(timezone.utc).isoformat()
     try:
         from ..queue_io import enqueue_store
@@ -510,6 +516,8 @@ def _queue_store(item: dict):
     # The replay scrubs and masks again, so the line carries no marker.
     masked = mask_queue_tags({"tags": item.get("tags")})
     item.update({key: masked[key] for key in ("tags", "metadata") if key in masked})
+    if providers := item.pop("secret_scrub_redactions", None):
+        item.setdefault("metadata", {})["secret_scrub_redactions"] = providers
     path = _get_pending_store_path()
     with _pending_store_file_lock(path):
         # Legacy fallback file shares this lock with the flusher to avoid append/rewrite loss.
@@ -518,21 +526,6 @@ def _queue_store(item: dict):
             f.flush()
             _fsync(f.fileno())
 
-        # Never trim: every line here was acknowledged with a durably-queued
-        # receipt that forbade the caller keeping a fallback copy, so dropping
-        # the oldest silently deletes an accepted memory. Depth is bounded by
-        # outage length and the replay empties the file once writes recover;
-        # past _QUEUE_MAX_SIZE we only warn.
-        try:
-            lines = path.read_text().strip().splitlines()
-            if len(lines) > _QUEUE_MAX_SIZE:
-                logger.warning(
-                    "Pending store queue depth %d exceeds soft limit %d; retaining all acknowledged entries",
-                    len(lines),
-                    _QUEUE_MAX_SIZE,
-                )
-        except Exception:
-            logger.debug("Queue depth check failed (non-critical)", exc_info=True)
     return path
 
 
@@ -825,6 +818,15 @@ def _flush_pending_stores(store, embed_fn) -> int:
 
         if not lines:
             return 0
+
+        # Replay already needs every line. Counting on append instead would
+        # reread the entire backlog for each save during an outage.
+        if len(lines) > _QUEUE_MAX_SIZE:
+            logger.warning(
+                "Pending store queue depth %d exceeds soft limit %d; retaining all acknowledged entries",
+                len(lines),
+                _QUEUE_MAX_SIZE,
+            )
 
         flushed = 0
         remaining = []
