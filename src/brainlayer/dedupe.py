@@ -357,6 +357,7 @@ def find_duplicate(
     content_type: Any = None,
     hidden: bool | None = None,
     exclude_sources: tuple[str, ...] = (),
+    exact_only: bool = False,
 ) -> tuple[DuplicateHit | None, DedupeFields]:
     """Find the canonical row a new chunk folds into.
 
@@ -413,7 +414,7 @@ def find_duplicate(
     if exact:
         return DuplicateHit(str(exact[0]), "sha256", 0), fields
 
-    if len(normalize_for_dedupe(content).split()) < MIN_SIMHASH_TOKENS:
+    if exact_only or len(normalize_for_dedupe(content).split()) < MIN_SIMHASH_TOKENS:
         return None, fields
 
     # The planner can prefer the project index over a multi-index OR and

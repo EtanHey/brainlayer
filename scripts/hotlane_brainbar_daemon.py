@@ -32,6 +32,8 @@ import sqlite_vec
 from brainlayer._helpers import serialize_f32
 from brainlayer.embeddings import get_embedding_model
 from brainlayer.hotlane_budget import HotlaneCpuSampler
+from brainlayer.hotlane_budget import backlog_max_load as _backlog_max_load
+from brainlayer.hotlane_budget import backlog_yield_reason as _backlog_yield_reason
 from brainlayer.paths import get_db_path
 from brainlayer.store import embed_hot_chunk, embed_pending_chunks
 from brainlayer.vector_store import VectorStore, skip_connection_hooks, temporary_write_busy_timeout_ms
@@ -434,19 +436,6 @@ def _sysctl(name: str) -> str:
     return subprocess.check_output(["/usr/sbin/sysctl", "-n", name], text=True, timeout=5).strip()
 
 
-def _performance_cores() -> int:
-    if sys.platform == "darwin":
-        return max(1, int(_sysctl("hw.perflevel0.physicalcpu")))
-    return os.cpu_count() or 1
-
-
-def _backlog_max_load() -> float:
-    value = float(os.environ.get("BRAINLAYER_HOTLANE_BACKLOG_MAX_LOAD", "") or 2 * _performance_cores())
-    if not math.isfinite(value) or value < 0:
-        raise ValueError("BRAINLAYER_HOTLANE_BACKLOG_MAX_LOAD must be finite and nonnegative")
-    return value
-
-
 def setup_cpu_budget(db_path: Path) -> dict:
     """CPU-only priority: never request Darwin background or a disk I/O policy."""
     policy = {"policy": "not applicable", "platform": sys.platform}
@@ -471,16 +460,6 @@ def setup_cpu_budget(db_path: Path) -> dict:
     temporary.replace(receipt)
     LOGGER.info("hotlane CPU budget %s receipt=%s", json.dumps(policy, sort_keys=True), receipt)
     return policy
-
-
-def _backlog_yield_reason(db_path: Path, max_load: float) -> str:
-    if (db_path.parent / "hotlane.pause").exists():
-        return "pause marker"
-    try:
-        load = os.getloadavg()[0]
-    except OSError:
-        return "load unavailable"
-    return "high load" if load > max_load else ""
 
 
 def _positive_seconds(name: str, default: float) -> float:

@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+- Scheduled indexing skips existing vectors and saves its place before starting model work on a busy Mac.
+
 ### Added
 - `brain_expand` MCP tool — expand a chunk_id with N surrounding chunks for full context retrieval
 - Groq enrichment backend support (`GROQ_API_KEY`, `BRAINLAYER_GROQ_URL`, `BRAINLAYER_GROQ_MODEL`)

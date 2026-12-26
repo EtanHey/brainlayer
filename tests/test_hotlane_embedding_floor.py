@@ -38,7 +38,7 @@ def test_continuous_high_load_floor(tmp_path, monkeypatch, paused):
 
 def test_default_load_threshold_and_override(monkeypatch):
     h = importlib.import_module("scripts.hotlane_brainbar_daemon")
-    monkeypatch.setattr(h, "_performance_cores", lambda: 8)
+    monkeypatch.setattr("brainlayer.hotlane_budget._performance_cores", lambda: 8)
     monkeypatch.delenv("BRAINLAYER_HOTLANE_BACKLOG_MAX_LOAD", raising=False)
     assert h._backlog_max_load() == 16
     monkeypatch.setenv("BRAINLAYER_HOTLANE_BACKLOG_MAX_LOAD", "9")

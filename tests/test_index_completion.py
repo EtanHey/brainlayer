@@ -36,6 +36,7 @@ def calendar_fixture(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "_calendar_index_budget_s", lambda: 20)
     clock = [100.0]
     monkeypatch.setattr(cli.time, "monotonic", lambda: clock[0])
+    monkeypatch.setenv("BRAINLAYER_HOTLANE_BACKLOG_MAX_LOAD", "100000")
     monkeypatch.setenv("BRAINLAYER_LAUNCHD_SERVICE", "index")
     monkeypatch.setattr("brainlayer.pipeline.extract.parse_jsonl", lambda p: [{}])
     monkeypatch.setattr("brainlayer.pipeline.classify.classify_content", lambda x: x)
