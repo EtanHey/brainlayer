@@ -1,5 +1,7 @@
 """Conservative, recomputed session ownership for T3 text."""
 
+import hashlib
+import json
 from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -15,6 +17,8 @@ WATERMARK_MARGIN_SECONDS = 5
 class SessionCoverage:
     high_water: float | None
     texts: Collection[str]
+    fingerprint: dict
+    extends_previous: bool
 
 
 def normalized_message_text(text):
@@ -58,32 +62,79 @@ def session_admits(message):
     )
 
 
-def ownership_facts(conn, entries):
-    """Use this run's catalog and stored session rows, never stored ownership."""
+def _session_evidence(conn, conversation, checkpoints):
+    """Hash raw rows before the search index normalizes and collapses duplicates."""
     from .t3_audit import TextCoverageIndex
 
+    digest = hashlib.sha256()
+    prefixes = {0: digest.hexdigest()}
+    count = 0
+
+    def normalized():
+        nonlocal count
+        # Managed rows still prove storage. Never count a T3 row or alias.
+        for rowid, chunk_id, content in conn.execute(
+            "SELECT rowid, id, content FROM chunks WHERE conversation_id=? AND source != 't3' ORDER BY rowid",
+            (conversation,),
+        ):
+            count += 1
+            digest.update(rowid.to_bytes(8, "big", signed=True))
+            for value in (chunk_id, content):
+                data = (value or "").encode()
+                digest.update(len(data).to_bytes(8, "big"))
+                digest.update(data)
+            if count in checkpoints:
+                prefixes[count] = digest.hexdigest()
+            yield normalize_for_exact_hash(content or "")
+
+    texts = TextCoverageIndex(normalized())
+    return texts, count, digest.hexdigest(), prefixes
+
+
+def ownership_facts(conn, entries, previous=None):
+    """Recompute ownership. A prior digest only determines how much to reread."""
     entries = list(entries)
     plan = plan_t3_thread_rows(conn, entries)
     water = {row[0]: timestamp(row[11]) for row in plan["threads"]}
     conversations = {row[0]: row[5] for row in plan["sessions"] if row[5]}
+    # Several threads can share one conversation at different bookmark positions.
+    previous = previous or {}
+    checkpoints = {}
+    for tid, conversation in conversations.items():
+        key = previous.get(tid)
+        if isinstance(key, dict) and type(key.get("count")) is int:
+            checkpoints.setdefault(conversation, set()).add(key["count"])
     evidence = {}
     facts = {}
     for entry in entries:
         native = [p for p in entry.provider_threads if p.native_session_id]
-        if len(native) == 1 and native[0].driver in ELIGIBLE_DRIVERS:
-            conversation = conversations.get(entry.thread_id)
-            if conversation and conversation not in evidence:
-                # A T3 row, alias into T3, or a row in another conversation is
-                # not evidence that the session stored this message. Managed
-                # session rows still prove storage and therefore remain eligible.
-                evidence[conversation] = TextCoverageIndex(
-                    normalize_for_exact_hash(row[0] or "")
-                    for row in conn.execute(
-                        "SELECT content FROM chunks WHERE conversation_id=? AND source != 't3'",
-                        (conversation,),
-                    )
-                )
-            facts[entry.thread_id] = SessionCoverage(water.get(entry.thread_id), evidence.get(conversation, ()))
+        if len(native) != 1 or native[0].driver not in ELIGIBLE_DRIVERS:
+            continue
+        tid = entry.thread_id
+        conversation = conversations.get(tid)
+        if conversation not in evidence:
+            evidence[conversation] = _session_evidence(conn, conversation, checkpoints.get(conversation, ()))
+        texts, count, digest, prefixes = evidence[conversation]
+        provider = native[0]
+        identity = [provider.driver, provider.provider_thread_id, provider.native_session_id, conversation]
+        session = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+        high = water.get(tid)
+        key = {"session": session, "water": high, "count": count, "digest": digest}
+        old = previous.get(tid)
+        # Coverage is monotone under appends. Held messages still force a full read.
+        extends = (
+            isinstance(old, dict)
+            and old.get("session") == session
+            and type(old.get("count")) is int
+            and old["count"] in prefixes
+            and prefixes[old["count"]] == old.get("digest")
+            and "water" in old
+            and (
+                old["water"] is None
+                or (type(old["water"]) in (int, float) and high is not None and high >= old["water"])
+            )
+        )
+        facts[tid] = SessionCoverage(high, texts, key, extends)
     return facts
 
 

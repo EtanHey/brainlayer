@@ -272,7 +272,7 @@ class _Selection:
     narrowed: set[str] = field(default_factory=set)
 
 
-def _ownership(destination, catalog, side):
+def _ownership(destination, catalog, side, previous=None):
     from .t3_ownership import ownership_facts
 
     if not catalog or not side.get("all_provider_threads") or side.get("invalid_provider_payloads"):
@@ -280,21 +280,15 @@ def _ownership(destination, catalog, side):
     conn = sqlite3.connect(f"{destination.absolute().as_uri()}?mode=ro", uri=True, timeout=5.0)
     try:
         conn.execute("PRAGMA query_only=ON")
-        return ownership_facts(conn, catalog)
+        return ownership_facts(conn, catalog, previous)
     finally:
         conn.close()
 
 
-def _coverage_key(fact):
-    # Water alone cannot detect a covered text disappearing below the same watermark.
-    if fact is None:
-        return "t3"
-    digest = hashlib.sha256(str(fact.high_water).encode())
-    for text in fact.texts:
-        data = text.encode()
-        digest.update(len(data).to_bytes(8, "big"))
-        digest.update(data)
-    return digest.hexdigest()
+def _coverage_policy():
+    from .. import __version__, number_mask
+
+    return [__version__, number_mask.enabled()]
 
 
 class T3Reader:
@@ -418,7 +412,7 @@ class T3Reader:
 
     def _incremental_selection(self, conn, selection, touched):
         previous = self._previous_bookmark
-        keys = previous.get("coverage")
+        keys = self._coverage_keys
         if (
             not isinstance(keys, dict)
             or self._has_pending_chunks
@@ -434,9 +428,22 @@ class T3Reader:
         # destination read closes before any writer opens. Keep its cost out
         # of read_ms, which measures source selection and projection reads.
         started = perf_counter()
-        self._facts = _ownership(self._ownership_db, self._catalog, self._catalog_info)
+        try:
+            self._facts = _ownership(self._ownership_db, self._catalog, self._catalog_info, keys)
+        except (OSError, sqlite3.Error) as error:
+            self._fail(
+                "t3_ownership_failure",
+                "BrainLayer session evidence could not be read",
+                {"db_path": str(self._ownership_db)},
+                error,
+            )
         self._ownership_ms = (perf_counter() - started) * 1000
-        narrow = {tid for tid in narrow if keys[tid] == _coverage_key(self._facts.get(tid))}
+        narrow = {
+            tid for tid in narrow if (self._facts[tid].extends_previous if tid in self._facts else keys[tid] == "t3")
+        }
+        for entry in self._catalog:
+            if sum(bool(p.native_session_id) for p in entry.provider_threads) > 1:
+                narrow.discard(entry.thread_id)
         if not narrow:
             return selection
 
@@ -451,6 +458,9 @@ class T3Reader:
                           THEN json_extract(payload_json, '$.id') END END
             FROM orchestration_events WHERE sequence > ? AND sequence <= ?
               AND (event_type IS NULL OR event_type NOT IN (
+                'thread.pinned', 'thread.unpinned', 'thread.pin-reordered', 'thread.active-reordered',
+                'thread.auto-settle-set', 'thread.marked-unread', 'thread.tool-overrides-updated',
+                'thread.guest-share-updated',
                 'thread.metadata-updated', 'thread.visit-recorded', 'thread.visited',
                 'thread.archived', 'thread.unarchived', 'thread.settled', 'thread.unsettled',
                 'thread.snoozed', 'thread.unsnoozed', 'thread.pull-request-link-updated',
@@ -1062,6 +1072,12 @@ def ingest_t3(
                 if side["state"] in ("empty", "populated"):
                     if sum(v == 2 for _, v in sources) == 1:
                         source_reader._ownership_db = destination
+                        source_reader._coverage_policy = _coverage_policy()
+                        source_reader._coverage_keys = (
+                            previous.get("coverage")
+                            if previous.get("coverage_policy") == source_reader._coverage_policy
+                            else None
+                        )
                     source_reader._catalog_request = "all" if side["state"] == "empty" else "touched"
                     source_reader._catalog_retry_ids = unresolved.get(str(path), set())
             else:
@@ -1135,7 +1151,7 @@ def ingest_t3(
         and not pending_ids
         and "pending_to" not in reader._previous_bookmark
     ):
-        previous_keys = reader._previous_bookmark.get("coverage")
+        previous_keys = reader._coverage_keys
         keys = (
             dict(previous_keys)
             if result.mode == "incremental" and side["state"] == "populated" and isinstance(previous_keys, dict)
@@ -1143,7 +1159,9 @@ def ingest_t3(
         )
         for path, thread in threads:
             if path == reader.state_db_path:
-                keys[thread.thread_id] = _coverage_key(facts.get(thread.thread_id))
+                fact = facts.get(thread.thread_id)
+                keys[thread.thread_id] = fact.fingerprint if fact else "t3"
+        reader._next_bookmark["coverage_policy"] = reader._coverage_policy
         reader._next_bookmark["coverage"] = keys
     held_threads_by_source = {}
     with _timed_phase(reader._timings, "chunk_ms"):
