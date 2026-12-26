@@ -19,8 +19,6 @@
 - Groq rate limiter for enrichment backend (#68)
 
 ### Fixed
-- The release check now rejects Homebrew formula drift and requires the exact package-specific reason for an older BrainBar cask.
-- Stop treating T3 agent messages, task results, scheduled prompts, PR watch updates and system notifications as user corrections.
 - BrainBar's backup busy rejection now carries a structured `error.data.brainlayer_error_code = "backup_snapshot_busy"` (`admitted: false`). The backup client treats that code, the legacy message, or an `isError` tool result that wraps either as busy, so a wrapped rejection no longer unlinks a still-running earlier VACUUM INTO target. `initialize` reports `serverInfo.backupSnapshotInProgress`. An aged, unmarked attempt from the current writer epoch is reclaimed only when BrainBar positively reports no snapshot in progress in that same epoch. A missing, unknown or restarted status keeps the attempt (Refs #1413).
 - `brain_graph.py`: replaced correlated subquery with literal `'claude_code'` — eliminates N+1 subquery on large DBs (PR #62)
 - Removed `tree-sitter>=0.21.0` from core dependencies
@@ -58,6 +56,8 @@
 - Fast search now fits up to 7,340,032 notes. Doctor and BrainBar warn at 85% of either the note limit or the limit on allocated slots (#2057).
 - Python writes reuse SQL fingerprints and stop tracing finished transactions to avoid growing overhead on reused connections.
 - BrainBar checks for build changes every five seconds without starting Python each time a ready installation is unchanged. It repeats the full check within three minutes.
+- The release check now rejects Homebrew formula drift and requires the exact package-specific reason for an older BrainBar cask.
+- Stop treating T3 agent messages, task results, scheduled prompts, PR watch updates and system notifications as user corrections.
 
 ## [1.6.37] - 2026-12-26
 
