@@ -129,8 +129,8 @@ the helper. The distance array and its partition copy each need up to
 
 The helper pins a read view through candidate selection, metadata lookup
 and any retry. It checks file identity and compares each SQLite data version
-on the connection that issued it. A detected commit, even to unrelated
-data, or an unavailable previous reader requires a full reload. The old
+on the connection that issued it. A version change triggers an incremental refresh.
+A new file identity or thread, a lost reader, a schema change, unreliable row IDs or insufficient space require a full reload. The old
 matrix is released before rebuilding. The vector timer includes that work,
 SQL and the second scan on a retry. A busy scan slot, an unsupported layout,
 an exceeded limit or an unsafe current view uses native MATCH. The helper
@@ -323,12 +323,9 @@ add up the words, so a note with two of them counts twice.
 
 | Query | Order of work |
 |---|---|
-| Index of up to 20,000 notes, or a reader that cannot report its transaction state | One statement |
-| Rarest words match up to 20,000 notes together, and so does the whole query | One statement |
-| Same rarest words, whole query up to 80,000 | The rarest words' notes (at least the rarest word, more words up to a quarter of the total), then one statement |
-| Same rarest words, whole query above 80,000 | All of the rarest words' notes, then only what could still change the list, or one statement |
-| No word under 20,000, whole query up to 500,000 | One statement |
-| No word under 20,000, whole query above 500,000 | The rarest word's notes if it matches up to 80,000, otherwise the newest 20,000 matches; then as above |
+| Reader cannot report transaction state | One statement |
+| Any index size, for a plain OR query | First rank the rarest words that fit together in 20,000 matches, skipping words present in at least half the notes. Then finish counting. Up to 80,000 matches, rank the whole query if needed. Above that, try to settle the list in parts before ranking all words. |
+| No scoring word fits the first part and scoring words total over 500,000 matches | Before ranking in parts, rank matches shared by the rarest word and any other scoring word if there are at least two and the rarest has at most 180,000 matches. Otherwise start with the newest 20,000 matches. |
 
 A query that cannot be split by word (all words required, a phrase, an expanded
 query) counts as one word.

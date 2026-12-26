@@ -410,7 +410,7 @@ brainlayer search "how did I implement authentication"
 - Default search excludes lifecycle-managed chunks; `include_archived=True` shows history
 - `brain_supersede`: safety gate for personal data (journals, notes, health/finance)
 - `brain_archive`: soft-delete with timestamp
-- `brain_store` gains `supersedes` param for atomic store-and-replace
+- In BrainBar, store the replacement with `brain_store`, then call `brain_supersede` with `old_chunk_id` and `new_chunk_id`. If the second call fails, both notes can remain visible.
 - A writer that supersedes or merges a chunk must set `status = 'superseded'` in the same write
   (`tests/test_supersede_sets_status.py`). BrainBar's searchable share (`SignalCoverageCounter.swift`) sees a changed
   status, an archiving and an un-archiving at its next round; any other lifecycle edit waits for its daily full count.

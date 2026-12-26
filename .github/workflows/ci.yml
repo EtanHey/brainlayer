@@ -47,6 +47,8 @@ jobs:
           filters: |
             brain_bar:
               - 'brain-bar/**'
+              - 'tests/fixtures/personal_numbers/**'
+              - 'tests/fixtures/secret_scrub/**'
               - 'scripts/launchd/**'
               - '.github/workflows/ci.yml'
             menu_function:
