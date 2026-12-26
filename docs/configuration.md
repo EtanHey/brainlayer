@@ -1258,7 +1258,8 @@ write.
 - **Whose write it was** is recorded in the store: each repair adds a marker row to the table
   `vector_repair_marks` in the same transaction (the repair file's random id, the note's id, and the
   row ids and hashes of both new vectors). The first repaired note makes the table; census, check and
-  dry runs never do. Undo removes the markers and, with the last one, the table. It takes about
+  dry runs never do. Undo removes the markers, except those counted in `markers_kept`, and, with the
+  last one, the table. It takes about
   200 bytes per repaired note until then, and nothing else reads it.
 - **Backups and replaced stores.** A copy of the store carries its markers, so undo works on a backup
   taken after the repair. Before restoring anything, undo checks every saved pair against its census
@@ -1286,6 +1287,8 @@ write.
 - **Undo** restores the vectors from just before each write, byte for byte, and only where the note has
   this file's marker, is active, and its text, both vectors and their rows are still as the run left
   them. Before writing, `undo --apply` checks the repair file with SQLite's `integrity_check`.
+  A dry run does not do this check, so test the second copy with
+  `sqlite3 <copy> 'PRAGMA integrity_check'`.
   A changed note counts as `changed`. If only the text hash differs, undo keeps the marker and
   reports it in `markers_kept`. If the hash in the file was damaged, retry with an intact copy.
   A note without a marker is `not_ours`. After a crash, run the same command again.

@@ -590,6 +590,7 @@ def _open_repair_file(path: Path, store: _Store) -> sqlite3.Connection:
         _refuse_unusable_file(conn, store)
         conn.execute("PRAGMA synchronous=EXTRA")
         conn.execute("PRAGMA fullfsync=1")  # on a Mac, only this makes the drive write its own cache out
+        conn.execute("PRAGMA busy_timeout=60000")  # a dry undo reads the whole file in one snapshot
     except BaseException:
         conn.close()
         raise
@@ -952,7 +953,10 @@ def repair(
                 known = session.book.execute("SELECT u.chunk_id FROM undo u NOT INDEXED JOIN listed l USING (chunk_id)")
                 missing.difference_update(chunk_id for (chunk_id,) in known)
                 if missing:
-                    raise VectorRepairError("the repair file is missing marked notes. Use the newest copy")
+                    raise VectorRepairError(
+                        "the repair file is missing marked notes. "
+                        "Use the newest copy, or make a new census to repair the rest"
+                    )
         # Similar lengths together: a batch costs as much as its longest text.
         listed = session.book.execute(
             "SELECT chunk_id, content_sha, pair_sha FROM listed ORDER BY chars, chunk_id"
