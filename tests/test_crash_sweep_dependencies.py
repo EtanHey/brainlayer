@@ -16,8 +16,14 @@ def load_gate():
     return gate
 
 
-def test_every_marked_sweep_and_transitive_dependency_requires_sweeps():
-    gate = load_gate()
+@pytest.fixture(scope="module")
+def repo_gate():
+    """One scan of this repository for the whole file; tests on an invented tree load their own gate."""
+    return load_gate()
+
+
+def test_every_marked_sweep_and_transitive_dependency_requires_sweeps(repo_gate):
+    gate = repo_gate
     reached = gate.sweep_dependencies()
     marked = {
         path.relative_to(ROOT).as_posix()
@@ -90,8 +96,8 @@ def test_added_sweep_imports_are_followed_without_updating_a_path_list(tmp_path)
         assert gate.required("pull_request", [name], [], root=tmp_path), name
 
 
-def test_withdrawn_unrelated_modules_skip_the_migration_sweeps():
-    gate = load_gate()
+def test_withdrawn_unrelated_modules_skip_the_migration_sweeps(repo_gate):
+    gate = repo_gate
     for name in ("maintenance_calendar", "maintenance", "watcher", "watcher_bridge", "backup_daily"):
         path = f"src/brainlayer/{name}.py"
         assert path not in gate.sweep_dependencies()

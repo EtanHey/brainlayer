@@ -655,9 +655,9 @@ def test_ci_runs_the_sentinel_drills_on_a_macos_runner() -> None:
 def test_ubuntu_matrix_still_collects_this_file() -> None:
     """The non-sentinel drills are portable and must keep running on the ubuntu matrix."""
     document = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
-    steps = document["jobs"]["test"]["steps"]
+    steps = document["jobs"]["test-part"]["steps"]
 
-    assert str(document["jobs"]["test"]["runs-on"]).startswith("ubuntu")
+    assert str(document["jobs"]["test-part"]["runs-on"]).startswith("ubuntu")
     unit = next((step for step in steps if step.get("name") == "Unit tests"), None)
     assert unit is not None
     # `pytest tests/` collects this file; only the sentinel drills opt out, and they do it by

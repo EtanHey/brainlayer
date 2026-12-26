@@ -51,7 +51,7 @@ from .number_mask import mask_for_storage, masked_fields
 from .paths import get_db_path
 from .pipeline.chunk import chunk_content
 from .pipeline.classify import classify_content, classify_thinking
-from .pipeline.correction_detection import build_correction_tags
+from .pipeline.correction_detection import build_correction_tags, starts_machine_message, user_correction_text
 from .pipeline.secret_scrub import scrub_secrets
 from .queue_io import (
     ArchiveCheckpointHeldError,
@@ -716,11 +716,21 @@ def create_flush_callback(
 
             entry_confirmed = True
 
+            machine_message = (
+                classified is not None
+                and classified.content_type.value == "user_message"
+                and starts_machine_message(classified.content)
+            )
+            in_machine = machine_message
             for chunk in chunks:
                 clean_content = _strip_system_reminders(chunk.content)
                 secret_scrub_result = metrics.run("scrub", scrub_secrets, clean_content)
                 # Before the hash that names the row, so a masked re-read is the same row.
                 clean_content = mask_for_storage(secret_scrub_result.text)
+                # Carry the sender even across pieces skipped by the storage filter.
+                correction_text = clean_content
+                if machine_message:
+                    correction_text, in_machine = user_correction_text(clean_content, in_machine=in_machine)
                 content_hash = normalized_exact_hash(clean_content)[:16]
                 file_stem = _session_file_stem(source_file)
                 chunk_id = _realtime_chunk_id(file_stem, project, content_hash)
@@ -765,7 +775,7 @@ def create_flush_callback(
                     metadata["claude_conversation_id"] = claude_conversation_id
                 tags = None
                 if chunk.content_type.value == "user_message":
-                    correction_tags = build_correction_tags(clean_content)
+                    correction_tags = build_correction_tags(correction_text)
                     if correction_tags:
                         tags = json.dumps(correction_tags)
                 chunk_origin = detect_chunk_origin(clean_content)
