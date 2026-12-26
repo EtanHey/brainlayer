@@ -1,21 +1,24 @@
 {% extends "base.html" %}
 
 {% block footer %}
-  <div class="ecosystem-links">
+  <nav class="ecosystem-links" aria-label="Golems ecosystem">
     <a href="https://brainlayer.etanheyman.com">BrainLayer</a>
-    <span class="sep">/</span>
+    <span class="sep" aria-hidden="true">/</span>
     <a href="https://voicelayer.etanheyman.com">VoiceLayer</a>
-    <span class="sep">/</span>
+    <span class="sep" aria-hidden="true">/</span>
     <a href="https://cmuxlayer.etanheyman.com">cmuxLayer</a>
-    <span class="sep">/</span>
+    <span class="sep" aria-hidden="true">/</span>
     <a href="https://github.com/EtanHey">Golems</a>
-  </div>
+  </nav>
   {{ super() }}
 {% endblock %}
 
 {% block scripts %}
   {{ super() }}
   <script>
+    const search = document.querySelector('.md-search[role="dialog"]');
+    if (search) search.setAttribute('aria-label', 'Search documentation');
+
     // Inject back-to-site link into the header, after the title
     (function() {
       var title = document.querySelector('.md-header__title');
@@ -26,5 +29,13 @@
       link.innerHTML = '&larr; Site';
       title.after(link);
     })();
+
+    // Material creates a nav for each code block's copy button.
+    document$.subscribe(() => {
+      document.querySelectorAll('nav.md-code__nav').forEach((controls) => {
+        controls.setAttribute('role', 'none');
+      });
+    });
+
   </script>
 {% endblock %}

@@ -288,6 +288,7 @@ export function Terminal() {
       <div className="mx-auto max-w-[1200px] px-6">
         <motion.div
           ref={ref}
+          role="group"
           aria-label="Demo terminal showing BrainLayer search results"
           className="relative mx-auto max-w-[820px] overflow-hidden rounded-2xl border border-white/[0.06] bg-[#0c0c0e] shadow-[0_0_80px_rgba(212,149,106,0.04)]"
           initial={{ opacity: 1, y: 24 }}
@@ -315,7 +316,12 @@ export function Terminal() {
           </div>
 
           {/* Body */}
-          <div className="px-[22px] pt-5 pb-4 font-mono text-[13px] leading-[1.85] min-h-[380px] whitespace-pre-wrap">
+          <div
+            role="region"
+            aria-label="Demo search output"
+            tabIndex={0}
+            className="px-[22px] pt-5 pb-4 font-mono text-[13px] leading-[1.85] min-h-[380px] overflow-x-auto whitespace-pre"
+          >
             {visibleCount >= 1 && (
               <PromptLine text={lines[0].text} active={isInView} />
             )}
@@ -346,7 +352,7 @@ export function Terminal() {
               <span>{"  ⎇ main | 🔧 7"}</span>
               <span>284,291 tokens</span>
             </div>
-            <div className="flex items-center justify-between pb-2 text-[10px] opacity-60">
+            <div className="flex items-center justify-between pb-2 text-[10px]">
               <span>{"  🤖 Opus 4.6 (1M context)"}</span>
             </div>
           </div>

@@ -1,6 +1,6 @@
 # ADR-NNNN: Title
 
-**Status:** Proposed | Accepted | Deprecated | Superseded by [ADR-NNNN](NNNN-title.md)
+**Status:** Proposed | Accepted | Deprecated | Superseded by ADR-NNNN
 
 **Date:** YYYY-MM-DD
 

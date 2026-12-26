@@ -119,7 +119,7 @@ function colorize(text: string) {
     return parts.map((part, i) => {
       if (part.match(/^score:/))
         return (
-          <span key={i} className="text-[#8B5CF6] font-medium">
+          <span key={i} className="text-[#ad91ff] font-medium">
             {part}
           </span>
         );
@@ -261,14 +261,10 @@ export function SearchExamples() {
           clean — same box-drawing format in Claude Code and BrainBar.
         </p>
 
-        <motion.div
+        <div
+          data-in-view={isInView}
           ref={ref}
-          aria-label="Terminal showing compact BrainLayer search"
-          className="relative mx-auto max-w-[820px] overflow-hidden rounded-2xl border border-white/[0.06] bg-[#0c0c0e] shadow-[0_0_80px_rgba(212,149,106,0.04)]"
-          initial={{ opacity: 1, y: 24 }}
-          whileInView={{ opacity: 1, y: 0 }}
-          viewport={{ once: true, margin: "-40px" }}
-          transition={{ duration: 0.8, ease: "easeOut" }}
+          className="demo-frame relative mx-auto max-w-[820px] overflow-hidden rounded-2xl border border-white/[0.06] bg-[#0c0c0e] shadow-[0_0_80px_rgba(212,149,106,0.04)]"
         >
           {/* Title bar */}
           <div className="flex items-center gap-[7px] border-b border-white/[0.05] bg-white/[0.03] px-[18px] py-3.5">
@@ -291,7 +287,10 @@ export function SearchExamples() {
 
           {/* Body — fixed height with internal scroll */}
           <div
-            className="px-[22px] pt-5 pb-4 font-mono text-[13px] leading-[1.85] h-[340px] overflow-y-auto whitespace-pre-wrap"
+            role="region"
+            aria-label="Example search output"
+            tabIndex={0}
+            className="px-[22px] pt-5 pb-4 font-mono text-[13px] leading-[1.85] h-[340px] overflow-auto whitespace-pre"
             style={{
               scrollbarWidth: "thin",
               scrollbarColor: "#333338 transparent",
@@ -327,11 +326,11 @@ export function SearchExamples() {
               <span>{"  ⎇ main | 🔧 3"}</span>
               <span>284,291 tokens</span>
             </div>
-            <div className="flex items-center justify-between pb-2 text-[10px] opacity-60">
+            <div className="flex items-center justify-between pb-2 text-[10px]">
               <span>{"  🤖 Opus 4.6 (1M context)"}</span>
             </div>
           </div>
-        </motion.div>
+        </div>
       </div>
     </section>
   );
