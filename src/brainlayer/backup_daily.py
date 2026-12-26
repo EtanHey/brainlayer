@@ -42,7 +42,7 @@ from xml.parsers.expat import ExpatError
 
 import requests
 
-from . import backup_clone, backup_sleep, disk_space, drive_credentials
+from . import backup_clone, backup_sleep, backup_vacuum, disk_space, drive_credentials
 from .paths import get_db_path, resolve_db_path
 from .socket_hygiene import refuse_production_brainbar_socket
 
@@ -989,7 +989,7 @@ def _sweep_stale_clones(output_dir: Path) -> list[str]:
 
 
 def _sweep_clones_before_admission(output_dir: Path) -> None:
-    """Reclaim stale clones under the staging lock before measuring (cheap: stat and unlink only)."""
+    """Reclaim stale clones and interrupted private copies under lock before measuring."""
     if not output_dir.exists() or output_dir.is_symlink():
         return
     fd = os.open(output_dir / ".backup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -999,6 +999,7 @@ def _sweep_clones_before_admission(output_dir: Path) -> None:
         except BlockingIOError:
             return
         _sweep_stale_clones(output_dir)
+        backup_vacuum.sweep(output_dir, _brainbar_writer_started_at, fd)
     finally:
         os.close(fd)
 
@@ -1206,7 +1207,7 @@ def _brainbar_initialize_server_info(socket_path: Path | str | None = None) -> d
         },
     }
     response = _send_brainbar_json_request(_brainbar_socket_path(socket_path), request, timeout_seconds=5)
-    result = response.get("result")
+    result = response.get("result") if isinstance(response, dict) and "error" not in response else None
     server_info = result.get("serverInfo") if isinstance(result, dict) else None
     return server_info if isinstance(server_info, dict) else {}
 
@@ -2081,6 +2082,7 @@ def create_sqlite_backup_artifact(
     output_dir.mkdir(parents=True, exist_ok=True)
     if _parse_uncompressed_snapshot_date(f"{date_stamp}.db") is None or output_dir.is_symlink():
         raise ValueError("Backup requires a dated snapshot in a non-symlink backup directory")
+    backup_vacuum.sweep(output_dir, lambda: _brainbar_writer_started_at(socket_path))
     _cleanup_consumed_raw_remnants(output_dir)
     stale_clones_deleted = _sweep_stale_clones(output_dir)
     compressor, zstd_binary, compressor_fallback = _selected_compressor()
@@ -2211,6 +2213,7 @@ def create_sqlite_backup_artifact(
             f"{capacity_detail}; {reason}; "
             f"{len(surviving_attempt_paths)} recent attempts reserve "
             f"{surviving_attempt_growth_reserve_bytes} growth bytes; retained raw snapshots: {retained_raw}"
+            f"; private copies: {backup_vacuum.inventory(output_dir) or 'none'}"
         )
 
     def require_retry_capacity(unconfirmed: list[Path]) -> None:
@@ -2232,6 +2235,7 @@ def create_sqlite_backup_artifact(
                 f"Insufficient free space for backup retry in {output_dir}: raw={raw} required={retry_required} "
                 f"needs {retry_required / 1e9:.1f} GB; {space.describe()}; floor={MIN_RAW_FREE_BYTES} {detail}; "
                 f"{len(unconfirmed)} unconfirmed attempts reserve {growth} growth bytes"
+                f"; private copies: {backup_vacuum.inventory(output_dir) or 'none'}"
             )
 
     final_archive = output_dir / f"{date_stamp}{ZSTD_SNAPSHOT_SUFFIX if compressor == 'zstd' else GZIP_SNAPSHOT_SUFFIX}"
@@ -2324,13 +2328,15 @@ def create_sqlite_backup_artifact(
                             f"VACUUM fallback needs {fallback_need} bytes, has {free}; {clone_fallback}"
                         ) from exc
             if not clone_mode:
-                promoted = request_brainbar_vacuum_into(
-                    raw_snapshot,
-                    socket_path=socket_path,
-                    attempt_dir=output_dir,
-                    retry_capacity_check=require_retry_capacity,
-                    expected_db_path=db_path,
-                )
+                limit = _configured_backup_client_timeout_seconds() or _configured_backup_timeout_seconds()
+                with backup_vacuum.copying(output_dir, limit):
+                    promoted = request_brainbar_vacuum_into(
+                        raw_snapshot,
+                        socket_path=socket_path,
+                        attempt_dir=output_dir,
+                        retry_capacity_check=require_retry_capacity,
+                        expected_db_path=db_path,
+                    )
             if isinstance(promoted, os.stat_result):
                 owned_raw = (promoted.st_dev, promoted.st_ino)
             observe_sleep()
@@ -2572,7 +2578,14 @@ def request_brainbar_vacuum_into(
     last_error: Exception | None = None
     unconfirmed_attempt_paths: list[Path] = []
     completed_attempts: dict[Path, tuple[tuple[int, int], tuple[int, int]]] = {}
+    reclaimed: dict[str, str] = {}
     for attempt in range(1, max_attempts + 1):
+        if unconfirmed_attempt_paths:
+            reclaimed.update(
+                backup_vacuum.sweep(resolved_attempt_dir, lambda: _brainbar_writer_started_at(socket_path))
+            )
+            # Only a writer record naming this exact UUID can retire a reservation.
+            unconfirmed_attempt_paths = [path for path in unconfirmed_attempt_paths if path.name not in reclaimed]
         for prior_path in unconfirmed_attempt_paths:
             if prior_path in completed_attempts:
                 continue
@@ -2584,7 +2597,12 @@ def request_brainbar_vacuum_into(
         if attempt > 1 and retry_capacity_check is not None:
             # Re-measure before every retry: an unresolved request may still grow to full size
             # beside the next one, even if its target has not appeared yet.
-            retry_capacity_check(list(unconfirmed_attempt_paths))
+            try:
+                retry_capacity_check(list(unconfirmed_attempt_paths))
+            except RuntimeError as exc:
+                if reclaimed and type(exc) is RuntimeError:
+                    raise RuntimeError(f"{exc}; reclaimed private copies: {list(reclaimed.values())}") from exc
+                raise
         attempt_path = resolved_attempt_dir / f".{target_path.name}.attempt-{attempt}-{uuid.uuid4().hex}"
         request = {
             "jsonrpc": "2.0",
@@ -2709,6 +2727,8 @@ def request_brainbar_vacuum_into(
                 unconfirmed_attempt_paths.append(attempt_path)
                 if attempt_path.exists():
                     existing_target_note = f"; preserving isolated attempt target: {attempt_path}"
+        if copies := backup_vacuum.inventory(resolved_attempt_dir):
+            existing_target_note += f"; private copies: {copies}"
         failure = _redact_upload_secrets(str(last_error))
         if attempt >= max_attempts:
             print(
@@ -4368,7 +4388,11 @@ def _serialized_backup_run(func: Callable[..., dict[str, Any]]) -> Callable[...,
                     )
                     if receipt is not None:
                         return receipt
-                return func(*args, **kwargs)
+                token = backup_vacuum.custody.set((lock.fileno(), bound.arguments.get("deadline_monotonic")))
+                try:
+                    return func(*args, **kwargs)
+                finally:
+                    backup_vacuum.custody.reset(token)
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
@@ -5258,6 +5282,8 @@ def run_backup(
         result.update(
             {"error_type": getattr(exc, "error_type", type(exc).__name__), "error": _redact_upload_secrets(str(exc))}
         )
+        if "private copies:" not in result["error"] and (copies := backup_vacuum.inventory(Path(staging_dir))):
+            result["error"] += f"; private copies: {copies}"
         error_code = getattr(exc, "error_code", None)
         if isinstance(exc, RawReclaimUnconfirmedError):
             result["raw_reclaim"] = exc.measurements

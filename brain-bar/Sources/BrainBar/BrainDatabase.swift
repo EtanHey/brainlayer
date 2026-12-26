@@ -1402,6 +1402,8 @@ final class BrainDatabase: @unchecked Sendable {
         var owned = stat()
         let stagedReceipt = staging.appendingPathComponent("receipt.json")
         var receiptIdentity: FileIdentity?
+        let ownerURL = staging.appendingPathComponent("owner.json")
+        var ownerIdentity: FileIdentity?
         defer {
             var current = stat()
             if rawFD >= 0, lstat(stagedRaw.path, &current) == 0,
@@ -1411,12 +1413,30 @@ final class BrainDatabase: @unchecked Sendable {
             if let receiptIdentity, FileIdentity(path: stagedReceipt.path) == receiptIdentity {
                 unlink(stagedReceipt.path)
             }
+            if let ownerIdentity, FileIdentity(path: ownerURL.path) == ownerIdentity,
+               lstat(stagedRaw.path, &current) != 0, errno == ENOENT {
+                unlink(ownerURL.path)
+            }
             // Never recursively remove unexpected entries, including a peer replacement.
             if rmdir(staging.path) != 0 {
                 NSLog("[BrainBar] Retaining unconfirmed private backup files at %@", staging.path)
             }
             if rawFD >= 0 { Darwin.close(rawFD) }
         }
+        // A disconnect does not stop SQLite. Bind an interrupted private copy to
+        // this kernel process birth and the exact attempt that reserved its growth.
+        var process = proc_bsdinfo()
+        let size = Int32(MemoryLayout.size(ofValue: process))
+        guard proc_pidinfo(getpid(), PROC_PIDTBSDINFO, 0, &process, size) == size else {
+            throw DBError.exec(SQLITE_IOERR, "unable to identify private backup writer")
+        }
+        let owner: [String: Any] = [
+            "pid": getpid(), "start": "\(process.pbi_start_tvsec):\(process.pbi_start_tvusec)",
+            "target": targetURL.lastPathComponent,
+        ]
+        try JSONSerialization.data(withJSONObject: owner, options: .sortedKeys)
+            .write(to: ownerURL, options: .withoutOverwriting)
+        ownerIdentity = FileIdentity(path: ownerURL.path)
 #if DEBUG
         onBackupStagingCreatedForTesting?()
 #endif

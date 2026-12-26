@@ -1075,6 +1075,15 @@ final class SocketIntegrationTests: XCTestCase {
         let heldInfo = (initialize?["result"] as? [String: Any])?["serverInfo"] as? [String: Any]
         XCTAssertEqual(heldInfo?["backupSnapshotInProgress"] as? Bool, true)
 
+        // Both restart paths probe ping on a fresh connection without initializing it first.
+        let pingFD = try connectClient()
+        defer { close(pingFD) }
+        try sendMCPRequest(on: pingFD, request: ["jsonrpc": "2.0", "id": 48, "method": "ping"])
+        let ping = try readMCPMessage(fd: pingFD, timeout: 1)
+        XCTAssertEqual(ping["id"] as? Int, 48)
+        XCTAssertNotNil(ping["result"] as? [String: Any])
+        XCTAssertNil(ping["error"])
+
         // #1413 structured busy contract on the served wire: a second snapshot is
         // rejected before admission with a machine-readable code, never as terminal.
         let busyFD = try connectClient()

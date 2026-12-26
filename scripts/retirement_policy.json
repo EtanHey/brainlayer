@@ -2892,6 +2892,16 @@
         "target": "importlib.import_module"
       }
     },
+    "5cb7b11d4a8cdb35fac6259643ee578fc8f81d751b5d08aa4ebc9ab77c13c2a0": {
+      "non_cloud_purpose": "Local lsof only. Check open file descriptors before reclaiming an interrupted private VACUUM copy. Fail closed if the check is unavailable.",
+      "site": {
+        "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/backup_vacuum.py",
+        "target": "import subprocess"
+      }
+    },
     "5ccacf801317d0248eeee6af7f82ef4b4eae917c5659248c222e0b3f38b12774": {
       "non_cloud_purpose": "Existing local Python import/resource metadata or on-disk session-harvest application; no model SDK factory. Site: src/brainlayer/import_sweep.py <module>._installed_package_root importlib.util.find_spec.",
       "site": {
@@ -3932,6 +3942,16 @@
         "target": "sqlite3.connect"
       }
     },
+    "76b855cc6fc16c6a75b684913081ae10958665aaa0030cc1fc046678227431fc": {
+      "non_cloud_purpose": "Local lsof only. Check open file descriptors before reclaiming an interrupted private VACUUM copy. Fail closed if the check is unavailable.",
+      "site": {
+        "call_sha256": "cc683a58fabd9cf77fdd68bfe74e2a582706ccd4edb71e3d47fa4b6254b91911",
+        "kind": "callable_reference",
+        "owner": "<module>.sweep",
+        "path": "src/brainlayer/backup_vacuum.py",
+        "target": "subprocess.SubprocessError"
+      }
+    },
     "77497e1635f6598c29797740d6b918d3c4db0f4122c1e65d1b2cbb6376e8c62c": {
       "non_cloud_purpose": "Existing local command/type metadata: Git, process inspection, launchctl, backup supervision or installed helper; no cloud model subprocess. Site: scripts/release_worktree.py <module>.git subprocess.run.",
       "site": {
@@ -4744,6 +4764,16 @@
         "owner": "<module>.gated_spawn",
         "path": "src/brainlayer/supervisor_guard.py",
         "target": "subprocess.Popen"
+      }
+    },
+    "92fa12054fda6d3f2b41f24c5e73368c07811a919f957fc7814f86f0a3c1227a": {
+      "non_cloud_purpose": "Local lsof only. Check open file descriptors before reclaiming an interrupted private VACUUM copy. Fail closed if the check is unavailable.",
+      "site": {
+        "call_sha256": "ea47eb01fdd6ba50a135498b1098e2658b6d188fb7dd9e0171d058fec7f9e783",
+        "kind": "child_process",
+        "owner": "<module>._only_our_open_files",
+        "path": "src/brainlayer/backup_vacuum.py",
+        "target": "subprocess.run"
       }
     },
     "932765cca120e7c15654ccd4602c9220aa12d228c16a73d400d8d09266b34ec1": {

@@ -185,11 +185,14 @@ def _disk_reason(host: str, failed_proofs: set[tuple] | None = None, *, deadline
     except (OSError, RuntimeError, ValueError) as exc:
         return f"disk space measurement unavailable: {type(exc).__name__}"
     if available < required or free < raw_required:
+        private = backup.backup_vacuum.inventory(staging)
         reserved = ", ".join(f"{path.relative_to(staging)}={size / 1024**3:.3f} GiB" for path, size in reserves)
         return (
             f"disk space needs {required / 1024**3:.3f} GiB, has {available / 1024**3:.3f} GiB available; "
             f"free-now {free / 1024**3:.3f} GiB (raw needs {raw_required / 1024**3:.3f} GiB); "
-            f"peak plus {floor_gib:g} GiB host floor" + (f"; retained COW reserves: {reserved}" if reserved else "")
+            f"peak plus {floor_gib:g} GiB host floor"
+            + (f"; retained COW reserves: {reserved}" if reserved else "")
+            + (f"; private copies: {private}" if private else "")
         )
     return None
 
