@@ -1098,8 +1098,8 @@ async def test_entity_kg_search_receives_consumer_scope(monkeypatch):
     calls = []
 
     class FakeStore:
-        def count(self):
-            return 1
+        def has_chunks(self):
+            return True
 
         def hybrid_search(self, **kwargs):
             calls.append(kwargs)

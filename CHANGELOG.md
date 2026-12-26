@@ -40,6 +40,20 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.37] - 2026-12-26
+
+The times below are the middle of repeated runs on an M4 with invented notes, on a busy machine, each pull request measured alone. None of them was measured on an installed Mac.
+
+### Changed
+- The memory look-up before each prompt reads only the names that the words of this prompt can match, instead of all names, and prints the same text. The whole hook went from 78-107 to 36-59 ms. **The package does not contain the two changed hook files. They are copied by hand, and until then an installed Mac keeps its old hook.** The package alone brings one part of the gain, also to the old hook: a library of about 30 ms is loaded only for a prompt with a Hebrew word (#2039).
+- A search reads the nearest notes only until its list is full, reads their vectors once instead of twice, and goes through the known names once instead of once per word. Ids, order and scores stay the same. With 500,000 notes a whole request went from 363 to 244 ms in one run and from 561 to 359 ms in another. A question of common words gains less. The time log names three more stages, and BrainBar must be updated too to show them (#2041).
+- A question that looks like a file name, such as `main.py`, and questions with "history of", "how did i" or "where was i" now use the search helper's in-memory copy of the vectors too. Answers stay the same, except that on a store without SQLite's statistics notes at exactly the same distance can change places. With 509,000 notes a file question went from 820-1,000 to 150-223 ms. These routes still ignore the caller's tag, source, date and importance filters, as before (#2044).
+- A search with a tag starts from the notes that have both the words and the tag, in the search helper and in BrainBar's own search. For up to 1,000 exact tag entries with text index pointers, the helper uses those entries so a tag like `bug` need not score every `bug-report`. A finished search gives the same ids, order and scores. With 500,000 notes the text part of a rare tag with a common word went from about 605 ms, where the time limit cut it off, to 6-9 ms. A common tag with a long question can still be cut at the helper's 600 ms. The answer then carries a mark for that, but only for a client that asked for the timing data; any other client is not told. The older way still runs when more than 200,000 notes have both, for a tag without a letter or digit, and in the search helper for a tag that JSON may hold as something else than text, such as `1` or `1.5`. Search by meaning still looks for the tag only among the nearest notes and can miss some (#2043).
+- The text part of a plain question in the search helper scores only the notes that can reach the list. A finished search gives the same ids and order. With 500,000 notes, 12 plain questions went from 189-214 to 96-119 ms. Questions of two or three words gain little, and a question of only common words can still run out of its 600 ms. When the significant words exceed 500,000 matches together and the rarest has 20,001–180,000, the helper first ranks notes with that word and another significant word. If the clock stops while reading notes, completed batches can still contribute. BrainBar's own search is not changed by this (#2042).
+
+### Fixed
+- The weekly decay job now skips notes archived or replaced while a batch is running, including in dry-run counts.
+
 ## [1.6.36] - 2026-12-25
 
 ### Changed
