@@ -23,7 +23,7 @@ import sqlite_vec
 from ._helpers import _is_sqlite_busy_error, serialize_f32
 from .agent_provenance import is_hidden_source_class, normalize_provenance_class, normalize_source_class
 from .chunk_origin import detect_chunk_origin
-from .chunk_write import canonical_content_hash, insert_canonical_chunk
+from .chunk_write import canonical_content_hash, insert_canonical_chunk, sqlite_text
 from .content_class import classify_content_class
 from .dedupe import (
     DedupeFields,
@@ -33,6 +33,7 @@ from .dedupe import (
     merge_duplicate_chunk,
     merge_existing_chunk_content,
     merge_existing_chunk_seen,
+    resolve_watcher_id,
 )
 from .fallback_replay import DrainGitCache
 from .ingest_guard import recursive_mcp_output_reason
@@ -562,8 +563,16 @@ def _insert_chunk(conn: apsw.Connection, values: dict[str, Any]) -> None:
 @dataclass
 class _DuplicateProbe:
     arguments: dict[str, Any]
+    resolved_id: str
     hit: DuplicateHit | None
     fields: DedupeFields
+
+
+def _lookup_duplicate(conn: apsw.Connection, arguments: dict[str, Any], *, watcher: bool) -> _DuplicateProbe:
+    chunk_id = arguments["chunk_id"]
+    if watcher:
+        chunk_id = resolve_watcher_id(conn, chunk_id, arguments["content"])
+    return _DuplicateProbe(arguments, chunk_id, *find_duplicate(conn, **dict(arguments, chunk_id=chunk_id)))
 
 
 def _probe_event(conn: apsw.Connection, event: dict[str, Any]) -> _DuplicateProbe | None:
@@ -596,14 +605,14 @@ def _probe_event(conn: apsw.Connection, event: dict[str, Any]) -> _DuplicateProb
         return None
     arguments = dict(
         chunk_id=chunk_id,
-        content=content,
+        content=sqlite_text(content),
         created_at=created_at,
         project=event.get("project"),
         content_type=content_type,
         hidden=hidden,
         exclude_sources=("t3",),
     )
-    return _DuplicateProbe(arguments, *find_duplicate(conn, **arguments))
+    return _lookup_duplicate(conn, arguments, watcher=kind == "watcher_chunk")
 
 
 def _probe_duplicates(conn: apsw.Connection, events: list[dict[str, Any]]) -> tuple[int, list[_DuplicateProbe | None]]:
@@ -658,6 +667,7 @@ def _invalidate_probes(
         if (
             not row
             or probe.arguments["chunk_id"] in (event["chunk_id"], result.chunk_id)
+            or probe.resolved_id in (event["chunk_id"], result.chunk_id)
             or (probe.hit and probe.hit.canonical_chunk_id == result.chunk_id)
             or row[0] == probe.fields.dedupe_hash
             or any(a == b for a, b in zip(row[1:], probe.fields.bands, strict=True))
@@ -688,10 +698,12 @@ def _insert_or_merge_chunk(conn: apsw.Connection, values: dict[str, Any], probe:
         hidden=is_hidden_source_class(values.get("source_class")),
         exclude_sources=("t3",),
     )
-    if probe is not None and probe.arguments == arguments:
-        duplicate, fields = probe.hit, probe.fields
-    else:
-        duplicate, fields = find_duplicate(conn, **arguments)
+    if probe is None or probe.arguments != arguments:
+        probe = _lookup_duplicate(conn, arguments, watcher=values.get("source") == "realtime_watcher")
+    duplicate, fields = probe.hit, probe.fields
+    if chunk_id != probe.resolved_id:
+        chunk_id = probe.resolved_id
+        values = dict(values, id=chunk_id)
     if duplicate is not None:
         _merge_watcher_source_position(conn, chunk_id=duplicate.canonical_chunk_id, incoming=values)
         merge_duplicate_chunk(
@@ -1111,7 +1123,7 @@ def _apply_store(conn: apsw.Connection, event: dict[str, Any], probe: _Duplicate
     # Scrub before anything is derived from the text: stored row, FTS copy,
     # summary and content_hash (so dedup keys on the scrubbed text) all follow.
     content, scrub_metadata = scrub_for_storage(content)
-    content = content.strip()
+    content = sqlite_text(content.strip())
     chunk_id = event.get("chunk_id") or f"manual-{uuid.uuid4().hex[:16]}"
     recursive_reason = recursive_mcp_output_reason(
         content,
@@ -1228,6 +1240,7 @@ def _apply_watcher(conn: apsw.Connection, event: dict[str, Any], probe: _Duplica
     already_masked = event.get(MASKED_FIELDS_KEY) or ()
     if "content" not in already_masked:
         content = mask_for_storage(content)
+    content = sqlite_text(content)
     source_file = event.get("source_file") or "realtime-watcher"
     recursive_reason = recursive_mcp_output_reason(
         content,
@@ -1344,10 +1357,10 @@ def _apply_hook(conn: apsw.Connection, event: dict[str, Any], probe: _DuplicateP
     already_masked = event.get(MASKED_FIELDS_KEY) or ()
     content, scrub_metadata = scrub_for_storage(content, numbers="content" not in already_masked)
     scrub_metadata = merge_scrub_metadata(scrub_metadata, event.get("metadata") or {})
-    content = content.strip()
+    content = sqlite_text(content.strip())
     # Truncated digest that NAMES the chunk (id suffix + queue key). It is not a
     # content hash: the content_hash column is filled by the canonical contract.
-    id_digest = event.get("content_hash") or hashlib.sha256(content.encode()).hexdigest()[:16]
+    id_digest = event.get("content_hash") or hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest()[:16]
     session_id = event.get("session_id") or "unknown"
     chunk_id = event.get("chunk_id") or f"rt-{str(session_id)[:8]}-{id_digest}"
     source_file = event.get("source_file") or "realtime-hook"

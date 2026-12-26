@@ -6,7 +6,7 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from ..dedupe import normalize_for_exact_hash
+from ..dedupe import _legacy_text
 from ..t3_thread_tables import ELIGIBLE_DRIVERS, plan_t3_thread_rows
 
 GRACE_SECONDS = 30 * 60
@@ -21,11 +21,16 @@ class SessionCoverage:
     extends_previous: bool
 
 
+def coverage_text(text):
+    """Use the pre-Unicode word list for both whole messages and arbitrary pieces."""
+    return _legacy_text(text)
+
+
 def normalized_message_text(text):
     from ..pipeline.secret_scrub import scrub_for_storage
     from ..watcher_bridge import _strip_system_reminders
 
-    return normalize_for_exact_hash(_strip_system_reminders(scrub_for_storage(text)[0]))
+    return coverage_text(_strip_system_reminders(scrub_for_storage(text)[0]))
 
 
 def timestamp(value):
@@ -85,7 +90,7 @@ def _session_evidence(conn, conversation, checkpoints):
                 digest.update(data)
             if count in checkpoints:
                 prefixes[count] = digest.hexdigest()
-            yield normalize_for_exact_hash(content or "")
+            yield coverage_text(content or "")
 
     texts = TextCoverageIndex(normalized())
     return texts, count, digest.hexdigest(), prefixes

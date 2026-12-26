@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
@@ -152,6 +153,16 @@ def _json_text(value: Any, *, default: str = "{}") -> str:
     return text if text else default
 
 
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+
+
+def sqlite_text(content: str) -> str:
+    """SQLite TEXT cannot bind an unpaired JSON surrogate. Keep its visible escape."""
+    if not content.isascii() and _SURROGATE.search(content):
+        return content.encode("utf-8", "backslashreplace").decode("utf-8")
+    return content
+
+
 def canonical_content_hash(content: str) -> str:
     """The one content_hash contract: sha256 over the whitespace-stripped content.
 
@@ -162,7 +173,7 @@ def canonical_content_hash(content: str) -> str:
     dedupe removed them. Every writer routed through this module now emits one
     scheme, and a caller-supplied hash never overrides it.
     """
-    return hashlib.sha256(str(content).strip().encode("utf-8")).hexdigest()
+    return hashlib.sha256(str(content).strip().encode("utf-8", "surrogatepass")).hexdigest()
 
 
 # Back-compat alias for existing internal callers.

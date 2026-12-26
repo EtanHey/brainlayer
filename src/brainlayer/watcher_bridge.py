@@ -37,7 +37,7 @@ from .agent_provenance import (
 from .agy_attribution import STATE_FILE_NAME, AgyAttributionGate
 from .alarm import BrainLayerAlarm
 from .chunk_origin import detect_chunk_origin
-from .chunk_write import insert_canonical_chunk
+from .chunk_write import insert_canonical_chunk, sqlite_text
 from .claude_paths import extract_claude_conversation_id as _extract_claude_conversation_id
 from .content_class import classify_content_class
 from .dedupe import (
@@ -45,6 +45,7 @@ from .dedupe import (
     merge_duplicate_chunk,
     merge_existing_chunk_seen,
     normalized_exact_hash,
+    resolve_watcher_id,
 )
 from .ingest_guard import recursive_mcp_output_reason
 from .number_mask import mask_for_storage, masked_fields
@@ -423,6 +424,7 @@ def _archive_reconciliation_stored(
             if held_conn is not None
             else closing(sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True))
         ) as db:
+            chunk_id = resolve_watcher_id(db, chunk_id, content, readonly=True)
             if db.execute("SELECT 1 FROM chunks WHERE id = ?", (chunk_id,)).fetchone():
                 return True
             return (
@@ -726,7 +728,7 @@ def create_flush_callback(
                 clean_content = _strip_system_reminders(chunk.content)
                 secret_scrub_result = metrics.run("scrub", scrub_secrets, clean_content)
                 # Before the hash that names the row, so a masked re-read is the same row.
-                clean_content = mask_for_storage(secret_scrub_result.text)
+                clean_content = sqlite_text(mask_for_storage(secret_scrub_result.text))
                 # Carry the sender even across pieces skipped by the storage filter.
                 correction_text = clean_content
                 if machine_message:
@@ -861,6 +863,7 @@ def create_flush_callback(
                             metrics.run("begin", cursor.execute, "BEGIN IMMEDIATE")
                             transaction_started = True
                             ensure_direct_liveness_schema()
+                            chunk_id = resolve_watcher_id(store.conn, chunk_id, clean_content)
                             duplicate, dedupe_fields = find_duplicate(
                                 store.conn,
                                 chunk_id=chunk_id,
