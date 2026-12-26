@@ -938,43 +938,6 @@ def _format_resume_failures(failures: Sequence[tuple[str, Exception]]) -> str:
     return reason
 
 
-def _refresh_search_statistics(db_path: Path, deadline: float | None) -> bool:
-    """Sample chunks only in the weekly slot, after the checkpoint, without waiting for a writer."""
-    from .maintenance_control import hold_clock
-
-    # The calendar schedules full maintenance weekly. Its retries and manual reruns
-    # share the maintenance lock and this receipt, so they cannot resample every time.
-    receipt = db_path.with_name(db_path.name + ".search-statistics.json")
-    try:
-        age = time.time() - receipt.stat().st_mtime
-    except FileNotFoundError:
-        pass
-    else:
-        if 0 <= age < 6 * 86400:
-            return False
-
-    cutoff = hold_clock() + 2.0
-    if deadline is not None:
-        cutoff = min(cutoff, deadline - HOLD_UNWIND_S)
-    if hold_clock() >= cutoff:
-        raise sqlite3.OperationalError("maintenance hold ending")
-    conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=rw", uri=True, timeout=0)
-    try:
-        configure_writer_wal_policy(conn)
-        conn.set_progress_handler(lambda: hold_clock() >= cutoff, 1000)
-        previous = conn.execute("PRAGMA analysis_limit").fetchone()[0]
-        try:
-            conn.execute("PRAGMA analysis_limit = 1000")
-            conn.execute("ANALYZE chunks")
-        finally:
-            conn.set_progress_handler(None, 0)
-            conn.execute(f"PRAGMA analysis_limit = {previous}")
-    finally:
-        conn.close()
-    _atomic_write(receipt, {"analysis_limit": 1000})
-    return True
-
-
 def _checkpoint_full(db_path: Path) -> tuple[int, int, int]:
     return checkpoint(str(db_path), "FULL")
 
@@ -1502,13 +1465,6 @@ def run_maintenance(mode: str, *, config: MaintenanceConfig | None = None, dry_r
             )
             if not post_backup_gates_failed:
                 result.checkpoint = _checkpoint_full(config.db_path)
-            if mode == "full" and backup_abort is None:
-                hold = booted_out.get("_supervisor_hold")
-                try:
-                    if _refresh_search_statistics(config.db_path, getattr(hold, "deadline", None)):
-                        result.actions.append("refreshed search statistics")
-                except (sqlite3.Error, OSError) as exc:
-                    result.warnings.append(f"search statistics maintenance incomplete: {exc}")
             if (
                 mode == "full"
                 and backup is not None

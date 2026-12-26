@@ -1297,7 +1297,7 @@ final class DatabaseTests: XCTestCase {
         )
     }
 
-    func testAnalyzeOnlyAtBootstrapAndWhenSamplesAreMissing() throws {
+    func testNoAnalyzeOnOpenWriteOrReplay() throws {
         let root = URL(fileURLWithPath: brainBarTestTemporaryPath()).appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1306,24 +1306,15 @@ final class DatabaseTests: XCTestCase {
         database.close()
         removeBrainBarTestDatabase(path)
         let log = StatementLog()
-        database.beforeSchemaForTesting = { db in
-            try db.withSQLiteHandleForTesting { handle in
-                XCTAssertEqual(sqlite3_exec(handle, "PRAGMA analysis_limit = 37", nil, nil, nil), SQLITE_OK)
-            }
-            try log.install(on: db)
-        }
+        database.beforeSchemaForTesting = { try log.install(on: $0) }
         defer { database.close() }
         func analyses() -> [String] {
             log.statements.filter { $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased().hasPrefix("ANALYZE") }
         }
         database.reopenIfNeeded()
         XCTAssertTrue(database.isOpen)
-        XCTAssertEqual(analyses(), ["ANALYZE chunks"])
-        XCTAssertTrue(log.statements.contains("PRAGMA analysis_limit = 1000"))
-        try database.withStatement("PRAGMA analysis_limit") { statement in
-            XCTAssertEqual(sqlite3_step(statement), SQLITE_ROW)
-            XCTAssertEqual(sqlite3_column_int(statement, 0), 37)
-        }
+        XCTAssertFalse(log.statements.isEmpty)
+        XCTAssertEqual(analyses(), [])
 
         try database.insertChunk(id: "original", content: "Original note", sessionId: "session-1",
                                  project: "brainbar", contentType: "assistant_text", importance: 7)
@@ -1335,17 +1326,12 @@ final class DatabaseTests: XCTestCase {
         XCTAssertTrue(try database.archiveChunk(id: next.chunkID))
         let queued = try database.queuePendingStore(content: "Replay note", tags: [], importance: 5, source: "mcp")
         XCTAssertEqual(database.flushPendingStores().map { $0.storedChunk.chunkID }, [queued.chunkID])
-        XCTAssertEqual(analyses(), ["ANALYZE chunks"])
+        XCTAssertEqual(analyses(), [])
 
-        // The empty bootstrap had no samples. Collect them once on a populated open.
-        database.close()
-        database.reopenIfNeeded()
-        XCTAssertEqual(analyses().count, 2)
-        XCTAssertGreaterThan(try sqliteStatCount(for: ["chunks"], path: path), 0)
         database.close()
         database.reopenIfNeeded()
         XCTAssertTrue(database.isOpen)
-        XCTAssertEqual(analyses().count, 2)
+        XCTAssertEqual(analyses(), [])
     }
 
     func testStoreRetriesThroughTransientWriteLock() throws {
@@ -2354,27 +2340,6 @@ private func sqliteMasterSQL(name: String, path: String) throws -> String {
                 sqlite3_bind_text(stmt, 1, name, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
             }
         ) ?? ""
-    }
-}
-
-private func sqliteStatCount(for tables: [String], path: String) throws -> Int {
-    try withSQLiteConnection(path: path) { db in
-        let placeholders = Array(repeating: "?", count: tables.count).joined(separator: ", ")
-        return try scalarInt(
-            db: db,
-            sql: "SELECT COUNT(*) FROM sqlite_stat1 WHERE tbl IN (\(placeholders))",
-            bind: { stmt in
-                for (index, table) in tables.enumerated() {
-                    sqlite3_bind_text(
-                        stmt,
-                        Int32(index + 1),
-                        table,
-                        -1,
-                        unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-                    )
-                }
-            }
-        )
     }
 }
 

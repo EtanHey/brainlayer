@@ -1052,19 +1052,19 @@ final class BrainDatabase: @unchecked Sendable {
                 isOpen = true
                 return
             }
+            // Leave planner statistics to ordinary Python opens. A limited ANALYZE
+            // can replace accurate estimates and keep optimize from collecting them.
             // AIDEV-NOTE: Skip ensureSchema if chunks table already exists (Python creates all tables).
             // CREATE TABLE IF NOT EXISTS still acquires a RESERVED lock which blocks on watch agent.
             if (try? tableExists("chunks")) == true {
                 NSLog("[BrainBar] Schema already exists — skipping ensureSchema")
                 if openConfiguration.runMigrations {
                     try ensureMigrations()
-                    try initializeSearchStatisticsIfMissing()
                 } else {
                     NSLog("[BrainBar] Startup migrations disabled for this connection")
                 }
             } else {
                 try ensureSchema()
-                try initializeSearchStatisticsIfMissing()
                 NSLog("[BrainBar] Schema created")
             }
             lastOpenError = nil
@@ -4640,25 +4640,6 @@ final class BrainDatabase: @unchecked Sendable {
             SET preview_text = \(Self.previewExpression)
             WHERE preview_text IS NULL OR trim(preview_text) = ''
         """)
-    }
-
-    // Only during schema bootstrap or migration, before accepting work. Managed opens
-    // stay schema-neutral. Weekly maintenance refreshes populated databases.
-    private func initializeSearchStatisticsIfMissing() throws {
-        if try tableExists("sqlite_stat1") {
-            // ANALYZE of an empty table creates sqlite_stat1 but leaves no sample.
-            if try scalarInt("SELECT EXISTS(SELECT 1 FROM chunks)") == 0 { return }
-            if try scalarInt("SELECT EXISTS(SELECT 1 FROM sqlite_stat1 WHERE tbl = 'chunks')") != 0 { return }
-        }
-        let previous = try scalarInt("PRAGMA analysis_limit")
-        try execute("PRAGMA analysis_limit = 1000")
-        // FTS5 virtual tables have no sqlite_stat1 entries of their own.
-        do {
-            try execute("ANALYZE chunks")
-        } catch {
-            NSLog("[BrainBar] Search statistics initialization deferred: %@", String(describing: error))
-        }
-        try execute("PRAGMA analysis_limit = \(previous)")
     }
 
     private func ensurePendingStoreQueueIndex() throws {

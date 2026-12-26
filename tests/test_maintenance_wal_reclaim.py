@@ -221,27 +221,3 @@ def test_termination_during_vacuum_restores_services_without_reclaiming(weekly, 
         maintenance.run_maintenance("full", config=config)
     assert "TRUNCATE" not in modes, "termination must unwind straight to service restore"
     assert events[-3:] == list(maintenance.DEFAULT_SERVICES)
-
-
-def test_weekly_refreshes_search_stats_even_without_vacuum(weekly, monkeypatch):
-    config, resident, _, _ = weekly
-    monkeypatch.setattr(maintenance, "_freelist_ratio", lambda _: 0)
-    resident.execute("CREATE INDEX search_fixture ON chunks(content)")
-    maintenance.run_maintenance("light", config=config)
-    assert not resident.execute("SELECT 1 FROM sqlite_schema WHERE name='sqlite_stat1'").fetchone()
-    maintenance.run_maintenance("full", config=config)
-    assert resident.execute("SELECT stat FROM sqlite_stat1 WHERE idx='search_fixture'").fetchone()
-    resident.execute("DELETE FROM sqlite_stat1")
-    maintenance.run_maintenance("full", config=config)
-    assert not resident.execute("SELECT stat FROM sqlite_stat1 WHERE idx='search_fixture'").fetchone()
-
-
-def test_search_statistics_yield_to_writer_and_expiring_hold(weekly):
-    config, resident, _, _ = weekly
-    with pytest.raises(sqlite3.OperationalError, match="hold ending"):
-        maintenance._refresh_search_statistics(config.db_path, maintenance_control.hold_clock())
-    resident.execute("BEGIN IMMEDIATE")
-    with pytest.raises(sqlite3.OperationalError, match="locked"):
-        maintenance._refresh_search_statistics(config.db_path, None)
-    resident.execute("ROLLBACK")
-    assert maintenance._refresh_search_statistics(config.db_path, None)
