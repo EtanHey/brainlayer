@@ -2460,6 +2460,8 @@ def reembed_backfill_command(
     rprint(f"After unvectored {scope}: {result.after_count}")
     rprint(f"Processed: {result.processed}")
     rprint(f"Failed: {result.failed}")
+    if result.skipped:
+        rprint(f"Skipped (changed during the run, run again): {result.skipped}")
     rprint(f"Throughput: {result.chunks_per_second:.1f} chunks/sec")
     rprint(f"Wall-clock: {result.elapsed_seconds:.1f}s")
 
