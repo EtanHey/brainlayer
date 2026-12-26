@@ -5136,6 +5136,16 @@
         "target": "subprocess.run"
       }
     },
+    "a12993080f6ceabe265000a666d1bf2b76f3b4f76355360ffe8c5da773c69ca2": {
+      "non_cloud_purpose": "Local BrainBar identity check before activation: reads this Mac's process table through libproc (path, owner, start time), so that only a copy outside our LaunchAgent is asked to quit; reads errno after a failed kernel read, so that only a missing process or another user's counts as gone; it does not send.",
+      "site": {
+        "call_sha256": "b037058c64dab853f827856d2585d3484b629d9cd4ba21b222a5a772db393c35",
+        "kind": "transport_call",
+        "owner": "<module>.process",
+        "path": "src/brainlayer/brainbar_stray_copy.py",
+        "target": "ctypes.get_errno"
+      }
+    },
     "a19f15c518ba4a9d9e5d70747f377879d8050b298da3efbe74d440d24c2ffce1": {
       "non_cloud_purpose": "Local inherited anonymous Unix socketpair and SCM_RIGHTS writer-lease transfer to the guardian; private acknowledgement and process-group custody, no TCP, public socket or cloud/model sender.",
       "site": {
@@ -6230,6 +6240,16 @@
         "owner": "<module>",
         "path": "src/brainlayer/backup_daily.py",
         "target": "requests.exceptions.ChunkedEncodingError"
+      }
+    },
+    "bda56ae5833642d90e75163fd7bd4ee64915f8a1f3346578a9ba396784e44aa6": {
+      "non_cloud_purpose": "Local BrainBar identity check before activation: reads this Mac's process table through libproc (path, owner, start time), so that only a copy outside our LaunchAgent is asked to quit; clears errno before one kernel read; it does not send.",
+      "site": {
+        "call_sha256": "a193054982dec76866734ed885d369a96b077cfe1d00402ebbe226d9959b594a",
+        "kind": "transport_call",
+        "owner": "<module>.process",
+        "path": "src/brainlayer/brainbar_stray_copy.py",
+        "target": "ctypes.set_errno"
       }
     },
     "bdc0d591f1446f10db50820e0125ce44f106be0547f408158836b6396c39ca1c": {

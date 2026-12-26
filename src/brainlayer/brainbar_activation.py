@@ -100,18 +100,20 @@ def _activate(agents: Path, *, timeout_seconds: float = 90.0, verify: bool = Tru
                     raise RuntimeError("active Homebrew run; automatic activation deferred")
 
         brew_guard()
-        stage = "stray_copy"
-        label, binary = JOBS[1]
-        try:
-            # Before any launchd change: if the copy does not quit, the running service stays as it is.
-            ended = end_stray_copies(
-                next(iter(bundles)) / "Contents/MacOS" / binary, label, timeout=min(10, remaining())
-            )
-            if ended:
-                report["stray_copies_ended"] = ended
-        except IdentityUnknown as exc:
-            # In doubt nothing is stopped, and activation goes on as it would without this step.
-            report["stray_copies_unknown"] = str(exc)
+        # The supervisor must not close an app that a person opened: only an activation somebody started asks.
+        if not automatic:
+            stage = "stray_copy"
+            label, binary = JOBS[1]
+            try:
+                # Before any launchd change: if the copy does not quit, the running service stays as it is.
+                ended = end_stray_copies(
+                    next(iter(bundles)) / "Contents/MacOS" / binary, label, timeout=min(10, remaining())
+                )
+                if ended:
+                    report["stray_copies_ended"] = ended
+            except IdentityUnknown as exc:
+                # In doubt nothing is stopped, and activation goes on as it would without this step.
+                report["stray_copies_unknown"] = str(exc)
         for label, _ in JOBS:
             brew_guard()
             stage = f"launch:{label}"

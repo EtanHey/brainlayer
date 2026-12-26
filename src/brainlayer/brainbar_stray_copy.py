@@ -5,6 +5,7 @@ another one runs, so activation cannot succeed until that copy is gone.
 """
 
 import ctypes
+import errno
 import os
 import re
 import signal
@@ -41,10 +42,15 @@ def _libproc():
 
 
 def process(pid: int) -> Process | None:
+    """The process, or None when it is gone or another user's. Every other failed read is unknown."""
     # sys/proc_info.h: PROC_PIDTBSDINFO, 136-byte proc_bsdinfo: uid at 20, comm at 48, start timeval at 120.
     info = ctypes.create_string_buffer(136)
-    if _libproc().proc_pidinfo(pid, 3, 0, info, len(info)) != len(info):
-        return None  # Exited, a zombie, or another user's.
+    lib = _libproc()
+    ctypes.set_errno(0)
+    if (size := lib.proc_pidinfo(pid, 3, 0, info, len(info))) != len(info):
+        if size <= 0 and ctypes.get_errno() in (errno.ESRCH, errno.EPERM):
+            return None  # No such process (a zombie too), or another user's.
+        raise IdentityUnknown(f"PID {pid} could not be read")
     return Process(
         pid,
         struct.unpack_from("I", info.raw, 20)[0],
@@ -68,6 +74,14 @@ def all_pids() -> list[int]:
     return pids[:count]
 
 
+def path_of(found: Process) -> str | None:
+    """Its executable path, or None when it is gone by now."""
+    path = executable_path(found.pid)
+    if path is None and process(found.pid) == found:
+        raise IdentityUnknown(f"the executable of PID {found.pid} could not be read")
+    return path
+
+
 def installed_copies(executable: Path) -> list[Process]:
     """This user's processes that run the installed executable."""
     installed, copies = os.path.realpath(executable), []
@@ -75,12 +89,17 @@ def installed_copies(executable: Path) -> list[Process]:
         found = process(pid)
         if found is None or found.uid != os.getuid() or found.name != executable.name:
             continue
-        path = executable_path(pid)
-        if path == installed:
+        if path_of(found) == installed:
             copies.append(found)
-        elif path is None and process(pid) == found:
-            raise IdentityUnknown(f"the executable of PID {pid} could not be read")
     return copies
+
+
+def file_identity(executable: Path) -> tuple[int, int]:
+    try:
+        info = os.stat(executable)
+    except OSError as exc:
+        raise IdentityUnknown("the installed app could not be read") from exc
+    return info.st_dev, info.st_ino
 
 
 def job_pids(label: str, timeout: float) -> set[int]:
@@ -91,38 +110,64 @@ def job_pids(label: str, timeout: float) -> set[int]:
         raise IdentityUnknown(f"launchd could not be asked about {label}") from exc
     if result.returncode:
         return set()  # 113: not loaded.
-    pids = {int(pid) for pid in re.findall(r"(?m)^\s*pid\s*=\s*(\d+)\s*$", result.stdout)}
-    state = re.search(r"(?m)^\s*state\s*=\s*(.*?)\s*$", result.stdout)
+    # One tab: the job's own lines. Deeper ones belong to its parts.
+    pids = {int(pid) for pid in re.findall(r"(?m)^\tpid = ([1-9]\d*)$", result.stdout)}
+    state = re.search(r"(?m)^\tstate = (.*)$", result.stdout)
     if not pids and (state is None or state[1] not in IDLE_STATES):
         raise IdentityUnknown(f"launchd did not say which process runs {label}")
     return pids
 
 
-def end_stray_copies(executable: Path, label: str, *, timeout: float) -> list[int]:
-    """Ask every copy outside the LaunchAgent to quit, wait for it, and return the PIDs asked. Never force.
+def has_exited(copy: Process) -> bool:
+    try:
+        return process(copy.pid) != copy
+    except IdentityUnknown:
+        return False
 
-    Raises IdentityUnknown before any signal when in doubt, TimeoutError when a copy does not quit.
+
+def end_stray_copies(executable: Path, label: str, *, timeout: float) -> list[int]:
+    """Ask every copy outside the LaunchAgent to quit, and return the PIDs whose exit is confirmed. Never force.
+
+    Raises IdentityUnknown before any signal when in doubt, TimeoutError when the time ends without that proof.
     """
     deadline = time.monotonic() + timeout
+
+    def remaining() -> float:
+        if (seconds := deadline - time.monotonic()) <= 0:
+            raise TimeoutError("no time left to end another BrainBar copy")
+        return seconds
+
+    installed_file = file_identity(executable)
     copies = installed_copies(executable)
     if not copies:
         return []
     # Ask launchd after listing: a job that started in between is not on the list.
-    own = job_pids(label, timeout)
-    asked = []
+    own = job_pids(label, remaining())
+    # Look at everything again before the first signal: one doubt, and nobody is asked.
+    confirmed = []
     for copy in copies:
-        # The PID may belong to another process by now; only the one we identified gets the signal.
-        if copy.pid in own or process(copy.pid) != copy:
+        if copy.pid in own:
             continue
+        path = path_of(copy)
+        if process(copy.pid) != copy:
+            continue  # It is gone, and its PID may belong to another process by now.
+        if path != os.path.realpath(executable):
+            raise IdentityUnknown(f"PID {copy.pid} no longer runs the installed app")
+        confirmed.append(copy)
+    if file_identity(executable) != installed_file:
+        raise IdentityUnknown("the installed app changed during the check")
+    asked = []
+    for copy in confirmed:
+        remaining()
         try:
             os.kill(copy.pid, signal.SIGTERM)
         except ProcessLookupError:
             continue
         asked.append(copy)
-    while alive := [copy.pid for copy in asked if process(copy.pid) == copy]:
-        if time.monotonic() >= deadline:
+    while alive := [copy.pid for copy in asked if not has_exited(copy)]:
+        if (seconds := deadline - time.monotonic()) <= 0:
             raise TimeoutError(
                 "another BrainBar copy did not quit: PID " + ", ".join(map(str, alive)) + ". Quit it, then try again"
             )
-        time.sleep(0.05)
+        time.sleep(min(0.05, seconds))
     return [copy.pid for copy in asked]

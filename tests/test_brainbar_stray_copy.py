@@ -1,5 +1,7 @@
 """Which BrainBar copy may be asked to quit, and what happens when that is not certain."""
 
+import ctypes
+import errno
 import os
 import shutil
 import signal
@@ -24,7 +26,9 @@ def job(rc=113, stdout=""):
 def host(monkeypatch, tmp_path):
     """Invented processes: {pid: (Process, executable)}. A signalled process quits unless it is stubborn."""
     executable = tmp_path / "BrainBar.app/Contents/MacOS/BrainBar"
-    table, signals, stubborn = {}, [], set()
+    executable.parent.mkdir(parents=True)
+    executable.touch()
+    table, signals, stubborn, unclear = {}, [], set(), set()
 
     def add(pid, path=executable, uid=UID, started=(100, 1), name="BrainBar"):
         table[pid] = (stray_copy.Process(pid, uid, started, name), path and os.path.realpath(path))
@@ -34,8 +38,13 @@ def host(monkeypatch, tmp_path):
         if pid not in stubborn:
             table.pop(pid, None)
 
+    def process(pid):
+        if pid in unclear:
+            raise stray_copy.IdentityUnknown(f"PID {pid} could not be read")
+        return table.get(pid, (None,))[0]
+
     monkeypatch.setattr(stray_copy, "all_pids", lambda: list(table))
-    monkeypatch.setattr(stray_copy, "process", lambda pid: table.get(pid, (None,))[0])
+    monkeypatch.setattr(stray_copy, "process", process)
     monkeypatch.setattr(stray_copy, "executable_path", lambda pid: table[pid][1])
     monkeypatch.setattr(stray_copy.os, "kill", kill)
     monkeypatch.setattr(stray_copy, "loaded", job())
@@ -45,6 +54,7 @@ def host(monkeypatch, tmp_path):
         table=table,
         signals=signals,
         stubborn=stubborn,
+        unclear=unclear,
         end=lambda timeout=0.2: stray_copy.end_stray_copies(executable, LABEL, timeout=timeout),
     )
 
@@ -88,6 +98,9 @@ def _refuse(error):
         pytest.param(job(0, ""), id="empty-answer"),
         pytest.param(job(0, "\tstate = running\n"), id="running-without-a-pid"),
         pytest.param(job(0, "\tstate = something new\n"), id="state-we-do-not-know"),
+        pytest.param(job(0, "\tstate = running\n\tpid = 0\n"), id="pid-zero"),
+        pytest.param(job(0, "\tstate = running\n\tpart = {\n\t\tpid = 10\n\t}\n"), id="pid-of-a-part"),
+        pytest.param(job(0, "\tpart = {\n\t\tstate = exited\n\t}\n"), id="state-of-a-part"),
         pytest.param(_refuse(RuntimeError("launchctl print failed: 5")), id="launchctl-failed"),
         pytest.param(_refuse(subprocess.TimeoutExpired("launchctl", 1)), id="launchctl-timed-out"),
     ],
@@ -109,16 +122,144 @@ def test_one_unreadable_copy_stops_nothing(host):
 
 
 def test_a_reused_pid_never_gets_the_signal(host, monkeypatch):
-    """The copy exits while launchd answers, and another process takes its PID."""
+    """The copy exits while launchd answers, and a new run of the same program takes its PID."""
     host.add(10)
 
     def answer(label, timeout):
-        host.add(10, path="/bin/tail", started=(200, 1), name="tail")
+        host.add(10, started=(200, 1))
         return SimpleNamespace(returncode=113, stdout="")
 
     monkeypatch.setattr(stray_copy, "loaded", answer)
     assert host.end() == []
     assert host.signals == [] and 10 in host.table
+
+
+def _moved_away(host):
+    host.add(10, path=host.executable.parents[3] / "Old.app/Contents/MacOS/BrainBar")
+
+
+def _replaced(host):
+    new = host.executable.with_name("new")
+    new.touch()
+    new.replace(host.executable)
+
+
+def _second_copy_unclear(host):
+    host.unclear.add(11)
+
+
+@pytest.mark.parametrize("change", [_moved_away, _replaced, _second_copy_unclear])
+def test_a_change_while_launchd_answers_stops_nothing(host, monkeypatch, change):
+    host.add(10)
+    host.add(11)
+
+    def answer(label, timeout):
+        change(host)
+        return SimpleNamespace(returncode=113, stdout="")
+
+    monkeypatch.setattr(stray_copy, "loaded", answer)
+    with pytest.raises(stray_copy.IdentityUnknown):
+        host.end()
+    assert host.signals == []
+
+
+@pytest.mark.parametrize(
+    "size,error,gone",
+    [
+        pytest.param(0, errno.ESRCH, True, id="no-such-process"),
+        pytest.param(0, errno.EPERM, True, id="another-users"),
+        pytest.param(0, errno.EIO, False, id="failed-read"),
+        pytest.param(0, 0, False, id="failed-without-a-reason"),
+        pytest.param(100, 0, False, id="short-read"),
+    ],
+)
+def test_only_no_such_process_counts_as_gone(monkeypatch, size, error, gone):
+    def proc_pidinfo(*args):
+        ctypes.set_errno(error)
+        return size
+
+    monkeypatch.setattr(stray_copy, "_libproc", lambda: SimpleNamespace(proc_pidinfo=proc_pidinfo))
+    if gone:
+        assert stray_copy.process(10) is None
+    else:
+        with pytest.raises(stray_copy.IdentityUnknown):
+            stray_copy.process(10)
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """A made-up clock: only sleeping and the steps of a test move it."""
+    now = SimpleNamespace(seconds=0.0, sleeps=[])
+
+    def sleep(seconds):
+        now.sleeps.append(seconds)
+        now.seconds += seconds
+
+    monkeypatch.setattr(stray_copy, "time", SimpleNamespace(monotonic=lambda: now.seconds, sleep=sleep))
+    return now
+
+
+@pytest.mark.parametrize("quits", [True, False])
+def test_an_unclear_read_while_waiting_is_not_an_exit(host, clock, monkeypatch, quits):
+    host.add(10)
+    monkeypatch.setattr(stray_copy.os, "kill", lambda pid, number: host.unclear.add(pid))
+    sleep = stray_copy.time.sleep
+
+    def readable_again(seconds):
+        sleep(seconds)
+        if quits:
+            host.unclear.clear()
+            host.table.clear()
+
+    stray_copy.time.sleep = readable_again
+    if quits:
+        assert host.end() == [10] and len(clock.sleeps) == 1
+    else:
+        with pytest.raises(TimeoutError, match="PID 10. Quit it, then try again"):
+            host.end()
+
+
+def test_a_slow_check_leaves_no_time_for_a_signal(host, clock, monkeypatch):
+    host.add(10)
+    budgets = []
+
+    def slow_list():
+        clock.seconds += 0.75
+        return [10]
+
+    def slow_answer(label, timeout):
+        budgets.append(timeout)
+        clock.seconds += 0.5
+        return SimpleNamespace(returncode=113, stdout="")
+
+    monkeypatch.setattr(stray_copy, "all_pids", slow_list)
+    monkeypatch.setattr(stray_copy, "loaded", slow_answer)
+    with pytest.raises(TimeoutError):
+        host.end(timeout=1)
+    assert budgets == [0.25] and host.signals == []
+
+
+def test_the_time_is_checked_before_each_signal(host, clock, monkeypatch):
+    host.add(10)
+    host.add(11)
+    kill = stray_copy.os.kill
+
+    def slow_kill(pid, number):
+        kill(pid, number)
+        clock.seconds += 1
+
+    monkeypatch.setattr(stray_copy.os, "kill", slow_kill)
+    with pytest.raises(TimeoutError):
+        host.end(timeout=1)
+    assert host.signals == [(10, signal.SIGTERM)]
+
+
+def test_the_last_sleep_ends_at_the_deadline(host, clock):
+    host.add(10)
+    host.stubborn.add(10)
+    with pytest.raises(TimeoutError):
+        host.end(timeout=0.125)
+    assert clock.seconds == 0.125
 
 
 def test_a_copy_that_exits_by_itself_is_not_claimed(host, monkeypatch):

@@ -980,19 +980,20 @@ def isolate_t3_runtime_state(monkeypatch, tmp_path):
 def brainbar_copy(tmp_path):
     """Start a harmless compiled program as `BrainBar.app/Contents/MacOS/BrainBar` in the scratch folder."""
     executable = tmp_path / "BrainBar.app/Contents/MacOS/BrainBar"
-    children = []
+    children, built = [], set()
 
     def start(*, path=executable, argv=None, stubborn=False):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        source = tmp_path / f"copy-{len(children)}.c"
-        ignore = "signal(SIGTERM, SIG_IGN);" if stubborn else ""
-        source.write_text(
-            "#include <signal.h>\n#include <unistd.h>\n"
-            f'int main(void) {{ {ignore} write(1, "r", 1); for (;;) pause(); }}\n'
-        )
-        # A new file each time: replacing a signed binary in place makes macOS kill it.
-        path.unlink(missing_ok=True)
-        subprocess.check_call(["cc", "-o", str(path), str(source)], timeout=60)
+        if path not in built:  # A second run uses the same file, as two copies of one app do.
+            built.add(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            source = tmp_path / f"copy-{len(children)}.c"
+            ignore = "signal(SIGTERM, SIG_IGN);" if stubborn else ""
+            source.write_text(
+                "#include <signal.h>\n#include <unistd.h>\n"
+                f'int main(void) {{ {ignore} write(1, "r", 1); for (;;) pause(); }}\n'
+            )
+            path.unlink(missing_ok=True)  # Replacing a signed binary in place makes macOS kill it.
+            subprocess.check_call(["cc", "-o", str(path), str(source)], timeout=60)
         child = subprocess.Popen(argv or [str(path)], executable=str(path), stdout=subprocess.PIPE)
         children.append(child)
         assert child.stdout.read(1) == b"r"

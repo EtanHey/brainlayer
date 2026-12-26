@@ -1,6 +1,8 @@
 import json
+import os
 import plistlib
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -382,15 +384,44 @@ def test_app_reopened_by_homebrew_does_not_block_activation(installed, brainbar_
 
 
 @pytest.mark.skipif(sys.platform != "darwin" or not shutil.which("cc"), reason="needs macOS and a C compiler")
-def test_reopened_app_that_does_not_quit_leaves_the_service_alone(installed, brainbar_copy, monkeypatch):
+def test_copy_that_does_not_quit_leaves_the_running_service_alone(installed, brainbar_copy, monkeypatch):
+    """Both jobs are loaded, and the app's job runs the same file as the copy."""
     agents, calls, _ = installed
-    copy = brainbar_copy.start(stubborn=True)
-    _reopened(installed, monkeypatch, copy)
-    report = activation.activate(agents, timeout_seconds=1)
+    service, copy = brainbar_copy.start(stubborn=True), brainbar_copy.start()
+    run, kill, signals = activation.subprocess.run, os.kill, []
+
+    def launchctl(args, **kwargs):
+        result = run(args, **kwargs)
+        if args[1] == "print":
+            result.stdout = f"\tstate = running\n\tpid = {service.pid}\n"
+        return result
+
+    def record(pid, number):
+        signals.append((pid, number))
+        kill(pid, number)
+
+    monkeypatch.setattr(activation.subprocess, "run", launchctl)
+    monkeypatch.setattr(os, "kill", record)
+    report = activation.activate(agents, timeout_seconds=3)
     assert not report["ok"] and report["stage"] == "stray_copy"
     assert f"PID {copy.pid}. Quit it, then try again" in report["reason"]
-    assert not any(call[0] in {"bootout", "bootstrap"} for call in calls)
-    assert copy.poll() is None
+    assert signals == [(copy.pid, signal.SIGTERM)]
+    assert {call[0] for call in calls} == {"print-disabled", "print"}
+    assert service.poll() is None and copy.poll() is None
+
+
+@pytest.mark.skipif(sys.platform != "darwin" or not shutil.which("cc"), reason="needs macOS and a C compiler")
+def test_automatic_activation_leaves_a_copy_opened_by_hand_alone(installed, brainbar_copy, monkeypatch):
+    """Both jobs are absent and no brew runs: the supervisor's tick must not close the app a person opened."""
+    from brainlayer import brainbar_auto_activation
+
+    agents, _, _ = installed
+    monkeypatch.setattr(brainbar_auto_activation, "brew_active", lambda: False)
+    copy = brainbar_copy.start()
+    _reopened(installed, monkeypatch, copy)
+    report = activation.activate(agents, timeout_seconds=30, automatic=True)
+    assert copy.poll() is None, json.dumps(report)
+    assert report["stage"] == "running_identity" and "stray_copies_ended" not in report
 
 
 def test_copies_are_ended_before_any_launchd_change(installed, monkeypatch):
@@ -420,11 +451,10 @@ def test_unknown_copies_change_nothing_about_activation(installed, monkeypatch):
     assert [call[0] for call in calls].count("bootstrap") == len(activation.JOBS)
 
 
-def test_automatic_activation_defers_to_homebrew_before_ending_a_copy(installed, monkeypatch):
+def test_automatic_activation_never_looks_for_a_copy(installed, monkeypatch):
     from brainlayer import brainbar_auto_activation
 
-    agents, calls, _ = installed
-    monkeypatch.setattr(brainbar_auto_activation, "brew_active", lambda: True)
-    monkeypatch.setattr(activation, "end_stray_copies", lambda *a, **k: pytest.fail("a copy was ended during brew"))
-    assert activation.activate(agents, automatic=True)["stage"] == "deferred"
-    assert not any(call[0] in {"bootout", "bootstrap"} for call in calls)
+    agents, _, _ = installed
+    monkeypatch.setattr(brainbar_auto_activation, "brew_active", lambda: False)
+    monkeypatch.setattr(activation, "end_stray_copies", lambda *a, **k: pytest.fail("a copy was asked to quit"))
+    assert activation.activate(agents, automatic=True)["ok"]
