@@ -113,7 +113,9 @@ def _uses_reclaimable_capacity() -> bool:
     return sys.platform == "darwin"
 
 
-def _disk_reason(host: str, failed_proofs: set[tuple] | None = None, *, deadline: float | None = None) -> str | None:
+def _disk_reason(
+    host: str, failed_proofs: set[tuple] | None = None, *, deadline: float | None = None, first_probe: bool = True
+) -> str | None:
     """Measure first; prove and reclaim dated raws only when that could admit, then measure again.
 
     `failed_proofs` is the gate's per-process memo of raw/archive identities whose proof failed,
@@ -124,7 +126,7 @@ def _disk_reason(host: str, failed_proofs: set[tuple] | None = None, *, deadline
     floor_gib = host_free_gib(host)
     try:
         staging = Path(os.environ.get("BRAINLAYER_BACKUP_STAGING_DIR", str(backup.DEFAULT_STAGING_DIR))).expanduser()
-        backup._sweep_clones_before_admission(staging)
+        backup._sweep_clones_before_admission(staging, first_probe=first_probe)
         phase = os.environ.get("BRAINLAYER_BACKUP_PHASE", "all")
         full = backup._should_run_full_verify(None)
         if phase == "upload":
@@ -363,6 +365,13 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
     due = os.environ.get(priority.OCCURRENCE_ENV) if job_key == "backup-snapshot" else None
     lane_busy = f"{'upload' if upload else 'heavy'} lock held by another lane (never cleared by backup)"
 
+    first_probe = True
+
+    def disk_reason() -> str | None:
+        nonlocal first_probe
+        initial, first_probe = first_probe, False
+        return _disk_reason(host, failed_proofs, deadline=deadline, first_probe=initial)
+
     def busy_reason() -> str:
         if len(slots) == 1:
             return lane_busy
@@ -413,7 +422,7 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
             reason = (
                 reason
                 or (None if upload or past_window or overdue else _pressure_reason(memory_limit, load_limit))
-                or _disk_reason(host, failed_proofs, deadline=deadline)
+                or disk_reason()
                 or (_upload_staging_reason() if upload else None)
             )
             if reason is None:
@@ -431,8 +440,7 @@ def backup_heavy_gate(*, deadline: float | None = None, job_key: str = "backup-d
                     reason = busy_reason()
                 if owned_fd is not None:
                     # The disk check can take minutes, so the clocks are read after it.
-                    reason = _disk_reason(host, failed_proofs, deadline=deadline) or (
-                        _upload_staging_reason() if upload else None
+                    reason = disk_reason() or (_upload_staging_reason() if upload else None)
                     )
                     if reason is None and not upload:
                         # One reading both raises the alarm and waives pressure, so neither comes alone.

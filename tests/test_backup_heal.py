@@ -35,6 +35,8 @@ def fake_copy(tmp_path, monkeypatch):
     source.touch()
     staging = tmp_path / "backups"
     staging.mkdir()
+    monkeypatch.setattr(backup, "DEFAULT_STAGING_DIR", staging)
+    monkeypatch.setattr(backup.backup_vacuum, "_wall_ns", lambda: time.time_ns() + 7200 * 10**9, raising=False)
     monkeypatch.setattr(backup.backup_clone, "supported", lambda *_: False)
     monkeypatch.setattr(backup, "_probe_raw_reclamation", lambda *_: (False, "test"))
     monkeypatch.setattr(backup, "_database_logical_size_bytes", lambda _: 37_000_000_000)
@@ -136,14 +138,14 @@ def test_hour_of_canary_failures_during_copy(fake_copy, monkeypatch):
 
 
 @pytest.mark.parametrize("reused", [False, True])
-def test_lost_copy_reclaimed_before_retry(fake_copy, monkeypatch, reused, capsys):
+def test_dead_writer_releases_only_growth_before_retry(fake_copy, monkeypatch, reused, capsys):
     staging, run = fake_copy
     attempts = []
 
     def send(path, request, timeout_seconds):
         target = Path(request["params"]["arguments"]["target_path"]).name
         if attempts:
-            assert not attempts[0].exists()
+            assert (attempts[0] / "raw.db").read_bytes() == bytes(4096)
             raise backup.BackupTimeoutError("second request admitted")
         if reused:
             owner = (os.getpid(), "1:2" if sys.platform == "darwin" else "1")
@@ -176,7 +178,8 @@ os._exit(7)
     assert attempts[0].name in output and "bytes=4096" in output
 
 
-def test_legacy_next_day_sweep_requires_lock_new_writer_and_closed_raw(fake_copy, monkeypatch):
+@pytest.mark.parametrize("opened", ["raw.db", "raw.db-journal"])
+def test_legacy_next_day_sweep_requires_lock_new_writer_and_closed_raw(fake_copy, monkeypatch, opened):
     staging, _ = fake_copy
     folder = partial(staging)
     raw = folder / "raw.db"
@@ -185,7 +188,9 @@ def test_legacy_next_day_sweep_requires_lock_new_writer_and_closed_raw(fake_copy
         backup._sweep_clones_before_admission(staging)
         assert raw.exists()
     command = "import sys; f=open(sys.argv[1],'rb'); print('ready', flush=True); sys.stdin.read()"
-    child = subprocess.Popen([sys.executable, "-c", command, str(raw)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    child = subprocess.Popen(
+        [sys.executable, "-c", command, str(folder / opened)], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    )
     try:
         assert child.stdout.readline() == b"ready\n"
         backup._sweep_clones_before_admission(staging)
@@ -204,6 +209,7 @@ def test_legacy_next_day_sweep_requires_lock_new_writer_and_closed_raw(fake_copy
     "case",
     [
         "receipt",
+        "journal_missing",
         "archive",
         "symlink",
         "hardlink",
@@ -223,6 +229,8 @@ def test_uncertain_copies_are_kept(fake_copy, monkeypatch, case, capsys):
     raw = folder / "raw.db"
     if case == "receipt":
         (folder / "receipt.json").touch()
+    elif case == "journal_missing":
+        (folder / "raw.db-journal").unlink()
     elif case == "archive":
         (folder / "2026-12-25.db.zst").touch()
     elif case == "symlink":
@@ -257,9 +265,9 @@ def test_uncertain_copies_are_kept(fake_copy, monkeypatch, case, capsys):
         monkeypatch.setenv("PATH", str(staging))
     backup._sweep_clones_before_admission(staging)
     assert (folder / "raw.db").stat().st_size == 4096
-    assert (folder / "raw.db-journal").exists()
+    assert (folder / "raw.db-journal").exists() == (case != "journal_missing")
     output = capsys.readouterr().out
-    assert "retained" in output and folder.name in output and "bytes=" in output
+    assert "retained" in output and str(folder) in output and "bytes=" in output
 
 
 def test_live_writer_without_an_open_handle_keeps_growth_and_names_copy(fake_copy, monkeypatch):
@@ -293,7 +301,7 @@ def test_unrelated_dead_writer_cannot_release_lost_request(fake_copy, monkeypatc
     monkeypatch.setattr(backup, "_send_brainbar_json_request", send)
     with pytest.raises(RuntimeError, match="1 unconfirmed attempts reserve 37000000000") as error:
         run()
-    assert len(copies) == 1 and not copies[0].exists()
+    assert len(copies) == 1 and copies[0].exists()
     assert f"{copies[0].name}/raw.db bytes=4096" in str(error.value)
 
 
@@ -335,3 +343,250 @@ def test_client_deadline_and_both_locks_are_required(tmp_path, monkeypatch):
 
     client(tmp_path, 20)
     assert not vacuum.client_copying(tmp_path)
+
+
+def newest_ns(folder):
+    return max(max(s.st_ctime_ns, s.st_mtime_ns) for s in (p.stat() for p in [folder, *folder.iterdir()]))
+
+
+@pytest.mark.parametrize("newest", [".", "raw.db", "raw.db-journal", "owner.json"])
+def test_strict_hour_from_newest_change(fake_copy, monkeypatch, newest):
+    staging, _ = fake_copy
+    folder = partial(staging, owner=(os.getpid(), "1:2" if sys.platform == "darwin" else "1"))
+    stamp = time.time_ns() + 100 * 10**9
+    os.utime(folder / newest, ns=(stamp, stamp))
+    newest_time = newest_ns(folder)
+    now = newest_time - 1
+    monkeypatch.setattr(backup.backup_vacuum, "_wall_ns", lambda: now, raising=False)
+    backup._sweep_clones_before_admission(staging)
+    assert folder.exists()
+    now = newest_time + 3600 * 10**9
+    backup._sweep_clones_before_admission(staging)
+    assert folder.exists()
+    now += 1
+    backup._sweep_clones_before_admission(staging)
+    assert not folder.exists()
+
+
+def test_recent_ctime_despite_backdated_mtimes(fake_copy, monkeypatch):
+    staging, _ = fake_copy
+    folder = partial(staging)
+    for p in [folder, *folder.iterdir()]:
+        os.utime(p, (1, 1))
+    monkeypatch.setattr(backup.backup_vacuum, "_wall_ns", time.time_ns, raising=False)
+    backup._sweep_clones_before_admission(staging)
+    assert folder.exists()
+
+
+def test_clock_reversal_during_probe_keeps_copy(fake_copy, monkeypatch):
+    staging, _ = fake_copy
+    folder = partial(staging)
+    now = newest_ns(folder) + 7200 * 10**9
+    monkeypatch.setattr(backup.backup_vacuum, "_wall_ns", lambda: now, raising=False)
+
+    def rollback(*_):
+        nonlocal now
+        now -= 10**9
+        return True
+
+    monkeypatch.setattr(backup.backup_vacuum, "_only_our_open_files", rollback)
+    backup._sweep_clones_before_admission(staging)
+    assert folder.exists()
+
+
+def test_busy_copy_lock_without_staging_holder_keeps_copy(fake_copy, capsys):
+    staging, _ = fake_copy
+    folder = partial(staging)
+    with (staging / ".backup-vacuum.lock").open("a") as holder:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        backup._sweep_clones_before_admission(staging)
+        assert folder.exists()
+    (line,) = capsys.readouterr().out.splitlines()
+    assert str(folder) in line and "bytes=4096" in line and "copy lock" in line
+
+
+def test_only_direct_children_of_our_backups(fake_copy, tmp_path):
+    staging, _ = fake_copy
+    other = tmp_path / "other"
+    other.mkdir()
+    outside = partial(other)
+    sub = staging / "nested"
+    sub.mkdir()
+    nested = partial(sub)
+    backup._sweep_clones_before_admission(other)
+    backup._sweep_clones_before_admission(staging)
+    assert outside.exists() and nested.exists()
+
+
+def test_no_cleanup_inside_admitted_run(fake_copy, monkeypatch):
+    staging, run = fake_copy
+    prior = partial(staging)
+
+    def send(*_, **kw):
+        raise backup.BackupTimeoutError("admitted")
+
+    monkeypatch.setattr(backup, "_send_brainbar_json_request", send)
+    with pytest.raises(backup.BackupTimeoutError, match="admitted"):
+        run()
+    assert prior.exists()
+
+
+def test_legacy_restart_two_seconds_before_final_change(fake_copy, monkeypatch, capsys):
+    staging, _ = fake_copy
+    folder = partial(staging)
+    (folder / "raw.db-journal").write_bytes(bytes(1024))
+    changed = newest_ns(folder) / 10**9
+    monkeypatch.setattr(backup, "_brainbar_writer_started_at", lambda: changed - 2)
+    backup._sweep_clones_before_admission(staging)
+    assert folder.exists()
+    monkeypatch.setattr(backup, "_brainbar_writer_started_at", lambda: changed + 1)
+    backup._sweep_clones_before_admission(staging)
+    assert not folder.exists()
+    kept, removed = capsys.readouterr().out.splitlines()
+    assert "retained" in kept and "no later writer" in kept and "removed" in removed
+    assert all(f"{folder}/raw.db bytes=4096" in line for line in (kept, removed))
+
+
+def test_finished_neighbors_untouched(fake_copy):
+    staging, _ = fake_copy
+    stopped = partial(staging)
+    paths = [staging / name for name in (TARGET, TARGET + ".complete", "2026-12-25.db.zst", "2026-12-25.db")]
+    for path in paths:
+        path.write_bytes(path.name.encode())
+
+    def snapshot():
+        return [(p.read_bytes(), p.stat().st_mtime_ns, p.stat().st_ctime_ns, p.stat().st_ino) for p in paths]
+
+    before = snapshot()
+    backup._sweep_clones_before_admission(staging)
+    assert not stopped.exists() and snapshot() == before
+
+
+@pytest.mark.parametrize("failure", ["describe", "probe", "lock"])
+def test_cleanup_error_still_measures_space(fake_copy, monkeypatch, failure, capsys):
+    from brainlayer import backup_heavy_gate as gate
+
+    staging, _ = fake_copy
+    folder = partial(staging)
+    monkeypatch.setenv("BRAINLAYER_BACKUP_STAGING_DIR", str(staging))
+    monkeypatch.setattr(backup, "get_db_path", lambda: staging / "db")
+
+    def fail(*_):
+        raise TimeoutError("probe unavailable")
+
+    if failure == "lock":
+        (staging / ".backup.lock").symlink_to(staging / "other")
+    else:
+        monkeypatch.setattr(backup.backup_vacuum, "describe" if failure == "describe" else "_only_our_open_files", fail)
+    measured = []
+
+    def space(*args, **kwargs):
+        measured.append(True)
+        return backup.disk_space.DiskSpace(10**12, 10**12, 0, "test", "")
+
+    monkeypatch.setattr(backup.disk_space, "measure_disk_space", space)
+    assert gate._disk_reason("m4") is None
+    assert measured and folder.exists()
+    assert str(folder) in capsys.readouterr().out
+
+
+def test_retry_out_of_space_names_dead_copy_until_next_run(fake_copy, monkeypatch):
+    staging, run = fake_copy
+    copies = []
+    now = time.time_ns()
+    monkeypatch.setattr(backup.backup_vacuum, "_wall_ns", lambda: now)
+
+    def send(path, request, timeout_seconds):
+        target = Path(request["params"]["arguments"]["target_path"]).name
+        copies.append(partial(staging, owner=(os.getpid(), "1:2" if sys.platform == "darwin" else "1"), target=target))
+        monkeypatch.setattr(
+            backup.disk_space, "measure_disk_space", lambda *a, **kw: backup.disk_space.DiskSpace(0, 0, 0, "test", "")
+        )
+        raise ConnectionResetError("writer died")
+
+    monkeypatch.setattr(backup, "_send_brainbar_json_request", send)
+    with pytest.raises(RuntimeError, match="Insufficient free space for backup retry") as error:
+        run()
+    (folder,) = copies
+    assert "0 unconfirmed attempts reserve 0 growth bytes" in str(error.value)
+    assert f"{folder}/raw.db bytes=4096" in str(error.value)
+    now = newest_ns(folder) + 3600 * 10**9
+    backup._sweep_clones_before_admission(staging)
+    assert folder.exists()
+    now += 1
+    backup._sweep_clones_before_admission(staging)
+    assert not folder.exists()
+
+
+@pytest.mark.parametrize("phase", ["all", "snapshot", "upload"])
+def test_admission_once_even_on_disk_recheck_and_again_after_refusal(fake_copy, monkeypatch, phase, capsys):
+    from brainlayer import backup_heavy_gate as gate
+    from brainlayer import backup_overdue
+
+    staging, _ = fake_copy
+    root = staging.parent
+    monkeypatch.setenv("HOME", str(root))
+    monkeypatch.setenv("BRAINLAYER_BACKUP_PHASE", phase)
+    monkeypatch.setenv("BRAINLAYER_BACKUP_STAGING_DIR", str(staging))
+    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m4")
+    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_LOCK_PATH", str(root / "heavy"))
+    monkeypatch.setenv("BRAINLAYER_BACKUP_UPLOAD_LOCK_PATH", str(root / "upload"))
+    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_LOG_PATH", str(root / "log"))
+    monkeypatch.setenv("BRAINLAYER_JOB_ALERT_PATH", str(root / "alerts.json"))
+    monkeypatch.delenv(backup.BACKUP_SUPERVISED_CHILD_ENV, raising=False)
+    monkeypatch.setattr(gate, "_escalation", lambda *a, **kw: None)
+    monkeypatch.setattr(gate, "_pressure_reason", lambda *a: None)
+    monkeypatch.setattr(gate, "_upload_peak_bytes", lambda *a, **kw: 0)
+    monkeypatch.setattr(backup_overdue, "read_age", lambda: backup_overdue.Age(None, None, 3600))
+    monkeypatch.setattr(backup, "get_db_path", lambda: root / "db")
+    monkeypatch.setattr(backup, "_configured_backup_timeout_seconds", lambda: 9000)
+    folder = partial(staging)
+    now = newest_ns(folder)
+    monkeypatch.setattr(backup.backup_vacuum, "_wall_ns", lambda: now)
+    probes = []
+
+    def measure(*a, **kw):
+        nonlocal now
+        probes.append(folder.exists())
+        now += 7200 * 10**9
+        return backup.disk_space.DiskSpace(10**12, 10**12, 0, "test", "")
+
+    monkeypatch.setattr(backup.disk_space, "measure_disk_space", measure)
+    results = iter([backup.BACKUP_DEFERRED_EXIT_CODE, 0])
+    monkeypatch.setattr(backup, "_supervise_backup_process", lambda *a, **kw: next(results))
+    assert backup.main(["run"]) == backup.BACKUP_DEFERRED_EXIT_CODE
+    assert probes == [True, True] and folder.exists()
+    assert backup.main([]) == 0
+    assert probes == [True, True, False, False] and not folder.exists()
+    assert capsys.readouterr().out.count(str(folder)) == 2
+
+
+def test_configured_live_database_inside_candidate_is_untouched(fake_copy, monkeypatch, capsys):
+    staging, _ = fake_copy
+    folder = partial(staging)
+    raw = folder / "raw.db"
+    monkeypatch.setenv("BRAINLAYER_DB", str(raw))
+    backup._sweep_clones_before_admission(staging)
+    assert raw.read_bytes() == bytes(4096)
+    assert "configured database" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("change", ["receipt", "copy_lock", "staging_lock", "journal"])
+def test_recheck_after_open_file_probe(fake_copy, monkeypatch, change):
+    staging, _ = fake_copy
+    folder = partial(staging, owner=(os.getpid(), "1:2" if sys.platform == "darwin" else "1"))
+
+    def change_during_probe(*_):
+        if change == "receipt":
+            (staging / (TARGET + ".complete")).touch()
+        elif change == "journal":
+            (folder / "raw.db-journal").write_bytes(b"changed")
+        else:
+            lock = staging / (".backup.lock" if change == "staging_lock" else ".backup-vacuum.lock")
+            lock.rename(staging / "old-lock")
+            lock.touch()
+        return True
+
+    monkeypatch.setattr(backup.backup_vacuum, "_only_our_open_files", change_during_probe)
+    backup._sweep_clones_before_admission(staging)
+    assert (folder / "raw.db").read_bytes() == bytes(4096)

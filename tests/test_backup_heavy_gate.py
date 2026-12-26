@@ -379,7 +379,8 @@ def test_dated_recovery_rechecks_pressure_window_under_lock(dated_admission, mon
         clock[0] += 5  # A later sysctl can spend the remainder of a recovery's 15-second admission.
         return "2"
 
-    def disk(host, failed_proofs=None, *, deadline=None):
+    def disk(host, failed_proofs=None, *, deadline=None, first_probe=True):
+        assert first_probe == (not disk_custody)
         assert deadline == 15
         disk_custody.append((path / "lock").exists())
         if len(disk_custody) == 1:

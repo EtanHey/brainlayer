@@ -34,6 +34,7 @@ import time
 import traceback
 import uuid
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -988,20 +989,24 @@ def _sweep_stale_clones(output_dir: Path) -> list[str]:
     return removed
 
 
-def _sweep_clones_before_admission(output_dir: Path) -> None:
-    """Reclaim stale clones and interrupted private copies under lock before measuring."""
-    if not output_dir.exists() or output_dir.is_symlink():
-        return
-    fd = os.open(output_dir / ".backup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+def _sweep_clones_before_admission(output_dir: Path, *, first_probe: bool = True) -> None:
+    """Reclaim only before admission. A failed cleanup must still reach the disk measurement."""
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+        if not output_dir.exists() or output_dir.is_symlink():
             return
-        _sweep_stale_clones(output_dir)
-        backup_vacuum.sweep(output_dir, _brainbar_writer_started_at, fd)
-    finally:
-        os.close(fd)
+        with ExitStack() as stack:
+            try:
+                fd = os.open(output_dir / ".backup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+                stack.callback(os.close, fd)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                fd = None  # Report retained copies without claiming custody.
+            if first_probe:
+                backup_vacuum.sweep(output_dir, _brainbar_writer_started_at, fd)
+            if fd is not None:
+                _sweep_stale_clones(output_dir)
+    except Exception as exc:
+        backup_vacuum.log_cleanup(f"Backup cleanup skipped in {output_dir}: {type(exc).__name__}: {exc}")
 
 
 def _reclaim_verified_raws_before_admission(output_dir: Path, failed_proofs: set[tuple] | None = None) -> list[str]:
@@ -2082,7 +2087,6 @@ def create_sqlite_backup_artifact(
     output_dir.mkdir(parents=True, exist_ok=True)
     if _parse_uncompressed_snapshot_date(f"{date_stamp}.db") is None or output_dir.is_symlink():
         raise ValueError("Backup requires a dated snapshot in a non-symlink backup directory")
-    backup_vacuum.sweep(output_dir, lambda: _brainbar_writer_started_at(socket_path))
     _cleanup_consumed_raw_remnants(output_dir)
     stale_clones_deleted = _sweep_stale_clones(output_dir)
     compressor, zstd_binary, compressor_fallback = _selected_compressor()
@@ -2578,14 +2582,11 @@ def request_brainbar_vacuum_into(
     last_error: Exception | None = None
     unconfirmed_attempt_paths: list[Path] = []
     completed_attempts: dict[Path, tuple[tuple[int, int], tuple[int, int]]] = {}
-    reclaimed: dict[str, str] = {}
     for attempt in range(1, max_attempts + 1):
         if unconfirmed_attempt_paths:
-            reclaimed.update(
-                backup_vacuum.sweep(resolved_attempt_dir, lambda: _brainbar_writer_started_at(socket_path))
-            )
-            # Only a writer record naming this exact UUID can retire a reservation.
-            unconfirmed_attempt_paths = [path for path in unconfirmed_attempt_paths if path.name not in reclaimed]
+            # Only the exact dead writer can release future growth. Its files stay until a later run.
+            stopped = backup_vacuum.dead_attempts(resolved_attempt_dir)
+            unconfirmed_attempt_paths = [path for path in unconfirmed_attempt_paths if path.name not in stopped]
         for prior_path in unconfirmed_attempt_paths:
             if prior_path in completed_attempts:
                 continue
@@ -2597,12 +2598,7 @@ def request_brainbar_vacuum_into(
         if attempt > 1 and retry_capacity_check is not None:
             # Re-measure before every retry: an unresolved request may still grow to full size
             # beside the next one, even if its target has not appeared yet.
-            try:
-                retry_capacity_check(list(unconfirmed_attempt_paths))
-            except RuntimeError as exc:
-                if reclaimed and type(exc) is RuntimeError:
-                    raise RuntimeError(f"{exc}; reclaimed private copies: {list(reclaimed.values())}") from exc
-                raise
+            retry_capacity_check(list(unconfirmed_attempt_paths))
         attempt_path = resolved_attempt_dir / f".{target_path.name}.attempt-{attempt}-{uuid.uuid4().hex}"
         request = {
             "jsonrpc": "2.0",
