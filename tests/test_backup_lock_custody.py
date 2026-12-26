@@ -148,7 +148,7 @@ def test_calendar_releases_heavy_custody_before_upload(
     (tmp_path / "fixture.env").write_text("BRAINLAYER_BACKUP_SNAPSHOT_TIMEOUT_SECONDS=600\n")
     heavy, upload = path / "lock", path / "upload-lock"
     monkeypatch.setenv("BRAINLAYER_BACKUP_UPLOAD_LOCK_PATH", str(upload))
-    monkeypatch.setattr(gate, "expected_phase_seconds", lambda: 1)
+    monkeypatch.setattr(gate, "expected_phase_seconds", lambda phase=None: 1)
     phases, events = [], []
     now = dt.datetime(2026, 12, 1, 4, 45)
     plan = calendar.calendar_steps("/fixture/python", "/fixture/cli", tmp_path, now.date())

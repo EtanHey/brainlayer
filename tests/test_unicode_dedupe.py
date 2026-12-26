@@ -356,7 +356,10 @@ def test_recover_both_hebrew_originals_once(watcher):
     run(HEBREW[:1])
     body = _merged_content(*HEBREW)
     with closing(apsw.Connection(str(db))) as conn:
-        conn.execute("UPDATE chunks SET id=?, content=?, dedupe_hash=?", (f"rt-12345678-{EMPTY[:16]}", body, EMPTY))
+        # A pre-upgrade row owns the legacy brick ID too. Leaving the new ID
+        # in that unique column would prevent reinsertion of the first original.
+        legacy = f"rt-12345678-{EMPTY[:16]}"
+        conn.execute("UPDATE chunks SET id=?, brick_id=?, content=?, dedupe_hash=?", (legacy, legacy, body, EMPTY))
         conn.execute(
             "INSERT INTO chunk_id_alias VALUES (?, ?, '2026-01-01')",
             (f"rt-87654321-{EMPTY[:16]}", f"rt-12345678-{EMPTY[:16]}"),

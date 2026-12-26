@@ -116,7 +116,7 @@ changed_files() {
 
 is_real_db_test_file() {
   local candidate_name
-  candidate_name="$(basename "$1")"
+  candidate_name="${1##*/}"
   local real_db_test
   for real_db_test in "${REAL_DB_TEST_FILES[@]}"; do
     if [ "$candidate_name" = "$real_db_test" ]; then
@@ -137,6 +137,46 @@ append_unique() {
     done
   fi
   targeted_pytest_files+=("$value")
+}
+
+# Supplement the explicit owners (including their missing-file checks) with tests that
+# import a changed module or patch it by dotted name. Walk nested suites once per push.
+importing_tests() {
+  python3 - "$TEST_ROOT" "$1" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+modules = {
+    path[4:-3].replace("/", ".").removesuffix(".__init__")
+    for path in sys.argv[2].splitlines()
+    if path.startswith("src/brainlayer/") and path.endswith(".py")
+}
+if not modules:
+    sys.exit(0)
+
+# A package initializer has its own owners. Do not treat every child import as
+# an import of the package's public API.
+names = "|".join(map(re.escape, modules - {"brainlayer"}))
+direct = re.compile(r"\b(?:" + names + r")\b") if names else None
+imports = re.compile(r"\bfrom\s+(brainlayer[.\w]*)\s+import\s+(\([^)]*\)|[^;\n#]+)")
+package = re.compile(r"\bimport\s+brainlayer\b(?!\.)|\bbrainlayer\.__version__\b")
+for path in sorted(root.rglob("test_*.py")):
+    text = path.read_text(encoding="utf-8")
+    if direct and direct.search(text):
+        print(path)
+        continue
+    if "brainlayer" in modules and package.search(text):
+        print(path)
+        continue
+    for parent, items in imports.findall(text):
+        if ("brainlayer" in modules and parent == "brainlayer") or any(
+            f"{parent}.{name}" in modules for name in re.findall(r"\b\w+\b", items)
+        ):
+            print(path)
+            break
+PY
 }
 
 map_changed_files_to_pytests() {
@@ -183,7 +223,7 @@ map_changed_files_to_pytests() {
       hooks/brainlayer-prompt-search.py|hooks/brainlayer-session-start.py)
         # test_adaptive_injection.py loads the prompt hook with a fake store cursor; leaving it
         # unmapped let a hook change pass pre-push and fail CI (#1824 re-check R1).
-        for rel in test_source_visibility.py test_conditional_hooks.py test_adaptive_injection.py test_prompt_hook_work.py; do
+        for rel in test_source_visibility.py test_conditional_hooks.py test_adaptive_injection.py test_prompt_hook_work.py test_prompt_entity_cards.py; do
           if [ -f "$TEST_ROOT/$rel" ]; then
             append_unique "$TEST_ROOT/$rel"
             mapped=1
@@ -802,6 +842,25 @@ map_changed_files_to_pytests() {
       esac
     fi
   done <<< "$changed_list"
+
+  # A test double can live outside its module's named suite. Keep this additive:
+  # the import scan must never hide a missing owner or narrow a release gate.
+  local imported_tests
+  if ! imported_tests="$(importing_tests "$changed_list")"; then
+    changed_files_scope_error="could not scan tests for imports of changed modules"
+    return 0
+  fi
+  local isolated
+  while IFS= read -r test_path; do
+    [ -n "$test_path" ] || continue
+    # An explicit pytest path overrides --ignore. These run in their own process.
+    if [ "${#isolated_pytest_files[@]}" -gt 0 ]; then
+      for isolated in "${isolated_pytest_files[@]}"; do
+        [ "$test_path" != "$isolated" ] || continue 2
+      done
+    fi
+    is_real_db_test_file "$test_path" || append_unique "$test_path"
+  done <<< "$imported_tests"
 
   # Cross-cutting scans supplement owners. Never turn a tag with no targets into a scoped run.
   if [ -n "${BRAINLAYER_PREPUSH_TAG:-}" ] && [ "${#targeted_pytest_files[@]}" -eq 0 ]; then

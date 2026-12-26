@@ -5803,6 +5803,22 @@ final class BrainDatabase: @unchecked Sendable {
         }
     }
 
+    // Receipt IDs must never shadow an existing chunk, even one hidden from search.
+    private func chunkExists(id: String) throws -> Bool {
+        transactionLock.lock()
+        defer { transactionLock.unlock() }
+        guard let db else { throw DBError.notOpen }
+        var stmt: OpaquePointer?
+        let sql = "SELECT 1 FROM chunks WHERE id = ? LIMIT 1"
+        let rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+        guard rc == SQLITE_OK else { throw DBError.prepare(rc) }
+        defer { sqlite3_finalize(stmt) }
+        bindText(id, to: stmt, index: 1)
+        let stepRC = sqlite3_step(stmt)
+        guard stepRC == SQLITE_ROW || stepRC == SQLITE_DONE else { throw DBError.step(stepRC) }
+        return stepRC == SQLITE_ROW
+    }
+
     private func resolvedReceiptID(_ id: String) throws -> String {
         if try chunkExists(id: id) { return id }
         guard try tableExists("brainbar_deferred_receipts") else { return id }

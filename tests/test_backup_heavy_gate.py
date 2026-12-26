@@ -58,7 +58,7 @@ def admission(monkeypatch):
         monkeypatch.setattr(backup_overdue, "read_age", lambda **kwargs: fresh)  # See test_backup_overdue.
         monkeypatch.setattr(gate, "_pressure_reason", lambda *args: None)
         monkeypatch.setattr(gate, "_disk_reason", lambda host, failed_proofs=None, **kwargs: None)
-        monkeypatch.setattr(gate, "expected_phase_seconds", lambda: 60)
+        monkeypatch.setattr(gate, "expected_phase_seconds", lambda phase=None: 60)
         monkeypatch.setattr(backup, "_configured_backup_timeout_seconds", lambda: 3600)
         yield path, clock
 

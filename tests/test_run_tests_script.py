@@ -2986,3 +2986,27 @@ def test_changed_only_scope_runs_exactly_the_measured_owners_or_escalates(tmp_pa
     assert result.returncode == 0, result.stdout + result.stderr
     assert f"unmapped: {changed}" in result.stdout
     assert f"{test_root}/ -v" in escalated_log.read_text()
+
+
+def test_changed_only_includes_nested_imports_and_patches(tmp_path):
+    root = tmp_path / "tests"
+    nested = root / "recovery_oracle"
+    nested.mkdir(parents=True)
+    (root / "test_write_queue.py").touch()
+    (nested / "test_import.py").write_text("from brainlayer import (\n    queue_io as queue,\n)\n")
+    (nested / "test_patch.py").write_text('patch("brainlayer.queue_io.enqueue_store")\n')
+    (nested / "test_other.py").write_text("from brainlayer import queue_io_other\n")
+    (root / "test_engine.py").write_text("import brainlayer.queue_io\n")
+    (root / "test_eval_framework.py").write_text("import brainlayer.queue_io\n")
+    env, log = _cli_root_env(tmp_path, root)
+    env["BRAINLAYER_CHANGED_FILES"] = "src/brainlayer/queue_io.py"
+    result = _run_cli_root_script(env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    args = log.read_text()
+    assert str(nested / "test_import.py") in args
+    assert str(nested / "test_patch.py") in args
+    assert "test_other.py" not in args
+    assert str(root / "test_engine.py") not in args.split()
+    assert f"--ignore={root / 'test_engine.py'}" in args.split()
+    assert args.split().count(str(root / "test_eval_framework.py")) == 1
+    assert str(root / "test_eval_framework.py") not in args.splitlines()[0].split()

@@ -4839,7 +4839,11 @@ def run_backup(
                         Path(local["snapshot"]),
                         local.get("sentinel_snapshot_chunks"),
                     )
-                    return reuse(local)
+                else:
+                    # An intact local copy belongs to its original destination. Do not
+                    # resume it under this machine or append a new receipt for it.
+                    nothing_pending = True
+                return reuse(local)
         if phase == "upload":
             expected_sha = os.environ.get("BRAINLAYER_BACKUP_UPLOAD_SHA256")
             if local is None or (local.get("uploaded") is True and local.get("verified") is True):

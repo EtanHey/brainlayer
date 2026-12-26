@@ -30,6 +30,7 @@ def same_date(tmp_path, monkeypatch, local_clock):
     receipt = dict(
         db=str(db),
         snapshot=str(archive),
+        sentinel_snapshot_chunks=1,
         snapshot_created_at=created.isoformat(),
         attempted_at=created.isoformat(),
         machine_id="test-machine",
@@ -272,7 +273,7 @@ def test_same_date_verified_archive_reused(tmp_path, monkeypatch, capsys, phase,
     from brainlayer import backup_heavy_gate, job_alerts
 
     monkeypatch.setattr(backup_heavy_gate, "backup_heavy_gate", lambda **kw: nullcontext())
-    monkeypatch.setattr(backup_heavy_gate, "expected_phase_seconds", lambda: 1)
+    monkeypatch.setattr(backup_heavy_gate, "expected_phase_seconds", lambda phase=None: 1)
 
     alerts = []
     monkeypatch.delenv(backup.BACKUP_SUPERVISED_CHILD_ENV, raising=False)
@@ -357,7 +358,10 @@ def test_damaged_same_day_archive_stays_and_blocks_a_second_snapshot(tmp_path, m
 def test_snapshot_for_another_place_gets_no_receipt_for_this_one(same_date, place):
     lane = same_date
     backup._append_json_log(lane.log, lane.receipt | {place: "earlier", "uploaded": False, "verified": False})
-    backup.run_backup(db_path=lane.db, staging_dir=lane.staging, log_path=lane.log, phase="snapshot")
+    before = lane.log.read_bytes()
+    result = backup.run_backup(db_path=lane.db, staging_dir=lane.staging, log_path=lane.log, phase="snapshot")
+    assert result[place] == "earlier" and result["status"] == "reused"
+    assert lane.log.read_bytes() == before
     assert {row[place] for row in backup._read_backup_receipts(lane.log)} == {"earlier"}
     context = {key: lane.receipt[key] for key in ("db", "machine_id", "drive_folder", "backup_log_provenance")}
     assert backup._local_upload_receipt(lane.log, context, lane.staging) is None

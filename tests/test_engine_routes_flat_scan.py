@@ -193,11 +193,13 @@ def test_only_primary_read_interruption_warns(store, tmp_path, monkeypatch, stop
     # Exercise SQLite's progress handler even on tiny statements. Keep this
     # wrapped reader on the single-statement path and skip vector retrieval.
     monkeypatch.setattr(_Model, "embed_query", lambda self, query: None)
-    monkeypatch.setattr(search_repo, "_BRAINBAR_HELPER_OPERATIONAL_FTS_BUDGET_MS", 0.0)
+    # A zero budget can interrupt SQLite during prepare, before the execution
+    # trace sees the operational query. Expire it as the third statement starts.
+    monkeypatch.setattr(search_repo, "_BRAINBAR_HELPER_OPERATIONAL_FTS_BUDGET_MS", 1.0)
     trace = _trace_fts(
         store,
         monkeypatch,
-        query_times=(0.6,) if stop == "primary" else (0.0,),
+        query_times=(0.6,) if stop == "primary" else (0.0, 0.0, 0.002),
         opening_error=apsw.InterruptError if stop == "opening" else None,
     )
     args = {"query": "invented note", "consumer": "orchestrator", "include_operational": stop == "operational"}

@@ -280,6 +280,16 @@
         "target": "subprocess.run"
       }
     },
+    "0d243ee6b3ba13c5706fa46aa2553569b264a9875faa007fbed2b7602f909fb0": {
+      "non_cloud_purpose": "Open the disposable notes.db to measure local SQLite query plans on generated notes.",
+      "site": {
+        "call_sha256": "faaa7c2de9dbd5a92aa9401a900c523bd14c337911fe31e9b2ea33a95ad75263",
+        "kind": "generic_send",
+        "owner": "<module>",
+        "path": "scripts/benchmark_search_statistics.py",
+        "target": "sqlite3.connect"
+      }
+    },
     "0d7e89af6f62a00ebad507484b106a79557fd3caef904abc09e8c79b916aa1ef": {
       "non_cloud_purpose": "Operator-only live Codex App MCP probe over the existing daemon AF_UNIX WebSocket control socket. Uses local thread/start, turn/start, thread/read and own-turn interrupt; does not create a listener or connect an Internet model endpoint. The installed agent retains its own provider configuration and may invoke its model provider; no BrainLayer production model backend is restored. Site: <module>.AppSocket.rpc self.send.",
       "site": {
@@ -2322,16 +2332,6 @@
         "target": "socket.socket().send"
       }
     },
-    "48649f35bc97c7cc3032eb2fe9793e3439dce18e90e6012a667605dde742bad2": {
-      "non_cloud_purpose": "Opens a private temporary copy of a local SQLite session store, or an unused store read-only, to check and copy its tables; no network.",
-      "site": {
-        "call_sha256": "c7d8da3b34877188f8313708196afb3906ad838a6ff63b2e6e85690c2e7e044e",
-        "kind": "generic_send",
-        "owner": "<module>.reading",
-        "path": "src/brainlayer/session_stores.py",
-        "target": "sqlite3.connect"
-      }
-    },
     "4898f8475525eb19152098cd119c73abf2fd7bfe14ca550692c42485657e8337": {
       "non_cloud_purpose": "Retained Drive/OAuth backup and local backup supervision, not a model API",
       "site": {
@@ -2590,6 +2590,16 @@
         "owner": "<module>",
         "path": "src/brainlayer/supervisor_child.py",
         "target": "import ctypes"
+      }
+    },
+    "519bdda065c6f997770c91f2643b8bd3e5bedf25b20765cec00d20c114e5549d": {
+      "non_cloud_purpose": "Handle a failed local CPU count query and use the OS CPU count for indexing.",
+      "site": {
+        "call_sha256": "cc683a58fabd9cf77fdd68bfe74e2a582706ccd4edb71e3d47fa4b6254b91911",
+        "kind": "callable_reference",
+        "owner": "<module>.index_max_load",
+        "path": "src/brainlayer/hotlane_budget.py",
+        "target": "subprocess.SubprocessError"
       }
     },
     "51f3406a09fcb048394d2d80659c1d3a6e3fcb9b32206bd33cf21fa647fd71d7": {
@@ -6570,6 +6580,16 @@
         "path": "brain-bar/Sources/BrainBarDaemon/BrainBusClient.swift"
       }
     },
+    "c523ec434dd969b961e85260c1ea32f561f126ee73e6c0dfb4bf0106475bf616": {
+      "non_cloud_purpose": "Run sysctl locally to measure the number of performance cores for indexing and backlog admission.",
+      "site": {
+        "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/hotlane_budget.py",
+        "target": "import subprocess"
+      }
+    },
     "c55344aac21699ba19a9f0fea59efdeb28b5e96455edf00c9fb7b95f2c745386": {
       "non_cloud_purpose": "Read only local kernel boot identity: Darwin libc sysctlbyname kern.boottime (timeval buffer), or Linux boot_id file. No subprocess/network/model sender.",
       "site": {
@@ -7708,6 +7728,16 @@
         "owner": "<module>",
         "path": "scripts/retirement_probe.py",
         "target": "import importlib"
+      }
+    },
+    "ec6c0311ab2bafbcdaed9ef6ebfcb76ef784a51a5f8d28b7b4bf952b6346f9da": {
+      "non_cloud_purpose": "Read hw.perflevel0.physicalcpu with local sysctl to set the load limit.",
+      "site": {
+        "call_sha256": "59756f9d2cdaeeb1a40780b23dc363d9fa712c2a3b06f57ddf9a96f23cd4738a",
+        "kind": "child_process",
+        "owner": "<module>._performance_cores",
+        "path": "src/brainlayer/hotlane_budget.py",
+        "target": "subprocess.check_output"
       }
     },
     "ed06b0fdd77c73399e8838c3b10e3249bffe2ed7c46aa4931386820000f2b7b8": {

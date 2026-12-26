@@ -302,9 +302,9 @@ def test_index_and_head_in_both_listings(checkout, monkeypatch):
     calls = []
     original = subprocess.check_output
 
-    def count(*args, **kwargs):
-        calls.append(args)
-        return original(*args, **kwargs)
+    def count(command, **kwargs):
+        calls.append(command)
+        return original(command, **kwargs)
 
     monkeypatch.setattr(subprocess, "check_output", count)
     inventory = replay.inventory_fallbacks(checkout.parent, scope_map={})

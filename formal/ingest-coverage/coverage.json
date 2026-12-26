@@ -1,4 +1,5 @@
 {
+  "release_1639_join_note": "2026-12-26. The latest transcript receipt is checked before slow exits. Watcher stall reporting stays at line 2140.",
   "release_1639_note": "2026-12-26: Checked deferred watcher progress, stall reporting and maintenance recovery against the merged watcher and health files. No model change.",
   "backup_floor_note": "#681: Re-read health_facts.py CHECK_FOR_CODE and watcher_health_observation. Only the backup note changed, with no ingest transition change.",
   "pinned_at": "fix/ingest merged with main 76f3d13a (#1786 Antigravity)",
@@ -32,10 +33,10 @@
     },
     {
       "path": "src/brainlayer/health_check.py",
-      "sha256": "116ebcd14507c9509a6a7b0b851ea92219cfe6bd9e2a234641fb2941fbe0b0aa"
+      "sha256": "36114b204cb1707bd21ec98ab52ddf5f8c3a79f77f4eb08f2a9d400818a1b592"
     }
   ],
-  "transcript_run_note": "2026-12-26 QA3. health_check.py:1792-1797 pairs transcript coverage with the latest completed run. The watcher_stalled emission at 2139 and census, ingest facts, clocks and verdict transitions are unchanged.",
+  "transcript_run_note": "2026-12-26 QA3. health_check.py:1793-1798 pairs transcript coverage with the latest completed run. The watcher_stalled emission at 2139 and census, ingest facts, clocks and verdict transitions are unchanged.",
   "actions": {
     "Tick.polls / writes": "watcher.py:3319 _publish_poll_activity retains the last measured updated_at and completed diagnostics; :3706 poll_once keeps the first unfinished start across errors; :4053-4067 completes the poll only when the queue is no longer reporting a publication failure; :3380 publishes the completed snapshot.",
     "Tick.progress (lag, coverage, dbfail, rootgone, drift)": "watcher.py:1884 BatchIndexer._do_flush confirms only callback watermarks and retains failed batches; :2891 _record_file_ingestion_failure records file faults. watcher_bridge.py:create_flush_callback returns watermarks after successful durable queue publication in arbitrated mode; filesystem replay and offsets are verified in tests/test_watcher_durable_flush.py",
