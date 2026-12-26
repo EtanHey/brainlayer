@@ -211,6 +211,16 @@ map_changed_files_to_pytests() {
         append_unique "$TEST_ROOT/test_git_env_containment.py"
         ;;
     esac
+    case "$changed" in
+      hooks/brainbar-stop-index.py|src/brainlayer/drain.py|src/brainlayer/queue_io.py)
+        for rel in test_drain_hook_fields.py test_stop_hook_queue.py test_stop_hook_created_at.py test_hook_write_scrub.py test_number_mask.py test_fallback_text.py test_conditional_hooks.py test_write_queue.py; do
+          if [ -f "$TEST_ROOT/$rel" ]; then
+            append_unique "$TEST_ROOT/$rel"
+            mapped=1
+          fi
+        done
+        ;;
+    esac
     # The reviewed inventory binds sites in every policy-covered source.
     if grep -Fq -- "\"path\": \"$changed\"" "$ROOT_DIR/scripts/retirement_policy.json"; then
       for test_path in "$TEST_ROOT"/test_retirement_*.py; do

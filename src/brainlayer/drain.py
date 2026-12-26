@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from collections import Counter
@@ -590,15 +591,17 @@ def _probe_event(conn: apsw.Connection, event: dict[str, Any]) -> _DuplicateProb
             content = mask_for_storage(content)
         content_type = event.get("content_type") or "assistant_text"
         hidden = is_hidden_source_class(normalize_source_class(event.get("source_class")))
-    elif kind in ("store_memory", "hook_chunk"):
+    elif kind == "store_memory":
         content = scrub_for_storage(content)[0].strip()
-        if kind == "store_memory":
-            created_at = _event_created_at(event)
-            content_type = event.get("memory_type", "note")
-        else:
-            content_type = "assistant_text"
-            if not created_at and event.get("timestamp") is not None:
-                created_at = datetime.fromtimestamp(float(event["timestamp"]), timezone.utc).isoformat()
+        created_at = _event_created_at(event)
+        content_type = event.get("memory_type", "note")
+    elif kind == "hook_chunk":
+        content = scrub_for_storage(
+            str(event["content"]), numbers="content" not in (event.get(MASKED_FIELDS_KEY) or ())
+        )[0]
+        content_type = "assistant_text"
+        if not created_at and event.get("timestamp") is not None:
+            created_at = datetime.fromtimestamp(float(event["timestamp"]), timezone.utc).isoformat()
     else:
         return None
     if not created_at:
@@ -1349,15 +1352,15 @@ def _apply_hook(conn: apsw.Connection, event: dict[str, Any], probe: _DuplicateP
     if raw_content is None:
         logger.warning("Skipping malformed hook event without content")
         return ApplyResult()
-    content = str(raw_content).strip()
-    if not content:
+    content = str(raw_content)
+    if not content.strip():
         logger.warning("Skipping malformed hook event with empty content")
         return ApplyResult()
     # A legacy queue line may still need both passes. Always check secrets again.
     already_masked = event.get(MASKED_FIELDS_KEY) or ()
     content, scrub_metadata = scrub_for_storage(content, numbers="content" not in already_masked)
     scrub_metadata = merge_scrub_metadata(scrub_metadata, event.get("metadata") or {})
-    content = sqlite_text(content.strip())
+    content = sqlite_text(content)
     # Truncated digest that NAMES the chunk (id suffix + queue key). It is not a
     # content hash: the content_hash column is filled by the canonical contract.
     id_digest = event.get("content_hash") or hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest()[:16]
@@ -1370,7 +1373,12 @@ def _apply_hook(conn: apsw.Connection, event: dict[str, Any], probe: _DuplicateP
         source_file=source_file,
         reject_precompact=True,
     )
-    if recursive_reason:
+    # Stop carries assistant prose, which can quote the protocol or describe an outage.
+    quoted_by_stop = event.get("stop_turn") is True and recursive_reason in (
+        "jsonrpc_message",
+        "brainlayer_mcp_unavailable_diagnostic",
+    )
+    if recursive_reason and not quoted_by_stop:
         logger.warning("Skipping recursive MCP hook event: %s", recursive_reason)
         return ApplyResult()
     ts_raw = event.get("timestamp")
@@ -1384,12 +1392,16 @@ def _apply_hook(conn: apsw.Connection, event: dict[str, Any], probe: _DuplicateP
         if event.get("created_at")
         else datetime.fromtimestamp(timestamp, timezone.utc).isoformat()
     )
+    metadata = {"session_id": session_id, "id_digest": id_digest}
+    if isinstance(event.get("cwd"), str) and isinstance(event.get("has_prompt"), bool):
+        metadata.update(cwd=event["cwd"], has_prompt=event["has_prompt"])
+    metadata.update(scrub_metadata)
     stored_chunk_id = _insert_or_merge_chunk(
         conn,
         {
             "id": chunk_id,
             "content": content,
-            "metadata": json.dumps({"session_id": session_id, "id_digest": id_digest, **scrub_metadata}),
+            "metadata": json.dumps(metadata),
             "source_file": source_file,
             "project": event.get("project"),
             "content_type": "assistant_text",
@@ -1687,6 +1699,19 @@ def _drain_operation(events: list[dict[str, Any]], default: str) -> str:
     return "rewind_archive" if kinds == {"rewind_archive"} else default
 
 
+def _clean_stop_temporaries(queue_dir: Path) -> None:
+    """Killed publishers leave unpublished bytes. Never consume them as notes."""
+    cutoff = time.time() - 86400
+    for path in queue_dir.glob("stop-hook-*.tmp"):
+        if not re.fullmatch(r"stop-hook-[0-9]+-[0-9a-f]{32}\.tmp", path.name):
+            continue
+        try:
+            if path.stat().st_mtime < cutoff:
+                path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("Cannot retire stale Stop temporary (%s)", type(exc).__name__)
+
+
 def _has_high_priority_queue_files(queue_dir: Path) -> bool:
     try:
         return any(not _is_enrichment_queue_file(path) for path in queue_dir.glob("*.jsonl"))
@@ -1878,6 +1903,7 @@ def burn_drain_once(
     result = BurnDrainResult()
     lock_fd = _acquire_queue_lock(queue_dir)
     try:
+        _clean_stop_temporaries(queue_dir)
         files = _select_priority_queue_files(list(queue_dir.glob("*.jsonl")), batch_size, cap_enrichment=False)
         if not files:
             return result
@@ -2094,6 +2120,7 @@ def drain_once(
 
     lock_fd = _acquire_queue_lock(queue_dir)
     try:
+        _clean_stop_temporaries(queue_dir)
         files = _select_priority_queue_files(list(queue_dir.glob("*.jsonl")), batch_size)
         if not files:
             _record_drain_unblocked(db_path, log_path, blocked_reporter)
