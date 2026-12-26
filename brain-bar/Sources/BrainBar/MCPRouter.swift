@@ -1314,6 +1314,9 @@ final class MCPRouter: @unchecked Sendable {
         guard let content = args["content"] as? String else {
             throw ToolError.missingParameter("content")
         }
+        guard !content.utf8.contains(0) else {
+            throw ToolError.schemaValidation("content contains an embedded NUL (U+0000)")
+        }
         let tags = args["tags"] as? [String] ?? []
         let importance = args["importance"] as? Int ?? 5
         let project = args["project"] as? String
@@ -1344,7 +1347,8 @@ final class MCPRouter: @unchecked Sendable {
                 callerModel: callerModel
             )
         }
-        let hadPendingStoresBeforeAttempt = db.pendingStoreQueueSnapshot().depth > 0
+        let hadPendingStoresBeforeAttempt = try db.hasPendingStoresForRequest()
+        let retryDrain = { self.scheduleDrainForExistingPendingStores(db: db) }
         do {
             switch try db.storeOrQueueWithinBudget(
                 content: content,
@@ -1358,7 +1362,7 @@ final class MCPRouter: @unchecked Sendable {
                 retries: Self.mcpStoreRetries
             ) {
             case .stored(let stored):
-                let flushedStores = db.flushPendingStores()
+                let flushedStores = db.flushPendingStores(onRequestLockFailure: retryDrain)
                 announceFlushed(flushedStores)
                 return ToolOutput(
                     text: Formatters.formatStoreResult(
@@ -1394,7 +1398,8 @@ final class MCPRouter: @unchecked Sendable {
                     ? db.flushPendingStores(
                         excludingChunkIDs: [chunkID],
                         busyTimeoutMillis: Self.mcpStoreBusyTimeoutMillis,
-                        retries: Self.mcpStoreRetries
+                        retries: Self.mcpStoreRetries,
+                        onRequestLockFailure: retryDrain
                     )
                     : []
                 announceFlushed(flushedStores)
@@ -1574,7 +1579,8 @@ final class MCPRouter: @unchecked Sendable {
             project: project,
             conversationID: conversationID,
             callerModel: callerModel,
-            reason: reason
+            reason: reason,
+            lockDeadline: BrainDatabase.requestQueueDeadline
         )
         return queuedBrainStoreOutput(
             queueID: queued.queueID,

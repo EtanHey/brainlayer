@@ -1099,6 +1099,95 @@ final class SocketIntegrationTests: XCTestCase {
         XCTAssertEqual(idleInfo?["backupSnapshotInProgress"] as? Bool, false)
     }
 
+    private func assertStoreCanRetryWhileQueueLocked(on fd: Int32, queue: URL) throws {
+        let path = queue.deletingLastPathComponent().appendingPathComponent(".\(queue.lastPathComponent).lock")
+        let lock = open(path.path, O_CREAT | O_RDWR, 0o600)
+        guard lock >= 0 else { return XCTFail("cannot open queue lock") }
+        defer { close(lock) }
+        let deadline = DispatchTime.now() + .seconds(1)
+        while flock(lock, LOCK_EX | LOCK_NB) != 0 {
+            guard errno == EWOULDBLOCK, DispatchTime.now() < deadline else { return XCTFail("cannot hold queue lock") }
+            Thread.sleep(forTimeInterval: 0.002)
+        }
+        try assertStoreCanRetry(on: fd)
+    }
+
+    private func assertStoreCanRetry(on fd: Int32) throws {
+        try sendMCPRequest(on: fd, request: [
+            "jsonrpc": "2.0", "id": 76, "method": "tools/call",
+            "params": ["name": "brain_store", "arguments": ["content": "blocked store"]],
+        ])
+        XCTAssertTrue(BrainBarLifecycleWatchdog.socketAnswersPing(path: testSocketPath, timeout: 1))
+        let response = try readMCPMessage(fd: fd, timeout: 1)
+        let result = try XCTUnwrap(response["result"] as? [String: Any])
+        XCTAssertEqual(result["isError"] as? Bool, true)
+        XCTAssertNil(result["status"])
+        XCTAssertNil(result["chunk_id"])
+        let text = (result["content"] as? [[String: Any]])?.first?["text"] as? String ?? ""
+        XCTAssertTrue(text.contains("ERROR") && text.contains("Retry"), text)
+    }
+
+    func testBrainStoreBoundsLocalQueueLockBehindAnotherAppend() throws {
+        try withServerOpeningItsOwnStore { _ in
+            let fd = try connectClient()
+            defer { close(fd) }
+            try initializeClient(fd: fd, name: "local-lock-test")
+            let database = try XCTUnwrap(db)
+            let entered = DispatchSemaphore(value: 0)
+            let release = DispatchSemaphore(value: 0)
+            let finished = DispatchSemaphore(value: 0)
+            database.pendingStoreSyncForTesting = { descriptor in
+                entered.signal()
+                XCTAssertEqual(release.wait(timeout: .now() + 5), .success)
+                try BrainDatabase.syncPendingStoreDescriptor(descriptor)
+            }
+            DispatchQueue.global().async {
+                defer { finished.signal() }
+                do {
+                    try database.queuePendingStore(content: "other writer", tags: [], importance: 5, source: "mcp")
+                } catch { XCTFail("Queue fixture failed: \(error)") }
+            }
+            defer {
+                release.signal()
+                release.signal() // file and directory sync
+                XCTAssertEqual(finished.wait(timeout: .now() + 5), .success)
+                database.pendingStoreSyncForTesting = nil
+            }
+            XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+            try assertStoreCanRetry(on: fd)
+        }
+    }
+
+    func testBrainStoreQueueLockDoesNotBlockSocketOrLoseCommittedReceipt() throws {
+        try withServerOpeningItsOwnStore { queue in
+            let fd = try connectClient()
+            defer { close(fd) }
+            try initializeClient(fd: fd, name: "lock-test")
+            try assertStoreCanRetryWhileQueueLocked(on: fd, queue: queue)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: queue.path))
+            XCTAssertEqual(try queryString("SELECT COUNT(*) FROM chunks", on: db.dbHandle), "0")
+
+            // Take the lock after the preflight, before the post-commit drain.
+            let subscriber = try subscribe(agent: "after-commit", tags: ["waiting"])
+            defer { close(subscriber) }
+            let lock = open(queue.deletingLastPathComponent().appendingPathComponent(".pending-stores.jsonl.lock").path,
+                            O_RDWR)
+            defer { close(lock) }
+            let pending = Data(#"{"content":"still waiting","tags":["waiting"],"importance":5,"source":"mcp"}"#.utf8)
+            db.onStoreTransactionForTesting = {
+                XCTAssertEqual(flock(lock, LOCK_EX | LOCK_NB), 0)
+                do { try pending.write(to: queue) } catch { XCTFail("Cannot seed pending line: \(error)") }
+            }
+            defer { db.onStoreTransactionForTesting = nil }
+            let receipt = try store(on: fd, id: 77, content: "committed", tags: [])
+            XCTAssertEqual(receipt["status"] as? String, "STORED")
+            XCTAssertEqual(try queryString("SELECT COUNT(*) FROM chunks WHERE content='committed'", on: db.dbHandle), "1")
+            db.onStoreTransactionForTesting = nil
+            XCTAssertEqual(flock(lock, LOCK_UN), 0)
+            try assertNextNotification(on: subscriber, content: "still waiting", tags: ["waiting"])
+        }
+    }
+
     func testBrainStoreDuringBackupIsDurablyDeferredAndDrainsAfterSnapshot() throws {
         server.stop()
         db.close()
@@ -1128,6 +1217,8 @@ final class SocketIntegrationTests: XCTestCase {
         ])
         let subscription = try readMCPMessage(fd: subscriberFD, timeout: 2)
         XCTAssertNil(subscription["error"])
+        let secondFD = try subscribe(agent: "second-recipient", tags: ["second"])
+        defer { close(secondFD) }
         let progressGate = SQLiteProgressGate()
         sqlite3_progress_handler(
             writeDatabase.dbHandle, 1, blockSQLiteProgress,
@@ -1153,6 +1244,7 @@ final class SocketIntegrationTests: XCTestCase {
         let storeFD = try connectClient()
         defer { close(storeFD) }
         try initializeClient(fd: storeFD, name: "snapshot-store-client")
+        try assertStoreCanRetryWhileQueueLocked(on: storeFD, queue: writeDatabase.pendingStoreQueuePathForReceipt())
         let content = "store during snapshot \(UUID().uuidString)"
         let storeRequest: [String: Any] = [
             "jsonrpc": "2.0", "id": 81, "method": "tools/call",
@@ -1186,6 +1278,22 @@ final class SocketIntegrationTests: XCTestCase {
         XCTAssertEqual(retryDuringResult["queue_id"] as? String, receipt["queue_id"] as? String)
         XCTAssertEqual(writeDatabase.pendingStoreQueueSnapshot().depth, 1)
 
+        func sendToSecond(_ tags: [String]) throws -> [String: Any] {
+            try sendMCPRequest(on: storeFD, request: [
+                "jsonrpc": "2.0", "id": 83, "method": "tools/call",
+                "params": ["name": "brain_store", "arguments": [
+                    "content": content, "project": "snapshot-test", "tags": tags
+                ] as [String: Any]],
+            ])
+            return try XCTUnwrap(try readMCPMessage(fd: storeFD, timeout: 2)["result"] as? [String: Any])
+        }
+        let second = try sendToSecond(["second", madeUpToken])
+        let reordered = try sendToSecond(["[REDACTED:github]", "second"])
+        XCTAssertEqual(second["status"] as? String, "DEFERRED")
+        XCTAssertNotEqual(second["queue_id"] as? String, receipt["queue_id"] as? String)
+        XCTAssertEqual(second["queue_id"] as? String, reordered["queue_id"] as? String)
+        XCTAssertEqual(writeDatabase.pendingStoreQueueSnapshot().depth, 2)
+
         progressGate.release.signal()
         let backupResponse = try readMCPMessage(fd: backupFD, timeout: 2)
         XCTAssertNil(backupResponse["error"])
@@ -1194,6 +1302,12 @@ final class SocketIntegrationTests: XCTestCase {
             Thread.sleep(forTimeInterval: 0.05)
         }
         XCTAssertEqual(writeDatabase.pendingStoreQueueSnapshot().depth, 0)
+        let secondPush = try readMCPMessage(fd: secondFD, timeout: 2)
+        let params = try XCTUnwrap(secondPush["params"] as? [String: Any])
+        XCTAssertEqual(params["content"] as? String, content)
+        XCTAssertEqual((params["meta"] as? [String: Any])?["tags"] as? String, "second,[REDACTED:github]")
+        let secondID = try XCTUnwrap(second["chunk_id"] as? String)
+        XCTAssertEqual(try writeDatabase.getChunk(id: secondID)?["id"] as? String, chunkID)
         var notificationBytes = Data()
         var notificationBuffer = [UInt8](repeating: 0, count: 65_536)
         let notificationDeadline = Date().addingTimeInterval(1)
@@ -2065,13 +2179,19 @@ final class SocketIntegrationTests: XCTestCase {
 
     func testARepeatReplayedInTheBackgroundReachesOnlyTheAgentItIsAddressedTo() throws {
         try withTwoAgents { a, b, publisher, _ in
-            _ = try store(on: publisher, id: 3, content: "please continue", tags: ["to-a"])
+            let first = try store(on: publisher, id: 3, content: "please continue", tags: ["to-a"])
             db.failNextStoreWithBusyForTesting = true
             let deferred = try store(on: publisher, id: 4, content: "please continue", tags: ["to-b"])
             XCTAssertEqual(deferred["status"] as? String, "DEFERRED")
 
             try assertNextNotification(on: b, content: "please continue", tags: ["to-b"], rowTags: ["to-a"])
             try assertNextNotification(on: a, content: "please continue", tags: ["to-a"])
+            let promised = try XCTUnwrap(deferred["chunk_id"] as? String)
+            let reopened = BrainDatabase(path: tempDBPath)
+            defer { reopened.close() }
+            XCTAssertEqual(try reopened.getChunk(id: promised)?["id"] as? String, first["chunk_id"] as? String)
+            let expanded = try reopened.expandChunk(id: promised)
+            XCTAssertEqual((expanded["target"] as? [String: Any])?["content"] as? String, "please continue")
         }
     }
 
@@ -2226,12 +2346,15 @@ final class SocketIntegrationTests: XCTestCase {
             ]
             try JSONSerialization.data(withJSONObject: line).write(to: queue)
 
-            _ = try store(on: clients.publisher, id: 3, content: "this one starts the replay", tags: ["unrelated"])
+            db.failNextStoreWithBusyForTesting = true
+            let receipt = try store(on: clients.publisher, id: 3, content: "append before replay", tags: ["agent-message"])
+            XCTAssertEqual(receipt["status"] as? String, "DEFERRED")
 
             try assertNextNotification(
                 on: clients.subscriber,
                 content: "queued [REDACTED:github] here", tags: ["agent-message", "[REDACTED:github]"], importance: 4
             )
+            try assertNextNotification(on: clients.subscriber, content: "append before replay", tags: ["agent-message"])
         }
     }
 

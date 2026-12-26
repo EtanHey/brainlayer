@@ -2029,7 +2029,9 @@ def _status_count_pending_store_lines(db_path: Path) -> int | None:
     try:
         if not pending_path.exists():
             return 0
-        return len([line for line in pending_path.read_text(encoding="utf-8").splitlines() if line.strip()])
+        # Replay retains damaged records. Count them without decoding or rewriting them.
+        with pending_path.open("rb") as handle:
+            return sum(1 for line in handle if line.strip())
     except OSError:
         return None
 

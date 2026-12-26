@@ -2323,6 +2323,56 @@ No results found.
 
     // MARK: - brain_store queue fallback
 
+    func testBrainStoreRejectsNULBeforeAcceptanceAndKeepsOldLine() throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("brainbar.db").path
+        let queue = dir.appendingPathComponent("pending-stores.jsonl")
+        let restore = setPendingStoreQueuePath(queue)
+        defer { restore() }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let router = MCPRouter(profile: "full", dbPath: path)
+        router.setDatabase(db)
+        let request = toolCall(id: 1, name: "brain_store", arguments: ["content": "left\u{0}right"])
+        for backup in [false, true] {
+            let response = router.handle(request, deferStoreForBackup: backup)
+            let result = try XCTUnwrap(response["result"] as? [String: Any])
+            XCTAssertEqual(result["isError"] as? Bool, true)
+            XCTAssertNil(result["status"])
+            XCTAssertNil(result["chunk_id"])
+            let text = (result["content"] as? [[String: Any]])?.first?["text"] as? String ?? ""
+            XCTAssertTrue(text.contains("REJECTED") && text.contains("NUL"), text)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: queue.path))
+        let legacy = Data(#"{"content":"left\u0000right","tags":[],"importance":5,"source":"mcp"}"#.utf8)
+        try legacy.write(to: queue)
+        let response = router.handle(toolCall(id: 2, name: "brain_store", arguments: ["content": "whole"]))
+        XCTAssertEqual((response["result"] as? [String: Any])?["status"] as? String, "STORED")
+        XCTAssertEqual(try chunkContents(path: path), ["whole"])
+        XCTAssertEqual(try Data(contentsOf: queue), legacy + Data([10]))
+    }
+
+    func testDeferredAppendAfterTornTailCanReplay() throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("brainbar.db").path
+        let queue = dir.appendingPathComponent("pending-stores.jsonl")
+        let restore = setPendingStoreQueuePath(queue)
+        defer { restore() }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let router = MCPRouter(profile: "full", dbPath: path)
+        let torn = Data([0x7b, 0xc3, 0x28])
+        try torn.write(to: queue)
+        let response = router.handle(toolCall(id: 1, name: "brain_store", arguments: ["content": "whole"]),
+                                     deferStoreForBackup: true)
+        XCTAssertEqual((response["result"] as? [String: Any])?["status"] as? String, "DEFERRED")
+        XCTAssertEqual(db.flushPendingStores().count, 1)
+        XCTAssertEqual(try chunkContents(path: path), ["whole"])
+        XCTAssertEqual(try Data(contentsOf: queue), torn + Data([10]))
+    }
+
     func testDeferredReceiptSyncsAncestorsCreatedByRouterSnapshot() throws {
         let tempDir = makeTempTestDirectory()
         defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -2435,7 +2485,10 @@ No results found.
             release.signal()
         }
         XCTAssertEqual(finished.wait(timeout: .now() + 5), .success)
-        let retained = try Data(contentsOf: queuePath)
+        // Roll back the separator too, including when only the directory sync failed.
+        var retained = try Data(contentsOf: queuePath)
+        XCTAssertEqual(retained.popLast(), 10)
+        try retained.write(to: queuePath)
         for failureIndex in 1...2 {
             var syncCount = 0
             db.pendingStoreSyncForTesting = { fd in
@@ -3024,6 +3077,56 @@ No results found.
             1,
             "retrying a durable DEFERRED receipt must not create a second chunk"
         )
+    }
+
+    func testDeferredRepeatUnderSQLiteLockStillResolvesAfterBarrierFailureAndRestart() throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("brainbar.db").path
+        let queue = dir.appendingPathComponent("pending-stores.jsonl")
+        let restore = setPendingStoreQueuePath(queue)
+        defer { restore() }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let drains = DispatchQueue(label: "test.deferred-repeat")
+        drains.suspend()
+        defer { drains.resume(); drains.sync {} }
+        let router = MCPRouter(profile: "full", pendingStoreDrainQueue: drains)
+        router.setDatabase(db)
+        let session = router.makePaletteSession()
+        let request = toolCall(id: 1, name: "brain_store", arguments: ["content": "twice", "project": "repeat"])
+        let first = try XCTUnwrap(router.handle(request, session: session)["result"] as? [String: Any])
+        let original = try XCTUnwrap(first["chunk_id"] as? String)
+        var writer: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(path, &writer, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil), SQLITE_OK)
+        let handle = try XCTUnwrap(writer)
+        defer { sqlite3_close(handle) }
+        XCTAssertEqual(sqlite3_exec(handle, "BEGIN IMMEDIATE", nil, nil, nil), SQLITE_OK)
+        let repeatResult = try XCTUnwrap(router.handle(request, session: session)["result"] as? [String: Any])
+        XCTAssertEqual(sqlite3_exec(handle, "ROLLBACK", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(repeatResult["status"] as? String, "DEFERRED")
+        let promised = try XCTUnwrap(repeatResult["chunk_id"] as? String)
+        let before = try Data(contentsOf: queue)
+        db.pendingStoreReplayDurabilityBarrierForTesting = {
+            throw BrainDatabase.DBError.exec(SQLITE_IOERR, "injected sync failure")
+        }
+        XCTAssertEqual(db.flushPendingStores().map(\.storedChunk.chunkID), [original])
+        XCTAssertEqual(try Data(contentsOf: queue), before)
+        db.close()
+
+        let restarted = BrainDatabase(path: path)
+        defer { restarted.close() }
+        XCTAssertTrue(restarted.flushPendingStores().isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: queue.path))
+        XCTAssertEqual(try chunkContents(path: path), ["twice"])
+        XCTAssertEqual(try restarted.getChunk(id: promised)?["id"] as? String, original)
+        let reader = MCPRouter(profile: "full")
+        reader.setDatabase(restarted)
+        let expand = toolCall(id: 2, name: "brain_expand", arguments: ["chunk_id": promised])
+        XCTAssertTrue(try toolText(reader.handle(expand)).contains("twice"))
+        XCTAssertEqual(try restarted.updateChunk(id: promised, tags: ["found"]), ["found"])
+        XCTAssertTrue(try restarted.archiveChunk(id: promised))
+        XCTAssertNotNil(try restarted.getChunk(id: original)?["archived_at"] as? String)
     }
 
     func testBrainStoreMCPWriteBudgetQueuesPromptlyUnderSQLiteLock() throws {
@@ -3783,9 +3886,11 @@ No results found.
         let db = BrainDatabase(path: tempDir.appendingPathComponent("brainbar.db").path)
         defer { db.close() }
 
-        func queue(project: String, conversation: String) throws -> (queueID: String, queuedAt: String, chunkID: String) {
+        func queue(
+            project: String, conversation: String, tags: [String] = ["retry"]
+        ) throws -> (queueID: String, queuedAt: String, chunkID: String) {
             try db.queuePendingStore(
-                content: "same retry payload", tags: ["retry"], importance: 5,
+                content: "same retry payload", tags: tags, importance: 5,
                 source: "mcp", project: project, conversationID: conversation
             )
         }
@@ -3796,7 +3901,11 @@ No results found.
         XCTAssertEqual(retry.queuedAt, first.queuedAt)
         XCTAssertNotEqual(try queue(project: "two", conversation: "session-a").chunkID, first.chunkID)
         XCTAssertNotEqual(try queue(project: "one", conversation: "session-b").chunkID, first.chunkID)
-        XCTAssertEqual(db.pendingStoreQueueSnapshot().depth, 3)
+        let other = try queue(project: "one", conversation: "session-a", tags: ["retry", "second"])
+        XCTAssertNotEqual(other.queueID, first.queueID)
+        XCTAssertEqual(try queue(project: "one", conversation: "session-a", tags: ["second", "retry", "retry"]).queueID,
+                       other.queueID)
+        XCTAssertEqual(db.pendingStoreQueueSnapshot().depth, 4)
     }
 
     func testQueuePendingStoreCreatesPrivateQueueFile() throws {

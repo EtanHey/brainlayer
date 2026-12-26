@@ -1999,6 +1999,7 @@ final class BrainDatabase: @unchecked Sendable {
         metadata: [String: Any] = [:],
         numbersMasked: Set<SecretScrubber.StoredField> = []
     ) throws -> StoredChunk {
+        guard !content.utf8.contains(0) else { throw DBError.contentIntegrityCheckFailed("content contains NUL") }
         transactionLock.lock()
         defer { transactionLock.unlock() }
         guard let db else { throw DBError.notOpen }
@@ -2050,8 +2051,16 @@ final class BrainDatabase: @unchecked Sendable {
                     conversationID: conversationID,
                     on: db
                 ) {
+                    if let queueID, chunkID != existing.chunkID {
+                        // Replay can race a direct retry, or repeat an earlier delivery. Publish the
+                        // receipt link in this transaction, before the queue's durability barrier.
+                        try linkDeferredReceipt(chunkID, queueID: queueID, to: existing.chunkID)
+                    }
                     return existing
                 }
+            }
+            if try resolvedReceiptID(chunkID) != chunkID {
+                throw DBError.exec(SQLITE_CONSTRAINT, "chunk ID already reserved by a deferred receipt")
             }
             let position = try nextPosition(conversationID: conversationID, on: db)
             try runWriteStatement(on: db, sql: sql, retries: retries) { stmt in
@@ -2176,7 +2185,8 @@ final class BrainDatabase: @unchecked Sendable {
                 createdAt: createdAt,
                 chunkID: chunkID,
                 conversationID: conversationID,
-                callerModel: callerModel
+                callerModel: callerModel,
+                lockDeadline: Self.requestQueueDeadline
             )
             return .queued(queueID: queued.queueID, queuedAt: queued.queuedAt, chunkID: queued.chunkID)
         }
@@ -2234,7 +2244,8 @@ final class BrainDatabase: @unchecked Sendable {
         chunkID: String? = nil,
         conversationID: String? = nil,
         callerModel: String? = nil,
-        reason: String = "DB_BUSY"
+        reason: String = "DB_BUSY",
+        lockDeadline: DispatchTime? = nil
     ) throws -> (queueID: String, queuedAt: String, chunkID: String) {
         try Self.queuePendingStore(
             dbPath: path,
@@ -2249,7 +2260,8 @@ final class BrainDatabase: @unchecked Sendable {
             callerModel: callerModel,
             reason: reason,
             sync: pendingStoreSyncForTesting,
-            directorySync: pendingStoreDirectorySyncForTesting
+            directorySync: pendingStoreDirectorySyncForTesting,
+            lockDeadline: lockDeadline
         )
     }
 
@@ -2275,10 +2287,10 @@ final class BrainDatabase: @unchecked Sendable {
         callerModel: String? = nil,
         reason: String = "DB_BUSY",
         sync: ((Int32) throws -> Void)? = nil,
-        directorySync: ((URL) throws -> Void)? = nil
+        directorySync: ((URL) throws -> Void)? = nil,
+        lockDeadline: DispatchTime? = nil
     ) throws -> (queueID: String, queuedAt: String, chunkID: String) {
-        Self.pendingStoreFileLock.lock()
-        defer { Self.pendingStoreFileLock.unlock() }
+        guard !content.utf8.contains(0) else { throw DBError.contentIntegrityCheckFailed("content contains NUL") }
 
         let path = pendingStorePath(forDBPath: dbPath)
         let queueID = UUID().uuidString.lowercased()
@@ -2304,7 +2316,8 @@ final class BrainDatabase: @unchecked Sendable {
         var line = try JSONEncoder().encode(item)
         line.append(0x0A)
         if let existing = try appendPendingStoreLine(
-            line, item: item, to: path, sync: sync ?? syncPendingStoreDescriptor, directorySync: directorySync
+            line, item: item, to: path, sync: sync ?? syncPendingStoreDescriptor,
+            directorySync: directorySync, lockDeadline: lockDeadline
         ) {
             return existing
         }
@@ -2316,14 +2329,15 @@ final class BrainDatabase: @unchecked Sendable {
     func flushPendingStores(
         excludingChunkIDs excludedChunkIDs: Set<String> = [],
         busyTimeoutMillis: Int32? = nil,
-        retries: Int = 3
+        retries: Int = 3,
+        onRequestLockFailure: (() -> Void)? = nil
     ) -> [FlushedPendingStore] {
         let path = pendingStorePath()
-        Self.pendingStoreFileLock.lock()
-        defer { Self.pendingStoreFileLock.unlock() }
-
         do {
-            return try Self.withPendingStoreProcessLock(for: path, directorySync: pendingStoreDirectorySyncForTesting) {
+            return try Self.withPendingStoreProcessLock(
+                for: path, directorySync: pendingStoreDirectorySyncForTesting,
+                deadline: onRequestLockFailure == nil ? nil : Self.requestQueueDeadline
+            ) {
                 guard FileManager.default.fileExists(atPath: path.path) else { return [] }
                 guard let snapshot = Self.readPendingStoreData(at: path) else {
                     NSLog("[BrainBar] Failed to read pending stores queue at %@", path.path)
@@ -2341,6 +2355,11 @@ final class BrainDatabase: @unchecked Sendable {
                     let decodedItem: PendingStoreItem
                     do {
                         decodedItem = try decoder.decode(PendingStoreItem.self, from: line)
+                        // Keep the original bytes for recovery, even if a truncated row already exists.
+                        guard !decodedItem.content.utf8.contains(0) else {
+                            remaining.append(line)
+                            continue
+                        }
                     } catch {
                         remaining.append(line)
                         continue
@@ -2420,6 +2439,8 @@ final class BrainDatabase: @unchecked Sendable {
                 return flushed
             }
         } catch {
+            // This call may follow a commit. Leave replay to the scheduler and keep the receipt.
+            onRequestLockFailure?()
             NSLog("[BrainBar] Failed to lock pending stores queue for flush: %@", String(describing: error))
             return []
         }
@@ -5216,9 +5237,10 @@ final class BrainDatabase: @unchecked Sendable {
         item: PendingStoreItem,
         to path: URL,
         sync: (Int32) throws -> Void,
-        directorySync: ((URL) throws -> Void)?
+        directorySync: ((URL) throws -> Void)?,
+        lockDeadline: DispatchTime?
     ) throws -> (queueID: String, queuedAt: String, chunkID: String)? {
-        try Self.withPendingStoreProcessLock(for: path, directorySync: directorySync) {
+        try Self.withPendingStoreProcessLock(for: path, directorySync: directorySync, deadline: lockDeadline) {
             let fd = open(path.path, O_RDWR | O_CREAT | O_APPEND, 0o600)
             guard fd >= 0 else {
                 let message = String(cString: strerror(errno))
@@ -5227,10 +5249,19 @@ final class BrainDatabase: @unchecked Sendable {
             defer { Darwin.close(fd) }
             try Self.enforcePendingStoreFileMode(fd: fd, path: path)
 
-            let existingLines = Self.pendingStoreLines(from: Self.readPendingStoreData(at: path) ?? Data())
+            // Read the same inode we append to. A failed or short read cannot certify the tail.
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+            try handle.seek(toOffset: 0)
+            let snapshot = try handle.readToEnd() ?? Data()
+            let originalLength = lseek(fd, 0, SEEK_END)
+            guard originalLength >= 0, snapshot.count == originalLength else {
+                throw DBError.exec(SQLITE_IOERR, "failed to read pending store queue before append")
+            }
+            let existingLines = Self.pendingStoreLines(from: snapshot)
             // A retry of a deferred store must promise the same eventual row.
             // Keep this lookup under the cross-process queue lock, before the cap.
             if let conversationID = item.conversationID, !conversationID.isEmpty {
+                let tagSet = Set(item.tags)
                 let contentHash = Self.bodySHA256(item.content)
                 let decoder = JSONDecoder()
                 for existingLine in existingLines {
@@ -5238,6 +5269,7 @@ final class BrainDatabase: @unchecked Sendable {
                           existing.conversationID == conversationID,
                           existing.project == item.project,
                           Self.bodySHA256(existing.content) == contentHash,
+                          Set(existing.scrubbed().tags) == tagSet,
                           let queueID = existing.queueID,
                           let queuedAt = existing.queuedAt,
                           let chunkID = existing.chunkID else { continue }
@@ -5255,11 +5287,10 @@ final class BrainDatabase: @unchecked Sendable {
                 )
             }
 
-            let originalLength = lseek(fd, 0, SEEK_END)
-            guard originalLength >= 0 else {
-                throw DBError.exec(SQLITE_IOERR, "failed to measure pending store queue before append")
-            }
             do {
+                if !snapshot.isEmpty && snapshot.last != 0x0A {
+                    try Self.writeAll(Data([0x0A]), to: fd, context: "terminate previous pending store line")
+                }
                 try Self.writeAll(line, to: fd, context: "append pending store queue line")
                 try sync(fd)
                 try syncQueueDirectory(path.deletingLastPathComponent(), sync: sync)
@@ -5317,12 +5348,23 @@ final class BrainDatabase: @unchecked Sendable {
         }
     }
 
-    private func pendingStoreQueueSnapshotStrict() throws -> PendingStoreQueueSnapshot {
-        let path = pendingStorePath()
-        Self.pendingStoreFileLock.lock()
-        defer { Self.pendingStoreFileLock.unlock() }
+    func hasPendingStoresForRequest() throws -> Bool {
+        do {
+            return try pendingStoreQueueSnapshotStrict(lockDeadline: Self.requestQueueDeadline).depth > 0
+        } catch let error as DBError where error.sqliteCode == SQLITE_BUSY {
+            throw error
+        } catch {
+            // Preserve direct writes when the fallback file is unavailable. Append checks it again.
+            NSLog("[BrainBar] Failed to inspect pending stores queue: %@", String(describing: error))
+            return false
+        }
+    }
 
-        return try Self.withPendingStoreProcessLock(for: path, directorySync: pendingStoreDirectorySyncForTesting) {
+    private func pendingStoreQueueSnapshotStrict(lockDeadline: DispatchTime? = nil) throws -> PendingStoreQueueSnapshot {
+        let path = pendingStorePath()
+        return try Self.withPendingStoreProcessLock(
+            for: path, directorySync: pendingStoreDirectorySyncForTesting, deadline: lockDeadline
+        ) {
             guard FileManager.default.fileExists(atPath: path.path) else {
                 return PendingStoreQueueSnapshot(depth: 0, oldestQueuedAt: nil)
             }
@@ -5410,9 +5452,26 @@ final class BrainDatabase: @unchecked Sendable {
         path.deletingLastPathComponent().appendingPathComponent(".\(path.lastPathComponent).lock")
     }
 
+    // A background replay can hold the local lock while waiting on Python's flock.
+    // Both must share the same monotonic budget on the serial socket queue.
+    static var requestQueueDeadline: DispatchTime { .now() + .milliseconds(100) }
+
     private static func withPendingStoreProcessLock<T>(
-        for path: URL, directorySync: ((URL) throws -> Void)? = nil, _ body: () throws -> T
+        for path: URL, directorySync: ((URL) throws -> Void)? = nil,
+        deadline: DispatchTime? = nil, _ body: () throws -> T
     ) throws -> T {
+        func waitForRetry(until deadline: DispatchTime) throws {
+            guard DispatchTime.now() < deadline else {
+                throw DBError.exec(SQLITE_BUSY, "pending store queue lock timed out")
+            }
+            Thread.sleep(forTimeInterval: 0.002)
+        }
+        if let deadline {
+            while !pendingStoreFileLock.try() { try waitForRetry(until: deadline) }
+        } else {
+            pendingStoreFileLock.lock()
+        }
+        defer { pendingStoreFileLock.unlock() }
         let lockPath = pendingStoreLockPath(for: path)
         try createDurableQueueDirectory(at: lockPath.deletingLastPathComponent(), sync: directorySync)
 
@@ -5424,9 +5483,14 @@ final class BrainDatabase: @unchecked Sendable {
         defer { Darwin.close(fd) }
         try enforcePendingStoreFileMode(fd: fd, path: lockPath)
 
-        guard flock(fd, LOCK_EX) == 0 else {
-            let message = String(cString: strerror(errno))
-            throw DBError.exec(SQLITE_IOERR, "failed to lock pending store queue: \(message)")
+        while flock(fd, deadline == nil ? LOCK_EX : LOCK_EX | LOCK_NB) != 0 {
+            let code = errno
+            if let deadline, code == EWOULDBLOCK || code == EINTR {
+                try waitForRetry(until: deadline)
+                continue
+            }
+            if code == EINTR { continue }
+            throw DBError.exec(SQLITE_IOERR, "failed to lock pending store queue: \(String(cString: strerror(code)))")
         }
         defer { flock(fd, LOCK_UN) }
 
@@ -5725,16 +5789,54 @@ final class BrainDatabase: @unchecked Sendable {
         return primaryCode == SQLITE_BUSY || primaryCode == SQLITE_LOCKED || primaryCode == SQLITE_READONLY
     }
 
+    // Only a repeated queued note needs a link. No writer or schema work on the backup path.
+    private func linkDeferredReceipt(_ id: String, queueID: String, to target: String) throws {
+        try execute("""
+            CREATE TABLE IF NOT EXISTS brainbar_deferred_receipts (
+                receipt_id TEXT PRIMARY KEY NOT NULL, queue_id TEXT UNIQUE NOT NULL, chunk_id TEXT NOT NULL
+            )
+            """)
+        try executeUpdate("""
+            INSERT INTO brainbar_deferred_receipts(receipt_id, queue_id, chunk_id)
+            SELECT ?1, ?2, ?3 WHERE NOT EXISTS (SELECT 1 FROM chunks WHERE id = ?1)
+            """) { stmt in
+            bindText(id, to: stmt, index: 1)
+            bindText(queueID, to: stmt, index: 2)
+            bindText(target, to: stmt, index: 3)
+        }
+        guard sqlite3_changes(db) == 1 else {
+            throw DBError.exec(SQLITE_CONSTRAINT, "deferred receipt would shadow an existing chunk")
+        }
+    }
+
+    private func resolvedReceiptID(_ id: String) throws -> String {
+        guard try tableExists("brainbar_deferred_receipts") else { return id }
+        var resolved = id
+        try withStatement("SELECT chunk_id FROM brainbar_deferred_receipts WHERE receipt_id = ?") { stmt in
+            bindText(id, to: stmt, index: 1)
+            let rc = sqlite3_step(stmt)
+            if rc == SQLITE_DONE { return }
+            guard rc == SQLITE_ROW, let target = columnText(stmt, 0) else { throw DBError.step(rc) }
+            resolved = target
+        }
+        return resolved
+    }
+
     private func hasStoredQueuedItem(queueID: String) throws -> Bool {
         transactionLock.lock()
         defer { transactionLock.unlock() }
         guard let db else { throw DBError.notOpen }
         var stmt: OpaquePointer?
+        // A failed sync or rewrite leaves a committed repeat in the file. Its queue ID
+        // lives in the link, since the original chunk keeps its first delivery's metadata.
+        let links = try tableExists("brainbar_deferred_receipts")
+            ? "UNION ALL SELECT 1 FROM brainbar_deferred_receipts WHERE queue_id = ?1" : ""
         let sql = """
             SELECT 1
             FROM chunks
             WHERE json_valid(metadata)
-              AND json_extract(metadata, '$.brainbar_queue_id') = ?
+              AND json_extract(metadata, '$.brainbar_queue_id') = ?1
+            \(links)
             LIMIT 1
         """
         let rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
@@ -5945,6 +6047,7 @@ final class BrainDatabase: @unchecked Sendable {
         transactionLock.lock()
         defer { transactionLock.unlock() }
         guard db != nil else { throw DBError.notOpen }
+        let id = try resolvedReceiptID(id)
         var rowsChanged = 0
         var storedTags: [String]?
 
@@ -6014,6 +6117,7 @@ final class BrainDatabase: @unchecked Sendable {
         transactionLock.lock()
         defer { transactionLock.unlock() }
         guard let db else { throw DBError.notOpen }
+        let id = try resolvedReceiptID(id)
         let boundedBefore = min(max(before, 0), Self.maximumConversationContextPerSide)
         let boundedAfter = min(max(after, 0), Self.maximumConversationContextPerSide)
         let contentLimit = Int32(Self.maximumConversationContentCharacters)
@@ -6432,6 +6536,7 @@ final class BrainDatabase: @unchecked Sendable {
         transactionLock.lock()
         defer { transactionLock.unlock() }
         guard let db else { throw DBError.notOpen }
+        let id = try resolvedReceiptID(id)
         let sql = """
             SELECT id, content, content_type, source, summary, created_at, archived_at, superseded_by, tags, source_file
             FROM chunks
@@ -6462,7 +6567,7 @@ final class BrainDatabase: @unchecked Sendable {
     func archiveChunk(id: String, reason _: String? = nil) throws -> Bool {
         // Keep the reason parameter for Python MCP contract parity; BrainBar
         // does not persist archive reasons yet.
-        guard try getChunk(id: id) != nil else { return false }
+        guard let id = try getChunk(id: id)?["id"] as? String else { return false }
         try executeUpdate(
             """
             UPDATE chunks
@@ -6478,7 +6583,9 @@ final class BrainDatabase: @unchecked Sendable {
     }
 
     func supersedeChunk(oldChunkID: String, newChunkID: String) throws -> Bool {
-        guard try getChunk(id: oldChunkID) != nil, try getChunk(id: newChunkID) != nil else {
+        guard let oldChunkID = try getChunk(id: oldChunkID)?["id"] as? String,
+              let newChunkID = try getChunk(id: newChunkID)?["id"] as? String,
+              oldChunkID != newChunkID else {
             return false
         }
         try executeUpdate(
