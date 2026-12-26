@@ -1396,9 +1396,10 @@ async def run_calendar(
             db = rows[job_schedules.DATABASE]
             return job_schedules.overlaps_database_slot(db, current, step.timeout + shutdown_timeout) or (
                 (not dispatch or job_schedules.DATABASE not in due)
-                and job_schedules.DATABASE in job_schedules.due_jobs({job_schedules.DATABASE: db}, entries, current)
+                and job_schedules.DATABASE in job_schedules.dispatch_due({job_schedules.DATABASE: db}, entries, current)
             )
 
+        snapshot_recorded = False
         for step in steps:
             active_step = step.name
             if stop.is_set():
@@ -1430,6 +1431,7 @@ async def run_calendar(
                 await _blocking(job_schedules.mark, directory, entries, job_id, job_due, "ok", "satisfied-by-weekly")
                 continue
             tracked = dated_snapshot and step.name == "backup-snapshot"
+            claimed_snapshot = False
             captured = occurrence if tracked else finished_snapshot if step.name == "backup-snapshot" else None
             reused = captured is not None and captured["snapshot_created_at"] is not None
             try:
@@ -1547,8 +1549,15 @@ async def run_calendar(
                                     else:
                                         if job_due:
                                             # Claim before spawn. If this runner vanishes, due_jobs retries, with a limit.
+                                            claimed_snapshot = step.name == "backup-snapshot" and not dated_snapshot
                                             await _blocking(
-                                                job_schedules.mark, directory, entries, job_id, job_due, "running"
+                                                job_schedules.mark,
+                                                directory,
+                                                entries,
+                                                job_id,
+                                                job_due,
+                                                "running",
+                                                claim_snapshot=claimed_snapshot,
                                             )
                                         code = await _execute_step(
                                             step,
@@ -1626,7 +1635,26 @@ async def run_calendar(
                 maintenance_run_id=run_id,
                 preserve_abandonment_alerts=(transcript_recovery or failed_recovery) and not upload_recovery,
             )
-            if job_due and step.name != "backup-snapshot":
+            if claimed_snapshot and results[step.name] in {"failed", "deferred"}:
+                # Other jobs may run for hours before the skipped upload. Persist the
+                # snapshot outcome now, and don't replace it with that dependency miss.
+                await _blocking(
+                    job_schedules.mark,
+                    directory,
+                    entries,
+                    job_id,
+                    job_due,
+                    "deferred",
+                    "snapshot-incomplete",
+                    snapshot_failed_at=now_fn() if results[step.name] == "failed" else None,
+                    snapshot_deferred=results[step.name] == "deferred",
+                )
+                snapshot_recorded = True
+            if (
+                job_due
+                and step.name != "backup-snapshot"
+                and not (snapshot_recorded and job_id == job_schedules.DATABASE)
+            ):
                 # #1965 owns bounded same-day retries on the primary host. A one-minute
                 # dispatcher wake cannot start a second full snapshot admission.
                 tracked_snapshot_failed = dated_snapshot and results.get("backup-snapshot") in {

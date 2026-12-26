@@ -164,6 +164,7 @@ def lane(installed, monkeypatch):
         'hang=; if [ -f "$HOME/hang-$job" ]; then rm "$HOME/hang-$job"; hang=1; fi\n'
         'echo "$job" >> "$HOME/started"\n'
         'if [ -n "$hang" ]; then exec sleep 60; fi\n'
+        'if [ -f "$HOME/busy-$job" ]; then exit 75; fi\n'
         'if [ -f "$HOME/refuse-$job" ]; then exit 1; fi\n'
     )
     child.chmod(0o755)
@@ -437,3 +438,93 @@ def test_a_new_drive_folder_starts_no_extra_snapshot_recovery(lane, monkeypatch)
     archive.unlink()  # The same recovery does run when the snapshot is gone.
     lane.tick(now=lane.now + dt.timedelta(minutes=15), snapshot_recovery=True)
     assert lane.started() == ["snapshot"]
+
+
+def test_failed_snapshot_minute_wakes_over_a_day(lane):
+    name = job_schedules.DATABASE
+    lane.enable(name)
+    (lane.home / "refuse-snapshot").touch()
+    due = lane.now.replace(minute=0)
+    starts = []
+    for minute in range(24 * 60):
+        now = due.replace(hour=0) + dt.timedelta(minutes=minute)
+        # Reload the installed schedule and durable occurrence on every wake.
+        rows, entries, jobs = job_schedules.dispatch_inputs(lane.home, lane.directory, now)
+        if name in jobs:
+            # Bound the cost on a regression. After five starts, count remaining admissions only.
+            if len(starts) < 5:
+                lane.tick(now)
+            starts.append(now.strftime("%H:%M"))
+        if now == due + dt.timedelta(minutes=1):
+            shown = job_schedules.scheduled_row(
+                name, rows[name], now, entries, job_schedules.due_jobs(rows, entries, now)
+            )
+            assert shown["execution_state"] == "delayed"
+    assert len(starts) == 3
+    assert starts == ["14:00", "14:15", "15:15"]
+    assert lane.started() == ["snapshot"] * 3
+    shown = job_schedules.scheduled_row(name, rows[name], now, entries, jobs)
+    assert shown["execution_state"] == "failed"
+    assert shown["next_run"] == (due + dt.timedelta(days=1)).isoformat()
+    lane.tick(due + dt.timedelta(days=1))
+    assert lane.started() == ["snapshot"] * 4
+    assert lane.ledger()[name]["snapshot_attempts"] == 1
+
+
+def test_second_snapshot_succeeds_after_wait(lane):
+    lane.enable(job_schedules.DATABASE)
+    refusal = lane.home / "refuse-snapshot"
+    refusal.touch()
+    lane.tick()
+    refusal.unlink()
+    lane.tick(lane.now + dt.timedelta(minutes=14))
+    assert lane.started() == ["snapshot"]
+    finished_receipt(lane, minutes=20, uploaded=True, verified=True)
+    lane.tick(lane.now + dt.timedelta(minutes=15))
+    lane.tick(lane.now + dt.timedelta(minutes=75))
+    assert lane.started() == ["snapshot", "snapshot", "upload"]
+    assert lane.ledger()[job_schedules.DATABASE]["state"] == "ok"
+
+
+@pytest.mark.parametrize("count", [None, "1", -1, 0, True, 1.0, 3])
+def test_invalid_or_exhausted_snapshot_count_blocks_retry(count):
+    entry = dict(due_at=NOON.replace(hour=10).isoformat(), state="deferred", snapshot_attempts=count)
+    assert not is_due(job_schedules.DATABASE, entry)
+
+
+def test_dated_snapshot_failure_stays_with_dedicated_recovery(lane):
+    lane.enable(job_schedules.DATABASE)
+    (lane.home / "refuse-snapshot").touch()
+    for minute in (0, 1, 15, 75):
+        lane.tick(lane.now + dt.timedelta(minutes=minute), snapshot_schedule=True)
+    assert lane.started() == ["snapshot"]
+    entry = lane.ledger()[job_schedules.DATABASE]
+    assert entry["snapshot_pending"] and "snapshot_attempts" not in entry and "retry_at" not in entry
+
+
+def test_busy_child_returns_only_its_own_attempt(lane):
+    name = job_schedules.DATABASE
+    lane.enable(name)
+    (lane.home / "refuse-snapshot").touch()
+    lane.tick()
+    busy = lane.home / "busy-snapshot"
+    busy.touch()
+    lane.tick(lane.now + dt.timedelta(minutes=15))
+    assert lane.ledger()[name]["snapshot_attempts"] == 1
+    busy.unlink()
+    lane.tick(lane.now + dt.timedelta(minutes=16))
+    assert lane.started() == ["snapshot"] * 3
+    assert lane.ledger()[name]["retry_at"] == (lane.now + dt.timedelta(minutes=76)).isoformat()
+
+
+def test_restart_cannot_give_back_the_last_snapshot_start(lane):
+    name = job_schedules.DATABASE
+    lane.enable(name)
+    (lane.home / "refuse-snapshot").touch()
+    lane.tick()
+    lane.tick(lane.now + dt.timedelta(minutes=15))
+    lane.now += dt.timedelta(minutes=75)
+    cut(lane, hang="snapshot", sig=signal.SIGKILL)
+    lane.tick(lane.now + dt.timedelta(minutes=1))
+    assert lane.started() == ["snapshot"] * 3
+    assert lane.ledger()[name]["snapshot_attempts"] == 3

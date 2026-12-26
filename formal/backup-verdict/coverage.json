@@ -28,7 +28,7 @@
     },
     "src/brainlayer/maintenance_calendar.py": {
       "sha": "HEAD",
-      "sha256": "5adfe986fff2ff2d35c42420af4d82827d80d2fba187769a467c671ec1a6b627"
+      "sha256": "ef43368cf0a56d4d295f00a621403f734783511091f016469a2ecd0b4ad2bf8e"
     },
     "src/brainlayer/job_alerts.py": {
       "sha": "40f6e6da (atomic opt-in reason refresh)",
@@ -99,8 +99,8 @@
         "src/brainlayer/maintenance.py:1417-1440 (freelist gate; an EXIT_DEFERRED abort is vacuum deferred, #1641)",
         "src/brainlayer/backup_daily.py:3272-3298 (_recent_local_verified_backup: strict read since #1685; latest receipt per snapshot; excludes md5 mismatch, local_removed, abandoned, superseded)",
         "src/brainlayer/maintenance_calendar.py:917 (exit75 is deferred)",
-        "src/brainlayer/maintenance_calendar.py:1577-1583 (HoldWindowClosed, QueueBusy and HoldBusy defer with 75)",
-        "src/brainlayer/maintenance_calendar.py:1659-1661 (last_weekly only on three ok results)"
+        "src/brainlayer/maintenance_calendar.py:1586-1592 (HoldWindowClosed, QueueBusy and HoldBusy defer with 75)",
+        "src/brainlayer/maintenance_calendar.py:1687-1689 (last_weekly only on three ok results)"
       ],
       "Damage": [
         "src/brainlayer/backup_daily.py:315-370 (_scan_backup_receipts / _read_backup_receipts: an uncertain line raises under strict)",
