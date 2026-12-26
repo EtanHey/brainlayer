@@ -151,7 +151,10 @@ def check_weights() -> None:
     try:
         weights = checked_folder(KNOWN.name, KNOWN) / WEIGHTS
         intact, damaged = _result(weights, "intact"), _result(weights, "damaged")
-        if intact.exists() or damaged.exists():
+        if damaged.exists():
+            _damaged = True
+            return
+        if intact.exists():
             return
         if sys.platform == "darwin":
             os.setpriority(3, 0, 0x1000)  # PRIO_DARWIN_THREAD, PRIO_DARWIN_BG

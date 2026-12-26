@@ -567,6 +567,21 @@ def test_a_new_download_is_trusted_by_a_new_process_only(folder, general, monkey
     assert len(embeddings.EmbeddingModel(device="cpu").embed_texts(["a note"])) == 1
 
 
+def test_a_process_that_only_found_the_mark_refuses_after_a_new_download_too(folder, general, monkeypatch):
+    good = (folder / "model.safetensors").read_bytes()
+    _damage(folder)
+    _check_weights()
+    monkeypatch.setattr(bge_folder, "_damaged", False)  # another process: it loads the bad weights,
+    model = embeddings.EmbeddingModel(device="cpu")
+    model.embed_query("the helper")
+    _check_weights()  # finds the mark, and has embedded no passage yet when the new file arrives
+
+    (folder / "model.safetensors").resolve().unlink()
+    (folder / "model.safetensors").resolve().write_bytes(good)
+    with pytest.raises(RuntimeError, match="is damaged"):
+        model.embed_texts(["a note"])
+
+
 def test_intact_weights_are_hashed_once_per_file(folder, monkeypatch):
     hashed, file_digest = [], hashlib.file_digest
     monkeypatch.setattr(hashlib, "file_digest", lambda file, name: hashed.append(name) or file_digest(file, name))
@@ -630,7 +645,16 @@ def real_folder(monkeypatch) -> Path:
 
 @pytest.mark.embedding_model
 def test_the_real_model_has_the_bytes_of_sentence_transformers(real_folder):
-    texts = ["what pauses", "", " \n ", "שלום עולם", "def f(x):\n    return x[0]\n", "a long note. " * 300]
+    texts = [
+        "what pauses",
+        "",
+        " \n ",
+        "שלום עולם",
+        "the [MASK] answers [SEP]",
+        "ΟΔΟΣ",
+        "def f(x):\n    return x[0]\n",
+        "a long note. " * 300,
+    ]
     device = "cpu"
     direct, general = embeddings.EmbeddingModel(device=device)._load_model(), _general_model(real_folder, device)
 
