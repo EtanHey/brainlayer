@@ -823,6 +823,16 @@ def _kg_facts_sql(
         return None  # The implicit route reports the failure once, even without a card.
 
 
+def _answer_part(result: Any) -> list:
+    """The text blocks one lookup gives to an answer made of two. A failed lookup gives none.
+
+    An error result cannot be listed: without this check it took the other lookup's answer down with it.
+    """
+    if isinstance(result, tuple):
+        result = result[0]
+    return result if isinstance(result, list) else []
+
+
 async def _brain_search(
     query: str,
     project: str | None = None,
@@ -1105,14 +1115,7 @@ async def _brain_search_dispatch(
             consumer_scope=consumer_scope,
             flat_scan=brainbar_helper_fast_profile,
         )
-        merged_text = []
-        if isinstance(regression_result, list):
-            merged_text.extend(regression_result)
-        if isinstance(recall_result, tuple):
-            merged_text.extend(recall_result[0])
-        else:
-            merged_text.extend(recall_result)
-        return merged_text
+        return [*_answer_part(regression_result), *_answer_part(recall_result)]
 
     if allow_file_route and file_path is not None:
         timeline = await _file_timeline(file_path=file_path, project=project, limit=50, consumer_scope=consumer_scope)
@@ -1125,14 +1128,7 @@ async def _brain_search_dispatch(
             consumer_scope=consumer_scope,
             flat_scan=brainbar_helper_fast_profile,
         )
-        merged_text = []
-        if isinstance(timeline, list):
-            merged_text.extend(timeline)
-        if isinstance(recall_result, tuple):
-            merged_text.extend(recall_result[0])
-        else:
-            merged_text.extend(recall_result)
-        return merged_text
+        return [*_answer_part(timeline), *_answer_part(recall_result)]
 
     extracted_file = None if fan_out else _extract_file_path(query)
     if extracted_file:
@@ -1180,16 +1176,7 @@ async def _brain_search_dispatch(
             consumer_scope=consumer_scope,
             flat_scan=brainbar_helper_fast_profile,
         )
-        merged_text = []
-        if isinstance(ctx, tuple):
-            merged_text.extend(ctx[0])
-        else:
-            merged_text.extend(ctx)
-        if isinstance(think_result, tuple):
-            merged_text.extend(think_result[0])
-        else:
-            merged_text.extend(think_result)
-        return merged_text
+        return [*_answer_part(ctx), *_answer_part(think_result)]
 
     if allow_smart_route and _query_signals_think(query):
         return await _think(
