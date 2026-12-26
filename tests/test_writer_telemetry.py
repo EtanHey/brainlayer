@@ -774,3 +774,98 @@ def test_cached_and_uncached_trace_log_rows_match(tmp_path, monkeypatch):
     first, second = [row for row in _events(log_path) if row["event"] == "txn_finished"]
     assert first["statements"][0]["count"] == 4
     assert first == second
+
+
+def _test_span(conn, tmp_path, operation="save", *, sample_fts=False):
+    from brainlayer.writer_telemetry import writer_span
+
+    return writer_span(
+        conn, db_path=tmp_path / "test.db", producer="test", lane="test", operation=operation, sample_fts=sample_fts
+    )
+
+
+def test_finished_listeners_stop_on_reused_connection(tmp_path, monkeypatch):
+    from brainlayer import writer_telemetry as telemetry
+
+    log_path, _ = _configure_paths(monkeypatch, tmp_path)
+    calls = []
+    trace = telemetry._WriterSpan._trace
+
+    def counted(self, event):
+        calls.append(event["code"])
+        trace(self, event)
+
+    monkeypatch.setattr(telemetry._WriterSpan, "_trace", counted)
+    conn = apsw.Connection(":memory:")
+    after = {}
+    for index in range(1, 51):
+        with _test_span(conn, tmp_path, sample_fts=True):
+            conn.execute("SELECT 1").fetchall()
+        if index in (1, 5, 50):
+            calls.clear()
+            conn.execute("SELECT 2").fetchall()
+            after[index] = len(calls)
+    conn.close()
+    finished = [row for row in _events(log_path) if row["event"] == "txn_finished"]
+    assert len(finished) == 50
+    for row in finished:
+        # With zero TTL the final FTS schema probe has always counted alongside the user query.
+        assert sorted(s["count"] for s in row["statements"]) == [1, 1]
+    assert after == {1: 0, 5: 0, 50: 0}
+
+
+@pytest.mark.parametrize("outer_first", [False, True])
+def test_only_finishing_trace_is_removed(tmp_path, monkeypatch, outer_first):
+    log_path, _ = _configure_paths(monkeypatch, tmp_path)
+    conn = apsw.Connection(":memory:")
+    external = []
+    conn.trace_v2(apsw.SQLITE_TRACE_STMT, lambda event: external.append(event["sql"]), id="other")
+    with _test_span(conn, tmp_path, "outer") as outer:
+        conn.execute("SELECT 1").fetchall()
+        with _test_span(conn, tmp_path, "inner") as inner:
+            conn.execute("SELECT 2").fetchall()
+            (outer if outer_first else inner).finish("completed")
+            conn.execute("SELECT 3").fetchall()
+    conn.execute("SELECT 4").fetchall()
+    conn.close()
+    assert external == ["SELECT 1", "SELECT 2", "SELECT 3", "SELECT 4"]
+    rows = [row for row in _events(log_path) if row["event"] == "txn_finished"]
+    assert len(rows) == 2
+    assert {row["operation"]: row["statements"][0]["count"] for row in rows} == (
+        {"outer": 2, "inner": 2} if outer_first else {"outer": 3, "inner": 1}
+    )
+
+
+def test_trace_cleanup_on_exception_and_closed_connection(tmp_path, monkeypatch):
+    log_path, _ = _configure_paths(monkeypatch, tmp_path)
+    conn = apsw.Connection(":memory:")
+    with pytest.raises(RuntimeError, match="aborted"), _test_span(conn, tmp_path) as span:
+        conn.execute("SELECT 1").fetchall()
+        raise RuntimeError("aborted")
+    conn.execute("SELECT 2").fetchall()
+    assert [s["count"] for s in span._statements.values()] == [1]
+    with _test_span(conn, tmp_path):
+        conn.close()
+    assert [row["outcome"] for row in _events(log_path) if row["event"] == "txn_finished"] == ["error", "completed"]
+
+
+def test_trace_removal_failure_warns_once_and_preserves_writer_result(tmp_path, monkeypatch, caplog):
+    from brainlayer import writer_telemetry as telemetry
+
+    class BrokenRemoval(apsw.Connection):
+        def trace_v2(self, mask, callback, *, id):
+            if callback is None:
+                raise ValueError("private detail")
+            super().trace_v2(mask, callback, id=id)
+
+    log_path, _ = _configure_paths(monkeypatch, tmp_path)
+    telemetry._warn_trace_removal_failed.cache_clear()
+    conn = BrokenRemoval(":memory:")
+    for _ in range(2):
+        with _test_span(conn, tmp_path):
+            conn.execute("SELECT 1").fetchall()
+    conn.close()
+    telemetry._warn_trace_removal_failed.cache_clear()
+    assert caplog.text.count("Writer trace removal failed") == 1
+    assert "private detail" not in caplog.text
+    assert [row["outcome"] for row in _events(log_path) if row["event"] == "txn_finished"] == ["completed"] * 2

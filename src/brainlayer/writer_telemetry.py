@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -548,6 +549,16 @@ class _NoopWriterSpan:
         return
 
 
+@lru_cache(maxsize=1)
+def _warn_trace_removal_failed() -> None:
+    try:
+        logging.getLogger(__name__).warning(
+            "Writer trace removal failed. Finished listeners may slow subsequent writes."
+        )
+    except Exception:
+        pass  # A failing log handler must not interrupt the writer.
+
+
 class _WriterSpan:
     def __init__(
         self,
@@ -769,11 +780,7 @@ class _WriterSpan:
         if self._finished:
             return
         self._finished = True
-        if self._trace_installed:
-            try:
-                self.conn.trace_v2(_TRACE_MASK, None, id=self._trace_id)
-            except Exception:
-                pass
+        # Keep the final FTS probe in the span's historical statement counts.
         if self.sample_fts:
             try:
                 fts_segments = _fts_segment_counts(self.conn, self.db_path)
@@ -781,6 +788,13 @@ class _WriterSpan:
                 fts_segments = dict(self.fts_segments_before)
         else:
             fts_segments = {}
+        if self._trace_installed:
+            try:
+                self.conn.trace_v2(0, None, id=self._trace_id)
+            except apsw.ConnectionClosedError:
+                pass  # Closing the connection already released its listeners.
+            except Exception:
+                _warn_trace_removal_failed()
         wal_bytes_after, wal_frames_after = _wal_metrics(self.db_path)
         changed_rows = max(0, self._total_changes() - self._total_changes_before)
         with self._lock:
