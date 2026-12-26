@@ -1995,7 +1995,7 @@ class SearchMixin:
             entity_id: If provided, only return chunks linked to this entity
                        via kg_entity_chunks. Used for per-person memory scoping.
             flat_scan: Take the same semantic candidates from the helper's in-memory
-                       copy, without the rest of brainbar_helper_fast_profile. Only
+                       copy with the primary word clock, without other fast options. Only
                        the helper may ask, on the one thread it searches on.
 
         Result cache: identical (store + query_text + filters) calls within 60s
@@ -2187,9 +2187,10 @@ class SearchMixin:
         fts_query = fts_query_override or _escape_fts5_query(query_text)
         fts_results = []
         trigram_fts_results = []
+        primary_incomplete = False
         fts_incomplete = False
         tag_is_common = False
-        fts_timeout_ms = _BRAINBAR_HELPER_FTS_BUDGET_MS if brainbar_helper_fast_profile else None
+        fts_timeout_ms = _BRAINBAR_HELPER_FTS_BUDGET_MS if brainbar_helper_fast_profile or flat_scan else None
         fts_started = search_profile.now()
         if fts_query:
             fts_extra = []
@@ -2595,7 +2596,8 @@ class SearchMixin:
             opening = None
             with _one_snapshot():
                 fts_results, complete = _fetch_primary(primary_deadline)
-                fts_incomplete = not complete
+                primary_incomplete = not complete
+                fts_incomplete = primary_incomplete
                 # BM25 can bury an exact opening even when every short hit matches every term.
                 if opening_enabled and len(fts_results) > n_results:
                     opening = _fetch_opening(primary_deadline)
@@ -3024,6 +3026,10 @@ class SearchMixin:
             if len(_hybrid_cache) > _HYBRID_CACHE_MAX:
                 _hybrid_cache.popitem(last=False)  # evict oldest
 
+        # Only a cut primary ranking limits the answer. Optional probes can
+        # prevent caching too, but must never trigger the user-facing notice.
+        if primary_incomplete:
+            search_profile.observation("primaryFtsIncomplete", 1)
         return result
 
     def _context_chunk_is_filtered(

@@ -1099,18 +1099,24 @@ final class MCPRouter: @unchecked Sendable {
         let kgSection: String
         if let response = helperAnswer {
             let start = SearchProfileLogger.now()
-            if args["detail"] as? String != "full",
-               let structured = response.metadata["structuredContent"] as? [String: Any],
+            let structured = response.metadata["structuredContent"] as? [String: Any]
+            let rendered: String
+            if args["detail"] as? String != "full", let structured,
                let results = structured["results"] as? [[String: Any]] {
-                textSection = TextFormatter.formatSearchResults(
+                rendered = TextFormatter.formatSearchResults(
                     query: query, results: results.map(SearchResult.init(payload:)),
                     total: structured["total"] as? Int ?? results.count,
                     scopedProject: project
                 ) + hybridSearchNotices(structured)
                 kgSection = localKGSection()
             } else {
-                textSection = hybridFullText(response, includeKG: args["include_kg"] as? Bool == true)
+                rendered = hybridFullText(response, includeKG: args["include_kg"] as? Bool == true)
                 kgSection = ""
+            }
+            if structured?["fts_incomplete"] as? Bool == true {
+                textSection = rendered + (rendered.isEmpty ? "" : "\n") + Self.incompleteSearchNotice()
+            } else {
+                textSection = rendered
             }
             timing.formatMS = SearchProfileLogger.durationMS(since: start) - timing.kgMS
             metadata = sanitizedHybridMetadata(response.metadata)
@@ -1154,10 +1160,15 @@ final class MCPRouter: @unchecked Sendable {
     }
 
     static func incompleteSearchNotice(
-        _ incomplete: BrainDatabase.SearchOutcome.Incomplete,
-        shown: Int,
-        timeLimit: TimeInterval
+        _ incomplete: BrainDatabase.SearchOutcome.Incomplete? = nil,
+        shown: Int = 0,
+        timeLimit: TimeInterval = 0
     ) -> String {
+        // The helper knows only that word ranking stopped. Vector hits and
+        // merged timelines can still be present, even when no words matched.
+        guard let incomplete else {
+            return "Word search stopped early. Results may be incomplete. Try again with fewer, rarer words."
+        }
         let cause: String
         switch incomplete {
         case .timeLimit: cause = "Search stopped at its \(String(format: "%g", timeLimit)) s limit"
@@ -1170,6 +1181,8 @@ final class MCPRouter: @unchecked Sendable {
 
     private func hybridSearchResponseIsEmpty(_ response: HybridSearchResponse) -> Bool {
         if let structured = response.metadata["structuredContent"] as? [String: Any] {
+            // Keep the helper's explicit warning even when it returned no hits.
+            if structured["fts_incomplete"] as? Bool == true { return false }
             if let total = structured["total"] as? Int {
                 return total == 0
             }
