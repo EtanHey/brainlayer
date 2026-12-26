@@ -134,9 +134,42 @@ final class TagFirstSearchTests: XCTestCase {
         XCTAssertGreaterThan(withNotes, 150)
     }
 
-    /// JSON may write any character as `\u0062`. The filter here is a LIKE on the stored text, not on the
-    /// decoded tag, so a note whose tag is spelled that way is no answer in either way of searching, and
-    /// the text index, which holds the same stored text, cannot lose one.
+    func testRetirementAppliesToExactWordTrigramAndTaggedSearchWhenAvailable() throws {
+        insert([
+            ("old-note", "retirement", #"["fix"]"#, "p", 5),
+            ("live-note", "retirement", #"["fix"]"#, "p", 5),
+        ])
+        XCTAssertEqual(try answer("old-note", tag: "fix").ids, ["old-note"])
+        db.exec("ALTER TABLE chunks ADD COLUMN invalid_at TEXT")
+        db.exec("UPDATE chunks SET invalid_at = '2026-01-02' WHERE id = 'old-note'")
+        XCTAssertTrue(try db.search(query: "old-note", limit: 1).isEmpty)
+        for query in ["retirement", "tirem"] {
+            XCTAssertEqual(try db.search(query: query, limit: 5).compactMap { $0["chunk_id"] as? String }, ["live-note"])
+            XCTAssertEqual(try answer(query, tag: "fix").ids, ["live-note"])
+            XCTAssertEqual(try ranked { try answer(query, tag: "fix") }.ids, ["live-note"])
+        }
+    }
+
+    func testExactAndRankedSearchUseLiteralTagsIncludingSubscriptions() throws {
+        _ = try db.upsertSubscription(agentID: "reader", tags: ["a_b", "other"])
+        insert([
+            ("bad-note", "needle", #"["axb"]"#, "p", 5),
+            ("case-note", "needle", #"["A_B"]"#, "p", 5),
+            ("good-note", "needle", #"["a_b", "50%"]"#, "p", 5),
+            ("percent-note", "needle", #"["500"]"#, "p", 5),
+            ("broken-note", "needle", #"["a_b""#, "p", 5),
+        ])
+        XCTAssertTrue(try answer("bad-note", tag: "a_b").ids.isEmpty)
+        XCTAssertEqual(try answer("good-note", tag: "a_b").ids, ["good-note"])
+        for tag in ["a_b", "50%"] {
+            XCTAssertEqual(try answer("needle", tag: tag).ids, ["good-note"])
+            XCTAssertEqual(try ranked { try answer("needle", tag: tag) }.ids, ["good-note"])
+        }
+        let unread = try db.search(query: "needle", limit: 5, subscriberID: "reader", unreadOnly: true)
+        XCTAssertEqual(unread.compactMap { $0["chunk_id"] as? String }, ["good-note"])
+    }
+
+    /// The text index contains raw JSON. An escape in the middle of a tag must not lose a match.
     func testTagsInOtherJSONSpellingsAnswerLikeTheRankedStatement() throws {
         let spellings = [
             #"["abc"]"#, #"["a\u0062c"]"#, #"["\u0061bc"]"#, #"["ABC"]"#, #"["x","abc"]"#, #"[ "abc" ]"#,
@@ -150,9 +183,13 @@ final class TagFirstSearchTests: XCTestCase {
             XCTAssertEqual(now, try ranked { try answer("timeout", tag: tag, limit: 40) }, "tag '\(tag)'")
             found[tag] = Set(now.ids)
         }
-        XCTAssertEqual(found["abc"], ["s0", "s3", "s4", "s5", "s16", "s17"])
-        XCTAssertEqual(found["תגית"], ["s8"])
-        XCTAssertEqual(found["a\\u0062c"], ["s1"])
+        XCTAssertEqual(found["abc"], ["s0", "s1", "s2", "s4", "s5"])
+        XCTAssertEqual(found["תגית"], ["s8", "s9", "s10", "s11"])
+        XCTAssertEqual(found["a\\u0062c"], [])
+        XCTAssertEqual(found["area/api"], ["s6", "s7"])
+        XCTAssertEqual(found["a\\b"], ["s12"])
+        XCTAssertEqual(found["q\"x"], ["s13"])
+        XCTAssertEqual(Set(try answer("imeo", tag: "abc", limit: 40).ids), found["abc"])
     }
 
     func testMoreMatchesThanTheLimitAnswerTheSame() throws {

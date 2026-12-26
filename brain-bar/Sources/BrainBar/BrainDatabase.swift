@@ -1775,20 +1775,14 @@ final class BrainDatabase: @unchecked Sendable {
         let allowedTables = ["chunks_fts", "chunks_fts_trigram"]
         guard allowedTables.contains(tableName) else { throw DBError.exec(SQLITE_ERROR, "invalid FTS table") }
 
-        var subscribedTags = subscribedTags
+        let filterTags = tag.map { [$0] } ?? (unreadOnly ? subscribedTags : [])
         let sourceFilter = normalizedSourceFilter(source)
         var conditions = [
             try searchableChunkWhereClause(alias: "c", includeOptInHiddenSources: includeHiddenSourceClasses),
         ]
         if project != nil { conditions.append("(c.project = ? OR c.project IS NULL)") }
         if sourceFilter != nil { conditions.append("c.source = ?") }
-        if let explicitTag = tag {
-            conditions.append("c.tags LIKE ?")
-            subscribedTags = [explicitTag]
-        } else if unreadOnly, !subscribedTags.isEmpty {
-            let tagTerms = Array(repeating: "c.tags LIKE ?", count: subscribedTags.count).joined(separator: " OR ")
-            conditions.append("(\(tagTerms))")
-        }
+        if !filterTags.isEmpty { conditions.append(Self.tagFilter(count: filterTags.count)) }
         if importanceMin != nil { conditions.append("c.importance >= ?") }
         if unreadOnly { conditions.append("c.rowid > ?") }
 
@@ -1807,11 +1801,9 @@ final class BrainDatabase: @unchecked Sendable {
                 bindText(sourceFilter, to: stmt, index: index)
                 index += 1
             }
-            if tag != nil || unreadOnly {
-                for subscribedTag in subscribedTags {
-                    bindText("%\"\(subscribedTag)\"%", to: stmt, index: index)
-                    index += 1
-                }
+            for filterTag in filterTags {
+                bindText(filterTag, to: stmt, index: index)
+                index += 1
             }
             if let importanceMin {
                 sqlite3_bind_double(stmt, index, importanceMin)
@@ -1824,7 +1816,7 @@ final class BrainDatabase: @unchecked Sendable {
             return index
         }
 
-        if !unreadOnly, let tag, let tagMatch = Self.tagMatchExpression(tag),
+        if !unreadOnly, let tag, let tagMatch = Self.tagMatchExpression(tag, trigram: tableName == "chunks_fts_trigram"),
            let found = try runTagFirstSearch(
                on: db, tableName: tableName, matchQuery: matchQuery, tagMatch: tagMatch, limit: limit,
                columns: columns, conditions: conditions, bindFilters: { _ = bindFilters(to: $0, from: 2) },
@@ -1873,14 +1865,23 @@ final class BrainDatabase: @unchecked Sendable {
     /// A negative number always takes that statement; tests compare the two ways with it.
     var tagFirstRowLimit = 200_000
 
+    /// Compare decoded strings in a JSON array. A malformed legacy row has no searchable tags.
+    private static func tagFilter(count: Int) -> String {
+        let placeholders = Array(repeating: "?", count: count).joined(separator: ", ")
+        return """
+            EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(c.tags) THEN c.tags END) AS t
+                    WHERE typeof(t.key) = 'integer' AND t.type = 'text' AND t.value IN (\(placeholders)))
+            """
+    }
+
     /// An FTS5 expression every row with this tag matches, and some others. Nil if there is none.
     /// The quotes around the tag separate words in `chunks_fts` and are part of the text in the trigram
     /// index, which needs three characters.
-    private static func tagMatchExpression(_ tag: String) -> String? {
-        // The filter is a LIKE, where `%` and `_` stand for other text. A tag without a letter or digit
-        // that every FTS5 knows, such as an emoji, leaves no word in the index.
+    private static func tagMatchExpression(_ tag: String, trigram: Bool) -> String? {
+        // Short JSON escapes (e.g. a slash written as \/), or no reliable word: use ranked search.
         let scalars = tag.unicodeScalars
-        guard !scalars.contains(where: { "%_\0".unicodeScalars.contains($0) }), scalars.contains(where: { scalar in
+        guard !scalars.contains(where: { $0.value < 32 || "\"\\/".unicodeScalars.contains($0) }),
+              scalars.contains(where: { scalar in
             guard let age = scalar.properties.age, age <= (3, 2) else { return false }
             switch scalar.properties.generalCategory {
             case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter, .decimalNumber:
@@ -1889,8 +1890,13 @@ final class BrainDatabase: @unchecked Sendable {
                 return false
             }
         }) else { return nil }
-        let quoted = tag.replacingOccurrences(of: "\"", with: "\"\"", options: .literal)
-        return "{tags} : \"\"\"\(quoted)\"\"\""
+        // FTS holds raw JSON. A nonliteral spelling must contain a \uXXXX escape for
+        // at least one UTF-16 unit of the tag. The backslash starts a new unicode61
+        // word. Trigrams include it. The exact predicate above rejects false positives.
+        let prefixes = Set(tag.utf16.map { String($0 >> 12, radix: 16) })
+        let escapes = prefixes.sorted().map { trigram ? "\"\\u\($0)\"" : "\"u\($0)\"*" }
+        let alternatives = ["\"\"\"\(tag)\"\"\""] + escapes
+        return "{tags} : (" + alternatives.joined(separator: " OR ") + ")"
     }
 
     /// The same rows, order and scores as the ranked statement in `runFTSSearch`, starting from the tag.
@@ -3070,6 +3076,10 @@ final class BrainDatabase: @unchecked Sendable {
         if columns.contains("archived_at") {
             clauses.append("\(alias).archived_at IS NULL")
         }
+        // Coverage counts indexed rows, including retired history. Only search needs current rows.
+        if !includeHiddenSources && columns.contains("invalid_at") {
+            clauses.append("\(alias).invalid_at IS NULL")
+        }
         if !includeHiddenSources && columns.contains("source_class") {
             // Same lists as source_visibility.py: desktop apps and agents' thinking are stored but
             // kept out of default search (the opt-in reveals them); brain-workers never show.
@@ -3897,7 +3907,7 @@ final class BrainDatabase: @unchecked Sendable {
         ]
         if project != nil { conditions.append("(c.project = ? OR c.project IS NULL)") }
         if sourceFilter != nil { conditions.append("c.source = ?") }
-        if tag != nil { conditions.append("c.tags LIKE ?") }
+        if tag != nil { conditions.append(Self.tagFilter(count: 1)) }
         if importanceMin != nil { conditions.append("c.importance >= ?") }
 
         let sql = """
@@ -3925,7 +3935,7 @@ final class BrainDatabase: @unchecked Sendable {
             paramIdx += 1
         }
         if let tag {
-            bindText("%\"\(tag)\"%", to: stmt, index: paramIdx)
+            bindText(tag, to: stmt, index: paramIdx)
             paramIdx += 1
         }
         if let importanceMin {

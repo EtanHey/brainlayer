@@ -365,3 +365,73 @@ async def test_brain_search_exact_chunk_id_resolves_recent_alias(monkeypatch):
     mock_store.get_chunk.assert_called_once_with(old_chunk_id)
     assert structured["total"] == 1
     assert structured["results"][0]["chunk_id"] == canonical_id
+
+
+@pytest.fixture
+def note_store(tmp_path, monkeypatch, isolate_brainlayer_runtime_paths):
+    from brainlayer.vector_store import VectorStore
+
+    with VectorStore(tmp_path / "notes.db") as store:
+        monkeypatch.setattr("brainlayer.mcp.search_handler._get_vector_store", lambda: store)
+        store.conn.executemany(
+            """INSERT INTO chunks (id, content, metadata, source_file, project, content_type,
+                                   char_count, source, tags, source_class, created_at)
+               VALUES (?, 'private needle', '{}', 'fixture.jsonl', 'p', 'note', 14, 'mcp', ?, ?, '2025-12-20')""",
+            [
+                ("public-note", '["a_b"]', None),
+                ("decoy-note", '["axb"]', "cli-agent"),
+                ("desktop-note", '["a_b"]', "desktop"),
+                ("thinking-note", '["a_b"]', "agent-thinking"),
+                ("worker-note", '["a_b"]', "brain-worker"),
+            ],
+        )
+        yield store
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("note", ["desktop-note", "thinking-note", "worker-note"])
+async def test_exact_search_keeps_hidden_classes_out(note_store, note):
+    text, answer = await _brain_search(query=note, consumer="orchestrator", detail="full", allow_helper_route=False)
+    assert answer["results"] == []
+    assert "private needle" not in text[0].text
+
+
+@pytest.mark.asyncio
+async def test_exact_search_requires_literal_tag_membership(note_store):
+    for note, count in [("public-note", 1), ("decoy-note", 0)]:
+        _, answer = await _brain_search(query=note, consumer="orchestrator", tag="a_b", allow_helper_route=False)
+        assert answer["total"] == count
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "filters", [{"tag": "missing"}, {"date_from": "2026-12-20"}, {"importance_min": 10}, {"project": "other"}]
+)
+async def test_context_refuses_unsupported_search_filters(note_store, filters):
+    answer = await _brain_search(
+        query="", chunk_id="public-note", consumer="orchestrator", allow_helper_route=False, **filters
+    )
+    assert getattr(answer, "is_error", False), answer
+    assert "chunk_id" in answer.content[0].text
+    assert next(iter(filters)) in answer.content[0].text
+    assert "private needle" not in answer.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_explicit_context_still_opens_hidden_note(note_store):
+    text = await _brain_search(query="", chunk_id="desktop-note", consumer="orchestrator", allow_helper_route=False)
+    assert "private needle" in text[0].text
+
+
+@pytest.mark.asyncio
+async def test_retired_note_absent_from_id_and_word_search(note_store, monkeypatch):
+    model = MagicMock()
+    model.embed_query.return_value = None  # Use real FTS without loading a model.
+    monkeypatch.setattr("brainlayer.mcp.search_handler._get_embedding_model", lambda: model)
+    note_store.conn.execute("UPDATE chunks SET invalid_at = '2026-01-01' WHERE id = 'public-note'")
+    for query in ["public-note", "needle"]:
+        _, answer = await _brain_search(query=query, consumer="orchestrator", detail="full", allow_helper_route=False)
+        ids = {row["chunk_id"] for row in answer["results"]}
+        assert "public-note" not in ids
+        if query == "needle":
+            assert ids == {"decoy-note"}

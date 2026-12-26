@@ -29,6 +29,7 @@ from ..lexical_defense import _normalize_surface, load_effective_lexical_defense
 from ..search_fanout import run_fan_out
 from ..search_repo import _is_audit_recursion_metadata, _metadata_matches_project_scope
 from ..socket_hygiene import refuse_production_brainbar_socket
+from ..source_visibility import is_hidden_source_class
 
 if TYPE_CHECKING:
     from mcp.types import TextContent
@@ -561,6 +562,8 @@ def _exact_chunk_lookup_result(
     chunk = store.get_chunk(candidate)
     if not chunk:
         return None
+    if is_hidden_source_class(chunk.get("source_class")):
+        return _empty_exact_chunk_lookup_result(query)
     if chunk.get("status") not in (None, "active"):
         return None
     if any(chunk.get(field) is not None for field in ("superseded_by", "aggregated_into", "archived_at")):
@@ -1048,8 +1051,35 @@ async def _brain_search_dispatch(
         )
 
     if chunk_id is not None:
+        # Context reads a conversation window, not a filtered search result. Never
+        # silently discard constraints on the target or the surrounding chunks.
+        unsupported = {
+            # These roles replace a caller's project with their own scope.
+            "project": requested_project
+            if consumer in ("orchestrator", "coach") and requested_project != project
+            else None,
+            "tag": tag,
+            "date_from": date_from,
+            "date_to": date_to,
+            "importance_min": importance_min,
+            "content_type": content_type,
+            "source": None if source == "all" else source,
+            "intent": intent,
+            "sentiment": sentiment,
+            "source_filter": source_filter,
+            "correction_category": correction_category,
+            "file_path": file_path,
+        }
+        conflicts = [name for name, value in unsupported.items() if value is not None]
+        if conflicts:
+            return _error_result(
+                f"chunk_id context does not support {', '.join(conflicts)}. "
+                "Use the ID as query and omit chunk_id to search with filters."
+            )
         with _vector_store_checkout() as store:
             chunk = store.get_chunk(chunk_id)
+        if content_class_filter and not isinstance(chunk, dict):
+            return _empty_exact_chunk_lookup_result(query)
         if isinstance(chunk, dict) and not _metadata_matches_project_scope(
             {"project": chunk.get("project")},
             project,
