@@ -265,11 +265,18 @@ through a private copy of at most 2 GiB. A database file that is not plain SQLit
 one, cannot be looked into. In a folder named for sessions it counts as one and is red; anywhere else it is
 a note with the tool's name.
 
-To leave something out, add a `CoverageException` with a reason; one without a reason is refused.
+To leave something out, add a `CoverageException` with a reason; one without a reason is refused. Keep it to
+the folder that holds the copies, never the whole tool. A `*` or `?` stays inside one folder or file name;
+`**/` stands for any number of folders. Left out this way: T3's source copies, tokenlayer's
+own tests, the Codex app's runtime packages, Codex's copies of plugin repositories, skill-creator's test runs
+and Grok Bot's crash records. A session file beside them is still red.
 
 **Not backed up, decision pending:** T3's own database (`~/.t3/userdata/state*.sqlite`) and the Cursor
 app's `state.vscdb`. Both hold login data beside the conversations, and T3's is too large for a daily
-archive. The check names them on every run.
+archive. Two more wait: files attached to T3 messages (`~/.t3/userdata/attachments`), which belong to the
+same decision as T3's database, and Codex's `~/.codex/thread_history_*.sqlite`. Codex seems to build that
+store from its session files. It may be left out only once that is tested and every older Codex session is in
+the backup. The check names all four on every run where they exist, as a note and never as a gap.
 
 An install whose state file has no receipts yet uploads its files once more on its first run.
 

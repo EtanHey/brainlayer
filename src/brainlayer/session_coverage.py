@@ -15,7 +15,6 @@ a gap that is already known.
 
 from __future__ import annotations
 
-import fnmatch
 import json
 import os
 import re
@@ -90,7 +89,7 @@ _APP_SUPPORT = "Library/Application Support"
 class CoverageException:
     """A folder or file the search leaves out. It must say why."""
 
-    pattern: str  # home-relative, fnmatch, matched against folders and files
+    pattern: str  # home-relative, matched against folders and files; see ``_pattern``
     reason: str
 
     def __post_init__(self) -> None:
@@ -98,17 +97,53 @@ class CoverageException:
             raise ValueError(f"a coverage exception needs a written reason: {self.pattern}")
 
 
+def _name(part: str) -> str:
+    wildcards = {"*": "[^/]*", "?": "[^/]"}
+    pieces = re.split(r"(\*|\?|\[[\w-]+\])", part)
+    return "".join(wildcards.get(piece) or (piece if piece[:1] == "[" else re.escape(piece)) for piece in pieces)
+
+
+def _pattern(pattern: str) -> str:
+    """The pattern as a regular expression. A wildcard stays inside one name, as in ``Path.glob``.
+
+    ``**`` as a whole part is any number of folders, also none.
+    """
+    *folders, last = pattern.split("/")
+    above = "".join("(?:[^/]+/)*" if part == "**" else f"{_name(part)}/" for part in folders)
+    return rf"{above}{_name(last)}\Z"
+
+
+# Names that tools generate are spelled out character by character, so a name a person chose is not left out.
+_COMMIT = "[0-9a-f]" * 40
+_TOKENLAYER = ".config/tokenlayer"
+
 EXCEPTIONS: tuple[CoverageException, ...] = (
     CoverageException(".brainlayer", "BrainLayer's own queue; it is drained into the database"),
     CoverageException(".local/share/brainlayer", "BrainLayer's own data; the database has its own daily backup"),
     CoverageException(".Trash", "files the user threw away"),
     CoverageException(".cache", "rebuilt by the tools that wrote it"),
     CoverageException(".claude*/sessions/*.json", "list of open windows; the transcripts are in projects"),
-    CoverageException(".claude*/projects/*.json", "labels beside the covered transcripts"),
+    CoverageException(".claude*/projects/**/*.json", "labels beside the covered transcripts"),
     CoverageException(
-        f"{_APP_SUPPORT}/Claude/*.json", "labels and settings beside the covered transcripts; some hold login data"
+        f"{_APP_SUPPORT}/Claude/**/*.json", "labels and settings beside the covered transcripts; some hold login data"
     ),
     CoverageException(".t3/userdata/logs", "T3's event log; the same messages are in its database"),
+    CoverageException(f".t3/source/{_COMMIT}", "a copy of T3's own source code, with its test recordings"),
+    *(
+        CoverageException(f"{_TOKENLAYER}/{folder}/tests", "tokenlayer's own code; made-up sessions for its tests")
+        for folder in (f"app/{_COMMIT}", "ratchet-live", "backups/after-merge-????????T??????Z/ratchet-live")
+    ),
+    CoverageException(
+        f"{_APP_SUPPORT}/Codex/artifact-sessions/runtime-generations/generation-??????/runtime/node_modules",
+        "installed packages of the Codex app's runtime",
+    ),
+    CoverageException(".codex/.tmp/marketplaces", "checked-out copies of plugin repositories"),
+    CoverageException(
+        ".local/share/skill-creator-evals", "test runs with invented memories; the results are in that repository"
+    ),
+    CoverageException(
+        f"{_APP_SUPPORT}/Grok Bot/dune-reliability", "the app's own crash and restart records, no conversations"
+    ),
     CoverageException(f"{_APP_SUPPORT}/com.apple.*", "macOS data; reading it can ask for permission"),
     CoverageException(f"{_APP_SUPPORT}/AddressBook", "contacts; reading them asks for permission"),
     CoverageException(f"{_APP_SUPPORT}/CallHistory*", "phone calls; reading them asks for permission"),
@@ -118,7 +153,7 @@ EXCEPTIONS: tuple[CoverageException, ...] = (
     CoverageException(f"{_APP_SUPPORT}/Knowledge", "macOS usage data; reading it asks for permission"),
     *(
         CoverageException(f"{_APP_SUPPORT}/{name}", "chats between people, not agent sessions")
-        for name in ("Slack", "discord", "Signal", "WhatsApp", "Telegram*", "Beeper*", "zoom.us")
+        for name in ("Slack", "discord", "Signal", "WhatsApp", "Telegram*", "Beeper*", "zoom.us", "FaceTime")
     ),
     *(
         CoverageException(f"{_APP_SUPPORT}/{name}", "a web browser's own data")
@@ -132,7 +167,7 @@ class PendingDecision:
     """A known store that is not backed up until someone decides how. Always shown, never green."""
 
     name: str
-    pattern: str  # home-relative
+    pattern: str  # home-relative, a store or a whole folder
     reason: str
 
 
@@ -146,6 +181,16 @@ PENDING: tuple[PendingDecision, ...] = (
         "cursor app database",
         f"{_APP_SUPPORT}/Cursor/User/globalStorage/state.vscdb",
         "keeps the account's login tokens in the same file as its chats",
+    ),
+    PendingDecision(
+        "codex thread history",
+        ".codex/thread_history_*.sqlite",
+        "holds session content that Codex seems to build from its session files, which is not tested yet",
+    ),
+    PendingDecision(
+        "t3 attachments",
+        ".t3/userdata/attachments",
+        "files attached to T3 messages; decided together with T3's database",
     ),
 )
 
@@ -277,7 +322,7 @@ class _Search:
         self.home, self.covered, self.now, self.memory, self.scratch = home, covered, now, memory, scratch
         self.since, self.roots = now - RECENT_SECONDS, roots
         self.home_prefix = len(str(home)) + 1
-        self.excepted = re.compile("|".join(fnmatch.translate(item.pattern) for item in exceptions) or r"(?!)").match
+        self.excepted = re.compile("|".join(_pattern(item.pattern) for item in exceptions) or r"(?!)").match
         self.visited: set[str] = set()
         self.to_read: list[_Unread] = []
         self.gaps: dict[str, list[str]] = {}  # files nothing backs up
