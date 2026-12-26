@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 import threading
@@ -519,7 +520,7 @@ def test_an_abandoned_batch_leaves_the_model_usable(folder, general):
 
 
 def _check_weights() -> None:
-    """On a thread of its own, as in the helper: it lowers the priority of the thread it runs on."""
+    """On a thread of its own, as in the helper."""
     thread = threading.Thread(target=bge_folder.check_weights)
     thread.start()
     thread.join(30)
@@ -592,6 +593,25 @@ def test_intact_weights_are_hashed_once_per_file(folder, monkeypatch):
     os.utime((folder / "model.safetensors").resolve(), (1, 1))
     _check_weights()
     assert len(hashed) == 2 and not bge_folder._damaged
+
+
+def test_the_check_keeps_the_priority_of_its_thread(folder, monkeypatch):
+    lowered = []
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(os, "setpriority", lambda *args: lowered.append(args))
+    _check_weights()
+    assert bge_folder._result(folder / "model.safetensors", "intact").exists() and lowered == []
+
+
+def test_no_code_lowers_one_thread_of_a_process():
+    """Such a thread can stop with Python's lock in its hands, and every search waits for it (26 Dec 2026)."""
+    root, found = Path(__file__).resolve().parents[1], []
+    lowers_a_thread = re.compile(r"setpriority\(\s*3\b|PRIO_DARWIN_THREAD|pthread_set_qos_class_self_np")
+    assert lowers_a_thread.search("os.setpriority(3, 0, 0x1000)")
+    for path in (path for name in ("src", "scripts", "hooks") for path in (root / name).rglob("*.py")):
+        if lowers_a_thread.search(path.read_text(encoding="utf-8")):
+            found.append(path.relative_to(root).as_posix())
+    assert found == []
 
 
 def test_the_helper_checks_the_weights_once_after_its_first_answer(tmp_path, monkeypatch):
