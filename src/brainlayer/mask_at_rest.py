@@ -305,26 +305,31 @@ class Span:
 
 _BACKSLASH = r"(?:\\|%(?:25)*5[Cc]){1,16}"
 _ESCAPE = re.compile(
-    rf"{_BACKSLASH}(?:u(?P<code>[0-9a-fA-F]{{4}})|(?P<short>[nrtbf\"'/]))"
-    r"|%(?:25)*(?P<byte>[0-7][0-9a-fA-F])"
+    rf"{_BACKSLASH}(?:u(?P<high>[dD][89abAB][0-9a-fA-F]{{2}}){_BACKSLASH}u(?P<low>[dD][c-fC-F][0-9a-fA-F]{{2}})"
+    r"|u(?P<code>[0-9a-fA-F]{4})|(?P<short>[nrtbf\"'/]))"
     r"|(?P<bytes>%(?:25)*[c-fC-F][0-9a-fA-F](?:%(?:25)*[89abAB][0-9a-fA-F])+)"
+    r"|%(?:25)*(?P<byte>[0-7][0-9a-fA-F])"
 )
 _SHORT_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f"}
 _VALUE_MARK = "\u05d0"  # a letter that no number holds
 _NOT_GLUED = r"(?<![^\W_])", r"(?![^\W_])"  # no letter or digit directly beside it
 # Only the shape counts, never a label, a checksum or the setting. "+" is how a form writes a space.
-_NUMBER_SHAPES = (
-    re.compile(
-        _IBAN.pattern.removeprefix(r"(?<![\w-])").removesuffix(r"(?![\w-])").join(("(?ai:", ")")).join(_NOT_GLUED)
-    ),
-    re.compile(r"(?:[A-Z]{2})?[0-9]+(?:[ ./+-][0-9]+)*".join(_NOT_GLUED)),
-)
-_NUMBER_DIGITS = 6
+_IBAN_BODY = _IBAN.pattern.removeprefix(r"(?<![\w-])").removesuffix(r"(?![\w-])").replace("[ -]?", "[ +-]?")
+_IBAN_SHAPE = re.compile(f"(?ai:{_IBAN_BODY})".join(_NOT_GLUED))
+_ROW_SHAPE = re.compile(r"(?:[A-Z]{2})?[0-9]+(?:[ ./+-][0-9]+)*".join(_NOT_GLUED))
+_NUMBER_SHAPES = (_IBAN_SHAPE, _ROW_SHAPE)
+_ROW_DIGITS = 6  # an IBAN can hold fewer: its country and its length are the shape
+
+
+def _is_number(row: re.Match[str]) -> bool:
+    return row.re is _IBAN_SHAPE or sum(map(str.isdigit, row[0])) >= _ROW_DIGITS
 
 
 def _unescaped(match: re.Match[str]) -> str:
     if match["short"]:
         return _SHORT_ESCAPES.get(match["short"], match["short"])
+    if match["high"]:  # JSON writes a character beyond the first 65,536 as a pair
+        return chr(0x10000 + ((int(match["high"], 16) - 0xD800) << 10) + int(match["low"], 16) - 0xDC00)
     if match["bytes"]:
         return bytes.fromhex(re.sub("%(?:25)*", "", match["bytes"])).decode("utf-8", "replace")[0]
     return chr(int(match["code"] or match["byte"], 16))
@@ -370,7 +375,7 @@ class _Reading:
             rows = [row for shape in _NUMBER_SHAPES for row in shape.finditer(before)]
             rows += [row for shape in _NUMBER_SHAPES if (row := shape.match(self.text, at))]
         joined: list[list[int]] = []
-        for start, end in sorted(row.span() for row in rows if sum(map(str.isdigit, row[0])) >= _NUMBER_DIGITS):
+        for start, end in sorted(row.span() for row in rows if _is_number(row)):
             if joined and start < joined[-1][1]:  # an IBAN can hold rows of digits
                 joined[-1][1] = max(joined[-1][1], end)
             else:

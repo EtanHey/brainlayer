@@ -1338,6 +1338,10 @@ def iban(row: str) -> str:
     return f"GB{98 - int(expanded) % 97:02d}{bank}"
 
 
+def in_fours(row: str) -> str:
+    return " ".join(row[at : at + 4] for at in range(0, len(row), 4))
+
+
 # Made while the tests run, like every other value here.
 NUMBERS = {
     "ID number": checked(digits(60, 8)),
@@ -1571,9 +1575,16 @@ FORMS = {
 
 def a_number(rng) -> str:
     row = lambda length: "".join(rng.choices(string.digits, k=length))  # noqa: E731
-    kind = rng.randrange(8)
+    letters = lambda length: "".join(rng.choices(string.ascii_uppercase, k=length))  # noqa: E731
+    kind = rng.randrange(11)
     if kind == 0:
         return checked(row(8))
+    if kind == 8:
+        return in_fours(iban(row(14)))
+    if kind == 9:  # three to five digits in all
+        return rng.choice((f"LU{row(2)}{row(1)}{letters(15)}", f"BG{row(2)}{letters(4)}{row(3)}{letters(11)}"))
+    if kind == 10:
+        return in_fours(f"LU{row(2)}{row(3)}{letters(13)}")
     if kind == 1:
         return row(rng.randint(6, 9))
     if kind == 2:
@@ -1686,7 +1697,8 @@ class Composed:
             parts[-1][1] == "number" and not behind and any(v.startswith(parts[-1][2]) for v in self.values)
         )
         joined = any(not between for between, _, _ in parts[1:])
-        self.count = None if joined or ends_like_a_start or "=" in before or "token" in before else self.places(first)
+        labelled = mask.scrub_secrets(self.text).redactions  # random letters can spell one too: "KeY...="
+        self.count = None if joined or ends_like_a_start or labelled else self.places(first)
 
     def read(self, text: str) -> str:
         if self.cut and self.form.startswith("json"):
@@ -1708,7 +1720,8 @@ class Composed:
         for between, kind, text in self.parts:
             if self.form == "form":  # there a space is written as a plus sign
                 between, text = between.replace(" ", "+"), text.replace(" ", "+")
-            goes_on = before and before[-1:].isdigit() and "NWBK" not in before and between in list(" +./-")
+            solid = "NWBK" in before and before[-14:].isdigit()  # an IBAN with no row of digits at its end
+            goes_on = before[-1:].isdigit() and not solid and between in list(" +./-")
             reach = [signs for signs in reach if between in signs | {"-", "_"}]
             if kind == "number":
                 counted = counted if goes_on and text[0].isdigit() else False
@@ -1784,6 +1797,14 @@ def test_composed_texts_go_through_a_store_and_back(db):
     assert undo(db, at, dry["expect_rows"])["complete"]
     same = dump(db) == before
     assert same
+
+
+@pytest.mark.parametrize("sign,letter", [("\U0001f600", False), ("\U00010400", True)], ids=["emoji", "letter"])
+def test_a_character_json_writes_as_a_pair_reads_the_same_in_every_form(sign, letter):
+    known = mask.KnownValues(mask.select_credentials(f"password={INSIDE}"))
+    text = f"{INSIDE}.{NUMBERS['bank account']}{sign}"
+    found = [len(known.look(form(text))[1]) for form, _ in FORMS.values()]
+    assert found == [0 if letter else 1] * len(FORMS)
 
 
 @pytest.mark.parametrize("end", ["\n", " "], ids=["lines", "one line"])
