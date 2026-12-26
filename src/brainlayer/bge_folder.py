@@ -17,7 +17,6 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -146,7 +145,11 @@ def _result(weights: Path, word: str) -> Path:
 
 
 def check_weights() -> None:
-    """Hash the weights in full, once per file, on a thread of its own at background priority."""
+    """Hash the weights in full, once per file, on a thread of its own.
+
+    That thread keeps the priority of its process. A thread at background priority gets no processor
+    on an overloaded Mac, and when it stops while it holds Python's lock, every search stops with it.
+    """
     global _damaged
     try:
         weights = checked_folder(KNOWN.name, KNOWN) / WEIGHTS
@@ -156,8 +159,6 @@ def check_weights() -> None:
             return
         if intact.exists():
             return
-        if sys.platform == "darwin":
-            os.setpriority(3, 0, 0x1000)  # PRIO_DARWIN_THREAD, PRIO_DARWIN_BG
         with open(weights, "rb") as source:
             matches = hashlib.file_digest(source, "sha256").hexdigest() == KNOWN.weights_sha256
         if not matches:
