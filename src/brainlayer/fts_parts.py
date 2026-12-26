@@ -12,8 +12,8 @@ nearly all its time on rows that cannot win. Here:
   are ranked, or all of them as one statement when that is no dearer.
 * Notes are read, and the caller's filters applied, only for the best rows.
 
-It also means that a stopped clock leaves good rows. A query of only common words usually runs as one
-statement straight away, so a stopped clock can still leave it with nothing.
+For large questions without a rare word, first keep notes with the least common word and another.
+Smaller questions can go straight to one statement and still leave nothing if the clock stops.
 
 A finished list has the ids and the order of one FTS5 statement over the whole query, with equal scores
 going to the older row.
@@ -37,6 +37,8 @@ _MIN_IDF = 1e-6  # What FTS5 puts in place of a weight of zero or less.
 _SMALL_QUERY_PARTS = 4
 # Up to this many parts' worth of matches one statement usually fits the clock, so nothing is ranked before it.
 _COMMON_QUERY_PARTS = 25
+# Nine parts cover a word on 172,108 rows while limiting the size of the intersection.
+_FIRST_WORD_PARTS = 9
 # Without a rare word, parts start from the words that leave out at most this share of the best possible
 # score. Real lists end near there, so leaving out more would only have to be ranked again.
 _LEFT_OUT_SHARE = 0.3
@@ -216,7 +218,11 @@ class _Ranking:
         self.margin = self.light_ceiling()
         total = sum(self.sizes[term] for term in set(weighty))
         if not self.gate and total > _COMMON_QUERY_PARTS * self.part_rows:
-            self.keep_newest_rows(_any(weighty))
+            if len(self.by_size) > 1 and self.sizes[self.by_size[0]] <= _FIRST_WORD_PARTS * self.part_rows:
+                if self.keep_shared_rows():
+                    return self.settled_list()
+            else:
+                self.keep_newest_rows(_any(weighty))
         if total > _SMALL_QUERY_PARTS * self.part_rows and (self.gate or self.start_from_most_of_the_score(total)):
             rows = self.rank_more_until_settled(total)
             if rows is not None:
@@ -344,6 +350,18 @@ class _Ranking:
                     raise
         raise AssertionError("unreachable")
 
+    def keep_shared_rows(self) -> bool:
+        """Outside the overlap a row can score on only one side of the AND."""
+        first = [term for term in self.terms if term == self.by_size[0]]
+        rest = [term for term in self.weighty() if term != first[0]]
+        self.rank([f"{_any(first)} AND {_any(rest)}"])
+        try:
+            rows = self.keep_best()
+        except _TooDeep:
+            return False
+        ceiling = max(_score_ceiling(side, self.sizes, self.index_rows) for side in (first, rest))
+        return len(rows) >= self.limit and -rows[self.limit - 1][1] * (1 - _NOISE) > ceiling + self.margin
+
     def keep_newest_rows(self, match: str) -> None:
         """No word is rare enough to start from, so the newest rows are the safe part."""
         self.rank([match], self.index.edge(match, self.part_rows))
@@ -370,7 +388,11 @@ class _Ranking:
                 break
             missing = [rowid for _, rowid in batch if rowid not in self.found]
             if missing:
-                notes = self.index.notes(missing, not self.best and start == 0)
+                try:
+                    notes = self.index.notes(missing, not self.best and start == 0)
+                except ClockStopped:
+                    self.keep_partial(rows)
+                    raise
                 self.found.update((rowid, notes.get(rowid)) for rowid in missing)
             for rank, rowid in batch:
                 note = self.found[rowid]
@@ -384,11 +406,20 @@ class _Ranking:
         else:
             too_few = len(rows) < self.limit
             if self.floor and (too_few or (reach >= self.floor and not self.exact)):
-                if len(rows) >= len(self.best):
-                    self.best = rows[: self.limit]
+                self.keep_partial(rows)
                 raise _TooDeep if too_few else _TooManyTies
         self.best = rows[: self.limit]
         return rows
+
+    def keep_partial(self, rows: list[Row]) -> None:
+        """Prefer more passing notes, then better scores, breaking ties by older row."""
+        partial = rows[: self.limit]
+
+        def quality(notes):
+            return len(notes), [(-row[1], -row[-1]) for row in notes]
+
+        if quality(partial) > quality(self.best):
+            self.best = partial
 
     def settled_list(self) -> list[Row]:
         """The list with each run of nearly equal rows put in the order of their exact scores."""
@@ -437,7 +468,7 @@ def rank_in_parts(
     """Return the best rows and whether that is the whole query's list.
 
     ``terms`` are FTS5 phrases joined by OR. A query of any other shape is passed as one term, with ``splits`` off.
-    ``part_rows`` is how many matching rows the first part may rank.
+    ``part_rows`` is the target number of matching rows in a part.
     Rows are (chunk_id, rank, ..., rowid).
     """
     ranking = _Ranking(terms, limit, part_rows, index, splits)

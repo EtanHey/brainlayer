@@ -57,12 +57,12 @@ _FILTERED_KNN_MAX = 2000
 _BRAINBAR_HELPER_FAST_K = 400
 # Primary and opening share one helper deadline. The other probes start their own clocks.
 _BRAINBAR_HELPER_FTS_BUDGET_MS = 600.0
-# Matching rows the first part of a helper text search may rank. Small enough to
-# usually finish inside the budget on a busy Mac, so a stopped clock leaves text results.
+# Target rows per part. A large common question can start with a larger intersection.
 _BRAINBAR_HELPER_FTS_PART_ROWS = 20_000
 _BRAINBAR_HELPER_OPERATIONAL_FTS_BUDGET_MS = 50.0
 # Up to this many rows with the words and the tag, a tagged search scores only those.
 _TAGGED_FTS_MAX_ROWS = 200_000
+_EXACT_TAG_ROWS = 1_000
 # The same condition twice. The list costs a read per note with the tag, then almost nothing per row: right for a
 # rare tag and many rows. The check costs one index seek per row, whatever the tag: right for few rows.
 _TAG_LISTED_SQL = "c.id IN (SELECT chunk_id FROM chunk_tags WHERE tag = ?)"
@@ -2416,6 +2416,26 @@ class SearchMixin:
                     return rows
 
                 def _matches(n: int) -> list[int]:
+                    if getattr(self, "_chunk_tags_available", False):
+                        # Bound the probe before looking up any pointers for a common tag.
+                        cap = min(n - 1, _EXACT_TAG_ROWS)
+                        probe = "SELECT count(*) FROM (SELECT 1 FROM chunk_tags WHERE tag = ? LIMIT ?)"
+                        if _in_time(probe, [tag_filter, cap + 1])[0][0] <= cap and _in_time(
+                            "SELECT 1 FROM sqlite_master WHERE name = 'chunk_fts_rowids'", []
+                        ):
+                            # Excluded classes have no primary pointer by design. Any unexplained
+                            # missing pointer sends the entire query back through the word index.
+                            sql = f"""
+                                SELECT p.fts_rowid FROM chunk_tags t
+                                LEFT JOIN chunk_fts_rowids p ON p.chunk_id = t.chunk_id
+                                WHERE t.tag = ? AND (p.fts_rowid IS NOT NULL OR NOT EXISTS (
+                                    SELECT 1 FROM chunks c WHERE c.id = t.chunk_id
+                                    AND {content_class_expr} IN ('operational', 'test', 'benchmark', 'cold')
+                                ))
+                            """
+                            pointers = _in_time(sql, [tag_filter])
+                            if all(row[0] is not None for row in pointers):
+                                return [row[0] for row in pointers]
                     sql = "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? LIMIT ?"
                     return [row[0] for row in _in_time(sql, [f"({match}) AND {tagged}", n])]
 

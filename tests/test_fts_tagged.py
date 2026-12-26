@@ -115,7 +115,7 @@ TAGS = ["rare", "two words", "area/api", "C++", "Rare", "תגית", "ענף-צד
 
 
 @pytest.mark.parametrize("helper", [True, False], ids=["helper", "in-process"])
-def test_random_searches_equal_the_whole_ranking(store, helper):
+def test_random_searches_equal_the_whole_ranking(store, helper, monkeypatch):
     """Words, tags and filters at random, with archived, superseded and hidden notes among them."""
     rng = random.Random(7)
     words = ["timeout", "cache", "plan", "rare", "area", "words", "naïve", "תגית"] + [f"w{i}" for i in range(30)]
@@ -143,7 +143,8 @@ def test_random_searches_equal_the_whole_ranking(store, helper):
     for (chunk_id,) in store.conn.cursor().execute("SELECT id FROM chunks LIMIT 40").fetchall():
         store.conn.cursor().execute("UPDATE chunks SET tags = ? WHERE id = ?", (json.dumps(["rare", "7"]), chunk_id))
     found = 0
-    for _ in range(150):
+    for trial in range(150):
+        monkeypatch.setattr(search_repo, "_EXACT_TAG_ROWS", 1 if trial % 2 else 1000)
         query = " ".join(rng.choices(words, k=rng.choice([1, 1, 2, 3, 5, 7])))
         kwargs = {"tag": rng.choice([*TAGS, "absent"]), "helper": helper}
         kwargs |= {"project_filter": "desk"} if rng.random() < 0.2 else {}
@@ -299,3 +300,42 @@ def test_a_trigram_text_index_is_not_asked_for_tags():
     assert not fts_tagged.index_supports_tags("CREATE VIRTUAL TABLE c USING fts5(content, tags, tokenize='trigram')")
     assert not fts_tagged.index_supports_tags("CREATE VIRTUAL TABLE chunks_fts USING fts5(content)")
     assert not fts_tagged.index_supports_tags(None)
+
+
+def test_tag_word_in_many_other_tags_scores_only_exact_candidates(store, monkeypatch):
+    _add(store, [{"id": str(i), "content": "test", "tags": '["bug-report"]'} for i in range(NOTES)])
+    _add(
+        store,
+        [
+            {"id": "yes", "content": "test", "tags": '["bug"]'},
+            {"id": "other", "content": "else", "tags": '["bug"]'},
+            {"id": "excluded", "content": "test", "tags": '["bug"]', "content_class": "operational"},
+            {"id": "broken", "content": "test", "tags": "bug"},
+        ],
+    )
+    sizes = []
+    original = fts_tagged.rank_tagged
+
+    def traced(*args, scores, **kwargs):
+        def count(rowids):
+            sizes.append(len(rowids))
+            return scores(rowids)
+
+        return original(*args, scores=count, **kwargs)
+
+    monkeypatch.setattr(fts_tagged, "rank_tagged", traced)
+    ids, stages = _search(store, "test", "bug")
+    assert ids == ["yes"] and "ftsInterrupted" not in stages
+    assert sizes and max(sizes) <= 2
+
+
+@pytest.mark.parametrize("missing", ["pointer", "table"])
+def test_missing_pointer_uses_tag_words_instead_of_losing_a_match(store, missing):
+    _crowd(store)
+    sql = (
+        "DROP TABLE chunk_fts_rowids"
+        if missing == "table"
+        else "DELETE FROM chunk_fts_rowids WHERE chunk_id='note-0100'"
+    )
+    store.conn.cursor().execute(sql)
+    assert set(_search(store, "timeout", "rare")[0]) == {"note-0100", "note-0300", "note-0500"}

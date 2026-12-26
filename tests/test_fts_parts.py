@@ -421,6 +421,14 @@ def test_a_finished_list_is_one_ranking_and_every_stop_keeps_true_matches(monkey
     from brainlayer import fts_parts
 
     monkeypatch.setattr(fts_parts, "_DEPTHS", (40, 90))
+    overlaps = []
+    shared = fts_parts._Ranking.keep_shared_rows
+
+    def record_overlap(ranking):
+        overlaps.append(ranking.by_size[0])
+        return shared(ranking)
+
+    monkeypatch.setattr(fts_parts._Ranking, "keep_shared_rows", record_overlap)
     rng = random.Random(20261225)
     seen = dict.fromkeys(["fewer rows scored", "exact scores", "looked up", "walked", "streamed"], 0)
     for trial in range(400):
@@ -430,6 +438,7 @@ def test_a_finished_list_is_one_ranking_and_every_stop_keeps_true_matches(monkey
         dropped = {rowid for rowid in range(1, 250) if rng.random() < rng.choice([0, 0, 0.2, 0.9])}
         can_look_up = rng.random() < 0.7
         _check_ranking(fts_parts, db, terms, limit, part_rows, dropped, can_look_up, seen, check_stops=trial < 100)
+    assert overlaps
     print(seen)
     assert seen["fewer rows scored"] > 30 and seen["exact scores"] > 50 and seen["walked"] > 10
     assert seen["streamed"] > 2
@@ -652,6 +661,8 @@ def _weight_in_sqlite(db, word):
     """What FTS5 multiplies this word with: the score of a row that holds it once, without the length part."""
     from brainlayer import fts_parts
 
+    if not hasattr(db, "register_fts5_function"):
+        pytest.skip("APSW lacks FTS5 auxiliary functions")
     db.register_fts5_function("hits", fts_parts.read_hits)
     rank, found = db.execute("SELECT rank, hits(t) FROM t WHERE t MATCH ? LIMIT 1", (word,)).fetchone()
     hits = fts_parts.Hits(0, *json.loads(found))
@@ -686,6 +697,8 @@ def test_the_last_place_goes_to_the_right_note_with_a_word_on_almost_half(word_o
     # The last bit does not matter: the two rows are a hundred million times further apart.
     monkeypatch.setattr(fts_parts, "_bm25_rounding", lambda terms: (terms, 0))
     db, looked_up = word_on_almost_half, []
+    if not hasattr(db, "register_fts5_function"):
+        pytest.skip("APSW lacks FTS5 auxiliary functions")
     db.register_fts5_function("hits", fts_parts.read_hits)
 
     def ask(sql, *bindings):
@@ -741,3 +754,73 @@ def test_escaped_words_are_what_the_split_relies_on():
     """The split only applies when joining the escaped words rebuilds the shipped query."""
     words = 'one "two" three-four five'.split()
     assert _escape_fts5_query(" ".join(words)) == " OR ".join(map(_escape_fts5_query, words))
+
+
+def test_stopped_common_question_keeps_old_notes_with_the_rarest_and_another_word(store, monkeypatch):
+    _add_common_notes(store, "version release tests", 5, "best")
+    _add_common_notes(store, "version", 48, "version")
+    _add_common_notes(store, "release", 65, "release")
+    _add_common_notes(store, "tests", 75, "tests")
+    query = "which tests release version"
+    expected = _whole_ranking(store, query)
+    assert set(expected) == {f"best-{i}" for i in range(5)}
+    clock = _clock_by_ranked_rows(store, monkeypatch, 10)
+
+    ids, stages = _search(store, query)
+
+    assert stages["ftsInterrupted"] == 1
+    assert ids == expected
+    assert clock.ranked[0] == 5
+
+
+def test_stop_on_second_note_read_keeps_filtered_first_batch():
+    from brainlayer import fts_parts
+
+    calls = []
+
+    def notes(ids, late):
+        calls.append(ids)
+        if len(calls) == 2:
+            raise fts_parts.ClockStopped
+        return {i: (str(i), None) for i in ids if i % 2}
+
+    index = fts_parts.Index(
+        None, lambda *_: (9, 9), None, None, lambda *_: [(i - 10.0, i) for i in range(1, 10)], notes, None, None, None
+    )
+    rows, complete = fts_parts.rank_in_parts(["word"], 3, 6, index, splits=False)
+    assert not complete and len(calls) == 2
+    assert [row[0] for row in rows] == ["1", "3"]
+
+
+@pytest.mark.parametrize("prior", [[(-1, 6), (-1, 7), (-1, 8)], [(-20, 6), (-19, 7)]])
+def test_second_read_does_not_replace_a_longer_or_better_list(prior):
+    from brainlayer import fts_parts
+
+    def notes(ids, late):
+        if 5 in ids:
+            raise fts_parts.ClockStopped
+        return {i: (str(i), None) for i in ids if i % 2}
+
+    index = fts_parts.Index(None, None, None, None, None, notes, None, None, None)
+    ranking = fts_parts._Ranking(["word"], 3, 6, index, True)
+    ranking.ranks = {i: i - 10.0 for i in range(1, 10)}
+    earlier = [(str(i), rank, i) for rank, i in prior]
+    ranking.best = earlier
+    with pytest.raises(fts_parts.ClockStopped):
+        ranking.keep_best()
+    assert ranking.best == earlier
+
+
+def test_overlap_can_settle_the_list_without_another_ranking(store, monkeypatch):
+    monkeypatch.setattr(search_repo, "_MMR_CANDIDATE_LIMIT", 3)
+    monkeypatch.setattr(search_repo, "_BRAINBAR_HELPER_FTS_PART_ROWS", 5)
+    _add_common_notes(store, "release version " * 10, 4, "best")
+    _add_common_notes(store, "version", 40, "version")
+    _add_common_notes(store, "release", 84, "release")
+    _add_common_notes(store, "unrelated padding " * 20, 200, "other")
+    query = "which tests release version"
+    expected = _whole_ranking(store, query, n_results=1)
+    clock = _clock_by_ranked_rows(store, monkeypatch, 1000)
+    ids, stages = _search(store, query, n_results=1)
+    assert ids == expected and "ftsInterrupted" not in stages
+    assert clock.ranked[0] == 4 and max(clock.ranked) == 4

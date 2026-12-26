@@ -1,8 +1,9 @@
 """Rank a full-text query inside one tag, starting from the notes that hold both.
 
 Filtering by tag after ranking makes a common word with a rare tag read nearly every note that holds the
-word, best first, to find the few with the tag. The text index covers the tags column too, so it can name
-the rows that hold the query and the tag's words by itself. Only those are scored, and notes are read in
+word, best first, to find the few with the tag. For a short exact tag list the caller supplies its text
+index rowids and scoring drops rows without the query. Otherwise the text index itself can name
+the rows that hold the query and the tag's words. Only those are scored, and notes are read in
 rank order until the list is full. The caller's own tag condition still decides which notes count.
 
 Scores come from the caller's query alone, so ids, order and ties equal those of one ranked statement.
@@ -82,8 +83,8 @@ def rank_tagged(
 ) -> tuple[list[Row], bool] | None:
     """The best rows and whether that is the whole list, or None if more than ``max_rows`` rows match.
 
-    ``matches(n)`` gives up to n rowids that hold the query and the tag's words.
-    ``scores(rowids)`` gives (rank, rowid) for each, lower is better.
+    ``matches(n)`` gives up to n candidates from the exact tag or the query and the tag's words.
+    ``scores(rowids)`` gives (rank, rowid) for each query match, lower is better.
     ``notes(rowids)`` reads the rows that pass every filter, by rowid.
     Each callable raises ClockStopped when time runs out. Rows found before that are the top of the ranking.
     """
