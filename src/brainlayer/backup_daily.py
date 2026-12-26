@@ -1018,14 +1018,6 @@ def _reclaim_verified_raws_before_admission(output_dir: Path, failed_proofs: set
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return []
-        if _backup_log_provenance() == "real":
-            db = get_db_path()
-            try:
-                context = dict(db=str(db), backup_log_provenance="real", **active_destination())
-                if _previous_verified_chunks(_backup_log_path(None, db_path=db), context) is not None:
-                    return []  # Wait for the completed snapshot before removing older raw copies.
-            except (OSError, ValueError, RuntimeError):
-                return []
         deleted, _ = _cleanup_raw_snapshots(output_dir, failed_proofs=failed_proofs)
     finally:
         os.close(fd)
@@ -3572,26 +3564,38 @@ def _same_backup_destination(receipt: Mapping[str, Any], context: Mapping[str, A
     return all(receipt.get(k) == context.get(k) for k in ("db", "machine_id", "drive_folder", "backup_log_provenance"))
 
 
-def _previous_verified_chunks(log: Path, context: Mapping[str, Any]) -> int | None:
+def _previous_verified_chunks(
+    log: Path,
+    context: dict[str, Any],
+    *,
+    pending: Mapping[str, Any] | None = None,
+    receipts: list[dict[str, Any]] | None = None,
+) -> int | None:
     """Only completed real uploads set the baseline. A pending upload must never prove itself."""
     if context["backup_log_provenance"] != "real":
         return None
-    try:
-        receipts = _read_backup_receipts(log, strict=True)
-    except FileNotFoundError:
-        if log.is_symlink():
-            raise
-        return None
+    before = _snapshot_created_time(pending) if pending else None
+    uncertain = 0
+    if receipts is None:
+        try:
+            receipts, _, uncertain = _scan_backup_receipts(log)
+        except FileNotFoundError:
+            if log.is_symlink():
+                raise
+            return None
+        except BackupReceiptUnreadableError:
+            # A broken journal cannot authorize deletion, but still take a new backup.
+            context["snapshot_floor"] = "unmeasured"
+            return None
     # Later verification errors revoke that snapshot. Ignore housekeeping and failures
     # of other attempts, and don't let a delayed upload of an older day lower the floor.
     revoked = set()
-    damaged = False
     latest = None
     for row in reversed(receipts):
         if not _same_backup_destination(row, context):
             continue
-        if row.get("error_type") == "BackupReceiptUnreadableError":
-            damaged = True  # Appending the error itself can make an empty journal parseable.
+        if row.get("snapshot_floor") == "failed":
+            continue  # A rejected replacement says nothing about an earlier upload under this name.
         name = row.get("snapshot")
         if row.get("verification_error") or row.get("drive_md5_match") is False:
             if isinstance(name, str):
@@ -3602,13 +3606,13 @@ def _previous_verified_chunks(log: Path, context: Mapping[str, Any]) -> int | No
         if isinstance(name, str) and name in revoked:
             continue
         created = _snapshot_created_time(row)
+        if before is not None and created is not None and created >= before:
+            continue
         if latest is None or (created and latest[0] and created > latest[0]):
             latest = (created, row)
     if latest is None:
-        if damaged:
-            raise BackupReceiptUnreadableError(
-                log, error_code="backup_receipt_unreadable", detail="has no verified baseline after journal damage"
-            )
+        if uncertain:
+            context["snapshot_floor"] = "unmeasured"
         return None
     count = latest[1].get("sentinel_snapshot_chunks")
     if type(count) is not int or count < 1:
@@ -3619,22 +3623,33 @@ def _previous_verified_chunks(log: Path, context: Mapping[str, Any]) -> int | No
 def _check_snapshot_floor(result: dict[str, Any], previous: int | None, snapshot: Path, count: int) -> None:
     result["previous_verified_chunks"] = previous
     if previous is None:
-        result["snapshot_floor"] = "first_run"
+        result.setdefault("snapshot_floor", "first_run")
         return
     if type(count) is not int or count < 1:
         raise RuntimeError("Backup snapshot has no valid note count")
     if count * 100 >= previous * 90:
         result["snapshot_floor"] = "passed"
         return
-    # Scope approval to these counts and this dated artifact, even if left in an environment file.
-    approval = f"{snapshot.name[:10]}:{previous}:{count}"
-    if os.environ.get("BRAINLAYER_BACKUP_ALLOW_NOTE_DROP") == approval:
+    # The next verified upload changes the baseline, retiring this approval.
+    variable = "BRAINLAYER_BACKUP_ALLOW_NOTE_DROP"
+    approval = os.environ.get(variable, "")
+    day = snapshot.name[:10]
+    try:
+        start, baseline, minimum = approval.split(":")
+        approved = (
+            dt.date.fromisoformat(start) <= dt.date.fromisoformat(day)
+            and baseline == str(previous)
+            and 0 < int(minimum) <= count
+        )
+    except ValueError:
+        approved = False
+    if approved:
         result.update(snapshot_floor="overridden", note_drop_override=approval)
         return
     result["snapshot_floor"] = "failed"
     message = f"Backup note count fell to {count}, below 90% of the last verified backup ({previous} notes)"
-    result["verification_error"] = message
-    raise RuntimeError(message)
+    result["local_verified"] = False
+    raise RuntimeError(f"{message}. For an intentional removal set {variable}={day}:{previous}:{count}")
 
 
 def _recent_verified_backup_for_reuse(
@@ -4144,8 +4159,7 @@ def _rotate_verified_archives_before_upload(
             and active_destination()["drive_folder"] != context["drive_folder"]
         ):
             return []
-        previous = _previous_verified_chunks(log, context)
-        if previous is not None:
+        if context["backup_log_provenance"] == "real":
             # Any pending archive could displace an older local copy in the cohort below.
             latest = {r["snapshot"]: r for r in receipts if isinstance(r.get("snapshot"), str)}
             for pending in latest.values():
@@ -4154,6 +4168,7 @@ def _rotate_verified_archives_before_upload(
                     and pending.get("local_verified") is True
                     and pending.get("verified") is not True
                 ):
+                    previous = _previous_verified_chunks(log, context, pending=pending, receipts=receipts)
                     _check_snapshot_floor(
                         context, previous, Path(pending["snapshot"]), pending.get("sentinel_snapshot_chunks")
                     )
@@ -4739,7 +4754,7 @@ def run_backup(
         )
         if remote is not None and phase == "all":
             return reuse(remote)
-        if previous is None and upload and resolved_log_path.exists():
+        if upload and resolved_log_path.exists():
             live_folder_id, live_files = refresh_drive_inventory()
         result["local_gzip_retention_deleted"] = (
             _sweep_verified_local_archives(
@@ -4798,7 +4813,10 @@ def run_backup(
                         snapshot=local["snapshot"], sentinel_snapshot_chunks=local.get("sentinel_snapshot_chunks")
                     )
                     _check_snapshot_floor(
-                        result, previous, Path(local["snapshot"]), local.get("sentinel_snapshot_chunks")
+                        result,
+                        _previous_verified_chunks(resolved_log_path, result, pending=local),
+                        Path(local["snapshot"]),
+                        local.get("sentinel_snapshot_chunks"),
                     )
                     return reuse(local)
         if phase == "upload":
@@ -4976,7 +4994,8 @@ def run_backup(
                 os.fsync(directory_fd)
             finally:
                 os.close(directory_fd)
-            _check_snapshot_floor(result, previous, snapshot, artifact.sentinel_chunks)
+            baseline = _previous_verified_chunks(resolved_log_path, result, pending=resume) if resume else previous
+            _check_snapshot_floor(result, baseline, snapshot, artifact.sentinel_chunks)
             if previous is not None:
                 result["local_retention_deleted"].extend(_cleanup_raw_snapshots(snapshot.parent)[0])
             if resume is not None:

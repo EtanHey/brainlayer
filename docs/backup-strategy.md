@@ -18,7 +18,8 @@ Schedule:
 
 Daily at 03:17 local time via `com.brainlayer.backup-daily`.
 
-After the first verified upload for this database, machine and Drive folder, a snapshot below 90% of its previous verified note count fails and stays local for inspection unless you approve an intentional removal for that invocation with `BRAINLAYER_BACKUP_ALLOW_NOTE_DROP=YYYY-MM-DD:previous_count:new_count`.
+After the first verified upload for this database, machine and Drive folder, a snapshot below 90% of the previous verified note count fails and stays local for inspection.
+For an intentional removal, set `BRAINLAYER_BACKUP_ALLOW_NOTE_DROP=YYYY-MM-DD:previous_count:minimum_count` for both snapshot and upload phases (for example in their shared environment file) to approve that date or later until a verified upload changes the baseline.
 
 Retention (owner ruling, 2026-11-22):
 

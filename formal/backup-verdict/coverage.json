@@ -16,8 +16,8 @@
       "sha256": "ebef6c6a591c5236a025200bd0026a0f55712e7416a51a8ee995c09e41938ad8"
     },
     "src/brainlayer/backup_daily.py": {
-      "sha": "#681: The note count check at 4979 precedes local proof. Rejection proves no new copy (Run failed), and verification_error for a pending copy uses Revoke. Retention still requires Drive proof. Re-read the moved anchors. No new verdict outcome.",
-      "sha256": "fe2c679c2e8b8f5a5de301aeaa11e68157897c0ff4ace3d40773c9510d7531ba"
+      "sha": "#681: The note count check at 4998 precedes local proof. Rejection proves no new copy (Run failed), and local_verified false withdraws only local proof while preserving an earlier Drive upload. Retention still requires Drive proof. Re-read the moved anchors. No new verdict outcome.",
+      "sha256": "d89f5227c7e7b1e36c1c69a68556b45dfda334baf7419a1964621c0ac2446a3c"
     },
     "src/brainlayer/backup_heavy_gate.py": {
       "sha": "#2026 (fix/backup-load-limit), re-read 2026-12-25: load limit per core on the 5-minute average; the age read under the lock decides the pressure waiver and its own job alert; the deadline is checked last, after the alert bookkeeping; a bad number uses the default. No receipt, verification or verdict change; see backup_overdue_note.",
@@ -36,8 +36,8 @@
       "sha256": "04e9630b97221b4fe40725804465612496a8cb9552048d018379b209d72971c1"
     },
     "src/brainlayer/health_facts.py": {
-      "sha": "#681: A count drop adds a display note to backup_local. Receipt clocks, states and grace are unchanged.",
-      "sha256": "e3270708f212bf696d29e0041595932cbea797cde50b370d6779213133398f70"
+      "sha": "#681: A count drop or unreadable baseline adds a display note to backup_local. Receipt clocks, states and grace are unchanged.",
+      "sha256": "9966ab96c486de1fd17616b42c0f12fce3ff19bd6f42f0914da521ff645bf8ea"
     },
     "src/brainlayer/backup_sleep.py": {
       "sha": "887b6fd4932ac8d863fa997479e7bc25fd79bf31 (clock routing and note coalescing R1)",
@@ -60,22 +60,22 @@
   "actions": {
     "BackupVerdict": {
       "TakeSnapshot": [
-        "src/brainlayer/backup_daily.py:3750-3776 (_recent_local_verified_backup: strict read since #1685; latest receipt per snapshot; excludes md5 mismatch, local_removed, abandoned, superseded)",
+        "src/brainlayer/backup_daily.py:3765-3791 (_recent_local_verified_backup: strict read since #1685; latest receipt per snapshot; excludes md5 mismatch, local_removed, abandoned, superseded)",
         "src/brainlayer/maintenance_calendar.py:211-225 (select: backup-snapshot step on every scheduled night)"
       ],
       "Upload": [
-        "src/brainlayer/backup_daily.py:5186 (verified receipt appended before reclamation)"
+        "src/brainlayer/backup_daily.py:5205 (verified receipt appended before reclamation)"
       ],
       "RemoveAfterUpload": [
-        "src/brainlayer/backup_daily.py:3944-4107 (_sweep_verified_local_archives: current exact Drive copy, verified local cohort, current MD5 and identity across hashing before unlink; local_sweep is housekeeping only)",
-        "src/brainlayer/backup_daily.py:5186-5187 (verified proof precedes cleanup; newest archive kept)",
-        "src/brainlayer/backup_daily.py:5254-5278 (core terminal receipt precedes optional observations; changed observation is appended even without deletion)"
+        "src/brainlayer/backup_daily.py:3959-4122 (_sweep_verified_local_archives: current exact Drive copy, verified local cohort, current MD5 and identity across hashing before unlink; local_sweep is housekeeping only)",
+        "src/brainlayer/backup_daily.py:5205-5206 (verified proof precedes cleanup; newest archive kept)",
+        "src/brainlayer/backup_daily.py:5273-5297 (core terminal receipt precedes optional observations; changed observation is appended even without deletion)"
       ],
       "Abandon": [
-        "src/brainlayer/backup_daily.py:4233-4295 (_local_upload_receipt, upload_state abandoned at 4282; #1995 checks uploaded+verified first, so only local_verified receipts that are not uploaded+verified reach the abandon branch, as before)"
+        "src/brainlayer/backup_daily.py:4248-4310 (_local_upload_receipt, upload_state abandoned at 4297; #1995 checks uploaded+verified first, so only local_verified receipts that are not uploaded+verified reach the abandon branch, as before)"
       ],
       "Supersede": [
-        "src/brainlayer/backup_daily.py:4192-4230 (_reclaim_superseded_local: close abandoned receipt episodes after newer verified result, retain local bytes; no unlink)"
+        "src/brainlayer/backup_daily.py:4207-4245 (_reclaim_superseded_local: close abandoned receipt episodes after newer verified result, retain local bytes; no unlink)"
       ],
       "Revoke": [
         "src/brainlayer/health_verdict.py:971-974 (verification_error or drive_md5_match False)"
@@ -98,7 +98,7 @@
       ],
       "Weekly": [
         "src/brainlayer/maintenance.py:1417-1440 (freelist gate; an EXIT_DEFERRED abort is vacuum deferred, #1641)",
-        "src/brainlayer/backup_daily.py:3750-3776 (_recent_local_verified_backup: strict read since #1685; latest receipt per snapshot; excludes md5 mismatch, local_removed, abandoned, superseded)",
+        "src/brainlayer/backup_daily.py:3765-3791 (_recent_local_verified_backup: strict read since #1685; latest receipt per snapshot; excludes md5 mismatch, local_removed, abandoned, superseded)",
         "src/brainlayer/maintenance_calendar.py:917 (exit75 is deferred)",
         "src/brainlayer/maintenance_calendar.py:1602-1608 (HoldWindowClosed, QueueBusy and HoldBusy defer with 75)",
         "src/brainlayer/maintenance_calendar.py:1703-1705 (last_weekly only on three ok results)"

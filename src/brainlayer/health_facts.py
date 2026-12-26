@@ -769,6 +769,8 @@ def _backup_floor_note(receipts: list[dict[str, Any]], db: Path) -> str | None:
     for row in reversed(receipts):
         if row.get("backup_log_provenance") != "real" or row.get("db") != str(db) or row.get("status") == "reused":
             continue
+        if row.get("snapshot_floor") == "unmeasured":
+            return "Warning: backup note count could not be compared because the receipt journal was damaged"
         if row.get("snapshot_floor") == "failed":
             current, prior = row.get("sentinel_snapshot_chunks"), row.get("previous_verified_chunks")
             if type(current) is int and type(prior) is int:
