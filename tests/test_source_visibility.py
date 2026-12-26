@@ -172,6 +172,10 @@ def _hidden_class_fixture_db() -> sqlite3.Connection:
 def test_prompt_hook_live_and_entity_queries_hide_every_hidden_class():
     hook = _load_hook("brainlayer-prompt-search.py")
     conn = _hidden_class_fixture_db()
+    conn.execute(
+        "INSERT INTO chunks(id, content, source_class, archived_at) VALUES ('old', 'retired', 'cli-agent', '2026-01-01')"
+    )
+    conn.execute("INSERT INTO kg_entity_chunks VALUES ('entity-1', 'old', 2.0)")
 
     rows = hook.fetch_matching_chunks(conn, '"HiddenClassNeedle"', 10)
     entity_rows = hook.get_entity_chunks("entity-1", conn, limit=10)
