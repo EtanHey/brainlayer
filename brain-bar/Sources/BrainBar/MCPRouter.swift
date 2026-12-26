@@ -804,12 +804,17 @@ final class MCPRouter: @unchecked Sendable {
             try Self.validate(arguments: arguments, for: toolName)
             // NSNumber(1) also casts to Bool. Only a JSON boolean opts in.
             let meta = params["_meta"] as? [String: Any]
-            let flag = meta?["brainlayer/timing"] as? NSNumber
-            let includeTiming = flag.map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } ?? false
+            func isTrue(_ key: String) -> Bool {
+                (meta?[key] as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } ?? false
+            }
+            let includeTiming = isTrue("brainlayer/timing")
             let output = try dispatchTool(
                 name: toolName,
                 arguments: arguments,
                 includeTiming: includeTiming,
+                // A bench or a test: `question_record.py` leaves it out of the record of agents'
+                // questions. The answer is the same. Whoever asks for timing is measuring too.
+                unrecorded: includeTiming || isTrue("brainlayer/unrecorded"),
                 session: session,
                 deferStoreForBackup: deferStoreForBackup,
                 unread: unread
@@ -886,13 +891,16 @@ final class MCPRouter: @unchecked Sendable {
         name: String,
         arguments: [String: Any],
         includeTiming: Bool,
+        unrecorded: Bool,
         session: PaletteSession,
         deferStoreForBackup: Bool = false,
         unread: UnreadSearch? = nil
     ) throws -> ToolOutput {
         switch name {
         case "brain_search":
-            return try handleBrainSearch(arguments, includeTiming: includeTiming, unread: unread)
+            return try handleBrainSearch(
+                arguments, includeTiming: includeTiming, unrecorded: unrecorded, unread: unread
+            )
         case "brain_store":
             return try handleBrainStore(arguments, session: session, deferForBackup: deferStoreForBackup)
         case "brain_get_person":
@@ -933,6 +941,7 @@ final class MCPRouter: @unchecked Sendable {
     private func handleBrainSearch(
         _ args: [String: Any],
         includeTiming: Bool,
+        unrecorded: Bool,
         unread preparedUnread: UnreadSearch?
     ) throws -> ToolOutput {
         let profileStartedAt = SearchProfileLogger.now()
@@ -1067,6 +1076,7 @@ final class MCPRouter: @unchecked Sendable {
                         tag: tag,
                         importanceMin: importanceMin,
                         detail: args["detail"] as? String,
+                        unrecorded: unrecorded,
                         profileQueryID: profileQueryID
                     ))
                 }
@@ -1279,6 +1289,7 @@ final class MCPRouter: @unchecked Sendable {
         tag: String?,
         importanceMin: Double?,
         detail: String?,
+        unrecorded: Bool,
         profileQueryID: String?
     ) -> [String: Any] {
         var arguments: [String: Any] = [
@@ -1299,6 +1310,9 @@ final class MCPRouter: @unchecked Sendable {
         }
         if let importanceMin {
             arguments["importance_min"] = importanceMin
+        }
+        if unrecorded {
+            arguments["_unrecorded"] = true
         }
         if let profileQueryID {
             arguments["_profile_query_id"] = profileQueryID

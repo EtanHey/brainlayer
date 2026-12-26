@@ -271,6 +271,7 @@ A local fallback that did not finish adds `"cut":"time_limit"` or `"cut":"databa
 and its text says the list is incomplete or that nothing was found yet. It stops at about 8 s.
 SQLite checks the time between small steps, so a step that takes long can run over; a search
 that ends late this way is reported as cut too.
+A search that asks for timings is left out of the record of agents' questions.
 The flag is outside tool arguments. Servers ignoring it yield `stages: unavailable`.
 
 The existing s and why fields retain their meanings. Times are milliseconds
