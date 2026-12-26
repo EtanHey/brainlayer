@@ -121,6 +121,17 @@ def test_a_reused_pid_never_gets_the_signal(host, monkeypatch):
     assert host.signals == [] and 10 in host.table
 
 
+def test_a_copy_that_exits_by_itself_is_not_claimed(host, monkeypatch):
+    host.add(10)
+
+    def gone(pid, number):
+        del host.table[pid]
+        raise ProcessLookupError
+
+    monkeypatch.setattr(stray_copy.os, "kill", gone)
+    assert host.end() == []
+
+
 def test_a_job_started_during_the_check_is_left_alone(host, monkeypatch):
     host.add(10)
 
@@ -159,3 +170,12 @@ def test_real_processes_are_told_apart_by_their_executable(brainbar_copy, monkey
     assert copy.wait(timeout=5) == -signal.SIGTERM
     time.sleep(0.1)
     assert impostor.poll() is None
+
+
+@pytest.mark.skipif(sys.platform != "darwin" or not shutil.which("cc"), reason="needs macOS and a C compiler")
+def test_the_kernel_identity_tells_two_runs_of_one_program_apart(brainbar_copy):
+    before = time.time()
+    first, second = (stray_copy.process(brainbar_copy.start().pid) for _ in range(2))
+    assert first.uid == UID and first.name == "BrainBar"
+    assert before - 1 <= first.started[0] <= time.time() + 1
+    assert first.started < second.started
