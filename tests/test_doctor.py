@@ -2425,3 +2425,19 @@ def test_installed_version_check_never_selects_developer_script(monkeypatch):
     assert doctor.default_version_check_path() == (
         Path(doctor.__file__).resolve().parent / "launchd" / "brainlayer-version-check.sh"
     )
+
+
+def test_doctor_command_repairs_trigger_drift(doctor_cli_fixture):
+    from brainlayer.runtime_store import SchemaFingerprintMismatch, open_writer_store
+
+    config, app, args = doctor_cli_fixture
+    with closing(sqlite3.connect(config.db_path)) as conn:
+        conn.execute("DROP TRIGGER chunks_fts_insert")
+    with pytest.raises(SchemaFingerprintMismatch, match="brainlayer doctor"):
+        open_writer_store(config.db_path)
+    result = CliRunner().invoke(app, [*args, "--json"])
+    payload = json.loads(result.stdout)
+    assert payload["roundtrip_latency_seconds"] is not None
+    assert not any(issue["code"] == "roundtrip_vector_probe_failed" for issue in payload["issues"])
+    with open_writer_store(config.db_path) as writer:
+        assert not writer.conn.in_transaction

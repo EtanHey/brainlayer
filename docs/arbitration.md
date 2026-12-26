@@ -17,10 +17,11 @@ BrainLayer uses a single-writer arbitration path for background producers that c
 
 ## FTS Repair
 
-- Startup no longer performs large synchronous trigram repairs.
+- Run `brainlayer doctor --db <path>` on a populated store to repair missing or outdated search triggers or a missing pointer table. The nightly vector check does the same. If the runtime writer refuses that schema, the check runs full setup once, closes it, then retries the write and vector search. The nightly receipt records the repair and outcome.
+- Healthy runtime opens skip setup. Full setup rebuilds all three pointer sets when search triggers have changed, even when row counts match.
 - `brainlayer repair-fts` reports read-only FTS source and index row counts on the configured runtime database. The weekly launchd job uses this form; it does not stop services or rebuild indexes.
 - `brainlayer repair-fts <copy.db>` keeps the offline-copy path. An explicit configured database path is refused by the offline migrator.
-- Set `BRAINLAYER_REPAIR=1` only for an operator-controlled process that should run the repair during VectorStore initialization.
+- `BRAINLAYER_REPAIR=1` requests a full index rebuild during writable `VectorStore` initialization. It does not force a runtime writer or a healthy doctor probe to run full setup.
 
 LLM enrichment producers are retired; legacy metadata replay does not call a model.
 History: [retirement details](enrichment.md).
