@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- Session backups now include Grok daemon metadata. Coverage reports pending T3 and Cursor files separately from missed sessions.
 - `brain_expand` MCP tool — expand a chunk_id with N surrounding chunks for full context retrieval
 - Groq enrichment backend support (`GROQ_API_KEY`, `BRAINLAYER_GROQ_URL`, `BRAINLAYER_GROQ_MODEL`)
 - `[style]` optional extra: ChromaDB vector store as alternative backend

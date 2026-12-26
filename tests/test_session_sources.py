@@ -36,6 +36,7 @@ ADDED_SESSIONS = {
     "cursor chats": ".cursor/chats/ws/chat/store.db",
     "cursor chat details": ".cursor/chats/ws/chat/meta.json",
     "cursor project databases": ".cursor/projects/repo/agent/state.db",
+    "grok session metadata": ".grok/agent-host-daemon/sessions/s/meta.json",
     "grok transcript": ".grok/sessions/s/log.jsonl",
     "grok store": ".grok/sessions/s/s.sqlite",
     "gemini cli chats": ".gemini/tmp/project/chats/session-1.json",
@@ -607,3 +608,44 @@ def test_coverage_that_cannot_be_saved_raises_an_alert_and_leaves_the_backup_res
     assert "session-coverage" not in active_alerts()
     assert job.coverage()["run_id"] == job.nightly_rows()[-1]["run_id"]
     assert sweep() == GREEN
+
+
+def test_grok_metadata_keeps_the_old_archive_layout(home, job):
+    old = put(home, ".grok/sessions/s/log.jsonl")
+    meta = put(home, ADDED_SESSIONS["grok session metadata"], b'{"title":"invented"}')
+    put(home, ".grok/agent-host-daemon/sessions/s/access-token.json")
+    assert jsonl_backup.main() == 0
+    assert job.stored() == {
+        "source-19/sessions/s/log.jsonl": old.read_bytes(),
+        "source-19/agent-host-daemon/sessions/s/meta.json": meta.read_bytes(),
+    }
+    assert job.coverage()["tools"]["grok"]["in_backup"] == 2
+
+
+def test_one_night_separates_pending_files_from_unknown_sessions(home, job):
+    for relative in (
+        ".t3/userdata/attachments/thread/a.jsonl",
+        ".t3/dev/app.sqlite",
+        f"{APP_SUPPORT}/Cursor/User/globalStorage/conversation-search.db",
+        ".t3/userdata/device/agent-device/sessions/a.json",
+        f"{APP_SUPPORT}/Cursor/molten/sessions/a.json",
+        f"{APP_SUPPORT}/Cursor/dune-reliability/sessions/a.json",
+        ADDED_SESSIONS["grok session metadata"],
+        ADDED_SESSIONS["antigravity prompt history"],
+        ADDED_SESSIONS["antigravity conversation summaries"],
+    ):
+        put(home, relative)
+    assert jsonl_backup.main() == 0
+    report = job.coverage()
+    assert report["uncovered"] == {}
+    assert set(report["decision_pending"]) == {
+        "t3 attachments",
+        "t3 development database",
+        "cursor conversation search",
+        "cursor cloud chats",
+    }
+    assert len(job.stored()) == 3
+    put(home, ".t3/userdata/attachments-wal/sessions/a.jsonl")
+    put(home, ".newagent/sessions/a.jsonl")
+    assert jsonl_backup.main() == 0
+    assert job.coverage()["uncovered"] == {".t3": 1, ".newagent": 1}

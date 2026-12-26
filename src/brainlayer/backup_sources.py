@@ -133,7 +133,11 @@ _ADDED: tuple[_Added, ...] = (
     _Added("cursor chats", ".cursor/chats", ("**/*.db", "**/*.json", "**/*.jsonl")),
     # Databases only: the JSON beside them is tool descriptions and MCP login files.
     _Added("cursor project databases", ".cursor/projects", ("**/*.db", "**/*.sqlite")),
-    _Added("grok", ".grok", (*JSONL, "**/*.sqlite", "**/*.db", "sessions/**/*.json")),
+    _Added(
+        "grok",
+        ".grok",
+        (*JSONL, "**/*.sqlite", "**/*.db", "sessions/**/*.json", "agent-host-daemon/sessions/*/meta.json"),
+    ),
     _Added("gemini cli chats", ".gemini/tmp", ("**/*.json", "**/*.jsonl")),
     _Added(
         "antigravity app",

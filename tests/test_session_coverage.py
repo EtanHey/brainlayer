@@ -198,13 +198,13 @@ def test_a_codex_thread_store_waits_for_a_decision_also_when_it_cannot_be_read(h
     assert path.as_posix() not in memory.read_text()
 
 
-def test_a_pending_attachment_decision_does_not_hide_a_session(home, tmp_path):
+def test_attachments_are_reported_with_the_pending_t3_decision(home, tmp_path):
     put(home, ".t3/userdata/attachments/thread/a.jsonl")
     memory = tmp_path / "memory.json"
     assert red(measured(home, pending=[], memory_path=memory)) == ["not in the backup: .t3 1"]
 
     document = measured(home, memory_path=memory)
-    assert red(document) == ["not in the backup: .t3 1"]
+    assert red(document) == []
     assert list(document["decision_pending"]) == ["t3 attachments"]
 
 
@@ -335,6 +335,9 @@ def test_a_finished_session_in_no_archive_turns_the_row_red(home):
 @pytest.mark.parametrize(
     "relative, name",
     [
+        (".t3/dev/app.sqlite", "t3 development database"),
+        (f"{APP_SUPPORT}/Cursor/User/globalStorage/conversation-search.db", "cursor conversation search"),
+        (f"{APP_SUPPORT}/Cursor/molten/sessions/a.json", "cursor cloud chats"),
         pytest.param(".t3/userdata/statev2.sqlite", "t3 database", id="t3-same-as-in-1.6.36"),
         pytest.param(
             f"{APP_SUPPORT}/Cursor/User/globalStorage/state.vscdb", "cursor app database", id="cursor-same-as-in-1.6.36"
@@ -850,7 +853,7 @@ def test_only_the_named_copy_is_exempt_even_below_the_depth_limit(home, folder, 
     [
         ".grok/agent-host-daemon/sessions/a.json",
         ".gemini/antigravity-cli/other.jsonl",
-        ".t3/userdata/device/agent-device/sessions/a.json",
+        ".t3/userdata/device/other/sessions/a.json",
         ".t3/dev/sessions/a.jsonl",
         f"{APP_SUPPORT}/Cursor/sessions/a.json",
     ],
@@ -891,3 +894,20 @@ def test_only_timeouts_can_skip_a_report_after_a_failed_run(home, tmp_path):
     log.write_text(json.dumps(ordinary) + "\n" + json.dumps(failure) + "\n")
     latest, due = session_coverage.read_nightly(report, log)
     assert due and "no report" in latest["error"]
+
+
+@pytest.mark.parametrize(
+    "folder",
+    [
+        ".t3/userdata/device/agent-device/sessions",
+        f"{APP_SUPPORT}/Cursor/dune-reliability",
+    ],
+)
+def test_device_and_cursor_records_have_narrow_exceptions(home, folder):
+    put(home, f"{folder}/a.jsonl")
+    assert red(measured(home, exceptions=[]))
+    assert red(measured(home)) == []
+    put(home, f"{folder}-new/a.jsonl")
+    put(home, ".newagent/sessions/a.jsonl")
+    assert sum(measured(home)["uncovered"].values()) == 2
+    assert red(measured(home))

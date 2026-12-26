@@ -291,18 +291,23 @@ To leave something out, add a `CoverageException` with a reason; one without a r
 the folder that holds the copies, never the whole tool. A `*` or `?` stays inside one folder or file name;
 `**/` stands for any number of folders. The search skips T3 source checkouts named by a full commit and
 fixture scratch, VoiceLayer test homes, Codex plugin marketplace copies and runtime packages,
-skill-creator evaluation runs, Grok Bot restart records, FaceTime call records and tokenlayer's
+skill-creator evaluation runs, T3 simulator requests,
+Cursor and Grok Bot restart records, FaceTime call records and tokenlayer's
 versioned tests, live test fixtures and ratchet-live copies under `backups/after-merge-YYYYMMDDTHHMMSSZ`.
 Session files beside these folders still count.
 
-**Not backed up, decision pending:** T3's own database (`~/.t3/userdata/state*.sqlite`) and the Cursor
-app's `state.vscdb`. Both hold login data beside the conversations, and T3's is too large for a daily
-archive. Two more wait: files attached to T3 messages (`~/.t3/userdata/attachments`), which belong to the
-same decision as T3's database, and Codex's `~/.codex/thread_history_*.sqlite`. Codex seems to build that
-store from its session files. It may be left out only once that is tested and every older Codex session is in
-the backup. The check names all four on every run where they exist, as a note.
-The search still checks T3 attachments for uncovered sessions. The Cursor and T3 databases and
-Codex thread history stay outside discovery while their decisions are pending.
+Grok session metadata under `agent-host-daemon/sessions/*/meta.json` travels with Grok's existing
+session files.
+
+**Not backed up, decision pending** — the check names each of these when present and leaves it out
+of discovery while the decision is pending.
+
+- T3's `~/.t3/userdata/state*.sqlite`, development copies in `~/.t3/dev/*.sqlite` and message attachments
+  in `~/.t3/userdata/attachments` belong together. The database holds login sessions and is too large for daily archives.
+- Cursor's `state.vscdb` holds logins alongside chats. Its `conversation-search.db` index and the `molten` folder,
+  a local copy of chats with Cursor's cloud agents, share that decision.
+- Codex seems to build `~/.codex/thread_history_*.sqlite` from session files. Verify that and coverage of
+  older sessions before deciding to leave it out.
 
 An install whose state file has no receipts yet uploads its files once more on its first run.
 

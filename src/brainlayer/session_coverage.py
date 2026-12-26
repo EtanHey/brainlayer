@@ -135,6 +135,10 @@ EXCEPTIONS: tuple[CoverageException, ...] = (
     ),
     CoverageException(".t3/fixture-scratch/*", "T3 test fixtures with invented sessions"),
     CoverageException(".vlv/voicelayer-run-tests.?*/*", "temporary homes made by VoiceLayer's test runner"),
+    CoverageException(".t3/userdata/device/agent-device/sessions", "simulator requests, no conversations"),
+    CoverageException(
+        f"{_APP_SUPPORT}/Cursor/dune-reliability", "Cursor's crash and restart records, no conversations"
+    ),
     CoverageException(".t3/userdata/logs", "T3's event log; the same messages are in its database"),
     CoverageException(f".t3/source/{_COMMIT}", "a copy of T3's own source code, with its test recordings"),
     CoverageException(f"{_TOKENLAYER}/app/{_COMMIT}/tests", "test data in a tokenlayer source checkout"),
@@ -179,7 +183,6 @@ class PendingDecision:
     name: str
     pattern: str  # home-relative, a store or a whole folder
     reason: str
-    scan: bool = False  # A decision about archiving need not suppress discovery.
 
 
 PENDING: tuple[PendingDecision, ...] = (
@@ -187,6 +190,21 @@ PENDING: tuple[PendingDecision, ...] = (
         "t3 database",
         ".t3/userdata/state*.sqlite",
         "too large for the daily archive, and it also holds login sessions",
+    ),
+    PendingDecision(
+        "t3 development database",
+        ".t3/dev/*.sqlite",
+        "development copies share the decision about T3's database",
+    ),
+    PendingDecision(
+        "cursor conversation search",
+        f"{_APP_SUPPORT}/Cursor/User/globalStorage/conversation-search.db",
+        "the chat index belongs to the same decision as Cursor's state.vscdb",
+    ),
+    PendingDecision(
+        "cursor cloud chats",
+        f"{_APP_SUPPORT}/Cursor/molten",
+        "Cursor's local copy of chats with its cloud agents; decided together with its state.vscdb",
     ),
     PendingDecision(
         "cursor app database",
@@ -202,7 +220,6 @@ PENDING: tuple[PendingDecision, ...] = (
         "t3 attachments",
         ".t3/userdata/attachments",
         "files attached to T3 messages; decided together with T3's database",
-        scan=True,
     ),
 )
 
@@ -730,8 +747,7 @@ def measure(
         *(
             CoverageException(item.pattern + end, item.reason)
             for item in pending
-            if not item.scan
-            for end in ("", *SQLITE_SIDECARS)
+            for end in (("", *SQLITE_SIDECARS) if item.pattern.endswith(_STORE_SUFFIXES) else ("",))
         ),
     ]
     covered = {str(source.resolved) for source in sources} | skipped.paths
