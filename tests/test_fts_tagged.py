@@ -31,11 +31,17 @@ def _add(store, rows):
         )
 
 
-def _search(store, query, tag, *, helper=True, **kwargs):
+def _search(store, query, tag, *, helper=True, n_results=5, **kwargs):
     search_repo.clear_hybrid_search_cache()
     with search_profile.collect() as stages:
         ids = store.hybrid_search(
-            None, query, tag_filter=tag, n_results=5, brainbar_helper_fast_profile=helper, warm_rrf=True, **kwargs
+            None,
+            query,
+            tag_filter=tag,
+            n_results=n_results,
+            brainbar_helper_fast_profile=helper,
+            warm_rrf=True,
+            **kwargs,
         )["ids"][0]
     return ids, stages
 
@@ -272,7 +278,8 @@ def test_an_empty_answer_that_was_cut_says_so_and_is_not_kept(store, monkeypatch
     assert len(again["ids"][0]) == 3 and "c" not in stages
 
 
-def test_a_note_edited_during_the_search_is_judged_on_one_state(store, monkeypatch):
+@pytest.mark.parametrize("limit", [5, 2], ids=["primary", "primary-and-opening"])
+def test_a_note_edited_during_the_search_is_judged_on_one_state(store, monkeypatch, limit):
     """Without one snapshot the edit gives the note's row number to another note, or loses the note."""
     _crowd(store)
     reader = store._get_read_conn()
@@ -280,7 +287,9 @@ def test_a_note_edited_during_the_search_is_judged_on_one_state(store, monkeypat
 
     def edit_before_scoring(_cursor, sql, _bindings):
         if "SELECT rank, rowid" in sql and not done:
-            done.append(store.conn.cursor().execute("DELETE FROM chunks WHERE id = 'note-0300'"))
+            with store.conn:
+                done.append(store.conn.cursor().execute("DELETE FROM chunks WHERE id = 'note-0300'"))
+                _add(store, [{"id": "later", "content": "timeout", "tags": '["rare"]'}])
         return True
 
     def read_cursor():
@@ -289,9 +298,9 @@ def test_a_note_edited_during_the_search_is_judged_on_one_state(store, monkeypat
         return cursor
 
     monkeypatch.setattr(store, "_read_cursor", read_cursor)
-    ids, _stages = _search(store, "timeout", "rare")
+    ids, _stages = _search(store, "timeout", "rare", n_results=limit)
 
-    assert done and set(ids) == {"note-0100", "note-0300", "note-0500"}
+    assert done and ids == ["note-0100", "note-0300", "note-0500"][:limit]
     assert reader.getautocommit()  # The snapshot is released.
 
 
