@@ -3010,3 +3010,48 @@ def test_changed_only_includes_nested_imports_and_patches(tmp_path):
     assert f"--ignore={root / 'test_engine.py'}" in args.split()
     assert args.split().count(str(root / "test_eval_framework.py")) == 1
     assert str(root / "test_eval_framework.py") not in args.splitlines()[0].split()
+
+
+@pytest.mark.parametrize(
+    ("module", "owners", "missing"),
+    [
+        (module, owners, missing)
+        for module, owners in [
+            (
+                "engine",
+                (
+                    "engine_routes_flat_scan",
+                    "search_profile",
+                    "consumer_scoping",
+                    "think_recall_integration",
+                    "audit_recursion_filter",
+                    "phase2",
+                ),
+            ),
+            ("phonetic", ("hebrew_alias", "prompt_hook_work")),
+        ]
+        for missing in (None, *owners)
+    ],
+)
+def test_release_requires_every_search_owner(tmp_path, module, owners, missing):
+    root = tmp_path / "tests"
+    root.mkdir()
+    (root / "test_engine.py").write_text("import brainlayer.engine\n")
+    for owner in owners:
+        if owner != missing:
+            (root / f"test_{owner}.py").write_text(f"import brainlayer.{module}\n")
+    env, log = _cli_root_env(tmp_path, root)
+    _expose_pytest_stub_as_module(tmp_path, env)
+    changed = f"src/brainlayer/{module}.py"
+    env.update(BRAINLAYER_CHANGED_FILES=changed, BRAINLAYER_PREPUSH_TAG="v9.9.9")
+    result = _run_cli_root_script(env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    args = log.read_text().split()
+    assert str(root / "test_engine.py") not in args
+    assert f"--ignore={root / 'test_engine.py'}" in args
+    if missing:
+        assert f"unmapped: {changed}" in result.stdout
+        assert f"{root}/" in args
+    else:
+        assert f"{root}/" not in args
+        assert all(str(root / f"test_{owner}.py") in args for owner in owners)

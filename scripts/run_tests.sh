@@ -750,11 +750,12 @@ map_changed_files_to_pytests() {
           done
         fi
         ;;
-      src/brainlayer/enrichment_replay.py|src/brainlayer/hooks/indexer.py|src/brainlayer/kg_repo.py|src/brainlayer/pipeline/agent_enrichment.py|src/brainlayer/pipeline/digest.py)
-        # None has a test_<module>.py, so the v1.6.35 tag push ran the full suite for them and was
-        # refused after 78 minutes. The owners were chosen by measuring which suites execute each
-        # file's function bodies. All must exist to count as mapped; a missing one escalates.
+      src/brainlayer/engine.py|src/brainlayer/phonetic.py|src/brainlayer/enrichment_replay.py|src/brainlayer/hooks/indexer.py|src/brainlayer/kg_repo.py|src/brainlayer/pipeline/agent_enrichment.py|src/brainlayer/pipeline/digest.py)
+        # No safe same-name unit suite (test_engine.py uses the real store).
+        # Require every owner even when the import scan finds other callers.
         case "$changed" in
+          src/brainlayer/engine.py) owner_tests=(test_engine_routes_flat_scan.py test_search_profile.py test_consumer_scoping.py test_think_recall_integration.py test_audit_recursion_filter.py test_phase2.py) ;;
+          src/brainlayer/phonetic.py) owner_tests=(test_hebrew_alias.py test_prompt_hook_work.py) ;;
           src/brainlayer/enrichment_replay.py) owner_tests=(test_provenance_integration.py test_enrichment_controller.py test_enrichment_preserves_chunk_origin.py test_writer_telemetry_misc_paths.py test_deferred_mcp_provenance_guard.py test_enrichment_v2.py test_number_mask.py test_chunk_origin_provenance.py test_transport_replay_attribution.py test_enrichment_replay_local.py test_chunk_write_contract.py test_retirement_controller_import_guard.py) ;;
           src/brainlayer/hooks/indexer.py) owner_tests=(test_realtime_hooks.py test_hook_write_scrub.py test_number_mask.py) ;;
           src/brainlayer/kg_repo.py) owner_tests=(test_phase3_digest.py test_kg_hybrid_retrieval.py test_kg_standard.py test_kg_schema.py test_entity_fact_correction_judge.py test_entity_type_sync.py test_entity_parent_relations.py test_kg_promotion.py test_precompact_chunk_origin.py test_search_gaps.py test_entity_contracts.py test_entity_dedup.py test_linkedin_import.py test_hebrew_alias.py test_6pm_entity_upgrades.py test_kg_extraction.py test_kg_quality.py test_kg_rebuild.py test_audit_recursion_filter.py test_smart_search_entity_dedup.py test_search_implicit_entity_recall.py test_number_mask.py) ;;
