@@ -269,8 +269,8 @@ def test_search_store_checkout_deserializes_slow_reads(tmp_path, monkeypatch):
     monkeypatch.setenv("BRAINLAYER_DB", str(db_path))
     monkeypatch.setenv("BRAINLAYER_READ_POOL_SIZE", "3")
 
-    start_gate = threading.Barrier(4)
-    release_gate = threading.Event()
+    # All three readers must hold their handles when the test joins the barrier.
+    overlap = threading.Barrier(4, timeout=30)
     seen_store_ids: set[int] = set()
     lock = threading.Lock()
 
@@ -278,20 +278,15 @@ def test_search_store_checkout_deserializes_slow_reads(tmp_path, monkeypatch):
         with _shared._search_store_checkout() as store:
             with lock:
                 seen_store_ids.add(id(store))
-            start_gate.wait(timeout=1.0)
-            assert release_gate.wait(timeout=1.0)
+            overlap.wait()
 
-    started = time.perf_counter()
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
         futures = [executor.submit(slow_read) for _ in range(3)]
-        start_gate.wait(timeout=1.0)
-        elapsed_before_release = time.perf_counter() - started
-        release_gate.set()
+        overlap.wait()
         for future in futures:
-            future.result(timeout=1.0)
+            future.result(timeout=30)
 
     assert len(seen_store_ids) == 3
-    assert elapsed_before_release < 0.5
 
 
 def test_search_handler_uses_distinct_pool_handles_for_concurrent_slow_reads(tmp_path, monkeypatch):
@@ -302,8 +297,8 @@ def test_search_handler_uses_distinct_pool_handles_for_concurrent_slow_reads(tmp
     monkeypatch.setattr(search_handler, "_get_embedding_model", lambda: FakeEmbeddingModel())
 
     _shared._get_search_vector_store()
-    start_gate = threading.Barrier(4)
-    release_gate = threading.Event()
+    # All three readers must hold their handles when the test joins the barrier.
+    overlap = threading.Barrier(4, timeout=30)
     seen_store_ids: set[int] = set()
     lock = threading.Lock()
 
@@ -314,8 +309,7 @@ def test_search_handler_uses_distinct_pool_handles_for_concurrent_slow_reads(tmp
         def slow_search(*, _handle=handle, **_kwargs):
             with lock:
                 seen_store_ids.add(id(_handle))
-            start_gate.wait(timeout=1.0)
-            assert release_gate.wait(timeout=1.0)
+            overlap.wait()
             return _minimal_search_results(f"chunk-{id(_handle)}")
 
         handle.hybrid_search = slow_search
@@ -325,17 +319,13 @@ def test_search_handler_uses_distinct_pool_handles_for_concurrent_slow_reads(tmp
 
         asyncio.run(search_handler._search(query="pooled handler search"))
 
-    started = time.perf_counter()
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
         futures = [executor.submit(run_search) for _ in range(3)]
-        start_gate.wait(timeout=1.0)
-        elapsed_before_release = time.perf_counter() - started
-        release_gate.set()
+        overlap.wait()
         for future in futures:
-            future.result(timeout=1.0)
+            future.result(timeout=30)
 
     assert len(seen_store_ids) == 3
-    assert elapsed_before_release < 0.5
 
 
 def test_search_store_checkout_beyond_pool_blocks_then_raises(tmp_path, monkeypatch):

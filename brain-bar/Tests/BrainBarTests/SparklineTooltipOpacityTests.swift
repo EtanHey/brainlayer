@@ -7,6 +7,11 @@ import XCTest
 @MainActor
 final class SparklineTooltipOpacityTests: XCTestCase {
     private let values = [42, 48, 55, 53, 60, 66, 71, 69, 74, 80]
+    // DashboardMetricFormatter uses a process-local DateFormatter outside SwiftUI.
+    // Pin the displayed clock even on runners in different time zones (bucket 5 is 16:46–16:49).
+    private let fetchedAt = Calendar(identifier: .gregorian).date(
+        from: DateComponents(year: 2026, month: 10, day: 21, hour: 17, minute: 1)
+    )!
 
     private func renderStack(height: CGFloat, hovered: PipelineSeries, bucket: Int, siblings: Bool,
                              scheme: ColorScheme) throws -> NSBitmapImageRep {
@@ -25,7 +30,7 @@ final class SparklineTooltipOpacityTests: XCTestCase {
                 }.frame(height: 16).opacity(siblings || series == hovered ? 1 : 0)
                 SparklineChart(presentation: SparklineChartPresentation(
                     label: "Ingest", values: self.values, primarySeriesLabel: "Watcher",
-                    fetchedAt: Date(timeIntervalSince1970: 1782860400),
+                    fetchedAt: self.fetchedAt,
                     metricDisclosure: "Window: Last 30m · Count: hovered value below · Unit: chunks · Clock: ingest time",
                     showsRestingAxes: true
                 ), accentColor: .systemGreen,
@@ -39,6 +44,7 @@ final class SparklineTooltipOpacityTests: XCTestCase {
             .frame(width: width, height: height * 3 + 110, alignment: .topLeading)
             .padding(.horizontal, (900 - width) / 2)
             .background(Color.brainBarBackgroundBase)
+            .environment(\.locale, Locale(identifier: "en_US_POSIX"))
             .environment(\.colorScheme, scheme)
         let renderer = ImageRenderer(content: view)
         renderer.scale = 2
@@ -97,7 +103,7 @@ final class SparklineTooltipOpacityTests: XCTestCase {
         let size = CGSize(width: 360, height: 200)
         let presentation = SparklineChartPresentation(
             label: "Ingest", values: [42, 48, 55, 53, 60, 66, 71, 69, 74, 80],
-            primarySeriesLabel: "Watcher"
+            primarySeriesLabel: "Watcher", fetchedAt: fetchedAt
         )
         // The VStack reserves 12 points plus 2 spacing for the x axis.
         let chartSize = CGSize(width: size.width, height: size.height - 14)
@@ -115,6 +121,7 @@ final class SparklineTooltipOpacityTests: XCTestCase {
                 presentation: presentation, accentColor: .systemGreen,
                 previewHoveredBucket: 5, previewHoverX: 190
             ).frame(width: size.width, height: size.height).environment(\.colorScheme, scheme)
+                .environment(\.locale, Locale(identifier: "en_US_POSIX"))
             let renderer = ImageRenderer(content: chart)
             renderer.scale = 2
             let image = try XCTUnwrap(renderer.nsImage)
@@ -135,11 +142,13 @@ final class SparklineTooltipOpacityTests: XCTestCase {
                 label: "Ingest", values: values, secondaryValues: Array(repeating: 67, count: 10),
                 tertiaryValues: Array(repeating: 68, count: 10), primarySeriesLabel: "Agent",
                 secondarySeriesLabel: "Watcher", tertiarySeriesLabel: "Replay",
+                fetchedAt: fetchedAt,
                 metricDisclosure: "Window: Last 30m · Count: hovered value below · Unit: chunks · Clock: ingest time"
             )
             let chart = SparklineChart(presentation: presentation, accentColor: .systemGreen,
                 previewHoveredBucket: 5, previewHoverX: 0)
                 .frame(width: 360, height: 112).environment(\.colorScheme, scheme)
+                .environment(\.locale, Locale(identifier: "en_US_POSIX"))
             let renderer = ImageRenderer(content: chart)
             renderer.scale = 2
             let image = try XCTUnwrap(renderer.nsImage)
