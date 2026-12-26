@@ -114,6 +114,60 @@ with open(sys.argv[1], "rb") as handle:
 PY
 }
 
+extract_formula_version() {
+    python3 - "$1" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+try:
+    if not path.is_file():
+        print("missing")
+        raise SystemExit
+    lines = path.read_text(encoding="utf-8").splitlines()
+except (OSError, UnicodeError):
+    print("unreadable")
+    raise SystemExit
+
+# Inspect literal formula metadata without executing Ruby. Only the class body
+# and its stable block count, never a resource, livecheck, head or bottle.
+body_indent = None
+stable_indent = None
+url_version = None
+for raw in lines:
+    line = raw.strip()
+    if not line or line.startswith(("#", "class ")):
+        continue
+    indent = len(raw) - len(raw.lstrip())
+    if body_indent is None:
+        body_indent = indent
+    if indent < body_indent:
+        break
+    if indent == body_indent:
+        stable_indent = None
+        if line == "stable do":
+            stable_indent = indent
+            continue
+    elif stable_indent is None:
+        continue
+    elif stable_indent == body_indent:
+        stable_indent = indent
+    elif indent != stable_indent:
+        continue
+    if re.match(r"version\b", line):
+        explicit = re.fullmatch(r"""version\s+(['"])(\d+(?:\.\d+){2,3})\1(?:\s*#.*)?""", line)
+        print(explicit[2] if explicit else "unresolved")
+        raise SystemExit
+    match = re.fullmatch(
+        r"""url\s+(['"])[^'"]*/(?:brainlayer-|v?)(\d+(?:\.\d+){2,3})\.(?:tar\.gz|zip)\1(?:\s*#.*)?""", line
+    )
+    if match:
+        url_version = match[2]
+print(url_version or "unresolved")
+PY
+}
+
 extract_cask_version() {
     awk '
         /^[[:space:]]*version "/ {
@@ -200,6 +254,7 @@ INIT_PY="$PACKAGE_ROOT/src/brainlayer/__init__.py"
 SERVER_JSON="$PACKAGE_ROOT/server.json"
 INFO_PLIST="$PACKAGE_ROOT/brain-bar/bundle/Info.plist"
 CASK_PATH="$TAP_ROOT/Casks/brainbar.rb"
+FORMULA_PATH="$TAP_ROOT/Formula/brainlayer.rb"
 
 require_file "pyproject.toml" "$PYPROJECT"
 require_file "src/brainlayer/__init__.py" "$INIT_PY"
@@ -239,11 +294,20 @@ if [[ ! "$plist_bundle_version" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
     err "Info.plist CFBundleVersion '$plist_bundle_version' must contain one to three numeric components"
     FAILED=1
 fi
+formula_version="$(extract_formula_version "$FORMULA_PATH")"
+if [[ "${1:-}" == "--before-formula-update" ]] && \
+    [[ "$(compare_versions "$formula_version" "$canonical_version" 2>/dev/null)" == "-1" ]]; then
+    warn "--before-formula-update: Formula/brainlayer.rb is $formula_version (package $canonical_version). Recheck after the tap update."
+else
+    require_equal "Formula/brainlayer.rb version" "$formula_version" "$canonical_version"
+fi
+
 cask_lag_reason="${BRAINLAYER_VERSION_CHECK_CASK_LAG_REASON:-}"
+expected_reason="no BrainBar release for $canonical_version"
 cask_lag_allowed=0
 if [[ "$cask_version" == "$canonical_version" ]]; then
     :
-elif [[ -n "$cask_lag_reason" ]] && cask_order="$(compare_versions "$cask_version" "$canonical_version" 2>/dev/null)" \
+elif [[ "$cask_lag_reason" == "$expected_reason" ]] && cask_order="$(compare_versions "$cask_version" "$canonical_version" 2>/dev/null)" \
     && [[ "$cask_order" == "-1" ]]; then
     # BrainBar.app ships as its own GitHub-release artifact, so the cask may
     # legitimately trail the Python package when no Swift change was released.
@@ -251,6 +315,7 @@ elif [[ -n "$cask_lag_reason" ]] && cask_order="$(compare_versions "$cask_versio
     warn "Casks/brainbar.rb is $cask_version (package $canonical_version) — allowed: $cask_lag_reason"
 else
     require_equal "Casks/brainbar.rb version" "$cask_version" "$canonical_version"
+    err "Only an older cask may lag, with BRAINLAYER_VERSION_CHECK_CASK_LAG_REASON='$expected_reason'"
 fi
 if [[ -z "$git_tag" ]]; then
     err "latest git tag could not be determined under $PACKAGE_ROOT"
@@ -263,7 +328,10 @@ if [[ "$FAILED" -ne 0 ]]; then
     exit 1
 fi
 
-if [[ "$cask_lag_allowed" -eq 1 ]]; then
+if [[ "${1:-}" == "--before-formula-update" ]]; then
+    printf '[brainlayer-version-check] PASS: --before-formula-update only (package %s, formula %s, cask %s). Rerun without the flag after publication.\n' \
+        "$canonical_version" "$formula_version" "$cask_version"
+elif [[ "$cask_lag_allowed" -eq 1 ]]; then
     printf '[brainlayer-version-check] PASS: BrainLayer/BrainBar %s release metadata is consistent (cask %s lag allowed: %s)\n' \
         "$canonical_version" "$cask_version" "$cask_lag_reason"
 else
