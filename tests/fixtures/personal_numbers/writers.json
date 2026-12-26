@@ -324,6 +324,10 @@
       "statements": 1,
       "decision": "other database: experiment copies, never the live store"
     },
+    "src/brainlayer/fts_parts.py t": {
+      "statements": 1,
+      "decision": "other database: invented words in a small index in memory"
+    },
     "src/brainlayer/git_learning.py git_memories": {
       "statements": 2,
       "decision": "masked"

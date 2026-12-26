@@ -92,8 +92,8 @@ def test_wal_file_bounded_after_checkpoint(tmp_path, small_wal_env):
     db = tmp_path / "bl.db"
     store = VectorStore(db)
     try:
-        # Grow the WAL well past the 256KB limit (autocheckpoint disabled).
-        _write_chunks(store, 400, "grow")
+        # Grow the WAL well past the 256KB limit (autocheckpoint disabled). Twenty notes make several MB.
+        _write_chunks(store, 20, "grow")
         assert _wal_bytes(db) > small_wal_env, "precondition: WAL should exceed the limit before checkpoint"
         # Old drain behaviour: PASSIVE checkpoint, then a tiny write to force the WAL reset
         # at which point journal_size_limit truncation applies.
