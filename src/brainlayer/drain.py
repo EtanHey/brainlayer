@@ -1162,7 +1162,10 @@ def _apply_hook(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
     if not content:
         logger.warning("Skipping malformed hook event with empty content")
         return ApplyResult()
-    content, scrub_metadata = scrub_for_storage(content)
+    # A legacy queue line may still need both passes. Always check secrets again.
+    already_masked = event.get(MASKED_FIELDS_KEY) or ()
+    content, scrub_metadata = scrub_for_storage(content, numbers="content" not in already_masked)
+    scrub_metadata = merge_scrub_metadata(scrub_metadata, event.get("metadata") or {})
     content = content.strip()
     # Truncated digest that NAMES the chunk (id suffix + queue key). It is not a
     # content hash: the content_hash column is filled by the canonical contract.
@@ -1319,6 +1322,13 @@ def _apply_event(conn: apsw.Connection, event: dict[str, Any]) -> ApplyResult:
         _apply_enrichment(conn, event)
     elif kind == "rewind_archive":
         return _apply_rewind_archive(conn, event)
+    elif kind == "hook_refused":
+        logger.warning(
+            "Turn of session %s not stored: the stop hook could not clean its text (%s, %s characters)",
+            event.get("session_id"),
+            event.get("error"),
+            event.get("length"),
+        )
     return ApplyResult()
 
 

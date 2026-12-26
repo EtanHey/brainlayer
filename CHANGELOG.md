@@ -58,6 +58,7 @@
 - BrainBar checks for build changes every five seconds without starting Python each time a ready installation is unchanged. It repeats the full check within three minutes.
 - The release check now rejects Homebrew formula drift and requires the exact package-specific reason for an older BrainBar cask.
 - Stop treating T3 agent messages, task results, scheduled prompts, PR watch updates and system notifications as user corrections.
+- Scrub secrets before queueing failed stop-hook writes and emitting alarm text. If scrubbing fails, withhold the text and record the failure.
 
 ## [1.6.37] - 2026-12-26
 
