@@ -616,16 +616,6 @@
         "target": "subprocess.check_output"
       }
     },
-    "15e798ed32241b6ac85dfa71ae09b673928f92dbd92ea99314b0b53133c5da1e": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: hooks/brainbar-stop-index.py <module>.main",
-      "site": {
-        "call_sha256": "a40fe2fb2ec54e3ee78edd4c0f0b671eb5b13a9c5cb865919f538ab0e5dc9d0d",
-        "kind": "generic_send",
-        "owner": "<module>.main",
-        "path": "hooks/brainbar-stop-index.py",
-        "target": "sqlite3.connect"
-      }
-    },
     "1601e2092730c4eeddf167f6ac71c448f4901d3aa2149507e694d6956d1a4ed1": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/eval/experiment_store.py <module>.ExperimentStore.__init__",
       "site": {
