@@ -74,6 +74,7 @@ final class SignalCoverageCounterTests: XCTestCase {
             let expected = try writer.dashboardSignalCoverageSnapshot()
             let result = try counter.snapshot()
             XCTAssertFalse(result.hasTextCounts)
+            XCTAssertEqual(try counter.snapshot(includeTextCounts: true), expected, "all five, state \(state): \(done)")
             XCTAssertEqual(result.eligibleChunkCount, expected.eligibleChunkCount, "state \(state): \(done)")
             XCTAssertEqual(result.vectorIndexedChunkCount, expected.vectorIndexedChunkCount, "state \(state): \(done)")
             differing.insert(expected.eligibleChunkCount * 1_000 + expected.vectorIndexedChunkCount)
@@ -83,6 +84,199 @@ final class SignalCoverageCounterTests: XCTestCase {
         // Only the two counts this counter takes make a state different here, so fewer differ than with a text count.
         XCTAssertGreaterThan(differing.count, states / 4, "The states must differ from one another")
         print("coverage parity: \(states) states, \(differing.count) distinct, \(done.sorted { $0.key < $1.key })")
+    }
+
+    func testTextCountsFollowActualIndexRowsAcrossGapsDuplicatesAndMissingTables() throws {
+        // Start before BrainBar installs any triggers. Each table can be missing or out of sync.
+        var handle: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(path, &handle), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(handle, """
+            CREATE TABLE chunks(id TEXT PRIMARY KEY, content TEXT, content_class TEXT,
+                                archived_at TEXT, superseded_by TEXT, aggregated_into TEXT);
+            """, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(handle)
+        let writer = BrainDatabase(path: path, openConfiguration: .init(runMigrations: false))
+        defer { close(writer) }
+        let counter = counter()
+        func check(_ label: String) throws {
+            XCTAssertEqual(try counter.snapshot(includeTextCounts: true), try writer.dashboardSignalCoverageSnapshot(), label)
+        }
+        try check("empty")
+        try run(writer, """
+            INSERT INTO chunks(id, content, content_class) VALUES
+                ('a','a',NULL), ('b','b','knowledge'), ('c','c','knowledge'), ('empty','','knowledge'),
+                ('d','d','operational'), ('e','e','test'), ('f','f','benchmark'), ('g','g','cold');
+            INSERT INTO chunks(id, content, archived_at, superseded_by, aggregated_into) VALUES
+                ('h','h','today',NULL,NULL), ('i','i',NULL,'new',NULL), ('j','j',NULL,NULL,'new');
+            CREATE TABLE chunk_vectors_rowids(id TEXT);
+            INSERT INTO chunk_vectors_rowids SELECT id FROM chunks;
+            INSERT INTO chunk_vectors_rowids VALUES ('a');
+            """)
+        try check("no text indexes")
+        try run(writer, """
+            CREATE VIRTUAL TABLE chunks_fts USING fts5(content, chunk_id UNINDEXED);
+            INSERT INTO chunks_fts(rowid, chunk_id) VALUES (-15, 'a'), (0, 'missing'), (99999, 'c');
+            INSERT INTO chunks_fts(chunk_id) SELECT id FROM chunks WHERE id NOT IN ('a', 'b');
+            CREATE TABLE chunk_fts_rowids(chunk_id TEXT PRIMARY KEY, fts_rowid INTEGER, trigram_rowid INTEGER);
+            INSERT INTO chunk_fts_rowids VALUES ('b', 99999, NULL);
+            """)
+        try check("stale pointers, unrelated rowids and no trigrams")
+        try run(writer, """
+            CREATE VIRTUAL TABLE chunks_fts_trigram USING fts5(content, chunk_id UNINDEXED, tokenize='trigram');
+            INSERT INTO chunks_fts_trigram(rowid, chunk_id) VALUES (9223372036854775807, 'b');
+            """)
+        try check("missing different notes in each index")
+        XCTAssertEqual(try counter.snapshot(includeTextCounts: true),
+                       .init(eligibleChunkCount: 7, ftsEligibleChunkCount: 3, vectorIndexedChunkCount: 7,
+                             ftsIndexedChunkCount: 2, trigramIndexedChunkCount: 1))
+        try run(writer, "ALTER TABLE chunks RENAME COLUMN content_class TO old_class")
+        try check("no content class")
+    }
+
+    func testTextCountReleasesEveryReadEvenAcrossDuplicateAndOrphanPages() throws {
+        let writer = try newStore(notes: 4_001)
+        defer { close(writer) }
+        try run(writer, """
+            INSERT INTO chunks_fts(chunk_id) SELECT 'note-1' FROM chunks;
+            INSERT INTO chunks_fts_trigram(chunk_id) SELECT 'missing' FROM chunks;
+            """)
+        let expected = try writer.dashboardSignalCoverageSnapshot()
+        var results: [Bool] = []
+        let resets = Events([:], everyTime: {
+            try self.run(writer, "UPDATE chunks SET project = '\(results.count)' WHERE id = 'note-1'")
+            results.append(try self.resetWAL(writer))
+        })
+        XCTAssertEqual(try counter(betweenPieces: resets.next).snapshot(includeTextCounts: true), expected)
+        XCTAssertNil(resets.error)
+        // 3 pages each for notes and vectors, 5 each for keywords and trigrams.
+        XCTAssertGreaterThanOrEqual(results.count, 15)
+        XCTAssertFalse(results.contains(false))
+
+        // Control: interrupt the old count inside its real SQLite scan, after it has a snapshot.
+        let reader = BrainDatabase(path: path, openConfiguration: .init(readOnly: true))
+        defer { close(reader) }
+        var blocked: Bool?
+        let probe = Events([1: {
+            try self.run(writer, "UPDATE chunks SET project = 'control' WHERE id = 'note-1'")
+            blocked = try !self.resetWAL(writer)
+        }])
+        try reader.withSQLiteHandleForTesting { handle in
+            sqlite3_progress_handler(handle, 10_000, { context in
+                Unmanaged<Events>.fromOpaque(context!).takeUnretainedValue().next()
+                return 0
+            }, Unmanaged.passUnretained(probe).toOpaque())
+            defer { sqlite3_progress_handler(handle, 0, nil, nil) }
+            XCTAssertEqual(try reader.dashboardSignalCoverageSnapshot(), expected)
+        }
+        XCTAssertNil(probe.error)
+        XCTAssertEqual(blocked, true)
+        XCTAssertTrue(try resetWAL(writer))
+    }
+
+    func testNewAndEditedNotesDuringTheKeywordWalkDoNotCreateABacklog() throws {
+        let writer = try newStore(notes: 4_001)
+        defer { close(writer) }
+        // Three vector pages, then the first keyword page. The edit moves a still
+        // unread keyword row beyond the original end of that index.
+        let events = Events([4: {
+            try CoverageStore.add(writer, 4_002...4_002)
+            try self.run(writer, "UPDATE chunks SET content = 'edited' WHERE id = 'note-4000'")
+        }])
+        let result = try counter(betweenPieces: events.next).snapshot(includeTextCounts: true)
+        XCTAssertNil(events.error)
+        XCTAssertGreaterThan(events.count, 4)
+        XCTAssertEqual(result.ftsEligibleChunkCount, 4_001)
+        XCTAssertEqual(result.vectorIndexedChunkCount, 4_001)
+        XCTAssertEqual(result.ftsIndexedChunkCount, result.ftsEligibleChunkCount)
+        XCTAssertEqual(result.trigramIndexedChunkCount, result.ftsEligibleChunkCount)
+    }
+
+    func testWarmRoundVerifiesANoteThatMovedBehindTheArchiveCursor() throws {
+        let writer = try newStore(notes: 4_001)
+        defer { close(writer) }
+        try run(writer, "UPDATE chunks SET decay_score = 1")
+        var warm = false
+        let events = Events([4: {
+            try self.run(writer, "UPDATE chunks SET decay_score = 0.9 WHERE id = 'note-4000'")
+        }])
+        let gaps = Events([:], everyTime: {
+            if warm { events.next() }
+        })
+        let reader = counter(betweenPieces: gaps.next)
+        XCTAssertEqual(try reader.snapshot().eligibleChunkCount, 4_001)
+        warm = true
+        XCTAssertEqual(try reader.snapshot().eligibleChunkCount, 4_001)
+        XCTAssertGreaterThan(events.count, 4)
+        XCTAssertNil(events.error)
+    }
+
+    func testStatusTiesSeekByRowidWithoutSorting() throws {
+        let writer = try newStore(notes: 1)
+        defer { close(writer) }
+        let index = ChunkIndex(column: "status", hint: " INDEXED BY idx_chunks_status")
+        let sql = index.sql(after: index.tiePredicate(after: 2_000), limit: SignalCoverageCounter.pieceSize)
+        var plan = [String]()
+        try writer.forEachRow("EXPLAIN QUERY PLAN " + sql) {
+            plan.append(String(cString: sqlite3_column_text($0, 3)))
+        }
+        let detail = plan.joined(separator: " ").lowercased()
+        XCTAssertTrue(detail.contains("covering index idx_chunks_status"), detail)
+        XCTAssertTrue(detail.contains("status=? and rowid>?"), detail)
+        XCTAssertFalse(detail.contains("temp b-tree"), detail)
+    }
+
+    func testPauseTracksOnlyThePreviousPieceAndClampsBothEnds() throws {
+        let writer = try newStore(notes: 1)
+        defer { close(writer) }
+        final class Timer: @unchecked Sendable {
+            var ticks: UInt64 = 0
+            var pauses: [UInt32] = []
+            let durations: [UInt64] = [1_000_000, 32_000_000, 500_000_000, 7_000_000]
+            var starting = true
+            func now() -> UInt64 {
+                defer { starting.toggle() }
+                if !starting, pauses.count < durations.count { ticks += durations[pauses.count] }
+                return ticks
+            }
+            func pause(_ us: UInt32) {
+                pauses.append(us)
+                ticks += UInt64(us) * 1_000
+            }
+        }
+        let timer = Timer()
+        let reader = SignalCoverageCounter(path: path, openConfiguration: .init(readOnly: true),
+                                           uptime: timer.now, betweenPieces: timer.pause)
+        _ = try reader.snapshot(includeTextCounts: true)
+        XCTAssertEqual(timer.pauses, [5_000, 32_000, 250_000, 7_000])
+    }
+
+    func testRetiringNotesBetweenIndexAndEligibilityReadsCannotOvercount() throws {
+        let writer = try newStore(notes: 2_001)
+        defer { close(writer) }
+        // Two pages in each of the three indexes. All those hits still exist when
+        // the eligibility scan starts, but only one note is still searchable.
+        let events = Events([6: {
+            try self.run(writer, "UPDATE chunks SET archived_at = 'today' WHERE id != 'note-1'")
+        }])
+        let result = try counter(betweenPieces: events.next).snapshot(includeTextCounts: true)
+        XCTAssertNil(events.error)
+        XCTAssertEqual(result, .init(eligibleChunkCount: 1, vectorIndexedChunkCount: 1,
+                                     ftsIndexedChunkCount: 1, trigramIndexedChunkCount: 1))
+    }
+
+    func testTextCountDiscardsCancelledAndReplacedRounds() async throws {
+        close(try newStore(notes: 4_001))
+        let events = Events([4: { withUnsafeCurrentTask { $0?.cancel() } }])
+        let interrupted = counter(betweenPieces: events.next)
+        let result = await Task { Result { try interrupted.snapshot(includeTextCounts: true) } }.value
+        XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertEqual(events.count, 4)
+
+        let replace = Events([4: { self.close(try self.newStore(notes: 17, replacing: true)) }])
+        let fresh = try counter(betweenPieces: replace.next).snapshot(includeTextCounts: true)
+        XCTAssertNil(replace.error)
+        XCTAssertEqual(fresh, .init(eligibleChunkCount: 17, vectorIndexedChunkCount: 17,
+                                    ftsIndexedChunkCount: 17, trigramIndexedChunkCount: 17))
     }
 
     /// Neither of these shows in an index: a supersede without a status, and a merge without one whose archiving was
@@ -128,7 +322,15 @@ final class SignalCoverageCounterTests: XCTestCase {
             XCTAssertGreaterThan(first, 0)
             try run(writer, "UPDATE chunks SET superseded_by = 'x', status = 'superseded' WHERE id = 'note-5'")
             XCTAssertEqual(try counter.snapshot().eligibleChunkCount, 4_999)
-            XCTAssertEqual(events.count, isFullCount ? 2 * first : first, "\(indexes)")
+            // Warm rounds still yield between index pages. Only a full round repeats
+            // all the note pages and the second index pass.
+            let second = events.count - first
+            if isFullCount {
+                XCTAssertEqual(second, first, "\(indexes)")
+            } else {
+                XCTAssertGreaterThan(second, 0)
+                XCTAssertLessThan(second, first, "\(indexes)")
+            }
         }
     }
 
@@ -137,7 +339,8 @@ final class SignalCoverageCounterTests: XCTestCase {
     func testNotesThatChangeDuringACountAreCountedAsTheyAreAtItsEnd() throws {
         let writer = try newStore(notes: 9_000)
         defer { close(writer) }
-        let events = Events([2: {
+        // The three index scans each take five pages before the first note page.
+        let events = Events([17: {
             try CoverageStore.add(writer, 10_000...10_009, vectors: false)
             // One note already read, one not yet read.
             try self.run(writer, "UPDATE chunks SET archived_at = '2026-12-25' WHERE rowid IN (10, 8990)")
@@ -145,7 +348,7 @@ final class SignalCoverageCounterTests: XCTestCase {
             try self.run(writer, "DELETE FROM chunk_vectors_rowids WHERE id = 'note-5'")
         }])
         let result = try counter(betweenPieces: events.next).snapshot()
-        XCTAssertGreaterThan(events.count, 3, "The count must have been under way")
+        XCTAssertGreaterThan(events.count, 17, "The count must have been under way")
         XCTAssertNil(events.error)
         let expected = try writer.dashboardSignalCoverageSnapshot()
         XCTAssertEqual(result.eligibleChunkCount, expected.eligibleChunkCount)
@@ -165,7 +368,7 @@ final class SignalCoverageCounterTests: XCTestCase {
     func testAStoreThatAppearsDuringTheOpenIsCheckedLikeAnyOther() throws {
         let events = Events([1: { self.close(try self.newStore(notes: 50, replacing: true)) }])
         let counter = SignalCoverageCounter(
-            path: path, openConfiguration: .init(), now: { events.next(); return Date() }, betweenPieces: {})
+            path: path, openConfiguration: .init(), now: { events.next(); return Date() }, betweenPieces: { _ in })
         XCTAssertEqual(try counter.snapshot().eligibleChunkCount, 50)
         XCTAssertNil(events.error)
     }
@@ -222,7 +425,8 @@ final class SignalCoverageCounterTests: XCTestCase {
     private func counter(
         now: @escaping @Sendable () -> Date = { Date() }, betweenPieces: @escaping @Sendable () -> Void = {}
     ) -> SignalCoverageCounter {
-        SignalCoverageCounter(path: path, openConfiguration: .init(readOnly: true), now: now, betweenPieces: betweenPieces)
+        SignalCoverageCounter(path: path, openConfiguration: .init(readOnly: true), now: now,
+                              betweenPieces: { _ in betweenPieces() })
     }
 
     private func newStore(notes: Int, indexes: [String] = CoverageStore.indexes, replacing: Bool = false) throws -> BrainDatabase {

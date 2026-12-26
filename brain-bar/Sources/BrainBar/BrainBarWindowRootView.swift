@@ -1728,6 +1728,7 @@ private struct BrainBarDashboardView: View {
             compact: layout.compactCards,
             isRefreshing: collector.isSignalCoverageRefreshing,
             lastError: signalCoverageError,
+            textMeasuredAt: collector.lastTextCoverageMeasuredAt,
             locale: locale, vectorCheck: collector.vectorCheck, presentationCheck: collector.vectorCheckForPresentation, now: currentNow,
             isExpanded: $panelState.signalCoverageExpanded,
             isVectorDetailExpanded: $vectorSignalDetailExpanded,
@@ -2413,6 +2414,7 @@ private struct BrainBarSignalCoveragePanel: View {
     let compact: Bool
     let isRefreshing: Bool
     let lastError: String?
+    var textMeasuredAt: Date? = nil
     let locale: Locale
     var vectorCheck: BrainBarVectorCheck? = nil
     var presentationCheck: BrainBarVectorCheck? = nil
@@ -2473,6 +2475,12 @@ private struct BrainBarSignalCoveragePanel: View {
         ]
     }
 
+    /// The button's own label replaces what it contains, so the time has to be said here too.
+    private var spokenTitle: String {
+        guard let textMeasuredAt, stats.textCoverageIsAvailable else { return "Signal coverage" }
+        return "Signal coverage, text counted \(textMeasuredAt.formatted(date: .omitted, time: .shortened))"
+    }
+
     private func setVectorDetail(_ open: Bool) {
         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
             isVectorDetailExpanded = open
@@ -2483,7 +2491,7 @@ private struct BrainBarSignalCoveragePanel: View {
         BrainBarDisclosureRow(
             isExpanded: $isExpanded,
             accessibilityIdentifier: "brainbar.dashboard.signal-coverage-disclosure",
-            accessibilityLabel: "Signal coverage",
+            accessibilityLabel: spokenTitle,
             chevronPlacement: .trailing,
             retainsContentWhenCollapsed: true,
             onAnimationCompleted: onAnimationCompleted
@@ -2493,8 +2501,15 @@ private struct BrainBarSignalCoveragePanel: View {
                 .padding(.top, compact ? 10 : 12)
         } label: {
             HStack(spacing: 10) {
-                Text("Signal coverage")
-                    .font(.system(size: 13, weight: .semibold))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Signal coverage")
+                        .font(.system(size: 13, weight: .semibold))
+                    if let textMeasuredAt, stats.textCoverageIsAvailable {
+                        Text("Text counted \(textMeasuredAt, style: .time)")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Color.brainBarTextSecondary)
+                    }
+                }
                 if !isExpanded {
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: compact ? 10 : 14) {
