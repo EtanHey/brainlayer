@@ -421,6 +421,28 @@ def _lexical_defense_variants(query: str) -> list[str]:
     return variants
 
 
+_SURFACE_SQL = "LOWER(REPLACE(REPLACE(REPLACE(REPLACE({col}, '-', ''), '_', ''), '.', ''), ' ', ''))"
+
+
+def _known_surfaces(tokens: list[str], store: Any) -> set[str]:
+    """The words that are an entity's name or alias, in one pass over the names instead of one per word."""
+    name, alias = (_SURFACE_SQL.format(col=col) for col in ("name", "alias"))
+    words = {_normalize_surface(token) for token in tokens}
+    try:
+        rows = store._read_cursor().execute(
+            f"""
+            WITH word AS MATERIALIZED (SELECT value FROM json_each(?))
+            SELECT {name} FROM kg_entities WHERE {name} IN word
+            UNION SELECT {alias} FROM kg_entity_aliases WHERE {alias} IN word
+            """,
+            (json.dumps(list(words)),),
+        )
+        return {row[0] for row in rows}
+    except apsw.Error as exc:
+        logger.debug("KG names not read in one pass, asking word by word: %s", exc)
+        return words
+
+
 def _kg_alias_variants(query: str, store: Any) -> list[str]:
     try:
         normalized_candidates = {_normalize_surface(query)}
@@ -431,7 +453,6 @@ def _kg_alias_variants(query: str, store: Any) -> list[str]:
 
         cursor = store._read_cursor()
         placeholders = ", ".join("?" for _ in normalized_candidates)
-        normalizer = "LOWER(REPLACE(REPLACE(REPLACE(REPLACE({col}, '-', ''), '_', ''), '.', ''), ' ', ''))"
         params = [*normalized_candidates, *normalized_candidates]
         entity_rows = list(
             cursor.execute(
@@ -439,8 +460,8 @@ def _kg_alias_variants(query: str, store: Any) -> list[str]:
                 SELECT DISTINCT e.id, e.name
                 FROM kg_entities e
                 LEFT JOIN kg_entity_aliases a ON a.entity_id = e.id
-                WHERE {normalizer.format(col="e.name")} IN ({placeholders})
-                   OR {normalizer.format(col="a.alias")} IN ({placeholders})
+                WHERE {_SURFACE_SQL.format(col="e.name")} IN ({placeholders})
+                   OR {_SURFACE_SQL.format(col="a.alias")} IN ({placeholders})
                 """,
                 params,
             )
@@ -483,11 +504,12 @@ def _kg_alias_variants(query: str, store: Any) -> list[str]:
 def _expanded_fts_query(query: str, store: Any) -> str | None:
     token_clauses: list[str] = []
     expanded = False
+    known = _known_surfaces(query.split(), store)
 
     for token in query.split():
         variants = _lexical_defense_variants(token)
         seen = {value.casefold().strip() for value in variants if value.strip()}
-        for variant in _kg_alias_variants(token, store):
+        for variant in _kg_alias_variants(token, store) if _normalize_surface(token) in known else ():
             dedupe_key = variant.casefold().strip()
             if dedupe_key and dedupe_key not in seen:
                 seen.add(dedupe_key)
@@ -977,15 +999,19 @@ async def _brain_search_dispatch(
     if fan_out and any(value is not None for value in (file_path, chunk_id, entity_id)):
         return _error_result("fan_out supports generic query search only; omit file_path, chunk_id, and entity_id")
 
-    if project is None:
+    from ..scoping import resolve_consumer_role, resolve_consumer_scope
+
+    consumer = resolve_consumer_role(consumer)  # Once, so an invalid role is warned about once.
+    # The lookup starts git. These two roles never use its answer, only fan_out does.
+    if project is None and (fan_out or consumer not in ("orchestrator", "coach")):
         try:
             from ..scoping import resolve_project_scope
 
-            project = resolve_project_scope()
+            with search_profile.measure("scope"):
+                project = resolve_project_scope()
         except Exception:
             logger.debug("Project auto-scope failed, proceeding without scope")
     requested_project = project
-    from ..scoping import resolve_consumer_scope
 
     consumer_scope = resolve_consumer_scope(project=project, consumer=consumer, include_checkpoints=include_checkpoints)
     project = consumer_scope.project_filter
@@ -1077,6 +1103,7 @@ async def _brain_search_dispatch(
             include_audit=include_audit,
             agent_id=agent_id,
             consumer_scope=consumer_scope,
+            flat_scan=brainbar_helper_fast_profile,
         )
         merged_text = []
         if isinstance(regression_result, list):
@@ -1096,6 +1123,7 @@ async def _brain_search_dispatch(
             include_audit=include_audit,
             agent_id=agent_id,
             consumer_scope=consumer_scope,
+            flat_scan=brainbar_helper_fast_profile,
         )
         merged_text = []
         if isinstance(timeline, list):
@@ -1150,6 +1178,7 @@ async def _brain_search_dispatch(
             include_audit=include_audit,
             agent_id=agent_id,
             consumer_scope=consumer_scope,
+            flat_scan=brainbar_helper_fast_profile,
         )
         merged_text = []
         if isinstance(ctx, tuple):
@@ -1170,6 +1199,7 @@ async def _brain_search_dispatch(
             include_audit=include_audit,
             agent_id=agent_id,
             consumer_scope=consumer_scope,
+            flat_scan=brainbar_helper_fast_profile,
         )
 
     if allow_smart_route and _query_signals_recall(query):
@@ -1180,10 +1210,11 @@ async def _brain_search_dispatch(
             include_audit=include_audit,
             agent_id=agent_id,
             consumer_scope=consumer_scope,
+            flat_scan=brainbar_helper_fast_profile,
         )
 
     effective_source = None if source == "all" else source
-    with _vector_store_checkout() as store:
+    with search_profile.measure("expand"), _vector_store_checkout() as store:
         exact_chunk_hit = _exact_chunk_lookup_result(
             query,
             store,
@@ -1866,7 +1897,7 @@ async def _search(
         hybrid_n_results = _origin_candidate_count(num_results) if order == "origin" else num_results
 
         with _vector_store_checkout() as store:
-            if store.count() == 0:
+            if not store.has_chunks():
                 empty = {"query": query, "total": 0, "results": []}
                 return finish("Knowledge base is empty. Run 'brainlayer index' to populate it.", empty)
 
@@ -2063,7 +2094,7 @@ async def _search(
 
         # Enrichment writes metadata in place. Publish it only after every read succeeds.
         try:
-            with _vector_store_checkout() as store:
+            with search_profile.measure("session"), _vector_store_checkout() as store:
                 enriched = dict(results, metadatas=[[meta.copy() for meta in results["metadatas"][0]]])
                 enriched = store.enrich_results_with_session_context(enriched)
         except apsw.Error:
@@ -2424,6 +2455,25 @@ async def _plan_links(
         return _error_result(f"Plan links error: {str(e)}")
 
 
+async def _run_engine(search, flat_scan: bool):
+    """Run one blocking engine search, off the event loop unless it reads the in-memory copy.
+
+    That copy serves only the thread that loaded it. The helper answers one request
+    at a time on one thread, so there a worker thread would only make this search, and
+    the next one, load the whole copy again.
+    """
+    if not flat_scan:
+        return await asyncio.get_running_loop().run_in_executor(None, contextvars.copy_context().run, search)
+    try:
+        return search()
+    except apsw.SchemaChangeError as exc:
+        # This thread's reader is long-lived, so it can meet a schema change. _search retries it once too.
+        if "vtable constructor failed:" not in str(exc).lower():
+            raise
+        logger.warning("Search FTS constructor schema change, retrying once")
+        return search()
+
+
 async def _think(
     context: str,
     project: str | None = None,
@@ -2431,13 +2481,13 @@ async def _think(
     include_audit: bool = False,
     agent_id: str | None = None,
     consumer_scope: Any | None = None,
+    flat_scan: bool = False,
 ):
     """Execute think -- retrieve relevant memories for current task."""
     try:
         from ..engine import think
 
         model = _get_embedding_model()
-        loop = asyncio.get_running_loop()
 
         def _embed(text: str) -> list[float]:
             with search_profile.measure("embed"):
@@ -2446,9 +2496,7 @@ async def _think(
         normalized_project = _normalize_project_name(project)
         prefilter_project = _prefilter_project_for_consumer_scope(normalized_project, consumer_scope)
         with _vector_store_checkout() as store:
-            result = await loop.run_in_executor(
-                None,
-                contextvars.copy_context().run,
+            result = await _run_engine(
                 lambda: think(
                     context=context,
                     store=store,
@@ -2459,7 +2507,9 @@ async def _think(
                     agent_id=agent_id,
                     consumer_scope=consumer_scope,
                     warm_rrf=True,
+                    flat_scan=flat_scan,
                 ),
+                flat_scan,
             )
         result = _filter_think_result_for_consumer_scope(result, normalized_project, consumer_scope)
         structured = {
@@ -2483,6 +2533,7 @@ async def _recall(
     include_audit: bool = False,
     agent_id: str | None = None,
     consumer_scope: Any | None = None,
+    flat_scan: bool = False,
 ):
     """Execute recall -- proactive context retrieval."""
     try:
@@ -2491,16 +2542,13 @@ async def _recall(
         model = _get_embedding_model()
         normalized_project = _normalize_project_name(project)
         prefilter_project = _prefilter_project_for_consumer_scope(normalized_project, consumer_scope)
-        loop = asyncio.get_running_loop()
 
         def _embed(text: str) -> list[float]:
             with search_profile.measure("embed"):
                 return model.embed_query(text)
 
         with _vector_store_checkout() as store:
-            result = await loop.run_in_executor(
-                None,
-                contextvars.copy_context().run,
+            result = await _run_engine(
                 lambda: recall(
                     store=store,
                     embed_fn=_embed,
@@ -2512,7 +2560,9 @@ async def _recall(
                     agent_id=agent_id,
                     consumer_scope=consumer_scope,
                     warm_rrf=True,
+                    flat_scan=flat_scan,
                 ),
+                flat_scan,
             )
         result = _filter_recall_result_for_consumer_scope(result, normalized_project, consumer_scope)
         structured = {

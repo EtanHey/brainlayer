@@ -1364,6 +1364,7 @@ def test_health_does_not_count_retired_producer_backlog(tmp_path, monkeypatch):
         (999999, "old-process", "old-process"),
         (os.getpid(), "old-process", "current-process"),
     ],
+    ids=["holder-is-gone", "pid-was-reused"],
 )
 def test_lock_holder_stale_pidfile_is_ignored_without_false_wedge(
     tmp_path, monkeypatch, pid, recorded_start_time, current_start_time

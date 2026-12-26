@@ -173,7 +173,7 @@ map_changed_files_to_pytests() {
       hooks/brainlayer-prompt-search.py|hooks/brainlayer-session-start.py)
         # test_adaptive_injection.py loads the prompt hook with a fake store cursor; leaving it
         # unmapped let a hook change pass pre-push and fail CI (#1824 re-check R1).
-        for rel in test_source_visibility.py test_conditional_hooks.py test_adaptive_injection.py; do
+        for rel in test_source_visibility.py test_conditional_hooks.py test_adaptive_injection.py test_prompt_hook_work.py; do
           if [ -f "$TEST_ROOT/$rel" ]; then
             append_unique "$TEST_ROOT/$rel"
             mapped=1

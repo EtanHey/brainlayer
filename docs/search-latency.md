@@ -280,11 +280,14 @@ MCP serialization). Omitted stages were unavailable or skipped.
 | Key | Work |
 | --- | --- |
 | w | Helper admission, transport and waiting outside measured helper work. Includes all waiting if no helper timing returned. |
+| s | Finding the project from the working folder, which starts git. Only for a caller without a project whose role needs one |
+| q | Exact id lookup and adding known names for the question's words |
 | e | Embedding wait, including timeout |
 | k | Binary KNN or direct float vector search |
 | v | Float rerank after binary KNN |
 | f | FTS merge |
 | r | Fusion and ranking through MMR and result assembly |
+| n | Reading the summaries of the found notes' sessions |
 | h | Other helper work, including cache lookup, retries and event loop teardown |
 | g | Entity detection, SQL facts and local KG section |
 | p | Helper and router formatting |
