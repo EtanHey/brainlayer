@@ -570,11 +570,8 @@ _CANONICAL_DB = os.path.expanduser("~/.local/share/brainlayer/brainlayer.db")
 
 def get_db_path():
     env = os.environ.get("BRAINLAYER_DB")
-    if env and os.path.exists(env):
-        return env
-    if os.path.exists(_CANONICAL_DB):
-        return _CANONICAL_DB
-    return None
+    path = env or _CANONICAL_DB
+    return path if os.path.isfile(path) else None
 
 
 def is_deep_mode(prompt_lower):
@@ -992,6 +989,14 @@ def detect_entities_in_prompt(prompt, conn=None):
     return matched
 
 
+def _active_visible_chunk_sql(conn):
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(chunks)")}
+    clauses = lifecycle_active_clauses_present(columns, "c")
+    if "source_class" in columns:
+        clauses.append(hidden_source_class_sql("c.source_class"))
+    return " AND ".join(clauses) or "1=1"
+
+
 def get_entity_chunks(entity_id, conn, limit=3):
     """Get top linked chunk summaries for an entity."""
     try:
@@ -1015,7 +1020,7 @@ def get_entity_chunks(entity_id, conn, limit=3):
             SELECT c.content, c.created_at, c.project, c.id
             FROM chunks c
             WHERE c.id = ?
-              AND {visible_source_class_sql(conn)}
+              AND {_active_visible_chunk_sql(conn)}
               AND COALESCE(c.project, '') != 'eval-sandbox'
               AND COALESCE(c.tags, '') NOT LIKE '%"eval-test"%'
         """
@@ -1394,10 +1399,7 @@ def build_fts_query(keywords):
 
 
 def fetch_matching_chunks(conn, fts_query, limit, date_from=None):
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(chunks)").fetchall()}
-    active_sql = " AND ".join(lifecycle_active_clauses_present(columns, "c")) or "1=1"
-    if "source_class" in columns:
-        active_sql = f"{active_sql} AND {hidden_source_class_sql('c.source_class')}"
+    active_sql = _active_visible_chunk_sql(conn)
     extra_sql = ""
     params = [fts_query]
     if date_from:
