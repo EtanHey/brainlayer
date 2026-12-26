@@ -32,9 +32,9 @@ INVENTED = {
 PIECES = [VALUE, VALUE[-4:], "another-invented-value", "/invented/long/part-", "/inv", "json-invented-field"]
 PIECES += ["invented-piece", "invented-line", "-invented\\tvalue", "-invented\tvalue"]
 PIECES += ["inventedA1", "segmentB2", "configurati0n"]
-# Match the number as an environment string, never as digits inside an address.
+# Match the number where a string or a setting starts (its end can be escaped), never inside an address.
 NUMBER = INVENTED["INVENTED_NUMBER"]
-WORDS = [*INVENTED, *PIECES, repr(NUMBER), f'"{NUMBER}"', f"={NUMBER}"]
+WORDS = [*INVENTED, *PIECES, f"'{NUMBER}", f'"{NUMBER}', f"={NUMBER}"]
 # name: (body, text that must stay readable)
 SHAPES = {
     "get": ("assert os.environ.get('MISSING_ONE') == 'wanted-get'", "None == 'wanted-get'"),
