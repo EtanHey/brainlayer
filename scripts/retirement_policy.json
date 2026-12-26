@@ -1126,6 +1126,16 @@
         "target": "import urllib.request"
       }
     },
+    "25db898b66716a0f5df678eb11ad26a78782530f5b2ff5ee8d457d3028be43c0": {
+      "non_cloud_purpose": "Local read-only (mode=ro, query_only) SQLite open of the BrainLayer database to read which session owns each T3 message before the short local write; no network or model sender. Site: src/brainlayer/ingest/t3.py <module>._ownership sqlite3.connect.",
+      "site": {
+        "call_sha256": "c7f7d622519aeae7f00c7607a3cc72b12f1fe9c0bf93f69de48a49f61f190957",
+        "kind": "generic_send",
+        "owner": "<module>._ownership",
+        "path": "src/brainlayer/ingest/t3.py",
+        "target": "sqlite3.connect"
+      }
+    },
     "260efa4ef1d0559a90253dd31a78153cd688f0d2bb80a2cb413d496b330e7ec1": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: scripts/sprint_gate.py <module>.MCPClient.initialize",
       "site": {
@@ -1822,16 +1832,6 @@
         "owner": "<module>.peer_uid",
         "path": "src/brainlayer/supervisor_guard.py",
         "target": "ctypes.c_uint"
-      }
-    },
-    "3978338979427d9022da1e8794e49ebdd9efbf228825b00dcdda9eff63b13475": {
-      "non_cloud_purpose": "Local SQLite read-only connection (mode=ro and query_only) for T3 session ownership or text coverage; no network or model sender.",
-      "site": {
-        "call_sha256": "c7f7d622519aeae7f00c7607a3cc72b12f1fe9c0bf93f69de48a49f61f190957",
-        "kind": "generic_send",
-        "owner": "<module>.ingest_t3",
-        "path": "src/brainlayer/ingest/t3.py",
-        "target": "sqlite3.connect"
       }
     },
     "39a53c940c32fe39a821bee7ddcf5a7e8c61ce296ce2e6300e2bd4887c304fa3": {
@@ -5544,6 +5544,16 @@
         "target": "subprocess.run"
       }
     },
+    "ac557067f4e8715e509353b96809933858a0b22c8d3a19b76048a4c12e46af40": {
+      "non_cloud_purpose": "Local read-only (mode=ro, query_only) SQLite open of the BrainLayer database for the notes on the session start card, bounded by the hook's deadline; no network or model sender. Site: hooks/brainlayer-session-start.py <module>.main sqlite3.connect.",
+      "site": {
+        "call_sha256": "011dbe52478ffd4d0e1d45caa8582db36efd187fcec512ea54044164abe1e8e4",
+        "kind": "generic_send",
+        "owner": "<module>.main",
+        "path": "hooks/brainlayer-session-start.py",
+        "target": "sqlite3.connect"
+      }
+    },
     "ad6522adc4bc39857a4d36d679d90aa650e061e10c9246d5289d36ffce90ccd9": {
       "non_cloud_purpose": "Private retirement build/probe/validation harness; positive controls are blocked before sending",
       "site": {
@@ -6320,16 +6330,6 @@
         "owner": "<module>.process",
         "path": "src/brainlayer/brainbar_stray_copy.py",
         "target": "ctypes.set_errno"
-      }
-    },
-    "bdc0d591f1446f10db50820e0125ce44f106be0547f408158836b6396c39ca1c": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: hooks/brainlayer-session-start.py <module>.main",
-      "site": {
-        "call_sha256": "8b40476a34e79505bbc35e6f1fc6e29aaa3cf8e2659a44028b6d0f090cab35c0",
-        "kind": "generic_send",
-        "owner": "<module>.main",
-        "path": "hooks/brainlayer-session-start.py",
-        "target": "sqlite3.connect"
       }
     },
     "bdcca2f4f023fb4add6223c37bb68a362773d65947540b0f893028b48e1b8e9e": {
