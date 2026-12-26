@@ -19,7 +19,6 @@
 - Groq rate limiter for enrichment backend (#68)
 
 ### Fixed
-- The weekly decay job now skips notes archived or replaced while a batch is running, including in dry-run counts.
 - BrainBar's backup busy rejection now carries a structured `error.data.brainlayer_error_code = "backup_snapshot_busy"` (`admitted: false`). The backup client treats that code, the legacy message, or an `isError` tool result that wraps either as busy, so a wrapped rejection no longer unlinks a still-running earlier VACUUM INTO target. `initialize` reports `serverInfo.backupSnapshotInProgress`. An aged, unmarked attempt from the current writer epoch is reclaimed only when BrainBar positively reports no snapshot in progress in that same epoch. A missing, unknown or restarted status keeps the attempt (Refs #1413).
 - `brain_graph.py`: replaced correlated subquery with literal `'claude_code'` — eliminates N+1 subquery on large DBs (PR #62)
 - Removed `tree-sitter>=0.21.0` from core dependencies
@@ -51,6 +50,9 @@ The times below are the middle of repeated runs on an M4 with invented notes, on
 - A question that looks like a file name, such as `main.py`, and questions with "history of", "how did i" or "where was i" now use the search helper's in-memory copy of the vectors too. Answers stay the same, except that on a store without SQLite's statistics notes at exactly the same distance can change places. With 509,000 notes a file question went from 820-1,000 to 150-223 ms. These routes still ignore the caller's tag, source, date and importance filters, as before (#2044).
 - A search with a tag starts from the notes that have both the words and the tag, in the search helper and in BrainBar's own search. For up to 1,000 exact tag entries with text index pointers, the helper uses those entries so a tag like `bug` need not score every `bug-report`. A finished search gives the same ids, order and scores. With 500,000 notes the text part of a rare tag with a common word went from about 605 ms, where the time limit cut it off, to 6-9 ms. A common tag with a long question can still be cut at the helper's 600 ms. The answer then carries a mark for that, but only for a client that asked for the timing data; any other client is not told. The older way still runs when more than 200,000 notes have both, for a tag without a letter or digit, and in the search helper for a tag that JSON may hold as something else than text, such as `1` or `1.5`. Search by meaning still looks for the tag only among the nearest notes and can miss some (#2043).
 - The text part of a plain question in the search helper scores only the notes that can reach the list. A finished search gives the same ids and order. With 500,000 notes, 12 plain questions went from 189-214 to 96-119 ms. Questions of two or three words gain little, and a question of only common words can still run out of its 600 ms. When the significant words exceed 500,000 matches together and the rarest has 20,001–180,000, the helper first ranks notes with that word and another significant word. If the clock stops while reading notes, completed batches can still contribute. BrainBar's own search is not changed by this (#2042).
+
+### Fixed
+- The weekly decay job now skips notes archived or replaced while a batch is running, including in dry-run counts.
 
 ## [1.6.36] - 2026-12-25
 
