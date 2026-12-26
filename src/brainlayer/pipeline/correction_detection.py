@@ -39,6 +39,8 @@ _MACHINE_HEADER = re.compile(
 )
 _SYSTEM_NOTICE = "[SYSTEM NOTIFICATION - NOT USER INPUT]"
 _WRAPPED_NOTICE = re.compile(r"<system-reminder>\s*" + re.escape(_SYSTEM_NOTICE))
+_REMINDER_END = "</system-reminder>"
+_SPACE = re.compile(r"\s*")
 _BARE_NOTICE = re.compile(re.escape(_SYSTEM_NOTICE) + r"\r?$", re.MULTILINE)
 _JOINED_SENDER = re.compile(rf"^(?:(?P<user>User message:)|{_AGENT_HEADER})\r?$", re.MULTILINE)
 _JOINED_AGENT = re.compile(rf"\r?\n\r?\n(?:{_AGENT_HEADER})\r?$", re.MULTILINE)
@@ -188,8 +190,17 @@ def starts_machine_message(prompt: str) -> bool:
     """Check the original opening before stripping reminders or splitting text."""
     if os.environ.get("BRAINLAYER_CORRECTION_STAGE_A_DISABLED") == "1":
         return False
-    opening = prompt.lstrip()
-    return bool(_MACHINE_HEADER.match(opening) or _BARE_NOTICE.match(opening) or _WRAPPED_NOTICE.match(opening))
+    opening = prompt.strip()
+    start = 0
+    # What follows a closed notice has its own sender, often the owner.
+    while match := _WRAPPED_NOTICE.match(opening, start):
+        end = opening.find(_REMINDER_END, match.end())
+        if end < 0:
+            return True
+        start = _SPACE.match(opening, end + len(_REMINDER_END)).end()
+        if start == len(opening):
+            return True
+    return bool(_MACHINE_HEADER.match(opening, start) or _BARE_NOTICE.match(opening, start))
 
 
 def user_correction_text(text: str, *, in_machine: bool) -> tuple[str, bool]:
@@ -222,15 +233,14 @@ def _correction_input(prompt: str) -> str:
     if _SYSTEM_NOTICE not in prompt:
         return prompt
     # Skip the body too. Leave unclosed reminders to the generic gate.
-    closing = "</system-reminder>"
     parts = []
     start = 0
     while match := _WRAPPED_NOTICE.search(prompt, start):
-        end = prompt.find(closing, match.end())
+        end = prompt.find(_REMINDER_END, match.end())
         if end < 0:
             break
         parts.append(prompt[start : match.start()])
-        start = end + len(closing)
+        start = end + len(_REMINDER_END)
     parts.append(prompt[start:])
     return "\n".join(parts)
 

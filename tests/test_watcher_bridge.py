@@ -1223,3 +1223,12 @@ def test_joined_user_tags_across_piece_boundaries(tmp_path):
         ["correction", "correction:preference", "auto-detected"],
         None,
     ]
+
+
+def test_words_after_a_closed_notice_keep_their_tag(tmp_path):
+    notice = "<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]\nWrong exit.\n</system-reminder>\n"
+    text = notice + "Stop using the old build folder, use the new one for every run from now on."
+    entry = _make_jsonl_entry(role="user", text=text, _source_file=str(tmp_path / "test.jsonl"))
+    rows = []
+    create_flush_callback(tmp_path / "unused.db", arbitrated=True, preview_chunks=rows)([entry])
+    assert [r["tags"] for r in rows] == [["correction", "correction:preference", "auto-detected"]]

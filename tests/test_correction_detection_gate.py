@@ -216,6 +216,14 @@ def test_quoted_notice_body_is_not_a_correction(prefix):
     assert detect_correction(f"{prefix}\n{notice}\nFix the tone.") == "style"
 
 
+@pytest.mark.parametrize("notices", [1, 3])
+def test_words_after_a_closed_notice_are_the_owners(notices):
+    notice = f"<system-reminder>\n{_SYSTEM_NOTICE}\nWrong exit.\n</system-reminder>\n" * notices
+    assert detect_correction(notice) is None
+    assert detect_correction(f"{notice}Stop.") == "preference"
+    assert detect_correction(f"{notice}{_MACHINE_HEADERS[0]}\n\nWrong size.") is None
+
+
 @pytest.mark.parametrize("header", [_SYSTEM_NOTICE, *_MACHINE_HEADERS[:2]])
 def test_header_discussion_on_same_line_is_user_text(header):
     assert detect_correction(f"{header} is wrong here.") == "factual"
