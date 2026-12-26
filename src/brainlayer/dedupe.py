@@ -40,7 +40,7 @@ _NON_ASCII = re.compile(r"[^\x00-\x7f]")
 # SQLite trim defaults to ASCII space. Use the whitespace set of Python str.strip.
 _STRIP_CHARS = (
     " \t\n\r\v\f\x1c\x1d\x1e\x1f\x85\xa0\u1680"
-    + "".join(map(chr, range(0x2000, 0x200b)))
+    + "".join(map(chr, range(0x2000, 0x200B)))
     + "\u2028\u2029\u202f\u205f\u3000"
 )
 _STOPWORDS = frozenset(
@@ -192,6 +192,9 @@ def resolve_watcher_id(conn: Any, chunk_id: str, content: str, *, readonly: bool
     if not changed and not _exact_only(text):
         return chunk_id
     target = content.strip()
+    if (not changed or not live) and _merged_content(text, target) == text:
+        # The writer's own test, so numbered bodies from before 2 November count too.
+        return canonical_id if changed else old_id
     originals = _merged_originals(text)
     if text.strip() == target or any(part.strip() == target for part in originals):
         if changed and not live:

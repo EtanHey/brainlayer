@@ -326,6 +326,28 @@ def test_english_inside_old_merged_body_keeps_its_id(watcher, alias):
         assert list(conn.execute("SELECT id, content FROM chunks")) == [(owner, body)]
 
 
+@pytest.mark.parametrize("superseded", [False, True])
+def test_old_numbered_body_keeps_its_id(watcher, superseded):
+    """a823bceba adds a row: the original's own numbering hides it from _merged_originals."""
+    from brainlayer.dedupe import _legacy_hash, _merged_originals
+
+    db, run = watcher
+    latin = "Delete the draft after the meeting\n\n1. first step\n\n2. second step"
+    incoming = HEBREW[0] if superseded else latin
+    run([incoming])
+    body = f"[Merged duplicate originals]\n\n1. {latin}\n\n2. {HEBREW[0]}"
+    assert _merged_originals(body) == [body]
+    owner = f"rt-12345678-{_legacy_hash(incoming)[:16]}"
+    with closing(apsw.Connection(str(db))) as conn:
+        conn.execute(
+            "UPDATE chunks SET id=?, content=?, dedupe_hash=?, superseded_by=?",
+            (owner, body, _legacy_hash(body), "newer" if superseded else None),
+        )
+    run([incoming])
+    with closing(apsw.Connection(str(db))) as conn:
+        assert list(conn.execute("SELECT id, content FROM chunks")) == [(owner, body)]
+
+
 def test_recover_both_hebrew_originals_once(watcher):
     """4fb1630f9 cannot separate the two originals on replay."""
     from brainlayer.dedupe import _merged_content
