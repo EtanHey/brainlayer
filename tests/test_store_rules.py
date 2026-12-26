@@ -281,10 +281,15 @@ def test_the_comparison_fails_when_a_cursor_kind_or_field_is_lost(tmp_path, kind
     live = make_cursor(tmp_path / "live.vscdb")
     rows = conversation_rows(live, CURSOR_RULES)
     rule = CURSOR_RULES.tables["cursorDiskKV"]
-    # Without the fields that must be there: a chat that has them and whose rule does not is the case here.
+    # Nothing has to be there: a chat that has a field and whose rule does not is the case here.
     kinds = {
         kind: replace(
-            fields, rule={name: PLAIN if isinstance(kept, Needed) else kept for name, kept in fields.rule.items()}
+            fields,
+            one_of=(),
+            rule={
+                name: replace(kept, may_be_missing=True) if isinstance(kept, Needed) else kept
+                for name, kept in fields.rule.items()
+            },
         )
         for kind, fields in rule.json_columns["value"].items()
     }
@@ -337,8 +342,8 @@ def filled(rule, plant: Planter, place: str):
         }
         return json.dumps(value) if rule is TOOL_DATA else value
     value = {name: filled(kept, plant, f"{place}.{name}") for name, kept in rule.items()}
-    if rule.get("*") is SCRUBBED:
-        return value  # Any name is a question's id here, and its value what a person answered.
+    if rule.get("*") is SCRUBBED or isinstance(rule.get("*"), Needed):
+        return value  # Any name is the id of a question or a message here.
     for name in ("accessToken", "secret", "aFieldOfTomorrow", "blobEncryptionKey"):
         value[name] = plant(f"{place}.{name}")
     value["guestShare"] = {"nested": [{"token": plant(f"{place}.guestShare")}]}

@@ -56,6 +56,13 @@ class Needed:
 
     rule: Any = PLAIN
     shape: type | tuple[type, ...] = str
+    may_be_missing: bool = False  # what is there still has to have the shape
+    one_of: tuple[str, ...] = ()  # at least one of these fields has to be there
+
+
+def if_there(rule: Any, shape: type) -> Needed:
+    """A part a message can sit in. It can be missing or null, but never of a shape we do not know."""
+    return Needed(rule, (shape, NoneType), may_be_missing=True)
 
 
 def plain(names: str) -> dict[str, Any]:
@@ -65,6 +72,11 @@ def plain(names: str) -> dict[str, Any]:
 def needed(names: str) -> dict[str, Any]:
     """Texts that must be there. They can be empty: a step without words still has its place."""
     return dict.fromkeys(names.split(), Needed())
+
+
+def texts(names: str) -> dict[str, Any]:
+    """Words that can be missing, but are never anything other than text."""
+    return dict.fromkeys(names.split(), if_there(PLAIN, str))
 
 
 def scrubbed(names: str) -> dict[str, Any]:
@@ -227,6 +239,8 @@ class _Judge:
                 and not all(isinstance(e, dict) for e in value)
             ):
                 raise Unreadable
+            if rule.one_of and value is not None and not any(name in value for name in rule.one_of):
+                raise Unreadable
             rule = rule.rule
         if rule is _GONE:
             return _GONE
@@ -243,8 +257,9 @@ class _Judge:
             return _GONE
         if rule is PLAIN:
             return value
-        if any(isinstance(entry, Needed) and name not in value for name, entry in rule.items()):
-            raise Unreadable
+        for name, entry in rule.items():
+            if name != "*" and name not in value and isinstance(entry, Needed) and not entry.may_be_missing:
+                raise Unreadable
         found = {name: self.kept(entry, rule.get(name, rule.get("*", _GONE))) for name, entry in value.items()}
         return {name: entry for name, entry in found.items() if entry is not _GONE}
 
@@ -327,9 +342,10 @@ _THREAD = {
 }
 # What a person attached to a message, by the names in T3's contract. Not ``shareId``, a guest's link, and not
 # ``payload``, where T3 puts a kind of attachment it does not know itself.
+# The records can be of kinds without words, and T3 itself keeps ones it cannot read, so no text is needed there.
 _CONTEXT = {
     "version": PLAIN,
-    "guest": plain("guestMessageId name text"),
+    "guest": if_there({**needed("text"), **plain("guestMessageId name")}, dict),
     "records": {
         **plain(
             "version contextId label kind attachmentId name mimeType sizeBytes terminalId terminalLabel lineStart "
@@ -362,13 +378,13 @@ _MESSAGE = {
         "id threadId runId nodeId role streaming createdBy creationSource senderThreadId scheduledTaskId "
         "workflowScript createdAt updatedAt"
     ),
-    "context": _CONTEXT,
+    "context": if_there(_CONTEXT, dict),
     "attachments": _ATTACHMENT,
-    "notification": plain("outcome summary detail"),
+    "notification": if_there({**needed("summary"), **texts("detail"), **plain("outcome")}, dict),
 }
 _PLANS = {
     "proposed_plan": needed("markdown"),
-    "todo_list": {**plain("explanation"), "steps": Needed({**plain("id status"), **needed("text")}, list)},
+    "todo_list": {**texts("explanation"), "steps": Needed({**plain("id status"), **needed("text")}, list)},
 }
 _ITEM = plain("id type threadId runId nodeId parentItemId ordinal status title startedAt completedAt updatedAt")
 _TURN_ITEMS: dict[str, Fields] = {
@@ -377,49 +393,62 @@ _TURN_ITEMS: dict[str, Fields] = {
         "user_message": {
             **needed("text"),
             **plain("messageId inputIntent createdBy creationSource senderThreadId workflowScript"),
-            "context": _CONTEXT,
+            "context": if_there(_CONTEXT, dict),
             "attachments": _ATTACHMENT,
         },
         "assistant_message": {**needed("text"), **plain("messageId phase streaming"), "attachments": _ATTACHMENT},
         "reasoning": {**needed("text"), **plain("streaming")},
-        "notification": {**needed("summary"), **plain("outcome detail")},
+        "notification": {**needed("summary"), **texts("detail"), **plain("outcome")},
         "proposed_plan": {**plain("planId"), **_PLANS["proposed_plan"]},
         "todo_list": {**plain("planId"), **_PLANS["todo_list"]},
         "user_input_request": {
             **plain("requestId"),
             "questions": Needed(
                 {
-                    **plain("id header question multiSelect minSelections allowCustomAnswer initialAnswer required"),
-                    "options": plain("label description value preview"),
+                    **needed("question"),
+                    **plain("id header multiSelect minSelections allowCustomAnswer initialAnswer required"),
+                    "options": if_there({**needed("label"), **plain("description value preview")}, list),
                 },
                 list,
             ),
-            "questionAnswer": {
-                **plain("requestId"),
-                # By the question's id. Not ``questionTextById``, the questions once more.
-                "answers": {"*": SCRUBBED},
-                "attachmentsByQuestionId": {"*": _ATTACHMENT},
-            },
+            "questionAnswer": if_there(
+                {
+                    **plain("requestId"),
+                    # By the question's id. Not ``questionTextById``, the questions once more.
+                    "answers": if_there({"*": SCRUBBED}, dict),
+                    "attachmentsByQuestionId": {"*": _ATTACHMENT},
+                },
+                dict,
+            ),
             "answeredBy": _REFERENCE,
         },
-        "approval_request": plain("requestId requestKind prompt reason appName"),
+        "approval_request": {**texts("prompt reason"), **plain("requestId requestKind appName")},
         "file_change": {
             **needed("fileName"),
-            **plain("additions deletions diffStr oldStr newStr operation"),
+            **texts("diffStr oldStr newStr"),
+            **plain("additions deletions operation"),
             "changes": plain("operation path oldPath fileType mimeType"),
         },
-        "command_execution": {**needed("input"), **plain("description output exitCode savedOutputPath monitor")},
+        "command_execution": {
+            **needed("input"),
+            **texts("description output"),
+            **plain("exitCode savedOutputPath monitor"),
+        },
         "file_search": {**plain("pattern"), "results": plain("fileName line column preview")},
         "web_search": {**plain("patterns"), "results": plain("title url snippet")},
         "dynamic_tool": {**plain("toolName viewedImagePath outputExpired"), **tool_data("input output")},
-        "subagent": {**needed("prompt"), **plain("subagentId origin driver childThreadId progress result")},
+        "subagent": {
+            **needed("prompt"),
+            **texts("progress result"),
+            **plain("subagentId origin driver childThreadId"),
+        },
         "run_interrupt_request": needed("message"),
         "run_interrupt_result": needed("message"),
         "system_notice": {**needed("message"), **plain("level")},
         # Not ``verificationUrl``: the address where a Google account confirms its sign-in.
         "error": {"failure": Needed({**needed("class message"), **plain("code")}, dict)},
-        "compaction": plain("driver summary"),
-        "handoff": plain("contextHandoffId strategy summary toModel"),
+        "compaction": {**texts("summary"), **plain("driver")},
+        "handoff": {**texts("summary"), **plain("contextHandoffId strategy toModel")},
         "fork": {**plain("targetThreadId"), "source": _THREAD["forkedFrom"]},
         "thread_created": plain("targetThreadId targetRunId targetModel"),
     }.items()
@@ -487,15 +516,23 @@ T3_RULES = StoreRules(
                         **needed("prompt"),
                         **plain(
                             "id threadId runId parentNodeId origin createdBy driver childThreadId title model "
-                            "executedModel status progress result startedAt completedAt updatedAt"
+                            "executedModel status startedAt completedAt updatedAt"
                         ),
-                        "workflow": {
-                            "name": PLAIN,
-                            "phases": plain("index title"),
-                            "agents": plain(
-                                "index label childThreadId state phaseIndex phaseTitle model prompt result"
-                            ),
-                        },
+                        **texts("progress result"),
+                        "workflow": if_there(
+                            {
+                                "name": PLAIN,
+                                "phases": plain("index title"),
+                                "agents": Needed(
+                                    {
+                                        **texts("prompt result"),
+                                        **plain("index label childThreadId state phaseIndex phaseTitle model"),
+                                    },
+                                    list,
+                                ),
+                            },
+                            dict,
+                        ),
                     }
                 }
             },
@@ -508,10 +545,15 @@ T3_RULES = StoreRules(
                     "": {
                         **needed("summaryText"),
                         **plain("id threadId targetRunId strategy status createdAt updatedAt"),
-                        "history": {
-                            "coverage": PLAIN,
-                            "messages": plain("role text threadId runId itemId status kind"),
-                        },
+                        "history": if_there(
+                            {
+                                "coverage": PLAIN,
+                                "messages": Needed(
+                                    {**needed("text"), **plain("role threadId runId itemId status kind")}, list
+                                ),
+                            },
+                            dict,
+                        ),
                     }
                 }
             },
@@ -593,6 +635,8 @@ _BUBBLE = {
     "images": plain("path uuid"),
 }
 _HEADER = {**needed("bubbleId"), **plain("type serverBubbleId createdAt startedAtMs completedAtMs")}
+# A message inside a chat. Its place says which one it is, so only the text has to be there.
+_INNER_BUBBLE = {**_BUBBLE, **needed("text")}
 _COMPOSER = {
     **needed("composerId"),
     **plain(
@@ -603,12 +647,14 @@ _COMPOSER = {
     "subagentInfo": plain("parentComposerId"),
     "workspaceIdentifier": {"id": PLAIN, "uri": plain("fsPath")},
     "todos": plain("id content status"),
-    "fullConversationHeadersOnly": _HEADER,
+    "fullConversationHeadersOnly": if_there(_HEADER, list),
     "latestConversationSummary": {"lastBubbleId": PLAIN, "summary": {"summary": PLAIN}},
     # Older versions keep the messages inside this one value, newer ones some of them once more.
-    "conversation": _BUBBLE,
-    "conversationMap": {"*": _BUBBLE},
+    "conversation": if_there(_INNER_BUBBLE, list),
+    "conversationMap": if_there({"*": Needed(_INNER_BUBBLE, dict)}, dict),
 }
+# Where the messages of a chat are, or their order. A new chat has them empty.
+_MESSAGE_PLACES = ("conversation", "conversationMap", "fullConversationHeadersOnly")
 
 CURSOR_RULES = StoreRules(
     tables={
@@ -617,7 +663,8 @@ CURSOR_RULES = StoreRules(
             # Not ``blobEncryptionKey`` and ``speculativeSummarizationEncryptionKey``, which composerData has too.
             {
                 "value": {
-                    "composerData": Needed(_COMPOSER, (dict, NoneType)),  # Cursor leaves a key without a value.
+                    # Cursor leaves a key without a value.
+                    "composerData": Needed(_COMPOSER, (dict, NoneType), one_of=_MESSAGE_PLACES),
                     "composerConvHeaders": Needed(_HEADER, (list, NoneType)),
                     "bubbleId": Needed({**_BUBBLE, **needed("bubbleId text")}, (dict, NoneType)),
                 }

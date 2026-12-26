@@ -259,6 +259,8 @@ def test_scrubbing_line_by_line_takes_out_what_a_look_at_the_whole_text_does():
 # --- 4. Chats that cannot be read ---
 
 ITEM_TEXT = f"UPDATE {V2}turn_items SET payload_json = json_remove(payload_json, '$.%s') WHERE type = '%s'"
+HANDOFF = f"UPDATE {V2}context_handoffs SET payload_json = %s"
+MESSAGE = f"UPDATE {V2}messages SET payload_json = %s WHERE message_id = 'message_id 0'"
 T3_FAULTS = {
     "a message is no JSON": f"UPDATE {V2}messages SET payload_json = '{{broken' WHERE message_id = 'message_id 1'",
     "a step is no JSON": f"UPDATE {V2}turn_items SET payload_json = 'x' WHERE type = 'reasoning'",
@@ -276,13 +278,40 @@ T3_FAULTS = {
     "the first version's messages are gone": "DROP TABLE projection_thread_messages",
     "a kept column is gone": f"ALTER TABLE {V2}threads RENAME COLUMN title TO heading",
     "the first version's text is gone": "ALTER TABLE projection_thread_messages RENAME COLUMN text TO body",
+    # Messages inside other values.
+    "a handed-over message without its text": HANDOFF % "json_remove(payload_json, '$.history.messages[0].text')",
+    "a handed-over message is a word": HANDOFF % "json_set(payload_json, '$.history.messages[0]', 'words')",
+    "the handed-over messages have another name": HANDOFF % "json_remove(payload_json, '$.history.messages')",
+    "the history is a list": HANDOFF % "json_set(payload_json, '$.history', json('[]'))",
+    "a guest's message without its text": MESSAGE % "json_remove(payload_json, '$.context.guest.text')",
+    "what is attached to a message is a list": MESSAGE % "json_set(payload_json, '$.context', json('[]'))",
+    "a notification without its words": MESSAGE % "json_set(payload_json, '$.notification', json('{}'))",
+    "a guest's first-version message without its text": "UPDATE projection_thread_messages SET context_json = "
+    "json_remove(context_json, '$.guest.text')",
+    "a question without its words": ITEM_TEXT % ("questions[0].question", "user_input_request"),
+    "an answer is a list": f"UPDATE {V2}turn_items SET payload_json = json_set(payload_json, '$.questionAnswer', "
+    "json('[]')) WHERE type = 'user_input_request'",
+    "a command's output is an object": f"UPDATE {V2}turn_items SET payload_json = "
+    "json_set(payload_json, '$.output', json('{}')) WHERE type = 'command_execution'",
+    "a sub-agent's agents are an object": f"UPDATE {V2}subagents SET payload_json = "
+    "json_set(payload_json, '$.workflow.agents', json('{}'))",
 }
+OLD_CHAT = "UPDATE cursorDiskKV SET value = %s WHERE key = 'composerData:c0'"
 CURSOR_FAULTS = {
     "a message is no JSON": "UPDATE cursorDiskKV SET value = 'x' WHERE key LIKE 'bubbleId:%'",
     "the text has another name": "UPDATE cursorDiskKV SET value = json_remove(CAST(value AS TEXT), '$.text') "
     "WHERE key LIKE 'bubbleId:%'",
     "a chat without its id": "UPDATE cursorDiskKV SET value = '{}' WHERE key LIKE 'composerData:%'",
     "the values have another name": "ALTER TABLE cursorDiskKV RENAME COLUMN value TO body",
+    "the messages inside a chat are an object": OLD_CHAT
+    % "json_set(CAST(value AS TEXT), '$.conversation', json('{}'))",
+    "a message inside a chat is a word": OLD_CHAT % "json_set(CAST(value AS TEXT), '$.conversation[0]', 'words')",
+    "the messages by id are a list": OLD_CHAT % "json_set(CAST(value AS TEXT), '$.conversationMap', json('[]'))",
+    "a message by id is a word": OLD_CHAT % "json_set(CAST(value AS TEXT), '$.conversationMap.b1', 'words')",
+    "the messages inside a chat have another name": OLD_CHAT
+    % "json_remove(json_set(CAST(value AS TEXT), '$.chat', 'words'), '$.conversation', '$.conversationMap')",
+    "the order of a chat is an object": "UPDATE cursorDiskKV SET value = "
+    "json_set(CAST(value AS TEXT), '$.fullConversationHeadersOnly', json('{}')) WHERE key = 'composerData:c1'",
 }
 
 
@@ -310,6 +339,40 @@ def test_a_store_whose_chats_cannot_be_read_is_red_and_its_last_copy_stays(
     assert "source-0/repo/s.jsonl" in job.stored(), "no other file pays for it"
     assert job.stored()[member] == good
     assert json.loads(job.state.read_text())["files"][live.as_posix()] == entry
+
+
+@pytest.mark.parametrize("place", ["$.conversation[0]", "$.conversationMap.b1"], ids=["in a list", "by id"])
+def test_an_older_cursor_chat_whose_messages_lost_their_text_is_red_until_they_are_back(home, job, tmp_path, place):
+    live = make_cursor(home / CURSOR)
+    assert jsonl_backup.main() == 0
+    good = job.stored()[CURSOR_MEMBER]
+    entry = json.loads(job.state.read_text())["files"][live.as_posix()]
+    text = "Why does the kettle whistle?"
+    change(live, OLD_CHAT % f"json_remove(json_set(CAST(value AS TEXT), '{place}.body', '{text}'), '{place}.text')")
+
+    for _ in range(2):
+        assert jsonl_backup.main() == 0
+        assert judged(job)[0] == ["could not be checked: cursor app database 1"]
+        assert job.stored()[CURSOR_MEMBER] == good
+        assert json.loads(job.state.read_text())["files"][live.as_posix()] == entry
+
+    change(live, OLD_CHAT % f"json_set(CAST(value AS TEXT), '{place}.text', '{text} It is steam.')")
+    assert jsonl_backup.main() == 0
+    assert judged(job)[0] == []
+    assert b"It is steam." in job.stored()[CURSOR_MEMBER], "the next night tries again"
+
+
+def test_a_cursor_chat_without_a_message_yet_is_no_fault(tmp_path):
+    live = make_cursor(tmp_path / "live.db")
+    empty = {"composerId": "c9", "conversation": [], "conversationMap": {}, "fullConversationHeadersOnly": []}
+    with closing(sqlite3.connect(live)) as connection:
+        insert(connection, "cursorDiskKV", {"key": "composerData:c9", "value": json.dumps(empty).encode()})
+        insert(
+            connection, "cursorDiskKV", {"key": "composerData:c8", "value": b'{"composerId":"c8","conversation":null}'}
+        )
+        connection.commit()
+    _, content = copied(live, tmp_path / "scratch", CURSOR_ONLY)
+    assert conversation_rows(restored(content, tmp_path / "empty"), CURSOR_ONLY) == conversation_rows(live, CURSOR_ONLY)
 
 
 # --- 5. A clock that ran ahead ---

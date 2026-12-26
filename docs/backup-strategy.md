@@ -225,8 +225,9 @@ have such text too, because their session files are archived as they are.
 
 **All or nothing.** A store is left out for the night, and the check is red ("could not be checked"), when
 one of its tables or columns with conversations is gone, when one value in them cannot be read, or when a
-message, an answer, a command, a plan or a summary has no text field any more. The last good copy stays on
-Drive. The log names the table and the kind of row. No share of broken rows is allowed. A row of Cursor's
+message, an answer, a command, a plan or a summary has no text field any more. That holds wherever a message
+sits: older Cursor chats keep theirs inside the conversation itself (`conversation`, `conversationMap`), and T3
+keeps some inside a handoff, a notification or a question. The last good copy stays on Drive. The log names the table and the kind of row. No share of broken rows is allowed. A row of Cursor's
 that has no value at all is not a broken one; such rows are counted ("without content").
 
 How the live file is read: like every other store. The database and its write-ahead file (`-wal`) are
@@ -292,6 +293,12 @@ T3's attachments (`~/.t3/userdata/attachments`) are archived as they are. A mess
 which is how the file is named. Only real files in that folder go: a link, a file in a linked folder and any
 SQLite file stay out and are counted. No other row archives T3's or Cursor's database either, whatever a
 link or a second name for it is called.
+
+**Switched on by the release that brings it.** These three rows have no switch of their own. The pull request
+that adds them is the gate: it is merged only after the owner's own yes, and that yes means "in the nightly
+backup from the next release on". To stop them again, their rows have to be taken out of the nightly run by a
+change in the code and a new release; `BRAINLAYER_LAUNCHD_JSONL_BACKUP_ENABLED=0` stops the backup of all tools.
+Copies already on Drive stay until someone deletes them.
 
 **To restore:** unpack the archive into an empty folder and open the file with any SQLite reader. It has the
 conversations as the rules above name them, and it is not a file to put in T3's or Cursor's place: their
