@@ -12,6 +12,7 @@ import pytest
 
 from brainlayer import backup_daily as backup
 from brainlayer import health_verdict as hv
+from tests.test_weekly_local_gate import stub_snapshot_space
 from tests.test_weekly_local_gate_r2 import local_clock  # noqa: F401
 
 
@@ -331,6 +332,7 @@ def test_damaged_same_day_archive_stays_and_blocks_a_second_snapshot(tmp_path, m
     from tests.test_backup_daily import _create_source_db
 
     db, staging, log = tmp_path / "source.db", tmp_path / "backups", tmp_path / "receipt.jsonl"
+    stub_snapshot_space(monkeypatch)
     _create_source_db(db, chunk_count=1)
     monkeypatch.setenv("BRAINLAYER_MACHINE_ID", "test-machine")
     monkeypatch.setenv("BRAINLAYER_JOB_ALERT_PATH", str(tmp_path / "alerts.json"))
