@@ -72,6 +72,7 @@ from .mcp_socket_config import (
 from .paths import SPOTLIGHT_EXCLUSION_MARKER, get_db_path, is_spotlight_excluded
 from .pause import pause_applies_to_label, pause_sentinel_state, queue_contains_only_enrichment
 from .retired_services import LEGACY_ENRICHMENT_HOLD_LABEL
+from .runtime_store import open_writer_store
 from .search_repo import clear_hybrid_search_cache
 from .vector_store import VectorStore
 
@@ -682,7 +683,7 @@ def _roundtrip_probe(db_path: Path, timeout_seconds: float) -> tuple[bool, float
     while True:
         store: VectorStore | None = None
         try:
-            store = VectorStore(db_path)
+            store = open_writer_store(db_path)
             cursor = store.conn.cursor()
             insert_canonical_chunk(
                 cursor,

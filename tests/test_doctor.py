@@ -720,7 +720,7 @@ def test_roundtrip_probe_reports_writer_conflict_without_traceback(tmp_path, mon
         def __init__(self, _db_path):
             raise RuntimeError("another writer is using brainlayer.db")
 
-    monkeypatch.setattr(doctor, "VectorStore", BusyVectorStore)
+    monkeypatch.setattr(doctor, "open_writer_store", BusyVectorStore)
 
     ok, _latency, reason = doctor._roundtrip_probe(tmp_path / "busy.db", timeout_seconds=0.1)
 
@@ -733,18 +733,17 @@ def test_roundtrip_probe_retries_transient_writer_conflict(tmp_path, monkeypatch
 
     db_path = tmp_path / "roundtrip-transient-writer.db"
     _build_db(db_path)
-    real_vector_store = doctor.VectorStore
+    open_writer = doctor.open_writer_store
     attempts = 0
 
-    class TransientBusyVectorStore(real_vector_store):
-        def __init__(self, db_path):
-            nonlocal attempts
-            attempts += 1
-            if attempts == 1:
-                raise RuntimeError("another writer is using brainlayer.db (pid 123)")
-            super().__init__(db_path)
+    def transient_busy(db_path):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("another writer is using brainlayer.db (pid 123)")
+        return open_writer(db_path)
 
-    monkeypatch.setattr(doctor, "VectorStore", TransientBusyVectorStore)
+    monkeypatch.setattr(doctor, "open_writer_store", transient_busy)
 
     ok, _latency, reason = doctor._roundtrip_probe(db_path, timeout_seconds=2.0)
 
@@ -796,7 +795,7 @@ def test_roundtrip_probe_attempts_search_after_slow_setup(tmp_path, monkeypatch)
             return None
 
     ticks = iter([0.0, 3.0, 3.1])
-    monkeypatch.setattr(doctor, "VectorStore", SlowSetupStore)
+    monkeypatch.setattr(doctor, "open_writer_store", SlowSetupStore)
     monkeypatch.setattr(doctor.time, "monotonic", lambda: next(ticks, 3.1))
 
     ok, _latency, reason = doctor._roundtrip_probe(tmp_path / "slow-setup.db", timeout_seconds=2.0)
