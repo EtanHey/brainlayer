@@ -1014,6 +1014,7 @@ final class BrainDatabase: @unchecked Sendable {
         return false
     }
     var observeStorePolicyForTesting: ((Int32, Int) -> Void)?
+    var beforeSchemaForTesting: ((BrainDatabase) throws -> Void)?
     var onStoreTransactionForTesting: (() -> Void)?
     var onBackupStagingCreatedForTesting: (() -> Void)?
 #endif
@@ -1052,6 +1053,9 @@ final class BrainDatabase: @unchecked Sendable {
             openedFileIdentity = FileIdentity(path: path)
             NSLog("[BrainBar] Connection opened, configuring...")
             try configureConnection(db)
+#if DEBUG
+            try beforeSchemaForTesting?(self)
+#endif
             NSLog("[BrainBar] Connection configured, checking schema...")
             if openConfiguration.readOnly {
                 NSLog("[BrainBar] Read-only connection - skipping schema migration checks")
@@ -1059,6 +1063,8 @@ final class BrainDatabase: @unchecked Sendable {
                 isOpen = true
                 return
             }
+            // Leave planner statistics to ordinary Python opens. A limited ANALYZE
+            // can replace accurate estimates and keep optimize from collecting them.
             // AIDEV-NOTE: Skip ensureSchema if chunks table already exists (Python creates all tables).
             // CREATE TABLE IF NOT EXISTS still acquires a RESERVED lock which blocks on watch agent.
             if (try? tableExists("chunks")) == true {
@@ -1165,7 +1171,6 @@ final class BrainDatabase: @unchecked Sendable {
         try ensurePendingStoreQueueIndex()
 
         try ensureAuxiliarySchema()
-        try refreshSearchStatistics()
     }
 
     private func ensureAuxiliarySchema() throws {
@@ -1550,7 +1555,6 @@ final class BrainDatabase: @unchecked Sendable {
             bindText(createdAt, to: stmt, index: 11)
             bindText(id, to: stmt, index: 12)
         }
-        try refreshSearchStatistics()
     }
 
     /// What a search found, and whether it got to look everywhere.
@@ -2003,7 +2007,6 @@ final class BrainDatabase: @unchecked Sendable {
         queueID: String? = nil,
         createdAt: String? = nil,
         conversationID: String? = nil,
-        refreshStatistics: Bool = true,
         retries: Int = 3,
         busyTimeoutMillis: Int32? = nil,
         verifyContentIntegrity: Bool = false,
@@ -2131,9 +2134,6 @@ final class BrainDatabase: @unchecked Sendable {
             } else {
                 contentIntegrity = nil
             }
-            if refreshStatistics {
-                refreshSearchStatisticsBestEffort()
-            }
             return StoredChunk(chunkID: chunkID, rowID: rowID, contentIntegrity: contentIntegrity)
         }
     }
@@ -2168,7 +2168,6 @@ final class BrainDatabase: @unchecked Sendable {
                 chunkID: chunkID,
                 createdAt: createdAt,
                 conversationID: conversationID,
-                refreshStatistics: true,
                 retries: retries,
                 busyTimeoutMillis: busyTimeoutMillis,
                 metadata: Self.callerModelMetadata(callerModel)
@@ -2393,7 +2392,6 @@ final class BrainDatabase: @unchecked Sendable {
                             queueID: queueID,
                             createdAt: item.createdAt ?? item.queuedAt,
                             conversationID: item.conversationID,
-                            refreshStatistics: false,
                             retries: retries,
                             busyTimeoutMillis: busyTimeoutMillis,
                             metadata: item.replayMetadata,
@@ -2424,9 +2422,6 @@ final class BrainDatabase: @unchecked Sendable {
                 // roll back. No barrier, no drop: the rows stay and replay is idempotent.
                 if remaining.count == lines.count || replayedCommitsAreDurable() {
                     rewritePendingStoreFile(path: path, snapshot: snapshot, remainingLines: remaining)
-                }
-                if !flushed.isEmpty {
-                    refreshSearchStatisticsBestEffort()
                 }
                 return flushed
             }
@@ -4456,7 +4451,6 @@ final class BrainDatabase: @unchecked Sendable {
             progress(running)
         }
 
-        try execute("ANALYZE chunks_fts_trigram", retries: 3)
         let done = TrigramMaintenanceProgress(
             state: .done,
             processed: total,
@@ -4634,20 +4628,6 @@ final class BrainDatabase: @unchecked Sendable {
             SET preview_text = \(Self.previewExpression)
             WHERE preview_text IS NULL OR trim(preview_text) = ''
         """)
-    }
-
-    private func refreshSearchStatistics() throws {
-        try execute("ANALYZE chunks")
-        try execute("ANALYZE chunks_fts")
-        try execute("ANALYZE chunks_fts_trigram")
-    }
-
-    private func refreshSearchStatisticsBestEffort() {
-        do {
-            try refreshSearchStatistics()
-        } catch {
-            NSLog("[BrainBar] Non-fatal search statistics refresh failure: %@", String(describing: error))
-        }
     }
 
     private func ensurePendingStoreQueueIndex() throws {
@@ -6461,7 +6441,6 @@ final class BrainDatabase: @unchecked Sendable {
             bindText(Self.timestamp(), to: stmt, index: 1)
             bindText(id, to: stmt, index: 2)
         }
-        refreshSearchStatisticsBestEffort()
         return true
     }
 
@@ -6475,7 +6454,6 @@ final class BrainDatabase: @unchecked Sendable {
             bindText(newChunkID, to: stmt, index: 1)
             bindText(oldChunkID, to: stmt, index: 2)
         }
-        refreshSearchStatisticsBestEffort()
         return true
     }
 

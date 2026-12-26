@@ -1297,17 +1297,41 @@ final class DatabaseTests: XCTestCase {
         )
     }
 
-    func testAnalyzePopulatesStatsForSearchIndexes() throws {
-        try db.insertChunk(
-            id: "analyze-1",
-            content: "Cmd K search should use analyzed prefix indexes",
-            sessionId: "session-1",
-            project: "brainbar",
-            contentType: "assistant_text",
-            importance: 7
-        )
+    func testNoAnalyzeOnOpenWriteOrReplay() throws {
+        let root = URL(fileURLWithPath: brainBarTestTemporaryPath()).appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("notes.db").path
+        let database = BrainDatabase(path: path)
+        database.close()
+        removeBrainBarTestDatabase(path)
+        let log = StatementLog()
+        database.beforeSchemaForTesting = { try log.install(on: $0) }
+        defer { database.close() }
+        func analyses() -> [String] {
+            log.statements.filter { $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased().hasPrefix("ANALYZE") }
+        }
+        database.reopenIfNeeded()
+        XCTAssertTrue(database.isOpen)
+        XCTAssertFalse(log.statements.isEmpty)
+        XCTAssertEqual(analyses(), [])
 
-        XCTAssertGreaterThan(try sqliteStatCount(for: ["chunks", "chunks_fts"], path: tempDBPath), 0, "ANALYZE should populate sqlite_stat1 for search tables")
+        try database.insertChunk(id: "original", content: "Original note", sessionId: "session-1",
+                                 project: "brainbar", contentType: "assistant_text", importance: 7)
+        let outcome = try database.storeOrQueueWithinBudget(
+            content: "Replacement note", tags: [], importance: 6, source: "mcp"
+        )
+        guard case let .stored(next) = outcome else { return XCTFail("Expected an immediate store") }
+        XCTAssertTrue(try database.supersedeChunk(oldChunkID: "original", newChunkID: next.chunkID))
+        XCTAssertTrue(try database.archiveChunk(id: next.chunkID))
+        let queued = try database.queuePendingStore(content: "Replay note", tags: [], importance: 5, source: "mcp")
+        XCTAssertEqual(database.flushPendingStores().map { $0.storedChunk.chunkID }, [queued.chunkID])
+        XCTAssertEqual(analyses(), [])
+
+        database.close()
+        database.reopenIfNeeded()
+        XCTAssertTrue(database.isOpen)
+        XCTAssertEqual(analyses(), [])
     }
 
     func testStoreRetriesThroughTransientWriteLock() throws {
@@ -2316,27 +2340,6 @@ private func sqliteMasterSQL(name: String, path: String) throws -> String {
                 sqlite3_bind_text(stmt, 1, name, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
             }
         ) ?? ""
-    }
-}
-
-private func sqliteStatCount(for tables: [String], path: String) throws -> Int {
-    try withSQLiteConnection(path: path) { db in
-        let placeholders = Array(repeating: "?", count: tables.count).joined(separator: ", ")
-        return try scalarInt(
-            db: db,
-            sql: "SELECT COUNT(*) FROM sqlite_stat1 WHERE tbl IN (\(placeholders))",
-            bind: { stmt in
-                for (index, table) in tables.enumerated() {
-                    sqlite3_bind_text(
-                        stmt,
-                        Int32(index + 1),
-                        table,
-                        -1,
-                        unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-                    )
-                }
-            }
-        )
     }
 }
 

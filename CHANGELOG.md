@@ -19,7 +19,6 @@
 - Groq rate limiter for enrichment backend (#68)
 
 ### Fixed
-- Python now scrubs secrets from store content, tags, project and nested metadata before writing either queue, including agent fallback notes. Fallback appends no longer reread the backlog (#695).
 - BrainBar's backup busy rejection now carries a structured `error.data.brainlayer_error_code = "backup_snapshot_busy"` (`admitted: false`). The backup client treats that code, the legacy message, or an `isError` tool result that wraps either as busy, so a wrapped rejection no longer unlinks a still-running earlier VACUUM INTO target. `initialize` reports `serverInfo.backupSnapshotInProgress`. An aged, unmarked attempt from the current writer epoch is reclaimed only when BrainBar positively reports no snapshot in progress in that same epoch. A missing, unknown or restarted status keeps the attempt (Refs #1413).
 - `brain_graph.py`: replaced correlated subquery with literal `'claude_code'` — eliminates N+1 subquery on large DBs (PR #62)
 - Removed `tree-sitter>=0.21.0` from core dependencies
@@ -33,7 +32,6 @@
 - Search validation hardened with backfill coverage (a108aff)
 
 ### Changed
-- BrainBar skips unrelated process details and counts the last 24 hours of agent writes in SQLite during dashboard refreshes.
 - Service JSON compatibility: doctor and drain-liveness alarm details retain retired `enrichment_backlog: null` for one release. Doctor code `queue_paused_enrichment` becomes `legacy_queue_held`; drain-health state `drain_paused` becomes `drain_legacy_queue_held`. Removed codes: `enrichment_unloaded`, `enrichment_idle_with_backlog`, `enrichment_backlog_count_failed`. Enrichment CLI options `--enrichment-label` and `--enrichment-plist-path` are removed; callers must stop passing them.
 - MCP tool count updated from 7 to 8 (brain_expand added)
 - Brain graph clustering documented as Leiden + UMAP (was incorrectly listed as HDBSCAN + UMAP)
@@ -46,6 +44,9 @@
 
 ### Changed
 - The watcher pauses reads for deferred files while other sessions keep indexing. Watcher health reports retained entries under `catch_up.deferred` and counts unread bytes paused for T3 linkage separately from lag (#672).
+- Python now scrubs secrets from store content, tags, project and nested metadata before writing either queue, including agent fallback notes. Fallback appends no longer reread the backlog (#695).
+- BrainBar skips unrelated process details and counts the last 24 hours of agent writes in SQLite during dashboard refreshes.
+- BrainBar no longer scans search indexes while saving, archiving, replacing or replaying notes (#697).
 
 ## [1.6.38] - 2026-12-26
 

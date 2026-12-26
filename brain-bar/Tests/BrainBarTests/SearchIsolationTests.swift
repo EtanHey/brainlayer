@@ -140,7 +140,7 @@ private final class OtherWriter {
 }
 
 /// The statements SQLite starts on one connection.
-private final class StatementLog: @unchecked Sendable {
+final class StatementLog: @unchecked Sendable {
     private let lock = NSLock()
     private var stored: [String] = []
     var statements: [String] { lock.withLock { stored } }
