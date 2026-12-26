@@ -720,7 +720,7 @@ def test_roundtrip_probe_reports_writer_conflict_without_traceback(tmp_path, mon
         def __init__(self, _db_path):
             raise RuntimeError("another writer is using brainlayer.db")
 
-    monkeypatch.setattr(doctor, "VectorStore", BusyVectorStore)
+    monkeypatch.setattr(doctor, "open_writer_store", BusyVectorStore)
 
     ok, _latency, reason = doctor._roundtrip_probe(tmp_path / "busy.db", timeout_seconds=0.1)
 
@@ -733,18 +733,17 @@ def test_roundtrip_probe_retries_transient_writer_conflict(tmp_path, monkeypatch
 
     db_path = tmp_path / "roundtrip-transient-writer.db"
     _build_db(db_path)
-    real_vector_store = doctor.VectorStore
+    open_writer = doctor.open_writer_store
     attempts = 0
 
-    class TransientBusyVectorStore(real_vector_store):
-        def __init__(self, db_path):
-            nonlocal attempts
-            attempts += 1
-            if attempts == 1:
-                raise RuntimeError("another writer is using brainlayer.db (pid 123)")
-            super().__init__(db_path)
+    def transient_busy(db_path):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("another writer is using brainlayer.db (pid 123)")
+        return open_writer(db_path)
 
-    monkeypatch.setattr(doctor, "VectorStore", TransientBusyVectorStore)
+    monkeypatch.setattr(doctor, "open_writer_store", transient_busy)
 
     ok, _latency, reason = doctor._roundtrip_probe(db_path, timeout_seconds=2.0)
 
@@ -796,7 +795,7 @@ def test_roundtrip_probe_attempts_search_after_slow_setup(tmp_path, monkeypatch)
             return None
 
     ticks = iter([0.0, 3.0, 3.1])
-    monkeypatch.setattr(doctor, "VectorStore", SlowSetupStore)
+    monkeypatch.setattr(doctor, "open_writer_store", SlowSetupStore)
     monkeypatch.setattr(doctor.time, "monotonic", lambda: next(ticks, 3.1))
 
     ok, _latency, reason = doctor._roundtrip_probe(tmp_path / "slow-setup.db", timeout_seconds=2.0)
@@ -2426,3 +2425,19 @@ def test_installed_version_check_never_selects_developer_script(monkeypatch):
     assert doctor.default_version_check_path() == (
         Path(doctor.__file__).resolve().parent / "launchd" / "brainlayer-version-check.sh"
     )
+
+
+def test_doctor_command_repairs_trigger_drift(doctor_cli_fixture):
+    from brainlayer.runtime_store import SchemaFingerprintMismatch, open_writer_store
+
+    config, app, args = doctor_cli_fixture
+    with closing(sqlite3.connect(config.db_path)) as conn:
+        conn.execute("DROP TRIGGER chunks_fts_insert")
+    with pytest.raises(SchemaFingerprintMismatch, match="brainlayer doctor"):
+        open_writer_store(config.db_path)
+    result = CliRunner().invoke(app, [*args, "--json"])
+    payload = json.loads(result.stdout)
+    assert payload["roundtrip_latency_seconds"] is not None
+    assert not any(issue["code"] == "roundtrip_vector_probe_failed" for issue in payload["issues"])
+    with open_writer_store(config.db_path) as writer:
+        assert not writer.conn.in_transaction

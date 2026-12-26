@@ -613,12 +613,13 @@ def test_a_chapter_the_mask_failed_on_is_kept_without_its_text(writer, broken, s
     assert not queue_events(tmp_path / "queue")
 
 
-def test_a_turn_the_mask_failed_on_waits_for_the_drain(broken, store, tmp_path, monkeypatch, caplog):
+def test_a_turn_the_mask_failed_on_leaves_only_a_refusal(broken, store, tmp_path, monkeypatch, caplog):
     with caplog.at_level(logging.WARNING):
         write("stop", store, tmp_path, monkeypatch)
     assert "RuntimeError" in caplog.text and ID not in caplog.text and ACCOUNT not in caplog.text
     (event,) = queue_events(tmp_path / "hook-queue")
-    assert BODY in event["content"]
+    assert event["kind"] == "hook_refused"
+    assert "content" not in event and BODY not in json.dumps(event)
     assert not list(store.conn.execute("SELECT 1 FROM chunks"))
 
 
