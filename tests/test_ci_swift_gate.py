@@ -300,6 +300,9 @@ def test_filter_glob_directory_boundaries(path, pattern, expected):
     [
         ("tests/fixtures/personal_numbers/golden.json", True),
         ("tests/fixtures/secret_scrub/golden.json", True),
+        ("tests/fixtures/observability/golden.json", True),
+        ("tests/fixtures/badge-state/golden.json", True),
+        ("tests/fixtures/lexical_casefold.json", True),
         ("tests/fixtures/unrelated/golden.json", False),
     ],
 )

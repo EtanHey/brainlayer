@@ -94,7 +94,7 @@ including the first call and local confirmations of helper misses.
 
 | Value | Evidence |
 | --- | --- |
-| `load` | The helper built the matrix from a pinned SQLite view and used it. |
+| `load` | The helper built the matrix from a pinned SQLite view, or refreshed the changed rows, and used it. |
 | `reuse` | The helper verified an existing matrix and used it again. |
 | `fallback` | At least one pass fell back to native sqlite-vec MATCH. The reason stays in the helper log. |
 | `unknown` | No valid observation arrived. This includes a failed request without a reply. |
@@ -130,7 +130,7 @@ the helper. The distance array and its partition copy each need up to
 The helper pins a read view through candidate selection, metadata lookup
 and any retry. It checks file identity and compares each SQLite data version
 on the connection that issued it. A version change triggers an incremental refresh.
-A new file identity or thread, a lost reader, a schema change, unreliable row IDs or insufficient space require a full reload. The old
+A new file identity or thread, a lost reader, a schema change, unreliable row IDs, insufficient space or more than 65,536 deleted rows still in place require a full reload. The old
 matrix is released before rebuilding. The vector timer includes that work,
 SQL and the second scan on a retry. A busy scan slot, an unsupported layout,
 an exceeded limit or an unsafe current view uses native MATCH. The helper

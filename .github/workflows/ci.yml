@@ -49,6 +49,9 @@ jobs:
               - 'brain-bar/**'
               - 'tests/fixtures/personal_numbers/**'
               - 'tests/fixtures/secret_scrub/**'
+              - 'tests/fixtures/observability/**'
+              - 'tests/fixtures/badge-state/**'
+              - 'tests/fixtures/lexical_casefold.json'
               - 'scripts/launchd/**'
               - '.github/workflows/ci.yml'
             menu_function:
