@@ -8,12 +8,14 @@ import os
 import re
 import subprocess
 import threading
+import unicodedata
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from pathlib import Path
+from time import monotonic
 from typing import Any, Callable
 
 import yaml
@@ -30,6 +32,7 @@ class FallbackEntry:
     origin_repo_path: Path
     project: str
     hold_reason: str | None = None
+    tracked: bool = False
 
 
 # The brain_store outcomes (AGENTS.md #725), plus HELD for an unverified origin,
@@ -111,7 +114,14 @@ def load_scope_map(scopes_path: Path | None = None) -> dict[str, str]:
     }
 
 
-def _git_files(repo: Path) -> dict[Path, str]:
+_BUDGET_REASON = "fallback sweep exceeded 20 s"
+
+
+def _nfc(path: Path) -> Path:
+    return Path(unicodedata.normalize("NFC", str(path)))
+
+
+def _git_files(repo: Path, *, deadline: float | None = None) -> dict[Path, str]:
     """One positive classification per file. Absence is never proof of local authorship.
 
     --others without exclusion rules includes our ignored local notes. --cached still
@@ -127,11 +137,19 @@ def _git_files(repo: Path) -> dict[Path, str]:
             return {}
         # A fresh git init has no index. A populated checkout missing its index
         # cannot tell us which notes are local.
-        if not index.is_file() and (
-            any((git_dir / "refs/heads").iterdir())
+        has_history = (
+            (git_dir / "logs/HEAD").exists()
             or (git_dir / "packed-refs").exists()
-            or (git_dir / "logs/HEAD").exists()
-        ):
+            or any((git_dir / "refs/heads").iterdir())
+            or not (git_dir / "HEAD").read_bytes().startswith(b"ref: refs/heads/")
+        )
+        if has_history and not index.is_file():
+            return {}
+        if "docs.local" not in os.listdir(repo):
+            return {}
+        folders = os.listdir(repo / "docs.local")
+        timeout = 2 if deadline is None else min(2, deadline - monotonic())
+        if timeout <= 0:
             return {}
         output = subprocess.check_output(
             [
@@ -150,7 +168,7 @@ def _git_files(repo: Path) -> dict[Path, str]:
                 "ls-files",
                 "-z",
                 "-t",
-                "--stage",
+                *(["--with-tree=HEAD"] if has_history else []),
                 "--cached",
                 "--others",
                 "--",
@@ -167,18 +185,30 @@ def _git_files(repo: Path) -> dict[Path, str]:
             },
             stdin=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=2,
+            timeout=timeout,
         )
     except (OSError, subprocess.SubprocessError):
         return {}
-    files = {}
+    if output and not output.endswith(b"\0"):
+        return {}
+    tracked, local = set(), set()
     for record in output.split(b"\0")[:-1]:
-        if record.startswith(b"? "):
-            files[repo / os.fsdecode(record[2:])] = "local"
-        elif record.startswith((b"H 100644 ", b"H 100755 ")):
-            header, _, name = record.partition(b"\t")
-            if header.endswith(b" 0"):
-                files[repo / os.fsdecode(name)] = "tracked"
+        if not record.startswith((b"? ", b"H ", b"M ")):
+            return {}
+        name = os.fsdecode(record[2:])
+        parts = name.split("/")
+        if (
+            len(parts) < 3
+            or parts[0] != "docs.local"
+            or parts[1] not in ("decisions", "brain-store-fallback")
+            or any(part in ("", ".", "..") for part in parts)
+        ):
+            return {}
+        if parts[1] in folders:
+            (local if record.startswith(b"? ") else tracked).add(_nfc(repo / name))
+    folded = {str(path).casefold() for path in tracked}
+    files = {path: "local" for path in local if str(path).casefold() not in folded}
+    files.update(dict.fromkeys(tracked, "tracked"))
     return files
 
 
@@ -193,36 +223,70 @@ def _safe_note_path(path: Path, repo: Path) -> bool:
     return False
 
 
-def _note_paths(repo: Path, inventory: FallbackInventory) -> Iterator[tuple[Path, bool]]:
+def _note_paths(repo: Path, inventory: FallbackInventory, deadline: float) -> Iterator[tuple[Path, bool]]:
     docs = repo / "docs.local"
     if repo.is_symlink() or docs.is_symlink():
-        inventory.held[str(repo if repo.is_symlink() else docs)] = "symlink"
+        if any((docs / name).is_dir() for name in ("decisions", "brain-store-fallback")):
+            inventory.held[str(repo if repo.is_symlink() else docs)] = "symlink"
         return
-    for folder, pattern in (("decisions", "*.md"), ("brain-store-fallback", "**/*.md")):
-        directory = docs / folder
+    names = os.listdir(repo)
+    for name in names:
+        if name.casefold() == "docs.local" and name != "docs.local":
+            actual = repo / name
+            if actual.is_dir() and any(
+                p.name.casefold() in ("decisions", "brain-store-fallback") for p in actual.iterdir()
+            ):
+                inventory.held[str(actual)] = "unverified folder spelling"
+    if "docs.local" not in names or not docs.is_dir():
+        return
+    for directory in sorted(docs.iterdir()):
+        folder = directory.name.casefold()
+        if folder not in ("decisions", "brain-store-fallback"):
+            continue
         if directory.is_symlink():
             inventory.held[str(directory)] = "symlink"
             continue
-        for path in sorted(directory.glob(pattern)):
+        if folder != directory.name:
+            inventory.held[str(directory)] = "unverified folder spelling"
+            continue
+        legacy = folder == "brain-store-fallback"
+        for path in directory.glob("**/*.md" if legacy else "*.md"):
+            if monotonic() >= deadline:
+                inventory.held[str(directory)] = _BUDGET_REASON
+                break
             if not _safe_note_path(path, repo):
                 inventory.held[str(path)] = "unverified note path"
                 continue
-            yield path, folder == "brain-store-fallback"
+            yield path, legacy
 
 
-def inventory_fallbacks(gits_root: Path, *, scope_map: dict[str, str]) -> FallbackInventory:
+def inventory_fallbacks(
+    gits_root: Path, *, scope_map: dict[str, str], deadline: float | None = None
+) -> FallbackInventory:
+    if deadline is None:
+        deadline = monotonic() + 20
     inventory = FallbackInventory(structured=[], legacy=[])
     if not gits_root.exists():
         return inventory
 
     for repo in sorted(path for path in gits_root.iterdir() if path.is_dir()):
-        paths = list(_note_paths(repo, inventory))
+        if monotonic() >= deadline:
+            inventory.held[str(repo)] = _BUDGET_REASON
+            continue
+        try:
+            paths = sorted(_note_paths(repo, inventory, deadline))
+        except OSError:
+            inventory.held[str(repo)] = "could not list fallback folders"
+            continue
         if not paths:
             continue
-        files = _git_files(repo)
+        files = _git_files(repo, deadline=deadline)
         origin = repo.resolve()
         for path, legacy in paths:
-            _inventory_note(inventory, path, origin, files.get(path), scope_map, legacy=legacy)
+            if monotonic() >= deadline:
+                inventory.held[str(path)] = _BUDGET_REASON
+                continue
+            _inventory_note(inventory, path, origin, files.get(_nfc(path)), scope_map, legacy=legacy)
     return inventory
 
 
@@ -246,6 +310,8 @@ def _inventory_note(
 
     if not legacy and not entry.frontmatter.get("intended_brain_store"):
         return
+    if reason and not is_pending_entry(entry) and _stored_chunk_id(entry.frontmatter):
+        return
     if reason:
         inventory.held[str(path)] = reason
     elif not legacy:
@@ -267,11 +333,13 @@ def _parse_note(
     path: Path, origin: Path, kind: str | None, scope_map: dict[str, str], reason: str | None
 ) -> FallbackEntry:
     frontmatter, body = _split_frontmatter(path.read_text(encoding="utf-8"))
+    project = _resolve_project(path, frontmatter=frontmatter, origin_repo_path=origin, scope_map=scope_map)
+    entry = FallbackEntry(path, frontmatter, body, origin, project, reason, tracked=kind == "tracked")
     if kind == "tracked" and not reason:
-        project = scope_map[str(origin)]
-    else:
-        project = _resolve_project(path, frontmatter=frontmatter, origin_repo_path=origin, scope_map=scope_map)
-    return FallbackEntry(path, frontmatter, body, origin, project, reason)
+        marked = _as_legacy(entry) if _is_legacy_fallback_path(path) else entry
+        if not _stored_chunk_id(frontmatter) or is_pending_entry(marked):
+            entry = replace(entry, project=scope_map[str(origin)])
+    return entry
 
 
 def parse_fallback_file(
@@ -287,7 +355,7 @@ def parse_fallback_file(
         git_cache = {}
     if repo not in git_cache:
         git_cache[repo] = _git_files(repo)
-    kind = git_cache[repo].get(path)
+    kind = git_cache[repo].get(_nfc(path))
     origin = repo.resolve()
     scopes = load_scope_map() if scope_map is None else scope_map
     return _parse_note(path, origin, kind, scopes, _hold_reason(kind, origin, scopes))
@@ -481,15 +549,27 @@ def enqueue_pending_fallbacks(
     if limit <= 0:
         raise ValueError(f"fallback replay limit must be positive, got {limit}")
 
-    inventory = inventory_fallbacks(gits_root.expanduser(), scope_map=scope_map)
+    deadline = monotonic() + 20
+    inventory = inventory_fallbacks(gits_root.expanduser(), scope_map=scope_map, deadline=deadline)
     pending = inventory.pending
     # A file stays in `inventory.pending` until the DRAIN marks its chunk_id, so a file already on
     # the queue is still pending. Spending the bound on those would let a head of already-queued
     # files starve the unqueued tail across a KeepAlive restart loop, forever.
-    awaiting = [entry for entry in pending if not is_already_queued(entry)]
+    awaiting = []
+    for entry in pending:
+        if monotonic() >= deadline:
+            inventory.held[str(entry.path)] = _BUDGET_REASON
+            awaiting.append(entry)
+        elif not is_already_queued(entry):
+            awaiting.append(entry)
     batch = awaiting[:limit]
 
-    results = [queue_entry(entry, enqueue_func=enqueue_func, replayed_by=replayed_by) for entry in batch]
+    results = []
+    for entry in batch:
+        if monotonic() >= deadline:
+            inventory.held[str(entry.path)] = _BUDGET_REASON
+            continue
+        results.append(queue_entry(entry, enqueue_func=enqueue_func, replayed_by=replayed_by))
 
     counts: dict[str, int] = {}
     for result in results:

@@ -1126,6 +1126,16 @@
         "target": "import urllib.request"
       }
     },
+    "25db898b66716a0f5df678eb11ad26a78782530f5b2ff5ee8d457d3028be43c0": {
+      "non_cloud_purpose": "Open the local destination database in read-only, query-only mode to look up T3 thread ownership.",
+      "site": {
+        "call_sha256": "c7f7d622519aeae7f00c7607a3cc72b12f1fe9c0bf93f69de48a49f61f190957",
+        "kind": "generic_send",
+        "owner": "<module>._ownership",
+        "path": "src/brainlayer/ingest/t3.py",
+        "target": "sqlite3.connect"
+      }
+    },
     "260efa4ef1d0559a90253dd31a78153cd688f0d2bb80a2cb413d496b330e7ec1": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: scripts/sprint_gate.py <module>.MCPClient.initialize",
       "site": {
@@ -1824,16 +1834,6 @@
         "target": "ctypes.c_uint"
       }
     },
-    "3978338979427d9022da1e8794e49ebdd9efbf228825b00dcdda9eff63b13475": {
-      "non_cloud_purpose": "Local SQLite read-only connection (mode=ro and query_only) for T3 session ownership or text coverage; no network or model sender.",
-      "site": {
-        "call_sha256": "c7f7d622519aeae7f00c7607a3cc72b12f1fe9c0bf93f69de48a49f61f190957",
-        "kind": "generic_send",
-        "owner": "<module>.ingest_t3",
-        "path": "src/brainlayer/ingest/t3.py",
-        "target": "sqlite3.connect"
-      }
-    },
     "39a53c940c32fe39a821bee7ddcf5a7e8c61ce296ce2e6300e2bd4887c304fa3": {
       "non_cloud_purpose": "Inactive owner-only AF_UNIX supervisor control or owned local process type metadata; no TCP/MCP/model sender or production command.",
       "site": {
@@ -2382,6 +2382,16 @@
         "target": "subprocess.CalledProcessError"
       }
     },
+    "4a9adfca309bb2c05f8cc795fb2998377debdaa0cba05faee22fc7e300fffc97": {
+      "non_cloud_purpose": "Catch local Git listing errors and hold unverified fallback notes.",
+      "site": {
+        "call_sha256": "cc683a58fabd9cf77fdd68bfe74e2a582706ccd4edb71e3d47fa4b6254b91911",
+        "kind": "callable_reference",
+        "owner": "<module>._git_files",
+        "path": "src/brainlayer/fallback_replay.py",
+        "target": "subprocess.SubprocessError"
+      }
+    },
     "4aadef89656a5abfbcc2221bdd3ca18cb55ac268898777969b1062687f364500": {
       "non_cloud_purpose": "The search helper's own owner-only AF_UNIX server socket and its accepted local clients; not an Internet model endpoint. Site: src/brainlayer/brainbar_hybrid_helper.py <module>.HybridSearchHelper.__init__ socket.socket.",
       "site": {
@@ -2400,16 +2410,6 @@
         "owner": "<module>._exited",
         "path": "scripts/ci/run_with_deadline.py",
         "target": "subprocess.run"
-      }
-    },
-    "4af5fe0f4e14dac652231ffe290945674586c25b9dbf74783c2d3b9ea216f571": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/fallback_replay.py <module>._git_root_uncached",
-      "site": {
-        "call_sha256": "6bd7d7f26d1619496c1b47ea24b0b3764d07c73f728afe674b4feb800f639f04",
-        "kind": "child_process",
-        "owner": "<module>._git_root_uncached",
-        "path": "src/brainlayer/fallback_replay.py",
-        "target": "subprocess.check_output"
       }
     },
     "4b9b97737314e11702ffe1c4cc3153977f02db0788ce25a808a4e40c8810f446": {
@@ -3282,6 +3282,16 @@
         "target": "import subprocess"
       }
     },
+    "67723f5bce6760aa58ae0f82f9eba673444cb186e41110a71a24d22b45c37bbb": {
+      "non_cloud_purpose": "Initialize a temporary local Git repository for the fallback replay benchmark.",
+      "site": {
+        "call_sha256": "22620825dd0200ebe95ca58e1068643d6280edcb9b932512c7f93e262bafe7ce",
+        "kind": "child_process",
+        "owner": "<module>.run_fallback_replay_scenario",
+        "path": "scripts/hot_currentness_benchmark.py",
+        "target": "subprocess.run"
+      }
+    },
     "6787e1e17f1c0294268d1877eee465e037ed6775537f68deb29d597912e9b7e9": {
       "non_cloud_purpose": "Stdlib-only gated local child resource policy: inspect errno or call the current process libSystem setiopolicy_np for Darwin disk I/O priority; no dynamic library path, model, cloud or network sender.",
       "site": {
@@ -3700,6 +3710,16 @@
         "owner": "<module>.AppSocket.__init__",
         "path": "scripts/harness_probe_native.py",
         "target": "self.send"
+      }
+    },
+    "7004f16a72a7dfeec72c408fe77b48a9d34f665b40b083437a2e15ce242522ff": {
+      "non_cloud_purpose": "Read the local Git index and HEAD to classify fallback note paths with git ls-files. No remote protocol is enabled.",
+      "site": {
+        "call_sha256": "e9b0ca512e1ecdf7fdf95d8ca849bfffcbb19021fd7d2a16dc6f2befe59ba56b",
+        "kind": "child_process",
+        "owner": "<module>._git_files",
+        "path": "src/brainlayer/fallback_replay.py",
+        "target": "subprocess.check_output"
       }
     },
     "70c47ae3aef1f73184f2240e22f866cf2d9051f2cbd234cf516f11847604d1b6": {
@@ -5544,6 +5564,16 @@
         "target": "subprocess.run"
       }
     },
+    "ac557067f4e8715e509353b96809933858a0b22c8d3a19b76048a4c12e46af40": {
+      "non_cloud_purpose": "Open the local BrainLayer database in read-only, query-only mode for session-start context within the remaining hook deadline.",
+      "site": {
+        "call_sha256": "011dbe52478ffd4d0e1d45caa8582db36efd187fcec512ea54044164abe1e8e4",
+        "kind": "generic_send",
+        "owner": "<module>.main",
+        "path": "hooks/brainlayer-session-start.py",
+        "target": "sqlite3.connect"
+      }
+    },
     "ad6522adc4bc39857a4d36d679d90aa650e061e10c9246d5289d36ffce90ccd9": {
       "non_cloud_purpose": "Private retirement build/probe/validation harness; positive controls are blocked before sending",
       "site": {
@@ -6222,16 +6252,6 @@
         "target": "subprocess.CompletedProcess"
       }
     },
-    "bbec38baa32ca5b4db5f7cab488e4c331dd9a059bb5c5568415d1a25fcbc56d0": {
-      "non_cloud_purpose": "Existing local command/type metadata: Git, process inspection, launchctl, backup supervision or installed helper; no cloud model subprocess. Site: src/brainlayer/fallback_replay.py <module>._git_root_uncached subprocess.CalledProcessError.",
-      "site": {
-        "call_sha256": "f82ee95bab737d14b1ddd79947559cb871c531c1fb0856738cc42cbe0e169067",
-        "kind": "callable_reference",
-        "owner": "<module>._git_root_uncached",
-        "path": "src/brainlayer/fallback_replay.py",
-        "target": "subprocess.CalledProcessError"
-      }
-    },
     "bc1a651c0c5bc2411ba6c8cc0a684e22568069184c6604fcac64ffb87ea3175c": {
       "non_cloud_purpose": "Private installed-wheel retirement proof loads the exact wheel-packaged local hotlane module (force-included from scripts by pyproject.toml); source-only trees lack brainlayer.launchd. This constant import exercises the preserved local embedding entrypoint under the armed OS/transport boundary; no cloud model caller.",
       "site": {
@@ -6320,16 +6340,6 @@
         "owner": "<module>.process",
         "path": "src/brainlayer/brainbar_stray_copy.py",
         "target": "ctypes.set_errno"
-      }
-    },
-    "bdc0d591f1446f10db50820e0125ce44f106be0547f408158836b6396c39ca1c": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: hooks/brainlayer-session-start.py <module>.main",
-      "site": {
-        "call_sha256": "8b40476a34e79505bbc35e6f1fc6e29aaa3cf8e2659a44028b6d0f090cab35c0",
-        "kind": "generic_send",
-        "owner": "<module>.main",
-        "path": "hooks/brainlayer-session-start.py",
-        "target": "sqlite3.connect"
       }
     },
     "bdcca2f4f023fb4add6223c37bb68a362773d65947540b0f893028b48e1b8e9e": {
@@ -7027,6 +7037,16 @@
         "kind": "import_binding",
         "owner": "<module>",
         "path": "src/brainlayer/supervisor_adapters.py",
+        "target": "import subprocess"
+      }
+    },
+    "d70420fb5a9474e0c663a98d72d95b83dc5b44fb88fe89574de86fcfc7e6d618": {
+      "non_cloud_purpose": "Bind the standard library subprocess module for local Git fixture setup in the fallback benchmark.",
+      "site": {
+        "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "scripts/hot_currentness_benchmark.py",
         "target": "import subprocess"
       }
     },

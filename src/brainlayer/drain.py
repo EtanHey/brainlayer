@@ -219,6 +219,7 @@ class BurnDrainResult:
     files_deleted: int = 0
     failed_files: int = 0
     checkpoints: int = 0
+    held_fallback_events: int = 0
 
 
 @dataclass(frozen=True)
@@ -848,6 +849,35 @@ def _fallback_replay_marker(event: dict[str, Any], chunk_id: str) -> FallbackRep
         project=str(project) if project else None,
         origin_repo_path=origin_repo_path,
     )
+
+
+def _partition_fallbacks(
+    events: list[dict[str, Any]], log_path: Path, git_cache: dict[Path, dict[Path, str]]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Check fallback origins before encoding or opening a write transaction."""
+    ready, held = [], []
+    for event in events:
+        try:
+            if not (event.get("fallback_source_path") or event.get("metadata")):
+                ready.append(event)
+                continue
+            marker = _fallback_replay_marker(event, "")
+            if marker:
+                from .fallback_replay import parse_fallback_file
+
+                entry = parse_fallback_file(marker.path, git_cache=git_cache)
+                if entry.hold_reason:
+                    raise ValueError(entry.hold_reason)
+                if entry.tracked and marker.project != entry.project:
+                    raise ValueError("queued project differs from the mapped repository")
+        except Exception as exc:
+            held.append(event)
+            _log(log_path, f"fallback line held: {exc}")
+        else:
+            ready.append(event)
+    if held:
+        _log(log_path, f"held_fallback_events={len(held)}")
+    return ready, held
 
 
 def _mark_fallback_replays(
@@ -1818,16 +1848,21 @@ def burn_drain_once(
         if not batch:
             return result
 
+        git_cache: dict[Path, dict[Path, str]] = {}
         paused_events_by_path: dict[Path, list[dict[str, Any]]] = {}
-        if pause_enrichment:
-            apply_batch: list[tuple[Path, list[dict[str, Any]]]] = []
-            for path, events in batch:
-                paused_events = [event for event in events if _event_payload(event).get("kind") == "enrichment_update"]
-                apply_events = [event for event in events if _event_payload(event).get("kind") != "enrichment_update"]
-                if paused_events:
-                    paused_events_by_path[path] = paused_events
-                apply_batch.append((path, apply_events))
-            batch = apply_batch
+        apply_batch = []
+        for path, events in batch:
+            ready, held = _partition_fallbacks(events, log_path, git_cache)
+            result.held_fallback_events += len(held)
+            if held and not ready:
+                continue
+            if pause_enrichment:
+                held.extend(event for event in ready if _event_payload(event).get("kind") == "enrichment_update")
+                ready = [event for event in ready if _event_payload(event).get("kind") != "enrichment_update"]
+            if held:
+                paused_events_by_path[path] = held
+            apply_batch.append((path, ready))
+        batch = apply_batch
 
         all_events = [event for _, events in batch for event in events]
         if not all_events:
@@ -1966,6 +2001,7 @@ def burn_drain_once(
             if held_events:
                 try:
                     _preserve_remaining_events(path, held_events)
+                    fallback_markers_to_apply.extend(fallback_markers_by_path.get(path, []))
                 except OSError as exc:
                     _log(
                         log_path,
@@ -1981,7 +2017,7 @@ def burn_drain_once(
                 fallback_markers_to_apply.extend(fallback_markers_by_path.get(path, []))
             except OSError as exc:
                 _log(log_path, f"burn drain committed but could not unlink {path}: {exc}")
-        _mark_fallback_replays_best_effort(fallback_markers_to_apply, log_path, git_cache={})
+        _mark_fallback_replays_best_effort(fallback_markers_to_apply, log_path, git_cache=git_cache)
         if result.applied_events or result.skipped_verified_stale:
             _log(
                 log_path,
@@ -2035,12 +2071,14 @@ def drain_once(
             if not events:
                 _unlink_processed_file(path, log_path)
                 continue
+            events, remaining_events = _partition_fallbacks(events, log_path, git_cache)
+            if not events:
+                continue
             watcher_batch = len(events) > 1 and all(
                 _event_payload(event).get("kind") == "watcher_chunk" for event in events
             )
             apply_event = _apply_watcher_batch_event if watcher_batch else _apply_event
             events_to_apply: list[dict[str, Any]] = []
-            remaining_events: list[dict[str, Any]] = []
             for event in events:
                 if pause_enrichment and _event_payload(event).get("kind") == "enrichment_update":
                     remaining_events.append(event)

@@ -34,7 +34,7 @@ def checkout(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
     git(source, "init", "-q")
-    tracked = note(source, "tracked.md", "bankapp")
+    tracked = note(source, "tracked.md", "sample")
     git(source, "add", "-f", str(tracked))
     git(source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture")
     repo = tmp_path / "repos" / "useful-tool"
@@ -280,3 +280,160 @@ def test_named_repo_reaches_drain_and_is_marked_once(checkout, tmp_path, monkeyp
             ("mapped",),
         ]
     assert drain.replay_fallbacks_on_start(log_path=log)["pending_before"] == 0
+
+
+def test_folder_spelling(checkout):
+    docs = checkout / "docs.local"
+    docs.rename(checkout / "docſ.local")
+    inventory = replay.inventory_fallbacks(checkout.parent, scope_map={str(checkout): "named"})
+    assert not inventory.pending
+    assert inventory.held
+
+
+def test_index_and_head_share_one_listing(checkout, monkeypatch):
+    path = checkout / "docs.local/decisions/tracked.md"
+    git(checkout, "rm", "--cached", str(path))
+    calls = []
+    original = subprocess.check_output
+
+    def count(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "check_output", count)
+    inventory = replay.inventory_fallbacks(checkout.parent, scope_map={})
+    assert len(calls) == 1
+    assert not inventory.pending and str(path) in inventory.held
+
+
+def test_unknown_listing_holds_repository(checkout, monkeypatch):
+    path = note(checkout, "local.md")
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: b"? docs.local/decisions/local.md\0X unknown\0")
+    inventory = replay.inventory_fallbacks(checkout.parent, scope_map={})
+    assert not inventory.pending and str(path) in inventory.held
+
+
+def test_empty_links_are_quiet(tmp_path):
+    root = tmp_path / "repos"
+    (root / "repo").mkdir(parents=True)
+    target = tmp_path / "empty"
+    target.mkdir()
+    (root / "alias").symlink_to(target)
+    (root / "repo/docs.local").symlink_to(target)
+    assert replay.inventory_fallbacks(root, scope_map={}).summary()["green"]
+
+
+@pytest.mark.parametrize("mapped", [False, True])
+def test_stored_mark_uses_project_in_note(checkout, mapped):
+    path = checkout / "docs.local/decisions/tracked.md"
+    entry = replay.parse_fallback_file(path, scope_map={})
+    path.write_text(path.read_text().replace("project:", f"chunk_id: {replay._fallback_chunk_id(entry)}\nproject:"))
+    scopes = {str(checkout): "named"} if mapped else {}
+    assert replay.inventory_fallbacks(checkout.parent, scope_map=scopes).summary()["green"]
+    path.write_text(path.read_text() + "New text.\n")
+    inventory = replay.inventory_fallbacks(checkout.parent, scope_map=scopes)
+    assert bool(inventory.pending) == mapped
+    assert bool(inventory.held) != mapped
+
+
+def test_index_lock_holds_local_notes(checkout):
+    path = note(checkout, "local.md")
+    (checkout / ".git/index.lock").touch()
+    assert str(path) in replay.inventory_fallbacks(checkout.parent, scope_map={}).held
+
+
+def test_mark_requires_verified_origin(checkout):
+    path = checkout / "docs.local/decisions/tracked.md"
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="unnamed"):
+        replay.mark_fallback_stored(path, chunk_id="stored", scope_map={})
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("burn", [False, True])
+def test_drain_counts_and_keeps_held_line(checkout, tmp_path, monkeypatch, burn):
+    from brainlayer.queue_io import enqueue_store
+
+    monkeypatch.setenv("BRAINLAYER_DRAIN_EMBED", "0")
+    queue = tmp_path / "queue"
+    log = tmp_path / "drain.log"
+    path = checkout / "docs.local/decisions/tracked.md"
+    queued = enqueue_store(
+        content="A queued decision",
+        memory_type="note",
+        project="sample",
+        queue_dir=queue,
+        fallback_source_path=str(path),
+    )
+    before = queued.read_bytes()
+    args = dict(db_path=tmp_path / "copy.db", queue_dir=queue, log_path=log, pause_sentinel_path=tmp_path / "pause")
+    if burn:
+        result = drain.burn_drain_once(**args)
+        assert result.applied_events == 0 and result.held_fallback_events == 1
+    else:
+        assert drain.drain_once(**args) == 0
+    assert queued.read_bytes() == before
+    assert "held_fallback_events=1" in log.read_text()
+
+
+def test_sweep_budget(checkout, monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(replay, "monotonic", lambda: clock[0])
+    calls = []
+
+    def listing(*args, **kwargs):
+        calls.append(kwargs["timeout"])
+        clock[0] += 20
+        return b"H docs.local/decisions/tracked.md\0"
+
+    monkeypatch.setattr(subprocess, "check_output", listing)
+    other = checkout.parent / "z-other"
+    other.mkdir()
+    git(other, "init", "-q")
+    note(other, "other.md")
+    inventory = replay.inventory_fallbacks(checkout.parent, scope_map={})
+    assert calls == [2]
+    assert len(inventory.held) == 2
+    assert all("20 s" in reason for reason in inventory.held.values())
+
+
+def test_normalized_note_names(checkout, monkeypatch):
+    path = note(checkout, "cafe\u0301.md")
+    listing = "? docs.local/decisions/café.md\0H docs.local/decisions/tracked.md\0"
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: listing.encode())
+    assert [entry.path for entry in replay.inventory_fallbacks(checkout.parent, scope_map={}).pending] == [path]
+    listing += "H docs.local/decisions/CAFÉ.md\0"
+    assert str(path) in replay.inventory_fallbacks(checkout.parent, scope_map={}).held
+
+
+@pytest.mark.parametrize("burn", [False, True])
+def test_mixed_queue_keeps_only_held_line(checkout, tmp_path, monkeypatch, burn):
+    from brainlayer.queue_io import enqueue_store
+
+    monkeypatch.setenv("BRAINLAYER_DRAIN_EMBED", "0")
+    queue = tmp_path / "queue"
+    path = checkout / "docs.local/decisions/tracked.md"
+    queued = enqueue_store(
+        content="A queued decision",
+        memory_type="note",
+        project="sample",
+        queue_dir=queue,
+        fallback_source_path=str(path),
+    )
+    held = json.loads(queued.read_text())
+    ready = {**held, "chunk_id": "manual-ready", "metadata": {}, "content": "A separate local note."}
+    queued.write_text(json.dumps(held) + "\n" + json.dumps(ready) + "\n")
+    args = dict(
+        db_path=tmp_path / "copy.db",
+        queue_dir=queue,
+        log_path=tmp_path / "drain.log",
+        pause_sentinel_path=tmp_path / "pause",
+    )
+    if burn:
+        result = drain.burn_drain_once(**args)
+        assert result.applied_events == result.held_fallback_events == 1
+    else:
+        assert drain.drain_once(**args) == 1
+    assert json.loads(queued.read_text()) == held
+    with VectorStore(args["db_path"]) as store:
+        assert list(store.conn.cursor().execute("SELECT id FROM chunks")) == [("manual-ready",)]
