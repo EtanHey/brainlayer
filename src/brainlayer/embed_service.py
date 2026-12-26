@@ -50,13 +50,15 @@ VECTOR_ENCODING = "f32le-b64"
 
 # The helper reads at most 1,000,000 bytes per request line; stay under it with JSON overhead.
 MAX_REQUEST_BYTES = 900_000
-# The helper's accept loop is serial, so a search queued behind an embed request waits for that
-# whole request. 16 passages is ~0.85 s typical / ~1.6 s worst case (8,192 chars) on the M1.
-# Batch composition does not change MPS vectors (32 vs 16 vs 8 measured byte-identical).
+# The helper pauses a batch between the model's layers to answer waiting searches, so a search
+# waits for one layer of 16 passages: ~110 ms on the CPU, ~26 ms on MPS (M4, whole batch 2.4 s
+# and 0.6 s). Keep 16: on the CPU a different batch size changes the last bits of a vector
+# (embeddings._pause_between_layers); on MPS 32, 16 and 8 were measured byte-identical.
 SERVICE_BATCH = 16
 MAX_SERVICE_TEXTS = 64
 CONNECT_TIMEOUT_S = 2.0
-# Above the helper's 90 s request deadline plus a queued request ahead of us.
+# Above the helper's 90 s request deadline plus a queued request ahead of us. Searches may hold a
+# batch for up to brainbar_hybrid_helper._MAX_BATCH_HELD_SECONDS on top of its own time.
 IO_TIMEOUT_S = 200.0
 DEFAULT_FALLBACK_LINGER_S = 30.0
 _FALLBACK_LOG_INTERVAL_S = 60.0

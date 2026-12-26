@@ -1700,7 +1700,8 @@ final class BrainDatabase: @unchecked Sendable {
                 subscribedTags: subscribedTags,
                 ackFloor: ackFloor,
                 unreadOnly: unreadOnly,
-                includeHiddenSourceClasses: includeHiddenSourceClasses
+                includeHiddenSourceClasses: includeHiddenSourceClasses,
+                deadline: deadline
             ))
             if outcome.rows.count >= limit { break }
         }
@@ -1721,7 +1722,8 @@ final class BrainDatabase: @unchecked Sendable {
                     subscribedTags: subscribedTags,
                     ackFloor: ackFloor,
                     unreadOnly: unreadOnly,
-                    includeHiddenSourceClasses: includeHiddenSourceClasses
+                    includeHiddenSourceClasses: includeHiddenSourceClasses,
+                    deadline: deadline
                 ))
                 if outcome.rows.count >= limit { break }
             }
@@ -1739,7 +1741,8 @@ final class BrainDatabase: @unchecked Sendable {
         subscribedTags: [String],
         ackFloor: Int64,
         unreadOnly: Bool,
-        includeHiddenSourceClasses: Bool = false
+        includeHiddenSourceClasses: Bool = false,
+        deadline: StatementDeadline? = nil
     ) throws -> (rows: [[String: Any]], maxRowID: Int64, endCode: Int32) {
         transactionLock.lock()
         defer { transactionLock.unlock() }
@@ -1750,7 +1753,6 @@ final class BrainDatabase: @unchecked Sendable {
         var subscribedTags = subscribedTags
         let sourceFilter = normalizedSourceFilter(source)
         var conditions = [
-            "\(tableName) MATCH ?",
             try searchableChunkWhereClause(alias: "c", includeOptInHiddenSources: includeHiddenSourceClasses),
         ]
         if project != nil { conditions.append("(c.project = ? OR c.project IS NULL)") }
@@ -1765,16 +1767,55 @@ final class BrainDatabase: @unchecked Sendable {
         if importanceMin != nil { conditions.append("c.importance >= ?") }
         if unreadOnly { conditions.append("c.rowid > ?") }
 
+        let columns = """
+            c.rowid, c.id, c.content, c.source_file, c.project, c.content_type, c.importance,
+            c.created_at, c.summary, c.tags, c.conversation_id, c.source, f.rank,
+            \(try sourceClassSelectExpression(on: db))
+        """
+        func bindFilters(to stmt: OpaquePointer?, from first: Int32) -> Int32 {
+            var index = first
+            if let project {
+                bindText(project, to: stmt, index: index)
+                index += 1
+            }
+            if let sourceFilter {
+                bindText(sourceFilter, to: stmt, index: index)
+                index += 1
+            }
+            if tag != nil || unreadOnly {
+                for subscribedTag in subscribedTags {
+                    bindText("%\"\(subscribedTag)\"%", to: stmt, index: index)
+                    index += 1
+                }
+            }
+            if let importanceMin {
+                sqlite3_bind_double(stmt, index, importanceMin)
+                index += 1
+            }
+            if unreadOnly {
+                sqlite3_bind_int64(stmt, index, ackFloor)
+                index += 1
+            }
+            return index
+        }
+
+        if !unreadOnly, let tag, let tagMatch = Self.tagMatchExpression(tag),
+           let found = try runTagFirstSearch(
+               on: db, tableName: tableName, matchQuery: matchQuery, tagMatch: tagMatch, limit: limit,
+               columns: columns, conditions: conditions, bindFilters: { _ = bindFilters(to: $0, from: 2) },
+               deadline: deadline
+           ) {
+            return found
+        }
+
         // Unread mode needs contiguous rowid ordering for watermark semantics.
         // Normal search uses FTS5 BM25 rank for relevance ordering.
         let orderByClause = unreadOnly ? "c.rowid ASC" : "f.rank"
         let sql = """
-            SELECT c.rowid, c.id, c.content, c.source_file, c.project, c.content_type, c.importance,
-                   c.created_at, c.summary, c.tags, c.conversation_id, c.source, f.rank,
-                   \(try sourceClassSelectExpression(on: db))
+            SELECT \(columns)
             FROM \(tableName) f
             JOIN chunks c ON c.id = f.chunk_id
-            WHERE \(conditions.joined(separator: " AND "))
+            WHERE \(tableName) MATCH ? AND \(conditions.joined(separator: " AND "))
             ORDER BY \(orderByClause)
             LIMIT ?
         """
@@ -1784,35 +1825,8 @@ final class BrainDatabase: @unchecked Sendable {
         guard rc == SQLITE_OK else { throw DBError.prepare(rc) }
         defer { sqlite3_finalize(stmt) }
 
-        var paramIdx: Int32 = 1
-        bindText(matchQuery, to: stmt, index: paramIdx)
-        paramIdx += 1
-        if let project {
-            bindText(project, to: stmt, index: paramIdx)
-            paramIdx += 1
-        }
-        if let sourceFilter {
-            bindText(sourceFilter, to: stmt, index: paramIdx)
-            paramIdx += 1
-        }
-        if let explicitTag = tag {
-            bindText("%\"\(explicitTag)\"%", to: stmt, index: paramIdx)
-            paramIdx += 1
-        } else if unreadOnly, !subscribedTags.isEmpty {
-            for subscribedTag in subscribedTags {
-                bindText("%\"\(subscribedTag)\"%", to: stmt, index: paramIdx)
-                paramIdx += 1
-            }
-        }
-        if let importanceMin {
-            sqlite3_bind_double(stmt, paramIdx, importanceMin)
-            paramIdx += 1
-        }
-        if unreadOnly {
-            sqlite3_bind_int64(stmt, paramIdx, ackFloor)
-            paramIdx += 1
-        }
-        sqlite3_bind_int(stmt, paramIdx, Int32(limit))
+        bindText(matchQuery, to: stmt, index: 1)
+        sqlite3_bind_int(stmt, bindFilters(to: stmt, from: 2), Int32(limit))
 
         var results: [[String: Any]] = []
         var maxRowID: Int64 = 0
@@ -1828,6 +1842,115 @@ final class BrainDatabase: @unchecked Sendable {
         }
 
         return (results, maxRowID, endCode)
+    }
+
+    /// Above this many rows with the words and the tag, one ranked statement finds enough of them soon.
+    /// A negative number always takes that statement; tests compare the two ways with it.
+    var tagFirstRowLimit = 200_000
+
+    /// An FTS5 expression every row with this tag matches, and some others. Nil if there is none.
+    /// The quotes around the tag separate words in `chunks_fts` and are part of the text in the trigram
+    /// index, which needs three characters.
+    private static func tagMatchExpression(_ tag: String) -> String? {
+        // The filter is a LIKE, where `%` and `_` stand for other text. A tag without a letter or digit
+        // that every FTS5 knows, such as an emoji, leaves no word in the index.
+        let scalars = tag.unicodeScalars
+        guard !scalars.contains(where: { "%_\0".unicodeScalars.contains($0) }), scalars.contains(where: { scalar in
+            guard let age = scalar.properties.age, age <= (3, 2) else { return false }
+            switch scalar.properties.generalCategory {
+            case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter, .decimalNumber:
+                return true
+            default:
+                return false
+            }
+        }) else { return nil }
+        let quoted = tag.replacingOccurrences(of: "\"", with: "\"\"", options: .literal)
+        return "{tags} : \"\"\"\(quoted)\"\"\""
+    }
+
+    /// The same rows, order and scores as the ranked statement in `runFTSSearch`, starting from the tag.
+    /// That statement reads every note with the words, best first, until enough of them have the tag; with
+    /// a common word and a rare tag that is nearly all of them. The index covers the tags too, so it can
+    /// name the rows with both. Only those are scored, and notes are read in rank order until the list is
+    /// full. Nil if this way does not apply. Python does the same in `fts_tagged.py`.
+    private func runTagFirstSearch(
+        on db: OpaquePointer,
+        tableName: String,
+        matchQuery: String,
+        tagMatch: String,
+        limit: Int,
+        columns: String,
+        conditions: [String],
+        bindFilters: (OpaquePointer?) -> Void,
+        deadline: StatementDeadline?
+    ) throws -> (rows: [[String: Any]], maxRowID: Int64, endCode: Int32)? {
+        func prepare(_ sql: String) throws -> OpaquePointer? {
+            var stmt: OpaquePointer?
+            let rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+            guard rc == SQLITE_OK else { throw DBError.prepare(rc) }
+            return stmt
+        }
+
+        // An open read holds one snapshot for the three steps, so a write in between cannot mix two states.
+        let snapshot = try prepare("SELECT 1 FROM sqlite_master LIMIT 1")
+        defer { sqlite3_finalize(snapshot) }
+        let snapshotCode = sqlite3_step(snapshot)
+        guard snapshotCode == SQLITE_ROW else { return ([], 0, snapshotCode) }
+
+        let matching = try prepare("SELECT rowid FROM \(tableName) WHERE \(tableName) MATCH ? LIMIT ?")
+        defer { sqlite3_finalize(matching) }
+        bindText("(\(matchQuery)) AND \(tagMatch)", to: matching, index: 1)
+        sqlite3_bind_int(matching, 2, Int32(tagFirstRowLimit + 1))
+        var rowIDs: [Int64] = []
+        var endCode = sqlite3_step(matching)
+        while endCode == SQLITE_ROW {
+            rowIDs.append(sqlite3_column_int64(matching, 0))
+            endCode = sqlite3_step(matching)
+        }
+        // An index without a tags column refuses the expression.
+        if endCode == SQLITE_ERROR || rowIDs.count > tagFirstRowLimit { return nil }
+        guard endCode == SQLITE_DONE, !rowIDs.isEmpty else { return ([], 0, endCode) }
+
+        // The caller's own words decide the score. The `+` keeps this one pass over the matches.
+        let scoring = try prepare("""
+            SELECT rowid, rank FROM \(tableName)
+            WHERE \(tableName) MATCH ? AND +rowid IN (SELECT value FROM json_each(?))
+        """)
+        defer { sqlite3_finalize(scoring) }
+        bindText(matchQuery, to: scoring, index: 1)
+        bindText("[\(rowIDs.map(String.init).joined(separator: ","))]", to: scoring, index: 2)
+        var ranked: [(rank: Double, rowID: Int64)] = []
+        endCode = sqlite3_step(scoring)
+        while endCode == SQLITE_ROW {
+            ranked.append((sqlite3_column_double(scoring, 1), sqlite3_column_int64(scoring, 0)))
+            endCode = sqlite3_step(scoring)
+        }
+        guard endCode == SQLITE_DONE else { return ([], 0, endCode) }
+        ranked.sort { $0 < $1 } // Equal scores go to the older row, as in FTS5.
+
+        let reading = try prepare("""
+            SELECT \(columns)
+            FROM \(tableName) f CROSS JOIN chunks c ON c.id = f.chunk_id
+            WHERE f.rowid = ? AND \(conditions.joined(separator: " AND "))
+        """)
+        defer { sqlite3_finalize(reading) }
+        bindFilters(reading)
+        var results: [[String: Any]] = []
+        var maxRowID: Int64 = 0
+        for row in ranked where results.count < limit {
+            // One note is too little work for SQLite to ask the deadline by itself.
+            if deadline?.isOver == true { return (results, maxRowID, SQLITE_INTERRUPT) }
+            sqlite3_reset(reading)
+            sqlite3_bind_int64(reading, 1, row.rowID)
+            endCode = sqlite3_step(reading)
+            if endCode == SQLITE_ROW {
+                maxRowID = max(maxRowID, sqlite3_column_int64(reading, 0))
+                results.append(searchRow(from: reading, score: max(0, -row.rank), sourceClassColumn: 13))
+            } else if endCode != SQLITE_DONE {
+                return (results, maxRowID, endCode)
+            }
+        }
+        return (results, maxRowID, SQLITE_DONE)
     }
 
     private static func makeChunkID() -> String {

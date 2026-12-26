@@ -24,10 +24,13 @@ Design:
 """
 
 import fcntl
-import hashlib
 import json
 import os
-import tempfile
+
+try:
+    from _sha2 import sha256  # The same digest as hashlib's, without loading OpenSSL.
+except ImportError:
+    from hashlib import sha256
 
 _SCHEMA_VERSION = 1
 _COORD_DIR = "/tmp"
@@ -49,13 +52,13 @@ HANDOFF_KEYWORDS = frozenset(
 
 def coord_path(session_id: str) -> str:
     """Return the coordination file path for a session."""
-    safe_id = hashlib.sha256(session_id.encode()).hexdigest()[:16]
+    safe_id = sha256(session_id.encode()).hexdigest()[:16]
     return os.path.join(_COORD_DIR, f"brainlayer_session_{safe_id}.json")
 
 
 def _lock_path(session_id: str) -> str:
     """Return the lock file path for a session."""
-    safe_id = hashlib.sha256(session_id.encode()).hexdigest()[:16]
+    safe_id = sha256(session_id.encode()).hexdigest()[:16]
     return os.path.join(_COORD_DIR, f"brainlayer_session_{safe_id}.lock")
 
 
@@ -76,6 +79,8 @@ def read_coord(session_id: str) -> dict | None:
 
 def write_coord(session_id: str, data: dict) -> bool:
     """Atomically write the coordination file. Returns True on success."""
+    import tempfile  # About 10 ms: only a prompt that injects a note pays for it.
+
     path = coord_path(session_id)
     data["schema_version"] = _SCHEMA_VERSION
     data["session_id"] = session_id

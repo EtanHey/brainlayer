@@ -521,7 +521,7 @@ class TestHybridSearch:
         )
         captured: list[tuple] = []
 
-        def capture_ranked(scored, *, n_results):
+        def capture_ranked(scored, **_kwargs):
             captured.extend(scored)
             return scored
 
@@ -562,7 +562,7 @@ class TestHybridSearch:
         monkeypatch.setattr(store, "_trigram_fts_available", False)
         captured_scores: dict[str, float] = {}
 
-        def capture_scores(scored, *, n_results):
+        def capture_scores(scored, **_kwargs):
             captured_scores.update({chunk_id: score for score, chunk_id, *_rest in scored})
             return scored
 
@@ -601,7 +601,7 @@ class TestHybridSearch:
         monkeypatch.setattr(store, "_trigram_fts_available", False)
         captured_scores: dict[str, float] = {}
 
-        def capture_scores(scored, *, n_results):
+        def capture_scores(scored, **_kwargs):
             captured_scores.update({chunk_id: score for score, chunk_id, *_rest in scored})
             return scored
 
@@ -642,7 +642,7 @@ class TestHybridSearch:
         monkeypatch.setattr(store, "_trigram_fts_available", False)
         captured_scores: dict[str, float] = {}
 
-        def capture_scores(scored, *, n_results):
+        def capture_scores(scored, **_kwargs):
             captured_scores.update({chunk_id: score for score, chunk_id, *_rest in scored})
             return scored
 
@@ -705,7 +705,7 @@ class TestHybridSearch:
         monkeypatch.setattr(store, "_trigram_fts_available", False)
         captured_scores: dict[str, float] = {}
 
-        def capture_scores(scored, *, n_results):
+        def capture_scores(scored, **_kwargs):
             captured_scores.update({chunk_id: score for score, chunk_id, *_rest in scored})
             return scored
 
@@ -1240,7 +1240,7 @@ class TestHybridSearch:
         monkeypatch.setattr(store, "_trigram_fts_available", False)
         captured_scores: dict[str, float] = {}
 
-        def capture_scores(scored, *, n_results):
+        def capture_scores(scored, **_kwargs):
             captured_scores.update({chunk_id: score for score, chunk_id, *_rest in scored})
             return scored
 

@@ -308,7 +308,7 @@ def test_search_handler_uses_distinct_pool_handles_for_concurrent_slow_reads(tmp
     lock = threading.Lock()
 
     for handle in _shared._search_vector_store_pool_handles:
-        handle.count = lambda: 1
+        handle.has_chunks = lambda: True
         handle.enrich_results_with_session_context = lambda results: results
 
         def slow_search(*, _handle=handle, **_kwargs):

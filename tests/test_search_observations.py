@@ -253,7 +253,7 @@ def test_helper_reports_binary_retry_in_one_implicit_entity_search(monkeypatch, 
     binary._has_source_class = True
 
     store = RecordingHybridStore(RecordingCursor(rows_by_table={"chunks_fts": [_fts_row("lexical-hit")]}))
-    monkeypatch.setattr(store, "count", lambda: 1)
+    monkeypatch.setattr(store, "has_chunks", lambda: True, raising=False)
     monkeypatch.setattr(store, "_binary_search", binary._binary_search)
     ranked = Mock(wraps=store.hybrid_search)
     monkeypatch.setattr(store, "hybrid_search", ranked)

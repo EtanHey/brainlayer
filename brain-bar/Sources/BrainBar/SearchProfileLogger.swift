@@ -115,7 +115,7 @@ final class SearchTiming {
         var leafMS = 0.0
         var remaining = inner
         var values = ["t": total, "w": wait - inner]
-        for key in ["e", "k", "v", "f", "r", "g", "p"] where helper[key] != nil {
+        for key in ["s", "q", "e", "k", "v", "f", "r", "n", "g", "p"] where helper[key] != nil {
             let duration = reported(key)
             leafMS += duration
             let part = min(remaining, ticks(duration))

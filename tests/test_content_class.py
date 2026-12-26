@@ -500,8 +500,8 @@ class RecordingSearchStore:
     def __init__(self) -> None:
         self.hybrid_kwargs = None
 
-    def count(self) -> int:
-        return 1
+    def has_chunks(self) -> bool:
+        return True
 
     def hybrid_search(self, **kwargs):
         self.hybrid_kwargs = kwargs

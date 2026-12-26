@@ -18,12 +18,15 @@ _RESERVED_FIELDS = {"ts", "scope", "step", "query_id", "dur_ms"}
 
 _stages: ContextVar[dict[str, float | str | None] | None] = ContextVar("search_stages", default=None)
 _KEYS = {
+    "scope": "s",
+    "expand": "q",
     "embed": "e",
     "binary_knn": "k",
     "float_search": "k",
     "float_rerank": "v",
     "fts_merge": "f",
     "rank": "r",
+    "session": "n",
     "kg": "g",
     "format": "p",
 }
