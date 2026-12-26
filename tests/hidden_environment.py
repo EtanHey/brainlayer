@@ -1,4 +1,4 @@
-"""Pytest plugin: a failing test never writes the process environment into the log.
+"""Pytest plugin: keep the process environment out of what a failing test writes into the log.
 
 CI logs are public. Pytest shows the values inside a failed assert, so an assert that touches
 ``os.environ`` or a dict copy of it used to print every variable. ``tests/conftest.py`` registers this
@@ -7,15 +7,18 @@ plugin for the whole suite.
 Two rules, for the whole report of every phase, whether it passed or not (assert explanation, traceback,
 summary line, skip and xfail reason, locals, captured output):
 
-1. By value: what the process started with is replaced wherever it appears, in any format. Left alone are
-   short values, one ordinary word, a path that exists, and the names in ``PUBLIC``: hiding those
-   everywhere would make failures unreadable. They are no place for a secret.
-2. By shape: a variable's name next to its value is hidden too, so a dump shows no names and none of the
-   values that rule 1 leaves alone.
+1. By value: what the process started with is replaced where it appears on its own, in a repr, in JSON,
+   shortened by pytest, or going on after a line break or in the next captured section.
+   Left alone are values under 8 characters, only letters, only digits, a path that exists, and the names
+   in ``PUBLIC``: hiding those everywhere would make unrelated failures unreadable. So a password of
+   letters only, or a PIN, is not hidden when it stands alone.
+2. By shape: a variable's name with its value in quotes behind it (a dict, JSON, pairs) is hidden, also for
+   the values that rule 1 leaves alone. ``NAME=value`` lines are hidden from three variables on.
 
-Not covered: a list of variable names alone, a value a test itself sets and shows on its own, a value that
-was encoded (base64, percent signs), warnings, output that is not captured (``-s``), and what is written
-past the reports (the pytest header, a crash handler).
+This guards the usual accidents. It is no general secret scanner. Not covered: a list of variable names
+alone, a value a test itself sets and shows on its own, a value the program printed in pieces with other text
+between them, an encoded value (base64, percent signs), warnings, output that is not captured (``-s``), and
+what is written past the reports (the pytest header, a crash handler).
 """
 
 import collections
@@ -34,6 +37,7 @@ SHORT = 8  # characters
 PUBLIC = {f"GITHUB_{name}" for name in ("SERVER_URL", "API_URL", "GRAPHQL_URL", "REPOSITORY", "REF", "JOB")}
 _known: dict[str, set[str]] = {}
 _secret: dict[str, re.Pattern] = {}  # value: how it can begin in a text
+_BORDER = "\ue000"  # between two captured sections while they are read as one text
 _DOTS = re.compile(r"(?<!\.)\.\.\.(?!\.)")
 # A long value goes on in a new string after a space, in a diff also behind the margin of the next line.
 _WRAP = re.compile(r"\\*['\"](?:[\sE+?\-\"']|\\+n)*['\"]")
@@ -46,7 +50,9 @@ def _forms(character):
 
 
 def _beginning(value):
-    return re.compile("".join(rf"\\*(?:{'|'.join(map(re.escape, sorted(_forms(c))))})" for c in value[:4]))
+    return re.compile(
+        rf"[\n{_BORDER}]*".join(rf"\\*(?:{'|'.join(map(re.escape, sorted(_forms(c))))})" for c in value[:4])
+    )
 
 
 def _remember_secrets():
@@ -54,7 +60,7 @@ def _remember_secrets():
         if name in PUBLIC or os.path.exists(value):
             continue
         for line in map(str.strip, value.splitlines()):  # a traceback puts its own margin between the lines
-            if len(line) >= SHORT and not re.fullmatch("[A-Za-z]{1,12}", line):
+            if len(line) >= SHORT and not re.fullmatch("[A-Za-z]+|[0-9]+", line):
                 _secret[line] = _beginning(line)
 
 
@@ -63,6 +69,8 @@ def _end_of(value, text, at):
     for index, character in enumerate(value):
         if index and value[index - 1] == " " and (wrap := _WRAP.match(text, at)):
             at = wrap.end()
+        while index and text[at : at + 1] in ("\n", _BORDER):
+            at += 1
         if character != "\\" and text.startswith(character, at):
             at += 1
             continue
@@ -83,7 +91,7 @@ def _hide_values(text):
         kept, done = [], 0
         for match in _secret[value].finditer(text):
             if match.start() >= done and (end := _end_of(value, text, match.start())):
-                kept += [text[done : match.start()], HIDDEN]
+                kept += [text[done : match.start()], HIDDEN, _BORDER * text.count(_BORDER, match.start(), end)]
                 done = end
         text = "".join([*kept, text[done:]])
     return _without_ends(text) if "..." in text else text
@@ -140,7 +148,11 @@ class _Shapes:
         self.pair = re.compile(rf"{quote}({names}){quote}(?:(?::|,) ['\"]?$|\s*[:,]\s*\(?(?={quote}))")
         self.line = re.compile(rf"(?<![\w'\"])({names})(?:=|:\s+)")
         self.alone = re.compile(rf"(?:E )?[\s+?-]*{quote}({names}){quote},")
-        shown = {match[1] for match in self.line.finditer(text) if _starts_like(text[match.end() :], match[1])}
+        shown = {
+            match[1]
+            for match in self.line.finditer(text)
+            if _starts_like(text[match.end() : match.end() + 60], match[1])
+        }
         self.dump = len(shown) >= DUMP
         # A long diff of (name, value) pairs gives the name and the value a line each.
         self.split = any(
@@ -152,12 +164,12 @@ class _Shapes:
     def _hide(self, line):
         """What to keep of a line that shows the environment, else None."""
         for match in self.pair.finditer(line):
-            if match.end() == len(line) or _starts_like(line[match.end() :], match[1]):
+            if match.end() == len(line) or _starts_like(line[match.end() : match.end() + 60], match[1]):
                 opening = max(line.rfind("{", 0, match.start()), line.rfind("[", 0, match.start()))
                 return line[: opening if opening >= 0 else match.start()]
         if self.dump:
             for match in self.line.finditer(line):
-                if _starts_like(line[match.end() :], match[1]):
+                if _starts_like(line[match.end() : match.end() + 60], match[1]):
                     return line[: match.start()]
         start = re.match(r"(?:E )?[\s+?-]*", line).end()
         if self.split and self.alone.fullmatch(line):
@@ -206,7 +218,8 @@ def _clean_report(report):
         return shapes(_hide_values(part))
 
     report.longrepr = _clean(report.longrepr, hide)
-    report.sections = [(name, hide(content)) for name, content in report.sections]
+    contents = _hide_values(_BORDER.join(content.replace(_BORDER, "") for _, content in report.sections))
+    report.sections = [(name, shapes(content)) for (name, _), content in zip(report.sections, contents.split(_BORDER))]
     if reason:
         report.wasxfail = hide(reason)
 

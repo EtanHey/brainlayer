@@ -20,13 +20,18 @@ INVENTED = {
     "INVENTED_JSON": '{"field": "json-invented-field", "it\'s": 1}',
     "INVENTED_EMPTY": "",
     "INVENTED_SENTENCE": "first-invented-piece " * 9 + "last-invented-piece",
+    "INVENTED_SPLIT": "inventedA1-segmentB2",
+    "INVENTED_WORD": "configuration",
+    "INVENTED_NUMBER": "12345678",
+    "INVENTED_MIXED": "configurati0n",
     "INVENTED_LINES": "upper-invented-line\nlower-invented-line",
     "INVENTED_ACCENT": "accent\u00e9-invented\tvalue",
 }
 # Names, values, and the ends that pytest keeps of a shortened value.
 PIECES = [VALUE, "7f3a", "another-invented-value", "/invented/long/part-", "/inv", "json-invented-field"]
 PIECES += ["invented-piece", "invented-line", "-invented\\tvalue", "-invented\tvalue"]
-WORDS = [*INVENTED, *PIECES]
+PIECES += ["inventedA1", "segmentB2", "configurati0n"]
+WORDS = [*INVENTED, *PIECES, "12345678"]
 # name: (body, text that must stay readable)
 SHAPES = {
     "get": ("assert os.environ.get('MISSING_ONE') == 'wanted-get'", "None == 'wanted-get'"),
@@ -79,6 +84,11 @@ UNKNOWN_FORMS = {
     "one_shortened": "assert os.environ['INVENTED_LONG_PATH'] == 'wanted'",
     "one_wrapped": "assert [os.environ['INVENTED_SENTENCE']] == ['wanted']",
     "message": "raise ValueError(os.environ['INVENTED_LINES'])",
+    "split_line": "value = os.environ['INVENTED_SPLIT']\n    print(value[:11])\n    print(value[11:])\n    assert 0",
+    "split_sections": (
+        "value = os.environ['INVENTED_SPLIT']\n    sys.stdout.write(value[:11])\n    sys.stderr.write(value[11:])\n"
+        "    assert 0"
+    ),
 }
 SOURCE = """import json, logging, os, pprint, subprocess, sys, unittest
 
@@ -148,14 +158,19 @@ def test_a_value_is_hidden_in_a_form_that_nothing_recognises(tmp_path, options):
 
 
 def test_ordinary_values_stay_readable(tmp_path):
-    """A folder that exists, a short word and what a test sets itself are no secrets."""
+    """A folder that exists, a word, a number and what a test sets itself stay as they are on their own."""
     bodies = {
         "folder": "assert os.environ['HOME'] == 'wanted'",
+        "word": "configuration = 'configuration'\n    assert configuration == 12345678",
+        "mixed": "assert os.environ['INVENTED_MIXED'] == 1",
         "own": "os.environ['SET_BY_TEST'] = 'set-by-the-test-1'\n    assert os.environ['SET_BY_TEST'] == 'wanted'",
     }
     code, output = nested(tmp_path, ["-p", "tests.hidden_environment"], "-vv", bodies=bodies)
-    readable = [f"'{tmp_path}' == 'wanted'" in output, "'set-by-the-test-1' == 'wanted'" in output]
-    assert (code, readable) == (1, [True, True])
+    stays = [f"'{tmp_path}' == 'wanted'", "'set-by-the-test-1' == 'wanted'", "assert 'configuration' == 12345678"]
+    changed = [text for text in stays if text not in output]
+    assert (code, changed) == (1, [])
+    mixed_is_shown = INVENTED["INVENTED_MIXED"] in output
+    assert not mixed_is_shown
 
 
 def test_the_same_failures_do_show_it_without_the_plugin(tmp_path):
