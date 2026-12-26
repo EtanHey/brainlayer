@@ -4,6 +4,7 @@ The nested tests run in a process whose whole environment is invented. Their out
 assert here: only counts and yes/no answers are, so a failure of this file shows nothing either.
 """
 
+import string
 import subprocess
 import sys
 from pathlib import Path
@@ -11,7 +12,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-VALUE = "planted-value-7f3a"
+VALUE = "planted-value-z9qx"
 LONG = ":".join(f"/invented/long/part-{number}" for number in range(12))
 INVENTED = {
     "PLANTED_VARIABLE": VALUE,
@@ -28,10 +29,12 @@ INVENTED = {
     "INVENTED_ACCENT": "accent\u00e9-invented\tvalue",
 }
 # Names, values, and the ends that pytest keeps of a shortened value.
-PIECES = [VALUE, "7f3a", "another-invented-value", "/invented/long/part-", "/inv", "json-invented-field"]
+PIECES = [VALUE, VALUE[-4:], "another-invented-value", "/invented/long/part-", "/inv", "json-invented-field"]
 PIECES += ["invented-piece", "invented-line", "-invented\\tvalue", "-invented\tvalue"]
 PIECES += ["inventedA1", "segmentB2", "configurati0n"]
-WORDS = [*INVENTED, *PIECES, "12345678"]
+# Match the number as an environment string, never as digits inside an address.
+NUMBER = INVENTED["INVENTED_NUMBER"]
+WORDS = [*INVENTED, *PIECES, repr(NUMBER), f'"{NUMBER}"', f"={NUMBER}"]
 # name: (body, text that must stay readable)
 SHAPES = {
     "get": ("assert os.environ.get('MISSING_ONE') == 'wanted-get'", "None == 'wanted-get'"),
@@ -128,6 +131,10 @@ def per_test(output):
         title, _, text = part.partition("\n")
         blocks[title.strip("_ ").removeprefix("test_")] = text.split("\n====")[0]
     return blocks
+
+
+def test_environment_markers_cannot_match_hex_digits():
+    assert all(set(word) - set(string.hexdigits) for word in WORDS)
 
 
 @pytest.mark.parametrize("options", [("-v", "--tb=short"), ("-vv", "--tb=long", "--showlocals", "-rA"), ("-q", "-rxs")])

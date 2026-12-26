@@ -831,8 +831,9 @@ def test_nonzero_unrecognized_launchd_exit_is_unmeasurable(monkeypatch: pytest.M
     assert "['launchctl', 'print', 'gui/" in result["reason"]
 
 
-def test_jsonl_writer_override_controls_reader_default(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_jsonl_writer_override_controls_reader_default(tmp_path: Path) -> None:
     env, recorder = _command_env(tmp_path)
+    env["BRAINLAYER_OBSERVABILITY_LAUNCHD_OUTPUT"] = str(FIXTURES / "launchd/healthy-dev.txt")
     writer_path = tmp_path / "writer-jsonl.log"
     writer_path.write_bytes((FIXTURES / "logs" / "healthy-dev" / "jsonl-backup.log").read_bytes())
     env.pop("BRAINLAYER_OBSERVABILITY_JSONL_BACKUP_LOG")
@@ -900,7 +901,9 @@ def test_subprocess_error_keeps_document_measured_except_for_backups(
 
 def test_empty_jsonl_writer_override_is_unset(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     env, recorder = _command_env(tmp_path)
-    env.pop("BRAINLAYER_OBSERVABILITY_JSONL_BACKUP_LOG")
+    env["BRAINLAYER_OBSERVABILITY_LAUNCHD_OUTPUT"] = str(FIXTURES / "launchd/healthy-dev.txt")
+    default_log = Path(env.pop("BRAINLAYER_OBSERVABILITY_JSONL_BACKUP_LOG"))
+    monkeypatch.setattr(observability_backup.jsonl_backup, "DEFAULT_LOG_PATH", default_log)
     env["BRAINLAYER_JSONL_BACKUP_LOG_PATH"] = ""
 
     result = build_backups_section(env=env, record_input=recorder, now=NOW)
