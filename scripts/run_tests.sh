@@ -575,6 +575,14 @@ map_changed_files_to_pytests() {
           if [ -f "$TEST_ROOT/$rel" ]; then append_unique "$TEST_ROOT/$rel"; else mapped=0; fi
         done
         ;;
+      src/brainlayer/maintenance_abort.py)
+        # The refusal both sides of maintenance raise. No test_maintenance_abort.py: its exit codes
+        # and its two raisers are what can break. A missing owner escalates to the full suite.
+        mapped=1
+        for rel in test_maintenance_exit_codes.py test_maintenance_control.py test_maintenance_routine.py test_live_service_owners.py; do
+          if [ -f "$TEST_ROOT/$rel" ]; then append_unique "$TEST_ROOT/$rel"; else mapped=0; fi
+        done
+        ;;
       src/brainlayer/scrub_at_rest.py)
         # No test_scrub_at_rest.py; unmapped, a push escalated to the full suite and timed out (2026-11-05).
         mapped=1
