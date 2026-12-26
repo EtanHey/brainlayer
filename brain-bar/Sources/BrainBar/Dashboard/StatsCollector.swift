@@ -214,6 +214,8 @@ final class StatsCollector: ObservableObject {
     @Published private(set) var isSignalCoverageRefreshing = false
     @Published private(set) var lastSignalCoverageError: String?
     @Published private(set) var lastSignalCoverageMeasuredAt: Date?
+    @Published private(set) var lastTextCoverageMeasuredAt: Date?
+    private var textCoverageStore: BrainDatabase.FileIdentity?
 
     private struct BacklogMeasurement: Codable {
         let count: Int
@@ -254,7 +256,7 @@ final class StatsCollector: ObservableObject {
     private let daemonMonitor: DaemonHealthMonitor
     private let watcherProcessProbe: any WatcherProcessProbing
     private let dashboardStatsProvider: DashboardStatsProvider
-    private let signalCoverageProvider: SignalCoverageProvider
+    private let signalCoverageProvider: @Sendable (Bool) throws -> SignalCoverageCounter.Measurement
     private let signalCoverageStartDelay: TimeInterval
     private let signalCoverageRefreshInterval: TimeInterval
     private let windowedBucketsProvider: WindowedBucketsProvider
@@ -343,8 +345,12 @@ final class StatsCollector: ObservableObject {
             )
         }
         let coverageCounter = SignalCoverageCounter(path: dbPath, openConfiguration: databaseOpenConfiguration)
-        self.signalCoverageProvider = signalCoverageProvider ?? { includeTextCounts in
-            try coverageCounter.snapshot(includeTextCounts: includeTextCounts)
+        self.signalCoverageProvider = { includeTextCounts in
+            if let signalCoverageProvider {
+                let store = BrainDatabase.FileIdentity(path: dbPath)
+                return .init(counts: try signalCoverageProvider(includeTextCounts), store: store)
+            }
+            return try coverageCounter.measurement(includeTextCounts: includeTextCounts)
         }
         self.signalCoverageStartDelay = max(0, signalCoverageStartDelay)
         self.signalCoverageRefreshInterval = max(1, signalCoverageRefreshInterval)
@@ -423,10 +429,7 @@ final class StatsCollector: ObservableObject {
         freshnessTicker = nil
         dashboardRefreshTask?.cancel()
         dashboardRefreshTask = nil
-        signalCoverageTask?.cancel()
-        signalCoverageTask = nil
-        signalCoverageGeneration += 1
-        isSignalCoverageRefreshing = false
+        cancelSignalCoverage()
         watcherProcessRefreshTask?.cancel()
         watcherProcessRefreshTask = nil
         watcherProcessRefreshGeneration += 1
@@ -601,10 +604,36 @@ final class StatsCollector: ObservableObject {
     func setShowsTextCoverage(_ shown: Bool) {
         guard showsTextCoverage != shown else { return }
         showsTextCoverage = shown
-        if shown, !stats.textCoverageIsAvailable, lastDataFetchedAt != nil { requestSignalCoverageRefresh(force: false) }
+        if !needsTextCoverage, signalCoverageTask != nil, lastSignalCoverageIncludedText {
+            cancelSignalCoverage()
+            lastSignalCoverageIncludedText = false
+        }
+        if shown, !isStopped, lastDataFetchedAt != nil { requestSignalCoverageRefresh(force: false) }
+    }
+
+    private func cancelSignalCoverage() {
+        signalCoverageTask?.cancel()
+        signalCoverageTask = nil
+        signalCoverageGeneration += 1
+        isSignalCoverageRefreshing = false
+    }
+
+    private func clearTextCoverage() {
+        lastTextCoverageMeasuredAt = nil
+        textCoverageStore = nil
+        guard stats.textCoverageIsAvailable else { return }
+        stats = stats.withSignalCoverage(.init(eligibleChunkCount: stats.signalEligibleChunkCount,
+                                               vectorIndexedChunkCount: stats.vectorIndexedChunkCount))
+    }
+
+    private func invalidateReplacedTextCoverage() {
+        guard lastTextCoverageMeasuredAt != nil, textCoverageStore != BrainDatabase.FileIdentity(path: dbPath) else { return }
+        clearTextCoverage()
+        lastSignalCoverageAttemptedAt = nil
     }
 
     private func requestSignalCoverageRefresh(force: Bool) {
+        invalidateReplacedTextCoverage()
         guard signalCoverageTask == nil else { return }
         let now = nowProvider()
         let includeTextCounts = needsTextCoverage
@@ -615,12 +644,6 @@ final class StatsCollector: ObservableObject {
             return
         }
 
-        // Keep the last vector measurement, but don't advertise text coverage while a new
-        // count is incomplete. Only a successful round can restore the exact-words claim.
-        if includeTextCounts, stats.textCoverageIsAvailable {
-            stats = stats.withSignalCoverage(.init(eligibleChunkCount: stats.signalEligibleChunkCount,
-                                                   vectorIndexedChunkCount: stats.vectorIndexedChunkCount))
-        }
         lastSignalCoverageIncludedText = includeTextCounts
         signalCoverageGeneration += 1
         let generation = signalCoverageGeneration
@@ -636,7 +659,7 @@ final class StatsCollector: ObservableObject {
                 }
             }
             guard !Task.isCancelled else { return }
-            let result: Result<BrainDatabase.SignalCoverageSnapshot, Error> = Result {
+            let result: Result<SignalCoverageCounter.Measurement, Error> = Result {
                 try provider(includeTextCounts)
             }
             await self?.finishSignalCoverageRefresh(result, generation: generation)
@@ -644,16 +667,34 @@ final class StatsCollector: ObservableObject {
     }
 
     private func finishSignalCoverageRefresh(
-        _ result: Result<BrainDatabase.SignalCoverageSnapshot, Error>,
+        _ result: Result<SignalCoverageCounter.Measurement, Error>,
         generation: Int
     ) {
         guard !isStopped, generation == signalCoverageGeneration else { return }
         signalCoverageTask = nil
         isSignalCoverageRefreshing = false
+        invalidateReplacedTextCoverage()
         lastSignalCoverageAttemptedAt = nowProvider()
-        switch result {
+        // A replacement can land after the last read, before the main actor publishes it.
+        let currentStore = BrainDatabase.FileIdentity(path: dbPath)
+        switch result.flatMap({ measurement -> Result<BrainDatabase.SignalCoverageSnapshot, Error> in
+            guard measurement.store == currentStore else { return .failure(SignalCoverageCounter.Failure.storeReplaced) }
+            return .success(measurement.counts)
+        }) {
         case .success(let coverage):
-            stats = stats.withSignalCoverage(coverage)
+            if coverage.hasTextCounts {
+                textCoverageStore = currentStore
+                lastTextCoverageMeasuredAt = lastSignalCoverageAttemptedAt
+                stats = stats.withSignalCoverage(coverage)
+            } else if lastTextCoverageMeasuredAt != nil, stats.textCoverageIsAvailable {
+                // Vector-only rounds must neither erase nor redate the last text measurement.
+                stats = stats.withSignalCoverage(.init(
+                    eligibleChunkCount: coverage.eligibleChunkCount, ftsEligibleChunkCount: stats.ftsEligibleChunkCount,
+                    vectorIndexedChunkCount: coverage.vectorIndexedChunkCount, ftsIndexedChunkCount: stats.ftsIndexedChunkCount,
+                    trigramIndexedChunkCount: stats.trigramIndexedChunkCount))
+            } else {
+                stats = stats.withSignalCoverage(coverage)
+            }
             lastSignalCoverageMeasuredAt = lastSignalCoverageAttemptedAt
             if let checkedAt = lastSignalCoverageMeasuredAt {
                 let measurement = BacklogMeasurement(count: stats.vectorBacklogCount, checkedAt: checkedAt)
@@ -668,6 +709,7 @@ final class StatsCollector: ObservableObject {
             state = PipelineState.derive(daemon: daemon, stats: stats)
             lastSignalCoverageError = nil
         case .failure(let error):
+            clearTextCoverage()
             lastSignalCoverageError = String(describing: error)
         }
         // Asked for while this count ran without them: count them now, not at the next interval.
@@ -804,6 +846,7 @@ final class StatsCollector: ObservableObject {
             }
             requestSignalCoverageRefresh(force: force)
         case .failure(let error):
+            invalidateReplacedTextCoverage()
             stats = applyingWatcherProcessResultIfCurrent(
                 to: stats,
                 candidate: watcherProcess,

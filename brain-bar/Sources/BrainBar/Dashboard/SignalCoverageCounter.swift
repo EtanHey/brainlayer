@@ -36,7 +36,8 @@ final class SignalCoverageCounter: @unchecked Sendable {
     private let openConfiguration: BrainDatabase.OpenConfiguration
     private let now: @Sendable () -> Date
     /// Runs between two pieces, with no transaction open: lets writers in, and lets tests force an order of events.
-    private let betweenPieces: @Sendable () -> Void
+    private let betweenPieces: @Sendable (UInt32) -> Void
+    private let uptime: @Sendable () -> UInt64
 
     private let lock = NSLock()
     private var identity: BrainDatabase.FileIdentity?
@@ -49,23 +50,36 @@ final class SignalCoverageCounter: @unchecked Sendable {
         path: String,
         openConfiguration: BrainDatabase.OpenConfiguration,
         now: @escaping @Sendable () -> Date = { Date() },
-        betweenPieces: @escaping @Sendable () -> Void = { usleep(5_000) }
+        uptime: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+        betweenPieces: @escaping @Sendable (UInt32) -> Void = { usleep($0) }
     ) {
         self.path = path
         self.openConfiguration = openConfiguration
         self.now = now
+        self.uptime = uptime
         self.betweenPieces = betweenPieces
     }
 
     func snapshot(includeTextCounts: Bool = false) throws -> BrainDatabase.SignalCoverageSnapshot {
+        try measurement(includeTextCounts: includeTextCounts).counts
+    }
+
+    struct Measurement: Sendable {
+        let counts: BrainDatabase.SignalCoverageSnapshot
+        let store: BrainDatabase.FileIdentity?
+    }
+
+    func measurement(includeTextCounts: Bool) throws -> Measurement {
         lock.lock()
         defer { lock.unlock() }
+        let counts: BrainDatabase.SignalCoverageSnapshot
         do {
-            return try countOpenedStore(includeTextCounts: includeTextCounts)
+            counts = try countOpenedStore(includeTextCounts: includeTextCounts)
         } catch Failure.storeReplaced {
             // One fresh start on the new store. Nothing counted in the old one is kept.
-            return try countOpenedStore(includeTextCounts: includeTextCounts)
+            counts = try countOpenedStore(includeTextCounts: includeTextCounts)
         }
+        return Measurement(counts: counts, store: identity)
     }
 
     private func countOpenedStore(includeTextCounts: Bool) throws -> BrainDatabase.SignalCoverageSnapshot {
@@ -85,10 +99,13 @@ final class SignalCoverageCounter: @unchecked Sendable {
             guard BrainDatabase.FileIdentity(path: path) == expected else { throw Failure.storeReplaced }
         }
         do {
-            let scan = CoverageScan(database: database) { [betweenPieces] in
-                betweenPieces()
+            var started = uptime()
+            let scan = CoverageScan(database: database) { [betweenPieces, uptime] in
+                let microseconds = (uptime() - started) / 1_000
+                betweenPieces(UInt32(min(250_000, max(5_000, microseconds))))
                 try Task.checkCancellation()
                 try requireSameStore()
+                started = uptime()
             }
             let result = try includeTextCounts ? scan.allCounts() : count(scan)
             try Task.checkCancellation()
@@ -155,9 +172,10 @@ final class SignalCoverageCounter: @unchecked Sendable {
         var unread: [Int64] = []
         current.updateEach { rowid, word in
             guard word & NoteWords.present != 0 else { return }
-            // Archived: it does not count, whatever was known of it, and its text need not be read to know that.
-            if layout.unarchived != nil, word & NoteWords.unarchived == 0 { return }
             let known = notes[rowid]
+            // A falling decay score can move a live note behind the archive cursor.
+            // Verify a disappearance against the note before dropping its eligibility.
+            if layout.unarchived != nil, word & NoteWords.unarchived == 0, known & NoteWords.unarchived == 0 { return }
             if known & NoteWords.comparable == word & NoteWords.comparable {
                 word |= known & NoteWords.eligible
             } else {
@@ -210,6 +228,13 @@ private struct CoverageScan {
     /// table can be stale, and docsize knows only the FTS rowid. Resolve the actual rows through
     /// chunks.id (its primary key) and set one bit per note per index, even across page boundaries.
     func allCounts() throws -> BrainDatabase.SignalCoverageSnapshot {
+        // Fix the population before walking any index. An edit can move an existing
+        // note's FTS entry to the live tail while we are paging.
+        var end: Int64?
+        try database.forEachRow("SELECT rowid FROM chunks ORDER BY rowid DESC LIMIT 1") { end = sqlite3_column_int64($0, 0) }
+        guard let end else {
+            return .init(eligibleChunkCount: 0, vectorIndexedChunkCount: 0, ftsIndexedChunkCount: 0, trigramIndexedChunkCount: 0)
+        }
         let searchable = try database.searchableChunkWhereClause(alias: "c", includeHiddenSources: true)
         let knowledge = try database.knowledgeClassPredicate()
         var matches = NoteWords()
@@ -219,7 +244,7 @@ private struct CoverageScan {
         try members("chunks_fts_trigram", id: "chunk_id") { matches[$0] |= trigram }
 
         var eligible = 0, textEligible = 0, vectors = 0, keywords = 0, trigrams = 0
-        try rows("chunks", selecting: "(\(searchable)), (\(knowledge))") { row in
+        try rows("chunks", through: end, selecting: "(\(searchable)), (\(knowledge))") { row in
             guard sqlite3_column_int(row, 1) != 0 else { return }
             eligible += 1
             let word = matches[sqlite3_column_int64(row, 0)]
@@ -242,24 +267,24 @@ private struct CoverageScan {
         }
     }
 
-    /// Visit a finite rowid range, including negative and zero rowids. No OFFSET or filtering
-    /// before LIMIT. Each statement is finalized (ending its implicit read) before pausing.
-    private func rows(_ table: String, selecting columns: String, visit: (OpaquePointer) -> Void) throws {
-        var end: Int64?
-        try database.forEachRow("SELECT rowid FROM \(table) ORDER BY rowid DESC LIMIT 1") { end = sqlite3_column_int64($0, 0) }
-        guard let end else { return }
+    /// Index walks end on a short page. Only the note walk has a fixed upper bound.
+    /// Each statement is finalized (ending its implicit read) before pausing.
+    private func rows(_ table: String, through end: Int64 = .max, selecting columns: String,
+                      visit: (OpaquePointer) -> Void) throws {
         var next = Int64.min
         while true {
             var last: Int64?
+            var count = 0
             try database.forEachRow("""
                 SELECT c.rowid, \(columns) FROM \(table) AS c
                 WHERE c.rowid BETWEEN \(next) AND \(end) ORDER BY c.rowid LIMIT \(limit)
                 """) { row in
                 last = sqlite3_column_int64(row, 0)
+                count += 1
                 visit(row)
             }
             try pause()
-            guard let last, last < end else { return }
+            guard count == limit, let last, last < end else { return }
             next = last + 1
         }
     }
@@ -295,7 +320,7 @@ private struct CoverageScan {
                 }
             }
             if let key {
-                try read("\(index.column) IS ? AND rowid > \(rowid)", bindKey: true)
+                try read(index.tiePredicate(after: rowid), bindKey: true)
                 if remaining > 0 {
                     let isNull = sqlite3_value_type(key) == SQLITE_NULL
                     try read(index.column + (isNull ? " IS NOT NULL" : " > ?"), bindKey: !isNull)
@@ -311,11 +336,15 @@ private struct CoverageScan {
     }
 }
 
-private struct ChunkIndex: Equatable {
+struct ChunkIndex: Equatable {
     let column: String
     var hint = ""
     var filter = "1"
     var vectorLookup: String?
+
+    func tiePredicate(after rowid: Int64) -> String {
+        "\(column) IS ? AND rowid > \(rowid)"
+    }
 
     func sql(after predicate: String, limit: Int) -> String {
         "SELECT \(column), rowid, \(vectorLookup ?? "0") FROM chunks\(hint) "
