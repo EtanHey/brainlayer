@@ -403,14 +403,25 @@ jobs:
           printf '%s\n' "$output"
           grep -F "No module named 'urllib3'" <<<"$output"
 
-  test:
+  test-part:
+    # The unit suite, split by test file into parts that run side by side (scripts/ci/suite_parts.py).
+    # The required names test (3.11), test (3.12) and test (3.13) belong to the `test` job below.
+    # Four parts: GitHub ran up to 40 of this account's jobs at once (24 Dec 2026), so two PRs fit
+    # with 12 parts each.
+    # What has to change together (tests/test_ci_suite_parts.py fails when one is forgotten):
+    # - the number of parts: `part` below, `--suite-part .../4`, and `--parts 4` in the `test` job;
+    # - the Python versions: `python-version` below and in the `test` job. The names test (3.x) are
+    #   required by the repository ruleset, which nothing here can check: change it there as well.
+    # Steps that run once per Python version belong to part 1, before "Hand over what ran".
+    name: unit part (${{ matrix.python-version }}, ${{ matrix.part }})
     runs-on: ubuntu-latest
-    # 90 = the 4200s unit deadline + ~10 min setup (disk, caches, install: 563s on a passing 3.13 job,
-    # run 51588896031) + ~2 min of post-test gates, with headroom, so the named ci-unit deadline fires first.
-    timeout-minutes: 90
+    # 40 = the 1500s unit deadline + ~10 min setup + ~2 min of once-per-version gates, with headroom,
+    # so the named ci-unit deadline fires first.
+    timeout-minutes: 40
     strategy:
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
+        part: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -426,12 +437,6 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Free runner disk
-        run: |
-          df -h
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL || true
-          df -h
-
       - name: Cache pip
         uses: actions/cache@v4
         with:
@@ -440,6 +445,16 @@ jobs:
           path: ~/.cache/pip/http-v2
           key: ${{ runner.os }}-pip-downloads-v2-${{ hashFiles('pyproject.toml') }}
           restore-keys: ${{ runner.os }}-pip-downloads-v2-
+
+      # numpy<2 has no ready package for 3.13, so pip built it from source for ~180s in every job.
+      # Only a shortcut: pip looks a built package up by its exact source link and interpreter, so an
+      # empty or outdated cache means that it builds again.
+      - name: Cache the numpy package built for 3.13
+        if: matrix.python-version == '3.13'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip/wheels
+          key: ${{ runner.os }}-pip-built-3.13-${{ hashFiles('pyproject.toml') }}
 
       - name: Cache Hugging Face models
         uses: actions/cache@v4
@@ -478,20 +493,40 @@ jobs:
                       time.sleep(delay)
           PY
 
-      # On 2026-12-24 the 3.13 suite took 2913s and 2854s of 3000s on main (runs 51588896031 and
-      # 51557785478), and a 3.12 job was killed at 99% (run 51606019126). 4200s keeps a hard bound.
+      # One full collection without the splitting plugin. The `test` job compares it with what ran.
+      - name: Full collection
+        if: matrix.part == 1
+        env:
+          HF_HUB_OFFLINE: "1"
+          TRANSFORMERS_OFFLINE: "1"
+        run: |
+          mkdir -p "$RUNNER_TEMP/suite"
+          python scripts/ci/run_with_deadline.py --seconds 300 --label ci-collection -- \
+            python -m pytest tests/ --collect-only -q -m "not integration and not live and not crash_sweep" \
+            --ignore=tests/test_eval_framework.py \
+            --ignore=tests/test_follow_up_rewrite.py \
+            --ignore=tests/test_prompt_classification.py \
+            > "$RUNNER_TEMP/suite/full-collection.txt" || { tail -50 "$RUNNER_TEMP/suite/full-collection.txt"; exit 1; }
+          tail -1 "$RUNNER_TEMP/suite/full-collection.txt"
+
+      # The whole suite took 2219s to 3155s in one process (runs 51725621513 and 51809946028), so a
+      # quarter is about 560s to 800s. 1500s keeps a hard bound.
       - name: Unit tests
         env:
           HF_HUB_OFFLINE: "1"
           TRANSFORMERS_OFFLINE: "1"
         run: >
-          python scripts/ci/run_with_deadline.py --seconds 4200 --label ci-unit --
-          pytest tests/ -v --tb=short --timeout=300 --timeout-method=thread -m "not integration and not live and not crash_sweep" -x
+          python scripts/ci/run_with_deadline.py --seconds 1500 --label ci-unit --
+          python -m pytest tests/ -v --tb=short --timeout=300 --timeout-method=thread -m "not integration and not live and not crash_sweep" -x
+          -p scripts.ci.suite_part_plugin --suite-part ${{ matrix.part }}/4
+          --suite-receipt "$RUNNER_TEMP/suite/receipt-${{ matrix.part }}.json"
           --ignore=tests/test_eval_framework.py
           --ignore=tests/test_follow_up_rewrite.py
           --ignore=tests/test_prompt_classification.py
 
+      # The three gates below run in their own process, once per Python version.
       - name: Doctor fixture gate
+        if: matrix.part == 1
         env:
           HF_HUB_OFFLINE: "1"
           TRANSFORMERS_OFFLINE: "1"
@@ -500,6 +535,7 @@ jobs:
           pytest tests/test_doctor.py -v --tb=short --timeout=300 --timeout-method=thread
 
       - name: Isolated eval and hook routing tests
+        if: matrix.part == 1
         env:
           HF_HUB_OFFLINE: "1"
           TRANSFORMERS_OFFLINE: "1"
@@ -512,12 +548,61 @@ jobs:
           -v --tb=short --timeout=300 --timeout-method=thread -x
 
       - name: MCP tool registration
+        if: matrix.part == 1
         env:
           HF_HUB_OFFLINE: "1"
           TRANSFORMERS_OFFLINE: "1"
         run: >
           python scripts/ci/run_with_deadline.py --seconds 600 --label ci-registration --
           pytest tests/test_think_recall_integration.py::TestMCPToolCount -v --tb=short --timeout=300 --timeout-method=thread
+
+      - name: Disk left at the end
+        if: always()
+        run: df -h /  # 63 GB would have been the least free without a cleanup step (run 51834244743)
+
+      # Only a part that passed everything above leaves a receipt.
+      - name: Hand over what ran
+        uses: actions/upload-artifact@v4
+        with:
+          name: suite-${{ matrix.python-version }}-part-${{ matrix.part }}
+          path: ${{ runner.temp }}/suite/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  test:
+    # Required checks. always() and the first step matter: a skipped required check can count as
+    # passed on GitHub, so a failed, cancelled, skipped or missing part has to turn this job red.
+    name: test (${{ matrix.python-version }})
+    needs: test-part
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - name: Require every part to have passed
+        env:
+          PARTS_RESULT: ${{ needs.test-part.result }}
+        run: |
+          echo "unit parts: $PARTS_RESULT"
+          test "$PARTS_RESULT" = success
+
+      - uses: actions/checkout@v4
+
+      - name: Collect what the parts ran
+        uses: actions/download-artifact@v4
+        with:
+          pattern: suite-${{ matrix.python-version }}-part-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/suite
+
+      - name: Every collected test ran in exactly one part
+        run: >
+          python3 scripts/ci/suite_parts.py check --python ${{ matrix.python-version }} --parts 4
+          --full "$RUNNER_TEMP/suite/full-collection.txt" "$RUNNER_TEMP/suite"
 
   crash-sweeps:
     name: crash sweeps
@@ -566,7 +651,7 @@ jobs:
       # Old py3.13 completion intervals: first migration 5.5–13.1s/shard,
       # restart 10.6–20.1s, revert 6.9–18.5s. Observed maxima × all 128 shards
       # estimate 2245s serial; 2400s bounds this gate independently, while
-      # xdist uses available CPUs. The unit job has its own 3000s bound.
+      # xdist uses available CPUs. The unit parts have their own 1500s bound.
       # S24 expands restart to 40 shards (136 total) to retain <=30 cuts/item
       # under Python 3.12 pre-push as well as Python 3.13 CI.
       - name: Exhaustive crash sweeps
