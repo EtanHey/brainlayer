@@ -177,8 +177,8 @@ def test_denied_parent_does_not_stop_the_night(home, job, monkeypatch, tmp_path)
         parent.chmod(0o700)
 
 
-@pytest.mark.parametrize("tool", [".config", ".other", ".hidden"])
-def test_every_unfinished_search_counts_for_three_nights(home, job, night, tool):
+@pytest.mark.parametrize("tool", [".config", ".other"])
+def test_shared_denials_and_depth_limits_count_for_three_nights(home, job, night, tool):
     folder = home / tool
     below = "sub/" * (session_coverage.MAX_DEPTH + 1) if tool == ".other" else "agent/"
     put(home, f"{tool}/{below}sessions/a.jsonl")
@@ -192,7 +192,7 @@ def test_every_unfinished_search_counts_for_three_nights(home, job, night, tool)
     finally:
         folder.chmod(0o700)
     if tool != ".other":
-        assert night(4)[1] == [f"not in the backup: {'agent' if tool == '.config' else tool} 1"]
+        assert night(4)[1] == ["not in the backup: agent 1"]
         assert tool not in job.coverage()["nights_unfinished"]
 
 
@@ -683,3 +683,26 @@ def test_old_files_and_every_large_store_get_their_turn(home, job, night, monkey
         recorded = job.recorded()
         waiting.append(sum(path.as_posix() not in recorded for path in old))
     assert waiting[0] == 5 and waiting[-1] == 0, waiting  # One part of two a night, and tonight's newest.
+
+
+@pytest.mark.parametrize("after_receipt", [False, True])
+def test_timeout_keeps_the_last_completed_measurement_and_its_age(home, job, monkeypatch, after_receipt):
+    put(home, ".grok/sessions/a.jsonl")
+    assert jsonl_backup.main() == 0
+    first = job.coverage()
+    run = jsonl_backup.run_backup
+
+    def timeout(**settings):
+        if after_receipt:
+            run(**settings)
+        raise jsonl_backup.backup_daily.BackupTimeoutError("time limit")
+
+    monkeypatch.setattr(jsonl_backup, "run_backup", timeout)
+    assert jsonl_backup.main() == 124
+    document, due = session_coverage.read_nightly(session_coverage.coverage_path(), job.log)
+    assert due and document == first
+    measured_at = datetime.fromisoformat(first["measured_at"])
+    assert session_coverage.judge(document, now=measured_at + timedelta(hours=24), due=due)[0] == []
+    assert session_coverage.judge(document, now=measured_at + timedelta(hours=55), due=due)[0] == [
+        "session coverage was last measured 55 hours ago"
+    ]

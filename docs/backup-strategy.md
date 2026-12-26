@@ -202,8 +202,9 @@ folder inside every archive ever made, so rows are never moved, removed or inser
   listing has that very archive, by id and checksum. Otherwise the first one is moved aside and sent again.
 - **Unconfirmed nightly uploads** have a hidden `.pending` marker naming the archive and its SHA-256.
   Keep the two together. After a successful night, even one with no new files, the job retries those
-  exact bytes. The original archive date on disk counts toward the three-night alarm. A dated file
-  alone, including a local-only backup, does not authorize an upload.
+  exact bytes. The original archive date on disk counts toward the three-night alarm. A local-only archive
+  has no marker and stays local on a quiet night. If an uploading run reuses the same date,
+  it moves that unconfirmed archive aside and queues it for upload.
 - Store and coverage copies have private, marked folders. After a day the job removes a leftover
   folder only when the marker matches that folder and every entry is an expected regular file.
   It names unmarked or unexpected folders on stderr and leaves them in place.
@@ -240,8 +241,8 @@ part of store bytes, the store with the oldest archive first. The nightly log ro
 
 ### The coverage check
 
-After every run the job measures coverage and writes `session-coverage.json` beside its state file.
-The health sweep only reads that file. `brainlayer health-check` prints it.
+After each completed nightly run the job measures coverage and writes `session-coverage.json` beside its
+state file. The health sweep compares that report with the nightly log. `brainlayer health-check` prints it.
 
 - **Per tool, two integers:** session files on disk and session files in the backup. Codex plain, Codex
   compressed, Codex archived and each Claude account have their own line. One more line says whether
@@ -258,14 +259,16 @@ The health sweep only reads that file. `brainlayer health-check` prints it.
     check, or three runs in a row moved none of the waiting old files;
   - three nights in a row did not finish a search, including an unreadable shared folder or a depth limit;
   - the measurement failed, is older than 54 hours, or is missing for the latest completed nightly run.
-    "Not measured yet" exists only before the first such run.
+    A timeout (exit 124) publishes no report. The check keeps the last completed run's verdict
+    and its original 54-hour clock. "Not measured yet" exists only before the first such run.
 - The nightly log and report share a run ID. During the drain and scan a locked marker beside
   the log identifies the active run. A leftover marker without its lock cannot excuse an old report.
   A file whose identity or change time moved since discovery must still match the archived digest,
   even if the size and modification time match.
 - A known gap is remembered by file. It ends when that file is in a row, has an exception, holds no
   session after all, or is gone. A missing or partial measurement never clears it.
-- **Said, but not red:** old files still waiting, files the next nights still have to look into (one
+- **Said, but not red:** unreadable private folders with no session name or matching source row,
+  old files still waiting, files the next nights still have to look into (one
   night looks into 500 files per tool: half for those that waited longest, half for new ones; a waiting file
   keeps its place when it grows old), what was left out tonight because it kept changing or found no room,
   a Drive listing that failed tonight, links out of the home folder, databases that are not plain SQLite,
@@ -281,16 +284,19 @@ a note with the tool's name.
 
 To leave something out, add a `CoverageException` with a reason; one without a reason is refused. Keep it to
 the folder that holds the copies, never the whole tool. A `*` or `?` stays inside one folder or file name;
-`**/` stands for any number of folders. Left out this way: T3's source copies, tokenlayer's
-own tests, the Codex app's runtime packages, Codex's copies of plugin repositories, skill-creator's test runs
-and Grok Bot's crash records. A session file beside them is still red.
+`**/` stands for any number of folders. The search skips T3 source checkouts named by a full commit and
+fixture scratch, VoiceLayer test homes, Codex plugin marketplace copies, FaceTime call records and
+tokenlayer's versioned tests, live test fixtures and saved ratchet-live checkouts. Session files beside
+these folders still count.
 
 **Not backed up, decision pending:** T3's own database (`~/.t3/userdata/state*.sqlite`) and the Cursor
 app's `state.vscdb`. Both hold login data beside the conversations, and T3's is too large for a daily
 archive. Two more wait: files attached to T3 messages (`~/.t3/userdata/attachments`), which belong to the
 same decision as T3's database, and Codex's `~/.codex/thread_history_*.sqlite`. Codex seems to build that
 store from its session files. It may be left out only once that is tested and every older Codex session is in
-the backup. The check names all four on every run where they exist, as a note and never as a gap.
+the backup. The check names all four on every run where they exist, as a note.
+The search still checks Cursor and T3 attachments for uncovered sessions. The T3 database and Codex
+thread history stay outside discovery while their decisions are pending.
 
 An install whose state file has no receipts yet uploads its files once more on its first run.
 

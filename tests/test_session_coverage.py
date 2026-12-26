@@ -170,11 +170,11 @@ NOT_SESSIONS = (
     f"{TOKENLAYER}/app/{SHA}/tests/fixtures/cursor/native.jsonl",
     f"{TOKENLAYER}/ratchet-live/tests/fixtures/cursor/native.jsonl",
     f"{TOKENLAYER_BACKUP}/ratchet-live/tests/fixtures/cursor/native.jsonl",
-    f"{CODEX_RUNTIME}/runtime/node_modules/@scope/package/package.json",
+    f"{TOKENLAYER}/backups/saved/ratchet-live/recordings/a.jsonl",
     f"{APP_SUPPORT}/FaceTime/Chats/calls.json",
     ".codex/.tmp/marketplaces/a/plugin/threads/checks.json",
-    ".local/share/skill-creator-evals/run/sessions/a.jsonl",
-    f"{APP_SUPPORT}/Grok Bot/dune-reliability/sessions/a.clean.json",
+    ".t3/fixture-scratch/sessions/a.jsonl",
+    ".vlv/voicelayer-run-tests.3859/sessions/a.jsonl",
 )
 
 
@@ -196,13 +196,13 @@ def test_a_codex_thread_store_waits_for_a_decision_also_when_it_cannot_be_read(h
     assert path.as_posix() not in memory.read_text()
 
 
-def test_t3_attachments_wait_for_a_decision_as_a_whole_folder(home, tmp_path):
+def test_a_pending_attachment_decision_does_not_hide_a_session(home, tmp_path):
     put(home, ".t3/userdata/attachments/thread/a.jsonl")
     memory = tmp_path / "memory.json"
     assert red(measured(home, pending=[], memory_path=memory)) == ["not in the backup: .t3 1"]
 
     document = measured(home, memory_path=memory)
-    assert red(document) == [], "the gap an earlier night remembered ends too"
+    assert red(document) == ["not in the backup: .t3 1"]
     assert list(document["decision_pending"]) == ["t3 attachments"]
 
 
@@ -217,10 +217,10 @@ def test_t3_attachments_wait_for_a_decision_as_a_whole_folder(home, tmp_path):
         (f"{TOKENLAYER}/app/sessions/a.jsonl", "tokenlayer"),
         (f"{TOKENLAYER}/app/{SHA}/sessions/a.jsonl", "tokenlayer"),
         (f"{TOKENLAYER}/app/notes/tests/a.jsonl", "tokenlayer"),
-        (f"{TOKENLAYER}/backups/notes/ratchet-live/tests/a.jsonl", "tokenlayer"),
+        (f"{TOKENLAYER}/ratchet-live/tests/sessions/a.jsonl", "tokenlayer"),
         (f"{TOKENLAYER}/ratchet-live/sessions/a.jsonl", "tokenlayer"),
         (f"{TOKENLAYER}/backups/sessions/a.jsonl", "tokenlayer"),
-        (f"{TOKENLAYER_BACKUP}/ratchet-live/sessions/a.jsonl", "tokenlayer"),
+        (f"{TOKENLAYER_BACKUP}/sessions/a.jsonl", "tokenlayer"),
         (f"{APP_SUPPORT}/Codex/artifact-sessions/a.json", "Codex"),
         (f"{APP_SUPPORT}/Codex/artifact-sessions/runtime-generations/a.json", "Codex"),
         (f"{CODEX_RUNTIME}/a.json", "Codex"),
@@ -331,9 +331,6 @@ def test_a_finished_session_in_no_archive_turns_the_row_red(home):
     "relative, name",
     [
         pytest.param(".t3/userdata/statev2.sqlite", "t3 database", id="t3-same-as-in-1.6.36"),
-        pytest.param(
-            f"{APP_SUPPORT}/Cursor/User/globalStorage/state.vscdb", "cursor app database", id="cursor-same-as-in-1.6.36"
-        ),
         pytest.param(".codex/thread_history_1.sqlite", "codex thread history", id="codex-new-after-1.6.36"),
     ],
 )
@@ -445,7 +442,9 @@ def test_the_health_sweep_reads_the_file_and_names_the_tool(home, tmp_path):
     )
 
     issues = [issue for issue in result.issues if issue.code == session_coverage.GAP_CODE]
-    assert [(issue.severity, issue.message) for issue in issues] == [("critical", "not in the backup: .newagent 1")]
+    assert [(issue.severity, issue.message) for issue in issues] == [
+        ("critical", "not in the backup: .newagent 1, Cursor 1")
+    ]
     assert result.to_dict()["session_coverage"]["tools"]["codex"] == {"on_disk": 0, "in_backup": 0}
     assert codes_by_check(result).get("transcripts") and session_coverage.GAP_CODE in DATA_LOSS_CODES
     _, shown, context = classify_issues(result)
@@ -789,3 +788,103 @@ def test_a_finished_archive_drive_never_confirmed_is_red_after_three_nights(home
     assert session_coverage.judge(document, now=now) == ([], ["finished archives not sent yet: 1"])
     document["measured_at"] = (now + timedelta(days=2)).isoformat()
     assert session_coverage.judge(document, now=now + timedelta(days=2))[0] == ["finished archives not sent yet: 1"]
+
+
+@pytest.mark.parametrize("relative", [".bun-crash", ".bun/.bun-crash"])
+def test_a_denied_private_folder_stays_a_note(home, tmp_path, relative):
+    folder = home / relative
+    folder.mkdir(parents=True)
+    folder.chmod(0)
+    tool = relative.split("/")[0]
+    try:
+        for _ in range(30):
+            document = measured(home, memory_path=tmp_path / "memory.json")
+            assert red(document) == []
+            assert f"could not be searched to the end: {tool}" in notes(document)
+            assert tool not in document["nights_unfinished"]
+    finally:
+        folder.chmod(0o700)
+
+
+def test_a_denied_folder_inside_a_source_row_is_red_without_a_session_name(home):
+    folder = put(home, ".grok/work/a.jsonl").parent
+    folder.chmod(0)
+    try:
+        assert "could not be checked: grok 1" in red(measured(home))
+    finally:
+        folder.chmod(0o700)
+
+
+@pytest.mark.parametrize(
+    "folder, similar",
+    [
+        (T3_COPY, f".t3/source/{SHA}x"),
+        (".t3/fixture-scratch", ".t3/fixture-scratch-old"),
+        (".vlv/voicelayer-run-tests.3859", ".vlv/voicelayer-run-tests-old.3859"),
+        (".codex/.tmp/marketplaces", ".codex/.tmp/marketplaces-old"),
+        (f"{TOKENLAYER}/app/{SHA}/tests", f"{TOKENLAYER}/app/{SHA}/tests-old"),
+        (f"{TOKENLAYER}/ratchet-live/tests/fixtures", f"{TOKENLAYER}/ratchet-live/tests/fixtures-old"),
+        (f"{TOKENLAYER_BACKUP}/ratchet-live", f"{TOKENLAYER_BACKUP}/ratchet-live-old"),
+        (f"{APP_SUPPORT}/FaceTime", f"{APP_SUPPORT}/FaceTime Agent"),
+    ],
+)
+def test_only_the_named_copy_is_exempt_even_below_the_depth_limit(home, folder, similar):
+    put(home, f"{folder}/sessions/copy.jsonl")
+    put(home, folder + "/sub" * (session_coverage.MAX_DEPTH + 1) + "/sessions/deep.jsonl")
+    assert red(measured(home)) == []
+    put(home, f"{Path(folder).parent}/sessions/beside.jsonl")
+    put(home, f"{similar}/sessions/other.jsonl")
+    document = measured(home)
+    assert sum(document["uncovered"].values()) == 2
+    assert document["incomplete"] == []
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        ".grok/agent-host-daemon/sessions/a.json",
+        ".gemini/antigravity-cli/other.jsonl",
+        ".t3/userdata/device/agent-device/sessions/a.json",
+        ".t3/dev/sessions/a.jsonl",
+        f"{APP_SUPPORT}/Cursor/sessions/a.json",
+        f"{CODEX_RUNTIME}/runtime/node_modules/a/package.json",
+        f"{APP_SUPPORT}/Grok Bot/dune-reliability/sessions/a.clean.json",
+        ".local/share/skill-creator-evals/run/sessions/a.jsonl",
+    ],
+)
+def test_possible_sessions_remain_visible(home, relative):
+    put(home, relative)
+    assert sum(measured(home)["uncovered"].values()) == 1
+
+
+@pytest.mark.parametrize("suffix", ["jsonl", "sqlite"])
+def test_a_file_gone_at_digest_time_is_neither_on_disk_nor_missing(home, monkeypatch, suffix):
+    path = put(home, f".grok/sessions/finished.{suffix}", age=3 * DAY)
+    files = state_of(path)
+    original = Path.open
+
+    def disappear(target, *args, **kwargs):
+        if target == path:
+            path.unlink(missing_ok=True)
+        return original(target, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", disappear)
+    document = measured(home, files)
+    assert not path.exists()
+    assert "grok" not in document["tools"]
+    assert red(document) == []
+
+
+def test_only_timeouts_can_skip_a_report_after_a_failed_run(home, tmp_path):
+    log = tmp_path / "nightly.log"
+    report = tmp_path / "report.json"
+    first = {session_coverage.DUE_FIELD: 1, "run_id": "a" * 32}
+    failure = {**first, "run_id": "b" * 32, "status": "failed", "error": "timed out after 7200s"}
+    document = {**measured(home), "run_id": first["run_id"]}
+    session_coverage.write(report, document)
+    log.write_text(json.dumps(first) + "\n" + json.dumps(failure) + "\n")
+    assert session_coverage.read_nightly(report, log) == (document, True)
+    ordinary = {**failure, "run_id": "c" * 32, "traceback": "ordinary failure"}
+    log.write_text(json.dumps(ordinary) + "\n" + json.dumps(failure) + "\n")
+    latest, due = session_coverage.read_nightly(report, log)
+    assert due and "no report" in latest["error"]

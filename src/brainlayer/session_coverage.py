@@ -58,7 +58,7 @@ from .session_stores import DAMAGED, LOGIN, TOO_LARGE, UNREADABLE, LeftOut, has_
 SCHEMA_VERSION = 1
 COVERAGE_FILE = "session-coverage.json"
 MEMORY_FILE = "session-coverage-memory.json"
-# In every nightly row of the backup log from the version that measures coverage: a measurement is due.
+# Identifies nightly rows from versions that measure coverage. Exit 124 never reaches publication.
 DUE_FIELD = "session_coverage_schema"
 GAP_CODE = "session_coverage_gap"
 # A tool nobody used for a month is not losing sessions tonight.
@@ -132,23 +132,15 @@ EXCEPTIONS: tuple[CoverageException, ...] = (
     CoverageException(
         f"{_APP_SUPPORT}/Claude/**/*.json", "labels and settings beside the covered transcripts; some hold login data"
     ),
+    CoverageException(".t3/fixture-scratch/*", "T3 test fixtures with invented sessions"),
+    CoverageException(".vlv/voicelayer-run-tests.?*/*", "temporary homes made by VoiceLayer's test runner"),
     CoverageException(".t3/userdata/logs", "T3's event log; the same messages are in its database"),
     CoverageException(f".t3/source/{_COMMIT}", "a copy of T3's own source code, with its test recordings"),
-    *(
-        CoverageException(f"{_TOKENLAYER}/{folder}/tests", "tokenlayer's own code; made-up sessions for its tests")
-        for folder in (f"app/{_COMMIT}", "ratchet-live", "backups/after-merge-????????T??????Z/ratchet-live")
-    ),
-    CoverageException(
-        f"{_APP_SUPPORT}/Codex/artifact-sessions/runtime-generations/generation-??????/runtime/node_modules",
-        "installed packages of the Codex app's runtime",
-    ),
+    CoverageException(f"{_TOKENLAYER}/app/{_COMMIT}/tests", "test data in a tokenlayer source checkout"),
+    CoverageException(f"{_TOKENLAYER}/ratchet-live/tests/fixtures", "tokenlayer's recorded test inputs"),
+    CoverageException(f"{_TOKENLAYER}/backups/?*/ratchet-live", "saved copies of tokenlayer code and test data"),
     CoverageException(".codex/.tmp/marketplaces", "checked-out copies of plugin repositories"),
-    CoverageException(
-        ".local/share/skill-creator-evals", "test runs with invented memories; the results are in that repository"
-    ),
-    CoverageException(
-        f"{_APP_SUPPORT}/Grok Bot/dune-reliability", "the app's own crash and restart records, no conversations"
-    ),
+    CoverageException(f"{_APP_SUPPORT}/FaceTime", "Apple's calling app stores calls between people"),
     CoverageException(f"{_APP_SUPPORT}/com.apple.*", "macOS data; reading it can ask for permission"),
     CoverageException(f"{_APP_SUPPORT}/AddressBook", "contacts; reading them asks for permission"),
     CoverageException(f"{_APP_SUPPORT}/CallHistory*", "phone calls; reading them asks for permission"),
@@ -158,7 +150,7 @@ EXCEPTIONS: tuple[CoverageException, ...] = (
     CoverageException(f"{_APP_SUPPORT}/Knowledge", "macOS usage data; reading it asks for permission"),
     *(
         CoverageException(f"{_APP_SUPPORT}/{name}", "chats between people, not agent sessions")
-        for name in ("Slack", "discord", "Signal", "WhatsApp", "Telegram*", "Beeper*", "zoom.us", "FaceTime")
+        for name in ("Slack", "discord", "Signal", "WhatsApp", "Telegram*", "Beeper*", "zoom.us")
     ),
     *(
         CoverageException(f"{_APP_SUPPORT}/{name}", "a web browser's own data")
@@ -174,6 +166,7 @@ class PendingDecision:
     name: str
     pattern: str  # home-relative, a store or a whole folder
     reason: str
+    scan: bool = False  # A decision about archiving need not suppress discovery.
 
 
 PENDING: tuple[PendingDecision, ...] = (
@@ -186,6 +179,7 @@ PENDING: tuple[PendingDecision, ...] = (
         "cursor app database",
         f"{_APP_SUPPORT}/Cursor/User/globalStorage/state.vscdb",
         "keeps the account's login tokens in the same file as its chats",
+        scan=True,
     ),
     PendingDecision(
         "codex thread history",
@@ -196,6 +190,7 @@ PENDING: tuple[PendingDecision, ...] = (
         "t3 attachments",
         ".t3/userdata/attachments",
         "files attached to T3 messages; decided together with T3's database",
+        scan=True,
     ),
 )
 
@@ -348,6 +343,7 @@ class _Search:
         self.not_sqlite: Counter[str] = Counter()  # databases in a format of their own
         self.unread: Counter[str] = Counter()  # files a later night has to look into
         self.private: Counter[str] = Counter()  # left out because of their name
+        self.hidden: set[str] = set()  # denied folders with no evidence of sessions
         self.partial: set[str] = set()  # tools not searched to the end
 
     def run(self, deadline: float) -> None:
@@ -401,11 +397,14 @@ class _Search:
 
     def _hidden(self, folder: Path, name: str, in_sessions: bool) -> None:
         """A folder that cannot be listed: red when a listed row or its own name says it can hold sessions."""
-        self.partial.add(name)
         row = next((root for root in self.roots if may_hold(root, folder)), None)
+        if row is None and not in_sessions:
+            self.hidden.add(name)
+            return
+        self.partial.add(name)
         if row is not None and folder not in row.path.parents:
             name = row.label(folder / "file")
-        self.unchecked[name] += row is not None or in_sessions
+        self.unchecked[name] += 1
 
     def _file(self, entry: os.DirEntry[str], path: str, tool: str, in_sessions: bool) -> None:
         name = entry.name.lower()
@@ -548,10 +547,15 @@ class _Listed:
             if isinstance(files.get(source.path.as_posix()), dict)
         }
         grouped: dict[tuple[int, str], list[SourceFile]] = {}
+        self.saved: set[Path] = set()
         for source in sources:
+            try:
+                if self._matches(source):
+                    self.saved.add(source.path)
+            except FileNotFoundError:
+                continue  # The file disappeared during its digest read. Count only surviving members.
             grouped.setdefault((source.root_index, sqlite_main(source.path.as_posix())), []).append(source)
         self.units = list(grouped.values())
-        self.saved = {source.path for source in sources if self._matches(source)}
 
     def _held(self, source: SourceFile) -> dict[str, Any] | None:
         """The entry of an archive that Drive has with the right checksum, of this file or an older one."""
@@ -576,7 +580,7 @@ class _Listed:
                 digest == entry.get("sha256")
                 and source_identity(path, path.stat(), store=source.store) == source.identity
             )
-        except BackupTimeoutError:
+        except (BackupTimeoutError, FileNotFoundError):
             raise
         except OSError:
             return False
@@ -711,7 +715,12 @@ def measure(
 
     excepted = [
         *exceptions,
-        *(CoverageException(item.pattern + end, item.reason) for item in pending for end in ("", *SQLITE_SIDECARS)),
+        *(
+            CoverageException(item.pattern + end, item.reason)
+            for item in pending
+            if not item.scan
+            for end in ("", *SQLITE_SIDECARS)
+        ),
     ]
     covered = {str(source.resolved) for source in sources} | skipped.paths
     # Each store read owns its marked copy folder. No enclosing tree to remove recursively.
@@ -732,7 +741,7 @@ def measure(
         "unchecked": dict(Counter(found["unchecked"]) + Counter(listed.unchecked(left_out))),
         "overdue": listed.overdue(),
         "decision_pending": {item.name: item.reason for item in pending if any(home.glob(item.pattern))},
-        "incomplete": sorted(search.partial),
+        "incomplete": sorted(search.partial | search.hidden),
         "nights_unfinished": dict(memory.unfinished),
         "unread": found["unread"],
         "not_sqlite": found["not_sqlite"],
@@ -799,18 +808,34 @@ def _publishing(log_path: Path, run_id: str) -> bool:
 
 
 def _logged_runs(log_path: Path) -> Iterator[dict[str, Any]]:
-    """Newest first, omitting retention events. Legacy receipts still make a measurement due."""
+    """Completed runs newest first. Legacy receipts still make a measurement due."""
     try:
         lines = log_path.expanduser().read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return
+    timed_out: set[str] = set()
     for line in reversed(lines):
         if DUE_FIELD in line:
             try:
                 row = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(row, dict) and DUE_FIELD in row:
+            if not isinstance(row, dict) or DUE_FIELD not in row:
+                continue
+            run_id = row.get("run_id")
+            # Older timeout receipts have only the terminal error, unlike ordinary failures with a traceback.
+            legacy_timeout = (
+                "exit_code" not in row
+                and row.get("status") == "failed"
+                and "traceback" not in row
+                and re.fullmatch(r"timed out after [0-9]+s", str(row.get("error")))
+            )
+            if row.get("exit_code") == 124 or legacy_timeout:
+                # The alarm can fire after the backup logged its receipt but before it returned.
+                if isinstance(run_id, str):
+                    timed_out.add(run_id)
+                continue
+            if not isinstance(run_id, str) or run_id not in timed_out:
                 yield row
 
 

@@ -679,3 +679,31 @@ def test_an_emptied_drive_folder_counts_on_the_same_night_even_if_nothing_can_be
 
     assert jsonl_backup.main() == 1
     assert job.coverage()["tools"]["claude"] == {"on_disk": 1, "in_backup": 0}
+
+
+def test_resuming_an_older_archive_preserves_tonights_damage_reason(home, job, monkeypatch):
+    path = put(home, ".grok/sessions/s.sqlite")
+    job.fail_on = "claude"
+    assert jsonl_backup.main() == 1
+    path.write_bytes(b"SQLite format 3\0" + b"junk" * 500)
+    next_night(monkeypatch)
+    job.fail_on = None
+    assert jsonl_backup.main() == 0
+    assert job.backlog_rows()[-1]["resumed"] is True
+    assert job.coverage()["unchecked"] == {"grok": 1}
+
+
+def test_orphan_marker_cannot_claim_a_new_archive_for_the_same_date(home, job, monkeypatch):
+    next_night(monkeypatch)
+    job.staging.mkdir()
+    archive = job.staging / f"claude-jsonl-{NIGHT_TWO}.tar.gz"
+    orphan = jsonl_backup._pending_marker(archive, "a" * 64)
+    orphan.touch()
+    unrelated = jsonl_backup._pending_marker(archive, "b" * 64)
+    unrelated.write_bytes(b"keep")
+    put(home, ".grok/sessions/a.jsonl")
+    assert jsonl_backup.main() == 0
+    assert not orphan.exists()
+    assert unrelated.read_bytes() == b"keep"
+    assert archive.is_file() and job.names == [archive.name]
+    assert job.coverage()["backlog"]["archives_not_sent"] == 0

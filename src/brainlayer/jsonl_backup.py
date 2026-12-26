@@ -2362,6 +2362,19 @@ def _forget_pending(path: Path, digest: str) -> None:
         marker.unlink(missing_ok=True)
 
 
+def _clear_orphan_markers(path: Path) -> None:
+    """A previous writer may have stopped between touching its marker and publishing the archive."""
+    if not re.fullmatch(r"claude-jsonl-\d{4}-\d{2}-\d{2}\.tar\.gz", path.name):
+        return
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        for marker in path.parent.glob(f".{path.name}.*.pending"):
+            digest = marker.name.removeprefix(f".{path.name}.").removesuffix(".pending")
+            if re.fullmatch(r"[a-f0-9]{64}", digest):
+                _forget_pending(path, digest)
+
+
 def _pending_nights(staging_dir: Path, state: Mapping[str, Any]) -> Iterator[Path]:
     # Never infer upload permission from a dated filename alone (shared folders, local-only runs).
     for marker in staging_dir.glob(".claude-jsonl-*.tar.gz.*.pending"):
@@ -2502,7 +2515,8 @@ def run_backup(
             raise ValueError("pending nightly archive has changed")
         bundle = _read_bundle(resume, roots)
         # Whether or not it can be sent now, its files must not go into another part tonight.
-        left_out.update({source.path.as_posix(): PARKED for source in bundle.sources})
+        for source in bundle.sources:
+            left_out.setdefault(source.path.as_posix(), PARKED)
         already_left_out.update(left_out)
         candidates = bundle.sources
     elif backlog:
@@ -2671,6 +2685,8 @@ def run_backup(
     if changed:
         if upload:
             _keep_unproven_archive(staging_dir, date_stamp, state, surviving_archives if listed else {}, now=now)
+        if not backlog:
+            _clear_orphan_markers(staging_dir / f"claude-jsonl-{date_stamp}.tar.gz")
         bundle = _new_bundle(
             changed,
             staging_dir,
@@ -2980,6 +2996,7 @@ def _run_nightly(settings: dict[str, Any], timeout_seconds: int | None) -> tuple
             "uploaded": False,
             "verified": False,
             "error": f"timed out after {timeout_seconds}s",
+            "exit_code": 124,
             "run_id": settings["run_id"],
             session_coverage.DUE_FIELD: session_coverage.SCHEMA_VERSION,
         }

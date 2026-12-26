@@ -19,7 +19,7 @@
 - Groq rate limiter for enrichment backend (#68)
 
 ### Fixed
-- Transcript coverage now flags missing nightly reports and rewritten sessions, counts incomplete searches, and checks databases on private copies. An inaccessible source no longer stops other tools' backups.
+- Transcript coverage flags missing reports for completed nights and rewritten sessions, checks databases on private copies, and keeps looking for gaps when a tool is inaccessible. Test copies and unrelated private folders no longer trigger the three-night alarm.
 - Transcript backups keep unmarked scratch folders, retry unconfirmed nightly archives even after source rotation, and protect the free-space reserve while packing older sessions.
 - BrainBar's backup busy rejection now carries a structured `error.data.brainlayer_error_code = "backup_snapshot_busy"` (`admitted: false`). The backup client treats that code, the legacy message, or an `isError` tool result that wraps either as busy, so a wrapped rejection no longer unlinks a still-running earlier VACUUM INTO target. `initialize` reports `serverInfo.backupSnapshotInProgress`. An aged, unmarked attempt from the current writer epoch is reclaimed only when BrainBar positively reports no snapshot in progress in that same epoch. A missing, unknown or restarted status keeps the attempt (Refs #1413).
 - `brain_graph.py`: replaced correlated subquery with literal `'claude_code'` — eliminates N+1 subquery on large DBs (PR #62)
