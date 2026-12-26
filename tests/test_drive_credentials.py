@@ -53,7 +53,7 @@ def test_missing_owned_token_copies_legacy_once_without_removing_it(tmp_path):
         token_path=owned,
         client_path=client,
         legacy_token_path=legacy,
-        credentials_class=FakeCredentials,
+        credentials_class=UnchangedCredentials,
         request_factory=object,
     )
     assert json.loads(owned.read_text())["access_token"] == "old"
@@ -64,7 +64,7 @@ def test_missing_owned_token_copies_legacy_once_without_removing_it(tmp_path):
         token_path=owned,
         client_path=client,
         legacy_token_path=legacy,
-        credentials_class=FakeCredentials,
+        credentials_class=UnchangedCredentials,
         request_factory=object,
     )
     assert json.loads(owned.read_text())["access_token"] == "old"
@@ -88,6 +88,11 @@ class FakeCredentials:
 class UnchangedCredentials(FakeCredentials):
     def refresh(self, request):
         pass
+
+
+class RevokedCredentials(FakeCredentials):
+    def refresh(self, request):
+        raise RuntimeError("invalid_grant secret-payload")
 
 
 @pytest.mark.parametrize("hours_left", [48, 24, 0.5])
@@ -213,7 +218,8 @@ def test_refresh_replaces_token_atomically_and_private(tmp_path, monkeypatch):
     real_replace = os.replace
 
     def observed_replace(source, destination):
-        replacements.append((Path(source), Path(destination), Path(source).stat().st_mode & 0o777))
+        if Path(destination) == token:  # the alert file is replaced the same way
+            replacements.append((Path(source), Path(destination), Path(source).stat().st_mode & 0o777))
         real_replace(source, destination)
 
     monkeypatch.setattr(drive_credentials.os, "replace", observed_replace)
@@ -445,7 +451,9 @@ def test_reported_deadline_controls_status(tmp_path, monkeypatch):
     assert expiring["state"] == "expiring"
     assert expiring["expires_at"] == expires.isoformat()
     assert 0 < expiring["days_left"] < 1
-    assert drive_credentials.credential_status(now=expires, **kwargs)["state"] == "invalid"
+    # Google serves the grant at its deadline and names no other: the stored one no longer counts.
+    served = drive_credentials.credential_status(now=expires, **kwargs)
+    assert (served["state"], served["expires_at"]) == ("valid", None)
 
 
 def test_cli_status_json_and_auth_json_are_single_payloads(monkeypatch):
@@ -511,7 +519,7 @@ def test_consent_warning_names_exact_expiry_without_changing_gate(tmp_path, hour
     kwargs = dict(
         token_path=token,
         client_path=client,
-        credentials_class=UnchangedCredentials,
+        credentials_class=RevokedCredentials if hours_left <= 0 else UnchangedCredentials,
         request_factory=object,
         now=expires - timedelta(hours=hours_left),
         alert_reporter=lambda *args: alerts.append(args),
@@ -690,11 +698,11 @@ def test_status_retryable_refresh_error_keeps_local_consent_clock(
     assert result["state"] == ("invalid" if expected == "invalid" else "unknown") and result["expires_at"] == deadline
     assert "private-payload" not in json.dumps(result)
     assert token.read_bytes() == before
-    if expected == "invalid":  # the local clock already ran out; no refresh is attempted
-        assert endpoint.calls == 0
-        assert result["reason"] == f"Drive access expired at {deadline}: Reconnect in BrainBar"
-        return
     assert endpoint.calls == 3 and len(no_backoff_sleep) == 2  # google-auth's own retries ran first
+    if expected == "invalid":  # Google gave no answer, so the local clock that ran out decides
+        assert result["reason"] == f"Drive access expired at {deadline}: Reconnect in BrainBar"
+        assert alerts == [("drive-consent", result["reason"])]
+        return
     assert alerts == []  # a temporary failure neither raises nor clears a consent alert
     assert result["days_left"] == pytest.approx(days_left, abs=1e-3)
     if expected == "expiring":
@@ -727,10 +735,11 @@ def test_status_permanent_refresh_rejection_stays_invalid(
     assert "private-payload" not in json.dumps(result)
 
 
-def test_backup_job_retryable_refresh_error_is_refresh_failed_not_consent(tmp_path, no_backoff_sleep):
+@pytest.mark.parametrize("days_left", [4, -1])
+def test_backup_job_retryable_refresh_error_is_refresh_failed_not_consent(tmp_path, no_backoff_sleep, days_left):
     from brainlayer import drive_credentials, health_verdict
 
-    token, client = _stale_deadline_token(tmp_path, datetime.now(UTC) + timedelta(days=4))
+    token, client = _stale_deadline_token(tmp_path, datetime.now(UTC) + timedelta(days=days_left))
     alerts = []
     with pytest.raises(drive_credentials.DriveCredentialError) as caught:
         drive_credentials.load_credentials(
@@ -789,7 +798,7 @@ def test_reported_deadline_requires_no_mode(tmp_path, monkeypatch, days_left):
     status = drive_credentials.credential_status(
         token_path=token,
         client_path=client,
-        credentials_class=FakeCredentials,
+        credentials_class=FakeCredentials if days_left > 0 else RevokedCredentials,
         request_factory=object,
         now=expires - timedelta(days=days_left),
         alert_reporter=lambda *args: alerts.append(args),
@@ -915,7 +924,7 @@ def test_token_response_observer_never_fails_the_refresh_on_an_unreadable_body()
 @pytest.mark.parametrize("reported", ["private-invalid-lifetime", [], {}, 1e300, float("nan"), float("inf"), True])
 def test_bad_lifetime_metadata_does_not_break_or_reclassify_real_refresh(tmp_path, caplog, reported):
     status, stored, deadline = _refresh_with_known_grant(tmp_path, {"refresh_token_expires_in": reported})
-    assert stored["access_token"] == "new"
+    assert stored["access_token"] == "old"  # a check asks Google but leaves the access token to the jobs
     assert stored["refresh_expires_at"] == deadline
     assert status["state"] == "valid" and status["expires_at"] == deadline
     assert "private-invalid-lifetime" not in caplog.text
@@ -924,14 +933,14 @@ def test_bad_lifetime_metadata_does_not_break_or_reclassify_real_refresh(tmp_pat
 @pytest.mark.parametrize("response", [{}, {"refresh_token_expires_in": None}])
 def test_refresh_without_reported_lifetime_preserves_google_deadline(tmp_path, response):
     status, stored, deadline = _refresh_with_known_grant(tmp_path, response)
-    assert stored["access_token"] == "new"
+    assert stored["access_token"] == "old"  # a check asks Google but leaves the access token to the jobs
     assert stored["refresh_expires_at"] == deadline
     assert status["state"] == "valid" and status["expires_at"] == deadline
 
 
 def test_explicit_refresh_lifetime_still_replaces_the_known_deadline(tmp_path):
     status, stored, deadline = _refresh_with_known_grant(tmp_path, {"refresh_token_expires_in": 3600})
-    assert stored["access_token"] == "new"
+    assert stored["access_token"] == "old"  # a check asks Google but leaves the access token to the jobs
     assert stored["refresh_expires_at"] != deadline
     assert status["state"] == "expiring" and status["days_left"] == 3600 / 86400
 

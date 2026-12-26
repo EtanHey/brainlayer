@@ -899,11 +899,24 @@ and cannot guarantee removal of unknown credential formats.
 
 Google's token response determines the grant lifetime. Authorization and successful
 refreshes store `refresh_expires_at`: an explicit UTC deadline when Google returns
-`refresh_token_expires_in`, or `"permanent"` when it omits that field.
+`refresh_token_expires_in`; an authorization without that field stores `"permanent"`.
 Older tokens without this metadata have an unknown lifetime until their next refresh;
 `consented_at` is metadata and never implies a deadline. Status warns within two days
-of a reported deadline. An expired reported deadline or an actual `invalid_grant`
-requires reconnecting in BrainBar.
+of a reported deadline. An actual `invalid_grant` requires reconnecting in BrainBar. A
+stored deadline that has passed refuses nothing by itself, since the clock may have been
+wrong: a check or a job asks Google, and a good answer replaces the stored deadline, or
+removes it when Google names none. If Google cannot be reached, the status still says
+expired and a job fails as offline.
+
+`brainlayer backup auth --status` asks Google whether the sign-in still works, however
+fresh the access token is. It answers without asking when the sign-in is missing or
+unreadable. The deadline it reports is the one Google just gave. It saves the token file
+only when Google names a first deadline, when the stored one has passed or is more than a
+minute off, never for a new access token alone; a backup job always asks Google for its
+own. With `--json`, `saved_inode` in a `valid` or `expiring` answer is the inode of the
+file the check wrote, or `null`. BrainBar checks at launch, every 30 minutes, when a Drive view opens on an answer older than a
+minute, and once after somebody else replaces the token file; it uses `saved_inode` to
+skip the check's own save.
 
 ### Daily Drive upload recovery
 
