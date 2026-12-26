@@ -88,7 +88,10 @@ def test_direct_mode_keeps_the_batch_after_a_failed_rollback(tmp_path, quarantin
         patch.setattr(drain, "_record_watcher_liveness", fail)
         for _ in range(5):
             indexer.flush()
-            assert (confirmed, indexer._buffer) == ([], batch)
+            # A single failed note waits on its file's own held list, a refused batch in the buffer.
+            held = [item for items in indexer.failed_sources.values() for item in items]
+            assert (confirmed, held + indexer._buffer) == ([], batch)
+            assert indexer.retained_failed_input_count() == count
     assert not quarantine.exists()
     flush.close()  # rolls the unfinished row back
     indexer.on_flush = create_flush_callback(db, arbitrated=False)
