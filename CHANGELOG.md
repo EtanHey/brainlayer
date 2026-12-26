@@ -32,7 +32,6 @@
 - Search validation hardened with backfill coverage (a108aff)
 
 ### Changed
-- Queue draining checks for duplicates before taking the write lock so other writers spend less time waiting.
 - Service JSON compatibility: doctor and drain-liveness alarm details retain retired `enrichment_backlog: null` for one release. Doctor code `queue_paused_enrichment` becomes `legacy_queue_held`; drain-health state `drain_paused` becomes `drain_legacy_queue_held`. Removed codes: `enrichment_unloaded`, `enrichment_idle_with_backlog`, `enrichment_backlog_count_failed`. Enrichment CLI options `--enrichment-label` and `--enrichment-plist-path` are removed; callers must stop passing them.
 - MCP tool count updated from 7 to 8 (brain_expand added)
 - Brain graph clustering documented as Leiden + UMAP (was incorrectly listed as HDBSCAN + UMAP)
@@ -44,6 +43,7 @@
 ## [1.6.38] - 2026-12-26
 
 ### Changed
+- Queue draining checks for duplicates before taking the write lock so other writers spend less time waiting.
 - Masking of keys, tokens and passwords in notes that are already stored can be rehearsed, run in small steps and undone; ID and bank account numbers stay readable. Nothing is masked until somebody starts it (#2048).
 - With the supported local BGE model, the search helper gave its first full answer in a median 1.14 seconds, down from 4.60 seconds on 180,000 invented notes in the #2045 benchmark.
 - `brew upgrade --cask` opens BrainBar again after the upgrade when the cask quits it. That copy blocked `brainlayer brainbar activate`, which then stopped the daemon too, until a person quit the copy. An activation that somebody starts now asks such a copy to quit first. If the copy does not quit, activation names it and leaves the services as they are.
