@@ -295,6 +295,23 @@ def test_filter_glob_directory_boundaries(path, pattern, expected):
     assert _filter_matches(path, pattern) == expected
 
 
+@pytest.mark.parametrize(
+    "path,expected",
+    [
+        ("tests/fixtures/personal_numbers/golden.json", True),
+        ("tests/fixtures/secret_scrub/golden.json", True),
+        ("tests/fixtures/observability/golden.json", True),
+        ("tests/fixtures/badge-state/golden.json", True),
+        ("tests/fixtures/lexical_casefold.json", True),
+        ("tests/fixtures/unrelated/golden.json", False),
+    ],
+)
+def test_swift_filter_for_a_single_changed_fixture(path, expected):
+    changes = _load_workflow()["jobs"]["changes"]
+    filters = yaml.safe_load(next(s for s in changes["steps"] if s.get("id") == "filter")["with"]["filters"])
+    assert any(_filter_matches(path, pattern) for pattern in filters["brain_bar"]) == expected
+
+
 def test_menu_function_filter_covers_dependencies_and_future_menu_sources():
 
     changes = _load_workflow()["jobs"]["changes"]

@@ -886,25 +886,30 @@ final class SocketIntegrationTests: XCTestCase {
     // MARK: - MCP tools/call brain_search over socket
 
     func testMCPBrainSearchOverSocket() throws {
-        // Initialize
-        _ = try sendMCPRequest([
-            "jsonrpc": "2.0", "id": 1, "method": "initialize",
-            "params": ["protocolVersion": "2024-11-05", "capabilities": [:] as [String: Any],
-                       "clientInfo": ["name": "test", "version": "1.0"]]
-        ])
+        let fd = try connectClient()
+        defer { close(fd) }
+        try initializeClient(fd: fd, name: "search-smoke")
 
-        let response = try sendMCPRequest([
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": [
-                "name": "brain_search",
-                "arguments": ["query": "test search"]
-            ]
+        let note = "Kestrel observation at the copper lighthouse"
+        try sendMCPRequest(on: fd, request: [
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": ["name": "brain_store", "arguments": ["content": note]]
         ])
+        let stored = try readMCPMessage(fd: fd)
+        let receipt = try XCTUnwrap(stored["result"] as? [String: Any])
+        XCTAssertEqual(receipt["status"] as? String, "STORED")
 
-        XCTAssertNil(response["error"], "brain_search should not error")
-        XCTAssertNotNil(response["result"])
+        try sendMCPRequest(on: fd, request: [
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": ["name": "brain_search", "arguments": ["query": "Kestrel"]]
+        ])
+        let response = try readMCPMessage(fd: fd)
+        XCTAssertNil(response["error"])
+        XCTAssertEqual(response["id"] as? Int, 3)
+        let result = try XCTUnwrap(response["result"] as? [String: Any])
+        XCTAssertNotEqual(result["isError"] as? Bool, true)
+        let content = try XCTUnwrap(result["content"] as? [[String: Any]])
+        XCTAssertTrue(content.contains { ($0["text"] as? String)?.contains(note) == true })
     }
 
     func testBrainBackupVacuumIntoOverSocketCreatesRestorableSnapshot() throws {
