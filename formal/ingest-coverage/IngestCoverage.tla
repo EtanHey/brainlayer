@@ -147,8 +147,8 @@ Tick(f, w, o) ==
       graced == known /\ Rank(AgeState(age)) < Rank(AgeState(trueAge))
       backlogNow == backlog \/ w \/ f = "rewrite_lossy"   \* the edit is itself agent content
       progress == ProgressLabel(f)
-      \* What this poll publishes. An unreadable transcript is a file_ingestion_failure at
-      \* once. Retained failed flushes (dbfail) or writes that never reach the probed DB
+      \* What this poll publishes. Unreadable transcripts and retained failed flushes alert at
+      \* once via file_ingestion_failure. Writes that never reach the probed DB
       \* (coverage) are coverage_drop, and a vanished root is root_missing, once the
       \* condition held at the previous poll too (alert_after_s = one tick of awake time).
       \* A coverage window stays open while it writes nothing, so the alert is still in
@@ -170,7 +170,7 @@ Tick(f, w, o) ==
       \* mutation catchup_lag publishes offset_lag for it, as before WATCHER-CATCHUP.
       catchWritten == f \in {"catchup", "fakecatch"} /\ Mut # "catchup_lag"
       alertWritten == \/ gAlarm /\ Mut # "no_growth"
-                      \/ f = "lag" /\ backlogNow
+                      \/ f \in {"lag", "dbfail"} /\ backlogNow
                       \/ f = "catchup" /\ Mut = "catchup_lag"
                       \/ covC /\ covPrev
                       \/ rootC /\ rootPrev

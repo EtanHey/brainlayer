@@ -205,7 +205,7 @@ def test_a_failing_write_path_takes_no_catch_up_rounds_and_never_reads_as_catchi
         clock[0] += 30
         health = json.loads((tmp_path / "watcher-health.json").read_text())
         assert watcher._catch_up_rounds == 0
-        assert watcher.indexer.retained_failed_input_count() <= 4 * 100  # one slice a poll, as on main
+        assert watcher.indexer.retained_failed_input_count() == 100  # no read-ahead past the failed slice
         # bytes_behind is CONFIRMED progress: nothing was confirmed, so the whole file is behind
         assert health["catch_up"]["bytes_behind"] == big.stat().st_size
         states.append(health["catch_up"]["state"])
@@ -248,7 +248,8 @@ def test_an_archive_whose_decoder_reads_ahead_with_nothing_confirmed_is_a_stall(
         watch_roots=[WatchRoot("codex", tmp_path / "sessions")],
         registry_path=tmp_path / "offsets.json",
         on_flush=always_fails,
-        batch_size=10,
+        # Let the decoder advance for a second poll before the first failed flush.
+        batch_size=15,
         flush_interval_ms=360000,
         max_lines_per_file=10,
         health_path=tmp_path / "watcher-health.json",
@@ -649,3 +650,40 @@ def test_a_red_check_steps_down_to_amber_during_a_genuine_catch_up_and_back_to_r
     checks = _verdicts(_config(tmp_path), [S] * 6 + [C] * 3 + [S])
     assert [c.state for c in checks] == ["amber"] * 5 + ["red"] + ["amber"] * 3 + ["red"]
     assert "about 12 min left" in checks[6].note
+
+
+def test_a_held_source_does_not_stop_a_neighbours_catch_up_rounds(tmp_path):
+    sessions = _sessions(tmp_path)
+    held, big = sessions / "held.jsonl", sessions / "big.jsonl"
+    _write_lines(held, "held", 0, 100)
+    flushed = []
+    watcher = _watcher(tmp_path, sessions, flushed, catch_up_budget_s=30)
+    confirm = watcher.indexer.on_flush
+    attempts = []
+
+    def fail_one(items):
+        if any(item["_source_file"] == str(held) for item in items):
+            attempts.append(len(items))
+            raise RuntimeError("fixture failure")
+        return confirm(items)
+
+    watcher.indexer.on_flush = fail_one
+    watcher.poll_once()
+    attempts.clear()
+    _write_lines(big, "big", 0, 12000)
+    assert watcher.poll_once() == 12000
+    assert watcher._catch_up_rounds > 0
+    assert watcher.registry.get(str(big))[0] == big.stat().st_size
+    assert _texts(flushed, "big") == [str(i) for i in range(12000)]
+    assert watcher.registry.get(str(held))[0] == 0
+    assert attempts == [100, 1]
+    attempts.clear()
+
+    def recover(items):
+        attempts.append(len(items))
+        return confirm(items)
+
+    watcher.indexer.on_flush = recover
+    watcher.poll_once()
+    assert attempts == [100]
+    assert watcher.registry.get(str(held))[0] == held.stat().st_size

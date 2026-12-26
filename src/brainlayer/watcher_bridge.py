@@ -50,8 +50,17 @@ from .dedupe import (
 from .ingest_guard import recursive_mcp_output_reason
 from .number_mask import mask_for_storage, masked_fields
 from .paths import get_db_path
-from .pipeline.chunk import chunk_content
-from .pipeline.classify import classify_content, classify_thinking
+from .pipeline.chunk import Chunk, _line_based_chunk, chunk_content
+from .pipeline.classify import (
+    ClassifiedContent,
+    ContentType,
+    ContentValue,
+    _extract_entry_metadata,
+    _extract_task_notification_result,
+    _should_keep_assistant_text,
+    classify_content,
+    classify_thinking,
+)
 from .pipeline.correction_detection import build_correction_tags, starts_machine_message, user_correction_text
 from .pipeline.secret_scrub import scrub_secrets
 from .queue_io import (
@@ -137,12 +146,14 @@ class FlushWatermarks(dict[str, int]):
         *args: Any,
         inserted: int = 0,
         skipped: int = 0,
+        fallbacks: int = 0,
         deferred_entries: list[dict[str, Any]] | None = None,
         **kwargs: Any,
     ):
         super().__init__(*args, **kwargs)
         self.inserted = inserted
         self.skipped = skipped
+        self.fallbacks = fallbacks
         self.deferred_entries = list(deferred_entries or [])
 
     def __eq__(self, other: object) -> bool:
@@ -199,29 +210,51 @@ def _extract_raw_text(entry: dict) -> str:
     entry_type = entry.get("type", "")
     if entry_type == "queue-operation":
         return queued_user_text(entry) or ""
-    if entry_type == "user":
-        msg = entry.get("message")
-        raw = msg if isinstance(msg, str) else (msg.get("content", "") if isinstance(msg, dict) else "")
-        if isinstance(raw, str):
-            return raw
-        if isinstance(raw, list):
-            parts = []
-            for block in raw:
-                if isinstance(block, dict) and block.get("type") == "text":
-                    parts.append(block.get("text", ""))
-            return " ".join(parts)
+    if entry_type not in ("user", "assistant"):
         return ""
-    if entry_type == "assistant":
-        msg = entry.get("message")
-        blocks = msg if isinstance(msg, str) else (msg.get("content", []) if isinstance(msg, dict) else [])
-        if isinstance(blocks, str):
-            return blocks
-        parts = []
-        for block in blocks:
-            if isinstance(block, dict) and block.get("type") == "text":
-                parts.append(block.get("text", ""))
-        return " ".join(parts)
-    return ""
+    msg = entry.get("message")
+    raw = msg if isinstance(msg, str) else (msg.get("content") if isinstance(msg, dict) else None)
+    if isinstance(raw, str):
+        return raw
+    if not isinstance(raw, list):
+        return ""
+    return " ".join(
+        block["text"]
+        for block in raw
+        if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+    )
+
+
+def _plain_turn(entry: dict) -> ClassifiedContent | None:
+    """Recover visible text only. Tool payloads and private reasoning stay separate."""
+    text = _extract_raw_text(entry)
+    if not text.strip():
+        return None
+    metadata = _extract_entry_metadata(entry)
+    if entry["type"] == "queue-operation":
+        metadata.update(sender="user", queued=True, entry_type="queue-operation")
+    assistant = entry["type"] == "assistant"
+    if text.lstrip().startswith("<task-notification"):
+        result = _extract_task_notification_result(text)
+        if not result or not _should_keep_assistant_text(result):
+            return None
+        text = result
+        assistant = True
+        metadata.update(sender="assistant", role_source="task_notification_result")
+    return ClassifiedContent(
+        text,
+        ContentType.ASSISTANT_TEXT if assistant else ContentType.USER_MESSAGE,
+        ContentValue.MEDIUM if assistant else ContentValue.HIGH,
+        metadata,
+    )
+
+
+def _plain_chunks(item: ClassifiedContent | None, stage: str, error: Exception) -> list[Chunk]:
+    if item is None:
+        return []
+    reason = {"stage": stage, "error_type": type(error).__name__}
+    metadata = {**item.metadata, "plain_text_fallback": reason}
+    return [Chunk(text, item.content_type, item.value, metadata, len(text)) for text in _line_based_chunk(item.content)]
 
 
 def should_skip_entry(entry: dict, *, source_file: str | None = None) -> str | None:
@@ -539,6 +572,7 @@ def create_flush_callback(
         cursor = None if store is None else store.conn.cursor()
         inserted = 0
         skipped = 0
+        fallbacks = 0
         deferred_entries: list[dict[str, Any]] = []
         queued_chunks: list[dict[str, Any]] = []
         source_files_seen: set[str] = set()
@@ -679,42 +713,33 @@ def create_flush_callback(
                         unresolved_source_versions[source_file] = source_version
             claude_conversation_id = metrics.run("provenance", _extract_claude_conversation_id, source_file)
 
-            # Thinking blocks: their own classifier, so layers 1-2 below stay text-only.
-            try:
-                thinking = metrics.run("classify", classify_thinking, entry)
-            except Exception:
-                logger.exception("Thinking classification failed for watcher entry from %s", source_file)
-                thinking = None
-
-            # Layer 1: Pre-classify filter
-            skip_reason = should_skip_entry(entry, source_file=source_file)
-
-            # Layer 2: Pipeline classify
+            # Never flatten private reasoning into the visible turn. If its classifier
+            # fails we cannot establish that boundary, so retain the entry for retry.
+            thinking = metrics.run("classify", classify_thinking, entry)
             classified = None
-            if not skip_reason:
+            chunks = []
+            if not should_skip_entry(entry, source_file=source_file):
                 try:
                     classified = metrics.run("classify", classify_content, entry)
-                except Exception:
-                    logger.exception("Classification failed for watcher entry from %s", source_file)
+                except Exception as exc:
+                    classified = _plain_turn(entry)
+                    chunks.extend(_plain_chunks(classified, "classify", exc))
 
             if classified is None and thinking is None:
                 skipped += 1
                 confirm_entry(entry, source_file)
                 continue
 
-            # Layer 3: Pipeline chunk
-            try:
-                chunks = [
-                    chunk
-                    for item in (classified, thinking)
-                    if item is not None
-                    for chunk in metrics.run("chunk", chunk_content, item)
-                ]
-            except Exception:
-                logger.exception("Chunking failed for watcher entry from %s", source_file)
-                skipped += 1
-                confirm_entry(entry, source_file)
-                continue
+            # A failed classification already supplied the visible pieces.
+            for item in (None if chunks else classified, thinking):
+                if item is None:
+                    continue
+                try:
+                    pieces = list(metrics.run("chunk", chunk_content, item))
+                except Exception as exc:
+                    plain = item if item is thinking else _plain_turn(entry)
+                    pieces = _plain_chunks(plain, "chunk", exc)
+                chunks.extend(pieces)
 
             entry_confirmed = True
 
@@ -823,6 +848,8 @@ def create_flush_callback(
                     if already_stored:
                         skipped += 1
                         continue
+                if "plain_text_fallback" in metadata:
+                    fallbacks += 1
                 if arbitrated:
                     try:
                         enqueue_chunk(
@@ -1011,7 +1038,11 @@ def create_flush_callback(
                 confirm_entry(entry, source_file)
 
         watermarks = FlushWatermarks(
-            confirmed_offsets, inserted=inserted, skipped=skipped, deferred_entries=deferred_entries
+            confirmed_offsets,
+            inserted=inserted,
+            skipped=skipped,
+            fallbacks=fallbacks,
+            deferred_entries=deferred_entries,
         )
         if preview_chunks is not None:
             return watermarks
