@@ -18,3 +18,18 @@ Status is persisted beside the resolved BrainLayer DB in
 updates the record; recurrence immediately alerts again. Corrupt records are reported
 and repaired; failed status writes or a busy status lock stay loud and never suppress
 the pending exception. The alarm change ships with the Python formula.
+
+## Notes waiting for a successful write
+
+When a flush fails, `watcher-health.json` reports the number of affected files in
+`flush_failure_count`. The `flush_failures` list shows up to 100 file paths with the
+most retained records. Each `retained_count` includes the failed record and any
+later records already read from that file. Unread bytes stay on disk. No note
+text appears in this list.
+
+Fix the failing masker, scrubber or writer and leave the transcript and offsets
+intact. The watcher retries on the next poll and clears the diagnostic after
+success. A restart resumes at the last durable checkpoint. A failure in one
+record lets other files proceed. A queue publication failure holds the entire
+batch and leaves the heartbeat unchanged. Before the first confirmed progress
+or completed poll there is no heartbeat file to update.
