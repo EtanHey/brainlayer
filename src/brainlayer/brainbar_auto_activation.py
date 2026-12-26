@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 import plistlib
+import stat
 import subprocess
 import sys
 import time
@@ -84,7 +85,7 @@ class AutoActivator:
             failures = self.state.with_suffix(".scan.json")
             prior = json.loads(failures.read_text()) if failures.exists() else {}
             try:
-                self._tick()
+                return self._tick()
             except ProcessScanUnavailable as exc:
                 if not getattr(exc, "inspection_timeout", False):
                     prior = json.loads(failures.read_text()) if failures.exists() else {}
@@ -191,7 +192,7 @@ class AutoActivator:
         try:
             with self.update_custody():
                 self.note_update_deferral(False)
-                self._tick_with_custody()
+                return self._tick_with_custody()
         except UpdateInProgress:
             self.note_update_deferral(True)
 
@@ -204,7 +205,7 @@ class AutoActivator:
         identity = {"app": str(app), **app_identity(app)}
         prior = json.loads(self.state.read_text()) if self.state.exists() else {}
         if prior.get("identity") == identity and prior.get("stage") == "ready":
-            return
+            return True
         states = [inspect_processes(loaded, label).returncode for label, _ in JOBS]
         if all(code == 0 for code in states) and inspect_processes(running_bundle_matches, app):
             _atomic_write_json(self.state, {"identity": identity, "stage": "ready"})
@@ -273,14 +274,87 @@ class AutoActivator:
         report("brainbar-activation", reason)
 
 
+class ActivationCheck:
+    """Only a completed, already-ready pass can vouch for its pre-spawn inputs."""
+
+    def __init__(self, agents: Path, state: Path, root: Path):
+        self.agents, self.state, self.root = agents, state, root
+        self.ready = False
+        self.snapshot = None
+        self.started = self.wall = self.last_wall = 0.0
+
+    @staticmethod
+    def _stamp(info):
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("expected a regular file")
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    def _snapshot(self):
+        # Bound reads even for a damaged state file or a FIFO. Use the opened
+        # inode so a concurrent rename cannot bless a replacement we didn't read.
+        fd = os.open(self.state, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        try:
+            stamp = self._stamp(os.fstat(fd))
+            if stamp[2] > 16384:
+                return None
+            state = json.loads(os.read(fd, 16384))
+        finally:
+            os.close(fd)
+        if state["stage"] != "ready":
+            return None
+        app = Path(state["identity"]["app"])
+        if not app.is_absolute():
+            return None
+        for suffix in (".scan.json", ".brew.json", ".update.json"):
+            try:
+                self.state.with_suffix(suffix).stat()
+            except FileNotFoundError:
+                continue
+            return None
+        paths = [self.agents / f"{label}.plist" for label, _ in JOBS]
+        paths.extend((app / "Contents/Info.plist", app / "Contents/MacOS/BrainBar"))
+        return stamp, tuple(self._stamp(path.stat()) for path in paths)
+
+    def skip(self):
+        now, wall = time.monotonic(), time.time()
+        try:
+            with update_custody(self.root):
+                lock = os.open(self.state.with_suffix(".lock"), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                finally:
+                    os.close(lock)
+                current = self._snapshot()
+        except Exception:
+            # Unknown inputs always go to the normal child and its alert path.
+            current = None
+        rollback = wall < self.last_wall
+        self.last_wall = wall
+        if (
+            self.ready
+            and current is not None
+            and current == self.snapshot
+            and not rollback
+            and 0 <= now - self.started < 180
+            and 0 <= wall - self.wall < 180
+        ):
+            return True
+        self.ready = False
+        self.snapshot, self.started, self.wall = current, now, wall
+        return False
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", type=Path, required=True)
+    parser.add_argument("--report-ready", action="store_true", help="Exit 75 unless already ready for this build")
     args = parser.parse_args()
     if os.environ.get("BRAINLAYER_FORBID_BRAINBAR_SOCKET"):
         raise SystemExit("test guard forbids automatic installed BrainBar activation")
     try:
-        AutoActivator(Path.home() / "Library/LaunchAgents", args.state).tick()
+        ready = AutoActivator(Path.home() / "Library/LaunchAgents", args.state).tick()
+        if args.report_ready and not ready:
+            raise SystemExit(75)
     except Exception as exc:
         report("brainbar-activation", f"BrainBar activation monitor refused: {exc}")
         raise SystemExit(1) from exc

@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from brainlayer import supervisor_guard
-from brainlayer.brainbar_auto_activation import AutoActivator
+from brainlayer.brainbar_auto_activation import ActivationCheck, AutoActivator
 from brainlayer.brainbar_update_custody import UpdateInProgress, live_update_pid, update_custody, verified_replacement
 from brainlayer.paths import supervisor_socket_path
 from brainlayer.supervisor_diagnostics import DiagnosticSink, emit
@@ -43,6 +43,7 @@ class Component:
     policy: dict = field(default_factory=dict)
     backoff: float | None = None
     update_root: Path | None = None
+    activation_check: ActivationCheck | None = None
     process: subprocess.Popen | None = field(default=None, init=False)
     paused: bool = field(default=False, init=False)
     pause_owner: str = field(default="", init=False)
@@ -191,6 +192,10 @@ class Supervisor:
         return not overdue
 
     async def _start_pending(self, child):
+        # No filesystem work on the event loop or under the shared journal lock.
+        if child.activation_check and await self._blocking(child.activation_check.skip):
+            child.schedule_after(child.interval)
+            return
         async with self.io_lock:  # Spawn/record/forget share one durable journal writer.
             if not self.stop.is_set() and not child.paused:
                 name = next((name for name, component in self.components.items() if component is child), "unregistered")
@@ -420,6 +425,8 @@ class Supervisor:
     def _record_exit(self, child):
         if child.process and child.process.poll() is not None and child.cleanup is None:
             child.last_exit_code = child.process.returncode
+            if child.activation_check:
+                child.activation_check.ready = child.last_exit_code == 0
             if child.interval:
                 # Keep the start-based deadline: an exit observed after sleep must
                 # not postpone already-overdue work by another whole interval.

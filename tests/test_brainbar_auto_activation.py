@@ -902,3 +902,126 @@ def test_only_verified_replacement_continuous_jobs_start_during_consolidation(tm
         supervisor.keg_path = verified
         with pytest.raises(RuntimeError, match="starts verified continuous job"):
             supervisor._start(watch)
+
+
+def test_idle_activation_starts_per_day(monitor, monkeypatch):
+    import asyncio
+
+    from brainlayer import supervisor_jobs
+    from brainlayer.service_supervisor import Supervisor
+
+    worker, info, _, _ = monitor
+    app = info.parents[1]
+    monkeypatch.setenv("HOME", str(worker.state.parent))
+    agents = worker.state.parent / "Library/LaunchAgents"
+    agents.parent.mkdir()
+    worker.agents.rename(agents)
+    path = worker.state.with_name("control.sock")
+    state = path.with_name("brainbar-activation.json")
+    state.with_suffix(".lock").touch()
+    state.write_text(json.dumps({"identity": {"app": str(app), **auto.app_identity(app)}, "stage": "ready"}))
+    monkeypatch.setattr(supervisor_jobs.sys, "platform", "darwin")
+    child = supervisor_jobs.with_brainbar_monitor({}, path)["brainbar-activation"]
+    supervisor = Supervisor({"brainbar-activation": child}, path)
+    starts = []
+
+    def start(component):
+        starts.append(now)
+        code = {86400: 75, 86405: 1, 86410: -9}.get(now, 0)
+        component.process = SimpleNamespace(poll=lambda: code, returncode=code)
+
+    async def reap(component):
+        component.process = None
+
+    async def inline(operation, *args, **kwargs):
+        return operation(*args)
+
+    monkeypatch.setattr(supervisor, "_blocking", inline)
+    monkeypatch.setattr(supervisor, "_start", start)
+    monkeypatch.setattr(supervisor, "_reap", reap)
+
+    async def day():
+        nonlocal now
+        for now in range(0, 86425, 5):
+            await supervisor._start_pending(child)
+            if child.process:
+                supervisor._record_exit(child)
+                await child.cleanup
+                child.cleanup = None
+
+    now = 0
+    monkeypatch.setattr(auto, "time", SimpleNamespace(time=lambda: now, monotonic=lambda: now))
+    asyncio.run(day())
+    assert "--report-ready" in child.argv
+    assert starts[:480] == list(range(0, 86400, 180))
+    assert starts[480:] == [86400, 86405, 86410, 86415]
+
+
+@pytest.fixture
+def ready_check(monitor):
+    worker, info, _, _ = monitor
+    app = info.parents[1]
+    worker.state.write_text(json.dumps({"identity": {"app": str(app), **auto.app_identity(app)}, "stage": "ready"}))
+    assert worker.tick() is True
+    check = auto.ActivationCheck(worker.agents, worker.state, worker.update_root)
+    assert not check.skip()
+    check.ready = worker.tick()
+    assert check.skip()
+    return check
+
+
+@pytest.mark.parametrize(
+    "event", ["missing", "corrupt", "fifo", "attempted", "failed", "info", "plist", "scan", "brew", "update"]
+)
+def test_activation_change_requires_next_pass(ready_check, monitor, event):
+    worker, info, _, _ = monitor
+    if event in ("missing", "fifo"):
+        worker.state.unlink()
+        if event == "fifo":
+            os.mkfifo(worker.state)
+    elif event == "corrupt":
+        worker.state.write_text("{")
+    elif event in ("attempted", "failed"):
+        worker.state.write_text(json.dumps({"stage": event}))
+    elif event == "info":
+        info.write_bytes(plistlib.dumps({"CFBundleShortVersionString": "2"}))
+    elif event == "plist":
+        (worker.agents / f"{JOBS[1][0]}.plist").unlink()
+    else:
+        worker.state.with_suffix(f".{event}.json").write_text("{}")
+    assert not ready_check.skip()
+    assert not ready_check.skip()  # No completion yet.
+
+
+def test_activation_replacement_during_look(ready_check, monitor, monkeypatch):
+    _, info, _, _ = monitor
+    binary = info.parent / "MacOS/BrainBar"
+    snapshot = ready_check._snapshot
+
+    def replace_after_stat():
+        before = snapshot()
+        replacement = binary.with_suffix(".new")
+        replacement.touch()
+        replacement.replace(binary)
+        return before
+
+    monkeypatch.setattr(ready_check, "_snapshot", replace_after_stat)
+    assert ready_check.skip()
+    assert not ready_check.skip()
+
+
+@pytest.mark.parametrize("delta", [-1, 3600])
+def test_activation_wall_jump_forces_full_check(ready_check, monkeypatch, delta):
+    monkeypatch.setattr(auto.time, "time", lambda: ready_check.wall + delta)
+    assert not ready_check.skip()
+
+
+def test_busy_activation_and_brew_are_not_ready(ready_check, monitor, monkeypatch):
+    worker, _, calls, _ = monitor
+    with worker.state.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert not ready_check.skip()
+        assert not worker.tick()
+    monkeypatch.setattr(auto, "brew_processes", lambda: ["brew"])
+    assert not worker.tick()
+    assert not calls
