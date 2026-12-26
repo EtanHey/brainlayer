@@ -72,6 +72,7 @@ from .mcp_socket_config import (
 from .paths import SPOTLIGHT_EXCLUSION_MARKER, get_db_path, is_spotlight_excluded
 from .pause import pause_applies_to_label, pause_sentinel_state, queue_contains_only_enrichment
 from .retired_services import LEGACY_ENRICHMENT_HOLD_LABEL
+from .runtime_store import RepairableSchemaMismatch, open_writer_store
 from .search_repo import clear_hybrid_search_cache
 from .vector_store import VectorStore
 
@@ -679,10 +680,23 @@ def _roundtrip_probe(db_path: Path, timeout_seconds: float) -> tuple[bool, float
     content = f"doctor vector roundtrip probe {chunk_id}"
     setup_deadline = started + timeout_seconds
     last_retryable_reason = ""
+    repair = ""
     while True:
         store: VectorStore | None = None
+        inserted = False
         try:
-            store = VectorStore(db_path)
+            try:
+                store = open_writer_store(db_path)
+            except RepairableSchemaMismatch:
+                if repair:
+                    raise
+                # The rejected writer has released its connection and pidfile.
+                # Close the full writer before retrying the same runtime probe.
+                repair = "schema repair failed: "
+                with VectorStore(db_path):
+                    pass
+                repair = "after schema repair: "
+                continue
             cursor = store.conn.cursor()
             insert_canonical_chunk(
                 cursor,
@@ -706,6 +720,7 @@ def _roundtrip_probe(db_path: Path, timeout_seconds: float) -> tuple[bool, float
                 },
                 on_conflict="abort",
             )
+            inserted = True
             store._upsert_chunk_vector(cursor, chunk_id, _probe_embedding(content))
             clear_hybrid_search_cache(getattr(store, "db_path", None))
 
@@ -722,22 +737,23 @@ def _roundtrip_probe(db_path: Path, timeout_seconds: float) -> tuple[bool, float
                 )
                 ids = results.get("ids") or [[]]
                 if ids and ids[0] and ids[0][0] == chunk_id:
-                    return True, time.monotonic() - started, "vector_retrieved"
+                    return True, time.monotonic() - started, repair + "vector_retrieved"
                 if time.monotonic() >= deadline:
                     break
                 time.sleep(0.05)
-            return False, time.monotonic() - started, "probe_not_vector_retrievable"
+            return False, time.monotonic() - started, repair + "probe_not_vector_retrievable"
         except Exception as exc:
             reason = str(exc)
-            if _is_retryable_probe_writer_conflict(reason) and time.monotonic() < setup_deadline:
+            if not repair and _is_retryable_probe_writer_conflict(reason) and time.monotonic() < setup_deadline:
                 last_retryable_reason = reason
                 time.sleep(0.05)
                 continue
-            return False, time.monotonic() - started, reason or last_retryable_reason
+            return False, time.monotonic() - started, repair + (reason or last_retryable_reason)
         finally:
             if store is not None:
                 try:
-                    _cleanup_probe(store, chunk_id)
+                    if inserted:
+                        _cleanup_probe(store, chunk_id)
                 finally:
                     store.close()
 

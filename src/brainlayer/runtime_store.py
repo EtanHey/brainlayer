@@ -266,6 +266,10 @@ class SchemaFingerprintMismatch(RuntimeError):
         self.actual_fingerprint = actual_fingerprint
 
 
+class RepairableSchemaMismatch(SchemaFingerprintMismatch):
+    """Only triggers or the pointer table need the full writer's setup."""
+
+
 class RuntimeStoreModeError(ValueError):
     """Raised for an invalid runtime-store rollback selector."""
 
@@ -364,8 +368,22 @@ def _validate_runtime_schema(cursor: apsw.Cursor) -> tuple[str, dict[str, str], 
             details.append(f"chunks column definition mismatches: {', '.join(column_definition_mismatches)}")
         if sql_definition_mismatches:
             details.append(f"definition mismatches: {', '.join(sql_definition_mismatches)}")
+        message = "runtime schema fingerprint mismatch; " + "; ".join(details)
+        if (
+            not missing_columns
+            and not column_definition_mismatches
+            and not any(name in actual_objects for name in missing_objects)
+            and all(
+                _REQUIRED_SCHEMA_OBJECTS.get(name) == "trigger" or name == "chunk_fts_rowids"
+                for name in missing_objects + sql_definition_mismatches
+            )
+        ):
+            raise RepairableSchemaMismatch(
+                message + "; run brainlayer doctor on this database to repair it",
+                actual_fingerprint=actual_fingerprint,
+            )
         raise SchemaFingerprintMismatch(
-            "runtime schema fingerprint mismatch; " + "; ".join(details),
+            message,
             actual_fingerprint=actual_fingerprint,
         )
     return EXPECTED_RUNTIME_SCHEMA_FINGERPRINT, actual_objects, chunk_columns
