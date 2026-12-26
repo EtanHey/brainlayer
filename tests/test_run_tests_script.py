@@ -3035,17 +3035,21 @@ def test_changed_only_includes_nested_imports_and_patches(tmp_path):
                 ),
             ),
             ("phonetic", ("hebrew_alias", "prompt_hook_work")),
+            ("mcp/_shared", ("vector_store_readonly", "mcp_format", "search_routing")),
+            ("pipeline/correction_detection", ("correction_detection_gate", "watcher_bridge")),
         ]
         for missing in (None, *owners)
     ],
 )
-def test_release_requires_every_search_owner(tmp_path, module, owners, missing):
+def test_release_requires_every_module_owner(tmp_path, module, owners, missing):
     root = tmp_path / "tests"
     root.mkdir()
     (root / "test_engine.py").write_text("import brainlayer.engine\n")
+    dotted = module.replace("/", ".")
+    (root / "test_importer.py").write_text(f"import brainlayer.{dotted}\n")
     for owner in owners:
         if owner != missing:
-            (root / f"test_{owner}.py").write_text(f"import brainlayer.{module}\n")
+            (root / f"test_{owner}.py").touch()
     env, log = _cli_root_env(tmp_path, root)
     _expose_pytest_stub_as_module(tmp_path, env)
     changed = f"src/brainlayer/{module}.py"
