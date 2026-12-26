@@ -128,19 +128,28 @@ final class SocketIntegrationTests: XCTestCase {
     var server: BrainBarServer!
     var db: BrainDatabase!
     var tempDBPath: String!
+    private var storeDirectory: URL!
     var originalMCPProfile: String?
     var fixtureCleanupAllowed = true
     /// What `readMCPMessages` read past the frame it returned, by descriptor. The next read starts
     /// here, so a frame that arrives together with another one is never dropped.
     private var unreadMCPBytes: [Int32: Data] = [:]
 
-    override func setUp() {
-        super.setUp()
+    private func makeStoreDirectory() throws -> URL {
+        let folder = brainBarTestTemporaryDirectory()
+            .appendingPathComponent("brainbar-integration-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        return folder
+    }
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        storeDirectory = try makeStoreDirectory()
         fixtureCleanupAllowed = true
         BrainBarSignalSafety.ignoreSIGPIPE()
         originalMCPProfile = ProcessInfo.processInfo.environment["BRAINLAYER_MCP_PROFILE"]
         setenv("BRAINLAYER_MCP_PROFILE", "full", 1)
-        tempDBPath = brainBarTestTemporaryPath() + "brainbar-integration-\(UUID().uuidString).db"
+        tempDBPath = storeDirectory.appendingPathComponent("brainbar.db").path
         db = BrainDatabase(path: tempDBPath)
         server = BrainBarServer(socketPath: testSocketPath, dbPath: tempDBPath, database: db)
         server.start()
@@ -153,9 +162,25 @@ final class SocketIntegrationTests: XCTestCase {
         XCTAssertTrue(BrainBarLifecycleWatchdog.socketAnswersPing(path: testSocketPath, timeout: 3))
     }
 
+    func testConcurrentSocketStoresHaveDistinctPendingQueues() throws {
+        let otherFolder = try makeStoreDirectory()
+        defer { try? FileManager.default.removeItem(at: otherFolder) }
+        let other = BrainDatabase(path: otherFolder.appendingPathComponent("brainbar.db").path)
+        defer { other.close() }
+        XCTAssertNotEqual(db.pendingStoreQueuePathForReceipt(), other.pendingStoreQueuePathForReceipt())
+        XCTAssertEqual(db.pendingStoreQueuePathForReceipt(), storeDirectory.appendingPathComponent("pending-stores.jsonl"))
+    }
+
     override func tearDown() {
+        defer { super.tearDown() }
+        guard let storeDirectory else { return }
         if fixtureCleanupAllowed {
-            XCTAssertEqual(finishBrainBarSocketFixture(server, database: db, path: tempDBPath), .finished)
+            let result = finishBrainBarSocketFixture(server, database: db, path: tempDBPath)
+            XCTAssertEqual(result, .finished)
+            if result == .finished {
+                DeferredStoreTelemetry.waitForWritesForTesting()
+                XCTAssertNoThrow(try FileManager.default.removeItem(at: storeDirectory))
+            }
         } else {
             XCTFail("Fixture join failed; retain the still-owned database and paths for diagnosis")
         }
@@ -164,7 +189,6 @@ final class SocketIntegrationTests: XCTestCase {
         } else {
             unsetenv("BRAINLAYER_MCP_PROFILE")
         }
-        super.tearDown()
     }
 
     // MARK: - Connection
@@ -1910,8 +1934,7 @@ final class SocketIntegrationTests: XCTestCase {
     }
 
     /// Restarts the server the way the app runs it: it opens the store itself, with separate
-    /// connections to write and to read. The store gets a folder of its own, because the queue
-    /// file sits beside it and the other fixtures share one folder.
+    /// connections to write and to read. Keep its queue separate from the initial store.
     private func withServerOpeningItsOwnStore(_ body: (_ queueFile: URL) throws -> Void) throws {
         try finishReleasedFixture()
         let folder = brainBarTestTemporaryDirectory()
@@ -2540,7 +2563,7 @@ final class SocketIntegrationTests: XCTestCase {
     func testRejectsOverlongSocketPath() throws {
         // sockaddr_un.sun_path is 104 bytes on macOS. A path > 104 should not crash.
         let longPath = "/tmp/" + String(repeating: "x", count: 200) + ".sock"
-        let longDBPath = NSTemporaryDirectory() + "test-long-\(UUID().uuidString).db"
+        let longDBPath = storeDirectory.appendingPathComponent("long.db").path
         let longDB = BrainDatabase(path: longDBPath)
         defer {
             longDB.close()
