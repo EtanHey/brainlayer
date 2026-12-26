@@ -390,10 +390,10 @@ class WriterInUseError(RuntimeError):
 
 @contextmanager
 def _open_cleanup_step():
-    """Keep cleanup failures visible without replacing the original open error."""
+    """Log ordinary cleanup errors, but let a request to stop propagate."""
     try:
         yield
-    except BaseException:
+    except Exception:
         logger.warning("Failed store-open cleanup step", exc_info=True)
 
 
@@ -434,9 +434,11 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         try:
             yield
         except BaseException:
-            self._discard_open_connection()
-            with _open_cleanup_step():
-                self._release_writer_pidfile()
+            try:
+                self._discard_open_connection()
+            finally:
+                with _open_cleanup_step():
+                    self._release_writer_pidfile()
             raise
 
     def _discard_open_connection(self) -> None:
@@ -445,15 +447,19 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             return
         del self.conn
         # The audit normally rolls back, but its own schema read or COMMIT can fail.
-        with _open_cleanup_step():
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
-        with _open_cleanup_step():
+        try:
+            with _open_cleanup_step():
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+        finally:
             try:
                 conn.close()
-            except BaseException:
+            except BaseException as close_error:
                 # A dependent cursor may itself fail during close.
-                conn.close(force=True)
+                with _open_cleanup_step():
+                    conn.close(force=True)
+                if not isinstance(close_error, Exception):
+                    raise
 
     def _initialize_instance_state(self, db_path: Path, *, readonly: bool, create_parent: bool) -> None:
         self.db_path = db_path
@@ -832,11 +838,15 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                 return
             except BaseException as exc:
                 retryable = _is_retryable_init_error(exc)
-                with _open_cleanup_step():
-                    self._finish_init_writer_telemetry("error", error=f"{type(exc).__name__}: {exc}")
-                with _open_cleanup_step():
-                    self._record_runtime_ddl_failure(exc, retryable=retryable)
-                self._discard_open_connection()
+                try:
+                    with _open_cleanup_step():
+                        self._finish_init_writer_telemetry("error", error=f"{type(exc).__name__}: {exc}")
+                    # Recording a failure would reacquire the write lock after rollback.
+                    if isinstance(exc, Exception):
+                        with _open_cleanup_step():
+                            self._record_runtime_ddl_failure(exc, retryable=retryable)
+                finally:
+                    self._discard_open_connection()
                 if not retryable:
                     raise
                 last_err = exc

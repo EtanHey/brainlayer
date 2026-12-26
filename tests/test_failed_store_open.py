@@ -1,5 +1,6 @@
 """A failed constructor must release its own connection even with a live traceback."""
 
+import signal
 import subprocess
 import sys
 from contextlib import closing
@@ -37,6 +38,8 @@ def test_failed_attempt_releases_before_backoff_or_raise(tmp_path, monkeypatch, 
         failure, apsw.SQLError
     )
 
+    if failure == "interrupt":
+        VectorStore(db).close()  # Seed the ledger before the interrupted transaction rolls back.
     if failure == "commit":
         configure = vs._configure_writer_pragmas
 
@@ -87,7 +90,9 @@ def test_failed_attempt_releases_before_backoff_or_raise(tmp_path, monkeypatch, 
     assert not pidfiles[-1].exists()
     assert not VectorStore._INIT_DB_LOCKS[db.resolve()].locked()
     with closing(apsw.Connection(str(db))) as conn:
-        if failure != "audit":
+        if failure == "interrupt":
+            assert conn.execute("SELECT count(*) FROM migration_events WHERE status='failure'").fetchone() == (0,)
+        elif failure != "audit":
             assert conn.execute("SELECT count(*) FROM migration_events WHERE status='failure'").fetchone()[0] == len(
                 attempts
             )
@@ -160,4 +165,69 @@ def test_broken_reporting_still_rolls_back_and_preserves_error(tmp_path, monkeyp
     assert caught.value is primary
     assert caught.traceback[-1].name == "fail"
     assert events == [("error", "ValueError: original", True), (primary, False, True), "ROLLBACK"]
+    assert _writer_available(db)
+
+
+@pytest.mark.parametrize("error", [apsw.BusyError, ValueError])
+@pytest.mark.parametrize("stop", [KeyboardInterrupt, SystemExit])
+def test_stop_during_failure_record_aborts_open(tmp_path, monkeypatch, error, stop):
+    db = tmp_path / "stop.db"
+    original = VectorStore._init_db
+    attempts = []
+
+    def fail(store):
+        original(store)
+        attempts.append((store.conn, store._writer_pidfile_path()))
+        raise error("first error")
+
+    def interrupt(audit, *, status, **kwargs):
+        assert status == "failure"
+        if stop is KeyboardInterrupt:
+            signal.raise_signal(signal.SIGINT)
+        raise SystemExit
+
+    monkeypatch.setattr(VectorStore, "_init_db", fail)
+    monkeypatch.setattr(VectorStore, "_INIT_MAX_RETRIES", 2)
+    monkeypatch.setattr(vs, "_sleep", lambda delay: pytest.fail("retried after stop"))
+    monkeypatch.setattr(vs.RuntimeDDLAudit, "_insert", interrupt)
+    with pytest.raises(stop):
+        VectorStore(db)
+    [(conn, pidfile)] = attempts
+    assert not pidfile.exists()
+    with pytest.raises(apsw.ConnectionClosedError):
+        conn.cursor()
+    assert _writer_available(db)
+
+
+def test_failed_repair_forces_close_before_releasing_pidfile(tmp_path, monkeypatch):
+    db = tmp_path / "repair.db"
+    closes = []
+
+    def repair(store, *, rebuild_trigram):
+        nonlocal conn, pidfile
+        conn = store.conn
+        pidfile = store._writer_pidfile_path()
+        conn.execute("BEGIN IMMEDIATE")
+        store.conn = FailingClose()
+        raise ValueError("repair failed")
+
+    class FailingClose:
+        def __getattr__(self, name):
+            return getattr(conn, name)
+
+        def close(self, *, force=False):
+            closes.append((force, pidfile.exists()))
+            if not force:
+                raise OSError("plain close failed")
+            conn.close(force=True)
+
+    conn = pidfile = None
+    monkeypatch.setenv("BRAINLAYER_REPAIR", "1")
+    monkeypatch.setattr(VectorStore, "repair_fts", repair)
+    with pytest.raises(ValueError, match="repair failed"):
+        VectorStore(db)
+    assert closes == [(False, True), (True, True)]
+    assert not pidfile.exists()
+    with pytest.raises(apsw.ConnectionClosedError):
+        conn.cursor()
     assert _writer_available(db)
