@@ -104,6 +104,15 @@ final class SignalCoverageReadsTests: XCTestCase {
         print("coverage reads: second round \(second) bytes")
         XCTAssertGreaterThan(second, 0, "The second round must really have read the store")
         XCTAssertLessThan(second, 2_000_000, "A round at rest read \(second) bytes: that is the notes, not their indexes")
+        XCTAssertFalse(collector.stats.textCoverageIsAvailable)
+
+        collector.setShowsTextCoverage(true)
+        await collector.waitForFixtureRefresh()
+        XCTAssertNil(collector.lastSignalCoverageError)
+        let reader = BrainDatabase(path: path, openConfiguration: .init(readOnly: true))
+        defer { reader.close() }
+        XCTAssertEqual(collector.stats.signalCoverageSnapshot, try reader.dashboardSignalCoverageSnapshot())
+        XCTAssertEqual(collector.stats.ftsIndexedChunkCount, 3_000)
     }
 }
 

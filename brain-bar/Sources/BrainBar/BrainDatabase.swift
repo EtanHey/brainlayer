@@ -2744,8 +2744,8 @@ final class BrainDatabase: @unchecked Sendable {
         }
     }
 
-    /// The five counts by reading every note five times, in one transaction. The dashboard's timer uses
-    /// `SignalCoverageCounter`; this is the definition its numbers are tested against.
+    /// The five counts by reading every note five times, in one transaction. The dashboard takes them only while a
+    /// text count is on show. Its other rounds use `SignalCoverageCounter`, whose numbers are tested against these.
     func dashboardSignalCoverageSnapshot() throws -> SignalCoverageSnapshot {
         try withReadTransaction {
             let counts = try dashboardSignalCoverageCounts()

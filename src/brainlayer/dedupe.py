@@ -874,11 +874,13 @@ def merge_duplicate_chunk(
                         (canonical_id, duplicate_id),
                     )
                     cursor.execute("DELETE FROM kg_entity_chunks WHERE chunk_id = ?", (duplicate_id,))
+                has_status = "status" in {row[1] for row in cursor.execute("PRAGMA table_info(chunks)")}
                 cursor.execute(
-                    """
+                    f"""
                     UPDATE chunks
                     SET archived_at = COALESCE(archived_at, ?),
                         superseded_by = COALESCE(superseded_by, ?)
+                        {", status = 'superseded'" if has_status else ""}
                     WHERE id = ?
                     """,
                     (now, canonical_id, duplicate_id),

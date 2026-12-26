@@ -178,7 +178,7 @@ struct LaunchctlWatcherProcessProbe: WatcherProcessProbing {
 @MainActor
 final class StatsCollector: ObservableObject {
     typealias DashboardStatsProvider = @Sendable () throws -> DashboardStats
-    /// `includeTextCounts`: also count the two text indexes, which reads both of them whole.
+    /// `includeTextCounts`: also count the two text indexes, which reads every note.
     typealias SignalCoverageProvider = @Sendable (_ includeTextCounts: Bool) throws -> BrainDatabase.SignalCoverageSnapshot
     typealias WindowedBucketsProvider = @Sendable (
         _ windowMinutes: Int,
@@ -343,7 +343,14 @@ final class StatsCollector: ObservableObject {
             )
         }
         let coverageCounter = SignalCoverageCounter(path: dbPath, openConfiguration: databaseOpenConfiguration)
-        self.signalCoverageProvider = signalCoverageProvider ?? { try coverageCounter.snapshot(includeTextCounts: $0) }
+        self.signalCoverageProvider = signalCoverageProvider ?? { includeTextCounts in
+            guard includeTextCounts else { return try coverageCounter.snapshot() }
+            // All five numbers from one transaction, so that they describe the same moment.
+            let backgroundDatabase = BrainDatabase(path: dbPath, openConfiguration: databaseOpenConfiguration)
+            defer { backgroundDatabase.close() }
+            backgroundDatabase.reopenIfNeeded()
+            return try backgroundDatabase.dashboardSignalCoverageSnapshot()
+        }
         self.signalCoverageStartDelay = max(0, signalCoverageStartDelay)
         self.signalCoverageRefreshInterval = max(1, signalCoverageRefreshInterval)
         self.windowedBucketsProvider = windowedBucketsProvider ?? { windowMinutes, bucketCount in
@@ -599,13 +606,15 @@ final class StatsCollector: ObservableObject {
     func setShowsTextCoverage(_ shown: Bool) {
         guard showsTextCoverage != shown else { return }
         showsTextCoverage = shown
-        if shown, !stats.textCoverageIsAvailable, lastDataFetchedAt != nil { requestSignalCoverageRefresh(force: true) }
+        if shown, lastDataFetchedAt != nil { requestSignalCoverageRefresh(force: false) }
     }
 
     private func requestSignalCoverageRefresh(force: Bool) {
         guard signalCoverageTask == nil else { return }
         let now = nowProvider()
         let includeTextCounts = needsTextCoverage
+        // The text counts read every note. They jump the interval only right after a round without them, so there are
+        // never more of them than rounds, however long or often something shows them.
         if !force, !includeTextCounts || lastSignalCoverageIncludedText, let lastSignalCoverageAttemptedAt,
            now.timeIntervalSince(lastSignalCoverageAttemptedAt) < signalCoverageRefreshInterval {
             return

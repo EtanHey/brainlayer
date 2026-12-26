@@ -16,7 +16,7 @@ final class SignalCoverageCounterTests: XCTestCase {
 
     // MARK: Same numbers
 
-    func testCountsEqualTheFullCountInTwoHundredAndFortyInventedStates() throws {
+    func testSharesEqualTheFullCountInTwoHundredAndFortyInventedStates() throws {
         try checkParity(states: 240, indexes: CoverageStore.indexes, seed: 8)
     }
 
@@ -26,16 +26,16 @@ final class SignalCoverageCounterTests: XCTestCase {
 
     private func checkParity(states: Int, indexes: [String], seed: UInt64) throws {
         var random = Seeded(state: seed)
-        let withText = counter(), vectorOnly = counter()
+        let counter = counter()
         var writer = try newStore(notes: 40, indexes: indexes)
         var next = 1_000, done: [String: Int] = [:], differing = Set<Int>()
         func pick() throws -> String {
             let ids = try strings(writer, "SELECT id FROM chunks ORDER BY id")
             return ids.isEmpty ? "none" : ids[Int(random.next() % UInt64(ids.count))]
         }
-        let kinds = ["add", "add hidden class", "add empty", "archive", "unarchive", "supersede", "merge", "delete",
-                     "reuse rowid", "replace row", "drop vector", "vector without note", "change class", "drop text row",
-                     "hide source", "vacuum"]
+        var kinds = ["add", "add empty", "archive", "unarchive", "supersede", "merge", "archive and supersede without status",
+                     "delete", "reuse rowid", "replace row", "drop vector", "vector without note", "hide source", "vacuum"]
+        if !indexes.isEmpty { kinds += ["drop an index", "build the indexes"] }
         for state in 0..<states {
             for _ in 0...(random.next() % 3) {
                 let kind = kinds[Int(random.next() % UInt64(kinds.count))]
@@ -43,14 +43,14 @@ final class SignalCoverageCounterTests: XCTestCase {
                 let id = try pick()
                 switch kind {
                 case "add": try CoverageStore.add(writer, next...next, vectors: random.next() % 2 == 0)
-                case "add hidden class":
-                    let route = ["operational", "test", "benchmark", "cold"][Int(random.next() % 4)]
-                    try run(writer, "INSERT INTO chunks(id, content, status, content_class) VALUES ('note-\(next)', 'invented', 'active', '\(route)')")
                 case "add empty": try run(writer, "INSERT INTO chunks(id, content) VALUES ('note-\(next)', '')")
                 case "archive": try run(writer, "UPDATE chunks SET archived_at = '2026-12-25' WHERE id = '\(id)'")
-                case "unarchive": try run(writer, "UPDATE chunks SET archived_at = NULL WHERE archived_at IS NOT NULL")
+                case "unarchive":  // not a superseded note without a status: that is testEditsNoIndexShowsAreFoundByTheDailyFullCount
+                    try run(writer, "UPDATE chunks SET archived_at = NULL WHERE archived_at IS NOT NULL AND (superseded_by IS NULL OR status = 'superseded')")
                 case "supersede": try run(writer, "UPDATE chunks SET superseded_by = 'x', status = 'superseded' WHERE id = '\(id)'")
                 case "merge": try run(writer, "UPDATE chunks SET aggregated_into = 'x', archived_at = '2026-12-25', status = 'superseded' WHERE id = '\(id)'")
+                case "archive and supersede without status":  // dedupe.py until this change, and old rows it left
+                    try run(writer, "UPDATE chunks SET superseded_by = 'x', archived_at = '2026-12-25' WHERE id = '\(id)'")
                 case "delete": try run(writer, "DELETE FROM chunks WHERE id = '\(id)'")
                 case "reuse rowid":
                     try run(writer, "DELETE FROM chunks WHERE rowid = (SELECT max(rowid) FROM chunks)")
@@ -58,9 +58,8 @@ final class SignalCoverageCounterTests: XCTestCase {
                 case "replace row": try run(writer, "INSERT OR REPLACE INTO chunks(id, content, status) VALUES ('\(id)', 'again', 'active')")
                 case "drop vector": try run(writer, "DELETE FROM chunk_vectors_rowids WHERE id = '\(id)'")
                 case "vector without note": try run(writer, "INSERT INTO chunk_vectors_rowids(id) VALUES ('gone-\(next)')")
-                case "change class": try run(writer, "UPDATE chunks SET content_class = CASE content_class WHEN 'cold' THEN 'knowledge' ELSE 'cold' END WHERE id = '\(id)'")
-                case "drop text row":
-                    try run(writer, "DELETE FROM \(random.next() % 2 == 0 ? "chunks_fts" : "chunks_fts_trigram") WHERE chunk_id = '\(id)'")
+                case "drop an index": try run(writer, "DROP INDEX IF EXISTS \(random.next() % 2 == 0 ? "idx_chunks_status" : "idx_chunks_decay_score")")
+                case "build the indexes": for sql in indexes { try run(writer, sql) }
                 case "hide source": try run(writer, "UPDATE chunks SET source = 'desktop' WHERE id = '\(id)'")
                 default: try run(writer, "VACUUM")
                 }
@@ -73,13 +72,11 @@ final class SignalCoverageCounterTests: XCTestCase {
                 done["replace store", default: 0] += 1
             }
             let expected = try writer.dashboardSignalCoverageSnapshot()
-            XCTAssertEqual(try withText.snapshot(includeTextCounts: true), expected, "state \(state): \(done)")
-            let vector = try vectorOnly.snapshot(includeTextCounts: false)
-            XCTAssertFalse(vector.hasTextCounts)
-            XCTAssertEqual(vector.eligibleChunkCount, expected.eligibleChunkCount, "state \(state)")
-            XCTAssertEqual(vector.vectorIndexedChunkCount, expected.vectorIndexedChunkCount, "state \(state)")
-            differing.insert(expected.eligibleChunkCount * 1_000_000 + expected.vectorIndexedChunkCount * 1_000 + expected.trigramIndexedChunkCount)
-            XCTAssertGreaterThan(expected.ftsIndexedChunkCount, 0)
+            let result = try counter.snapshot()
+            XCTAssertFalse(result.hasTextCounts)
+            XCTAssertEqual(result.eligibleChunkCount, expected.eligibleChunkCount, "state \(state): \(done)")
+            XCTAssertEqual(result.vectorIndexedChunkCount, expected.vectorIndexedChunkCount, "state \(state): \(done)")
+            differing.insert(expected.eligibleChunkCount * 1_000 + expected.vectorIndexedChunkCount)
         }
         close(writer)
         for kind in kinds + ["replace store"] { XCTAssertGreaterThan(done[kind] ?? 0, 0, "\(kind) never happened") }
@@ -87,21 +84,51 @@ final class SignalCoverageCounterTests: XCTestCase {
         print("coverage parity: \(states) states, \(differing.count) distinct, \(done.sorted { $0.key < $1.key })")
     }
 
-    /// Writers set `status` with every supersede or merge, so neither of these comes from one. The daily full count
-    /// is what finds them: a supersede without a status, and a merge without one whose archiving the decay job undid.
+    /// Neither of these shows in an index: a supersede without a status, and a merge without one whose archiving was
+    /// undone before the next round. Writers must set `status` (tests/test_supersede_sets_status.py keeps them to it);
+    /// for a store where one did not, the daily full count finds it.
     func testEditsNoIndexShowsAreFoundByTheDailyFullCount() throws {
         let clock = Clock()
         let writer = try newStore(notes: 20)
         defer { close(writer) }
         let counter = counter(now: { clock.now })
-        XCTAssertEqual(try counter.snapshot(includeTextCounts: false).eligibleChunkCount, 20)
+        XCTAssertEqual(try counter.snapshot().eligibleChunkCount, 20)
         try run(writer, "UPDATE chunks SET superseded_by = 'by hand' WHERE id = 'note-7'")
         try run(writer, "UPDATE chunks SET aggregated_into = 'by hand', archived_at = '2026-12-25' WHERE id = 'note-8'")
         try run(writer, "UPDATE chunks SET archived_at = NULL WHERE id = 'note-8'")
         clock.now += 3_600
-        XCTAssertEqual(try counter.snapshot(includeTextCounts: false).eligibleChunkCount, 20)
+        XCTAssertEqual(try counter.snapshot().eligibleChunkCount, 20)
         clock.now += SignalCoverageCounter.fullCountInterval
-        XCTAssertEqual(try counter.snapshot(includeTextCounts: false).eligibleChunkCount, 18)
+        XCTAssertEqual(try counter.snapshot().eligibleChunkCount, 18)
+    }
+
+    // MARK: The indexes and columns change
+
+    func testAnArchivedNoteIsNotCountedFromMemoryWhenTheArchiveIndexIsBuilt() throws {
+        let writer = try newStore(notes: 20, indexes: [CoverageStore.indexes[0]])
+        defer { close(writer) }
+        let counter = counter()
+        XCTAssertEqual(try counter.snapshot().eligibleChunkCount, 20)
+        for sql in CoverageStore.indexes { try run(writer, sql) }
+        try run(writer, "UPDATE chunks SET archived_at = '2026-12-25' WHERE id = 'note-5'")
+        XCTAssertEqual(try counter.snapshot().eligibleChunkCount, 19)
+        XCTAssertEqual(try counter.snapshot().eligibleChunkCount, 19)
+    }
+
+    func testAnIndexThatCannotAnswerIsNotChosen() throws {
+        let decoy = "CREATE INDEX aaa ON chunks(project) WHERE (status)"
+        for (indexes, isFullCount) in [([decoy] + CoverageStore.indexes, false), ([decoy, CoverageStore.indexes[1]], true),
+            ([CoverageStore.indexes[0], "CREATE INDEX \"b \"\"b\" ON chunks( decay_score ) WHERE ( archived_at  IS NULL )"], false)] {
+            let writer = try newStore(notes: 5_000, indexes: indexes, replacing: FileManager.default.fileExists(atPath: path))
+            defer { close(writer) }
+            let events = Events([:]), counter = counter(betweenPieces: events.next)
+            XCTAssertEqual(try counter.snapshot().eligibleChunkCount, 5_000)
+            let first = events.count
+            XCTAssertGreaterThan(first, 0)
+            try run(writer, "UPDATE chunks SET superseded_by = 'x', status = 'superseded' WHERE id = 'note-5'")
+            XCTAssertEqual(try counter.snapshot().eligibleChunkCount, 4_999)
+            XCTAssertEqual(events.count, isFullCount ? 2 * first : first, "\(indexes)")
+        }
     }
 
     // MARK: Order of events, forced between two pieces
@@ -109,36 +136,37 @@ final class SignalCoverageCounterTests: XCTestCase {
     func testNotesThatChangeDuringACountAreCountedAsTheyAreAtItsEnd() throws {
         let writer = try newStore(notes: 9_000)
         defer { close(writer) }
-        for text in [false, true] {
-            let first = 10_000 + (text ? 100 : 0)
-            // The text indexes come first: 10 pieces. Gap 12 is then inside the reading of the notes, as gap 2 is without them.
-            let events = Events([text ? 12 : 2: {
-                try CoverageStore.add(writer, first...(first + 9), vectors: false)
-                // One note already read, one not yet read.
-                try self.run(writer, "UPDATE chunks SET archived_at = '2026-12-25' WHERE rowid IN (\(first - 9_990), 8990 - \(first - 10_000))")
-                try self.run(writer, "UPDATE chunks SET superseded_by = 'x', status = 'superseded' WHERE rowid IN (\(first - 9_980), 8980 - \(first - 10_000))")
-                try self.run(writer, "DELETE FROM chunk_vectors_rowids WHERE id = 'note-5'")
-            }])
-            let result = try counter(betweenPieces: events.next).snapshot(includeTextCounts: text)
-            XCTAssertGreaterThan(events.count, 3, "The count must have been under way")
-            XCTAssertNil(events.error)
-            let expected = try writer.dashboardSignalCoverageSnapshot()
-            XCTAssertEqual(result.eligibleChunkCount, expected.eligibleChunkCount)
-            XCTAssertEqual(result.vectorIndexedChunkCount, expected.vectorIndexedChunkCount)
-            if text { XCTAssertEqual(result, expected) }
-        }
+        let events = Events([2: {
+            try CoverageStore.add(writer, 10_000...10_009, vectors: false)
+            // One note already read, one not yet read.
+            try self.run(writer, "UPDATE chunks SET archived_at = '2026-12-25' WHERE rowid IN (10, 8990)")
+            try self.run(writer, "UPDATE chunks SET superseded_by = 'x', status = 'superseded' WHERE rowid IN (20, 8980)")
+            try self.run(writer, "DELETE FROM chunk_vectors_rowids WHERE id = 'note-5'")
+        }])
+        let result = try counter(betweenPieces: events.next).snapshot()
+        XCTAssertGreaterThan(events.count, 3, "The count must have been under way")
+        XCTAssertNil(events.error)
+        let expected = try writer.dashboardSignalCoverageSnapshot()
+        XCTAssertEqual(result.eligibleChunkCount, expected.eligibleChunkCount)
+        XCTAssertEqual(result.vectorIndexedChunkCount, expected.vectorIndexedChunkCount)
     }
 
     func testAStoreReplacedDuringACountIsCountedFromItsStart() throws {
         close(try newStore(notes: 9_000))
         let events = Events([2: { self.close(try self.newStore(notes: 5_000, replacing: true)) }])
         let counter = counter(betweenPieces: events.next)
-        let result = try counter.snapshot(includeTextCounts: true)
+        let result = try counter.snapshot()
         XCTAssertNil(events.error)
-        let reader = BrainDatabase(path: path)
-        defer { close(reader) }
-        XCTAssertEqual(result, try reader.dashboardSignalCoverageSnapshot())
-        XCTAssertEqual(result.eligibleChunkCount, 5_000)
+        XCTAssertEqual(result, .init(eligibleChunkCount: 5_000, vectorIndexedChunkCount: 5_000))
+    }
+
+    /// No file before the open, so the open makes one. Another store takes its place while that one is counted.
+    func testAStoreThatAppearsDuringTheOpenIsCheckedLikeAnyOther() throws {
+        let events = Events([1: { self.close(try self.newStore(notes: 50, replacing: true)) }])
+        let counter = SignalCoverageCounter(
+            path: path, openConfiguration: .init(), now: { events.next(); return Date() }, betweenPieces: {})
+        XCTAssertEqual(try counter.snapshot().eligibleChunkCount, 50)
+        XCTAssertNil(events.error)
     }
 
     func testAStoreReplacedAgainAndAgainGivesNoNumber() throws {
@@ -146,11 +174,11 @@ final class SignalCoverageCounterTests: XCTestCase {
         let replace: () throws -> Void = { self.close(try self.newStore(notes: 5_000, replacing: true)) }
         let events = Events([1: replace, 2: replace])
         let counter = counter(betweenPieces: events.next)
-        XCTAssertThrowsError(try counter.snapshot(includeTextCounts: false)) {
+        XCTAssertThrowsError(try counter.snapshot()) {
             XCTAssertEqual($0 as? SignalCoverageCounter.Failure, .storeReplaced)
         }
         XCTAssertNil(events.error)
-        XCTAssertEqual(try counter.snapshot(includeTextCounts: false).eligibleChunkCount, 5_000, "The next round counts it")
+        XCTAssertEqual(try counter.snapshot().eligibleChunkCount, 5_000, "The next round counts it")
     }
 
     func testACancelledCountLeavesNothingHalfCounted() async throws {
@@ -158,9 +186,9 @@ final class SignalCoverageCounterTests: XCTestCase {
         defer { close(writer) }
         let events = Events([2: { withUnsafeCurrentTask { $0?.cancel() } }])
         let counter = counter(betweenPieces: events.next)
-        let cancelled = await Task { Result { try counter.snapshot(includeTextCounts: true) } }.value
+        let cancelled = await Task { Result { try counter.snapshot() } }.value
         XCTAssertThrowsError(try cancelled.get()) { XCTAssertTrue($0 is CancellationError) }
-        XCTAssertEqual(try counter.snapshot(includeTextCounts: true), try writer.dashboardSignalCoverageSnapshot())
+        XCTAssertEqual(try counter.snapshot(), .init(eligibleChunkCount: 9_000, vectorIndexedChunkCount: 9_000))
     }
 
     // MARK: The write-ahead file
@@ -173,9 +201,9 @@ final class SignalCoverageCounterTests: XCTestCase {
             try self.run(writer, "UPDATE chunks SET project = 'p' WHERE id = 'note-1'")
             results.append(try self.resetWAL(writer))
         })
-        _ = try counter(betweenPieces: resets.next).snapshot(includeTextCounts: true)
+        _ = try counter(betweenPieces: resets.next).snapshot()
         XCTAssertNil(resets.error)
-        XCTAssertGreaterThan(results.count, 8)
+        XCTAssertGreaterThan(results.count, 3)
         XCTAssertFalse(results.contains(false), "A read transaction was open between two pieces")
 
         // The check can fail: inside one long read transaction, as the old count ran, the reset is refused.

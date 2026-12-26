@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import BrainBar
 
-/// The two text-index counts read their indexes whole, so they are counted only while something shows them.
+/// The text counts read every note five times, so they are taken only while something shows them.
 @MainActor
 final class SignalCoverageDemandTests: XCTestCase {
     private final class Provider: @unchecked Sendable {
@@ -10,11 +10,13 @@ final class SignalCoverageDemandTests: XCTestCase {
         private var calls: [Bool] = []
         /// Runs inside the first count, on its background thread.
         var duringFirst: @Sendable () -> Void = {}
+        var textCountsFail = false
         var asked: [Bool] { lock.withLock { calls } }
 
-        func fetch(_ text: Bool) -> BrainDatabase.SignalCoverageSnapshot {
+        func fetch(_ text: Bool) throws -> BrainDatabase.SignalCoverageSnapshot {
             let isFirst = lock.withLock { calls.append(text); return calls.count == 1 }
             if isFirst { duringFirst() }
+            if text, textCountsFail { throw CocoaError(.fileReadUnknown) }
             return text
                 ? .init(eligibleChunkCount: 10, vectorIndexedChunkCount: 7, ftsIndexedChunkCount: 10, trigramIndexedChunkCount: 9)
                 : .init(eligibleChunkCount: 10, vectorIndexedChunkCount: 7)
@@ -22,8 +24,9 @@ final class SignalCoverageDemandTests: XCTestCase {
     }
 
     private final class Menu { var needsText = true }
+    private final class Clock { var now = Date(timeIntervalSince1970: 1_798_000_000) }
 
-    private func makeCollector(_ provider: Provider) -> StatsCollector {
+    private func makeCollector(_ provider: Provider, clock: Clock? = nil) -> StatsCollector {
         let hot = DashboardStats(
             chunkCount: 10, enrichedChunkCount: 0, pendingEnrichmentCount: 0, enrichmentPercent: 0,
             enrichmentRatePerMinute: 0, databaseSizeBytes: 1, recentActivityBuckets: [], recentEnrichmentBuckets: [],
@@ -31,7 +34,8 @@ final class SignalCoverageDemandTests: XCTestCase {
         return StatsCollector(
             dbPath: FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString)/x.db").path,
             daemonMonitor: DaemonHealthMonitor(targetPID: 0), agentActivityMonitor: .synthetic,
-            statsRefreshCoalesceInterval: 0, dashboardStatsProvider: { hot }, signalCoverageProvider: provider.fetch,
+            statsRefreshCoalesceInterval: 0, nowProvider: { clock?.now ?? Date() }, dashboardStatsProvider: { hot },
+            signalCoverageProvider: provider.fetch,
             signalCoverageStartDelay: 0)
     }
 
@@ -93,6 +97,40 @@ final class SignalCoverageDemandTests: XCTestCase {
         collector.setShowsTextCoverage(false)
         await refresh(collector, force: true)
         XCTAssertEqual(provider.asked, [false, true, false])
+    }
+
+    /// The stalled row can stand for hours, and its check can come and go. Before, every round took the text counts:
+    /// one every 300 s, 25 of them in these two hours.
+    func testTheTextCountsNeverRunMoreOftenThanTheRoundsDo() async {
+        for comesAndGoes in [false, true] {
+            let provider = Provider(), clock = Clock(), collector = makeCollector(provider, clock: clock)
+            defer { collector.stop() }
+            let menu = Menu()
+            collector.menuNeedsTextCoverage = { menu.needsText }
+            for _ in 0...240 {
+                await refresh(collector)
+                if comesAndGoes { menu.needsText.toggle() }
+                clock.now += 30
+            }
+            let counts = provider.asked.filter { $0 }.count
+            XCTAssertLessThanOrEqual(counts, 25)
+            XCTAssertGreaterThan(counts, 5)
+            if !comesAndGoes { XCTAssertEqual(provider.asked, Array(repeating: true, count: 25)) }
+        }
+    }
+
+    func testOpeningTheDetailsAgainAndAgainDoesNotRepeatACountThatFails() async {
+        let provider = Provider(), clock = Clock(), collector = makeCollector(provider, clock: clock)
+        defer { collector.stop() }
+        provider.textCountsFail = true
+        await refresh(collector, force: true)
+        for _ in 0..<5 {
+            collector.setShowsTextCoverage(true)
+            await collector.waitForFixtureRefresh()
+            collector.setShowsTextCoverage(false)
+        }
+        XCTAssertEqual(provider.asked, [false, true])
+        XCTAssertNotNil(collector.lastSignalCoverageError)
     }
 
     /// Whenever a full keyword count would put the exact-words sentence in the menu, the app asks for that count.
