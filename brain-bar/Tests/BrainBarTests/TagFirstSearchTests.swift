@@ -122,6 +122,55 @@ final class TagFirstSearchTests: XCTestCase {
         }
     }
 
+    func testTagsAndUnreadCountOnlyIncludeSearchableNotes() throws {
+        _ = try db.upsertSubscription(agentID: "reader", tags: ["shared"])
+        insert([
+            ("live", "needle", #"["shared"]"#, "p", 5),
+            ("desktop", "needle", #"["shared","private"]"#, "p", 5),
+            ("worker", "needle", #"["shared","worker"]"#, "p", 5),
+            ("archived", "needle", #"["shared","old"]"#, "p", 5),
+        ])
+        db.exec("ALTER TABLE chunks ADD COLUMN source_class TEXT")
+        db.exec("UPDATE chunks SET source_class = 'desktop' WHERE id = 'desktop'")
+        db.exec("UPDATE chunks SET source_class = 'brain-worker' WHERE id = 'worker'")
+        db.exec("UPDATE chunks SET archived_at = '2026-01-02' WHERE id = 'archived'")
+        let tags = try db.listTags()
+        XCTAssertEqual(tags.compactMap { $0["tag"] as? String }, ["shared"])
+        XCTAssertEqual(tags.first?["count"] as? Int, 1)
+        XCTAssertEqual(try db.unreadCount(agentID: "reader"), 1)
+        XCTAssertEqual(try db.unreadCount(agentID: "reader", tags: ["old"]), 0)
+    }
+
+    func testPersonMemoriesUseSearchVisibilityWithAndWithoutContext() throws {
+        let ids = ["live", "desktop", "agent-thinking", "brain-worker", "archived", "superseded", "aggregate", "invalid"]
+        insert(ids.map { ($0, "needle " + $0, "[]", "p", 5) })
+        db.exec("ALTER TABLE chunks ADD COLUMN source_class TEXT")
+        db.exec("ALTER TABLE chunks ADD COLUMN invalid_at TEXT")
+        db.exec("UPDATE chunks SET source_class = id WHERE id IN ('desktop', 'agent-thinking', 'brain-worker')")
+        db.exec("UPDATE chunks SET archived_at = '2026-01-02' WHERE id = 'archived'")
+        db.exec("UPDATE chunks SET superseded_by = 'live' WHERE id = 'superseded'")
+        db.exec("UPDATE chunks SET aggregated_into = 'live' WHERE id = 'aggregate'")
+        db.exec("UPDATE chunks SET invalid_at = '2026-01-02' WHERE id = 'invalid'")
+        try db.insertEntity(id: "person", type: "person", name: "Zephyrine")
+        for id in ids {
+            try db.linkEntityChunk(entityId: "person", chunkId: id)
+        }
+        for context: String? in [nil, "needle"] {
+            let card = try XCTUnwrap(db.getPersonContext(name: "Zephyrine", context: context, numMemories: ids.count))
+            let memories = try XCTUnwrap(card["memories"] as? [[String: Any]])
+            XCTAssertEqual(memories.compactMap { $0["content"] as? String }, ["needle live"])
+        }
+    }
+
+    func testRetiredIDStillFindsVisibleReferences() throws {
+        insert([
+            ("retired-note", "private needle", #"["x"]"#, "p", 5),
+            ("mention-note", "see retired-note for the plan", #"["x"]"#, "p", 5),
+        ])
+        db.exec("UPDATE chunks SET archived_at = '2026-01-02' WHERE id = 'retired-note'")
+        XCTAssertEqual(try answer("retired-note", tag: "x").ids, ["mention-note"])
+    }
+
     func testHiddenIDStillFindsVisibleReferences() throws {
         insert([
             ("desktop-note", "private needle", #"["x"]"#, "p", 5),

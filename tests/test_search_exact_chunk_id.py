@@ -508,3 +508,40 @@ async def test_entity_card_uses_search_visibility_before_limit(note_store, retir
     if retirement != "invalid_at":
         expected.add("decoy-note")
     assert {fact["description"] for fact in facts} == expected
+
+
+def test_entity_card_follows_visible_duplicate_only_while_kept_note_is_current(note_store):
+    from brainlayer.dedupe import merge_duplicate_chunk
+    from brainlayer.mcp.search_handler import _kg_facts_sql
+
+    note_store.upsert_entity("e1", "project", "Zephyrine")
+    note_store.upsert_entity("e2", "tool", "Quillon")
+    for i, source in enumerate(["decoy-note", "desktop-note", "worker-note", "thinking-note"]):
+        note_store.add_relation(
+            f"r{i}", "e1", "e2", f"uses{i}", {"description": source}, confidence=1.0, source_chunk_id=source
+        )
+        merge_duplicate_chunk(
+            note_store.conn,
+            canonical_id="public-note",
+            duplicate_id=source,
+            incoming={"content": "private needle"},
+            mechanism="sha256",
+            hamming_distance_value=None,
+            archive_existing_duplicate=True,
+        )
+
+    def descriptions(**options):
+        return {fact["description"] for fact in _kg_facts_sql(note_store, "Zephyrine", **options)}
+
+    assert descriptions() == {"decoy-note"}
+    note_store.conn.execute("UPDATE chunks SET archived_at='2026-01-01' WHERE id='public-note'")
+    assert descriptions() == set()
+    assert descriptions(include_archived=True) == {"decoy-note"}
+    note_store.conn.execute("UPDATE chunks SET archived_at=NULL WHERE id='public-note'")
+    note_store.conn.execute("UPDATE chunks SET invalid_at='2026-01-01' WHERE id='decoy-note'")
+    assert descriptions() == descriptions(include_archived=True) == set()
+
+    # Older stores have no alias table. Direct evidence must still resolve.
+    note_store.conn.execute("ALTER TABLE chunk_id_alias RENAME TO unused_aliases")
+    note_store.add_relation("direct", "e1", "e2", "owns", {"description": "direct"}, source_chunk_id="public-note")
+    assert descriptions() == {"direct"}

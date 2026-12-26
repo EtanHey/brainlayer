@@ -756,25 +756,32 @@ def _kg_facts_sql(
 
         # LEFT JOIN leaves unsourced facts visible. Apply the same predicates as
         # ranked search before LIMIT so hidden facts cannot crowd out visible ones.
-        source_filters = [] if include_archived else lifecycle_active_clauses("source_chunk")
-        source_class = _source_class_where(
-            store, alias="source_chunk", include_hidden_source_classes=include_hidden_source_classes
-        )
-        if source_class:
-            source_filters.append(source_class)
-        temporal = _temporal_current_clause(store, "source_chunk")
-        if temporal:
-            source_filters.append(temporal)
-        if not include_checkpoints and getattr(store, "_has_chunk_origin", True):
-            source_filters.append(store._checkpoint_exclusion_clause("source_chunk"))
-        if not include_audit:
-            source_filters.append(
-                store._audit_recursion_exclusion_sql("source_chunk.id", "source_chunk.tags", "source_chunk.content")
-            )
+        def visibility_filters(alias: str) -> list[str]:
+            filters = [
+                _source_class_where(store, alias=alias, include_hidden_source_classes=include_hidden_source_classes),
+                _temporal_current_clause(store, alias),
+            ]
+            if not include_checkpoints and getattr(store, "_has_chunk_origin", True):
+                filters.append(store._checkpoint_exclusion_clause(alias))
+            if not include_audit:
+                filters.append(store._audit_recursion_exclusion_sql(f"{alias}.id", f"{alias}.tags", f"{alias}.content"))
+            return [f"({clause})" for clause in filters if clause]
+
+        source_filters = visibility_filters("source_chunk")
+        if not include_archived:
+            # Dedupe retires the source without moving the relation. An alias can
+            # replace its lifecycle check only, never its class or invalidation.
+            active = " AND ".join(lifecycle_active_clauses("source_chunk"))
+            if cursor.execute("SELECT 1 FROM sqlite_master WHERE name='chunk_id_alias'").fetchone():
+                kept = " AND ".join(lifecycle_active_clauses("kept") + visibility_filters("kept"))
+                active = f"""({active}) OR EXISTS (
+                    SELECT 1 FROM chunk_id_alias a JOIN chunks kept ON kept.id = a.canonical_chunk_id
+                    WHERE a.old_chunk_id = r.source_chunk_id AND {kept}
+                )"""
+            source_filters.append(f"({active})")
         source_filter = ""
         if source_filters:
-            visible = " AND ".join(f"({clause})" for clause in source_filters)
-            source_filter = f"AND (source_chunk.id IS NULL OR ({visible}))"
+            source_filter = f"AND (source_chunk.id IS NULL OR ({' AND '.join(source_filters)}))"
 
         # Get all semantic relations (exclude co_occurs_with)
         facts_raw = list(

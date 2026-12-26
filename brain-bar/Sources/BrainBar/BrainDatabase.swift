@@ -2737,7 +2737,7 @@ final class BrainDatabase: @unchecked Sendable {
         defer { transactionLock.unlock() }
         guard let db else { throw DBError.notOpen }
 
-        var conditions = ["rowid > ?"]
+        var conditions = ["c.rowid > ?", try searchableChunkWhereClause(alias: "c")]
         let filterTags = (tags?.isEmpty == false) ? tags! : try subscription(agentID: agentID)?.tags ?? []
         if !filterTags.isEmpty {
             conditions.append(Self.tagFilter(count: filterTags.count))
@@ -3960,17 +3960,16 @@ final class BrainDatabase: @unchecked Sendable {
         }
         guard stepRC == SQLITE_DONE else { throw DBError.step(stepRC) }
 
-        // A hidden ID is a miss. Ranked search may still find visible references.
-        return try visibleClassChunkExists(id: query, includeOptIn: includeHiddenSourceClasses) ? [] : nil
+        // A hidden or retired ID is a miss. Ranked search may still find visible references.
+        return try searchableChunkExists(id: query, includeOptIn: includeHiddenSourceClasses) ? [] : nil
     }
 
-    private func visibleClassChunkExists(id: String, includeOptIn: Bool) throws -> Bool {
+    private func searchableChunkExists(id: String, includeOptIn: Bool) throws -> Bool {
         transactionLock.lock()
         defer { transactionLock.unlock() }
         guard let db else { throw DBError.notOpen }
         var stmt: OpaquePointer?
-        let visibility = try tableColumns(name: "chunks", on: db).contains("source_class")
-            ? Self.sourceClassClause(alias: "c", includeOptIn: includeOptIn) : "1"
+        let visibility = try searchableChunkWhereClause(alias: "c", includeOptInHiddenSources: includeOptIn)
         let sql = "SELECT 1 FROM chunks c WHERE c.id = ? AND \(visibility) LIMIT 1"
         let rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
         guard rc == SQLITE_OK else { throw DBError.prepare(rc) }
@@ -5916,11 +5915,13 @@ final class BrainDatabase: @unchecked Sendable {
         
         // Use SQL aggregation for better performance with large datasets.
         // json_each extracts individual tags from the JSON array.
+        let visible = try searchableChunkWhereClause(alias: "c")
         let filter = query == nil ? "" : "AND instr(lower(t.value), lower(?)) > 0"
         let sql = """
             SELECT t.value AS tag, COUNT(*) AS count
             FROM chunks c, json_each(CASE WHEN json_valid(c.tags) THEN c.tags END) AS t
             WHERE typeof(t.key) = 'integer' AND t.type = 'text' AND TRIM(t.value) != ''
+              AND \(visible)
               \(filter)
             GROUP BY t.value
             ORDER BY count DESC, t.value
@@ -6539,6 +6540,7 @@ final class BrainDatabase: @unchecked Sendable {
         transactionLock.lock()
         defer { transactionLock.unlock() }
         guard let db else { throw DBError.notOpen }
+        let visible = try searchableChunkWhereClause(alias: "c")
         let hasContext = context?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
         let sql: String
         if hasContext {
@@ -6547,8 +6549,7 @@ final class BrainDatabase: @unchecked Sendable {
                 FROM kg_entity_chunks ec
                 JOIN chunks c ON c.id = ec.chunk_id
                 WHERE ec.entity_id = ?
-                  AND c.superseded_by IS NULL
-                  AND c.archived_at IS NULL
+                  AND \(visible)
                   AND (c.content LIKE ? OR COALESCE(c.summary, '') LIKE ?)
                 ORDER BY ec.relevance DESC, c.created_at DESC
                 LIMIT ?
@@ -6559,8 +6560,7 @@ final class BrainDatabase: @unchecked Sendable {
                 FROM kg_entity_chunks ec
                 JOIN chunks c ON c.id = ec.chunk_id
                 WHERE ec.entity_id = ?
-                  AND c.superseded_by IS NULL
-                  AND c.archived_at IS NULL
+                  AND \(visible)
                 ORDER BY ec.relevance DESC, c.created_at DESC
                 LIMIT ?
             """
