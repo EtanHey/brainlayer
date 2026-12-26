@@ -43,14 +43,15 @@ def card(tmp_path, monkeypatch, capsys):
                 conn.execute(f"UPDATE chunks SET {column}=? WHERE id=?", (value, key))
             conn.execute("INSERT INTO chunks_fts VALUES (?, ?, '')", (key, content))
 
-    def render(light=False):
+    def render(light=False, cwd="/orchard"):
         monkeypatch.setenv("BRAINLAYER_HOOKS_LIGHT", str(int(light)))
-        monkeypatch.setattr(sys, "stdin", io.StringIO('{"cwd":"/orchard","session_id":"fake"}'))
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"cwd": cwd, "session_id": "fake"})))
         with pytest.raises(SystemExit) as exc:
             hook.main()
         assert exc.value.code == 0
         return capsys.readouterr().out
 
+    render.hook = hook
     return add, render
 
 
@@ -92,8 +93,11 @@ def test_light_prefers_same_day_decisions(card):
 def test_word_boundary(card):
     add, render = card
     add("Use the short name " + "z" * 300)
+    add("/Notes/someone/" + "deep/" * 20 + "ruling-of-today.md says keep the gate closed")
+    add("門" * 90)
     out = render()
-    assert "Use the short name" in out and "zzz" not in out
+    assert "Use the short name" in out and "z" * 40 not in out
+    assert "ruling-of-today.md says keep" in out and "門門門" in out
 
 
 def test_newer_days_win_and_replays_count(card):
@@ -120,3 +124,97 @@ def test_shared_card_budget(card):
     out = render()
     assert out.count("- [") == 3
     assert all(len(line.split()) > 40 for line in out.splitlines()[1:])
+
+
+def test_running_out_of_time_keeps_the_notes_found(card, monkeypatch):
+    add, render = card
+    add("Keep the gate closed.")
+    real, budget = sqlite3.connect, {}
+
+    class Slow:
+        """Runs out of time right after the first note was read."""
+
+        def __init__(self, *args, **kwargs):
+            self.conn = real(*args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self.conn, name)
+
+        def execute(self, sql, *args):
+            rows = self.conn.execute(sql, *args)
+            if "FROM chunks c" not in sql:
+                return rows
+
+            def walk():
+                for row in rows if budget["notes"] else ():
+                    yield row
+                monkeypatch.setattr(render.hook, "DEADLINE_MS", 0)
+                raise sqlite3.OperationalError(budget["error"])
+
+            return walk()
+
+    monkeypatch.setattr(render.hook.sqlite3, "connect", Slow)
+    budget.update(notes=True, error="interrupted")
+    out = render()
+    assert "Keep the gate closed." in out and "unavailable" not in out
+    monkeypatch.setattr(render.hook, "DEADLINE_MS", 5000)
+    budget.update(notes=False)
+    out = render()
+    assert "Recent notes skipped" in out and "unavailable" not in out
+    monkeypatch.setattr(render.hook, "DEADLINE_MS", 5000)
+    budget.update(error="disk I/O error")
+    assert "unavailable" in render()
+
+
+def test_the_clock_stops_a_long_walk(card, monkeypatch):
+    add, render = card
+    add("A ruling read last", source="manual", tags=["ruling"])
+    for i in range(200):
+        add(f"Progress {i}")
+    assert "A ruling read last" in render()
+    ticks = iter([0.0] * 8)  # Then time is up, while the first source is still being read.
+    monkeypatch.setattr(render.hook.time, "monotonic", lambda: next(ticks, 60.0))
+    out = render()
+    assert "Progress" in out and "A ruling read last" not in out
+
+
+def test_walk_limits(card, monkeypatch):
+    add, render = card
+    add("Keep the gate closed.")
+    for i in range(15):
+        add(f"Backdated {i}", age=90)
+    assert "Keep the gate closed." in render()
+    add("Backdated 15", age=90)
+    assert render() == ""
+    monkeypatch.setattr(render.hook, "STALE_RUN", 99)
+    monkeypatch.setattr(render.hook, "SOURCE_LIMIT", 17)
+    assert "Keep the gate closed." in render()
+    monkeypatch.setattr(render.hook, "SOURCE_LIMIT", 16)
+    assert render() == ""
+
+
+def test_future_note_is_hidden(card):
+    add, render = card
+    add("Tomorrow", age=-3)
+    assert render() == ""
+
+
+def test_both_spellings_of_a_project(card):
+    add, render = card
+    add("Written by hand", project="etanheyman.com")
+    add("Written by the hook", project="etanheyman-com")
+    out = render(cwd="/etanheyman.com")
+    assert "Written by hand" in out and "Written by the hook" in out
+
+
+def test_worktree_and_subfolder_belong_to_the_repo(card, tmp_path, monkeypatch):
+    add, render = card
+    add("Keep the gate closed.", project="coach")
+    repo = tmp_path / "coach"
+    (repo / ".git").mkdir(parents=True)
+    (repo / "docs").mkdir()
+    for inside, real in {"/t3/worktrees/coach/t3-1": repo, "/t3/worktrees/coach/t3-1/docs": repo / "docs"}.items():
+        monkeypatch.setattr(render.hook, "canonical_workspace_path", lambda cwd, real=real, **kw: str(real))
+        assert "Keep the gate closed." in render(cwd=inside)
+    monkeypatch.setattr(render.hook, "canonical_workspace_path", lambda cwd, **kw: str(repo))
+    assert "[Hebrew Style]" in render(cwd="/t3/worktrees/coach/t3-1")

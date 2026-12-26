@@ -86,7 +86,7 @@ def test_session_start_returns_repo_results(workspace, monkeypatch, capsys):
     monkeypatch.setattr(hook.sys, "stdin", io.StringIO(json.dumps({"cwd": str(worktree)})))
     with pytest.raises(SystemExit):
         hook.main()
-    assert canonical_calls == [(str(worktree), {"repo_root": True, "timeout": 0.2})]
+    assert canonical_calls == [(str(worktree), {"timeout": 0.2})]
     output = capsys.readouterr().out
     assert "decision sentinel for repo-a" in output
     assert "decision sentinel for repo-b" not in output

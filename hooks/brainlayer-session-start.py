@@ -14,6 +14,7 @@ import re
 import sqlite3
 import sys
 import time
+from pathlib import Path
 
 from brainlayer.archive_lifecycle import lifecycle_active_clauses_present
 from brainlayer.scoping import canonical_workspace_path
@@ -219,7 +220,7 @@ SAVED_SOURCES = ("mcp", "manual", "pending", "fallback-replay")
 PRIORITY_TYPES = {"decision", "correction", "ruling"}
 
 
-def recent_notes(conn, columns, active_sql, project, limit):
+def recent_notes(conn, columns, active_sql, projects, limit):
     tags = "c.tags" if "tags" in columns else "NULL"
     if "metadata" in columns:
         active_sql += (
@@ -231,37 +232,44 @@ def recent_notes(conn, columns, active_sql, project, limit):
     # rejected one, must consume a slot in this reverse source-index walk.
     sql = f"""
         SELECT julianday(c.created_at), date(c.created_at), julianday('now') - julianday(c.created_at),
-               CASE WHEN c.project = ? AND {active_sql} THEN substr(c.content, 1, 800) END,
+               CASE WHEN c.project IN (?, ?) AND {active_sql} THEN substr(c.content, 1, 800) END,
                c.id, c.content_type, {tags}
         FROM chunks c {hint}
         WHERE c.source = ?
         ORDER BY c.rowid DESC LIMIT ?
     """
     candidates = []
-    for source in SAVED_SOURCES:
-        stale = 0
-        for stamp, day, age, content, chunk_id, kind, raw_tags in conn.execute(sql, (project, source, SOURCE_LIMIT)):
-            # Replays can be backdated. Tolerate isolated late arrivals.
-            if age is not None and age > RECENT_DAYS:
-                stale += 1
-                if stale >= STALE_RUN:
-                    break
-                continue
+    try:
+        for source in SAVED_SOURCES:
             stale = 0
-            if age is None or age < 0 or not content:
-                continue
-            try:
-                tags = json.loads(raw_tags or "[]")
-            except ValueError:
-                tags = []
-            priority = (kind or "").lower() in PRIORITY_TYPES or (
-                isinstance(tags, list) and any(str(tag).lower() in PRIORITY_TYPES for tag in tags)
-            )
-            # The SQL prefix can end inside a word. Discard that fragment.
-            if len(content) == 800:
-                content = re.sub(r"\S+$", "", content)
-            text = " ".join(content.split())
-            candidates.append((day, priority, stamp, chunk_id, text, int(age)))
+            for stamp, day, age, content, chunk_id, kind, raw_tags in conn.execute(
+                sql, (*projects, source, SOURCE_LIMIT)
+            ):
+                # Replays can be backdated. Tolerate isolated late arrivals.
+                if age is not None and age > RECENT_DAYS:
+                    stale += 1
+                    if stale >= STALE_RUN:
+                        break
+                    continue
+                stale = 0
+                if age is None or age < 0 or not content:
+                    continue
+                try:
+                    tags = json.loads(raw_tags or "[]")
+                except ValueError:
+                    tags = []
+                priority = (kind or "").lower() in PRIORITY_TYPES or (
+                    isinstance(tags, list) and any(str(tag).lower() in PRIORITY_TYPES for tag in tags)
+                )
+                # The SQL prefix can end inside a word. Discard that fragment.
+                if len(content) == 800:
+                    content = re.sub(r"\S+$", "", content)
+                text = " ".join(content.split())
+                candidates.append((day, priority, stamp, chunk_id, text, int(age)))
+    except sqlite3.OperationalError as exc:
+        # Out of time in mid-walk: the newest saves come first, so show what was read.
+        if "interrupted" not in str(exc):
+            raise
 
     # Select by UTC day and priority, then display newest first. Reserve
     # 19 tokens for the header and 15 per dated bullet within a 199-token card.
@@ -289,10 +297,14 @@ def truncate(text, budget):
     words = []
     used = 0
     for word in text.split():
+        if len(word) > 64:  # A long path or hash: keep both ends.
+            word = f"{word[:24]}...{word[-32:]}"
         # Split long words and numbers, count punctuation and Hebrew letters separately.
         cost = len(re.findall(r"[A-Za-z]{1,6}|[0-9]{1,3}|.", word))
-        if len(word) > 64 or used + cost >= budget:
-            return (" ".join(words) + "..." if words else ""), used + 1
+        if used + cost >= budget:
+            if not words:  # Every character costs one at most.
+                return word[: budget - 1] + "...", budget
+            return " ".join(words) + "...", used + 1
         words.append(word)
         used += cost
     return " ".join(words), used
@@ -315,9 +327,11 @@ def main():
         sys.exit(0)
 
     original = hook_input.get("cwd", os.getcwd())
-    cwd = canonical_workspace_path(original, repo_root=True, timeout=0.2)
-    project, search_term = get_project_info(original)
-    basename = os.path.basename(os.path.normpath(cwd))
+    cwd = canonical_workspace_path(original, timeout=0.2)
+    project, search_term = get_project_info(cwd)
+    # The project is always the repository, also from one of its subfolders.
+    root = next((path for path in (Path(cwd), *Path(cwd).parents) if (path / ".git").exists()), Path(cwd))
+    basename = root.name
     repo = load_scoped_projects().get(basename) or PROJECT_ALIASES.get(basename, basename)
 
     db_path = get_db_path()
@@ -349,7 +363,7 @@ def main():
             # Injection is default search: hidden classes (agents' thinking, desktop, brain-workers) stay out.
             active_sql = f"{active_sql} AND {hidden_source_class_sql('c.source_class')}"
         if repo and elapsed_ms(start) < DEADLINE_MS:
-            rows = recent_notes(conn, columns, active_sql, repo, result_limit)
+            rows = recent_notes(conn, columns, active_sql, (repo, basename), result_limit)
             if rows:
                 lines.append(f"[BrainLayer] Recent context for {repo}:")
                 for _, day, chunk_id, brief, age in rows:
@@ -358,10 +372,13 @@ def main():
                     injected_chunk_ids.append(chunk_id)
                     injected_briefs.append(brief)
 
-    except sqlite3.Error:
-        lines.append(degraded_notice("DB error"))
+    except sqlite3.Error as exc:
+        if "interrupted" not in str(exc):
+            lines.append(degraded_notice("DB error"))
     finally:
         conn.close()
+    if not lines and elapsed_ms(start) >= DEADLINE_MS:
+        lines.append("[BrainLayer] Recent notes skipped, the store was slow. brain_search works.")
 
     # Hebrew voice calibration for projects with Hebrew content
     # Source: Phase 2+3 session mining — persistent Hebrew style violations
