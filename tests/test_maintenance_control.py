@@ -10,10 +10,23 @@ from types import SimpleNamespace
 import pytest
 
 import tests.test_service_supervisor as native_tests
-from brainlayer import maintenance_control
+from brainlayer import maintenance, maintenance_control
 from brainlayer.maintenance_control import MaintenanceHold
 from brainlayer.supervisor_adapters import SupervisorCommands
 from tests.test_service_supervisor import native  # noqa: F401
+
+
+def without_launchd(run):
+    """``run`` with a made-up launchd that has no job loaded. It refuses to change anything."""
+
+    def answer(args, **options):
+        if args[0] != "launchctl":
+            return run(args, **options)
+        assert args[1] in {"print", "print-disabled"}, args
+        missing = args[1] == "print"
+        return subprocess.CompletedProcess(args, 113 if missing else 0, "", "Could not find service" if missing else "")
+
+    return answer
 
 
 @pytest.fixture
@@ -49,6 +62,9 @@ def control(request, monkeypatch):
         path / "control.sock", lambda a: subprocess.CompletedProcess(a, 0, "", ""), pause_path=path / "pause"
     )
     monkeypatch.setattr(maintenance_control, "control_client", lambda: client)
+    # maintenance.py asks launchd by itself about jobs the supervisor does not own. Linux has none,
+    # and no test may ask the Mac's.
+    monkeypatch.setattr(maintenance, "run_command", without_launchd(maintenance.run_command))
     process, initial, _ = start()
     yield path, process, query, initial
     if process.poll() is None:
@@ -418,7 +434,6 @@ def test_the_next_run_brings_brainbar_back_when_the_supervisor_is_dead_too(contr
 
 
 def test_a_live_run_stops_real_components_and_brainbar_and_brings_both_back(control, monkeypatch):
-    from brainlayer import maintenance
     from brainlayer.scrub_at_rest import LIVE_SERVICES
 
     _, _, query, initial = control
