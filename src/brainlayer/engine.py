@@ -182,6 +182,7 @@ def think(
     agent_id: str | None = None,
     consumer_scope: Any | None = None,
     warm_rrf: bool = False,
+    flat_scan: bool = False,
 ) -> ThinkResult:
     """Given current task context, retrieve relevant past knowledge.
 
@@ -214,6 +215,7 @@ def think(
         agent_id=agent_id,
         consumer_scope=consumer_scope,
         warm_rrf=warm_rrf,
+        flat_scan=flat_scan,
     )
 
     if not results["documents"][0]:
@@ -251,6 +253,7 @@ def recall(
     agent_id: str | None = None,
     consumer_scope: Any | None = None,
     warm_rrf: bool = False,
+    flat_scan: bool = False,
 ) -> RecallResult:
     """Proactive smart retrieval based on file or topic.
 
@@ -294,6 +297,7 @@ def recall(
                 agent_id=agent_id,
                 consumer_scope=consumer_scope,
                 warm_rrf=warm_rrf,
+                flat_scan=flat_scan,
             )
             for doc, meta in zip(search_results["documents"][0], search_results["metadatas"][0]):
                 result.related_chunks.append(
@@ -319,6 +323,7 @@ def recall(
             agent_id=agent_id,
             consumer_scope=consumer_scope,
             warm_rrf=warm_rrf,
+            flat_scan=flat_scan,
         )
         for doc, meta in zip(search_results["documents"][0], search_results["metadatas"][0]):
             result.related_chunks.append(
