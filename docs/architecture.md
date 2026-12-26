@@ -86,7 +86,7 @@ Splits content into indexable chunks (~500 tokens):
 
 Generates vector embeddings:
 
-- **Model**: `bge-large-en-v1.5` via sentence-transformers
+- **Model**: `bge-large-en-v1.5`, run on torch directly (`bge_direct.py`); any other model folder loads via sentence-transformers
 - **Dimensions**: 1024
 - **Acceleration**: MPS on Apple Silicon, CPU elsewhere
 - **Load time**: ~8s (vs ~30s with Ollama embeddings)

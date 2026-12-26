@@ -511,7 +511,7 @@ map_changed_files_to_pytests() {
         # These modules have split test owners. Require every companion before narrowing;
         # a missing suite must retain the existing full-suite escalation.
         if [ "$changed" = "src/brainlayer/embeddings.py" ]; then
-          idx_tests=(test_embedding_truncation.py test_embedding_device.py test_index_completion.py)
+          idx_tests=(test_embedding_truncation.py test_embedding_device.py test_index_completion.py test_bge_direct.py)
         elif [ "$changed" = "src/brainlayer/index_budget.py" ]; then
           idx_tests=(test_index_calendar_custody.py test_cli_index_calendar.py)
         elif [ "$changed" = "src/brainlayer/ingest/t3.py" ] || [ "$changed" = "src/brainlayer/ingest/t3_ownership.py" ] || [ "$changed" = "src/brainlayer/ingest/t3_audit.py" ]; then
@@ -560,6 +560,19 @@ map_changed_files_to_pytests() {
             append_unique "$TEST_ROOT/$rel"
           done
         fi
+        ;;
+      src/brainlayer/bge_direct.py|src/brainlayer/bge_folder.py)
+        # One suite owns both halves of the direct model; the helper's start depends on them.
+        mapped=1
+        for rel in test_bge_direct.py test_helper_start.py; do
+          if [ -f "$TEST_ROOT/$rel" ]; then append_unique "$TEST_ROOT/$rel"; else mapped=0; fi
+        done
+        ;;
+      src/brainlayer/mcp/__init__.py|src/brainlayer/mcp/tools.py)
+        mapped=1
+        for rel in test_mcp_package.py test_mcp_palette.py test_mcp_input_schema_limits.py test_mcp_timeout.py test_tool_count_drift.py test_retire_python_mcp.py; do
+          if [ -f "$TEST_ROOT/$rel" ]; then append_unique "$TEST_ROOT/$rel"; else mapped=0; fi
+        done
         ;;
       src/brainlayer/hotlane_budget.py)
         # S22: the hotlane CPU budget/sampler is covered by these, not a test_hotlane_budget.py.

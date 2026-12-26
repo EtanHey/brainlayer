@@ -43,8 +43,8 @@ def test_pyproject_has_no_brainlayer_mcp_console_script():
 
 
 def test_mcp_module_has_no_serve_doorway():
-    module_path = Path(__file__).resolve().parents[1] / "src" / "brainlayer" / "mcp" / "__init__.py"
-    source = module_path.read_text(encoding="utf-8")
+    package = Path(__file__).resolve().parents[1] / "src" / "brainlayer" / "mcp"
+    source = "".join((package / name).read_text(encoding="utf-8") for name in ("__init__.py", "tools.py"))
 
     assert "def serve(" not in source
     assert "server = FastMCP(" not in source

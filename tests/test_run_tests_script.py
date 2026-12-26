@@ -2343,7 +2343,28 @@ IDX_FOCUSED_MAPPINGS = (
             "test_index_convergence.py",
         ),
     ),
-    ("embeddings", ("test_embedding_truncation.py", "test_embedding_device.py", "test_index_completion.py")),
+    (
+        "embeddings",
+        (
+            "test_embedding_truncation.py",
+            "test_embedding_device.py",
+            "test_index_completion.py",
+            "test_bge_direct.py",
+        ),
+    ),
+    ("bge_direct", ("test_bge_direct.py", "test_helper_start.py")),
+    ("bge_folder", ("test_bge_direct.py", "test_helper_start.py")),
+    (
+        "mcp/tools",
+        (
+            "test_mcp_package.py",
+            "test_mcp_palette.py",
+            "test_mcp_input_schema_limits.py",
+            "test_mcp_timeout.py",
+            "test_tool_count_drift.py",
+            "test_retire_python_mcp.py",
+        ),
+    ),
     ("index_budget", ("test_index_calendar_custody.py", "test_cli_index_calendar.py")),
 )
 

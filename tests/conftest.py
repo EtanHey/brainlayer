@@ -956,6 +956,11 @@ def _arm_embedding_model_refusal(monkeypatch) -> None:
     # `pipeline/style_embed.py` imports it under a try/except, neither of which loads a model.
     monkeypatch.setenv(FORBID_MODEL_LOAD_ENV, "1")
 
+    # The isolated HOME hides the real model folder from tests that lift the line above to load a
+    # fake. An exported cache folder would walk past it, as an absolute override does for paths.
+    for name in ("SENTENCE_TRANSFORMERS_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME"):
+        monkeypatch.delenv(name, raising=False)
+
     # Second net, for a model class reached without going through a brainlayer load site. Patched
     # only where the package is ALREADY imported (tests/test_semantic_style.py imports it at
     # collection time and then mocks the model) -- importing it here to patch it would be the very
