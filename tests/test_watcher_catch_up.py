@@ -205,7 +205,7 @@ def test_a_failing_write_path_takes_no_catch_up_rounds_and_never_reads_as_catchi
         clock[0] += 30
         health = json.loads((tmp_path / "watcher-health.json").read_text())
         assert watcher._catch_up_rounds == 0
-        assert watcher.indexer.retained_failed_input_count() <= 4 * 100  # one slice a poll, as on main
+        assert watcher.indexer.retained_failed_input_count() == 100  # no read-ahead past the failed slice
         # bytes_behind is CONFIRMED progress: nothing was confirmed, so the whole file is behind
         assert health["catch_up"]["bytes_behind"] == big.stat().st_size
         states.append(health["catch_up"]["state"])
@@ -248,7 +248,8 @@ def test_an_archive_whose_decoder_reads_ahead_with_nothing_confirmed_is_a_stall(
         watch_roots=[WatchRoot("codex", tmp_path / "sessions")],
         registry_path=tmp_path / "offsets.json",
         on_flush=always_fails,
-        batch_size=10,
+        # Let the decoder advance for a second poll before the first failed flush.
+        batch_size=15,
         flush_interval_ms=360000,
         max_lines_per_file=10,
         health_path=tmp_path / "watcher-health.json",

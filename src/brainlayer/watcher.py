@@ -25,6 +25,7 @@ import stat
 import tempfile
 import threading
 import time
+from collections import Counter
 from collections.abc import Iterator
 from collections.abc import Set as AbstractSet
 from contextlib import contextmanager
@@ -1742,6 +1743,16 @@ class JSONLTailer:
 # ── Batch Indexer ────────────────────────────────────────────────────────────
 
 
+def _entry_source(item: dict) -> tuple:
+    """Only entries from the same file generation can advance one another's checkpoint."""
+    return (
+        item.get("_source_file"),
+        item.get("_source_inode"),
+        item.get("_source_generation"),
+        item.get("_source_epoch"),
+    )
+
+
 class BatchIndexer:
     """Accumulates parsed JSONL lines and flushes to a callback.
 
@@ -1773,7 +1784,7 @@ class BatchIndexer:
         self.total_flushed = 0
         self.total_outputs = 0
         self.total_failed_inputs = 0
-        self._flush_failures = 0
+        self.failed_sources: Counter[tuple] = Counter()
         self.queue_publish_failed = False
         self.checkpoint_held: ArchiveCheckpointHeldError | None = None
 
@@ -1861,7 +1872,8 @@ class BatchIndexer:
                 self.on_confirm_batch(watermarks, batch)
             self._park_deferred(deferred_entries)
             self._buffer = []
-            self._flush_failures = 0
+            if self.failed_sources:
+                self.failed_sources = Counter()
             self.total_flushed += count - len(deferred_entries)
             self.total_outputs += getattr(result, "inserted", count)
         except WatcherQueuePublishError as error:
@@ -1870,14 +1882,14 @@ class BatchIndexer:
             # or poison-record quarantine.
             logger.error("Watcher queue publication failed (%d items): %s", count, error)
             self.queue_publish_failed = True
-            self._flush_failures += 1
+            self.failed_sources = Counter(map(_entry_source, batch))
             self.total_failed_inputs += count
         except ArchiveCheckpointHeldError as error:
             self._hold_checkpoint(error, count)
             self.total_failed_inputs += count
         except Exception as e:
-            logger.error("Batch flush failed (%d items), retaining in buffer: %s", count, e)
-            self.total_failed_inputs += self._isolate_failed_flush(batch, e)
+            logger.error("Batch flush failed (%d items), isolating inputs: %s", count, type(e).__name__)
+            self.total_failed_inputs += self._isolate_failed_flush(batch)
 
     def _hold_checkpoint(self, error: ArchiveCheckpointHeldError, count: int) -> None:
         """Keep the batch as it is: a later entry of the same file must not confirm past the refused one.
@@ -1907,7 +1919,26 @@ class BatchIndexer:
     def retained_failed_input_count(self) -> int:
         """Return currently retained flush-failed inputs without counting retry attempts."""
         with self._lock:
-            return len(self._buffer) if self._flush_failures > 0 or self.checkpoint_held else 0
+            if self.batch_held:
+                return len(self._buffer)
+            return sum(self.failed_sources.values())
+
+    def flush_failure_health(self) -> dict:
+        """Bound diagnostics to source names and counts. A failing input may still be unmasked."""
+        failed = self.failed_sources
+        if not failed:
+            return {}
+        counts: Counter[str] = Counter()
+        for (path, *_), count in failed.items():
+            if path:
+                counts[path] += count
+        return {
+            "flush_failure_count": len(counts),
+            "flush_failures": [
+                {"file_path": path, "retained_count": count}
+                for path, count in counts.most_common(_MAX_HEALTH_FAILURE_DETAILS)
+            ],
+        }
 
     def _deferred_entries(self, batch: list[dict], result: dict[str, int] | None) -> list[dict]:
         requested = getattr(result, "deferred_entries", None)
@@ -1938,43 +1969,29 @@ class BatchIndexer:
             }
         return {}
 
-    def _flush_retain_limit(self) -> int:
-        try:
-            return max(1, int(os.environ.get("BRAINLAYER_WATCHER_FLUSH_RETAIN_LIMIT", "3")))
-        except ValueError:
-            return 3
+    def _isolate_failed_flush(self, batch: list[dict]) -> int:
+        # The transcript is the durable retry source. Never discard a failed singleton or
+        # write its possibly unscrubbed contents to a quarantine file.
+        if len(batch) == 1:
+            self.failed_sources = Counter({_entry_source(batch[0]): 1})
+            return 1
 
-    def _quarantine_entries(self, entries: list[dict], reason: Exception) -> None:
-        quarantine_dir = Path(
-            os.environ.get("BRAINLAYER_WATCHER_QUARANTINE_DIR", "~/.brainlayer/quarantine")
-        ).expanduser()
-        quarantine_dir.mkdir(parents=True, exist_ok=True)
-        path = quarantine_dir / f"watcher-flush-{int(time.time() * 1000)}.jsonl"
-        with path.open("w", encoding="utf-8") as handle:
-            for entry in entries:
-                handle.write(json.dumps({"reason": str(reason), "entry": entry}, sort_keys=True) + "\n")
-        logger.critical("Quarantined %d watcher flush entries at %s after repeated failures", len(entries), path)
-
-    def _isolate_failed_flush(self, batch: list[dict], reason: Exception) -> int:
-        if len(batch) <= 1:
-            self._flush_failures += 1
-            if self._flush_failures >= self._flush_retain_limit():
-                self._quarantine_entries(batch, reason)
-                self._buffer = []
-                self._flush_failures = 0
-            return len(batch)
-
+        failed: Counter[tuple] = Counter()
+        waiting: set[tuple] = set()
         retained: list[dict] = []
         deferred: list[dict] = []
         confirmed_items: list[dict] = []
         confirmed: dict[str, int] = {}
         outputs = 0
-        failed_inputs = 0
-        waiting: set[str] = set()
         for item in batch:
-            source = item.get("_source_file")
-            # A later singleton must never confirm past a deferred line on this source.
-            if isinstance(source, str) and source in waiting:
+            source = _entry_source(item)
+            # Publish only the uninterrupted prefix of each source. Leave other files free
+            # to make progress, even when one record fails on every retry.
+            if source in failed:
+                failed[source] += 1
+                retained.append(item)
+                continue
+            if source in waiting:
                 deferred.append(item)
                 continue
             try:
@@ -1982,14 +1999,14 @@ class BatchIndexer:
             except WatcherQueuePublishError as error:
                 logger.error("Watcher queue publication failed during flush isolation: %s", error)
                 self.queue_publish_failed = True
-                self._flush_failures += 1
+                self.failed_sources = Counter(map(_entry_source, batch))
                 return len(batch)
             except ArchiveCheckpointHeldError as error:
                 self._hold_checkpoint(error, len(batch))
                 return len(batch)
             except Exception:
+                failed[source] += 1
                 retained.append(item)
-                failed_inputs += 1
                 continue
             deferred_entries = self._deferred_entries([item], result)
             item_watermarks = self._confirmed_watermarks([item], result, deferred_entries)
@@ -1997,8 +2014,7 @@ class BatchIndexer:
                 confirmed[source_file] = max(confirmed.get(source_file, 0), offset)
             deferred.extend(deferred_entries)
             if deferred_entries:
-                if isinstance(source, str):
-                    waiting.add(source)
+                waiting.add(source)
                 outputs += getattr(result, "inserted", 0)
                 continue
             confirmed_items.append(item)
@@ -2010,8 +2026,8 @@ class BatchIndexer:
         self._park_deferred(deferred)
         self.total_flushed += len(batch) - len(retained) - len(deferred)
         self._buffer = retained
-        self._flush_failures = self._flush_failures + 1 if failed_inputs else 0
-        return failed_inputs
+        self.failed_sources = failed
+        return len(failed)
 
 
 # ── JSONL Watcher ────────────────────────────────────────────────────────────
@@ -2906,6 +2922,7 @@ class JSONLWatcher:
         checkpoint with mount evidence, and if the path comes back the tailer's anchor check
         decides whether the old offset still applies (renamed back) or not (reused inode).
         """
+        self._observed_file_stats.pop(filepath, None)
         self._clear_file_ingestion_failure(filepath)
         if tailer is not None:
             tailer.last_error = None
@@ -3278,6 +3295,8 @@ class JSONLWatcher:
         if progress is not None:
             payload["updated_at"] = progress.isoformat()
             payload["last_confirmed_batch_at"] = payload["updated_at"]
+        if self.indexer.queue_publish_failed:
+            payload.update(self.indexer.flush_failure_health())
         self._write_health_file(json.dumps(payload, sort_keys=True))
 
     def _health_alerts(self, watchdog: dict[str, Any]) -> dict[str, Any]:
@@ -3390,6 +3409,7 @@ class JSONLWatcher:
             "roots_missing": roots_missing,
             "db_realtime_inserts_per_minute": db_inserts_per_min,
             "failed_flush_inputs_per_minute": failed_flush_inputs_per_min,
+            **self.indexer.flush_failure_health(),
             "watcher_chunks_output_per_minute": outputs_per_min,
             "max_offset_lag_bytes": max_lag,
             "quarantined_record_count_total": self._quarantined_record_count_total,
@@ -3664,8 +3684,10 @@ class JSONLWatcher:
                 self._retire_vanished_source(filepath, known_tailer)
 
         for filepath in list(self._tailers):
-            if filepath not in live_files and hasattr(self._tailers[filepath], "decoder"):
-                self._drop_tailer(filepath)
+            if filepath not in live_files:
+                self._observed_file_stats.pop(filepath, None)
+                if hasattr(self._tailers[filepath], "decoder"):
+                    self._drop_tailer(filepath)
             if self._denylisted(filepath):
                 self._vanished_sources.discard(filepath)
                 self._drop_tailer(filepath)
@@ -3705,7 +3727,6 @@ class JSONLWatcher:
         self._fork_parent_held = {}
         self.last_poll_made_progress = False
         completed = False
-        paused: set[str] = set()
 
         try:
             files = self._discover_jsonl_files()
@@ -3724,7 +3745,7 @@ class JSONLWatcher:
                         )
                     )
                 )
-            if self.indexer.batch_held:
+            if self.indexer.batch_held or self.indexer.failed_sources:
                 self.indexer.flush()
             for filepath in self._poll_order(files):
                 if self.indexer.batch_held:
@@ -3785,13 +3806,15 @@ class JSONLWatcher:
                         tailer = self._ensure_tailer(filepath)
                     # Observe a new inode or generation before retrying the old batch,
                     # but leave every later line on disk until this source clears.
-                    if self.indexer.has_deferred_source(filepath):
+                    if self.indexer.has_deferred_source(filepath) or (
+                        filepath, tailer.observed_inode, self.registry.generation(filepath),
+                        getattr(tailer, "_confirmation_epoch", None),
+                    ) in self.indexer.failed_sources:
                         if not compressed and tailer.check_rewind():
                             self._handle_rewind(
                                 filepath, tailer.rewind_old_offset, tailer.rewind_new_offset, tailer.get_inode()
                             )
                             tailer.rewound = False
-                        paused.add(filepath)
                         continue
                     if compressed:
                         zst_files -= 1
@@ -3903,6 +3926,8 @@ class JSONLWatcher:
                             line["_source_generation"] = source_generation
                             if hasattr(tailer, "_confirmation_epoch"):
                                 line["_source_epoch"] = tailer._confirmation_epoch
+                            else:
+                                line.pop("_source_epoch", None)  # only a tailer can start a new epoch
                             end_offset = line.get("_line_end_offset")
                             if isinstance(end_offset, int) and end_offset <= reconcile_through:
                                 line["_archive_reconciliation"] = True
@@ -3930,6 +3955,10 @@ class JSONLWatcher:
                             self._record_file_ingestion_failure(filepath, tailer.last_error)
                     else:
                         self._clear_file_ingestion_failure(filepath)
+                        # Discovery alone cannot certify a rewrite. Only a read from the file
+                        # (not a drain of previously buffered lines) checked the live anchor.
+                        if not drain_buffer and filepath in self._current_file_stats:
+                            self._observed_file_stats[filepath] = self._current_file_stats[filepath]
                     if tailer_snapshot is not None and (
                         tailer.offset != tailer_snapshot[0] or tailer._buffer != tailer_snapshot[1]
                     ):
@@ -3976,15 +4005,8 @@ class JSONLWatcher:
                     self._prune_persisted_growth_backfill()
                 self._last_registry_flush = now
 
-            # A stat seen during a pause cannot certify a same-length rewrite as read.
-            observed = dict(self._current_file_stats)
-            for path in paused:
-                if path in self._observed_file_stats:
-                    observed[path] = self._observed_file_stats[path]
-                else:
-                    observed.pop(path, None)
-            self._observed_file_stats = observed
-
+            if self.indexer.queue_publish_failed:
+                self._publish_poll_activity(force=True)
             if completed:
                 self.poll_count += 1
                 self._write_health_snapshot(files)
@@ -4135,6 +4157,7 @@ class JSONLWatcher:
         return status
 
     def _drop_tailer(self, filepath):
+        self._observed_file_stats.pop(filepath, None)
         tailer = self._tailers.pop(filepath, None)
         if tailer is not None and hasattr(tailer, "close"):
             tailer.close()

@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from brainlayer import queue_io
+from brainlayer import queue_io, watcher_bridge
 from brainlayer.drain import burn_drain_once, drain_once
 from brainlayer.health_facts import watcher_health_observation
 from brainlayer.health_verdict import GREEN, Facts, Thresholds, evaluate
@@ -53,6 +53,109 @@ def make_watcher(paths, tmp_path):
         batch_size=1,
         registry_flush_interval_s=0,
     )
+
+
+@pytest.mark.parametrize("stage, failed_index", [("mask_for_storage", 0), ("scrub_secrets", 1)])
+def test_failed_record_and_suffix_survive_restart(paths, tmp_path, monkeypatch, stage, failed_index):
+    _root, source, queue, db = paths
+    VectorStore(db).close()
+    watcher = make_watcher(paths, tmp_path)
+    watcher.indexer.batch_size = 2
+    original = getattr(watcher_bridge, stage)
+
+    def selective_failure(text):
+        if text == MESSAGES[failed_index]:
+            raise RuntimeError("fixture failure")
+        return original(text)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(watcher_bridge, stage, selective_failure)
+        assert watcher.poll_once() == len(MESSAGES)
+        prefix = [0, *line_end_offsets(source)][failed_index]
+        assert make_watcher(paths, tmp_path).registry.get(str(source))[0] == prefix
+        assert [
+            json.loads(line)["content"] for path in queue.glob("*.jsonl") for line in path.read_text().splitlines()
+        ] == list(MESSAGES[:failed_index])
+        assert watcher.indexer.retained_failed_input_count() == len(MESSAGES) - failed_index
+        for _ in range(4):
+            watcher.poll_once()
+        health = json.loads(watcher.health_path.read_text())
+        assert health["flush_failure_count"] == 1
+        [failure] = health["flush_failures"]
+        assert failure["file_path"] == str(source)
+        assert failure["retained_count"] == len(MESSAGES) - failed_index
+        assert MESSAGES[failed_index] not in json.dumps(health)
+
+    restarted = make_watcher(paths, tmp_path)
+    assert restarted.poll_once() == len(MESSAGES) - failed_index
+    assert restarted.registry.get(str(source))[0] == source.stat().st_size
+    assert drain_once(db_path=db, queue_dir=queue) == len(MESSAGES)
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT content FROM chunks ORDER BY source_end_offset").fetchall() == [
+            (message,) for message in MESSAGES
+        ]
+
+
+def test_failed_singleton_holds_only_its_file_and_retries_before_reading_more(paths, tmp_path, monkeypatch):
+    _root, source, queue, db = paths
+    VectorStore(db).close()
+    watcher = make_watcher(paths, tmp_path)
+    watcher.max_lines_per_file = 1
+    original = watcher_bridge.mask_for_storage
+
+    def fail_first(text):
+        if text == MESSAGES[0]:
+            raise RuntimeError("fixture failure")
+        return original(text)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(watcher_bridge, "mask_for_storage", fail_first)
+        assert watcher.poll_once() == 1
+        other = source.with_name("independent.jsonl")
+        other.write_text(source.read_text().splitlines()[1].replace("geometry", "pottery") + "\n")
+        assert watcher.poll_once() == 1
+        assert watcher.registry.get(str(other))[0] == other.stat().st_size
+        for _ in range(4):
+            assert watcher.poll_once() == 0
+            assert watcher.indexer.retained_failed_input_count() == 1
+            assert watcher.registry.get(str(source))[0] == 0
+        assert drain_once(db_path=db, queue_dir=queue) == 1
+    watcher.poll_once()
+    assert "flush_failures" not in json.loads(watcher.health_path.read_text())
+    assert watcher.registry.get(str(source))[0] == source.stat().st_size
+    assert drain_once(db_path=db, queue_dir=queue) == len(MESSAGES)
+
+
+def test_checkpoint_hold_cannot_hide_a_same_size_rewrite(paths, tmp_path, monkeypatch):
+    _root, source, queue, db = paths
+    VectorStore(db).close()
+    watcher = make_watcher(paths, tmp_path)
+    watcher.poll_once()
+    assert drain_once(db_path=db, queue_dir=queue) == len(MESSAGES)
+    old = source.stat()
+    replacement = MESSAGES[0].replace("garden", "forest")
+    source.write_text(source.read_text().replace(MESSAGES[0], replacement))
+    assert (source.stat().st_ino, source.stat().st_size) == (old.st_ino, old.st_size)
+    newer = source.with_name("newer.jsonl")
+    newer.write_text(source.read_text().splitlines()[1] + "\n")
+    for i, path in enumerate((source, newer), 1):
+        os.utime(path, (old.st_mtime + i, old.st_mtime + i))
+
+    def hold(items):
+        assert items[0]["_source_file"] == str(newer)
+        error = queue_io.ArchiveCheckpointHeldError("checkpoint held")
+        error.source_file = str(newer)
+        raise error
+
+    with monkeypatch.context() as fault:
+        fault.setattr(watcher.indexer, "on_flush", hold)
+        assert watcher.poll_once() == 1
+        assert watcher.indexer.checkpoint_held is not None
+    assert watcher.poll_once() == len(MESSAGES)
+    assert watcher.poll_once() == 0
+    drain_once(db_path=db, queue_dir=queue)
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT count(*) FROM chunks WHERE content = ?", (replacement,)).fetchone() == (1,)
 
 
 def test_first_poll_keeps_health_unmeasured_while_flush_is_blocked(paths, tmp_path, monkeypatch):
@@ -317,6 +420,11 @@ def test_drain_preserves_failed_event_and_commits_the_other_batch_events(paths, 
 def test_queue_sync_failure_retains_the_whole_batch_for_one_later_retry(paths, tmp_path, monkeypatch, boundary):
     _root, source, queue, _db = paths
     watcher = make_watcher(paths, tmp_path)
+    data = source.read_bytes()
+    source.write_bytes(b"")
+    watcher.poll_once()
+    previous = json.loads(watcher.health_path.read_text())
+    source.write_bytes(data)
     sync_fd, sync_directory = queue_io._sync_queue_fd, queue_io._sync_directory
     attempts = []
 
@@ -343,6 +451,9 @@ def test_queue_sync_failure_retains_the_whole_batch_for_one_later_retry(paths, t
             assert watcher.registry.get(str(source))[0] == 0
             assert watcher.indexer.total_outputs == 0
             assert watcher.indexer.retained_failed_input_count() == len(MESSAGES)
+            health = json.loads(watcher.health_path.read_text())
+            assert health["flush_failures"] == [{"file_path": str(source), "retained_count": len(MESSAGES)}]
+            assert health["poll_in_progress"] and health["updated_at"] == previous["updated_at"]
 
     assert attempts == [boundary] * 3
     assert not list(queue.glob("*.tmp"))
@@ -351,6 +462,7 @@ def test_queue_sync_failure_retains_the_whole_batch_for_one_later_retry(paths, t
     assert watcher.registry.get(str(source))[0] == source.stat().st_size
     assert watcher.indexer.total_outputs == len(MESSAGES)
     assert watcher.indexer.retained_failed_input_count() == 0
+    assert "flush_failures" not in json.loads(watcher.health_path.read_text())
 
 
 def test_retry_after_drain_consumed_uncertain_publication(paths, tmp_path, monkeypatch):

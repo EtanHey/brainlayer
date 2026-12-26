@@ -18,6 +18,8 @@ import shutil
 import sqlite3
 from contextlib import closing
 
+import pytest
+
 from brainlayer.watcher import JSONLWatcher, WatchRoot
 from brainlayer.watcher_bridge import create_flush_callback
 
@@ -143,15 +145,18 @@ def test_cold_resume_rewrite_before_any_poll_is_reingested_from_the_start(tmp_pa
     assert len(contents) == len(set(contents)) == 6
 
 
-def test_live_tailer_detects_a_boundary_aligned_same_inode_rewrite(tmp_path):
+@pytest.mark.parametrize("numbers", [(3, 4), (3, 4, 5, 6)])
+def test_live_tailer_detects_a_boundary_aligned_same_inode_rewrite(tmp_path, numbers):
     rig = _Rig(tmp_path)
     rig.source.write_bytes(_source((1, 2)))
     watcher = rig.watcher("offsets.json")
     rig.drain(watcher)
-    rig.rewrite_same_inode(_source((3, 4, 5, 6)))
+    before = rig.source.stat().st_mtime
+    rig.rewrite_same_inode(_source(numbers))
+    os.utime(rig.source, (before + 1, before + 1))
     rig.drain(watcher)
 
-    assert rig.messages() == [1, 2, 3, 4, 5, 6]
+    assert rig.messages() == [1, 2, *numbers]
 
 
 def test_cold_resume_append_while_down_resumes_at_the_verified_offset(tmp_path):
