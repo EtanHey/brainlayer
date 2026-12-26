@@ -286,6 +286,36 @@ def test_the_known_revision_with_a_changed_setting_loads_the_general_way(folder,
     assert f"{name} is not the published file" in line or f"{name} is not one of the published files" in line
 
 
+# Everything the publisher has in this revision (huggingface.co file list, read 26 Dec 2026). A first
+# load through sentence_transformers fetches a part of it, ``snapshot_download`` all of it.
+COMPLETE = {*FILES, "model.safetensors", "README.md", ".gitattributes", "pytorch_model.bin", "onnx/model.onnx"}
+
+
+def _complete_download(folder: Path) -> None:
+    for name in COMPLETE:
+        if not (folder / name).exists():
+            (folder / name).parent.mkdir(exist_ok=True)
+            (folder / name).write_bytes(b"sentence_transformers does not read this one")
+    assert {path.relative_to(folder).as_posix() for path in folder.rglob("*") if path.is_file()} == COMPLETE
+
+
+def test_a_complete_download_loads_the_short_way(folder, general, caplog):
+    _complete_download(folder)
+
+    assert type(embeddings.EmbeddingModel(device="cpu")._load_model()).__name__ == "DirectBGE"
+    assert general == [] and caplog.records == []
+
+
+@pytest.mark.parametrize(
+    "name", ["adapter_model.safetensors", "onnx/config.json", "pytorch_model.bin.index.json", ".x"]
+)
+def test_a_complete_download_with_one_unknown_file_loads_the_general_way(folder, general, caplog, name):
+    _complete_download(folder)
+    (folder / name).write_text("{}")
+
+    assert f"{name} is not one of the published files" in _loads_the_general_way(general, caplog)
+
+
 def test_a_folder_that_is_a_link_loads_the_general_way(folder, general, caplog, tmp_path):
     (folder / "2_Normalize").symlink_to(tmp_path)
     assert "2_Normalize is not one of the published files" in _loads_the_general_way(general, caplog)

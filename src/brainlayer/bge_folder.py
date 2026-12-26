@@ -70,6 +70,11 @@ KNOWN = KnownModel(
     vocabulary=30522,
 )
 
+# The rest of that revision, which a complete download has too. With model.safetensors there, no
+# vector depends on them: transformers opens pytorch_model.bin only without it, the ONNX file needs
+# backend="onnx", and the README becomes the model card.
+UNREAD = frozenset({"README.md", ".gitattributes", "pytorch_model.bin", "onnx/model.onnx"})
+
 
 class NotThisModel(Exception):
     """The model on this disk is not the one ``bge_direct`` implements; the message says why."""
@@ -115,7 +120,7 @@ def checked_folder(model_name: str, known: KnownModel) -> Path:
             raise NotThisModel(f"{name} is not the published file")
     for path in folder.rglob("*"):
         name = path.relative_to(folder).as_posix()
-        if name in known.files or name in (WEIGHTS, "README.md") or path.name.startswith("."):
+        if name in known.files or name == WEIGHTS or name in UNREAD or path.name == ".DS_Store":
             continue
         if path.is_symlink() or not path.is_dir():
             raise NotThisModel(f"{name} is not one of the published files")
