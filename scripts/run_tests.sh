@@ -919,7 +919,20 @@ run_pytest() {
   fi
 }
 
+start_budgeted_run() {
+  local budget_s="$1"
+  echo "==> pre-push: selected suite budget ${budget_s}s"
+  exec python3 "$ROOT_DIR/scripts/ci/run_with_deadline.py" --seconds "$budget_s" \
+    --label pre-push-selection -- bash "$ROOT_DIR/scripts/run_tests.sh" --prepush-budgeted
+}
+
 cd "$ROOT_DIR" || exit 1
+
+# The hook already knows a tags-only push gets the release budget.
+if [ "${BRAINLAYER_PREPUSH_SELECT_BUDGET:-0}" = "1" ] && [ "${1:-}" != "--prepush-budgeted" ] &&
+  [ "${BRAINLAYER_PREPUSH_RELEASE_BUDGET:-0}" = "1" ]; then
+  start_budgeted_run 5400
+fi
 
 isolated_pytest_files=()
 while IFS= read -r test_file; do
@@ -1001,16 +1014,13 @@ else
   full_unit_suite=1
   pytest_unit_cmd=(run_pytest "$TEST_ROOT/" -v --tb=short -m "$UNIT_MARK_EXPR")
 fi
-# Re-enter once under the selected budget, covering every gate step. The hook's
-# outer ceiling also bounds this initial scope resolution. No second heavy lock.
+# Branch and mixed pushes need the resolved selection to choose their budget.
 if [ "${BRAINLAYER_PREPUSH_SELECT_BUDGET:-0}" = "1" ] && [ "${1:-}" != "--prepush-budgeted" ]; then
-  budget_s=1800
-  if [ "$full_unit_suite" = "1" ] || [ "${BRAINLAYER_PREPUSH_RELEASE_BUDGET:-0}" = "1" ]; then
-    budget_s=5400
+  if [ "$full_unit_suite" = "1" ]; then
+    start_budgeted_run 5400
+  else
+    start_budgeted_run 1800
   fi
-  echo "==> pre-push: selected suite budget ${budget_s}s"
-  exec python3 "$ROOT_DIR/scripts/ci/run_with_deadline.py" --seconds "$budget_s" \
-    --label pre-push-selection -- bash "$ROOT_DIR/scripts/run_tests.sh" --prepush-budgeted
 fi
 
 if [ "${#isolated_pytest_files[@]}" -gt 0 ]; then

@@ -2704,7 +2704,11 @@ def test_pre_push_hook_gives_a_tag_push_the_release_gate_budget(
 )
 def test_hook_budget_follows_resolved_selection(tmp_path: Path, kind: str, changed: str, seconds: str) -> None:
     repo, env_log = _repo_with_the_pre_push_hook(tmp_path)
-    (repo / "scripts/run_tests.sh").write_text(SCRIPT_PATH.read_text())
+    # Put map calls on the same timeline as both deadlines, before any receipt lock.
+    runner = SCRIPT_PATH.read_text().replace(
+        "map_changed_files_to_pytests() {", 'map_changed_files_to_pytests() { echo map >> "$DEADLINE_LOG"'
+    )
+    (repo / "scripts/run_tests.sh").write_text(runner)
     test_root = tmp_path / "tests"
     test_root.mkdir()
     (test_root / "test_small.py").write_text("def test_small(): pass\n")
@@ -2727,12 +2731,14 @@ def test_hook_budget_follows_resolved_selection(tmp_path: Path, kind: str, chang
             "BRAINLAYER_USE_UV": "0",
             "BRAINLAYER_PREPUSH_SCOPE": "changed-only",
             "BRAINLAYER_CHANGED_FILES": changed,
+            "DEADLINE_LOG": str(record),
             "PYTEST_LOG": str(pytest_log),
             "BUN_LOG": str(bun_log),
         },
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert record.read_text().splitlines() == ["5400", seconds]
+    expected = ["5400", seconds, "map"] if kind == "tag" else ["5400", "map", seconds, "map"]
+    assert record.read_text().splitlines() == expected
 
 
 @pytest.mark.parametrize("source", ["backup_daily", "supervisor_guard"])
