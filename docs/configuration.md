@@ -369,8 +369,10 @@ the entry, the count starts again from zero after the next upgrade.
 
 On Macs without five-minute snapshot recovery, each database backup allows three snapshot starts
 (`last_attempt.snapshot_attempts`), excluding temporary deferrals. After a failure the calendar waits
-15 minutes, then 60 minutes, shortening either wait to retry by 23:58 local time.
+15 minutes, then 60 minutes, shortening either wait to the last usable minute before local midnight.
+With the defaults this is 23:18 (2,400 seconds of work, 60 for the receipt and 16 for shutdown and margin).
 If the last chance has passed or all three starts are spent, a new snapshot waits for the next scheduled backup.
+Only the scheduled snapshot step accepts today's verified archive beyond six hours. The manual full backup keeps its six-hour limit.
 
 For the database backup, the step that was cut off decides what happens:
 

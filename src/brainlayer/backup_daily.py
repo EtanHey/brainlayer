@@ -4350,7 +4350,9 @@ def _serialized_backup_run(func: Callable[..., dict[str, Any]]) -> Callable[...,
                     },
                 )
                 raise BackupAlreadyRunningError(error) from exc
-            _record_backup_lock_time(staging_dir)
+            # Snapshot records its start after the read-only same-day check.
+            if bound.arguments.get("phase") != "snapshot":
+                _record_backup_lock_time(staging_dir)
             try:
                 # Weekly maintenance's first receipt check precedes this lock. A daily
                 # backup can finish in that gap, so recheck before copying the DB.
@@ -4742,11 +4744,14 @@ def run_backup(
         )
         previous = _previous_verified_chunks(resolved_log_path, result)
         # The weekly wrapper is opt-in; ordinary nightly phases also need same-date reuse.
+        # The daily snapshot covers a local calendar day, including a long DST
+        # day. Keep the shorter freshness requirement for weekly/local reuse.
+        attempted = dt.datetime.fromisoformat(result["attempted_at"])
         remote = _recent_verified_backup_for_reuse(
             resolved_log_path,
             resolved_db_path,
-            now=dt.datetime.fromisoformat(result["attempted_at"]),
-            max_age_hours=local_backup_max_age_hours(),
+            now=attempted,
+            max_age_hours=25 if phase == "snapshot" else local_backup_max_age_hours(),
             context=result,
             snapshot_names=tuple(
                 str(Path(staging_dir) / f"{resolved_date_stamp}{suffix}") for suffix in DB_SNAPSHOT_SUFFIXES
@@ -4754,6 +4759,22 @@ def run_backup(
         )
         if remote is not None and phase == "all":
             return reuse(remote)
+        if remote is not None and phase == "snapshot":
+            created = _snapshot_created_time(remote)
+            if (
+                created is not None
+                and local_backup_date(created) == local_backup_date(attempted)
+                and remote.get("local_removed") is not True
+                and remote.get("upload_state") not in {"abandoned", "superseded"}
+                and _local_snapshot_intact(remote)
+            ):
+                # Under the staging flock, before any cleanup. Do not append a
+                # newly dated receipt or claim a new Drive observation.
+                nothing_pending = True
+                result["message"] = "already backed up today"
+                return reuse(remote)
+        if phase == "snapshot":
+            _record_backup_lock_time(Path(staging_dir))
         if upload and resolved_log_path.exists():
             live_folder_id, live_files = refresh_drive_inventory()
         result["local_gzip_retention_deleted"] = (
@@ -4804,7 +4825,7 @@ def run_backup(
                 snapshot_name=tuple(f"{resolved_date_stamp}{suffix}" for suffix in DB_SNAPSHOT_SUFFIXES),
             )
         )
-        if phase == "snapshot" and local is not None:
+        if phase == "snapshot" and local is not None and local.get("uploaded") is not True:
             created = _snapshot_created_time(local)
             now = dt.datetime.fromisoformat(result["attempted_at"])
             if created and local_backup_date(created) == local_backup_date(now) and _local_snapshot_intact(local):

@@ -62,35 +62,12 @@ then rechecked under it; only admitted work logs took/released. A held lock is
 never removed, including a stale one.
 Only orc may clear another lane's stale lock after its age/process checks.
 
-For snapshot/all on M1 only, the gate participates in the binding `~/.m1-heavy.next`
-reservation protocol (orc, 26 November 2026). It publishes
-`brainlayer-backup <job_key> <pid> <ISO time>` when the slot is absent or empty,
-only after resource probes pass and a held lock blocks admission. A failed
-resource probe on the next retry withdraws its owned reservation. A foreign reservation blocks
-admission even with a free lock. The gate may reclaim it only after observing
-the lock free for **more than ten minutes**; observing a held lock resets that
-timer, as does a change in reservation content, device, inode or nanosecond
-modification time. Reclamation rechecks that same identity immediately before
-unlinking. An old reservation timestamp alone is insufficient evidence. This may
-conservatively add ten minutes after a gate restart.
-Publication uses a temporary file in the same directory and an exclusive hard
-link, so a foreign reservation published concurrently cannot be overwritten.
-Empty slots are removed with the same identity check before exclusive publication.
-Symlinks and non-regular reservation files
-defer admission and are never followed. Real admission, after the post-lock probes,
-removes the backup's own reservation. A post-lock pressure or disk bounce removes the owned
-reservation before releasing custody and sleeping, so another lane can take the next
-slot immediately. Reservations are held only while resources permit admission and
-a foreign heavy lock is blocking it. Deadline, signal and exception unwinding also remove it if its
-content still matches. A replacement belonging to another lane is retained.
-Cleanup checks content and file identity, then checks identity again with lstat
-immediately before unlink. POSIX path-based unlink still has a final scheduling
-window after that check; it does not provide atomic compare-and-delete.
-SIGKILL/power loss can leave a reservation for the stale-slot rule to handle.
-M4 neither reads nor writes `.next`.
+The M1 fleet queue does not consult `~/.m1-heavy.next`. Backup leaves that
+file alone and competes for the actual lock. Polling cannot guarantee a turn
+when the queue hands off the lock without a gap.
 
 For snapshot/all, the parent retries every ten minutes within a six-hour pressure window, logging
-each reason. A dated M4 snapshot measures that window from its occurrence's due
+each reason. A dated M1 or M4 snapshot measures that window from its occurrence's due
 time, so a recovery retry after due plus six hours can admit immediately. Dated
 snapshots retry admission at most every 15 seconds; recovery admission itself
 remains bounded to 15 seconds. Runs without a dated occurrence measure the window
@@ -148,7 +125,7 @@ reserve which also accepts zero; anything else logs a warning and uses the defau
 | `BRAINLAYER_BACKUP_HEAVY_LOG_PATH` | `~/.<host>-heavy.log`; snapshot/all only |
 | `BRAINLAYER_BACKUP_UPLOAD_LOCK_PATH` | `~/.brainlayer-backup-upload.lock`; upload-only private custody |
 | `BRAINLAYER_BACKUP_UPLOAD_LOG_PATH` | Upload lock path with `.log` suffix; never defaults to the fleet heavy log |
-| `BRAINLAYER_BACKUP_HEAVY_WINDOW_SECONDS` | 21600; from due time for dated M4 snapshots, otherwise gate start |
+| `BRAINLAYER_BACKUP_HEAVY_WINDOW_SECONDS` | 21600; from due time for dated M1 and M4 snapshots, otherwise gate start |
 | `BRAINLAYER_BACKUP_HEAVY_RETRY_SECONDS` | 600 |
 | `BRAINLAYER_BACKUP_HEAVY_PRESSURE_LEVEL` | 2; macOS kernel memory-pressure level |
 | `BRAINLAYER_BACKUP_HEAVY_SWAP_GIB` | 9; other platforms only |

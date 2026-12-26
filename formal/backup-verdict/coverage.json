@@ -21,16 +21,16 @@
       "sha256": "d89f5227c7e7b1e36c1c69a68556b45dfda334baf7419a1964621c0ac2446a3c"
     },
     "src/brainlayer/backup_heavy_gate.py": {
-      "sha": "#2026 (fix/backup-load-limit), re-read 2026-12-25: load limit per core on the 5-minute average; the age read under the lock decides the pressure waiver and its own job alert; the deadline is checked last, after the alert bookkeeping; a bad number uses the default. No receipt, verification or verdict change; see backup_overdue_note.",
-      "sha256": "820819711e9f42bfd846c0d59fdd893aba880975f3a16499cb814e7de59143bf"
+      "sha": "M1 backup 2026-12-26, re-read mapped actions. Round 2 shares the expected phase duration with the scheduler. Gate alert set and clear actions are unchanged.",
+      "sha256": "004f0373abaa642228e79bfebb231578a1ef1f84fa718d433435ecf9533626d8"
     },
     "src/brainlayer/maintenance.py": {
       "sha": "Maintenance holds #1065 #1077 #1078. Re-read and compared the weekly gate, round-trip receipt and exit reporting with 5377817f7 and ecbff3a8a. All three mapped ranges are unchanged apart from line numbers. A hold failure remains a failed run.",
       "sha256": "7ca82b1fd0826ed138c4535cdc87c70f13439b9c33261c93aef98cfea9329744"
     },
     "src/brainlayer/maintenance_calendar.py": {
-      "sha": "HEAD",
-      "sha256": "68b5c78d702a572fa6d9a6c636a2c798a7287786935271a0b0a8110b8fff0da9"
+      "sha": "M1 backup 2026-12-26, re-read mapped actions. Round 2 defers an expired snapshot before spawning and closes its ledger entry. Exit 75, hold deferrals and weekly advancement retain their conditions.",
+      "sha256": "b4e5fc5aae60386854e59bf65d4a132f3396b48e474bd72d81775e8e1d961be9"
     },
     "src/brainlayer/job_alerts.py": {
       "sha": "40f6e6da (atomic opt-in reason refresh)",
@@ -101,8 +101,8 @@
         "src/brainlayer/maintenance.py:1560-1583 (freelist gate; an EXIT_DEFERRED abort is vacuum deferred, #1641)",
         "src/brainlayer/backup_daily.py:3765-3791 (_recent_local_verified_backup: strict read since #1685; latest receipt per snapshot; excludes md5 mismatch, local_removed, abandoned, superseded)",
         "src/brainlayer/maintenance_calendar.py:917 (exit75 is deferred)",
-        "src/brainlayer/maintenance_calendar.py:1602-1608 (HoldWindowClosed, QueueBusy and HoldBusy defer with 75)",
-        "src/brainlayer/maintenance_calendar.py:1703-1705 (last_weekly only on three ok results)"
+        "src/brainlayer/maintenance_calendar.py:1615-1621 (HoldWindowClosed, QueueBusy and HoldBusy defer with 75)",
+        "src/brainlayer/maintenance_calendar.py:1720-1722 (last_weekly only on three ok results)"
       ],
       "Damage": [
         "src/brainlayer/backup_daily.py:329-384 (_scan_backup_receipts / _read_backup_receipts: an uncertain line raises under strict)",

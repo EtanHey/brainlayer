@@ -87,6 +87,28 @@ def test_deferral_count_persists_across_gate_restarts(lane):
     assert KEY not in job_alerts.active_alerts()
 
 
+def test_scheduled_m1_wait_uses_elapsed_time_unless_count_is_set(lane, monkeypatch):
+    occurrence = escalation.occurrence_id(JOB, "snapshot", "2026-12-09T14:00:00")
+    monkeypatch.delenv(escalation.COUNT_ENV)
+
+    def defer():
+        return escalation.record_deferral(JOB, occurrence, "lock held", host="m1")
+
+    assert not defer()
+    state = _state(lane)
+    state[JOB]["count"] = 143
+    escalation.state_path().write_text(json.dumps(state))
+    lane.wall[0] += 36 * 60
+    assert not defer()
+    lane.wall[0] += (6 * 60 - 36) * 60
+    assert defer()
+    assert _orc_blocks(lane) == 1
+    escalation.clear(JOB)
+    monkeypatch.setenv(escalation.COUNT_ENV, "2")
+    assert not defer()
+    assert defer()
+
+
 def test_count_threshold_fires_once_across_restarts(lane, monkeypatch):
     monkeypatch.setenv(escalation.COUNT_ENV, "4")
     _hold_lock(lane)

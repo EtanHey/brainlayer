@@ -317,7 +317,8 @@ admission probes it non-blocking and defers with `staging busy` while another ph
 holds it. Upload custody logs default beside the private upload lock, separate from
 the fleet heavy-slot log (`BRAINLAYER_BACKUP_UPLOAD_LOG_PATH` overrides this path).
 
-For a dated M4 snapshot, the pressure window starts at the occurrence's due time.
+On M1 and M4, a dated snapshot checks for a free slot at least every 15 seconds while waiting and counts the pressure window from the scheduled time.
+If today’s archive still matches its verified upload receipt for this database, Mac and Drive folder, the snapshot succeeds without rewriting the archive or receipt.
 A recovery retry after due time plus six hours ignores memory pressure and load immediately,
 even with a short admission deadline. Disk and lock checks, occurrence validation,
 and the admission deadline still apply. Runs without a dated occurrence measure
@@ -360,7 +361,7 @@ the backup.
 | `BRAINLAYER_BACKUP_UPLOAD_LOCK_PATH` | `~/.brainlayer-backup-upload.lock`; upload only |
 | `BRAINLAYER_BACKUP_HEAVY_LOG_PATH` | `~/.<host>-heavy.log`; heavy-phase admission log |
 | `BRAINLAYER_BACKUP_UPLOAD_LOG_PATH` | Private upload lock path with `.log` suffix; upload admission log |
-| `BRAINLAYER_BACKUP_DEFERRAL_ALARM_COUNT` | 144; deferrals of one occurrence before the escalation alarm |
+| `BRAINLAYER_BACKUP_DEFERRAL_ALARM_COUNT` | Deferrals of one occurrence before the alarm. Defaults to 144 except for scheduled M1 snapshots, which use elapsed time alone unless you set a count. |
 | `BRAINLAYER_BACKUP_DEFERRAL_ALARM_HOURS` | 6; hours since an occurrence's first deferral before the escalation alarm |
 | `BRAINLAYER_BACKUP_DEFERRAL_STATE_PATH` | `backup-deferral-escalation.json` beside `job-alerts.json`; per-job count and first-deferral time |
 | `BRAINLAYER_BACKUP_DRIVE_LATE_HOURS` | 6; hours after the day's first verified local snapshot before the Drive-late warning; an invalid value logs a warning and uses 6 |

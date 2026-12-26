@@ -23,6 +23,7 @@
 
 ### Fixed
 - Failed or interrupted store opens now release their SQLite connections and writer locks before retrying or returning an error.
+- Scheduled M1 snapshots check for a free slot every 15 seconds and recognize an already verified backup from earlier today.
 - BrainBar's backup busy rejection now carries a structured `error.data.brainlayer_error_code = "backup_snapshot_busy"` (`admitted: false`). The backup client treats that code, the legacy message, or an `isError` tool result that wraps either as busy, so a wrapped rejection no longer unlinks a still-running earlier VACUUM INTO target. `initialize` reports `serverInfo.backupSnapshotInProgress`. An aged, unmarked attempt from the current writer epoch is reclaimed only when BrainBar positively reports no snapshot in progress in that same epoch. A missing, unknown or restarted status keeps the attempt (Refs #1413).
 - `brain_graph.py`: replaced correlated subquery with literal `'claude_code'` — eliminates N+1 subquery on large DBs (PR #62)
 - Removed `tree-sitter>=0.21.0` from core dependencies
@@ -69,7 +70,7 @@
 - The session check no longer turns red for source copies, test data and runtime packages that T3, tokenlayer and Codex keep on disk, for skill-creator's test runs, Grok Bot's crash records or FaceTime. Codex's thread history store and the files attached to T3 messages are not backed up yet; the check names them as waiting for a decision. The nightly transcript backup now also takes Antigravity's prompt history and conversation summaries.
 - Scoped Python push tests now include source-wide writer checks, including both names of a renamed file (#2049).
 - An eligible scheduled job (excluding indexing) cut off by a restart is tried again the same day instead of waiting for its next scheduled time, at most twice per run. A backup whose snapshot still verifies for the destination continues with the upload.
-- Macs without five-minute snapshot recovery retry a failed store snapshot after 15 minutes and then 60 minutes, with at most three attempts per scheduled backup and a final cutoff at 23:58 local time.
+- Macs without five-minute snapshot recovery retry a failed store snapshot after 15 minutes and then 60 minutes, with at most three attempts per scheduled backup and a last retry by 23:18 local time by default.
 - Fast search now fits up to 7,340,032 notes. Doctor and BrainBar warn at 85% of either the note limit or the limit on allocated slots (#2057).
 - Python writes reuse SQL fingerprints and stop tracing finished transactions to avoid growing overhead on reused connections.
 - BrainBar checks for build changes every five seconds without starting Python each time a ready installation is unchanged. It repeats the full check within three minutes.
