@@ -170,7 +170,9 @@ NOT_SESSIONS = (
     f"{TOKENLAYER}/app/{SHA}/tests/fixtures/cursor/native.jsonl",
     f"{TOKENLAYER}/ratchet-live/tests/fixtures/cursor/native.jsonl",
     f"{TOKENLAYER_BACKUP}/ratchet-live/tests/fixtures/cursor/native.jsonl",
-    f"{TOKENLAYER}/backups/saved/ratchet-live/recordings/a.jsonl",
+    f"{CODEX_RUNTIME}/runtime/node_modules/@scope/package/package.json",
+    ".local/share/skill-creator-evals/run/sessions/a.jsonl",
+    f"{APP_SUPPORT}/Grok Bot/dune-reliability/sessions/a.clean.json",
     f"{APP_SUPPORT}/FaceTime/Chats/calls.json",
     ".codex/.tmp/marketplaces/a/plugin/threads/checks.json",
     ".t3/fixture-scratch/sessions/a.jsonl",
@@ -221,6 +223,9 @@ def test_a_pending_attachment_decision_does_not_hide_a_session(home, tmp_path):
         (f"{TOKENLAYER}/ratchet-live/sessions/a.jsonl", "tokenlayer"),
         (f"{TOKENLAYER}/backups/sessions/a.jsonl", "tokenlayer"),
         (f"{TOKENLAYER_BACKUP}/sessions/a.jsonl", "tokenlayer"),
+        (f"{TOKENLAYER}/backups/saved/ratchet-live/recordings/a.jsonl", "tokenlayer"),
+        (f"{TOKENLAYER_BACKUP}x/ratchet-live/sessions/a.jsonl", "tokenlayer"),
+        (f"{TOKENLAYER}/backups/after-merge-2026121xT051933Z/ratchet-live/sessions/a.jsonl", "tokenlayer"),
         (f"{APP_SUPPORT}/Codex/artifact-sessions/a.json", "Codex"),
         (f"{APP_SUPPORT}/Codex/artifact-sessions/runtime-generations/a.json", "Codex"),
         (f"{CODEX_RUNTIME}/a.json", "Codex"),
@@ -331,6 +336,9 @@ def test_a_finished_session_in_no_archive_turns_the_row_red(home):
     "relative, name",
     [
         pytest.param(".t3/userdata/statev2.sqlite", "t3 database", id="t3-same-as-in-1.6.36"),
+        pytest.param(
+            f"{APP_SUPPORT}/Cursor/User/globalStorage/state.vscdb", "cursor app database", id="cursor-same-as-in-1.6.36"
+        ),
         pytest.param(".codex/thread_history_1.sqlite", "codex thread history", id="codex-new-after-1.6.36"),
     ],
 )
@@ -442,9 +450,7 @@ def test_the_health_sweep_reads_the_file_and_names_the_tool(home, tmp_path):
     )
 
     issues = [issue for issue in result.issues if issue.code == session_coverage.GAP_CODE]
-    assert [(issue.severity, issue.message) for issue in issues] == [
-        ("critical", "not in the backup: .newagent 1, Cursor 1")
-    ]
+    assert [(issue.severity, issue.message) for issue in issues] == [("critical", "not in the backup: .newagent 1")]
     assert result.to_dict()["session_coverage"]["tools"]["codex"] == {"on_disk": 0, "in_backup": 0}
     assert codes_by_check(result).get("transcripts") and session_coverage.GAP_CODE in DATA_LOSS_CODES
     _, shown, context = classify_issues(result)
@@ -847,9 +853,6 @@ def test_only_the_named_copy_is_exempt_even_below_the_depth_limit(home, folder, 
         ".t3/userdata/device/agent-device/sessions/a.json",
         ".t3/dev/sessions/a.jsonl",
         f"{APP_SUPPORT}/Cursor/sessions/a.json",
-        f"{CODEX_RUNTIME}/runtime/node_modules/a/package.json",
-        f"{APP_SUPPORT}/Grok Bot/dune-reliability/sessions/a.clean.json",
-        ".local/share/skill-creator-evals/run/sessions/a.jsonl",
     ],
 )
 def test_possible_sessions_remain_visible(home, relative):

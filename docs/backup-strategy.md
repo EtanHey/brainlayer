@@ -201,7 +201,9 @@ folder inside every archive ever made, so rows are never moved, removed or inser
 - **A second run on one date** uses the same archive name. It replaces the first archive only when tonight's
   listing has that very archive, by id and checksum. Otherwise the first one is moved aside and sent again.
 - **Unconfirmed nightly uploads** have a hidden `.pending` marker naming the archive and its SHA-256.
-  Keep the two together. After a successful night, even one with no new files, the job retries those
+  Keep the two together. Under the staging lock the job clears markers left by an interrupted
+  publication when today's archive is missing or an existing dated archive has a different digest.
+  After a successful night, even one with no new files, the job retries those
   exact bytes. The original archive date on disk counts toward the three-night alarm. A local-only archive
   has no marker and stays local on a quiet night. If an uploading run reuses the same date,
   it moves that unconfirmed archive aside and queues it for upload.
@@ -285,9 +287,10 @@ a note with the tool's name.
 To leave something out, add a `CoverageException` with a reason; one without a reason is refused. Keep it to
 the folder that holds the copies, never the whole tool. A `*` or `?` stays inside one folder or file name;
 `**/` stands for any number of folders. The search skips T3 source checkouts named by a full commit and
-fixture scratch, VoiceLayer test homes, Codex plugin marketplace copies, FaceTime call records and
-tokenlayer's versioned tests, live test fixtures and saved ratchet-live checkouts. Session files beside
-these folders still count.
+fixture scratch, VoiceLayer test homes, Codex plugin marketplace copies and runtime packages,
+skill-creator evaluation runs, Grok Bot restart records, FaceTime call records and tokenlayer's
+versioned tests, live test fixtures and ratchet-live copies under `backups/after-merge-YYYYMMDDTHHMMSSZ`.
+Session files beside these folders still count.
 
 **Not backed up, decision pending:** T3's own database (`~/.t3/userdata/state*.sqlite`) and the Cursor
 app's `state.vscdb`. Both hold login data beside the conversations, and T3's is too large for a daily
@@ -295,8 +298,8 @@ archive. Two more wait: files attached to T3 messages (`~/.t3/userdata/attachmen
 same decision as T3's database, and Codex's `~/.codex/thread_history_*.sqlite`. Codex seems to build that
 store from its session files. It may be left out only once that is tested and every older Codex session is in
 the backup. The check names all four on every run where they exist, as a note.
-The search still checks Cursor and T3 attachments for uncovered sessions. The T3 database and Codex
-thread history stay outside discovery while their decisions are pending.
+The search still checks T3 attachments for uncovered sessions. The Cursor and T3 databases and
+Codex thread history stay outside discovery while their decisions are pending.
 
 An install whose state file has no receipts yet uploads its files once more on its first run.
 

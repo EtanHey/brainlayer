@@ -2362,30 +2362,48 @@ def _forget_pending(path: Path, digest: str) -> None:
         marker.unlink(missing_ok=True)
 
 
-def _clear_orphan_markers(path: Path) -> None:
-    """A previous writer may have stopped between touching its marker and publishing the archive."""
-    if not re.fullmatch(r"claude-jsonl-\d{4}-\d{2}-\d{2}\.tar\.gz", path.name):
-        return
-    try:
-        path.lstat()
-    except FileNotFoundError:
-        for marker in path.parent.glob(f".{path.name}.*.pending"):
-            digest = marker.name.removeprefix(f".{path.name}.").removesuffix(".pending")
-            if re.fullmatch(r"[a-f0-9]{64}", digest):
-                _forget_pending(path, digest)
-
-
-def _pending_nights(staging_dir: Path, state: Mapping[str, Any]) -> Iterator[Path]:
-    # Never infer upload permission from a dated filename alone (shared folders, local-only runs).
+def _night_markers(staging_dir: Path) -> Iterator[tuple[Path, str]]:
     for marker in staging_dir.glob(".claude-jsonl-*.tar.gz.*.pending"):
         match = re.fullmatch(r"\.(claude-jsonl-\d{4}-\d{2}-\d{2}\.tar\.gz)\.([a-f0-9]{64})\.pending", marker.name)
         if not match or not _is_pending_marker(marker):
             continue
         name, digest = match.groups()
-        path = staging_dir / name
+        yield staging_dir / name, digest
+
+
+def _clear_orphan_markers(staging_dir: Path, date_stamp: str) -> None:
+    """Under the staging lock, discard markers left by interrupted publishes, even on a quiet night."""
+    markers: dict[Path, list[str]] = {}
+    for path, digest in _night_markers(staging_dir):
+        markers.setdefault(path, []).append(digest)
+    for path, digests in markers.items():
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            if path.name != f"claude-jsonl-{date_stamp}.tar.gz":
+                continue
+            current = None
+        else:
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            try:
+                current = _sha256_file(path)
+            except backup_daily.BackupTimeoutError:
+                raise
+            except OSError as exc:
+                print(f"Keeping pending markers for {path.name}: {exc}", file=sys.stderr)
+                continue
+        for digest in digests:
+            if digest != current:
+                _forget_pending(path, digest)
+
+
+def _pending_nights(staging_dir: Path, state: Mapping[str, Any]) -> Iterator[Path]:
+    # Never infer upload permission from a dated filename alone (shared folders, local-only runs).
+    for path, digest in _night_markers(staging_dir):
         if path.is_symlink() or not path.is_file():
             continue
-        if _is_proven(path, state) and state["drive_archives"][name].get("sha256") == digest:
+        if _is_proven(path, state) and state["drive_archives"][path.name].get("sha256") == digest:
             continue
         yield path
 
@@ -2495,6 +2513,8 @@ def run_backup(
     part_bytes = _backlog_part_bytes() if backlog_part_bytes is None else backlog_part_bytes
     staging_dir = Path(staging_dir).expanduser()
     left_out = {} if left_out is None else left_out
+    if not backlog:
+        _clear_orphan_markers(staging_dir, date_stamp)
     already_left_out = set(left_out)
     skipped = backup_sources.Skipped()
     discovered = _discover_jsonl_candidates(roots, skipped)
@@ -2685,8 +2705,6 @@ def run_backup(
     if changed:
         if upload:
             _keep_unproven_archive(staging_dir, date_stamp, state, surviving_archives if listed else {}, now=now)
-        if not backlog:
-            _clear_orphan_markers(staging_dir / f"claude-jsonl-{date_stamp}.tar.gz")
         bundle = _new_bundle(
             changed,
             staging_dir,

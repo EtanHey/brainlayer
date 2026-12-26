@@ -120,6 +120,7 @@ def _pattern(pattern: str) -> str:
 
 # Names that tools generate are spelled out character by character, so a name a person chose is not left out.
 _COMMIT = "[0-9a-f]" * 40
+_STAMP = "[0-9]" * 8 + "T" + "[0-9]" * 6 + "Z"
 _TOKENLAYER = ".config/tokenlayer"
 
 EXCEPTIONS: tuple[CoverageException, ...] = (
@@ -138,8 +139,20 @@ EXCEPTIONS: tuple[CoverageException, ...] = (
     CoverageException(f".t3/source/{_COMMIT}", "a copy of T3's own source code, with its test recordings"),
     CoverageException(f"{_TOKENLAYER}/app/{_COMMIT}/tests", "test data in a tokenlayer source checkout"),
     CoverageException(f"{_TOKENLAYER}/ratchet-live/tests/fixtures", "tokenlayer's recorded test inputs"),
-    CoverageException(f"{_TOKENLAYER}/backups/?*/ratchet-live", "saved copies of tokenlayer code and test data"),
+    CoverageException(
+        f"{_TOKENLAYER}/backups/after-merge-{_STAMP}/ratchet-live", "saved copies of tokenlayer code and test data"
+    ),
+    CoverageException(
+        f"{_APP_SUPPORT}/Codex/artifact-sessions/runtime-generations/generation-??????/runtime/node_modules",
+        "installed packages of the Codex app's runtime",
+    ),
     CoverageException(".codex/.tmp/marketplaces", "checked-out copies of plugin repositories"),
+    CoverageException(
+        ".local/share/skill-creator-evals", "test runs with invented memories; the results are in that repository"
+    ),
+    CoverageException(
+        f"{_APP_SUPPORT}/Grok Bot/dune-reliability", "the app's own crash and restart records, no conversations"
+    ),
     CoverageException(f"{_APP_SUPPORT}/FaceTime", "Apple's calling app stores calls between people"),
     CoverageException(f"{_APP_SUPPORT}/com.apple.*", "macOS data; reading it can ask for permission"),
     CoverageException(f"{_APP_SUPPORT}/AddressBook", "contacts; reading them asks for permission"),
@@ -179,7 +192,6 @@ PENDING: tuple[PendingDecision, ...] = (
         "cursor app database",
         f"{_APP_SUPPORT}/Cursor/User/globalStorage/state.vscdb",
         "keeps the account's login tokens in the same file as its chats",
-        scan=True,
     ),
     PendingDecision(
         "codex thread history",

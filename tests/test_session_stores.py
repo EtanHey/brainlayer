@@ -707,3 +707,20 @@ def test_orphan_marker_cannot_claim_a_new_archive_for_the_same_date(home, job, m
     assert unrelated.read_bytes() == b"keep"
     assert archive.is_file() and job.names == [archive.name]
     assert job.coverage()["backlog"]["archives_not_sent"] == 0
+
+
+def test_quiet_night_clears_only_the_orphan_marker_beside_a_proven_archive(home, job, monkeypatch):
+    put(home, ".grok/sessions/a.jsonl")
+    assert jsonl_backup.main() == 0
+    archive = job.staging / job.names[0]
+    current = jsonl_backup._pending_marker(archive, jsonl_backup._sha256_file(archive))
+    current.touch()
+    orphan = jsonl_backup._pending_marker(archive, "a" * 64)
+    orphan.touch()
+
+    next_night(monkeypatch)
+    assert jsonl_backup.main() == 0
+    assert not orphan.exists()
+    assert current.exists()
+    assert job.names == [archive.name]
+    assert job.coverage()["backlog"]["archives_not_sent"] == 0
