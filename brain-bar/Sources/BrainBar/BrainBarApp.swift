@@ -114,6 +114,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             jobAlertsURL: BrainBarJobAlerts.producerURL(dbPath: dbPath, producerLabel: BrainBarJobAlerts.badgeProducerLabel),
             lifecycleLog: BrainBarLog.lifecycleLogFile())
         runtime.jobsModel = jobsModel
+        collector.menuNeedsTextCoverage = { [weak jobsModel] in
+            jobsModel.map { BrainBarMenuPresenter.needsKeywordCoverage($0.menuCapture(stats: nil)) } ?? false
+        }
         runtime.updates.busy = { [weak jobsModel] in
             guard let model = jobsModel, model.hasCompletedLaunchdSample else { return "Job status unavailable" }
             for job in [BrainLayerLaunchdJob.backupDaily, .jsonlBackup, .maintenanceNightly, .maintenanceWeekly] {

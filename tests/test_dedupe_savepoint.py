@@ -77,3 +77,19 @@ def test_merge_rolls_back_its_savepoint_when_it_survives_the_error(merge_kind):
 
     assert conn.getautocommit()
     assert conn.execute("SELECT content, seen_count FROM chunks").fetchone() == ("Original content", 1)
+
+
+def test_merge_archives_the_duplicate_in_a_store_without_a_status_column():
+    conn = _connection_with_chunk()
+    conn.execute("INSERT INTO chunks(id, content) VALUES ('duplicate', 'Original content')")
+    merge_duplicate_chunk(
+        conn,
+        canonical_id="canonical",
+        duplicate_id="duplicate",
+        incoming={"content": "Original content", "created_at": "2026-09-22T01:00:00Z"},
+        mechanism="sha256",
+        hamming_distance_value=0,
+        archive_existing_duplicate=True,
+    )
+    row = conn.execute("SELECT superseded_by, archived_at IS NOT NULL FROM chunks WHERE id = 'duplicate'").fetchone()
+    assert row == ("canonical", 1)
