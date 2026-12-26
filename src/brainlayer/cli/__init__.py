@@ -2277,6 +2277,10 @@ def status_command(
         queue_depth = len(list(queue_path.glob("*.jsonl"))) if queue_path.exists() else 0
     except OSError:
         queue_depth = None
+    try:
+        held_queue_files = sum(1 for path in queue_path.glob("*.jsonl.held") if path.is_file())
+    except OSError:
+        held_queue_files = None
     queue_depth_by_source = _status_queue_depth_by_source(queue_path)
     queue_oldest_age_seconds = _status_queue_oldest_age_seconds(queue_path)
     pending_store_lines = _status_count_pending_store_lines(db_path)
@@ -2364,6 +2368,7 @@ def status_command(
         "db": str(db_path),
         "db_exists": db_path.exists(),
         "queue_depth": queue_depth,
+        "held_queue_files": held_queue_files,
         "queue_depth_by_source": queue_depth_by_source,
         "queue_oldest_age_seconds": queue_oldest_age_seconds,
         "queue_health": queue_health,
@@ -2385,6 +2390,7 @@ def status_command(
         return
 
     rprint(f"[bold]DB:[/] {payload['db']} ({'present' if payload['db_exists'] else 'missing'})")
+    rprint(f"[bold]Held queue files:[/] {held_queue_files if held_queue_files is not None else 'unknown'}")
     rprint(f"[bold]Queue depth:[/] {queue_depth if queue_depth is not None else 'unknown'}")
     rprint(f"[bold]Pending store lines:[/] {pending_store_lines if pending_store_lines is not None else 'unknown'}")
     rprint(
@@ -2392,6 +2398,11 @@ def status_command(
         f"{fallback_replay.get('pending_count', 'unknown')} pending structured, "
         f"{fallback_replay.get('legacy_count', 'unknown')} legacy"
     )
+    if fallback_replay.get("held_count"):
+        typer.echo(f"{fallback_replay['held_count']} held fallback paths")
+        for path, reason in fallback_replay["held"].items():
+            typer.echo(f"HELD {path!r} ({reason})")
+        typer.echo(fallback_replay["held_action"])
     rprint(f"[bold]Unembedded chunks:[/] {unembedded if unembedded is not None else 'unknown'}")
     if watcher_missing_providers:
         rprint(f"[bold]Watcher missing providers:[/] {', '.join(watcher_missing_providers)}")

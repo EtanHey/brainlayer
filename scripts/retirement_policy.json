@@ -2382,6 +2382,16 @@
         "target": "subprocess.CalledProcessError"
       }
     },
+    "4a9adfca309bb2c05f8cc795fb2998377debdaa0cba05faee22fc7e300fffc97": {
+      "non_cloud_purpose": "Catch local Git listing errors and hold unverified fallback notes.",
+      "site": {
+        "call_sha256": "cc683a58fabd9cf77fdd68bfe74e2a582706ccd4edb71e3d47fa4b6254b91911",
+        "kind": "callable_reference",
+        "owner": "<module>._git_files",
+        "path": "src/brainlayer/fallback_replay.py",
+        "target": "subprocess.SubprocessError"
+      }
+    },
     "4aadef89656a5abfbcc2221bdd3ca18cb55ac268898777969b1062687f364500": {
       "non_cloud_purpose": "The search helper's own owner-only AF_UNIX server socket and its accepted local clients; not an Internet model endpoint. Site: src/brainlayer/brainbar_hybrid_helper.py <module>.HybridSearchHelper.__init__ socket.socket.",
       "site": {
@@ -2400,16 +2410,6 @@
         "owner": "<module>._exited",
         "path": "scripts/ci/run_with_deadline.py",
         "target": "subprocess.run"
-      }
-    },
-    "4af5fe0f4e14dac652231ffe290945674586c25b9dbf74783c2d3b9ea216f571": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/fallback_replay.py <module>._git_root_uncached",
-      "site": {
-        "call_sha256": "6bd7d7f26d1619496c1b47ea24b0b3764d07c73f728afe674b4feb800f639f04",
-        "kind": "child_process",
-        "owner": "<module>._git_root_uncached",
-        "path": "src/brainlayer/fallback_replay.py",
-        "target": "subprocess.check_output"
       }
     },
     "4b9b97737314e11702ffe1c4cc3153977f02db0788ce25a808a4e40c8810f446": {
@@ -3280,6 +3280,16 @@
         "owner": "<module>",
         "path": "src/brainlayer/import_sweep.py",
         "target": "import subprocess"
+      }
+    },
+    "67723f5bce6760aa58ae0f82f9eba673444cb186e41110a71a24d22b45c37bbb": {
+      "non_cloud_purpose": "Initialize a temporary local Git repository for the fallback replay benchmark.",
+      "site": {
+        "call_sha256": "22620825dd0200ebe95ca58e1068643d6280edcb9b932512c7f93e262bafe7ce",
+        "kind": "child_process",
+        "owner": "<module>.run_fallback_replay_scenario",
+        "path": "scripts/hot_currentness_benchmark.py",
+        "target": "subprocess.run"
       }
     },
     "6787e1e17f1c0294268d1877eee465e037ed6775537f68deb29d597912e9b7e9": {
@@ -4886,6 +4896,16 @@
         "target": "subprocess.run"
       }
     },
+    "97adf46221a5ec5074697db422338cdb21ed8b890e32aa1e2460cdba31a244fd": {
+      "non_cloud_purpose": "List local note paths and repository tracked names with Git for fallback replay.",
+      "site": {
+        "call_sha256": "99a5bb983e5207b082c2ed0c9035afd4695e6c74562252f41116ec81f042dbd5",
+        "kind": "child_process",
+        "owner": "<module>._git_files.listing",
+        "path": "src/brainlayer/fallback_replay.py",
+        "target": "subprocess.check_output"
+      }
+    },
     "97d36751fea5526ab1950e6dcda87bc1dc45a99e276ee451444e0e23c7080f93": {
       "non_cloud_purpose": "Existing local hostname metadata or AF_UNIX BrainBar/MCP helper transport; not an Internet model endpoint. Site: src/brainlayer/brainbar_hybrid_helper.py <module>.HybridSearchHelper.serve_forever socket.socket().close.",
       "site": {
@@ -6232,16 +6252,6 @@
         "target": "subprocess.CompletedProcess"
       }
     },
-    "bbec38baa32ca5b4db5f7cab488e4c331dd9a059bb5c5568415d1a25fcbc56d0": {
-      "non_cloud_purpose": "Existing local command/type metadata: Git, process inspection, launchctl, backup supervision or installed helper; no cloud model subprocess. Site: src/brainlayer/fallback_replay.py <module>._git_root_uncached subprocess.CalledProcessError.",
-      "site": {
-        "call_sha256": "f82ee95bab737d14b1ddd79947559cb871c531c1fb0856738cc42cbe0e169067",
-        "kind": "callable_reference",
-        "owner": "<module>._git_root_uncached",
-        "path": "src/brainlayer/fallback_replay.py",
-        "target": "subprocess.CalledProcessError"
-      }
-    },
     "bc1a651c0c5bc2411ba6c8cc0a684e22568069184c6604fcac64ffb87ea3175c": {
       "non_cloud_purpose": "Private installed-wheel retirement proof loads the exact wheel-packaged local hotlane module (force-included from scripts by pyproject.toml); source-only trees lack brainlayer.launchd. This constant import exercises the preserved local embedding entrypoint under the armed OS/transport boundary; no cloud model caller.",
       "site": {
@@ -7027,6 +7037,16 @@
         "kind": "import_binding",
         "owner": "<module>",
         "path": "src/brainlayer/supervisor_adapters.py",
+        "target": "import subprocess"
+      }
+    },
+    "d70420fb5a9474e0c663a98d72d95b83dc5b44fb88fe89574de86fcfc7e6d618": {
+      "non_cloud_purpose": "Bind the standard library subprocess module for local Git fixture setup in the fallback benchmark.",
+      "site": {
+        "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "scripts/hot_currentness_benchmark.py",
         "target": "import subprocess"
       }
     },

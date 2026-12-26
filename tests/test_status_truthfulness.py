@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import subprocess
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -263,6 +264,7 @@ def test_status_json_surfaces_docs_local_fallback_replay_debt(tmp_path, monkeypa
     repo = fallback_root / "cmuxlayer"
     decision = repo / "docs.local" / "decisions" / "2026-06-27-correction-cmuxlayer-launcher-rollout.md"
     decision.parent.mkdir(parents=True)
+    subprocess.run(["/usr/bin/git", "init", "-q", str(repo)], check=True, env={"PATH": "/usr/bin:/bin"})
     decision.write_text(
         "---\n"
         "intended_brain_store: true\n"

@@ -1784,7 +1784,11 @@ def _dry_report(ready, skipped, **more) -> dict:
 def _queue_files(config) -> int:
     """How many files of memories still wait to be stored."""
     folder = Path(config.queue_dir)
-    waiting = sum(".jsonl" in entry.name for entry in folder.iterdir()) if folder.is_dir() else 0
+    waiting = (
+        sum(".jsonl" in entry.name and not entry.name.endswith(".jsonl.held") for entry in folder.iterdir())
+        if folder.is_dir()
+        else 0
+    )
     fallback = Path(config.db_path).parent / "pending-stores.jsonl"
     return waiting + bool(fallback.exists() and fallback.stat().st_size)
 
