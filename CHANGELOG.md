@@ -32,7 +32,6 @@
 - Search validation hardened with backfill coverage (a108aff)
 
 ### Changed
-- Incremental T3 imports skip unchanged messages in previously checked threads when session coverage is stable.
 - Service JSON compatibility: doctor and drain-liveness alarm details retain retired `enrichment_backlog: null` for one release. Doctor code `queue_paused_enrichment` becomes `legacy_queue_held`; drain-health state `drain_paused` becomes `drain_legacy_queue_held`. Removed codes: `enrichment_unloaded`, `enrichment_idle_with_backlog`, `enrichment_backlog_count_failed`. Enrichment CLI options `--enrichment-label` and `--enrichment-plist-path` are removed; callers must stop passing them.
 - MCP tool count updated from 7 to 8 (brain_expand added)
 - Brain graph clustering documented as Leiden + UMAP (was incorrectly listed as HDBSCAN + UMAP)
@@ -62,6 +61,7 @@
 - The release check now rejects Homebrew formula drift and requires the exact package-specific reason for an older BrainBar cask.
 - Stop treating T3 agent messages, task results, scheduled prompts, PR watch updates and system notifications as user corrections.
 - Scrub secrets before queueing failed stop-hook writes and emitting alarm text. If scrubbing fails, withhold the text and record the failure.
+- Incremental T3 imports read only new and changed messages of threads they have checked before, also while the session grows.
 
 ## [1.6.37] - 2026-12-26
 
