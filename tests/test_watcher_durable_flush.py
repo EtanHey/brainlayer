@@ -578,6 +578,7 @@ def test_busy_neighbour_keeps_batches_while_held_file_alerts_then_clears(paths, 
                 {
                     "file_path": str(source),
                     "first_seen_at": first["first_seen_at"],
+                    "observed_at": first["first_seen_at"],
                     "error_type": "ValueError",
                     "retained_count": 3,
                 }
@@ -639,6 +640,86 @@ def test_failed_plain_text_fallback_still_holds_the_checkpoint(paths, tmp_path, 
     assert json.loads(watcher.health_path.read_text())["plain_text_fallbacks_total"] == len(MESSAGES)
 
 
+@pytest.mark.parametrize(
+    "middle,broken,result",
+    [
+        ([], False, False),
+        ({"type": "user"}, False, False),
+        ({"type": "assistant"}, False, False),
+        ({"type": "assistant", "message": {"content": None}}, False, False),
+        ({"type": "user", "message": {"content": [{"type": "text", "text": None}]}}, False, False),
+        (
+            "diff --git a/x.txt b/x.txt\ndeleted file mode 100644\n--- a/x.txt\n+++ /dev/null\n"
+            "@@ -1,2 +0,0 @@\n-first old line\n-second old line",
+            True,
+            False,
+        ),
+        ("An invented marker that scrubs down to a short string.", True, False),
+        ("<task-notification><status>completed</status></task-notification>", True, False),
+        (f"<task-notification><result>{MESSAGES[1]}</result></task-notification>", True, True),
+    ],
+)
+def test_non_note_between_good_turns(paths, tmp_path, monkeypatch, middle, broken, result):
+    _root, source, queue, _db = paths
+    lines = source.read_text().splitlines()
+    if isinstance(middle, str):
+        middle = {"type": "user", "message": {"role": "user", "content": middle}}
+
+    scrub = watcher_bridge.scrub_secrets
+
+    def scrub_marker(text):
+        return scrub("short" if text.startswith("An invented marker") else text)
+
+    monkeypatch.setattr(watcher_bridge, "scrub_secrets", scrub_marker)
+    lines[1] = json.dumps(middle)
+    source.write_text("\n".join(lines) + "\n")
+
+    def fail(_entry):
+        raise ValueError("fixture failure")
+
+    if broken:
+        monkeypatch.setattr(watcher_bridge, "classify_content", fail)
+    watcher = make_watcher(paths, tmp_path)
+    watcher.poll_once()
+    assert watcher.registry.get(str(source))[0] == source.stat().st_size
+    assert watcher.indexer.retained_failed_input_count() == 0
+    rows = [json.loads(line) for path in queue.glob("*.jsonl") for line in path.read_text().splitlines()]
+    assert sorted(row["content"] for row in rows) == sorted(MESSAGES if result else MESSAGES[::2])
+    if result:
+        row = next(row for row in rows if row["content"] == MESSAGES[1])
+        assert row["sender"] == "assistant"
+        assert row["metadata"]["role_source"] == "task_notification_result"
+
+
+@pytest.mark.parametrize("keep,replace", [(1, False), (2, False), (1, True)])
+def test_shrink_or_replace_held_generation(paths, tmp_path, monkeypatch, keep, replace):
+    _root, source, queue, _db = paths
+    watcher = make_watcher(paths, tmp_path)
+    mask = watcher_bridge.mask_for_storage
+
+    def fail_second(text):
+        if text == MESSAGES[1]:
+            raise ValueError("fixture failure")
+        return mask(text)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(watcher_bridge, "mask_for_storage", fail_second)
+        watcher.poll_once()
+        assert watcher.indexer.retained_failed_input_count() == 2
+        prefix = "".join(source.read_text().splitlines(keepends=True)[:keep])
+        if replace:
+            source.rename(tmp_path / "old.jsonl")
+        source.write_text(prefix)
+        watcher.poll_once()
+        watcher.poll_once()
+        assert watcher.indexer.retained_failed_input_count() == (2 if replace else keep - 1)
+    watcher.poll_once()
+    assert watcher.registry.get(str(source))[0] == source.stat().st_size
+    assert watcher.indexer.retained_failed_input_count() == 0
+    saved = {json.loads(line)["content"] for path in queue.glob("*.jsonl") for line in path.read_text().splitlines()}
+    assert saved == set(MESSAGES if replace else MESSAGES[:keep])
+
+
 def test_shrink_starts_a_new_generation_while_old_note_is_held(paths, tmp_path, monkeypatch):
     _root, source, _queue, _db = paths
     watcher = make_watcher(paths, tmp_path)
@@ -659,4 +740,44 @@ def test_shrink_starts_a_new_generation_while_old_note_is_held(paths, tmp_path, 
     watcher.poll_once()
     assert len(rewinds) == 1
     assert watcher.registry.get(str(source))[0] == source.stat().st_size
-    assert watcher.indexer.retained_failed_input_count() == 3
+    assert watcher.indexer.retained_failed_input_count() == 0
+
+
+def test_first_seen_survives_retry_queue_failure(paths, tmp_path, monkeypatch):
+    watcher = make_watcher(paths, tmp_path)
+
+    def fail(_batch):
+        raise ValueError("fixture failure")
+
+    def queue_down(_batch):
+        raise queue_io.WatcherQueuePublishError("fixture outage")
+
+    monkeypatch.setattr(watcher.indexer, "on_flush", fail)
+    watcher.poll_once()
+    [first] = watcher.indexer.held_file_failures()
+    monkeypatch.setattr(watcher.indexer, "on_flush", queue_down)
+    watcher.poll_once()
+    assert watcher.indexer.queue_publish_failed
+    monkeypatch.setattr(watcher.indexer, "on_flush", fail)
+    watcher.poll_once()
+    [again] = watcher.indexer.held_file_failures()
+    assert again["observed_at"] == again["first_seen_at"] == first["first_seen_at"]
+
+
+def test_long_plain_text_fallback_preserves_both_ends(paths, tmp_path, monkeypatch):
+    _root, source, queue, _db = paths
+    text = "\n".join(f"{i} {MESSAGES[0]}" for i in range(60))
+    source.write_text(json.dumps({"type": "user", "message": {"content": text}}) + "\n")
+
+    def fail(_item):
+        raise ValueError("fixture failure")
+
+    monkeypatch.setattr(watcher_bridge, "chunk_content", fail)
+    watcher = make_watcher(paths, tmp_path)
+    watcher.poll_once()
+    [publication] = queue.glob("watcher-*.jsonl")
+    pieces = [json.loads(line)["content"] for line in publication.read_text().splitlines()]
+    assert len(pieces) > 1
+    assert text.startswith(pieces[0])
+    assert text.endswith(pieces[-1])
+    assert watcher.registry.get(str(source))[0] == source.stat().st_size

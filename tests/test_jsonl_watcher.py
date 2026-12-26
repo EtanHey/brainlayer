@@ -2245,7 +2245,9 @@ class TestJSONLWatcher:
         assert payload["active_jsonl_entries_per_minute"] > 0
         assert payload["db_realtime_inserts_per_minute"] == 0
 
-    def test_health_snapshot_holds_zero_write_alarm_across_quiet_burst_without_stopping(self, tmp_path):
+    def test_health_snapshot_holds_zero_write_alarm_across_quiet_burst_without_stopping(self, tmp_path, monkeypatch):
+        alarms = []
+        monkeypatch.setattr("brainlayer.watcher.raise_alarm", lambda code, *args: alarms.append(code))
         now = [0.0]
         sessions = tmp_path / "codex" / "sessions"
         sessions.mkdir(parents=True)
@@ -2296,6 +2298,9 @@ class TestJSONLWatcher:
         payload = json.loads(health_path.read_text())
         assert payload["alerting"] is True
         assert payload["watcher_chunks_output_per_minute"] > 0
+
+        watcher.poll_once()
+        assert alarms == ["watcher_zero_writes_while_active"]
 
     def test_health_snapshot_resets_partial_durable_window_before_later_zero_write_alarm(self, tmp_path, monkeypatch):
         now = [0.0]

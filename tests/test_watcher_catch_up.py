@@ -676,4 +676,14 @@ def test_a_held_source_does_not_stop_a_neighbours_catch_up_rounds(tmp_path):
     assert watcher.registry.get(str(big))[0] == big.stat().st_size
     assert _texts(flushed, "big") == [str(i) for i in range(12000)]
     assert watcher.registry.get(str(held))[0] == 0
-    assert attempts == [1]
+    assert attempts == [100, 1]
+    attempts.clear()
+
+    def recover(items):
+        attempts.append(len(items))
+        return confirm(items)
+
+    watcher.indexer.on_flush = recover
+    watcher.poll_once()
+    assert attempts == [100]
+    assert watcher.registry.get(str(held))[0] == held.stat().st_size

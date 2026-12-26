@@ -96,7 +96,7 @@ writes, heartbeat and persisted-clock ages (awake and wall), resume and grace wi
 verdict (state, unknown ticks, good ticks), and the stall and blind counters. `coverage.json`
 maps each model action to a source line and pins each source by sha256.
 
-The wired agents are `default_watch_roots` (`watcher.py:360`): claude, codex, cursor,
+The wired agents are `default_watch_roots` (`watcher.py:397`): claude, codex, cursor,
 cursor-agent-transcripts and gemini, which is Antigravity (agy), the current Gemini agent, at
 `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript_full.jsonl`. The verdict does not depend on which agent writes. Agent
 identity matters only in the replay, where each agent writes its own format.

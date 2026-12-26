@@ -49,12 +49,14 @@ from .dedupe import (
 from .ingest_guard import recursive_mcp_output_reason
 from .number_mask import mask_for_storage, masked_fields
 from .paths import get_db_path
-from .pipeline.chunk import Chunk, chunk_content
+from .pipeline.chunk import Chunk, _line_based_chunk, chunk_content
 from .pipeline.classify import (
     ClassifiedContent,
     ContentType,
     ContentValue,
     _extract_entry_metadata,
+    _extract_task_notification_result,
+    _should_keep_assistant_text,
     classify_content,
     classify_thinking,
 )
@@ -207,40 +209,37 @@ def _extract_raw_text(entry: dict) -> str:
     entry_type = entry.get("type", "")
     if entry_type == "queue-operation":
         return queued_user_text(entry) or ""
-    if entry_type == "user":
-        msg = entry.get("message")
-        raw = msg if isinstance(msg, str) else (msg.get("content", "") if isinstance(msg, dict) else "")
-        if isinstance(raw, str):
-            return raw
-        if isinstance(raw, list):
-            parts = []
-            for block in raw:
-                if isinstance(block, dict) and block.get("type") == "text":
-                    parts.append(block.get("text", ""))
-            return " ".join(parts)
+    if entry_type not in ("user", "assistant"):
         return ""
-    if entry_type == "assistant":
-        msg = entry.get("message")
-        blocks = msg if isinstance(msg, str) else (msg.get("content", []) if isinstance(msg, dict) else [])
-        if isinstance(blocks, str):
-            return blocks
-        parts = []
-        for block in blocks:
-            if isinstance(block, dict) and block.get("type") == "text":
-                parts.append(block.get("text", ""))
-        return " ".join(parts)
-    return ""
+    msg = entry.get("message")
+    raw = msg if isinstance(msg, str) else (msg.get("content") if isinstance(msg, dict) else None)
+    if isinstance(raw, str):
+        return raw
+    if not isinstance(raw, list):
+        return ""
+    return " ".join(
+        block["text"]
+        for block in raw
+        if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+    )
 
 
-def _plain_turn(entry: dict) -> ClassifiedContent:
+def _plain_turn(entry: dict) -> ClassifiedContent | None:
     """Recover visible text only. Tool payloads and private reasoning stay separate."""
     text = _extract_raw_text(entry)
-    if not text.strip() or text.lstrip().startswith("<task-notification"):
-        raise ValueError("Cannot safely attribute watcher fallback")
+    if not text.strip():
+        return None
     metadata = _extract_entry_metadata(entry)
     if entry["type"] == "queue-operation":
         metadata.update(sender="user", queued=True, entry_type="queue-operation")
     assistant = entry["type"] == "assistant"
+    if text.lstrip().startswith("<task-notification"):
+        result = _extract_task_notification_result(text)
+        if not result or not _should_keep_assistant_text(result):
+            return None
+        text = result
+        assistant = True
+        metadata.update(sender="assistant", role_source="task_notification_result")
     return ClassifiedContent(
         text,
         ContentType.ASSISTANT_TEXT if assistant else ContentType.USER_MESSAGE,
@@ -249,10 +248,12 @@ def _plain_turn(entry: dict) -> ClassifiedContent:
     )
 
 
-def _plain_chunk(item: ClassifiedContent, stage: str, error: Exception) -> Chunk:
+def _plain_chunks(item: ClassifiedContent | None, stage: str, error: Exception) -> list[Chunk]:
+    if item is None:
+        return []
     reason = {"stage": stage, "error_type": type(error).__name__}
     metadata = {**item.metadata, "plain_text_fallback": reason}
-    return Chunk(item.content, item.content_type, item.value, metadata, len(item.content))
+    return [Chunk(text, item.content_type, item.value, metadata, len(text)) for text in _line_based_chunk(item.content)]
 
 
 def should_skip_entry(entry: dict, *, source_file: str | None = None) -> str | None:
@@ -720,14 +721,14 @@ def create_flush_callback(
                     classified = metrics.run("classify", classify_content, entry)
                 except Exception as exc:
                     classified = _plain_turn(entry)
-                    chunks.append(_plain_chunk(classified, "classify", exc))
+                    chunks.extend(_plain_chunks(classified, "classify", exc))
 
             if classified is None and thinking is None:
                 skipped += 1
                 confirm_entry(entry, source_file)
                 continue
 
-            # A failed classification already supplied its single visible piece.
+            # A failed classification already supplied the visible pieces.
             for item in (None if chunks else classified, thinking):
                 if item is None:
                     continue
@@ -735,7 +736,7 @@ def create_flush_callback(
                     pieces = list(metrics.run("chunk", chunk_content, item))
                 except Exception as exc:
                     plain = item if item is thinking else _plain_turn(entry)
-                    pieces = [_plain_chunk(plain, "chunk", exc)]
+                    pieces = _plain_chunks(plain, "chunk", exc)
                 chunks.extend(pieces)
 
             entry_confirmed = True
@@ -769,8 +770,6 @@ def create_flush_callback(
                 # Layer 4: Post-chunk content filter
                 skip_reason = should_skip_chunk_content(clean_content, chunk_id=chunk_id, source_file=source_file)
                 if skip_reason:
-                    if "plain_text_fallback" in chunk.metadata:
-                        raise ValueError("Watcher fallback rejected by storage filter")
                     skipped += 1
                     continue
 

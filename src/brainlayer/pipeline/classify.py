@@ -168,8 +168,8 @@ def _extract_text_content(content: Any) -> str:
     if isinstance(content, list):
         text_parts = []
         for item in content:
-            if isinstance(item, dict) and item.get("type") == "text":
-                text_parts.append(item.get("text", ""))
+            if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+                text_parts.append(item["text"])
             elif isinstance(item, str):
                 text_parts.append(item)
         return "\n".join(text_parts)
@@ -486,6 +486,9 @@ def classify_content(entry: dict) -> ClassifiedContent | None:
         if isinstance(content_blocks, str):
             content_blocks = [{"type": "text", "text": content_blocks}]
 
+        if not isinstance(content_blocks, list):
+            return None
+
         # Process each content block
         results = []
         for block in content_blocks:
@@ -495,7 +498,7 @@ def classify_content(entry: dict) -> ClassifiedContent | None:
                 if block_type == "text":
                     text = block.get("text", "")
                     # Smart filtering for assistant text
-                    if not _should_keep_assistant_text(text):
+                    if not isinstance(text, str) or not _should_keep_assistant_text(text):
                         continue
                     classified = _classify_text(text)
                     # Merge entry-level metadata into block-level metadata

@@ -36,3 +36,10 @@ durable checkpoint, and there is no way to skip a single note. A failure in one
 record lets other files proceed. A queue publication failure holds the entire
 batch and leaves the heartbeat unchanged. Before the first confirmed progress
 or completed poll there is no heartbeat file to update.
+
+A later re-read can add a second row if normal chunk boundaries differ from the
+line breaks used to recover a long turn.
+If the file disappears, the watcher keeps the alert until the held note is saved
+or the watcher restarts.
+A fault behind a T3 linkage hold can make each retry publish the batch one note
+at a time, including notes from other files, for up to 24 hours by default.
