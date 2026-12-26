@@ -23,8 +23,8 @@
       "sha256": "820819711e9f42bfd846c0d59fdd893aba880975f3a16499cb814e7de59143bf"
     },
     "src/brainlayer/maintenance.py": {
-      "sha": "f539e7b3b7ae0243aa058ce16539e38d7e7da831",
-      "sha256": "082c37a7d92bd6394a5b6a75512baeb6ba6fbdaa745cfbd3748914008fdb2dae"
+      "sha": "#2048, re-read 2026-12-26: the weekly VACUUM gate, _store_roundtrip and _main are byte-identical to main, 17 lines further down. The change is in how services are stopped and started again around them. A run refused because a launchd job is not back yet ends with 70, never 75: DotTable.Run failed, and last_weekly does not advance.",
+      "sha256": "afb326cdab1aa41608a44911242545f5b581b8e537d874ed67e5d29aa193626f"
     },
     "src/brainlayer/maintenance_calendar.py": {
       "sha": "HEAD",
@@ -96,7 +96,7 @@
         "src/brainlayer/health_verdict.py:711-736 (ticked_at, resumed_at)"
       ],
       "Weekly": [
-        "src/brainlayer/maintenance.py:1417-1440 (freelist gate; an EXIT_DEFERRED abort is vacuum deferred, #1641)",
+        "src/brainlayer/maintenance.py:1434-1457 (freelist gate; an EXIT_DEFERRED abort is vacuum deferred, #1641)",
         "src/brainlayer/backup_daily.py:3272-3298 (_recent_local_verified_backup: strict read since #1685; latest receipt per snapshot; excludes md5 mismatch, local_removed, abandoned, superseded)",
         "src/brainlayer/maintenance_calendar.py:917 (exit75 is deferred)",
         "src/brainlayer/maintenance_calendar.py:1562-1568 (HoldWindowClosed, QueueBusy and HoldBusy defer with 75)",
@@ -133,7 +133,7 @@
         "67d23f14 health_verdict.py:476-507 (ObservedHysteresis=FALSE, replayed by bug-s1a5-* and conform-*-main)"
       ],
       "RoundTrip": [
-        "src/brainlayer/maintenance.py:1585-1615 (_store_roundtrip: every attempt replaces the receipt)",
+        "src/brainlayer/maintenance.py:1602-1632 (_store_roundtrip: every attempt replaces the receipt)",
         "src/brainlayer/health_facts.py:321-356 (receipt write, store_canary_fact)"
       ],
       "VectorsWritten": [
@@ -159,7 +159,7 @@
         "src/brainlayer/health_verdict.py:881-883 (notes_from_job_alerts)"
       ],
       "Run": [
-        "src/brainlayer/maintenance.py:1678-1717 (_main: report on fail / clean / VACUUM-skipped deferral; deferred is exactly exit 75 since #1641)",
+        "src/brainlayer/maintenance.py:1695-1734 (_main: report on fail / clean / VACUUM-skipped deferral; deferred is exactly exit 75 since #1641)",
         "src/brainlayer/job_alerts.py:105-154 (report: set/clear one episode; opt-in text refresh preserves membership)"
       ]
     },

@@ -893,7 +893,7 @@ def test_maintenance_resumes_successful_bootout_even_after_stale_loaded_probe(tm
     assert "watch" not in resumed, "maintenance resurrected a service that was down before quiesce"
     expected_services = list(maintenance.DEFAULT_SERVICES)
     expected_events = [("probe", service) for service in expected_services]
-    expected_events.extend([("bootout", "fleet-watchdog"), ("probe", "fleet-watchdog")])
+    expected_events.extend([("probe", "fleet-watchdog"), ("bootout", "fleet-watchdog")])
     expected_events.extend(("bootout", service) for service in expected_services)
     assert events == expected_events
     assert resumed == ["index", "drain", "fleet-watchdog"]
