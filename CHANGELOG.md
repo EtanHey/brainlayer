@@ -69,6 +69,7 @@
 - Macs without five-minute snapshot recovery retry a failed store snapshot after 15 minutes and then 60 minutes, with at most three attempts per scheduled backup and a last retry by 23:18 local time by default.
 - The search helper now follows a restored database without a restart and refuses to answer while the replacement cannot be opened. BrainBar's own fallback search still needs the restart that the restore steps ask for.
 - `reembed-backfill` now skips notes edited, made ineligible, or given a vector during encoding so an older vector cannot overwrite a newer one.
+- BrainBar's backup notices now say which copy is late, the database or the conversations, name the tools whose files are not in any backup, and show a missing conversations copy beside a signed-out Google Drive.
 - Session backups now include Grok daemon metadata. Coverage reports pending T3 and Cursor files separately from missed sessions.
 - The drain reads end-of-turn notes that a Stop hook leaves in the queue: it keeps their folder, prompt mark and edge spaces, and stores an answer that quotes a JSON-RPC line. No released hook writes them yet.
 

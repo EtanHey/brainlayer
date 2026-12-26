@@ -139,7 +139,9 @@ def test_f21_context_codes_on_each_check_and_blind_codes_on_monitor():
 
 def _outcome(verdict):
     checks = [{k: check.to_dict()[k] for k in LEGACY_KEYS} for check in verdict.checks]
-    return json.dumps({"dot": verdict.dot, "checks": checks, "state": verdict.state}, sort_keys=True)
+    words = json.dumps({"dot": verdict.dot, "checks": checks, "state": verdict.state}, sort_keys=True)
+    # One phrase follows the evidence: without proven files the same red says that nobody could confirm it.
+    return words.replace("it could not be confirmed that every session is backed up", "some sessions are not backed up")
 
 
 def test_typed_inputs_never_move_the_verdict():
@@ -151,10 +153,14 @@ def test_typed_inputs_never_move_the_verdict():
         {"search_canary_ok": hv.UNOBSERVED, "drive_auth": "consent_needed", "blind_codes": ("slow_check",)},
         {"oldest_pending_store_at": NOW - 50 * M, "stores_paused": True},
         {"backup_local_verified_at": NOW - 60 * H},
+        {"transcripts_uncovered": True},
+        {"transcripts_uncovered": hv.UNOBSERVED},
+        {"transcripts_uncovered": False},
         {},
         {},
     ]
     extra = {
+        "transcripts_missing": {"files": 12, "tools": ["codex"]},
         "stores_paused": True,
         "pause_ends_at": NOW + 2 * H,
         "check_codes": {"stores": ("queue_backed_up",), "ingest": ("watcher_stalled",)},

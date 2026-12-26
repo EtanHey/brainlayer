@@ -36,6 +36,8 @@ enum BrainBarMenuPresenter {
         var handoff = [Say.agent.text]
         /// D13's line, drawn directly under this row (R22) and never counted.
         var fact: [String]? = nil
+        /// What another row with the same action must still say when it speaks for this one (`mergedNeeds`).
+        var also: [String] = []
         var mergeKey: String { [String(describing: thing), worded ? (action?.rawValue ?? "none") : "generic"].joined(separator: "-") }
         var faultID: String { String(describing: thing) }
         var notificationCauses: Set<String> = []
@@ -166,8 +168,11 @@ enum BrainBarMenuPresenter {
             return line(.safe, [red ? Say.localLate.text : Say.localRunningLate.text, newest])
         case "backup_offsite" where !red || Say.driveSignedIn(c):
             return line(.safe, [red ? Say.driveLate.text : Say.driveRunningLate.text, newest])
-        case "transcripts" where !red || Say.driveSignedIn(c):
-            return line(.safe, [red ? Say.conversationsLate.text : Say.conversationsRunningLate.text, newest])
+        case "transcripts":
+            guard let words = conversationsWords(k, c) else { return needs(.safe) }
+            var conversations = line(.safe, words)
+            conversations.also = conversationsBesideAnother(k, c)
+            return conversations
         case "disk":
             // C7: only he can free space on his Mac; an agent must not delete his files.
             return red ? line(.safe, [Say.noRoom.text], action: .openStorageSettings, agent: false) : line(.safe, [Say.roomTight.text])
@@ -192,6 +197,35 @@ enum BrainBarMenuPresenter {
         default:
             return needs(thing(of: name))
         }
+    }
+
+    /// What a failing or late `transcripts` says, title first: a late copy (C1, C4), no copy at all, files in no backup (C2),
+    /// or that nobody could tell. The copy's own fault comes first and the missing files are never lost behind it. Nil when
+    /// Drive is not signed in and no file is known to be missing or unchecked: Drive's own row says why. The menu, the
+    /// window's Drive item, the notification and the report all take their words from here.
+    static func conversationsWords(_ k: BrainBarHealthVerdict.Check, _ c: Capture) -> [String]? {
+        let newest = c.verdict.flatMap { copyAge(k.ageS, c, $0) }.map { [Say.newestIs($0)] } ?? []
+        guard k.state == .red else { return [Say.conversationsRunningLate.text] + newest }
+        let signedIn = Say.driveSignedIn(c), missing = k.gap.flatMap(Say.missingWords)
+        if signedIn, Say.copyIsLate(k) {
+            return [Say.conversationsLate.text] + newest + (missing.map { [Say.alsoMissing($0)] } ?? (k.gap == nil ? [] : [Say.alsoUnconfirmed.text]))
+        }
+        if signedIn, Say.noCopy(k) { return [Say.conversationsNone.text] + (missing.map { [Say.alsoMissing($0)] } ?? []) }
+        if let missing { return [Say.someMissing.text, Say.missingFiles(Say.capitalised(missing))] }
+        return signedIn || k.gap != nil ? [Say.missingUnconfirmed.text] : nil
+    }
+
+    /// The same faults as sentences under another copy's row, when one row speaks for both.
+    private static func conversationsBesideAnother(_ k: BrainBarHealthVerdict.Check, _ c: Capture) -> [String] {
+        guard k.state == .red else { return [] }
+        let missing = k.gap.flatMap(Say.missingWords).map { [Say.alsoMissing($0)] }
+        // S07 already says that there is no copy of any kind.
+        if Say.noDriveClock(c), c.verdict?.checks.contains(where: { $0.name == "backup_local" && $0.state == .red && $0.ageS == nil }) == true {
+            return missing ?? []
+        }
+        if Say.noCopy(k) { return [Say.conversationsNoneToo.text] + (missing ?? []) }
+        let late = Say.driveSignedIn(c) && Say.copyIsLate(k) ? [Say.conversationsLateToo.text] : []
+        return late + (missing ?? (Say.unconfirmed(k) ? [Say.alsoUnconfirmed.text] : []))
     }
 
     /// One freshness boundary for presentation and notification suppression; stale amber is never current evidence.
@@ -560,7 +594,8 @@ enum BrainBarMenuPresenter {
         } else if absorbs, c.backupsMeasured, missing, offsite?.state == .red, Say.noDriveClock(c) {  // R14, R25
             detail += " " + Say.nothingInDrive.text
         }
-        let transcriptsFailing = one("transcripts").map { [.amber, .red].contains($0.state) && $0.ageS != nil } == true && c.jsonlBackupFailures.map { $0 >= 2 } == true
+        // Being signed out explains a copy that is late, not files that no backup holds: those keep their own row beside it.
+        let transcriptsFailing = Say.gaps(c).isEmpty && one("transcripts").map { [.amber, .red].contains($0.state) && $0.ageS != nil } == true && c.jsonlBackupFailures.map { $0 >= 2 } == true
         var s13 = worded(.safe, [missing ? Say.s13Missing.text : Say.s13.text, detail],
                          db?.rank == .custody || local?.state == .red ? .custody : .confirmed, priority: 4)
         s13.action = missing ? .connectDrive : .reconnectDrive
@@ -584,9 +619,12 @@ enum BrainBarMenuPresenter {
 
     private static func mergedNeeds(_ input: [Line]) -> [Line] {
         var needs: [Line] = []
-        for line in ordered(input.filter { $0.level == .needs }, { ($0.rank.rawValue, $0.priority, 0) })
-            where !needs.contains(where: { $0.mergeKey == line.mergeKey }) {
-            needs.append(line)
+        for line in ordered(input.filter { $0.level == .needs }, { ($0.rank.rawValue, $0.priority, 0) }) {
+            if let speaking = needs.firstIndex(where: { $0.mergeKey == line.mergeKey }) {
+                needs[speaking].strings += line.also
+            } else {
+                needs.append(line)
+            }
         }
         return ordered(needs) { ($0.rank.rawValue, $0.thing.rawValue, $0.priority) }
     }

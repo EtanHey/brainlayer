@@ -132,6 +132,8 @@ struct NDPipelineState: Equatable, Sendable {
     var status: [NDStation: Status] = [:]
     var backupWaitingSentence: String?
     var backupWaitingOnLateCopy = false
+    /// Drive's line when the session files are what is wrong with it (nil: they are not). The dropdown repeats it.
+    var sessionsLine: String?
     /// The observer is stale: every pipe and ring dashed, one caption (change 11).
     var allUnconfirmed = false
     var unconfirmedSince: Date?
@@ -330,8 +332,11 @@ extension NDPipelineState {
                     if name == "backup_offsite", sev == .red, s.backupWaitingSentence != nil, s.status[.drive] == nil {
                         s.status[.drive] = Status(text: "Copy unconfirmed", severity: .red)
                     }
-                    if name == "transcripts", sev == .red, s.backupWaitingOnLateCopy {
-                        s.status[.drive] = Status(text: "Sessions unconfirmed", severity: .red)
+                    if name == "transcripts", (sev == .red && s.backupWaitingOnLateCopy) || Self.outranks(sev, check("backup_offsite").flatMap(severity)) {
+                        // The line names the copy the colour is about: never the database's healthy age in red.
+                        let line = Self.sessionsLine(k)
+                        s.sessionsLine = line
+                        s.status[.drive] = Status(text: line, severity: sev)
                     }
                     if let text = s.status[.drive]?.text { s.status[.drive] = Status(text: text, severity: s.faults.contains(.drive) ? .red : sev) }
                 }
@@ -360,10 +365,22 @@ extension NDPipelineState {
         return s
     }
 
+    private static func outranks(_ a: NDSeverity, _ b: NDSeverity?) -> Bool { b == nil || (a == .red && b != .red) }
+
+    /// Drive's line when the session files are what is wrong with it: files in no backup, else how old their copy is.
+    static func sessionsLine(_ k: BrainBarHealthVerdict.Check) -> String {
+        typealias Menu = BrainBarMenuPresenter.Say
+        if k.state == .red, !Menu.copyIsLate(k) {
+            return Menu.noCopy(k) ? Say.sessionsNone : k.gap.flatMap(Menu.missingWords) == nil ? Say.sessionsUnconfirmed : Say.sessionsIncomplete
+        }
+        guard let age = k.ageS, age.isFinite, age >= 0 else { return Say.sessionsUnconfirmed }
+        return Say.sessionsAgo(NDFormat.ageText(age))
+    }
+
     /// R2A item 6: under "values last known at {time}" no relative age: the reader's last read as a clock time; every
     /// other status a dash, as the dropdown shows. R1.7 item 5: the copy on this Mac says "—" like the others.
     /// R1.12 (E2): under "values last known at {time}" each station keeps its last-known value, as a clock time (with its
-    /// weekday when not today), never an age: "last read 06:59", "3 kept, newest 03:16", "last upload 04:20", "last run
+    /// weekday when not today), never an age: "last read 06:59", "3 kept, newest 03:16", "database 04:20", "last run
     /// 04:00", "last run Sun 04:00". A value with no time stays a dash. Nothing later than the caption's time is shown.
     static func lastKnownLines(_ i: NDInputs, _ lines: [NDStation: Status], at evaluated: Date) -> [NDStation: Status] {
         let c = i.capture
@@ -381,7 +398,7 @@ extension NDPipelineState {
         if let at = known(i.newestLocalCopyAt ?? copied("backup_local")) {
             out[.mac] = Status(text: i.localCopiesKept.map { Say.keptNewestClock($0, at) } ?? Say.backupAt(at))
         }
-        if let at = known(copied("backup_offsite")) { out[.drive] = Status(text: Say.lastUploadClock(at)) }
+        if let at = known(copied("backup_offsite")) { out[.drive] = Status(text: Say.databaseClock(at)) }
         if case let .ran(at) = i.nightlyLastRun, let when = known(at) { out[.jobs] = Status(text: Say.lastRunClock(when)) }
         if let weekly = i.jobs?.first(where: { $0.job == .maintenanceWeekly }), weekly.lastOutcome == .ok, let when = known(weekly.lastRun) {
             out[.weekly] = Status(text: Say.lastRunClock(when))
@@ -415,8 +432,8 @@ extension NDPipelineState {
         // R2A item 3: Drive's status names what it measures: an upload. (The copy it uploads is the Mac's, whose age the
         // Mac station shows; one age per copy.)
         // R2 item 4: Drive's status is the newest DATABASE copy's upload (what its panel says Drive receives); the session
-        // files' upload is a row in its panel.
-        if let db = age("backup_offsite") { out[.drive] = Status(text: Say.lastUpload(NDFormat.ageText(db))) }
+        // files' upload is a row in its panel. The line names that copy; `sessionsLine` takes over when they are what is wrong.
+        if let db = age("backup_offsite") { out[.drive] = Status(text: Say.databaseAgo(NDFormat.ageText(db))) }
         // R1.10: each job station says its last run ("last run {t} ago"); the weekly clean only for a run that did its
         // work (a run its safety gates skipped is never shown as done).
         if case let .ran(at) = i.nightlyLastRun {

@@ -17,8 +17,8 @@ from brainlayer import session_coverage
 from brainlayer.backup_sources import BackupSourceRoot, source_roots
 from brainlayer.badge_state import DATA_LOSS_CODES
 from brainlayer.health_check import HealthCheckConfig, run_health_check
-from brainlayer.health_facts import classify_issues, codes_by_check
-from brainlayer.health_verdict import GREEN, RED, Facts, evaluate
+from brainlayer.health_facts import classify_issues, codes_by_check, missing_sessions
+from brainlayer.health_verdict import GREEN, RED, UNOBSERVED, Facts, evaluate
 from brainlayer.session_coverage import CoverageException, PendingDecision
 
 APP_SUPPORT = "Library/Application Support"
@@ -457,7 +457,8 @@ def test_the_health_sweep_reads_the_file_and_names_the_tool(home, tmp_path):
     assert result.to_dict()["session_coverage"]["tools"]["codex"] == {"on_disk": 0, "in_backup": 0}
     assert codes_by_check(result).get("transcripts") and session_coverage.GAP_CODE in DATA_LOSS_CODES
     _, shown, context = classify_issues(result)
-    assert ".newagent 1" in context["transcripts"]
+    assert context["transcripts"].endswith("not in the backup: another tool 1")
+    assert ".newagent" not in context["transcripts"], "the folder's name stays on this Mac"
     (note,) = [note for note in shown if note.code == "session_coverage"]
     assert "t3 database" in note.message and "cursor app database" in note.message
 
@@ -466,7 +467,9 @@ def test_a_gap_makes_a_fresh_transcript_backup_red_and_a_closed_gap_green_again(
     fresh = Facts(now=NOW, transcripts_verified_at=NOW - timedelta(hours=2))
     assert evaluate(fresh).check("transcripts").state == GREEN
 
-    gap = evaluate(replace(fresh, transcripts_uncovered=True, check_notes={"transcripts": "not in the backup: x 1"}))
+    missing = {"files": 1, "tools": ["Codex"]}
+    note = {"transcripts": "not in the backup: x 1"}
+    gap = evaluate(replace(fresh, transcripts_uncovered=True, transcripts_missing=missing, check_notes=note))
     check = gap.check("transcripts")
     assert gap.dot == RED and check.state == RED
     assert check.note == "some sessions are not backed up; not in the backup: x 1"
@@ -477,6 +480,52 @@ def test_a_gap_makes_a_fresh_transcript_backup_red_and_a_closed_gap_green_again(
     assert "no measurement this check; the last known gap holds" in held.check("transcripts").note
     closed = replace(later, transcripts_uncovered=False)
     assert evaluate(closed, held.state).check("transcripts").state == GREEN
+
+
+def test_the_verdict_tells_a_late_copy_from_files_in_no_backup():
+    """The card said the copy was late while it was two hours old: the check now carries which it is."""
+    missing = {"files": 12, "tools": ["Codex", "Cursor"]}
+    gap = Facts(
+        now=NOW,
+        transcripts_verified_at=NOW - timedelta(hours=2),
+        transcripts_uncovered=True,
+        transcripts_missing=missing,
+    )
+    first = evaluate(gap)
+    check = first.check("transcripts").to_dict()
+    assert check["state"] == RED and check["age_s"] == 2 * 3600
+    assert check["gap"] == {"late": False, **missing}
+
+    late = evaluate(replace(gap, transcripts_verified_at=NOW - timedelta(hours=60)))
+    assert late.check("transcripts").to_dict()["gap"] == {"late": True, **missing}
+    amber = evaluate(replace(gap, transcripts_verified_at=NOW - timedelta(hours=31)))
+    assert amber.check("transcripts").to_dict()["gap"]["late"] is False, "past the amber line is not late yet"
+
+    unmeasured = replace(gap, now=NOW + timedelta(minutes=5), transcripts_uncovered=UNOBSERVED)
+    held = evaluate(unmeasured, first.state).check("transcripts").to_dict()
+    assert held["state"] == RED and held["gap"] == {"late": False, "files": None, "tools": []}
+    closed = evaluate(replace(gap, transcripts_uncovered=False)).check("transcripts").to_dict()
+    assert closed["state"] == GREEN and "gap" not in closed
+
+
+def test_the_gap_names_the_files_and_tools_only_when_files_are_missing(home):
+    clean = measured(home)
+    waiting = {**clean["backlog"], "files_waiting": 7}
+    stuck = {**waiting, "runs_without_progress": session_coverage.STUCK_RUNS}
+
+    def missing(**changes):
+        return missing_sessions({**clean, **changes})
+
+    assert missing(uncovered={".newagent": 2}, overdue={"codex": 3}) == {"files": 5, "tools": ["Codex", "another tool"]}
+    assert missing(overdue={"codex": 3}, stale=["codex"]) == {"files": 3, "tools": ["Codex"]}
+    assert missing(uncovered={".newagent": 2}, stale=["codex"]) == {"files": None, "tools": ["Codex", "another tool"]}
+    assert missing(backlog=stuck) == {"files": 7, "tools": []}
+    assert missing(overdue={"codex": 3}, backlog=stuck) == {"files": 3, "tools": ["Codex"]}, "the 7 carry no tool"
+    assert missing(backlog={**waiting, "runs_without_progress": 0}) is None, "a line that moves is no gap"
+    assert missing(unchecked={"codex": 4}, drive_listing_failed=True) is None, "not checked is not missing"
+    assert missing(uncovered={"codex": 1}, error="OSError") is None
+    assert missing(overdue="damaged") is None
+    assert missing_sessions(None) is None
 
 
 def test_a_mac_that_slept_gets_no_grace_for_a_gap():

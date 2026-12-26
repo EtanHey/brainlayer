@@ -18,7 +18,7 @@
   "sources": {
     "src/brainlayer/health_verdict.py": {
       "sha": "#2021 round 0b, re-read 2026-12-24: the transcripts gap overlay in _raw_checks and one Facts field; every other mapped body is byte-identical. Modelled by TranscriptVerdict (session_coverage_note).",
-      "sha256": "ebef6c6a591c5236a025200bd0026a0f55712e7416a51a8ee995c09e41938ad8"
+      "sha256": "4877e81b862be6b418f37ffc507aba72931b78d7d10da5ed3ef86f3e606b75a2"
     },
     "src/brainlayer/backup_daily.py": {
       "sha": "#681: The note count check at 5057 precedes local proof. Rejection proves no new copy (Run failed), and local_verified false withdraws only local proof while preserving an earlier Drive upload. Retention still requires Drive proof. Re-read the moved anchors. No new verdict outcome.",
@@ -42,7 +42,7 @@
     },
     "src/brainlayer/health_facts.py": {
       "sha": "#681: A count drop or unreadable baseline adds a display note to backup_local. Receipt clocks, states and grace are unchanged.",
-      "sha256": "9966ab96c486de1fd17616b42c0f12fce3ff19bd6f42f0914da521ff645bf8ea"
+      "sha256": "ad06192aff3d9daeb266c72c5f2ddf05bba4c632aeed2152ebfee2e7138ddb6d"
     },
     "src/brainlayer/backup_sleep.py": {
       "sha": "887b6fd4932ac8d863fa997479e7bc25fd79bf31 (clock routing and note coalescing R1)",
@@ -83,23 +83,23 @@
         "src/brainlayer/backup_daily.py:4233-4271 (_reclaim_superseded_local: close abandoned receipt episodes after newer verified result, retain local bytes; no unlink)"
       ],
       "Revoke": [
-        "src/brainlayer/health_verdict.py:971-974 (verification_error or drive_md5_match False)"
+        "src/brainlayer/health_verdict.py:993-996 (verification_error or drive_md5_match False)"
       ],
       "LocalReverify": [
-        "src/brainlayer/health_verdict.py:978-979 (local-only success); #1599 reuse receipts re-assert a valid verification (idempotent)"
+        "src/brainlayer/health_verdict.py:1000-1001 (local-only success); #1599 reuse receipts re-assert a valid verification (idempotent)"
       ],
       "Reader": [
-        "src/brainlayer/health_verdict.py:940-999 (backup_facts)"
+        "src/brainlayer/health_verdict.py:962-1021 (backup_facts)"
       ],
       "Clock": [
-        "src/brainlayer/health_verdict.py:254-274 (_verified_age)"
+        "src/brainlayer/health_verdict.py:259-279 (_verified_age)"
       ],
       "Eval": [
-        "src/brainlayer/health_verdict.py:702-849 (evaluate: unknown, hold, wake grace)",
-        "src/brainlayer/health_verdict.py:778-795 (same_copy grace)"
+        "src/brainlayer/health_verdict.py:724-871 (evaluate: unknown, hold, wake grace)",
+        "src/brainlayer/health_verdict.py:800-817 (same_copy grace)"
       ],
       "Tick": [
-        "src/brainlayer/health_verdict.py:711-736 (ticked_at, resumed_at)"
+        "src/brainlayer/health_verdict.py:733-758 (ticked_at, resumed_at)"
       ],
       "Weekly": [
         "src/brainlayer/maintenance.py:1560-1583 (freelist gate; an EXIT_DEFERRED abort is vacuum deferred, #1641)",
@@ -110,59 +110,59 @@
       ],
       "Damage": [
         "src/brainlayer/backup_daily.py:330-385 (_scan_backup_receipts / _read_backup_receipts: an uncertain line raises under strict)",
-        "src/brainlayer/health_facts.py:119-143 (read_receipts skips a line it cannot parse; finding-damaged-receipt-dot)"
+        "src/brainlayer/health_facts.py:120-144 (read_receipts skips a line it cannot parse; finding-damaged-receipt-dot)"
       ]
     },
     "PipeVerdict": {
       "DriveRaw": [
-        "src/brainlayer/health_verdict.py:371-383 (_drive_auth)",
-        "src/brainlayer/health_verdict.py:896-905 (drive_event; #1599 reused receipts: ok only with drive_auth_probe ok)"
+        "src/brainlayer/health_verdict.py:376-388 (_drive_auth)",
+        "src/brainlayer/health_verdict.py:918-927 (drive_event; #1599 reused receipts: ok only with drive_auth_probe ok)"
       ],
       "IngestRaw": [
-        "src/brainlayer/health_verdict.py:479-515 (_ingest_check heartbeat clock and age)",
-        "src/brainlayer/health_verdict.py:304-352 (_graced_age)",
-        "src/brainlayer/health_facts.py:251-272 (reads heartbeat, completed diagnostics and unfinished-poll clock separately)",
-        "src/brainlayer/health_verdict.py:470-476 and :508-510 (unfinished-poll age and completed stall handling are covered by IngestCoverage)"
+        "src/brainlayer/health_verdict.py:484-520 (_ingest_check heartbeat clock and age)",
+        "src/brainlayer/health_verdict.py:309-357 (_graced_age)",
+        "src/brainlayer/health_facts.py:252-273 (reads heartbeat, completed diagnostics and unfinished-poll clock separately)",
+        "src/brainlayer/health_verdict.py:475-481 and :513-515 (unfinished-poll age and completed stall handling are covered by IngestCoverage)"
       ],
       "StoresRaw": [
-        "src/brainlayer/health_verdict.py:630-672 (pending via _stall_age, latched canary, evidence = not pending.graced and ...)",
-        "src/brainlayer/health_verdict.py:355-368 (_counter, latch)"
+        "src/brainlayer/health_verdict.py:652-694 (pending via _stall_age, latched canary, evidence = not pending.graced and ...)",
+        "src/brainlayer/health_verdict.py:360-373 (_counter, latch)"
       ],
       "EmbRaw": [
-        "src/brainlayer/health_verdict.py:615-629 (R11: _stall_age severity, activity only on amber/red; red softens to amber for progress or machine-load pause, retaining clock/grace)",
-        "src/brainlayer/health_verdict.py:803-810 (evaluate retains the age-derived clock and grace record)",
-        "src/brainlayer/health_facts.py:410-444 (#1686 embedding_activity: fresh hotlane-cpu.json evidence for this DB; progress or a load pause)",
-        "src/brainlayer/health_facts.py:677-686 (R11: recent progress or load pause is evidence only for a non-empty queue; progress does not reset the stall start; only net queue shrink resets it)"
+        "src/brainlayer/health_verdict.py:637-651 (R11: _stall_age severity, activity only on amber/red; red softens to amber for progress or machine-load pause, retaining clock/grace)",
+        "src/brainlayer/health_verdict.py:825-832 (evaluate retains the age-derived clock and grace record)",
+        "src/brainlayer/health_facts.py:411-445 (#1686 embedding_activity: fresh hotlane-cpu.json evidence for this DB; progress or a load pause)",
+        "src/brainlayer/health_facts.py:687-696 (R11: recent progress or load pause is evidence only for a non-empty queue; progress does not reset the stall start; only net queue shrink resets it)"
       ],
       "Hold": [
-        "src/brainlayer/health_verdict.py:749-777 (a prior) severity holds without evidence and recovery uses consecutive good reads)",
-        "67d23f14 health_verdict.py:476-507 (ObservedHysteresis=FALSE, replayed by bug-s1a5-* and conform-*-main)"
+        "src/brainlayer/health_verdict.py:771-799 (a prior) severity holds without evidence and recovery uses consecutive good reads)",
+        "67d23f14 health_verdict.py:481-512 (ObservedHysteresis=FALSE, replayed by bug-s1a5-* and conform-*-main)"
       ],
       "RoundTrip": [
         "src/brainlayer/maintenance.py:1728-1758 (_store_roundtrip: every attempt replaces the receipt)",
-        "src/brainlayer/health_facts.py:321-356 (receipt write, store_canary_fact)"
+        "src/brainlayer/health_facts.py:322-357 (receipt write, store_canary_fact)"
       ],
       "VectorsWritten": [
-        "src/brainlayer/health_facts.py:367-407 (embedding_window_start anchors the window; embedding_fact)"
+        "src/brainlayer/health_facts.py:368-408 (embedding_window_start anchors the window; embedding_fact)"
       ],
       "GracedAge": [
-        "src/brainlayer/health_verdict.py:304-352 (S1a-6, merged: grace_clock / grace_started_at / grace_until, one window per clock value, opened only when start < resumed_at, expired window kept; GraceOnce=TRUE)",
-        "67d23f14 health_verdict.py:273-300 (renewable resumed_at; GraceOnce=FALSE, replayed by bug-renewable-grace* and conform-*-main)"
+        "src/brainlayer/health_verdict.py:309-357 (S1a-6, merged: grace_clock / grace_started_at / grace_until, one window per clock value, opened only when start < resumed_at, expired window kept; GraceOnce=TRUE)",
+        "67d23f14 health_verdict.py:278-305 (renewable resumed_at; GraceOnce=FALSE, replayed by bug-renewable-grace* and conform-*-main)"
       ],
       "StallAge": [
-        "src/brainlayer/health_verdict.py:277-301 (_stall_age)"
+        "src/brainlayer/health_verdict.py:282-306 (_stall_age)"
       ]
     },
     "DotTable": {
       "Hold": [
-        "src/brainlayer/health_verdict.py:749-777"
+        "src/brainlayer/health_verdict.py:771-799"
       ],
       "Dot": [
-        "src/brainlayer/health_verdict.py:835-836"
+        "src/brainlayer/health_verdict.py:857-858"
       ],
       "Badge": [
-        "src/brainlayer/health_verdict.py:852-878 (badge_alerts)",
-        "src/brainlayer/health_verdict.py:881-883 (notes_from_job_alerts)"
+        "src/brainlayer/health_verdict.py:874-900 (badge_alerts)",
+        "src/brainlayer/health_verdict.py:903-905 (notes_from_job_alerts)"
       ],
       "Run": [
         "src/brainlayer/maintenance.py:1821-1860 (_main: report on fail / clean / VACUUM-skipped deferral; deferred is exactly exit 75 since #1641)",
@@ -173,7 +173,7 @@
       "NightlyRun": [
         "src/brainlayer/jsonl_backup.py:3134-3201 (main and _write_coverage publish pending ages and share the run ID with the attempt. A failed write may leave a previous report on disk)",
         "src/brainlayer/jsonl_backup.py:2999-3048 (_run_nightly logs the run ID and coverage schema even on terminal failures, explicitly marking exit 124)",
-        "src/brainlayer/health_verdict.py:1002-1019 (transcript_facts: newest verified archive receipt)"
+        "src/brainlayer/health_verdict.py:1024-1041 (transcript_facts: newest verified archive receipt)"
       ],
       "LoseMeasurement": [
         "src/brainlayer/session_coverage.py:898-908 (read: a missing file is None; an unreadable, damaged or foreign one is a failed measurement)"
@@ -182,15 +182,15 @@
         "src/brainlayer/session_coverage.py:946-1016 (judge: uncovered, unchecked, stale, overdue, failed, damaged, too old, unsent or stuck is red; None is red when due, else silent)",
         "src/brainlayer/session_coverage.py:800-886 (read_nightly checks the report against the latest completed receipt. A locked marker identifies a running scan)",
         "src/brainlayer/health_check.py:1821-1826 (session_coverage_gap issue; read before any slow exit)",
-        "src/brainlayer/health_facts.py:729-734 (a gap issue is True; without one a finished measurement is False and anything else UNOBSERVED)",
-        "src/brainlayer/health_verdict.py:586-599 (red with no clock; the persisted uncovered flag holds a known gap while UNOBSERVED)"
+        "src/brainlayer/health_facts.py:739-744 (a gap issue is True; without one a finished measurement is False and anything else UNOBSERVED)",
+        "src/brainlayer/health_verdict.py:591-621 (red with no clock; the persisted uncovered flag holds a known gap while UNOBSERVED)"
       ],
       "Tick (clock)": [
-        "src/brainlayer/health_verdict.py:254-274 (_verified_age)"
+        "src/brainlayer/health_verdict.py:259-279 (_verified_age)"
       ],
       "Tick (evaluate)": [
-        "src/brainlayer/health_verdict.py:749-795 (unknown, evidence hold, same-copy wake grace)",
-        "src/brainlayer/health_verdict.py:711-736 (ticked_at, resumed_at)"
+        "src/brainlayer/health_verdict.py:771-817 (unknown, evidence hold, same-copy wake grace)",
+        "src/brainlayer/health_verdict.py:733-758 (ticked_at, resumed_at)"
       ]
     }
   },
@@ -264,7 +264,7 @@
   "backup_gate_round2_note": "2026-12-07 #1978 round 2: unify non-finite and past-window log terminology with memory pressure; prove subprocess failure/missing sysctl fail closed. BrainBar plainReason recognizes the new kernel-level reason including Python general-format limits, retains legacy swap parsing, and leaves unavailable-level reasons visible. These diagnostic/menu-only fixes do not change modeled admission, receipts, alert membership or verification facts. Refresh the gate digest; no gate action anchors or Calendar Guard pins move. No model/config/property changes.",
   "backup_gate_postlock_window_note": "2026-12-07 #1978 round 2 CodeRabbit finding: pre-lock disk/claim work can cross pressure_window_end; recompute past_window under custody before the second pressure decision. This avoids a now-unnecessary pressure read consuming a dated recovery deadline. The disk recheck, reservations, custody, occurrence validation, thresholds and hard deadline remain. This is below the models: no receipt, alert-membership, verification or modeled transition changes; no gate action anchor exists and Calendar Guard pins no changed file. The fail-first gate test forces an 11-second disk probe plus a stale 5-second sysctl inside a 15-second recovery; the still-open-window control retains pressure refusal.",
   "upload_already_verified_note": "2026-12-22 #1995, re-read by brainlayer-w8 after merging origin/main 13d18422 (#1994). backup_daily.py: _local_upload_receipt now returns a selected snapshot's latest receipt when it is uploaded and verified, its local_artifact sha256 matches BRAINLAYER_BACKUP_UPLOAD_SHA256 when set, and it carries no error_type, verification_error or drive_md5_match false (the Revoke conditions). run_backup's upload phase treats that as nothing_pending: exit 0 (_run_backup_process), skipping the terminal append and final sweep (5136-5160). Before that decision, run_backup can refresh Drive inventory (4636) and call _sweep_verified_local_archives (4638). Removing a local archive already verified on Drive and appending local_sweep is the existing RemoveAfterUpload step. Known reader limit, older than #1995: backup_facts reads local removal only from receipts keyed by snapshot, so a removal recorded only as local_sweep leaves its local-copy state stale; Drive evidence and the backup clock are unaffected. The nothing_pending decision itself adds no World step. Abandon still fires only for a local_verified receipt that is not uploaded+verified and whose local file is missing or changed. The exit 0 is a report(backup-daily, None), which DotTable already models as a clean run clearing its job alert; job alerts never light the dot. backup_heavy_gate.py from 22fb108b: #1987 adds BackupOccurrenceEnded, the persisted deferral escalation (its own job-alert key via job_alerts.report) and _holder_status diagnostics; #1994 lets an identified M4 snapshot try .m4-heavy-2.lock after .m4-heavy.lock. Both are admission and alert bookkeeping below the models; no gate action anchor exists. Current backup_daily anchors at this commit: _scan_backup_receipts 321, _read_backup_receipts 365, _recent_local_verified_backup 3663, _sweep_verified_local_archives 3857, _reclaim_superseded_local 4087, _local_upload_receipt 4130 (abandon 4179), verified append 5068, final receipt 5137, post-sweep receipt 5160. Other action refs stay at the commits line_refs_at names. CI: the backup_verdict_tla paths filter now lists every pinned source; test_every_pinned_source_triggers_the_ci_job guards it.",
-  "session_coverage_note": "2026-12-24 #2021 round 0b (bl-backup1). Re-read every health_verdict.py and health_facts.py line mapped here against this change and re-measured each reference on these bytes; the ones left at 5882de81 by earlier pins are now current (67d23f14 refs stay historical). BEHAVIOUR CHANGED: `transcripts` can now also be red because sessions on this Mac are in no archive (Facts.transcripts_uncovered). It has its own model, TranscriptVerdict.tla: a gap a tick reads is red on that tick with no wake grace (GapIsRed), and red leaves only when receipts were read and the last measurement read has no gap (RedHoldsUntilEvidence). Writing it found a defect in this PR: a coverage file that disappeared was read as `no gap` and cleared the red. Fixed: no measurement is UNOBSERVED and the persisted gap holds (bug-2021-lost-measurement; fail-first test_a_lost_measurement_does_not_clear_a_known_gap). BackupVerdict, PipeVerdict and DotTable are unchanged and still hold: _verified_age, _stall_age, _graced_age, evaluate(), backup_facts() and badge_alerts() are byte-identical to 47d940468; the overlay writes only raw['transcripts']; the new issue code is `transcripts` context and the coverage note is a Note, which never lights the dot; DotTable's aging class already lets `transcripts` take any of its colours freely. session_coverage.py is now a covered source, because the model relies on what read() and judge() return. ROUND 1 (2026-12-24): BEHAVIOUR CHANGED: a missing measurement is red once a nightly run is in the backup log (judge(due=...)); before, `not measured yet` could last for ever. The model gained `ran`, the constant LostIsRed and the invariant MissingIsRed; bug-2021-never-measured (LostIsRed = FALSE) violates it. Each tick may fail to read the log, and then the known gap still holds. NightlyRun may now leave no measurement. The hours in which an announced first measurement runs are not a state of the model (README, bounds). health_verdict.py is byte-identical to round 0b; health_facts.py changed only in the transcripts_uncovered fact; every other mapped health_facts.py line sits above it. ROUND 2 (2026-12-25): judge() has two more red lines (the last working Drive listing is too old or never was; a finished archive failed its own check), and overdue covers every listed file, not only stores. All are the model's one `gap` value: red, no clock, cleared only by a finished measurement without a gap. A failed Drive listing inside three nights is a note, not a gap. No variable, action or case changed; health_facts.py is untouched since round 1. #2033 (2026-12-26): only the two lists of what the search leaves out, and how their wildcards match (inside one folder name), changed. They decide whether a measurement has a gap, which is the model's free input `gap`; what a gap does is unchanged. read(), is_due() and judge() are byte-identical to 824c03c3b, their line references moved by 45. No variable, action or case changed.",
+  "session_coverage_note": "2026-12-24 #2021 round 0b (bl-backup1). Re-read every health_verdict.py and health_facts.py line mapped here against this change and re-measured each reference on these bytes; the ones left at 5882de81 by earlier pins are now current (67d23f14 refs stay historical). BEHAVIOUR CHANGED: `transcripts` can now also be red because sessions on this Mac are in no archive (Facts.transcripts_uncovered). It has its own model, TranscriptVerdict.tla: a gap a tick reads is red on that tick with no wake grace (GapIsRed), and red leaves only when receipts were read and the last measurement read has no gap (RedHoldsUntilEvidence). Writing it found a defect in this PR: a coverage file that disappeared was read as `no gap` and cleared the red. Fixed: no measurement is UNOBSERVED and the persisted gap holds (bug-2021-lost-measurement; fail-first test_a_lost_measurement_does_not_clear_a_known_gap). BackupVerdict, PipeVerdict and DotTable are unchanged and still hold: _verified_age, _stall_age, _graced_age, evaluate(), backup_facts() and badge_alerts() are byte-identical to 47d940468; the overlay writes only raw['transcripts']; the new issue code is `transcripts` context and the coverage note is a Note, which never lights the dot; DotTable's aging class already lets `transcripts` take any of its colours freely. session_coverage.py is now a covered source, because the model relies on what read() and judge() return. ROUND 1 (2026-12-24): BEHAVIOUR CHANGED: a missing measurement is red once a nightly run is in the backup log (judge(due=...)); before, `not measured yet` could last for ever. The model gained `ran`, the constant LostIsRed and the invariant MissingIsRed; bug-2021-never-measured (LostIsRed = FALSE) violates it. Each tick may fail to read the log, and then the known gap still holds. NightlyRun may now leave no measurement. The hours in which an announced first measurement runs are not a state of the model (README, bounds). health_verdict.py is byte-identical to round 0b; health_facts.py changed only in the transcripts_uncovered fact; every other mapped health_facts.py line sits above it. ROUND 2 (2026-12-25): judge() has two more red lines (the last working Drive listing is too old or never was; a finished archive failed its own check), and overdue covers every listed file, not only stores. All are the model's one `gap` value: red, no clock, cleared only by a finished measurement without a gap. A failed Drive listing inside three nights is a note, not a gap. No variable, action or case changed; health_facts.py is untouched since round 1. #2033 (2026-12-26): only the two lists of what the search leaves out, and how their wildcards match (inside one folder name), changed. They decide whether a measurement has a gap, which is the model's free input `gap`; what a gap does is unchanged. read(), is_due() and judge() are byte-identical to 824c03c3b, their line references moved by 45. No variable, action or case changed. CARD WORDS (2026-12-26, fix/menu-backup-words): the transcripts overlay in _raw_checks now also writes a display-only field, `gap` ({late, files, tools}), and keeps the copy's own age_s beside the red; Facts gained transcripts_missing, which only that field reads, and health_facts.py gained missing_sessions(), which reads the counts of the coverage document. The state, the persisted clock and `uncovered` flag, the hold on a lost measurement and every other mapped body are byte-identical to a856f16cb, so the model's one `gap` value means what it meant and no variable, action or case changed. Every health_verdict.py reference was moved by the measured line shift (+1, or +6 below the overlay) and re-read; health_facts.py references did not move. ROUND 2 (2026-12-26): the words about a gap are built from public names and proven counts only (public_coverage.py), a gap whose measurement is old, damaged or missing says it could not be confirmed, `late` needs a known age, and a copy that was never verified says so in the display-only `cause` field. _verified_age's state, age, threshold and clock are unchanged on every path; the overlay still writes RED for the same facts and keeps the same clock and `uncovered`; the TranscriptVerdict and BackupVerdict states read none of the changed fields. No model change. JOINED into 1.6.39 (2026-12-26): line references moved with the joined files.",
   "backup_budget_note": "2026-12-26 release 1.6.39: three number helpers moved unchanged to backup_budget.py, so reading a schedule no longer imports the backup. backup_daily.py keeps its line count; every mapped line reads the same. Neither model encodes a phase's expected length.",
   "backup_overdue_note": "2026-12-25 fix/backup-load-limit: re-read BackupVerdict.TakeSnapshot/AddReceipt and DotTable.Run/Jobs1. The models abstract the admission signal and its timing (backup_gate_due_window_note), so a per-core load limit, a 5-minute reading and a pressure waiver past 26 h change only when TakeSnapshot is taken. The age is read with backup_facts, the fold the verdict uses, and writes nothing. Round 1 (2026-12-25): that fold is given only receipts of this Mac; one of unknown origin or from the future is reduced to what it revokes. backup_facts itself, and so the verdict, is unchanged. The new alert has its own key and never clears or sets backup-daily or backup-snapshot, so Run's failed and ok mapping is unchanged; like the #1987 deferral alarm it lights BrainBar's dot outside the modelled verdict. backup_daily.py changes are inside main(), below every mapped action. Round 2 (2026-12-25): every receipt a run appends also carries its run_id; backup_facts, _verified_age and evaluate() do not read it, so AddReceipt is unchanged. No model, config or property change. COMBINED with #2021 (merge of d7e32d112, 2026-12-25): no covered source was changed by both sides. backup_facts() is byte-identical in #2021, so the age and the verdict still read one fold; the transcript overlay writes only raw['transcripts'] and the overdue alarm writes only its own job alert. TranscriptVerdict's health_check.py reference moved from 1760-1764 to 1768-1772, same lines."
 }

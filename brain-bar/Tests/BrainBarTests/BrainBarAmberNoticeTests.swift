@@ -76,7 +76,7 @@ final class BrainBarAmberNoticeTests: XCTestCase {
                     // R1.11: every red check names itself; D5 only where BrainBar cannot (a red reader with no watcher alert).
                     typealias Say = BrainBarMenuPresenter.Say
                     let titles = ["backup_local": Say.noRecord.text, "drive_auth": Say.s13.text, "embedding": Say.f07.text,
-                        "integrity": Say.s19.text, "backup_offsite": Say.driveLate.text, "transcripts": Say.conversationsLate.text,
+                        "integrity": Say.s19.text, "backup_offsite": Say.driveLate.text, "transcripts": Say.missingUnconfirmed.text,
                         "disk": Say.noRoom.text, "stores": Say.savesStuck.text, "search": Say.searchDown.text,
                         "monitor": Say.checksStopped.text, "ingest": Say.d5.text]
                     XCTAssertEqual(p.rows.first { $0.kind == .needsYou }?.strings.first, titles[name], name)

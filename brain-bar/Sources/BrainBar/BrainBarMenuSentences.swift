@@ -273,7 +273,33 @@ extension BrainBarMenuPresenter {
         static let localLate = S("C1.local", .claim, "The local copy is late", .safe) { c, _, _ in red(c, "backup_local") }
         static let driveLate = S("C1.drive", .claim, "The Google Drive copy is late", .safe) { c, _, _ in red(c, "backup_offsite") && driveSignedIn(c) }
         static let conversationsLate = S("C1.conversations", .claim, "The conversations copy in Google Drive is late", .safe) { c, _, _ in
-            red(c, "transcripts") && driveSignedIn(c)
+            driveSignedIn(c) && states(c, "transcripts", [.red]).contains(where: copyIsLate)
+        }
+        static let conversationsLateToo = S("C1.conversationsToo", .claim, "The conversations copy is late too.") { c, _, _ in
+            driveSignedIn(c) && states(c, "transcripts", [.red]).contains(where: copyIsLate)
+        }
+        static let conversationsNone = S("C1.none", .claim, "No verified copy of your conversations on record", .safe) { c, _, _ in
+            states(c, "transcripts", [.red]).contains(where: noCopy)
+        }
+        static let conversationsNoneToo = S("C1.noneToo", .claim, "There is also no verified copy of your conversations.") { c, _, _ in
+            states(c, "transcripts", [.red]).contains(where: noCopy)
+        }
+        /// C2: `transcripts` is red because files are in no backup, which is not a late copy. Its files and tools come from
+        /// the verdict's `gap`; with neither, the check could not look everywhere, and that is what the row says.
+        static let someMissing = S("C2.missing", .claim, "Some conversations aren’t in the backup yet", .safe) { c, _, _ in
+            gaps(c).contains { missingWords($0) != nil }
+        }
+        static let missingFiles = S("C2.files", .claim, "{missing}.") { c, _, v in
+            gaps(c).contains { missingWords($0).map(capitalised) == v[0] }
+        }
+        static let alsoMissing = S("C2.also", .claim, "Not in any backup yet: {missing}.") { c, _, v in
+            gaps(c).contains { missingWords($0) == v[0] }
+        }
+        static let missingUnconfirmed = S("C2.unconfirmed", .claim, "BrainBar can’t confirm that every conversation is backed up", .safe) { c, _, _ in
+            states(c, "transcripts", [.red]).contains(where: unconfirmed)
+        }
+        static let alsoUnconfirmed = S("C2.alsoUnconfirmed", .claim, "BrainBar also can’t confirm that every conversation is backed up.") { c, _, _ in
+            states(c, "transcripts", [.red]).contains(where: unconfirmed)
         }
         static let newestIs = S("C1.newest", .claim, "The newest is {age}.") { c, _, v in
             ["backup_local", "backup_offsite", "transcripts"].contains { age(c, [$0], v[0]) }
@@ -372,13 +398,44 @@ extension BrainBarMenuPresenter {
             s13Missing, s13Detail, s13DetailMissing, d13, d13Missing, reconnect, connect, copyReport, storage, settings, quit, restart,
             lagBehind, lagLeftFor, lagLeft, lagFor, byItself, byItselfEta, notCatchingUp, stopped, lastRead, coverage, coverageLine, unreadFiles, unreadFilesLine,
             providerUnread, providerUnreadLine, savesStuck, savesStuckLine, savesSlow, savesSlowLine, searchDown, searchFails, searchCheck,
-            searchOneOff, localLate, driveLate, conversationsLate, newestIs, localRunningLate, driveRunningLate, conversationsRunningLate,
+            searchOneOff, localLate, driveLate, conversationsLate, conversationsLateToo, conversationsNone, conversationsNoneToo, newestIs, localRunningLate, driveRunningLate, conversationsRunningLate,
+            someMissing, missingFiles, alsoMissing, missingUnconfirmed, alsoUnconfirmed,
             noRoom, roomTight, checksStopped, checksLastRan, unknownCheck, newerLayer, updateNames, asOf,
         ]
         static let exact = Dictionary(uniqueKeysWithValues: all.filter { !$0.template.contains("{") }.map { ($0.template, $0) })
         static let templated = all.filter { $0.template.contains("{") }
 
         // MARK: the words a placeholder can take
+
+        /// What each red `transcripts` check says about files in no backup.
+        static func gaps(_ c: Capture) -> [BrainBarHealthVerdict.Check.Gap] { states(c, "transcripts", [.red]).compactMap(\.gap) }
+
+        /// A copy is late only when its age proves it: it has one, past its limit, and BrainLayer does not say otherwise. A red
+        /// check with no date, or with a fresh one, is red for another reason.
+        static func copyIsLate(_ k: BrainBarHealthVerdict.Check) -> Bool {
+            guard k.state == .red, let age = k.ageS, age.isFinite, age >= 0, k.gap?.late != false else { return false }
+            return k.thresholdS.map { age > $0 } ?? (k.gap?.late == true)
+        }
+        /// BrainLayer says that no copy was ever verified. A missing date alone does not: an older one sent none for other reasons too.
+        static func noCopy(_ k: BrainBarHealthVerdict.Check) -> Bool { k.state == .red && k.ageS == nil && k.cause == "no_copy" }
+        /// Red with no known missing file, and either the check says it could not look everywhere or nothing says why it is red.
+        static func unconfirmed(_ k: BrainBarHealthVerdict.Check) -> Bool {
+            k.state == .red && k.gap.flatMap(missingWords) == nil && (k.gap != nil || !(copyIsLate(k) || noCopy(k)))
+        }
+
+        /// "12 files from Codex and Cursor", "some files from Codex" (no count), "7 files" (no tool). Four tools or more: two
+        /// names and how many others. Nil when no file is known to be missing.
+        static func missingWords(_ gap: BrainBarHealthVerdict.Check.Gap) -> String? {
+            let known = Set(gap.tools.map(BrainBarPublicCoverage.tool))
+            var names = known.subtracting([BrainBarPublicCoverage.anotherTool]).sorted()
+            if known.contains(BrainBarPublicCoverage.anotherTool) { names.append(BrainBarPublicCoverage.anotherTool) }
+            guard gap.files.map(BrainBarHealthVerdict.Check.Gap.counts.contains) ?? !names.isEmpty else { return nil }
+            let count = gap.files.map { $0 == 1 ? "1 file" : "\($0) files" } ?? "some files"
+            if names.count > 3 { names = Array(names.prefix(2)) + ["\(names.count - 2) others"] }
+            return names.isEmpty ? count : count + " from " + joined(names)
+        }
+
+        static func capitalised(_ words: String) -> String { words.prefix(1).uppercased() + words.dropFirst() }
 
         /// A thing's noun in a Behind or Can't-tell headline, and in a "… fine." line.
         static let behindNoun: [Thing: String] = [.remembering: "new conversations", .finding: "search", .safe: "backups", .upkeep: "upkeep"]
@@ -422,6 +479,7 @@ extension BrainBarMenuPresenter {
             case "size": return fitsSize(value)
             case "span": return fitsSpan(value)
             case "provider": return providerNames.values.contains(value)  // L38's names; whether one is named is the condition's
+            case "missing": return fitsMissing(value)
             case "thing", "two", "fine", "fines": return fitsThings(slot, value)
             default: return false
             }
@@ -447,6 +505,20 @@ extension BrainBarMenuPresenter {
             guard parts.count == 2, let n = Int(parts[0]), n > 0, n < 1_000_000,
                   let unit = ["min": 60.0, "h": 3600, "d": 86_400][String(parts[1])] else { return false }
             return span(Double(n) * unit) == value
+        }
+
+        // C2: read the count and the tools back and require exactly the formatter's words, or the same words opening a sentence.
+        private static func fitsMissing(_ value: String) -> Bool {
+            let halves = value.components(separatedBy: " from "), count = halves[0].split(separator: " ").first.flatMap { Int($0) }
+            var tools = halves.count < 2 ? [] : halves.dropFirst().joined(separator: " from ")
+                .replacingOccurrences(of: " and ", with: ", ").components(separatedBy: ", ")
+            // "Claude, Codex and 3 others": three more names from the list, whichever they are.
+            if tools.count == 3, let others = Int(tools[2].replacingOccurrences(of: " others", with: "")), others > 1 {
+                tools = Array(tools.prefix(2)) + (BrainBarPublicCoverage.publicTools + [BrainBarPublicCoverage.anotherTool]).filter { $0 > tools[1] }.prefix(others)
+            }
+            guard tools.allSatisfy({ BrainBarPublicCoverage.tool($0) == $0 }),
+                  let said = missingWords(.init(late: false, files: count, tools: tools)) else { return false }
+            return said == value || capitalised(said) == value
         }
 
         private static func fitsThings(_ slot: String, _ value: String) -> Bool {
@@ -868,14 +940,14 @@ extension BrainBarMenuPresenter {
         static func lastRead(_ age: String) -> String { "last read \(age) ago" }
         static func lastBackup(_ age: String) -> String { "last backup \(age) ago" }
         static func lastCheckUp(_ age: String) -> String { "last check-up \(age) ago" }
-        static func driveAgo(_ age: String) -> String { "Drive \(age) ago" }
         static func macAgo(_ age: String) -> String { "Local copy \(age) ago" }  // R1.12 (§ C): the dropdown's Backups value
         static let lastKnown = "last known"
         /// w435: each chart's scale names the real bucket span under its count, not a bare number that reads like an axis floor.
         static func perSpan(minutes: Int) -> String { minutes == 1 ? "/min" : "/\(minutes) min" }
         // Revision 1.2 (L23, L24, L26).
         static let checkSoon = "Check soon"
-        static func lastDriveUpload(_ age: String) -> String { "Last Drive upload \(age) ago." }
+        /// Under "Google Drive is signed out": the database copy's own age, the one the Backups row shows.
+        static func lastDatabaseUpload(_ age: String) -> String { "Last database upload \(age) ago." }
         static func statusChecked(_ age: String) -> String { "Status checked \(age) ago" }
         static func nextStatusCheck(_ age: String) -> String { "Next status check in \(age)" }
         static func valuesLastKnownAt(_ time: String) -> String { "not confirmed: values last known at \(time)" }
@@ -967,7 +1039,14 @@ extension BrainBarMenuPresenter {
         }
         static let keptSafeLine = "A local copy every night, and a copy in your Google Drive."
         // Round 2a decisions (R2A-DECISIONS.md, taken 3, 6, 8, 9).
-        static func lastUpload(_ age: String) -> String { "last upload \(age) ago" }
+        /// Google Drive holds two copies, and its one line names the one it means, by the names its panel gives them
+        /// (`databaseCopy`, `conversationsCopy`): "last upload 39 h ago" left him to guess.
+        static func databaseAgo(_ age: String) -> String { "database \(age) ago" }
+        static func sessionsAgo(_ age: String) -> String { "sessions \(age) ago" }
+        /// Files are in no backup; and nobody could tell, or no copy has a date.
+        static let sessionsIncomplete = "not all sessions"
+        static let sessionsUnconfirmed = "sessions unchecked"
+        static let sessionsNone = "no sessions copy"
         static func readAt(_ time: String) -> String { "read at \(time)" }
         static func backupAt(_ time: String) -> String { "backup at \(time)" }
         static func memoriesCount(_ n: String) -> String { "\(n) \(memoriesWord)" }
@@ -1035,7 +1114,7 @@ extension BrainBarMenuPresenter {
         /// E2: last-known values as clock times (in `t3`).
         static func lastReadClock(_ time: String) -> String { "last read \(time)" }
         static func keptNewestClock(_ n: Int, _ time: String) -> String { "\(n) kept, newest \(time)" }
-        static func lastUploadClock(_ time: String) -> String { "last upload \(time)" }
+        static func databaseClock(_ time: String) -> String { "database \(time)" }
         static func lastRunClock(_ time: String) -> String { "last run \(time)" }
         /// R1.10.1: Google Drive's station status while it waits for the browser: the approved word "Waiting" (the row
         /// label), lower case as every station status is.
