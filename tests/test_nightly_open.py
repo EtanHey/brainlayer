@@ -154,6 +154,7 @@ def test_full_start_after_tool(tmp_path, count, statements):
 
 @pytest.mark.parametrize("damage", ["tool", "older", "missing", "pointers"])
 def test_nightly_repairs_schema(populated, full_opens, damage):
+    others = dict(VectorStore._PIDFILE_REFS)  # an earlier test may have left its own store open
     with apsw.Connection(str(populated)) as conn:
         if damage == "tool":
             tool_rebuild(conn)
@@ -169,7 +170,7 @@ def test_nightly_repairs_schema(populated, full_opens, damage):
     with open_writer_store(populated) as writer:
         assert not writer.conn.in_transaction
         assert not list(writer.conn.execute("SELECT id FROM chunks WHERE id LIKE 'doctor-probe-%'"))
-    assert not VectorStore._PIDFILE_REFS
+    assert VectorStore._PIDFILE_REFS == others
 
 
 def test_recheck_failure_is_recorded_once(populated, full_opens, monkeypatch):
