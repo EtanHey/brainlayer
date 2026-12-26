@@ -1,5 +1,8 @@
 import json
 import plistlib
+import shutil
+import subprocess
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -245,105 +248,6 @@ def test_successful_mcp_on_stale_binary_is_not_ready(installed, monkeypatch):
     assert not result["ok"] and result["stage"] == "running_identity"
 
 
-def test_ui_identity_failure_keeps_the_daemon_that_answered(installed, monkeypatch):
-    """25 Dec 2026: activation unloaded the daemon that had just answered MCP, so search was down."""
-    agents, calls, _ = installed
-    asked = []
-    monkeypatch.setattr(activation, "running_bundle_matches", lambda *a, **k: False)
-    monkeypatch.setattr(
-        activation, "running_job_matches", lambda app, label, binary, **k: asked.append(label) or True, raising=False
-    )
-    result = activation.activate(agents)
-    assert not result["ok"] and result["stage"] == "running_identity"
-    last_start = max(index for index, call in enumerate(calls) if call[0] == "bootstrap")
-    assert [call[1].rsplit("/", 1)[-1] for call in calls[last_start + 1 :]] == ["com.brainlayer.brainbar"]
-    assert result["service_ready"] and asked == ["com.brainlayer.brainbar-daemon"]
-
-
-@pytest.mark.parametrize("daemon", [False, TimeoutError("inspection deadline"), RuntimeError("launchctl print failed")])
-def test_unproven_daemon_binary_still_fails_closed(installed, monkeypatch, daemon):
-    agents, calls, _ = installed
-    monkeypatch.setattr(activation, "running_bundle_matches", lambda *a, **k: False)
-
-    def matches(*args, **kwargs):
-        if isinstance(daemon, Exception):
-            raise daemon
-        return daemon
-
-    monkeypatch.setattr(activation, "running_job_matches", matches, raising=False)
-    result = activation.activate(agents)
-    assert not result["ok"] and not result["service_ready"]
-    assert [call[0] for call in calls[-2:]] == ["bootout", "bootout"]
-
-
-def _recovery(monkeypatch, tmp_path, agents, state, version="2.0.0"):
-    root = tmp_path / "update-root"
-    root.mkdir()
-    (root / "update-state").write_text(state)
-    monkeypatch.setenv("BRAINBAR_UPDATE_ROOT", str(root))
-    program = plistlib.loads((agents / f"{activation.JOBS[1][0]}.plist").read_bytes())["ProgramArguments"][0]
-    info = Path(program).parents[1] / "Info.plist"
-    info.write_bytes(plistlib.dumps({"CFBundleShortVersionString": version}))
-    return root / "update-state"
-
-
-@pytest.mark.parametrize("already_running", [False, True])
-def test_verified_activation_closes_the_recovery_it_finished(installed, monkeypatch, tmp_path, already_running):
-    agents, _, _ = installed
-    if already_running:
-        monkeypatch.setattr(activation, "running_bundle_matches", lambda *a, **k: True)
-    state = _recovery(monkeypatch, tmp_path, agents, "op-1\nrecovery-required\nStep consolidate failed\n2.0.0\n")
-    report = activation.activate(agents)
-    activation.close_finished_recovery(report)
-    assert report["ok"] and report["update_recovery_closed"] is True
-    lines = state.read_text().splitlines()
-    assert lines[:2] == ["op-1", "success"] and lines[3] == "2.0.0"
-    assert not list(state.parent.glob("update-state-*"))
-
-
-@pytest.mark.parametrize(
-    "state",
-    [
-        pytest.param("op-1\nrecovery-required\nStep cask failed\n2.0.1\n", id="another-version"),
-        pytest.param("op-1\nrecovery-required\nStep cask failed\n", id="older-helper-names-no-version"),
-        pytest.param("op-1\ncask\nRollback copy\n2.0.0\n", id="interrupted-step"),
-        pytest.param("op-1\nfailed\nStep cask failed\n2.0.0\n", id="already-settled"),
-    ],
-)
-def test_other_updater_states_stay_as_they_are(installed, monkeypatch, tmp_path, state):
-    agents, _, _ = installed
-    path = _recovery(monkeypatch, tmp_path, agents, state)
-    report = activation.activate(agents)
-    activation.close_finished_recovery(report)
-    assert report["ok"] and path.read_text() == state
-
-
-@pytest.mark.parametrize("case", ["unverified", "failed", "updater-running"])
-def test_recovery_stays_open_without_a_full_check(installed, monkeypatch, tmp_path, case):
-    agents, _, _ = installed
-    state = "op-1\nrecovery-required\nStep consolidate failed\n2.0.0\n"
-    path = _recovery(monkeypatch, tmp_path, agents, state)
-    if case == "failed":
-        monkeypatch.setattr(activation, "running_bundle_matches", lambda *a, **k: False)
-    report = activation.activate(agents, verify=case != "unverified")
-    with (path.parent / "update-custody.lock").open("a") as updater:
-        if case == "updater-running":
-            activation.fcntl.flock(updater, activation.fcntl.LOCK_EX)
-        activation.close_finished_recovery(report)
-    assert path.read_text() == state
-
-
-def test_cli_activation_closes_the_recovery(installed, monkeypatch, tmp_path):
-    agents, _, _ = installed
-    path = _recovery(monkeypatch, tmp_path, agents, "op-1\nrecovery-required\nStep cask failed\n2.0.0\n")
-    verified = activation.activate(agents)
-    monkeypatch.setattr(activation, "activate", lambda *a, **k: verified)
-    result = CliRunner().invoke(app, ["brainbar", "activate", "--verify"])
-    assert result.exit_code == 0, result.output
-    assert json.loads(result.stdout)["update_recovery_closed"] is True
-    assert path.read_text().splitlines()[1] == "success"
-
-
 def test_lock_failure_has_complete_receipt(tmp_path):
     result = activation.activate(tmp_path / "missing")
     assert not result["ok"] and result["cleanup_errors"] == []
@@ -437,3 +341,90 @@ def test_concurrent_activations_launch_once(installed, monkeypatch):
     assert first["ok"] and first["stage"] == "verified"
     assert second["report"]["ok"] and second["report"]["stage"] == "already_running"
     assert [call[0] for call in calls].count("bootstrap") == len(activation.JOBS)
+
+
+def _reopened(installed, monkeypatch, copy):
+    """Our own app exits while another copy runs, so the identity check fails until that copy is gone."""
+    _, calls, _ = installed
+
+    def matches(*args, **kwargs):
+        if not any(call[0] == "bootstrap" for call in calls):
+            return False
+        try:
+            copy.wait(timeout=1)  # The kernel hides an exiting process a moment before its parent sees the exit.
+        except subprocess.TimeoutExpired:
+            return False
+        return True
+
+    monkeypatch.setattr(activation, "running_bundle_matches", matches)
+    run = activation.subprocess.run
+    unloaded = {label for label, _ in activation.JOBS}  # `brew upgrade --cask` removed both jobs.
+
+    def launchctl(args, **kwargs):
+        if args[1] == "bootstrap":
+            unloaded.discard(Path(args[3]).stem)
+        if args[1] == "print" and args[2].split("/")[-1] in unloaded:
+            calls.append(args[1:])
+            return SimpleNamespace(returncode=113, stdout="", stderr="")
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(activation.subprocess, "run", launchctl)
+
+
+@pytest.mark.skipif(sys.platform != "darwin" or not shutil.which("cc"), reason="needs macOS and a C compiler")
+def test_app_reopened_by_homebrew_does_not_block_activation(installed, brainbar_copy, monkeypatch):
+    agents, _, verified = installed
+    copy = brainbar_copy.start()
+    _reopened(installed, monkeypatch, copy)
+    report = activation.activate(agents, timeout_seconds=30)
+    assert report["ok"] and report["service_ready"] and verified, json.dumps(report)
+    assert report["stray_copies_ended"] == [copy.pid]
+
+
+@pytest.mark.skipif(sys.platform != "darwin" or not shutil.which("cc"), reason="needs macOS and a C compiler")
+def test_reopened_app_that_does_not_quit_leaves_the_service_alone(installed, brainbar_copy, monkeypatch):
+    agents, calls, _ = installed
+    copy = brainbar_copy.start(stubborn=True)
+    _reopened(installed, monkeypatch, copy)
+    report = activation.activate(agents, timeout_seconds=1)
+    assert not report["ok"] and report["stage"] == "stray_copy"
+    assert f"PID {copy.pid}. Quit it, then try again" in report["reason"]
+    assert not any(call[0] in {"bootout", "bootstrap"} for call in calls)
+    assert copy.poll() is None
+
+
+def test_copies_are_ended_before_any_launchd_change(installed, monkeypatch):
+    agents, calls, _ = installed
+    seen = []
+
+    def end(executable, label, *, timeout):
+        seen.append((executable, label, [call[0] for call in calls]))
+        return [10]
+
+    monkeypatch.setattr(activation, "end_stray_copies", end)
+    report = activation.activate(agents)
+    app = agents.parent / "BrainBar.app/Contents/MacOS/BrainBar"
+    assert report["ok"] and report["stray_copies_ended"] == [10]
+    assert seen == [(app, "com.brainlayer.brainbar", ["print-disabled"])]
+
+
+def test_unknown_copies_change_nothing_about_activation(installed, monkeypatch):
+    agents, calls, _ = installed
+
+    def unknown(*args, **kwargs):
+        raise activation.IdentityUnknown("the process list could not be read")
+
+    monkeypatch.setattr(activation, "end_stray_copies", unknown)
+    report = activation.activate(agents)
+    assert report["ok"] and report["stray_copies_unknown"] == "the process list could not be read"
+    assert [call[0] for call in calls].count("bootstrap") == len(activation.JOBS)
+
+
+def test_automatic_activation_defers_to_homebrew_before_ending_a_copy(installed, monkeypatch):
+    from brainlayer import brainbar_auto_activation
+
+    agents, calls, _ = installed
+    monkeypatch.setattr(brainbar_auto_activation, "brew_active", lambda: True)
+    monkeypatch.setattr(activation, "end_stray_copies", lambda *a, **k: pytest.fail("a copy was ended during brew"))
+    assert activation.activate(agents, automatic=True)["stage"] == "deferred"
+    assert not any(call[0] in {"bootout", "bootstrap"} for call in calls)

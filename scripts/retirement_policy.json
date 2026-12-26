@@ -32,6 +32,16 @@
         "target": "sqlite3.connect"
       }
     },
+    "00bc639efefbfe13ddcc7971df969599b917292916f79584f67af9eb7440d54f": {
+      "non_cloud_purpose": "Local BrainBar identity check before activation: reads this Mac's process table through libproc (path, owner, start time), so that only a copy outside our LaunchAgent is asked to quit; binding only, no network and no model call.",
+      "site": {
+        "call_sha256": "669c8db7bfb9b4e64a7aa5f9239cbd229a5c460f228936e83d225f5ab2176b82",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/brainbar_stray_copy.py",
+        "target": "import ctypes"
+      }
+    },
     "00db5ec85f9abd52c6d5d9ff6ed45c08d7a6b8cc3151b4371a1965a59c0c6dc3": {
       "non_cloud_purpose": "Private retirement guard/probe: capture original callables or blocked controls, local package metadata, and synthetic SQLite only; no candidate send admitted. Site: scripts/retirement_probe.py <module>.controls socket.socket.",
       "site": {
@@ -586,6 +596,16 @@
         "target": "requests.ConnectionError"
       }
     },
+    "166c82cce8a05c9114fa621b82e70ce5d2e572506409740ab39c6130eae724f2": {
+      "non_cloud_purpose": "The search helper's own owner-only AF_UNIX server socket and its accepted local clients; not an Internet model endpoint. Site: src/brainlayer/brainbar_hybrid_helper.py <module>.HybridSearchHelper._accept_waiting socket.socket().accept.",
+      "site": {
+        "call_sha256": "0ebf8a1bfbfe0cda7ea842ed1966f50181cfd4e3e7dd76ba0b0f49713301db35",
+        "kind": "transport_call",
+        "owner": "<module>.HybridSearchHelper._accept_waiting",
+        "path": "src/brainlayer/brainbar_hybrid_helper.py",
+        "target": "socket.socket().accept"
+      }
+    },
     "1699bc9f7f227cf52e3b895480f6355658fbdb645e6f5519473c5a18e7b539dc": {
       "non_cloud_purpose": "Private retirement build/probe/validation harness; blocked transport controls and actual installed local fixtures",
       "site": {
@@ -886,6 +906,16 @@
         "target": "subprocess.run"
       }
     },
+    "207514dbf441f6c26d9a868c00dbf6509337604941012be818b33b5b0f9f543a": {
+      "non_cloud_purpose": "Local BrainBar identity check before activation: reads this Mac's process table through libproc (path, owner, start time), so that only a copy outside our LaunchAgent is asked to quit; allocates the process ID list.",
+      "site": {
+        "call_sha256": "c5acd116c042cd0b6542d89bb38d44a28b8a291ad999eed4a42da4bf36d8e28f",
+        "kind": "transport_call",
+        "owner": "<module>.all_pids",
+        "path": "src/brainlayer/brainbar_stray_copy.py",
+        "target": "ctypes.c_int * (max(lib.proc_listallpids(None, 0), 0) + 256)"
+      }
+    },
     "20797ab7cdc02149f2c24b2428930d8b1baf000a12218480d524d52d0ff20197": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/mcp/_shared.py <module>._initialize_search_vector_store_pool",
       "site": {
@@ -1116,6 +1146,16 @@
         "target": "sqlite3.connect"
       }
     },
+    "282fb1947c5e837637b9140419978b7473402e7bee4926868dfab3b771ed62d1": {
+      "non_cloud_purpose": "The search helper's own owner-only AF_UNIX server socket and its accepted local clients; not an Internet model endpoint. Site: src/brainlayer/brainbar_hybrid_helper.py <module>.HybridSearchHelper._accept_waiting socket.socket().settimeout.",
+      "site": {
+        "call_sha256": "0b26bda5630f7de84976ab8c3026c813b472b874a5882ddd79956063e3bd75ec",
+        "kind": "transport_call",
+        "owner": "<module>.HybridSearchHelper._accept_waiting",
+        "path": "src/brainlayer/brainbar_hybrid_helper.py",
+        "target": "socket.socket().settimeout"
+      }
+    },
     "2875d1460f52c1c6d5d317d354db023032bd82da8a4777d9ae669b83c63a2773": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/doctor.py local supervisor control socket read for doctor child liveness; no cloud model transport.",
       "site": {
@@ -1184,6 +1224,16 @@
         "owner": "<module>",
         "path": "scripts/ci_ratchet_table.py",
         "target": "import subprocess"
+      }
+    },
+    "2a56754a18f48da59909f3c8a6d041aa77c956ae89357e342a4232992bed0f83": {
+      "non_cloud_purpose": "The search helper's own owner-only AF_UNIX server socket and its accepted local clients; not an Internet model endpoint. Site: src/brainlayer/brainbar_hybrid_helper.py <module>.HybridSearchHelper._accept_waiting socket.socket.",
+      "site": {
+        "call_sha256": "20fc7144ee32e12ec05c2b569882a60f7141b6d9d9e09285a5e9d0e1b4f18d1d",
+        "kind": "callable_reference",
+        "owner": "<module>.HybridSearchHelper._accept_waiting",
+        "path": "src/brainlayer/brainbar_hybrid_helper.py",
+        "target": "socket.socket"
       }
     },
     "2a8f6c37d2565ec4d0e85b646e0902eaa3922a499ab2622316d69c6fcaf9ff7f": {
@@ -1444,6 +1494,16 @@
         "target": "sqlite3.connect"
       }
     },
+    "327345b93eccdb36e9a419a40f837ee57bf99c452cce477ae7e60af2c5f7fac2": {
+      "non_cloud_purpose": "Local BrainBar identity check before activation: reads this Mac's process table through libproc (path, owner, start time), so that only a copy outside our LaunchAgent is asked to quit; integer type for the process ID list.",
+      "site": {
+        "call_sha256": "d693cc601e1c8cea5d852e5a74ef971b84626342f528b60bc7484c130f5132fc",
+        "kind": "callable_reference",
+        "owner": "<module>.all_pids",
+        "path": "src/brainlayer/brainbar_stray_copy.py",
+        "target": "ctypes.c_int"
+      }
+    },
     "32f9cffe207574aebcb79b61475c5485087475ebc67ab7888bebdb3f7146c02c": {
       "non_cloud_purpose": "Local zstd compressor child for drive-archive pack (tar stream on stdin, archive file out); no network, not a model endpoint. Site: src/brainlayer/drive_archive.py <module>._write_tar_zst subprocess.Popen.",
       "site": {
@@ -1604,14 +1664,14 @@
         "target": "sqlite3.connect"
       }
     },
-    "35ad0b45b2b71e2cd8e8390d79e812aa31000fc5c2722191dd84e06679028d8c": {
-      "non_cloud_purpose": "Local daemon identity check after a failed activation: catches launchctl/lsof inspection failures and fails closed; the exception reference does not send.",
+    "35f97966a5b1374d60b90c8f5949908367ee1756ffbee964b62b9acc959ceb8e": {
+      "non_cloud_purpose": "The search helper's own owner-only AF_UNIX server socket and its accepted local clients; not an Internet model endpoint. Site: src/brainlayer/brainbar_hybrid_helper.py <module>.HybridSearchHelper._between_steps socket.socket().",
       "site": {
-        "call_sha256": "cc683a58fabd9cf77fdd68bfe74e2a582706ccd4edb71e3d47fa4b6254b91911",
+        "call_sha256": "4391f1c39d7846c7dbe2bf571583e5499894cd7aa1f9b686556a3b26f62a24a9",
         "kind": "callable_reference",
-        "owner": "<module>._daemon_matches",
-        "path": "src/brainlayer/brainbar_activation.py",
-        "target": "subprocess.SubprocessError"
+        "owner": "<module>.HybridSearchHelper._between_steps",
+        "path": "src/brainlayer/brainbar_hybrid_helper.py",
+        "target": "socket.socket()"
       }
     },
     "360ca2b0b589a6220d8894141eea73afbc9103bb108abad69f42e66c9becd234": {
@@ -1692,6 +1752,16 @@
         "owner": "<module>.get_git_context",
         "path": "src/brainlayer/pipeline/git_overlay.py",
         "target": "subprocess.TimeoutExpired"
+      }
+    },
+    "380364cf0cdd56daefe23d098780957650bc599304d56b4ea6ec69d5771b97c1": {
+      "non_cloud_purpose": "The search helper's own owner-only AF_UNIX server socket and its accepted local clients; not an Internet model endpoint. Site: src/brainlayer/brainbar_hybrid_helper.py <module>.HybridSearchHelper._answer socket.socket.",
+      "site": {
+        "call_sha256": "20fc7144ee32e12ec05c2b569882a60f7141b6d9d9e09285a5e9d0e1b4f18d1d",
+        "kind": "callable_reference",
+        "owner": "<module>.HybridSearchHelper._answer",
+        "path": "src/brainlayer/brainbar_hybrid_helper.py",
+        "target": "socket.socket"
       }
     },
     "383956cc463f5643d51f694dec6231720e1d759e4d9c405df02771a3157300ca": {
@@ -1920,6 +1990,16 @@
         "owner": "<module>.agy_auth_error",
         "path": "scripts/harness_probe_native.py",
         "target": "subprocess.run"
+      }
+    },
+    "3e9e5b45af45e4becd59db0209f8ca75b911d327cb259c9ead69ef81a7b4d8d7": {
+      "non_cloud_purpose": "Local BrainBar identity check before activation: reads this Mac's process table through libproc (path, owner, start time), so that only a copy outside our LaunchAgent is asked to quit; exception reference for a failed launchctl read; it does not send.",
+      "site": {
+        "call_sha256": "cc683a58fabd9cf77fdd68bfe74e2a582706ccd4edb71e3d47fa4b6254b91911",
+        "kind": "callable_reference",
+        "owner": "<module>.job_pids",
+        "path": "src/brainlayer/brainbar_stray_copy.py",
+        "target": "subprocess.SubprocessError"
       }
     },
     "3f6b2413a51f5ce41ba4ba9a57b93a327537f217453b58a316a49f2d78082e91": {
@@ -2282,12 +2362,14 @@
         "target": "subprocess.CalledProcessError"
       }
     },
-    "4a0e88025dc586718f1cd9525e11247b44a01f95838f75306dcac6187008852c": {
-      "non_cloud_purpose": "Homebrew release updater. Owner-only supervisor drain and inherited local custody through handoff stop BrainBar and its descendants before formula upgrade. Signature checks gate unchanged-keg recovery and replacement consolidation. Local appraisal, activation and plist recovery protect the app swap. Stages rollback and failed bundles, retains ZIPs or staged copies, queues pending prunes, unregisters copies after deletion, and re-registers the restored app. Compares local Homebrew Node startup before the formula and after verified BrainBar activation, preserving the running app when a measured Node regression fails the update receipt. Withholds acceptance if the final probe cannot verify a previously healthy Node. Ends an app copy Homebrew reopened outside the LaunchAgent before local activation, logs each brew exit code, and records the version in the local state file.",
+    "4aadef89656a5abfbcc2221bdd3ca18cb55ac268898777969b1062687f364500": {
+      "non_cloud_purpose": "The search helper's own owner-only AF_UNIX server socket and its accepted local clients; not an Internet model endpoint. Site: src/brainlayer/brainbar_hybrid_helper.py <module>.HybridSearchHelper.__init__ socket.socket.",
       "site": {
-        "body_sha256": "59bc669a3a3e616f13f9c8b4cd9831faffbc1ab944aad6a467c73640e20b0e65",
-        "kind": "non_python_source",
-        "path": "scripts/brainbar-update.sh"
+        "call_sha256": "20fc7144ee32e12ec05c2b569882a60f7141b6d9d9e09285a5e9d0e1b4f18d1d",
+        "kind": "callable_reference",
+        "owner": "<module>.HybridSearchHelper.__init__",
+        "path": "src/brainlayer/brainbar_hybrid_helper.py",
+        "target": "socket.socket"
       }
     },
     "4ae2234b098a4152b3105daee137a2df3a651ea0d54c0c49033ba753d1fbf0d7": {
@@ -2740,6 +2822,16 @@
         "target": "client.request"
       }
     },
+    "5b6516a52546114b66bc3a871728ca2bbd26a809fbd7a8325ee3949d16832206": {
+      "non_cloud_purpose": "Local BrainBar identity check before activation: reads this Mac's process table through libproc (path, owner, start time), so that only a copy outside our LaunchAgent is asked to quit; allocates the buffer for one kernel answer.",
+      "site": {
+        "call_sha256": "aef6bf10a9f68d6a6b540186fa5be44d785ebc76c1384de6389197a9d0b9cf88",
+        "kind": "transport_call",
+        "owner": "<module>.process",
+        "path": "src/brainlayer/brainbar_stray_copy.py",
+        "target": "ctypes.create_string_buffer"
+      }
+    },
     "5bbb0cda3cd45afe2ee0c349bd0a3b36d68eb1a26bfeb45c43d8ea124916c439": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: hooks/brainlayer-prompt-search.py <module>.run_fts_search",
       "site": {
@@ -3020,6 +3112,16 @@
         "target": "subprocess.SubprocessError"
       }
     },
+    "64a87f766f2529d289bbac86af7ad293955b9d2adfe66ea8871cad7f4bb28392": {
+      "non_cloud_purpose": "Local BrainBar identity check before activation: reads this Mac's process table through libproc (path, owner, start time), so that only a copy outside our LaunchAgent is asked to quit; binding only for the exception classes; the module starts no process itself.",
+      "site": {
+        "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/brainbar_stray_copy.py",
+        "target": "import subprocess"
+      }
+    },
     "64e385b7c16a15500e8da69f55a524fd0ba589fd6a21509c08f1a71f681df1d2": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: scripts/check_observability_golden_inputs.py <module>._metadata",
       "site": {
@@ -3028,6 +3130,16 @@
         "owner": "<module>._metadata",
         "path": "scripts/check_observability_golden_inputs.py",
         "target": "sqlite3.connect"
+      }
+    },
+    "64eef4b807660ae6fa3e7e22979e480295f5fe89b86312b039a70cd21e1b04c3": {
+      "non_cloud_purpose": "The search helper's own owner-only AF_UNIX server socket and its accepted local clients; not an Internet model endpoint. Site: src/brainlayer/brainbar_hybrid_helper.py <module>.HybridSearchHelper._answer conn.sendall.",
+      "site": {
+        "call_sha256": "fa065fe0e611c21cb6c09aa0d7dd2d1a1fd7b2bd09244ffed4520a1318e72f17",
+        "kind": "generic_send",
+        "owner": "<module>.HybridSearchHelper._answer",
+        "path": "src/brainlayer/brainbar_hybrid_helper.py",
+        "target": "conn.sendall"
       }
     },
     "65030a3f6c8069d939423e38db9faf0ffddab4adf15657f68c8f09d50916aee9": {
@@ -3350,16 +3462,6 @@
         "target": "socket.socket().sendall"
       }
     },
-    "6c1eda9f9d1cb09d1decab47577371ceb462bcc646133aca8db3f391977c7e06": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/brainbar_hybrid_helper.py <module>.HybridSearchHelper._handle_connection",
-      "site": {
-        "call_sha256": "fa065fe0e611c21cb6c09aa0d7dd2d1a1fd7b2bd09244ffed4520a1318e72f17",
-        "kind": "generic_send",
-        "owner": "<module>.HybridSearchHelper._handle_connection",
-        "path": "src/brainlayer/brainbar_hybrid_helper.py",
-        "target": "conn.sendall"
-      }
-    },
     "6c50f0872ccb227da776335ebe8f1cc20e717f4e49d9b33cb5a4a55917887a9f": {
       "non_cloud_purpose": "Open the owner-only local SQLite repair file (row list and old vectors) that repair-vectors run and undo use. Local file only; no model/network sender.",
       "site": {
@@ -3538,6 +3640,16 @@
         "owner": "<module>.command",
         "path": "scripts/retirement_artifact.py",
         "target": "subprocess.run"
+      }
+    },
+    "6f3cf6fe9e071df56200c7d7e8b024aab06f8e7a369f5fb768e6b827cbe97433": {
+      "non_cloud_purpose": "The search helper's own owner-only AF_UNIX server socket and its accepted local clients; not an Internet model endpoint. Site: src/brainlayer/brainbar_hybrid_helper.py <module>.HybridSearchHelper._receive socket.socket.",
+      "site": {
+        "call_sha256": "20fc7144ee32e12ec05c2b569882a60f7141b6d9d9e09285a5e9d0e1b4f18d1d",
+        "kind": "callable_reference",
+        "owner": "<module>.HybridSearchHelper._receive",
+        "path": "src/brainlayer/brainbar_hybrid_helper.py",
+        "target": "socket.socket"
       }
     },
     "6f9e4a98af6f5066a1a7c3d934021074e0a7f3c3bc5a57262bb52e1e089c3fee": {
@@ -3820,6 +3932,16 @@
         "target": "import ctypes"
       }
     },
+    "796d6638ffae00886c20f8d2193e95a1b366c7cfe30ad6eb16fd57add8088989": {
+      "non_cloud_purpose": "Local BrainBar identity check before activation: reads this Mac's process table through libproc (path, owner, start time), so that only a copy outside our LaunchAgent is asked to quit; allocates the buffer for one kernel answer.",
+      "site": {
+        "call_sha256": "29f63178e9f1315c8155ab58b4ae60ae6f48134e240f9e1eca84e4d88b39e1f1",
+        "kind": "transport_call",
+        "owner": "<module>.executable_path",
+        "path": "src/brainlayer/brainbar_stray_copy.py",
+        "target": "ctypes.create_string_buffer"
+      }
+    },
     "7a8bb12e818170ca589287e033d8c74657b8646a9c413d341ccf273fbf99a19c": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/doctor.py subprocess import for local OS checks and supervisor service-status results; no cloud model transport.",
       "site": {
@@ -4086,6 +4208,14 @@
         "target": "socket.socket"
       }
     },
+    "84592a1dd0aaf5c8f68f25091e2dab934bf26a0e7966d4c9a7bea9bd3f4bb357": {
+      "non_cloud_purpose": "Homebrew release updater. Owner-only supervisor drain and inherited local custody through handoff stop BrainBar and its descendants before formula upgrade. Signature checks gate unchanged-keg recovery and replacement consolidation. Local appraisal, activation and plist recovery protect the app swap. Stages rollback and failed bundles, retains ZIPs or staged copies, queues pending prunes, unregisters copies after deletion, and re-registers the restored app. Compares local Homebrew Node startup before the formula and after verified BrainBar activation, preserving the running app when a measured Node regression fails the update receipt. Withholds acceptance if the final probe cannot verify a previously healthy Node.",
+      "site": {
+        "body_sha256": "7f8a248d96f2958942bcb36387ae0a53bdf445ff2491650d259e596c0ea8f196",
+        "kind": "non_python_source",
+        "path": "scripts/brainbar-update.sh"
+      }
+    },
     "84c0c675ede8b44e1bf3b8d63846088595a241f1ad698fff27b785cb0589f5a2": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/pipeline/brain_graph.py <module>.compute_entity_positions",
       "site": {
@@ -4194,6 +4324,16 @@
         "owner": "<module>._ssh_output",
         "path": "scripts/health_relay/health_relay.py",
         "target": "subprocess.TimeoutExpired"
+      }
+    },
+    "876f46a1eba9dfd18ef23cf1316fc523378b450a158ea8d1ca723686a96ba593": {
+      "non_cloud_purpose": "The search helper's own owner-only AF_UNIX server socket and its accepted local clients; not an Internet model endpoint. Site: src/brainlayer/brainbar_hybrid_helper.py <module>._RunningBatch.__init__ socket.socket.",
+      "site": {
+        "call_sha256": "20fc7144ee32e12ec05c2b569882a60f7141b6d9d9e09285a5e9d0e1b4f18d1d",
+        "kind": "callable_reference",
+        "owner": "<module>._RunningBatch.__init__",
+        "path": "src/brainlayer/brainbar_hybrid_helper.py",
+        "target": "socket.socket"
       }
     },
     "87ff92f466a87c97487fa94dade93ed6dbd8401d447bb13506bb409dcb892b31": {
@@ -4514,16 +4654,6 @@
         "owner": "<module>._pressure_reason",
         "path": "src/brainlayer/backup_heavy_gate.py",
         "target": "subprocess.SubprocessError"
-      }
-    },
-    "92b07f75026c1fce9819d5c17a8a2ade7435aa5af21ecd2ffa45c60ed74b7d71": {
-      "non_cloud_purpose": "Existing local hostname metadata or AF_UNIX BrainBar/MCP helper transport; not an Internet model endpoint. Site: src/brainlayer/brainbar_hybrid_helper.py <module>.HybridSearchHelper.serve_forever socket.socket().listen.",
-      "site": {
-        "call_sha256": "358cd840867021e7e6fbcf6dba9488982e80042259ac23679ee865a7f6d503c6",
-        "kind": "transport_call",
-        "owner": "<module>.HybridSearchHelper.serve_forever",
-        "path": "src/brainlayer/brainbar_hybrid_helper.py",
-        "target": "socket.socket().listen"
       }
     },
     "92c62d93c1ab5d6fa468d1fb5975ab5ebe7508516fa56f0c698239ff2d2e380d": {
@@ -5056,6 +5186,16 @@
         "target": "subprocess.Popen"
       }
     },
+    "a3c6893f9f72ccd21698feb765e3538a678dc32401acadb38c10345de8b17ad3": {
+      "non_cloud_purpose": "The search helper's own owner-only AF_UNIX server socket and its accepted local clients; not an Internet model endpoint. Site: src/brainlayer/brainbar_hybrid_helper.py <module>._client_gone socket.socket.",
+      "site": {
+        "call_sha256": "20fc7144ee32e12ec05c2b569882a60f7141b6d9d9e09285a5e9d0e1b4f18d1d",
+        "kind": "callable_reference",
+        "owner": "<module>._client_gone",
+        "path": "src/brainlayer/brainbar_hybrid_helper.py",
+        "target": "socket.socket"
+      }
+    },
     "a454ce24aaae925f6275c2510fcc25b304f560036c3d08900b38f392f4efe1ad": {
       "non_cloud_purpose": "Bounded read-only staging-device identity via local /bin/df and APFS snapshot inventory via /usr/sbin/diskutil, including probe error metadata; no network or cloud/model sender.",
       "site": {
@@ -5472,6 +5612,16 @@
         "target": "import subprocess"
       }
     },
+    "af9454347da1c8239701564cc6e380b36d2e2336b2a690b4b75b2b23531cdbfe": {
+      "non_cloud_purpose": "The search helper's own owner-only AF_UNIX server socket and its accepted local clients; not an Internet model endpoint. Site: src/brainlayer/brainbar_hybrid_helper.py <module>.HybridSearchHelper.serve_forever socket.socket().listen.",
+      "site": {
+        "call_sha256": "b580b5e8f1a0912b0cef1690d12f1a04dbed33eaf2fe1ba4ad1ea25b9c663828",
+        "kind": "transport_call",
+        "owner": "<module>.HybridSearchHelper.serve_forever",
+        "path": "src/brainlayer/brainbar_hybrid_helper.py",
+        "target": "socket.socket().listen"
+      }
+    },
     "af969d63b6f3e6052ef11d9b178c845e70bdb5c65b1bbe6b0ed0a5daac0a5ed5": {
       "non_cloud_purpose": "Existing local hostname metadata or AF_UNIX BrainBar/MCP helper transport; not an Internet model endpoint. Site: src/brainlayer/mcp/search_handler.py <module>._forward_to_helper socket.socket.",
       "site": {
@@ -5810,6 +5960,16 @@
         "owner": "<module>._git",
         "path": "src/brainlayer/mask_at_rest.py",
         "target": "subprocess.CompletedProcess"
+      }
+    },
+    "b73900b90172892daf15f9d12917fbe15aefbb2dde7d3bc41b357ab5edc1a383": {
+      "non_cloud_purpose": "The search helper's own owner-only AF_UNIX server socket and its accepted local clients; not an Internet model endpoint. Site: src/brainlayer/brainbar_hybrid_helper.py <module>.HybridSearchHelper._accept_waiting socket.socket().settimeout.",
+      "site": {
+        "call_sha256": "6262e1f5b98e456da3c5ac391b3f561e99e4a2a121397371c6517c0c77f8a729",
+        "kind": "transport_call",
+        "owner": "<module>.HybridSearchHelper._accept_waiting",
+        "path": "src/brainlayer/brainbar_hybrid_helper.py",
+        "target": "socket.socket().settimeout"
       }
     },
     "b7a7102464bccc81b95e552a2bdf3487facf2fb9217ce05dedaae7a68dd30a37": {
@@ -6330,6 +6490,16 @@
         "target": "sqlite3.connect"
       }
     },
+    "c5b8188b739dc5ceb513b4d3171bc2cdd8df3e8f702f222bcb2e62ae35232b09": {
+      "non_cloud_purpose": "Local BrainBar identity check before activation: reads this Mac's process table through libproc (path, owner, start time), so that only a copy outside our LaunchAgent is asked to quit; size of the process ID list.",
+      "site": {
+        "call_sha256": "3e5bdcd4899523861cb7cfd9480a9d1ade0da10cf142c5089864c20ccc52d7af",
+        "kind": "transport_call",
+        "owner": "<module>.all_pids",
+        "path": "src/brainlayer/brainbar_stray_copy.py",
+        "target": "ctypes.sizeof"
+      }
+    },
     "c5f4e312874fdb4f9ab464de66c23b53b5bd72fa98c548fef2c29d1d294e201b": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/maintenance.py <module>.run_command",
       "site": {
@@ -6810,6 +6980,16 @@
         "target": "import importlib.util as _importlib_util"
       }
     },
+    "d86afff63f8f3f18656243a150c1f08181796e5afd91907fad21a6375033f24b": {
+      "non_cloud_purpose": "The search helper's own owner-only AF_UNIX server socket and its accepted local clients; not an Internet model endpoint. Site: src/brainlayer/brainbar_hybrid_helper.py <module>.HybridSearchHelper.serve_forever socket.socket().",
+      "site": {
+        "call_sha256": "4391f1c39d7846c7dbe2bf571583e5499894cd7aa1f9b686556a3b26f62a24a9",
+        "kind": "callable_reference",
+        "owner": "<module>.HybridSearchHelper.serve_forever",
+        "path": "src/brainlayer/brainbar_hybrid_helper.py",
+        "target": "socket.socket()"
+      }
+    },
     "d86e7eb6ae85d044634d31012fb19c7630b0bceba2d94580aca2809f640dab81": {
       "non_cloud_purpose": "Retained Drive/OAuth backup and local backup supervision, not a model API",
       "site": {
@@ -7188,6 +7368,16 @@
         "owner": "<module>.probe",
         "path": "scripts/harness_probe.py",
         "target": "subprocess.Popen"
+      }
+    },
+    "e5af14daee9966781aa6059c11b686be848c1175dc900953149871c16eaf7cc0": {
+      "non_cloud_purpose": "Local BrainBar identity check before activation: reads this Mac's process table through libproc (path, owner, start time), so that only a copy outside our LaunchAgent is asked to quit; loads only the system libproc library.",
+      "site": {
+        "call_sha256": "00bdfee16be0c5560e1431a166d6d5e8fbd176e1bc66a646408c1fcebebe16e7",
+        "kind": "dynamic_code_or_import",
+        "owner": "<module>._libproc",
+        "path": "src/brainlayer/brainbar_stray_copy.py",
+        "target": "ctypes.CDLL"
       }
     },
     "e5e8028f85119139fa276395b4258dd799409f3924fbc88982b2168985dce3c3": {
@@ -7766,6 +7956,16 @@
         "owner": "<module>._run",
         "path": "scripts/release_tag_contains.py",
         "target": "subprocess.run"
+      }
+    },
+    "f43b2234fd682a60205dbc46cecfd39269901dc8ea5d045bb07dc899800d02e7": {
+      "non_cloud_purpose": "The search helper's own owner-only AF_UNIX server socket and its accepted local clients; not an Internet model endpoint. Site: src/brainlayer/brainbar_hybrid_helper.py <module>.HybridSearchHelper._dispatch_with_deadline socket.socket.",
+      "site": {
+        "call_sha256": "20fc7144ee32e12ec05c2b569882a60f7141b6d9d9e09285a5e9d0e1b4f18d1d",
+        "kind": "callable_reference",
+        "owner": "<module>.HybridSearchHelper._dispatch_with_deadline",
+        "path": "src/brainlayer/brainbar_hybrid_helper.py",
+        "target": "socket.socket"
       }
     },
     "f499d017f3e771a3bb1f4fc04d930e4cafad177043ef2b180e2f63a36d7c2c5e": {

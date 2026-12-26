@@ -14,7 +14,7 @@ import pytest
 
 from tests.test_consolidation_plan import DOMAIN, ROOT
 from tests.test_consolidation_plan import setup as legacy_setup  # noqa: F401
-from tests.test_launchd_consolidation import FakeClock, Launchctl, invoke
+from tests.test_launchd_consolidation import Launchctl, invoke
 from tests.test_launchd_consolidation import job_app_host as job_app_host
 from tests.test_launchd_consolidation_recovery import PROBE, scratch
 from tests.test_launchd_revert import revert
@@ -280,7 +280,7 @@ def test_live_calendar_refuses_launcher_policy_without_changes(setup):
     runner.calls.clear()
 
     with pytest.raises(RuntimeError, match="busy, retry later"):
-        invoke(setup, runner, alive=lambda _pid: True, clock=FakeClock())
+        invoke(setup, runner, alive=lambda _pid: True)
 
     assert receipt.read_bytes() == before
     assert launcher.read_bytes() == launcher_bytes
@@ -337,44 +337,11 @@ def test_busy_maintenance_refuses_launcher_restart_without_changes(setup, lock_r
     with lock_path.open("rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         with pytest.raises(RuntimeError, match="busy; retry later"):
-            invoke(setup, runner, clock=(clock := FakeClock()))
-        assert 300 <= clock.now < 302, "the wait for a held maintenance lock must be bounded"
+            invoke(setup, runner)
     assert receipt.read_bytes() == before
     assert launcher.read_bytes() == launcher_bytes
     assert runner.loaded == {"com.brainlayer.daemon", "com.brainlayer.maintenance"}
     assert all(call[0] in {"print", "print-disabled"} for call in runner.calls)
-
-
-@pytest.mark.parametrize("holder", ["run", "backup-lock"])
-def test_launcher_policy_waits_for_live_maintenance_and_never_ends_it(setup, holder):
-    """The maintenance launcher itself is replaced here, so its run must be over before the bootout."""
-    import fcntl
-
-    label = "com.brainlayer.maintenance"
-    lock_path = setup[0] / ".local/share/brainlayer/backups/.backup.lock"
-    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    lock_path.touch(mode=0o600)
-    lock = lock_path.open("rb")
-    clock = FakeClock(at=[(240, lock.close)])
-
-    class Watched(Launchctl):
-        def __call__(self, argv):
-            if argv[1] == "bootout":
-                stopped.append((argv[2].rsplit("/", 1)[-1], clock.now))
-            return super().__call__(argv)
-
-    stopped = []
-    runner = Watched()
-    _install_old_maintenance_policy(setup, runner)
-    stopped.clear()  # Installing the old policy stops jobs too.
-    if holder == "backup-lock":
-        fcntl.flock(lock, fcntl.LOCK_EX)
-    result = invoke(setup, runner, "keg2", alive=lambda _pid: holder == "run" and clock.now < 240, clock=clock)
-    assert result["phase"] == "migrated" and result["keg"] == "keg2"
-    launcher = setup[1] / f"{label}.plist"
-    assert plistlib.loads(launcher.read_bytes())["ProcessType"] == "Standard"
-    assert label in dict(stopped) and all(now >= 240 for _, now in stopped)
-    assert runner.loaded == {"com.brainlayer.daemon", label}
 
 
 @pytest.mark.parametrize("cut", ["bootout", "publish", "bootstrap"])
@@ -782,7 +749,7 @@ def test_live_calendar_refuses_schedule_reconcile_without_changes(setup):
     launcher_bytes = launcher.read_bytes()
 
     with pytest.raises(RuntimeError, match="busy, retry later"):
-        invoke(setup, runner, alive=lambda _pid: True, clock=FakeClock())
+        invoke(setup, runner, alive=lambda _pid: True)
 
     assert receipt.read_bytes() == before
     assert launcher.read_bytes() == launcher_bytes

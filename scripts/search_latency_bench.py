@@ -38,6 +38,8 @@ BASELINE_P95_MS = 3522.567
 BASELINE_LOCAL_ANSWERS = {"n06", "t01", "t04"}
 ABSENT_TAG_CONTROLS = {"x01", "x02", "x03", "x04", "x05", "x06"}
 REQUIRED = "wekvfrhgput"
+# Every letter a reply may carry. A dropped one breaks the sum check on t.
+STAGES = REQUIRED + "lcosqn"
 FLAT_STATES = ("load", "reuse", "fallback")
 
 
@@ -128,7 +130,7 @@ def classify(reply):
     stages = {
         k: v
         for k, v in meta.get("ms", {}).items()
-        if len(k) == 1 and k in "wekvfrhgplutco" and type(v) in (int, float) and math.isfinite(v) and v >= 0
+        if len(k) == 1 and k in STAGES and type(v) in (int, float) and math.isfinite(v) and v >= 0
     }
     return route, empty, stages
 

@@ -117,7 +117,7 @@ def brainbar_activate_command(
     ),
 ) -> None:
     """Activate the cask's two LaunchAgents once and emit a JSON receipt."""
-    from ..brainbar_activation import activate, close_finished_recovery
+    from ..brainbar_activation import activate
 
     report = activate(
         Path.home() / "Library" / "LaunchAgents", timeout_seconds=timeout, verify=verify, automatic=automatic
@@ -126,7 +126,6 @@ def brainbar_activate_command(
         from ..job_alerts import report as report_alert
 
         report_alert("brainbar-activation", None)
-    close_finished_recovery(report)
     typer.echo(json.dumps(report, sort_keys=True))
     if not report["ok"]:
         raise typer.Exit(1)

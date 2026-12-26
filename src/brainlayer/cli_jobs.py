@@ -27,22 +27,6 @@ def register(app, jobs_app):
         ),
     ):
         """Run BrainLayer Maintenance for one scheduled date."""
-        from .brainbar_update_custody import UpdateInProgress, update_custody, update_root
-
-        try:
-            # A check is enough. The updater takes custody and then looks for a live maintenance-calendar
-            # process: this run either sees that custody and leaves, or the updater sees this run and waits.
-            # Holding the lock through a long backup would block cancelling a waiting update.
-            with update_custody(update_root()):
-                pass
-        except UpdateInProgress:
-            reason = "BrainBar is updating. Try again when the update finishes."
-            if recover_failed:
-                typer.echo(json.dumps({"status": "refused", "reason": reason, "steps": []}, sort_keys=True))
-                raise typer.Exit(0) from None
-            typer.echo(f"Maintenance did not start: {reason}", err=True)
-            # The installed launcher asks again every minute and its due work stays due.
-            raise typer.Exit(0 if dispatch_schedules else 75) from None
         from .maintenance_calendar import calendar_steps, run_calendar
         from .paths import supervisor_socket_path
 

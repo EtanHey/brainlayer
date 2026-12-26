@@ -97,10 +97,6 @@ def wait_custody(directory, *, clock=time, grace=None):
         clock.sleep(0.1)
 
 
-class MaintenanceBusy(RuntimeError):
-    """Another process holds a maintenance lock."""
-
-
 def _acquire_maintenance_idle(home):
     """Hold nonblocking maintenance leases through a policy-only launcher restart."""
     paths = (
@@ -121,7 +117,7 @@ def _acquire_maintenance_idle(home):
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                raise MaintenanceBusy("maintenance is busy; retry later") from None
+                raise RuntimeError("maintenance is busy; retry later") from None
         return held
     except BaseException:
         _release_maintenance_locks(held)
@@ -136,51 +132,6 @@ def _release_maintenance_locks(held):
             os.close(fd)
 
 
-def calendar_wait_budget():
-    """How long consolidation waits for a maintenance run that is already alive."""
-    name = "BRAINLAYER_CALENDAR_WAIT_S"
-    value = os.environ.get(name, "300")
-    if not value.isascii() or not value.isdecimal() or int(value) > 3600:
-        raise ValueError(f"{name} must be an integer from 0 to 3600")
-    return int(value)
-
-
-class CalendarIdle:
-    """Wait, with one budget per migration, for a live maintenance run to end. Never signal it."""
-
-    def __init__(self, runtime, alive, clock):
-        self.runtime, self.alive, self.clock = runtime, alive, clock
-        self.budget, self.deadline, self.next_report = calendar_wait_budget(), None, None
-
-    def _pause(self, refusal):
-        now = self.clock.monotonic()
-        if self.deadline is None:
-            self.deadline, self.next_report = deadline_after(self.clock, self.budget), now
-        if now >= self.deadline:
-            raise refusal
-        if now >= self.next_report:
-            print("Waiting for the running maintenance to finish", file=sys.stderr, flush=True)
-            self.next_report = now + 10
-        self.clock.sleep(0.5)
-
-    def wait(self):
-        """Return the calendar's launchd state once no run is alive."""
-        while True:
-            state = self.runtime.observe(NEW[1])
-            if state["pid"] is None or not self.alive(state["pid"]):
-                return state
-            self._pause(RuntimeError("calendar is active; maintenance busy, retry later"))
-
-    def acquire(self, home):
-        """Take the maintenance locks once no run is alive; its children can hold them a little longer."""
-        while True:
-            self.wait()
-            try:
-                return _acquire_maintenance_idle(home)
-            except MaintenanceBusy as busy:
-                self._pause(busy)
-
-
 def migrate(*, home, **options):
     with migration_lock(home) as control:
         receipt, *destinations = publication_paths(home)
@@ -190,9 +141,7 @@ def migrate(*, home, **options):
             raw = read_owned(receipt)
             journal = json.loads(raw)
             if PENDING in journal:
-                clock = options.get("clock", time)
-                runtime = LaunchdRuntime(options["domain"], options["run"], clock=clock)
-                CalendarIdle(runtime, options.get("alive", pid_alive), clock).wait()
+                runtime = LaunchdRuntime(options["domain"], options["run"], clock=options.get("clock", time))
                 with schedule_idle(home, control):
                     recover_schedule(home, runtime, receipt, raw, journal)
         result = _migrate(home=home, **options)
@@ -282,7 +231,6 @@ def _migrate(
     agents, control = home / "Library/LaunchAgents", home / ".local/share/brainlayer/supervisor"
     receipt, manifest = control / "migration.json", control / "jobs.json"
     runtime = LaunchdRuntime(domain, run, alive=alive, clock=clock)
-    calendar = CalendarIdle(runtime, alive, clock)
     previous_bytes = read_owned(receipt) if os.path.lexists(receipt) and retry is None else None
     previous = json.loads(previous_bytes) if previous_bytes is not None else None
     # A retry starts a fresh migration but retains the setting from the rolled-back receipt.
@@ -386,10 +334,12 @@ def _migrate(
         validate_launcher_policy(pending, inactive_calendar=schedule is not None and not schedule["enabled"])
         changed = set(pending["diff"])
         own_locks = held_locks is None and "com.brainlayer.maintenance" in changed
-        locks = calendar.acquire(home) if own_locks else (held_locks or [])
+        locks = _acquire_maintenance_idle(home) if own_locks else (held_locks or [])
         try:
             if "com.brainlayer.maintenance" in changed:
-                calendar.wait()  # A run may have started since we took the locks.
+                _, calendar_pid = observe(NEW[1])
+                if calendar_pid is not None and alive(calendar_pid):
+                    raise RuntimeError("calendar is active; maintenance busy, retry later")
             if not recovering:
                 journal_update(journal, expected_receipt)
                 expected_receipt = json.dumps(journal).encode()
@@ -406,8 +356,7 @@ def _migrate(
                 if current not in {old, new}:
                     raise RuntimeError(f"launcher policy recovery found foreign plist: {name}")
                 label = name.removesuffix(".plist")
-                # Booting out the calendar would end its run, so look for one again just before.
-                state = calendar.wait() if label == NEW[1] else runtime.observe(label)
+                state = runtime.observe(label)
                 if current == old and state["loaded"]:
                     stop(label, state)
                 if current == old:
@@ -802,7 +751,7 @@ def _migrate(
         if launcher_policy:
             restarting = previous | dict(phase="migrating", launcher_policy_reconcile=launcher_policy)
             changes_maintenance = "com.brainlayer.maintenance" in launcher_policy["diff"]
-            locks = calendar.acquire(home) if changes_maintenance else []
+            locks = _acquire_maintenance_idle(home) if changes_maintenance else []
             try:
                 previous = reconcile_launchers(
                     restarting, previous_bytes, launcher_policy, recovering=False, held_locks=locks
@@ -837,7 +786,9 @@ def _migrate(
                 raise RuntimeError("replacement marker differs from journal")
         if previous["keg"] == keg:
             return previous
-        calendar.wait()
+        _, calendar_pid = observe(NEW[1])
+        if calendar_pid is not None and alive(calendar_pid):
+            raise RuntimeError("calendar is active; defer keg restart")
         restarting = previous | dict(
             phase="migrating",
             requested_keg=keg,

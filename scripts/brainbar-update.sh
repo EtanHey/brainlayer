@@ -106,8 +106,7 @@ STOPPED=0
 CONSOLIDATED=0
 UNKNOWN=0
 FAILURE=""
-# Lines: operation, step, detail, version. `brainbar activate --verify` closes a finished recovery by version.
-state() { printf '%s\n%s\n%s\n%s\n' "$OP" "$1" "${2:-}" "$V" > "$ROOT/update-state.new"; mv "$ROOT/update-state.new" "$ROOT/update-state"; }
+state() { printf '%s\n%s\n%s\n' "$OP" "$1" "${2:-}" > "$ROOT/update-state.new"; mv "$ROOT/update-state.new" "$ROOT/update-state"; }
 cleanup() { rm -f "$LOCK/pid" "$LOCK/operation" "$LOCK/formula.json" "$LOCK/cask.json" "$LOCK/verified-keg" "$LOCK/verified-keg.new"; rmdir "$LOCK"; }
 unregister_copy() {
   "$LSREGISTER" -u "$1" || {
@@ -193,24 +192,9 @@ app_pids() {
 }
 # Every scan's exit status counts: an unknown process state never permits a bundle move.
 scan() { pids=$(app_pids) || { UNKNOWN=1; echo 'Could not list processes; BrainBar state is unknown' >&2; return 1; }; }
-# Copies of the installed app that launchd does not own. List processes first: a job that restarts
-# between the two reads is then missing from the list, never mistaken for a stray copy.
-scan_reopened() {
-  local job="" rc=0
-  pids=$(ps -axo pid=,command= | BRAINBAR_EXE="$APP/Contents/MacOS/BrainBar" awk '
-    {p = ENVIRON["BRAINBAR_EXE"]; c = $0; sub(/^ *[0-9]+ +/, "", c)} c == p || index(c, p " ") == 1 {print $1}') ||
-    { UNKNOWN=1; echo 'Could not list processes; BrainBar state is unknown' >&2; return 1; }
-  [ -n "$pids" ] || return 0
-  job=$(launchctl print "gui/$(id -u)/com.brainlayer.brainbar" 2>/dev/null) || rc=$?
-  if [ "$rc" != 0 ] && [ "$rc" != 113 ]; then
-    UNKNOWN=1; echo "Could not inspect com.brainlayer.brainbar (launchctl $rc)" >&2; return 1
-  fi
-  job=$(awk '$1 == "pid" && $2 == "=" {print $3; exit}' <<< "$job")
-  pids=$(JOB="$job" awk '$1 != ENVIRON["JOB"]' <<< "$pids")
-}
 # Stop BrainBar ourselves: Homebrew's AppleScript quit needs Automation access a launchd job never has.
 stop_brainbar() {
-  local label rc
+  local label rc deadline pid
   STOPPED=1
   for label in $LABELS; do
     rc=0
@@ -221,12 +205,7 @@ stop_brainbar() {
       UNKNOWN=1; echo "Could not inspect $label (launchctl $rc)" >&2; return 1
     fi
   done
-  end_processes scan
-}
-# SIGTERM every process the given scan finds, then SIGKILL what outlives the stop timeout.
-end_processes() {
-  local find=$1 deadline pid
-  "$find" || return 1
+  scan || return 1
   [ -n "$pids" ] || return 0
   while IFS= read -r pid; do
     kill -TERM "$pid" 2>/dev/null || true
@@ -234,34 +213,17 @@ end_processes() {
   deadline=$((SECONDS + ${BRAINBAR_UPDATE_STOP_TIMEOUT:-30}))
   while [ "$SECONDS" -lt "$deadline" ]; do
     sleep 0.2
-    "$find" || return 1
+    scan || return 1
     [ -n "$pids" ] || return 0
   done
   while IFS= read -r pid; do
     kill -KILL "$pid" 2>/dev/null || true
   done <<< "$pids"
   sleep 1
-  "$find" || return 1
+  scan || return 1
   [ -n "$pids" ] || return 0
   echo 'BrainBar did not exit' >&2
   return 1
-}
-# Homebrew can reopen the app it closed, outside our LaunchAgent. Our own copy exits when another
-# one runs, so end that copy first.
-stop_reopened_app() {
-  scan_reopened || return 1
-  [ -n "$pids" ] || return 0
-  echo "Stopping BrainBar reopened outside its LaunchAgent: ${pids//$'\n'/ }" >&2
-  end_processes scan_reopened
-}
-activate_replacement() {
-  stop_reopened_app || return 1
-  if "$CLI" brainbar activate --verify --timeout 90; then return 0; fi
-  # LaunchServices can start the reopened copy after the first look. Only then try once more.
-  scan_reopened || return 1
-  [ -n "$pids" ] || return 1
-  stop_reopened_app || return 1
-  "$CLI" brainbar activate --verify --timeout 90
 }
 # Capture descendants before launchd can reparent them. After stopping both
 # launchers, wait out the same PID/start-time pairs and any separate groups.
@@ -488,15 +450,8 @@ preflight() {
   if busy; then state waiting 'Will update when background jobs finish'; exit 0; fi
   if [ -e "$ROOT/cancel-$OP" ]; then rm -f "$ROOT/cancel-$OP"; state cancelled; exit 0; fi
 }
-# Homebrew reports some failures only through its exit code, so every step writes it to the log.
-run_brew() {
-  local rc=0
-  brew "$@" </dev/null || rc=$?
-  echo "brew $*: exit code $rc" >&2
-  return "$rc"
-}
 # Homebrew release/tap metadata fetch; no model call.
-fetch() { run_brew update; }
+fetch() { brew update </dev/null; }
 pin() {
   brew info --json=v2 --formula etanhey/layers/brainlayer > "$LOCK/formula.json"
   brew info --json=v2 --cask etanhey/layers/brainbar > "$LOCK/cask.json"
@@ -547,7 +502,7 @@ if [ "$HANDOFF" = 0 ]; then
   STEP=formula
   state "$STEP"
   MUTATED=1
-  run_brew upgrade --formula etanhey/layers/brainlayer
+  brew upgrade --formula etanhey/layers/brainlayer </dev/null
 else
   STOPPED=${BRAINBAR_UPDATE_QUIESCED:-0}
   case "${BRAINBAR_UPDATE_NODE_BEFORE:-}" in
@@ -598,16 +553,16 @@ echo "$ROLLBACK_DETAIL" >&2
 unregister_copy "$BACKUP" || true
 STEP=cask
 state "$STEP" "$ROLLBACK_DETAIL"
-run_brew reinstall --cask etanhey/layers/brainbar
+brew reinstall --cask etanhey/layers/brainbar </dev/null
 [ -d "$APP" ]
 restore_agents
 STEP=approval
 state "$STEP" "$ROLLBACK_DETAIL"
 approve
-# Activate after Homebrew has returned and both plists are in place.
+# One activation, after Homebrew has returned and both plists are in place.
 STEP=activate
 state "$STEP" "$ROLLBACK_DETAIL"
-activate_replacement
+"$CLI" brainbar activate --verify --timeout 90
 STEP=health
 state "$STEP" "$ROLLBACK_DETAIL"
 [ "$("$PLIST" -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")" = "$V" ]

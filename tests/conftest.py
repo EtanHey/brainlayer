@@ -25,6 +25,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 _PROTECTED_TEST_HOME = Path.home().resolve()
 # Read before any fixture swaps HOME: resolving `node` needs the operator's own runtime store.
@@ -973,6 +974,35 @@ def isolate_writer_telemetry(monkeypatch, tmp_path):
 def isolate_t3_runtime_state(monkeypatch, tmp_path):
     """Prevent unit provenance tests from reading the developer's live T3 app DB."""
     monkeypatch.setenv("BRAINLAYER_T3_STATE_DB", str(tmp_path / "missing-t3-state.sqlite"))
+
+
+@pytest.fixture
+def brainbar_copy(tmp_path):
+    """Start a harmless compiled program as `BrainBar.app/Contents/MacOS/BrainBar` in the scratch folder."""
+    executable = tmp_path / "BrainBar.app/Contents/MacOS/BrainBar"
+    children = []
+
+    def start(*, path=executable, argv=None, stubborn=False):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        source = tmp_path / f"copy-{len(children)}.c"
+        ignore = "signal(SIGTERM, SIG_IGN);" if stubborn else ""
+        source.write_text(
+            "#include <signal.h>\n#include <unistd.h>\n"
+            f'int main(void) {{ {ignore} write(1, "r", 1); for (;;) pause(); }}\n'
+        )
+        # A new file each time: replacing a signed binary in place makes macOS kill it.
+        path.unlink(missing_ok=True)
+        subprocess.check_call(["cc", "-o", str(path), str(source)], timeout=60)
+        child = subprocess.Popen(argv or [str(path)], executable=str(path), stdout=subprocess.PIPE)
+        children.append(child)
+        assert child.stdout.read(1) == b"r"
+        return child
+
+    yield SimpleNamespace(executable=executable, start=start)
+    for child in children:
+        child.kill()
+        child.wait()
+        child.stdout.close()
 
 
 @pytest.fixture

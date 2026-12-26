@@ -56,19 +56,10 @@ process scan's exit status counts: if `ps` or `launchctl print` fails, the proce
 state is unknown, nothing more is moved, nothing is activated, and the attempt ends
 `recovery-required` with the activation command.
 
-**A reopened copy.** Homebrew can reopen the app after the cask step, outside our
-LaunchAgent (25 Dec 2026, on the M1). BrainBar exits when another copy runs, so
-activation would then fail. Just before activation the helper ends every process
-whose executable is the installed `Contents/MacOS/BrainBar` and whose PID is not
-the `com.brainlayer.brainbar` job's, with the same SIGTERM, wait and SIGKILL. The
-daemon and the job's own app are left alone. If activation fails and such a copy
-has appeared since, the helper ends it and activates once more. If activation
-fails with no such copy, it rolls back as before.
-
 **Plists.** The cask uninstall trashes both LaunchAgent plists and its postflight
 writes new ones. The helper copies both plists into
 `Backups.noindex/LaunchAgents-<operation>` before the cask step and puts back any plist
-the cask did not write, so `brainlayer brainbar activate --verify`
+the cask did not write, so the single `brainlayer brainbar activate --verify` call
 always finds both. The copy is removed after a successful update. If putting a plist
 back fails, activation cannot recreate it: the attempt ends `recovery-required`
 with the saved plist paths and the exact `cp -p … ~/Library/LaunchAgents/` and
@@ -88,15 +79,6 @@ even if an old receipt names a PID now used by another process. The supervisor
 requires both exclusive custody and a live PID for owner-bound operations.
 An `update-state` receipt records progress and recovery information.
 
-**Maintenance and consolidation.** The scheduled maintenance run starts every
-minute. It checks `update-custody.lock` first and leaves at once, with exit 0 and
-one line in its log, while an updater holds it. A manual run exits 75. The run does
-not keep the lock, so a long backup never blocks Cancel; the updater takes
-custody before its scan for busy jobs, so a run either sees custody or is seen by
-that scan. A run started by an older keg can still be alive at consolidation.
-`install.sh consolidate` waits for it up to `BRAINLAYER_CALENDAR_WAIT_S` seconds
-(default 300) and never ends it. After that it refuses, as before.
-
 Drive auth, maintenance retry, and job probes report an in-progress update
 when a launch is deferred. Hybrid search reports the deferral and returns local
 database results. A waiting update can also be cancelled in BrainBar.
@@ -108,11 +90,20 @@ failure rolls back. When the old app carried the user's approval flag (0x40) and
 signing identity is unchanged, the flag is written onto the new quarantine value;
 quarantine provenance is kept, never stripped. Otherwise the first launch asks.
 
-**Activation keeps a working daemon.** If MCP answered and the running daemon is
-the installed one, but the UI app is not, `brainbar activate` fails and unloads
-only the UI job. The daemon stays loaded and the receipt says
-`"service_ready": true`. An old or unproven daemon binary is still unloaded. The
-helper still rolls back after such a failure.
+**A copy outside the LaunchAgent.** `brew upgrade --cask` quits BrainBar and opens
+it again through LaunchServices (25 Dec 2026, on the M1, from
+`brainlayer-update-brainbar.sh`). `brew reinstall --cask`, which this helper runs,
+does not reopen it. BrainBar exits when another copy runs, so activation used to
+fail with "running executables do not match" and unload the daemon as well.
+`brainlayer brainbar activate` now looks for such a copy before it changes any
+job. It reads the process table through libproc and picks only this user's
+processes whose executable file is the installed `Contents/MacOS/BrainBar` and
+whose PID is not the job's. It checks the PID and start time again, sends SIGTERM,
+and waits up to 10 seconds. It never sends SIGKILL. The receipt lists the PIDs in
+`stray_copies_ended`. If a process or launchd's answer cannot be read, nothing is
+stopped, the receipt says why in `stray_copies_unknown`, and activation goes on as
+before. If the copy does not quit, activation fails at stage `stray_copy`, names
+the PID, and leaves both jobs as they are: quit that copy, then activate again.
 
 **Rollback** stops the replacement, stages it, and moves the saved bundle back
 into place. The helper re-registers the restored app with LaunchServices,
@@ -145,16 +136,8 @@ requires the new supervisor's drain command.
 
 Cancellation is accepted before the helper stops BrainBar. Once the stop starts,
 the helper continues to completion or recovery. The state file contains operation
-identity, last step, detail and version, one per line. `update.log` contains command
-output and the exit code of each `brew` step. Dead lock
+identity, last step and outcome. `update.log` contains command output. Dead lock
 owners can be reaped, but their unsettled state still refuses a new install.
-
-**A finished recovery closes itself.** When `brainlayer brainbar activate --verify`
-passes every check and the installed version is the one on the fourth line of a
-`recovery-required` state, it turns that state into `success`, and the next in-app
-update can start. The receipt then has `"update_recovery_closed": true`. It
-changes nothing while an updater runs, for another version, for any other step, or
-for a state an older helper wrote without a version.
 
 **Interrupted update recovery.** Inspect the recorded step and confirm the
 installer has exited before intervening. The supervisor drain is tied to the
