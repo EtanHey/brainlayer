@@ -10,8 +10,9 @@ import string
 import subprocess
 import sys
 import textwrap
+from collections import Counter
 from types import SimpleNamespace
-from urllib.parse import quote
+from urllib.parse import quote, quote_plus, unquote, unquote_plus
 
 import pytest
 from typer.testing import CliRunner
@@ -1089,7 +1090,7 @@ def test_only_rows_known_by_a_number_need_their_other_columns_unchanged(db):
     assert [item["table"] for item in dry["skipped"]] == ["session_enrichments"]
 
 
-@pytest.mark.parametrize("version", [2, 4])  # 4: could mask a personal number
+@pytest.mark.parametrize("version", [2, 4, 5])  # 4 and 5 could mask a personal number
 def test_a_plan_from_before_this_check_is_refused(db, version):
     add(db, "c", f"api_key={VALUE}")
     at, summary = prepare(db)
@@ -1331,8 +1332,8 @@ def checked(row: str) -> str:
     return next(row + last for last in "0123456789" if personal_numbers._luhn(row + last))
 
 
-def iban() -> str:
-    bank = "NWBK" + digits(63, 14)
+def iban(row: str) -> str:
+    bank = "NWBK" + row
     expanded = "".join(str(int(char, 36)) for char in bank + "GB00")
     return f"GB{98 - int(expanded) % 97:02d}{bank}"
 
@@ -1342,7 +1343,7 @@ NUMBERS = {
     "ID number": checked(digits(60, 8)),
     "bank account": digits(61, 8),
     "account number": digits(62, 9),
-    "IBAN": iban(),
+    "IBAN": iban(digits(63, 14)),
     "phone": "05" + digits(64, 8),
     "card": checked("4" + digits(65, 14)),
 }
@@ -1375,13 +1376,14 @@ def test_a_personal_number_that_a_password_starts_with_stays_readable(db, kind, 
 
 @pytest.mark.parametrize("kept,masked", [(8, False), (10, False), (11, True), (20, True)])
 def test_a_cut_off_password_that_starts_with_digits_needs_its_first_letter(db, kept, masked):
+    # The first six digits stand apart from the rest, so they could be a number and stay.
     password = digits(67, 6) + "-" + digits(68, 3) + made_up(69)
     while not password[10].isalpha():
         password = password[:10] + password[11:]
     add(db, "c", f"password={password}")
     add_query(db, f"ends in {password[:kept]}")
     at, summary, report = run(db)
-    right = queries(db) == [f"ends in {'[REDACTED:assignment]' if masked else password[:kept]}"]
+    right = queries(db) == [f"ends in {password[:6] + '[REDACTED:assignment]' if masked else password[:kept]}"]
     assert right
     assert mask.verify(db.db_path, at.undo)["clean"]
     db.conn.execute("UPDATE injection_events SET query=?", (f"ends in {password[:kept]}",))
@@ -1436,9 +1438,27 @@ GONE = "[REDACTED:assignment]"
         ('{{"note": "{v}.{n} id number"}}', '{{"note": "' + GONE + '{n} id number"}}'),
         ("{v}.{iban}", GONE + "{iban}"),
         ("{v}{n} id number", GONE + " id number"),  # no sign between them: a longer copy
-        ("{v}.{phone}", GONE),  # nothing says that this is a number of a person
+        ("{v}.{phone}", GONE + "{phone}"),  # only its shape counts
+        ("{v}.12345", GONE),  # too short to be a number of a person
+        ("{v}.2FA", GONE),
+        ("{v}.{n}.5abc end", GONE + "{n}" + GONE + " end"),  # the sign after the number parts it from "5abc"
+        ("{v}-{n}_12345 end", GONE + "{n}" + GONE + " end"),
+        ("{v}-{iban}_{n}", GONE + "{iban}_{n}"),  # a sign alone between two numbers is no secret
     ],
-    ids=["tail", "tail goes on", "wider", "json", "iban", "joined", "no rule knows it"],
+    ids=[
+        "tail",
+        "tail goes on",
+        "wider",
+        "json",
+        "iban",
+        "joined",
+        "no label",
+        "five digits",
+        "word",
+        "goes on with a digit",
+        "digits after it",
+        "dash",
+    ],
 )
 def test_a_number_behind_a_whole_value(text, expected):
     more = {"v": INSIDE, "n": NUMBERS["ID number"], "iban": NUMBERS["IBAN"], "phone": NUMBERS["phone"]}
@@ -1447,16 +1467,21 @@ def test_a_number_behind_a_whole_value(text, expected):
     assert right
 
 
-def test_a_whole_password_that_holds_a_number_is_replaced_whole():
+def test_digits_behind_the_number_that_a_cut_off_password_starts_with_are_replaced():
+    number = NUMBERS["ID number"]
+    password = f"{number}=77{made_up(92, 24)}"
+    right = spoken(f"see {number}=77", password) == f"see {number}{GONE}"
+    assert right
+
+
+def test_a_password_that_holds_a_number_is_replaced_with_it_whole_or_cut_off():
     letters = shaped(75, "", string.ascii_letters, 9)
     password = f"{letters}.{NUMBERS['ID number']}.{shaped(76, 'x', ALNUM, 20)}"
     text = f"id number {password} end"
-    inside = [(text.index(password), text.index(password) + len(password))]
-    assert len(number_mask.personal_number_places(text, inside)) == 1  # the rule does see it
     assert spoken(text, password) == f"id number {GONE} end"
-    # Cut off, the number inside it stays and the rest goes.
-    right = spoken(text[: text.index(password) + 24], password).startswith(f"id number {GONE}{NUMBERS['ID number']}")
-    assert right
+    for size in (12, 19, 20, 24):  # inside the number, at its end and behind it
+        right = spoken(text[: text.index(password) + size], password) == f"id number {GONE}"
+        assert right
 
 
 def test_only_a_key_with_its_label_can_be_digits_alone_and_never_a_cut_copy_of_it():
@@ -1471,16 +1496,325 @@ def test_only_a_key_with_its_label_can_be_digits_alone_and_never_a_cut_copy_of_i
         assert spans == [] and left == [[0]]
 
 
-def test_the_places_of_personal_numbers_do_not_depend_on_the_setting(monkeypatch):
-    number = NUMBERS["ID number"]
-    text = json.dumps({"note": f"see \u05d0/ id number {number}", "phone": NUMBERS["phone"]}).replace("/", "\\/")
-    places = [(0, len(text))]
-    found = []
-    for setting in ("off", "labelled"):
-        monkeypatch.setenv(number_mask.SETTING, setting)
-        found.append([text[a:b] == number for a, b in number_mask.personal_number_places(text, places)])
-    assert found == [[True], [True]]
-    assert number_mask.personal_number_places(text, [(0, 5)]) == []
+@pytest.mark.parametrize("setting", ["off", "labelled"])
+def test_which_numbers_stay_does_not_depend_on_the_setting(monkeypatch, setting):
+    monkeypatch.setenv(number_mask.SETTING, setting)
+    right = spoken(f"{INSIDE}.{NUMBERS['ID number']} id number", INSIDE) == f"{GONE}{NUMBERS['ID number']} id number"
+    assert right
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "{digit}.{id} id number",
+        "{v}-{id} id number",
+        "{v}.{bank} \u05de\u05e1\u05e4\u05e8 \u05d7\u05e9\u05d1\u05d5\u05df",
+        "{v}.{id}%20id%20number",
+        "{plus}%252B{id}",
+    ],
+    ids=["ends in a digit", "dash", "bank", "encoded label", "encoded sign"],
+)
+def test_a_number_behind_a_password_stays_in_the_chunk_and_its_search_copies(db, line):
+    parts = {"v": INSIDE, "digit": INSIDE + "7", "id": NUMBERS["ID number"], "bank": NUMBERS["bank account"]}
+    parts["plus"] = made_up(90, 20) + "+" + made_up(91, 20)
+    password = parts[line[1 : line.index("}")]]
+    number = parts["bank" if "{bank}" in line else "id"]
+    add(db, "password", f"password={password}")
+    add(db, "line", line.format(**parts))
+    before = dump(db)
+    at, summary = prepare(db)
+    dry = mask.apply_plan(db.db_path, at.plan, at.undo)
+    report = apply(db, at, dry["expect_rows"])
+    copies = [content(db, "line")]
+    copies += [one(db, f"SELECT content FROM {table} WHERE chunk_id='line'") for table in FTS[:2]]
+    assert [(number in copy, INSIDE in copy) for copy in copies] == [(True, False)] * 3
+    assert [part["number_places_left"] for part in (summary, dry, report)] == [3] * 3
+    assert mask.verify(db.db_path, at.undo)["clean"]
+    assert undo(db, at, dry["expect_rows"])["complete"]
+    same = dump(db) == before
+    assert same
+
+
+def test_nothing_of_a_cut_off_password_stays_behind_the_number_inside_it(db):
+    tail = digits(88, 10)
+    password = f"{made_up(89)}.{NUMBERS['IBAN']}.{tail}xY"
+    add(db, "password", f"password={password}")
+    add_query(db, password[:-2])
+    at, summary, _ = run(db)
+    gone = queries(db) == [GONE]
+    assert gone and summary["number_places_left"] == 0 and mask.verify(db.db_path, at.undo)["clean"]
+
+
+# ── Texts put together from known parts ─────────────────────────────────
+
+BETWEEN = ["", " ", ".", "-", "_", "/", ":", "=", "\n"] + ["-", "_", ".", "="]  # more of what a password goes on over
+WORDS = ["report", "see", "3rd", "2FA", "note", "\u05d4\u05e2\u05e8\u05d4"]
+BEFORE = [
+    "",
+    "",
+    "password=",
+    "token: ",
+    "id number ",
+    "ID: ",
+    "\u05de\u05e1\u05e4\u05e8 \u05d7\u05e9\u05d1\u05d5\u05df: ",
+]
+BEHIND = ["", "", " id number", " \u05de\u05e1\u05e4\u05e8 \u05d7\u05e9\u05d1\u05d5\u05df", " \u05ea.\u05d6."]
+FORMS = {
+    "raw": (str, str),
+    "json": (json.dumps, json.loads),
+    "json readable": (lambda text: json.dumps(text, ensure_ascii=False), json.loads),
+    "url": (lambda text: quote(text, safe=""), unquote),
+    "url twice": (lambda text: quote(quote(text, safe=""), safe=""), lambda text: unquote(unquote(text))),
+    "form": (quote_plus, unquote_plus),
+}
+
+
+def a_number(rng) -> str:
+    row = lambda length: "".join(rng.choices(string.digits, k=length))  # noqa: E731
+    kind = rng.randrange(8)
+    if kind == 0:
+        return checked(row(8))
+    if kind == 1:
+        return row(rng.randint(6, 9))
+    if kind == 2:
+        return f"{row(3)}{rng.choice('-/')}{row(6)}"
+    if kind == 3:
+        return f"{row(2)}-{row(3)}-{row(6)}"
+    if kind == 4:
+        return iban(row(14))
+    if kind == 5:
+        return "IL" + row(21)
+    if kind == 6:
+        return rng.choice(" -").join(row(4) for _ in range(4))
+    return "AB" + row(7)
+
+
+def a_password(rng) -> tuple[str, str, str]:
+    """A value, the number it begins with and the number that stands anywhere in it, if any."""
+    chars = lambda length: "".join(rng.choices(ALNUM, k=length))  # noqa: E731
+    number = a_number(rng).replace(" ", "-")
+    letter = rng.choice(string.ascii_letters)
+    while True:
+        kind = rng.randrange(10)
+        value, first = chars(40), ""
+        if kind == 1:
+            value = chars(16) + rng.choice(".+=") + chars(16) + letter
+        elif kind == 2:
+            value, first = number + rng.choice(".-_=+") + letter + chars(30), number
+        elif kind == 3:
+            first = number.replace("-", "")
+            value = first + letter + chars(30)
+        elif kind == 4:
+            value = chars(12) + letter + "." + number + "." + letter + chars(20)
+        elif kind == 9:
+            number = iban("".join(rng.choices(string.digits, k=14)))
+            value = chars(12) + letter + "." + number + "." + "".join(rng.choices(string.digits, k=9)) + letter
+        elif kind == 5:
+            value = chars(30) + letter + rng.choice(".-") + number
+        elif kind == 6:
+            value = chars(30) + letter + rng.choice(string.digits)
+        elif kind == 7:
+            value = "1/" + "/0" + chars(40)
+        elif kind == 8:
+            value = chars(38) + "=="
+        if values_chosen(f"password={value}") == [value] and not (kind not in (2, 3) and value[:6].isdigit()):
+            return value, first, first or (number if number in value else "")
+
+
+def is_proof(start: str) -> bool:
+    return len(start.removeprefix("1/" + "/0")) >= 8 and any(char not in "0123456789 -./" for char in start)
+
+
+class Composed:
+    """A text of which the test knows every part: what must go, what must stay and how much is counted."""
+
+    def __init__(self, seed: int) -> None:
+        rng = random.Random(f"composed {seed}")
+        passwords = [a_password(rng) for _ in range(rng.choice((1, 1, 2)))]
+        self.values = [value for value, _, _ in passwords]
+        shared = [first for _, first, _ in passwords if first]
+        self.held = [held for _, _, held in passwords if held]
+        self.gone, self.kept, self.words, self.begins = [], [], [], []
+        self.form = rng.choice(list(FORMS))
+        parts = []  # what stands before it, its kind, its text
+        for _ in range(rng.randint(2, 5)):
+            kind = rng.choice(("value", "value", "longer", "number", "number", "number", "word"))
+            text = rng.choice(WORDS)
+            if kind in ("value", "longer"):
+                text = rng.choice(self.values)
+                if kind == "longer":
+                    more = rng.choice(string.ascii_letters) + "".join(rng.choices(ALNUM, k=9))
+                    self.gone.append(more)
+                    text += more
+            elif kind == "number":
+                text = rng.choice(shared) if shared and rng.random() < 0.3 else a_number(rng)
+            parts.append((rng.choice(BETWEEN) if parts else "", kind, text))
+        self.cut = rng.random() < 0.4
+        first = ""
+        if self.cut:
+            value, first, _ = rng.choice(passwords)
+            sizes = [size for size in range(8, len(value)) if is_proof(value[:size])]
+            size = rng.choice(sizes)
+            parts.append((rng.choice(BETWEEN), "cut", value[:size]))
+            start = value[:size]
+            if start[:2].isupper() and start[2:].isdigit() and size >= 8:
+                first = start  # cut inside a number behind two letters: what is there has the shape itself
+            elif size < len(first) or value[len(first)].isalnum() and size > len(first):
+                first = ""  # an IBAN that is cut itself, or a number that goes on as the password
+            rest = start[len(first) + 1 if first else 0 :]
+            self.gone += [rest] if rest else []
+            self.gone_to_the_end = bool(rest)
+        before, behind = rng.choice(BEFORE), "" if self.cut else rng.choice(BEHIND)
+        self.parts = parts
+        for at, (between, kind, text) in enumerate(parts):
+            apart = (between or not at) and (at + 1 == len(parts) or parts[at + 1][0])
+            if kind == "number" and apart:
+                self.kept.append(text)
+            if kind == "cut" and first and apart:
+                self.kept.append(text[: len(first)])
+                self.begins = [text[: len(first)]]
+            alone = (between in (" ", "\n") or not at) and (at + 1 == len(parts) or parts[at + 1][0] in (" ", "\n"))
+            if kind == "word" and alone and self.form != "form":  # a plus sign can belong to a password
+                self.words.append(text)
+        body = "".join(between + text for between, _, text in parts)
+        self.text = FORMS[self.form][0](before + body + behind)
+        if self.cut and self.form.startswith("json"):
+            self.text = self.text[:-1]  # the field ends before the quote
+        # The exact count is known unless a part is joined to its neighbour, a label makes the public
+        # rule reach further, or the text happens to end in what a password starts with.
+        ends_like_a_start = (
+            parts[-1][1] == "number" and not behind and any(v.startswith(parts[-1][2]) for v in self.values)
+        )
+        joined = any(not between for between, _, _ in parts[1:])
+        self.count = None if joined or ends_like_a_start or "=" in before or "token" in before else self.places(first)
+
+    def read(self, text: str) -> str:
+        if self.cut and self.form.startswith("json"):
+            text += '"'
+        return FORMS[self.form][1](text)
+
+    def leaves_a_part(self, text: str) -> bool:
+        apart = [number for _, kind, number in self.parts if kind == "number"] + self.begins
+        inside = any(text.count(held) > sum(held in number for number in apart) for held in self.held)
+        behind = self.cut and self.gone_to_the_end and not text.endswith("]")
+        for number in apart:  # a password can begin with the same digits
+            text = text.replace(number, " ")
+        # A few letters stand in any word; for them it counts that the text ends in a placeholder.
+        return behind or inside or any(part in text for part in self.gone if len(part) > 4)
+
+    def places(self, first: str) -> int:
+        """How many numbers hang on a whole password, by the signs between, or begin the cut one."""
+        reach, count, before, counted = [], 0, "", False
+        for between, kind, text in self.parts:
+            if self.form == "form":  # there a space is written as a plus sign
+                between, text = between.replace(" ", "+"), text.replace(" ", "+")
+            goes_on = before and before[-1:].isdigit() and "NWBK" not in before and between in list(" +./-")
+            reach = [signs for signs in reach if between in signs | {"-", "_"}]
+            if kind == "number":
+                counted = counted if goes_on and text[0].isdigit() else False
+                if reach and not counted:
+                    count, counted = count + 1, True
+            before = text if kind == "number" else ""
+            reach = [
+                signs for signs in reach if all(c.isascii() and c.isalnum() or c in signs | {"-", "_"} for c in text)
+            ]
+            if kind in ("value", "longer"):
+                value = max((v for v in self.values if text.startswith(v)), key=len)
+                reach.append(set("./+=:") & set(value.removeprefix("1/" + "/0")))
+            if kind == "cut":
+                count += bool(first)
+        return count
+
+
+COMPOSED = 4000
+
+
+def test_composed_texts_lose_every_password_and_no_number_that_stands_apart():
+    wrong, seen = Counter(), Counter()
+    for seed in range(COMPOSED):
+        made = Composed(seed)
+        known = mask.KnownValues([mask.Selection(value, "assignment", "") for value in made.values])
+        spans, left = known.look(made.text)
+        masked = mask._splice(made.text, [(s.start, s.end, s.placeholder) for s in spans])
+        text = made.read(masked)
+        wrong["a whole password is left"] += any(value in text or value in masked for value in made.values)
+        wrong["a part of a password is left"] += made.leaves_a_part(text)
+        wrong["a number is lost"] += any(text.count(n) < made.kept.count(n) for n in set(made.kept))
+        wrong["a word is lost"] += any(word not in text for word in made.words)
+        wrong["the count is wrong"] += made.count is not None and len(left) != made.count
+        wrong["a second run finds more"] += bool(known.spans(masked))
+        wrong["verify disagrees"] += any(
+            mask._count_left(masked, needle, mask._Spelled(value)) != (0, 0)
+            for needle, value in zip(known.needles, made.values)
+        )
+        seen.update({made.form: 1, "numbers": len(made.kept), "cut": made.cut, "counted": made.count is not None})
+        seen["left"] += made.count or 0
+    assert not +wrong
+    assert min(seen[form] for form in FORMS) > COMPOSED / 10 and seen["cut"] > COMPOSED / 4
+    assert seen["numbers"] > COMPOSED and seen["counted"] > COMPOSED / 5 and seen["left"] > COMPOSED / 8
+
+
+def test_composed_texts_go_through_a_store_and_back(db):
+    texts = []
+    seed = COMPOSED
+    while len(texts) < 20:
+        made, seed = Composed(seed), seed + 1
+        if "password=" not in made.text and "token" not in made.text and made.kept:  # a label chooses the cut itself
+            texts.append(made)
+    for number, made in enumerate(texts):
+        add(db, f"t{number}", made.text)
+        add_query(db, made.text)
+        for ref, value in enumerate(made.values):
+            add(db, f"p{number}-{ref}", f"password={value}")
+    before = dump(db)
+    at, summary = prepare(db)
+    dry = mask.apply_plan(db.db_path, at.plan, at.undo)
+    report = apply(db, at, dry["expect_rows"])
+    assert len({part["number_places_left"] for part in (summary, dry, report)}) == 1
+    assert summary["number_places_left"] > 0 and any(made.cut for made in texts)
+    asked = queries(db)
+    for number, made in enumerate(texts):
+        copies = [content(db, f"t{number}"), asked[number]]
+        copies += [one(db, f"SELECT content FROM {table} WHERE chunk_id=?", f"t{number}") for table in FTS[:2]]
+        for copy in map(made.read, copies):
+            gone = not made.leaves_a_part(copy) and not any(value in copy for value in made.values)
+            stays = all(copy.count(n) >= made.kept.count(n) for n in made.kept)
+            assert gone and stays
+    assert mask.verify(db.db_path, at.undo)["clean"]
+    assert undo(db, at, dry["expect_rows"])["complete"]
+    same = dump(db) == before
+    assert same
+
+
+@pytest.mark.parametrize("end", ["\n", " "], ids=["lines", "one line"])
+def test_the_work_grows_in_step_with_the_text(monkeypatch, end):
+    """Counted, not timed: Python lines run and characters read, for a text and one twice as long."""
+    line = f"{INSIDE}.{NUMBERS['ID number']} id number " + "ordinary text " * 5 + end
+    known = mask.KnownValues(mask.select_credentials(f"password={INSIDE}"))
+
+    def work(times):
+        ran = 0
+
+        def step(frame, event, _):
+            nonlocal ran
+            ran += event == "line"
+            return step if "brainlayer" in frame.f_code.co_filename else None
+
+        before = sys.gettrace()
+        sys.settrace(step)
+        try:
+            spans, left = known.look(line * times)
+        finally:
+            sys.settrace(before)
+        assert len(spans) == len(left) == times
+        return ran
+
+    once, twice = work(50), work(100)
+    assert twice < 2.2 * once
+    read, reading = [], mask._Reading
+    monkeypatch.setattr(mask, "_Reading", lambda text, whole: read.append(len(text)) or reading(text, whole))
+    known.look(line * 50)
+    assert read == [len(line) * 50]  # one pass
 
 
 # ── No entry is lost ────────────────────────────────────────────────────

@@ -715,12 +715,20 @@ brainlayer mask-at-rest forget-undo --undo-file undo.json --apply --owner-approv
   end of a field counts when at least 8 characters are there after the public start that
   every token of that provider shares (`sk-proj-`, `github_pat_`, the first part of a JWT).
   A shorter start, or a value cut off elsewhere, is not found.
-- **Personal numbers stay readable.** A cut-off copy counts only if it holds something a number
-  cannot hold: digits, spaces, dashes, dots and slashes alone are never proof of a password.
-  A number that BrainLayer's own rule takes for an ID, bank account, card or IBAN is never
-  replaced as a part of a cut-off or longer copy, whatever `BRAINLAYER_MASK_PERSONAL_NUMBERS`
-  says. A whole password that holds such digits is still replaced whole. `number_places_left`
-  in the reports of `prepare` and `apply` counts the places left for this reason, as a number only.
+- **Personal numbers stay readable beside a password.** A whole copy of a value is always
+  replaced whole, also if it holds a number. What hangs on a whole copy goes with it, except a
+  row that looks like a number: an IBAN, or at least six digits with single spaces, dashes,
+  dots or slashes between them, also after two capital letters. A letter or digit directly
+  beside the row makes it a part of the password. Only this shape counts, never a label, a
+  checksum or `BRAINLAYER_MASK_PERSONAL_NUMBERS`. A cut-off copy counts only if it holds
+  something a number cannot hold: digits, spaces, dashes, dots and slashes alone are never
+  proof of a password. It is replaced to its end, except such a row at its very start.
+  `number_places_left` in the reports of `prepare`, of the dry run and of `apply` counts the
+  places left for this reason, as a number only.
+  The limits of this rule: a password that starts with six or more digits and is cut off
+  inside them stays readable. So does a row of six or more digits behind a whole password,
+  also if it is the rest of a longer password. A number of up to five digits directly behind
+  a password is masked with it.
 - **Blocked rows** are listed by table, column and row id, with the reason: the value is
   inside an id, masking would break a JSON field, or two entries (JSON keys, tags or
   names) would become one. Apply then refuses the whole plan. Repair those rows first, or leave out the value.

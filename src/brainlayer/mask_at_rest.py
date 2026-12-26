@@ -26,6 +26,8 @@ import secrets
 import stat
 import subprocess
 import time
+from array import array
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -37,7 +39,7 @@ import apsw
 from . import chunk_origin_wipe, maintenance
 from .embeddings import embedding_input
 from .index_completeness import POINTER_COLUMN
-from .number_mask import personal_number_places
+from .personal_numbers import _IBAN
 from .pipeline.secret_scrub import (
     _LABEL_KEYWORD,
     _is_join_key_like,
@@ -62,7 +64,7 @@ from .scrub_at_rest import (
 )
 from .vector_store import serialize_f32, value_free_sqlite_logging
 
-PLAN_FORMAT = "brainlayer-mask-plan-5"  # 4 could mask a personal number
+PLAN_FORMAT = "brainlayer-mask-plan-6"  # 5 could mask a personal number, or leave the end of a value
 UNDO_FORMAT = "brainlayer-mask-undo-2"
 KEY_FORMAT = "brainlayer-mask-key-1"
 UNDO_WARNING = (
@@ -299,22 +301,108 @@ class Span:
     placeholder: str
 
 
-def _touches(place, places) -> bool:
-    return any(place[0] < end and start < place[1] for start, end in places)
+# ── Numbers that stay readable beside a value ────────────────────────────
+
+_BACKSLASH = r"(?:\\|%(?:25)*5[Cc]){1,16}"
+_ESCAPE = re.compile(
+    rf"{_BACKSLASH}(?:u(?P<code>[0-9a-fA-F]{{4}})|(?P<short>[nrtbf\"'/]))"
+    r"|%(?:25)*(?P<byte>[0-7][0-9a-fA-F])"
+    r"|(?P<bytes>%(?:25)*[c-fC-F][0-9a-fA-F](?:%(?:25)*[89abAB][0-9a-fA-F])+)"
+)
+_SHORT_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f"}
+_VALUE_MARK = "\u05d0"  # a letter that no number holds
+_NOT_GLUED = r"(?<![^\W_])", r"(?![^\W_])"  # no letter or digit directly beside it
+# Only the shape counts, never a label, a checksum or the setting. "+" is how a form writes a space.
+_NUMBER_SHAPES = (
+    re.compile(
+        _IBAN.pattern.removeprefix(r"(?<![\w-])").removesuffix(r"(?![\w-])").join(("(?ai:", ")")).join(_NOT_GLUED)
+    ),
+    re.compile(r"(?:[A-Z]{2})?[0-9]+(?:[ ./+-][0-9]+)*".join(_NOT_GLUED)),
+)
+_NUMBER_DIGITS = 6
 
 
-def _outside(start: int, end: int, numbers) -> list[tuple[int, int]]:
-    """The parts of a place that lie between the numbers in it."""
-    parts = []
-    for first, last in numbers:
-        if first < end and start < last:
-            parts.append((start, first))
-            start = last
-    return [(a, b) for a, b in [*parts, (start, end)] if a < b]
+def _unescaped(match: re.Match[str]) -> str:
+    if match["short"]:
+        return _SHORT_ESCAPES.get(match["short"], match["short"])
+    if match["bytes"]:
+        return bytes.fromhex(re.sub("%(?:25)*", "", match["bytes"])).decode("utf-8", "replace")[0]
+    return chr(int(match["code"] or match["byte"], 16))
 
 
-def _has_letter(text: str) -> bool:
-    return any(map(str.isalpha, text))
+class _Reading:
+    """A text as a reader sees it: JSON and URL escapes decoded, every whole copy of a value one letter."""
+
+    def __init__(self, text: str, whole) -> None:
+        self.starts = array("q")  # where each character begins in the text
+        parts: list[str] = []
+        cursor = 0
+        for start, end in [*sorted(whole), (len(text), len(text))]:
+            for escape in _ESCAPE.finditer(text, cursor, max(cursor, start)):
+                parts += [text[cursor : escape.start()], _unescaped(escape)]
+                self.starts.extend(range(cursor, escape.start() + 1))
+                cursor = escape.end()
+            if cursor < start:
+                parts.append(text[cursor:start])
+                self.starts.extend(range(cursor, start))
+            if start < end and cursor < end:
+                parts.append(_VALUE_MARK)
+                self.starts.append(max(cursor, start))
+            cursor = max(cursor, end)
+        self.text = "".join(parts)
+        self.starts.append(len(text))
+
+    def says_something(self, start: int, end: int) -> bool:
+        """Is there a letter or a digit in this part of the original text?"""
+        return any(map(str.isalnum, self.text[bisect_left(self.starts, start) : bisect_left(self.starts, end)]))
+
+    def numbers(self, cut: int | None) -> list[tuple[int, int]]:
+        """Every number-shaped row, as places in the original text.
+
+        What follows ``cut``, where a cut-off value begins, belongs to that value. Only a row at
+        its very start can be a number that the value merely begins with.
+        """
+        if cut is None:
+            rows = [row for shape in _NUMBER_SHAPES for row in shape.finditer(self.text)]
+        else:
+            at = bisect_left(self.starts, cut)
+            before = self.text[:at] + _VALUE_MARK
+            rows = [row for shape in _NUMBER_SHAPES for row in shape.finditer(before)]
+            rows += [row for shape in _NUMBER_SHAPES if (row := shape.match(self.text, at))]
+        joined: list[list[int]] = []
+        for start, end in sorted(row.span() for row in rows if sum(map(str.isdigit, row[0])) >= _NUMBER_DIGITS):
+            if joined and start < joined[-1][1]:  # an IBAN can hold rows of digits
+                joined[-1][1] = max(joined[-1][1], end)
+            else:
+                joined.append([start, end])
+        return [(self.starts[start], self.starts[end]) for start, end in joined]
+
+
+def _without_numbers(text: str, places, whole, cut: int | None) -> tuple[list[list], list[list]]:
+    """For each place, the parts to replace and the numbers in it that stay readable.
+
+    ``places`` are in order and do not overlap. ``whole`` are the whole copies of values: always
+    replaced, whatever they hold. ``cut`` is where the first cut-off copy begins. Prepare, apply
+    and verify all ask here, and each text is read once.
+    """
+    if set(whole).issuperset(places):  # almost every text: whole copies with nothing behind them
+        return [[place] for place in places], [[] for _ in places]
+    reading = _Reading(text, whole)
+    numbers, first = reading.numbers(cut), 0
+    replaced, kept = [], []
+    for start, end in places:
+        while first < len(numbers) and numbers[first][1] <= start:
+            first += 1
+        parts, inside, at = [], [], first
+        while at < len(numbers) and numbers[at][0] < end:
+            inside.append(numbers[at])
+            parts.append((start, numbers[at][0]))
+            start = numbers[at][1]
+            at += 1
+        parts.append((start, end))
+        replaced.append([part for part in parts if part[0] < part[1] and reading.says_something(*part)])
+        kept.append(inside)
+    return replaced, kept
 
 
 class KnownValues:
@@ -335,6 +423,7 @@ class KnownValues:
         """The places to mask, and for each number left readable the values it was taken for."""
         found: list[Span] = []
         whole: list[tuple[int, int]] = []
+        cuts: list[int] = []
         left: list[tuple[int, int, list[int]]] = []
         for needle in self.needles if needles is None else needles:
             for match in needle.full.finditer(text):
@@ -343,14 +432,19 @@ class KnownValues:
                 found.append(Span(match.start(), end, [needle.ref], "value", needle.placeholder))
             cut = needle.cut_start(text)
             if cut and cut[1]:
+                cuts.append(cut[0])
                 found.append(Span(cut[0], len(text), [needle.ref], "cut", needle.placeholder))
             elif cut:
                 left.append((cut[0], len(text), [needle.ref]))
-        spans, inside = self._without_numbers(text, self._merged(text, found), whole)
+        merged = self._merged(text, found)
+        places = [(span.start, span.end) for span in merged]
+        replaced, numbers = _without_numbers(text, places, whole, min(cuts, default=None))
+        spans = [replace(span, start=a, end=b) for span, parts in zip(merged, replaced) for a, b in parts]
+        if spans:  # an unproven start that is masked after all, as a part of another value
+            left = [place for place in left if place[0] >= spans[-1].end]
+        left += [(*number, span.refs) for span, inside in zip(merged, numbers) for number in inside]
         kept: list[tuple[int, int, list[int]]] = []
-        for start, end, refs in sorted([*left, *inside]):
-            if _touches((start, end), [(span.start, span.end) for span in spans]):
-                continue  # masked after all, as a part of another value
+        for start, end, refs in sorted(left):
             if kept and start < kept[-1][1]:  # one number, taken for several values
                 start, before, others = kept.pop()
                 end, refs = max(before, end), sorted({*others, *refs})
@@ -358,32 +452,17 @@ class KnownValues:
         return spans, [refs for _, _, refs in kept]
 
     @staticmethod
-    def _without_numbers(text, spans, whole) -> tuple[list[Span], list[tuple[int, int, list[int]]]]:
-        """Take the personal numbers out of the spans, but never out of a whole copy of a value."""
-        wider = [place for span in spans if (place := (span.start, span.end)) not in whole]
-        if not wider:  # almost every text: only whole copies, and those are never cut up
-            return spans, []
-        numbers = personal_number_places(text, wider)
-        numbers = [number for number in numbers if not _touches(number, whole)]
-        kept, left = [], []
-        for span in spans:
-            inside = [number for number in numbers if _touches(number, [(span.start, span.end)])]
-            left += [(*number, span.refs) for number in inside]
-            for part in _outside(span.start, span.end, inside):
-                if not inside or _touches(part, whole) or _has_letter(text[slice(*part)]):
-                    kept.append(replace(span, start=part[0], end=part[1]))
-        return kept, left
-
-    @staticmethod
     def _merged(text: str, found: list[Span]) -> list[Span]:
         if not found:
             return []
         # The value may stand inside a longer secret the public rule sees as one: mask all of it.
-        for wider in scrub_secrets(text).redactions:
-            for span in found:
-                if wider.start < span.end and span.start < wider.end:
-                    span.start, span.end = min(span.start, wider.start), max(span.end, wider.end)
-                    span.placeholder = wider.placeholder
+        longer = scrub_secrets(text).redactions  # in order, and they never overlap
+        ends = [wider.end for wider in longer]
+        for span in found:
+            first, last = bisect_right(ends, span.start), bisect_left(longer, span.end, key=lambda w: w.start)
+            if first < last:
+                span.start, span.end = min(span.start, longer[first].start), max(span.end, longer[last - 1].end)
+                span.placeholder = longer[last - 1].placeholder
         merged: list[Span] = []
         for span in sorted(found, key=lambda s: (s.start, -s.end, s.kind != "value")):
             if merged and span.start < merged[-1].end:
@@ -1981,16 +2060,16 @@ def _count_left(text: str, needle: _Needle, spelled: _Spelled) -> tuple[int, int
     What prepare leaves readable, because it is a number and not the value for sure, does not count.
     """
     whole, reach = 0, 0
-    for start, end in sorted([*(m.span() for m in needle.full.finditer(text)), *spelled.spans(text)]):
+    places = sorted([*(m.span() for m in needle.full.finditer(text)), *spelled.spans(text)])
+    for start, end in places:
         whole += start >= reach
         reach = max(reach, end)
     cut = needle.cut_start(text)
     starts = [start for start in (cut[0] if cut and cut[1] else None, spelled.cut_start(text)) if start is not None]
     if not starts:
         return whole, 0
-    place = (min(starts), len(text))
-    parts = _outside(*place, personal_number_places(text, [place]))
-    return whole, int(any(part == place or _has_letter(text[slice(*part)]) for part in parts))
+    replaced, _ = _without_numbers(text, [(min(starts), len(text))], places, min(starts))
+    return whole, int(bool(replaced[0]))
 
 
 class _Search:
