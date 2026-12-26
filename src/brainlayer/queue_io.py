@@ -181,7 +181,7 @@ def enqueue_jsonl(event: dict[str, Any], *, source: str, queue_dir: Path | None 
     return enqueue_jsonl_batch([event], source=source, queue_dir=queue_dir)
 
 
-def mask_queue_tags(event: dict[str, Any]) -> dict[str, Any]:
+def mask_queue_tags(event: dict[str, Any], *, scrubbed: bool = False) -> dict[str, Any]:
     """The event with the tags its file may hold: scrubbed, masked, and marked as masked.
 
     Unchanged while the number mask is off. A mask that fails raises, so raw tags are never queued.
@@ -195,11 +195,33 @@ def mask_queue_tags(event: dict[str, Any]) -> dict[str, Any]:
     from .pipeline.secret_scrub import merge_scrub_metadata, scrub_tags
 
     # A credential goes first: masking digits inside one would hide it from its pattern.
-    tags, found = scrub_tags(tags, numbers=False)
+    tags, found = (tags, {}) if scrubbed else scrub_tags(tags, numbers=False)
     event = {**event, "tags": mask_tags_for_storage(tags), MASKED_FIELDS_KEY: [*done, "tags"]}
     if found:
         event["metadata"] = merge_scrub_metadata(event.get("metadata"), found)
     return event
+
+
+class StorePreparationError(RuntimeError):
+    """Preparation failed before either queue could be used."""
+
+
+class StoreIdentifierError(ValueError):
+    """An identifier cannot be redacted without changing the target."""
+
+
+def prepare_store_item(item: dict[str, Any]) -> dict[str, Any]:
+    """Clean the flat store payload before either queue format is encoded."""
+    from .pipeline.secret_scrub import merge_scrub_metadata, scrub_nested
+
+    clean, findings = scrub_nested(item)
+    for key in ("chunk_id", "conversation_id", "supersedes", "entity_id"):
+        if clean.get(key) != item.get(key):
+            raise StoreIdentifierError(f"store identifier requires redaction ({key})")
+    if providers := findings.get("secret_scrub_redactions"):
+        clean = merge_scrub_metadata(clean, {"secret_scrub_redactions": providers})
+    clean.pop("numbers_masked", None)  # Only the writer can certify tag masking.
+    return mask_queue_tags(clean, scrubbed=True)
 
 
 def enqueue_store(
@@ -212,29 +234,51 @@ def enqueue_store(
     created_at: str | None = None,
     source: str = "mcp",
     queue_dir: Path | None = None,
+    _fallback_item: dict[str, Any] | None = None,
     **metadata: Any,
 ) -> Path:
-    supersedes = metadata.pop("supersedes", None)
-    chunk_origin = metadata.pop("chunk_origin", None)
-    conversation_id = metadata.pop("conversation_id", None)
-    chunk_id = metadata.pop("chunk_id", None) or f"manual-{uuid.uuid4().hex[:16]}"
-    created_at = created_at or datetime.now(timezone.utc).isoformat()
+    try:
+        item = prepare_store_item(
+            {
+                **metadata,
+                "content": content,
+                "memory_type": memory_type,
+                "project": project,
+                "tags": tags,
+                "importance": importance,
+                "created_at": created_at or datetime.now(timezone.utc).isoformat(),
+            }
+        )
+    except StoreIdentifierError:
+        raise
+    except Exception as exc:
+        raise StorePreparationError(str(exc)) from exc
+    # Share the cleaned values with the legacy writer if publication fails.
+    if _fallback_item is not None:
+        _fallback_item.update(item)
     event = {
         "kind": "store_memory",
-        "chunk_id": chunk_id,
-        "content": content,
-        "memory_type": memory_type,
-        "project": project,
-        "tags": tags,
-        "importance": importance,
-        "created_at": created_at,
-        "chunk_origin": chunk_origin,
-        "conversation_id": conversation_id,
-        "supersedes": supersedes,
-        "metadata": {key: value for key, value in metadata.items() if value is not None},
+        "chunk_id": item.pop("chunk_id", None) or f"manual-{uuid.uuid4().hex[:16]}",
+        **{
+            key: item.pop(key, None)
+            for key in (
+                "content",
+                "memory_type",
+                "project",
+                "tags",
+                "importance",
+                "created_at",
+                "chunk_origin",
+                "conversation_id",
+                "supersedes",
+            )
+        },
     }
+    if "numbers_masked" in item:
+        event["numbers_masked"] = item.pop("numbers_masked")
+    event["metadata"] = {key: value for key, value in item.items() if value is not None}
     return enqueue_jsonl(
-        mask_queue_tags(event),
+        event,
         source=source,
         queue_dir=queue_dir,
     )

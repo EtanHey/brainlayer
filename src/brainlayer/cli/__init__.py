@@ -5458,6 +5458,7 @@ def flush(
                         importance=item.get("importance"),
                         created_at=item.get("created_at") or item.get("queued_at"),
                         source="pending",
+                        secret_scrub_redactions=item.get("secret_scrub_redactions"),
                         confidence_score=item.get("confidence_score"),
                         outcome=item.get("outcome"),
                         reversibility=item.get("reversibility"),

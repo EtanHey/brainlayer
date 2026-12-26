@@ -15,7 +15,7 @@ import apsw
 from mcp.types import CallToolResult, TextContent
 
 from ..number_mask import mask_tags_for_storage, mask_value_for_storage
-from ..queue_io import PublishedQueueSyncError
+from ..queue_io import PublishedQueueSyncError, StoreIdentifierError, StorePreparationError
 from ._format import STORE_OUTCOMES, format_digest_result, format_store_result
 from ._shared import (
     _auto_importance,
@@ -489,27 +489,22 @@ def _pending_store_lock_path(path):
 
 
 def _queue_store(item: dict):
-    """Buffer a store request to JSONL when DB is locked.
+    """Buffer a store request without reading or trimming acknowledged lines."""
+    from ..queue_io import enqueue_store, prepare_store_item
 
-    _QUEUE_MAX_SIZE is a soft warning threshold only; acknowledged lines
-    are dropped to make room.
-    """
-    item = dict(item)
-    item["created_at"] = _reservation_created_at(item) or datetime.now(timezone.utc).isoformat()
+    item = {**item, "created_at": _reservation_created_at(item) or datetime.now(timezone.utc).isoformat()}
+    fallback = {}
     try:
-        from ..queue_io import enqueue_store
-
-        return enqueue_store(**item, source="mcp")
-    except PublishedQueueSyncError:
+        return enqueue_store(**item, source="mcp", _fallback_item=fallback)
+    except (PublishedQueueSyncError, StoreIdentifierError, StorePreparationError):
         raise
     except Exception:
         logger.debug("Unified queue write failed; falling back to pending-stores.jsonl", exc_info=True)
 
-    from ..queue_io import mask_queue_tags
-
-    # The replay scrubs and masks again, so the line carries no marker.
-    masked = mask_queue_tags({"tags": item.get("tags")})
-    item.update({key: masked[key] for key in ("tags", "metadata") if key in masked})
+    item = fallback or prepare_store_item(item)
+    # BrainBar expects a boolean for a fully masked note, not a list of fields.
+    item.pop("numbers_masked", None)
+    item["queued_at"] = datetime.now(timezone.utc).isoformat()
     path = _get_pending_store_path()
     with _pending_store_file_lock(path):
         # Legacy fallback file shares this lock with the flusher to avoid append/rewrite loss.
@@ -518,21 +513,6 @@ def _queue_store(item: dict):
             f.flush()
             _fsync(f.fileno())
 
-        # Never trim: every line here was acknowledged with a durably-queued
-        # receipt that forbade the caller keeping a fallback copy, so dropping
-        # the oldest silently deletes an accepted memory. Depth is bounded by
-        # outage length and the replay empties the file once writes recover;
-        # past _QUEUE_MAX_SIZE we only warn.
-        try:
-            lines = path.read_text().strip().splitlines()
-            if len(lines) > _QUEUE_MAX_SIZE:
-                logger.warning(
-                    "Pending store queue depth %d exceeds soft limit %d; retaining all acknowledged entries",
-                    len(lines),
-                    _QUEUE_MAX_SIZE,
-                )
-        except Exception:
-            logger.debug("Queue depth check failed (non-critical)", exc_info=True)
     return path
 
 
@@ -826,6 +806,15 @@ def _flush_pending_stores(store, embed_fn) -> int:
         if not lines:
             return 0
 
+        # Replay already needs every line. Counting on append instead would
+        # reread the entire backlog for each save during an outage.
+        if len(lines) > _QUEUE_MAX_SIZE:
+            logger.warning(
+                "Pending store queue depth %d exceeds soft limit %d; retaining all acknowledged entries",
+                len(lines),
+                _QUEUE_MAX_SIZE,
+            )
+
         flushed = 0
         remaining = []
         for line in lines:
@@ -853,6 +842,8 @@ def _flush_pending_stores(store, embed_fn) -> int:
                     chunk_id=item.get("chunk_id"),
                     created_at=_reservation_created_at(item),
                     chunk_origin=item.get("chunk_origin") or item_metadata.get("chunk_origin"),
+                    secret_scrub_redactions=item.get("secret_scrub_redactions")
+                    or item_metadata.get("secret_scrub_redactions"),
                     conversation_id=item.get("conversation_id"),
                 )
                 if item.get("supersedes"):
@@ -982,11 +973,9 @@ async def _store(
     reservation_created_at = datetime.now(timezone.utc).isoformat()
     store = None
     committed = False
-    try:
-        content = _validate_store_request(content, memory_type)
 
-        queue_reason = _interactive_queue_reason()
-        if queue_reason is not None:
+    def defer(reason):
+        try:
             queue_path = _queue_store(
                 {
                     "chunk_id": promised_chunk_id,
@@ -1010,17 +999,29 @@ async def _store(
                     "conversation_id": conversation_id,
                 }
             )
-            _clear_hybrid_search_cache_if_loaded()
-            structured = _deferred_store_receipt(promised_chunk_id, queue_path, reason=queue_reason)
-            return (
-                [
-                    TextContent(
-                        type="text",
-                        text=format_store_result(promised_chunk_id, queued=True, queued_reason=queue_reason),
-                    )
-                ],
-                structured,
+        except PublishedQueueSyncError:
+            raise
+        except StoreIdentifierError as exc:
+            if committed or not _nothing_was_written(store, promised_chunk_id):
+                raise
+            return _error_result(
+                f"✖ REJECTED: {exc} ─ nothing was stored and there is no chunk_id. Correct the identifier before retrying."
             )
+        except Exception as exc:
+            if committed:
+                raise
+            return _error_store_result(str(exc))
+        _clear_hybrid_search_cache_if_loaded()
+        structured = _deferred_store_receipt(promised_chunk_id, queue_path, reason=reason)
+        formatted = format_store_result(promised_chunk_id, queued=True, queued_reason=reason)
+        return ([TextContent(type="text", text=formatted)], structured)
+
+    try:
+        content = _validate_store_request(content, memory_type)
+
+        queue_reason = _interactive_queue_reason()
+        if queue_reason is not None:
+            return defer(queue_reason)
 
         from ..store import embed_hot_chunk, embed_pending_chunks, store_memory
         from ..vector_store import temporary_write_busy_timeout_ms
@@ -1145,35 +1146,7 @@ async def _store(
             from ..runtime_store import SchemaFingerprintMismatch
 
             deferral_reason = "SCHEMA_FINGERPRINT_MISMATCH" if isinstance(e, SchemaFingerprintMismatch) else "DB_BUSY"
-            queue_path = _queue_store(
-                {
-                    "chunk_id": promised_chunk_id,
-                    "content": content,
-                    "memory_type": memory_type,
-                    "project": _normalize_project_name(project),
-                    "tags": tags,
-                    "importance": importance,
-                    "confidence_score": confidence_score,
-                    "outcome": outcome,
-                    "reversibility": reversibility,
-                    "files_changed": files_changed,
-                    "entity_id": entity_id,
-                    "status": status,
-                    "severity": severity,
-                    "file_path": file_path,
-                    "function_name": function_name,
-                    "line_number": line_number,
-                    "supersedes": supersedes,
-                    "created_at": reservation_created_at,
-                    "conversation_id": conversation_id,
-                }
-            )
-            structured = _deferred_store_receipt(promised_chunk_id, queue_path, reason=deferral_reason)
-            formatted = format_store_result(promised_chunk_id, queued=True, queued_reason=deferral_reason)
-            return (
-                [TextContent(type="text", text=formatted)],
-                structured,
-            )
+            return defer(deferral_reason)
         if committed:
             # The row is on disk. ERROR says "the memory was NOT stored" -- a
             # committed write may never answer it (PR725 review, MUST-FIX 1).
