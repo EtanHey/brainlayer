@@ -123,6 +123,11 @@ _MACHINE_HEADERS = [
     'Delegated task "Check "output"" [failed] in child thread mcp:launch:abc (…abcd):',
     'Delegated task "Check output" [interrupted] in child thread child-1 (…1234). Use task_status with taskId task1234 to read the result.',
     'Delegated task "Check output" [cancelled] in child thread child-2 (…cdef):',
+    'Delegated task "Check output" [failed] (…abcd):',
+    "Delegated task [completed] in child thread child-1 (…abcd):",
+    "Delegated task [cancelled] (…abcd). Use task_status with taskId taskabcd to read the result.",
+    "Delegated task taskabcd reached a terminal state. Use task_status with taskId taskabcd to read the result.",
+    "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]",
     _SYSTEM_NOTICE,
     f"<system-reminder>\n{_SYSTEM_NOTICE}",
     f"Update on pull request {_PR}, which T3 Code is watching for you:",
@@ -148,7 +153,9 @@ def test_machine_envelope_only_suppresses_at_start(header, body, category):
     if header.startswith("<system-reminder>"):
         message += "\n</system-reminder>"
     assert detect_correction(body) == category
-    assert detect_correction(f"I saw this example:\n{message}") == category
+    assert detect_correction(f"{body} I saw this example:\n{message}") == category
+    expected = None if header.startswith("<system-reminder>") else category
+    assert detect_correction(f"I saw this example:\n{message}") == expected
     assert detect_correction(message) is None
     assert build_correction_tags(message) == []
 
@@ -173,3 +180,42 @@ def test_incomplete_machine_header_keeps_correction(opening):
 def test_quoted_notice_does_not_hide_an_independent_reminder():
     prompt = f"Example: <system-reminder>{_SYSTEM_NOTICE}</system-reminder>\n<system-reminder>wrong</system-reminder>"
     assert detect_correction(prompt) is None
+
+
+@pytest.mark.parametrize("header", _MACHINE_HEADERS)
+def test_joined_user_correction_uses_only_user_category(header):
+    prompt = f"{header}\n\nWrong value.\n\nUser message:\nStop."
+    assert detect_correction(prompt) == "preference"
+    assert build_correction_tags(prompt) == ["correction", "correction:preference", "auto-detected"]
+
+
+@pytest.mark.parametrize(
+    ("parts", "expected"),
+    [
+        (["User message:\nThanks.", "Fix the formatting."], "style"),
+        (["User message:\nThanks.", _MACHINE_HEADERS[1], "Wrong value."], None),
+        (["User message:\nThanks.", _MACHINE_HEADERS[1], "Wrong value.", "User message:\nStop."], "preference"),
+        (["User message:\nFix the tone.", _MACHINE_HEADERS[0], "Wrong value."], "style"),
+        (["User message: wrong"], None),
+        ([" User message:\nStop."], None),
+        (["User message:\r\nNo, use teal."], "factual"),
+    ],
+)
+def test_joined_parts(parts, expected):
+    assert detect_correction("\n\n".join([_MACHINE_HEADERS[0], "Wrong value.", *parts])) == expected
+
+
+def test_owner_first_keeps_own_correction():
+    assert detect_correction(f"Stop.\n\n{_MACHINE_HEADERS[0]}\n\nWrong size.") == "preference"
+
+
+@pytest.mark.parametrize("prefix", ["Thanks, carry on", "/check", "$verify"])
+def test_quoted_notice_body_is_not_a_correction(prefix):
+    notice = f"<system-reminder>\n{_SYSTEM_NOTICE}\nWrong exit.\n</system-reminder>"
+    assert detect_correction(f"{prefix}\n{notice}") is None
+    assert detect_correction(f"{prefix}\n{notice}\nFix the tone.") == "style"
+
+
+@pytest.mark.parametrize("header", [_SYSTEM_NOTICE, *_MACHINE_HEADERS[:2]])
+def test_header_discussion_on_same_line_is_user_text(header):
+    assert detect_correction(f"{header} is wrong here.") == "factual"

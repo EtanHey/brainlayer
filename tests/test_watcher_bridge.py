@@ -1172,3 +1172,54 @@ class TestCodexReasoningNormalization:
         line = {"type": "response_item", "payload": {"type": "reasoning", "summary": [], "encrypted_content": "x"}}
 
         assert normalize_provider_entry(line, "codex") is None
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        '[T3 Code: the agent in T3 thread "test" sent this message, not the user.]',
+        'Delegated task "Test" [completed] in child thread child-1 (…abcd):',
+        "",
+    ],
+)
+def test_long_message_tags_stay_on_user_pieces(tmp_path, header):
+    paragraphs = ["Ready. " * 200, "Wrong size. " * 130, "Stop. " * 260]
+    if header:
+        paragraphs[0] = header + "\n\n" + paragraphs[0]
+    text = "\n\n".join(paragraphs)
+    entry = _make_jsonl_entry(role="user", text=text, _source_file=str(tmp_path / "test.jsonl"))
+    rows = []
+    create_flush_callback(tmp_path / "unused.db", arbitrated=True, preview_chunks=rows)([entry])
+    assert [r["content"] for r in rows] == [p.strip() for p in paragraphs]
+    assert [r["tags"] for r in rows] == (
+        [None] * 3
+        if header
+        else [
+            None,
+            ["correction", "correction:factual", "auto-detected"],
+            ["correction", "correction:preference", "auto-detected"],
+        ]
+    )
+
+
+def test_joined_user_tags_across_piece_boundaries(tmp_path):
+    header = '[T3 Code: the agent in T3 thread "test" sent this message, not the user.]'
+    text = "\n\n".join(
+        [
+            header,
+            "Wrong color. " * 120,
+            "User message:\n" + "Fix the tone. " * 110,
+            "Stop. " * 260,
+            header,
+            "Wrong size. " * 130,
+        ]
+    )
+    entry = _make_jsonl_entry(role="user", text=text, _source_file=str(tmp_path / "test.jsonl"))
+    rows = []
+    create_flush_callback(tmp_path / "unused.db", arbitrated=True, preview_chunks=rows)([entry])
+    assert [r["tags"] for r in rows] == [
+        None,
+        ["correction", "correction:style", "auto-detected"],
+        ["correction", "correction:preference", "auto-detected"],
+        None,
+    ]
