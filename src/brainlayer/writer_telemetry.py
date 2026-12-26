@@ -14,6 +14,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -43,7 +44,7 @@ _BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 _LINE_COMMENT_RE = re.compile(r"--[^\n]*")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SqlFingerprint:
     digest: str
     normalized: str
@@ -87,12 +88,23 @@ def heartbeat_dir() -> Path:
 
 def fingerprint_sql(sql: str) -> SqlFingerprint:
     """Return a stable SQL shape without literal values."""
-    stripped = _LINE_COMMENT_RE.sub(" ", _BLOCK_COMMENT_RE.sub(" ", str(sql)))
+    text = str(sql)
+    # Cache keys retain raw SQL, which may include inline values or large blobs.
+    if len(text) > 4096:
+        return _compute_fingerprint(text)
+    return _cached_fingerprint(text)
+
+
+def _compute_fingerprint(sql: str) -> SqlFingerprint:
+    stripped = _LINE_COMMENT_RE.sub(" ", _BLOCK_COMMENT_RE.sub(" ", sql))
     without_strings = _QUOTED_LITERAL_RE.sub("?", stripped)
     without_numbers = _NUMBER_LITERAL_RE.sub("?", without_strings)
     normalized = " ".join(without_numbers.split())
     digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
     return SqlFingerprint(digest=digest, normalized=normalized)
+
+
+_cached_fingerprint = lru_cache(maxsize=256)(_compute_fingerprint)
 
 
 def _rotate(path: Path, backups: int) -> None:

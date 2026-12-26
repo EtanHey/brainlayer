@@ -731,3 +731,46 @@ def test_preappend_serialization_failure_still_reports_no_receipt(tmp_path, monk
     log, _ = _configure_paths(monkeypatch, tmp_path)
     assert append_event({"event": object()}) is False
     assert not log.exists()
+
+
+def test_fingerprint_cache_bounds_and_immutable_results():
+    from brainlayer import writer_telemetry as telemetry
+
+    cache = telemetry._cached_fingerprint
+    cache.cache_clear()
+    for index in range(300):
+        telemetry.fingerprint_sql(f"SELECT {index}")
+    assert cache.cache_info().currsize == 256
+    before = cache.cache_info()
+    sql = "SELECT '" + "x" * 4096 + "'"
+    assert telemetry.fingerprint_sql(sql).normalized == "SELECT ?"
+    assert cache.cache_info() == before
+
+    result = telemetry.fingerprint_sql("SELECT 299")
+    with pytest.raises(AttributeError):
+        result.normalized = "changed"
+    assert not hasattr(result, "__dict__")
+    assert telemetry.fingerprint_sql("SELECT 299").normalized == "SELECT ?"
+
+
+def test_cached_and_uncached_trace_log_rows_match(tmp_path, monkeypatch):
+    from brainlayer import writer_telemetry as telemetry
+
+    log_path, _ = _configure_paths(monkeypatch, tmp_path)
+    monkeypatch.setattr(telemetry, "_utc_now", lambda: "2026-12-25T00:00:00+00:00")
+    monkeypatch.setattr(telemetry, "_MONOTONIC", lambda: 42.0)
+    monkeypatch.setattr(telemetry.uuid, "uuid4", lambda: telemetry.uuid.UUID(int=1))
+    conn = apsw.Connection(":memory:")
+    telemetry._cached_fingerprint.cache_clear()
+    for fingerprint in (telemetry._compute_fingerprint, telemetry.fingerprint_sql):
+        monkeypatch.setattr(telemetry, "fingerprint_sql", fingerprint)
+        with telemetry.writer_span(
+            conn, db_path=tmp_path / "test.db", producer="test", lane="test", operation="save", sample_fts=False
+        ) as span:
+            for sql in ("SELECT 'first', 42 /* comment */", "SELECT 'second', 12 -- comment") * 2:
+                span._trace({"code": apsw.SQLITE_TRACE_STMT, "id": 1, "sql": sql})
+                span._trace({"code": apsw.SQLITE_TRACE_PROFILE, "id": 1, "sql": sql, "nanoseconds": 1234})
+    conn.close()
+    first, second = [row for row in _events(log_path) if row["event"] == "txn_finished"]
+    assert first["statements"][0]["count"] == 4
+    assert first == second
