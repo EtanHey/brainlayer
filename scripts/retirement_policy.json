@@ -82,6 +82,16 @@
         "target": "socket.socket().connect"
       }
     },
+    "03d49cb2e193688f417a543813295bdab0210e065d1635cf8182d6ed7688c3fd": {
+      "non_cloud_purpose": "Load the standard-library FFI for the transcript backup's local file clone on macOS (libc clonefile). No library path, network or model sender.",
+      "site": {
+        "call_sha256": "669c8db7bfb9b4e64a7aa5f9239cbd229a5c460f228936e83d225f5ab2176b82",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/session_stores.py",
+        "target": "import ctypes"
+      }
+    },
     "041e3b7ae74566732035e7acf8ffc81febd89724aabf4d2417b62110aecbdbcd": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/maintenance.py <module>._git_toplevel",
       "site": {
@@ -674,16 +684,6 @@
         "owner": "<module>.get_contact_info",
         "path": "src/brainlayer/pipeline/extract_whatsapp.py",
         "target": "sqlite3.connect"
-      }
-    },
-    "1a171a66bdadb9823369e3bc1d2d4d6117a805435cba18b2d39ed548db97e82a": {
-      "non_cloud_purpose": "Runs /bin/cp -c to clone a local store file into the staging folder; no network.",
-      "site": {
-        "call_sha256": "56f0e5131b3fb2433ef18ad33da8063456c50f9c6d826ba5b6bc3f223a8401fa",
-        "kind": "child_process",
-        "owner": "<module>._copy_file",
-        "path": "src/brainlayer/session_stores.py",
-        "target": "subprocess.run"
       }
     },
     "1a1be2d88c61f4d6dc49ff176827bfb96e3824b8044766e6cedd1fe5f0e126ba": {
@@ -1611,16 +1611,6 @@
         "kind": "import_binding",
         "owner": "<module>",
         "path": "src/brainlayer/zstd_stream.py",
-        "target": "import subprocess"
-      }
-    },
-    "350ee84af108a114561ce291a093b0015db355d41ba21d0dfaf575f793d2ecd0": {
-      "non_cloud_purpose": "Imported only for the local /bin/cp clone of a store file; no network.",
-      "site": {
-        "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
-        "kind": "import_binding",
-        "owner": "<module>",
-        "path": "src/brainlayer/session_stores.py",
         "target": "import subprocess"
       }
     },
@@ -7248,6 +7238,16 @@
         "owner": "<module>.group_running",
         "path": "scripts/release_worktree.py",
         "target": "subprocess.run"
+      }
+    },
+    "e3f9e387fe35d4d9c73896b07ba5548aa68bf9405216247353ef142d2913c2e8": {
+      "non_cloud_purpose": "Resolve clonefile(2) in the current process's libc to clone a local app store into the backup's private work folder. Only two local file paths and a zero flag are passed; no network or model sender.",
+      "site": {
+        "call_sha256": "63f3d591faf9b5f97538f62585e650eb7fe92590679fb74300b785100e68893d",
+        "kind": "dynamic_code_or_import",
+        "owner": "<module>._clone",
+        "path": "src/brainlayer/session_stores.py",
+        "target": "ctypes.CDLL"
       }
     },
     "e408258b6be34298ce703eefdebf67358b2ed103e20cc2fc75a726d235053440": {

@@ -60,7 +60,7 @@ import time
 import traceback
 import uuid
 from collections.abc import Mapping, Sequence, Set
-from contextlib import ExitStack
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from time import monotonic as _monotonic
@@ -70,6 +70,7 @@ from typing import Any
 from . import backup_daily, backup_sources, session_coverage, session_stores
 from .backup_sources import BackupSourceRoot
 from .queue_io import enqueue_store
+from .store_rules import StoreRules
 
 DEFAULT_FOLDER_PARTS = ["Brain Drive", "06_ARCHIVE", "backups", "claude-jsonl"]
 DEFAULT_FOREVER_FOLDER_PARTS = ["Brain Drive", "06_ARCHIVE", "backups", "claude-jsonl-forever"]
@@ -89,6 +90,8 @@ DEFAULT_ICLOUD_TIMEOUT_SECONDS = 300
 BACKLOG_PART_BYTES_ENV = "BRAINLAYER_JSONL_BACKUP_BACKLOG_PART_BYTES"
 DEFAULT_BACKLOG_PART_BYTES = 1024**3
 BACKLOG_PARTS_PER_RUN = 3
+# Set for one run by hand: the weekly stores go up although their week is not over.
+WEEKLY_NOW_ENV = "BRAINLAYER_JSONL_BACKUP_WEEKLY_NOW"
 BACKLOG_MAX_SECONDS = 45 * 60
 BACKLOG_MIN_SECONDS = 10 * 60
 # Left of the job's time limit for the coverage measurement and the exit.
@@ -146,6 +149,8 @@ class JsonlCandidate:
     added: bool = False
     # Archived as a clean private copy. ``mtime`` and ``size`` are the live store's, with its log.
     store: bool = False
+    rules: StoreRules | None = None  # of this store only what they name
+    weekly: bool = False
 
 
 def _today() -> str:
@@ -258,6 +263,8 @@ def _discover_jsonl_candidates(
             tool=source.tool,
             added=source.root.added,
             store=source.store,
+            rules=source.root.rules,
+            weekly=source.root.weekly,
         )
         for source in backup_sources.iter_source_files(source_roots, skipped)
         if source.first
@@ -361,7 +368,7 @@ def _waits_for_its_own_part(unit: Sequence[JsonlCandidate], state: Mapping[str, 
         return False
     candidate = unit[0]
     entry = state["files"][candidate.path.as_posix()]
-    if now - entry.get("archived_at", 0) < STORE_REST_SECONDS:
+    if 0 <= now - entry.get("archived_at", 0) < STORE_REST_SECONDS:
         return False
     return (entry.get("mtime"), entry.get("size")) != (
         candidate.mtime,
@@ -410,7 +417,14 @@ def _split_backlog(
             room -= size
         else:
             waiting.append(unit)
-    waiting.sort(key=lambda unit: (not unit[0].tool.startswith(backup_sources.T3_PROVIDER), -_unit_mtime(unit)))
+    # A store with rules can take all of a night's time, so it never goes before files that only need their turn.
+    waiting.sort(
+        key=lambda unit: (
+            unit[0].rules is not None,
+            not unit[0].tool.startswith(backup_sources.T3_PROVIDER),
+            -_unit_mtime(unit),
+        )
+    )
     known.sort(key=lambda unit: state_files[unit[0].path.as_posix()].get("archived_at", 0))
     return tonight, [*waiting, *known] if old_files_first else [*known, *waiting]
 
@@ -464,8 +478,9 @@ def _backlog_part(
         if any(candidate.path.as_posix() in left_out for candidate in unit):
             continue
         size = _unit_bytes(unit)
-        # A store needs its copy and the clean file beside the growing archive.
-        staging = 3 * size if unit[0].store else size
+        # A store needs its copy and the clean file beside the growing archive. How much of a store with rules
+        # is taken shows only while it is copied, so there the copy itself stops where the room ends.
+        staging = size if not unit[0].store else 3 * size if unit[0].rules is None else 1
         reason = None
         if (
             not unit[0].store
@@ -599,6 +614,30 @@ def _archive_name(candidate: JsonlCandidate) -> str:
     except ValueError:
         relative = Path(candidate.path.name)
     return f"source-{candidate.root_index}/{relative.as_posix()}"
+
+
+def _without_resting(candidates: list[JsonlCandidate], state: Mapping[str, Any], *, now: float) -> list[JsonlCandidate]:
+    """The candidates less the weekly stores whose week is not over, unless a run by hand asks for them."""
+    if os.environ.get(WEEKLY_NOW_ENV, "").strip().lower() in {"1", "true", "yes", "on"}:
+        return candidates
+    files = state.get("files") or {}
+    return [
+        candidate
+        for candidate in candidates
+        if not (candidate.weekly and backup_sources.is_resting(files.get(candidate.path.as_posix()), state, now=now))
+    ]
+
+
+def _stores_dated_ahead(candidates: list[JsonlCandidate], state: Mapping[str, Any], *, now: float) -> list[str]:
+    """Tools with a store whose last upload has a date still to come. It is due now, and the check says why."""
+    files = state.get("files") or {}
+    return sorted(
+        {
+            candidate.tool
+            for candidate in candidates
+            if candidate.store and backup_sources.is_dated_ahead(files.get(candidate.path.as_posix()), state, now=now)
+        }
+    )
 
 
 def _forever_enabled() -> bool:
@@ -1675,7 +1714,7 @@ def _upload_forever_files(
             temp_path = Path(tmp_dir) / f"payload{suffix}"
             if candidate.store:
                 try:
-                    with session_stores.clean_copy(candidate.path, Path(tmp_dir)) as copy:
+                    with _clean_copy(candidate, Path(tmp_dir)) as copy:
                         os.replace(copy.path, temp_path)
                 except (session_stores.LeftOut, FileNotFoundError):
                     continue  # Its archive is already on Drive.
@@ -1772,11 +1811,19 @@ def _add_store_member(
                     "sha256": copy.live_sha256,
                     "login_tables": copy.login_tables,
                     "login_values": copy.login_values,
+                    "not_copied": copy.not_copied,
+                    "new_names": copy.new_names,
                 }
             ),
         }
         tar.addfile(info, handle)
     return info.size, digest
+
+
+def _clean_copy(candidate: JsonlCandidate, folder: Path) -> AbstractContextManager[session_stores.CleanCopy]:
+    """A store with rules can be larger than what is free, so its copy asks for room the way an archive does."""
+    room = None if candidate.rules is None else lambda: _backlog_disk_room(folder)
+    return session_stores.clean_copy(candidate.path, folder, rules=candidate.rules, room=room)
 
 
 def create_jsonl_bundle_with_digests(
@@ -1812,7 +1859,7 @@ def create_jsonl_bundle_with_digests(
                 with ExitStack() as opened:
                     try:
                         if candidate.store:
-                            copy = opened.enter_context(session_stores.clean_copy(candidate.path, staging_dir))
+                            copy = opened.enter_context(_clean_copy(candidate, staging_dir))
                         else:
                             snapshot = opened.enter_context(tempfile.TemporaryFile(dir=staging_dir))
                             info, digest = _add_plain_member(tar, candidate, snapshot)
@@ -2171,9 +2218,23 @@ class _Bundle:
     live_digests: dict[str, str] = field(default_factory=dict)  # of the sources, where these are other bytes
     logins: dict[str, dict[str, Any]] = field(default_factory=dict)  # what the copies of the stores do not have
 
-    def add_live(self, path: str, *, sha256: str, login_tables: Sequence[str], login_values: int) -> None:
+    def add_live(
+        self,
+        path: str,
+        *,
+        sha256: str,
+        login_tables: Sequence[str],
+        login_values: int,
+        not_copied: Mapping[str, int],
+        new_names: Sequence[str],
+    ) -> None:
         self.live_digests[path] = sha256
-        removed = {"login_tables": list(login_tables), "login_values": login_values}
+        removed = {
+            "login_tables": list(login_tables),
+            "login_values": login_values,
+            "not_copied": dict(not_copied),
+            "new_names": list(new_names),
+        }
         self.logins[path] = {name: value for name, value in removed.items() if value}
 
     def count(self, what: str) -> int:
@@ -2195,7 +2256,12 @@ def _new_bundle(
             # The state remembers the store as it was copied: a later write makes it a changed file again.
             candidate = replace(candidate, mtime=copy.mtime, size=copy.size)
             bundle.add_live(
-                key, sha256=copy.live_sha256, login_tables=copy.login_tables, login_values=copy.login_values
+                key,
+                sha256=copy.live_sha256,
+                login_tables=copy.login_tables,
+                login_values=copy.login_values,
+                not_copied=copy.not_copied,
+                new_names=copy.new_names,
             )
         if key in digests:
             bundle.sources.append(candidate)
@@ -2226,6 +2292,8 @@ def _read_bundle(path: Path, roots: Sequence[Path | BackupSourceRoot]) -> _Bundl
                 tool=root.label(root.path / relative),
                 added=root.added,
                 store=live is not None,
+                rules=root.rules,
+                weekly=root.weekly,
             )
             key = source.path.as_posix()
             bundle.sources.append(source)
@@ -2233,7 +2301,13 @@ def _read_bundle(path: Path, roots: Sequence[Path | BackupSourceRoot]) -> _Bundl
             bundle.digests[key] = digest or _sha256_stream(archive.extractfile(member))
             bundle.sizes[key] = member.size
             if live:
-                bundle.add_live(key, **{name: live[name] for name in ("sha256", "login_tables", "login_values")})
+                bundle.add_live(
+                    key,
+                    **{name: live[name] for name in ("sha256", "login_tables", "login_values")},
+                    # An archive from before there were rules has neither.
+                    not_copied=live.get("not_copied", {}),
+                    new_names=live.get("new_names", ()),
+                )
     return bundle
 
 
@@ -2353,7 +2427,8 @@ def run_backup(
     left_out = {} if left_out is None else left_out
     already_left_out = set(left_out)
     skipped = backup_sources.Skipped()
-    discovered = _discover_jsonl_candidates(roots, skipped)
+    found = _discover_jsonl_candidates(roots, skipped)
+    discovered = _without_resting(found, state, now=now)
     candidates, waiting = _split_backlog(
         discovered, state, now=now, room=None if backlog else part_bytes, old_files_first=old_files_first
     )
@@ -2388,6 +2463,8 @@ def run_backup(
             "left_out_by_name": dict(skipped.login_names),
             "left_out_by_folder": dict(skipped.folder_names),
             "links_outside_home": dict(skipped.links_outside),
+            "links_and_databases": dict(skipped.links_and_stores),
+            "stores_dated_ahead": _stores_dated_ahead(found, state, now=now),
         }
     )
     selection_state = state
@@ -2942,8 +3019,11 @@ def _drain_backlog(settings: dict[str, Any], *, waiting: int, seconds: float) ->
     return drain
 
 
-def _write_coverage(settings: dict[str, Any], drain: _Drain) -> None:
-    """Measure what is covered and leave it for the health sweep. A failure here never fails the backup."""
+def _write_coverage(settings: dict[str, Any], drain: _Drain, dated_ahead: Sequence[str] = ()) -> None:
+    """Measure what is covered and leave it for the health sweep. A failure here never fails the backup.
+
+    ``dated_ahead`` comes from the start of the night: a good upload since then has replaced the wrong date.
+    """
     from .job_alerts import report
 
     try:
@@ -2958,6 +3038,7 @@ def _write_coverage(settings: dict[str, Any], drain: _Drain) -> None:
                 memory_path=path.with_name(session_coverage.MEMORY_FILE),
                 scratch=staging_dir,
             )
+            document["stores_dated_ahead"] = list(dated_ahead)
         except Exception as exc:
             document = session_coverage.not_measured(exc)
         document["backlog"] = session_coverage.backlog_progress(
@@ -3000,7 +3081,7 @@ def main() -> int:
         if left > 0:
             drain = _drain_backlog(settings, waiting=drain.waiting, seconds=left)
     if code != 124:  # Out of time: the supervisor is about to stop this process.
-        _write_coverage(settings, drain)
+        _write_coverage(settings, drain, result.get("stores_dated_ahead", ()))
     return code
 
 

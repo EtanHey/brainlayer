@@ -224,6 +224,9 @@ def test_rows_keep_their_place_because_archives_name_them_by_position():
         "kiro",
         "claude transcripts",
         "editor chats",
+        "t3 database",
+        "t3 attachments",
+        "cursor app database",
     ], "append a new row at the end: a row that moves makes every old archive name the wrong tool"
 
 

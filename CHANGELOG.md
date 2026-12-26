@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- The nightly transcript backup takes T3's conversations, its attachments and the Cursor app's conversations. Of the two databases only the tables, kinds of rows and fields that carry conversations are copied, by name; sign-ins, settings and anything a later version adds stay out, and the coverage check counts them by name. Tool input and output lose values that look like sign-ins. A store with a chat that cannot be read is left out that night and the check is red. T3's database goes up once a week, the rest when something is new.
 - `brain_expand` MCP tool — expand a chunk_id with N surrounding chunks for full context retrieval
 - Groq enrichment backend support (`GROQ_API_KEY`, `BRAINLAYER_GROQ_URL`, `BRAINLAYER_GROQ_MODEL`)
 - `[style]` optional extra: ChromaDB vector store as alternative backend

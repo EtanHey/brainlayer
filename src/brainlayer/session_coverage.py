@@ -42,14 +42,27 @@ from .backup_sources import (
     archive_holds,
     is_private,
     is_pruned,
+    is_resting,
     iter_source_files,
     may_hold,
     names_sessions,
     second_account_link,
     source_roots,
     sqlite_main,
+    uploaded_at,
 )
-from .session_stores import DAMAGED, LOGIN, TOO_LARGE, UNREADABLE, LeftOut, has_row, reading, table_names
+from .session_stores import (
+    DAMAGED,
+    LOGIN,
+    NEW_SHAPE,
+    TOO_LARGE,
+    UNREADABLE,
+    UNREADABLE_CHATS,
+    LeftOut,
+    has_row,
+    reading,
+    table_names,
+)
 
 SCHEMA_VERSION = 1
 COVERAGE_FILE = "session-coverage.json"
@@ -79,7 +92,7 @@ OLDEST_LISTING_SECONDS = 3 * 24 * 60 * 60 + 6 * 60 * 60
 # The job may run two hours; a first measurement still "running" after this never finished.
 FIRST_MEASUREMENT_SECONDS = 4 * 60 * 60
 # Reasons that mean nobody knows what the file holds. The others mean "not tonight".
-_UNCHECKED = frozenset({UNREADABLE, DAMAGED, LOGIN, TOO_LARGE})
+_UNCHECKED = frozenset({UNREADABLE, UNREADABLE_CHATS, DAMAGED, LOGIN, NEW_SHAPE, TOO_LARGE})
 # Printed even at zero, so an absent source reads as "0 files", never as a missing line.
 ALWAYS_REPORTED = (CLAUDE_MAIN, CLAUDE_SECOND, CODEX_PLAIN, CODEX_COMPRESSED, CODEX_ARCHIVED)
 
@@ -138,14 +151,9 @@ class PendingDecision:
 
 PENDING: tuple[PendingDecision, ...] = (
     PendingDecision(
-        "t3 database",
-        ".t3/userdata/state*.sqlite",
-        "too large for the daily archive, and it also holds login sessions",
-    ),
-    PendingDecision(
-        "cursor app database",
-        f"{_APP_SUPPORT}/Cursor/User/globalStorage/state.vscdb",
-        "keeps the account's login tokens in the same file as its chats",
+        "t3 database of the first version",
+        ".t3/userdata/state.sqlite",
+        "it also holds login sessions; T3 copied it into its present database, which has a row of its own",
     ),
 )
 
@@ -490,6 +498,28 @@ class _Listed:
         for source in sources:
             grouped.setdefault((source.root_index, sqlite_main(source.path.as_posix())), []).append(source)
         self.units = list(grouped.values())
+        self.weekly = {
+            unit[0].tool: found for unit in self.units if unit[0].root.weekly and (found := self._week(unit[0], state))
+        }
+
+    def _week(self, source: SourceFile, state: Mapping[str, Any]) -> dict[str, Any] | None:
+        """Where a weekly store with a good upload stands; None when it never had one."""
+        entry = self._held(source)
+        if entry is None:
+            return None
+        due = not self._is_current([source]) and not is_resting(entry, state, now=self.now)
+        since = self._waiting_since(source.path.as_posix())
+        return {
+            "sent_at": datetime.fromtimestamp(uploaded_at(entry, self.receipts), UTC).isoformat(),
+            "due": due,
+            # Late is the same three nights as for every other store, counted from the first night it was due.
+            "late": due and self.now - since >= THREE_NIGHTS_SECONDS,
+        }
+
+    def _waiting_since(self, path: str, archived_at: float = 0) -> float:
+        """The first night a store was due. A date still to come is a wrong clock's and says nothing."""
+        known = self.memory.unarchived.get(path, self.now)
+        return max((at for at in (known, archived_at) if 0 < at <= self.now), default=self.now)
 
     def _held(self, source: SourceFile) -> dict[str, Any] | None:
         """The entry of an archive that Drive has with the right checksum, of this file or an older one."""
@@ -497,7 +527,12 @@ class _Listed:
         return entry if entry is not None and archive_holds(entry, self.receipts, self.drive) else None
 
     def in_backup(self, unit: Sequence[SourceFile]) -> bool:
-        """SQLite rebuilds a ``-shm``, so that one does not have to match."""
+        """A weekly store counts with last week's copy until the next one is late."""
+        week = self.weekly.get(unit[0].tool)
+        return self._is_current(unit) or (week is not None and not week["late"])
+
+    def _is_current(self, unit: Sequence[SourceFile]) -> bool:
+        """The archive has the file as it is now. SQLite rebuilds a ``-shm``, so that one does not have to match."""
         for source in unit:
             entry = self._held(source)
             if (entry is None or (entry.get("mtime"), entry.get("size")) != (source.mtime, source.size)) and (
@@ -528,7 +563,7 @@ class _Listed:
         broken: dict[str, list[Any]] = {}
         counts: Counter[str] = Counter()
         for unit in self.units:
-            if self.in_backup(unit):
+            if self._is_current(unit):
                 continue
             for source in unit:
                 path = source.path.as_posix()
@@ -561,14 +596,17 @@ class _Listed:
         counts: Counter[str] = Counter()
         for unit in self.units:
             path = sqlite_main(unit[0].path.as_posix())
-            if self.in_backup(unit):
+            week = self.weekly.get(unit[0].tool)
+            if self._is_current(unit) or (week and not week["due"]):
                 continue
             held = self._held(unit[0])
             finished = self.now - max(source.mtime for source in unit) > SETTLED_SECONDS
             if held is None and finished and unit[0].root.added:
                 continue
-            since = max(self.memory.unarchived.get(path, self.now), (held or {}).get("archived_at", 0))
+            since = self._waiting_since(path, (held or {}).get("archived_at", 0))
             unarchived[path] = since
+            if week:
+                continue  # Said with the date of its last copy.
             counts[unit[0].tool] += self.now - since >= THREE_NIGHTS_SECONDS
         self.memory.unarchived = unarchived
         return dict(+counts)
@@ -577,8 +615,14 @@ class _Listed:
         """What the archived copies of the stores do not have, per tool, with the names of the emptied tables."""
         tables: dict[str, list[str]] = {}
         values: Counter[str] = Counter()
+        not_copied: dict[str, dict[str, int]] = {}
+        new: dict[str, set[str]] = {}
         for unit in self.units:
             entry = self.entries.get(unit[0].resolved) or {}
+            if entry.get("not_copied"):
+                not_copied[unit[0].tool] = entry["not_copied"]
+            if entry.get("new_names"):
+                new[unit[0].tool] = set(entry["new_names"])
             tables.setdefault(unit[0].tool, []).extend(entry.get("login_tables", ()))
             values[unit[0].tool] += entry.get("login_values", 0)
         return {
@@ -589,13 +633,15 @@ class _Listed:
                 if names
             },
             "login_values_left_out": dict(+values),
+            "not_copied": not_copied,
+            "new_in_stores": {tool: sorted(names) for tool, names in new.items()},
         }
 
     def left_for_later(self, left_out: Mapping[str, str]) -> dict[str, dict[str, int]]:
         counts: dict[str, dict[str, int]] = {}
         for unit in self.units:
             reason = next((left_out[s.path.as_posix()] for s in unit if s.path.as_posix() in left_out), None)
-            if reason and reason not in _UNCHECKED and not self.in_backup(unit):
+            if reason and reason not in _UNCHECKED and not self._is_current(unit):
                 row = counts.setdefault(reason, {})
                 row[unit[0].tool] = row.get(unit[0].tool, 0) + 1
         return counts
@@ -643,11 +689,14 @@ def measure(
         "measured_at": datetime.fromtimestamp(now, UTC).isoformat(),
         "duration_ms": int((time.monotonic() - started) * 1000),
         "tools": listed.counts(),
+        # Of these only some tables and fields go up, so their number says nothing about the rest.
+        "copied_in_part": sorted({unit[0].tool for unit in listed.units if unit[0].root.rules is not None}),
         "second_claude_account_is_link": second_account_link(home),
         "uncovered": found["uncovered"],
         "stale": listed.stale(),
         "unchecked": dict(Counter(found["unchecked"]) + Counter(listed.unchecked(left_out))),
         "overdue": listed.overdue(),
+        "weekly": listed.weekly,
         "decision_pending": {item.name: item.reason for item in pending if any(home.glob(item.pattern))},
         "incomplete": sorted(search.partial),
         "nights_unfinished": dict(memory.unfinished),
@@ -658,6 +707,7 @@ def measure(
         "left_out_by_folder": dict(skipped.folder_names),
         **listed.logins(),
         "links_outside_home": dict(skipped.links_outside),
+        "links_and_databases": dict(skipped.links_and_stores),
         "drive_listing_failed": bool(state.get("drive_listing_failed")),
         "drive_listed_at": datetime.fromtimestamp(state["drive_listed_at"], UTC).isoformat()
         if state.get("drive_listed_at")
@@ -771,6 +821,15 @@ def judge(document: Mapping[str, Any] | None, *, now: datetime, due: bool = Fals
             red.append("finished sessions in no archive: " + ", ".join(document["stale"]))
         if document["overdue"]:
             red.append(f"in no archive for three nights: {_per_tool(document['overdue'])}")
+        # A file from before there were weekly stores does not have this one.
+        for tool, week in sorted(document.get("weekly", {}).items()):
+            sent = f"{tool}, last sent {week['sent_at'][:10]}"
+            if week["late"]:
+                red.append(f"weekly copy is due: {sent}")
+            elif week["due"]:
+                notes.append(f"weekly copy did not go up, the next run tries again: {sent}")
+        if ahead := document.get("stores_dated_ahead"):
+            notes.append(f"the last copy has a date in the future, so a new one is due now: {', '.join(ahead)}")
         if listed_at := document["drive_listed_at"]:
             by_date = f"counted by the Drive listing of {listed_at[:10]}, the last one that worked"
             if age(listed_at) > OLDEST_LISTING_SECONDS:
@@ -805,9 +864,14 @@ def judge(document: Mapping[str, Any] | None, *, now: datetime, due: bool = Fals
             notes.append(f"databases in a format of their own, not looked into: {_per_tool(document['not_sqlite'])}")
         if document["links_outside_home"]:
             notes.append(f"links out of the home folder, not followed: {_per_tool(document['links_outside_home'])}")
+        if found := document.get("links_and_databases"):
+            notes.append(f"links and databases among a tool's files, not backed up there: {_per_tool(found)}")
         for tool, names in sorted(document["login_table_names"].items()):
             if chats := [name for name in names if _CHAT_NAME.search(name)]:
                 notes.append(f"emptied as login tables, though the name says chats: {tool} {', '.join(chats)}")
+        # A file from before there were rules for stores does not have this one.
+        for tool, names in sorted(document.get("new_in_stores", {}).items()):
+            notes.append(f"new in the {tool}, not backed up until someone looks at it: {', '.join(names)}")
         for reason, tools in sorted(document["left_for_later"].items()):
             notes.append(f"left out tonight, {reason}: {_per_tool(tools)}")
     except (KeyError, TypeError, ValueError, AttributeError):
@@ -821,8 +885,10 @@ def coverage_lines(document: Mapping[str, Any] | None) -> list[str]:
         return ["sessions: not measured yet; the next transcript backup measures them"]
     if not isinstance(document.get("tools"), dict):
         return []  # judge() has already said what is wrong with it.
+    in_part = document.get("copied_in_part", ())
     lines = [
-        f"sessions: {tool}: {row['on_disk']} on disk, {row['in_backup']} in the backup"
+        f"sessions: {tool}: {row['on_disk']} on disk, {row['in_backup']} "
+        + ("with a part copy on Drive" if tool in in_part else "in the backup")
         for tool, row in sorted(document["tools"].items())
     ]
     for key, text in (
@@ -831,11 +897,16 @@ def coverage_lines(document: Mapping[str, Any] | None) -> list[str]:
         ("login_tables_left_out", "login tables emptied in the archived stores"),
         ("login_values_left_out", "login values left out of other tables"),
         ("links_outside_home", "links out of the home folder, not followed"),
+        ("links_and_databases", "links and databases among a tool's files, not backed up there"),
     ):
         if document.get(key):
             lines.append(f"sessions: {text}: {_per_tool(document[key])}")
     for tool, names in sorted(document.get("login_table_names", {}).items()):
         lines.append(f"sessions: emptied login tables of {tool}: {', '.join(names)}")
+    for tool, counts in sorted(document.get("not_copied", {}).items()):
+        lines.append(f"sessions: in the {tool}, but not in its copy (rows, or values in them): {_per_tool(counts)}")
+    for tool, week in sorted(document.get("weekly", {}).items()):
+        lines.append(f"sessions: {tool}: goes up once a week, last sent {week['sent_at'][:10]}")
     return [*lines, f"sessions: second Claude account is a link: {document.get('second_claude_account_is_link')}"]
 
 

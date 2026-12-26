@@ -7,22 +7,24 @@ checks that none of them moved meanwhile, and opens the copy. The copy is thrown
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import hashlib
 import os
 import re
 import shutil
 import sqlite3
-import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
+from collections import Counter
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .backup_daily import BackupTimeoutError
+from .store_rules import JsonKeeper, StoreRules, TableRule, Unreadable, shown
 
 # Why a store or file is not in tonight's archive. These words reach the log and the health row.
 UNREADABLE = "cannot be read"
@@ -31,9 +33,11 @@ CHANGING = "kept changing while it was copied"
 NO_ROOM = "no free disk space for a copy"
 TOO_LARGE = "too large to look into"
 LOGIN = "its logins could not be removed"
+NEW_SHAPE = "its conversations are not where they were"
+UNREADABLE_CHATS = "some of its conversations cannot be read"
 
 _WAITS = (0.0, 0.1, 0.3, 1.0, 2.0)  # before each attempt, while the tool keeps writing
-_CLONE_BYTES = 64 * 1024 * 1024  # from this size a clone is worth starting a process
+_CLONE_BYTES = 64 * 1024 * 1024  # from this size a clone is worth it for a store that may also be copied
 FREE_FLOOR_BYTES = 2 * 1024**3
 _PROGRESS_STEPS = 100_000
 COPY_PREFIX = ".store-"  # a private copy's folder in the staging folder
@@ -130,37 +134,51 @@ def live_digest(store: Path) -> str:
     return digest.hexdigest()
 
 
-def _copy_file(source: Path, target: Path) -> None:
-    """A clone takes no space and no time, so a big store has no chance to change halfway."""
-    if sys.platform == "darwin" and source.stat().st_size >= _CLONE_BYTES:
-        if subprocess.run(["/bin/cp", "-c", str(source), str(target)], capture_output=True).returncode == 0:
-            target.chmod(0o600)
-            return
+def _clone(source: Path, target: Path) -> bool:
+    """A clone takes no space and no time. Not ``cp -c``: where it cannot clone it copies, and says nothing."""
+    if sys.platform != "darwin":
+        return False
+    if ctypes.CDLL(None).clonefile(os.fsencode(source), os.fsencode(target), 0) != 0:
+        return False
+    target.chmod(0o600)
+    return True
+
+
+def _copy_file(source: Path, target: Path, room: Callable[[], int] | None = None) -> None:
+    """With ``room``, a full copy is made only when that many bytes may be taken; it is asked right before."""
+    size = source.stat().st_size
+    if (room is not None or size >= _CLONE_BYTES) and _clone(source, target):
+        return
+    if room is not None and size > room():
+        raise LeftOut(NO_ROOM)
     shutil.copyfile(source, target)
 
 
-def _copy_once(store: Path, target: Path) -> bool:
+def _copy_once(store: Path, target: Path, room: Callable[[], int] | None = None) -> bool:
     """Copy a store with its log and journal; False when any of them changed meanwhile."""
     before = _identity(store)
     for part, copy in zip(_parts(store), _parts(target)):
         copy.unlink(missing_ok=True)
         try:
-            _copy_file(part, copy)
+            _copy_file(part, copy, *([] if room is None else [room]))
         except FileNotFoundError:
             if part == store:
                 raise
     return _identity(store) == before
 
 
-def _copy_settled(store: Path, target: Path) -> tuple[float, int]:
-    """Copy a store between two of its tool's writes; returns ``live_stat`` of what was copied."""
+def _copy_settled(store: Path, target: Path, *, room: Callable[[], int] | None = None) -> tuple[float, int]:
+    """Copy a store between two of its tool's writes; returns ``live_stat`` of what was copied.
+
+    Its size has to be free twice, for this copy and for the compact file made from it. A store with ``room``
+    can be far larger than what is taken from it: a clone of it needs none, and the new file has its own limit.
+    """
     for wait in _WAITS:
         time.sleep(wait)
         copied = live_stat(store)  # Before the copy: a write in between costs one more copy tomorrow, no row.
-        # Room for the copy and, beside it, the compact file made from it.
-        if shutil.disk_usage(target.parent).free < 2 * copied[1] + FREE_FLOOR_BYTES:
+        if room is None and shutil.disk_usage(target.parent).free < 2 * copied[1] + FREE_FLOOR_BYTES:
             raise LeftOut(NO_ROOM)
-        if _copy_once(store, target):
+        if _copy_once(store, target, *([] if room is None else [room])):
             return copied
     raise LeftOut(CHANGING)
 
@@ -306,28 +324,151 @@ class CleanCopy:
     live_sha256: str
     login_tables: tuple[str, ...]  # the ones that had rows; empty in the copy
     login_values: int  # replaced in other tables
+    # Of a store with rules: {table or kind of row: rows that are not in the copy}, and which of these are new.
+    not_copied: dict[str, int] = field(default_factory=dict)
+    new_names: tuple[str, ...] = ()
+
+
+_TYPES = frozenset({"TEXT", "INTEGER", "REAL", "BLOB"})
+
+
+def _ordinary_tables(connection: sqlite3.Connection, schema: str) -> list[str]:
+    """No search index, and none of an index's helper tables."""
+    found = connection.execute(f"SELECT name, rootpage FROM {schema}.sqlite_master WHERE type='table'").fetchall()
+    virtual = tuple(f"{name}_" for name, page in found if not page)
+    return [
+        name for name, page in found if page and not name.lower().startswith("sqlite_") and not name.startswith(virtual)
+    ]
+
+
+def _copy_table(connection: sqlite3.Connection, table: str, rule: TableRule) -> tuple[dict[str, int], list[str]]:
+    """Copy what ``rule`` names: ({kind of row left out: rows}, the columns nobody knows).
+
+    The new table is described in our own words: a default, a check or a name in the app's own description can
+    hold anything.
+    """
+    source = f"live.{quoted(table)}"
+    if connection.execute(f"PRAGMA live.quick_check({quoted(table)})").fetchone() != ("ok",):
+        raise LeftOut(DAMAGED)
+    declared = {
+        name: kind.upper() for _, name, kind, *_ in connection.execute(f"PRAGMA live.table_xinfo({quoted(table)})")
+    }
+    kept = rule.columns | set(rule.json_columns)
+    if not kept <= declared.keys():
+        raise LeftOut(NEW_SHAPE)
+    kind, where, skipped = "''", "", {}
+    if rule.kind_column:
+        column = kind = quoted(rule.kind_column)
+        if rule.kind_ends_at:
+            kind = f"substr({column}, 1, max(instr({column}, '{rule.kind_ends_at}') - 1, 0))"
+        kind = f"(CAST({kind} AS TEXT) COLLATE BINARY)"
+        known = ", ".join(f"'{name}'" for name in rule.kinds)
+        where = f" WHERE {kind} IN ({known})"
+        for name, rows in connection.execute(
+            f"SELECT CAST({kind} AS BLOB), count(*) FROM {source} "  # noqa: S608
+            f"WHERE {kind} IS NULL OR {kind} NOT IN ({known}) GROUP BY 1"
+        ):
+            label = f"{table}: {shown(name or '')}"
+            skipped[label] = skipped.get(label, 0) + rows
+    columns = [name for name in declared if name in kept]
+    values = []
+    for name in columns:
+        column = quoted(name)
+        if name in rule.json_columns:
+            json_kept = f"keep_json('{table}', '{name}', {kind}, CAST({column} AS BLOB))"
+            column = f"CASE typeof({column}) WHEN 'blob' THEN CAST({json_kept} AS BLOB) ELSE {json_kept} END"
+        values.append(column)
+    described = (f"{quoted(name)} {declared[name] if declared[name] in _TYPES else ''}" for name in columns)
+    connection.execute(f"CREATE TABLE main.{quoted(table)} ({', '.join(described)})")
+    connection.execute(
+        f"INSERT INTO main.{quoted(table)} ({', '.join(map(quoted, columns))}) "  # noqa: S608
+        f"SELECT {', '.join(values)} FROM {source}{where}"
+    )
+    return skipped, [f"{table}.{shown(name)}" for name in declared.keys() - kept - rule.left_out]
+
+
+def _copy_by_rules(raw: Path, clean: Path, rules: StoreRules, room: int) -> tuple[dict[str, int], tuple[str, ...]]:
+    """Write a new file with only what ``rules`` name; what they do not name is never written to it.
+
+    It has no other table, and no index, trigger or search table: a search table has the words of what was
+    left out.
+    """
+    with closing(_connect(clean)) as connection:
+        keeper = JsonKeeper(rules)
+        connection.create_function("keep_json", 4, keeper, deterministic=True)
+        connection.execute("PRAGMA journal_mode=OFF")
+        page_bytes = connection.execute("PRAGMA page_size").fetchone()[0]
+        connection.execute(f"PRAGMA max_page_count={max(1, room // page_bytes)}")  # Beyond it: "disk is full".
+        connection.execute("ATTACH DATABASE ? AS live", (str(raw),))
+        tables = _ordinary_tables(connection, "live")
+        if not rules.tables.keys() <= set(tables):
+            raise LeftOut(NEW_SHAPE)
+        not_copied: Counter[str] = Counter()
+        new: list[str] = []
+        connection.execute("BEGIN")
+        for table in tables:
+            if rule := rules.tables.get(table):
+                try:
+                    skipped, new_columns = _copy_table(connection, table, rule)
+                except sqlite3.Error:
+                    if isinstance(keeper.stopped, Unreadable):  # The place helps whoever looks into it.
+                        print(f"Not copied, a conversation cannot be read: {keeper.stopped}", file=sys.stderr)
+                        raise LeftOut(UNREADABLE_CHATS) from None
+                    if keeper.stopped is not None:
+                        raise keeper.stopped from None
+                    raise
+                new += new_columns
+                not_copied.update(skipped)
+            else:
+                rows = connection.execute(f"SELECT count(*) FROM live.{quoted(table)}").fetchone()[0]  # noqa: S608
+                not_copied[shown(table)] += rows
+        connection.execute("COMMIT")
+        connection.execute("DETACH DATABASE live")
+        if connection.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
+            raise LeftOut(DAMAGED)
+        new += [name for name in +not_copied if rules.is_new(name)]
+        return dict(+(not_copied + keeper.counted)), tuple(sorted(new))
 
 
 @contextmanager
-def clean_copy(store: Path, scratch: Path) -> Iterator[CleanCopy]:
+def clean_copy(
+    store: Path, scratch: Path, *, rules: StoreRules | None = None, room: Callable[[], int] | None = None
+) -> Iterator[CleanCopy]:
     """The store as one checked file: the log's rows are in it, the logins and their bytes are not.
 
     ``VACUUM INTO`` writes only live rows into a new file, so nothing of a removed login is left in
     free pages. It keeps row ids, the user version and full-text tables.
+
+    With ``rules`` the file has only what they name (``_copy_by_rules``). ``room`` then says how many bytes may be
+    taken at that moment: all of them for the first copy, where the disk cannot clone, and after that half of
+    them for the file, because the archive it goes into needs the other half.
     """
+    if rules is not None and room is None:
+
+        def room() -> int:
+            return shutil.disk_usage(scratch).free - FREE_FLOOR_BYTES
+
     with tempfile.TemporaryDirectory(prefix=COPY_PREFIX, dir=scratch) as folder:
         raw, clean = Path(folder) / "raw.db", Path(folder) / "clean.db"
         with _source_errors():
-            mtime, size = _copy_settled(store.resolve(), raw)
+            store = store.resolve()
+            mtime, size = _copy_settled(store, raw, room=room)
             digest = live_digest(raw)
-            with closing(_connect(raw)) as connection:
-                if connection.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
-                    raise LeftOut(DAMAGED)
-                login_tables, login_values = _remove_logins(connection)
-                connection.execute("VACUUM INTO ?", (str(clean),))
+            if rules is not None:
+                if (left := room() // 2) <= 0:
+                    raise LeftOut(NO_ROOM)
+                not_copied, new_names = _copy_by_rules(raw, clean, rules, left)
+                copy = CleanCopy(clean, mtime, size, digest, (), 0, not_copied, new_names)
+            else:
+                with closing(_connect(raw)) as connection:
+                    if connection.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
+                        raise LeftOut(DAMAGED)
+                    login_tables, login_values = _remove_logins(connection)
+                    connection.execute("VACUUM INTO ?", (str(clean),))
+                copy = CleanCopy(clean, mtime, size, digest, tuple(login_tables), login_values)
             for part in _parts(raw):
                 part.unlink(missing_ok=True)
-        yield CleanCopy(clean, mtime, size, digest, tuple(login_tables), login_values)
+        yield copy
 
 
 @contextmanager

@@ -957,7 +957,8 @@ weekly maintenance and retains its independent remote verification contract.
 
 ### Transcript backup: old files of an added source
 
-`BRAINLAYER_JSONL_BACKUP_BACKLOG_PART_BYTES` (default `1073741824`, 1 GiB before compression) bounds one
+`BRAINLAYER_JSONL_BACKUP_WEEKLY_NOW=1` on a run by hand sends T3's database although its week is not over
+([Backup Strategy](backup-strategy.md)). `BRAINLAYER_JSONL_BACKUP_BACKLOG_PART_BYTES` (default `1073741824`, 1 GiB before compression) bounds one
 archive of old files that a newly added source brings along. See
 [Backup Strategy](backup-strategy.md#old-files-of-an-added-source).
 
