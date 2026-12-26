@@ -28,7 +28,8 @@ NOTHING = {"files": None, "tools": []}
 def measurement(home: Path, **changes) -> dict:
     document = session_coverage.measure({}, home=home, scratch=home)
     document["backlog"] = session_coverage.backlog_progress(None, waiting=0, parts=0, problem=None)
-    return {**document, **changes}
+    # One clock for the whole file: a suite that reaches it minutes after the import must not age the documents.
+    return {**document, "measured_at": NOW.isoformat(), **changes}
 
 
 @pytest.fixture
@@ -43,12 +44,12 @@ def badge(document: dict | None, *, copy_hours: float | None = 2, measured: bool
     result.session_coverage, result.session_coverage_notes = document, notes
     if red:
         result.issues.append(HealthIssue(session_coverage.GAP_CODE, "critical", "; ".join(red)))
-    _, shown, context = classify_issues(result)
+    _, shown, context = classify_issues(result, now=now)
     facts = Facts(
         now=now,
         transcripts_verified_at=None if copy_hours is None else now - timedelta(hours=copy_hours),
         transcripts_uncovered=bool(red) if measured else UNOBSERVED,
-        transcripts_missing=missing_sessions(document),
+        transcripts_missing=missing_sessions(document, now=now),
         check_notes=context,
         notes=shown,
     )
