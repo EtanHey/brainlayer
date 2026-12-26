@@ -902,3 +902,165 @@ def test_only_verified_replacement_continuous_jobs_start_during_consolidation(tm
         supervisor.keg_path = verified
         with pytest.raises(RuntimeError, match="starts verified continuous job"):
             supervisor._start(watch)
+
+
+def test_idle_activation_starts_per_day(monitor, monkeypatch):
+    import asyncio
+
+    from brainlayer import supervisor_jobs
+    from brainlayer.service_supervisor import Supervisor
+
+    worker, info, _, _ = monitor
+    app = info.parents[1]
+    monkeypatch.setenv("HOME", str(worker.state.parent))
+    agents = worker.state.parent / "Library/LaunchAgents"
+    agents.parent.mkdir()
+    worker.agents.rename(agents)
+    path = worker.state.with_name("control.sock")
+    state = path.with_name("brainbar-activation.json")
+    state.with_suffix(".lock").touch()
+    state.write_text(json.dumps({"identity": {"app": str(app), **auto.app_identity(app)}, "stage": "ready"}))
+    monkeypatch.setattr(supervisor_jobs.sys, "platform", "darwin")
+    child = supervisor_jobs.with_brainbar_monitor({}, path)["brainbar-activation"]
+    supervisor = Supervisor({"brainbar-activation": child}, path)
+    starts = []
+
+    def start(component):
+        starts.append(now)
+        code = {86400: 75, 86405: 1, 86410: -9}.get(now, 0)
+        component.process = SimpleNamespace(poll=lambda: code, returncode=code)
+
+    async def reap(component):
+        component.process = None
+
+    async def inline(operation, *args, **kwargs):
+        return operation(*args)
+
+    monkeypatch.setattr(supervisor, "_blocking", inline)
+    monkeypatch.setattr(supervisor, "_start", start)
+    monkeypatch.setattr(supervisor, "_reap", reap)
+
+    async def day():
+        nonlocal now
+        for now in range(0, 86425, 5):
+            await supervisor._start_pending(child)
+            if child.process:
+                supervisor._record_exit(child)
+                await child.cleanup
+                child.cleanup = None
+
+    now = 0
+    monkeypatch.setattr(auto, "time", SimpleNamespace(time=lambda: now, monotonic=lambda: now))
+    asyncio.run(day())
+    assert "--report-ready" in child.argv
+    assert starts[:480] == list(range(0, 86400, 180))
+    assert starts[480:] == [86400, 86405, 86410, 86415]
+
+
+@pytest.fixture
+def ready_check(monitor):
+    worker, info, _, _ = monitor
+    app = info.parents[1]
+    worker.state.write_text(json.dumps({"identity": {"app": str(app), **auto.app_identity(app)}, "stage": "ready"}))
+    assert worker.tick() is True
+    check = auto.ActivationCheck(worker.agents, worker.state, worker.update_root)
+    assert not check.skip()
+    check.ready = worker.tick()
+    assert check.skip()
+    return check
+
+
+@pytest.mark.parametrize(
+    "event", ["missing", "corrupt", "fifo", "attempted", "failed", "info", "plist", "scan", "brew", "update"]
+)
+def test_activation_change_requires_next_pass(ready_check, monitor, event):
+    worker, info, _, _ = monitor
+    if event in ("missing", "fifo"):
+        worker.state.unlink()
+        if event == "fifo":
+            os.mkfifo(worker.state)
+    elif event == "corrupt":
+        worker.state.write_text("{")
+    elif event in ("attempted", "failed"):
+        worker.state.write_text(json.dumps({"stage": event}))
+    elif event == "info":
+        info.write_bytes(plistlib.dumps({"CFBundleShortVersionString": "2"}))
+    elif event == "plist":
+        (worker.agents / f"{JOBS[1][0]}.plist").unlink()
+    else:
+        worker.state.with_suffix(f".{event}.json").write_text("{}")
+    assert not ready_check.skip()
+    assert not ready_check.skip()  # No completion yet.
+
+
+def test_activation_replacement_during_look(ready_check, monitor, monkeypatch):
+    _, info, _, _ = monitor
+    binary = info.parent / "MacOS/BrainBar"
+    snapshot = ready_check._snapshot
+
+    def replace_after_stat():
+        before = snapshot()
+        replacement = binary.with_suffix(".new")
+        replacement.touch()
+        replacement.replace(binary)
+        return before
+
+    monkeypatch.setattr(ready_check, "_snapshot", replace_after_stat)
+    assert ready_check.skip()
+    assert not ready_check.skip()
+
+
+@pytest.mark.parametrize("delta", [-1, 3600])
+def test_activation_wall_jump_forces_full_check(ready_check, monkeypatch, delta):
+    monkeypatch.setattr(auto.time, "time", lambda: ready_check.wall + delta)
+    assert not ready_check.skip()
+
+
+def test_busy_activation_and_brew_are_not_ready(ready_check, monitor, monkeypatch):
+    worker, _, calls, _ = monitor
+    with worker.state.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert not ready_check.skip()
+        assert not worker.tick()
+    monkeypatch.setattr(auto, "brew_processes", lambda: ["brew"])
+    assert not worker.tick()
+    assert not calls
+
+
+@pytest.mark.parametrize("case", ["ready", "brew", "failed", "busy"])
+def test_main_reports_only_confirmed_ready_builds(monitor, monkeypatch, case):
+    worker, info, calls, _ = monitor
+    app = info.parents[1]
+    stage = "failed" if case == "failed" else "ready"
+    worker.state.write_text(json.dumps({"identity": {"app": str(app), **auto.app_identity(app)}, "stage": stage}))
+    if case == "brew":
+        monkeypatch.setattr(auto, "brew_processes", lambda: ["brew"])
+    # Give the CLI only the invented worker and a private environment. The
+    # process-wide socket guard remains in force for this test and its children.
+    monkeypatch.setattr(auto, "AutoActivator", lambda agents, state: worker)
+    monkeypatch.setattr(auto, "os", SimpleNamespace(environ={}))
+    argv = ["activation", "--state", str(worker.state)]
+    with worker.state.with_suffix(".lock").open("a") as lock:
+        if case == "busy":
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        monkeypatch.setattr(sys, "argv", argv)
+        assert auto.main() is None
+        monkeypatch.setattr(sys, "argv", [*argv, "--report-ready"])
+        if case == "ready":
+            assert auto.main() is None
+        else:
+            with pytest.raises(SystemExit) as result:
+                auto.main()
+            assert result.value.code == 75
+    assert not calls
+
+
+def test_activation_rewrite_with_restored_size_and_mtime(ready_check, monitor):
+    _, info, _, _ = monitor
+    before = info.stat()
+    info.write_bytes(info.read_bytes().replace(b"1.5.99", b"1.6.00"))
+    os.utime(info, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = info.stat()
+    assert (after.st_ino, after.st_size, after.st_mtime_ns) == (before.st_ino, before.st_size, before.st_mtime_ns)
+    assert after.st_ctime_ns != before.st_ctime_ns
+    assert not ready_check.skip()

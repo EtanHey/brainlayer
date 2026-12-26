@@ -24,6 +24,7 @@ if str(SRC_DIR) not in sys.path:
 
 from brainlayer import number_mask
 from brainlayer.chunk_write import insert_canonical_chunk
+from brainlayer.pipeline import secret_scrub
 
 PENDING_DIR = Path.home() / ".brainlayer" / "pending"
 QUEUE_DIR = Path.home() / ".brainlayer" / "queue"
@@ -133,20 +134,32 @@ def main():
         conn.close()
 
     except Exception as exc:
-        if number_mask.enabled():
-            # The failure may be the number mask, so say so, without the text.
-            logger.warning("Stop hook could not store the turn (%s); queued for the drain", type(exc).__name__)
-        # Fallback: write to queue
+        # Preserve the original identity for retries, but never persist the raw turn.
+        try:
+            clean, findings = secret_scrub.scrub_for_storage(content)
+            clean_project, _ = secret_scrub.scrub_for_storage(project)
+            entry = {
+                "chunk_id": chunk_id,
+                "session_id": session_id,
+                "content": clean,
+                "content_hash": id_digest,
+                "project": clean_project,
+                "timestamp": time.time(),
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "metadata": findings,
+                **number_mask.masked_fields("content"),
+            }
+        except Exception as scrub_error:
+            logger.warning("Stop hook refused turn (%s). Transcript retained as source", type(scrub_error).__name__)
+            entry = {
+                "kind": "hook_refused",
+                "session_id": session_id,
+                "length": len(content),
+                "error": type(scrub_error).__name__,
+            }
+        else:
+            logger.warning("Stop hook could not store the turn (%s). Queued for drain", type(exc).__name__)
         QUEUE_DIR.mkdir(parents=True, exist_ok=True)
-        entry = {
-            "chunk_id": chunk_id,
-            "session_id": session_id,
-            "content": content,
-            "content_hash": id_digest,
-            "project": project,
-            "timestamp": time.time(),
-            "created_at": datetime.now(timezone.utc).isoformat(),
-        }
         queue_file = QUEUE_DIR / f"{session_id}.jsonl"
         with open(queue_file, "a") as f:
             f.write(json.dumps(entry) + "\n")

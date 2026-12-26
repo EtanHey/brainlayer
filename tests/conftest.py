@@ -25,6 +25,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 _PROTECTED_TEST_HOME = Path.home().resolve()
 # Read before any fixture swaps HOME: resolving `node` needs the operator's own runtime store.
@@ -956,6 +957,11 @@ def _arm_embedding_model_refusal(monkeypatch) -> None:
     # `pipeline/style_embed.py` imports it under a try/except, neither of which loads a model.
     monkeypatch.setenv(FORBID_MODEL_LOAD_ENV, "1")
 
+    # The isolated HOME hides the real model folder from tests that lift the line above to load a
+    # fake. An exported cache folder would walk past it, as an absolute override does for paths.
+    for name in ("SENTENCE_TRANSFORMERS_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME"):
+        monkeypatch.delenv(name, raising=False)
+
     # Second net, for a model class reached without going through a brainlayer load site. Patched
     # only where the package is ALREADY imported (tests/test_semantic_style.py imports it at
     # collection time and then mocks the model) -- importing it here to patch it would be the very
@@ -980,6 +986,36 @@ def isolate_writer_telemetry(monkeypatch, tmp_path):
 def isolate_t3_runtime_state(monkeypatch, tmp_path):
     """Prevent unit provenance tests from reading the developer's live T3 app DB."""
     monkeypatch.setenv("BRAINLAYER_T3_STATE_DB", str(tmp_path / "missing-t3-state.sqlite"))
+
+
+@pytest.fixture
+def brainbar_copy(tmp_path):
+    """Start a harmless compiled program as `BrainBar.app/Contents/MacOS/BrainBar` in the scratch folder."""
+    executable = tmp_path / "BrainBar.app/Contents/MacOS/BrainBar"
+    children, built = [], set()
+
+    def start(*, path=executable, argv=None, stubborn=False):
+        if path not in built:  # A second run uses the same file, as two copies of one app do.
+            built.add(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            source = tmp_path / f"copy-{len(children)}.c"
+            ignore = "signal(SIGTERM, SIG_IGN);" if stubborn else ""
+            source.write_text(
+                "#include <signal.h>\n#include <unistd.h>\n"
+                f'int main(void) {{ {ignore} write(1, "r", 1); for (;;) pause(); }}\n'
+            )
+            path.unlink(missing_ok=True)  # Replacing a signed binary in place makes macOS kill it.
+            subprocess.check_call(["cc", "-o", str(path), str(source)], timeout=60)
+        child = subprocess.Popen(argv or [str(path)], executable=str(path), stdout=subprocess.PIPE)
+        children.append(child)
+        assert child.stdout.read(1) == b"r"
+        return child
+
+    yield SimpleNamespace(executable=executable, start=start)
+    for child in children:
+        child.kill()
+        child.wait()
+        child.stdout.close()
 
 
 @pytest.fixture

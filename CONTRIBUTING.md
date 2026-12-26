@@ -100,7 +100,7 @@ Config is in `pyproject.toml` — line length 120, Python 3.11 target.
 
 ## Adding an MCP Tool
 
-1. Add the `Tool(...)` definition to the tools list in `mcp/__init__.py`
+1. Add the `Tool(...)` definition to the tools list in `mcp/tools.py`
 2. Add the handler function (prefix with `_`)
 3. Add the routing in `call_tool`
 4. Add `ToolAnnotations` (readOnlyHint, etc.)

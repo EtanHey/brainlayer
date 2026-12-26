@@ -70,6 +70,23 @@ def test_required_transitive_runtime_dependencies_are_declared_directly() -> Non
     dependencies = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["dependencies"]
     assert any(item.startswith("idna") for item in dependencies)
     assert any(item.startswith("deprecation") for item in dependencies)
+    assert any(item.startswith("tokenizers") for item in dependencies)
+    assert any(item.startswith("safetensors") for item in dependencies)
+
+
+@pytest.mark.parametrize("library", ["tokenizers", "safetensors"])
+def test_the_wheel_check_names_a_missing_library_of_the_direct_model(tmp_path: Path, library: str) -> None:
+    """Without it the helper would start the slow way on every Mac, with one log line and no failure."""
+    source = Path(__file__).resolve().parents[1] / "src"
+    script = tmp_path / "without.py"
+    script.write_text(
+        f"import sys\nsys.path.insert(0, {str(source)!r})\nsys.modules[{library!r}] = None\n"
+        "import brainlayer.bge_direct\n",
+        encoding="utf-8",
+    )
+    result = run_target(ImportTarget.hook(script), timeout_seconds=60, sandbox_root=tmp_path / "sandbox")
+    assert result.status == "failed"
+    assert f"ModuleNotFoundError: import of {library}" in result.detail
 
 
 def test_optional_dependency_loader_preserves_transitive_module_failure(monkeypatch: pytest.MonkeyPatch) -> None:

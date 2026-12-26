@@ -31,7 +31,6 @@
   "src/brainlayer/jobs.py",
   "src/brainlayer/kg/__init__.py",
   "src/brainlayer/launchd_primitive.py",
-  "src/brainlayer/mcp/__init__.py",
   "src/brainlayer/mcp/_shared.py",
   "src/brainlayer/mcp/enrich_handler.py",
   "src/brainlayer/mcp/entity_handler.py",

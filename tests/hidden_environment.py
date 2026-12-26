@@ -98,7 +98,7 @@ def _hide_values(text):
 
 
 def _without_ends(text):
-    """pytest keeps both ends of a long value, as in ``'plan...7f3a'``: what follows the dots goes too."""
+    """pytest keeps both ends of a long value, as in ``'plan...z9qx'``: what follows the dots goes too."""
     ends = collections.defaultdict(set)
     for value in _secret:
         for form in (value, repr(value)[1:-1], json.dumps(value)[1:-1]):

@@ -120,9 +120,10 @@ which scan served those requests.
 The fast helper mirrors the default sqlite-vec 0.1.6 or 0.1.9 binary layout
 in one process-wide matrix. Each active row needs 128 vector bytes and an
 8-byte rowid. At 2 million rows that is about 259 MiB. The limits are
-2,621,440 active rows (340 MiB) and 5,242,880 physical slots, including
-holes. These figures cover the matrix only. The distance array and its
-partition copy each need up to 5 MiB. XOR uses blocks of 16,384 rows
+7,340,032 active rows (952 MiB) and 14,680,064 physical slots, including
+holes. These figures cover the matrix only, not the model or the rest of
+the helper. The distance array and its partition copy each need up to
+14 MiB. XOR uses blocks of 16,384 rows
 (2 MiB each), with additional block-sized arithmetic temporaries on NumPy
 1.x. Cutoff ties are read in blocks and at most 4,096 winners reach SQL.
 

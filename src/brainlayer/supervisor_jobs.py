@@ -16,6 +16,7 @@ import stat
 import sys
 from pathlib import Path
 
+from .brainbar_auto_activation import ActivationCheck
 from .brainbar_update_custody import update_root
 from .paths import supervisor_socket_path
 from .service_supervisor import Component, Supervisor
@@ -217,14 +218,18 @@ def with_brainbar_monitor(components, path):
         for key in ("BRAINLAYER_FORBID_BRAINBAR_SOCKET", "BRAINBAR_UPDATE_ROOT"):
             if key in os.environ:
                 monitor_env[key] = os.environ[key]
+        root = update_root()
+        state = path.with_name("brainbar-activation.json")
         components["brainbar-activation"] = Component(
             (
                 sys.executable,
                 "-m",
                 "brainlayer.brainbar_auto_activation",
                 "--state",
-                str(path.with_name("brainbar-activation.json")),
+                str(state),
+                "--report-ready",
             ),
+            activation_check=ActivationCheck(Path.home() / "Library/LaunchAgents", state, root),
             env=monitor_env,
             interval=5,
             run_timeout=180,
@@ -234,7 +239,6 @@ def with_brainbar_monitor(components, path):
             policy=_BACKGROUND_JOB_POLICY.copy(),
         )
         _add_backup_recovery(components, path)
-        root = update_root()
         for child in components.values():
             # All resident launches start the keg's Python bootstrap, including shell commands.
             child.update_root = root
