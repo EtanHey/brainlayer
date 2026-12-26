@@ -169,7 +169,7 @@ def test_live_clock_same_token_shrinking_lifetime_never_rewrites(tmp_path, monke
 @pytest.fixture
 def fake_google(tmp_path):
     """A token endpoint on loopback for the unpatched command: a new access token per request."""
-    state = SimpleNamespace(requests=0, extra=lambda: {}, on_request=lambda number: None)
+    state = SimpleNamespace(requests=0, extra=lambda: {}, on_request=lambda number: None, revoked=False)
     counter = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
@@ -179,8 +179,9 @@ def fake_google(tmp_path):
                 state.requests += 1
                 number = state.requests
             state.on_request(number)
-            body = json.dumps({"access_token": f"invented-{number}", "expires_in": 3599, **state.extra()}).encode()
-            self.send_response(200)
+            reply = {"access_token": f"invented-{number}", "expires_in": 3599, **state.extra()}
+            body = json.dumps({"error": "invalid_grant"} if state.revoked else reply).encode()
+            self.send_response(400 if state.revoked else 200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -200,9 +201,14 @@ def fake_google(tmp_path):
         "client_secret": "invented-secret",
     }
     state.client.write_text(json.dumps({"installed": installed}))
+
+    def stop():
+        server.shutdown()
+        server.server_close()
+
+    state.stop = stop
     yield state
-    server.shutdown()
-    server.server_close()
+    stop()
 
 
 @pytest.mark.parametrize("time_limited_grant", [False, True])
@@ -326,8 +332,11 @@ def test_a_check_saves_a_deadline_that_moved_by_more_than_a_minute(fake_google, 
     status = credential_status(
         token_path=fake_google.token, client_path=fake_google.client, alert_reporter=lambda *_: None, now=now
     )
-    expected = (deadline + timedelta(seconds=moved if saves else 0)).isoformat()
-    assert json.loads(fake_google.token.read_text())["refresh_expires_at"] == status["expires_at"] == expected
+    reported = (deadline + timedelta(seconds=moved)).isoformat()
+    assert status["expires_at"] == reported  # the answer is always Google's own, also when it is not saved
+    assert json.loads(fake_google.token.read_text())["refresh_expires_at"] == (
+        reported if saves else deadline.isoformat()
+    )
     assert status["saved_inode"] == (fake_google.token.stat().st_ino if saves else None)
 
 
@@ -337,53 +346,154 @@ def _store_deadline(fake_google, deadline):
     fake_google.token.write_text(json.dumps(stored))
 
 
-@pytest.mark.parametrize("seconds_left", [150, 30])
-def test_close_to_the_deadline_googles_answer_wins(fake_google, seconds_left):
-    """A minute of tolerance here would refuse a job Google still serves, or promise access that has ended."""
-    from brainlayer.drive_credentials import DriveCredentialError, credential_status, load_credentials
+def _stored_deadline(fake_google):
+    return json.loads(fake_google.token.read_text()).get("refresh_expires_at")
+
+
+@pytest.mark.parametrize("stored, reported", [(90, 95), (90, 150), (90, 85), (90, 30), (3600, 3660), (3601, 3661)])
+def test_the_stored_deadline_never_decides_against_google(fake_google, stored, reported):
+    """A move too small to save must still be told, and must not refuse a job in the seconds it adds."""
+    from brainlayer.drive_credentials import credential_status, load_credentials
 
     kwargs = dict(token_path=fake_google.token, client_path=fake_google.client, alert_reporter=lambda *_: None)
     now = datetime.now(UTC)
-    _store_deadline(fake_google, now + timedelta(seconds=90))
-    fake_google.extra = lambda: {"refresh_token_expires_in": seconds_left}
-    status = credential_status(**kwargs, now=now)
-    assert status["expires_at"] == (now + timedelta(seconds=seconds_left)).isoformat()
-    assert status["days_left"] == pytest.approx(seconds_left / 86400)
+    end = now + timedelta(seconds=reported)
+    _store_deadline(fake_google, now + timedelta(seconds=stored))
+    fake_google.extra = lambda: {"refresh_token_expires_in": reported}
+    assert credential_status(**kwargs, now=now)["expires_at"] == end.isoformat()
 
-    later = now + timedelta(seconds=95)
-    if seconds_left == 150:
-        fake_google.extra = lambda: {"refresh_token_expires_in": 55}
-        assert load_credentials(**kwargs, now=later).token == "invented-2"
-        assert fake_google.requests == 2
+    if reported > stored:
+        later = now + timedelta(seconds=stored + 1)
+        fake_google.extra = lambda: {"refresh_token_expires_in": reported - stored - 1}
+        creds = load_credentials(**kwargs, now=later)
+        assert creds.token == "invented-2" and fake_google.requests == 2
+        assert creds.brainlayer_refresh_expires_at == _stored_deadline(fake_google) == end.isoformat()
+
+
+@pytest.mark.parametrize("days_reported", [3, None])
+@pytest.mark.parametrize("entry", ["job", "status"])
+def test_a_deadline_from_a_slow_clock_is_put_right_by_the_next_answer(fake_google, entry, days_reported):
+    """Signed in while this Mac's clock ran days behind; with the clock corrected the deadline looks passed."""
+    from brainlayer.drive_credentials import credential_status, load_credentials
+    from brainlayer.health_facts import drive_auth_fact
+
+    now, alerts = datetime.now(UTC), []
+    kwargs = dict(
+        token_path=fake_google.token, client_path=fake_google.client, alert_reporter=lambda *args: alerts.append(args)
+    )
+    _store_deadline(fake_google, now - timedelta(days=4))
+    fake_google.extra = lambda: {} if days_reported is None else {"refresh_token_expires_in": days_reported * 86400}
+    expected = None if days_reported is None else (now + timedelta(days=days_reported)).isoformat()
+    if entry == "job":
+        assert load_credentials(**kwargs, now=now).brainlayer_refresh_expires_at == expected
     else:
-        with pytest.raises(DriveCredentialError, match="Drive access expired"):
-            load_credentials(**kwargs, now=later)
-        assert fake_google.requests == 1
+        status = credential_status(**kwargs, now=now)
+        assert (status["state"], status["expires_at"]) == ("valid", expected)
+        assert status["saved_inode"] == fake_google.token.stat().st_ino
+    assert fake_google.requests == 1
+    assert alerts == [("drive-consent", None)]
+    # The file is put right too: readers that never ask Google no longer call for a reconnect.
+    assert _stored_deadline(fake_google) == expected
+    assert drive_auth_fact(json.loads(fake_google.token.read_text()), now, []) == "ok"
+    assert credential_status(**kwargs, now=now)["saved_inode"] is None
 
 
-def test_an_older_brainbar_does_not_loop_in_the_last_hour(fake_google):
+@pytest.mark.parametrize("entry", ["job", "status"])
+def test_a_revoked_sign_in_past_its_deadline_says_when_it_expired(fake_google, entry):
+    from brainlayer.drive_credentials import DriveCredentialError, credential_status, load_credentials
+
+    now, alerts = datetime.now(UTC), []
+    deadline = now - timedelta(hours=1)
+    kwargs = dict(
+        token_path=fake_google.token, client_path=fake_google.client, alert_reporter=lambda *args: alerts.append(args)
+    )
+    _store_deadline(fake_google, deadline)
+    fake_google.revoked = True
+    before = fake_google.token.read_bytes()
+    reason = f"Drive access expired at {deadline.isoformat()}: Reconnect in BrainBar"
+    if entry == "job":
+        with pytest.raises(DriveCredentialError) as caught:
+            load_credentials(**kwargs, now=now)
+        assert str(caught.value) == reason
+    else:
+        assert credential_status(**kwargs, now=now) == {
+            "state": "invalid",
+            "reason": reason,
+            "expires_at": deadline.isoformat(),
+            "days_left": 0.0,
+        }
+    assert fake_google.requests == 1
+    assert alerts == [("drive-consent", reason)]
+    assert fake_google.token.read_bytes() == before
+
+
+def test_offline_past_the_deadline_the_status_says_expired_and_a_job_says_offline(fake_google):
+    from google.auth.exceptions import TransportError
+
+    from brainlayer.drive_credentials import credential_status, load_credentials
+
+    now, alerts = datetime.now(UTC), []
+    deadline = now - timedelta(hours=1)
+    kwargs = dict(
+        token_path=fake_google.token, client_path=fake_google.client, alert_reporter=lambda *args: alerts.append(args)
+    )
+    _store_deadline(fake_google, deadline)
+    fake_google.stop()
+    before = fake_google.token.read_bytes()
+    with pytest.raises(TransportError):
+        load_credentials(**kwargs, now=now)
+    assert alerts == []
+    status = credential_status(**kwargs, now=now)
+    reason = f"Drive access expired at {deadline.isoformat()}: Reconnect in BrainBar"
+    assert (status["state"], status["reason"], status["expires_at"]) == ("invalid", reason, deadline.isoformat())
+    assert alerts == [("drive-consent", reason)]
+    assert fake_google.token.read_bytes() == before
+
+
+@pytest.mark.parametrize("late", [(0, 1, 2, 3), (6, 0)])
+@pytest.mark.parametrize("stored_error", [-45, 0, 45])
+def test_an_older_brainbar_does_not_loop_in_the_last_hour(fake_google, late, stored_error):
     """It follows every replaced file with a new check about 5 s later, whoever replaced it."""
     from brainlayer.drive_credentials import credential_status
 
     start = datetime.now(UTC)
     deadline = start + timedelta(hours=1, seconds=40.7)
-    _store_deadline(fake_google, deadline - timedelta(seconds=45))  # wrong, within the wide tolerance
-    clock, checks, seconds, next_poll = start, 0, 0, 0
-    while seconds < 3600:
+    _store_deadline(fake_google, deadline + timedelta(seconds=stored_error))
+    checks = saves = seconds = next_poll = 0
+    while seconds < 3640:
         clock = start + timedelta(seconds=seconds)
-        # Google's whole seconds, counted 0 to 3 s before this Mac reads them.
-        reply = int((deadline - clock).total_seconds() + checks % 4)
+        # Google's whole seconds, counted some seconds before this Mac reads them.
+        reply = int((deadline - clock).total_seconds() + late[checks % len(late)])
         fake_google.extra = lambda reply=reply: {"refresh_token_expires_in": reply}
         status = credential_status(
             token_path=fake_google.token, client_path=fake_google.client, alert_reporter=lambda *_: None, now=clock
         )
+        assert status["state"] == "expiring"
+        assert abs((datetime.fromisoformat(status["expires_at"]) - deadline).total_seconds()) <= 6
         checks += 1
         if status["saved_inode"] is not None:
+            saves += 1
             seconds += 5
         else:
-            next_poll += 1800
+            next_poll = next_poll + 1800 if next_poll < 3600 else 3640
             seconds = max(seconds + 5, next_poll)
-    print(f"LAST_HOUR checks={checks}")
-    assert checks <= 4
-    stored = datetime.fromisoformat(json.loads(fake_google.token.read_text())["refresh_expires_at"])
-    assert abs((stored - deadline).total_seconds()) <= 5
+    print(f"LAST_HOUR checks={checks} saves={saves}")
+    assert saves <= 2 and checks <= 5
+
+
+def test_a_deadline_that_wavers_by_seconds_is_not_saved_per_check(fake_google):
+    from brainlayer.drive_credentials import credential_status
+
+    now, saves = datetime.now(UTC), 0
+    _store_deadline(fake_google, now + timedelta(seconds=900))
+    for check in range(8):
+        reply = 900 - 12 * check + (6 if check % 2 == 0 else 0)
+        fake_google.extra = lambda reply=reply: {"refresh_token_expires_in": reply}
+        status = credential_status(
+            token_path=fake_google.token,
+            client_path=fake_google.client,
+            alert_reporter=lambda *_: None,
+            now=now + timedelta(seconds=12 * check),
+        )
+        saves += status["saved_inode"] is not None
+    assert saves == 0

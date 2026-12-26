@@ -87,7 +87,7 @@ def disk_command(
 @backup_app.command("auth")
 def backup_auth_command(
     status: bool = typer.Option(
-        False, "--status", help="Ask Google whether the sign-in works; saves only a changed deadline."
+        False, "--status", help="Ask Google whether the sign-in works; saves only a new or corrected deadline."
     ),
     json_output: bool = typer.Option(False, "--json", help="Print one JSON result for BrainBar."),
 ) -> None:

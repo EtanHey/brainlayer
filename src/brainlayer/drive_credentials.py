@@ -28,11 +28,9 @@ DEFAULT_CLIENT_PATH = Path.home() / ".config/google-drive-mcp/gcp-oauth.keys.jso
 LEGACY_TOKEN_PATH = Path.home() / ".config/google-drive-mcp/tokens.json"
 LOGGER = logging.getLogger(__name__)
 # How far a reported grant deadline may move without being saved. Google reports whole seconds left, so
-# the same deadline shifts by a second or so per reply. In the last hour, which BrainBar's 30-minute
-# checks normally reach, a minute would decide whether a job may still run: there only that noise is left
-# out. It must be left out: a BrainBar from before `saved_inode` follows every save with a new check.
+# the same deadline shifts by some seconds per reply, and a BrainBar from before `saved_inode` follows
+# every save with a new check. The stored deadline refuses nothing by itself, so it need not be exact.
 DEADLINE_TOLERANCE_S = 60
-LAST_HOUR_DEADLINE_TOLERANCE_S = 5
 
 
 def _report_consent(reporter: Any, reason: str | None) -> None:
@@ -166,6 +164,10 @@ def _consent_deadline(data: dict[str, Any]) -> dt.datetime | None:
         raise DriveCredentialError("BrainLayer Drive consent metadata is invalid") from None
 
 
+def _expired_reason(deadline: dt.datetime) -> str:
+    return f"Drive access expired at {deadline.isoformat()}: Reconnect in BrainBar"
+
+
 def _grant_metadata(response: dict[str, Any], now: dt.datetime) -> str | None:
     seconds = response.get("refresh_token_expires_in")
     if seconds is None:
@@ -230,13 +232,12 @@ def load_credentials(
         token_data = _read_object(token, private=True)
         original_token_data = token_data.copy()
         expires = _consent_deadline(token_data)
+        passed = False
         if expires is not None:
             remaining = expires - (now or dt.datetime.now(dt.UTC)).astimezone(dt.UTC)
-            if remaining <= dt.timedelta(0):
-                reason = f"Drive access expired at {expires.isoformat()}: Reconnect in BrainBar"
-                _report_consent(alert_reporter, reason)
-                raise DriveCredentialError(reason)
-            if remaining <= dt.timedelta(hours=48):
+            # Not a refusal: this Mac's clock may have been wrong, then or now. Google decides below.
+            passed = remaining <= dt.timedelta(0)
+            if not passed and remaining <= dt.timedelta(hours=48):
                 reason = f"Drive access expires at {expires.isoformat()}: Reconnect in BrainBar"
                 LOGGER.warning(reason)
         if not token_data.get("refresh_token"):
@@ -266,8 +267,8 @@ def load_credentials(
             if isinstance(exc, TransportError):
                 raise TransportError("Drive token refresh network failure") from None
             if "invalid_grant" in str(exc).lower():
-                reason = "Drive access expired: Reconnect in BrainBar"
-                if expires is not None:
+                reason = _expired_reason(expires) if passed else "Drive access expired: Reconnect in BrainBar"
+                if expires is not None and not passed:
                     # Google revoked before our local clock ran out; name our deadline, not theirs.
                     reason += (
                         f" (Google rejected refresh; local consent deadline {expires.isoformat()}"
@@ -281,15 +282,20 @@ def load_credentials(
                     "Drive token refresh temporarily unavailable: Google's token endpoint failed retryably"
                 ) from None
             raise DriveCredentialError("Drive token refresh failed; run brainlayer backup auth") from None
-        if observed.token_response is not None and observed.token_response.get("refresh_token_expires_in") is not None:
-            lifetime = _grant_metadata(observed.token_response, now or dt.datetime.now(dt.UTC))
-            if lifetime is not None and expires is not None:
-                far = remaining > dt.timedelta(hours=1)
-                moved = abs((_consent_deadline({"refresh_expires_at": lifetime}) - expires).total_seconds())
-                if moved <= (DEADLINE_TOLERANCE_S if far else LAST_HOUR_DEADLINE_TOLERANCE_S):
-                    lifetime = None
-            if lifetime is not None:
-                token_data["refresh_expires_at"] = lifetime
+        response = observed.token_response or {}
+        reported = None
+        if response.get("refresh_token_expires_in") is not None:
+            reported = _grant_metadata(response, now or dt.datetime.now(dt.UTC))
+        if reported is not None:
+            moved = passed or expires is None
+            if not moved:
+                fresh = _consent_deadline({"refresh_expires_at": reported})
+                moved = abs((fresh - expires).total_seconds()) > DEADLINE_TOLERANCE_S
+            if moved:
+                token_data["refresh_expires_at"] = reported
+        elif passed:
+            # Google served the grant after the stored deadline and names no other: that one was wrong.
+            del token_data["refresh_expires_at"]
         if persist_refresh:
             previous_expiry = _expiry(token_data)
             expiry_changed = (
@@ -302,7 +308,8 @@ def load_credentials(
                 token_data["expiry"] = creds.expiry.isoformat() if creds.expiry else None
             if token_data != original_token_data:
                 saved_inode = _atomic_write(token, token_data)
-        creds.brainlayer_refresh_expires_at = token_data.get("refresh_expires_at")
+        # What Google said just now, also when it moved too little to be saved.
+        creds.brainlayer_refresh_expires_at = reported or token_data.get("refresh_expires_at")
         creds.brainlayer_saved_inode = saved_inode
         # Upcoming expiry is credential_status's advisory, not a failed job.
         _report_consent(alert_reporter, None)
@@ -315,7 +322,8 @@ def credential_status(*, now: dt.datetime | None = None, **kwargs: Any) -> dict[
     The probe always refreshes, but saves only a changed grant deadline. BrainBar re-checks when the
     token file changes, so saving each new access token made every check start the next one. The
     backup jobs refresh their own access token. ``saved_inode`` names the file this check wrote (or
-    None), so BrainBar can tell its own save from someone else's.
+    None), so BrainBar can tell its own save from someone else's. A stored deadline that has passed
+    counts as expired only when Google rejects the grant or cannot be reached.
     """
     from google.auth.exceptions import TransportError
 
@@ -327,21 +335,23 @@ def credential_status(*, now: dt.datetime | None = None, **kwargs: Any) -> dict[
             "expires_at": None,
             "days_left": None,
         }
+    passed = False
     try:
         data = _read_object(token, private=True)
         expires = _consent_deadline(data)
         current = (now or dt.datetime.now(dt.UTC)).astimezone(dt.UTC)
         days_left = max(0.0, (expires - current).total_seconds() / 86400) if expires else None
         timing = {"expires_at": expires.isoformat() if expires else None, "days_left": days_left}
-        if expires and current >= expires:
-            reason = f"Drive access expired at {expires.isoformat()}: Reconnect in BrainBar"
-            _report_consent(kwargs.get("alert_reporter", job_alerts.report), reason)
-            return {"state": "invalid", "reason": reason, **timing}
+        passed = expires is not None and current >= expires
         creds = load_credentials(**kwargs, migrate=False, persist_access=False, now=now)
         expires = _consent_deadline({"refresh_expires_at": creds.brainlayer_refresh_expires_at})
         days_left = max(0.0, (expires - current).total_seconds() / 86400) if expires else None
         timing = {"expires_at": expires.isoformat() if expires else None, "days_left": days_left}
     except (TransportError, DriveRefreshUnavailableError) as exc:
+        if passed:
+            reason = _expired_reason(expires)
+            _report_consent(kwargs.get("alert_reporter", job_alerts.report), reason)
+            return {"state": "invalid", "reason": reason, **timing}
         reason = "status checked offline; last known state"
         if isinstance(exc, DriveRefreshUnavailableError):
             reason = "status checked while Google's token endpoint was temporarily unavailable; last known state"
@@ -350,7 +360,9 @@ def credential_status(*, now: dt.datetime | None = None, **kwargs: Any) -> dict[
             reason = f"{reason}: Drive access expires at {expires.isoformat()}: Reconnect in BrainBar"
         return {"state": "unknown", "reason": reason, **timing}
     except DriveCredentialError as exc:
-        return {"state": "invalid", "reason": str(exc), "expires_at": None, "days_left": None}
+        if not passed:
+            timing = {"expires_at": None, "days_left": None}
+        return {"state": "invalid", "reason": str(exc), **timing}
     timing["saved_inode"] = creds.brainlayer_saved_inode
     if days_left is not None and days_left <= 2:
         return {

@@ -90,6 +90,11 @@ class UnchangedCredentials(FakeCredentials):
         pass
 
 
+class RevokedCredentials(FakeCredentials):
+    def refresh(self, request):
+        raise RuntimeError("invalid_grant secret-payload")
+
+
 @pytest.mark.parametrize("hours_left", [48, 24, 0.5])
 @pytest.mark.parametrize("prior_consent_alert", [None, "prior consent failure"])
 def test_valid_upcoming_expiry_is_advisory_and_recovers_only_consent_alert(
@@ -446,7 +451,9 @@ def test_reported_deadline_controls_status(tmp_path, monkeypatch):
     assert expiring["state"] == "expiring"
     assert expiring["expires_at"] == expires.isoformat()
     assert 0 < expiring["days_left"] < 1
-    assert drive_credentials.credential_status(now=expires, **kwargs)["state"] == "invalid"
+    # Google serves the grant at its deadline and names no other: the stored one no longer counts.
+    served = drive_credentials.credential_status(now=expires, **kwargs)
+    assert (served["state"], served["expires_at"]) == ("valid", None)
 
 
 def test_cli_status_json_and_auth_json_are_single_payloads(monkeypatch):
@@ -512,7 +519,7 @@ def test_consent_warning_names_exact_expiry_without_changing_gate(tmp_path, hour
     kwargs = dict(
         token_path=token,
         client_path=client,
-        credentials_class=UnchangedCredentials,
+        credentials_class=RevokedCredentials if hours_left <= 0 else UnchangedCredentials,
         request_factory=object,
         now=expires - timedelta(hours=hours_left),
         alert_reporter=lambda *args: alerts.append(args),
@@ -691,11 +698,11 @@ def test_status_retryable_refresh_error_keeps_local_consent_clock(
     assert result["state"] == ("invalid" if expected == "invalid" else "unknown") and result["expires_at"] == deadline
     assert "private-payload" not in json.dumps(result)
     assert token.read_bytes() == before
-    if expected == "invalid":  # the local clock already ran out; no refresh is attempted
-        assert endpoint.calls == 0
-        assert result["reason"] == f"Drive access expired at {deadline}: Reconnect in BrainBar"
-        return
     assert endpoint.calls == 3 and len(no_backoff_sleep) == 2  # google-auth's own retries ran first
+    if expected == "invalid":  # Google gave no answer, so the local clock that ran out decides
+        assert result["reason"] == f"Drive access expired at {deadline}: Reconnect in BrainBar"
+        assert alerts == [("drive-consent", result["reason"])]
+        return
     assert alerts == []  # a temporary failure neither raises nor clears a consent alert
     assert result["days_left"] == pytest.approx(days_left, abs=1e-3)
     if expected == "expiring":
@@ -728,10 +735,11 @@ def test_status_permanent_refresh_rejection_stays_invalid(
     assert "private-payload" not in json.dumps(result)
 
 
-def test_backup_job_retryable_refresh_error_is_refresh_failed_not_consent(tmp_path, no_backoff_sleep):
+@pytest.mark.parametrize("days_left", [4, -1])
+def test_backup_job_retryable_refresh_error_is_refresh_failed_not_consent(tmp_path, no_backoff_sleep, days_left):
     from brainlayer import drive_credentials, health_verdict
 
-    token, client = _stale_deadline_token(tmp_path, datetime.now(UTC) + timedelta(days=4))
+    token, client = _stale_deadline_token(tmp_path, datetime.now(UTC) + timedelta(days=days_left))
     alerts = []
     with pytest.raises(drive_credentials.DriveCredentialError) as caught:
         drive_credentials.load_credentials(
@@ -790,7 +798,7 @@ def test_reported_deadline_requires_no_mode(tmp_path, monkeypatch, days_left):
     status = drive_credentials.credential_status(
         token_path=token,
         client_path=client,
-        credentials_class=FakeCredentials,
+        credentials_class=FakeCredentials if days_left > 0 else RevokedCredentials,
         request_factory=object,
         now=expires - timedelta(days=days_left),
         alert_reporter=lambda *args: alerts.append(args),
