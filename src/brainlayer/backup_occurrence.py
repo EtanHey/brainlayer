@@ -70,9 +70,8 @@ def _upload_receipts(due, now, snapshot_path=None):
         return []
     closed = due.date() < now.date()
     cutoff = dt.datetime.combine(due.date() + dt.timedelta(days=1), dt.time(), tzinfo=due.tzinfo) if closed else now
-    context = backup.active_destination()
     return [
-        _for_destination(row, context)
+        row
         for created, row in dated
         if created.astimezone(due.tzinfo).date() == due.date()
         and (snapshot_path is None or row.get("snapshot") == str(snapshot_path))
@@ -89,12 +88,16 @@ def verified_upload(due, now):
 def finished_snapshot(due, now):
     """Proof that an interrupted run already took this occurrence's snapshot, or None.
 
-    The archive must hold the exact bytes of its receipt. The upload child checks them again.
+    The receipt must name the machine and Drive folder in use now, and the archive must hold its
+    exact bytes. The upload child checks both again.
     """
     staging = Path(os.environ.get("BRAINLAYER_BACKUP_STAGING_DIR", str(backup.DEFAULT_STAGING_DIR))).expanduser()
     try:
+        context = backup.active_destination()
         receipts = [
-            row for row in _upload_receipts(due, now) if dt.datetime.fromisoformat(row["snapshot_created_at"]) >= due
+            _for_destination(row, context)
+            for row in _upload_receipts(due, now)
+            if dt.datetime.fromisoformat(row["snapshot_created_at"]) >= due
         ]
         facts = backup_facts(receipts, as_of=now)
         if facts.offsite_verified_at is not None:
@@ -128,7 +131,7 @@ def recovered_upload_proof(entry, now, target):
 
 
 def _proof_receipts(
-    receipts: list[tuple[dt.datetime, dict]], occurrence: dict, now: dt.datetime, *, closed: bool, context: dict
+    receipts: list[tuple[dt.datetime, dict]], occurrence: dict, now: dt.datetime, *, closed: bool
 ) -> tuple[list[dict], dict[tuple[str, dt.datetime], dict], dt.datetime | None]:
     day = dt.datetime.fromisoformat(occurrence["due"]).date()
     cutoff = dt.datetime.combine(day + dt.timedelta(days=1), dt.time()).astimezone(dt.UTC) if closed else now
@@ -146,7 +149,6 @@ def _proof_receipts(
             row = _legacy_closed_receipt(row, created, occurrence)
         if not _recorded_by(row, cutoff, closed=closed):
             continue
-        row = _for_destination(row, context)
         if row.get("local_verified") is True:
             earliest = created if earliest is None else min(earliest, created)
             path_name = row.get("snapshot")
@@ -212,11 +214,9 @@ def _refresh_proof(occurrence: dict, now: dt.datetime, *, closed: bool = False) 
     occurrence = _bind_database(occurrence, priority.database_identity(db))
     try:
         receipts = backup.read_dated_backup_receipts(db)
-        # A closed day keeps the proof of the place that was in use then.
-        context = {} if closed else backup.active_destination()
-    except (FileNotFoundError, backup.InvalidMachineIdError):
+    except FileNotFoundError:
         return _without_dated_receipts(occurrence, closed=closed)
-    dated, archives, earliest = _proof_receipts(receipts, occurrence, now, closed=closed, context=context)
+    dated, archives, earliest = _proof_receipts(receipts, occurrence, now, closed=closed)
     if not dated:
         return _without_dated_receipts(occurrence, closed=closed)
     proof = backup_facts(dated)

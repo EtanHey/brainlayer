@@ -318,7 +318,7 @@ def test_unverified_same_date_file_blocks_without_overwrite(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("found_by", ["snapshot", "upload"])
-def test_damaged_archive_is_kept_aside_and_a_new_snapshot_takes_its_name(tmp_path, monkeypatch, found_by):
+def test_damaged_same_day_archive_stays_and_blocks_a_second_snapshot(tmp_path, monkeypatch, found_by):
     import sqlite3
 
     from tests.test_backup_daily import _create_source_db
@@ -340,29 +340,22 @@ def test_damaged_archive_is_kept_aside_and_a_new_snapshot_takes_its_name(tmp_pat
     archive.write_bytes(damaged)
     if found_by == "upload":
         assert backup.run_backup(**args, phase="upload")["upload_state"] == "nothing_pending"
-    fresh = backup.run_backup(**args, phase="snapshot")
-    assert fresh["snapshot"] == str(archive) and fresh["local_verified"] is True
-    assert backup._local_snapshot_intact(fresh)
-    assert [path.read_bytes() for path in staging.glob("*.damaged-*")] == [damaged]
-    assert backup.run_backup(**args, phase="snapshot")["status"] == "reused"
+    refusal = backup.BackupTargetConflictError if found_by == "upload" else backup.RetainedStalledBackupConflictError
+    with pytest.raises(refusal):
+        backup.run_backup(**args, phase="snapshot")
+    assert archive.read_bytes() == damaged
+    assert [path.name for path in staging.iterdir() if path.name.startswith(archive.name[:10])] == [archive.name]
 
 
-@pytest.mark.parametrize("uploaded", [False, True], ids=["local-only", "uploaded"])
 @pytest.mark.parametrize("place", ["drive_folder", "machine_id"])
-def test_snapshot_for_another_place_gets_a_receipt_for_this_one(same_date, uploaded, place):
+def test_snapshot_for_another_place_gets_no_receipt_for_this_one(same_date, place):
     lane = same_date
-    old = dict(lane.receipt, uploaded=uploaded, verified=uploaded, sentinel_snapshot_chunks=1)
-    old |= {place: "earlier", "resumable_upload": {"url": "https://example.invalid/old-session"}, "bytes_confirmed": 4}
-    if not uploaded:
-        old["drive_file"] = None
-    backup._append_json_log(lane.log, old)
-    row = backup.run_backup(db_path=lane.db, staging_dir=lane.staging, log_path=lane.log, phase="snapshot")
+    backup._append_json_log(lane.log, lane.receipt | {place: "earlier", "uploaded": False, "verified": False})
+    backup.run_backup(db_path=lane.db, staging_dir=lane.staging, log_path=lane.log, phase="snapshot")
+    assert {row[place] for row in backup._read_backup_receipts(lane.log)} == {"earlier"}
     context = {key: lane.receipt[key] for key in ("db", "machine_id", "drive_folder", "backup_log_provenance")}
-    pending = backup._local_upload_receipt(lane.log, context, lane.staging)
-    assert pending["snapshot"] == row["snapshot"] == str(lane.archive)
-    assert pending["snapshot_created_at"] == lane.receipt["snapshot_created_at"]
-    assert pending["uploaded"] is False and pending["verified"] is False
-    assert not any(pending.get(key) for key in ("resumable_upload", "bytes_confirmed", "drive_file"))
+    assert backup._local_upload_receipt(lane.log, context, lane.staging) is None
+    assert lane.archive.read_bytes() == b"verified archive"
 
 
 @pytest.mark.parametrize("damage", [b"{torn\n", b"\xff\n"])

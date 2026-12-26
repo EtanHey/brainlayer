@@ -164,8 +164,7 @@ def lane(installed, monkeypatch):
         'hang=; if [ -f "$HOME/hang-$job" ]; then rm "$HOME/hang-$job"; hang=1; fi\n'
         'echo "$job" >> "$HOME/started"\n'
         'if [ -n "$hang" ]; then exec sleep 60; fi\n'
-        # Same size, other bytes: what a damaged archive looks like when the upload reads it.
-        'if [ -f "$HOME/spoil-$job" ]; then for f in "$HOME"/*.db.zst; do printf "damaged!!archive" > "$f"; done; fi\n'
+        'if [ -f "$HOME/refuse-$job" ]; then exit 1; fi\n'
     )
     child.chmod(0o755)
 
@@ -396,40 +395,45 @@ def test_unproven_snapshot_is_taken_again(lane, proof):
     assert lane.started()[2:] == ["snapshot", "upload"]
 
 
-@pytest.mark.parametrize("dated", [False, True], ids=["m1", "m4"])
 @pytest.mark.parametrize("place", ["drive_folder", "machine_id"])
 @pytest.mark.parametrize("uploaded", [False, True], ids=["local-only", "uploaded-and-removed"])
-def test_a_backup_for_another_place_is_not_todays_backup(lane, dated, place, uploaded):
+def test_a_snapshot_for_another_place_is_not_reused(lane, place, uploaded):
     lane.enable("backup-daily")
     cut(lane, hang="upload", sig=signal.SIGKILL)
     done = dict(uploaded=True, verified=True, local_removed=True) if uploaded else {}
     archive = finished_receipt(lane, **{place: "earlier"}, **done)
     if uploaded:
         archive.unlink()
-    lane.tick(snapshot_schedule=dated)
-    assert lane.started()[2:4] == ["snapshot", "upload"][: 1 if dated else 2]
-    assert lane.ledger()["backup-daily"]["state"] != "ok"
+    receipts = lane.log.read_bytes()
+    lane.tick()
+    assert lane.started()[2:] == ["snapshot", "upload"]
+    assert lane.log.read_bytes() == receipts
+    if not uploaded:
+        assert lane.ledger()["backup-daily"]["state"] == "deferred"
 
 
-def test_archive_damaged_after_it_was_chosen_leads_to_a_new_snapshot(lane):
+def test_a_damaged_archive_is_no_backup_and_stays_where_it_is(lane):
     lane.enable("backup-daily")
     cut(lane, hang="upload", sig=signal.SIGKILL)
-    finished_receipt(lane)
-    (lane.home / "spoil-upload").touch()
+    archive = finished_receipt(lane)
+    archive.write_bytes(b"damaged!!archive")  # Same size, other bytes.
+    # The real child refuses here: test_damaged_same_day_archive_stays_and_blocks_a_second_snapshot.
+    (lane.home / "refuse-snapshot").touch()
     lane.tick()
-    assert lane.started()[2:] == ["upload"]
+    assert lane.started()[2:] == ["snapshot"]
     entry = lane.ledger()["backup-daily"]
-    assert (entry["state"], entry["reason"]) == ("deferred", "backup-archive-changed")
-    assert "upload_pending" not in entry
-    lane.tick()
-    assert lane.started()[3:] == ["snapshot", "upload"]
+    assert (entry["state"], entry["reason"]) == ("deferred", "snapshot-incomplete")
+    assert list(lane.home.glob("*.db.zst*")) == [archive] and archive.read_bytes() == b"damaged!!archive"
 
 
-def test_archives_that_keep_getting_damaged_stop_at_the_retry_limit(lane):
+def test_a_new_drive_folder_starts_no_extra_snapshot_recovery(lane, monkeypatch):
+    """The five-minute recovery on the primary host keeps its own rule: this day has its snapshot."""
     lane.enable("backup-daily")
-    cut(lane, hang="upload", sig=signal.SIGKILL)
-    (lane.home / "spoil-upload").touch()
-    for _ in range(5):
-        finished_receipt(lane)  # Good again before every run, damaged again before every upload.
-        lane.tick()
-    assert lane.started()[2:] == ["upload"] * job_schedules.RECOVERY_ATTEMPTS
+    archive = finished_receipt(lane)
+    monkeypatch.setenv("BRAINLAYER_BACKUP_DRIVE_FOLDER", "another-place")
+    for minutes in (0, 5, 10):
+        assert lane.tick(now=lane.now + dt.timedelta(minutes=minutes), snapshot_recovery=True) == 0
+    assert lane.started() == []
+    archive.unlink()  # The same recovery does run when the snapshot is gone.
+    lane.tick(now=lane.now + dt.timedelta(minutes=15), snapshot_recovery=True)
+    assert lane.started() == ["snapshot"]

@@ -365,12 +365,13 @@ For the database backup, the step that was cut off decides what happens:
 - During the upload, by a stop signal: `last_attempt.upload_pending` is set. The dispatcher does not run the
   job again. The hourly upload recovery sends the kept archive.
 - During the upload, by a kill: the retry above goes straight to the upload, but only if the archive still has
-  the exact bytes of its receipt. Otherwise it takes a new snapshot. If the archive changes after that check,
-  the reason is `backup-archive-changed` and the next retry takes a new snapshot.
+  the exact bytes of its receipt, and that receipt names the machine and Drive folder in use now. On the Mac
+  with the five-minute snapshot recovery, the folder is not part of this check. Otherwise the retry starts the
+  snapshot step again.
 
-A backup made by another machine name or for another Drive folder does not count as today's backup. A same-day
-archive that no longer matches its receipt is renamed to `<name>.damaged-<id>` when a new snapshot needs its
-name. BrainLayer never deletes it.
+The snapshot step never replaces an archive of the same day. If that archive is damaged, the step refuses, the
+file stays where it is, and the day shows an unfinished backup. The day also stays unfinished if the machine
+name or Drive folder changes while that day's archive still waits for the old place.
 
 The nightly check-up and weekly clean check for queue writes in the last
 three minutes before pausing other jobs and again after the pause. If the settings file is

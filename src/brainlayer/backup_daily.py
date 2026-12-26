@@ -4202,20 +4202,6 @@ def _local_upload_receipt(
     return None
 
 
-def _set_damaged_archive_aside(log_path: Path, context: dict[str, Any], staging_dir: Path, date_stamp: str) -> None:
-    """Free today's name when its archive no longer holds the bytes of its receipt. Nothing is deleted."""
-    names = tuple(f"{date_stamp}{suffix}" for suffix in DB_SNAPSHOT_SUFFIXES)
-    if not log_path.exists() or not any((staging_dir / name).exists() for name in names):
-        return
-    _local_upload_receipt(log_path, context, staging_dir, snapshot_name=names)  # Records the damage.
-    latest = {r["snapshot"]: r for r in _read_backup_receipts(log_path) if isinstance(r.get("snapshot"), str)}
-    for path in (staging_dir / name for name in names):
-        if latest.get(str(path), {}).get("error_code") == "local_snapshot_invalid" and path.exists():
-            aside = path.with_name(f"{path.name}.damaged-{uuid.uuid4().hex}")
-            os.rename(path, aside)
-            print(f"Damaged archive kept as {aside.name}; a new snapshot takes its place", flush=True)
-
-
 def _serialized_backup_run(func: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
     @functools.wraps(func)
     def wrapped(*args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -4709,14 +4695,8 @@ def run_backup(
         if phase == "snapshot" and local is not None:
             created = _snapshot_created_time(local)
             now = dt.datetime.fromisoformat(result["attempted_at"])
-            if any(local.get(key) != result[key] for key in ("machine_id", "drive_folder")):
-                # Same proven bytes, another destination: write a receipt for this one, without the old upload.
-                old_upload = {"uploaded", "verified", "drive_file", "resumable_upload"}
-                local = {key: value for key, value in local.items() if key not in old_upload}
-            elif created and local_backup_date(created) == local_backup_date(now) and _local_snapshot_intact(local):
+            if created and local_backup_date(created) == local_backup_date(now) and _local_snapshot_intact(local):
                 return reuse(local)
-        elif phase == "snapshot":
-            _set_damaged_archive_aside(resolved_log_path, result, Path(staging_dir), resolved_date_stamp)
         if phase == "upload":
             expected_sha = os.environ.get("BRAINLAYER_BACKUP_UPLOAD_SHA256")
             if local is None or (local.get("uploaded") is True and local.get("verified") is True):
