@@ -15,6 +15,8 @@ a gap that is already known.
 
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import json
 import os
 import re
@@ -22,11 +24,13 @@ import tempfile
 import time
 from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .backup_daily import BackupTimeoutError
 from .backup_sources import (
     CLAUDE_MAIN,
     CLAUDE_SECOND,
@@ -45,15 +49,16 @@ from .backup_sources import (
     may_hold,
     names_sessions,
     second_account_link,
+    source_identity,
     source_roots,
     sqlite_main,
 )
-from .session_stores import DAMAGED, LOGIN, TOO_LARGE, UNREADABLE, LeftOut, has_row, reading, table_names
+from .session_stores import DAMAGED, LOGIN, TOO_LARGE, UNREADABLE, LeftOut, has_row, live_digest, reading, table_names
 
 SCHEMA_VERSION = 1
 COVERAGE_FILE = "session-coverage.json"
 MEMORY_FILE = "session-coverage-memory.json"
-# In every nightly row of the backup log from the version that measures coverage: a measurement is due.
+# Identifies nightly rows from versions that measure coverage. Exit 124 never reaches publication.
 DUE_FIELD = "session_coverage_schema"
 GAP_CODE = "session_coverage_gap"
 # A tool nobody used for a month is not losing sessions tonight.
@@ -63,7 +68,7 @@ MAX_DEPTH = 16
 PEEK_BYTES = 64 * 1024
 # Files opened per tool and night. What a night does not reach, the next one does.
 MAX_PEEKS_PER_TOOL = 500
-# A store whose newest rows are still in its log is read from a copy, up to this size.
+# SQLite only sees private copies, up to this size.
 MAX_STORE_COPY_BYTES = 2 * 1024**3
 # The transcript check's own red limit: two missed nights.
 MAX_AGE_HOURS = 54
@@ -115,6 +120,7 @@ def _pattern(pattern: str) -> str:
 
 # Names that tools generate are spelled out character by character, so a name a person chose is not left out.
 _COMMIT = "[0-9a-f]" * 40
+_STAMP = "[0-9]" * 8 + "T" + "[0-9]" * 6 + "Z"
 _TOKENLAYER = ".config/tokenlayer"
 
 EXCEPTIONS: tuple[CoverageException, ...] = (
@@ -127,11 +133,14 @@ EXCEPTIONS: tuple[CoverageException, ...] = (
     CoverageException(
         f"{_APP_SUPPORT}/Claude/**/*.json", "labels and settings beside the covered transcripts; some hold login data"
     ),
+    CoverageException(".t3/fixture-scratch/*", "T3 test fixtures with invented sessions"),
+    CoverageException(".vlv/voicelayer-run-tests.?*/*", "temporary homes made by VoiceLayer's test runner"),
     CoverageException(".t3/userdata/logs", "T3's event log; the same messages are in its database"),
     CoverageException(f".t3/source/{_COMMIT}", "a copy of T3's own source code, with its test recordings"),
-    *(
-        CoverageException(f"{_TOKENLAYER}/{folder}/tests", "tokenlayer's own code; made-up sessions for its tests")
-        for folder in (f"app/{_COMMIT}", "ratchet-live", "backups/after-merge-????????T??????Z/ratchet-live")
+    CoverageException(f"{_TOKENLAYER}/app/{_COMMIT}/tests", "test data in a tokenlayer source checkout"),
+    CoverageException(f"{_TOKENLAYER}/ratchet-live/tests/fixtures", "tokenlayer's recorded test inputs"),
+    CoverageException(
+        f"{_TOKENLAYER}/backups/after-merge-{_STAMP}/ratchet-live", "saved copies of tokenlayer code and test data"
     ),
     CoverageException(
         f"{_APP_SUPPORT}/Codex/artifact-sessions/runtime-generations/generation-??????/runtime/node_modules",
@@ -144,6 +153,7 @@ EXCEPTIONS: tuple[CoverageException, ...] = (
     CoverageException(
         f"{_APP_SUPPORT}/Grok Bot/dune-reliability", "the app's own crash and restart records, no conversations"
     ),
+    CoverageException(f"{_APP_SUPPORT}/FaceTime", "Apple's calling app stores calls between people"),
     CoverageException(f"{_APP_SUPPORT}/com.apple.*", "macOS data; reading it can ask for permission"),
     CoverageException(f"{_APP_SUPPORT}/AddressBook", "contacts; reading them asks for permission"),
     CoverageException(f"{_APP_SUPPORT}/CallHistory*", "phone calls; reading them asks for permission"),
@@ -153,7 +163,7 @@ EXCEPTIONS: tuple[CoverageException, ...] = (
     CoverageException(f"{_APP_SUPPORT}/Knowledge", "macOS usage data; reading it asks for permission"),
     *(
         CoverageException(f"{_APP_SUPPORT}/{name}", "chats between people, not agent sessions")
-        for name in ("Slack", "discord", "Signal", "WhatsApp", "Telegram*", "Beeper*", "zoom.us", "FaceTime")
+        for name in ("Slack", "discord", "Signal", "WhatsApp", "Telegram*", "Beeper*", "zoom.us")
     ),
     *(
         CoverageException(f"{_APP_SUPPORT}/{name}", "a web browser's own data")
@@ -169,6 +179,7 @@ class PendingDecision:
     name: str
     pattern: str  # home-relative, a store or a whole folder
     reason: str
+    scan: bool = False  # A decision about archiving need not suppress discovery.
 
 
 PENDING: tuple[PendingDecision, ...] = (
@@ -191,6 +202,7 @@ PENDING: tuple[PendingDecision, ...] = (
         "t3 attachments",
         ".t3/userdata/attachments",
         "files attached to T3 messages; decided together with T3's database",
+        scan=True,
     ),
 )
 
@@ -210,16 +222,29 @@ def coverage_path() -> Path:
     return Path(state).expanduser().with_name(COVERAGE_FILE)
 
 
-def _tool_folders(home: Path) -> Iterator[Path]:
+def _tool_folders(home: Path, partial: set[str]) -> Iterator[Path]:
     """One folder per tool: dot folders in the home, and each entry of the shared data folders."""
     containers = (".config", ".local/share", _APP_SUPPORT, ".t3/userdata/providers")
     shared = {".config", ".local"}
 
     def folders(parent: Path) -> list[Path]:
+        found = []
+        name = "home" if parent == home else parent.relative_to(home).as_posix()
         try:
-            return sorted(entry for entry in parent.iterdir() if entry.is_dir())
+            with os.scandir(parent) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir():
+                            found.append(Path(entry.path))
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        partial.add(name)
+        except (FileNotFoundError, NotADirectoryError):
+            pass
         except OSError:
-            return []
+            partial.add(name)
+        return sorted(found)
 
     yield from (entry for entry in folders(home) if entry.name.startswith(".") and entry.name not in shared)
     for container in containers:
@@ -330,8 +355,8 @@ class _Search:
         self.not_sqlite: Counter[str] = Counter()  # databases in a format of their own
         self.unread: Counter[str] = Counter()  # files a later night has to look into
         self.private: Counter[str] = Counter()  # left out because of their name
+        self.hidden: set[str] = set()  # denied folders with no evidence of sessions
         self.partial: set[str] = set()  # tools not searched to the end
-        self.cut_off: set[str] = set()  # of these, the ones that ran out of time
 
     def run(self, deadline: float) -> None:
         providers = self.home / ".t3/userdata/providers"
@@ -341,7 +366,7 @@ class _Search:
             # Then the tools the last night did not finish.
             return folder.parent != providers, folder.name not in self.memory.unfinished
 
-        for tool in sorted(_tool_folders(self.home), key=order):
+        for tool in sorted(_tool_folders(self.home, self.partial), key=order):
             if self.excepted(tool.relative_to(self.home).as_posix()):
                 continue
             self._walk(tool, f"t3 provider {tool.name}" if tool.parent == providers else tool.name, deadline)
@@ -352,7 +377,6 @@ class _Search:
         while stack:
             if time.monotonic() > deadline:
                 self.partial.add(name)
-                self.cut_off.add(name)
                 return
             folder, depth, in_sessions = stack.pop()
             real = os.path.realpath(folder)
@@ -385,11 +409,14 @@ class _Search:
 
     def _hidden(self, folder: Path, name: str, in_sessions: bool) -> None:
         """A folder that cannot be listed: red when a listed row or its own name says it can hold sessions."""
-        self.partial.add(name)
         row = next((root for root in self.roots if may_hold(root, folder)), None)
+        if row is None and not in_sessions:
+            self.hidden.add(name)
+            return
+        self.partial.add(name)
         if row is not None and folder not in row.path.parents:
             name = row.label(folder / "file")
-        self.unchecked[name] += row is not None or in_sessions
+        self.unchecked[name] += 1
 
     def _file(self, entry: os.DirEntry[str], path: str, tool: str, in_sessions: bool) -> None:
         name = entry.name.lower()
@@ -508,7 +535,7 @@ class _Search:
             if path not in self.gaps and self._still_a_gap(path, seen_as):
                 self.gaps[path] = [tool, seen_as]
         memory.gaps = self.gaps
-        memory.unfinished = {tool: memory.unfinished.get(tool, 0) + 1 for tool in self.cut_off}
+        memory.unfinished = {tool: memory.unfinished.get(tool, 0) + 1 for tool in self.partial}
         return {
             "uncovered": dict(Counter(tool for tool, _ in self.gaps.values())),
             "unchecked": dict(+self.unchecked),
@@ -532,7 +559,13 @@ class _Listed:
             if isinstance(files.get(source.path.as_posix()), dict)
         }
         grouped: dict[tuple[int, str], list[SourceFile]] = {}
+        self.saved: set[Path] = set()
         for source in sources:
+            try:
+                if self._matches(source):
+                    self.saved.add(source.path)
+            except FileNotFoundError:
+                continue  # The file disappeared during its digest read. Count only surviving members.
             grouped.setdefault((source.root_index, sqlite_main(source.path.as_posix())), []).append(source)
         self.units = list(grouped.values())
 
@@ -541,15 +574,32 @@ class _Listed:
         entry = self.entries.get(source.resolved)
         return entry if entry is not None and archive_holds(entry, self.receipts, self.drive) else None
 
+    def _matches(self, source: SourceFile) -> bool:
+        """Use the discovery identity only while it still matches. Old or resumed entries need a digest."""
+        entry = self._held(source)
+        if entry is None or (entry.get("mtime"), entry.get("size")) != (source.mtime, source.size):
+            return False
+        if entry.get("identity") == list(source.identity):
+            return True
+        path = source.resolved
+        try:
+            if source.store:
+                digest = live_digest(path)
+            else:
+                with path.open("rb") as handle:
+                    digest = hashlib.file_digest(handle, "sha256").hexdigest()
+            return (
+                digest == entry.get("sha256")
+                and source_identity(path, path.stat(), store=source.store) == source.identity
+            )
+        except (BackupTimeoutError, FileNotFoundError):
+            raise
+        except OSError:
+            return False
+
     def in_backup(self, unit: Sequence[SourceFile]) -> bool:
         """SQLite rebuilds a ``-shm``, so that one does not have to match."""
-        for source in unit:
-            entry = self._held(source)
-            if (entry is None or (entry.get("mtime"), entry.get("size")) != (source.mtime, source.size)) and (
-                len(unit) == 1 or not source.path.name.endswith("-shm")
-            ):
-                return False
-        return True
+        return all(s.path in self.saved or (len(unit) > 1 and s.path.name.endswith("-shm")) for s in unit)
 
     def counts(self) -> dict[str, dict[str, int]]:
         tools: dict[str, dict[str, int]] = {name: {"on_disk": 0, "in_backup": 0} for name in ALWAYS_REPORTED}
@@ -650,6 +700,7 @@ def measure(
     state: Mapping[str, Any],
     *,
     left_out: Mapping[str, str] | None = None,
+    unreadable_roots: set[str] | None = None,
     memory_path: Path | None = None,
     scratch: Path | None = None,
     home: Path | None = None,
@@ -676,12 +727,20 @@ def measure(
 
     excepted = [
         *exceptions,
-        *(CoverageException(item.pattern + end, item.reason) for item in pending for end in ("", *SQLITE_SIDECARS)),
+        *(
+            CoverageException(item.pattern + end, item.reason)
+            for item in pending
+            if not item.scan
+            for end in ("", *SQLITE_SIDECARS)
+        ),
     ]
     covered = {str(source.resolved) for source in sources} | skipped.paths
-    with tempfile.TemporaryDirectory(prefix=".coverage-", dir=scratch) as folder:
-        search = _Search(home, covered, excepted, now, memory, Path(folder), roots)
-        search.run(started + max_seconds)
+    # Each store read owns its marked copy folder. No enclosing tree to remove recursively.
+    search = _Search(home, covered, excepted, now, memory, scratch or Path(tempfile.gettempdir()), roots)
+    search.run(started + max_seconds)
+    for tool in skipped.unreadable_roots.union(unreadable_roots or ()):
+        search.partial.add(tool)
+        search.unchecked[tool] = max(1, search.unchecked[tool])
     found = search.result()
     document = {
         "schema_version": SCHEMA_VERSION,
@@ -694,7 +753,7 @@ def measure(
         "unchecked": dict(Counter(found["unchecked"]) + Counter(listed.unchecked(left_out))),
         "overdue": listed.overdue(),
         "decision_pending": {item.name: item.reason for item in pending if any(home.glob(item.pattern))},
-        "incomplete": sorted(search.partial),
+        "incomplete": sorted(search.partial | search.hidden),
         "nights_unfinished": dict(memory.unfinished),
         "unread": found["unread"],
         "not_sqlite": found["not_sqlite"],
@@ -722,12 +781,93 @@ def announce_first_measurement() -> None:
         pass  # The measurement itself reports a file that cannot be written.
 
 
-def is_due(log_path: Path) -> bool:
-    """Whether a nightly run that measures coverage is in the backup log."""
+def _marker(log_path: Path, run_id: str) -> Path:
+    return log_path.expanduser().with_name(f".{log_path.name}.{run_id}.running")
+
+
+@contextmanager
+def publishing(log_path: Path, run_id: str) -> Iterator[None]:
+    """The nightly receipt precedes the drain and scan. Only a live writer can claim that interval."""
+    path = _marker(log_path, run_id)
+    with ExitStack() as stack:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            lock = stack.enter_context(path.open("xb"))
+            stack.callback(_remove_marker, path)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            pass  # A failed marker cannot prevent the backup or excuse a missing report.
+        yield
+
+
+def _remove_marker(path: Path) -> None:
+    with suppress(OSError):
+        path.unlink()  # Even after a crash an unlocked marker proves nothing.
+
+
+def _publishing(log_path: Path, run_id: str) -> bool:
+    if not re.fullmatch("[0-9a-f]{32}", run_id):
+        return False
     try:
-        return DUE_FIELD in log_path.expanduser().read_text(encoding="utf-8", errors="replace")
+        with _marker(log_path, run_id).open("rb") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
     except OSError:
-        return False  # A missing or unreadable log is an issue of its own.
+        pass
+    return False
+
+
+def _logged_runs(log_path: Path) -> Iterator[dict[str, Any]]:
+    """Completed runs newest first. Legacy receipts still make a measurement due."""
+    try:
+        lines = log_path.expanduser().read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return
+    timed_out: set[str] = set()
+    for line in reversed(lines):
+        if DUE_FIELD in line:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, dict) or DUE_FIELD not in row:
+                continue
+            run_id = row.get("run_id")
+            # Older timeout receipts have only the terminal error, unlike ordinary failures with a traceback.
+            legacy_timeout = (
+                "exit_code" not in row
+                and row.get("status") == "failed"
+                and "traceback" not in row
+                and re.fullmatch(r"timed out after [0-9]+s", str(row.get("error")))
+            )
+            if row.get("exit_code") == 124 or legacy_timeout:
+                # The alarm can fire after the backup logged its receipt but before it returned.
+                if isinstance(run_id, str):
+                    timed_out.add(run_id)
+                continue
+            if not isinstance(run_id, str) or run_id not in timed_out:
+                yield row
+
+
+def is_due(log_path: Path) -> bool:
+    return next(_logged_runs(log_path), None) is not None
+
+
+def read_nightly(path: Path, log_path: Path) -> tuple[dict[str, Any] | None, bool]:
+    """A previous clean report cannot stand in for the latest completed run."""
+    runs = _logged_runs(log_path)
+    latest = next(runs, None)
+    run_id = (latest or {}).get("run_id")
+    running = isinstance(run_id, str) and _publishing(log_path, run_id)
+    document = read(path)
+    if running and (document or {}).get("run_id") != run_id:
+        # Keep the previous night's verdict during the drain, including any failed publication.
+        run_id = next(runs, {}).get("run_id")
+    if run_id and document is not None and document.get("run_id") != run_id:
+        return {"error": "no report for the latest transcript backup"}, True
+    return document, latest is not None
 
 
 def not_measured(error: Exception) -> dict[str, Any]:

@@ -108,7 +108,9 @@ def test_a_file_in_use_that_could_not_be_sent_is_tried_every_night_and_red_after
     def in_use(number: int) -> tuple[int, list[str]]:
         put(home, ".claude/projects/repo/long.jsonl")
         os.utime(path, (time.time() + (number - 1) * DAY - 60,) * 2)
-        return night(number)
+        code, lines = night(number)
+        # The archives here carry the real clock, so night 3 also calls them two days old and not sent.
+        return code, [line for line in lines if not line.startswith("finished archives not sent yet")]
 
     job.fail_on = "claude-jsonl-"
     assert in_use(1) == (0, []), "in use for the first time: it can wait for a night"
@@ -159,6 +161,89 @@ def test_any_listed_file_with_no_archive_for_three_nights_is_red(home, tmp_path,
 
 
 # 3. A folder that cannot be listed
+
+
+def test_denied_parent_does_not_stop_the_night(home, job, monkeypatch, tmp_path):
+    monkeypatch.setenv("BRAINLAYER_JOB_ALERT_PATH", str(tmp_path / "alerts.json"))
+    monkeypatch.setenv("BRAINLAYER_QUEUE_DIR", str(tmp_path / "queue"))
+    put(home, ".local/share/opencode/storage/session/a.json")
+    put(home, ".grok/sessions/a.jsonl", b"still readable")
+    parent = home / ".local/share"
+    parent.chmod(0)
+    try:
+        assert jsonl_backup.main() == 0
+        assert list(job.stored().values()) == [b"still readable"]
+        assert job.coverage()["unchecked"] == {"opencode": 1}
+        assert "could not be checked: opencode 1" in said(job)[0]
+    finally:
+        parent.chmod(0o700)
+
+
+@pytest.mark.parametrize("tool", [".config", ".other"])
+def test_shared_denials_and_depth_limits_count_for_three_nights(home, job, night, tool):
+    folder = home / tool
+    below = "sub/" * (session_coverage.MAX_DEPTH + 1) if tool == ".other" else "agent/"
+    put(home, f"{tool}/{below}sessions/a.jsonl")
+    if tool != ".other":
+        folder.chmod(0)
+    try:
+        assert night(1) == (0, [])
+        assert tool in job.coverage()["incomplete"]
+        assert night(2) == (0, [])
+        assert night(3) == (0, [f"not searched to the end for three nights: {tool}"])
+    finally:
+        folder.chmod(0o700)
+    if tool != ".other":
+        assert night(4)[1] == ["not in the backup: agent 1"]
+        assert tool not in job.coverage()["nights_unfinished"]
+
+
+@pytest.mark.parametrize("replace_file", [False, True])
+def test_first_report_checks_bytes_changed_during_upload(home, job, monkeypatch, replace_file):
+    source = put(home, ".grok/sessions/a.jsonl", b"one", age=3 * DAY)
+    original = source.stat()
+
+    def rewrite(*args, **kwargs):
+        receipt = job.upload(*args, **kwargs)
+        if replace_file:
+            source.unlink()
+        source.write_bytes(b"two")
+        os.utime(source, ns=(original.st_atime_ns, original.st_mtime_ns))
+        return receipt
+
+    monkeypatch.setattr(jsonl_backup.backup_daily, "upload_file_to_drive_raw", rewrite)
+    assert jsonl_backup.main() == 0
+    assert list(job.stored().values()) == [b"one"]
+    assert job.coverage()["tools"]["grok"] == {"on_disk": 1, "in_backup": 0}
+    assert said(job)[0] == ["finished sessions in no archive: grok"]
+
+
+@pytest.mark.parametrize("wal", [False, True])
+def test_discovery_connects_only_to_private_copies(home, job, monkeypatch, wal):
+    path = home / ".newagent/data.db"
+    path.parent.mkdir()
+    opened = []
+    connect = sqlite3.connect
+
+    def record(database, *args, **kwargs):
+        opened.append(Path(database).resolve())
+        return connect(database, *args, **kwargs)
+
+    def discover():
+        monkeypatch.setattr(sqlite3, "connect", record)
+        assert jsonl_backup.main() == 0
+        assert said(job)[0] == ["not in the backup: .newagent 1"]
+        assert opened and all(p.is_relative_to(job.staging.resolve()) for p in opened)
+
+    if wal:
+        with tool_with_open_store(path) as execute:
+            execute("CREATE TABLE conversations (body TEXT)")
+            execute("INSERT INTO conversations VALUES ('hello')")
+            discover()
+    else:
+        with closing(connect(path)) as connection:
+            connection.executescript("CREATE TABLE conversations (body TEXT); INSERT INTO conversations VALUES ('hi')")
+        discover()
 
 
 @pytest.mark.parametrize("mode", [0, 0o400], ids=["no permission", "names only"])
@@ -600,3 +685,26 @@ def test_old_files_and_every_large_store_get_their_turn(home, job, night, monkey
         recorded = job.recorded()
         waiting.append(sum(path.as_posix() not in recorded for path in old))
     assert waiting[0] == 5 and waiting[-1] == 0, waiting  # One part of two a night, and tonight's newest.
+
+
+@pytest.mark.parametrize("after_receipt", [False, True])
+def test_timeout_keeps_the_last_completed_measurement_and_its_age(home, job, monkeypatch, after_receipt):
+    put(home, ".grok/sessions/a.jsonl")
+    assert jsonl_backup.main() == 0
+    first = job.coverage()
+    run = jsonl_backup.run_backup
+
+    def timeout(**settings):
+        if after_receipt:
+            run(**settings)
+        raise jsonl_backup.backup_daily.BackupTimeoutError("time limit")
+
+    monkeypatch.setattr(jsonl_backup, "run_backup", timeout)
+    assert jsonl_backup.main() == 124
+    document, due = session_coverage.read_nightly(session_coverage.coverage_path(), job.log)
+    assert due and document == first
+    measured_at = datetime.fromisoformat(first["measured_at"])
+    assert session_coverage.judge(document, now=measured_at + timedelta(hours=24), due=due)[0] == []
+    assert session_coverage.judge(document, now=measured_at + timedelta(hours=55), due=due)[0] == [
+        "session coverage was last measured 55 hours ago"
+    ]
