@@ -17,6 +17,34 @@ _STANDING_RULE_LIVE_CORRECTION = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 
+# T3 emits these headers in the user role. Match the full opening so a
+# correction discussing or quoting a notification still reaches the detector.
+_T3_ID = r'"[^"\s]+"'
+_PR_REF = r"#[0-9]+ \(https?://[^\s)]+\)"
+_AGENT_HEADER = (
+    rf"\[T3 Code: the agent in T3 thread {_T3_ID}(?: on linked environment {_T3_ID})? sent this message, not the user\.\]"
+    r"|\[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat\.\]"
+)
+_MACHINE_HEADER = re.compile(
+    rf"(?:{_AGENT_HEADER})\r?$"
+    rf"|\[T3 Code: scheduled task {_T3_ID} sent this prompt, not the user typing in this chat\.\]\r?$"
+    r'|Delegated task (?:"[^\r\n]+" )?\[(?:completed|failed|cancelled|interrupted)\]'
+    r"(?: in child thread [\w:.-]+(?= \(…[\w:.-]{1,4}\)[.:]|\r?$)| \(…[\w:.-]{1,4}\)[.:])"
+    r"|Delegated task [\w:.-]+ reached a terminal state(?=\. Use task_status with taskId |\r?$)"
+    rf"|Update on pull request {_PR_REF}, which T3 Code is watching for you:"
+    rf"|Pull request {_PR_REF} was (?:merged into [^\r\n]+|closed without merging), so T3 Code stopped watching it\."
+    rf"|T3 Code stopped watching pull request {_PR_REF} because "
+    r"(?:it failed to read it from the host [0-9]+ times in a row\.|the T3 Code server cannot use the host:)",
+    re.MULTILINE,
+)
+_SYSTEM_NOTICE = "[SYSTEM NOTIFICATION - NOT USER INPUT]"
+_WRAPPED_NOTICE = re.compile(r"<system-reminder>\s*" + re.escape(_SYSTEM_NOTICE))
+_REMINDER_END = "</system-reminder>"
+_SPACE = re.compile(r"\s*")
+_BARE_NOTICE = re.compile(re.escape(_SYSTEM_NOTICE) + r"\r?$", re.MULTILINE)
+_JOINED_SENDER = re.compile(rf"^(?:(?P<user>User message:)|{_AGENT_HEADER})\r?$", re.MULTILINE)
+_JOINED_AGENT = re.compile(rf"\r?\n\r?\n(?:{_AGENT_HEADER})\r?$", re.MULTILINE)
+
 _HARNESS_MARKERS = (
     "<system-reminder>",
     "userpromptsubmit hook additional context",
@@ -158,7 +186,73 @@ def is_wrapped_task_notification(prompt: str) -> bool:
     )
 
 
+def starts_machine_message(prompt: str) -> bool:
+    """Check the original opening before stripping reminders or splitting text."""
+    if os.environ.get("BRAINLAYER_CORRECTION_STAGE_A_DISABLED") == "1":
+        return False
+    opening = prompt.strip()
+    start = 0
+    # What follows a closed notice has its own sender, often the owner.
+    while match := _WRAPPED_NOTICE.match(opening, start):
+        end = opening.find(_REMINDER_END, match.end())
+        if end < 0:
+            return True
+        start = _SPACE.match(opening, end + len(_REMINDER_END)).end()
+        if start == len(opening):
+            return True
+    return bool(_MACHINE_HEADER.match(opening, start) or _BARE_NOTICE.match(opening, start))
+
+
+def user_correction_text(text: str, *, in_machine: bool) -> tuple[str, bool]:
+    """Return user text and the sender state to carry into the next chunk."""
+    # restartSteerPrompt.ts marks only agent -> user transitions. An agent
+    # quoting this exact line may fire too. Prefer that to losing a correction.
+    parts = []
+    start = 0
+    for sender in _JOINED_SENDER.finditer(text):
+        if not in_machine:
+            parts.append(text[start : sender.start()])
+        in_machine = sender["user"] is None
+        start = sender.end()
+    if not in_machine:
+        parts.append(text[start:])
+    return "\n\n".join(parts), in_machine
+
+
+def _correction_input(prompt: str) -> str:
+    if os.environ.get("BRAINLAYER_CORRECTION_STAGE_A_DISABLED") == "1":
+        return prompt
+    if starts_machine_message(prompt):
+        prompt, _ = user_correction_text(prompt, in_machine=True)
+    elif _JOINED_AGENT.search(prompt):
+        # Owner first: prefer their category over a later agent's words.
+        # Keep the existing quote behavior if only the example has a cue.
+        owner, _ = user_correction_text(prompt, in_machine=False)
+        if has_correction_signal(owner):
+            prompt = owner
+    if _SYSTEM_NOTICE not in prompt:
+        return prompt
+    # Skip the body too. Leave unclosed reminders to the generic gate.
+    parts = []
+    start = 0
+    while match := _WRAPPED_NOTICE.search(prompt, start):
+        end = prompt.find(_REMINDER_END, match.end())
+        if end < 0:
+            break
+        parts.append(prompt[start : match.start()])
+        start = end + len(_REMINDER_END)
+    parts.append(prompt[start:])
+    return "\n".join(parts)
+
+
 def should_suppress_correction_detection(prompt: str) -> tuple[bool, str]:
+    prepared = _correction_input(prompt)
+    if prompt and not prepared.strip() and starts_machine_message(prompt):
+        return (True, "machine notification")
+    return _suppress_user_text(prepared)
+
+
+def _suppress_user_text(prompt: str) -> tuple[bool, str]:
     """Return (suppress, reason) for prompts that are confidently non-user payloads.
 
     The gate is intentionally conservative: relay, harness, cron, and dispatch
@@ -212,10 +306,10 @@ def should_suppress_correction_detection(prompt: str) -> tuple[bool, str]:
 
 def detect_correction(prompt: str) -> str | None:
     """Detect whether text looks like a user correction and return its category."""
-    stripped = prompt.strip()
+    stripped = _correction_input(prompt).strip()
     if len(stripped) < 5:
         return None
-    suppress, _reason = should_suppress_correction_detection(stripped)
+    suppress, _reason = _suppress_user_text(stripped)
     if suppress:
         return None
     for pattern, category in CORRECTION_PATTERNS:

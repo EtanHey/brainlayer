@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from contextlib import closing
 
 import apsw
 
@@ -279,23 +280,23 @@ def test_watcher_and_drain_reject_precompact_checkpoint_noise(tmp_path, monkeypa
     )
     monkeypatch.delenv("BRAINLAYER_WRITER_ARBITRATION", raising=False)
 
-    flush = create_flush_callback(db_path)
-    flush([json.loads(source_file.read_text(encoding="utf-8")) | {"_source_file": str(source_file)}])
-    store = VectorStore(db_path)
-    row = store.conn.cursor().execute("SELECT chunk_origin FROM chunks WHERE source = 'realtime_watcher'").fetchone()
+    with closing(create_flush_callback(db_path, arbitrated=False)) as flush:
+        flush([json.loads(source_file.read_text(encoding="utf-8")) | {"_source_file": str(source_file)}])
+    with VectorStore(db_path) as store:
+        cursor = store.conn.cursor()
+        row = cursor.execute("SELECT chunk_origin FROM chunks WHERE source = 'realtime_watcher'").fetchone()
 
-    _apply_watcher(
-        store.conn,
-        {
-            "chunk_id": "queued-checkpoint",
-            "content": "[PreCompact checkpoint]\ntimestamp: 2026-05-16",
-            "metadata": {},
-            "source_file": "queue.jsonl",
-            "created_at": "2026-05-16T10:00:00+00:00",
-        },
-    )
-    queued = store.conn.cursor().execute("SELECT chunk_origin FROM chunks WHERE id = 'queued-checkpoint'").fetchone()
-    store.close()
+        _apply_watcher(
+            store.conn,
+            {
+                "chunk_id": "queued-checkpoint",
+                "content": "[PreCompact checkpoint]\ntimestamp: 2026-05-16",
+                "metadata": {},
+                "source_file": "queue.jsonl",
+                "created_at": "2026-05-16T10:00:00+00:00",
+            },
+        )
+        queued = cursor.execute("SELECT chunk_origin FROM chunks WHERE id = 'queued-checkpoint'").fetchone()
 
     assert row is None
     assert queued is None
