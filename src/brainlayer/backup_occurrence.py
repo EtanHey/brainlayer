@@ -56,6 +56,13 @@ def _recorded_by(row: dict, cutoff: dt.datetime, *, closed: bool) -> bool:
     return recorded < cutoff if closed else recorded <= cutoff
 
 
+def _for_destination(row: dict, context: dict) -> dict:
+    """A receipt for another machine or Drive folder proves nothing about the backup in use now."""
+    if all(row.get(key) == value for key, value in context.items()):
+        return row
+    return row | {"local_verified": False, "uploaded": False, "verified": False}
+
+
 def _upload_receipts(due, now, snapshot_path=None):
     try:
         dated = backup.read_dated_backup_receipts(resolve_db_path())
@@ -76,6 +83,35 @@ def _upload_receipts(due, now, snapshot_path=None):
 def verified_upload(due, now):
     """An upload subprocess can exit cleanly with nothing pending. Require dated Drive proof."""
     return backup_facts(_upload_receipts(due, now), as_of=now).offsite_verified_at is not None
+
+
+def finished_snapshot(due, now):
+    """Proof that an interrupted run already took this occurrence's snapshot, or None.
+
+    The receipt must name the machine and Drive folder in use now, and the archive must hold its
+    exact bytes. The upload child checks both again.
+    """
+    staging = Path(os.environ.get("BRAINLAYER_BACKUP_STAGING_DIR", str(backup.DEFAULT_STAGING_DIR))).expanduser()
+    try:
+        context = backup.active_destination()
+        receipts = [
+            _for_destination(row, context)
+            for row in _upload_receipts(due, now)
+            if dt.datetime.fromisoformat(row["snapshot_created_at"]) >= due
+        ]
+        facts = backup_facts(receipts, as_of=now)
+        if facts.offsite_verified_at is not None:
+            return {"snapshot_created_at": facts.offsite_verified_at.isoformat(), "offsite_verified": True}
+        if facts.local_archive is None:
+            return None
+        path, created = Path(facts.local_archive[0]), facts.local_archive[1]
+        receipt = next(row for row in reversed(receipts) if row.get("snapshot") == str(path))
+        if backup.verify_dated_local_archive(receipt, staging) is None:
+            return None
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+        LOG.warning("Interrupted backup's snapshot could not be confirmed: %s", type(exc).__name__)
+        return None
+    return {"snapshot_created_at": created.isoformat(), "offsite_verified": False}
 
 
 def recovered_upload_proof(entry, now, target):

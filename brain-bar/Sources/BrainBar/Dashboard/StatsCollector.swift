@@ -178,7 +178,8 @@ struct LaunchctlWatcherProcessProbe: WatcherProcessProbing {
 @MainActor
 final class StatsCollector: ObservableObject {
     typealias DashboardStatsProvider = @Sendable () throws -> DashboardStats
-    typealias SignalCoverageProvider = @Sendable () throws -> BrainDatabase.SignalCoverageSnapshot
+    /// `includeTextCounts`: also count the two text indexes, which reads every note.
+    typealias SignalCoverageProvider = @Sendable (_ includeTextCounts: Bool) throws -> BrainDatabase.SignalCoverageSnapshot
     typealias WindowedBucketsProvider = @Sendable (
         _ windowMinutes: Int,
         _ bucketCount: Int
@@ -277,6 +278,11 @@ final class StatsCollector: ObservableObject {
     private var signalCoverageTask: Task<Void, Never>?
     private var signalCoverageGeneration = 0
     private var lastSignalCoverageAttemptedAt: Date?
+    private var lastSignalCoverageIncludedText = false
+    private var showsTextCoverage = false
+    /// Whether the menu may need the exact-words count (F07); set by the app, asked before every count.
+    var menuNeedsTextCoverage: @MainActor () -> Bool = { false }
+    private var needsTextCoverage: Bool { showsTextCoverage || menuNeedsTextCoverage() }
     private var watcherProcessRefreshTask: Task<Void, Never>?
     private var watcherProcessRefreshGeneration = 0
     private var daemonSampleTask: Task<Void, Never>?
@@ -336,7 +342,10 @@ final class StatsCollector: ObservableObject {
                 includeSignalCoverage: false
             )
         }
-        self.signalCoverageProvider = signalCoverageProvider ?? {
+        let coverageCounter = SignalCoverageCounter(path: dbPath, openConfiguration: databaseOpenConfiguration)
+        self.signalCoverageProvider = signalCoverageProvider ?? { includeTextCounts in
+            guard includeTextCounts else { return try coverageCounter.snapshot() }
+            // All five numbers from one transaction, so that they describe the same moment.
             let backgroundDatabase = BrainDatabase(path: dbPath, openConfiguration: databaseOpenConfiguration)
             defer { backgroundDatabase.close() }
             backgroundDatabase.reopenIfNeeded()
@@ -593,14 +602,25 @@ final class StatsCollector: ObservableObject {
         }
     }
 
+    /// The classic window's Details show the two text-index counts; nothing else on screen does.
+    func setShowsTextCoverage(_ shown: Bool) {
+        guard showsTextCoverage != shown else { return }
+        showsTextCoverage = shown
+        if shown, !stats.textCoverageIsAvailable, lastDataFetchedAt != nil { requestSignalCoverageRefresh(force: false) }
+    }
+
     private func requestSignalCoverageRefresh(force: Bool) {
         guard signalCoverageTask == nil else { return }
         let now = nowProvider()
-        if !force, let lastSignalCoverageAttemptedAt,
+        let includeTextCounts = needsTextCoverage
+        // The text counts read every note. They jump the interval only right after a round without them, so there are
+        // never more of them than rounds, however long or often something shows them.
+        if !force, !includeTextCounts || lastSignalCoverageIncludedText, let lastSignalCoverageAttemptedAt,
            now.timeIntervalSince(lastSignalCoverageAttemptedAt) < signalCoverageRefreshInterval {
             return
         }
 
+        lastSignalCoverageIncludedText = includeTextCounts
         signalCoverageGeneration += 1
         let generation = signalCoverageGeneration
         let provider = signalCoverageProvider
@@ -616,7 +636,7 @@ final class StatsCollector: ObservableObject {
             }
             guard !Task.isCancelled else { return }
             let result: Result<BrainDatabase.SignalCoverageSnapshot, Error> = Result {
-                try provider()
+                try provider(includeTextCounts)
             }
             await self?.finishSignalCoverageRefresh(result, generation: generation)
         }
@@ -649,6 +669,8 @@ final class StatsCollector: ObservableObject {
         case .failure(let error):
             lastSignalCoverageError = String(describing: error)
         }
+        // Asked for while this count ran without them: count them now, not at the next interval.
+        if needsTextCoverage, !lastSignalCoverageIncludedText { requestSignalCoverageRefresh(force: false) }
     }
 
     private func finishWindowedBucketsFetch(

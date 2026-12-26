@@ -349,6 +349,35 @@ backup's daily calendar trigger. Sleep or writer contention can delay a job. The
 `due_at`, `execution_state` and `last_attempt` fields report due work and dispatch outcomes.
 Database backup requires a verified local snapshot before upload.
 
+A job cut off by a restart, a kill or a stop signal is due again for the same occurrence, under the
+same reservation and quiet-window rules as any late run. The one exception is `index`: a second pass
+can count the same notes twice, so it waits for its next scheduled time. The rule applies when `last_attempt.state` is
+`stopped`, or `running` with a recorded process that no longer exists. A live process, or one that
+cannot be identified, still blocks. Each occurrence allows up to two interruption retries, counted in
+`last_attempt.interruptions`. After that the job waits for its next scheduled time, and a killed
+run keeps `execution_state` `interrupted`. The hourly transcript and upload recoveries keep their own rules.
+BrainLayer versions before this rule do not keep `last_attempt.interruptions`: if one of them replaces
+the entry, the count starts again from zero after the next upgrade.
+
+On Macs without five-minute snapshot recovery, each database backup allows three snapshot starts
+(`last_attempt.snapshot_attempts`), excluding temporary deferrals. After a failure the calendar waits
+15 minutes, then 60 minutes, shortening either wait to retry by 23:58 local time.
+If the last chance has passed or all three starts are spent, a new snapshot waits for the next scheduled backup.
+
+For the database backup, the step that was cut off decides what happens:
+
+- During the snapshot, by a stop signal or a kill: the retry takes a new snapshot if a start remains.
+- During the upload, by a stop signal: `last_attempt.upload_pending` is set. The dispatcher does not run the
+  job again. The hourly upload recovery sends the kept archive.
+- During the upload, by a kill: the retry above goes straight to the upload, but only if the archive still has
+  the exact bytes of its receipt, and that receipt names the machine and Drive folder in use now. On the Mac
+  with the five-minute snapshot recovery, the folder is not part of this check. Otherwise the retry needs another
+  available snapshot start.
+
+The snapshot step never replaces an archive of the same day. If that archive is damaged, the step refuses, the
+file stays where it is, and the day shows an unfinished backup. The day also stays unfinished if the machine
+name or Drive folder changes while that day's archive still waits for the old place.
+
 The nightly check-up and weekly clean check for queue writes in the last
 three minutes before pausing other jobs and again after the pause. If the settings file is
 ambiguous or unreadable, the calendar skips the queue check and the job decides for itself
@@ -674,7 +703,7 @@ Failures retain value-free causal error categories and cleanup notes.
 
 ### Mask chosen values in place
 
-`brainlayer mask-at-rest` replaces labelled credentials with `[REDACTED:...]` in the
+`brainlayer mask-at-rest` replaces keys, tokens and passwords with `[REDACTED:...]` in the
 store itself, everywhere the same value stands, with or without a label. It is separate
 from `scrub-at-rest`: rows are chosen by value, vectors change too, and it can be undone.
 
@@ -685,7 +714,28 @@ brainlayer mask-at-rest apply   --db /path/to/copy.db --plan plan.json --undo-fi
 brainlayer mask-at-rest verify  --db /path/to/copy.db --undo-file undo.json
 brainlayer mask-at-rest undo    --db /path/to/copy.db --undo-file undo.json
 brainlayer mask-at-rest undo    --db /path/to/copy.db --undo-file undo.json --apply --expect-rows M
+brainlayer mask-at-rest forget-undo --undo-file undo.json --apply --owner-approval "who, when, where"
 ```
+
+- **What is chosen.** A value in the form of a known provider's key is chosen wherever it
+  stands, without a label. Any other value needs a label that names a secret (`api_key=`,
+  `password:`) and has to look random. Placeholders and examples stay: a key with fewer than
+  8 different characters after its start, a typed row such as `12345678`, or one made of
+  words only.
+- **Signed web tokens (JWT)** are chosen by the role in their own readable part:
+  `service_role` always, `anon` never, because every page that uses it shows it. With another
+  role, or a part that cannot be read, only a label that names a secret can tell.
+- **Public values stay**, also with a label: Stripe's publishable keys (`pk_live_`,
+  `pk_test_`), Supabase's `sb_publishable_`, PostHog's `phc_`, Mapbox's `pk.eyJ`, and the
+  `service_role` token of the issuer `supabase-demo`, which Supabase prints in its docs. A
+  Stripe test-mode secret key is masked: it opens the test account.
+- **Leaving a value out.** `prepare` numbers the values and lists each one's kind and how many
+  places it has per table (`numbered_values`), never the value. `apply --leave-out 3` keeps
+  value 3 readable; repeat it for more, in the dry run and in the real one. A place that
+  another chosen value shares is still masked. Blocked rows are worked out again for the
+  values that remain: a tag list blocked only because two values would become one entry is
+  masked when one of them is left out. A row whose id holds a left-out value is masked too,
+  and no output shows that id.
 
 - **prepare** only reads, in short pages, so services can keep running. The plan holds row
   ids, positions, shapes, counts and keyed hashes, never a value. The key is a separate
@@ -694,9 +744,27 @@ brainlayer mask-at-rest undo    --db /path/to/copy.db --undo-file undo.json --ap
   end of a field counts when at least 8 characters are there after the public start that
   every token of that provider shares (`sk-proj-`, `github_pat_`, the first part of a JWT).
   A shorter start, or a value cut off elsewhere, is not found.
+- **Personal numbers stay readable beside a password.** A whole copy of a value is always
+  replaced whole, also if it holds a number. What hangs on a whole copy goes with it, except a
+  row that looks like a number: an IBAN (its country and its length, however few digits it
+  holds), or at least six digits, also after two capital letters. Single spaces, dashes, dots
+  or slashes may stand inside, and `+` where a form writes a space. A letter or digit directly
+  beside the row makes it a part of the password, so digits glued to a password go with it,
+  however many. Only this shape counts, never a label, a checksum or
+  `BRAINLAYER_MASK_PERSONAL_NUMBERS`. A cut-off copy counts only if it holds
+  something a number cannot hold: digits, spaces, dashes, dots and slashes alone are never
+  proof of a password. It is replaced to its end, except such a row at its very start.
+  `number_places_left` in the reports of `prepare`, of the dry run and of `apply` counts the
+  places left for this reason, as a number only.
+  The limits of this rule: a password that starts with six or more digits and is cut off
+  inside them stays readable. So does a row of six or more digits behind a whole password,
+  also if it is the rest of a longer password. A number of up to five digits directly behind
+  a password is masked with it. A dot, slash or colon that the password itself does not hold
+  ends the masking there, so what follows it is neither replaced nor counted, and an encoded
+  dot (`%2E`) always does.
 - **Blocked rows** are listed by table, column and row id, with the reason: the value is
   inside an id, masking would break a JSON field, or two entries (JSON keys, tags or
-  names) would become one. Apply then refuses the whole plan. Repair those rows first.
+  names) would become one. Apply then refuses the whole plan. Repair those rows first, or leave out the value.
 - **apply** and **undo** report what they would do unless given `--apply`. `N` and `M` are
   the `expect_rows` of that report: the rows that match now. Any other number at the time
   of the write refuses. New embeddings are computed before any service stops.
@@ -715,20 +783,49 @@ brainlayer mask-at-rest undo    --db /path/to/copy.db --undo-file undo.json --ap
   or entity, and that is compared instead. A row that was only updated since prepare is
   skipped too. Two such tables are updated in normal use: `session_enrichments`, when a
   session is analysed again, and an internal clock that holds no text to mask.
+- **What arrived after prepare** is not masked. Apply reads the rows with a higher number than
+  the plan's, once more while nothing else can write, and reports `rows_since_prepare`,
+  `new_rows_with_a_value` per table and `values_not_in_plan`. These counts are a minimum:
+  SQLite gives the number of a deleted last row to the next new row, which then stands among
+  the old ones. Rows edited after prepare and tables without row numbers are not counted
+  either, and `store_rebuilt_since_prepare` says when the numbers mean nothing at all.
+  `whole_plan_applied` says only that no planned row was skipped. Apply never says that
+  nothing is left; only a new `prepare` can tell.
 - **undo** puts a row back only if it still stands as apply left it. A chunk that was
   edited, archived, superseded, merged or lost its vectors since is skipped as a whole and
   named by its id, with what changed. Undo works on the store that apply changed. For a
-  masked store that was put back from a backup, add `--restored-store`.
+  masked store that was put back from a backup, add `--restored-store`. Undo brings back every
+  row and every vector exactly, but not SQLite's statistics samples (`sqlite_stat4`), which
+  apply cleared; the next `ANALYZE` makes new ones.
 - **The undo file holds the old values in readable form.** It is on disk before the
-  commit. If a run is refused after that, the message names the file. Nothing deletes it:
-  delete it and its `.key` yourself once the undo is no longer needed.
+  commit, and apply names it in its output (`undo_file`), also if the run is refused after
+  that. Nothing deletes it by itself. `forget-undo` shows what would go, and removes the file
+  and its key with `--apply --owner-approval "who, when, where"`. After that neither undo nor
+  verify can run for this masking.
 - Plan, key and undo file are mode 0600 and are refused where git could pick them up.
 - **verify** only reads. It searches every text column and SQLite's own samples for the
   values in the undo file, with two separate matchers, and exits 1 unless neither finds one.
 - **The live store** is refused without `--live-approval "who, when, where"`. With it,
   apply and undo pass the same gates as `scrub-at-rest` (maintenance lock, backup no older
   than 24 hours, quiet window, services stopped and resumed) and also hold the backup lock.
-  Apply also refuses while memories still wait in the queue folder.
+  Apply also refuses while memories still wait to be stored and says how many files do
+  (`queue_files_waiting`).
+- **Under the supervisor**, name its socket in `BRAINLAYER_SUPERVISOR_SOCKET`; without it the
+  live run is refused. The supervisor is asked about its own parts, launchd about BrainBar's
+  two jobs, which are stopped after the pause begins and started again before it ends. A
+  service that no table names an owner for is refused before anything stops.
+- **After a crash.** Before each stop, the run writes the BrainBar job it is about to stop into
+  the supervisor's maintenance journal. If the run is killed or its terminal closes, the running
+  supervisor starts those jobs again by itself, normally within a few seconds. If the supervisor
+  is down as well, nothing starts BrainBar until the supervisor runs again or the next maintenance
+  run begins; both read the journal. A job that did not run before, or that someone disabled or
+  paused in between, is not started.
+- **If a job did not come back**, the refusal has a `jobs_waiting` part: which jobs, that a journal
+  is waiting, that the supervisor tries again by itself, and the command that tries now,
+  `brainlayer jobs recover` (with `BRAINLAYER_SUPERVISOR_SOCKET` set). Until those jobs are known
+  to run, later maintenance runs are refused with the same words. A job is started only when
+  launchd says that it is gone and that nobody disabled it. If a stop got no clear answer, a job
+  that still looks loaded is believed only 45 seconds after the first look that followed.
 
 Limits:
 
@@ -899,11 +996,24 @@ and cannot guarantee removal of unknown credential formats.
 
 Google's token response determines the grant lifetime. Authorization and successful
 refreshes store `refresh_expires_at`: an explicit UTC deadline when Google returns
-`refresh_token_expires_in`, or `"permanent"` when it omits that field.
+`refresh_token_expires_in`; an authorization without that field stores `"permanent"`.
 Older tokens without this metadata have an unknown lifetime until their next refresh;
 `consented_at` is metadata and never implies a deadline. Status warns within two days
-of a reported deadline. An expired reported deadline or an actual `invalid_grant`
-requires reconnecting in BrainBar.
+of a reported deadline. An actual `invalid_grant` requires reconnecting in BrainBar. A
+stored deadline that has passed refuses nothing by itself, since the clock may have been
+wrong: a check or a job asks Google, and a good answer replaces the stored deadline, or
+removes it when Google names none. If Google cannot be reached, the status still says
+expired and a job fails as offline.
+
+`brainlayer backup auth --status` asks Google whether the sign-in still works, however
+fresh the access token is. It answers without asking when the sign-in is missing or
+unreadable. The deadline it reports is the one Google just gave. It saves the token file
+only when Google names a first deadline, when the stored one has passed or is more than a
+minute off, never for a new access token alone; a backup job always asks Google for its
+own. With `--json`, `saved_inode` in a `valid` or `expiring` answer is the inode of the
+file the check wrote, or `null`. BrainBar checks at launch, every 30 minutes, when a Drive view opens on an answer older than a
+minute, and once after somebody else replaces the token file; it uses `saved_inode` to
+skip the check's own save.
 
 ### Daily Drive upload recovery
 

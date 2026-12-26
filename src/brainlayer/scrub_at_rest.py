@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import time
 import traceback
@@ -15,8 +16,10 @@ from .chunk_origin_wipe import assert_not_live_db
 from .chunk_write import canonical_content_hash
 from .dedupe import BUSY_RETRY_ATTEMPTS, _busy_retry_delay, compute_dedupe_fields
 from .maintenance import _maintenance_lock, _remaining_quiet_window_seconds
+from .maintenance_control import JobsStillDown
 from .pipeline.secret_scrub import scrub_secrets
 from .runtime_store import ReadonlyStore, WriterRuntimeStore
+from .supervisor_adapters import supervisor_owns_jobs
 from .vector_store import value_free_sqlite_logging
 from .wal_checkpoint import checkpoint_guard
 
@@ -77,6 +80,7 @@ class ScrubAtRestError(RuntimeError):
         # Fixed labels from _CAUSE_CATEGORIES / _MAINTENANCE_GATES only; set by _failure (#1129).
         self.cause = "scrub-refusal"
         self.gate = None
+        self.outcome = {}  # Fixed labels and counts that the refusal prints as well.
 
 
 # Refusal JSON names a wrapped failure only by these fixed labels: never the exception's
@@ -137,6 +141,7 @@ def _failure(exc, cleanup=None):
         error.__cause__ = exc.__cause__
         error.cause = exc.cause
         error.gate = exc.gate
+        error.outcome = dict(exc.outcome)
         for note in getattr(exc, "__notes__", []):
             error.add_note(note)
     if cleanup is not None:
@@ -374,6 +379,12 @@ def _check_run_budget(config):
         raise ScrubAtRestError("quiet-window run budget exhausted", reason="quiet-window-budget")
 
 
+def _require_supervisor_socket():
+    """Without its socket the supervisor's jobs look absent to launchd, and would keep running."""
+    if not os.environ.get("BRAINLAYER_SUPERVISOR_SOCKET") and supervisor_owns_jobs():
+        raise ScrubAtRestError("the supervisor's socket is not named", reason="supervisor-socket-required")
+
+
 def _check_no_brainbar_processes():
     # An unregistered UI can open the daemon bundle even after its job is booted out.
     try:
@@ -452,18 +463,25 @@ def _guarded_apply(path, batch_size, expect_rows, selected=PROVIDERS):
     return _guarded_window(config, survey_and_apply)
 
 
+def _jobs_waiting(*errors):
+    """Which launchd jobs did not come back, and what happens next, if one of these errors says so."""
+    return {"jobs_waiting": exc.waiting for exc in errors if isinstance(exc, JobsStillDown)}
+
+
 @maintenance.sigterm_cleanup()
 def _guarded_window(config, body):
     """Run ``body`` with every live gate passed and all writer services stopped, then resume them."""
+    _require_supervisor_socket()
     _live_requirements(config)
     maintenance._run_gates(config)
     # Last check before quiescing: gates and the lock wait both spend window time.
     _check_run_budget(config)
-    booted_out, failure = {}, None
+    booted_out, failure, waiting = {}, None, {}
     try:
         try:
             maintenance._quiesce_services(LIVE_SERVICES, booted_out)
         except Exception as exc:
+            waiting = _jobs_waiting(exc)
             raise ScrubAtRestError(
                 "failed to quiesce services",
                 reason="quiesce-failed",
@@ -480,6 +498,7 @@ def _guarded_window(config, body):
         try:
             resume_failures = maintenance._resume_services(config.repo_root, tuple(reversed(LIVE_SERVICES)), booted_out)
             if resume_failures:
+                waiting = _jobs_waiting(*(exc for _, exc in resume_failures))
                 error = ScrubAtRestError(
                     f"failed to resume services: count={len(resume_failures)}", reason="resume-failed"
                 )
@@ -493,6 +512,7 @@ def _guarded_window(config, body):
             else:
                 failure.add_note(f"resume failed ({type(exc).__name__})")
     if failure is not None:
+        failure.outcome.update(waiting)
         raise failure
     return result
 

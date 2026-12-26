@@ -98,16 +98,17 @@ changed_files() {
   # on the M4 for a ref whose content is exactly one range. .githooks/pre-push resolves that range
   # from the pushed ref and hands it over here. The rc is git's, deliberately: a range git cannot
   # resolve is a scope that was never established, which is not the same thing as an empty one.
+  # Keep both paths when a rename moves a writer out of a scanned directory.
   if [ -n "${BRAINLAYER_CHANGED_FILES_RANGE:-}" ]; then
-    git diff --name-only "$BRAINLAYER_CHANGED_FILES_RANGE"
+    git diff --name-only --no-renames "$BRAINLAYER_CHANGED_FILES_RANGE"
     return $?
   fi
   if git rev-parse --verify origin/main >/dev/null 2>&1; then
-    git diff --name-only origin/main...HEAD
+    git diff --name-only --no-renames origin/main...HEAD
     return $?
   fi
   if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-    git diff --name-only HEAD~1...HEAD
+    git diff --name-only --no-renames HEAD~1...HEAD
     return $?
   fi
   return 1
@@ -130,7 +131,7 @@ append_unique() {
   local existing
   if [ "${#targeted_pytest_files[@]}" -gt 0 ]; then
     for existing in "${targeted_pytest_files[@]}"; do
-      if [ "$existing" = "$value" ]; then
+      if [ "$existing" = "$value" ] || [ "$existing" = "${value%%::*}" ]; then
         return 0
       fi
     done
@@ -144,6 +145,7 @@ map_changed_files_to_pytests() {
   changed_source_unmapped=0
   changed_files_seen=0
   changed_files_scope_error=""
+  local scan_writers=0 scan_imports=0
   local changed rel test_path module_name mapped changed_list detect_rc=0
   local init_version_test init_build_sha_test
   # Command substitution, not process substitution: `done < <(changed_files)` throws away the exit
@@ -161,6 +163,14 @@ map_changed_files_to_pytests() {
     [ -z "$changed" ] && continue
     changed_files_seen=1
     mapped=0
+    case "$changed" in
+      src/brainlayer/*.py|scripts/*.py) scan_writers=1; scan_imports=1 ;;
+      hooks/*.py) scan_writers=1 ;;
+      tests/conftest.py)
+        append_unique "$TEST_ROOT/test_app_bundle_hygiene.py"
+        append_unique "$TEST_ROOT/test_git_env_containment.py"
+        ;;
+    esac
     # The reviewed inventory binds sites in every policy-covered source.
     if grep -Fq -- "\"path\": \"$changed\"" "$ROOT_DIR/scripts/retirement_policy.json"; then
       for test_path in "$TEST_ROOT"/test_retirement_*.py; do
@@ -372,7 +382,7 @@ map_changed_files_to_pytests() {
       src/brainlayer/flat_binary.py)
         # Only the helper's fast profile runs the flat scan. These are the suites that call it;
         # search_repo.py's own list above never does. All must exist, or the full suite runs.
-        flat_tests=(test_flat_binary_search.py test_flat_binary_refresh.py test_brainbar_helper_fast_profile.py test_search_observations.py)
+        flat_tests=(test_flat_binary_search.py test_flat_binary_refresh.py test_fast_search_limit.py test_brainbar_helper_fast_profile.py test_search_observations.py)
         mapped=1
         for rel in "${flat_tests[@]}"; do
           [ -f "$TEST_ROOT/$rel" ] || mapped=0
@@ -511,7 +521,7 @@ map_changed_files_to_pytests() {
         # These modules have split test owners. Require every companion before narrowing;
         # a missing suite must retain the existing full-suite escalation.
         if [ "$changed" = "src/brainlayer/embeddings.py" ]; then
-          idx_tests=(test_embedding_truncation.py test_embedding_device.py test_index_completion.py)
+          idx_tests=(test_embedding_truncation.py test_embedding_device.py test_index_completion.py test_bge_direct.py)
         elif [ "$changed" = "src/brainlayer/index_budget.py" ]; then
           idx_tests=(test_index_calendar_custody.py test_cli_index_calendar.py)
         elif [ "$changed" = "src/brainlayer/ingest/t3.py" ] || [ "$changed" = "src/brainlayer/ingest/t3_ownership.py" ] || [ "$changed" = "src/brainlayer/ingest/t3_audit.py" ]; then
@@ -561,6 +571,19 @@ map_changed_files_to_pytests() {
           done
         fi
         ;;
+      src/brainlayer/bge_direct.py|src/brainlayer/bge_folder.py)
+        # One suite owns both halves of the direct model; the helper's start depends on them.
+        mapped=1
+        for rel in test_bge_direct.py test_helper_start.py; do
+          if [ -f "$TEST_ROOT/$rel" ]; then append_unique "$TEST_ROOT/$rel"; else mapped=0; fi
+        done
+        ;;
+      src/brainlayer/mcp/__init__.py|src/brainlayer/mcp/tools.py)
+        mapped=1
+        for rel in test_mcp_package.py test_mcp_palette.py test_mcp_input_schema_limits.py test_mcp_timeout.py test_tool_count_drift.py test_retire_python_mcp.py; do
+          if [ -f "$TEST_ROOT/$rel" ]; then append_unique "$TEST_ROOT/$rel"; else mapped=0; fi
+        done
+        ;;
       src/brainlayer/hotlane_budget.py)
         # S22: the hotlane CPU budget/sampler is covered by these, not a test_hotlane_budget.py.
         # Unmapped, it escalated a changed-only push to the full suite and timed out heavy-suite.
@@ -572,6 +595,14 @@ map_changed_files_to_pytests() {
       src/brainlayer/personal_numbers.py)
         mapped=1
         for rel in test_scrub_cli.py test_number_mask.py; do
+          if [ -f "$TEST_ROOT/$rel" ]; then append_unique "$TEST_ROOT/$rel"; else mapped=0; fi
+        done
+        ;;
+      src/brainlayer/maintenance_abort.py)
+        # The refusal both sides of maintenance raise. No test_maintenance_abort.py: its exit codes
+        # and its two raisers are what can break. A missing owner escalates to the full suite.
+        mapped=1
+        for rel in test_maintenance_exit_codes.py test_maintenance_control.py test_maintenance_routine.py test_live_service_owners.py; do
           if [ -f "$TEST_ROOT/$rel" ]; then append_unique "$TEST_ROOT/$rel"; else mapped=0; fi
         done
         ;;
@@ -769,6 +800,22 @@ map_changed_files_to_pytests() {
       esac
     fi
   done <<< "$changed_list"
+
+  # Cross-cutting scans supplement owners. Never turn a tag with no targets into a scoped run.
+  if [ -n "${BRAINLAYER_PREPUSH_TAG:-}" ] && [ "${#targeted_pytest_files[@]}" -eq 0 ]; then
+    return 0
+  fi
+  if [ "$scan_writers" -eq 1 ]; then
+    append_unique "$TEST_ROOT/test_number_mask.py::test_every_table_a_file_writes_has_a_decision"
+    append_unique "$TEST_ROOT/test_chunk_write_contract.py::test_production_inserts_go_through_chunk_write"
+    append_unique "$TEST_ROOT/test_chunk_write_contract.py::test_only_one_content_hash_implementation_exists"
+    append_unique "$TEST_ROOT/test_chunk_write_contract.py::test_no_unstripped_sha256_is_written_to_content_hash"
+    append_unique "$TEST_ROOT/test_chunk_write_contract.py::test_no_truncated_content_hash_schemes_remain_in_production_code"
+    append_unique "$TEST_ROOT/test_db_shrink.py::test_no_physical_delete_mechanism_anywhere_in_production_code"
+  fi
+  if [ "$scan_imports" -eq 1 ]; then
+    append_unique "$TEST_ROOT/test_retirement_import_sweep.py"
+  fi
 }
 
 # run_step invokes this function through its command arguments.

@@ -14,6 +14,15 @@ ALARM_DATASET = "brainlayer-alarms"
 _TELEMETRY_JOIN_TIMEOUT_S = 0.05
 
 
+def _alarm_text(text: str) -> str:
+    try:
+        from .pipeline.secret_scrub import scrub_for_storage
+
+        return scrub_for_storage(text, numbers=False)[0]
+    except Exception:
+        return "[withheld: alarm text scrub failed]"
+
+
 class BrainLayerAlarm(BaseException):
     """Alarm that bypasses broad ``except Exception`` handlers."""
 
@@ -26,12 +35,19 @@ class BrainLayerAlarm(BaseException):
         severity: str = "fatal",
         exit_code: int = 1,
     ) -> None:
+        message = _alarm_text(message)
         super().__init__(f"{code}: {message}")
         self.code = code
         self.message = message
         self.context = dict(context or {})
+        for key, value in self.context.items():
+            if isinstance(value, str):
+                clean = _alarm_text(value)
+                self.context[key] = clean[:500] if key.endswith("error") else clean
         self.severity = severity
         self.exit_code = exit_code
+        # The error an alarm is raised from holds the raw text; a traceback would print it.
+        self.__suppress_context__ = True
 
     @property
     def details(self) -> dict[str, Any]:

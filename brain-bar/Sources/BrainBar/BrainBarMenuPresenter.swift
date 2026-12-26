@@ -482,6 +482,19 @@ enum BrainBarMenuPresenter {
         }
     }
 
+    /// F07's check: red, or amber within its threshold (above it, progress was seen: F06). Nil when it appears twice.
+    private static func stalledEmbedding(_ v: BrainBarHealthVerdict) -> BrainBarHealthVerdict.Check? {
+        let named = v.checks.filter { $0.name == "embedding" }
+        guard named.count == 1, let e = named.first else { return nil }
+        return e.state == .red || (e.state == .amber && valid(e.ageS) && e.thresholdS.map { e.ageS! <= $0 } == true) ? e : nil
+    }
+
+    /// Whether F07 is on show and only `keywordCoverage` decides its exact-words sentence. The text indexes are
+    /// counted for the menu only then, because counting them reads them whole.
+    static func needsKeywordCoverage(_ c: Capture) -> Bool {
+        c.verdict.flatMap(stalledEmbedding) != nil && searchProven(c)
+    }
+
     // MARK: P2: the Needs-you rows of the eleven needs cases
 
     /// The worded rows, with M1 and D13 applied, and the checks they speak for (those derive no generic row). A check name
@@ -499,7 +512,7 @@ enum BrainBarMenuPresenter {
             lines.append(line)
             consumed.insert("integrity")
         }
-        if let e = one("embedding"), e.state == .red || (e.state == .amber && within(e)) {  // F07
+        if let e = stalledEmbedding(v) {  // F07
             let exact = c.keywordCoverage == 1 && searchProven(c) ? " " + Say.exactWords.text : ""
             var line = worded(.finding, [Say.f07.text, Say.f07Since(e.ageS.flatMap(over).map { " " + $0 } ?? "") + exact], .confirmed)
             line.notificationCauses = [checkNotificationCause("embedding")]

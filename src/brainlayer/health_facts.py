@@ -546,6 +546,8 @@ def classify_issues(result: HealthCheckResult) -> tuple[tuple[str, ...], tuple[N
             notes.append(Note(issue.code, issue.message))
     if result.session_coverage_notes:  # One note: readers tell alerts apart by code.
         notes.append(Note("session_coverage", "; ".join(result.session_coverage_notes)))
+    if result.fast_search_note:
+        notes.append(Note("fast_search_limit", result.fast_search_note))
     from .health_check import HYBRID_SEARCH_BUDGET_SECONDS
 
     if result.canary_ok and result.canary_latency_seconds is not None:

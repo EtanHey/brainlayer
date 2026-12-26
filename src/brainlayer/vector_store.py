@@ -415,6 +415,9 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             try:
                 with self._init_db_thread_lock():
                     self._init_db_with_retry()
+                    # Repair checkpoints and starts its own transaction after init commits.
+                    if os.environ.get("BRAINLAYER_REPAIR") == "1":
+                        self.repair_fts(rebuild_trigram=True)
             except Exception:
                 self._release_writer_pidfile()
                 raise
@@ -1198,6 +1201,11 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         _FTS5_COLUMNS = "content, summary, tags, resolved_query, key_facts, resolved_queries, chunk_id UNINDEXED"
         _TRIGRAM_TOKENIZER = "trigram"
 
+        # Capture before even the legacy schema migration drops triggers. Compare
+        # SQLite's stored CREATE text on both sides so no second SQL copy can drift.
+        trigger_sql = "SELECT name, sql FROM sqlite_schema WHERE type='trigger' AND name GLOB 'chunks_fts_*'"
+        previous_triggers = dict(cursor.execute(trigger_sql))
+
         # Detect old single-column FTS5 schema and rebuild if needed.
         # FTS5 virtual tables can't be ALTERed — must drop and recreate.
         _needs_fts_rebuild = False
@@ -1271,20 +1279,6 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         rowid_cols = {row[1] for row in cursor.execute("PRAGMA table_info(chunk_fts_rowids)")}
         if "operational_rowid" not in rowid_cols:
             cursor.execute("ALTER TABLE chunk_fts_rowids ADD COLUMN operational_rowid INTEGER")
-        cursor.execute("""
-            INSERT OR IGNORE INTO chunk_fts_rowids(chunk_id, fts_rowid)
-            SELECT chunk_id, rowid FROM chunks_fts WHERE chunk_id IS NOT NULL
-        """)
-        cursor.execute("""
-            INSERT INTO chunk_fts_rowids(chunk_id, trigram_rowid)
-            SELECT chunk_id, rowid FROM chunks_fts_trigram WHERE chunk_id IS NOT NULL
-            ON CONFLICT(chunk_id) DO UPDATE SET trigram_rowid = excluded.trigram_rowid
-        """)
-        cursor.execute("""
-            INSERT INTO chunk_fts_rowids(chunk_id, operational_rowid)
-            SELECT chunk_id, rowid FROM chunks_fts_operational WHERE chunk_id IS NOT NULL
-            ON CONFLICT(chunk_id) DO UPDATE SET operational_rowid = excluded.operational_rowid
-        """)
 
         # FTS5 sync triggers — keep summary/tags/resolved_query in sync
         cursor.execute("DROP TRIGGER IF EXISTS chunks_fts_insert")
@@ -1434,8 +1428,6 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         cursor.execute("DROP TRIGGER IF EXISTS chunks_fts_trigram_update")
 
         self._schema_user_version = cursor.execute("PRAGMA user_version").fetchone()[0]
-        if os.environ.get("BRAINLAYER_REPAIR") == "1":
-            self.repair_fts(rebuild_trigram=True)
 
         # ── Tag junction table (replaces json_each scanning) ──────────
         cursor.execute("""
@@ -1482,12 +1474,15 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             END
         """)
 
-        # Backfill chunk_tags from existing data (detects partial fills from crashes)
-        tagged_chunks = cursor.execute(
-            "SELECT COUNT(*) FROM chunks WHERE tags IS NOT NULL AND json_valid(tags) = 1"
-        ).fetchone()[0]
-        backfilled_chunks = cursor.execute("SELECT COUNT(DISTINCT chunk_id) FROM chunk_tags").fetchone()[0]
-        if tagged_chunks > 0 and backfilled_chunks < tagged_chunks:
+        # Detect partial fills from crashes, even a single missing tag on a multi-tag note.
+        # Match INSERT OR IGNORE: json_each emits no rows for [], and tag rejects SQL NULL.
+        missing_tag = cursor.execute("""
+            SELECT 1 FROM chunks c, json_each(CASE WHEN json_valid(c.tags) THEN c.tags END) j
+            WHERE j.value IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM chunk_tags t WHERE t.chunk_id = c.id AND t.tag = CAST(j.value AS TEXT)
+            ) LIMIT 1
+        """).fetchone()
+        if missing_tag:
             cursor.execute("""
                 INSERT OR IGNORE INTO chunk_tags(chunk_id, tag)
                 SELECT c.id, j.value FROM chunks c, json_each(c.tags) j
@@ -2013,21 +2008,24 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         """)
 
         # FTS5 backfill check — populate routed indexes if empty (fresh rebuild or first run).
-        fts_count = list(cursor.execute("SELECT COUNT(*) FROM chunks_fts"))[0][0]
-        operational_fts_count = list(cursor.execute("SELECT COUNT(*) FROM chunks_fts_operational"))[0][0]
-        visible_chunk_count = list(cursor.execute(f"SELECT COUNT(*) FROM chunks WHERE {_KNOWLEDGE_FTS_CLASS_SQL}"))[0][
-            0
-        ]
-        operational_chunk_count = list(
-            cursor.execute(f"SELECT COUNT(*) FROM chunks WHERE {_OPERATIONAL_FTS_CLASS_SQL}")
-        )[0][0]
-        if visible_chunk_count > 0 and fts_count == 0:
+        # One docsize row per indexed document, without loading FTS content.
+        fts_count = cursor.execute("SELECT COUNT(*) FROM chunks_fts_docsize").fetchone()[0]
+        operational_count = cursor.execute("SELECT COUNT(*) FROM chunks_fts_operational_docsize").fetchone()[0]
+        trigram_count = cursor.execute("SELECT COUNT(*) FROM chunks_fts_trigram_docsize").fetchone()[0]
+        if (
+            not fts_count
+            and cursor.execute(f"SELECT 1 FROM chunks WHERE {_KNOWLEDGE_FTS_CLASS_SQL} LIMIT 1").fetchone()
+        ):
             cursor.execute("""
                 INSERT INTO chunks_fts(content, summary, tags, resolved_query, key_facts, resolved_queries, chunk_id)
                 SELECT content, summary, tags, resolved_query, key_facts, resolved_queries, id FROM chunks
                 WHERE COALESCE(content_class, 'knowledge') NOT IN ('operational', 'test', 'benchmark', 'cold')
             """)
-        if operational_chunk_count > 0 and operational_fts_count == 0:
+            fts_count = None  # Rebuild pointers even if stale rows happen to match the new count.
+        if (
+            not operational_count
+            and cursor.execute(f"SELECT 1 FROM chunks WHERE {_OPERATIONAL_FTS_CLASS_SQL} LIMIT 1").fetchone()
+        ):
             cursor.execute("""
                 INSERT INTO chunks_fts_operational(
                     content, summary, tags, resolved_query, key_facts, resolved_queries, chunk_id
@@ -2035,16 +2033,29 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                 SELECT content, summary, tags, resolved_query, key_facts, resolved_queries, id FROM chunks
                 WHERE COALESCE(content_class, 'knowledge') = 'operational'
             """)
-        cursor.execute("""
-            INSERT INTO chunk_fts_rowids(chunk_id, fts_rowid)
-            SELECT chunk_id, rowid FROM chunks_fts WHERE chunk_id IS NOT NULL
-            ON CONFLICT(chunk_id) DO UPDATE SET fts_rowid = excluded.fts_rowid
-        """)
-        cursor.execute("""
-            INSERT INTO chunk_fts_rowids(chunk_id, operational_rowid)
-            SELECT chunk_id, rowid FROM chunks_fts_operational WHERE chunk_id IS NOT NULL
-            ON CONFLICT(chunk_id) DO UPDATE SET operational_rowid = excluded.operational_rowid
-        """)
+            operational_count = None
+
+        # A different trigger may have renumbered an entire index without
+        # changing its size. Discard stale mappings, including dangling rows.
+        triggers_changed = previous_triggers != dict(cursor.execute(trigger_sql))
+        if triggers_changed:
+            cursor.execute("DELETE FROM chunk_fts_rowids")
+        pointers = cursor.execute("""
+            SELECT COUNT(fts_rowid), COUNT(trigram_rowid), COUNT(operational_rowid)
+            FROM chunk_fts_rowids
+        """).fetchone()
+        for table, column, indexed, mapped in (
+            ("chunks_fts", "fts_rowid", fts_count, pointers[0]),
+            ("chunks_fts_trigram", "trigram_rowid", trigram_count, pointers[1]),
+            ("chunks_fts_operational", "operational_rowid", operational_count, pointers[2]),
+        ):
+            if not triggers_changed and indexed == mapped:
+                continue
+            cursor.execute(f"""
+                INSERT INTO chunk_fts_rowids(chunk_id, {column})
+                SELECT chunk_id, rowid FROM {table} WHERE chunk_id IS NOT NULL
+                ON CONFLICT(chunk_id) DO UPDATE SET {column} = excluded.{column}
+            """)
 
         existing_cols = {row[1] for row in cursor.execute("PRAGMA table_info(chunks)")}
         self._has_invalid_at = "invalid_at" in existing_cols
@@ -2197,21 +2208,6 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             )
         except (apsw.ReadOnlyError, apsw.BusyError):
             return
-
-    def _get_fts5_counts(self) -> tuple[int, int]:
-        """Read FTS-eligible chunk and knowledge FTS counts using a single query."""
-        row = (
-            self._read_cursor()
-            .execute(
-                f"""
-                SELECT
-                    (SELECT COUNT(*) FROM chunks WHERE {_KNOWLEDGE_FTS_CLASS_SQL}),
-                    (SELECT COUNT(*) FROM chunks_fts)
-                """
-            )
-            .fetchone()
-        )
-        return int(row[0]), int(row[1])
 
     def _get_fts5_health_counts(self) -> tuple[int, int, int, int]:
         """Read expected/actual counts for both routed FTS indexes."""
@@ -2427,11 +2423,52 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         """Rebuild the FTS5 table and verify post-rebuild counts."""
         self._log_health_event("fts5_rebuild", "emergency", {"db_path": str(self.db_path)})
         cursor = self.conn.cursor()
+        with self.conn:
+            self._rebuild_fts5_indexes(cursor)
+        try:
+            cursor.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        except apsw.Error:
+            pass
+
+        self._fts5_health_cache = {}
+        chunk_count, fts_count, operational_chunk_count, operational_fts_count = self._get_fts5_health_counts()
+        trigram_count = None
+        fts_desync_pct = 0.0 if chunk_count == 0 else round(abs(chunk_count - fts_count) * 100.0 / chunk_count, 2)
+        operational_desync_pct = (
+            0.0
+            if operational_chunk_count == 0
+            else round(abs(operational_chunk_count - operational_fts_count) * 100.0 / operational_chunk_count, 2)
+        )
+        trigram_desync_pct = 0.0
+        if getattr(self, "_trigram_fts_available", False):
+            trigram_count = cursor.execute("SELECT COUNT(*) FROM chunks_fts_trigram").fetchone()[0]
+            trigram_desync_pct = (
+                0.0 if chunk_count == 0 else round(abs(chunk_count - trigram_count) * 100.0 / chunk_count, 2)
+            )
+        desync_pct = max(fts_desync_pct, operational_desync_pct, trigram_desync_pct)
+        return {
+            "success": (
+                chunk_count == fts_count
+                and operational_chunk_count == operational_fts_count
+                and (trigram_count is None or chunk_count == trigram_count)
+            ),
+            "chunk_count": chunk_count,
+            "fts_count": fts_count,
+            "operational_chunk_count": operational_chunk_count,
+            "operational_fts_count": operational_fts_count,
+            "trigram_count": trigram_count,
+            "desync_pct": desync_pct,
+        }
+
+    def _rebuild_fts5_indexes(self, cursor: apsw.Cursor) -> None:
+        """Rebuild routed indexes and their rowid mappings in the same transaction."""
         cursor.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')")
         cursor.execute("INSERT INTO chunks_fts_operational(chunks_fts_operational) VALUES('rebuild')")
         if getattr(self, "_trigram_fts_available", False):
             cursor.execute("INSERT INTO chunks_fts_trigram(chunks_fts_trigram) VALUES('rebuild')")
-        chunk_count, fts_count = self._get_fts5_counts()
+        chunk_count, fts_count = cursor.execute(
+            f"SELECT (SELECT COUNT(*) FROM chunks WHERE {_KNOWLEDGE_FTS_CLASS_SQL}), (SELECT COUNT(*) FROM chunks_fts)"
+        ).fetchone()
         if chunk_count != fts_count:
             cursor.execute("DELETE FROM chunks_fts")
             cursor.execute("""
@@ -2477,40 +2514,6 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                 SELECT chunk_id, rowid FROM chunks_fts_trigram WHERE chunk_id IS NOT NULL
                 ON CONFLICT(chunk_id) DO UPDATE SET trigram_rowid = excluded.trigram_rowid
             """)
-        try:
-            cursor.execute("PRAGMA wal_checkpoint(PASSIVE)")
-        except apsw.Error:
-            pass
-
-        self._fts5_health_cache = {}
-        chunk_count, fts_count, operational_chunk_count, operational_fts_count = self._get_fts5_health_counts()
-        trigram_count = None
-        fts_desync_pct = 0.0 if chunk_count == 0 else round(abs(chunk_count - fts_count) * 100.0 / chunk_count, 2)
-        operational_desync_pct = (
-            0.0
-            if operational_chunk_count == 0
-            else round(abs(operational_chunk_count - operational_fts_count) * 100.0 / operational_chunk_count, 2)
-        )
-        trigram_desync_pct = 0.0
-        if getattr(self, "_trigram_fts_available", False):
-            trigram_count = cursor.execute("SELECT COUNT(*) FROM chunks_fts_trigram").fetchone()[0]
-            trigram_desync_pct = (
-                0.0 if chunk_count == 0 else round(abs(chunk_count - trigram_count) * 100.0 / chunk_count, 2)
-            )
-        desync_pct = max(fts_desync_pct, operational_desync_pct, trigram_desync_pct)
-        return {
-            "success": (
-                chunk_count == fts_count
-                and operational_chunk_count == operational_fts_count
-                and (trigram_count is None or chunk_count == trigram_count)
-            ),
-            "chunk_count": chunk_count,
-            "fts_count": fts_count,
-            "operational_chunk_count": operational_chunk_count,
-            "operational_fts_count": operational_fts_count,
-            "trigram_count": trigram_count,
-            "desync_pct": desync_pct,
-        }
 
     def build_binary_index(self) -> int:
         """Backfill binary-quantized vectors from existing float vectors."""

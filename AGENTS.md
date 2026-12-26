@@ -123,6 +123,8 @@ Call `expand_palette` or set `BRAINLAYER_MCP_PROFILE=full` for the rest.
 ## Known Issues
 - Historical enrichment writer contention is retired; keep SQLite write/lock safety.
 - WAL can grow to 4.7GB.
+- The fast vector scan (`flat_binary.py`) takes at most 7,340,032 rows. From 85% on, `brainlayer doctor` and the
+  health check's note `fast_search_limit` say so; past it every search uses sqlite-vec's own scan, which takes seconds.
 
 <!-- IDENTITY: brainlayer, owner=EtanHey, purpose=the fleet's memory — see the letter at the top of this file -->
 ## BrainBar Native Tools
@@ -409,6 +411,9 @@ brainlayer search "how did I implement authentication"
 - `brain_supersede`: safety gate for personal data (journals, notes, health/finance)
 - `brain_archive`: soft-delete with timestamp
 - `brain_store` gains `supersedes` param for atomic store-and-replace
+- A writer that supersedes or merges a chunk must set `status = 'superseded'` in the same write
+  (`tests/test_supersede_sets_status.py`). BrainBar's searchable share (`SignalCoverageCounter.swift`) sees a changed
+  status, an archiving and an un-archiving at its next round; any other lifecycle edit waits for its daily full count.
 
 <!-- HOOKS: SessionStart writes injected chunk_ids to /tmp/brainlayer_session_{id}.json; UserPromptSubmit skips already-injected; module: hooks/dedup_coordination.py -->
 ## Session Dedup Coordination
