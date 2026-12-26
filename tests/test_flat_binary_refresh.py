@@ -260,21 +260,38 @@ def test_vacuum_and_a_rebuilt_table_with_the_same_ids_are_read_again(make):
 
 
 @pytest.mark.parametrize("old_reader", ["open", "closed"])
-def test_another_file_under_the_same_path_never_gets_the_old_rows(make, tmp_path, old_reader):
+def test_another_file_under_the_same_path_never_gets_the_old_rows(make, tmp_path, old_reader, monkeypatch):
+    from brainlayer.mcp import _shared
+    from brainlayer.vector_store import VectorStore
+
     store, other = make(1200), make(1201, name="other.db", seed=8)
-    store.check()
-    for conn in (store.writer, other.writer, other.reader):
-        conn.close()
-    if old_reader == "closed":
-        store.reader.close()
-    store.path.rename(tmp_path / "old.db")
-    for suffix in ("-wal", "-shm"):
-        (tmp_path / f"store.db{suffix}").unlink(missing_ok=True)
-    other.path.rename(store.path)
-    if old_reader == "open":
-        assert store.flat(50)[0::2] == (None, "file")
-    store.reader = connect(store.path)
-    assert store.check() == 1201
+    for db in (store, other):
+        db.writer.close()
+        db.reader.close()
+        # Give the synthetic vec0 fixture the runtime schema required by the pool.
+        with VectorStore(db.path):
+            pass
+    monkeypatch.setenv("BRAINLAYER_DB", str(store.path))
+    monkeypatch.setenv("BRAINLAYER_READ_POOL_SIZE", "1")
+    _shared._close_search_vector_store()
+    try:
+        with _shared._search_store_checkout() as reader:
+            store.reader = reader._get_read_conn()
+            assert store.check() == 1200
+        if old_reader == "closed":
+            _shared._close_search_vector_store()
+        for suffix in ("", "-wal", "-shm"):
+            source = tmp_path / f"store.db{suffix}"
+            if source.exists():
+                source.rename(tmp_path / f"old.db{suffix}")
+        other.path.rename(store.path)
+        if old_reader == "open":
+            assert store.flat(50)[0::2] == (None, "file")
+        with _shared._search_store_checkout() as reader:
+            store.reader = reader._get_read_conn()
+            assert store.check() == 1201
+    finally:
+        _shared._close_search_vector_store()
 
 
 @pytest.mark.parametrize("old_reader", ["closed", "gone"])
