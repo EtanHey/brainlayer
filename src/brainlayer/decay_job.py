@@ -92,7 +92,8 @@ def run_decay_job(
                         )
                     END AS new_decay_score
                 FROM chunks
-                WHERE rowid IN ("""
+                -- Another writer may have archived a note since we selected the rowids.
+                WHERE archived_at IS NULL AND rowid IN ("""
             + placeholders
             + """)
             )

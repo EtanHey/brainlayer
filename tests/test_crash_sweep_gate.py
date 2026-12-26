@@ -18,26 +18,36 @@ def _clean_git_env():
     return {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
 
 
-@pytest.fixture
-def gate():
+def load_gate():
     spec = importlib.util.spec_from_file_location("crash_sweep_gate", ROOT / "scripts/ci/crash_sweep_gate.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
+@pytest.fixture
+def gate():
+    return load_gate()
+
+
+@pytest.fixture(scope="module")
+def repo_gate():
+    """One scan of this repository for the tests that only ask about its own paths."""
+    return load_gate()
+
+
 @pytest.mark.parametrize(
     "path", ["scripts/launchd/install.sh", "scripts/ci/crash_sweep_gate.py", ".github/workflows/ci.yml"]
 )
-def test_sensitive_harness_paths_require_all_sweeps(gate, path):
-    assert gate.required("pull_request", [path], [])
+def test_sensitive_harness_paths_require_all_sweeps(repo_gate, path):
+    assert repo_gate.required("pull_request", [path], [])
 
 
-def test_docs_skip_unless_opted_in_and_every_batch_requires_sweeps(gate):
-    assert not gate.required("pull_request", ["docs/guide.md"], [])
-    assert gate.required("pull_request", ["docs/guide.md"], ["crash-sweep"])
+def test_docs_skip_unless_opted_in_and_every_batch_requires_sweeps(repo_gate):
+    assert not repo_gate.required("pull_request", ["docs/guide.md"], [])
+    assert repo_gate.required("pull_request", ["docs/guide.md"], ["crash-sweep"])
     for event in ("push", "workflow_dispatch"):
-        assert gate.required(event, ["docs/guide.md"], [])
+        assert repo_gate.required(event, ["docs/guide.md"], [])
 
 
 @pytest.mark.parametrize(

@@ -173,7 +173,7 @@ map_changed_files_to_pytests() {
       hooks/brainlayer-prompt-search.py|hooks/brainlayer-session-start.py)
         # test_adaptive_injection.py loads the prompt hook with a fake store cursor; leaving it
         # unmapped let a hook change pass pre-push and fail CI (#1824 re-check R1).
-        for rel in test_source_visibility.py test_conditional_hooks.py test_adaptive_injection.py; do
+        for rel in test_source_visibility.py test_conditional_hooks.py test_adaptive_injection.py test_prompt_hook_work.py; do
           if [ -f "$TEST_ROOT/$rel" ]; then
             append_unique "$TEST_ROOT/$rel"
             mapped=1
@@ -372,7 +372,7 @@ map_changed_files_to_pytests() {
       src/brainlayer/flat_binary.py)
         # Only the helper's fast profile runs the flat scan. These are the suites that call it;
         # search_repo.py's own list above never does. All must exist, or the full suite runs.
-        flat_tests=(test_flat_binary_search.py test_brainbar_helper_fast_profile.py test_search_observations.py)
+        flat_tests=(test_flat_binary_search.py test_flat_binary_refresh.py test_brainbar_helper_fast_profile.py test_search_observations.py)
         mapped=1
         for rel in "${flat_tests[@]}"; do
           [ -f "$TEST_ROOT/$rel" ] || mapped=0
