@@ -221,8 +221,34 @@ def test_reader_rotation_and_replacement_after_update_delete(store, monkeypatch)
         assert accelerated(other, state="reuse")["distances"] == [[1024.0]]
 
 
-@pytest.mark.parametrize("replacement", ["different_file", "same_inode_symlink"])
-def test_replaced_reader_path_falls_back_to_native_match(store, tmp_path, replacement):
+def test_replaced_reader_path_cannot_fall_back_to_old_native_match(tmp_path, monkeypatch):
+    from brainlayer.mcp import _shared
+    from brainlayer.vector_store import VectorStore
+
+    path = tmp_path / "flat.db"
+    replacement = tmp_path / "replacement.db"
+    for target, name in ((path, "original"), (replacement, "restored")):
+        with VectorStore(target) as db:
+            add(db, name)
+            db.build_binary_index()
+    monkeypatch.setenv("BRAINLAYER_DB", str(path))
+    monkeypatch.setenv("BRAINLAYER_READ_POOL_SIZE", "1")
+    _shared._close_search_vector_store()
+    try:
+        with _shared._search_store_checkout() as reader:
+            assert accelerated(reader)["ids"] == [["original"]]
+        for suffix in ("-wal", "-shm"):
+            sidecar = tmp_path / f"flat.db{suffix}"
+            if sidecar.exists():
+                sidecar.rename(tmp_path / f"old.db{suffix}")
+        replacement.replace(path)
+        with _shared._search_store_checkout() as reader:
+            assert accelerated(reader)["ids"] == [["restored"]]
+    finally:
+        _shared._close_search_vector_store()
+
+
+def test_same_inode_symlink_falls_back_to_native_match(store, tmp_path):
     import apsw
 
     from brainlayer import search_profile
@@ -236,11 +262,8 @@ def test_replaced_reader_path_falls_back_to_native_match(store, tmp_path, replac
     assert path.samefile(reader.filename)
     original = path.rename(path.with_suffix(".original"))
     try:
-        if replacement == "different_file":
-            path.touch()
-        else:
-            # SQLite's HAS_MOVED alone sees the same device and inode here.
-            path.symlink_to(original)
+        # SQLite's HAS_MOVED alone sees the same device and inode here.
+        path.symlink_to(original)
         with matches(store) as calls, search_profile.collect() as stages:
             assert binary(store) == expected
         assert calls == native

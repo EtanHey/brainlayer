@@ -403,3 +403,70 @@ def test_writer_completes_while_read_pool_handles_are_checked_out(tmp_path, monk
 
     assert count == 1
     assert elapsed < 1.0
+
+
+@pytest.mark.parametrize("next_query", ["synthetic", "restored"])
+def test_pooled_search_follows_restore_before_cache_lookup(tmp_path, monkeypatch, next_query):
+    import asyncio
+
+    from brainlayer import search_profile
+
+    path = tmp_path / "original.db"
+    replacement = tmp_path / "restored.db"
+    for target in (path, replacement):
+        with VectorStore(target) as store:
+            _insert_chunk(
+                store,
+                chunk_id=target.stem,
+                content=f"synthetic {target.stem}",
+                embedding=_embed("pooled handler search"),
+            )
+            store.build_binary_index()
+    monkeypatch.setenv("BRAINLAYER_DB", str(path))
+    monkeypatch.setenv("BRAINLAYER_READ_POOL_SIZE", "1")
+    monkeypatch.setattr(search_handler, "_get_embedding_model", lambda: FakeEmbeddingModel())
+
+    def search(query):
+        _, result = asyncio.run(search_handler._search(query=query, brainbar_helper_fast_profile=True))
+        return [row["chunk_id"] for row in result["results"]]
+
+    assert search("synthetic") == ["original"]
+    with search_profile.collect() as stages:
+        assert search("synthetic") == ["original"]
+    assert stages.get("c") == 1
+    for suffix in ("-wal", "-shm"):
+        sidecar = tmp_path / f"original.db{suffix}"
+        if sidecar.exists():
+            sidecar.rename(tmp_path / f"old.db{suffix}")
+    replacement.replace(path)
+    assert search(next_query) == ["restored"]
+
+
+def test_restore_refuses_invalid_file_then_recovers_without_closing_borrower(tmp_path, monkeypatch):
+    path = tmp_path / "pool.db"
+    _create_vector_db(path)
+    replacement = tmp_path / "replacement.db"
+    _create_vector_db(replacement)
+    monkeypatch.setenv("BRAINLAYER_DB", str(path))
+    monkeypatch.setenv("BRAINLAYER_READ_POOL_SIZE", "2")
+    with _shared._search_store_checkout() as held:
+        held.conn.execute("SELECT count(*) FROM chunks").fetchone()
+        for suffix in ("", "-wal", "-shm"):
+            source = tmp_path / f"pool.db{suffix}"
+            if source.exists():
+                source.rename(tmp_path / f"old.db{suffix}")
+        with pytest.raises(FileNotFoundError), _shared._search_store_checkout():
+            pytest.fail("served a missing database")
+        path.touch()
+        with (
+            pytest.raises(RuntimeError, match="Cannot reopen replaced search database"),
+            _shared._search_store_checkout(),
+        ):
+            pytest.fail("served an invalid database")
+        replacement.replace(path)
+        with _shared._search_store_checkout() as fresh:
+            assert fresh.conn.execute("SELECT count(*) FROM chunks").fetchone() == (0,)
+        assert held.conn.execute("SELECT count(*) FROM chunks").fetchone() == (0,)
+    with _shared._search_store_checkout(), _shared._search_store_checkout() as refreshed:
+        assert refreshed is not held
+        assert _shared._get_search_vector_store() is refreshed
