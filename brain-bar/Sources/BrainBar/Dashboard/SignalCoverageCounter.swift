@@ -6,16 +6,15 @@ import SQLite3
 /// Whether a note counts (it has text, and is not superseded, merged or archived) can only be read from the
 /// note itself, and reading all of them is most of the store. So that answer is kept in memory, one word per
 /// note, next to a signature of what the store's own indexes say about the note: its id, its status, and
-/// whether it is archived. A round reads those indexes, never the notes, and rereads only the notes whose
+/// whether it is archived. A vector-only round reads those indexes and rereads only the notes whose
 /// signature changed. Writers must set the status of a note they supersede or merge
 /// (`tests/test_supersede_sets_status.py`). An edit that leaves the signature as it was (text emptied in place,
 /// `superseded_by` set by hand) is found by the full count, which runs on the first round, once every
 /// `fullCountInterval`, and whenever the indexes or columns it relies on are no longer the same.
 ///
-/// The two text-index counts are not taken here: `BrainDatabase.dashboardSignalCoverageSnapshot()` counts them.
-///
-/// Nothing here writes, and no read transaction covers more than `pieceSize` notes plus one pass over the
-/// indexes, so the write-ahead file can be reset while a full count runs.
+/// A text request takes a fresh count of all five numbers. Each piece has its own read transaction.
+/// With writers active these are observations over a round, not one instant. An edit behind a cursor
+/// can wait for the next round. Each numerator counts only members of its own denominator.
 final class SignalCoverageCounter: @unchecked Sendable {
     static let pieceSize = 2_000
     static let fullCountInterval: TimeInterval = 24 * 3_600
@@ -37,7 +36,8 @@ final class SignalCoverageCounter: @unchecked Sendable {
     private let openConfiguration: BrainDatabase.OpenConfiguration
     private let now: @Sendable () -> Date
     /// Runs between two pieces, with no transaction open: lets writers in, and lets tests force an order of events.
-    private let betweenPieces: @Sendable () -> Void
+    private let betweenPieces: @Sendable (UInt32) -> Void
+    private let uptime: @Sendable () -> UInt64
 
     private let lock = NSLock()
     private var identity: BrainDatabase.FileIdentity?
@@ -50,27 +50,40 @@ final class SignalCoverageCounter: @unchecked Sendable {
         path: String,
         openConfiguration: BrainDatabase.OpenConfiguration,
         now: @escaping @Sendable () -> Date = { Date() },
-        betweenPieces: @escaping @Sendable () -> Void = { usleep(5_000) }
+        uptime: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+        betweenPieces: @escaping @Sendable (UInt32) -> Void = { usleep($0) }
     ) {
         self.path = path
         self.openConfiguration = openConfiguration
         self.now = now
+        self.uptime = uptime
         self.betweenPieces = betweenPieces
     }
 
-    /// The searchable notes, and those of them with a vector, as of one moment.
-    func snapshot() throws -> BrainDatabase.SignalCoverageSnapshot {
-        lock.lock()
-        defer { lock.unlock() }
-        do {
-            return try countOpenedStore()
-        } catch Failure.storeReplaced {
-            // One fresh start on the new store. Nothing counted in the old one is kept.
-            return try countOpenedStore()
-        }
+    func snapshot(includeTextCounts: Bool = false) throws -> BrainDatabase.SignalCoverageSnapshot {
+        try measurement(includeTextCounts: includeTextCounts).counts
     }
 
-    private func countOpenedStore() throws -> BrainDatabase.SignalCoverageSnapshot {
+    struct Measurement: Sendable {
+        let counts: BrainDatabase.SignalCoverageSnapshot
+        let store: BrainDatabase.FileIdentity?
+    }
+
+    func measurement(includeTextCounts: Bool) throws -> Measurement {
+        lock.lock()
+        defer { lock.unlock() }
+        let counts: BrainDatabase.SignalCoverageSnapshot
+        do {
+            counts = try countOpenedStore(includeTextCounts: includeTextCounts)
+        } catch Failure.storeReplaced {
+            // One fresh start on the new store. Nothing counted in the old one is kept.
+            counts = try countOpenedStore(includeTextCounts: includeTextCounts)
+        }
+        return Measurement(counts: counts, store: identity)
+    }
+
+    private func countOpenedStore(includeTextCounts: Bool) throws -> BrainDatabase.SignalCoverageSnapshot {
+        try Task.checkCancellation()
         let before = BrainDatabase.FileIdentity(path: path)
         let database = BrainDatabase(path: path, openConfiguration: openConfiguration)
         defer { database.close() }
@@ -86,7 +99,16 @@ final class SignalCoverageCounter: @unchecked Sendable {
             guard BrainDatabase.FileIdentity(path: path) == expected else { throw Failure.storeReplaced }
         }
         do {
-            let result = try count(database, requireSameStore: requireSameStore)
+            var started = uptime()
+            let scan = CoverageScan(database: database) { [betweenPieces, uptime] in
+                let microseconds = (uptime() - started) / 1_000
+                betweenPieces(UInt32(min(250_000, max(5_000, microseconds))))
+                try Task.checkCancellation()
+                try requireSameStore()
+                started = uptime()
+            }
+            let result = try includeTextCounts ? scan.allCounts() : count(scan)
+            try Task.checkCancellation()
             try requireSameStore()
             return result
         } catch {
@@ -102,33 +124,21 @@ final class SignalCoverageCounter: @unchecked Sendable {
         notes = NoteWords()
     }
 
-    private func count(
-        _ database: BrainDatabase, requireSameStore: () throws -> Void
-    ) throws -> BrainDatabase.SignalCoverageSnapshot {
+    private func count(_ scan: CoverageScan) throws -> BrainDatabase.SignalCoverageSnapshot {
         for pass in 0..<Self.maximumPasses {
-            // The layout is read in the same transaction as the indexes it names: another process may migrate the store.
-            let (layout, unread, result) = try database.withReadTransaction {
-                () -> (Layout, [Int64], BrainDatabase.SignalCoverageSnapshot?) in
-                let layout = try Layout(database)
-                if layout != self.layout || (pass == 0 && isFullCountDue(layout)) {
-                    self.layout = layout
-                    notes = NoteWords()
-                    fullCountStartedAt = now()
-                }
-                let unread = try readIndexes(database, layout)
-                guard unread.count <= Self.pieceSize else { return (layout, unread, nil) }
-                // Few enough to read inside this transaction, so both numbers describe the same moment.
-                try readNotes(unread[...], database, layout)
-                return (layout, unread, totals())
+            let layout = try scan.database.withReadTransaction { try Layout(scan.database) }
+            if layout != self.layout || (pass == 0 && isFullCountDue(layout)) {
+                self.layout = layout
+                notes = NoteWords()
+                fullCountStartedAt = now()
             }
-            if let result { return result }
+            let unread = try readIndexes(scan, layout)
             for start in stride(from: 0, to: unread.count, by: Self.pieceSize) {
                 let piece = unread[start..<min(start + Self.pieceSize, unread.count)]
-                try database.withReadTransaction { try readNotes(piece, database, layout) }
-                betweenPieces()
-                try Task.checkCancellation()
-                try requireSameStore()
+                try scan.database.withReadTransaction { try readNotes(piece, scan.database, layout) }
+                try scan.pause()
             }
+            if unread.count <= Self.pieceSize { return totals() }
         }
         throw Failure.storeKeepsChanging
     }
@@ -140,28 +150,32 @@ final class SignalCoverageCounter: @unchecked Sendable {
     }
 
     /// Reads the indexes, carries over what is known of every unchanged note, and returns the notes to read.
-    private func readIndexes(_ database: BrainDatabase, _ layout: Layout) throws -> [Int64] {
+    private func readIndexes(_ scan: CoverageScan, _ layout: Layout) throws -> [Int64] {
         var current = NoteWords()
-        try database.forEachRow(layout.idsSQL) { row in
+        try scan.index(layout.ids) { row in
             var word = NoteWords.present | NoteWords.signature(sqlite3_column_text(row, 0), sqlite3_column_bytes(row, 0))
             if sqlite3_column_int(row, 2) != 0 { word |= NoteWords.hasVector }
             current[sqlite3_column_int64(row, 1)] = word
         }
-        if let sql = layout.unarchivedSQL {
-            try database.forEachRow(sql) { row in current[sqlite3_column_int64(row, 0)] |= NoteWords.unarchived }
+        if layout.ids.vectorLookup == nil {
+            try scan.members("chunk_vectors_rowids", id: "id") { current[$0] |= NoteWords.hasVector }
         }
-        if let sql = layout.statusSQL {
-            try database.forEachRow(sql) { row in
-                current[sqlite3_column_int64(row, 0)] ^=
-                    NoteWords.signature(sqlite3_column_text(row, 1), sqlite3_column_bytes(row, 1))
+        if let index = layout.unarchived {
+            try scan.index(index) { row in current[sqlite3_column_int64(row, 1)] |= NoteWords.unarchived }
+        }
+        if let index = layout.status {
+            try scan.index(index) { row in
+                current[sqlite3_column_int64(row, 1)] ^=
+                    NoteWords.signature(sqlite3_column_text(row, 0), sqlite3_column_bytes(row, 0))
             }
         }
         var unread: [Int64] = []
         current.updateEach { rowid, word in
             guard word & NoteWords.present != 0 else { return }
-            // Archived: it does not count, whatever was known of it, and its text need not be read to know that.
-            if layout.unarchivedSQL != nil, word & NoteWords.unarchived == 0 { return }
             let known = notes[rowid]
+            // A falling decay score can move a live note behind the archive cursor.
+            // Verify a disappearance against the note before dropping its eligibility.
+            if layout.unarchived != nil, word & NoteWords.unarchived == 0, known & NoteWords.unarchived == 0 { return }
             if known & NoteWords.comparable == word & NoteWords.comparable {
                 word |= known & NoteWords.eligible
             } else {
@@ -184,10 +198,10 @@ final class SignalCoverageCounter: @unchecked Sendable {
                 guard code == SQLITE_ROW else { throw BrainDatabase.DBError.step(code) }
                 var word = notes[rowid] & NoteWords.hasVector | NoteWords.present
                     | NoteWords.signature(sqlite3_column_text(statement, 0), sqlite3_column_bytes(statement, 0))
-                if layout.statusSQL != nil {
+                if layout.status != nil {
                     word ^= NoteWords.signature(sqlite3_column_text(statement, 1), sqlite3_column_bytes(statement, 1))
                 }
-                if layout.unarchivedSQL != nil, sqlite3_column_int(statement, 2) != 0 { word |= NoteWords.unarchived }
+                if layout.unarchived != nil, sqlite3_column_int(statement, 2) != 0 { word |= NoteWords.unarchived }
                 if sqlite3_column_int(statement, 3) != 0 { word |= NoteWords.eligible }
                 notes[rowid] = word
             }
@@ -205,14 +219,146 @@ final class SignalCoverageCounter: @unchecked Sendable {
     }
 }
 
+private struct CoverageScan {
+    let database: BrainDatabase
+    let pause: () throws -> Void
+    private var limit: Int { SignalCoverageCounter.pieceSize }
+
+    /// FTS rowids are allocated independently on insert. Neither chunk_id is unique. The pointer
+    /// table can be stale, and docsize knows only the FTS rowid. Resolve the actual rows through
+    /// chunks.id (its primary key) and set one bit per note per index, even across page boundaries.
+    func allCounts() throws -> BrainDatabase.SignalCoverageSnapshot {
+        // Fix the population before walking any index. An edit can move an existing
+        // note's FTS entry to the live tail while we are paging.
+        var end: Int64?
+        try database.forEachRow("SELECT rowid FROM chunks ORDER BY rowid DESC LIMIT 1") { end = sqlite3_column_int64($0, 0) }
+        guard let end else {
+            return .init(eligibleChunkCount: 0, vectorIndexedChunkCount: 0, ftsIndexedChunkCount: 0, trigramIndexedChunkCount: 0)
+        }
+        let searchable = try database.searchableChunkWhereClause(alias: "c", includeHiddenSources: true)
+        let knowledge = try database.knowledgeClassPredicate()
+        var matches = NoteWords()
+        let keyword: UInt64 = 2, trigram: UInt64 = 4
+        try members("chunk_vectors_rowids", id: "id") { matches[$0] |= NoteWords.hasVector }
+        try members("chunks_fts", id: "chunk_id") { matches[$0] |= keyword }
+        try members("chunks_fts_trigram", id: "chunk_id") { matches[$0] |= trigram }
+
+        var eligible = 0, textEligible = 0, vectors = 0, keywords = 0, trigrams = 0
+        try rows("chunks", through: end, selecting: "(\(searchable)), (\(knowledge))") { row in
+            guard sqlite3_column_int(row, 1) != 0 else { return }
+            eligible += 1
+            let word = matches[sqlite3_column_int64(row, 0)]
+            if word & NoteWords.hasVector != 0 { vectors += 1 }
+            guard sqlite3_column_int(row, 2) != 0 else { return }
+            textEligible += 1
+            if word & keyword != 0 { keywords += 1 }
+            if word & trigram != 0 { trigrams += 1 }
+        }
+        return .init(eligibleChunkCount: eligible, ftsEligibleChunkCount: textEligible,
+                     vectorIndexedChunkCount: vectors, ftsIndexedChunkCount: keywords, trigramIndexedChunkCount: trigrams)
+    }
+
+    func members(_ table: String, id: String, visit: (Int64) -> Void) throws {
+        guard try database.tableExists(table), try database.columnNames(of: table).contains(id) else { return }
+        // A scalar lookup leaves orphans in the input to LIMIT. An inner join could scan the
+        // entire table looking for a single surviving note.
+        try rows(table, selecting: "(SELECT n.rowid FROM chunks AS n WHERE n.id = c.\(id))") { row in
+            if sqlite3_column_type(row, 1) != SQLITE_NULL { visit(sqlite3_column_int64(row, 1)) }
+        }
+    }
+
+    /// Index walks end on a short page. Only the note walk has a fixed upper bound, so a walk
+    /// that new rows keep ahead of gives up after 20 million rows.
+    /// Each statement is finalized (ending its implicit read) before pausing.
+    private func rows(_ table: String, through end: Int64 = .max, selecting columns: String,
+                      visit: (OpaquePointer) -> Void) throws {
+        var next = Int64.min
+        for _ in 0..<10_000 {
+            var last: Int64?
+            var count = 0
+            try database.forEachRow("""
+                SELECT c.rowid, \(columns) FROM \(table) AS c
+                WHERE c.rowid BETWEEN \(next) AND \(end) ORDER BY c.rowid LIMIT \(limit)
+                """) { row in
+                last = sqlite3_column_int64(row, 0)
+                count += 1
+                visit(row)
+            }
+            try pause()
+            guard count == limit, let last, last < end else { return }
+            next = last + 1
+        }
+        throw SignalCoverageCounter.Failure.storeKeepsChanging
+    }
+
+    /// The vector-only rounds must stay on the small covering indexes. Finish ties by
+    /// rowid, then seek to greater keys. A single status (or NULL) can span millions of rows.
+    func index(_ index: ChunkIndex, visit: (OpaquePointer) -> Void) throws {
+        var key: OpaquePointer?
+        defer { sqlite3_value_free(key) }
+        var rowid: Int64 = 0
+        while true {
+            var remaining = limit
+            var nextKey: OpaquePointer?
+            func read(_ predicate: String, bindKey: Bool) throws {
+                try database.withStatement(index.sql(after: predicate, limit: remaining)) { statement in
+                    if bindKey {
+                        let code = sqlite3_bind_value(statement, 1, key)
+                        guard code == SQLITE_OK else { throw BrainDatabase.DBError.step(code) }
+                    }
+                    while true {
+                        let code = sqlite3_step(statement)
+                        if code == SQLITE_DONE { return }
+                        guard code == SQLITE_ROW else { throw BrainDatabase.DBError.step(code) }
+                        visit(statement)
+                        remaining -= 1
+                        if remaining == 0 {
+                            rowid = sqlite3_column_int64(statement, 1)
+                            nextKey = sqlite3_value_dup(sqlite3_column_value(statement, 0))
+                            guard nextKey != nil else { throw BrainDatabase.DBError.step(SQLITE_NOMEM) }
+                            return
+                        }
+                    }
+                }
+            }
+            if let key {
+                try read(index.tiePredicate(after: rowid), bindKey: true)
+                if remaining > 0 {
+                    let isNull = sqlite3_value_type(key) == SQLITE_NULL
+                    try read(index.column + (isNull ? " IS NOT NULL" : " > ?"), bindKey: !isNull)
+                }
+            } else {
+                try read("1", bindKey: false)
+            }
+            sqlite3_value_free(key)
+            key = nextKey
+            try pause()
+            if key == nil { return }
+        }
+    }
+}
+
+struct ChunkIndex: Equatable {
+    let column: String
+    var hint = ""
+    var filter = "1"
+    var vectorLookup: String?
+
+    func tiePredicate(after rowid: Int64) -> String {
+        "\(column) IS ? AND rowid > \(rowid)"
+    }
+
+    func sql(after predicate: String, limit: Int) -> String {
+        "SELECT \(column), rowid, \(vectorLookup ?? "0") FROM chunks\(hint) "
+            + "WHERE \(filter) AND \(predicate) ORDER BY \(column), rowid LIMIT \(limit)"
+    }
+}
+
 /// The statements for the store as it is now. When one of them changes, nothing known is used again.
 private struct Layout: Equatable {
-    /// id, rowid, has a vector: from the id indexes of the two tables.
-    let idsSQL: String
-    /// rowid of every note that is not archived, from an index that holds only those.
-    let unarchivedSQL: String?
-    /// rowid, status: from the status index.
-    let statusSQL: String?
+    let ids: ChunkIndex
+    let unarchived: ChunkIndex?
+    let status: ChunkIndex?
     /// One note by rowid: id, status, not archived, counts.
     let noteSQL: String
     /// False when an index is missing that would show a note being superseded or archived: then every round reads all notes.
@@ -220,34 +366,46 @@ private struct Layout: Equatable {
 
     init(_ database: BrainDatabase) throws {
         let columns = try database.columnNames(of: "chunks")
-        let vectors = "chunk_vectors_rowids"
-        let hasVectors = try database.tableExists(vectors) && database.columnNames(of: vectors).contains("id")
-        idsSQL = "SELECT c.id, c.rowid, "
-            + (hasVectors ? "EXISTS (SELECT 1 FROM \(vectors) AS v WHERE v.id = c.id)" : "0") + " FROM chunks AS c"
-
+        // Keep the warm path walking both id indexes in the same order. Without a usable
+        // vector index, page through the vector rows separately instead of scanning per note.
+        var lookup: String?
+        try database.forEachRow("""
+            SELECT list.name FROM pragma_index_list('chunk_vectors_rowids') AS list
+            JOIN pragma_index_xinfo(list.name) AS x
+            WHERE list.partial = 0 AND x.seqno = 0 AND x.name = 'id' AND x.coll = 'BINARY' LIMIT 1
+            """) { row in
+            let name = String(cString: sqlite3_column_text(row, 0)).replacingOccurrences(of: "\"", with: "\"\"")
+            lookup = "EXISTS (SELECT 1 FROM chunk_vectors_rowids AS v INDEXED BY \"\(name)\" WHERE v.id = chunks.id)"
+        }
+        ids = ChunkIndex(column: "id", vectorLookup: lookup)
         var indexes: [(name: String, isPartial: Bool, columns: String)] = []
         try database.forEachRow("""
-            SELECT name, partial, (SELECT group_concat(name) FROM pragma_index_info(list.name))
-            FROM pragma_index_list('chunks') AS list ORDER BY name
+            SELECT list.name, list.partial, x.name
+            FROM pragma_index_list('chunks') AS list JOIN pragma_index_xinfo(list.name) AS x
+            WHERE x.seqno = 0 AND x.desc = 0 AND x.coll = 'BINARY'
+              AND (SELECT count(*) FROM pragma_index_info(list.name)) = 1
+            ORDER BY list.name
             """) { row in
             guard let name = sqlite3_column_text(row, 0) else { return }
             indexes.append((
                 String(cString: name).replacingOccurrences(of: "\"", with: "\"\""), sqlite3_column_int(row, 1) != 0,
                 sqlite3_column_text(row, 2).map { String(cString: $0) } ?? ""))
         }
-        // SQLite refuses to prepare a statement that an index cannot answer in full. No index left means full counts.
-        func answered(_ sql: String) -> String? { (try? database.withStatement(sql) { _ in }).map { sql } }
-        var unarchived: String?, status: String?
+        // Only use an archive index if SQLite agrees that it covers every unarchived note.
+        var archiveIndex: ChunkIndex?, statusIndex: ChunkIndex?
         for index in indexes {
-            if index.isPartial {
-                unarchived = unarchived
-                    ?? answered("SELECT rowid FROM chunks INDEXED BY \"\(index.name)\" WHERE archived_at IS NULL")
-            } else if index.columns == "status" {
-                status = status ?? answered("SELECT rowid, status FROM chunks INDEXED BY \"\(index.name)\"")
+            let hint = " INDEXED BY \"\(index.name)\""
+            if index.isPartial, archiveIndex == nil, ["decay_score", "last_retrieved"].contains(index.columns) {
+                let candidate = ChunkIndex(column: index.columns, hint: hint, filter: "archived_at IS NULL")
+                if (try? database.withStatement(candidate.sql(after: "1", limit: 1)) { _ in }) != nil {
+                    archiveIndex = candidate
+                }
+            } else if !index.isPartial, index.columns == "status" {
+                statusIndex = ChunkIndex(column: "status", hint: hint)
             }
         }
-        unarchivedSQL = unarchived
-        statusSQL = status
+        unarchived = archiveIndex
+        status = statusIndex
         let counts = try database.searchableChunkWhereClause(alias: "c", includeHiddenSources: true)
         noteSQL = "SELECT c.id, \(columns.contains("status") ? "c.status" : "NULL"), "
             + "\(columns.contains("archived_at") ? "c.archived_at IS NULL" : "1"), "

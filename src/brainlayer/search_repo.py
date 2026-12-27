@@ -1995,7 +1995,7 @@ class SearchMixin:
             entity_id: If provided, only return chunks linked to this entity
                        via kg_entity_chunks. Used for per-person memory scoping.
             flat_scan: Take the same semantic candidates from the helper's in-memory
-                       copy, without the rest of brainbar_helper_fast_profile. Only
+                       copy with the primary word clock, without other fast options. Only
                        the helper may ask, on the one thread it searches on.
 
         Result cache: identical (store + query_text + filters) calls within 60s
@@ -2187,9 +2187,10 @@ class SearchMixin:
         fts_query = fts_query_override or _escape_fts5_query(query_text)
         fts_results = []
         trigram_fts_results = []
+        primary_incomplete = False
         fts_incomplete = False
         tag_is_common = False
-        fts_timeout_ms = _BRAINBAR_HELPER_FTS_BUDGET_MS if brainbar_helper_fast_profile else None
+        fts_timeout_ms = _BRAINBAR_HELPER_FTS_BUDGET_MS if brainbar_helper_fast_profile or flat_scan else None
         fts_started = search_profile.now()
         if fts_query:
             fts_extra = []
@@ -2368,17 +2369,29 @@ class SearchMixin:
                         progress_setter(None, 0)
 
             @contextmanager
-            def _one_snapshot(autocommit):
-                """Keep a statement series on one database state. A caller's own transaction is left alone."""
-                owned = autocommit()
-                if owned:
-                    cursor.execute("BEGIN")
-                try:
+            def _one_snapshot():
+                """Keep the primary ranking and its optional opening on the same WAL snapshot."""
+                multi_statement = autocommit is not None and (primary_deadline is not None or tagged is not None)
+                if not (multi_statement or opening_enabled):
                     yield
-                finally:
-                    # A pooled reader left in a transaction would hold back WAL checkpoints.
-                    if owned and not autocommit():
-                        cursor.execute("ROLLBACK")
+                elif autocommit is None:
+                    # A wrapped reader can still run two single-statement lookups. A savepoint
+                    # nests safely even when we cannot tell whether the caller owns a transaction.
+                    cursor.execute("SAVEPOINT search_opening")
+                    try:
+                        yield
+                    finally:
+                        cursor.execute("RELEASE search_opening")
+                elif not autocommit():
+                    yield  # The caller owns this transaction.
+                else:
+                    try:
+                        cursor.execute("BEGIN")
+                        yield
+                    finally:
+                        # A pooled reader left in a transaction would hold back WAL checkpoints.
+                        if not autocommit():
+                            cursor.execute("ROLLBACK")
 
             def _notes_sql(rowids: list[int], only_type: str | None = None) -> tuple[str, list]:
                 """The rows of the text index with these numbers that pass every filter."""
@@ -2399,9 +2412,7 @@ class SearchMixin:
                 match: str, limit: int, deadline: float | None, *, only_type: str | None = None
             ) -> tuple[list[tuple], bool] | None:
                 """The ranking inside the tag and whether it is complete. None: rank as if there were no tag."""
-                tagged = fts_tagged.tag_match(tag_filter) if tag_filter else None
-                autocommit = getattr(_reader_connection(), "getautocommit", None) if tagged else None
-                if autocommit is None:
+                if not tagged or autocommit is None:
                     return None
                 index_sql = list(cursor.execute("SELECT sql FROM sqlite_master WHERE name = 'chunks_fts'"))
                 if not index_sql or not fts_tagged.index_supports_tags(index_sql[0][0]):
@@ -2452,10 +2463,9 @@ class SearchMixin:
                     return {row[-1]: row[:-1] for row in _in_time(sql, params)}
 
                 nonlocal tag_is_common
-                with _one_snapshot(autocommit):
-                    ranked = fts_tagged.rank_tagged(
-                        limit, _TAGGED_FTS_MAX_ROWS, matches=_matches, scores=_scores, notes=_notes
-                    )
+                ranked = fts_tagged.rank_tagged(
+                    limit, _TAGGED_FTS_MAX_ROWS, matches=_matches, scores=_scores, notes=_notes
+                )
                 tag_is_common = tag_is_common or ranked is None
                 return ranked
 
@@ -2541,11 +2551,9 @@ class SearchMixin:
                     rescore=_rescore,
                     stream=_stream,
                 )
-                autocommit = getattr(_reader_connection(), "getautocommit", None)
-                with _one_snapshot(autocommit):
-                    rows, complete = fts_parts.rank_in_parts(
-                        terms, limit, _BRAINBAR_HELPER_FTS_PART_ROWS, index, splits=splits
-                    )
+                rows, complete = fts_parts.rank_in_parts(
+                    terms, limit, _BRAINBAR_HELPER_FTS_PART_ROWS, index, splits=splits
+                )
                 if not complete:
                     search_profile.observation("ftsInterrupted", 1)
                 return rows, complete
@@ -2557,49 +2565,46 @@ class SearchMixin:
                 splits = fts_query == " OR ".join(words)
                 return _fetch_in_parts(words if splits else [fts_query], candidate_fetch_count, deadline, splits=splits)
 
-            primary_deadline = _fts_deadline(fts_timeout_ms)
-            ranked = _fetch_tagged(fts_query, candidate_fetch_count, primary_deadline)
-            if ranked is not None:
-                fts_results, complete = ranked
-                fts_incomplete = not complete
-            elif primary_deadline is None:
-                fts_results = _fetch_fts_rows("chunks_fts") or []
-            else:
-                if getattr(_reader_connection(), "getautocommit", None) is None:
-                    # Parts need one snapshot, and this reader cannot say whether one is open.
-                    rows = _fetch_fts_rows("chunks_fts", primary_deadline)
-                    fts_results, complete = rows or [], rows is not None
-                else:
-                    fts_results, complete = _fetch_primary_in_parts(primary_deadline)
-                fts_incomplete = not complete
-            # BM25 can bury an exact opening even when every short hit matches
-            # every term. Reserve one slot on crowded interactive searches.
-            # The helper shares its primary deadline. In-process warm search
-            # bounds only this probe, leaving its ordinary fetches unchanged.
-            if (
-                (brainbar_helper_fast_profile or warm_rrf)
-                and fts_query_override is None
-                and len(fts_results) > n_results
-                and (primary_deadline is None or time.monotonic() < primary_deadline)
-            ):
-                opening_deadline = primary_deadline
-                if opening_deadline is None:
-                    opening_deadline = _fts_deadline(_WARM_OPENING_FTS_BUDGET_MS)
+            def _fetch_primary(deadline: float | None) -> tuple[list[tuple], bool]:
+                ranked = _fetch_tagged(fts_query, candidate_fetch_count, deadline)
+                if ranked is not None:
+                    return ranked
+                if deadline is not None and autocommit is not None:
+                    return _fetch_primary_in_parts(deadline)
+                rows = _fetch_fts_rows("chunks_fts", deadline)
+                return rows or [], rows is not None
+
+            def _fetch_opening(deadline: float | None) -> list[tuple] | None:
+                # A skipped eligible lookup is incomplete, just like an interrupted one.
+                if deadline is None:
+                    deadline = _fts_deadline(_WARM_OPENING_FTS_BUDGET_MS)
+                elif time.monotonic() >= deadline:
+                    return None
                 phrase = query_text.replace('"', "")
                 opening_match = f'content : ^"{phrase}"'
-                ranked = _fetch_tagged(opening_match, 1, opening_deadline, only_type=content_type_filter)
-                if ranked is None and getattr(_reader_connection(), "getautocommit", None) is not None:
-                    ranked = _fetch_in_parts(
-                        [opening_match], 1, opening_deadline, splits=False, only_type=content_type_filter
-                    )
+                ranked = _fetch_tagged(opening_match, 1, deadline, only_type=content_type_filter)
+                if ranked is None and autocommit is not None:
+                    ranked = _fetch_in_parts([opening_match], 1, deadline, splits=False, only_type=content_type_filter)
                 if ranked is None:
-                    opening = _fetch_fts_rows("chunks_fts", opening_deadline, opening_match=opening_match)
-                else:
-                    opening = ranked[0] if ranked[1] else None
-                fts_incomplete = fts_incomplete or opening is None
-                if opening and (not content_type_filter or opening[0][6] == content_type_filter):
-                    other_hits = [row for row in fts_results if row[0] != opening[0][0]]
-                    fts_results = opening + other_hits[: candidate_fetch_count - 1]
+                    return _fetch_fts_rows("chunks_fts", deadline, opening_match=opening_match)
+                return ranked[0] if ranked[1] else None
+
+            primary_deadline = _fts_deadline(fts_timeout_ms)
+            autocommit = getattr(_reader_connection(), "getautocommit", None)
+            tagged = fts_tagged.tag_match(tag_filter) if tag_filter else None
+            opening_enabled = (brainbar_helper_fast_profile or warm_rrf) and fts_query_override is None
+            opening = None
+            with _one_snapshot():
+                fts_results, complete = _fetch_primary(primary_deadline)
+                primary_incomplete = not complete
+                fts_incomplete = primary_incomplete
+                # BM25 can bury an exact opening even when every short hit matches every term.
+                if opening_enabled and len(fts_results) > n_results:
+                    opening = _fetch_opening(primary_deadline)
+                    fts_incomplete = fts_incomplete or opening is None
+            if opening and (not content_type_filter or opening[0][6] == content_type_filter):
+                other_hits = [row for row in fts_results if row[0] != opening[0][0]]
+                fts_results = opening + other_hits[: candidate_fetch_count - 1]
             if include_operational:
                 operational_deadline = (
                     _fts_deadline(_BRAINBAR_HELPER_OPERATIONAL_FTS_BUDGET_MS) if brainbar_helper_fast_profile else None
@@ -3021,6 +3026,10 @@ class SearchMixin:
             if len(_hybrid_cache) > _HYBRID_CACHE_MAX:
                 _hybrid_cache.popitem(last=False)  # evict oldest
 
+        # Only a cut primary ranking limits the answer. Optional probes can
+        # prevent caching too, but must never trigger the user-facing notice.
+        if primary_incomplete:
+            search_profile.observation("primaryFtsIncomplete", 1)
         return result
 
     def _context_chunk_is_filtered(

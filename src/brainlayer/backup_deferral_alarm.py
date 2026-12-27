@@ -35,9 +35,9 @@ STATE_ENV = "BRAINLAYER_BACKUP_DEFERRAL_STATE_PATH"
 COUNT_ENV = "BRAINLAYER_BACKUP_DEFERRAL_ALARM_COUNT"
 HOURS_ENV = "BRAINLAYER_BACKUP_DEFERRAL_ALARM_HOURS"
 INBOX_ENV = "BRAINLAYER_BACKUP_ALARM_INBOX"
-# 144 deferrals: 36 min of the 15 s retry a due M4 snapshot uses inside one process (a storm a
-# 10-20 min heavy job never reaches), ~12 h of the one-deferral-per-5-min recovery ticks, 24 h at
-# the default 600 s retry. The 6 h clock fires first in the two slow cadences.
+# At 15 s per check, 144 deferrals means 36 minutes on either Mac. Scheduled M1
+# snapshots use only elapsed time by default, so faster checks never shorten the
+# six-hour wait. An explicit count still applies alongside the clock on both Macs.
 DEFAULT_COUNT = 144
 DEFAULT_HOURS = 6.0
 ALARM_CODE = "BACKUP_DEFERRAL_ESCALATED"
@@ -209,6 +209,8 @@ def _message(job_key: str, phase: str, entry: dict, now: float) -> str:
 def record_deferral(job_key: str, occurrence: str, reason: str, *, host: str) -> bool:
     """Count one deferral; raise the alarm on the crossing. Return true only when it fires."""
     count_limit, hours_limit = thresholds()
+    scheduled_m1 = host == "m1" and job_key == "backup-snapshot" and not occurrence.endswith(f":{UNDATED}")
+    use_count = not scheduled_m1 or COUNT_ENV in os.environ
     path = state_path()
     phase = occurrence.split(":", 2)[1]
     with _locked(path):
@@ -221,7 +223,8 @@ def record_deferral(job_key: str, occurrence: str, reason: str, *, host: str) ->
         entry["last_reason"] = reason
         entry["last_deferred_at"] = now
         fire = entry.get("escalated_at") is None and (
-            entry["count"] >= count_limit or now - float(entry["first_deferred_at"]) >= hours_limit * 3600
+            (use_count and entry["count"] >= count_limit)
+            or now - float(entry["first_deferred_at"]) >= hours_limit * 3600
         )
         message = _message(job_key, phase, entry, now) if fire else None
         if fire:

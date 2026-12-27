@@ -704,8 +704,8 @@ def _bounded_snapshot_step(step, now, shutdown_timeout, plan=None):
     # Keep snapshot work and shutdown inside the next configured calendar reservation.
     seconds = _snapshot_work_budget(requested, now, shutdown_timeout, plan)
     if OCCURRENCE_ENV in step.env:
-        midnight = dt.datetime.combine(now.date() + dt.timedelta(days=1), dt.time()).astimezone(dt.UTC)
-        seconds = min(seconds, int((midnight - now.astimezone(dt.UTC)).total_seconds() - shutdown_timeout - 1))
+        stop = job_schedules.snapshot_stop(now, shutdown_timeout)
+        seconds = min(seconds, int((stop - now.astimezone(dt.UTC)).total_seconds()))
     # The backup's own deadline fires first, so its timeout receipt is written before this kill.
     # The full reserve always applies (#1422): a shrunken one cannot hold the 10 s grace plus the
     # receipt, so a window without a positive work budget beside it defers instead of spawning.
@@ -1448,6 +1448,7 @@ async def run_calendar(
                 continue
             tracked = dated_snapshot and step.name == "backup-snapshot"
             claimed_snapshot = False
+            snapshot_expired = False
             captured = occurrence if tracked else finished_snapshot if step.name == "backup-snapshot" else None
             reused = captured is not None and captured["snapshot_created_at"] is not None
             try:
@@ -1472,8 +1473,18 @@ async def run_calendar(
                                 RECOVERY_ENV: str(int(snapshot_recovery)),
                             },
                         )
+                    elif job_due:
+                        # The non-primary dispatcher keeps its ledger retries. Pass the
+                        # same local wall time and midnight bound to its snapshot child.
+                        due_wall = job_due.replace(tzinfo=None).isoformat()
+                        step = replace(step, env=step.env | {OCCURRENCE_ENV: due_wall, RECOVERY_ENV: "0"})
                     if not reused:
-                        bounded = await _blocking(_bounded_snapshot_step, step, now_fn(), shutdown_timeout, plan)
+                        now = now_fn()
+                        if job_due and not tracked:
+                            snapshot_expired = now.astimezone(dt.UTC) >= job_schedules.last_snapshot_start(
+                                job_due, shutdown_timeout
+                            )
+                        bounded = await _blocking(_bounded_snapshot_step, step, now, shutdown_timeout, plan)
                 if reused:
                     await _blocking(
                         record,
@@ -1486,6 +1497,8 @@ async def run_calendar(
                     code = 0
                 elif tracked and occurrence is None:
                     code, reason = 75, "snapshot-not-due"
+                elif snapshot_expired:
+                    code, reason = 75, job_schedules.SNAPSHOT_TOO_LATE
                 elif reserved_for_database(job_id, step):
                     code, reason = 75, "database-reservation"
                 elif client is None or _snapshot_upload_dependency(step, steps, results):
@@ -1651,7 +1664,11 @@ async def run_calendar(
                 maintenance_run_id=run_id,
                 preserve_abandonment_alerts=(transcript_recovery or failed_recovery) and not upload_recovery,
             )
-            if claimed_snapshot and results[step.name] in {"failed", "deferred"}:
+            if snapshot_expired:
+                # A missed wake must not spawn a refusal over the original failure alert.
+                await _blocking(job_schedules.mark, directory, entries, job_id, job_due, "failed", reason)
+                snapshot_recorded = True
+            elif claimed_snapshot and results[step.name] in {"failed", "deferred"}:
                 # Other jobs may run for hours before the skipped upload. Persist the
                 # snapshot outcome now, and don't replace it with that dependency miss.
                 await _blocking(

@@ -136,13 +136,24 @@ final class BrainDatabase: @unchecked Sendable {
             }
             let cutoff = now.addingTimeInterval(-Double(Self.brainStoreWriteWindowHours) * 3_600)
             // Both window edges at the stored precision, not whole seconds (#1026 review B2).
-            let nowSeconds = now.timeIntervalSince1970
-            let seconds = try indexedTimestampSeconds(
-                column: "created_at",
-                whereClause: Self.brainStoreWriteWhereClause,
-                since: cutoff
-            )
-            return .measured(seconds.filter { $0 <= nowSeconds }.count)
+            let epoch = Self.normalizedUnixEpochSQL(for: "created_at", subsecond: true)
+            let sql = """
+                SELECT COUNT(*) FROM chunks
+                WHERE created_at IS NOT NULL AND created_at >= ?
+                  AND \(Self.brainStoreWriteWhereClause)
+                  AND (\(epoch)) BETWEEN ? AND ?
+                """
+            var stmt: OpaquePointer?
+            let rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+            guard rc == SQLITE_OK else { throw DBError.prepare(rc) }
+            defer { sqlite3_finalize(stmt) }
+            let lowerBound = cutoff.addingTimeInterval(-Self.dashboardTimestampIndexLookbackPaddingSeconds)
+            bindText(Self.dashboardTimestampIndexCutoffFormatter.string(from: lowerBound), to: stmt, index: 1)
+            sqlite3_bind_double(stmt, 2, cutoff.timeIntervalSince1970)
+            sqlite3_bind_double(stmt, 3, now.timeIntervalSince1970)
+            let step = sqlite3_step(stmt)
+            guard step == SQLITE_ROW else { throw DBError.step(step) }
+            return .measured(Int(sqlite3_column_int64(stmt, 0)))
         } catch {
             return .unknown("brain_store count query failed: \(error)")
         }
@@ -1003,6 +1014,7 @@ final class BrainDatabase: @unchecked Sendable {
         return false
     }
     var observeStorePolicyForTesting: ((Int32, Int) -> Void)?
+    var beforeSchemaForTesting: ((BrainDatabase) throws -> Void)?
     var onStoreTransactionForTesting: (() -> Void)?
     var onBackupStagingCreatedForTesting: (() -> Void)?
 #endif
@@ -1041,6 +1053,9 @@ final class BrainDatabase: @unchecked Sendable {
             openedFileIdentity = FileIdentity(path: path)
             NSLog("[BrainBar] Connection opened, configuring...")
             try configureConnection(db)
+#if DEBUG
+            try beforeSchemaForTesting?(self)
+#endif
             NSLog("[BrainBar] Connection configured, checking schema...")
             if openConfiguration.readOnly {
                 NSLog("[BrainBar] Read-only connection - skipping schema migration checks")
@@ -1048,6 +1063,8 @@ final class BrainDatabase: @unchecked Sendable {
                 isOpen = true
                 return
             }
+            // Leave planner statistics to ordinary Python opens. A limited ANALYZE
+            // can replace accurate estimates and keep optimize from collecting them.
             // AIDEV-NOTE: Skip ensureSchema if chunks table already exists (Python creates all tables).
             // CREATE TABLE IF NOT EXISTS still acquires a RESERVED lock which blocks on watch agent.
             if (try? tableExists("chunks")) == true {
@@ -1154,7 +1171,6 @@ final class BrainDatabase: @unchecked Sendable {
         try ensurePendingStoreQueueIndex()
 
         try ensureAuxiliarySchema()
-        try refreshSearchStatistics()
     }
 
     private func ensureAuxiliarySchema() throws {
@@ -1386,6 +1402,8 @@ final class BrainDatabase: @unchecked Sendable {
         var owned = stat()
         let stagedReceipt = staging.appendingPathComponent("receipt.json")
         var receiptIdentity: FileIdentity?
+        let ownerURL = staging.appendingPathComponent("owner.json")
+        var ownerIdentity: FileIdentity?
         defer {
             var current = stat()
             if rawFD >= 0, lstat(stagedRaw.path, &current) == 0,
@@ -1395,12 +1413,30 @@ final class BrainDatabase: @unchecked Sendable {
             if let receiptIdentity, FileIdentity(path: stagedReceipt.path) == receiptIdentity {
                 unlink(stagedReceipt.path)
             }
+            if let ownerIdentity, FileIdentity(path: ownerURL.path) == ownerIdentity,
+               lstat(stagedRaw.path, &current) != 0, errno == ENOENT {
+                unlink(ownerURL.path)
+            }
             // Never recursively remove unexpected entries, including a peer replacement.
             if rmdir(staging.path) != 0 {
                 NSLog("[BrainBar] Retaining unconfirmed private backup files at %@", staging.path)
             }
             if rawFD >= 0 { Darwin.close(rawFD) }
         }
+        // A disconnect does not stop SQLite. Bind an interrupted private copy to
+        // this kernel process birth and the exact attempt that reserved its growth.
+        var process = proc_bsdinfo()
+        let size = Int32(MemoryLayout.size(ofValue: process))
+        guard proc_pidinfo(getpid(), PROC_PIDTBSDINFO, 0, &process, size) == size else {
+            throw DBError.exec(SQLITE_IOERR, "unable to identify private backup writer")
+        }
+        let owner: [String: Any] = [
+            "pid": getpid(), "start": "\(process.pbi_start_tvsec):\(process.pbi_start_tvusec)",
+            "target": targetURL.lastPathComponent,
+        ]
+        try JSONSerialization.data(withJSONObject: owner, options: .sortedKeys)
+            .write(to: ownerURL, options: .withoutOverwriting)
+        ownerIdentity = FileIdentity(path: ownerURL.path)
 #if DEBUG
         onBackupStagingCreatedForTesting?()
 #endif
@@ -1539,7 +1575,6 @@ final class BrainDatabase: @unchecked Sendable {
             bindText(createdAt, to: stmt, index: 11)
             bindText(id, to: stmt, index: 12)
         }
-        try refreshSearchStatistics()
     }
 
     /// What a search found, and whether it got to look everywhere.
@@ -1775,20 +1810,14 @@ final class BrainDatabase: @unchecked Sendable {
         let allowedTables = ["chunks_fts", "chunks_fts_trigram"]
         guard allowedTables.contains(tableName) else { throw DBError.exec(SQLITE_ERROR, "invalid FTS table") }
 
-        var subscribedTags = subscribedTags
+        let filterTags = tag.map { [$0] } ?? (unreadOnly ? subscribedTags : [])
         let sourceFilter = normalizedSourceFilter(source)
         var conditions = [
             try searchableChunkWhereClause(alias: "c", includeOptInHiddenSources: includeHiddenSourceClasses),
         ]
         if project != nil { conditions.append("(c.project = ? OR c.project IS NULL)") }
         if sourceFilter != nil { conditions.append("c.source = ?") }
-        if let explicitTag = tag {
-            conditions.append("c.tags LIKE ?")
-            subscribedTags = [explicitTag]
-        } else if unreadOnly, !subscribedTags.isEmpty {
-            let tagTerms = Array(repeating: "c.tags LIKE ?", count: subscribedTags.count).joined(separator: " OR ")
-            conditions.append("(\(tagTerms))")
-        }
+        if !filterTags.isEmpty { conditions.append(Self.tagFilter(count: filterTags.count)) }
         if importanceMin != nil { conditions.append("c.importance >= ?") }
         if unreadOnly { conditions.append("c.rowid > ?") }
 
@@ -1807,11 +1836,9 @@ final class BrainDatabase: @unchecked Sendable {
                 bindText(sourceFilter, to: stmt, index: index)
                 index += 1
             }
-            if tag != nil || unreadOnly {
-                for subscribedTag in subscribedTags {
-                    bindText("%\"\(subscribedTag)\"%", to: stmt, index: index)
-                    index += 1
-                }
+            for filterTag in filterTags {
+                bindText(filterTag, to: stmt, index: index)
+                index += 1
             }
             if let importanceMin {
                 sqlite3_bind_double(stmt, index, importanceMin)
@@ -1824,7 +1851,7 @@ final class BrainDatabase: @unchecked Sendable {
             return index
         }
 
-        if !unreadOnly, let tag, let tagMatch = Self.tagMatchExpression(tag),
+        if !unreadOnly, let tag, let tagMatch = Self.tagMatchExpression(tag, trigram: tableName == "chunks_fts_trigram"),
            let found = try runTagFirstSearch(
                on: db, tableName: tableName, matchQuery: matchQuery, tagMatch: tagMatch, limit: limit,
                columns: columns, conditions: conditions, bindFilters: { _ = bindFilters(to: $0, from: 2) },
@@ -1873,14 +1900,23 @@ final class BrainDatabase: @unchecked Sendable {
     /// A negative number always takes that statement; tests compare the two ways with it.
     var tagFirstRowLimit = 200_000
 
+    /// Compare decoded strings in a JSON array. A malformed legacy row has no searchable tags.
+    private static func tagFilter(count: Int) -> String {
+        let placeholders = Array(repeating: "?", count: count).joined(separator: ", ")
+        return """
+            EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(c.tags) THEN c.tags END) AS t
+                    WHERE typeof(t.key) = 'integer' AND t.type = 'text' AND t.value IN (\(placeholders)))
+            """
+    }
+
     /// An FTS5 expression every row with this tag matches, and some others. Nil if there is none.
     /// The quotes around the tag separate words in `chunks_fts` and are part of the text in the trigram
     /// index, which needs three characters.
-    private static func tagMatchExpression(_ tag: String) -> String? {
-        // The filter is a LIKE, where `%` and `_` stand for other text. A tag without a letter or digit
-        // that every FTS5 knows, such as an emoji, leaves no word in the index.
+    private static func tagMatchExpression(_ tag: String, trigram: Bool) -> String? {
+        // Both / and \/ separate unicode61 words. Other short escapes need ranked search.
         let scalars = tag.unicodeScalars
-        guard !scalars.contains(where: { "%_\0".unicodeScalars.contains($0) }), scalars.contains(where: { scalar in
+        guard !scalars.contains(where: { $0.value < 32 || "\"\\".unicodeScalars.contains($0) }),
+              scalars.contains(where: { scalar in
             guard let age = scalar.properties.age, age <= (3, 2) else { return false }
             switch scalar.properties.generalCategory {
             case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter, .decimalNumber:
@@ -1889,8 +1925,25 @@ final class BrainDatabase: @unchecked Sendable {
                 return false
             }
         }) else { return nil }
-        let quoted = tag.replacingOccurrences(of: "\"", with: "\"\"", options: .literal)
-        return "{tags} : \"\"\"\(quoted)\"\"\""
+        // FTS holds raw JSON. A nonliteral spelling must contain a \uXXXX escape for
+        // at least one UTF-16 unit of the tag. The backslash starts a new unicode61
+        // word. Trigrams include it. The exact predicate above rejects false positives.
+        let prefixes = Set(tag.utf16.map { String($0 >> 12, radix: 16) })
+        let escapes = prefixes.sorted().map { trigram ? "\"\\u\($0)\"" : "\"u\($0)\"*" }
+        var alternatives = ["\"\"\"\(tag)\"\"\""] + escapes
+        if trigram, let slash = scalars.firstIndex(of: "/") {
+            // Each slash can be escaped independently. For mixed spellings use
+            // the prefix through the first slash, then check the decoded tag.
+            let prefix = String(scalars[..<slash])
+            let suffix = String(scalars[scalars.index(after: slash)...])
+            if suffix.unicodeScalars.contains("/") {
+                guard !prefix.isEmpty else { return nil }
+                alternatives = ["\"\"\"\(prefix)/\"", "\"\"\"\(prefix)\\/\""] + escapes
+            } else {
+                alternatives.append("\"\"\"\(prefix)\\/\(suffix)\"\"\"")
+            }
+        }
+        return "{tags} : (" + alternatives.joined(separator: " OR ") + ")"
     }
 
     /// The same rows, order and scores as the ranked statement in `runFTSSearch`, starting from the tag.
@@ -1992,13 +2045,13 @@ final class BrainDatabase: @unchecked Sendable {
         queueID: String? = nil,
         createdAt: String? = nil,
         conversationID: String? = nil,
-        refreshStatistics: Bool = true,
         retries: Int = 3,
         busyTimeoutMillis: Int32? = nil,
         verifyContentIntegrity: Bool = false,
         metadata: [String: Any] = [:],
         numbersMasked: Set<SecretScrubber.StoredField> = []
     ) throws -> StoredChunk {
+        guard !content.utf8.contains(0) else { throw DBError.contentIntegrityCheckFailed("content contains NUL") }
         transactionLock.lock()
         defer { transactionLock.unlock() }
         guard let db else { throw DBError.notOpen }
@@ -2050,8 +2103,16 @@ final class BrainDatabase: @unchecked Sendable {
                     conversationID: conversationID,
                     on: db
                 ) {
+                    if let queueID, chunkID != existing.chunkID {
+                        // Replay can race a direct retry, or repeat an earlier delivery. Publish the
+                        // receipt link in this transaction, before the queue's durability barrier.
+                        try linkDeferredReceipt(chunkID, queueID: queueID, to: existing.chunkID)
+                    }
                     return existing
                 }
+            }
+            if queueID != nil, try resolvedReceiptID(chunkID) != chunkID {
+                throw DBError.exec(SQLITE_CONSTRAINT, "chunk ID already reserved by a deferred receipt")
             }
             let position = try nextPosition(conversationID: conversationID, on: db)
             try runWriteStatement(on: db, sql: sql, retries: retries) { stmt in
@@ -2120,9 +2181,6 @@ final class BrainDatabase: @unchecked Sendable {
             } else {
                 contentIntegrity = nil
             }
-            if refreshStatistics {
-                refreshSearchStatisticsBestEffort()
-            }
             return StoredChunk(chunkID: chunkID, rowID: rowID, contentIntegrity: contentIntegrity)
         }
     }
@@ -2157,7 +2215,6 @@ final class BrainDatabase: @unchecked Sendable {
                 chunkID: chunkID,
                 createdAt: createdAt,
                 conversationID: conversationID,
-                refreshStatistics: true,
                 retries: retries,
                 busyTimeoutMillis: busyTimeoutMillis,
                 metadata: Self.callerModelMetadata(callerModel)
@@ -2176,7 +2233,8 @@ final class BrainDatabase: @unchecked Sendable {
                 createdAt: createdAt,
                 chunkID: chunkID,
                 conversationID: conversationID,
-                callerModel: callerModel
+                callerModel: callerModel,
+                lockTimeout: Self.appendLockTimeout
             )
             return .queued(queueID: queued.queueID, queuedAt: queued.queuedAt, chunkID: queued.chunkID)
         }
@@ -2234,7 +2292,8 @@ final class BrainDatabase: @unchecked Sendable {
         chunkID: String? = nil,
         conversationID: String? = nil,
         callerModel: String? = nil,
-        reason: String = "DB_BUSY"
+        reason: String = "DB_BUSY",
+        lockTimeout: DispatchTimeInterval? = nil
     ) throws -> (queueID: String, queuedAt: String, chunkID: String) {
         try Self.queuePendingStore(
             dbPath: path,
@@ -2249,7 +2308,8 @@ final class BrainDatabase: @unchecked Sendable {
             callerModel: callerModel,
             reason: reason,
             sync: pendingStoreSyncForTesting,
-            directorySync: pendingStoreDirectorySyncForTesting
+            directorySync: pendingStoreDirectorySyncForTesting,
+            lockTimeout: lockTimeout
         )
     }
 
@@ -2275,10 +2335,10 @@ final class BrainDatabase: @unchecked Sendable {
         callerModel: String? = nil,
         reason: String = "DB_BUSY",
         sync: ((Int32) throws -> Void)? = nil,
-        directorySync: ((URL) throws -> Void)? = nil
+        directorySync: ((URL) throws -> Void)? = nil,
+        lockTimeout: DispatchTimeInterval? = nil
     ) throws -> (queueID: String, queuedAt: String, chunkID: String) {
-        Self.pendingStoreFileLock.lock()
-        defer { Self.pendingStoreFileLock.unlock() }
+        guard !content.utf8.contains(0) else { throw DBError.contentIntegrityCheckFailed("content contains NUL") }
 
         let path = pendingStorePath(forDBPath: dbPath)
         let queueID = UUID().uuidString.lowercased()
@@ -2304,7 +2364,8 @@ final class BrainDatabase: @unchecked Sendable {
         var line = try JSONEncoder().encode(item)
         line.append(0x0A)
         if let existing = try appendPendingStoreLine(
-            line, item: item, to: path, sync: sync ?? syncPendingStoreDescriptor, directorySync: directorySync
+            line, item: item, to: path, sync: sync ?? syncPendingStoreDescriptor,
+            directorySync: directorySync, lockTimeout: lockTimeout
         ) {
             return existing
         }
@@ -2316,14 +2377,15 @@ final class BrainDatabase: @unchecked Sendable {
     func flushPendingStores(
         excludingChunkIDs excludedChunkIDs: Set<String> = [],
         busyTimeoutMillis: Int32? = nil,
-        retries: Int = 3
+        retries: Int = 3,
+        onRequestLockFailure: (() -> Void)? = nil
     ) -> [FlushedPendingStore] {
         let path = pendingStorePath()
-        Self.pendingStoreFileLock.lock()
-        defer { Self.pendingStoreFileLock.unlock() }
-
         do {
-            return try Self.withPendingStoreProcessLock(for: path, directorySync: pendingStoreDirectorySyncForTesting) {
+            return try Self.withPendingStoreProcessLock(
+                for: path, directorySync: pendingStoreDirectorySyncForTesting,
+                timeout: onRequestLockFailure == nil ? nil : .milliseconds(100)
+            ) {
                 guard FileManager.default.fileExists(atPath: path.path) else { return [] }
                 guard let snapshot = Self.readPendingStoreData(at: path) else {
                     NSLog("[BrainBar] Failed to read pending stores queue at %@", path.path)
@@ -2336,11 +2398,17 @@ final class BrainDatabase: @unchecked Sendable {
                 let decoder = JSONDecoder()
                 var flushed: [FlushedPendingStore] = []
                 var remaining: [Data] = []
+                var mustKeepPlaces = false
 
                 for (lineIndex, line) in lines.enumerated() {
                     let decodedItem: PendingStoreItem
                     do {
                         decodedItem = try decoder.decode(PendingStoreItem.self, from: line)
+                        // Keep the original bytes for recovery, even if a truncated row already exists.
+                        guard !decodedItem.content.utf8.contains(0) else {
+                            remaining.append(line)
+                            continue
+                        }
                     } catch {
                         remaining.append(line)
                         continue
@@ -2363,15 +2431,6 @@ final class BrainDatabase: @unchecked Sendable {
                         if try hasStoredQueuedItem(queueID: queueID) {
                             continue
                         }
-                    } catch {
-                        DeferredStoreTelemetry.record("replay_failed", dbPath: self.path, queueID: queueID, chunkID: chunkID,
-                                                     origin: item.telemetry, queuedAt: item.queuedAt)
-                        NSLog("[BrainBar] Failed pending store dedupe lookup for %@: %@", queueID, String(describing: error))
-                        remaining.append(replayLine)
-                        continue
-                    }
-
-                    do {
                         let stored = try store(
                             content: item.content,
                             tags: item.tags,
@@ -2382,7 +2441,6 @@ final class BrainDatabase: @unchecked Sendable {
                             queueID: queueID,
                             createdAt: item.createdAt ?? item.queuedAt,
                             conversationID: item.conversationID,
-                            refreshStatistics: false,
                             retries: retries,
                             busyTimeoutMillis: busyTimeoutMillis,
                             metadata: item.replayMetadata,
@@ -2403,6 +2461,18 @@ final class BrainDatabase: @unchecked Sendable {
                                                      origin: item.telemetry, queuedAt: item.queuedAt)
                         NSLog("[BrainBar] Failed to flush pending store item: %@", String(describing: error))
                         remaining.append(replayLine)
+                        // A competing writer blocks the whole pass. Leave the suffix byte-for-byte intact.
+                        // A line without a queue ID gets one from its place in the file. Moved up, it
+                        // would take a stored neighbour's ID and be dropped, so then nothing moves:
+                        // the file stays whole and the next pass skips what is already stored.
+                        if let code = (error as? DBError)?.sqliteCode,
+                           (code & 0xFF) == SQLITE_BUSY || (code & 0xFF) == SQLITE_LOCKED {
+                            let rest = lines[(lineIndex + 1)...]
+                            mustKeepPlaces = remaining.count <= lineIndex
+                                && rest.contains(where: Self.pendingStoreLineIsKnownByItsPlace)
+                            remaining.append(contentsOf: rest)
+                            break
+                        }
                     }
                 }
 
@@ -2411,15 +2481,14 @@ final class BrainDatabase: @unchecked Sendable {
                 // synchronous=NORMAL, so dropping the line before those WAL frames reach
                 // stable storage would trade a durable copy for one a power loss can
                 // roll back. No barrier, no drop: the rows stay and replay is idempotent.
-                if remaining.count == lines.count || replayedCommitsAreDurable() {
+                if !mustKeepPlaces, remaining != lines, remaining.count == lines.count || replayedCommitsAreDurable() {
                     rewritePendingStoreFile(path: path, snapshot: snapshot, remainingLines: remaining)
-                }
-                if !flushed.isEmpty {
-                    refreshSearchStatisticsBestEffort()
                 }
                 return flushed
             }
         } catch {
+            // This call may follow a commit. Leave replay to the scheduler and keep the receipt.
+            onRequestLockFailure?()
             NSLog("[BrainBar] Failed to lock pending stores queue for flush: %@", String(describing: error))
             return []
         }
@@ -2719,14 +2788,13 @@ final class BrainDatabase: @unchecked Sendable {
         defer { transactionLock.unlock() }
         guard let db else { throw DBError.notOpen }
 
-        var conditions = ["rowid > ?"]
+        var conditions = ["c.rowid > ?", try searchableChunkWhereClause(alias: "c")]
         let filterTags = (tags?.isEmpty == false) ? tags! : try subscription(agentID: agentID)?.tags ?? []
         if !filterTags.isEmpty {
-            let tagTerms = Array(repeating: "tags LIKE ?", count: filterTags.count).joined(separator: " OR ")
-            conditions.append("(\(tagTerms))")
+            conditions.append(Self.tagFilter(count: filterTags.count))
         }
 
-        let sql = "SELECT COUNT(*) FROM chunks WHERE \(conditions.joined(separator: " AND "))"
+        let sql = "SELECT COUNT(*) FROM chunks c WHERE \(conditions.joined(separator: " AND "))"
         var stmt: OpaquePointer?
         let rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
         guard rc == SQLITE_OK else { throw DBError.prepare(rc) }
@@ -2736,7 +2804,7 @@ final class BrainDatabase: @unchecked Sendable {
         sqlite3_bind_int64(stmt, paramIdx, ackFloor)
         paramIdx += 1
         for tag in filterTags {
-            bindText("%\"\(tag)\"%", to: stmt, index: paramIdx)
+            bindText(tag, to: stmt, index: paramIdx)
             paramIdx += 1
         }
 
@@ -2867,8 +2935,7 @@ final class BrainDatabase: @unchecked Sendable {
         }
     }
 
-    /// The five counts by reading every note five times, in one transaction. The dashboard takes them only while a
-    /// text count is on show. Its other rounds use `SignalCoverageCounter`, whose numbers are tested against these.
+    /// Single-transaction reference for tests. The running dashboard uses SignalCoverageCounter for both modes.
     func dashboardSignalCoverageSnapshot() throws -> SignalCoverageSnapshot {
         try withReadTransaction {
             let counts = try dashboardSignalCoverageCounts()
@@ -2985,6 +3052,13 @@ final class BrainDatabase: @unchecked Sendable {
     }
 
 
+    /// Same routing as the knowledge FTS triggers in vector_store.py, for chunks aliased as c.
+    func knowledgeClassPredicate() throws -> String {
+        try columnNames(of: "chunks").contains("content_class")
+            ? "COALESCE(c.content_class, 'knowledge') NOT IN ('operational', 'test', 'benchmark', 'cold')"
+            : "1"
+    }
+
     private func dashboardSignalCoverageCounts() throws -> (
         eligibleChunkCount: Int,
         ftsEligibleChunkCount: Int,
@@ -2994,13 +3068,8 @@ final class BrainDatabase: @unchecked Sendable {
     ) {
         transactionLock.lock()
         defer { transactionLock.unlock() }
-        guard let db else { throw DBError.notOpen }
         let searchableWhereClause = try searchableChunkWhereClause(alias: "c", includeHiddenSources: true)
-        // Keep this route identical to vector_store.py's knowledge FTS triggers.
-        let columns = try tableColumns(name: "chunks", on: db)
-        let knowledgeWhereClause = columns.contains("content_class")
-            ? searchableWhereClause + " AND COALESCE(c.content_class, 'knowledge') NOT IN ('operational', 'test', 'benchmark', 'cold')"
-            : searchableWhereClause
+        let knowledgeWhereClause = searchableWhereClause + " AND " + (try knowledgeClassPredicate())
         return (
             eligibleChunkCount: try scalarInt("SELECT COUNT(*) FROM chunks AS c WHERE \(searchableWhereClause)"),
             ftsEligibleChunkCount: try scalarInt("SELECT COUNT(*) FROM chunks AS c WHERE \(knowledgeWhereClause)"),
@@ -3070,16 +3139,21 @@ final class BrainDatabase: @unchecked Sendable {
         if columns.contains("archived_at") {
             clauses.append("\(alias).archived_at IS NULL")
         }
+        // Coverage counts indexed rows, including retired history. Only search needs current rows.
+        if !includeHiddenSources && columns.contains("invalid_at") {
+            clauses.append("\(alias).invalid_at IS NULL")
+        }
         if !includeHiddenSources && columns.contains("source_class") {
-            // Same lists as source_visibility.py: desktop apps and agents' thinking are stored but
-            // kept out of default search (the opt-in reveals them); brain-workers never show.
-            let hidden = includeOptInHiddenSources
-                ? Self.alwaysHiddenSourceClasses
-                : Self.optInHiddenSourceClasses + Self.alwaysHiddenSourceClasses
-            let values = hidden.map { "'\($0)'" }.joined(separator: ", ")
-            clauses.append("(\(alias).source_class IS NULL OR \(alias).source_class NOT IN (\(values)))")
+            clauses.append(Self.sourceClassClause(alias: alias, includeOptIn: includeOptInHiddenSources))
         }
         return clauses.isEmpty ? "1 = 1" : clauses.joined(separator: " AND ")
+    }
+
+    private static func sourceClassClause(alias: String, includeOptIn: Bool) -> String {
+        // Same lists as source_visibility.py. Brain-workers stay hidden even with opt-in.
+        let hidden = includeOptIn ? alwaysHiddenSourceClasses : optInHiddenSourceClasses + alwaysHiddenSourceClasses
+        let values = hidden.map { "'\($0)'" }.joined(separator: ", ")
+        return "(\(alias).source_class IS NULL OR \(alias).source_class NOT IN (\(values)))"
     }
 
     private func dashboardLastWriteAt(now: Date) throws -> Date? {
@@ -3254,35 +3328,10 @@ final class BrainDatabase: @unchecked Sendable {
         since cutoffDate: Date
     ) throws -> [Int64] {
         let cutoffEpoch = Int64(cutoffDate.timeIntervalSince1970)
-        return try indexedTimestampValues(column: column, whereClause: whereClause, since: cutoffDate, subsecond: false) {
-            sqlite3_column_int64($0, 0)
-        }.filter { $0 >= cutoffEpoch }
-    }
-
-    /// `indexedTimestampEpochs` at sub-second precision, for a window whose edges are not whole
-    /// seconds. `unixepoch(..., 'subsec')` needs SQLite 3.42; macOS 14, BrainBar's floor, ships 3.43.
-    private func indexedTimestampSeconds(
-        column: String,
-        whereClause: String?,
-        since cutoffDate: Date
-    ) throws -> [Double] {
-        let cutoff = cutoffDate.timeIntervalSince1970
-        return try indexedTimestampValues(column: column, whereClause: whereClause, since: cutoffDate, subsecond: true) {
-            sqlite3_column_double($0, 0)
-        }.filter { $0 >= cutoff }
-    }
-
-    private func indexedTimestampValues<Value>(
-        column: String,
-        whereClause: String?,
-        since cutoffDate: Date,
-        subsecond: Bool,
-        read: (OpaquePointer?) -> Value
-    ) throws -> [Value] {
         transactionLock.lock()
         defer { transactionLock.unlock() }
         guard let db else { throw DBError.notOpen }
-        let epochSQL = Self.normalizedUnixEpochSQL(for: column, subsecond: subsecond)
+        let epochSQL = Self.normalizedUnixEpochSQL(for: column)
         let indexLowerBound = cutoffDate.addingTimeInterval(-Self.dashboardTimestampIndexLookbackPaddingSeconds)
         let cutoffText = Self.dashboardTimestampIndexCutoffFormatter.string(from: indexLowerBound)
         var predicates = ["\(column) IS NOT NULL", "\(column) >= ?"]
@@ -3302,10 +3351,11 @@ final class BrainDatabase: @unchecked Sendable {
         defer { sqlite3_finalize(stmt) }
         bindText(cutoffText, to: stmt, index: 1)
 
-        var values: [Value] = []
+        var values: [Int64] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
             guard sqlite3_column_type(stmt, 0) != SQLITE_NULL else { continue }
-            values.append(read(stmt))
+            let epoch = sqlite3_column_int64(stmt, 0)
+            if epoch >= cutoffEpoch { values.append(epoch) }
         }
         return values
     }
@@ -3390,6 +3440,7 @@ final class BrainDatabase: @unchecked Sendable {
         return epoch >= cutoffEpoch ? epoch : nil
     }
 
+    /// `unixepoch(..., 'subsec')` needs SQLite 3.42; macOS 14, BrainBar's floor, ships 3.43.
     private static func normalizedUnixEpochSQL(for column: String, subsecond: Bool = false) -> String {
         let subsec = subsecond ? ", 'subsec'" : ""
         return """
@@ -3897,7 +3948,7 @@ final class BrainDatabase: @unchecked Sendable {
         ]
         if project != nil { conditions.append("(c.project = ? OR c.project IS NULL)") }
         if sourceFilter != nil { conditions.append("c.source = ?") }
-        if tag != nil { conditions.append("c.tags LIKE ?") }
+        if tag != nil { conditions.append(Self.tagFilter(count: 1)) }
         if importanceMin != nil { conditions.append("c.importance >= ?") }
 
         let sql = """
@@ -3925,7 +3976,7 @@ final class BrainDatabase: @unchecked Sendable {
             paramIdx += 1
         }
         if let tag {
-            bindText("%\"\(tag)\"%", to: stmt, index: paramIdx)
+            bindText(tag, to: stmt, index: paramIdx)
             paramIdx += 1
         }
         if let importanceMin {
@@ -3938,15 +3989,17 @@ final class BrainDatabase: @unchecked Sendable {
         }
         guard stepRC == SQLITE_DONE else { throw DBError.step(stepRC) }
 
-        return try chunkExists(id: query) ? [] : nil
+        // A hidden or retired ID is a miss. Ranked search may still find visible references.
+        return try searchableChunkExists(id: query, includeOptIn: includeHiddenSourceClasses) ? [] : nil
     }
 
-    private func chunkExists(id: String) throws -> Bool {
+    private func searchableChunkExists(id: String, includeOptIn: Bool) throws -> Bool {
         transactionLock.lock()
         defer { transactionLock.unlock() }
         guard let db else { throw DBError.notOpen }
         var stmt: OpaquePointer?
-        let sql = "SELECT 1 FROM chunks WHERE id = ? LIMIT 1"
+        let visibility = try searchableChunkWhereClause(alias: "c", includeOptInHiddenSources: includeOptIn)
+        let sql = "SELECT 1 FROM chunks c WHERE c.id = ? AND \(visibility) LIMIT 1"
         let rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
         guard rc == SQLITE_OK else { throw DBError.prepare(rc) }
         defer { sqlite3_finalize(stmt) }
@@ -4468,7 +4521,6 @@ final class BrainDatabase: @unchecked Sendable {
             progress(running)
         }
 
-        try execute("ANALYZE chunks_fts_trigram", retries: 3)
         let done = TrigramMaintenanceProgress(
             state: .done,
             processed: total,
@@ -4646,20 +4698,6 @@ final class BrainDatabase: @unchecked Sendable {
             SET preview_text = \(Self.previewExpression)
             WHERE preview_text IS NULL OR trim(preview_text) = ''
         """)
-    }
-
-    private func refreshSearchStatistics() throws {
-        try execute("ANALYZE chunks")
-        try execute("ANALYZE chunks_fts")
-        try execute("ANALYZE chunks_fts_trigram")
-    }
-
-    private func refreshSearchStatisticsBestEffort() {
-        do {
-            try refreshSearchStatistics()
-        } catch {
-            NSLog("[BrainBar] Non-fatal search statistics refresh failure: %@", String(describing: error))
-        }
     }
 
     private func ensurePendingStoreQueueIndex() throws {
@@ -5216,9 +5254,10 @@ final class BrainDatabase: @unchecked Sendable {
         item: PendingStoreItem,
         to path: URL,
         sync: (Int32) throws -> Void,
-        directorySync: ((URL) throws -> Void)?
+        directorySync: ((URL) throws -> Void)?,
+        lockTimeout: DispatchTimeInterval?
     ) throws -> (queueID: String, queuedAt: String, chunkID: String)? {
-        try Self.withPendingStoreProcessLock(for: path, directorySync: directorySync) {
+        try Self.withPendingStoreProcessLock(for: path, directorySync: directorySync, timeout: lockTimeout) {
             let fd = open(path.path, O_RDWR | O_CREAT | O_APPEND, 0o600)
             guard fd >= 0 else {
                 let message = String(cString: strerror(errno))
@@ -5227,10 +5266,19 @@ final class BrainDatabase: @unchecked Sendable {
             defer { Darwin.close(fd) }
             try Self.enforcePendingStoreFileMode(fd: fd, path: path)
 
-            let existingLines = Self.pendingStoreLines(from: Self.readPendingStoreData(at: path) ?? Data())
+            // Read the same inode we append to. A failed or short read cannot certify the tail.
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+            try handle.seek(toOffset: 0)
+            let snapshot = try handle.readToEnd() ?? Data()
+            let originalLength = lseek(fd, 0, SEEK_END)
+            guard originalLength >= 0, snapshot.count == originalLength else {
+                throw DBError.exec(SQLITE_IOERR, "failed to read pending store queue before append")
+            }
+            let existingLines = Self.pendingStoreLines(from: snapshot)
             // A retry of a deferred store must promise the same eventual row.
             // Keep this lookup under the cross-process queue lock, before the cap.
             if let conversationID = item.conversationID, !conversationID.isEmpty {
+                let tagSet = Set(item.tags)
                 let contentHash = Self.bodySHA256(item.content)
                 let decoder = JSONDecoder()
                 for existingLine in existingLines {
@@ -5238,6 +5286,7 @@ final class BrainDatabase: @unchecked Sendable {
                           existing.conversationID == conversationID,
                           existing.project == item.project,
                           Self.bodySHA256(existing.content) == contentHash,
+                          Set(existing.scrubbed().tags) == tagSet,
                           let queueID = existing.queueID,
                           let queuedAt = existing.queuedAt,
                           let chunkID = existing.chunkID else { continue }
@@ -5255,11 +5304,10 @@ final class BrainDatabase: @unchecked Sendable {
                 )
             }
 
-            let originalLength = lseek(fd, 0, SEEK_END)
-            guard originalLength >= 0 else {
-                throw DBError.exec(SQLITE_IOERR, "failed to measure pending store queue before append")
-            }
             do {
+                if !snapshot.isEmpty && snapshot.last != 0x0A {
+                    try Self.writeAll(Data([0x0A]), to: fd, context: "terminate previous pending store line")
+                }
                 try Self.writeAll(line, to: fd, context: "append pending store queue line")
                 try sync(fd)
                 try syncQueueDirectory(path.deletingLastPathComponent(), sync: sync)
@@ -5317,12 +5365,25 @@ final class BrainDatabase: @unchecked Sendable {
         }
     }
 
-    private func pendingStoreQueueSnapshotStrict() throws -> PendingStoreQueueSnapshot {
-        let path = pendingStorePath()
-        Self.pendingStoreFileLock.lock()
-        defer { Self.pendingStoreFileLock.unlock() }
+    enum PendingStorePreflight { case empty, pending, contended }
 
-        return try Self.withPendingStoreProcessLock(for: path, directorySync: pendingStoreDirectorySyncForTesting) {
+    func pendingStorePreflight() -> PendingStorePreflight {
+        do {
+            return try pendingStoreQueueSnapshotStrict(lockTimeout: .milliseconds(100)).depth > 0 ? .pending : .empty
+        } catch let error as DBError where error.sqliteCode == SQLITE_BUSY {
+            // The queue is advisory for a direct write. Leave replay to the scheduler.
+            return .contended
+        } catch {
+            NSLog("[BrainBar] Failed to inspect pending stores queue: %@", String(describing: error))
+            return .empty
+        }
+    }
+
+    private func pendingStoreQueueSnapshotStrict(lockTimeout: DispatchTimeInterval? = nil) throws -> PendingStoreQueueSnapshot {
+        let path = pendingStorePath()
+        return try Self.withPendingStoreProcessLock(
+            for: path, directorySync: pendingStoreDirectorySyncForTesting, timeout: lockTimeout
+        ) {
             guard FileManager.default.fileExists(atPath: path.path) else {
                 return PendingStoreQueueSnapshot(depth: 0, oldestQueuedAt: nil)
             }
@@ -5410,11 +5471,30 @@ final class BrainDatabase: @unchecked Sendable {
         path.deletingLastPathComponent().appendingPathComponent(".\(path.lastPathComponent).lock")
     }
 
+    // A background replay can hold the local lock while waiting on Python's flock.
+    // Both readers require pending-stores.jsonl, so an append cannot spill to another file.
+    static let appendLockTimeout: DispatchTimeInterval = .seconds(2)
+
     private static func withPendingStoreProcessLock<T>(
-        for path: URL, directorySync: ((URL) throws -> Void)? = nil, _ body: () throws -> T
+        for path: URL, directorySync: ((URL) throws -> Void)? = nil,
+        timeout: DispatchTimeInterval? = nil, _ body: () throws -> T
     ) throws -> T {
+        func waitForRetry(until deadline: DispatchTime) throws {
+            guard DispatchTime.now() < deadline else {
+                throw DBError.exec(SQLITE_BUSY, "pending store queue lock timed out")
+            }
+            Thread.sleep(forTimeInterval: 0.002)
+        }
         let lockPath = pendingStoreLockPath(for: path)
         try createDurableQueueDirectory(at: lockPath.deletingLastPathComponent(), sync: directorySync)
+        // Start one shared budget for NSLock and flock after the parent barriers.
+        let deadline = timeout.map { DispatchTime.now() + $0 }
+        if let deadline {
+            while !pendingStoreFileLock.try() { try waitForRetry(until: deadline) }
+        } else {
+            pendingStoreFileLock.lock()
+        }
+        defer { pendingStoreFileLock.unlock() }
 
         let fd = open(lockPath.path, O_RDWR | O_CREAT, 0o600)
         guard fd >= 0 else {
@@ -5424,9 +5504,14 @@ final class BrainDatabase: @unchecked Sendable {
         defer { Darwin.close(fd) }
         try enforcePendingStoreFileMode(fd: fd, path: lockPath)
 
-        guard flock(fd, LOCK_EX) == 0 else {
-            let message = String(cString: strerror(errno))
-            throw DBError.exec(SQLITE_IOERR, "failed to lock pending store queue: \(message)")
+        while flock(fd, deadline == nil ? LOCK_EX : LOCK_EX | LOCK_NB) != 0 {
+            let code = errno
+            if let deadline, code == EWOULDBLOCK || code == EINTR {
+                try waitForRetry(until: deadline)
+                continue
+            }
+            if code == EINTR { continue }
+            throw DBError.exec(SQLITE_IOERR, "failed to lock pending store queue: \(String(cString: strerror(code)))")
         }
         defer { flock(fd, LOCK_UN) }
 
@@ -5580,6 +5665,14 @@ final class BrainDatabase: @unchecked Sendable {
         )
     }
 
+    /// Whether replay would name this line by its place. A line replay only keeps
+    /// (unreadable, or with a NUL character) never gets a queue ID.
+    private static func pendingStoreLineIsKnownByItsPlace(_ line: Data) -> Bool {
+        guard let item = try? JSONDecoder().decode(PendingStoreItem.self, from: line),
+              !item.content.utf8.contains(0) else { return false }
+        return normalizedQueueID(item.queueID) == nil
+    }
+
     private static func pendingStoreReplayLine(for item: PendingStoreItem, queueID: String, chunkID: String) -> Data? {
         let replayItem = PendingStoreItem(
             content: item.content,
@@ -5725,16 +5818,71 @@ final class BrainDatabase: @unchecked Sendable {
         return primaryCode == SQLITE_BUSY || primaryCode == SQLITE_LOCKED || primaryCode == SQLITE_READONLY
     }
 
+    // Only a repeated queued note needs a link. No writer or schema work on the backup path.
+    private func linkDeferredReceipt(_ id: String, queueID: String, to target: String) throws {
+        try execute("""
+            CREATE TABLE IF NOT EXISTS brainbar_deferred_receipts (
+                receipt_id TEXT PRIMARY KEY NOT NULL, queue_id TEXT UNIQUE NOT NULL, chunk_id TEXT NOT NULL
+            )
+            """)
+        try executeUpdate("""
+            INSERT INTO brainbar_deferred_receipts(receipt_id, queue_id, chunk_id)
+            SELECT ?1, ?2, ?3 WHERE NOT EXISTS (SELECT 1 FROM chunks WHERE id = ?1)
+            """) { stmt in
+            bindText(id, to: stmt, index: 1)
+            bindText(queueID, to: stmt, index: 2)
+            bindText(target, to: stmt, index: 3)
+        }
+        guard sqlite3_changes(db) == 1 else {
+            throw DBError.exec(SQLITE_CONSTRAINT, "deferred receipt would shadow an existing chunk")
+        }
+    }
+
+    // Receipt IDs must never shadow an existing chunk, even one hidden from search.
+    private func chunkExists(id: String) throws -> Bool {
+        transactionLock.lock()
+        defer { transactionLock.unlock() }
+        guard let db else { throw DBError.notOpen }
+        var stmt: OpaquePointer?
+        let sql = "SELECT 1 FROM chunks WHERE id = ? LIMIT 1"
+        let rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+        guard rc == SQLITE_OK else { throw DBError.prepare(rc) }
+        defer { sqlite3_finalize(stmt) }
+        bindText(id, to: stmt, index: 1)
+        let stepRC = sqlite3_step(stmt)
+        guard stepRC == SQLITE_ROW || stepRC == SQLITE_DONE else { throw DBError.step(stepRC) }
+        return stepRC == SQLITE_ROW
+    }
+
+    private func resolvedReceiptID(_ id: String) throws -> String {
+        if try chunkExists(id: id) { return id }
+        guard try tableExists("brainbar_deferred_receipts") else { return id }
+        var resolved = id
+        try withStatement("SELECT chunk_id FROM brainbar_deferred_receipts WHERE receipt_id = ?") { stmt in
+            bindText(id, to: stmt, index: 1)
+            let rc = sqlite3_step(stmt)
+            if rc == SQLITE_DONE { return }
+            guard rc == SQLITE_ROW, let target = columnText(stmt, 0) else { throw DBError.step(rc) }
+            resolved = target
+        }
+        return resolved
+    }
+
     private func hasStoredQueuedItem(queueID: String) throws -> Bool {
         transactionLock.lock()
         defer { transactionLock.unlock() }
         guard let db else { throw DBError.notOpen }
         var stmt: OpaquePointer?
+        // A failed sync or rewrite leaves a committed repeat in the file. Its queue ID
+        // lives in the link, since the original chunk keeps its first delivery's metadata.
+        let links = try tableExists("brainbar_deferred_receipts")
+            ? "UNION ALL SELECT 1 FROM brainbar_deferred_receipts WHERE queue_id = ?1" : ""
         let sql = """
             SELECT 1
             FROM chunks
             WHERE json_valid(metadata)
-              AND json_extract(metadata, '$.brainbar_queue_id') = ?
+              AND json_extract(metadata, '$.brainbar_queue_id') = ?1
+            \(links)
             LIMIT 1
         """
         let rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
@@ -5891,30 +6039,19 @@ final class BrainDatabase: @unchecked Sendable {
         
         // Use SQL aggregation for better performance with large datasets.
         // json_each extracts individual tags from the JSON array.
-        let sql: String
-        if query != nil {
-            sql = """
-                SELECT LOWER(TRIM(json_each.value)) AS tag, COUNT(*) AS count
-                FROM chunks, json_each(chunks.tags)
-                WHERE json_each.type = 'text'
-                  AND LOWER(TRIM(json_each.value)) LIKE ?
-                  AND TRIM(json_each.value) != ''
-                GROUP BY LOWER(TRIM(json_each.value))
-                ORDER BY count DESC
-                LIMIT ?
-            """
-        } else {
-            sql = """
-                SELECT LOWER(TRIM(json_each.value)) AS tag, COUNT(*) AS count
-                FROM chunks, json_each(chunks.tags)
-                WHERE json_each.type = 'text'
-                  AND TRIM(json_each.value) != ''
-                GROUP BY LOWER(TRIM(json_each.value))
-                ORDER BY count DESC
-                LIMIT ?
-            """
-        }
-        
+        let visible = try searchableChunkWhereClause(alias: "c")
+        let filter = query == nil ? "" : "AND instr(lower(t.value), lower(?)) > 0"
+        let sql = """
+            SELECT t.value AS tag, COUNT(*) AS count
+            FROM chunks c, json_each(CASE WHEN json_valid(c.tags) THEN c.tags END) AS t
+            WHERE typeof(t.key) = 'integer' AND t.type = 'text' AND TRIM(t.value) != ''
+              AND \(visible)
+              \(filter)
+            GROUP BY t.value
+            ORDER BY count DESC, t.value
+            LIMIT ?
+        """
+
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
             throw DBError.prepare(sqlite3_errcode(db))
@@ -5923,7 +6060,7 @@ final class BrainDatabase: @unchecked Sendable {
         
         var paramIdx: Int32 = 1
         if let query {
-            bindText("%\(query.lowercased())%", to: stmt, index: paramIdx)
+            bindText(query, to: stmt, index: paramIdx)
             paramIdx += 1
         }
         sqlite3_bind_int(stmt, paramIdx, Int32(limit))
@@ -5945,6 +6082,7 @@ final class BrainDatabase: @unchecked Sendable {
         transactionLock.lock()
         defer { transactionLock.unlock() }
         guard db != nil else { throw DBError.notOpen }
+        let id = try resolvedReceiptID(id)
         var rowsChanged = 0
         var storedTags: [String]?
 
@@ -6014,6 +6152,7 @@ final class BrainDatabase: @unchecked Sendable {
         transactionLock.lock()
         defer { transactionLock.unlock() }
         guard let db else { throw DBError.notOpen }
+        let id = try resolvedReceiptID(id)
         let boundedBefore = min(max(before, 0), Self.maximumConversationContextPerSide)
         let boundedAfter = min(max(after, 0), Self.maximumConversationContextPerSide)
         let contentLimit = Int32(Self.maximumConversationContentCharacters)
@@ -6432,6 +6571,7 @@ final class BrainDatabase: @unchecked Sendable {
         transactionLock.lock()
         defer { transactionLock.unlock() }
         guard let db else { throw DBError.notOpen }
+        let id = try resolvedReceiptID(id)
         let sql = """
             SELECT id, content, content_type, source, summary, created_at, archived_at, superseded_by, tags, source_file
             FROM chunks
@@ -6462,7 +6602,7 @@ final class BrainDatabase: @unchecked Sendable {
     func archiveChunk(id: String, reason _: String? = nil) throws -> Bool {
         // Keep the reason parameter for Python MCP contract parity; BrainBar
         // does not persist archive reasons yet.
-        guard try getChunk(id: id) != nil else { return false }
+        guard let id = try getChunk(id: id)?["id"] as? String else { return false }
         try executeUpdate(
             """
             UPDATE chunks
@@ -6473,12 +6613,13 @@ final class BrainDatabase: @unchecked Sendable {
             bindText(Self.timestamp(), to: stmt, index: 1)
             bindText(id, to: stmt, index: 2)
         }
-        refreshSearchStatisticsBestEffort()
         return true
     }
 
     func supersedeChunk(oldChunkID: String, newChunkID: String) throws -> Bool {
-        guard try getChunk(id: oldChunkID) != nil, try getChunk(id: newChunkID) != nil else {
+        guard let oldChunkID = try getChunk(id: oldChunkID)?["id"] as? String,
+              let newChunkID = try getChunk(id: newChunkID)?["id"] as? String,
+              oldChunkID != newChunkID else {
             return false
         }
         try executeUpdate(
@@ -6487,7 +6628,6 @@ final class BrainDatabase: @unchecked Sendable {
             bindText(newChunkID, to: stmt, index: 1)
             bindText(oldChunkID, to: stmt, index: 2)
         }
-        refreshSearchStatisticsBestEffort()
         return true
     }
 
@@ -6527,6 +6667,7 @@ final class BrainDatabase: @unchecked Sendable {
         transactionLock.lock()
         defer { transactionLock.unlock() }
         guard let db else { throw DBError.notOpen }
+        let visible = try searchableChunkWhereClause(alias: "c")
         let hasContext = context?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
         let sql: String
         if hasContext {
@@ -6535,8 +6676,7 @@ final class BrainDatabase: @unchecked Sendable {
                 FROM kg_entity_chunks ec
                 JOIN chunks c ON c.id = ec.chunk_id
                 WHERE ec.entity_id = ?
-                  AND c.superseded_by IS NULL
-                  AND c.archived_at IS NULL
+                  AND \(visible)
                   AND (c.content LIKE ? OR COALESCE(c.summary, '') LIKE ?)
                 ORDER BY ec.relevance DESC, c.created_at DESC
                 LIMIT ?
@@ -6547,8 +6687,7 @@ final class BrainDatabase: @unchecked Sendable {
                 FROM kg_entity_chunks ec
                 JOIN chunks c ON c.id = ec.chunk_id
                 WHERE ec.entity_id = ?
-                  AND c.superseded_by IS NULL
-                  AND c.archived_at IS NULL
+                  AND \(visible)
                 ORDER BY ec.relevance DESC, c.created_at DESC
                 LIMIT ?
             """

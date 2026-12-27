@@ -32,7 +32,15 @@ def unmapped(paths):
     env["BRAINLAYER_CHANGED_FILES"] = "\n".join(paths)
     command = (
         definitions
-        + '\nROOT_DIR="$1"\nTEST_ROOT="$1/tests"\nmap_changed_files_to_pytests\nif [ ${#unmapped_changed_files[@]} -gt 0 ]; then printf "%s\\n" "${unmapped_changed_files[@]}"; fi\n'
+        + r"""
+ROOT_DIR="$1"
+TEST_ROOT="$1/tests"
+isolated_pytest_files=()
+map_changed_files_to_pytests
+if [ ${#unmapped_changed_files[@]} -gt 0 ]; then
+    printf "%s\n" "${unmapped_changed_files[@]}"
+fi
+"""
     )
     return set(
         subprocess.check_output(["bash", "-c", command, "mapping-check", str(ROOT)], env=env, text=True).splitlines()
@@ -40,8 +48,10 @@ def unmapped(paths):
 
 
 def require_owners(paths, legacy):
-    missing = unmapped(paths) - legacy
+    unowned = unmapped(paths)
+    missing = unowned - legacy
     assert not missing, f"Add pre-push test mappings: {sorted(missing)}"
+    return unowned
 
 
 def test_new_unmapped_module_is_rejected():
@@ -53,8 +63,7 @@ def test_new_unmapped_module_is_rejected():
 def test_every_source_module_has_a_test_owner():
     modules = {str(p.relative_to(ROOT)) for p in (ROOT / "src/brainlayer").rglob("*.py")}
     legacy = set(json.loads(ALLOWLIST.read_text()))
-    require_owners(sorted(modules), legacy)
-    missing = unmapped(sorted(modules))
+    missing = require_owners(sorted(modules), legacy)
     assert not legacy - missing, f"Remove resolved legacy exceptions: {sorted(legacy - missing)}"
 
 

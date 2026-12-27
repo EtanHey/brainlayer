@@ -55,6 +55,20 @@ def test_growing_input_warns_without_alarm(calendar_fixture, monkeypatch):
     assert state["growing_passes"] == 3
 
 
+def trace_replay(monkeypatch):
+    """Notes a pass reads again, and those it encodes: a note whose vector is current is not encoded twice."""
+    replayed, embedded = [], []
+    needs_vector = adapter.CalendarEmbeddings.needs_vector
+
+    def trace(self, store, row):
+        replayed.append(row["content"])
+        return needs_vector(self, store, row)
+
+    monkeypatch.setattr(adapter.CalendarEmbeddings, "needs_vector", trace)
+    monkeypatch.setattr(adapter, "embed_chunks", lambda cs, **kw: embedded.extend(cs) or synthetic_vectors(cs))
+    return replayed, embedded
+
+
 @pytest.mark.parametrize("mutation", ["append", "rewrite", "truncate", "replace_inode"])
 def test_append_resumes_but_mutation_replays_real_rows(calendar_fixture, monkeypatch, mutation):
     source, db, chunks, clock = calendar_fixture
@@ -77,17 +91,12 @@ def test_append_resumes_but_mutation_replays_real_rows(calendar_fixture, monkeyp
         replacement = path.with_suffix(".replacement")
         replacement.write_text("{}\n")
         replacement.replace(path)
-    embedded = []
-
-    def trace(cs, **kw):
-        embedded.extend(cs)
-        return synthetic_vectors(cs)
-
-    monkeypatch.setattr(adapter, "embed_chunks", trace)
+    replayed, embedded = trace_replay(monkeypatch)
     clock[0] = 100.0
     second = invoke(source)
     assert second.exit_code == 0, second.output
-    assert embedded == (chunks[64:] if mutation == "append" else chunks)
+    assert replayed == [c.content for c in (chunks[64:] if mutation == "append" else chunks)]
+    assert embedded == chunks[64:]
     readback(db, chunks)
     clock[0] = 100.0
     assert invoke(source).exit_code == 0
@@ -232,11 +241,12 @@ def test_non_newline_prefix_requires_full_replay(calendar_fixture, monkeypatch):
     assert invoke(source).exit_code == 0
     with path.open("a") as f:
         f.write("\n{}\n")
-    seen = []
-    monkeypatch.setattr(adapter, "embed_chunks", lambda cs, **kw: seen.extend(cs) or synthetic_vectors(cs))
+    replayed, embedded = trace_replay(monkeypatch)
     clock[0] = 100.0
     assert invoke(source).exit_code == 0
-    assert seen == chunks
+    assert replayed == [c.content for c in chunks]
+    assert embedded == []
+    readback(db, chunks)
 
 
 def test_all_rejected_batch_never_loads_encoder(calendar_fixture, monkeypatch):
@@ -316,11 +326,11 @@ def test_r1_pipeline_upgrade_replays_changed_prefix_admission(calendar_fixture, 
         stream.write("{}\n")
     chunks.extend(replace(chunks[0], content=f"Upgrade appended input {i}") for i in range(2))
     monkeypatch.setattr(index_pipeline, "INDEX_PIPELINE_VERSION", 2, raising=False)
-    seen = []
-    monkeypatch.setattr(adapter, "embed_chunks", lambda cs, **kw: seen.extend(cs) or synthetic_vectors(cs))
+    replayed, embedded = trace_replay(monkeypatch)
     result = invoke(source)
     assert result.exit_code == 0, result.output
-    assert seen == chunks
+    assert replayed == [c.content for c in chunks]
+    assert embedded == chunks[2:]
     saved = next(iter(checkpoint(db).values()))
     assert saved["pipeline_version"] == index_pipeline.INDEX_PIPELINE_VERSION
     assert saved["next_chunk"] == len(chunks)

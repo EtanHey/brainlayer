@@ -36,6 +36,7 @@ ADDED_SESSIONS = {
     "cursor chats": ".cursor/chats/ws/chat/store.db",
     "cursor chat details": ".cursor/chats/ws/chat/meta.json",
     "cursor project databases": ".cursor/projects/repo/agent/state.db",
+    "grok session metadata": ".grok/agent-host-daemon/sessions/s/meta.json",
     "grok transcript": ".grok/sessions/s/log.jsonl",
     "grok store": ".grok/sessions/s/s.sqlite",
     "gemini cli chats": ".gemini/tmp/project/chats/session-1.json",
@@ -497,15 +498,31 @@ def test_a_unit_larger_than_a_part_goes_alone_with_its_size_in_the_log(home, job
     assert (small["bundled_source_bytes"], small["larger_than_one_part"]) == (10, False)
 
 
-def test_a_backlog_part_waits_when_the_disk_has_no_room(home, job):
-    old_files(home, ".grok/sessions", 3, first_age=10 * DAY)
-    job.space = disk_space.DiskSpace(20 * GIB, 20 * GIB, 0, "test", "now")
+@pytest.mark.parametrize(
+    "room",
+    [0, 1_310_720, 2 * 1024**2, None, "available"],
+    ids=["none", "snapshot", "overhead", "during-write", "available"],
+)
+def test_a_backlog_part_waits_when_the_disk_has_no_room(home, job, room, monkeypatch):
+    put(home, ".codex/sessions/new.jsonl.zst", age=5 * DAY)
+    put(home, ".codex/sessions/one.jsonl.zst", os.urandom(1024**2), age=10 * DAY)
+
+    def space(*args, **kwargs):
+        remaining = room
+        if remaining == "available":
+            return disk_space.DiskSpace(20 * GIB, 20 * GIB, 0, "test", "now")
+        if remaining is None:
+            growing = any(p.stat().st_size > 100_000 for p in job.staging.glob(".*backlog*.tmp"))
+            remaining = 0 if growing else GIB
+        return disk_space.DiskSpace(100 * GIB, 2 * GIB + remaining, 98 * GIB - remaining, "test", "now")
+
+    monkeypatch.setattr(disk_space, "measure_disk_space", space)
 
     assert jsonl_backup.main() == 0
 
     assert job.nightly_rows()[-1]["uploaded"] is True
     assert not list(job.staging.glob("*backlog*"))
-    assert job.coverage()["backlog"]["files_waiting"] == 2
+    assert job.coverage()["backlog"]["files_waiting"] == 1
     assert job.coverage()["backlog"]["problem"] == "not enough free disk space for the next part"
 
 
@@ -532,19 +549,103 @@ def test_the_nightly_logs_last_row_stays_the_nightly_run(home, job):
     assert issue is None
 
 
-def test_coverage_that_cannot_be_saved_raises_an_alert_and_leaves_the_backup_result_alone(home, job, monkeypatch):
+def test_coverage_that_cannot_be_saved_raises_an_alert_and_leaves_the_backup_result_alone(
+    home, job, monkeypatch, tmp_path
+):
+    import errno
+    from types import SimpleNamespace
+
     from brainlayer import session_coverage
+    from brainlayer.health_check import HealthCheckConfig, run_health_check
+    from brainlayer.health_verdict import GREEN, RED
     from brainlayer.job_alerts import active_alerts
+    from tests.test_stability_health_check import _make_db, _ok_canary
 
     put(home, ".claude/projects/repo/s.jsonl")
+    path = session_coverage.coverage_path()
+    config = HealthCheckConfig(
+        db_path=tmp_path / "fixture.db",
+        state_path=tmp_path / "health.json",
+        session_coverage_path=path,
+        jsonl_backup_log_path=job.log,
+        source_jsonl_globs=[],
+    )
+    _make_db(config.db_path, total=1, vector_rows=1)
 
-    def full_disk(*args):
-        raise OSError("no space at /secret/path")
+    def sweep():
+        run_health_check(
+            config,
+            ps_output_fn=lambda: "",
+            socket_request_fn=_ok_canary,
+            command_runner=lambda args: SimpleNamespace(returncode=0, stdout="", stderr=""),
+        )
+        return json.loads(config.state_path.read_text())["verdict"]["checks"]["transcripts"]["state"]
+
+    assert jsonl_backup.main() == 0
+    first = job.coverage()
+    assert sweep() == GREEN
+    gap = put(home, ".another/sessions/a.jsonl")
+    write = session_coverage.write
+    pending = []
+
+    def full_disk(target, document):
+        if target == path:
+            pending.append((document["uncovered"], session_coverage.read_nightly(path, job.log)))
+            raise OSError(errno.ENOSPC, "no space at /secret/path")
+        write(target, document)
 
     with monkeypatch.context() as broken:
         broken.setattr(session_coverage, "write", full_disk)
         assert jsonl_backup.main() == 0
     assert active_alerts()["session-coverage"] == "Session coverage could not be saved (OSError)"
+    assert pending == [({".another": 1}, (first, True))]
+    assert job.coverage() == first
+    assert sweep() == RED
+    assert first["run_id"] == job.nightly_rows()[0]["run_id"] != job.nightly_rows()[1]["run_id"]
 
+    gap.unlink()
     assert jsonl_backup.main() == 0
     assert "session-coverage" not in active_alerts()
+    assert job.coverage()["run_id"] == job.nightly_rows()[-1]["run_id"]
+    assert sweep() == GREEN
+
+
+def test_grok_metadata_keeps_the_old_archive_layout(home, job):
+    old = put(home, ".grok/sessions/s/log.jsonl")
+    meta = put(home, ADDED_SESSIONS["grok session metadata"], b'{"title":"invented"}')
+    put(home, ".grok/agent-host-daemon/sessions/s/access-token.json")
+    assert jsonl_backup.main() == 0
+    assert job.stored() == {
+        "source-19/sessions/s/log.jsonl": old.read_bytes(),
+        "source-19/agent-host-daemon/sessions/s/meta.json": meta.read_bytes(),
+    }
+    assert job.coverage()["tools"]["grok"]["in_backup"] == 2
+
+
+def test_one_night_separates_pending_files_from_unknown_sessions(home, job):
+    for relative in (
+        ".t3/userdata/attachments/thread/a.jsonl",
+        ".t3/dev/app.sqlite",
+        f"{APP_SUPPORT}/Cursor/User/globalStorage/conversation-search.db",
+        ".t3/userdata/device/agent-device/sessions/a.json",
+        f"{APP_SUPPORT}/Cursor/molten/sessions/a.json",
+        f"{APP_SUPPORT}/Cursor/dune-reliability/sessions/a.json",
+        ADDED_SESSIONS["grok session metadata"],
+        ADDED_SESSIONS["antigravity prompt history"],
+        ADDED_SESSIONS["antigravity conversation summaries"],
+    ):
+        put(home, relative)
+    assert jsonl_backup.main() == 0
+    report = job.coverage()
+    assert report["uncovered"] == {}
+    assert set(report["decision_pending"]) == {
+        "t3 attachments",
+        "t3 development database",
+        "cursor conversation search",
+        "cursor cloud chats",
+    }
+    assert len(job.stored()) == 3
+    put(home, ".t3/userdata/attachments-wal/sessions/a.jsonl")
+    put(home, ".newagent/sessions/a.jsonl")
+    assert jsonl_backup.main() == 0
+    assert job.coverage()["uncovered"] == {".t3": 1, ".newagent": 1}

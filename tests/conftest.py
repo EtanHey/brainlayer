@@ -17,6 +17,7 @@ import hashlib
 import importlib
 import io
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -370,6 +371,44 @@ def reset_loaded_embedding_model_names():
     _clear()
     yield
     _clear()
+
+
+@pytest.fixture(autouse=True)
+def restore_signal_handlers():
+    """Give every test the signal handlers it had before the previous one.
+
+    ``hotlane.main()`` installs its own SIGINT and SIGTERM handlers and runs in-process in a test. Left
+    behind, a later test's own Ctrl-C was swallowed (test_failed_store_open, push of 1.6.39).
+    """
+    before = {number: signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM)}
+    yield
+    for number, handler in before.items():
+        if handler is not None and signal.getsignal(number) != handler:
+            signal.signal(number, handler)
+
+
+@pytest.fixture(autouse=True)
+def forget_the_embedding_daemons_position():
+    """Start every test with an embedding daemon that remembers nothing.
+
+    ``scripts.hotlane_brainbar_daemon`` keeps its scan position, carried vectors, failure counts and stop
+    flag in the module. A daemon stopped half way through its scan left a position behind, and the next
+    test's older notes were never looked at (test_calendar_index_embeddings, push of 1.6.39). Reached only
+    when a test already imported the module, so this fixture never imports it.
+    """
+
+    def _forget() -> None:
+        daemon = sys.modules.get("scripts.hotlane_brainbar_daemon")
+        if not hasattr(daemon, "PENDING_CANDIDATE_SCAN_STATE"):
+            return
+        daemon.PENDING_CANDIDATE_SCAN_STATE.reset()
+        daemon.VECTOR_CARRYOVER = daemon.VectorCarryover()
+        daemon.CHUNK_FAILURE_ATTEMPTS = daemon.ChunkFailureAttempts()
+        daemon.STOP = False
+
+    _forget()
+    yield
+    _forget()
 
 
 @pytest.fixture(autouse=True)

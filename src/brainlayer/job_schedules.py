@@ -6,6 +6,7 @@ import os
 import uuid
 from pathlib import Path
 
+from .backup_budget import SNAPSHOT_RECEIPT_RESERVE_SECONDS, expected_phase_seconds
 from .backup_schedule import PLIST, ScheduleError, parse_time, read_setting, shipped_setting
 from .launcher_policy_reconcile import dispatch_launcher
 from .maintenance_control import DEFAULT_WINDOW, HOLD_WINDOW_RESERVE_S, hold_budget
@@ -249,13 +250,28 @@ def interrupted_upload_due(rows, entries, now):
     return None
 
 
+SNAPSHOT_TOO_LATE = "Too little time before midnight. Waiting for the next scheduled backup."
+
+
+def snapshot_stop(due, shutdown_timeout):
+    # Subtract elapsed time in UTC even when this local day changes offset.
+    midnight = dt.datetime.combine(due.date() + dt.timedelta(days=1), dt.time(), due.tzinfo)
+    return midnight.astimezone(dt.UTC) - dt.timedelta(seconds=shutdown_timeout + 1)
+
+
+def last_snapshot_start(due, shutdown_timeout):
+    return snapshot_stop(due, shutdown_timeout) - dt.timedelta(
+        seconds=expected_phase_seconds("snapshot") + SNAPSHOT_RECEIPT_RESERVE_SECONDS
+    )
+
+
 def _snapshot_retry_at(due, failed, attempts):
+    from .supervisor_jobs import CALENDAR_SHUTDOWN_TIMEOUT
+
     if not 1 <= attempts <= len(SNAPSHOT_RETRY_MINUTES):
         return None
-    # Leave two dispatcher ticks before the occurrence expires. Measure elapsed
-    # time in UTC, but find midnight on the local calendar even across DST.
-    midnight = dt.datetime.combine(due.date() + dt.timedelta(days=1), dt.time(), due.tzinfo)
-    last = midnight.astimezone(dt.UTC) - dt.timedelta(minutes=2)
+    # Dispatch wakes once per minute. Rounding up would miss the last usable tick.
+    last = last_snapshot_start(due, CALENDAR_SHUTDOWN_TIMEOUT).replace(second=0, microsecond=0)
     start = failed.astimezone(dt.UTC)
     if start >= last:
         return None
@@ -296,6 +312,8 @@ def mark(
         retry_at = _snapshot_retry_at(due, snapshot_failed_at, attempts)
         if retry_at is None:
             status = "failed"
+            if 1 <= attempts <= len(SNAPSHOT_RETRY_MINUTES):
+                reason = SNAPSHOT_TOO_LATE
     entries[name] = {"due_at": due.isoformat(), "state": status, "reason": reason}
     if attempts:
         entries[name]["snapshot_attempts"] = attempts

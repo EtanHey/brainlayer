@@ -332,6 +332,8 @@ def test_production_inserts_go_through_chunk_write():
     allowed = {
         REPO_ROOT / "src/brainlayer/chunk_write.py",
         REPO_ROOT / "src/brainlayer/vector_store.py",
+        # Fills a throwaway store with 200,000 invented rows in one statement; never opens a real one.
+        REPO_ROOT / "scripts/benchmark_search_statistics.py",
     }
     offenders = []
     scan_roots = (

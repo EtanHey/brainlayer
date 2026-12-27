@@ -1,5 +1,6 @@
 """The coverage check names every agent tool whose sessions the backup does not take."""
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -16,8 +17,8 @@ from brainlayer import session_coverage
 from brainlayer.backup_sources import BackupSourceRoot, source_roots
 from brainlayer.badge_state import DATA_LOSS_CODES
 from brainlayer.health_check import HealthCheckConfig, run_health_check
-from brainlayer.health_facts import classify_issues, codes_by_check
-from brainlayer.health_verdict import GREEN, RED, Facts, evaluate
+from brainlayer.health_facts import classify_issues, codes_by_check, missing_sessions
+from brainlayer.health_verdict import GREEN, RED, UNOBSERVED, Facts, evaluate
 from brainlayer.session_coverage import CoverageException, PendingDecision
 
 APP_SUPPORT = "Library/Application Support"
@@ -57,6 +58,7 @@ def state_of(*paths: Path) -> dict:
         path.as_posix(): {
             "mtime": path.stat().st_mtime,
             "size": path.stat().st_size,
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
             "archive": "a.tar.gz",
             "archive_id": "id-1",
             "archive_md5": "md5-1",
@@ -169,10 +171,12 @@ NOT_SESSIONS = (
     f"{TOKENLAYER}/ratchet-live/tests/fixtures/cursor/native.jsonl",
     f"{TOKENLAYER_BACKUP}/ratchet-live/tests/fixtures/cursor/native.jsonl",
     f"{CODEX_RUNTIME}/runtime/node_modules/@scope/package/package.json",
-    f"{APP_SUPPORT}/FaceTime/Chats/calls.json",
-    ".codex/.tmp/marketplaces/a/plugin/threads/checks.json",
     ".local/share/skill-creator-evals/run/sessions/a.jsonl",
     f"{APP_SUPPORT}/Grok Bot/dune-reliability/sessions/a.clean.json",
+    f"{APP_SUPPORT}/FaceTime/Chats/calls.json",
+    ".codex/.tmp/marketplaces/a/plugin/threads/checks.json",
+    ".t3/fixture-scratch/sessions/a.jsonl",
+    ".vlv/voicelayer-run-tests.3859/sessions/a.jsonl",
 )
 
 
@@ -194,13 +198,13 @@ def test_a_codex_thread_store_waits_for_a_decision_also_when_it_cannot_be_read(h
     assert path.as_posix() not in memory.read_text()
 
 
-def test_t3_attachments_wait_for_a_decision_as_a_whole_folder(home, tmp_path):
+def test_attachments_are_reported_with_the_pending_t3_decision(home, tmp_path):
     put(home, ".t3/userdata/attachments/thread/a.jsonl")
     memory = tmp_path / "memory.json"
     assert red(measured(home, pending=[], memory_path=memory)) == ["not in the backup: .t3 1"]
 
     document = measured(home, memory_path=memory)
-    assert red(document) == [], "the gap an earlier night remembered ends too"
+    assert red(document) == []
     assert list(document["decision_pending"]) == ["t3 attachments"]
 
 
@@ -215,10 +219,13 @@ def test_t3_attachments_wait_for_a_decision_as_a_whole_folder(home, tmp_path):
         (f"{TOKENLAYER}/app/sessions/a.jsonl", "tokenlayer"),
         (f"{TOKENLAYER}/app/{SHA}/sessions/a.jsonl", "tokenlayer"),
         (f"{TOKENLAYER}/app/notes/tests/a.jsonl", "tokenlayer"),
-        (f"{TOKENLAYER}/backups/notes/ratchet-live/tests/a.jsonl", "tokenlayer"),
+        (f"{TOKENLAYER}/ratchet-live/tests/sessions/a.jsonl", "tokenlayer"),
         (f"{TOKENLAYER}/ratchet-live/sessions/a.jsonl", "tokenlayer"),
         (f"{TOKENLAYER}/backups/sessions/a.jsonl", "tokenlayer"),
-        (f"{TOKENLAYER_BACKUP}/ratchet-live/sessions/a.jsonl", "tokenlayer"),
+        (f"{TOKENLAYER_BACKUP}/sessions/a.jsonl", "tokenlayer"),
+        (f"{TOKENLAYER}/backups/saved/ratchet-live/recordings/a.jsonl", "tokenlayer"),
+        (f"{TOKENLAYER_BACKUP}x/ratchet-live/sessions/a.jsonl", "tokenlayer"),
+        (f"{TOKENLAYER}/backups/after-merge-2026121xT051933Z/ratchet-live/sessions/a.jsonl", "tokenlayer"),
         (f"{APP_SUPPORT}/Codex/artifact-sessions/a.json", "Codex"),
         (f"{APP_SUPPORT}/Codex/artifact-sessions/runtime-generations/a.json", "Codex"),
         (f"{CODEX_RUNTIME}/a.json", "Codex"),
@@ -328,6 +335,9 @@ def test_a_finished_session_in_no_archive_turns_the_row_red(home):
 @pytest.mark.parametrize(
     "relative, name",
     [
+        (".t3/dev/app.sqlite", "t3 development database"),
+        (f"{APP_SUPPORT}/Cursor/User/globalStorage/conversation-search.db", "cursor conversation search"),
+        (f"{APP_SUPPORT}/Cursor/molten/sessions/a.json", "cursor cloud chats"),
         pytest.param(".t3/userdata/statev2.sqlite", "t3 database", id="t3-same-as-in-1.6.36"),
         pytest.param(
             f"{APP_SUPPORT}/Cursor/User/globalStorage/state.vscdb", "cursor app database", id="cursor-same-as-in-1.6.36"
@@ -447,7 +457,8 @@ def test_the_health_sweep_reads_the_file_and_names_the_tool(home, tmp_path):
     assert result.to_dict()["session_coverage"]["tools"]["codex"] == {"on_disk": 0, "in_backup": 0}
     assert codes_by_check(result).get("transcripts") and session_coverage.GAP_CODE in DATA_LOSS_CODES
     _, shown, context = classify_issues(result)
-    assert ".newagent 1" in context["transcripts"]
+    assert context["transcripts"].endswith("not in the backup: another tool 1")
+    assert ".newagent" not in context["transcripts"], "the folder's name stays on this Mac"
     (note,) = [note for note in shown if note.code == "session_coverage"]
     assert "t3 database" in note.message and "cursor app database" in note.message
 
@@ -456,7 +467,9 @@ def test_a_gap_makes_a_fresh_transcript_backup_red_and_a_closed_gap_green_again(
     fresh = Facts(now=NOW, transcripts_verified_at=NOW - timedelta(hours=2))
     assert evaluate(fresh).check("transcripts").state == GREEN
 
-    gap = evaluate(replace(fresh, transcripts_uncovered=True, check_notes={"transcripts": "not in the backup: x 1"}))
+    missing = {"files": 1, "tools": ["Codex"]}
+    note = {"transcripts": "not in the backup: x 1"}
+    gap = evaluate(replace(fresh, transcripts_uncovered=True, transcripts_missing=missing, check_notes=note))
     check = gap.check("transcripts")
     assert gap.dot == RED and check.state == RED
     assert check.note == "some sessions are not backed up; not in the backup: x 1"
@@ -467,6 +480,52 @@ def test_a_gap_makes_a_fresh_transcript_backup_red_and_a_closed_gap_green_again(
     assert "no measurement this check; the last known gap holds" in held.check("transcripts").note
     closed = replace(later, transcripts_uncovered=False)
     assert evaluate(closed, held.state).check("transcripts").state == GREEN
+
+
+def test_the_verdict_tells_a_late_copy_from_files_in_no_backup():
+    """The card said the copy was late while it was two hours old: the check now carries which it is."""
+    missing = {"files": 12, "tools": ["Codex", "Cursor"]}
+    gap = Facts(
+        now=NOW,
+        transcripts_verified_at=NOW - timedelta(hours=2),
+        transcripts_uncovered=True,
+        transcripts_missing=missing,
+    )
+    first = evaluate(gap)
+    check = first.check("transcripts").to_dict()
+    assert check["state"] == RED and check["age_s"] == 2 * 3600
+    assert check["gap"] == {"late": False, **missing}
+
+    late = evaluate(replace(gap, transcripts_verified_at=NOW - timedelta(hours=60)))
+    assert late.check("transcripts").to_dict()["gap"] == {"late": True, **missing}
+    amber = evaluate(replace(gap, transcripts_verified_at=NOW - timedelta(hours=31)))
+    assert amber.check("transcripts").to_dict()["gap"]["late"] is False, "past the amber line is not late yet"
+
+    unmeasured = replace(gap, now=NOW + timedelta(minutes=5), transcripts_uncovered=UNOBSERVED)
+    held = evaluate(unmeasured, first.state).check("transcripts").to_dict()
+    assert held["state"] == RED and held["gap"] == {"late": False, "files": None, "tools": []}
+    closed = evaluate(replace(gap, transcripts_uncovered=False)).check("transcripts").to_dict()
+    assert closed["state"] == GREEN and "gap" not in closed
+
+
+def test_the_gap_names_the_files_and_tools_only_when_files_are_missing(home):
+    clean = measured(home)
+    waiting = {**clean["backlog"], "files_waiting": 7}
+    stuck = {**waiting, "runs_without_progress": session_coverage.STUCK_RUNS}
+
+    def missing(**changes):
+        return missing_sessions({**clean, **changes})
+
+    assert missing(uncovered={".newagent": 2}, overdue={"codex": 3}) == {"files": 5, "tools": ["Codex", "another tool"]}
+    assert missing(overdue={"codex": 3}, stale=["codex"]) == {"files": 3, "tools": ["Codex"]}
+    assert missing(uncovered={".newagent": 2}, stale=["codex"]) == {"files": None, "tools": ["Codex", "another tool"]}
+    assert missing(backlog=stuck) == {"files": 7, "tools": []}
+    assert missing(overdue={"codex": 3}, backlog=stuck) == {"files": 3, "tools": ["Codex"]}, "the 7 carry no tool"
+    assert missing(backlog={**waiting, "runs_without_progress": 0}) is None, "a line that moves is no gap"
+    assert missing(unchecked={"codex": 4}, drive_listing_failed=True) is None, "not checked is not missing"
+    assert missing(uncovered={"codex": 1}, error="OSError") is None
+    assert missing(overdue="damaged") is None
+    assert missing_sessions(None) is None
 
 
 def test_a_mac_that_slept_gets_no_grace_for_a_gap():
@@ -485,7 +544,7 @@ def test_pending_decision_and_exception_lists_are_short_and_explained():
 
 
 @pytest.mark.parametrize("rows", [True, False])
-def test_a_table_name_from_another_tools_store_is_only_ever_a_name(home, rows):
+def test_a_table_name_from_another_tools_store_is_only_ever_a_name(home, rows, tmp_path, monkeypatch):
     """The names come from the other tool's file, so one written as SQL must stay a quoted name."""
     path = home / f"{APP_SUPPORT}/Editor/state.vscdb"
     path.parent.mkdir(parents=True)
@@ -496,7 +555,24 @@ def test_a_table_name_from_another_tools_store_is_only_ever_a_name(home, rows):
         if rows:
             connection.execute(f'INSERT INTO "{quoted}" VALUES (1)')
         connection.commit()
-    assert session_coverage._peek_store(path, home) is rows
+    connect = sqlite3.connect
+
+    def private_copy(database, *args, **kwargs):
+        assert Path(database).resolve().is_relative_to(tmp_path.resolve())
+        assert not Path(database).samefile(path)
+        return connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", private_copy)
+    assert session_coverage._peek_store(path, tmp_path) is rows
+
+
+def test_discovery_copy_limit_includes_plain_stores_and_journals(home, tmp_path, monkeypatch):
+    path = store(home, ".newagent/data.db", "conversations")
+    monkeypatch.setattr(session_coverage, "MAX_STORE_COPY_BYTES", path.stat().st_size - 1)
+    assert red(measured(home, scratch=tmp_path)) == ["could not be checked: .newagent 1"]
+    monkeypatch.setattr(session_coverage, "MAX_STORE_COPY_BYTES", path.stat().st_size)
+    Path(f"{path}-journal").write_bytes(b"x")
+    assert red(measured(home, scratch=tmp_path)) == ["could not be checked: .newagent 1"]
 
 
 def test_a_lost_measurement_does_not_clear_a_known_gap(home, tmp_path):
@@ -567,6 +643,12 @@ def test_a_measurement_that_never_came_is_red_from_the_first_night_that_owes_one
     assert sweep(**owed)[0] == RED
     session_coverage.write(path, measured(home))
     assert sweep(**owed) == (GREEN, [])
+    # Even an abandoned marker from a killed job is no reason to accept a previous report.
+    run_id = "1" * 32
+    session_coverage._marker(receipts, run_id).touch()
+    assert sweep(**owed, run_id=run_id)[0] == RED
+    session_coverage.write(path, {**measured(home), "run_id": run_id})
+    assert sweep(**owed, run_id=run_id) == (GREEN, [])
 
 
 def test_a_first_measurement_that_is_running_is_said_and_one_that_never_finished_is_red(home, tmp_path, monkeypatch):
@@ -764,3 +846,117 @@ def test_a_finished_archive_drive_never_confirmed_is_red_after_three_nights(home
     assert session_coverage.judge(document, now=now) == ([], ["finished archives not sent yet: 1"])
     document["measured_at"] = (now + timedelta(days=2)).isoformat()
     assert session_coverage.judge(document, now=now + timedelta(days=2))[0] == ["finished archives not sent yet: 1"]
+
+
+@pytest.mark.parametrize("relative", [".bun-crash", ".bun/.bun-crash"])
+def test_a_denied_private_folder_stays_a_note(home, tmp_path, relative):
+    folder = home / relative
+    folder.mkdir(parents=True)
+    folder.chmod(0)
+    tool = relative.split("/")[0]
+    try:
+        for _ in range(30):
+            document = measured(home, memory_path=tmp_path / "memory.json")
+            assert red(document) == []
+            assert f"could not be searched to the end: {tool}" in notes(document)
+            assert tool not in document["nights_unfinished"]
+    finally:
+        folder.chmod(0o700)
+
+
+def test_a_denied_folder_inside_a_source_row_is_red_without_a_session_name(home):
+    folder = put(home, ".grok/work/a.jsonl").parent
+    folder.chmod(0)
+    try:
+        assert "could not be checked: grok 1" in red(measured(home))
+    finally:
+        folder.chmod(0o700)
+
+
+@pytest.mark.parametrize(
+    "folder, similar",
+    [
+        (T3_COPY, f".t3/source/{SHA}x"),
+        (".t3/fixture-scratch", ".t3/fixture-scratch-old"),
+        (".vlv/voicelayer-run-tests.3859", ".vlv/voicelayer-run-tests-old.3859"),
+        (".codex/.tmp/marketplaces", ".codex/.tmp/marketplaces-old"),
+        (f"{TOKENLAYER}/app/{SHA}/tests", f"{TOKENLAYER}/app/{SHA}/tests-old"),
+        (f"{TOKENLAYER}/ratchet-live/tests/fixtures", f"{TOKENLAYER}/ratchet-live/tests/fixtures-old"),
+        (f"{TOKENLAYER_BACKUP}/ratchet-live", f"{TOKENLAYER_BACKUP}/ratchet-live-old"),
+        (f"{APP_SUPPORT}/FaceTime", f"{APP_SUPPORT}/FaceTime Agent"),
+    ],
+)
+def test_only_the_named_copy_is_exempt_even_below_the_depth_limit(home, folder, similar):
+    put(home, f"{folder}/sessions/copy.jsonl")
+    put(home, folder + "/sub" * (session_coverage.MAX_DEPTH + 1) + "/sessions/deep.jsonl")
+    assert red(measured(home)) == []
+    put(home, f"{Path(folder).parent}/sessions/beside.jsonl")
+    put(home, f"{similar}/sessions/other.jsonl")
+    document = measured(home)
+    assert sum(document["uncovered"].values()) == 2
+    assert document["incomplete"] == []
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        ".grok/agent-host-daemon/sessions/a.json",
+        ".gemini/antigravity-cli/other.jsonl",
+        ".t3/userdata/device/other/sessions/a.json",
+        ".t3/dev/sessions/a.jsonl",
+        f"{APP_SUPPORT}/Cursor/sessions/a.json",
+    ],
+)
+def test_possible_sessions_remain_visible(home, relative):
+    put(home, relative)
+    assert sum(measured(home)["uncovered"].values()) == 1
+
+
+@pytest.mark.parametrize("suffix", ["jsonl", "sqlite"])
+def test_a_file_gone_at_digest_time_is_neither_on_disk_nor_missing(home, monkeypatch, suffix):
+    path = put(home, f".grok/sessions/finished.{suffix}", age=3 * DAY)
+    files = state_of(path)
+    original = Path.open
+
+    def disappear(target, *args, **kwargs):
+        if target == path:
+            path.unlink(missing_ok=True)
+        return original(target, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", disappear)
+    document = measured(home, files)
+    assert not path.exists()
+    assert "grok" not in document["tools"]
+    assert red(document) == []
+
+
+def test_only_timeouts_can_skip_a_report_after_a_failed_run(home, tmp_path):
+    log = tmp_path / "nightly.log"
+    report = tmp_path / "report.json"
+    first = {session_coverage.DUE_FIELD: 1, "run_id": "a" * 32}
+    failure = {**first, "run_id": "b" * 32, "status": "failed", "error": "timed out after 7200s"}
+    document = {**measured(home), "run_id": first["run_id"]}
+    session_coverage.write(report, document)
+    log.write_text(json.dumps(first) + "\n" + json.dumps(failure) + "\n")
+    assert session_coverage.read_nightly(report, log) == (document, True)
+    ordinary = {**failure, "run_id": "c" * 32, "traceback": "ordinary failure"}
+    log.write_text(json.dumps(ordinary) + "\n" + json.dumps(failure) + "\n")
+    latest, due = session_coverage.read_nightly(report, log)
+    assert due and "no report" in latest["error"]
+
+
+@pytest.mark.parametrize(
+    "folder",
+    [
+        ".t3/userdata/device/agent-device/sessions",
+        f"{APP_SUPPORT}/Cursor/dune-reliability",
+    ],
+)
+def test_device_and_cursor_records_have_narrow_exceptions(home, folder):
+    put(home, f"{folder}/a.jsonl")
+    assert red(measured(home, exceptions=[]))
+    assert red(measured(home)) == []
+    put(home, f"{folder}-new/a.jsonl")
+    put(home, ".newagent/sessions/a.jsonl")
+    assert sum(measured(home)["uncovered"].values()) == 2
+    assert red(measured(home))

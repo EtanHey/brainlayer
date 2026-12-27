@@ -112,6 +112,7 @@ class Facts:
     backup_offsite_verified_at: Any = UNOBSERVED
     transcripts_verified_at: Any = UNOBSERVED
     transcripts_uncovered: Any = UNOBSERVED  # True: sessions on this Mac that no archive holds (session_coverage)
+    transcripts_missing: Mapping[str, Any] | None = None  # {"files", "tools"} of that gap; words only, never the state
     drive_auth: Any = UNOBSERVED  # "ok" | "refresh_failed" | "consent_needed"
     integrity: Any = UNOBSERVED  # "ok" | "corrupt" (confirmed results only)
     watcher_updated_at: Any = UNOBSERVED
@@ -251,6 +252,10 @@ def _hours(seconds: float) -> str:
     return f"{seconds / HOURS:.1f} h"
 
 
+# Why a red copy check has no age. Without it a reader cannot tell "never copied" from "nobody said".
+NO_COPY = "no_copy"
+
+
 def _verified_age(
     observed: Any,
     prior: Mapping[str, Any],
@@ -263,7 +268,7 @@ def _verified_age(
     if clock is None:
         if observed is UNOBSERVED:
             return _Raw(UNKNOWN, "receipts could not be read", threshold_s=red, evidence=False)
-        return _Raw(RED, "no verified copy on record", threshold_s=red)
+        return _Raw(RED, "no verified copy on record", threshold_s=red, typed={"cause": NO_COPY})
     age = max(0.0, (now - clock).total_seconds())
     state = _age_state(age, amber, red)
     note = f"newest verified copy {_hours(age)} old"
@@ -591,11 +596,28 @@ def _raw_checks(
         late = f"; {copy.note}" if copy.state in (AMBER, RED) else ""
         kept_clock = copy.clock.astimezone(UTC).isoformat() if copy.clock is not None else None
         held = "" if measured else " (no measurement this check; the last known gap holds)"
+        # The gap and the copy's own age are two faults, and the menu names them apart: ``late`` is a copy whose
+        # age is known and past its red line. No count and no tool: it could not be confirmed that every session
+        # is backed up, and the note says so too.
+        missing = facts.transcripts_missing if measured else None
+        fault = (
+            "some sessions are not backed up"
+            if missing
+            else "it could not be confirmed that every session is backed up"
+        )
         raw["transcripts"] = _Raw(
             RED,
-            f"some sessions are not backed up{held}{late}",
+            f"{fault}{held}{late}",
+            age_s=copy.age_s,
             threshold_s=copy.threshold_s,
             keep={"clock": kept_clock, "uncovered": True},
+            typed={
+                **copy.typed,
+                "gap": {
+                    "late": copy.state == RED and copy.age_s is not None,
+                    **(missing or {"files": None, "tools": []}),
+                },
+            },
         )
     raw["backup_local"].note = raw["backup_local"].note.replace("verified copy", "verified snapshot")
     if facts.backup_snapshot_local_removed and _aware(facts.backup_local_verified_at) is not None:

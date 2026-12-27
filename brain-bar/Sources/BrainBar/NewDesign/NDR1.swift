@@ -153,9 +153,10 @@ struct NDR1: Equatable, Sendable {
                                   detail: c.driveAuthModel == .missing ? BrainBarMenuPresenter.Say.s13DetailMissing.text
                                       : BrainBarMenuPresenter.Say.s13Detail.text,
                                   action: action, strip: Strip(from: Say.stageMac, to: Say.stageDrive, side: .target, severity: .red),
-                                  menuDetail: driveAges(verdict).min().map { Say.lastDriveUpload(NDFormat.ageText($0)) },
-                                  concerns: ["drive_auth", "backup_offsite", "transcripts"], station: .drive))  // R1.12: one wording
-                covered.formUnion(["drive_auth", "backup_offsite", "transcripts"])
+                                  menuDetail: check("backup_offsite")?.ageS.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+                                      .map { Say.lastDatabaseUpload(NDFormat.ageText($0)) },
+                                  concerns: NDModel.driveSignedOutConcerns(c), station: .drive))  // R1.12: one wording
+                covered.formUnion(NDModel.driveSignedOutConcerns(c))
             }
             // One agent's sessions not read, or the reader itself.
             if let ingest = check("ingest"), let sev = sev(ingest) {
@@ -287,10 +288,9 @@ struct NDR1: Equatable, Sendable {
         // is now an amber waiting notice, still give the independent transcript fault a row.
         if pipeline.backupWaitingOnLateCopy, let transcripts = check("transcripts"), transcripts.state == .red,
            !items.contains(where: { $0.severity == .red && $0.concerns.contains("transcripts") }) {
-            let newest = verdict.flatMap { BrainBarMenuPresenter.copyAge(transcripts.ageS, c, $0) }
-            items.append(Item(id: "transcripts.backup-waiting", severity: .red,
-                              title: BrainBarMenuPresenter.Say.conversationsLate.text,
-                              detail: newest.map { BrainBarMenuPresenter.Say.newestIs($0) },
+            let words = BrainBarMenuPresenter.conversationsWords(transcripts, c) ?? [BrainBarMenuPresenter.Say.missingUnconfirmed.text]
+            items.append(Item(id: "transcripts.backup-waiting", severity: .red, title: words[0],
+                              detail: words.count > 1 ? words.dropFirst().joined(separator: " ") : nil,
                               action: copyReport, strip: nil, concerns: ["transcripts"], station: .drive))
         }
         // Search by meaning behind (orange, late) or stalled (red): no button, there is nothing to do.
@@ -383,15 +383,6 @@ struct NDR1: Equatable, Sendable {
                     menuRows: menuRows(i, m, items: items, pipeline: pipeline), footerLeft: left, footerRight: right,
                     amberCheck: verdict?.checks.contains { $0.state == .amber } == true,
                     wakeStatusUnconfirmed: c.wakeStatusUnconfirmed && !c.wakeCatchUpPending)
-    }
-
-    /// A destination's last backup: Drive's is its newest copy of either kind (measured ones only).
-    static func driveNewest(_ verdict: BrainBarHealthVerdict?) -> Double? { driveAges(verdict).min() }
-
-    /// The Drive copies' ages (database and conversations), measured ones only.
-    static func driveAges(_ verdict: BrainBarHealthVerdict?) -> [Double] {
-        (verdict?.checks ?? []).filter { ["backup_offsite", "transcripts"].contains($0.name) }
-            .compactMap(\.ageS).filter { $0.isFinite && $0 >= 0 }
     }
 
     /// The last nightly check-up that ran (the maintenance run record).
@@ -521,8 +512,11 @@ struct NDR1: Equatable, Sendable {
             if backupsTone == .fine { backupsTone = tone(sev) }
             // D7.3: name the copy that is stale, with one number for one fact. Drive: the last time anything reached it
             // (the same age as "Nothing has uploaded for …"); otherwise the copy on this Mac.
-            if pipeline.condition(.drive) != .fine, let db = driveDB {
-                backupsValue = Say.driveAgo(NDFormat.ageText(db))
+            // When the session files are what is wrong there, Drive's own line: the database's age would hide them.
+            if pipeline.condition(.drive) != .fine, let sessions = pipeline.sessionsLine {
+                backupsValue = sessions
+            } else if pipeline.condition(.drive) != .fine, let db = driveDB {
+                backupsValue = Say.databaseAgo(NDFormat.ageText(db))  // Drive holds two copies: the line names its one.
             } else if let mac = checks.first(where: { $0.name == "backup_local" })?.ageS, mac.isFinite, mac >= 0 {
                 backupsValue = Say.macAgo(NDFormat.ageText(mac))
             }

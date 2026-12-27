@@ -504,7 +504,7 @@ def _full_tool_definitions() -> list[Tool]:
                         "source": {
                             "type": "string",
                             "enum": ["claude_code", "whatsapp", "youtube", "all"],
-                            "description": "Filter by data source (default: claude_code). Use 'all' to search everything.",
+                            "description": "Filter by data source. Omit or use 'all' for no source filter.",
                         },
                         "tag": {
                             "type": "string",
@@ -902,7 +902,7 @@ def _full_tool_definitions() -> list[Tool]:
                         "source": {
                             "type": "string",
                             "enum": ["claude_code", "whatsapp", "youtube", "all"],
-                            "description": "Filter by data source (mode=search, default: claude_code).",
+                            "description": "Filter by data source. Omit or use 'all' for no source filter.",
                         },
                         "tag": {
                             "type": "string",

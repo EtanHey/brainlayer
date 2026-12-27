@@ -2466,6 +2466,7 @@ def test_waiting_store_files_are_counted(db, live_guard):  # noqa: F811
     at, summary = prepare(db)
     folder = mask.maintenance.MaintenanceConfig(db_path=db.db_path).queue_dir
     folder.mkdir(parents=True, exist_ok=True)
+    (folder / "note.jsonl.held").write_text("{}\n")
     assert mask.apply_plan(db.db_path, at.plan, at.undo)["queue_files_waiting"] == 0
     for name in ("one.jsonl", "two.jsonl"):
         (folder / name).write_text("{}\n")

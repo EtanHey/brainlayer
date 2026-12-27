@@ -40,6 +40,39 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.39] - 2026-12-26
+
+### Changed
+- A failed search check leaves BrainBar running during a live backup copy. A new backup can clear a closed, unfinished copy older than an hour before checking disk space. Scheduled backups log each cleanup decision in the gate log. Retries leave the files in place.
+- The watcher pauses reads for deferred files while other sessions keep indexing. Watcher health reports retained entries under `catch_up.deferred` and counts unread bytes paused for T3 linkage separately from lag (#672).
+- Python now scrubs secrets from store content, tags, project and nested metadata before writing either queue, including agent fallback notes. Fallback appends no longer reread the backlog (#695).
+- BrainBar skips unrelated process details and counts the last 24 hours of agent writes in SQLite during dashboard refreshes.
+- BrainBar no longer scans search indexes while saving, archiving, replacing or replaying notes (#697).
+- Daily backups reject snapshots that lose more than 10% of notes and keep older copies for recovery (#681).
+- Tests for concurrent reads, tooltip timing and socket queues now isolate the conditions they check.
+- Nightly maintenance keeps health-check available to restore stopped services after a crash, reports removed jobs once, and preserves an operator’s fleet watchdog pause. Scrub failures name services that could not restart.
+- Scheduled indexing skips model work when matching text already has a vector. On busy Macs it checks later files and computes one batch every five minutes.
+- Failed or interrupted store opens now release their SQLite connections and writer locks before retrying or returning an error.
+- Scheduled M1 snapshots check for a free slot every 15 seconds and recognize an already verified backup from earlier today. Pending copies keep their original machine and Drive folder.
+- Fallback notes from tracked files require the repository folder to be named in `scopes.yaml` and use its mapped project. Replay and status list held notes. The drain saves held lines in separate .held files so other writes can proceed. Status counts those files.
+- BrainBar separates incomplete queue tails, rejects NUL in notes, preserves distinct recipients and deferred lookups, and stores directly during queue contention. If only queueing is possible, a two-second append lock timeout keeps nothing and returns `ERROR`. Replay stops at the first SQLite lock. Python replay preserves Unicode separators, `brainlayer flush` keeps non-object JSON lines and `brainlayer status` counts damaged pending lines.
+- The watcher and Python memory store now keep distinct Hebrew, mixed-language and symbol-only notes separate while recognizing repeats of older notes. Near matching stops for any note with a non-Latin or accented letter, even “café” in an English sentence.
+- Transcript coverage flags missing reports for completed nights and rewritten sessions, checks databases on private copies, and keeps looking for gaps when a tool is inaccessible. Test copies and unrelated private folders no longer trigger the three-night alarm.
+- Transcript backups keep unmarked scratch folders, clear stale upload markers, retry unconfirmed nightly archives even after source rotation, and protect the free-space reserve while packing older sessions.
+- The watcher skips malformed text blocks, drops reverted holds on rewind, alerts on held notes, keeps other sessions catching up, saves scrubbed plain text when classification or chunking fails, and detects same-size rewrites after an interrupted poll.
+- `repair-vectors` checks the repair file before undo, keeps undo available when only a text hash differs, refuses stale copies on resume, checks disk space before each write batch, and counts only successful repairs toward `--limit`.
+- BrainBar limits primary word searches to 600 ms across search, think and recall, and warns when results may be incomplete.
+- Keyword search now reads exact opening matches from the same snapshot as the other hits and retries on the next request if time ran out before that lookup.
+- Search keeps facts from visible merged duplicates and finds visible mentions of hidden or retired IDs. BrainBar filters person memories, listed tags and unread counts by search visibility and preserves exact tag spelling. Python context requests report unsupported filters.
+- BrainBar keeps the last text counts and their time visible during refresh, avoids false gaps when notes arrive, and releases its database read between batches so the write log can reset.
+- Prompt entity cards skip archived, superseded and merged notes. A missing `BRAINLAYER_DB` file now leaves the default database untouched. Paths starting with `~/` resolve under the user’s home folder.
+- Macs without five-minute snapshot recovery retry a failed store snapshot after 15 minutes and then 60 minutes, with at most three attempts per scheduled backup and a last retry by 23:18 local time by default.
+- The search helper now follows a restored database without a restart and refuses to answer while the replacement cannot be opened. BrainBar's own fallback search still needs the restart that the restore steps ask for.
+- `reembed-backfill` now skips notes edited, made ineligible, or given a vector during encoding so an older vector cannot overwrite a newer one.
+- BrainBar's backup notices now say which copy is late, the database or the conversations, name the tools whose files are not in any backup, and show a missing conversations copy beside a signed-out Google Drive.
+- Session backups now include Grok daemon metadata. Coverage reports pending T3 and Cursor files separately from missed sessions.
+- The drain reads end-of-turn notes that a Stop hook leaves in the queue: it keeps their folder, prompt mark and edge spaces, and stores an answer that quotes a JSON-RPC line. No released hook writes them yet.
+
 ## [1.6.38] - 2026-12-26
 
 ### Changed

@@ -31,8 +31,8 @@ class CloneIntegrityError(CloneUnavailable):
 
 
 def divergence_allowance_bytes() -> int:
+    from .backup_budget import setting
     from .backup_heavy_gate import _number
-    from .backup_overdue import setting
 
     rate = setting("BRAINLAYER_BACKUP_CLONE_WRITE_BYTES_PER_SECOND", DEFAULT_WRITE_BYTES_PER_SECOND, zero_ok=True)
     return math.ceil(rate * _number("EXPECTED_SNAPSHOT_SECONDS", 2400))

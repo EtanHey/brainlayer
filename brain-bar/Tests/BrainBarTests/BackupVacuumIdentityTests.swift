@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SQLite3
 import XCTest
@@ -167,6 +168,33 @@ final class BackupVacuumIdentityTests: XCTestCase {
 
         XCTAssertNil(result["isError"], text(result))
         XCTAssertTrue(text(result).contains("\"db_path\""), text(result))
+    }
+
+    func testPrivateOwnerIdentifiesWriterAndAttemptBeforeVacuum() throws {
+        let target = directory.appendingPathComponent(".2026-12-26.db.attempt-1-" + String(repeating: "a", count: 32))
+        let root = try XCTUnwrap(directory)
+        var observed = false
+        db.onBackupStagingCreatedForTesting = {
+            do {
+                let entries = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+                let staging = try XCTUnwrap(entries.first { $0.lastPathComponent.hasPrefix(".brainbar-vacuum-") })
+                let data = try Data(contentsOf: staging.appendingPathComponent("owner.json"))
+                let owner = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                var process = proc_bsdinfo()
+                let size = Int32(MemoryLayout.size(ofValue: process))
+                XCTAssertEqual(proc_pidinfo(getpid(), PROC_PIDTBSDINFO, 0, &process, size), size)
+                XCTAssertEqual((owner["pid"] as? NSNumber)?.int32Value, getpid())
+                XCTAssertEqual(owner["start"] as? String, "\(process.pbi_start_tvsec):\(process.pbi_start_tvusec)")
+                XCTAssertEqual(owner["target"] as? String, target.lastPathComponent)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: staging.appendingPathComponent("raw.db").path))
+                observed = true
+            } catch { XCTFail("could not inspect private owner: \(error)") }
+        }
+        let result = vacuum(target: target, expected: servedPath)
+        XCTAssertNil(result["isError"], text(result))
+        XCTAssertTrue(observed)
+        let entries = try FileManager.default.contentsOfDirectory(atPath: root.path)
+        XCTAssertFalse(entries.contains { $0.hasPrefix(".brainbar-vacuum-") })
     }
 
     func testCompletionReceiptBindsTheSyncedRawIdentity() throws {

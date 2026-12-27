@@ -115,12 +115,30 @@ def _assert_read_pool_ram_clamp(pool_size: int) -> None:
         )
 
 
+def _open_search_reader(db_path):
+    """Bind the pool entry to the file SQLite actually opened, even during a restore."""
+    from pathlib import Path
+
+    from ..readonly_snapshot import _source_matches
+    from ..runtime_store import ReadonlyStore
+
+    store = ReadonlyStore(db_path)
+    try:
+        identity = db_path.stat()
+        if not _source_matches(store.conn, Path(store.conn.filename), (identity.st_dev, identity.st_ino)):
+            raise RuntimeError("Cannot verify database identity while opening a search reader")
+        store._pool_stat = identity
+        return store
+    except BaseException:
+        store.close()
+        raise
+
+
 def _initialize_search_vector_store_pool() -> None:
     """Pre-open the fixed readonly VectorStore pool."""
     global _search_vector_store, _search_vector_store_pool, _search_vector_store_pool_handles
 
     from ..paths import get_db_path
-    from ..runtime_store import ReadonlyStore
 
     db_path = get_db_path()
     pool_size = _read_pool_size()
@@ -128,7 +146,7 @@ def _initialize_search_vector_store_pool() -> None:
     handles = []
     try:
         for _ in range(pool_size):
-            handles.append(ReadonlyStore(db_path))
+            handles.append(_open_search_reader(db_path))
     except Exception:
         for store in handles:
             store.close()
@@ -172,7 +190,8 @@ def _get_search_vector_store():
 
 @contextmanager
 def _search_store_checkout():
-    """Checkout a bounded readonly VectorStore handle and return it to the pool."""
+    """Validate each borrowed reader before any query, including a cache hit."""
+    global _search_vector_store
     if _search_vector_store_pool is None:
         with _search_store_lock:
             if _search_vector_store_pool is None:
@@ -186,6 +205,21 @@ def _search_store_checkout():
         raise apsw.BusyError("timed out waiting for read pool checkout") from exc
 
     try:
+        if not os.path.samestat(store._pool_stat, store.db_path.stat()):
+            # Only this slot is ours. Other borrowers finish on their own handles.
+            # On failure the old slot goes back for a retry, never to the caller.
+            try:
+                replacement = _open_search_reader(store.db_path)
+            except Exception as exc:
+                raise RuntimeError(f"Cannot reopen replaced search database: {exc}") from exc
+            old = store
+            with _search_store_lock:
+                index = _search_vector_store_pool_handles.index(old)
+                _search_vector_store_pool_handles[index] = replacement
+                if _search_vector_store is old:
+                    _search_vector_store = replacement
+                store = replacement
+            old.close()
         yield store
     finally:
         _search_vector_store_pool.put(store)

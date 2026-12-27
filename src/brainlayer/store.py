@@ -40,7 +40,7 @@ from typing import Any, Callable, Dict, List, Optional
 import apsw
 
 from .chunk_origin import CHUNK_ORIGIN_PRECOMPACT_CHECKPOINT, detect_chunk_origin
-from .chunk_write import canonical_content_hash, insert_canonical_chunk, scrub_chunk_values
+from .chunk_write import canonical_content_hash, insert_canonical_chunk, scrub_chunk_values, sqlite_text
 from .content_class import classify_content_class
 from .dedupe import find_duplicate, merge_duplicate_chunk, merge_existing_chunk_content, merge_existing_chunk_seen
 from .ingest_guard import reject_recursive_mcp_output
@@ -109,6 +109,7 @@ def store_memory(
     chunk_origin: Optional[str] = None,
     busy_deadline: Optional[float] = None,
     retry_on_busy: bool = True,
+    secret_scrub_redactions: list[str] | None = None,
 ) -> Dict[str, Any]:
     """Persistently store a memory into BrainLayer.
 
@@ -142,6 +143,7 @@ def store_memory(
         replayed_by: Optional replay worker identifier.
         chunk_origin: Optional explicit origin classification preserved from queued fallback metadata.
         busy_deadline: Optional monotonic deadline for internal BusyError retries.
+        secret_scrub_redactions: Providers already removed from a queued note.
         retry_on_busy: Whether store_memory should run its own synchronous BusyError retry loop.
 
     Returns:
@@ -163,7 +165,7 @@ def store_memory(
 
     # Before embedding/dedupe/merge: insertion alone cannot guard UPDATE paths.
     scrubbed = scrub_chunk_values({"content": content, "tags": tags})
-    content = scrubbed["content"]
+    content = sqlite_text(scrubbed["content"])
     tags = scrubbed["tags"]
 
     # Clamp importance
@@ -185,6 +187,10 @@ def store_memory(
 
     # Build metadata dict
     meta = {"memory_type": memory_type, **scrubbed.get("metadata", {})}
+    if secret_scrub_redactions:
+        from .pipeline.secret_scrub import merge_scrub_metadata
+
+        meta = merge_scrub_metadata(meta, {"secret_scrub_redactions": secret_scrub_redactions})
     if confidence_score is not None:
         meta["confidence_score"] = confidence_score
     if outcome is not None:

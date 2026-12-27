@@ -8,8 +8,10 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 import uuid
+from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
@@ -22,7 +24,7 @@ import sqlite_vec
 from ._helpers import _is_sqlite_busy_error, serialize_f32
 from .agent_provenance import is_hidden_source_class, normalize_provenance_class, normalize_source_class
 from .chunk_origin import detect_chunk_origin
-from .chunk_write import canonical_content_hash, insert_canonical_chunk
+from .chunk_write import canonical_content_hash, insert_canonical_chunk, sqlite_text
 from .content_class import classify_content_class
 from .dedupe import (
     DedupeFields,
@@ -32,7 +34,9 @@ from .dedupe import (
     merge_duplicate_chunk,
     merge_existing_chunk_content,
     merge_existing_chunk_seen,
+    resolve_watcher_id,
 )
+from .fallback_replay import DrainGitCache
 from .ingest_guard import recursive_mcp_output_reason
 from .number_mask import (
     MASKED_FIELDS_KEY,
@@ -219,6 +223,7 @@ class BurnDrainResult:
     files_deleted: int = 0
     failed_files: int = 0
     checkpoints: int = 0
+    held_fallback_events: int = 0
 
 
 @dataclass(frozen=True)
@@ -559,8 +564,16 @@ def _insert_chunk(conn: apsw.Connection, values: dict[str, Any]) -> None:
 @dataclass
 class _DuplicateProbe:
     arguments: dict[str, Any]
+    resolved_id: str
     hit: DuplicateHit | None
     fields: DedupeFields
+
+
+def _lookup_duplicate(conn: apsw.Connection, arguments: dict[str, Any], *, watcher: bool) -> _DuplicateProbe:
+    chunk_id = arguments["chunk_id"]
+    if watcher:
+        chunk_id = resolve_watcher_id(conn, chunk_id, arguments["content"])
+    return _DuplicateProbe(arguments, chunk_id, *find_duplicate(conn, **dict(arguments, chunk_id=chunk_id)))
 
 
 def _probe_event(conn: apsw.Connection, event: dict[str, Any]) -> _DuplicateProbe | None:
@@ -578,29 +591,31 @@ def _probe_event(conn: apsw.Connection, event: dict[str, Any]) -> _DuplicateProb
             content = mask_for_storage(content)
         content_type = event.get("content_type") or "assistant_text"
         hidden = is_hidden_source_class(normalize_source_class(event.get("source_class")))
-    elif kind in ("store_memory", "hook_chunk"):
+    elif kind == "store_memory":
         content = scrub_for_storage(content)[0].strip()
-        if kind == "store_memory":
-            created_at = _event_created_at(event)
-            content_type = event.get("memory_type", "note")
-        else:
-            content_type = "assistant_text"
-            if not created_at and event.get("timestamp") is not None:
-                created_at = datetime.fromtimestamp(float(event["timestamp"]), timezone.utc).isoformat()
+        created_at = _event_created_at(event)
+        content_type = event.get("memory_type", "note")
+    elif kind == "hook_chunk":
+        content = scrub_for_storage(
+            str(event["content"]), numbers="content" not in (event.get(MASKED_FIELDS_KEY) or ())
+        )[0]
+        content_type = "assistant_text"
+        if not created_at and event.get("timestamp") is not None:
+            created_at = datetime.fromtimestamp(float(event["timestamp"]), timezone.utc).isoformat()
     else:
         return None
     if not created_at:
         return None
     arguments = dict(
         chunk_id=chunk_id,
-        content=content,
+        content=sqlite_text(content),
         created_at=created_at,
         project=event.get("project"),
         content_type=content_type,
         hidden=hidden,
         exclude_sources=("t3",),
     )
-    return _DuplicateProbe(arguments, *find_duplicate(conn, **arguments))
+    return _lookup_duplicate(conn, arguments, watcher=kind == "watcher_chunk")
 
 
 def _probe_duplicates(conn: apsw.Connection, events: list[dict[str, Any]]) -> tuple[int, list[_DuplicateProbe | None]]:
@@ -655,6 +670,7 @@ def _invalidate_probes(
         if (
             not row
             or probe.arguments["chunk_id"] in (event["chunk_id"], result.chunk_id)
+            or probe.resolved_id in (event["chunk_id"], result.chunk_id)
             or (probe.hit and probe.hit.canonical_chunk_id == result.chunk_id)
             or row[0] == probe.fields.dedupe_hash
             or any(a == b for a, b in zip(row[1:], probe.fields.bands, strict=True))
@@ -685,10 +701,12 @@ def _insert_or_merge_chunk(conn: apsw.Connection, values: dict[str, Any], probe:
         hidden=is_hidden_source_class(values.get("source_class")),
         exclude_sources=("t3",),
     )
-    if probe is not None and probe.arguments == arguments:
-        duplicate, fields = probe.hit, probe.fields
-    else:
-        duplicate, fields = find_duplicate(conn, **arguments)
+    if probe is None or probe.arguments != arguments:
+        probe = _lookup_duplicate(conn, arguments, watcher=values.get("source") == "realtime_watcher")
+    duplicate, fields = probe.hit, probe.fields
+    if chunk_id != probe.resolved_id:
+        chunk_id = probe.resolved_id
+        values = dict(values, id=chunk_id)
     if duplicate is not None:
         _merge_watcher_source_position(conn, chunk_id=duplicate.canonical_chunk_id, incoming=values)
         merge_duplicate_chunk(
@@ -850,10 +868,61 @@ def _fallback_replay_marker(event: dict[str, Any], chunk_id: str) -> FallbackRep
     )
 
 
-def _mark_fallback_replays(markers: list[FallbackReplayMarker], log_path: Path) -> None:
+def _partition_fallbacks(
+    path: Path, events: list[dict[str, Any]], log_path: Path, git_cache: DrainGitCache
+) -> tuple[list[dict[str, Any]], int]:
+    """Publish held lines before retiring their copies from the live queue."""
+    from .fallback_replay import parse_fallback_file
+    from .queue_io import durable_retire_queue_file
+
+    destination = path.with_name(path.name + ".held")
+    previous = [json.loads(line) for line in destination.read_text().splitlines()] if destination.exists() else []
+    # A crash can leave both copies. Match occurrences, including repeated identical lines.
+    published = Counter(json.dumps(event, sort_keys=True) for event in previous)
+    ready, held = [], []
+    reason = "previously held"
+    for event in events:
+        if published:
+            key = json.dumps(event, sort_keys=True)
+            if published[key]:
+                published[key] -= 1
+                continue
+        try:
+            metadata = event.get("metadata")
+            if isinstance(metadata, dict) and metadata.get("origin_checked") is True:
+                ready.append(event)
+                continue
+            marker = _fallback_replay_marker(event, "")
+            if marker:
+                entry = parse_fallback_file(marker.path, git_cache=git_cache)
+                if entry.hold_reason:
+                    raise ValueError(entry.hold_reason)
+                if entry.tracked and marker.project != entry.project:
+                    raise ValueError("queued project differs from the mapped repository")
+        except Exception as exc:
+            held.append(event)
+            reason = str(exc)
+        else:
+            ready.append(event)
+    count = len(events) - len(ready)
+    if count:
+        _rewrite_events_file(destination, previous + held)
+        if ready:
+            _rewrite_events_file(path, ready)
+        else:
+            durable_retire_queue_file(path)
+        _log(log_path, f"{destination.name} held_fallback_events={count} reason={reason}")
+    return ready, count
+
+
+def _mark_fallback_replays(
+    markers: list[FallbackReplayMarker], log_path: Path, *, git_cache: dict[Path, dict[Path, str]]
+) -> None:
     if not markers:
         return
-    from .fallback_replay import mark_fallback_stored
+    from .fallback_replay import load_scope_map, mark_fallback_stored
+
+    scope_map = load_scope_map()
 
     seen: set[tuple[Path, str]] = set()
     for marker in markers:
@@ -867,14 +936,18 @@ def _mark_fallback_replays(markers: list[FallbackReplayMarker], log_path: Path) 
                 chunk_id=marker.chunk_id,
                 project=marker.project,
                 origin_repo_path=marker.origin_repo_path,
+                git_cache=git_cache,
+                scope_map=scope_map,
             )
         except Exception as exc:
             _log(log_path, f"WARN: stored fallback chunk {marker.chunk_id} but could not mark {marker.path}: {exc}")
 
 
-def _mark_fallback_replays_best_effort(markers: list[FallbackReplayMarker], log_path: Path) -> None:
+def _mark_fallback_replays_best_effort(
+    markers: list[FallbackReplayMarker], log_path: Path, *, git_cache: dict[Path, dict[Path, str]]
+) -> None:
     try:
-        _mark_fallback_replays(markers, log_path)
+        _mark_fallback_replays(markers, log_path, git_cache=git_cache)
     except Exception as exc:
         message = f"WARN: post-commit fallback replay marker update failed: {exc}"
         try:
@@ -1053,7 +1126,7 @@ def _apply_store(conn: apsw.Connection, event: dict[str, Any], probe: _Duplicate
     # Scrub before anything is derived from the text: stored row, FTS copy,
     # summary and content_hash (so dedup keys on the scrubbed text) all follow.
     content, scrub_metadata = scrub_for_storage(content)
-    content = content.strip()
+    content = sqlite_text(content.strip())
     chunk_id = event.get("chunk_id") or f"manual-{uuid.uuid4().hex[:16]}"
     recursive_reason = recursive_mcp_output_reason(
         content,
@@ -1170,6 +1243,7 @@ def _apply_watcher(conn: apsw.Connection, event: dict[str, Any], probe: _Duplica
     already_masked = event.get(MASKED_FIELDS_KEY) or ()
     if "content" not in already_masked:
         content = mask_for_storage(content)
+    content = sqlite_text(content)
     source_file = event.get("source_file") or "realtime-watcher"
     recursive_reason = recursive_mcp_output_reason(
         content,
@@ -1278,18 +1352,18 @@ def _apply_hook(conn: apsw.Connection, event: dict[str, Any], probe: _DuplicateP
     if raw_content is None:
         logger.warning("Skipping malformed hook event without content")
         return ApplyResult()
-    content = str(raw_content).strip()
-    if not content:
+    content = str(raw_content)
+    if not content.strip():
         logger.warning("Skipping malformed hook event with empty content")
         return ApplyResult()
     # A legacy queue line may still need both passes. Always check secrets again.
     already_masked = event.get(MASKED_FIELDS_KEY) or ()
     content, scrub_metadata = scrub_for_storage(content, numbers="content" not in already_masked)
     scrub_metadata = merge_scrub_metadata(scrub_metadata, event.get("metadata") or {})
-    content = content.strip()
+    content = sqlite_text(content)
     # Truncated digest that NAMES the chunk (id suffix + queue key). It is not a
     # content hash: the content_hash column is filled by the canonical contract.
-    id_digest = event.get("content_hash") or hashlib.sha256(content.encode()).hexdigest()[:16]
+    id_digest = event.get("content_hash") or hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest()[:16]
     session_id = event.get("session_id") or "unknown"
     chunk_id = event.get("chunk_id") or f"rt-{str(session_id)[:8]}-{id_digest}"
     source_file = event.get("source_file") or "realtime-hook"
@@ -1299,7 +1373,15 @@ def _apply_hook(conn: apsw.Connection, event: dict[str, Any], probe: _DuplicateP
         source_file=source_file,
         reject_precompact=True,
     )
-    if recursive_reason:
+    # Stop carries a session's own answer, which can quote the protocol, an outage or a judge's fields.
+    # The hook that wrote the store itself kept those answers.
+    quoted_by_stop = event.get("stop_turn") is True and recursive_reason in (
+        "jsonrpc_message",
+        "invalid_jsonrpc_mcp_output",
+        "brainlayer_mcp_unavailable_diagnostic",
+        "rt-agent judge notes",
+    )
+    if recursive_reason and not quoted_by_stop:
         logger.warning("Skipping recursive MCP hook event: %s", recursive_reason)
         return ApplyResult()
     ts_raw = event.get("timestamp")
@@ -1313,12 +1395,16 @@ def _apply_hook(conn: apsw.Connection, event: dict[str, Any], probe: _DuplicateP
         if event.get("created_at")
         else datetime.fromtimestamp(timestamp, timezone.utc).isoformat()
     )
+    metadata = {"session_id": session_id, "id_digest": id_digest}
+    if isinstance(event.get("cwd"), str) and isinstance(event.get("has_prompt"), bool):
+        metadata.update(cwd=event["cwd"], has_prompt=event["has_prompt"])
+    metadata.update(scrub_metadata)
     stored_chunk_id = _insert_or_merge_chunk(
         conn,
         {
             "id": chunk_id,
             "content": content,
-            "metadata": json.dumps({"session_id": session_id, "id_digest": id_digest, **scrub_metadata}),
+            "metadata": json.dumps(metadata),
             "source_file": source_file,
             "project": event.get("project"),
             "content_type": "assistant_text",
@@ -1616,6 +1702,19 @@ def _drain_operation(events: list[dict[str, Any]], default: str) -> str:
     return "rewind_archive" if kinds == {"rewind_archive"} else default
 
 
+def _clean_stop_temporaries(queue_dir: Path) -> None:
+    """Killed publishers leave unpublished bytes. Never consume them as notes."""
+    cutoff = time.time() - 86400
+    for path in queue_dir.glob("stop-hook-*.tmp"):
+        if not re.fullmatch(r"stop-hook-[0-9]+-[0-9a-f]{32}\.tmp", path.name):
+            continue
+        try:
+            if path.stat().st_mtime < cutoff:
+                path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("Cannot retire stale Stop temporary (%s)", type(exc).__name__)
+
+
 def _has_high_priority_queue_files(queue_dir: Path) -> bool:
     try:
         return any(not _is_enrichment_queue_file(path) for path in queue_dir.glob("*.jsonl"))
@@ -1631,7 +1730,7 @@ def _select_priority_queue_files(files: list[Path], batch_size: int, *, cap_enri
     ordered = sorted(files, key=_queue_file_priority)
     high_priority = [path for path in ordered if not _is_enrichment_queue_file(path)]
     if high_priority:
-        return high_priority[:batch_size]
+        return high_priority  # Both drains count the batch after moving held files.
     enrichment_limit = min(batch_size, _max_enrichment_files_per_cycle()) if cap_enrichment else batch_size
     return ordered[:enrichment_limit]
 
@@ -1655,16 +1754,26 @@ def _preserve_remaining_events(path: Path, events: list[dict[str, Any]]) -> None
 
 
 def _select_burn_batch(
-    files: list[Path], max_events_per_transaction: int
+    files: list[Path],
+    max_events_per_transaction: int,
+    batch_size: int,
+    log_path: Path,
+    git_cache: DrainGitCache,
+    result: BurnDrainResult,
 ) -> tuple[list[tuple[Path, list[dict[str, Any]]]], int]:
     selected: list[tuple[Path, list[dict[str, Any]]]] = []
     scanned = 0
     event_count = 0
     for path in files:
+        if len(selected) >= batch_size:
+            break
         scanned += 1
         try:
-            events = _read_events(path)
-        except (UnicodeDecodeError, OSError) as exc:
+            events, held_count = _partition_fallbacks(path, _read_events(path), log_path, git_cache)
+            result.held_fallback_events += held_count
+            if held_count and not events:
+                continue
+        except (ValueError, OSError) as exc:
             raise RuntimeError(f"failed to read queue file {path.name}: {exc}") from exc
         if not events:
             selected.append((path, []))
@@ -1797,11 +1906,15 @@ def burn_drain_once(
     result = BurnDrainResult()
     lock_fd = _acquire_queue_lock(queue_dir)
     try:
+        _clean_stop_temporaries(queue_dir)
         files = _select_priority_queue_files(list(queue_dir.glob("*.jsonl")), batch_size, cap_enrichment=False)
         if not files:
             return result
+        git_cache = DrainGitCache()
         try:
-            batch, scanned = _select_burn_batch(files, max_events_per_transaction)
+            batch, scanned = _select_burn_batch(
+                files, max_events_per_transaction, batch_size, log_path, git_cache, result
+            )
         except RuntimeError as exc:
             _log(log_path, f"burn drain failed before transaction: {exc}")
             result.failed_files = 1
@@ -1811,15 +1924,16 @@ def burn_drain_once(
             return result
 
         paused_events_by_path: dict[Path, list[dict[str, Any]]] = {}
-        if pause_enrichment:
-            apply_batch: list[tuple[Path, list[dict[str, Any]]]] = []
-            for path, events in batch:
-                paused_events = [event for event in events if _event_payload(event).get("kind") == "enrichment_update"]
-                apply_events = [event for event in events if _event_payload(event).get("kind") != "enrichment_update"]
-                if paused_events:
-                    paused_events_by_path[path] = paused_events
-                apply_batch.append((path, apply_events))
-            batch = apply_batch
+        apply_batch = []
+        for path, ready in batch:
+            held = []
+            if pause_enrichment:
+                held.extend(event for event in ready if _event_payload(event).get("kind") == "enrichment_update")
+                ready = [event for event in ready if _event_payload(event).get("kind") != "enrichment_update"]
+            if held:
+                paused_events_by_path[path] = held
+            apply_batch.append((path, ready))
+        batch = apply_batch
 
         all_events = [event for _, events in batch for event in events]
         if not all_events:
@@ -1958,6 +2072,7 @@ def burn_drain_once(
             if held_events:
                 try:
                     _preserve_remaining_events(path, held_events)
+                    fallback_markers_to_apply.extend(fallback_markers_by_path.get(path, []))
                 except OSError as exc:
                     _log(
                         log_path,
@@ -1973,7 +2088,7 @@ def burn_drain_once(
                 fallback_markers_to_apply.extend(fallback_markers_by_path.get(path, []))
             except OSError as exc:
                 _log(log_path, f"burn drain committed but could not unlink {path}: {exc}")
-        _mark_fallback_replays_best_effort(fallback_markers_to_apply, log_path)
+        _mark_fallback_replays_best_effort(fallback_markers_to_apply, log_path, git_cache=git_cache)
         if result.applied_events or result.skipped_verified_stale:
             _log(
                 log_path,
@@ -2008,6 +2123,7 @@ def drain_once(
 
     lock_fd = _acquire_queue_lock(queue_dir)
     try:
+        _clean_stop_temporaries(queue_dir)
         files = _select_priority_queue_files(list(queue_dir.glob("*.jsonl")), batch_size)
         if not files:
             _record_drain_unblocked(db_path, log_path, blocked_reporter)
@@ -2016,7 +2132,13 @@ def drain_once(
 
         drained = 0
         collisions_dropped = 0
+        # Each file commits separately. Share Git observations only for this drain pass.
+        git_cache = DrainGitCache()
+        remaining_files = batch_size
         for path in files:
+            if remaining_files <= 0:
+                break
+            remaining_files -= 1
             try:
                 events = _read_events(path)
             except (UnicodeDecodeError, OSError) as exc:
@@ -2025,12 +2147,20 @@ def drain_once(
             if not events:
                 _unlink_processed_file(path, log_path)
                 continue
+            try:
+                events, _ = _partition_fallbacks(path, events, log_path, git_cache)
+            except (OSError, ValueError) as exc:
+                _log(log_path, f"could not move held lines from {path.name}: {exc}")
+                continue
+            if not events:
+                remaining_files += 1
+                continue
+            remaining_events = []
             watcher_batch = len(events) > 1 and all(
                 _event_payload(event).get("kind") == "watcher_chunk" for event in events
             )
             apply_event = _apply_watcher_batch_event if watcher_batch else _apply_event
             events_to_apply: list[dict[str, Any]] = []
-            remaining_events: list[dict[str, Any]] = []
             for event in events:
                 if pause_enrichment and _event_payload(event).get("kind") == "enrichment_update":
                     remaining_events.append(event)
@@ -2159,7 +2289,7 @@ def drain_once(
                     else:
                         queue_cleanup_succeeded = _unlink_processed_file(path, log_path)
                     if queue_cleanup_succeeded:
-                        _mark_fallback_replays_best_effort(fallback_markers, log_path)
+                        _mark_fallback_replays_best_effort(fallback_markers, log_path, git_cache=git_cache)
                     yield_seconds = _post_commit_yield_seconds()
                     if yield_seconds > 0:
                         _sleep(yield_seconds)

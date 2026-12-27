@@ -22,6 +22,7 @@ from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any
 
 from .health_verdict import UNOBSERVED, Facts, Note, backup_facts, transcript_facts
+from .public_coverage import judge_in_public, missing_sessions
 from .session_coverage import GAP_CODE, is_measurement
 
 if TYPE_CHECKING:
@@ -532,20 +533,29 @@ def _pure(fn: Callable[[], Any]) -> Any:
         return UNOBSERVED
 
 
-def classify_issues(result: HealthCheckResult) -> tuple[tuple[str, ...], tuple[Note, ...], dict[str, str]]:
-    """Split health-check issues into blind codes, notes, and context for the check each one feeds."""
+def classify_issues(
+    result: HealthCheckResult, now: datetime | None = None
+) -> tuple[tuple[str, ...], tuple[Note, ...], dict[str, str]]:
+    """Split health-check issues into blind codes, notes, and context for the check each one feeds.
+
+    What session coverage says comes from ``judge_in_public``: the issue itself names folders.
+    """
     blind: list[str] = []
     notes: list[Note] = []
     context: dict[str, list[str]] = {}
+    coverage_faults, coverage_notes = judge_in_public(result.session_coverage, now=now)
     for issue in result.issues:
         if issue.code in BLIND_CODES:
             blind.append(issue.code)
+        elif issue.code == GAP_CODE:
+            if coverage_faults:
+                context.setdefault("transcripts", []).append("; ".join(coverage_faults)[:200])
         elif check := CHECK_FOR_CODE.get(issue.code):
             context.setdefault(check, []).append(issue.message[:200])
         else:
             notes.append(Note(issue.code, issue.message))
-    if result.session_coverage_notes:  # One note: readers tell alerts apart by code.
-        notes.append(Note("session_coverage", "; ".join(result.session_coverage_notes)))
+    if result.session_coverage_notes and coverage_notes:  # One note: readers tell alerts apart by code.
+        notes.append(Note("session_coverage", "; ".join(coverage_notes)))
     if result.fast_search_note:
         notes.append(Note("fast_search_limit", result.fast_search_note))
     from .health_check import HYBRID_SEARCH_BUDGET_SECONDS
@@ -603,9 +613,13 @@ def collect_facts(
     window_start = embedding_window_start(embedding_prior, now)
     staging = config.backup_staging_dir
 
-    def backup_job() -> tuple[Any, bool | None]:
+    def backup_job() -> tuple[Any, bool | None, str | None]:
         receipts = read_receipts(config.backup_log_path or _backup_log_path(None, db_path=config.db_path))
-        return backup_facts(receipts), reclaim_capability(receipts, staging)
+        return (
+            backup_facts(receipts),
+            reclaim_capability(receipts, staging),
+            _backup_floor_note(receipts, config.db_path),
+        )
 
     wall_lag = (datetime.now(UTC) - now).total_seconds()
     awake_sample = time.monotonic() - wall_lag
@@ -635,7 +649,7 @@ def collect_facts(
         deadline,
     )
     # Pure from here on: no reads, so the deadline above is the whole budget.
-    backup, capability = got["backup"] if got["backup"] is not UNOBSERVED else (UNOBSERVED, None)
+    backup, capability, floor_note = got["backup"] if got["backup"] is not UNOBSERVED else (UNOBSERVED, None, None)
     transcripts = got["transcripts"]
     drive_auth = (
         _pure(
@@ -696,7 +710,9 @@ def collect_facts(
         peak = disk_budget(legacy_peak, reclaim_peak, capability)
     else:
         free = peak = floor = UNOBSERVED
-    blind, notes, context = classify_issues(result)
+    blind, notes, context = classify_issues(result, now)
+    if floor_note:
+        context["backup_local"] = "; ".join(filter(None, (floor_note, context.get("backup_local"))))
     if reused_age is not None:
         context["disk"] = f"using earlier measurement ({reused_age}s old; maximum age 1800s)"
     if drain_paused:
@@ -727,6 +743,7 @@ def collect_facts(
             if is_measurement(result.session_coverage)
             else UNOBSERVED
         ),
+        transcripts_missing=missing_sessions(result.session_coverage, now),
         drive_auth=drive_auth,
         watcher_updated_at=heartbeat,
         watcher_stall_codes=stall_codes,
@@ -756,3 +773,19 @@ def collect_facts(
     state = {"store_canary_seen": canary_seen, "embedding": embedding_state, "drain_paused_seen_at": _iso(pause_seen)}
     state["disk_measurement"] = disk_state
     return facts, state
+
+
+def _backup_floor_note(receipts: list[dict[str, Any]], db: Path) -> str | None:
+    """Explain the refusal until a new snapshot passes, without moving the verified-copy clocks."""
+    for row in reversed(receipts):
+        if row.get("backup_log_provenance") != "real" or row.get("db") != str(db) or row.get("status") == "reused":
+            continue
+        if row.get("snapshot_floor") == "unmeasured":
+            return "Warning: backup note count could not be compared because the receipt journal was damaged"
+        if row.get("snapshot_floor") == "failed":
+            current, prior = row.get("sentinel_snapshot_chunks"), row.get("previous_verified_chunks")
+            if type(current) is int and type(prior) is int:
+                return f"Backup failed because the note count fell from {prior} to {current}"
+        if row.get("verified") is True or row.get("local_verified") is True:
+            break
+    return None

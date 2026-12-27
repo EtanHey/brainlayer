@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import BrainBar
 
-/// The text counts read every note five times, so they are taken only while something shows them.
+/// The text counts read every note and both indexes, so they are taken only while something shows them.
 @MainActor
 final class SignalCoverageDemandTests: XCTestCase {
     private final class Provider: @unchecked Sendable {
@@ -10,12 +10,14 @@ final class SignalCoverageDemandTests: XCTestCase {
         private var calls: [Bool] = []
         /// Runs inside the first count, on its background thread.
         var duringFirst: @Sendable () -> Void = {}
+        var duringNext: @Sendable () -> Void = {}
         var textCountsFail = false
         var asked: [Bool] { lock.withLock { calls } }
 
         func fetch(_ text: Bool) throws -> BrainDatabase.SignalCoverageSnapshot {
             let isFirst = lock.withLock { calls.append(text); return calls.count == 1 }
             if isFirst { duringFirst() }
+            else { duringNext() }
             if text, textCountsFail { throw CocoaError(.fileReadUnknown) }
             return text
                 ? .init(eligibleChunkCount: 10, vectorIndexedChunkCount: 7, ftsIndexedChunkCount: 10, trigramIndexedChunkCount: 9)
@@ -69,8 +71,8 @@ final class SignalCoverageDemandTests: XCTestCase {
         XCTAssertFalse(shown.percentText.contains("%"), shown.percentText)
     }
 
-    func testTheMenuGetsItsCountBeforeTheNextIntervalAndLosesItAfter() async {
-        let provider = Provider(), collector = makeCollector(provider)
+    func testTheMenuGetsItsCountBeforeTheNextIntervalAndVectorRoundsKeepItsTime() async {
+        let provider = Provider(), clock = Clock(), collector = makeCollector(provider, clock: clock)
         defer { collector.stop() }
         await refresh(collector, force: true)
         let menu = Menu()
@@ -81,9 +83,125 @@ final class SignalCoverageDemandTests: XCTestCase {
         await refresh(collector)
         XCTAssertEqual(provider.asked, [false, true], "Once counted, the interval holds again")
         menu.needsText = false
+        let countedAt = clock.now
+        clock.now += 60
         await refresh(collector, force: true)
         XCTAssertEqual(provider.asked, [false, true, false])
-        XCTAssertNil(keywordCoverage(collector), "An old count must not pass for a current one")
+        XCTAssertEqual(keywordCoverage(collector), 1)
+        XCTAssertEqual(collector.lastTextCoverageMeasuredAt, countedAt)
+        XCTAssertEqual(collector.lastSignalCoverageMeasuredAt, clock.now)
+    }
+
+    func testATextCountOlderThanAnHourIsNoLongerShown() async {
+        let provider = Provider(), clock = Clock(), collector = makeCollector(provider, clock: clock)
+        defer { collector.stop() }
+        let menu = Menu()
+        collector.menuNeedsTextCoverage = { menu.needsText }
+        await refresh(collector, force: true)
+        menu.needsText = false
+        let countedAt = clock.now
+        clock.now = countedAt + 3_600
+        await refresh(collector, force: true)
+        XCTAssertEqual(keywordCoverage(collector), 1)
+        XCTAssertEqual(collector.lastTextCoverageMeasuredAt, countedAt)
+        clock.now = countedAt + 3_601
+        await refresh(collector, force: true)
+        XCTAssertEqual(provider.asked, [true, false, false])
+        XCTAssertNil(keywordCoverage(collector))
+        XCTAssertNil(collector.lastTextCoverageMeasuredAt)
+        XCTAssertTrue(collector.stats.signalCoverageIsAvailable)
+        XCTAssertEqual(collector.stats.vectorBacklogCount, 3)
+    }
+
+    func testTextRecountKeepsTheLastMeasurementUntilFailure() async {
+        let provider = Provider(), clock = Clock(), collector = makeCollector(provider, clock: clock)
+        defer { collector.stop() }
+        collector.menuNeedsTextCoverage = { true }
+        await refresh(collector, force: true)
+        XCTAssertEqual(keywordCoverage(collector), 1)
+        let countedAt = clock.now
+        clock.now += 60
+        provider.duringNext = {
+            DispatchQueue.main.sync {
+                MainActor.assumeIsolated {
+                    XCTAssertTrue(collector.stats.textCoverageIsAvailable)
+                    XCTAssertEqual(collector.lastTextCoverageMeasuredAt, countedAt)
+                }
+            }
+        }
+        provider.textCountsFail = true
+        await refresh(collector, force: true)
+        XCTAssertFalse(collector.stats.textCoverageIsAvailable)
+        XCTAssertNil(collector.lastTextCoverageMeasuredAt)
+        XCTAssertNil(keywordCoverage(collector))
+        XCTAssertEqual(collector.stats.vectorBacklogCount, 3)
+        provider.duringNext = {}
+        provider.textCountsFail = false
+        await refresh(collector, force: true)
+        XCTAssertEqual(keywordCoverage(collector), 1)
+        XCTAssertEqual(collector.lastTextCoverageMeasuredAt, clock.now)
+    }
+
+    func testReplacementInvalidatesTheOldTextCountBeforeTheNextResult() async throws {
+        let provider = Provider(), collector = makeCollector(provider)
+        let file = URL(fileURLWithPath: collector.databasePathForObservability)
+        let directory = file.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { collector.stop(); try? FileManager.default.removeItem(at: directory) }
+        try Data("first".utf8).write(to: file)
+        collector.setShowsTextCoverage(true)
+        await refresh(collector, force: true)
+        XCTAssertTrue(collector.stats.textCoverageIsAvailable)
+        try Data("second".utf8).write(to: file, options: .atomic)
+        provider.duringNext = {
+            DispatchQueue.main.sync {
+                MainActor.assumeIsolated {
+                    XCTAssertFalse(collector.stats.textCoverageIsAvailable)
+                    XCTAssertNil(collector.lastTextCoverageMeasuredAt)
+                }
+            }
+        }
+        await refresh(collector)
+        XCTAssertEqual(provider.asked, [true, true])
+        XCTAssertTrue(collector.stats.textCoverageIsAvailable)
+    }
+
+    func testClosingDetailsCancelsOnlyWhenTheMenuDoesNotNeedTheRound() async {
+        for menuNeedsText in [false, true] {
+            let provider = Provider(), collector = makeCollector(provider)
+            defer { collector.stop() }
+            collector.menuNeedsTextCoverage = { menuNeedsText }
+            collector.setShowsTextCoverage(true)
+            provider.duringFirst = {
+                DispatchQueue.main.sync { MainActor.assumeIsolated { collector.setShowsTextCoverage(false) } }
+                XCTAssertEqual(Task.isCancelled, !menuNeedsText)
+            }
+            await refresh(collector, force: true)
+            XCTAssertEqual(collector.stats.textCoverageIsAvailable, menuNeedsText)
+            XCTAssertFalse(collector.isSignalCoverageRefreshing)
+            collector.setShowsTextCoverage(true)
+            await collector.waitForFixtureRefresh()
+            XCTAssertTrue(collector.stats.textCoverageIsAvailable)
+            XCTAssertEqual(provider.asked, menuNeedsText ? [true] : [true, true])
+        }
+    }
+
+    func testStopDuringTextCountCancelsAndDiscardsTheResult() async {
+        let provider = Provider(), collector = makeCollector(provider)
+        collector.menuNeedsTextCoverage = { true }
+        provider.duringFirst = {
+            DispatchQueue.main.sync {
+                MainActor.assumeIsolated {
+                    XCTAssertFalse(collector.stats.textCoverageIsAvailable)
+                    collector.stop()
+                }
+            }
+            XCTAssertTrue(Task.isCancelled)
+        }
+        await refresh(collector, force: true)
+        XCTAssertEqual(provider.asked, [true])
+        XCTAssertFalse(collector.stats.textCoverageIsAvailable)
+        XCTAssertNil(collector.lastSignalCoverageMeasuredAt)
     }
 
     func testOpeningTheClassicDetailsDuringACountCountsTheTextIndexesNext() async {

@@ -349,9 +349,13 @@ def test_an_ordinary_stop_lets_the_batch_finish_and_nobody_new_in(running):
     batch = _hold_batch(run)
     queued = _send(run.path, {**BATCH, "texts": ["three"]})
     assert _receive(_send(run.path, SEARCH), timeout=3)["ok"]  # so the queued batch was taken in too
+    # Parked between two pauses: a stop that lands inside a pause may still let one waiting search in.
+    run.active.go.clear()
+    assert run.active.parked.wait(LATCH_S)
     run.helper.stop()
     late = _send(run.path, SEARCH)
     run.active.finish.set()
+    run.active.go.set()
     assert _receive(batch)["count"] == 2
     run.thread.join(LATCH_S)
     assert not run.thread.is_alive()

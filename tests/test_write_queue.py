@@ -1292,14 +1292,15 @@ class TestFlushPendingStores:
         assert updated_entry.frontmatter["chunk_id"] == fallback_chunk_id
         assert "queued_chunk_id" not in updated_entry.frontmatter
 
-    def test_drain_deletes_queue_after_post_commit_fallback_marker_failure(self, tmp_path, monkeypatch):
+    def test_drain_deletes_queue_after_post_commit_fallback_marker_failure(self, tmp_path, monkeypatch, fallback_repo):
         from brainlayer import drain
 
         db_path = tmp_path / "brainlayer.db"
         queue_dir = tmp_path / "queue"
         log_path = tmp_path / "drain.log"
-        fallback_path = tmp_path / "repo" / "docs.local" / "decisions" / "pending.md"
+        fallback_path = fallback_repo / "docs.local" / "decisions" / "pending.md"
         fallback_path.parent.mkdir(parents=True)
+        fallback_path.write_text("---\nintended_brain_store: true\n---\nPending note.\n")
         queued = enqueue_store(
             content="fallback marker commit body",
             memory_type="note",
@@ -1330,13 +1331,13 @@ class TestFlushPendingStores:
             conn.close()
         assert "post-commit fallback replay marker update failed" in log_path.read_text(encoding="utf-8")
 
-    def test_drain_keeps_fallback_marker_pending_when_queue_cleanup_fails(self, tmp_path, monkeypatch):
+    def test_drain_keeps_fallback_marker_pending_when_queue_cleanup_fails(self, tmp_path, monkeypatch, fallback_repo):
         from brainlayer import drain
 
         db_path = tmp_path / "brainlayer.db"
         queue_dir = tmp_path / "queue"
         log_path = tmp_path / "drain.log"
-        fallback_path = tmp_path / "repo" / "docs.local" / "decisions" / "pending.md"
+        fallback_path = fallback_repo / "docs.local" / "decisions" / "pending.md"
         fallback_path.parent.mkdir(parents=True)
         fallback_path.write_text(
             "---\n"
@@ -1564,14 +1565,16 @@ class TestFlushPendingStores:
     def test_flush_defaults_brainbar_pending_line_without_memory_type_to_note(self, tmp_path):
         """BrainBar pending-store lines omit memory_type but must still replay through Python."""
         pending_path = tmp_path / "pending-stores.jsonl"
+        content = "queued\u2028from\u2029BrainBar"
         pending_path.write_text(
             json.dumps(
                 {
                     "chunk_id": "manual-brainbar1234",
-                    "content": "queued from BrainBar",
+                    "content": content,
                     "project": "brainlayer",
                     "source": "manual",
-                }
+                },
+                ensure_ascii=False,
             )
             + "\n"
         )
@@ -1586,6 +1589,7 @@ class TestFlushPendingStores:
 
         assert flushed == 1
         assert mock_store_memory.call_args.kwargs["memory_type"] == "note"
+        assert mock_store_memory.call_args.kwargs["content"] == content
         assert not pending_path.exists()
 
     def test_flush_preserves_legacy_pending_created_at_and_project(self, tmp_path):
@@ -2833,14 +2837,15 @@ def test_burn_drain_preserves_queue_file_when_batch_rolls_back(tmp_path, monkeyp
     assert summary is None
 
 
-def test_burn_drain_deletes_queue_after_post_commit_fallback_marker_failure(tmp_path, monkeypatch):
+def test_burn_drain_deletes_queue_after_post_commit_fallback_marker_failure(tmp_path, monkeypatch, fallback_repo):
     from brainlayer import drain
 
     db_path = tmp_path / "brainlayer.db"
     queue_dir = tmp_path / "queue"
     log_path = tmp_path / "burn.log"
-    fallback_path = tmp_path / "repo" / "docs.local" / "decisions" / "pending.md"
+    fallback_path = fallback_repo / "docs.local" / "decisions" / "pending.md"
     fallback_path.parent.mkdir(parents=True)
+    fallback_path.write_text("---\nintended_brain_store: true\n---\nPending note.\n")
     queued = enqueue_store(
         content="burn fallback marker commit body",
         memory_type="note",
@@ -2875,14 +2880,14 @@ def test_burn_drain_deletes_queue_after_post_commit_fallback_marker_failure(tmp_
     assert "post-commit fallback replay marker update failed" in log_path.read_text(encoding="utf-8")
 
 
-def test_drain_once_does_not_mark_fallback_when_queue_file_remains(tmp_path, monkeypatch):
+def test_drain_once_does_not_mark_fallback_when_queue_file_remains(tmp_path, monkeypatch, fallback_repo):
     from brainlayer import drain
     from brainlayer.fallback_replay import parse_fallback_file
 
     db_path = tmp_path / "brainlayer.db"
     queue_dir = tmp_path / "queue"
     log_path = tmp_path / "drain.log"
-    repo = tmp_path / "repo"
+    repo = fallback_repo
     fallback_path = repo / "docs.local" / "decisions" / "pending.md"
     fallback_path.parent.mkdir(parents=True)
     fallback_path.write_text(
@@ -2936,7 +2941,9 @@ def test_fallback_replay_marker_anchors_relative_paths_to_origin_repo(tmp_path):
     assert marker.origin_repo_path == repo
 
 
-def test_burn_drain_marks_fallbacks_for_queue_files_deleted_before_cleanup_failure(tmp_path, monkeypatch):
+def test_burn_drain_marks_fallbacks_for_queue_files_deleted_before_cleanup_failure(
+    tmp_path, monkeypatch, fallback_repo
+):
     from pathlib import Path
 
     from brainlayer import drain
@@ -2944,8 +2951,11 @@ def test_burn_drain_marks_fallbacks_for_queue_files_deleted_before_cleanup_failu
     db_path = tmp_path / "brainlayer.db"
     queue_dir = tmp_path / "queue"
     log_path = tmp_path / "burn.log"
-    first_fallback = tmp_path / "repo" / "docs.local" / "decisions" / "first.md"
-    second_fallback = tmp_path / "repo" / "docs.local" / "decisions" / "second.md"
+    first_fallback = fallback_repo / "docs.local" / "decisions" / "first.md"
+    second_fallback = fallback_repo / "docs.local" / "decisions" / "second.md"
+    first_fallback.parent.mkdir(parents=True)
+    for path in (first_fallback, second_fallback):
+        path.write_text("---\nintended_brain_store: true\n---\nPending note.\n")
     first = enqueue_store(
         content="first committed fallback body",
         memory_type="note",
@@ -2965,7 +2975,7 @@ def test_burn_drain_marks_fallbacks_for_queue_files_deleted_before_cleanup_failu
     monkeypatch.setenv("BRAINLAYER_DRAIN_EMBED", "0")
     marked_paths: list[Path] = []
 
-    def record_markers(markers, _log_path):
+    def record_markers(markers, _log_path, *, git_cache):
         marked_paths.extend(marker.path for marker in markers)
 
     real_unlink = Path.unlink

@@ -9,11 +9,13 @@ import apsw
 import numpy as np
 import pytest
 
-from brainlayer import flat_binary, search_profile
+from brainlayer import flat_binary, search_profile, search_repo
+from brainlayer.brainbar_hybrid_helper import HybridSearchHelper
 from brainlayer.mcp import search_handler
 from brainlayer.search_repo import clear_hybrid_search_cache
 from brainlayer.vector_store import VectorStore
 from tests.test_hybrid_search import _insert_chunk
+from tests.test_search_opening_recall import _trace_fts
 
 ROUTES = [
     "lantern.py",
@@ -98,6 +100,7 @@ def test_the_answer_is_the_one_of_the_plain_scan(store, monkeypatch, query):
     monkeypatch.setattr(
         store, "hybrid_search", lambda **kwargs: results.append((kwargs, search(**kwargs))) or results[-1][1]
     )
+    monkeypatch.setattr(search_repo, "_BRAINBAR_HELPER_FTS_BUDGET_MS", 60_000.0)
     expected, stages = _ask(query, helper=False)
     assert "flat" not in stages
     actual, stages = _ask(query, helper=True)
@@ -105,7 +108,7 @@ def test_the_answer_is_the_one_of_the_plain_scan(store, monkeypatch, query):
     assert actual == expected
     (_, plain), (kwargs, flat) = results
     assert flat == plain and flat["ids"][0]
-    # Only the scan changes. The helper's profile would also put a clock on the text ranking.
+    # The primary clock and flat scan leave the rest of the fast profile off.
     assert kwargs["flat_scan"] is True
     assert not kwargs.get("brainbar_helper_fast_profile")
 
@@ -113,7 +116,9 @@ def test_the_answer_is_the_one_of_the_plain_scan(store, monkeypatch, query):
 @pytest.mark.parametrize("query", ROUTES)
 def test_a_process_without_the_copy_never_builds_one(store, monkeypatch, query):
     monkeypatch.setattr(flat_binary, "search", lambda *_: pytest.fail("only the helper keeps a copy"))
-    _ask(query, helper=False)
+    monkeypatch.setattr(search_repo, "_BRAINBAR_HELPER_FTS_BUDGET_MS", 0.0)
+    _, stages = _ask(query, helper=False)
+    assert "ftsInterrupted" not in stages and "primaryFtsIncomplete" not in stages
     assert flat_binary._snapshot is None
 
 
@@ -138,3 +143,75 @@ def test_only_a_schema_change_under_the_text_index_is_tried_again(store, monkeyp
     answer = asyncio.run(search_handler._recall(file_path="lantern.py", flat_scan=True))
     assert len(tried) == calls
     assert bool(getattr(answer, "is_error", False)) == (calls == 1)
+
+
+@pytest.mark.parametrize("query", ["plain lantern", *ROUTES])
+def test_primary_clock_reaches_helper_even_when_texts_merge(store, tmp_path, monkeypatch, query):
+    helper = HybridSearchHelper(tmp_path / "unused.sock", tmp_path / "routes.db")
+    request = {"method": "brain_search", "arguments": {"query": query, "consumer": "orchestrator"}}
+    assert search_repo._BRAINBAR_HELPER_FTS_BUDGET_MS == 600.0
+    monkeypatch.setattr(search_repo, "_BRAINBAR_HELPER_FTS_BUDGET_MS", 0.0)
+    text_only = query.endswith((".py", ".py 42")) or query == "where was i"
+    for _ in range(2):
+        reply = helper._handle_request(request)
+        assert not reply.get("isError"), reply
+        metadata = reply["metadata"]
+        assert metadata["ms"].get("ftsInterrupted") == 1
+        if text_only:
+            assert "structuredContent" not in metadata
+            assert reply["text"]
+        else:
+            assert metadata["structuredContent"]["fts_incomplete"] is True
+        assert metadata["fts_incomplete"] is True
+        assert "c" not in metadata["ms"]
+
+    monkeypatch.setattr(search_repo, "_BRAINBAR_HELPER_FTS_BUDGET_MS", 60_000.0)
+    # Compare the wire answer with the route's own output from the same call.
+    route_answer = {}
+    search = helper._search
+
+    async def capture(arguments):
+        text, structured, error = await search(arguments)
+        route_answer["text"] = text
+        if structured is not None:
+            route_answer["structuredContent"] = structured.copy()
+        return text, structured, error
+
+    monkeypatch.setattr(helper, "_search", capture)
+    whole = helper._handle_request(request)
+    assert not whole.get("isError") and whole["text"]
+    assert whole["text"] == route_answer.pop("text")
+    assert ("structuredContent" not in whole["metadata"]) == text_only
+    assert {key: value for key, value in whole["metadata"].items() if key != "ms"} == route_answer
+    assert "ftsInterrupted" not in whole["metadata"]["ms"]
+    assert "c" not in whole["metadata"]["ms"]
+
+
+@pytest.mark.parametrize("stop", ["primary", "opening", "operational"])
+def test_only_primary_read_interruption_warns(store, tmp_path, monkeypatch, stop):
+    helper = HybridSearchHelper(tmp_path / "unused.sock", tmp_path / "routes.db")
+    # Exercise SQLite's progress handler even on tiny statements. Keep this
+    # wrapped reader on the single-statement path and skip vector retrieval.
+    monkeypatch.setattr(_Model, "embed_query", lambda self, query: None)
+    # A zero budget can interrupt SQLite during prepare, before the execution
+    # trace sees the operational query. Expire it as the third statement starts.
+    monkeypatch.setattr(search_repo, "_BRAINBAR_HELPER_OPERATIONAL_FTS_BUDGET_MS", 1.0)
+    trace = _trace_fts(
+        store,
+        monkeypatch,
+        query_times=(0.6,) if stop == "primary" else (0.0, 0.0, 0.002),
+        opening_error=apsw.InterruptError if stop == "opening" else None,
+    )
+    args = {"query": "invented note", "consumer": "orchestrator", "include_operational": stop == "operational"}
+    reply = helper._handle_request({"method": "brain_search", "arguments": args})
+    assert not reply.get("isError"), reply
+    assert reply["metadata"]["ms"]["ftsInterrupted"] == 1
+    structured = reply["metadata"]["structuredContent"]
+    if stop == "primary":
+        assert structured["fts_incomplete"] is True and structured["results"] == []
+    else:
+        assert "fts_incomplete" not in structured and structured["results"]
+        if stop == "opening":
+            assert trace.calls[-1] == ("primary", 1)
+        else:
+            assert trace.calls[-1][0] == "operational"

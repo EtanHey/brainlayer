@@ -761,7 +761,7 @@ class TestBatchIndexer:
         # Should not raise, and buffer should be retained for retry
         indexer.add([{"a": 1}])
         assert indexer.total_flushed == 0
-        assert len(indexer._buffer) == 1  # Retained for retry
+        assert indexer.retained_failed_input_count() == 1
 
     def test_failure_isolation_retains_deferred_entry_without_confirming_its_gap(self):
         deferred = {
@@ -770,6 +770,9 @@ class TestBatchIndexer:
             "_line_end_offset": 555,
         }
         failing = {"id": "failing", "_source_file": "/tmp/other.jsonl", "_line_end_offset": 100}
+        after_failure = {**failing, "id": "after-failure", "_line_end_offset": 200}
+        after_deferral = {**deferred, "id": "after-deferral", "_line_end_offset": 777}
+        independent = {"id": "ok", "_source_file": "/tmp/ok.jsonl", "_line_end_offset": 80}
         confirmed = []
 
         class DeferredWatermark(dict):
@@ -781,7 +784,9 @@ class TestBatchIndexer:
         def isolate_mixed_batch(items):
             if len(items) > 1 or items[0] is failing:
                 raise RuntimeError("isolate this flush")
-            return DeferredWatermark(items[0])
+            if items[0] is deferred:
+                return DeferredWatermark(items[0])
+            return {items[0]["_source_file"]: items[0]["_line_end_offset"]}
 
         indexer = BatchIndexer(
             on_flush=isolate_mixed_batch,
@@ -789,12 +794,13 @@ class TestBatchIndexer:
             on_confirm_batch=lambda watermarks, _batch: confirmed.append(watermarks),
         )
 
-        indexer.add([deferred, failing])
+        indexer.add([deferred, failing, after_failure, independent, after_deferral])
 
-        assert indexer._buffer == [deferred, failing]
-        assert confirmed == []
+        assert indexer._deferred == [deferred, after_deferral]
+        assert list(indexer.failed_sources.values()) == [[failing, after_failure]]
+        assert confirmed == [{"/tmp/ok.jsonl": 80}]
         assert indexer.total_failed_inputs == 1
-        assert indexer.total_flushed == 0
+        assert indexer.total_flushed == 1
 
 
 # ── JSONLWatcher Integration Tests ──────────────────────────────────────────
@@ -1544,7 +1550,7 @@ class TestJSONLWatcher:
         )
         watcher.poll_once()
         assert watcher.registry.get(str(rollout)) == (0, 0)
-        assert len(watcher.indexer._buffer) == 20
+        assert watcher.indexer.retained_failed_input_count() == 20
 
         replacement = sessions / "replacement.jsonl"
         replacement.write_text(
@@ -1666,8 +1672,10 @@ class TestJSONLWatcher:
         rollout.write_text(json.dumps({"role": "user", "content": "pending"}) + "\n")
         monkeypatch.setenv("BRAINLAYER_WATCH_MAX_FILE_BYTES", "128")
 
-        def fail_flush(_items):
-            raise RuntimeError("write unavailable")
+        def fail_flush(items):
+            if any(item["message"]["content"][0]["text"] == "pending" for item in items):
+                raise RuntimeError("write unavailable")
+            return {str(rollout): items[-1]["_line_end_offset"]}
 
         watcher = JSONLWatcher(
             watch_roots=[WatchRoot("codex", sessions)],
@@ -1686,6 +1694,12 @@ class TestJSONLWatcher:
         assert watcher.poll_once() == 0
         assert watcher.registry.get(str(rollout)) == (0, 0)
         assert len(watcher.indexer._buffer) == 1
+        for _ in range(3):
+            if watcher.poll_once():
+                break
+        watcher.indexer.flush()
+        assert watcher.registry.get(str(rollout)) == (0, 0)
+        assert watcher.indexer.retained_failed_input_count() == 2
 
     def test_poll_does_not_checkpoint_past_partially_confirmed_watermark(self, tmp_path, monkeypatch):
         sessions = tmp_path / "codex" / "sessions"
@@ -2231,7 +2245,9 @@ class TestJSONLWatcher:
         assert payload["active_jsonl_entries_per_minute"] > 0
         assert payload["db_realtime_inserts_per_minute"] == 0
 
-    def test_health_snapshot_holds_zero_write_alarm_across_quiet_burst_without_stopping(self, tmp_path):
+    def test_health_snapshot_holds_zero_write_alarm_across_quiet_burst_without_stopping(self, tmp_path, monkeypatch):
+        alarms = []
+        monkeypatch.setattr("brainlayer.watcher.raise_alarm", lambda code, *args: alarms.append(code))
         now = [0.0]
         sessions = tmp_path / "codex" / "sessions"
         sessions.mkdir(parents=True)
@@ -2282,6 +2298,9 @@ class TestJSONLWatcher:
         payload = json.loads(health_path.read_text())
         assert payload["alerting"] is True
         assert payload["watcher_chunks_output_per_minute"] > 0
+
+        watcher.poll_once()
+        assert alarms == ["watcher_zero_writes_while_active"]
 
     def test_health_snapshot_resets_partial_durable_window_before_later_zero_write_alarm(self, tmp_path, monkeypatch):
         now = [0.0]
@@ -2461,7 +2480,7 @@ class TestJSONLWatcher:
         assert payload["watcher_chunks_output_per_minute"] == 0
         assert payload["alerting"] is True
 
-    def test_health_snapshot_does_not_treat_quarantined_retry_as_active_input(self, tmp_path, monkeypatch):
+    def test_health_snapshot_tracks_failed_singleton_until_recovery(self, tmp_path, monkeypatch):
         now = [0.0]
         monkeypatch.setenv("BRAINLAYER_WATCHER_FLUSH_RETAIN_LIMIT", "2")
         monkeypatch.setenv("BRAINLAYER_WATCHER_QUARANTINE_DIR", str(tmp_path / "quarantine"))
@@ -2472,7 +2491,7 @@ class TestJSONLWatcher:
             json.dumps(
                 {
                     "role": "assistant",
-                    "content": "A poison watcher line should not remain active after quarantine.",
+                    "content": "A failed note must remain available until its writer recovers.",
                 }
             )
             + "\n"
@@ -2509,12 +2528,17 @@ class TestJSONLWatcher:
         assert watcher.poll_once() == 0
 
         payload = json.loads(health_path.read_text())
-        assert payload["failed_flush_inputs_per_minute"] == 0
-        assert payload["active_jsonl_entries_per_minute"] == 0
+        assert payload["failed_flush_inputs_per_minute"] > 0
+        assert payload["flush_failures"] == [{"file_path": str(transcript), "retained_count": 1}]
+        assert not (tmp_path / "quarantine").exists()
+        assert watcher.registry.get(str(transcript))[0] == 0
 
         now[0] = 121.0
         watcher._health_window_started = time.monotonic() - 60
+        watcher.indexer.on_flush = lambda items: {str(transcript): items[-1]["_line_end_offset"]}
         assert watcher.poll_once() == 0
+        assert watcher.registry.get(str(transcript))[0] == transcript.stat().st_size
+        assert "flush_failures" not in json.loads(health_path.read_text())
 
     def test_health_snapshot_does_not_alarm_when_active_input_is_intentionally_skipped(self, tmp_path):
         now = [0.0]

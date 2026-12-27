@@ -128,7 +128,7 @@ final class BrainBarNewDesignR112Tests: XCTestCase {
         let mac = try XCTUnwrap(p.status[.mac]?.text)
         XCTAssertTrue(mac.hasPrefix("3 kept, newest "), mac)
         XCTAssertFalse(mac.hasSuffix(" ago"), "a time, not an age: \(mac)")
-        XCTAssertTrue(p.status[.drive]?.text.hasPrefix("last upload ") == true, p.status[.drive]?.text ?? "nil")
+        XCTAssertTrue(p.status[.drive]?.text.hasPrefix("database ") == true, p.status[.drive]?.text ?? "nil")
         XCTAssertTrue(p.status[.jobs]?.text.hasPrefix("last run ") == true, p.status[.jobs]?.text ?? "nil")
         for (station, status) in p.status { XCTAssertFalse(status.text.hasSuffix(" ago"), "\(station): \(status.text)") }
     }

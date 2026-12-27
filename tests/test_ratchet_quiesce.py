@@ -139,3 +139,32 @@ def test_row_binds_both_replays_to_their_shas_and_requires_every_postcondition(t
         changed[side][key] = value
         report.write_text(json.dumps(changed))
         assert row_quiesce(report, None, "a" * 40).status == RED
+
+
+def test_real_quiesce_uses_only_ratchet_labels(tmp_path, monkeypatch):
+    from brainlayer import maintenance
+
+    namespace = "com.brainlayer.ratchettest.fixture"
+    mapping = replay.labels(namespace)
+    loaded = set(mapping.values())
+    probes = set()
+
+    def fake(args, **kwargs):
+        label = args[-1].split("/")[-1]
+        if args[1] == "print":
+            probes.add(label)
+            if label not in loaded:
+                return subprocess.CompletedProcess(args, 113, "", "Could not find service")
+        if args[1] == "bootout":
+            loaded.remove(label)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.delenv("BRAINLAYER_SUPERVISOR_SOCKET", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(maintenance, "PAUSE_SENTINEL_PATH", tmp_path / "pause.sentinel")
+    monkeypatch.setattr(maintenance, "_launchd_label", mapping.__getitem__)
+    monkeypatch.setattr(maintenance, "run_command", fake)
+    maintenance._quiesce_services(("brainbar-daemon",), {})
+    assert not loaded
+    assert all(label.startswith(namespace + ".") for label in probes)
+    assert len(probes) == 5

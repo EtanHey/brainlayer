@@ -147,6 +147,7 @@ enum BadgeStateReader {
                 )
             }
             let document = try decoder.decode(BadgeStateDocument.self, from: data)
+            let verdict = try? decoder.decode(BadgeVerdictEnvelope.self, from: data)
             func legacyPresentation() -> BadgeStatePresentation {
                 let age = BrainBarSleepHistory.shared.elapsed(since: document.generatedAt, now: now)
                 guard age >= 0 else {
@@ -187,17 +188,17 @@ enum BadgeStateReader {
                     issue.episode?.allows(issue, now: now) != true
                 }
                 let visible = active + restored
+                let messages = visible.map { BrainBarPublicCoverage.message($0.message, code: $0.code, gap: verdict?.verdict?.hasGap == true) }
                 return .init(
                     badgeOn: visible.contains { $0.severity != "warning" },
-                    reason: visible.map(\.message).joined(separator: "; "),
+                    reason: messages.joined(separator: "; "),
                     activeCodes: visible.map(\.code),
-                    activeMessages: visible.map(\.message),
+                    activeMessages: messages,
                     activeSeverities: visible.map(\.severity),
                     vectorScan: BrainBarVectorScan.read(beside: url)
                 )
             }
             var result = legacyPresentation()
-            let verdict = try? decoder.decode(BadgeVerdictEnvelope.self, from: data)
             result.healthVerdict = verdict?.verdict
             result.healthVerdictUnreadable = verdict?.unreadable ?? false
             return result
@@ -214,7 +215,7 @@ private struct BadgeVerdictEnvelope: Decodable {
     enum CodingKeys: String, CodingKey { case verdict }
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        verdict = try? values.decode(BrainBarHealthVerdict.self, forKey: .verdict)
+        verdict = (try? values.decode(BrainBarHealthVerdict.self, forKey: .verdict))?.withPublicCoverage
         unreadable = values.contains(.verdict) && verdict == nil
     }
 }

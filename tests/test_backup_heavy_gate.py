@@ -58,7 +58,7 @@ def admission(monkeypatch):
         monkeypatch.setattr(backup_overdue, "read_age", lambda **kwargs: fresh)  # See test_backup_overdue.
         monkeypatch.setattr(gate, "_pressure_reason", lambda *args: None)
         monkeypatch.setattr(gate, "_disk_reason", lambda host, failed_proofs=None, **kwargs: None)
-        monkeypatch.setattr(gate, "expected_phase_seconds", lambda: 60)
+        monkeypatch.setattr(gate, "expected_phase_seconds", lambda phase=None: 60)
         monkeypatch.setattr(backup, "_configured_backup_timeout_seconds", lambda: 3600)
         yield path, clock
 
@@ -379,7 +379,8 @@ def test_dated_recovery_rechecks_pressure_window_under_lock(dated_admission, mon
         clock[0] += 5  # A later sysctl can spend the remainder of a recovery's 15-second admission.
         return "2"
 
-    def disk(host, failed_proofs=None, *, deadline=None):
+    def disk(host, failed_proofs=None, *, deadline=None, first_probe=True):
+        assert first_probe == (not disk_custody)
         assert deadline == 15
         disk_custody.append((path / "lock").exists())
         if len(disk_custody) == 1:
@@ -817,116 +818,41 @@ backup.main()
         os.close(read_fd)
 
 
-def test_m1_reserves_next_slot_while_another_lane_holds_lock(admission, monkeypatch):
-    path, clock = admission
+@pytest.mark.parametrize("cross_midnight", [False, True])
+def test_m1_dated_handoff_rechecks_under_lock(dated_admission, monkeypatch, cross_midnight):
+    path, clock, wall, due = dated_admission
+    wall[0] = due.replace(hour=23, minute=59, second=40)
     monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m1")
-    lock, next_slot = path / "lock", path / ".m1-heavy.next"
+    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_RETRY_SECONDS", "600")
+    lock = path / "lock"
     lock.mkdir()
+    marker = path / ".m1-heavy.next"
+    marker.write_text("obsolete")
 
-    def sleep(seconds):
-        reservation = next_slot.read_text()
-        assert reservation.startswith("brainlayer-backup backup-daily ")
+    def release(seconds):
+        assert seconds == 15
         clock[0] += seconds
-        lock.rmdir()  # Its owner releases; a competing cooperative lane backs off.
-        competitor_took_lock = not next_slot.read_text().strip()
-        if competitor_took_lock:
-            lock.mkdir()
-        assert not competitor_took_lock
-        assert next_slot.read_text() == reservation
+        lock.rmdir()
 
-    monkeypatch.setattr(gate.time, "sleep", sleep)
-    with gate.backup_heavy_gate(deadline=30):
-        assert lock.is_dir()
-        assert not next_slot.exists()  # Remove, never empty, on acquisition.
-    assert clock[0] == 10
+    def probe(*args, **kwargs):
+        if lock.exists() and cross_midnight:
+            clock[0] += 5
 
-
-def test_m1_respects_foreign_next_even_when_lock_is_free(admission, monkeypatch):
-    path, _ = admission
-    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m1")
-    next_slot = path / ".m1-heavy.next"
-    next_slot.write_text("another-lane\n")
-    with pytest.raises(gate.BackupGateDeferred):
-        with gate.backup_heavy_gate(deadline=30):
-            pytest.fail("backup stole another lane's slot")
-    assert next_slot.read_text() == "another-lane\n"
-    assert not (path / "lock").exists()
+    monkeypatch.setattr(gate.time, "sleep", release)
+    monkeypatch.setattr(gate, "_disk_reason", probe)
+    if cross_midnight:
+        with pytest.raises(gate.BackupOccurrenceEnded), gate.backup_heavy_gate(deadline=90, job_key="backup-snapshot"):
+            pytest.fail("yesterday's slot admitted")
+    else:
+        with gate.backup_heavy_gate(deadline=90, job_key="backup-snapshot"):
+            assert clock[0] == 15 and lock.is_dir()
+    assert not lock.exists()
+    assert marker.read_text() == "obsolete"
 
 
-@pytest.mark.parametrize("ending", ["deadline", "signal", "exception"])
-def test_m1_cleans_own_waiting_reservation(admission, monkeypatch, ending):
-    path, clock = admission
-    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m1")
-    (path / "lock").mkdir()
-    next_slot = path / ".m1-heavy.next"
-
-    def sleep(seconds):
-        assert next_slot.read_text().startswith("brainlayer-backup ")
-        if ending == "signal":
-            signal.raise_signal(signal.SIGTERM)
-        if ending == "exception":
-            raise RuntimeError("synthetic failure")
-        clock[0] += seconds
-
-    monkeypatch.setattr(gate.time, "sleep", sleep)
-    expected = {"deadline": gate.BackupGateDeferred, "signal": SystemExit, "exception": RuntimeError}[ending]
-    with pytest.raises(expected):
-        with gate.backup_heavy_gate(deadline=10):
-            pytest.fail("held lock admitted")
-    assert not next_slot.exists()
-    assert (path / "lock").is_dir()
-
-
-def test_m1_never_cleans_a_replacement_reservation(admission, monkeypatch):
-    path, clock = admission
-    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m1")
-    (path / "lock").mkdir()
-    next_slot = path / ".m1-heavy.next"
-
-    def sleep(seconds):
-        assert next_slot.read_text().startswith("brainlayer-backup ")
-        next_slot.write_text("replacement-lane")
-        clock[0] += seconds
-
-    monkeypatch.setattr(gate.time, "sleep", sleep)
-    with pytest.raises(gate.BackupGateDeferred):
-        with gate.backup_heavy_gate(deadline=10):
-            pytest.fail("held lock admitted")
-    assert next_slot.read_text() == "replacement-lane"
-
-
-def test_m1_reclaims_foreign_next_only_after_lock_observed_free_over_ten_minutes(admission, monkeypatch):
-    path, clock = admission
-    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m1")
-    next_slot = path / ".m1-heavy.next"
-    next_slot.write_text("another-lane")
-    os.utime(next_slot, (1, 1))  # Old file age alone cannot establish a free lock.
-
-    def sleep(seconds):
-        assert next_slot.read_text() == "another-lane"
-        clock[0] += seconds
-
-    monkeypatch.setattr(gate.time, "sleep", sleep)
-    with gate.backup_heavy_gate(deadline=650):
-        assert clock[0] == 610
-        assert not next_slot.exists()
-
-
-def test_m1_does_not_follow_next_symlink(admission, monkeypatch):
-    path, _ = admission
-    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m1")
-    target = path / "foreign"
-    target.write_text("")
-    next_slot = path / ".m1-heavy.next"
-    next_slot.symlink_to(target)
-    with pytest.raises(gate.BackupGateDeferred):
-        with gate.backup_heavy_gate(deadline=10):
-            pytest.fail("unsafe reservation admitted")
-    assert next_slot.is_symlink()
-    assert target.read_text() == ""
-
-
-def test_m4_never_reads_or_writes_next(admission, monkeypatch):
+@pytest.mark.parametrize("host", ["m1", "m4"])
+def test_never_reads_or_writes_next(admission, monkeypatch, host):
+    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", host)
     path, _ = admission
     next_slot = path / ".m1-heavy.next"
     next_slot.symlink_to(path / "absent")
@@ -934,131 +860,6 @@ def test_m4_never_reads_or_writes_next(admission, monkeypatch):
         assert next_slot.is_symlink()
     assert next_slot.is_symlink()
     assert not (path / ".m4-heavy.next").exists()
-
-
-def test_m1_rechecks_foreign_reservation_after_resource_probe(admission, monkeypatch):
-    path, _ = admission
-    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m1")
-    next_slot = path / ".m1-heavy.next"
-
-    def pressure(*args):
-        next_slot.write_text("new-lane")
-        return None
-
-    monkeypatch.setattr(gate, "_pressure_reason", pressure)
-    with pytest.raises(gate.BackupGateDeferred):
-        with gate.backup_heavy_gate(deadline=10):
-            pytest.fail("backup stole a slot published during its probe")
-    assert next_slot.read_text() == "new-lane"
-    assert not (path / "lock").exists()
-
-
-@pytest.mark.parametrize("replacement", ["content", "inode", "mtime"])
-def test_m1_stale_timer_restarts_for_fresh_reservation(admission, monkeypatch, replacement):
-    path, clock = admission
-    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m1")
-    next_slot = path / ".m1-heavy.next"
-    next_slot.write_text("lane-x")
-
-    def sleep(seconds):
-        clock[0] += seconds
-        if clock[0] == 600:
-            lock = path / "lock"
-            lock.mkdir()  # X takes/releases between the backup's samples.
-            if replacement == "inode":
-                fresh = path / "fresh"
-                fresh.write_text("lane-x")
-                fresh.replace(next_slot)
-            elif replacement == "content":
-                next_slot.write_text("lane-y fresh")
-            else:
-                info = next_slot.stat()
-                os.utime(next_slot, ns=(info.st_atime_ns, info.st_mtime_ns + 1))
-            lock.rmdir()
-
-    monkeypatch.setattr(gate.time, "sleep", sleep)
-    with pytest.raises(gate.BackupGateDeferred):
-        with gate.backup_heavy_gate(deadline=650):
-            pytest.fail("fresh reservation was reclaimed using X's old timer")
-    assert next_slot.read_text() == ("lane-y fresh" if replacement == "content" else "lane-x")
-
-
-@pytest.mark.parametrize("probe", ["pressure", "disk"])
-def test_m1_resource_deferral_withdraws_reservation(admission, monkeypatch, probe):
-    path, clock = admission
-    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m1")
-    lock, next_slot = path / "lock", path / ".m1-heavy.next"
-    lock.mkdir()
-    monkeypatch.setattr(gate, f"_{probe}_reason", lambda *args, **kwargs: "resource unavailable" if clock[0] else None)
-
-    def sleep(seconds):
-        if clock[0] == 0:
-            assert next_slot.exists()
-            lock.rmdir()
-        else:
-            assert not next_slot.exists()
-            lock.mkdir()  # Another cooperative lane can take the free lock.
-            lock.rmdir()
-        clock[0] += seconds
-
-    monkeypatch.setattr(gate.time, "sleep", sleep)
-    with pytest.raises(gate.BackupGateDeferred):
-        with gate.backup_heavy_gate(deadline=20):
-            pytest.fail("resource deferral admitted")
-    assert not next_slot.exists()
-
-
-def test_m1_exclusive_publication_preserves_concurrent_foreign_slot(admission, monkeypatch):
-    path, _ = admission
-    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m1")
-    (path / "lock").mkdir()
-    next_slot = path / ".m1-heavy.next"
-    # Exercise both the old replace publisher and the exclusive link publisher.
-    for name in ("link", "replace"):
-        original = getattr(gate.os, name)
-
-        def publish(source, target, *args, _original=original, **kwargs):
-            if Path(target) == next_slot:
-                next_slot.write_text("concurrent-lane")
-            return _original(source, target, *args, **kwargs)
-
-        monkeypatch.setattr(gate.os, name, publish)
-
-    def sleep(seconds):
-        assert next_slot.read_text() == "concurrent-lane"
-        raise RuntimeError("publication inspected")
-
-    monkeypatch.setattr(gate.time, "sleep", sleep)
-    with pytest.raises(RuntimeError, match="publication inspected"):
-        with gate.backup_heavy_gate():
-            pytest.fail("held lock admitted")
-    assert next_slot.read_text() == "concurrent-lane"
-
-
-def test_m1_post_lock_bounce_releases_waiting_slot(admission, monkeypatch):
-    path, clock = admission
-    monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m1")
-    lock, next_slot = path / "lock", path / ".m1-heavy.next"
-    lock.mkdir()
-
-    def pressure(*args):
-        return "transient pressure" if clock[0] == 10 and lock.exists() else None
-
-    def sleep(seconds):
-        if clock[0] == 0:
-            assert next_slot.read_text().startswith("brainlayer-backup ")
-            lock.rmdir()
-        else:
-            assert not lock.exists()  # Failed post-lock probe released custody.
-            assert not next_slot.exists()  # Pressure deferral must not reserve the next slot.
-        clock[0] += seconds
-
-    monkeypatch.setattr(gate, "_pressure_reason", pressure)
-    monkeypatch.setattr(gate.time, "sleep", sleep)
-    with gate.backup_heavy_gate(deadline=40):
-        assert clock[0] == 20
-        assert lock.is_dir()
-        assert not next_slot.exists()
 
 
 @pytest.mark.parametrize("phase", ["snapshot", "all"])

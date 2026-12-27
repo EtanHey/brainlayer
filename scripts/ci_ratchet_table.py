@@ -1670,7 +1670,9 @@ def row_fallback_debt(probe: Probe, _corpus: dict) -> Row:
         )
     pending, legacy = summary["pending_count"], summary["legacy_count"]
     value = f"{pending} pending, {legacy} legacy · {summary['structured_count']} structured files under `{root}`"
-    if pending == 0 and legacy == 0:
+    if summary.get("held_count"):
+        value += f" · {summary['held_count']} held"
+    elif pending == 0 and legacy == 0:
         return Row("fallback replay debt", GREEN, value, method, FALLBACK_NOTES)
     samples = [*summary["pending_sample"], *summary["legacy_sample"]]
     if samples:

@@ -9,7 +9,7 @@ enum BrainBarMenuReport {
         let words: [String] = presentation.rows.filter { $0.kind != .separator }.flatMap { row -> [String] in
             row.strings + (row.action.map { [$0.label] } ?? [])
         }
-        let checks: [String] = verdict?.checks.map { "\($0.name): \($0.state.rawValue) — \($0.note)" } ?? ["Unavailable"]
+        let checks: [String] = verdict?.withPublicCoverage.checks.map { "\($0.name): \($0.state.rawValue) — \($0.note)" } ?? ["Unavailable"]
         // Built in steps: one long `+` chain did not type-check in time on the CI toolchain (Swift 6.2).
         var lines: [String] = ["BrainBar report", "Version: \(version)", "Time: \(timestamp)", "", "Menu:"]
         lines += words

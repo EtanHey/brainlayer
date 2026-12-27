@@ -18,6 +18,9 @@ Schedule:
 
 Daily at 03:17 local time via `com.brainlayer.backup-daily`.
 
+After the first verified upload for this database, machine and Drive folder, a snapshot below 90% of the previous verified note count fails and stays local for inspection.
+For an intentional removal, set `BRAINLAYER_BACKUP_ALLOW_NOTE_DROP=YYYY-MM-DD:previous_count:minimum_count` for both snapshot and upload phases (for example in their shared environment file) to approve that date or later until a verified upload changes the baseline.
+
 Retention (owner ruling, 2026-11-22):
 
 **Drive backups stay unchanged.** Nothing on Drive is trashed, moved, renamed or
@@ -200,6 +203,16 @@ folder inside every archive ever made, so rows are never moved, removed or inser
   still count by the last listing that worked, and gives its date.
 - **A second run on one date** uses the same archive name. It replaces the first archive only when tonight's
   listing has that very archive, by id and checksum. Otherwise the first one is moved aside and sent again.
+- **Unconfirmed nightly uploads** have a hidden `.pending` marker naming the archive and its SHA-256.
+  Keep the two together. Under the staging lock the job clears markers left by an interrupted
+  publication when today's archive is missing or an existing dated archive has a different digest.
+  After a successful night, even one with no new files, the job retries those
+  exact bytes. The original archive date on disk counts toward the three-night alarm. A local-only archive
+  has no marker and stays local on a quiet night. If an uploading run reuses the same date,
+  it moves that unconfirmed archive aside and queues it for upload.
+- Store and coverage copies have private, marked folders. After a day the job removes a leftover
+  folder only when the marker matches that folder and every entry is an expected regular file.
+  It names unmarked or unexpected folders on stderr and leaves them in place.
 
 ### Old files of an added source
 
@@ -214,6 +227,9 @@ parts of older files, newest first, T3's provider folders before all others.
 | Parts per run | 3 | |
 | Time for all parts | 45 min, and never past the job's own limit | `BRAINLAYER_BACKUP_TIMEOUT_SECONDS` |
 | Free disk left after a part | 45 GiB on an M4, 15 GiB elsewhere, and always 2 GiB of raw free space | |
+
+The space check allows for the whole archive, tar and compression overhead, and the largest simultaneous
+copy. It checks raw free space again while writing snapshots and the compressed archive.
 
 Each part is its own archive (`claude-jsonl-backlog-...`), recorded before the next one starts, with a
 row in `jsonl-backup-backlog.log`. A part that fails changes nothing about the nightly run. If its
@@ -230,8 +246,8 @@ part of store bytes, the store with the oldest archive first. The nightly log ro
 
 ### The coverage check
 
-After every run the job measures coverage and writes `session-coverage.json` beside its state file.
-The health sweep only reads that file. `brainlayer health-check` prints it.
+After each completed nightly run the job measures coverage and writes `session-coverage.json` beside its
+state file. The health sweep compares that report with the nightly log. `brainlayer health-check` prints it.
 
 - **Per tool, two integers:** session files on disk and session files in the backup. Codex plain, Codex
   compressed, Codex archived and each Claude account have their own line. One more line says whether
@@ -246,12 +262,18 @@ The health sweep only reads that file. `brainlayer health-check` prints it.
   - the last Drive listing that worked is more than three nights old, or there never was one;
   - a finished archive has waited three nights for Drive, one was set aside because it failed its own
     check, or three runs in a row moved none of the waiting old files;
-  - three nights in a row did not get to the end of a tool's folder;
-  - the measurement failed, is older than 54 hours, or is missing although a nightly run is in the log.
-    "Not measured yet" exists only before the first such run.
+  - three nights in a row did not finish a search, including an unreadable shared folder or a depth limit;
+  - the measurement failed, is older than 54 hours, or is missing for the latest completed nightly run.
+    A timeout (exit 124) publishes no report. The check keeps the last completed run's verdict
+    and its original 54-hour clock. "Not measured yet" exists only before the first such run.
+- The nightly log and report share a run ID. During the drain and scan a locked marker beside
+  the log identifies the active run. A leftover marker without its lock cannot excuse an old report.
+  A file whose identity or change time moved since discovery must still match the archived digest,
+  even if the size and modification time match.
 - A known gap is remembered by file. It ends when that file is in a row, has an exception, holds no
   session after all, or is gone. A missing or partial measurement never clears it.
-- **Said, but not red:** old files still waiting, files the next nights still have to look into (one
+- **Said, but not red:** unreadable private folders with no session name or matching source row,
+  old files still waiting, files the next nights still have to look into (one
   night looks into 500 files per tool: half for those that waited longest, half for new ones; a waiting file
   keeps its place when it grows old), what was left out tonight because it kept changing or found no room,
   a Drive listing that failed tonight, links out of the home folder, databases that are not plain SQLite,
@@ -260,23 +282,32 @@ The health sweep only reads that file. `brainlayer health-check` prints it.
 The search looks at dot folders in the home folder, `.config`, `.local/share`,
 `Library/Application Support` and T3's provider folder. A file counts as a session when it sits in a
 folder named for sessions, or when its first lines or its table names look like a conversation. A tool
-that keeps sessions in any other shape or place is not found. A store with rows still in its log is read
-through a private copy of at most 2 GiB. A database file that is not plain SQLite, for example an encrypted
+that keeps sessions in any other shape or place is not found. SQLite reads only a settled private copy,
+at most 2 GiB including its log and journal. A database file that is not plain SQLite, for example an encrypted
 one, cannot be looked into. In a folder named for sessions it counts as one and is red; anywhere else it is
 a note with the tool's name.
 
 To leave something out, add a `CoverageException` with a reason; one without a reason is refused. Keep it to
 the folder that holds the copies, never the whole tool. A `*` or `?` stays inside one folder or file name;
-`**/` stands for any number of folders. Left out this way: T3's source copies, tokenlayer's
-own tests, the Codex app's runtime packages, Codex's copies of plugin repositories, skill-creator's test runs
-and Grok Bot's crash records. A session file beside them is still red.
+`**/` stands for any number of folders. The search skips T3 source checkouts named by a full commit and
+fixture scratch, VoiceLayer test homes, Codex plugin marketplace copies and runtime packages,
+skill-creator evaluation runs, T3 simulator requests,
+Cursor and Grok Bot restart records, FaceTime call records and tokenlayer's
+versioned tests, live test fixtures and ratchet-live copies under `backups/after-merge-YYYYMMDDTHHMMSSZ`.
+Session files beside these folders still count.
 
-**Not backed up, decision pending:** T3's own database (`~/.t3/userdata/state*.sqlite`) and the Cursor
-app's `state.vscdb`. Both hold login data beside the conversations, and T3's is too large for a daily
-archive. Two more wait: files attached to T3 messages (`~/.t3/userdata/attachments`), which belong to the
-same decision as T3's database, and Codex's `~/.codex/thread_history_*.sqlite`. Codex seems to build that
-store from its session files. It may be left out only once that is tested and every older Codex session is in
-the backup. The check names all four on every run where they exist, as a note and never as a gap.
+Grok session metadata under `agent-host-daemon/sessions/*/meta.json` travels with Grok's existing
+session files.
+
+**Not backed up, decision pending** — the check names each of these when present and leaves it out
+of discovery while the decision is pending.
+
+- T3's `~/.t3/userdata/state*.sqlite`, development copies in `~/.t3/dev/*.sqlite` and message attachments
+  in `~/.t3/userdata/attachments` belong together. The database holds login sessions and is too large for daily archives.
+- Cursor's `state.vscdb` holds logins alongside chats. Its `conversation-search.db` index and the `molten` folder,
+  a local copy of chats with Cursor's cloud agents, share that decision.
+- Codex seems to build `~/.codex/thread_history_*.sqlite` from session files. Verify that and coverage of
+  older sessions before deciding to leave it out.
 
 An install whose state file has no receipts yet uploads its files once more on its first run.
 
@@ -314,7 +345,8 @@ admission probes it non-blocking and defers with `staging busy` while another ph
 holds it. Upload custody logs default beside the private upload lock, separate from
 the fleet heavy-slot log (`BRAINLAYER_BACKUP_UPLOAD_LOG_PATH` overrides this path).
 
-For a dated M4 snapshot, the pressure window starts at the occurrence's due time.
+On M1 and M4, a dated snapshot checks for a free slot at least every 15 seconds while waiting and counts the pressure window from the scheduled time.
+If today’s archive still matches its verified upload receipt for this database, Mac and Drive folder, the snapshot succeeds without rewriting the archive or receipt.
 A recovery retry after due time plus six hours ignores memory pressure and load immediately,
 even with a short admission deadline. Disk and lock checks, occurrence validation,
 and the admission deadline still apply. Runs without a dated occurrence measure
@@ -357,7 +389,7 @@ the backup.
 | `BRAINLAYER_BACKUP_UPLOAD_LOCK_PATH` | `~/.brainlayer-backup-upload.lock`; upload only |
 | `BRAINLAYER_BACKUP_HEAVY_LOG_PATH` | `~/.<host>-heavy.log`; heavy-phase admission log |
 | `BRAINLAYER_BACKUP_UPLOAD_LOG_PATH` | Private upload lock path with `.log` suffix; upload admission log |
-| `BRAINLAYER_BACKUP_DEFERRAL_ALARM_COUNT` | 144; deferrals of one occurrence before the escalation alarm |
+| `BRAINLAYER_BACKUP_DEFERRAL_ALARM_COUNT` | Deferrals of one occurrence before the alarm. Defaults to 144 except for scheduled M1 snapshots, which use elapsed time alone unless you set a count. |
 | `BRAINLAYER_BACKUP_DEFERRAL_ALARM_HOURS` | 6; hours since an occurrence's first deferral before the escalation alarm |
 | `BRAINLAYER_BACKUP_DEFERRAL_STATE_PATH` | `backup-deferral-escalation.json` beside `job-alerts.json`; per-job count and first-deferral time |
 | `BRAINLAYER_BACKUP_DRIVE_LATE_HOURS` | 6; hours after the day's first verified local snapshot before the Drive-late warning; an invalid value logs a warning and uses 6 |

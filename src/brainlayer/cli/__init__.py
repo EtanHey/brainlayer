@@ -2029,7 +2029,9 @@ def _status_count_pending_store_lines(db_path: Path) -> int | None:
     try:
         if not pending_path.exists():
             return 0
-        return len([line for line in pending_path.read_text(encoding="utf-8").splitlines() if line.strip()])
+        # Replay retains damaged records. Count them without decoding or rewriting them.
+        with pending_path.open("rb") as handle:
+            return sum(1 for line in handle if line.strip())
     except OSError:
         return None
 
@@ -2277,6 +2279,10 @@ def status_command(
         queue_depth = len(list(queue_path.glob("*.jsonl"))) if queue_path.exists() else 0
     except OSError:
         queue_depth = None
+    try:
+        held_queue_files = sum(1 for path in queue_path.glob("*.jsonl.held") if path.is_file())
+    except OSError:
+        held_queue_files = None
     queue_depth_by_source = _status_queue_depth_by_source(queue_path)
     queue_oldest_age_seconds = _status_queue_oldest_age_seconds(queue_path)
     pending_store_lines = _status_count_pending_store_lines(db_path)
@@ -2364,6 +2370,7 @@ def status_command(
         "db": str(db_path),
         "db_exists": db_path.exists(),
         "queue_depth": queue_depth,
+        "held_queue_files": held_queue_files,
         "queue_depth_by_source": queue_depth_by_source,
         "queue_oldest_age_seconds": queue_oldest_age_seconds,
         "queue_health": queue_health,
@@ -2385,6 +2392,7 @@ def status_command(
         return
 
     rprint(f"[bold]DB:[/] {payload['db']} ({'present' if payload['db_exists'] else 'missing'})")
+    rprint(f"[bold]Held queue files:[/] {held_queue_files if held_queue_files is not None else 'unknown'}")
     rprint(f"[bold]Queue depth:[/] {queue_depth if queue_depth is not None else 'unknown'}")
     rprint(f"[bold]Pending store lines:[/] {pending_store_lines if pending_store_lines is not None else 'unknown'}")
     rprint(
@@ -2392,6 +2400,11 @@ def status_command(
         f"{fallback_replay.get('pending_count', 'unknown')} pending structured, "
         f"{fallback_replay.get('legacy_count', 'unknown')} legacy"
     )
+    if fallback_replay.get("held_count"):
+        typer.echo(f"{fallback_replay['held_count']} held fallback paths")
+        for path, reason in fallback_replay["held"].items():
+            typer.echo(f"HELD {path!r} ({reason})")
+        typer.echo(fallback_replay["held_action"])
     rprint(f"[bold]Unembedded chunks:[/] {unembedded if unembedded is not None else 'unknown'}")
     if watcher_missing_providers:
         rprint(f"[bold]Watcher missing providers:[/] {', '.join(watcher_missing_providers)}")
@@ -2460,6 +2473,8 @@ def reembed_backfill_command(
     rprint(f"After unvectored {scope}: {result.after_count}")
     rprint(f"Processed: {result.processed}")
     rprint(f"Failed: {result.failed}")
+    if result.skipped:
+        rprint(f"Skipped (changed during the run, run again): {result.skipped}")
     rprint(f"Throughput: {result.chunks_per_second:.1f} chunks/sec")
     rprint(f"Wall-clock: {result.elapsed_seconds:.1f}s")
 
@@ -2551,7 +2566,13 @@ def repair_vectors_undo(
     """Put the old vectors back where the repair's are still in place, untouched. Dry run by default."""
     from ..vector_repair import undo
 
-    _repair_vectors(undo, db or get_db_path(), repair_file, apply=apply)
+    _repair_vectors(
+        undo,
+        db or get_db_path(),
+        repair_file,
+        apply=apply,
+        on_integrity_check=lambda: typer.echo("Checking repair file integrity before undo.", err=True),
+    )
 
 
 # Known project renames/aliases - map old names to canonical names
@@ -4539,6 +4560,7 @@ def index_fast(
     """Index using new fast sqlite-vec backend."""
     watchdog = None
     checkpoint = None
+    calendar_embeddings = None
     skipped_empty_chunks = 0
     rejected_chunks = 0
     pass_deferred = False
@@ -4608,9 +4630,10 @@ def index_fast(
 
         import apsw
 
+        from ..hotlane_budget import index_max_load
         from ..index_admission import AdmissionBackoff, IndexAdmissionExhausted
         from ..index_budget import CALENDAR_INDEX_UNWIND_S, calendar_index_work_budget_s
-        from ..index_new import index_chunks_to_sqlite
+        from ..index_new import CalendarEmbeddings, IndexLoadDeferred, index_chunks_to_sqlite
         from ..index_watchdog import IndexWatchdog
         from ..pipeline.chunk import chunk_content
         from ..pipeline.classify import classify_content
@@ -4700,6 +4723,7 @@ def index_fast(
 
             if calendar:
                 jsonl_files.sort()
+                calendar_embeddings = CalendarEmbeddings(get_db_path(), index_max_load())
                 checkpoint = _CalendarIndexCheckpoint(get_db_path(), source, project, force)
                 checkpoint.begin(jsonl_files, watchdog.raise_if_expired)
                 # Inventory counts, never embeddings, within the same watchdog budget.
@@ -4781,7 +4805,8 @@ def index_fast(
             )
             task = progress.add_task("Processing files...", total=len(jsonl_files))
 
-            for i, jsonl_file in enumerate(jsonl_files):
+            work = calendar_embeddings.files(jsonl_files, deadline_monotonic) if calendar else enumerate(jsonl_files)
+            for i, jsonl_file in work:
                 current_file = jsonl_file
                 watchdog.set_phase(f"parse:{jsonl_file.name}")
                 watchdog.raise_if_expired()
@@ -4845,6 +4870,7 @@ def index_fast(
                                         deadline_monotonic=deadline_monotonic,
                                         store=runtime_store,
                                         start_position=start,
+                                        calendar_embeddings=calendar_embeddings,
                                         on_skipped_empty=note_skipped_empty,
                                         on_rejected=note_rejected,
                                         on_busy=admission.wait if admission is not None else None,
@@ -4896,6 +4922,9 @@ def index_fast(
                     files_completed = i + 1
                     watchdog.note_progress()
                     watchdog.raise_if_expired()
+                except IndexLoadDeferred:
+                    calendar_embeddings.pending.append((i, jsonl_file))
+                    continue
                 except (ValueError, RuntimeError, OSError, MemoryError) as exc:
                     if (
                         not checkpoint
@@ -4944,6 +4973,11 @@ def index_fast(
     except typer.Exit:
         raise
     except Exception as e:
+        if calendar and isinstance(e, IndexLoadDeferred):
+            pass_deferred = not (total_chunks or checkpoint.pass_consumed)
+            label = "INDEX_DEFERRED" if pass_deferred else "INDEX_CHECKPOINTED"
+            rprint(f"{label} embedding reason={e} committed_chunks={total_chunks} {checkpoint.delta_summary()}")
+            raise typer.Exit(75 if pass_deferred else 0) from e
         if calendar and isinstance(e, IndexAdmissionExhausted):
             # rc75 means exactly this: the budget ran out without a writer-idle window.
             pass_deferred = True
@@ -5006,6 +5040,11 @@ def index_fast(
         raise typer.Exit(1)
     finally:
         try:
+            if calendar_embeddings is not None:
+                rprint(
+                    f"INDEX_VECTORS checked={calendar_embeddings.checked} current={calendar_embeddings.current} "
+                    f"watcher_current={calendar_embeddings.watcher}"
+                )
             rprint(f"Index admission: skipped_empty_chunks={skipped_empty_chunks} rejected_chunks={rejected_chunks}")
             finalize_checkpoint()
         finally:
@@ -5409,7 +5448,7 @@ def flush(
 ) -> None:
     """Flush pending store queues and the unified arbitration queue."""
     from ..drain import drain_once
-    from ..mcp.store_handler import _atomic_rewrite_pending_store, _pending_store_file_lock
+    from ..mcp.store_handler import _atomic_rewrite_pending_store, _pending_store_file_lock, _pending_store_lines
     from ..paths import get_db_path
     from ..queue_io import enqueue_store, get_queue_dir
 
@@ -5420,7 +5459,7 @@ def flush(
     try:
         with _pending_store_file_lock(queue_path):
             if queue_path.exists():
-                lines = queue_path.read_text().strip().splitlines()
+                lines = _pending_store_lines(queue_path)
                 remaining = []
                 for line in lines:
                     if not line.strip():
@@ -5431,7 +5470,7 @@ def flush(
                         skipped += 1
                         remaining.append(line)
                         continue
-                    content = item.get("content")
+                    content = item.get("content") if isinstance(item, dict) else None
                     if not content:
                         skipped += 1
                         remaining.append(line)
@@ -5458,6 +5497,7 @@ def flush(
                         importance=item.get("importance"),
                         created_at=item.get("created_at") or item.get("queued_at"),
                         source="pending",
+                        secret_scrub_redactions=item.get("secret_scrub_redactions"),
                         confidence_score=item.get("confidence_score"),
                         outcome=item.get("outcome"),
                         reversibility=item.get("reversibility"),

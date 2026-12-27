@@ -507,8 +507,8 @@ def test_the_inventory_walk_resolves_each_repo_root_once(tmp_path):
         fr.subprocess.check_output = real
 
     assert len(inventory.structured) == 6
-    # One resolution for the single decisions/ directory, not one per file.
-    assert calls["n"] == 1
+    # Two listings of the repo (its notes, and all tracked names), however many notes it holds.
+    assert calls["n"] == 2
 
 
 def test_the_git_root_cache_does_not_leak_between_walks(tmp_path):
@@ -535,3 +535,48 @@ def test_the_suite_cannot_inherit_a_real_fallback_root_from_the_environment():
     for every unmarked test.
     """
     assert "BRAINLAYER_FALLBACK_GITS_ROOT" not in os.environ
+
+
+def test_refused_id_keeps_file_and_next_note_drains_scrubbed(tmp_path, monkeypatch):
+    import json
+
+    from brainlayer import drain, fallback_replay, queue_io
+    from brainlayer.vector_store import VectorStore
+
+    root = tmp_path / "gits"
+    repo = _repo(root, "systems")
+    first = _pending(repo, "a.md")
+    second = _pending(repo, "b.md")
+    marker = "ghp_" + "a" * 32
+    second.write_text(second.read_text() + marker)
+    original_id = fallback_replay._fallback_chunk_id
+    monkeypatch.setattr(
+        fallback_replay, "_fallback_chunk_id", lambda entry: marker if entry.path == first else original_id(entry)
+    )
+    queue = tmp_path / "q"
+    monkeypatch.setenv("BRAINLAYER_QUEUE_DIR", str(queue))
+    summary = fallback_replay.enqueue_pending_fallbacks(
+        gits_root=root, scope_map={}, enqueue_func=queue_io.enqueue_store, replayed_by="test", limit=2
+    )
+    assert summary["errors"] == summary["remaining"] == summary["queued"] == 1
+    assert "body of a.md" in first.read_text()
+    assert [
+        entry.path
+        for entry in fallback_replay.inventory_fallbacks(root, scope_map={}).pending
+        if not fallback_replay.is_already_queued(entry)
+    ] == [first]
+    (path,) = queue.glob("*.jsonl")
+    assert marker not in path.read_text()
+    event = json.loads(path.read_text())
+    db = tmp_path / "private.db"
+    VectorStore(db).close()
+    assert drain.drain_once(db_path=db, queue_dir=queue) == 1
+    store = VectorStore(db)
+    try:
+        (row,) = store.conn.execute("SELECT * FROM chunks").fetchall()
+        assert marker not in str(row)
+        chunk_id, metadata = store.conn.execute("SELECT id, metadata FROM chunks").fetchone()
+        assert chunk_id == event["chunk_id"]
+        assert json.loads(metadata)["secret_scrub_redactions"] == ["github"]
+    finally:
+        store.close()

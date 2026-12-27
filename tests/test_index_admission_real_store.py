@@ -181,6 +181,7 @@ def calendar(monkeypatch, root, db, clock, *, budget_s=60):
     monkeypatch.setattr(cli, "get_db_path", lambda: db)
     monkeypatch.setattr(cli, "_calendar_index_budget_s", lambda: budget_s)
     monkeypatch.setattr(cli.time, "monotonic", lambda: clock[0])
+    monkeypatch.setenv("BRAINLAYER_HOTLANE_BACKLOG_MAX_LOAD", "100000")
     monkeypatch.setenv("BRAINLAYER_LAUNCHD_SERVICE", "index")
     monkeypatch.setattr("brainlayer.pipeline.extract.parse_jsonl", lambda p: [{}])
     monkeypatch.setattr("brainlayer.pipeline.classify.classify_content", lambda x: x)

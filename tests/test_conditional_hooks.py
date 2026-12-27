@@ -725,8 +725,12 @@ class TestPromptSearchConditional:
         assert "DB error" in output
         assert fake_conn.closed is True
 
-    def test_main_emits_degraded_notice_when_db_path_missing(self, prompt_search, monkeypatch, capsys):
-        monkeypatch.setattr(prompt_search, "get_db_path", lambda: None)
+    def test_main_emits_degraded_notice_when_db_path_missing(self, prompt_search, monkeypatch, capsys, tmp_path):
+        default = tmp_path / "default.db"
+        default.touch()
+        monkeypatch.setattr(prompt_search, "_CANONICAL_DB", str(default))
+        monkeypatch.setenv("BRAINLAYER_DB", str(tmp_path / "missing.db"))
+        monkeypatch.setattr(prompt_search.sqlite3, "connect", lambda *a, **kw: pytest.fail("opened a store"))
         monkeypatch.setattr(
             prompt_search, "classify_prompt", lambda prompt, detected_entities=None: "knowledge_question"
         )
@@ -883,6 +887,8 @@ def test_hooks_exclude_retired_chunks(session_start, prompt_search, monkeypatch,
             aggregated_into TEXT, archived_at TEXT, source TEXT DEFAULT 'mcp');
         CREATE VIRTUAL TABLE chunks_fts USING fts5(chunk_id UNINDEXED, content, tags);
     """)
+    conn.execute("CREATE TABLE kg_entity_chunks(entity_id, chunk_id, relevance)")
+    conn.execute("INSERT INTO kg_entity_chunks VALUES ('e', 'retired', 1), ('e', 'active', 0.8)")
     for chunk_id in ("active", "retired"):
         content = f"brainlayer decision {chunk_id}"
         conn.execute(
@@ -893,6 +899,9 @@ def test_hooks_exclude_retired_chunks(session_start, prompt_search, monkeypatch,
     conn.execute(f"UPDATE chunks SET {retired_column} = 'retirement' WHERE id = 'retired'")
     rows = prompt_search.fetch_matching_chunks(conn, '"brainlayer"', 5)
     assert [row[0] for row in rows] == ["active"]
+    assert [row[3] for row in prompt_search.get_entity_chunks("e", conn, limit=1)] == ["active"]
+    # The synthetic project has no Git checkout to resolve within SessionStart's time budget.
+    monkeypatch.setattr(session_start, "canonical_workspace_path", lambda cwd, **kw: cwd)
     monkeypatch.setattr(session_start, "get_db_path", lambda: "scratch.db")
     monkeypatch.setattr(session_start.sqlite3, "connect", lambda *a, **kw: conn)
     monkeypatch.setattr(session_start, "load_scoped_projects", lambda: {"brainlayer": "brainlayer"} if scoped else {})

@@ -49,7 +49,7 @@ def test_heavy_owner_is_published_and_removed_on_unwind(admission, ending):  # n
 
 
 @pytest.mark.parametrize("probe", ["pressure", "disk"])
-def test_m1_post_lock_resource_deferral_frees_next_before_retry(admission, monkeypatch, probe):  # noqa: F811
+def test_m1_post_lock_resource_deferral_frees_lock_before_retry(admission, monkeypatch, probe):  # noqa: F811
     path, clock = admission
     monkeypatch.setenv("BRAINLAYER_BACKUP_HEAVY_HOST", "m1")
     lock, next_slot = path / "lock", path / ".m1-heavy.next"
@@ -60,7 +60,7 @@ def test_m1_post_lock_resource_deferral_frees_next_before_retry(admission, monke
 
     def retry(seconds):
         if clock[0] == 0:
-            assert next_slot.read_text().startswith("brainlayer-backup ")
+            assert not next_slot.exists()
             lock.rmdir()  # Foreign owner releases between admission attempts.
         else:
             assert not lock.exists()
@@ -148,7 +148,7 @@ def test_calendar_releases_heavy_custody_before_upload(
     (tmp_path / "fixture.env").write_text("BRAINLAYER_BACKUP_SNAPSHOT_TIMEOUT_SECONDS=600\n")
     heavy, upload = path / "lock", path / "upload-lock"
     monkeypatch.setenv("BRAINLAYER_BACKUP_UPLOAD_LOCK_PATH", str(upload))
-    monkeypatch.setattr(gate, "expected_phase_seconds", lambda: 1)
+    monkeypatch.setattr(gate, "expected_phase_seconds", lambda phase=None: 1)
     phases, events = [], []
     now = dt.datetime(2026, 12, 1, 4, 45)
     plan = calendar.calendar_steps("/fixture/python", "/fixture/cli", tmp_path, now.date())

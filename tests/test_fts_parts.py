@@ -308,7 +308,9 @@ def test_a_commit_between_two_statements_does_not_hide_a_note(store, monkeypatch
     def commit_before_blue_is_counted(_cursor, sql, bindings):
         if "count(*)" in sql and "MATCH" in sql and bindings[0] == '"blue"' and not committed:
             committed.append(1)
-            store.conn.cursor().execute("UPDATE chunks SET content = 'red', summary = 'red' WHERE id = ?", (note,))
+            with store.conn:
+                store.conn.cursor().execute("UPDATE chunks SET content = 'red', summary = 'red' WHERE id = ?", (note,))
+                _add_common_notes(store, "red blue green pink", 1, name="later")
         return True
 
     def read_cursor():
@@ -324,6 +326,7 @@ def test_a_commit_between_two_statements_does_not_hide_a_note(store, monkeypatch
     ids, _stages = _search(store, "red blue green pink")
 
     assert committed and ids[0] == note
+    assert "later-0" not in ids  # The opening lookup must still see the original snapshot.
     assert reader.in_transaction is caller_owns  # A caller's transaction is not ours to end.
     if caller_owns:
         reader.execute("ROLLBACK")

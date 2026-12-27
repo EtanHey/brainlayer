@@ -34,6 +34,7 @@ import time
 import traceback
 import uuid
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -42,7 +43,7 @@ from xml.parsers.expat import ExpatError
 
 import requests
 
-from . import backup_clone, backup_sleep, disk_space, drive_credentials
+from . import backup_budget, backup_clone, backup_sleep, backup_vacuum, disk_space, drive_credentials
 from .paths import get_db_path, resolve_db_path
 from .socket_hygiene import refuse_production_brainbar_socket
 
@@ -92,7 +93,7 @@ SNAPSHOT_TIMEOUT_CEILING_SECONDS = 5400
 DEFAULT_SNAPSHOT_TIMEOUT_SECONDS = SNAPSHOT_TIMEOUT_CEILING_SECONDS
 # The calendar kills at its budget; the backup's own deadline must fire this much earlier so its
 # supervisor (SIGALRM, 10 s grace, SIGKILL) can still write the BackupTimeoutError receipt.
-SNAPSHOT_RECEIPT_RESERVE_SECONDS = 60
+SNAPSHOT_RECEIPT_RESERVE_SECONDS = backup_budget.SNAPSHOT_RECEIPT_RESERVE_SECONDS
 # The supervisor's SIGALRM -> SIGKILL grace, and the slice of the reserve kept for the receipt itself.
 SUPERVISOR_ALARM_GRACE_SECONDS = 10
 SUPERVISOR_RECEIPT_WRITE_SECONDS = 5
@@ -988,19 +989,31 @@ def _sweep_stale_clones(output_dir: Path) -> list[str]:
     return removed
 
 
-def _sweep_clones_before_admission(output_dir: Path) -> None:
-    """Reclaim stale clones under the staging lock before measuring (cheap: stat and unlink only)."""
-    if not output_dir.exists() or output_dir.is_symlink():
-        return
-    fd = os.open(output_dir / ".backup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+def _sweep_clones_before_admission(
+    output_dir: Path, *, first_probe: bool = True, deadline: float | None = None
+) -> None:
+    """Reclaim only before admission. A failed cleanup must still reach the disk measurement."""
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+        if output_dir.is_symlink():
+            if first_probe:
+                backup_vacuum.log_cleanup(f"Backup cleanup skipped in {output_dir}: symlink in staging path")
             return
-        _sweep_stale_clones(output_dir)
-    finally:
-        os.close(fd)
+        if not output_dir.exists():
+            return
+        with ExitStack() as stack:
+            try:
+                fd = os.open(output_dir / ".backup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+                stack.callback(os.close, fd)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                fd = None  # Report retained copies without claiming custody.
+            if first_probe:
+                with backup_vacuum.cleanup_budget(deadline):
+                    backup_vacuum.sweep(output_dir, _brainbar_writer_started_at, fd)
+            if fd is not None:
+                _sweep_stale_clones(output_dir)
+    except Exception as exc:
+        backup_vacuum.log_cleanup(f"Backup cleanup skipped in {output_dir}: {type(exc).__name__}: {exc}")
 
 
 def _reclaim_verified_raws_before_admission(output_dir: Path, failed_proofs: set[tuple] | None = None) -> list[str]:
@@ -1206,7 +1219,7 @@ def _brainbar_initialize_server_info(socket_path: Path | str | None = None) -> d
         },
     }
     response = _send_brainbar_json_request(_brainbar_socket_path(socket_path), request, timeout_seconds=5)
-    result = response.get("result")
+    result = response.get("result") if isinstance(response, dict) and "error" not in response else None
     server_info = result.get("serverInfo") if isinstance(result, dict) else None
     return server_info if isinstance(server_info, dict) else {}
 
@@ -2050,6 +2063,7 @@ def create_sqlite_backup_artifact(
     integrity_full: bool | None = None,
     integrity_status_callback: Callable[[str, str, float], None] | None = None,
     snapshot_telemetry_callback: Callable[[dict[str, Any]], None] | None = None,
+    defer_raw_cleanup: bool = False,
     _vacuum_fallback_reason: str | None = None,
     _sleep_tracker: backup_sleep.SleepTracker | None = None,
 ) -> SQLiteBackupArtifact:
@@ -2101,7 +2115,10 @@ def create_sqlite_backup_artifact(
         f"fallback={reclaim_fallback or 'none'}; {'clone' if clone_mode else 'streaming' if reclaim_raw else 'legacy'} peak budget",
         flush=True,
     )
-    deleted, retained_raw = _cleanup_raw_snapshots(output_dir)
+    if defer_raw_cleanup:
+        deleted, retained_raw = [], _retained_raw_snapshot_names(output_dir)
+    else:
+        deleted, retained_raw = _cleanup_raw_snapshots(output_dir)
     for name, size in _owned_temp_inventory(output_dir):
         print(f"Backup crash remnant: name={name} bytes={size}; retained until a newer backup verifies", flush=True)
     writer_probe_error: str | None = None
@@ -2207,6 +2224,7 @@ def create_sqlite_backup_artifact(
             f"{capacity_detail}; {reason}; "
             f"{len(surviving_attempt_paths)} recent attempts reserve "
             f"{surviving_attempt_growth_reserve_bytes} growth bytes; retained raw snapshots: {retained_raw}"
+            f"; private copies: {backup_vacuum.inventory(output_dir) or 'none'}"
         )
 
     def require_retry_capacity(unconfirmed: list[Path]) -> None:
@@ -2228,6 +2246,7 @@ def create_sqlite_backup_artifact(
                 f"Insufficient free space for backup retry in {output_dir}: raw={raw} required={retry_required} "
                 f"needs {retry_required / 1e9:.1f} GB; {space.describe()}; floor={MIN_RAW_FREE_BYTES} {detail}; "
                 f"{len(unconfirmed)} unconfirmed attempts reserve {growth} growth bytes"
+                f"; private copies: {backup_vacuum.inventory(output_dir) or 'none'}"
             )
 
     final_archive = output_dir / f"{date_stamp}{ZSTD_SNAPSHOT_SUFFIX if compressor == 'zstd' else GZIP_SNAPSHOT_SUFFIX}"
@@ -2320,13 +2339,15 @@ def create_sqlite_backup_artifact(
                             f"VACUUM fallback needs {fallback_need} bytes, has {free}; {clone_fallback}"
                         ) from exc
             if not clone_mode:
-                promoted = request_brainbar_vacuum_into(
-                    raw_snapshot,
-                    socket_path=socket_path,
-                    attempt_dir=output_dir,
-                    retry_capacity_check=require_retry_capacity,
-                    expected_db_path=db_path,
-                )
+                limit = _configured_backup_client_timeout_seconds() or _configured_backup_timeout_seconds()
+                with backup_vacuum.copying(output_dir, limit):
+                    promoted = request_brainbar_vacuum_into(
+                        raw_snapshot,
+                        socket_path=socket_path,
+                        attempt_dir=output_dir,
+                        retry_capacity_check=require_retry_capacity,
+                        expected_db_path=db_path,
+                    )
             if isinstance(promoted, os.stat_result):
                 owned_raw = (promoted.st_dev, promoted.st_ino)
             observe_sleep()
@@ -2449,6 +2470,7 @@ def create_sqlite_backup_artifact(
                 integrity_full,
                 integrity_status_callback,
                 snapshot_telemetry_callback=snapshot_telemetry_callback,
+                defer_raw_cleanup=defer_raw_cleanup,
                 _vacuum_fallback_reason=str(exc),
                 _sleep_tracker=sleep_tracker,
             )
@@ -2568,6 +2590,10 @@ def request_brainbar_vacuum_into(
     unconfirmed_attempt_paths: list[Path] = []
     completed_attempts: dict[Path, tuple[tuple[int, int], tuple[int, int]]] = {}
     for attempt in range(1, max_attempts + 1):
+        if unconfirmed_attempt_paths:
+            # Only the exact dead writer can release future growth. Its files stay until a later run.
+            stopped = backup_vacuum.dead_attempts(resolved_attempt_dir)
+            unconfirmed_attempt_paths = [path for path in unconfirmed_attempt_paths if path.name not in stopped]
         for prior_path in unconfirmed_attempt_paths:
             if prior_path in completed_attempts:
                 continue
@@ -2704,6 +2730,8 @@ def request_brainbar_vacuum_into(
                 unconfirmed_attempt_paths.append(attempt_path)
                 if attempt_path.exists():
                     existing_target_note = f"; preserving isolated attempt target: {attempt_path}"
+        if copies := backup_vacuum.inventory(resolved_attempt_dir):
+            existing_target_note += f"; private copies: {copies}"
         failure = _redact_upload_secrets(str(last_error))
         if attempt >= max_attempts:
             print(
@@ -2729,12 +2757,15 @@ def _send_brainbar_json_request(
 ) -> dict[str, Any]:
     payload = json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n"
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-        client.settimeout(timeout_seconds)
+        # A cleanup initialize can span multiple socket waits. Share one absolute cutoff.
+        client.settimeout(backup_vacuum.cleanup_timeout(timeout_seconds))
         refuse_production_brainbar_socket(socket_path)
         client.connect(str(socket_path))
+        client.settimeout(backup_vacuum.cleanup_timeout(timeout_seconds))
         client.sendall(payload)
         data = b""
         while not data.endswith(b"\n"):
+            client.settimeout(backup_vacuum.cleanup_timeout(timeout_seconds))
             chunk = client.recv(65_536)
             if not chunk:
                 break
@@ -3555,6 +3586,98 @@ def _resume_fresh_enough(receipt: Mapping[str, Any], now: dt.datetime) -> bool:
     return created is not None and dt.timedelta(0) <= now - created < dt.timedelta(hours=hours)
 
 
+def _same_backup_destination(receipt: Mapping[str, Any], context: Mapping[str, Any]) -> bool:
+    return all(receipt.get(k) == context.get(k) for k in ("db", "machine_id", "drive_folder", "backup_log_provenance"))
+
+
+def _previous_verified_chunks(
+    log: Path,
+    context: dict[str, Any],
+    *,
+    pending: Mapping[str, Any] | None = None,
+    receipts: list[dict[str, Any]] | None = None,
+) -> int | None:
+    """Only completed real uploads set the baseline. A pending upload must never prove itself."""
+    if context["backup_log_provenance"] != "real":
+        return None
+    before = _snapshot_created_time(pending) if pending else None
+    uncertain = 0
+    if receipts is None:
+        try:
+            receipts, _, uncertain = _scan_backup_receipts(log)
+        except FileNotFoundError:
+            if log.is_symlink():
+                raise
+            return None
+        except BackupReceiptUnreadableError:
+            # A broken journal cannot authorize deletion, but still take a new backup.
+            context["snapshot_floor"] = "unmeasured"
+            return None
+    # Later verification errors revoke that snapshot. Ignore housekeeping and failures
+    # of other attempts, and don't let a delayed upload of an older day lower the floor.
+    revoked = set()
+    latest = None
+    for row in reversed(receipts):
+        if not _same_backup_destination(row, context):
+            continue
+        if row.get("snapshot_floor") == "failed":
+            continue  # A rejected replacement says nothing about an earlier upload under this name.
+        name = row.get("snapshot")
+        if row.get("verification_error") or row.get("drive_md5_match") is False:
+            if isinstance(name, str):
+                revoked.add(name)
+            continue
+        if row.get("uploaded") is not True or row.get("verified") is not True or row.get("error_type"):
+            continue
+        if isinstance(name, str) and name in revoked:
+            continue
+        created = _snapshot_created_time(row)
+        if before is not None and created is not None and created >= before:
+            continue
+        if latest is None or (created and latest[0] and created > latest[0]):
+            latest = (created, row)
+    if latest is None:
+        if uncertain:
+            context["snapshot_floor"] = "unmeasured"
+        return None
+    count = latest[1].get("sentinel_snapshot_chunks")
+    if type(count) is not int or count < 1:
+        raise RuntimeError("Last verified backup has no valid note count. Check the backup receipt journal.")
+    return count
+
+
+def _check_snapshot_floor(result: dict[str, Any], previous: int | None, snapshot: Path, count: int) -> None:
+    result["previous_verified_chunks"] = previous
+    if previous is None:
+        result.setdefault("snapshot_floor", "first_run")
+        return
+    if type(count) is not int or count < 1:
+        raise RuntimeError("Backup snapshot has no valid note count")
+    if count * 100 >= previous * 90:
+        result["snapshot_floor"] = "passed"
+        return
+    # The next verified upload changes the baseline, retiring this approval.
+    variable = "BRAINLAYER_BACKUP_ALLOW_NOTE_DROP"
+    approval = os.environ.get(variable, "")
+    day = snapshot.name[:10]
+    try:
+        start, baseline, minimum = approval.split(":")
+        approved = (
+            dt.date.fromisoformat(start) <= dt.date.fromisoformat(day)
+            and baseline == str(previous)
+            and 0 < int(minimum) <= count
+        )
+    except ValueError:
+        approved = False
+    if approved:
+        result.update(snapshot_floor="overridden", note_drop_override=approval)
+        return
+    result["snapshot_floor"] = "failed"
+    message = f"Backup note count fell to {count}, below 90% of the last verified backup ({previous} notes)"
+    result["local_verified"] = False
+    raise RuntimeError(f"{message}. For an intentional removal set {variable}={day}:{previous}:{count}")
+
+
 def _recent_verified_backup_for_reuse(
     log_path: Path,
     db_path: Path,
@@ -3587,12 +3710,7 @@ def _recent_verified_backup_for_reuse(
         drive_file = receipt.get("drive_file")
         if (
             receipt.get("db") == str(db_path)
-            and (
-                context is None
-                or all(
-                    receipt.get(k) == context.get(k) for k in ("machine_id", "drive_folder", "backup_log_provenance")
-                )
-            )
+            and (context is None or _same_backup_destination(receipt, context))
             and (snapshot_names is None or receipt.get("snapshot") in snapshot_names)
             and receipt.get("uploaded") is True
             and receipt.get("verified") is True
@@ -3772,7 +3890,7 @@ def _early_rotation_local_candidate(receipt: Mapping[str, Any], context: Mapping
     path = Path(receipt["snapshot"])
     artifact = receipt.get("local_artifact")
     return (
-        all(receipt.get(k) == context.get(k) for k in ("db", "machine_id", "drive_folder", "backup_log_provenance"))
+        _same_backup_destination(receipt, context)
         and path.parent.resolve() == staging.resolve()
         and _parse_snapshot_date(path.name) is not None
         and path.name == f"{path.name[:10]}{_snapshot_suffix(path.name)}"
@@ -4061,7 +4179,25 @@ def _rotate_verified_archives_before_upload(
             return []
         # Validate local policy and the journal before any network request.
         _local_retention_keep()
-        _read_backup_receipts(log, strict=True)
+        receipts = _read_backup_receipts(log, strict=True)
+        if (
+            context["backup_log_provenance"] == "real"
+            and active_destination()["drive_folder"] != context["drive_folder"]
+        ):
+            return []
+        if context["backup_log_provenance"] == "real":
+            # Any pending archive could displace an older local copy in the cohort below.
+            latest = {r["snapshot"]: r for r in receipts if isinstance(r.get("snapshot"), str)}
+            for pending in latest.values():
+                if (
+                    _same_backup_destination(pending, context)
+                    and pending.get("local_verified") is True
+                    and pending.get("verified") is not True
+                ):
+                    previous = _previous_verified_chunks(log, context, pending=pending, receipts=receipts)
+                    _check_snapshot_floor(
+                        context, previous, Path(pending["snapshot"]), pending.get("sentinel_snapshot_chunks")
+                    )
         if _weekly_pin_protection(staging_dir)[1] == "pin_unreadable":
             raise ValueError("Cannot read weekly pin; retaining all local archives")
         check_deadline()
@@ -4110,9 +4246,7 @@ def _reclaim_superseded_local(log_path: Path, result: dict[str, Any], staging_di
         if (
             receipt.get("upload_state") != "abandoned"
             or receipt.get("local_verified") is True
-            or any(
-                receipt.get(k) != result.get(k) for k in ("db", "machine_id", "drive_folder", "backup_log_provenance")
-            )
+            or not _same_backup_destination(receipt, result)
             or path.parent.resolve() != staging_dir.resolve()
             or path.name in protected
             or created is None
@@ -4157,7 +4291,7 @@ def _local_upload_receipt(
     for receipt in sorted(
         latest.values(), key=lambda r: _snapshot_created_time(r) or dt.datetime.min.replace(tzinfo=dt.UTC), reverse=True
     ):
-        if any(receipt.get(k) != context.get(k) for k in ("db", "machine_id", "drive_folder", "backup_log_provenance")):
+        if not _same_backup_destination(receipt, context):
             continue
         path = Path(receipt["snapshot"])
         if path.parent.resolve() != staging_dir.resolve() or (
@@ -4213,6 +4347,10 @@ def _serialized_backup_run(func: Callable[..., dict[str, Any]]) -> Callable[...,
         with (staging_dir / ".backup.lock").open("a+b") as lock:
             try:
                 admission_deadline = time.monotonic() + BACKUP_LOCK_ADMISSION_TIMEOUT_SECONDS
+                # Keep custody through every slow probe and unlink. Allow one probe budget per candidate.
+                if staging_dir == DEFAULT_STAGING_DIR:
+                    candidates = sum(1 for _ in staging_dir.glob(".brainbar-vacuum-*"))
+                    admission_deadline += candidates * backup_vacuum.SWEEP_WAIT_PER_COPY
                 while True:
                     try:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -4242,7 +4380,9 @@ def _serialized_backup_run(func: Callable[..., dict[str, Any]]) -> Callable[...,
                     },
                 )
                 raise BackupAlreadyRunningError(error) from exc
-            _record_backup_lock_time(staging_dir)
+            # Snapshot records its start after the read-only same-day check.
+            if bound.arguments.get("phase") != "snapshot":
+                _record_backup_lock_time(staging_dir)
             try:
                 # Weekly maintenance's first receipt check precedes this lock. A daily
                 # backup can finish in that gap, so recheck before copying the DB.
@@ -4258,7 +4398,11 @@ def _serialized_backup_run(func: Callable[..., dict[str, Any]]) -> Callable[...,
                     )
                     if receipt is not None:
                         return receipt
-                return func(*args, **kwargs)
+                token = backup_vacuum.custody.set((lock.fileno(), bound.arguments.get("deadline_monotonic")))
+                try:
+                    return func(*args, **kwargs)
+                finally:
+                    backup_vacuum.custody.reset(token)
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
@@ -4603,6 +4747,9 @@ def run_backup(
         # The receipt records THIS run's process policy (S3); an earlier run's must not leak in.
         dropped = {
             "backup_invocation_id",
+            "note_drop_override",
+            "previous_verified_chunks",
+            "snapshot_floor",
             "drive_auth_probe",
             "drive_retention_report",
             "retention_error",
@@ -4629,12 +4776,16 @@ def run_backup(
                 "machine_id": resolved_machine_id,
             }
         )
+        previous = _previous_verified_chunks(resolved_log_path, result)
         # The weekly wrapper is opt-in; ordinary nightly phases also need same-date reuse.
+        # The daily snapshot covers a local calendar day, including a long DST
+        # day. Keep the shorter freshness requirement for weekly/local reuse.
+        attempted = dt.datetime.fromisoformat(result["attempted_at"])
         remote = _recent_verified_backup_for_reuse(
             resolved_log_path,
             resolved_db_path,
-            now=dt.datetime.fromisoformat(result["attempted_at"]),
-            max_age_hours=local_backup_max_age_hours(),
+            now=attempted,
+            max_age_hours=25 if phase == "snapshot" else local_backup_max_age_hours(),
             context=result,
             snapshot_names=tuple(
                 str(Path(staging_dir) / f"{resolved_date_stamp}{suffix}") for suffix in DB_SNAPSHOT_SUFFIXES
@@ -4642,6 +4793,22 @@ def run_backup(
         )
         if remote is not None and phase == "all":
             return reuse(remote)
+        if remote is not None and phase == "snapshot":
+            created = _snapshot_created_time(remote)
+            if (
+                created is not None
+                and local_backup_date(created) == local_backup_date(attempted)
+                and remote.get("local_removed") is not True
+                and remote.get("upload_state") not in {"abandoned", "superseded"}
+                and _local_snapshot_intact(remote)
+            ):
+                # Under the staging flock, before any cleanup. Do not append a
+                # newly dated receipt or claim a new Drive observation.
+                nothing_pending = True
+                result["message"] = "already backed up today"
+                return reuse(remote)
+        if phase == "snapshot":
+            _record_backup_lock_time(Path(staging_dir))
         if upload and resolved_log_path.exists():
             live_folder_id, live_files = refresh_drive_inventory()
         result["local_gzip_retention_deleted"] = (
@@ -4692,10 +4859,24 @@ def run_backup(
                 snapshot_name=tuple(f"{resolved_date_stamp}{suffix}" for suffix in DB_SNAPSHOT_SUFFIXES),
             )
         )
-        if phase == "snapshot" and local is not None:
+        if phase == "snapshot" and local is not None and local.get("uploaded") is not True:
             created = _snapshot_created_time(local)
             now = dt.datetime.fromisoformat(result["attempted_at"])
             if created and local_backup_date(created) == local_backup_date(now) and _local_snapshot_intact(local):
+                if _same_backup_destination(local, result):
+                    result.update(
+                        snapshot=local["snapshot"], sentinel_snapshot_chunks=local.get("sentinel_snapshot_chunks")
+                    )
+                    _check_snapshot_floor(
+                        result,
+                        _previous_verified_chunks(resolved_log_path, result, pending=local),
+                        Path(local["snapshot"]),
+                        local.get("sentinel_snapshot_chunks"),
+                    )
+                else:
+                    # An intact local copy belongs to its original destination. Do not
+                    # resume it under this machine or append a new receipt for it.
+                    nothing_pending = True
                 return reuse(local)
         if phase == "upload":
             expected_sha = os.environ.get("BRAINLAYER_BACKUP_UPLOAD_SHA256")
@@ -4735,7 +4916,7 @@ def run_backup(
 
         def prepare_artifact(resume: dict[str, Any] | None) -> SQLiteBackupArtifact:
             if resume is not None:
-                raw_deleted, _ = _cleanup_raw_snapshots(Path(staging_dir))
+                raw_deleted = _cleanup_raw_snapshots(Path(staging_dir))[0] if previous is None else []
                 return SQLiteBackupArtifact(
                     gzip_path=Path(resume["snapshot"]),
                     uncompressed_path=None,
@@ -4778,6 +4959,7 @@ def run_backup(
                     integrity_full=True if phase == "snapshot" else None,
                     integrity_status_callback=record_integrity,
                     snapshot_telemetry_callback=record_snapshot_sleep,
+                    defer_raw_cleanup=previous is not None,
                 )
             except RuntimeError as exc:
                 from .backup_heavy_gate import BackupGateDeferred
@@ -4871,6 +5053,10 @@ def run_backup(
                 os.fsync(directory_fd)
             finally:
                 os.close(directory_fd)
+            baseline = _previous_verified_chunks(resolved_log_path, result, pending=resume) if resume else previous
+            _check_snapshot_floor(result, baseline, snapshot, artifact.sentinel_chunks)
+            if previous is not None:
+                result["local_retention_deleted"].extend(_cleanup_raw_snapshots(snapshot.parent)[0])
             if resume is not None:
                 for key in ("uploaded", "drive_file", "resumable_upload"):
                     if key in resume:
@@ -5106,6 +5292,8 @@ def run_backup(
         result.update(
             {"error_type": getattr(exc, "error_type", type(exc).__name__), "error": _redact_upload_secrets(str(exc))}
         )
+        if "private copies:" not in result["error"] and (copies := backup_vacuum.inventory(Path(staging_dir))):
+            result["error"] += f"; private copies: {copies}"
         error_code = getattr(exc, "error_code", None)
         if isinstance(exc, RawReclaimUnconfirmedError):
             result["raw_reclaim"] = exc.measurements

@@ -147,6 +147,7 @@ def test_busy_upsert_without_policy_still_raises(tmp_path, monkeypatch):
 def _calendar(tmp_path, monkeypatch, *, chunks, busy_upserts, budget_s=600):
     """A calendar pass over fakes: real adapter, fake store, fake sleep advancing the clock."""
     source, clock, alarms = prepare(tmp_path, monkeypatch)
+    monkeypatch.setenv("BRAINLAYER_HOTLANE_BACKLOG_MAX_LOAD", "100000")
     monkeypatch.setenv("BRAINLAYER_INDEX_MAX_RUNTIME_S", str(budget_s))
     real, _ = _real_chunks(monkeypatch, chunks)
     monkeypatch.setattr("brainlayer.pipeline.chunk.chunk_content", lambda entry: real)
@@ -159,7 +160,7 @@ def _calendar(tmp_path, monkeypatch, *, chunks, busy_upserts, budget_s=600):
     monkeypatch.setattr("brainlayer.index_admission._sleep", sleep)
 
     class Store:
-        conn = SimpleNamespace(execute=lambda sql: None)
+        conn = SimpleNamespace(execute=lambda sql, bindings=(): SimpleNamespace(fetchone=lambda: None))
 
         def __enter__(self):
             return self

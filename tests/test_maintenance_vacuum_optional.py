@@ -69,8 +69,8 @@ def test_r1_snapshot_reuse_preserves_weekly_vacuum_gate(
     if age_hours > 6:
         # A new attempted_at cannot freshen old bytes or authorize an overwrite.
         before = archive.read_bytes()
-        with pytest.raises(FileExistsError):
-            backup.run_backup(**local_lane, phase="snapshot")
+        result = backup.run_backup(**local_lane, phase="snapshot")
+        assert result["message"] == "already backed up today"
         assert archive.read_bytes() == before
         capsys.readouterr()
         assert maintenance.main(["--full"]) == 75

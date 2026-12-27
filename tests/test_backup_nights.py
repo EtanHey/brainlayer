@@ -60,10 +60,34 @@ def night(job, monkeypatch):
         monkeypatch.setattr(jsonl_backup, "_today", lambda: f"2030-01-{number:02}")
         code = jsonl_backup.main()
         now = datetime.now(UTC) + timedelta(seconds=clock["offset"])
-        red, _notes = session_coverage.judge(job.coverage(), now=now, due=session_coverage.is_due(job.log))
+        document, due = session_coverage.read_nightly(session_coverage.coverage_path(), job.log)
+        red, _notes = session_coverage.judge(document, now=now, due=due)
         return code, red
 
     return run
+
+
+def test_a_rotated_session_still_retries_on_empty_nights(home, job, night):
+    put(home, ".grok/sessions/a.jsonl")
+    assert night(1) == (0, [])
+    rotated = put(home, ".grok/sessions/b.jsonl", b"only in this archive")
+    job.fail_on = "2030-01-02"
+    assert night(2)[0] == 1
+    bundle = job.staging / "claude-jsonl-2030-01-02.tar.gz"
+    packed = bundle.read_bytes()
+    rotated.unlink()
+
+    code, red = night(4)
+    assert code == 0 and job.nightly_rows()[-1]["status"] == "no-op"
+    assert job.coverage()["backlog"]["archives_not_sent"] == 1
+    assert "finished archives not sent yet: 1" in red
+    job.fail_on = None
+    assert night(5) == (0, [])
+    assert job.kept[bundle.name].read_bytes() == packed
+    assert job.backlog_rows()[-1]["resumed"] is True
+    assert job.coverage()["backlog"]["archives_not_sent"] == 0
+    assert night(6) == (0, [])
+    assert len(job.names) == 2
 
 
 def mixed_store(path: Path) -> Path:
@@ -120,7 +144,7 @@ def test_six_nights_with_a_busy_store_a_failed_upload_and_a_wrong_checksum_resto
         # Night 3: it arrives with other bytes than were sent. The refused old part is still here.
         job.fail_on, job.wrong_checksum = None, True
         code, red = night(3, write)
-        assert (code, red) == (1, [unreadable, "finished archives not sent yet: 1"])
+        assert (code, red) == (1, [unreadable, "finished archives not sent yet: 3"])
         assert job.nightly_rows()[-1]["error"] == "Drive's checksum of the uploaded archive is wrong"
         assert "2030-01-01" in job.recorded()[busy.as_posix()]
         assert parked.exists()

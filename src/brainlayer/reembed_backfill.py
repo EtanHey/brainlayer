@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shlex
@@ -51,6 +52,7 @@ class BackfillResult:
     processed: int
     failed: int
     elapsed_seconds: float
+    skipped: int = 0
 
     @property
     def chunks_per_second(self) -> float:
@@ -110,9 +112,15 @@ def fetch_unvectored_batch(
     *,
     batch_size: int,
     include_inactive: bool = False,
+    exclude_ids: set[str] | None = None,
 ) -> list[PendingChunk]:
     """Fetch the next resumable batch of active chunks missing vectors."""
     where_sql = _pending_where_sql(store, include_inactive=include_inactive)
+    params = []
+    if exclude_ids:
+        # A changed note may still be pending. Leave it for the next run.
+        where_sql += " AND c.id NOT IN (SELECT value FROM json_each(?))"
+        params.append(json.dumps(list(exclude_ids)))
     rows = store.conn.cursor().execute(
         f"""
         SELECT c.id, c.content
@@ -122,7 +130,7 @@ def fetch_unvectored_batch(
         ORDER BY c.created_at ASC, c.id ASC
         LIMIT ?
         """,
-        (batch_size,),
+        (*params, batch_size),
     )
     return [PendingChunk(chunk_id=str(chunk_id), content=str(content)) for chunk_id, content in rows]
 
@@ -133,7 +141,14 @@ def _to_float_list(embedding: Any) -> list[float]:
     return [float(value) for value in embedding]
 
 
-def write_chunk_embeddings(store: VectorStore, chunks: list[PendingChunk], embeddings: Iterable[Any]) -> int:
+def write_chunk_embeddings(
+    store: VectorStore,
+    chunks: list[PendingChunk],
+    embeddings: Iterable[Any],
+    *,
+    include_inactive: bool = False,
+    skipped_ids: set[str] | None = None,
+) -> int:
     """Write float and binary vectors for a batch, returning successful rows."""
     cursor = store.conn.cursor()
     written = 0
@@ -141,7 +156,17 @@ def write_chunk_embeddings(store: VectorStore, chunks: list[PendingChunk], embed
     try:
         cursor.execute("BEGIN IMMEDIATE")
         transaction_started = True
+        where_sql = _pending_where_sql(store, include_inactive=include_inactive)
+        check_sql = f"""
+            SELECT 1 FROM chunks c
+            LEFT JOIN chunk_vectors_rowids r ON c.id = r.id
+            WHERE c.id = ? AND c.content = ? AND {where_sql}
+        """
         for chunk, embedding in zip(chunks, embeddings):
+            if not cursor.execute(check_sql, (chunk.chunk_id, chunk.content)).fetchone():
+                if skipped_ids is not None:
+                    skipped_ids.add(chunk.chunk_id)
+                continue
             try:
                 store._upsert_chunk_vector(cursor, chunk.chunk_id, _to_float_list(embedding))
                 written += 1
@@ -236,6 +261,7 @@ def run_reembed_backfill(
     start = time.monotonic()
     processed = 0
     failed = 0
+    skipped_ids: set[str] = set()
     before_count = count_unvectored_chunks(store, include_inactive=include_inactive)
 
     try:
@@ -261,6 +287,7 @@ def run_reembed_backfill(
             candidates = fetch_unvectored_batch(
                 store,
                 batch_size=effective_page_size,
+                exclude_ids=skipped_ids,
                 include_inactive=include_inactive,
             )
             candidate_query_ms = (time.monotonic() - candidate_start) * 1000
@@ -287,11 +314,14 @@ def run_reembed_backfill(
                 encode_ms = (time.monotonic() - encode_start) * 1000
 
                 write_start = time.monotonic()
-                written = write_chunk_embeddings(store, chunks, embeddings)
+                skipped_before = len(skipped_ids)
+                written = write_chunk_embeddings(
+                    store, chunks, embeddings, include_inactive=include_inactive, skipped_ids=skipped_ids
+                )
                 vector_write_ms = (time.monotonic() - write_start) * 1000
 
                 processed += written
-                failed += len(chunks) - written
+                failed += len(chunks) - written - (len(skipped_ids) - skipped_before)
                 batch_number += 1
                 elapsed = time.monotonic() - start
                 rate = processed / elapsed if elapsed > 0 else 0.0
@@ -299,7 +329,7 @@ def run_reembed_backfill(
                     (
                         "Reembed backfill batch: batch=%d size=%d written=%d "
                         "candidate_query_ms=%.1f encode_ms=%.1f vector_write_ms=%.1f "
-                        "processed=%d failed=%d rate=%.1f chunks/s"
+                        "processed=%d failed=%d skipped=%d rate=%.1f chunks/s"
                     ),
                     batch_number,
                     len(chunks),
@@ -309,6 +339,7 @@ def run_reembed_backfill(
                     vector_write_ms,
                     processed,
                     failed,
+                    len(skipped_ids),
                     rate,
                 )
 
@@ -319,6 +350,7 @@ def run_reembed_backfill(
             after_count=after_count,
             processed=processed,
             failed=failed,
+            skipped=len(skipped_ids),
             elapsed_seconds=elapsed,
         )
     finally:

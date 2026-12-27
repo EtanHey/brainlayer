@@ -20,7 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from . import session_coverage
+from . import backup_vacuum, session_coverage
 from .agent_census import ps_process_starts, unindexed_agents
 from .drain_liveness import (
     DEFAULT_DRAIN_LIVENESS_STALE_SECONDS,
@@ -846,6 +846,25 @@ def _brainbar_request(socket_path: Path, request: dict[str, Any], timeout_second
     return json.loads(data.decode("utf-8"))
 
 
+def _backup_in_progress(config: HealthCheckConfig) -> bool:
+    if not backup_vacuum.client_copying(config.backup_staging_dir):
+        return False
+    request = {"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {}}
+    try:
+        response = _brainbar_request(config.socket_path, request, config.socket_timeout_seconds)
+    except (OSError, ValueError, RuntimeError):
+        return False
+    if not isinstance(response, dict) or response.get("id") != 3 or "error" in response:
+        return False
+    result = response.get("result")
+    info = result.get("serverInfo") if isinstance(result, dict) else None
+    return (
+        isinstance(info, dict)
+        and info.get("backupSnapshotInProgress") is True
+        and backup_vacuum.client_copying(config.backup_staging_dir)
+    )
+
+
 def _brainbar_answers_ping(socket_path: Path, timeout_seconds: float) -> bool:
     try:
         response = _brainbar_request(socket_path, {"jsonrpc": "2.0", "id": 2, "method": "ping"}, timeout_seconds)
@@ -1119,6 +1138,15 @@ def _apply_heals_with_custody(
                 # ~2.7 GB helper reload, live daemon or not. An unreadable level keeps the restart.
                 level, unreadable = _memory_pressure_level(command_runner)
                 heal_context = {"memory_pressure_level": level, "ping_ok": daemon_answers}
+                if daemon_answers and not recycle_helper and _backup_in_progress(config):
+                    action = f"heal_backoff:{label}:{issue_code}:backup_in_progress"
+                    _record_heal_hold(
+                        result,
+                        action,
+                        {"_type": "heal_backoff", **hold, **heal_context, **details, "reason": "backup_in_progress"},
+                    )
+                    heal_failures[key] = previous_failures.get(key, 0)
+                    continue
                 if level is not None and level >= HEAL_BACKOFF_MEMORY_PRESSURE_LEVEL:
                     action = f"heal_backoff:{label}:{issue_code}:pressure={level}"
                     _record_heal_hold(result, action, {"_type": "heal_backoff", **hold, **heal_context, **details})
@@ -1688,6 +1716,7 @@ def _run_health_check_locked(
                 path=config.pause_sentinel_path.with_name("fleet-watchdog-hold.json"),
                 command_runner=command_runner,
                 alert_path=config.job_alert_path,
+                on_removed=lambda message: add_issue("maintenance_job_removed", "warning", message),
             )
         except Exception as exc:
             config = replace(config, heal=False)  # Monitor without reviving writers during an owned hold.
@@ -1789,10 +1818,10 @@ def _run_health_check_locked(
     )
     if jsonl_backup_issue is not None:
         add_issue(jsonl_backup_issue.code, jsonl_backup_issue.severity, jsonl_backup_issue.message)
-    result.session_coverage = session_coverage.read(config.session_coverage_path)
-    coverage_gaps, result.session_coverage_notes = session_coverage.judge(
-        result.session_coverage, now=now, due=session_coverage.is_due(config.jsonl_backup_log_path)
+    result.session_coverage, due = session_coverage.read_nightly(
+        config.session_coverage_path, config.jsonl_backup_log_path
     )
+    coverage_gaps, result.session_coverage_notes = session_coverage.judge(result.session_coverage, now=now, due=due)
     if coverage_gaps:
         add_issue(session_coverage.GAP_CODE, "critical", "; ".join(coverage_gaps))
 

@@ -2946,6 +2946,14 @@ def test_fallback_debt_row_is_red_while_memories_are_pending(tmp_path):
     assert "122" in row.value
 
 
+def test_fallback_debt_row_is_red_when_only_held_notes_remain(tmp_path):
+    root = _fallback_root(tmp_path, pending=1)
+    subprocess.run(("git", "add", "-f", "docs.local"), cwd=root / "cmuxlayer", env=_clean_git_env(), check=True)
+    row = ratchet.row_fallback_debt(mac_probe(tmp_path, fallback_gits_root=root), CORPUS)
+    assert row.status == ratchet.RED
+    assert "0 pending" in row.value and "1 held" in row.value
+
+
 def test_fallback_debt_row_is_green_at_zero(tmp_path):
     root = _fallback_root(tmp_path, pending=0, replayed=5)
     probe = mac_probe(tmp_path, fallback_gits_root=root)

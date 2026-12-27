@@ -174,6 +174,7 @@ final class MCPRouter: @unchecked Sendable {
         let onFlushed: (@Sendable ([BrainDatabase.FlushedPendingStore]) -> Void)?
         var stopped = false // Accessed only on the serial drain queue.
 #if DEBUG
+        var onScanScheduledForTesting: (@Sendable (Bool) -> Void)?
         var onUnreadableTargetRetryForTesting: (@Sendable (String) -> Void)?
 #endif
 
@@ -362,6 +363,10 @@ final class MCPRouter: @unchecked Sendable {
     }
 
     // Configure before releasing the injected drain queue in a synthetic test.
+    func observeScanScheduledForTesting(_ observer: @escaping @Sendable (Bool) -> Void) {
+        pendingStoreDrainScheduler.onScanScheduledForTesting = observer
+    }
+
     func observeUnreadablePendingStoreRetryForTesting(_ observer: @escaping @Sendable (String) -> Void) {
         pendingStoreDrainScheduler.onUnreadableTargetRetryForTesting = observer
     }
@@ -506,7 +511,7 @@ final class MCPRouter: @unchecked Sendable {
         // replay can hold it across DB writes, so never block the caller
         // (setDatabases runs on BrainBarServer.queue during initialization).
         let scheduler = pendingStoreDrainScheduler
-        Self.scheduleExistingPendingStoreScan(scheduler: scheduler, db: db, delay: 0)
+        Self.scheduleExistingPendingStoreScan(scheduler: scheduler, db: db)
     }
 
     /// Resume durable stores queued while the socket's VACUUM INTO was running.
@@ -565,56 +570,39 @@ final class MCPRouter: @unchecked Sendable {
 
     private static func scheduleExistingPendingStoreScan(
         scheduler: PendingStoreDrainScheduler,
-        db: BrainDatabase,
-        delay: TimeInterval
+        db: BrainDatabase
     ) {
-        scheduler.queue.asyncAfter(deadline: .now() + delay) { [weak scheduler, weak db] in
+        scheduler.queue.async { [weak scheduler, weak db] in
             guard let scheduler, let db, db.isOpen else { return }
             guard !scheduler.stopped else { return }
             scheduler.backupGate.withDrain {
-                guard let snapshot = db.pendingStoreQueueSnapshotIfReadable() else {
-                    scheduleExistingPendingStoreScan(
-                        scheduler: scheduler,
-                        db: db,
-                        delay: min(
-                            pendingStoreDrainMaxDelay,
-                            max(pendingStoreDrainInitialDelay, delay * 2)
-                        )
-                    )
-                    return
-                }
-                var scheduledAny = false
-                for identity in snapshot.identityKeys where identity.hasPrefix("chunk:") {
-                    scheduledAny = true
-                    Self.schedulePendingStoreDrain(
-                        scheduler: scheduler,
-                        db: db,
-                        chunkID: String(identity.dropFirst("chunk:".count)),
-                        delay: Self.pendingStoreDrainInitialDelay
-                    )
-                }
-                if !scheduledAny && snapshot.depth > 0 {
-                    Self.scheduleIdentitylessLegacyFlush(
-                        scheduler: scheduler,
-                        db: db,
-                        delay: Self.pendingStoreDrainInitialDelay
-                    )
-                }
+                guard db.pendingStoreQueueSnapshotIfReadable()?.depth != 0 else { return }
+                // New requests still get a prompt pass during backoff. Only one pass owns retries.
+                let key = "scan:\(ObjectIdentifier(db))"
+                scheduleScannedQueueFlush(
+                    scheduler: scheduler, db: db, delay: pendingStoreDrainInitialDelay,
+                    retryKey: scheduler.registry.insert(key) ? key : nil
+                )
             }
         }
     }
 
-    /// Legacy entries written by older builds may lack chunk_id and thus have no
-    /// identity for the normal per-chunk drain; flush with capped-backoff retries
-    /// until the queue empties so a busy DB at startup cannot strand them.
-    private static func scheduleIdentitylessLegacyFlush(
+    private static func scheduleScannedQueueFlush(
         scheduler: PendingStoreDrainScheduler,
         db: BrainDatabase,
-        delay: TimeInterval
+        delay: TimeInterval,
+        retryKey: String?
     ) {
+#if DEBUG
+        scheduler.onScanScheduledForTesting?(retryKey != nil)
+#endif
         scheduler.queue.asyncAfter(deadline: .now() + delay) { [weak scheduler, weak db] in
-            guard let scheduler, let db, db.isOpen else { return }
-            guard !scheduler.stopped else { return }
+            guard let scheduler else { return }
+            var rescheduled = false
+            defer {
+                if let retryKey, !rescheduled { scheduler.registry.remove(retryKey) }
+            }
+            guard let db, db.isOpen, !scheduler.stopped else { return }
             scheduler.backupGate.withDrain {
                 let flushedStores = db.flushPendingStores(
                     busyTimeoutMillis: mcpStoreBusyTimeoutMillis,
@@ -623,21 +611,11 @@ final class MCPRouter: @unchecked Sendable {
                 if !flushedStores.isEmpty {
                     scheduler.onFlushed?(flushedStores)
                 }
-                guard let after = db.pendingStoreQueueSnapshotIfReadable() else {
-                    scheduleIdentitylessLegacyFlush(
-                        scheduler: scheduler,
-                        db: db,
-                        delay: min(delay * 2, 60)
-                    )
-                    return
-                }
-                if after.depth > 0 {
-                    scheduleIdentitylessLegacyFlush(
-                        scheduler: scheduler,
-                        db: db,
-                        delay: min(delay * 2, 60)
-                    )
-                }
+                guard let retryKey, db.isOpen, db.pendingStoreQueueSnapshotIfReadable()?.depth != 0 else { return }
+                scheduleScannedQueueFlush(
+                    scheduler: scheduler, db: db, delay: min(delay * 2, 60), retryKey: retryKey
+                )
+                rescheduled = true
             }
         }
     }
@@ -946,7 +924,7 @@ final class MCPRouter: @unchecked Sendable {
         let limit = min(args["num_results"] as? Int ?? 5, 100)
         let project = args["project"] as? String
         let source = args["source"] as? String
-        let tag = args["tag"] as? String
+        let tag = (args["tag"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let subscriberID = (args["agent_id"] as? String) ?? (args["subscriber_id"] as? String)
         let unreadOnly = args["unread_only"] as? Bool ?? false
         // Unadvertised opt-in (Etan's letter: hidden classes are "opt-in only, and the opt-in
@@ -1099,21 +1077,35 @@ final class MCPRouter: @unchecked Sendable {
         let kgSection: String
         if let response = helperAnswer {
             let start = SearchProfileLogger.now()
-            if args["detail"] as? String != "full",
-               let structured = response.metadata["structuredContent"] as? [String: Any],
+            let structured = response.metadata["structuredContent"] as? [String: Any]
+            let rendered: String
+            if args["detail"] as? String != "full", let structured,
                let results = structured["results"] as? [[String: Any]] {
-                textSection = TextFormatter.formatSearchResults(
+                rendered = TextFormatter.formatSearchResults(
                     query: query, results: results.map(SearchResult.init(payload:)),
                     total: structured["total"] as? Int ?? results.count,
                     scopedProject: project
                 ) + hybridSearchNotices(structured)
                 kgSection = localKGSection()
             } else {
-                textSection = hybridFullText(response, includeKG: args["include_kg"] as? Bool == true)
+                rendered = hybridFullText(response, includeKG: args["include_kg"] as? Bool == true)
                 kgSection = ""
             }
+            let notice: String?
+            if response.metadata["fts_incomplete"] as? Bool == true || structured?["fts_incomplete"] as? Bool == true {
+                let warning = "Word search stopped early. Results may be incomplete."
+                let advice = structured?["results"] is [Any] ? " Try again with fewer, rarer words." : ""
+                notice = warning + advice
+            } else {
+                notice = nil
+            }
+            if let notice {
+                textSection = rendered + (rendered.isEmpty ? "" : "\n") + notice
+            } else {
+                textSection = rendered
+            }
             timing.formatMS = SearchProfileLogger.durationMS(since: start) - timing.kgMS
-            metadata = sanitizedHybridMetadata(response.metadata)
+            metadata = sanitizedHybridMetadata(response.metadata, notice: notice)
         } else {
             let local = try searchViaBrainBarDatabase(reason: fallback.reason)
             textSection = local.text + fallback.note
@@ -1260,11 +1252,12 @@ final class MCPRouter: @unchecked Sendable {
     // Wire contract: _meta.s is h (hybrid helper) or l (local lexical fallback).
     // Only fallback includes why; these route values are stable for share measurements.
     // _meta.cut appears only on a fallback that did not finish: time_limit or database_error.
-    private func sanitizedHybridMetadata(_ metadata: [String: Any]) -> [String: Any] {
+    private func sanitizedHybridMetadata(_ metadata: [String: Any], notice: String?) -> [String: Any] {
         var allowed: [String: Any] = [:]
         if var structuredContent = metadata["structuredContent"] as? [String: Any] {
             // The query already appears in the text envelope; send it only once.
             structuredContent.removeValue(forKey: "query")
+            if let notice { structuredContent["notice"] = notice }
             allowed["structuredContent"] = structuredContent
         }
         allowed["_meta"] = ["s": "h"]
@@ -1314,6 +1307,9 @@ final class MCPRouter: @unchecked Sendable {
         guard let content = args["content"] as? String else {
             throw ToolError.missingParameter("content")
         }
+        guard !content.utf8.contains(0) else {
+            throw ToolError.schemaValidation("content contains an embedded NUL (U+0000)")
+        }
         let tags = args["tags"] as? [String] ?? []
         let importance = args["importance"] as? Int ?? 5
         let project = args["project"] as? String
@@ -1344,7 +1340,8 @@ final class MCPRouter: @unchecked Sendable {
                 callerModel: callerModel
             )
         }
-        let hadPendingStoresBeforeAttempt = db.pendingStoreQueueSnapshot().depth > 0
+        let preflight = db.pendingStorePreflight()
+        let retryDrain = { self.scheduleDrainForExistingPendingStores(db: db) }
         do {
             switch try db.storeOrQueueWithinBudget(
                 content: content,
@@ -1358,7 +1355,13 @@ final class MCPRouter: @unchecked Sendable {
                 retries: Self.mcpStoreRetries
             ) {
             case .stored(let stored):
-                let flushedStores = db.flushPendingStores()
+                let flushedStores: [BrainDatabase.FlushedPendingStore]
+                if preflight == .contended {
+                    retryDrain()
+                    flushedStores = []
+                } else {
+                    flushedStores = db.flushPendingStores(onRequestLockFailure: retryDrain)
+                }
                 announceFlushed(flushedStores)
                 return ToolOutput(
                     text: Formatters.formatStoreResult(
@@ -1390,11 +1393,13 @@ final class MCPRouter: @unchecked Sendable {
                 // busy DB, drain the existing backlog so prior writes are not stranded.
                 // Exclude the just-queued chunk so it is not immediately re-replayed /
                 // double-stored before its own deferred drain runs.
-                let flushedStores = hadPendingStoresBeforeAttempt
+                if preflight == .contended { retryDrain() }
+                let flushedStores = preflight == .pending
                     ? db.flushPendingStores(
                         excludingChunkIDs: [chunkID],
                         busyTimeoutMillis: Self.mcpStoreBusyTimeoutMillis,
-                        retries: Self.mcpStoreRetries
+                        retries: Self.mcpStoreRetries,
+                        onRequestLockFailure: retryDrain
                     )
                     : []
                 announceFlushed(flushedStores)
@@ -1574,7 +1579,8 @@ final class MCPRouter: @unchecked Sendable {
             project: project,
             conversationID: conversationID,
             callerModel: callerModel,
-            reason: reason
+            reason: reason,
+            lockTimeout: BrainDatabase.appendLockTimeout
         )
         return queuedBrainStoreOutput(
             queueID: queued.queueID,
@@ -2230,7 +2236,7 @@ final class MCPRouter: @unchecked Sendable {
         ],
         [
             "name": "brain_store",
-            "description": "Store a decision, correction, bug cause, or learning so future sessions find it. status STORED|DUPLICATE|MERGED|DEFERRED all = success, do NOT re-store (DEFERRED is queued and will be stored); REJECTED|ERROR store nothing and return no `status` or chunk_id. For long raw text use brain_digest.",
+            "description": "Store a decision, correction, bug cause or learning so future sessions find it. STORED|DUPLICATE|MERGED|DEFERRED = success, do NOT re-store (DEFERRED is queued and will be stored). REJECTED|ERROR store nothing, no `status` or chunk_id. Append lock timeout means ERROR. Use brain_digest for long text.",
             "annotations": MCPRouter.writeAnnotations,
             "inputSchema": MCPRouter.limitedInputSchema([
                 "type": "object",
@@ -2336,7 +2342,7 @@ final class MCPRouter: @unchecked Sendable {
         ],
         [
             "name": "brain_tags",
-            "description": "List the tags in use with their counts; filter by substring.",
+            "description": "List tags as stored with separate counts for each spelling. Filter by substring ignoring ASCII case. Use the exact spelling in brain_search.",
             "annotations": MCPRouter.readOnlyAnnotations,
             "inputSchema": MCPRouter.limitedInputSchema([
                 "type": "object",

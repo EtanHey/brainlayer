@@ -2011,7 +2011,7 @@ def test_flush_migrates_legacy_pending_stores_under_shared_lock(tmp_path, monkey
     assert locked_paths == [pending_path]
 
 
-def test_flush_preserves_malformed_legacy_pending_store_lines(tmp_path, monkeypatch):
+def test_flush_preserves_malformed_legacy_pending_store_lines(tmp_path, monkeypatch, capsys):
     from brainlayer.cli import flush
 
     db_path = tmp_path / "brainlayer.db"
@@ -2020,7 +2020,7 @@ def test_flush_preserves_malformed_legacy_pending_store_lines(tmp_path, monkeypa
     pending_path = db_path.parent / "pending-stores.jsonl"
     valid = '{"content":"valid pending memory","memory_type":"note","project":"arbitration-test"}'
     malformed = '{"content":'
-    pending_path.write_text(f"{valid}\n{malformed}\n")
+    pending_path.write_text(f"{valid}\n{malformed}\n5\n")
 
     monkeypatch.setenv("BRAINLAYER_DB", str(db_path))
     monkeypatch.setenv("BRAINLAYER_QUEUE_DIR", str(queue_dir))
@@ -2029,7 +2029,8 @@ def test_flush_preserves_malformed_legacy_pending_store_lines(tmp_path, monkeypa
     flush()
 
     remaining = pending_path.read_text().splitlines()
-    assert remaining == [malformed]
+    assert remaining == [malformed, "5"]
+    assert "skipped 2" in " ".join(capsys.readouterr().out.split())
 
 
 def test_flush_pending_only_migrates_legacy_pending_stores_without_draining_queue(tmp_path, monkeypatch):
@@ -2039,7 +2040,9 @@ def test_flush_pending_only_migrates_legacy_pending_stores_without_draining_queu
     queue_dir = tmp_path / "queue"
     _create_minimal_db(db_path)
     pending_path = db_path.parent / "pending-stores.jsonl"
-    pending_path.write_text('{"content":"pending only memory","memory_type":"note","project":"arbitration-test"}\n')
+    content = "pending\u2028only\u2029memory"
+    item = {"content": content, "memory_type": "note", "project": "arbitration-test"}
+    pending_path.write_text(json.dumps(item, ensure_ascii=False) + "\n")
 
     def fail_drain_once(**kwargs):
         raise AssertionError("pending-only flush must not drain the unified queue")
@@ -2051,4 +2054,5 @@ def test_flush_pending_only_migrates_legacy_pending_stores_without_draining_queu
     flush(pending_only=True)
 
     assert not pending_path.exists()
-    assert len(list(queue_dir.glob("pending-*.jsonl"))) == 1
+    (queued,) = queue_dir.glob("pending-*.jsonl")
+    assert json.loads(queued.read_text())["content"] == content

@@ -280,6 +280,16 @@
         "target": "subprocess.run"
       }
     },
+    "0d243ee6b3ba13c5706fa46aa2553569b264a9875faa007fbed2b7602f909fb0": {
+      "non_cloud_purpose": "Open the disposable notes.db to measure local SQLite query plans on generated notes.",
+      "site": {
+        "call_sha256": "faaa7c2de9dbd5a92aa9401a900c523bd14c337911fe31e9b2ea33a95ad75263",
+        "kind": "generic_send",
+        "owner": "<module>",
+        "path": "scripts/benchmark_search_statistics.py",
+        "target": "sqlite3.connect"
+      }
+    },
     "0d7e89af6f62a00ebad507484b106a79557fd3caef904abc09e8c79b916aa1ef": {
       "non_cloud_purpose": "Operator-only live Codex App MCP probe over the existing daemon AF_UNIX WebSocket control socket. Uses local thread/start, turn/start, thread/read and own-turn interrupt; does not create a listener or connect an Internet model endpoint. The installed agent retains its own provider configuration and may invoke its model provider; no BrainLayer production model backend is restored. Site: <module>.AppSocket.rpc self.send.",
       "site": {
@@ -2322,16 +2332,6 @@
         "target": "socket.socket().send"
       }
     },
-    "48649f35bc97c7cc3032eb2fe9793e3439dce18e90e6012a667605dde742bad2": {
-      "non_cloud_purpose": "Opens a private temporary copy of a local SQLite session store, or an unused store read-only, to check and copy its tables; no network.",
-      "site": {
-        "call_sha256": "c7d8da3b34877188f8313708196afb3906ad838a6ff63b2e6e85690c2e7e044e",
-        "kind": "generic_send",
-        "owner": "<module>.reading",
-        "path": "src/brainlayer/session_stores.py",
-        "target": "sqlite3.connect"
-      }
-    },
     "4898f8475525eb19152098cd119c73abf2fd7bfe14ca550692c42485657e8337": {
       "non_cloud_purpose": "Retained Drive/OAuth backup and local backup supervision, not a model API",
       "site": {
@@ -2382,6 +2382,16 @@
         "target": "subprocess.CalledProcessError"
       }
     },
+    "4a9adfca309bb2c05f8cc795fb2998377debdaa0cba05faee22fc7e300fffc97": {
+      "non_cloud_purpose": "Catch local Git listing errors and hold unverified fallback notes.",
+      "site": {
+        "call_sha256": "cc683a58fabd9cf77fdd68bfe74e2a582706ccd4edb71e3d47fa4b6254b91911",
+        "kind": "callable_reference",
+        "owner": "<module>._git_files",
+        "path": "src/brainlayer/fallback_replay.py",
+        "target": "subprocess.SubprocessError"
+      }
+    },
     "4aadef89656a5abfbcc2221bdd3ca18cb55ac268898777969b1062687f364500": {
       "non_cloud_purpose": "The search helper's own owner-only AF_UNIX server socket and its accepted local clients; not an Internet model endpoint. Site: src/brainlayer/brainbar_hybrid_helper.py <module>.HybridSearchHelper.__init__ socket.socket.",
       "site": {
@@ -2400,16 +2410,6 @@
         "owner": "<module>._exited",
         "path": "scripts/ci/run_with_deadline.py",
         "target": "subprocess.run"
-      }
-    },
-    "4af5fe0f4e14dac652231ffe290945674586c25b9dbf74783c2d3b9ea216f571": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/fallback_replay.py <module>._git_root_uncached",
-      "site": {
-        "call_sha256": "6bd7d7f26d1619496c1b47ea24b0b3764d07c73f728afe674b4feb800f639f04",
-        "kind": "child_process",
-        "owner": "<module>._git_root_uncached",
-        "path": "src/brainlayer/fallback_replay.py",
-        "target": "subprocess.check_output"
       }
     },
     "4b9b97737314e11702ffe1c4cc3153977f02db0788ce25a808a4e40c8810f446": {
@@ -2590,6 +2590,16 @@
         "owner": "<module>",
         "path": "src/brainlayer/supervisor_child.py",
         "target": "import ctypes"
+      }
+    },
+    "519bdda065c6f997770c91f2643b8bd3e5bedf25b20765cec00d20c114e5549d": {
+      "non_cloud_purpose": "Handle a failed local CPU count query and use the OS CPU count for indexing.",
+      "site": {
+        "call_sha256": "cc683a58fabd9cf77fdd68bfe74e2a582706ccd4edb71e3d47fa4b6254b91911",
+        "kind": "callable_reference",
+        "owner": "<module>.index_max_load",
+        "path": "src/brainlayer/hotlane_budget.py",
+        "target": "subprocess.SubprocessError"
       }
     },
     "51f3406a09fcb048394d2d80659c1d3a6e3fcb9b32206bd33cf21fa647fd71d7": {
@@ -2880,6 +2890,16 @@
         "owner": "<module>._tools",
         "path": "src/brainlayer/mcp/__init__.py",
         "target": "importlib.import_module"
+      }
+    },
+    "5cb7b11d4a8cdb35fac6259643ee578fc8f81d751b5d08aa4ebc9ab77c13c2a0": {
+      "non_cloud_purpose": "Local lsof only. Check open file descriptors before reclaiming an interrupted private VACUUM copy. Fail closed if the check is unavailable.",
+      "site": {
+        "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/backup_vacuum.py",
+        "target": "import subprocess"
       }
     },
     "5ccacf801317d0248eeee6af7f82ef4b4eae917c5659248c222e0b3f38b12774": {
@@ -3280,6 +3300,16 @@
         "owner": "<module>",
         "path": "src/brainlayer/import_sweep.py",
         "target": "import subprocess"
+      }
+    },
+    "67723f5bce6760aa58ae0f82f9eba673444cb186e41110a71a24d22b45c37bbb": {
+      "non_cloud_purpose": "Initialize a temporary local Git repository for the fallback replay benchmark.",
+      "site": {
+        "call_sha256": "22620825dd0200ebe95ca58e1068643d6280edcb9b932512c7f93e262bafe7ce",
+        "kind": "child_process",
+        "owner": "<module>.run_fallback_replay_scenario",
+        "path": "scripts/hot_currentness_benchmark.py",
+        "target": "subprocess.run"
       }
     },
     "6787e1e17f1c0294268d1877eee465e037ed6775537f68deb29d597912e9b7e9": {
@@ -3910,6 +3940,16 @@
         "owner": "<module>.main",
         "path": "hooks/brainbar-postcompact.py",
         "target": "sqlite3.connect"
+      }
+    },
+    "76b855cc6fc16c6a75b684913081ae10958665aaa0030cc1fc046678227431fc": {
+      "non_cloud_purpose": "Local lsof only. Check open file descriptors before reclaiming an interrupted private VACUUM copy. Fail closed if the check is unavailable.",
+      "site": {
+        "call_sha256": "cc683a58fabd9cf77fdd68bfe74e2a582706ccd4edb71e3d47fa4b6254b91911",
+        "kind": "callable_reference",
+        "owner": "<module>.sweep",
+        "path": "src/brainlayer/backup_vacuum.py",
+        "target": "subprocess.SubprocessError"
       }
     },
     "77497e1635f6598c29797740d6b918d3c4db0f4122c1e65d1b2cbb6376e8c62c": {
@@ -4884,6 +4924,16 @@
         "owner": "<module>.download_audio",
         "path": "scripts/diarize_episodes.py",
         "target": "subprocess.run"
+      }
+    },
+    "97adf46221a5ec5074697db422338cdb21ed8b890e32aa1e2460cdba31a244fd": {
+      "non_cloud_purpose": "List local note paths and repository tracked names with Git for fallback replay.",
+      "site": {
+        "call_sha256": "99a5bb983e5207b082c2ed0c9035afd4695e6c74562252f41116ec81f042dbd5",
+        "kind": "child_process",
+        "owner": "<module>._git_files.listing",
+        "path": "src/brainlayer/fallback_replay.py",
+        "target": "subprocess.check_output"
       }
     },
     "97d36751fea5526ab1950e6dcda87bc1dc45a99e276ee451444e0e23c7080f93": {
@@ -6232,16 +6282,6 @@
         "target": "subprocess.CompletedProcess"
       }
     },
-    "bbec38baa32ca5b4db5f7cab488e4c331dd9a059bb5c5568415d1a25fcbc56d0": {
-      "non_cloud_purpose": "Existing local command/type metadata: Git, process inspection, launchctl, backup supervision or installed helper; no cloud model subprocess. Site: src/brainlayer/fallback_replay.py <module>._git_root_uncached subprocess.CalledProcessError.",
-      "site": {
-        "call_sha256": "f82ee95bab737d14b1ddd79947559cb871c531c1fb0856738cc42cbe0e169067",
-        "kind": "callable_reference",
-        "owner": "<module>._git_root_uncached",
-        "path": "src/brainlayer/fallback_replay.py",
-        "target": "subprocess.CalledProcessError"
-      }
-    },
     "bc1a651c0c5bc2411ba6c8cc0a684e22568069184c6604fcac64ffb87ea3175c": {
       "non_cloud_purpose": "Private installed-wheel retirement proof loads the exact wheel-packaged local hotlane module (force-included from scripts by pyproject.toml); source-only trees lack brainlayer.launchd. This constant import exercises the preserved local embedding entrypoint under the armed OS/transport boundary; no cloud model caller.",
       "site": {
@@ -6432,6 +6472,16 @@
         "target": "import requests"
       }
     },
+    "bfe15802dafdcad16a5a1f9f4af81785870a0f564b67dc164adf42ba2415a678": {
+      "non_cloud_purpose": "Local lsof only. Check open file descriptors before reclaiming an interrupted private VACUUM copy. Fail closed if the check is unavailable.",
+      "site": {
+        "call_sha256": "5b4b6c9c9fd687528d5891e0f9e0fe1ef81b66aaaf5cf5b512644d2966fcb900",
+        "kind": "child_process",
+        "owner": "<module>._only_our_open_files",
+        "path": "src/brainlayer/backup_vacuum.py",
+        "target": "subprocess.run"
+      }
+    },
     "bfec0a38a48228c64a336660377c598a7620f010d630c0183014da9ff51402e8": {
       "non_cloud_purpose": "Stdlib-only best-effort Darwin current-process thread scheduling observation: resolve symbols from the current process with ctypes.CDLL(None), read QoS, thread ID and curpri via libSystem APIs, and build ctypes structs and pointers; no library path, model, cloud or network sender.",
       "site": {
@@ -6558,6 +6608,16 @@
         "body_sha256": "112bab294be22a83bbd5ba3cdb0b9ab3a899b1b5cb6647584c02d44fd2870fa3",
         "kind": "non_python_source",
         "path": "brain-bar/Sources/BrainBarDaemon/BrainBusClient.swift"
+      }
+    },
+    "c523ec434dd969b961e85260c1ea32f561f126ee73e6c0dfb4bf0106475bf616": {
+      "non_cloud_purpose": "Run sysctl locally to measure the number of performance cores for indexing and backlog admission.",
+      "site": {
+        "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "src/brainlayer/hotlane_budget.py",
+        "target": "import subprocess"
       }
     },
     "c55344aac21699ba19a9f0fea59efdeb28b5e96455edf00c9fb7b95f2c745386": {
@@ -7027,6 +7087,16 @@
         "kind": "import_binding",
         "owner": "<module>",
         "path": "src/brainlayer/supervisor_adapters.py",
+        "target": "import subprocess"
+      }
+    },
+    "d70420fb5a9474e0c663a98d72d95b83dc5b44fb88fe89574de86fcfc7e6d618": {
+      "non_cloud_purpose": "Bind the standard library subprocess module for local Git fixture setup in the fallback benchmark.",
+      "site": {
+        "call_sha256": "9d97d469cf8d66465563e1e22c6dab3b6107819aba2d9956c7080016c1ab9c1b",
+        "kind": "import_binding",
+        "owner": "<module>",
+        "path": "scripts/hot_currentness_benchmark.py",
         "target": "import subprocess"
       }
     },
@@ -7688,6 +7758,16 @@
         "owner": "<module>",
         "path": "scripts/retirement_probe.py",
         "target": "import importlib"
+      }
+    },
+    "ec6c0311ab2bafbcdaed9ef6ebfcb76ef784a51a5f8d28b7b4bf952b6346f9da": {
+      "non_cloud_purpose": "Read hw.perflevel0.physicalcpu with local sysctl to set the load limit.",
+      "site": {
+        "call_sha256": "59756f9d2cdaeeb1a40780b23dc363d9fa712c2a3b06f57ddf9a96f23cd4738a",
+        "kind": "child_process",
+        "owner": "<module>._performance_cores",
+        "path": "src/brainlayer/hotlane_budget.py",
+        "target": "subprocess.check_output"
       }
     },
     "ed06b0fdd77c73399e8838c3b10e3249bffe2ed7c46aa4931386820000f2b7b8": {

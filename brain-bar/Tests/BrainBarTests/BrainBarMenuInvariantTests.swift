@@ -60,6 +60,17 @@ final class BrainBarMenuInvariantTests: XCTestCase {
         let checks = names.compactMap { check($0, input.settings[$0] ?? ($0 == "new_check" ? .absent : .green)) }.map {
             ([1, 4].contains(input.profile) && $0.name == "backup_offsite") || (input.profile == 4 && $0.name == "transcripts")
                 ? Check(name: $0.name, state: $0.state, thresholdS: $0.thresholdS, note: "", unknownTicks: 0, blind: false) : $0
+        }.map { k in
+            // C2: what a red `transcripts` says about files in no backup: 0 nothing (an older BrainLayer, the copy on time);
+            // 1 files and tools; 2 late too, a tool without a count; 3 it could not look everywhere; 4 that, and no copy at all.
+            var k = k
+            if k.name == "transcripts", k.state == .red {
+                k.gap = [nil, .init(late: false, files: 12, tools: ["Codex", "Cursor"]), .init(late: true, tools: [".newagent"]),
+                         .init(late: false), .init(late: false)][input.profile]
+                if input.profile == 2 { k.thresholdS = 28_800 }
+                if input.profile == 4 { k.cause = "no_copy" }
+            }
+            return k
         }
         var c = Capture(now: now, timeZone: TimeZone(secondsFromGMT: 7200)!)
         // Profiles 2 and 3: the verdict was evaluated a day before `now` and is still awake-fresh (it stayed fresh through a
@@ -774,6 +785,7 @@ final class BrainBarMenuInvariantTests: XCTestCase {
             let days = value.hasPrefix("from ") ? perturbed("at", String(value.dropFirst(5))).map { "from " + $0 } : []
             return [value, "1 hour old", "2 hours old", "23 hours old"] + hours + days
         case "over": return [value, "", " in over a minute", " in over 2 minutes", " in over an hour", " in over 2 hours", " in over 3 hours"]
+        case "missing": return [value, "12 files from Codex", "1 file from Cursor", "7 files", "some files from Codex", "Some files from another tool"]
         case "thing": return ["new conversations", "search", "backups", "upkeep"]
         case "provider": return ["Claude", "Codex", "Grok Build", "Antigravity", "cursor", "Gemini"]  // R1.11 (A7)
         case "two": return ["new conversations and backups", "new conversations and search", "search and backups"]
@@ -805,6 +817,9 @@ final class BrainBarMenuInvariantTests: XCTestCase {
             "Last backup Nov 9  at 04:00.", "Last backup yesterday at 11:00.", "Last backup today at 13:00.", "Started yesterday at 11:00.",
             "Started Feb 30 at 23:40.", "Your newest backup is from Feb 31 at 04:00.", "Your newest backup in Google Drive is from Nov  9 at 03:44.",
             "The newest backup BrainBar can confirm is from Sep 31 at 03:44.", "Backed up to Google Drive Nov 31 at 04:00.",
+            // C2: a count and tools exactly as the formatter says them, each tool once and by its shown name.
+            "0 files.", "1 files.", "12 file from Codex.", "012 files.", "12 files from codex.", "12 files from .newagent.", "12 files from Newagent.", "Files from Codex.",
+            "12 files from Codex and Codex.", "Not in any backup yet: 12 files from.", "12 files from Codex, Cursor, Gemini and Claude.",
         ]
         let c = Self.capture([:], base: 0, dot: .green, checking: false, wake: false, freshness: .fresh0, measured: true)  // 12:48, UTC+2
         XCTAssertEqual(refused.filter { BrainBarMenuPresenter.entry(for: $0, c) != nil }, [])
@@ -814,6 +829,7 @@ final class BrainBarMenuInvariantTests: XCTestCase {
             "Started yesterday at 23:40.", "2 things need you", "The last 2 backups didn’t finish", "Nightly check-up failed 3 nights",
             "Last backup today at 04:00.", "Catching up on new conversations and backups", "100% done.", "0% done, about 13:05.",
             "Its queue hasn’t shrunk in over 2 minutes.", "Its queue hasn’t shrunk.",
+            "1 file from Codex.", "7 files.", "Some files from Codex, Cursor and T3 Code.", "Not in any backup yet: 12 files from Codex, Cursor and 3 others.", "2 files from another tool.",
         ]
         XCTAssertEqual(accepted.filter { BrainBarMenuPresenter.entry(for: $0, c) == nil }, [])
         // The round trip (P2c): Feb 29 of a leap year, a month and day a year ago, the clamp's own largest hour count; odd numbers
@@ -1002,6 +1018,8 @@ final class BrainBarMenuInvariantTests: XCTestCase {
         ("Claude’s sessions", "saving"), ("Codex’s sessions", "saving"), ("Grok Build’s sessions", "saving"), ("Antigravity’s sessions", "saving"),
         ("Saves are ", "saving"), ("Agents can’t search memory", "search"), ("Search failed a check", "search"),
         ("The local copy", "backups"), ("The Google Drive copy", "backups"), ("The conversations copy", "backups"),
+        ("No verified copy of your conversations", "backups"),
+        ("Some conversations aren’t in the backup", "backups"), ("BrainBar can’t confirm that every conversation", "backups"),
         ("Not enough room for the next backup", "backups"), ("Room for backups", "backups"),
     ]
 
@@ -1170,6 +1188,23 @@ final class BrainBarMenuInvariantTests: XCTestCase {
         var lagNotice: Bool {
             c.lagSeverity == .noticeWhileDraining && draining && (c.verdict?.checks ?? []).allSatisfy { $0.state != .red || $0.name == "ingest" }
         }
+        /// C2: for each red `transcripts` that reports files in no backup, those files in words; nil inside when it names none
+        /// (the check could not look everywhere). Only the tools the enumerated captures carry have names here.
+        var missing: [String?] {
+            let names = ["Codex": "Codex", "Cursor": "Cursor", ".newagent": "another tool"]
+            return named("transcripts").filter { $0.state == .red }.compactMap(\.gap).map { gap in
+                if gap.files == nil, gap.tools.isEmpty { return nil }
+                let from = gap.tools.isEmpty ? "" : " from " + gap.tools.map { names[$0] ?? "?" }.joined(separator: " and ")
+                return (gap.files.map { "\($0) files" } ?? "some files") + from
+            }
+        }
+        /// A red conversations copy: late only by its own age, none only when BrainLayer says so, and otherwise nobody knows.
+        func lateCopy(_ k: Check) -> Bool { k.ageS.map { $0 > k.thresholdS ?? .infinity } == true && k.gap?.late != false }
+        func noCopy(_ k: Check) -> Bool { k.ageS == nil && k.cause == "no_copy" }
+        var redConversations: [Check] { named("transcripts").filter { $0.state == .red } }
+        var unsure: Bool {
+            missing.contains(nil) || redConversations.contains { $0.gap == nil && !lateCopy($0) && !noCopy($0) }
+        }
         var stopped: Bool { red("ingest") && c.watcher.map { $0.readable && !$0.fresh } == true }
         var lagSize: String? { (c.watcher?.catchUp?.bytesBehind ?? c.watcher?.lagBytes).flatMap(BrainBarMenuInvariantTests.sizeWords) }
         var lagSpan: String? { c.lagEpisodeStart.flatMap { BrainBarMenuInvariantTests.spanWords(c.now.timeIntervalSince($0)) } }
@@ -1270,7 +1305,19 @@ final class BrainBarMenuInvariantTests: XCTestCase {
         "B4": { f, _ in f.amber("search") },
         "C1.local": { f, _ in f.red("backup_local") },
         "C1.drive": { f, _ in f.red("backup_offsite") && f.every("drive_auth") { $0.state == .green } },
-        "C1.conversations": { f, _ in f.red("transcripts") && f.every("drive_auth") { $0.state == .green } },
+        "C1.conversations": { f, _ in
+            f.every("drive_auth") { $0.state == .green } && f.redConversations.contains(where: f.lateCopy)
+        },
+        "C1.conversationsToo": { f, _ in
+            f.every("drive_auth") { $0.state == .green } && f.redConversations.contains(where: f.lateCopy)
+        },
+        "C1.none": { f, _ in f.redConversations.contains(where: f.noCopy) },
+        "C1.noneToo": { f, _ in f.redConversations.contains(where: f.noCopy) },
+        "C2.missing": { f, _ in f.missing.contains { $0 != nil } },
+        "C2.files": { f, v in f.missing.contains { $0.map { $0.prefix(1).uppercased() + $0.dropFirst() } == v[0] } },
+        "C2.also": { f, v in f.missing.contains(v[0]) },
+        "C2.unconfirmed": { f, _ in f.unsure },
+        "C2.alsoUnconfirmed": { f, _ in f.unsure },
         "C1.newest": { f, v in ["backup_local", "backup_offsite", "transcripts"].contains { f.age([$0], v[0]) } },
         "C4.local": { f, _ in f.amber("backup_local") },
         "C4.drive": { f, _ in f.amber("backup_offsite") },
