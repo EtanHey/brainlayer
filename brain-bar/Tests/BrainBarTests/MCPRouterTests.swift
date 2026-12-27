@@ -2396,6 +2396,39 @@ No results found.
         XCTAssertEqual(try chunkContents(path: path).sorted(), (backlog + ["incoming"]).sorted())
     }
 
+    func testLockedReplayDoesNotGiveAWaitingLineItsNeighboursQueueID() throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("brainbar.db").path
+        let queue = dir.appendingPathComponent("pending-stores.jsonl")
+        let restore = setPendingStoreQueuePath(queue)
+        defer { restore() }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let first = #"{"content":"already stored","queue_id":"known","tags":[],"importance":5,"source":"mcp"}"#
+        let twins = ["one", "two"].map {
+            #"{"content":"same words","project":"\#($0)","chunk_id":"id-\#($0)","tags":["a/b"],"importance":5,"source":"mcp","supersedes":"old-\#($0)"}"#
+        }
+        try (first + "\n").write(to: queue, atomically: true, encoding: .utf8)
+        XCTAssertEqual(db.flushPendingStores().count, 1)
+
+        // The first line only has to be dropped, so the lock is met at the second.
+        try (([first] + twins).joined(separator: "\n") + "\n").write(to: queue, atomically: true, encoding: .utf8)
+        let writer = try openSQLiteConnection(path: path)
+        defer { sqlite3_close(writer) }
+        XCTAssertEqual(sqlite3_exec(writer, "BEGIN IMMEDIATE", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(db.flushPendingStores(busyTimeoutMillis: 1, retries: 0).count, 0)
+        XCTAssertEqual(sqlite3_exec(writer, "ROLLBACK", nil, nil, nil), SQLITE_OK)
+
+        let waiting = try String(contentsOf: queue, encoding: .utf8).split(separator: "\n").map(String.init)
+        XCTAssertEqual(waiting.count, 2, "the stored line is gone, both twins wait")
+        XCTAssertTrue(waiting.last?.contains(#""supersedes":"old-two""#) == true, "a field only Python knows stays")
+
+        XCTAssertEqual(db.flushPendingStores().count, 2, "neither is taken for the other")
+        XCTAssertEqual(try chunkContents(path: path).filter { $0 == "same words" }.count, 2)
+        XCTAssertEqual(db.pendingStoreQueueSnapshot().depth, 0)
+    }
+
     func testTenContendedStoresShareOneRepeatingScanForDamagedLine() throws {
         let dir = makeTempTestDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
