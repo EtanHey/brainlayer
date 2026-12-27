@@ -217,6 +217,27 @@ print("claims:", list(VectorStore._PIDFILE_REFS.values()), pidfile.exists())
     assert not pidfile.exists()
 
 
+def test_exit_and_a_late_close_give_up_a_claim_once(tmp_path, monkeypatch):
+    pidfile_dir = tmp_path / "pidfiles"
+    db_path = tmp_path / "writer.db"
+    monkeypatch.setenv("BRAINLAYER_WRITER_PIDFILE_DIR", str(pidfile_dir))
+    pidfile = _expected_pidfile(pidfile_dir, db_path)
+    at_exit = []
+    monkeypatch.setattr("atexit.register", at_exit.append)
+
+    first = VectorStore(db_path)
+    second = VectorStore(db_path)
+    try:
+        at_exit[1]()
+        second.close()
+        assert VectorStore._PIDFILE_REFS[pidfile.resolve()] == 1
+        assert pidfile.exists()
+    finally:
+        second.close()
+        first.close()
+    assert not pidfile.exists()
+
+
 def test_inherited_pidfile_ref_must_match_current_pid(tmp_path, monkeypatch):
     pidfile_dir = tmp_path / "pidfiles"
     db_path = tmp_path / "writer.db"

@@ -754,21 +754,24 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
     def _release_pidfile_at_exit(self) -> None:
         # The exit list must not hold the store: one dropped without close() kept its
         # database files open, and a closed one its memory, until the process ended.
-        self._pidfile_exit_release = partial(self._drop_pidfile_claim, self._writer_pidfile_path_value)
+        # Exit and a late close() share one claim, so it is given up once.
+        self._writer_pidfile_claim = [self._writer_pidfile_path_value]
+        self._pidfile_exit_release = partial(self._drop_pidfile_claim, self._writer_pidfile_claim)
         atexit.register(self._pidfile_exit_release)
 
     def _release_writer_pidfile(self) -> None:
         if not self._writer_pidfile_acquired:
             return
-        pidfile = getattr(self, "_writer_pidfile_path_value", None)
-        if pidfile is not None:
-            self._drop_pidfile_claim(pidfile)
+        self._drop_pidfile_claim(getattr(self, "_writer_pidfile_claim", []))
         self._writer_pidfile_acquired = False
         atexit.unregister(getattr(self, "_pidfile_exit_release", None))
 
     @classmethod
-    def _drop_pidfile_claim(cls, pidfile: Path) -> None:
+    def _drop_pidfile_claim(cls, claim: list[Path]) -> None:
         with cls._PIDFILE_REFS_LOCK:
+            if not claim:
+                return
+            pidfile = claim.pop()
             refs = cls._PIDFILE_REFS.get(pidfile, 0)
             if refs <= 1:
                 if cls._read_writer_pidfile(pidfile) == os.getpid():
