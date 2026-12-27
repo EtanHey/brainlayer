@@ -12,6 +12,7 @@ import pytest
 
 from brainlayer import queue_io
 from brainlayer.mcp import store_handler
+from brainlayer.pipeline.secret_scrub import merge_scrub_metadata
 
 
 def test_append_reads_no_backlog(tmp_path, monkeypatch, caplog):
@@ -47,6 +48,26 @@ def test_scrub_before_queue_publication(tmp_path, monkeypatch, fallback):
     assert event["chunk_id"] == "stable"
     assert event["content"].startswith("note ")
     assert (event if fallback else event["metadata"])["secret_scrub_redactions"] == ["github"]
+
+
+def test_a_queued_note_keeps_the_provider_names_it_brought(monkeypatch):
+    """The names already there and the new ones, sorted, where the key stood: the line keeps its bytes."""
+    marker = "ghp_" + "a" * 32
+    brought = {"content": "note", "secret_scrub_redactions": ["supabase", "github"], "tags": [marker]}
+    expected = {**brought, "tags": ["[REDACTED:github]"], "secret_scrub_redactions": ["github", "supabase"]}
+    assert json.dumps(queue_io.prepare_store_item(brought)) == json.dumps(expected)
+
+    monkeypatch.setattr("brainlayer.number_mask.enabled", lambda: True)
+    event = {"tags": [marker], "metadata": {"secret_scrub_redactions": ["supabase"], "kept": 1}}
+    masked = queue_io.mask_queue_tags(event)
+    assert json.dumps(masked["metadata"]) == '{"secret_scrub_redactions": ["github", "supabase"], "kept": 1}'
+    # Whatever shape the metadata has, the result is the one every other writer gets.
+    names = {"secret_scrub_redactions": ["github"]}
+    for metadata in (None, {}, [["kept", 1]], {"secret_scrub_redactions": None, "kept": 1}, event["metadata"]):
+        masked = queue_io.mask_queue_tags({"tags": [marker], "metadata": metadata})
+        assert json.dumps(masked["metadata"]) == json.dumps(merge_scrub_metadata(metadata, names))
+    assert queue_io.mask_queue_tags({"tags": [marker]})["metadata"] == names
+    assert "metadata" not in queue_io.mask_queue_tags({"tags": ["plain"]})
 
 
 def _append_during_replay(path, name, blocked):
