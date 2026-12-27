@@ -29,6 +29,8 @@ def test_startup_cpu_only_policy_and_threads_precede_embedder(hotlane, tmp_path,
     monkeypatch.setattr(hotlane.os, "setpriority", setpriority)
     monkeypatch.setattr(hotlane.os, "getpriority", lambda *_: 20)
     monkeypatch.setattr(hotlane, "_sysctl", lambda name: chip if "brand" in name else "10")
+    # The load limit asks the Mac for its cores itself; the Linux CI runner has no answer to that.
+    monkeypatch.setattr("brainlayer.hotlane_budget._performance_cores", lambda: 10)
     if override:
         monkeypatch.setenv("BRAINLAYER_HOTLANE_THREADS", override)
     else:
@@ -55,6 +57,7 @@ def test_startup_cpu_only_policy_and_threads_precede_embedder(hotlane, tmp_path,
     setpriority.assert_called_once_with(os.PRIO_PROCESS, 0, 20)
     receipt = json.loads((tmp_path / "hotlane-budget.json").read_text())
     assert receipt["nice"] == 20 and receipt["threads"] == threads
+    assert receipt["backlog_max_load"] == 20
     assert (tmp_path / "hotlane-cpu.json").is_file()
     assert not samplers[0].worker.is_alive()
 
