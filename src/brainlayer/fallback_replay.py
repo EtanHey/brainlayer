@@ -621,18 +621,21 @@ def enqueue_pending_fallbacks(
         elif not is_already_queued(entry):
             awaiting.append(entry)
     results = []
+    attempted = 0
     for entry in awaiting:
-        if len(results) >= limit:
+        # A refused file stays pending and is met again on every start. It must not use up the bound either.
+        if attempted >= limit:
             break
         if monotonic() >= deadline:
             inventory.held[str(entry.path)] = _BUDGET_REASON
             continue
         try:
-            results.append(
-                queue_entry(entry, enqueue_func=enqueue_func, replayed_by=replayed_by, wait_for_marker=False)
-            )
+            result = queue_entry(entry, enqueue_func=enqueue_func, replayed_by=replayed_by, wait_for_marker=False)
         except _MarkerBusy:
             inventory.held[str(entry.path)] = "marker busy, retry next sweep"
+            continue
+        results.append(result)
+        attempted += result.attempted
 
     counts: dict[str, int] = {}
     for result in results:
@@ -653,7 +656,7 @@ def enqueue_pending_fallbacks(
         "awaiting_queue": len(awaiting),
         "legacy_count": len(inventory.legacy),
         "limit": limit,
-        "attempted": len(results),
+        "attempted": attempted,
         "queued": queued,
         # Files that still need a queue slot after this sweep. Counts the ones the bound did not
         # reach AND the ones that errored -- an errored file is still owed and will be back next
