@@ -2468,3 +2468,92 @@ def test_fallback_replay_information(tmp_path, state, minutes, expected):
     assert [(issue.code, issue.severity) for issue in result.issues if issue.code.startswith("fallback_replay_")] == (
         [(f"fallback_replay_{state}", "info")] if expected else []
     )
+
+
+@pytest.mark.parametrize("snapshot", [False, True])
+@pytest.mark.parametrize(
+    "vectored,total,recent,oldest,unknown",
+    [
+        (9, 0, 0, 0, 0),
+        (2, 2, 1, 23, 1),
+        (0, 4, 2, 24 + 1 / 3600, 1),
+    ],
+)
+def test_vector_coverage_windows(tmp_path, snapshot, vectored, total, recent, oldest, unknown):
+    import apsw
+
+    from brainlayer import doctor
+    from brainlayer.health_check import count_missing_embeddings
+
+    path = tmp_path / "coverage.db"
+    cutoff = NOW - timedelta(hours=24)
+    with closing(apsw.Connection(str(path))) as conn:
+        conn.execute("CREATE TABLE chunk_vectors_rowids(id INTEGER PRIMARY KEY)")
+        conn.execute(
+            "CREATE TABLE chunks(id INTEGER PRIMARY KEY, created_at TEXT, content, archived_at, superseded_by, aggregated_into)"
+        )
+        conn.executemany(
+            "INSERT INTO chunks VALUES(?, ?, ?, ?, ?, ?)",
+            [
+                (1, (cutoff - timedelta(seconds=1)).isoformat(), "old", None, None, None),
+                (2, cutoff.isoformat(), "edge", None, None, None),
+                (3, "2026-06-21T15:00:00+02:00", "offset", None, None, None),
+                (4, None, "unknown", None, None, None),
+                (5, NOW.isoformat(), "archived", "x", None, None),
+                (6, NOW.isoformat(), "superseded", None, "x", None),
+                (7, NOW.isoformat(), "aggregate", None, None, "x"),
+                (8, NOW.isoformat(), "", None, None, None),
+                (9, NOW.isoformat(), None, None, None, None),
+            ],
+        )
+        conn.execute("INSERT INTO chunk_vectors_rowids SELECT id FROM chunks WHERE id <= ?", (vectored,))
+        result = doctor.DoctorResult(NOW.isoformat(), True, 0)
+        doctor._check_vector_coverage(
+            doctor.DoctorConfig(db_path=path, embedding_grace_hours=6), result, NOW, conn if snapshot else None
+        )
+    assert result.missing_vectors == count_missing_embeddings(path) == total
+    assert result.recent_unvectored_chunks == recent
+    issues = {issue.code: issue for issue in result.issues}
+    if not total:
+        assert not issues
+        return
+    assert issues["unvectored_age_unknown"].details == {"count": unknown}
+    assert issues["vector_parity_gap"].details["oldest_age_hours"] == pytest.approx(oldest)
+    assert issues["recent_unvectored_chunks"].details["oldest_age_hours"] == (24 if recent == 2 else 23)
+
+
+def test_vector_coverage_reads_vector_ids_once_per_window(tmp_path):
+    import apsw
+
+    from brainlayer import doctor
+
+    path = tmp_path / "coverage.db"
+    _build_db(path, missing_recent_vector=True)
+    with closing(apsw.Connection(str(path))) as conn:
+        statements = []
+        conn.set_exec_trace(lambda cursor, sql, bindings: statements.append(sql) is None)
+        result = doctor.DoctorResult(NOW.isoformat(), True, 0)
+        doctor._check_vector_coverage(doctor.DoctorConfig(db_path=path), result, NOW, conn)
+    assert result.missing_vectors == result.recent_unvectored_chunks == 1
+    assert len([sql for sql in statements if "chunk_vectors_rowids" in sql.lower()]) == 2
+
+
+def test_vector_coverage_keeps_counts_when_age_check_fails(tmp_path):
+    from brainlayer import doctor
+
+    path = tmp_path / "coverage.db"
+    _build_db(path, missing_recent_vector=True)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("DELETE FROM chunk_vectors_rowids WHERE id = 'doctor-healthy-1'")
+        conn.execute("UPDATE chunks SET created_at = 'invalid'")
+    result = doctor.DoctorResult(NOW.isoformat(), True, 0)
+    doctor._check_vector_coverage(doctor.DoctorConfig(db_path=path), result, NOW, None)
+    assert result.missing_vectors == result.recent_unvectored_chunks == 2
+    assert [(issue.code, issue.severity, issue.message) for issue in result.issues] == [
+        (
+            "recent_vector_coverage_failed",
+            "fatal",
+            "could not check recent vector coverage: Invalid isoformat string: 'invalid'",
+        ),
+        ("vector_parity_failed", "fatal", "could not check vector parity: Invalid isoformat string: 'invalid'"),
+    ]

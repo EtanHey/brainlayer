@@ -712,3 +712,22 @@ def test_control_bad_read_then_absence_preserves_episode_until_valid_read(relay,
     assert relay.run(env["config"]) == 0
     assert _state(env)["hosts"]["m4-max"]["episodes"][f"source-unreadable:{name}"]["open"] is False
     assert _issues(env) == [f"source-unreadable:{name}"]
+
+
+def test_answered_helper_failure_is_only_a_warning_on_the_badge_and_never_pages(relay, env):
+    from brainlayer.health_verdict import Facts, badge_alerts, evaluate
+
+    verdict = evaluate(
+        Facts(
+            now=datetime.now(timezone.utc),
+            search_canary_ok=True,
+            search_helper_failed=True,
+            check_notes={"search": "The search helper keeps failing. BrainBar answered from its own database."},
+        )
+    )
+    search = [item for item in badge_alerts(verdict) if item["code"] == "outcome_search"]
+    assert len(search) == 1 and search[0]["severity"] == "warning"
+    assert "BrainBar answered" in search[0]["message"]
+    _host(env["m4"], active=[(item["code"], item["severity"]) for item in search])
+    assert relay.run(env["config"]) == 0
+    assert not _issues(env)

@@ -44,6 +44,9 @@ def test_eof_deadline_includes_unsent_requests(monkeypatch, backend):
             def fileno(self):
                 return real_pair[0].fileno()
 
+            def getsockopt(self, *args):
+                return real_pair[0].getsockopt(*args)
+
             def send(self, _data):
                 raise BlockingIOError()
 

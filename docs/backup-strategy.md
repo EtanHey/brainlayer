@@ -648,6 +648,15 @@ same action applies.
    **Run step 7 only if the check succeeds, prints `ok` and gives the expected note count**
    (the step 3 count for the snapshot, a known good count for the old store).
 
+   `unable to open database file (14)` does not mean the store is damaged. The `sqlite3` that
+   comes with macOS answers this for a store in WAL mode that was closed cleanly, which the old
+   store can be. **Only if no `brainlayer.db-wal` lies beside it**, check it this way instead. With
+   a `-wal` present this form leaves out the newest notes, so do not use it then.
+
+   ```bash
+   sqlite3 "file:$HOME/.local/share/brainlayer/brainlayer.db?immutable=1" 'PRAGMA integrity_check; SELECT count(*) FROM chunks;'
+   ```
+
    If step 5 or 6 fails, keep all jobs off. Compare the saved listing with `ls -li` in
    both directories. Leave originals still in place alone. If the copy started, move the
    failed copy and its own sidecars to a separate empty directory. Return only the missing

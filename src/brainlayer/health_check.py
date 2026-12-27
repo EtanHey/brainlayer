@@ -10,6 +10,7 @@ import re
 import shlex
 import socket
 import sqlite3
+import stat
 import subprocess
 import threading
 import time
@@ -49,7 +50,7 @@ from .pause import (
 )
 from .retired_services import LEGACY_ENRICHMENT_HOLD_LABEL, RETIRED_ENRICHMENT_LABELS
 from .search_response import search_result_count
-from .socket_hygiene import refuse_production_brainbar_socket
+from .socket_hygiene import refuse_production_brainbar_socket, require_same_user
 from .watcher import default_watch_roots
 
 DEFAULT_SOCKET_PATH = Path("/tmp/brainbar.sock")
@@ -827,7 +828,7 @@ def send_brainbar_search_canary(socket_path: Path, query: str, timeout_seconds: 
             "name": "brain_search",
             "arguments": {"query": query, "num_results": 1},
             # Not an agent's question, also with a --canary-query of its own.
-            "_meta": {"brainlayer/unrecorded": True},
+            "_meta": {"brainlayer/unrecorded": True, "brainlayer/timing": True},
         },
     }
     return _brainbar_request(socket_path, request, timeout_seconds)
@@ -837,8 +838,10 @@ def _brainbar_request(socket_path: Path, request: dict[str, Any], timeout_second
     payload = json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n"
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(timeout_seconds)
-        refuse_production_brainbar_socket(socket_path.expanduser())
-        client.connect(str(socket_path.expanduser()))
+        target = str(socket_path.expanduser())
+        refuse_production_brainbar_socket(target)
+        client.connect(target)
+        require_same_user(client, target)
         client.sendall(payload)
         data = b""
         while not data.endswith(b"\n"):
@@ -969,6 +972,21 @@ def _canary_embed_failure(text: str, result: Any = None) -> str | None:
     return match.group(1) if match else None
 
 
+def _canary_helper_streak(state: dict[str, Any], route: Any) -> int:
+    """Return the streak only on an error. Warmup and unknown routes give no evidence."""
+    if not isinstance(route, dict):
+        return 0
+    server, reason = route.get("s"), route.get("why")
+    if server == "h" or (server == "l" and reason in ("empty_results", "helper_no_limits")):
+        state.pop("canary_helper_failures", None)
+    elif server == "l" and reason == "helper_error":
+        previous = state.get("canary_helper_failures")
+        failures = 1 + (max(0, previous) if type(previous) is int else 0)
+        state["canary_helper_failures"] = failures
+        return failures
+    return 0
+
+
 def _canary_count(text: str, result: Any = None) -> int | None:
     # structuredContent or counted ``- ID:`` rows (#1069); the old unanchored ``N of M shown``
     # match missed every compact answer and could read a header quoted inside a preview.
@@ -1017,6 +1035,32 @@ def _heal_notification_message(action: str, issue_code: str, details: dict[str, 
     return f"{action} for {issue_code}"
 
 
+@dataclass(frozen=True)
+class _StoreHold:
+    reason: str
+    message: str
+
+
+def _store_hold(path: Path) -> _StoreHold | None:
+    # is_file() can hide permission errors as absence. Keep the error kind without the private path.
+    try:
+        mode = path.expanduser().stat().st_mode
+    except FileNotFoundError:
+        return _StoreHold(
+            "store_missing",
+            "the store file is missing; BrainBar is not restarted, because it would start an empty one.",
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        return _StoreHold(
+            "store_inaccessible",
+            f"BrainBar is not restarted because the store could not be checked ({type(exc).__name__}).",
+        )
+    if stat.S_ISREG(mode):
+        return None
+    kind = "a folder" if stat.S_ISDIR(mode) else "a special file"
+    return _StoreHold("store_not_file", f"BrainBar is not restarted because the store path points to {kind}.")
+
+
 def _apply_heals(
     *,
     result: HealthCheckResult,
@@ -1024,6 +1068,7 @@ def _apply_heals(
     issue_details: dict[str, dict[str, Any]] | None = None,
     previous_failures: dict[str, int],
     previous_tripped: set[str],
+    store_hold: _StoreHold | None = None,
     config: HealthCheckConfig,
     command_runner: CommandRunner,
 ) -> tuple[dict[str, int], set[str]]:
@@ -1041,6 +1086,7 @@ def _apply_heals(
             issue_details=issue_details,
             previous_failures=previous_failures,
             previous_tripped=previous_tripped,
+            store_hold=store_hold,
             config=config,
             command_runner=command_runner,
         )
@@ -1082,6 +1128,7 @@ def _apply_heals_with_custody(
     issue_details: dict[str, dict[str, Any]] | None = None,
     previous_failures: dict[str, int],
     previous_tripped: set[str],
+    store_hold: _StoreHold | None = None,
     config: HealthCheckConfig,
     command_runner: CommandRunner,
 ) -> tuple[dict[str, int], set[str]]:
@@ -1114,15 +1161,19 @@ def _apply_heals_with_custody(
         details = issue_details.get(issue_code, {})
         heal_context: dict[str, Any] = {}
         recycle_helper = False
-        if consecutive_failures and issue_code in STORE_DEPENDENT_HEALS and not config.db_path.expanduser().is_file():
+        needs_store = consecutive_failures and issue_code in STORE_DEPENDENT_HEALS
+        if needs_store and store_hold is None:
+            # The store may have disappeared during the canary. Never release a hold within this check.
+            store_hold = _store_hold(config.db_path)
+        if needs_store and store_hold is not None:
             # No restart brings the store back, and restarting BrainBar could create an empty one. An earlier
             # trip or count must not outlive the absence: the first failing round after the return repairs.
             if consecutive_failures >= threshold:
                 hold = {"label": label, "issue_code": issue_code, "consecutive_failures": consecutive_failures}
                 _record_heal_hold(
                     result,
-                    f"heal_backoff:{label}:{issue_code}:store_missing",
-                    {"_type": "heal_backoff", **hold, **details, "reason": "store_missing"},
+                    f"heal_backoff:{label}:{issue_code}:{store_hold.reason}",
+                    {"_type": "heal_backoff", **hold, **details, "reason": store_hold.reason},
                 )
             tripped.discard(key)
             heal_failures[key] = min(consecutive_failures, threshold - 1)
@@ -1529,8 +1580,13 @@ def _queue_heal_summary(
         return f"heal=failing action={failed} heal_failures={failure_count} outcome=command failed"
 
     backoff_prefix = f"heal_backoff:{config.drain_label}:queue_backed_up:"
-    if f"{backoff_prefix}store_missing" in result.actions:
-        return f"heal=skipped heal_failures={failure_count} outcome=store missing; no repair until it is back"
+    for reason, words in (
+        ("store_missing", "store missing"),
+        ("store_inaccessible", "store cannot be read"),
+        ("store_not_file", "store path is not a file"),
+    ):
+        if f"{backoff_prefix}{reason}" in result.actions:
+            return f"heal=skipped heal_failures={failure_count} outcome={words}; no repair until it is back"
     if any(action.startswith(backoff_prefix) for action in result.actions):
         return f"heal=skipped heal_failures={failure_count} outcome=process uninterruptible; backoff active"
 
@@ -1693,12 +1749,15 @@ def _run_health_check_locked(
     heal_issue_labels: dict[str, tuple[str, Path]] = {}
     heal_issue_details: dict[str, dict[str, Any]] = {}
 
+    store_hold = _store_hold(config.db_path)
+
     def add_issue(code: str, severity: str, message: str, *, expected_episode: dict[str, Any] | None = None) -> None:
-        if code == "brain_search_canary_failed" and not config.db_path.expanduser().is_file():
-            message = (
-                f"the store file is missing; BrainBar is not restarted, because it would start an empty one. {message}"
-            )
-            result.canary_status = "store_missing"
+        event_message = message
+        if code == "brain_search_canary_failed" and store_hold is not None:
+            # Keep the raw canary detail local. It may repeat the path from an OS error.
+            event_message = store_hold.message
+            message = f"{store_hold.message} {message}"
+            result.canary_status = store_hold.reason
             expected_episode = None
         result.issues.append(HealthIssue(code, severity, message, expected_episode=expected_episode))
         _emit_heal_event(
@@ -1706,7 +1765,7 @@ def _run_health_check_locked(
                 "_type": "health_issue_detected",
                 "issue_code": code,
                 "severity": severity,
-                "message": message[:500],
+                "message": event_message[:500],
             }
         )
 
@@ -2026,6 +2085,8 @@ def _run_health_check_locked(
         response = socket_request_fn(config.socket_path, config.canary_query, config.socket_timeout_seconds)
         canary_success, text = _canary_text(response)
         embed_failure = _canary_embed_failure(text, response.get("result")) if canary_success else None
+        route = response["result"].get("_meta") if canary_success else None
+        failures = _canary_helper_streak(state, route)
         if embed_failure:
             # The helper answered, but only lexically: its embedding model could not encode.
             # Loud (search check red) but not healed: restarting BrainBar cannot fix a model.
@@ -2045,6 +2106,34 @@ def _run_health_check_locked(
             # This is request liveness, not recall quality: a well-formed empty search
             # proves the request path worked without claiming the corpus should match.
             result.canary_status = "results" if (result.canary_result_count or 0) > 0 else "empty"
+            # A cut with no rows contains only a notice, which the legacy text fallback counts as a hit.
+            if (
+                isinstance(route, dict)
+                and route.get("s") == "l"
+                and route.get("cut") in ("time_limit", "database_error")
+            ):
+                if not search_result_count(text, response["result"]):
+                    result.canary_result_count = 0
+                    result.canary_ok = False
+                    result.canary_status = "retrieval_failed"
+                    add_issue(
+                        "brain_search_canary_failed",
+                        "critical",
+                        "BrainBar stopped searching before returning any rows.",
+                    )
+            if failures:
+                from .health_verdict import Thresholds
+
+                if failures >= Thresholds().canary_red_failures:
+                    if result.canary_ok:
+                        result.canary_status = "helper_failed"
+                    add_issue(
+                        "brain_search_canary_helper_failed",
+                        "critical",
+                        "The search helper keeps failing. BrainBar answered from its own database."
+                        if result.canary_ok
+                        else "The search helper keeps failing.",
+                    )
         else:
             result.canary_ok = False
             result.canary_status = "retrieval_failed"
@@ -2318,6 +2407,7 @@ def _run_health_check_locked(
         issue_details=heal_issue_details,
         previous_failures=previous_heal_failures,
         previous_tripped=previous_tripped,
+        store_hold=store_hold,
         config=config,
         command_runner=command_runner,
     )

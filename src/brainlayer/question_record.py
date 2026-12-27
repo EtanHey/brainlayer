@@ -326,8 +326,8 @@ class Lookup:
     cut: bool = False  # By the clock.
 
 
-# Some answers are the text of two lookups, and a failed one leaves no trace in it. So each lookup says here,
-# beside the answer, how it ended and which notes it found. The answer stays as it is.
+# Some answers are the text of two lookups. The text only says that a half failed, so each lookup says here,
+# beside the answer, how it ended and which notes it found.
 _lookups: ContextVar[list[Lookup] | None] = ContextVar("question_record_lookups", default=None)
 
 

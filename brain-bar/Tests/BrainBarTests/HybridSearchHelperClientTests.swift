@@ -1,4 +1,5 @@
 import Darwin
+import SQLite3
 import XCTest
 @testable import BrainBar
 
@@ -185,6 +186,150 @@ final class HybridSearchHelperClientTests: XCTestCase {
         )
     }
 
+    private func holdUpdateLock(_ fixture: FakeHybridHelperFixture) throws -> Int32 {
+        let fd = open(fixture.directory.path + "/update-custody.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(.EIO) }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            close(fd)
+            throw POSIXError(.EAGAIN)
+        }
+        return fd
+    }
+
+    func testWarmupResumesAfterUpdateWithoutSearch() throws {
+        let fixture = try makeFakeHybridHelperFixture(searchDelay: 0, warmDelay: 0)
+        defer { fixture.cleanup() }
+        let fd = try holdUpdateLock(fixture)
+        defer { close(fd) }
+        let client = HybridSearchHelperClient(
+            socketPath: fixture.socketPath, dbPath: fixture.dbPath, pythonExecutable: fixture.executablePath,
+            environment: [:], readinessTimeout: 10, readinessProbeInterval: 0.02, updateRoot: fixture.directory.path
+        )
+        defer { client.stop() }
+        client.startWarming()
+        XCTAssertFalse(client.isRunning) // Serial queue barrier after the first attempt.
+        XCTAssertEqual(flock(fd, LOCK_UN), 0)
+        XCTAssertTrue(waitUntil(timeout: 15) { client.isReady })
+        XCTAssertTrue(client.isRunning)
+    }
+
+    // Injected retry clock tests
+    private final class RetryClock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var pending: [(DispatchQueue, TimeInterval, DispatchWorkItem)] = []
+
+        func schedule(_ queue: DispatchQueue, _ delay: TimeInterval, _ item: DispatchWorkItem) {
+            lock.withLock { pending.append((queue, delay, item)) }
+        }
+
+        func take() throws -> (DispatchQueue, TimeInterval, DispatchWorkItem) {
+            try lock.withLock {
+                XCTAssertEqual(pending.count, 1)
+                return try XCTUnwrap(pending.isEmpty ? nil : pending.removeFirst())
+            }
+        }
+
+        var isEmpty: Bool { lock.withLock { pending.isEmpty } }
+    }
+
+    private func withDeferredWarmup(
+        warmDelay: TimeInterval = 0,
+        fromSearch: Bool = false,
+        _ body: (HybridSearchHelperClient, RetryClock, Int32, FakeHybridHelperFixture) throws -> Void
+    ) throws {
+        let fixture = try makeFakeHybridHelperFixture(searchDelay: 0, warmDelay: warmDelay)
+        defer { fixture.cleanup() }
+        let fd = try holdUpdateLock(fixture)
+        defer { close(fd) }
+        let clock = RetryClock()
+        let client = HybridSearchHelperClient(
+            socketPath: fixture.socketPath, dbPath: fixture.dbPath, pythonExecutable: fixture.executablePath,
+            environment: [:], readinessTimeout: 10, readinessProbeInterval: 0.02, updateRoot: fixture.directory.path,
+            scheduleWarmupRetry: clock.schedule
+        )
+        defer { client.stop() }
+        if fromSearch {
+            XCTAssertThrowsError(try client.search(arguments: ["query": "blocked"]))
+        } else {
+            client.startWarming()
+        }
+        XCTAssertFalse(client.isRunning)
+        try body(client, clock, fd, fixture)
+    }
+
+    func testBlockedSearchSchedulesOnlyOneRetry() throws {
+        try withDeferredWarmup(fromSearch: true) { client, clock, fd, _ in
+            XCTAssertFalse(clock.isEmpty)
+            XCTAssertThrowsError(try client.search(arguments: ["query": "still blocked"]))
+            let (queue, delay, item) = try clock.take()
+            XCTAssertEqual(delay, 2)
+            XCTAssertEqual(flock(fd, LOCK_UN), 0)
+            queue.async(execute: item)
+            XCTAssertTrue(waitUntil(timeout: 15) { client.isReady })
+            XCTAssertTrue(clock.isEmpty)
+        }
+    }
+
+    func testStopBetweenProbesAfterSecondWarmupRequest() throws {
+        try withDeferredWarmup(warmDelay: 1) { client, clock, fd, fixture in
+            let (queue, _, item) = try clock.take()
+            XCTAssertEqual(flock(fd, LOCK_UN), 0)
+            queue.async(execute: item)
+            XCTAssertTrue(waitUntil(timeout: 15) { client.isRunning })
+            XCTAssertFalse(client.isReady)
+            client.startWarming()
+            let elapsed = ContinuousClock().measure { client.stop() }
+            XCTAssertLessThan(elapsed, .milliseconds(800))
+            XCTAssertFalse(client.isRunning)
+            XCTAssertFalse(client.isReady)
+            let starts = fixture.directory.appendingPathComponent("starts")
+            if FileManager.default.fileExists(atPath: starts.path) {
+                let count = try String(contentsOf: starts, encoding: .utf8)
+                XCTAssertTrue(count.isEmpty || count == "x")
+            }
+            XCTAssertTrue(clock.isEmpty)
+        }
+    }
+
+    func testStopCancelsDeferredWarmup() throws {
+        try withDeferredWarmup { client, clock, fd, _ in
+            let (queue, _, item) = try clock.take()
+            client.stop()
+            XCTAssertTrue(item.isCancelled)
+            XCTAssertEqual(flock(fd, LOCK_UN), 0)
+            queue.async(execute: item)
+            XCTAssertFalse(client.isRunning)
+            XCTAssertTrue(clock.isEmpty)
+        }
+    }
+
+    func testSearchWinsDeferredWarmup() throws {
+        try withDeferredWarmup { client, clock, fd, fixture in
+            let (queue, _, item) = try clock.take()
+            XCTAssertEqual(flock(fd, LOCK_UN), 0)
+            let router = MCPRouter(hybridSearchClient: client)
+            XCTAssertNil(try router.hybridSearchWithinBudget(arguments: ["query": "early"]))
+            XCTAssertTrue(waitUntil(timeout: 15) { client.isReady })
+            XCTAssertTrue(item.isCancelled)
+            queue.async(execute: item)
+            XCTAssertEqual(try client.search(arguments: ["query": "later"]).text, "fake hybrid result")
+            XCTAssertEqual(try String(contentsOf: fixture.directory.appendingPathComponent("starts"), encoding: .utf8), "x")
+            XCTAssertTrue(clock.isEmpty)
+        }
+    }
+
+    func testPersistentUpdateSlowsToOneAttemptPerMinute() throws {
+        try withDeferredWarmup { client, clock, _, _ in
+            for attempt in 1...302 {
+                let (queue, delay, item) = try clock.take()
+                XCTAssertEqual(delay, attempt <= 300 ? 2 : 60)
+                queue.async(execute: item)
+                XCTAssertFalse(client.isRunning)
+            }
+        }
+    }
+    // End injected retry clock tests
+
     func testStartWarmingMarksHelperReadyAfterStatusHandshake() throws {
         let fixture = try makeFakeHybridHelperFixture(searchDelay: 0.01, warmDelay: 0.15)
         defer { fixture.cleanup() }
@@ -209,12 +354,89 @@ final class HybridSearchHelperClientTests: XCTestCase {
         XCTAssertEqual(response.text, "fake hybrid result")
     }
 
+    func testRouterHelperErrorFlagRequiresJSONBooleanTrue() throws {
+        let fixture = try makeFakeHybridHelperFixture(searchDelay: 0, warmDelay: 0)
+        defer { fixture.cleanup() }
+        let db = BrainDatabase(path: fixture.dbPath)
+        defer { db.close(); removeBrainBarTestDatabase(fixture.dbPath) }
+        try db.insertChunk(
+            id: "local-flag-hit", content: "flagfailure found locally", sessionId: "s1",
+            project: "brainlayer", contentType: "assistant_text", importance: 7
+        )
+        let client = HybridSearchHelperClient(
+            socketPath: fixture.socketPath, dbPath: fixture.dbPath,
+            pythonExecutable: fixture.executablePath, environment: [:],
+            socketIOTimeout: 2, readinessTimeout: 5, readinessProbeInterval: 0.02
+        )
+        defer { client.stop() }
+        client.startWarming()
+        XCTAssertTrue(waitUntil(timeout: 5) { client.isReady })
+        let router = MCPRouter(hybridSearchClient: client, hybridSearchBudget: 2)
+        router.setDatabase(db)
+
+        func call(_ arguments: [String: Any]) -> [String: Any] {
+            router.handle([
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": ["name": "brain_search", "_meta": ["brainlayer/timing": true],
+                           "arguments": arguments] as [String: Any]
+            ])
+        }
+
+        func search(_ arguments: [String: Any]) throws -> (String, [String: Any]) {
+            let response = call(arguments)
+            let result = try XCTUnwrap(response["result"] as? [String: Any])
+            XCTAssertNotEqual(result["isError"] as? Bool, true)
+            return try (toolText(response), XCTUnwrap(result["_meta"] as? [String: Any]))
+        }
+
+        let calls = fixture.directory.appendingPathComponent("searches")
+        for query in ["missingflag", "flagfailure"] {
+            for filtered in [false, true] {
+                var arguments: [String: Any] = ["query": query, "num_results": -1]
+                if filtered { arguments["importance_min"] = 3 }
+                let response = call(arguments)
+                let result = try XCTUnwrap(response["result"] as? [String: Any])
+                XCTAssertEqual(result["isError"] as? Bool, true)
+                let advice = "Error: Schema validation error: num_results=-1 must be between 1 and 100"
+                XCTAssertEqual(try toolText(response), advice)
+            }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: calls.path))
+        let (zero, _) = try search(["query": "flagfailure", "num_results": 0])
+        XCTAssertTrue(zero.contains("local-flag-hit"), zero)
+        XCTAssertEqual(try String(contentsOf: calls, encoding: .utf8), "5,")
+
+        let (text, route) = try search(["query": "flagfailure"])
+        XCTAssertTrue(text.contains("local-flag-hit"), text)
+        XCTAssertFalse(text.contains("private helper failure"))
+        XCTAssertEqual(route["why"] as? String, "helper_error")
+        let (_, filtered) = try search(["query": "flagfailure", "importance_min": 3])
+        XCTAssertEqual(filtered["why"] as? String, "helper_error")
+        for query in ["missingflag", "falseflag", "numericflag"] {
+            let (answer, meta) = try search(["query": query])
+            XCTAssertEqual(answer, "fake hybrid result", query)
+            XCTAssertEqual(meta["s"] as? String, "h", query)
+        }
+
+        try db.withSQLiteHandleForTesting { handle in
+            XCTAssertEqual(sqlite3_set_authorizer(handle, { _, action, _, _, _, _ in
+                action == SQLITE_SELECT ? SQLITE_DENY : SQLITE_OK
+            }, nil), SQLITE_OK)
+        }
+        defer { _ = try? db.withSQLiteHandleForTesting { sqlite3_set_authorizer($0, nil, nil) } }
+        let failure = call(["query": "flagfailure"])
+        let result = try XCTUnwrap(failure["result"] as? [String: Any])
+        XCTAssertEqual(result["isError"] as? Bool, true)
+        XCTAssertEqual((result["content"] as? [[String: Any]])?.count, 1)
+        XCTAssertFalse(try toolText(failure).contains("private helper failure"))
+    }
+
     func testRouterBudgetMissDoesNotStopReadyHelperProcess() throws {
         let fixture = try makeFakeHybridHelperFixture(searchDelay: 0.25, warmDelay: 0.0)
         defer { fixture.cleanup() }
         let tempDB = fixture.dbPath
         let db = BrainDatabase(path: tempDB)
-        defer { db.close() }
+        defer { db.close(); removeBrainBarTestDatabase(fixture.dbPath) }
         try db.insertChunk(
             id: "budget-miss-fallback",
             content: "Budget miss fallback content from Swift database",
@@ -264,7 +486,7 @@ final class HybridSearchHelperClientTests: XCTestCase {
         let fixture = try makeFakeHybridHelperFixture(searchDelay: 0, warmDelay: 0)
         defer { fixture.cleanup() }
         let db = BrainDatabase(path: fixture.dbPath)
-        defer { db.close() }
+        defer { db.close(); removeBrainBarTestDatabase(fixture.dbPath) }
         for (id, created) in [("inside", "2026-12-20T09:00:00Z"), ("outside", "2026-11-01T09:00:00Z")] {
             try db.insertChunk(
                 id: id, content: "synthetic \(id) note", sessionId: "s1", project: "p", contentType: "note",
@@ -381,6 +603,8 @@ import socket
 import sys
 import time
 
+with open(os.path.join(os.path.dirname(__file__), "starts"), "a") as starts:
+    starts.write("x")
 socket_path = sys.argv[sys.argv.index("--socket-path") + 1]
 if \(ignoreTerminate ? "True" : "False"):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -409,6 +633,15 @@ while True:
         elif request.get("method") == "brain_search":
             time.sleep(\(searchDelay))
             response = {"ok": True, "text": "fake hybrid result", "metadata": {}}
+            query = request["arguments"]["query"]
+            with open(os.path.join(os.path.dirname(__file__), "searches"), "a") as calls:
+                calls.write(str(request["arguments"].get("num_results")) + ",")
+            if query == "flagfailure":
+                response.update(isError=True, text="private helper failure")
+            elif query == "falseflag":
+                response["isError"] = False
+            elif query == "numericflag":
+                response["isError"] = 1
         else:
             response = {"ok": False, "error": "unsupported"}
         conn.sendall(json.dumps(response).encode("utf-8") + b"\\n")

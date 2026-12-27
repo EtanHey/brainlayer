@@ -311,7 +311,8 @@ drain_supervisor() {
       [directory, endpoint].all? { |info| info.uid == Process.uid && (info.mode & 077) == 0 }
     Timeout.timeout(120) do
       UNIXSocket.open(path) do |socket|
-        abort "Supervisor peer uid differs" unless socket.getpeereid.first == Process.uid
+        peer = socket.getpeereid.first rescue nil
+        abort "Socket peer refused path=#{path.inspect} uid=#{Process.uid} peer_uid=#{peer || "unknown"}" unless peer == Process.uid
         socket.puts(JSON.generate(action: "drain-for-update", owner: pid))
         reply = JSON.parse(socket.gets(65537))
         abort reply.fetch("error", "Unknown supervisor reply") unless reply["components"].is_a?(Hash)

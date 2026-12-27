@@ -4,6 +4,70 @@ import XCTest
 @testable import BrainBar
 
 final class EntityCacheLifetimeTests: XCTestCase {
+    func testInterruptedNamesReadKeepsFullListUntilNextRefresh() throws {
+        try checkInterruptedRefresh(statement: "SELECT id, name FROM kg_entities")
+    }
+
+    func testInterruptedColumnReadKeepsExpiredNamesOutUntilNextRefresh() throws {
+        try checkInterruptedRefresh(statement: "PRAGMA table_info(kg_entities)")
+    }
+
+    private func checkInterruptedRefresh(statement: String) throws {
+        let path = brainBarTestTemporaryDirectory().appendingPathComponent("names-\(UUID()).db").path
+        let db = BrainDatabase(path: path)
+        defer {
+            db.close()
+            removeBrainBarTestDatabase(path)
+        }
+        let cache = EntityCache()
+        defer { XCTAssertEqual(cache.stopAndDrainForTesting(deadline: .now() + 5), .finished) }
+        for name in ["Amber", "Birch", "Cedar", "Dune"] {
+            try db.insertEntity(id: name, type: "person", name: name)
+        }
+        cache.load(from: db)
+        cache.startRefreshTimer(db: db)
+        func ids() -> [String] {
+            cache.detectEntities(in: "Amber Birch Cedar Dune Elm").map(\.id)
+        }
+        XCTAssertEqual(ids(), ["Amber", "Birch", "Cedar", "Dune"])
+        try db.insertEntity(id: "Elm", type: "person", name: "Elm")
+        try db.withSQLiteHandleForTesting { handle in
+            XCTAssertEqual(sqlite3_exec(handle, "UPDATE kg_entities SET expired_at = '2000-01-01' WHERE id = 'Elm'",
+                                        nil, nil, nil), SQLITE_OK)
+            XCTAssertEqual(sqlite3_exec(handle, "UPDATE kg_entities SET name = 'Grove' WHERE id = 'Amber'",
+                                        nil, nil, nil), SQLITE_OK)
+            // Arm only after a row has been delivered. Interrupt once so a fallback
+            // query without the expiry filter would still be able to run.
+            let probe = ReadInterruption(prefix: statement)
+            let context = Unmanaged.passUnretained(probe).toOpaque()
+            defer {
+                sqlite3_progress_handler(handle, 0, nil, nil)
+                sqlite3_trace_v2(handle, 0, nil, nil)
+                withExtendedLifetime(probe) {}
+            }
+            XCTAssertEqual(sqlite3_trace_v2(handle, UInt32(SQLITE_TRACE_ROW), { _, context, stmt, _ in
+                let probe = Unmanaged<ReadInterruption>.fromOpaque(context!).takeUnretainedValue()
+                if let sql = sqlite3_sql(OpaquePointer(stmt)), String(cString: sql).hasPrefix(probe.prefix) {
+                    probe.rows += 1
+                }
+                return 0
+            }, context), SQLITE_OK)
+            sqlite3_progress_handler(handle, 1, { context in
+                let probe = Unmanaged<ReadInterruption>.fromOpaque(context!).takeUnretainedValue()
+                guard probe.rows == 2, !probe.interrupted else { return 0 }
+                probe.interrupted = true
+                return 1
+            }, context)
+            cache.fireRefreshTimerForTesting()
+            XCTAssertTrue(probe.interrupted)
+        }
+        XCTAssertEqual(ids(), ["Amber", "Birch", "Cedar", "Dune"])
+        XCTAssertTrue(cache.detectEntities(in: "Elm Grove").isEmpty)
+        cache.fireRefreshTimerForTesting()
+        XCTAssertEqual(ids(), ["Birch", "Cedar", "Dune"])
+        XCTAssertEqual(cache.detectEntities(in: "Grove").map(\.id), ["Amber"])
+    }
+
     func testCloseWaitsUntilBorrowedSQLiteReadFinishes() throws {
         let root = brainBarTestTemporaryDirectory().appendingPathComponent("brainbar-entity-lifetime-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -103,4 +167,12 @@ private final class ReadGate: @unchecked Sendable {
         self.entered = entered
         self.release = release
     }
+}
+
+private final class ReadInterruption {
+    let prefix: String
+    var rows = 0
+    var interrupted = false
+
+    init(prefix: String) { self.prefix = prefix }
 }

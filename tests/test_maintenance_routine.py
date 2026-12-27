@@ -9,7 +9,7 @@ from pathlib import Path
 import apsw
 import pytest
 
-from tests._clock import patch_clock
+from tests._clock import patch_clock, service_exit_clock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -946,8 +946,12 @@ def test_maintenance_aborts_before_db_work_when_launchd_state_is_unsafe(tmp_path
     monkeypatch.setattr(maintenance, "_bootout_service", lambda _service: False)
     monkeypatch.setattr(maintenance, "_service_is_loaded", lambda _service, **kwargs: True)
     monkeypatch.setattr(maintenance, "run_command", lambda args, **kwargs: subprocess.CompletedProcess(args, 0, "", ""))
+    elapsed = service_exit_clock(monkeypatch, maintenance)
+    stopped = {}
     with pytest.raises(maintenance.MaintenanceAbort, match="failed to quiesce launchd service fleet-watchdog"):
-        maintenance._quiesce_services(("watch",), {})
+        maintenance._quiesce_services(("watch",), stopped)
+    assert elapsed() == 45
+    assert stopped["fleet-watchdog"] is False
 
 
 def test_maintenance_body_error_reports_resume_failures_as_exception_note(tmp_path, monkeypatch):

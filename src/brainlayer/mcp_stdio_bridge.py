@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import BinaryIO
 
 from .parent_death import install_parent_death_watcher
-from .socket_hygiene import refuse_production_brainbar_socket
+from .socket_hygiene import refuse_production_brainbar_socket, require_same_user
 
 DEFAULT_SOCKET_PATH = "/tmp/brainbar.sock"
 DEFAULT_RECONNECT_MS = 250
@@ -266,12 +266,22 @@ def run_bridge(
     stdout_failed = False
     has_connected_once = False
 
-    def log_reconnect() -> None:
-        nonlocal has_connected_once
-        if has_connected_once:
-            stderr.write(f"brainlayer-mcp-stdio-bridge: reconnected to socket {config.socket_path!r}\n".encode("utf-8"))
-            stderr.flush()
-        has_connected_once = True
+    def diagnostic(message: str) -> None:
+        # Hosts may leave stderr unread. Each short diagnostic is best effort.
+        data = (message + "\n").encode("utf-8", errors="backslashreplace")
+        try:
+            try:
+                fd = stderr.fileno()
+            except (AttributeError, OSError):
+                stderr.write(data)
+                stderr.flush()
+                return
+            poller = select.poll()
+            poller.register(fd, select.POLLOUT)
+            if poller.poll(0):
+                os.write(fd, data)
+        except (OSError, ValueError):
+            pass
 
     def fail_in_flight_requests() -> None:
         nonlocal pending_responses, stdout_failed
@@ -321,19 +331,25 @@ def run_bridge(
             next_connect_at, reconnect_delay = _schedule_reconnect(now, reconnect_delay, config)
             return
         sock = candidate
-        connected = True
-        connecting = False
-        connect_started_at = None
-        reconnect_delay = config.reconnect_ms / 1000
-        log_reconnect()
+        mark_connected()
 
     def mark_connected() -> None:
-        nonlocal connected, connecting, connect_started_at, reconnect_delay
+        nonlocal connected, connecting, connect_started_at, reconnect_delay, has_connected_once
+        assert sock is not None
+        try:
+            require_same_user(sock, config.socket_path, report=diagnostic)
+        except PermissionError:
+            # The peer check reports recovery in place of the generic reconnect line.
+            has_connected_once = False
+            disconnect()
+            return
         connected = True
         connecting = False
         connect_started_at = None
         reconnect_delay = config.reconnect_ms / 1000
-        log_reconnect()
+        if has_connected_once:
+            diagnostic(f"brainlayer-mcp-stdio-bridge: reconnected to socket {config.socket_path!r}")
+        has_connected_once = True
 
     try:
         while True:
@@ -376,7 +392,8 @@ def run_bridge(
             sock_fd: int | None = None
             if sock is not None:
                 sock_fd = sock.fileno()
-                readers.append(sock_fd)
+                if connected:
+                    readers.append(sock_fd)
                 if connecting or pending:
                     writers.append(sock_fd)
 
@@ -425,12 +442,7 @@ def run_bridge(
                     _enqueue_complete_frames(input_buffer, pending, stdin_eof=True)
                     continue
                 if pending_bytes + len(chunk) > config.max_pending_bytes:
-                    stderr.write(
-                        (
-                            f"brainlayer-mcp-stdio-bridge: pending buffer exceeded {config.max_pending_bytes} bytes\n"
-                        ).encode("utf-8")
-                    )
-                    stderr.flush()
+                    diagnostic(f"brainlayer-mcp-stdio-bridge: pending buffer exceeded {config.max_pending_bytes} bytes")
                     return 1
                 input_buffer.extend(chunk)
                 pending_bytes += len(chunk)

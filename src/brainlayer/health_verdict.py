@@ -144,6 +144,7 @@ class Facts:
     check_codes: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     search_store_missing: bool = False
     held_queue_severity: str | None = None
+    search_helper_failed: bool = False
 
 
 @dataclass(frozen=True)
@@ -775,6 +776,8 @@ def evaluate(facts: Facts, prior: Mapping[str, Any] | None = None, thresholds: T
         r = raw[name]
         before = prior_checks.get(name) if isinstance(prior_checks.get(name), Mapping) else {}
         prior_state = before.get("state") if before.get("state") in _RANK else None
+        if name == "search" and prior_state == AMBER and before.get("helper_only") is True:
+            prior_state = GREEN  # The helper warning does not start search recovery hysteresis.
         unknown_ticks = int(before.get("unknown_ticks") or 0)
         good_ticks = int(before.get("good_ticks") or 0)  # consecutive observed good ticks
         deadline = _parse(before.get("catch_up_until"))
@@ -826,13 +829,17 @@ def evaluate(facts: Facts, prior: Mapping[str, Any] | None = None, thresholds: T
                     if deadline is not None and now <= deadline:
                         state = AMBER
                         note = f"{note}; Mac was not running, catch-up run has until {_iso(deadline)}"
+        # Apply after recovery so an answered fallback still advances the real search counter.
+        if name == "search" and facts.search_helper_failed and state == GREEN:
+            state = AMBER
+            r.keep["helper_only"] = True
         if r.clock is not None and r.amber_s is not None and r.threshold_s is not None and state == r.state:
             since_at = r.clock + timedelta(
                 seconds=r.threshold_s if state == RED else r.amber_s if state == AMBER else 0
             )
             since = _iso(since_at)
         else:
-            since = before.get("since") if state == prior_state and before.get("since") else _iso(now)
+            since = before.get("since") if state == before.get("state") and before.get("since") else _iso(now)
         state_checks[name] = {
             "state": state,
             "since": since,

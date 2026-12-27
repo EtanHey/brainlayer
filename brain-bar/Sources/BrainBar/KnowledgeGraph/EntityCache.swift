@@ -1,4 +1,6 @@
+import BrainBarLifecycle
 import Foundation
+import os
 import SQLite3
 
 final class EntityCache: @unchecked Sendable {
@@ -28,7 +30,16 @@ final class EntityCache: @unchecked Sendable {
     }
 
     private static func readNames(_ db: OpaquePointer) -> [String: DetectedEntity]? {
-        let columns = Self.tableColumns(db)
+        // Keep a cursor open across both reads to pin SQLite's implicit snapshot.
+        // Finalizing it leaves any transaction owned by the caller alone.
+        var snapshot: OpaquePointer?
+        let prepared = sqlite3_prepare_v2(db, "SELECT 1 FROM sqlite_schema LIMIT 1", -1, &snapshot, nil)
+        guard prepared == SQLITE_OK else { return failedRead("snapshot", prepared) }
+        defer { sqlite3_finalize(snapshot) }
+        let first = sqlite3_step(snapshot)
+        guard first == SQLITE_ROW else { return failedRead("snapshot", first) }
+
+        guard let columns = tableColumns(db) else { return nil }
         var filters = columns.contains("status") ? ["COALESCE(status, 'active') = 'active'"] : []
         if columns.contains("expired_at") { filters.append("expired_at IS NULL") }
         filters.append(columns.contains("user_verified")
@@ -36,12 +47,15 @@ final class EntityCache: @unchecked Sendable {
             : "NOT (id LIKE 'digest-entity-%' AND entity_type = 'concept')")
         let sql = "SELECT id, name FROM kg_entities WHERE " + filters.joined(separator: " AND ")
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK
-        else { return nil }
+        let result = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+        guard result == SQLITE_OK else { return failedRead("names", result) }
         defer { sqlite3_finalize(stmt) }
 
         var newMap: [String: DetectedEntity] = [:]
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        while true {
+            let step = sqlite3_step(stmt)
+            if step == SQLITE_DONE { return newMap }
+            guard step == SQLITE_ROW else { return failedRead("names", step) }
             guard let idPtr = sqlite3_column_text(stmt, 0),
                   let namePtr = sqlite3_column_text(stmt, 1) else { continue }
             let id = String(cString: idPtr)
@@ -53,20 +67,30 @@ final class EntityCache: @unchecked Sendable {
                 newMap[key]?.additionalIDs.append(id)
             }
         }
-
-        return newMap
     }
 
-    private static func tableColumns(_ db: OpaquePointer) -> Set<String> {
+    private static func tableColumns(_ db: OpaquePointer) -> Set<String>? {
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "PRAGMA table_info(kg_entities)", -1, &stmt, nil) == SQLITE_OK else { return [] }
+        let result = sqlite3_prepare_v2(db, "PRAGMA table_info(kg_entities)", -1, &stmt, nil)
+        guard result == SQLITE_OK else { return failedRead("columns", result) }
         defer { sqlite3_finalize(stmt) }
         var columns = Set<String>()
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        while true {
+            let step = sqlite3_step(stmt)
+            if step == SQLITE_DONE { return columns }
+            guard step == SQLITE_ROW else { return failedRead("columns", step) }
             guard let namePtr = sqlite3_column_text(stmt, 1) else { continue }
             columns.insert(String(cString: namePtr))
         }
-        return columns
+    }
+
+    private static let logger = BrainBarLog.logger("entity-cache")
+
+    private static func failedRead<T>(_ part: String, _ code: Int32) -> T? {
+        // Public on purpose (fixed text only): NSLog text is redacted in the unified log.
+        let reason = String(cString: sqlite3_errstr(code))
+        logger.error("refresh failed at \(part, privacy: .public) (SQLite \(code, privacy: .public): \(reason, privacy: .public)), keeping previous names")
+        return nil
     }
 
     func startRefreshTimer(db: BrainDatabase) {

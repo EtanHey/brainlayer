@@ -37,7 +37,7 @@ from ..search_repo import (
     _source_class_where,
     _temporal_current_clause,
 )
-from ..socket_hygiene import refuse_production_brainbar_socket
+from ..socket_hygiene import refuse_production_brainbar_socket, require_same_user
 from ..source_visibility import is_hidden_source_class
 
 if TYPE_CHECKING:
@@ -305,6 +305,7 @@ def _forward_to_helper(sock_path: str, query: str, **kwargs) -> dict[str, Any]:
         client.settimeout(_HELPER_SOCKET_TIMEOUT_SECONDS)
         refuse_production_brainbar_socket(sock_path)
         client.connect(sock_path)
+        require_same_user(client, sock_path)
         client.sendall(json.dumps(request).encode("utf-8") + b"\n")
         buffer = b""
         while b"\n" not in buffer:
@@ -839,14 +840,21 @@ def _kg_facts_sql(
         return None  # The implicit route reports the failure once, even without a card.
 
 
-def _answer_part(result: Any) -> list:
-    """The text blocks one lookup gives to an answer made of two. A failed lookup gives none.
-
-    An error result cannot be listed: without this check it took the other lookup's answer down with it.
-    """
-    if isinstance(result, tuple):
-        result = result[0]
-    return result if isinstance(result, list) else []
+def _combined_answer(first: Any, notes: Any, missing_first: str):
+    """Join successful text blocks, preserving the first error if neither lookup succeeded."""
+    # Errors are PlainResult in the helper and CallToolResult in the library.
+    # Success is a list (possibly empty) or a pair of that list and structured data.
+    if isinstance(first, tuple):
+        first = first[0]
+    if isinstance(notes, tuple):
+        notes = notes[0]
+    if isinstance(first, list) and isinstance(notes, list):
+        return [*first, *notes]
+    if not isinstance(first, list) and not isinstance(notes, list):
+        return first
+    if isinstance(first, list):
+        return [*first, _text_content("Could not retrieve related notes. Try again for the full answer.")]
+    return [*notes, _text_content(f"{missing_first} Try again for the full answer.")]
 
 
 async def _brain_search(
@@ -1171,7 +1179,7 @@ async def _brain_search_dispatch(
             consumer_scope=consumer_scope,
             flat_scan=brainbar_helper_fast_profile,
         )
-        return [*_answer_part(regression_result), *_answer_part(recall_result)]
+        return _combined_answer(regression_result, recall_result, "Could not check the file for regressions.")
 
     if allow_file_route and file_path is not None:
         timeline = await _file_timeline(file_path=file_path, project=project, limit=50, consumer_scope=consumer_scope)
@@ -1184,7 +1192,7 @@ async def _brain_search_dispatch(
             consumer_scope=consumer_scope,
             flat_scan=brainbar_helper_fast_profile,
         )
-        return [*_answer_part(timeline), *_answer_part(recall_result)]
+        return _combined_answer(timeline, recall_result, "Could not read the file's full history.")
 
     extracted_file = None if fan_out else _extract_file_path(query)
     if extracted_file:
@@ -1231,7 +1239,7 @@ async def _brain_search_dispatch(
             consumer_scope=consumer_scope,
             flat_scan=brainbar_helper_fast_profile,
         )
-        return [*_answer_part(ctx), *_answer_part(think_result)]
+        return _combined_answer(ctx, think_result, "Could not read recent activity.")
 
     if allow_special_routes and _query_signals_think(query):
         return await _think(
@@ -2394,7 +2402,7 @@ async def _file_timeline(
         for i, row in enumerate(interactions):
             ts = row.get("timestamp", "?")
             action = row.get("action", "?")
-            session = row.get("session_id", "?")[:8]
+            session = (row.get("session_id") or "?")[:8]
             proj = row.get("project", "?")
             fp = row.get("file_path", file_path)
             output_parts.append(f"{i + 1}. **{action}** `{fp}` at {ts} (session: {session}, project: {proj})")
@@ -2440,7 +2448,7 @@ async def _regression(
         if result["last_success"]:
             ls = result["last_success"]
             parts.append(
-                f"**Last success:** {ls['timestamp']} (session {ls['session_id'][:8]}, branch {ls.get('branch', '?')})\n"
+                f"**Last success:** {ls['timestamp']} (session {(ls['session_id'] or '?')[:8]}, branch {ls.get('branch', '?')})\n"
             )
         else:
             parts.append("**No successful operations found**\n")

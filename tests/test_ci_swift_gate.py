@@ -257,7 +257,7 @@ def test_linux_skip_path_runs_only_os_neutral_steps():
         for step in job["steps"]
         if step.get("if") in (None, "needs.changes.outputs.brain_bar != 'true'")
     ]
-    assert on_skip_path == ["actions/checkout@v4", 'echo "no brain-bar changes — swift build/test skipped"']
+    assert on_skip_path == ['echo "no brain-bar changes — swift build/test skipped"']
 
 
 def test_swift_required_gate_has_a_bounded_job_timeout():

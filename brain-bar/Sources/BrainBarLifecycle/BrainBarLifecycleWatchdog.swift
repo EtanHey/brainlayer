@@ -443,6 +443,10 @@ public final class BrainBarLifecycleWatchdog: @unchecked Sendable {
     /// our id within `timeout`. A successful connect() is not an answer: the
     /// kernel completes it into the listen backlog even when the daemon is wedged.
     public static func socketAnswersPing(path: String, timeout: TimeInterval) -> Bool {
+        socketAnswersPing(path: path, timeout: timeout, peer: .system)
+    }
+
+    static func socketAnswersPing(path: String, timeout: TimeInterval, peer: SocketPeer) -> Bool {
         let deadline = monotonicNanos() + UInt64(max(0, timeout) * 1_000_000_000)
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
@@ -473,6 +477,7 @@ public final class BrainBarLifecycleWatchdog: @unchecked Sendable {
             }
         }
 
+        guard peer.matchesUser(fd: fd, path: path) else { return false }
         let id = "brainbar-watchdog-probe-\(UUID().uuidString)"
         let body = "{\"jsonrpc\":\"2.0\",\"id\":\"\(id)\",\"method\":\"ping\"}"
         let request = Array("Content-Length: \(body.utf8.count)\r\n\r\n\(body)".utf8)

@@ -88,6 +88,7 @@ CHECK_FOR_CODE = {
     ),
     "brain_search_canary_failed": "search",
     "brain_search_canary_embed_failed": "search",
+    "brain_search_canary_helper_failed": "search",
     **dict.fromkeys(
         (
             "jsonl_backup_attempt_missing",
@@ -763,6 +764,7 @@ def collect_facts(
         oldest_pending_store_at=pending,
         store_canary_ok=canary,
         search_canary_ok=search_canary_fact(result, now),
+        search_helper_failed=any(issue.code == "brain_search_canary_helper_failed" for issue in result.issues),
         embedding_stalled_since=stalled_since,
         embedding_activity=activity,
         embedding_progress_recent=progress_at is not None,
@@ -774,7 +776,7 @@ def collect_facts(
         notes=notes,
         check_notes=context,
         check_codes=codes_by_check(result),
-        search_store_missing=result.canary_status == "store_missing",
+        search_store_missing=result.canary_status in {"store_missing", "store_inaccessible", "store_not_file"},
     )
     state = {"store_canary_seen": canary_seen, "embedding": embedding_state, "drain_paused_seen_at": _iso(pause_seen)}
     state["disk_measurement"] = disk_state

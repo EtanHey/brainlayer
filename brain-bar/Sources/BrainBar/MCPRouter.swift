@@ -172,7 +172,10 @@ final class MCPRouter: @unchecked Sendable {
         let registry = PendingStoreDrainRegistry()
         let backupGate = PendingStoreBackupGate()
         let onFlushed: (@Sendable ([BrainDatabase.FlushedPendingStore]) -> Void)?
-        var stopped = false // Accessed only on the serial drain queue.
+        private let stopLock = NSLock()
+        private var stopping = false
+        var stopped: Bool { stopLock.withLock { stopping } }
+        func stop() { stopLock.withLock { stopping = true } }
 #if DEBUG
         var onScanScheduledForTesting: (@Sendable (Bool) -> Void)?
         var onUnreadableTargetRetryForTesting: (@Sendable (String) -> Void)?
@@ -371,7 +374,7 @@ final class MCPRouter: @unchecked Sendable {
     func finishOwnedWorkForTesting(deadline: DispatchTime) -> FixtureShutdownResult {
         let scheduler = pendingStoreDrainScheduler
         guard drainFixtureQueueForTesting(scheduler.queue, deadline: deadline, work: {
-            scheduler.stopped = true
+            scheduler.stop()
         }) == .finished else { return .timedOut }
         return entityCache.stopAndDrainForTesting(deadline: deadline)
     }
@@ -548,14 +551,14 @@ final class MCPRouter: @unchecked Sendable {
 
     static let pendingStoreDrainJoinTimeout: TimeInterval = 5
 
-    /// Called after backup work joins, from the server request queue. Marking the
-    /// scheduler stopped here also disables delayed retries that have not fired.
-    ///
-    /// Returns false when a drain already on the queue outlived `deadline`. A drain
-    /// can block without limit in the pending-store `flock`, which the Python side
-    /// takes too, so the join is bounded. The stop marker still runs once that drain
-    /// ends, ahead of any retry it schedules, because the queue is serial. On false
-    /// the caller must not close the write handle the drain is using.
+    /// Close admission before shutdown waits for append receipts. A delayed pass
+    /// can otherwise take the queue lock while those receipts are still outstanding.
+    func stopSchedulingPendingStores() {
+        pendingStoreDrainScheduler.stop()
+    }
+
+    /// Join active work before closing the writer. A cross-process lock can
+    /// outlive the deadline, in which case the caller must leave the handle open.
     @discardableResult
     func stopPendingStoreDrains(
         deadline: DispatchTime = .now() + MCPRouter.pendingStoreDrainJoinTimeout
@@ -564,9 +567,10 @@ final class MCPRouter: @unchecked Sendable {
         // Cleanup already joined the backup worker. Its normal gate-release
         // callback is queued behind cleanup on the server queue, so release here
         // before joining a drain that may be waiting at that gate.
+        scheduler.stop()
         scheduler.backupGate.finishBackup()
         let joined = DispatchGroup()
-        scheduler.queue.async(group: joined) { scheduler.stopped = true }
+        scheduler.queue.async(group: joined) {}
         let finished = joined.wait(timeout: deadline) == .success
         entityCache.stopRefreshTimer()
         return finished
@@ -623,14 +627,17 @@ final class MCPRouter: @unchecked Sendable {
             scheduler.backupGate.withDrain {
                 let flushedStores = db.flushPendingStores(
                     busyTimeoutMillis: mcpStoreBusyTimeoutMillis,
-                    retries: mcpStoreRetries
+                    retries: mcpStoreRetries,
+                    shouldReplay: { !scheduler.stopped && !scheduler.backupGate.isBackupRequested }
                 )
                 if !flushedStores.isEmpty {
                     scheduler.onFlushed?(flushedStores)
                 }
-                guard let retryKey, db.isOpen, db.pendingStoreQueueSnapshotIfReadable()?.depth != 0 else { return }
+                guard !scheduler.stopped, let retryKey, db.isOpen, db.pendingStoreQueueSnapshotIfReadable()?.depth != 0 else { return }
                 scheduleScannedQueueFlush(
-                    scheduler: scheduler, db: db, delay: min(delay * 2, 60), retryKey: retryKey
+                    scheduler: scheduler, db: db,
+                    delay: flushedStores.isEmpty ? min(delay * 2, 60) : pendingStoreDrainInitialDelay,
+                    retryKey: retryKey
                 )
                 rescheduled = true
             }
@@ -672,12 +679,18 @@ final class MCPRouter: @unchecked Sendable {
         return UnreadSearch(agentID: agentID, reader: handleLock.withLock { readDatabase ?? database })
     }
 
+    // Run only write on the append queue. Finish belongs back on the request
+    // queue, where it can schedule replay and format the normal receipt.
+    typealias AppendFinish = (Result<BrainDatabase.QueueReceipt, Error>) -> [String: Any]
+    typealias SubmitAppend = (@escaping BrainDatabase.AppendWork, @escaping AppendFinish) -> Void
+
     /// Handle a parsed JSON-RPC request and return a response.
     /// Returns empty dict for notifications (no id).
     func handle(
         _ request: [String: Any],
         session: PaletteSession? = nil,
         deferStoreForBackup: Bool = false,
+        submitAppend: SubmitAppend? = nil,
         unread: UnreadSearch? = nil
     ) -> [String: Any] {
         let paletteSession = session ?? defaultPaletteSession
@@ -703,6 +716,7 @@ final class MCPRouter: @unchecked Sendable {
                 params: request["params"] as? [String: Any] ?? [:],
                 session: paletteSession,
                 deferStoreForBackup: deferStoreForBackup,
+                submitAppend: submitAppend,
                 unread: unread
             )
         case "resources/list":
@@ -773,6 +787,7 @@ final class MCPRouter: @unchecked Sendable {
         params: [String: Any],
         session: PaletteSession,
         deferStoreForBackup: Bool = false,
+        submitAppend: SubmitAppend? = nil,
         unread: UnreadSearch? = nil
     ) -> [String: Any] {
         guard let toolName = params["name"] as? String else {
@@ -801,40 +816,22 @@ final class MCPRouter: @unchecked Sendable {
 
         let startedAt = ProcessInfo.processInfo.systemUptime
         if toolName == "brain_recall" { receiptStore.recordAgentRead(toolName: toolName) }
-        // Dispatch to handler
-        do {
-            try Self.validate(arguments: arguments, for: toolName)
-            // NSNumber(1) also casts to Bool. Only a JSON boolean opts in.
-            let meta = params["_meta"] as? [String: Any]
-            func isTrue(_ key: String) -> Bool {
-                (meta?[key] as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } ?? false
-            }
-            let includeTiming = isTrue("brainlayer/timing")
-            let output = try dispatchTool(
-                name: toolName,
-                arguments: arguments,
-                includeTiming: includeTiming,
-                // A bench or a test: `question_record.py` leaves it out of the record of agents'
-                // questions. The answer is the same. Whoever asks for timing is measuring too.
-                unrecorded: includeTiming || isTrue("brainlayer/unrecorded"),
-                session: session,
-                deferStoreForBackup: deferStoreForBackup,
-                unread: unread
-            )
+        func success(_ output: ToolOutput) -> [String: Any] {
             if toolName == "brain_search" || toolName == "brain_store" {
                 let elapsed = Int(max(0, (ProcessInfo.processInfo.systemUptime - startedAt) * 1_000).rounded())
                 let kind: BrainBarOperationReceipt.Kind = toolName == "brain_search" ? .search : .ingest
                 let count = toolName == "brain_search"
                     ? BrainBarOperationReceipt.searchCount(in: output.text)
                     : (output.metadata["stored_new"] as? Bool).map { $0 ? 1 : 0 }
-                receiptStore.record(BrainBarOperationReceipt(kind: kind, durationMillis: elapsed, count: count))
+                self.receiptStore.record(BrainBarOperationReceipt(kind: kind, durationMillis: elapsed, count: count))
             }
-            return toolCallResult(id: id, output: output)
-        } catch {
+            return self.toolCallResult(id: id, output: output)
+        }
+        func failure(_ error: Error) -> [String: Any] {
             if toolName == "brain_search" || toolName == "brain_store" {
                 let elapsed = Int(max(0, (ProcessInfo.processInfo.systemUptime - startedAt) * 1_000).rounded())
                 let kind: BrainBarOperationReceipt.Kind = toolName == "brain_search" ? .search : .ingest
-                receiptStore.record(BrainBarOperationReceipt(
+                self.receiptStore.record(BrainBarOperationReceipt(
                     kind: kind, durationMillis: elapsed, count: nil, failed: true
                 ))
             }
@@ -848,6 +845,42 @@ final class MCPRouter: @unchecked Sendable {
                     "isError": true
                 ] as [String: Any]
             ]
+        }
+        // Dispatch to handler
+        do {
+            try Self.validate(arguments: arguments, for: toolName)
+            // NSNumber(1) also casts to Bool. Only a JSON boolean opts in.
+            let meta = params["_meta"] as? [String: Any]
+            func isTrue(_ key: String) -> Bool {
+                (meta?[key] as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } ?? false
+            }
+            let includeTiming = isTrue("brainlayer/timing")
+            if toolName == "brain_store" {
+                switch try handleBrainStore(arguments, session: session, deferForBackup: deferStoreForBackup) {
+                case .ready(let output): return success(output)
+                case .append(let write, let finish):
+                    guard let submitAppend else { return success(finish(try write())) }
+                    submitAppend(write) { result in
+                        switch result {
+                        case .success(let receipt): return success(finish(receipt))
+                        case .failure(let error): return failure(error)
+                        }
+                    }
+                    return [:]
+                }
+            }
+            let output = try dispatchTool(
+                name: toolName,
+                arguments: arguments,
+                includeTiming: includeTiming,
+                // A bench or a test: `question_record.py` leaves it out of the record of agents'
+                // questions. The answer is the same. Whoever asks for timing is measuring too.
+                unrecorded: includeTiming || isTrue("brainlayer/unrecorded"),
+                unread: unread
+            )
+            return success(output)
+        } catch {
+            return failure(error)
         }
     }
 
@@ -894,8 +927,6 @@ final class MCPRouter: @unchecked Sendable {
         arguments: [String: Any],
         includeTiming: Bool,
         unrecorded: Bool,
-        session: PaletteSession,
-        deferStoreForBackup: Bool = false,
         unread: UnreadSearch? = nil
     ) throws -> ToolOutput {
         switch name {
@@ -903,8 +934,6 @@ final class MCPRouter: @unchecked Sendable {
             return try handleBrainSearch(
                 arguments, includeTiming: includeTiming, unrecorded: unrecorded, unread: unread
             )
-        case "brain_store":
-            return try handleBrainStore(arguments, session: session, deferForBackup: deferStoreForBackup)
         case "brain_get_person":
             return try handleBrainGetPerson(arguments)
         case "brain_recall":
@@ -954,7 +983,12 @@ final class MCPRouter: @unchecked Sendable {
         guard let query = args["query"] as? String else {
             throw ToolError.missingParameter("query")
         }
-        let limit = min(args["num_results"] as? Int ?? 5, 100)
+        let requested = args["num_results"] as? Int ?? 5
+        guard requested >= 0 else {
+            throw ToolError.schemaValidation("num_results=\(requested) must be between 1 and 100")
+        }
+        // Match the Python helper's zero default even when searching locally.
+        let limit = requested == 0 ? 5 : min(requested, 100)
         let project = args["project"] as? String
         let source = args["source"] as? String
         let tag = (args["tag"] as? String).flatMap { $0.isEmpty ? nil : $0 }
@@ -1381,11 +1415,16 @@ final class MCPRouter: @unchecked Sendable {
         return arguments
     }
 
+    private enum StorePlan {
+        case ready(ToolOutput)
+        case append(BrainDatabase.AppendWork, (BrainDatabase.QueueReceipt) -> ToolOutput)
+    }
+
     private func handleBrainStore(
         _ args: [String: Any],
         session: PaletteSession,
         deferForBackup: Bool = false
-    ) throws -> ToolOutput {
+    ) throws -> StorePlan {
         guard let content = args["content"] as? String else {
             throw ToolError.missingParameter("content")
         }
@@ -1422,10 +1461,8 @@ final class MCPRouter: @unchecked Sendable {
                 callerModel: callerModel
             )
         }
-        let preflight = db.pendingStorePreflight()
-        let retryDrain = { self.scheduleDrainForExistingPendingStores(db: db) }
         do {
-            switch try db.storeOrQueueWithinBudget(
+            switch try db.prepareStoreWithinBudget(
                 content: content,
                 tags: tags,
                 importance: importance,
@@ -1437,15 +1474,10 @@ final class MCPRouter: @unchecked Sendable {
                 retries: Self.mcpStoreRetries
             ) {
             case .stored(let stored):
-                let flushedStores: [BrainDatabase.FlushedPendingStore]
-                if preflight == .contended {
-                    retryDrain()
-                    flushedStores = []
-                } else {
-                    flushedStores = db.flushPendingStores(onRequestLockFailure: retryDrain)
-                }
-                announceFlushed(flushedStores)
-                return ToolOutput(
+                // Even inspecting the queue takes its exclusive lock. Let the serial
+                // scheduler inspect it and own all replay, including during backoff.
+                scheduleDrainForExistingPendingStores(db: db)
+                return .ready(ToolOutput(
                     text: Formatters.formatStoreResult(
                         chunkId: stored.chunkID,
                         // Echo what was stored, not what was sent (#962 review N3):
@@ -1462,38 +1494,29 @@ final class MCPRouter: @unchecked Sendable {
                         "status": stored.outcome.status,
                         "stored_new": stored.outcome.storedNew,
                         "chunk_id": stored.chunkID,
-                        "flushed_count": flushedStores.count,
+                        "flushed_count": 0,
                         "_brainbarStoredChunk": [
                             "chunk_id": stored.chunkID,
                             "rowid": stored.rowID
                         ],
-                        "_brainbarFlushedQueuedChunks": Self.flushedQueuedChunkReceipts(flushedStores)
+                        "_brainbarFlushedQueuedChunks": [] as [[String: Any]]
                     ]
-                )
-            case .queued(let queueID, let queuedAt, let chunkID, let reason):
-                // Mirror the .stored path: even when the current store queues under a
-                // busy DB, drain the existing backlog so prior writes are not stranded.
-                // Exclude the just-queued chunk so it is not immediately re-replayed /
-                // double-stored before its own deferred drain runs.
-                if preflight == .contended { retryDrain() }
-                let flushedStores = preflight == .pending
-                    ? db.flushPendingStores(
-                        excludingChunkIDs: [chunkID],
-                        busyTimeoutMillis: Self.mcpStoreBusyTimeoutMillis,
-                        retries: Self.mcpStoreRetries,
-                        onRequestLockFailure: retryDrain
+                ))
+            case .append(let reason, let write):
+                return .append(write) { [self] receipt in
+                    let (queueID, queuedAt, chunkID) = receipt
+                    schedulePendingStoreDrain(db: db, chunkID: chunkID)
+                    // A target retry ends when its own ID disappears. Keep older
+                    // failed lines on the shared scan even if this append succeeds.
+                    scheduleDrainForExistingPendingStores(db: db)
+                    return queuedBrainStoreOutput(
+                        queueID: queueID,
+                        queuedAt: queuedAt,
+                        chunkID: chunkID,
+                        queuePath: db.pendingStoreQueuePathForReceipt(),
+                        reason: reason
                     )
-                    : []
-                announceFlushed(flushedStores)
-                schedulePendingStoreDrain(db: db, chunkID: chunkID)
-                return queuedBrainStoreOutput(
-                    queueID: queueID,
-                    queuedAt: queuedAt,
-                    chunkID: chunkID,
-                    queuePath: db.pendingStoreQueuePathForReceipt(),
-                    reason: reason,
-                    flushedStores: flushedStores
-                )
+                }
             }
         } catch BrainDatabase.DBError.notOpen {
             return try queueBrainStore(
@@ -1524,6 +1547,7 @@ final class MCPRouter: @unchecked Sendable {
         chunkID: String,
         delay: TimeInterval
     ) {
+        guard !scheduler.stopped else { return }
         let drainKey = "\(ObjectIdentifier(db).hashValue):\(chunkID)"
         guard scheduler.registry.insert(drainKey) else { return }
 
@@ -1576,11 +1600,13 @@ final class MCPRouter: @unchecked Sendable {
 
         let flushedStores = db.flushPendingStores(
             busyTimeoutMillis: mcpStoreBusyTimeoutMillis,
-            retries: mcpStoreRetries
+            retries: mcpStoreRetries,
+            shouldReplay: { !scheduler.stopped && !scheduler.backupGate.isBackupRequested }
         )
         if !flushedStores.isEmpty {
             scheduler.onFlushed?(flushedStores)
         }
+        guard !scheduler.stopped else { return }
         guard let after = db.pendingStoreQueueSnapshotIfReadable() else {
             reschedulePendingStoreDrain(
                 scheduler: scheduler,
@@ -1649,29 +1675,26 @@ final class MCPRouter: @unchecked Sendable {
         conversationID: String,
         reason: String,
         callerModel: String? = nil
-    ) throws -> ToolOutput {
+    ) throws -> StorePlan {
         guard let dbPath else {
             throw ToolError.noDatabase
         }
-        let queued = try BrainDatabase.queuePendingStore(
-            dbPath: dbPath,
-            content: content,
-            tags: tags,
-            importance: importance,
-            source: source,
-            project: project,
-            conversationID: conversationID,
-            callerModel: callerModel,
-            reason: reason,
-            lockTimeout: BrainDatabase.appendLockTimeout
-        )
-        return queuedBrainStoreOutput(
-            queueID: queued.queueID,
-            queuedAt: queued.queuedAt,
-            chunkID: queued.chunkID,
-            queuePath: BrainDatabase.pendingStoreQueuePathForReceipt(dbPath: dbPath),
-            reason: reason
-        )
+        return .append({
+            try BrainDatabase.queuePendingStore(
+                dbPath: dbPath, content: content, tags: tags, importance: importance, source: source,
+                project: project, conversationID: conversationID, callerModel: callerModel,
+                reason: reason, lockTimeout: BrainDatabase.appendLockTimeout
+            )
+        }) { [self] queued in
+            // Opening the DB or ending the backup may have scanned before this write.
+            if !backupSnapshotInProgress, let db = handleLock.withLock({ database }) {
+                schedulePendingStoreDrain(db: db, chunkID: queued.chunkID)
+            }
+            return queuedBrainStoreOutput(
+                queueID: queued.queueID, queuedAt: queued.queuedAt, chunkID: queued.chunkID,
+                queuePath: BrainDatabase.pendingStoreQueuePathForReceipt(dbPath: dbPath), reason: reason
+            )
+        }
     }
 
     private func queuedBrainStoreOutput(
@@ -1679,8 +1702,7 @@ final class MCPRouter: @unchecked Sendable {
         queuedAt: String,
         chunkID: String,
         queuePath: URL,
-        reason: String = "DB_BUSY",
-        flushedStores: [BrainDatabase.FlushedPendingStore] = []
+        reason: String = "DB_BUSY"
     ) -> ToolOutput {
         let action = Self.deferredQueueAction(for: queuePath)
         return ToolOutput(
@@ -1701,30 +1723,14 @@ final class MCPRouter: @unchecked Sendable {
                     "queue_path": queuePath.path,
                     "action": action
                 ] as [String: Any],
-                "flushed_count": flushedStores.count,
-                "_brainbarFlushedQueuedChunks": Self.flushedQueuedChunkReceipts(flushedStores)
+                "flushed_count": 0,
+                "_brainbarFlushedQueuedChunks": [] as [[String: Any]]
             ]
         )
     }
 
     private static func deferredQueueAction(for queuePath: URL) -> String {
         queuePath.lastPathComponent == "pending-stores.jsonl" ? "queued_for_replay" : "queued_for_drain"
-    }
-
-    /// Replayed items reach subscribers the same way whether a store or the drain replayed them.
-    /// Their tags travel here because the receipts in the answer go to the caller without them.
-    private func announceFlushed(_ flushedStores: [BrainDatabase.FlushedPendingStore]) {
-        guard !flushedStores.isEmpty else { return }
-        pendingStoreDrainScheduler.onFlushed?(flushedStores)
-    }
-
-    private static func flushedQueuedChunkReceipts(_ flushedStores: [BrainDatabase.FlushedPendingStore]) -> [[String: Any]] {
-        flushedStores.map { flushed in
-            [
-                "chunk_id": flushed.storedChunk.chunkID,
-                "rowid": flushed.storedChunk.rowID
-            ] as [String: Any]
-        }
     }
 
     private func handleBrainGetPerson(_ args: [String: Any]) throws -> ToolOutput {

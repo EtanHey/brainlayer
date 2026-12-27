@@ -72,7 +72,7 @@ jobs:
       # write` -- enough to rewrite the ratchet comment itself. Nothing here needs it: every git
       # call in all three jobs is local (`cat-file`, `diff`, `rev-parse`, `rev-list`, `status`) and
       # `gh api` authenticates through $GH_TOKEN, not git's config. CodeRabbit found this on #761.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -155,11 +155,11 @@ jobs:
     outputs:
       report: ${{ steps.measure.outputs.report }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.13'
       - run: pip install .
@@ -172,7 +172,7 @@ jobs:
 
       - name: Retain measured compiled consumer and report
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: watcher-heartbeat-evidence
           path: ${{ runner.temp }}/heartbeat/
@@ -189,17 +189,17 @@ jobs:
     outputs:
       report: ${{ steps.measure.outputs.report }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           path: measured
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           ref: e59cf87142c88db044dd701cf5ee993267c8d090
           path: bug
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.13"
       - name: Install replay import dependencies (no embedding model)
@@ -268,7 +268,7 @@ jobs:
       # Trade-off, stated rather than hidden: a PR that legitimately improves the verifier is
       # measured by the trusted copy, so its own change is reviewed by humans and by the test suite
       # rather than by this row. The step summary says so on every run.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           path: trusted
@@ -418,15 +418,15 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: maxim-lobanov/setup-xcode@v1
+      - uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
         with:
           xcode-version: latest-stable
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
       - name: Build immutable wheel and exercise private installed/native fixtures
@@ -440,7 +440,7 @@ jobs:
             --out "${RUNNER_TEMP}/retirement-report.json"
       - name: Always publish the retirement outcome and raw fixture evidence
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: global-model-retirement
           if-no-files-found: error
@@ -461,11 +461,11 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
-      - uses: maxim-lobanov/setup-xcode@v1
+      - uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
         with:
           xcode-version: latest-stable
       - name: Build real synthetic render binary
@@ -479,7 +479,7 @@ jobs:
             --out "${RUNNER_TEMP}/brainbar-render-report.json"
       - name: Retain synthetic render receipt only
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: brainbar-no-enrichment-render
           path: ${{ runner.temp }}/brainbar-render-report.json
@@ -501,13 +501,13 @@ jobs:
       # A persisted token sitting in `.git/config` would be readable by that backend on a
       # same-repo PR. The same rule the verifier follows -- the gated change must not be handed
       # the means to edit its gate.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 2
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.13"
 
@@ -735,7 +735,7 @@ jobs:
       - name: Read exact-head retirement outcome
         if: ${{ !cancelled() && needs.gate.outputs.retirement != 'false' }}
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: global-model-retirement
           path: ${{ runner.temp }}/retirement
@@ -743,7 +743,7 @@ jobs:
       - name: Download actual-view render receipt
         if: ${{ !cancelled() && needs.gate.outputs.no_enrichment != 'false' }}
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: brainbar-no-enrichment-render
           path: ${{ runner.temp }}/brainbar-render
@@ -751,7 +751,7 @@ jobs:
       - name: Read compiled heartbeat evidence
         if: ${{ !cancelled() && needs.gate.outputs.heartbeat != 'false' }}
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: watcher-heartbeat-evidence
           path: ${{ runner.temp }}/heartbeat

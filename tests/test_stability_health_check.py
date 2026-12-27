@@ -414,6 +414,7 @@ def test_canary_answered_after_5_5_seconds_succeeds_and_reports_latency(tmp_path
                 raise socket.timeout("timed out")
             return json.dumps(_ok_canary(None, "", 0)).encode() + b"\n"
 
+    monkeypatch.setattr("brainlayer.socket_hygiene.peer_uid", lambda _sock: os.getuid())
     monkeypatch.setattr(health_check.socket, "socket", lambda *_args: DelayedSocket())
     db = tmp_path / "brainlayer.db"
     _make_db(db, total=1, vector_rows=1)

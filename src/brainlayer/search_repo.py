@@ -3,6 +3,7 @@
 import copy
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -10,6 +11,7 @@ import time
 import weakref
 from collections import OrderedDict
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -30,6 +32,9 @@ from .scoping import ConsumerScope
 from .source_visibility import THINKING_SOURCE_CLASS, hidden_source_class_sql, hidden_source_classes
 
 _sleep = time.sleep
+
+# Compare markers around each scan so failures in either KNN pass stay local to this execution context.
+_last_knn_count_failure: ContextVar[object | None] = ContextVar("last_knn_count_failure", default=None)
 
 # ── hybrid_search result cache ───────────────────────────────────────────────
 # Caches identical (store, query_text, filters) → results for 60s.
@@ -310,6 +315,23 @@ def _kg_boost_entity_matches(store: Any, query_text: str, *, limit: int = 8) -> 
         if len(matches) >= limit:
             break
     return matches
+
+
+def _optional_table_missing(store: Any, error: Exception, tables: tuple[str, ...]) -> bool:
+    # SQLite uses generic SQLITE_ERROR for a missing table. Only inspect the schema
+    # after that error, never for busy, interrupted or I/O failures.
+    if not isinstance(error, apsw.SQLError):
+        return False
+    try:
+        placeholders = ", ".join("?" for _ in tables)
+        row = (
+            store._read_cursor()
+            .execute(f"SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name IN ({placeholders})", tables)
+            .fetchone()
+        )
+        return row is not None and row[0] < len(tables)
+    except apsw.Error:
+        return False
 
 
 def _kg_linked_chunk_ids_for_query(store: Any, query_text: str, *, entity_limit: int = 8) -> set[str]:
@@ -743,8 +765,12 @@ class SearchMixin:
 
     def get_agent_profile(self, agent_id: str) -> dict[str, Any] | None:
         """Return a validated agent ranking profile, or None when absent/invalid."""
+        return self._read_agent_profile(agent_id)[0]
+
+    def _read_agent_profile(self, agent_id: str) -> tuple[dict[str, Any] | None, bool]:
+        """Return the profile and whether the read failed. Invalid stored values are cacheable."""
         if not agent_id:
-            return None
+            return None, False
         for attempt in range(3):
             try:
                 row = (
@@ -762,16 +788,16 @@ class SearchMixin:
                         _sleep(0.05 * (2**attempt))
                         continue
                     raise
-                return None
+                return None, not _optional_table_missing(self, exc, ("agent_profiles",))
         else:
-            return None
+            return None, False
         if row is None:
-            return None
+            return None, False
         try:
             profile = validate_agent_profile(json.loads(row[0]))
         except (json.JSONDecodeError, TypeError, ValueError):
-            return None
-        return {"agent_id": agent_id, "profile": profile, "updated_at": row[1], "notes": row[2]}
+            return None, False
+        return {"agent_id": agent_id, "profile": profile, "updated_at": row[1], "notes": row[2]}, False
 
     def set_agent_profile(self, agent_id: str, profile: dict[str, Any], notes: str | None = None) -> dict[str, Any]:
         """Validate and persist an agent ranking profile."""
@@ -839,13 +865,10 @@ class SearchMixin:
                 if _is_sqlite_busy_error(exc) and attempt < 2:
                     _sleep(0.05 * (2**attempt))
                     continue
-                if cached_count is not None:
-                    return int(cached_count)
-                return 0
+                _last_knn_count_failure.set(object())
+                break
             except (TypeError, IndexError, ValueError):
-                if cached_count is not None:
-                    return int(cached_count)
-                return 0
+                break
         if cached_count is not None:
             return int(cached_count)
         return 0
@@ -921,6 +944,8 @@ class SearchMixin:
                     break
                 except (apsw.Error, TypeError, IndexError) as exc:
                     if not isinstance(exc, apsw.Error) or not _is_sqlite_busy_error(exc) or attempt == 2:
+                        if isinstance(exc, apsw.Error):
+                            _last_knn_count_failure.set(object())
                         checkpoint_count = 0
                         break
                     _sleep(0.05 * (2**attempt))
@@ -981,6 +1006,8 @@ class SearchMixin:
                     break
                 except (apsw.Error, TypeError, IndexError, ValueError) as exc:
                     if not isinstance(exc, apsw.Error) or not _is_sqlite_busy_error(exc) or attempt == 2:
+                        if isinstance(exc, apsw.Error):
+                            _last_knn_count_failure.set(object())
                         hidden_count = 0
                         break
                     _sleep(0.05 * (2**attempt))
@@ -2101,6 +2128,7 @@ class SearchMixin:
         # A None embedding is an intentional FTS-only fallback: query embedding
         # must never block lexical reads.
         candidate_fetch_count = max(n_results * 3, _MMR_CANDIDATE_LIMIT)
+        count_failure_before = _last_knn_count_failure.get()
         semantic_degraded = False
         if query_embedding is None:
             semantic = {"ids": [[]], "documents": [[]], "metadatas": [[]], "distances": [[]]}
@@ -2197,6 +2225,9 @@ class SearchMixin:
                 binary_index_available=False,
                 candidate_count=len(semantic.get("ids", [[]])[0]),
             )
+
+        # A failed count can shrink the candidate pool just like an incomplete semantic scan.
+        semantic_degraded |= _last_knn_count_failure.get() is not count_failure_before
 
         # Build semantic rank map: chunk_content -> rank
         semantic_ranks = {}
@@ -2958,8 +2989,9 @@ class SearchMixin:
             scored.append((score, cid, doc, meta, dist))
 
         agent_profile = None
+        profile_read_failed = False
         if agent_id:
-            stored_profile = self.get_agent_profile(agent_id)
+            stored_profile, profile_read_failed = self._read_agent_profile(agent_id)
             if stored_profile:
                 agent_profile = stored_profile["profile"]
 
@@ -3004,6 +3036,7 @@ class SearchMixin:
             scored[i] = (score * boost, cid, doc, meta, dist)
 
         # KG boost: chunks linked to entities detected in the query get a score bump
+        kg_boost_failed = False
         if kg_boost and query_text:
             try:
                 kg_linked_ids = _kg_linked_chunk_ids_for_query(self, query_text)
@@ -3018,8 +3051,10 @@ class SearchMixin:
                                 meta,
                                 dist,
                             )
-            except Exception:
-                pass  # KG tables may not exist in all DBs
+            except Exception as exc:
+                kg_boost_failed = not _optional_table_missing(
+                    self, exc, ("kg_entities_fts", "kg_entities", "kg_entity_aliases", "kg_entity_chunks")
+                )
 
         # Penalize literal pre-compact or quarantined signals after all positive boosts.
         # This keeps them discoverable but deprioritizes them in normal ranking.
@@ -3049,10 +3084,14 @@ class SearchMixin:
         # ── Cache store ──────────────────────────────────────────────────────
         # Serve what an interrupted text lookup or a stand-in for the scan left, but never cache it:
         # a cached reply would hide that. A later request may rank it in full.
+        if profile_read_failed or kg_boost_failed:
+            logging.getLogger(__name__).debug("Skipping hybrid search cache after a ranking lookup failure")
         reader_state_after_search = self._reader_cache_state()
         if (
             not fts_incomplete
             and not semantic_degraded
+            and not profile_read_failed
+            and not kg_boost_failed
             and reader_state_before_search is not None
             and reader_state_after_search == reader_state_before_search
         ):

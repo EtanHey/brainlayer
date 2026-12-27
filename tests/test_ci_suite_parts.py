@@ -202,3 +202,106 @@ def test_required_job_is_red_unless_every_part_passed(result):
     assert first["env"] == {"PARTS_RESULT": "${{ needs.test-part.result }}"} and "if" not in first
     done = subprocess.run(["bash", "-e", "-c", first["run"]], env={**os.environ, "PARTS_RESULT": result})
     assert (done.returncode == 0) == (result == "success")
+
+
+def test_unit_failures_are_bounded_without_cancelling_siblings():
+    assert JOBS["test-part"]["strategy"].get("fail-fast") is False
+    args = shlex.split(step("test-part", "Unit tests")["run"])
+    assert "-x" not in args and "--maxfail=20" in args and "-rfE" in args
+
+
+def run_unit_part(tmp_path, number):
+    command = step("test-part", "Unit tests")["run"].replace("${{ matrix.part }}", str(number))
+    args = shlex.split(command.replace("$RUNNER_TEMP", str(tmp_path)))
+    return subprocess.run(
+        [sys.executable, *args[args.index("-m") :]],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(ROOT), "PYTEST_ADDOPTS": ""},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=15,
+    )
+
+
+@pytest.mark.parametrize("number, name", [(2, "a"), (3, "b")])
+def test_failing_part_lists_both_failures_without_a_receipt(tmp_path, number, name):
+    suite = tmp_path / "tests"
+    suite.mkdir()
+    # With part 1 reserved for extra work, two untimed files land in parts 2 and 3.
+    for letter in "ab":
+        (suite / f"test_invented_{letter}.py").write_text(
+            "def test_first(): assert False\ndef test_second(): assert False\n"
+        )
+    result = run_unit_part(tmp_path, number)
+    assert result.returncode == 1, result.stdout
+    summary = result.stdout.partition("short test summary info")[2]
+    for case in ("first", "second"):
+        assert f"FAILED tests/test_invented_{name}.py::test_{case}" in summary
+    assert not (tmp_path / "suite" / f"receipt-{number}.json").exists()
+
+
+def test_verdict_fetches_only_the_validator_after_checking_parts():
+    checkout = JOBS["test"]["steps"][1]
+    assert checkout["uses"] == "actions/checkout@v4"
+    assert checkout.get("with") == {
+        "ref": "${{ github.sha }}",
+        "sparse-checkout": "/scripts/ci/suite_parts.py",
+        "sparse-checkout-cone-mode": False,
+    }
+
+
+def test_failure_survives_later_thread_timeout(tmp_path):
+    suite = tmp_path / "tests"
+    suite.mkdir()
+    (suite / "test_timeout.py").write_text(
+        "import pytest, time\n"
+        "def test_first(): assert False, 'earlier assertion evidence'\n"
+        "@pytest.mark.timeout(1)\ndef test_hang(): time.sleep(60)\n"
+    )
+    result = run_unit_part(tmp_path, 2)
+    assert result.returncode == 1, result.stdout
+    before, timeout, _ = result.stdout.partition("Timeout")
+    assert timeout and "test_hang" in before, result.stdout
+    assert "tests/test_timeout.py::test_first" in before
+    assert "earlier assertion evidence" in before
+    assert not (tmp_path / "suite/receipt-2.json").exists()
+
+
+def test_collection_failure_runs_other_tests_and_stays_red(tmp_path):
+    suite = tmp_path / "tests"
+    suite.mkdir()
+    (suite / "test_bad.py").write_text("raise ImportError('broken import evidence')\n")
+    (suite / "test_good.py").write_text("def test_good(): pass\n")
+    result = run_unit_part(tmp_path, 2)
+    assert result.returncode == 1, result.stdout
+    before, passed, _ = result.stdout.partition("tests/test_good.py::test_good PASSED")
+    assert passed and "broken import evidence" in before, result.stdout
+    assert "tests/test_bad.py" in before
+    assert not (tmp_path / "suite/receipt-2.json").exists()
+
+
+def test_failed_rerun_discards_previous_receipt(tmp_path):
+    suite = tmp_path / "tests"
+    suite.mkdir()
+    (suite / "test_bad.py").write_text("def test_bad(): assert False\n")
+    receipt = tmp_path / "suite/receipt-2.json"
+    receipt.parent.mkdir()
+    receipt.write_text('{"exit": 0}')
+    assert run_unit_part(tmp_path, 2).returncode == 1
+    assert not receipt.exists()
+
+
+def test_isolated_files_run_after_failure_but_upload_requires_success():
+    isolated = step("test-part", "Isolated eval and hook routing tests")
+    assert isolated["if"] == "${{ !cancelled() && matrix.part == 1 }}"
+    args = shlex.split(isolated["run"])
+    assert "-x" not in args and "--maxfail=20" in args and "-rfE" in args
+    assert "if" not in step("test-part", "Hand over what ran")
+
+
+def test_part_one_can_run_after_full_collection_failure():
+    assert step("test-part", "Full collection").get("id") == "collection"
+    assert (
+        step("test-part", "Unit tests")["if"] == "success() || (!cancelled() && steps.collection.outcome == 'failure')"
+    )

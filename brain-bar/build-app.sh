@@ -909,21 +909,7 @@ if [ "$DEV_BUNDLE_BUILD" -eq 0 ]; then
         exit 1
     fi
 
-    python3 - <<'PY' "$SOCKET_PATH"
-import os
-import socket
-import sys
-
-path = sys.argv[1]
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-try:
-    s.connect(path)
-except OSError as exc:
-    print(f"[build-app] ERROR: socket connect failed for {path}: {exc}", file=sys.stderr)
-    raise SystemExit(1)
-finally:
-    s.close()
-PY
+    python3 "$SCRIPT_DIR/Scripts/brainbar_stdio_adapter.py" --socket "$SOCKET_PATH" --check-only
 fi
 
 echo "[build-app] Done: $APP_DIR"

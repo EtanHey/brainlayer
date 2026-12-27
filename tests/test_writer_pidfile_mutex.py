@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
+from unittest.mock import patch
 
 import apsw
 import pytest
@@ -40,6 +41,23 @@ def test_pidfile_created_on_rw_init(tmp_path, monkeypatch):
         pidfile = _expected_pidfile(pidfile_dir, db_path)
         assert pidfile.exists()
         assert _pidfile_pid(pidfile) == str(os.getpid())
+    finally:
+        store.close()
+
+
+def test_writer_pidfile_keeps_start_time_after_one_ps_timeout(tmp_path, monkeypatch):
+    monkeypatch.setenv("BRAINLAYER_WRITER_PIDFILE_DIR", str(tmp_path))
+    store = VectorStore(tmp_path / "writer.db")
+    try:
+        # No /proc entry for this synthetic PID, even on Linux.
+        answers = [
+            subprocess.TimeoutExpired("ps", 1),
+            subprocess.CompletedProcess("ps", 0, "Sun Dec  6 01:02:03 2026\n"),
+        ]
+        with patch("subprocess.run", side_effect=answers) as probe:
+            payload = store._writer_pidfile_payload(99999999)
+        assert probe.call_count == 2
+        assert b"start_time=Sun Dec 6 01:02:03 2026\n" in payload
     finally:
         store.close()
 

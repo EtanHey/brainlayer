@@ -40,6 +40,27 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.42] - 2026-12-28
+
+### Changed
+- `brainlayer doctor` counts missing vectors and checks their age in one pass per time window.
+- Outbound telemetry uses fixed categories, including index stages, plus measurements and short machine hashes. File names and messages stay local.
+- BrainBar retries search helper warm-up automatically after an update, so the first search no longer has to start it.
+- BrainLayer clients verify that local services run as your user before sending a request.
+- BrainBar answers saves without making callers wait for older queued notes to replay.
+
+### Fixed
+- BrainBar's look at its waiting notes no longer makes an empty folder where the store's folder was moved away. The notes are stored once the folder is back.
+- `brainlayer health-check` reports three search helper failures without a successful helper response even when BrainBar still answers.
+- Maintenance and writer locks retry a timed-out process check once on busy Macs.
+- BrainBar falls back to its database when the search helper fails, rejects negative result counts and treats zero as five.
+- Searches that combine two lookups now say which one failed and return the first error if both fail.
+- BrainBar keeps recognizing the last complete list of names when a database refresh is interrupted.
+- Repeating a search after a failed ranking lookup now retries immediately instead of reusing a weaker result for a minute.
+- `reembed-backfill` tries each failed note once, finishes the other notes and exits with code 1 so you can retry.
+- Health checks now report a folder or an access error at the store path and hold repairs until the store returns.
+- BrainBar keeps answering other clients’ pings and searches while a queued save waits for the file lock.
+
 ## [1.6.41] - 2026-12-28
 
 ### Changed

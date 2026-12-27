@@ -22,6 +22,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .paths import mkdir_runtime_directory
+from .socket_hygiene import peer_uid as peer_uid
 from .supervisor_diagnostics import DiagnosticSink, emit
 
 STALL_OVERSHOOT_S = 5.0
@@ -171,15 +172,6 @@ def boot_time() -> str:
             raise OSError(ctypes.get_errno(), "kern.boottime unreadable")
         return ":".join(map(str, struct.unpack_from("qi", stamp)))  # Darwin timeval: long + int.
     return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-
-
-def peer_uid(sock: socket.socket) -> int:
-    if sys.platform == "darwin":
-        uid, gid = ctypes.c_uint(), ctypes.c_uint()
-        if ctypes.CDLL(None, use_errno=True).getpeereid(sock.fileno(), ctypes.byref(uid), ctypes.byref(gid)):
-            raise OSError(ctypes.get_errno(), "getpeereid")
-        return uid.value
-    return struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
 
 
 def reap_groups(groups: set[int], grace: float, *, timeout: float = 20) -> None:

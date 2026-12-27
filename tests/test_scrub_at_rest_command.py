@@ -14,7 +14,7 @@ from typer.testing import CliRunner
 
 from brainlayer.cli import app
 from brainlayer.vector_store import VectorStore
-from tests._clock import patch_clock
+from tests._clock import patch_clock, service_exit_clock
 
 TOKENS = {
     "google_oauth_access": "ya29." + "0" * 24,
@@ -442,6 +442,8 @@ def test_live_failure_resumes_services_and_quiesce_failure_never_writes(db, live
     from brainlayer import maintenance
     from brainlayer.scrub_at_rest import ScrubAtRestError, scrub_at_rest
 
+    elapsed = service_exit_clock(monkeypatch, maintenance)
+
     def fail_stop(service):
         live_guard.events.append(("stop", service))
         if service == "drain":
@@ -453,6 +455,8 @@ def test_live_failure_resumes_services_and_quiesce_failure_never_writes(db, live
     with pytest.raises(ScrubAtRestError):
         scrub_at_rest(db.db_path, allow_live_db=True, expect_rows=live_guard.total)
     assert db.conn.execute("SELECT content FROM chunks").fetchone()[0] == TOKENS["google_oauth_access"]
+    assert elapsed() == 45
+    assert ("resume", "drain") not in live_guard.events
     assert any(e == ("resume", "brainbar-daemon") for e in live_guard.events)
 
 
@@ -868,6 +872,36 @@ def test_exa_cli_survey_and_apply_preserve_example_join_key(db):
         assert db.conn.execute("SELECT * FROM chunks_fts WHERE chunk_id='join-key'").fetchone() == fts_before
 
 
+def _slow_ps(monkeypatch, maintenance, *, always=False):
+    # Force the ps fallback even on Linux, where our own PID has a /proc entry.
+    lookup = maintenance._pid_start_time
+    monkeypatch.setattr(maintenance, "_pid_start_time", lambda pid: lookup(99999999))
+    run = subprocess.run
+    attempts = []
+
+    def slow(args, **kwargs):
+        if args != ["ps", "-o", "lstart=", "-p", "99999999"]:
+            return run(args, **kwargs)
+        attempts.append(kwargs["timeout"])
+        if always or len(attempts) == 1:
+            raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+        return subprocess.CompletedProcess(args, 0, "Sun Dec  6 01:02:03 2026\n")
+
+    monkeypatch.setattr(subprocess, "run", slow)
+    return attempts
+
+
+def test_watchdog_owner_stays_unknown_after_repeated_timeout(db, live_guard, monkeypatch):
+    from brainlayer import maintenance
+
+    attempts = _slow_ps(monkeypatch, maintenance, always=True)
+    with pytest.raises(maintenance.MaintenanceAbort, match="watchdog owner unknown"):
+        maintenance._quiesce_services(("watch",), {})
+    assert len(attempts) == 2
+    assert sum(attempts) <= 4
+    assert not live_guard.events
+
+
 @pytest.mark.parametrize("mode", ["google_oauth", "context7", "exa_labeled"])
 @pytest.mark.parametrize("failure", ["quiesce", "apply"])
 def test_cli_refusal_and_failure_exit_nonzero_with_value_free_detail(db, live_guard, monkeypatch, mode, failure):
@@ -875,6 +909,8 @@ def test_cli_refusal_and_failure_exit_nonzero_with_value_free_detail(db, live_gu
     from brainlayer import scrub_at_rest as module
 
     if failure == "quiesce":
+        elapsed = service_exit_clock(monkeypatch, maintenance)
+        attempts = _slow_ps(monkeypatch, maintenance)
 
         def fail_stop(service):
             if service == "drain":
@@ -900,6 +936,10 @@ def test_cli_refusal_and_failure_exit_nonzero_with_value_free_detail(db, live_gu
     assert "private-diagnostic" not in result.output
     payload = json.loads(result.stdout)
     assert payload["detail"] == expected_detail
+    if failure == "quiesce":
+        assert elapsed() == 45
+        assert ("resume", "drain") not in live_guard.events
+        assert len(attempts) == 2
     assert payload["reason"] == ("quiesce-failed" if failure == "quiesce" else "scrub-failed")
 
 

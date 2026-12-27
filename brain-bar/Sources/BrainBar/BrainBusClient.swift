@@ -1,3 +1,4 @@
+import BrainBarLifecycle
 import Darwin
 import Foundation
 
@@ -7,11 +8,17 @@ protocol BrainBusEventSource: Sendable {
 
 final class BrainBusClient: BrainBusEventSource, @unchecked Sendable {
     private let socketPath: String
+    private let peer: SocketPeer
     private let reconnectDelay: TimeInterval
     private let queue = DispatchQueue(label: "com.brainlayer.brainbar.brain-bus-client")
 
-    init(socketPath: String = BrainBarServer.defaultSocketPath(), reconnectDelay: TimeInterval = 1.0) {
+    init(
+        socketPath: String = BrainBarServer.defaultSocketPath(),
+        reconnectDelay: TimeInterval = 1.0,
+        peer: SocketPeer = .system
+    ) {
         self.socketPath = socketPath
+        self.peer = peer
         self.reconnectDelay = reconnectDelay
     }
 
@@ -20,6 +27,7 @@ final class BrainBusClient: BrainBusEventSource, @unchecked Sendable {
             let run = BrainBusClientRun(
                 socketPath: socketPath,
                 reconnectDelay: reconnectDelay,
+                peer: peer,
                 continuation: continuation
             )
             continuation.onTermination = { @Sendable _ in
@@ -34,6 +42,7 @@ final class BrainBusClient: BrainBusEventSource, @unchecked Sendable {
 
 private final class BrainBusClientRun: @unchecked Sendable {
     private let socketPath: String
+    private let peer: SocketPeer
     private let reconnectDelay: TimeInterval
     private let continuation: AsyncStream<BrainBusEvent>.Continuation
     private let lock = NSLock()
@@ -43,9 +52,11 @@ private final class BrainBusClientRun: @unchecked Sendable {
     init(
         socketPath: String,
         reconnectDelay: TimeInterval,
+        peer: SocketPeer,
         continuation: AsyncStream<BrainBusEvent>.Continuation
     ) {
         self.socketPath = socketPath
+        self.peer = peer
         self.reconnectDelay = reconnectDelay
         self.continuation = continuation
     }
@@ -119,6 +130,10 @@ private final class BrainBusClientRun: @unchecked Sendable {
             let code = errno
             close(fd)
             throw BrainBusClientError.connect(code)
+        }
+        guard peer.matchesUser(fd: fd, path: socketPath) else {
+            close(fd)
+            throw BrainBusClientError.connect(ECONNREFUSED)
         }
         return fd
     }
