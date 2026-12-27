@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
+from brainlayer.eval.enrichment_graders import _spearman as _grader_spearman
 from brainlayer.eval.enrichment_graders import (
     find_banned_summary_pattern,
     grade_candidate,
@@ -379,41 +380,7 @@ def _cohens_kappa(left: Sequence[int], right: Sequence[int]) -> float:
 def _spearman(left: Sequence[float], right: Sequence[float]) -> float:
     if len(left) != len(right):
         raise ValueError("spearman inputs must have the same length")
-    if len(left) < 2:
-        return 1.0
-    return _pearson(_rank(left), _rank(right))
-
-
-def _rank(values: Sequence[float]) -> list[float]:
-    sorted_pairs = sorted((value, index) for index, value in enumerate(values))
-    ranks = [0.0] * len(values)
-    index = 0
-    while index < len(sorted_pairs):
-        end = index + 1
-        while end < len(sorted_pairs) and sorted_pairs[end][0] == sorted_pairs[index][0]:
-            end += 1
-        average_rank = (index + 1 + end) / 2
-        for _, original_index in sorted_pairs[index:end]:
-            ranks[original_index] = average_rank
-        index = end
-    return ranks
-
-
-def _pearson(left: Sequence[float], right: Sequence[float]) -> float:
-    left_mean = sum(left) / len(left)
-    right_mean = sum(right) / len(right)
-    numerator = sum((a - left_mean) * (b - right_mean) for a, b in zip(left, right, strict=True))
-    left_denominator = math.sqrt(sum((a - left_mean) ** 2 for a in left))
-    right_denominator = math.sqrt(sum((b - right_mean) ** 2 for b in right))
-    denominator = left_denominator * right_denominator
-    if denominator == 0:
-        return 0.0
-    rho = numerator / denominator
-    if math.isclose(rho, 1.0):
-        return 1.0
-    if math.isclose(rho, -1.0):
-        return -1.0
-    return rho
+    return _grader_spearman(left, right)
 
 
 def _iter_jsonl(lines: Iterable[str]) -> Iterable[dict[str, Any]]:

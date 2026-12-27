@@ -4,10 +4,12 @@ import SQLite3
 final class EntityCache: @unchecked Sendable {
     struct DetectedEntity {
         let id: String
+        var additionalIDs: [String] = []
+        var ids: [String] { [id] + additionalIDs }
         let name: String
     }
 
-    private var entityMap: [String: (id: String, name: String)] = [:]
+    private var entityMap: [String: DetectedEntity] = [:]
     private var sortedNames: [String] = []
     private let queue = DispatchQueue(label: "com.brainbar.entitycache", attributes: .concurrent)
 
@@ -25,9 +27,10 @@ final class EntityCache: @unchecked Sendable {
         NSLog("[BrainBar] EntityCache loaded: %d entities", newMap.count)
     }
 
-    private static func readNames(_ db: OpaquePointer) -> [String: (String, String)]? {
+    private static func readNames(_ db: OpaquePointer) -> [String: DetectedEntity]? {
         let columns = Self.tableColumns(db)
         var filters = columns.contains("status") ? ["COALESCE(status, 'active') = 'active'"] : []
+        if columns.contains("expired_at") { filters.append("expired_at IS NULL") }
         filters.append(columns.contains("user_verified")
             ? "NOT (id LIKE 'digest-entity-%' AND entity_type = 'concept' AND COALESCE(user_verified, 0) = 0)"
             : "NOT (id LIKE 'digest-entity-%' AND entity_type = 'concept')")
@@ -37,7 +40,7 @@ final class EntityCache: @unchecked Sendable {
         else { return nil }
         defer { sqlite3_finalize(stmt) }
 
-        var newMap: [String: (String, String)] = [:]
+        var newMap: [String: DetectedEntity] = [:]
         while sqlite3_step(stmt) == SQLITE_ROW {
             guard let idPtr = sqlite3_column_text(stmt, 0),
                   let namePtr = sqlite3_column_text(stmt, 1) else { continue }
@@ -45,7 +48,9 @@ final class EntityCache: @unchecked Sendable {
             let name = String(cString: namePtr)
             let key = name.lowercased()
             if newMap[key] == nil {
-                newMap[key] = (id, name)
+                newMap[key] = DetectedEntity(id: id, name: name)
+            } else {
+                newMap[key]?.additionalIDs.append(id)
             }
         }
 
@@ -115,13 +120,13 @@ final class EntityCache: @unchecked Sendable {
         queue.sync {
             for key in sortedNames where key.contains(" ") && queryLower.contains(key) {
                 if let entry = entityMap[key], !matched.contains(key) {
-                    results.append(DetectedEntity(id: entry.id, name: entry.name))
+                    results.append(entry)
                     matched.insert(key)
                 }
             }
             for word in words {
                 if let entry = entityMap[word], !matched.contains(word) {
-                    results.append(DetectedEntity(id: entry.id, name: entry.name))
+                    results.append(entry)
                     matched.insert(word)
                 }
             }

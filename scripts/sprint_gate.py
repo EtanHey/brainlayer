@@ -101,6 +101,9 @@ class MCPClient:
     def request(self, method: str, params: dict | None = None) -> dict:
         self.request_id += 1
         request_id = self.request_id
+        if method == "tools/call":
+            # A gate measures: its searches stay out of the record of agents' questions.
+            params = {**(params or {}), "_meta": {"brainlayer/unrecorded": True}}
         body = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params or {}}
         self.stream.write(json.dumps(body, separators=(",", ":")).encode() + b"\n")
         self.stream.flush()

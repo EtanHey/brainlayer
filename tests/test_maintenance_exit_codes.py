@@ -21,6 +21,7 @@ import pytest
 
 from brainlayer import job_alerts, maintenance
 from brainlayer.drain import BurnDrainResult
+from tests._clock import patch_clock
 
 DEFERRED = 75  # EX_TEMPFAIL
 FAILED = 70  # EX_SOFTWARE
@@ -149,7 +150,7 @@ def test_burn_drain_failure_is_a_failure_exit(scratch, capsys, monkeypatch):
 def test_pathological_search_latency_is_a_failure_exit(scratch, capsys, monkeypatch):
     ticks = iter(range(0, 10_000))
     # Each timed sample spans one deterministic "second": far past the 500 ms failure threshold.
-    monkeypatch.setattr(maintenance.time, "perf_counter", lambda: float(next(ticks)))
+    patch_clock(monkeypatch, maintenance, perf_counter=lambda: float(next(ticks)))
 
     assert maintenance.main(["--light"]) == FAILED
     stdout, _ = _receipts(scratch, capsys)

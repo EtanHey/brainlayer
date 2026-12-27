@@ -334,6 +334,7 @@ final class StatsCollectorTests: XCTestCase {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let db = dir.appendingPathComponent("brainlayer.db").path
+        BrainDatabase(path: db).close()  // The menu's reader never creates a store.
         let state = dir.appendingPathComponent("vector-backlog-state.json")
         func collector() -> StatsCollector {
             StatsCollector(dbPath: db, daemonMonitor: DaemonHealthMonitor(targetPID: ProcessInfo.processInfo.processIdentifier),

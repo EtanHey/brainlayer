@@ -21,6 +21,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from .paths import mkdir_runtime_directory
 from .supervisor_diagnostics import DiagnosticSink, emit
 
 STALL_OVERSHOOT_S = 5.0
@@ -240,7 +241,7 @@ class Custody:
         self.boot = boot_time()
 
     def __enter__(self):
-        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        mkdir_runtime_directory(self.directory, mode=0o700)
         info = self.directory.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise PermissionError("control directory must be owner-only")

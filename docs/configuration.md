@@ -938,6 +938,77 @@ unmasked row can stay beside the new one. Two memories that differ only in a mas
 Python write queue can hold unmasked text until the drain runs, but never unmasked tags: they are masked
 before the file is written.
 
+### Record the questions agents ask
+
+Off by default. It keeps a sample of agents' real `brain_search` questions for a few days, on one Mac, so
+a search change can be tested on them. Add both lines to `~/.config/brainlayer/brainlayer.env`:
+
+```bash
+BRAINLAYER_RECORD_QUESTIONS=on
+BRAINLAYER_RECORD_QUESTIONS_UNTIL=2027-01-11
+```
+
+`BRAINLAYER_RECORD_QUESTIONS` takes `on`, `1`, `true` or `yes`; anything else is off. The second line is the
+last day recorded, as `YYYY-MM-DD` on that Mac's clock. Without a valid last day nothing is recorded, and
+after it recording stops by itself. The search helper looks at the file again for every search, so a change
+needs no restart. BrainBar is started without these names in its environment, so the env file is the place
+for them; it also wins over the environment. An env file that is missing or cannot be read means off.
+
+**What is kept.** One JSON line per search in `question-record/questions.ndjson` beside the store: a number,
+the time the search arrived, the question, the filters (project, tag, source, content class, lowest
+importance, dates) and what is known of the answer. Never the text of a note or of an answer.
+
+| Field | Meaning |
+|---|---|
+| `answer` | `answered`, `failed` or `timed out`. One failed lookup of two behind an answer is enough for `failed` |
+| `returned`, `returned_known` | How many notes came back. When that is not known: `null` and `false`, never 0 |
+| `ids`, `ids_left_out` | The notes' ids. A value without the shape of a note id is only counted |
+| `cut` | The clock stopped a part of the search; `null` when not known |
+| `degraded` | A part was missing for any reason, such as the vector half with a busy model; `null` when it failed |
+| `describes` | The row is about the helper's answer. Whether it reached the agent is not known |
+
+**Private questions are not kept at all.** The whole row goes and counts as `private`. The rule does not guess
+whether the word after a label is a value. It has two lists:
+
+| Words | The row goes |
+|---|---|
+| Real secrets and personal numbers: password, passphrase, passcode, PIN, secret, credential, API or private key, ID number, passport, bank, account number, IBAN, credit card, CVV; the same in Hebrew | when one stands anywhere in the question or a filter, so `where is the password policy` goes too |
+| Words that are ordinary in this work: token, key, code, ID, bearer, and the Hebrew ones | when a sign, a line end or a quote follows the word, when something that looks like a value does (`login code 000000`), or when the question ends in the word and a filter is set |
+
+`why the token is not accepted`, `the cache key` and `exit code 75` stay. A private key, a login in an address
+and a number after an ID or account label cost the row as well. In a question that stays, provider keys and
+long random-looking tokens are replaced, whatever `BRAINLAYER_MASK_PERSONAL_NUMBERS` says. If the check or the
+cleaning fails, nothing is written and the search counts as failed. The rule has limits: plain words right
+after a word of the second list stay, and so do names of people and other private words. Treat the file as
+private.
+
+**Only while it is on.** A search is recorded only if it arrived after the env file's last change, so nothing
+that was asked before you switched it on gets in. Any other edit of that file costs the few searches that
+wait at that moment. The switch, the last day and that change are checked again before the folder is made and,
+under the folder's lock, right before the line and the counts are written. That last check admits the line,
+also at midnight: a line that passed it may reach the disk a moment after the end.
+
+**Never in the way.** The answer leaves first; a thread of its own reads the settings, checks, cleans and
+writes. The search itself does no file work for the record. That thread starts with the helper's first search
+on every Mac, also with recording off; it then looks at the env file once per search and forgets the question.
+At most 64 searches wait, and more are dropped and counted; a helper that stops loses the ones that wait. A
+crash can leave half a line: the next write removes it and counts it as failed. The file stops at 50 MB. The
+folder is `0700` and the file `0600`, links are refused, and neither Time Machine, the nightly backup nor the
+watcher picks them up.
+
+**What is missing.** Only searches that reach the search helper are seen. Searches with `agent_id`,
+`subscriber_id`, `unread_only` or `include_hidden_source_classes`, and those BrainBar answers itself while the
+helper starts, is busy or updates, are not in the file. When BrainBar answers itself after asking the helper
+(the helper was too slow or found nothing), the line describes the helper's answer, not the one the agent got.
+
+Benches and tests are left out when they send [`brainlayer/unrecorded`](mcp-tools.md#brain_search) or ask for
+timings. `scripts/sprint_gate.py`, `scripts/harness_probe.py`, both `scripts/smoke/` clients and the health
+check send it. The search the harness probe has an agent ask is known by its text.
+
+`brainlayer questions-record status` (or `--json`) prints on or off, the last day and how many were written,
+private, dropped, failed, left out or over the size limit. Only whole lines count as written. It never
+prints a question. To delete the record, turn it off and remove the `question-record` folder.
+
 ### Filter command output before sharing
 
 Pipe output through `brainlayer-scrub` to apply the existing provider and labelled-secret

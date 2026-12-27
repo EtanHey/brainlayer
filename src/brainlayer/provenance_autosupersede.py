@@ -202,20 +202,6 @@ def _iter_entity_names(conn):
         yield str(row[0]), str(row[1])
 
 
-def _iter_entity_aliases(conn):
-    if not _table_exists(conn, "kg_entity_aliases"):
-        return
-    rows = conn.execute(
-        """
-        SELECT e.id, e.name, a.alias
-        FROM kg_entity_aliases a
-        JOIN kg_entities e ON e.id = a.entity_id
-        """
-    )
-    for row in rows:
-        yield str(row[0]), str(row[1]), str(row[2])
-
-
 def _table_exists(conn, table: str) -> bool:
     row = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()
     return row is not None

@@ -14,6 +14,7 @@ import pytest
 from brainlayer import backup_daily as backup
 from brainlayer import health_check as health
 from brainlayer import supervisor_guard
+from tests._clock import patch_clock
 
 TARGET = ".2026-12-26.db.attempt-1-" + "a" * 32
 
@@ -73,7 +74,7 @@ def test_hour_of_canary_failures_during_copy(fake_copy, monkeypatch):
     monkeypatch.setattr(health, "_emit_heal_event", events.append)
     monkeypatch.setattr(health, "_log_health_event", lambda *a, **kw: None)
     config = health.HealthCheckConfig(
-        db_path=staging / "db",
+        db_path=staging.parent / "db",
         socket_path=staging / "socket",
         backup_staging_dir=staging,
         heal=True,
@@ -575,7 +576,8 @@ def test_recovery_admission_budget(fake_copy, monkeypatch, case):
         advance(min(20, kwargs["timeout"]))
         raise subprocess.TimeoutExpired(command, kwargs["timeout"])
 
-    monkeypatch.setattr(gate.time, "monotonic", lambda: now)
+    for module in (gate, backup, vacuum):
+        patch_clock(monkeypatch, module, monotonic=lambda: now)
     monkeypatch.setattr(vacuum, "_clock", lambda: now)
     monkeypatch.setattr(vacuum, "_sleep", advance)
     monkeypatch.setattr(

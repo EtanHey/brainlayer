@@ -613,22 +613,6 @@ def _drop_delete_fts_rowid_tables(cursor: apsw.Cursor, *, table_names: tuple[str
         cursor.execute(f"DROP TABLE IF EXISTS {FTS_DELETE_ROWID_TABLES[table_name]}")
 
 
-def _clear_trigram_fts(cursor: apsw.Cursor) -> None:
-    cursor.execute(
-        f"""
-        DELETE FROM chunks_fts_trigram
-        WHERE chunk_id IN (SELECT chunk_id FROM {RECONCILE_CHUNK_ID_TABLE})
-        """
-    )
-    cursor.execute(
-        f"""
-        UPDATE chunk_fts_rowids
-        SET trigram_rowid = NULL
-        WHERE chunk_id IN (SELECT chunk_id FROM {RECONCILE_CHUNK_ID_TABLE})
-        """
-    )
-
-
 def _insert_operational_fts(cursor: apsw.Cursor) -> None:
     cursor.execute(
         f"""

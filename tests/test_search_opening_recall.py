@@ -1,6 +1,8 @@
 """Opening-word recall on the helper and in-process interactive search paths."""
 
+import shutil
 from contextlib import nullcontext
+from functools import cache
 from types import SimpleNamespace
 
 import apsw
@@ -42,15 +44,41 @@ def _fts_ids(store, match):
     return [row[0] for row in store.conn.execute(sql, (match,))]
 
 
-@pytest.mark.parametrize("query", ["red", "red blue", "red blue green"])
-@pytest.mark.parametrize("shared", [False, True])
-@pytest.mark.parametrize("fast", [True, False])
-def test_short_opening_beyond_candidate_limit(store, query, shared, fast):
-    target = store_memory(store, None, "red blue green" + " background" * 300, "note")["id"]
-    for i in range(55):
-        prefix = "red blue green" if shared else ("preface red blue green" if i % 2 else "green blue red")
-        store_memory(store, None, f"{prefix} row{i} lot{i} plot{i} marker{i}", "note")
+@pytest.fixture(scope="module", params=[False, True])
+def opening_seed(tmp_path_factory, request):
+    return tmp_path_factory.mktemp("seed") / "opening.db", request.param
 
+
+@cache
+def _seed(path, shared):
+    store = VectorStore(path)
+    try:
+        target = store_memory(store, None, "red blue green" + " background" * 300, "note")["id"]
+        for i in range(55):
+            prefix = "red blue green" if shared else ("preface red blue green" if i % 2 else "green blue red")
+            store_memory(store, None, f"{prefix} row{i} lot{i} plot{i} marker{i}", "note")
+    finally:
+        store.close()
+    assert not path.with_suffix(".db-wal").exists()
+    return target
+
+
+@pytest.fixture
+def crowded_store(tmp_path, opening_seed):
+    path, shared = opening_seed
+    # Write the seed under the same per-test isolation as a normal store.
+    target = _seed(path, shared)
+    db = VectorStore(shutil.copyfile(path, tmp_path / "opening.db"))
+    try:
+        yield db, target, shared
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("query", ["red", "red blue", "red blue green"])
+@pytest.mark.parametrize("fast", [True, False])
+def test_short_opening_beyond_candidate_limit(crowded_store, query, fast):
+    store, target, shared = crowded_store
     match = _escape_fts5_query(query)
     primary = _fts_ids(store, match)
     assert len(primary) == 56 and primary[55] == target

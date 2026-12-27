@@ -39,7 +39,7 @@ from .launchd_primitive import (
     is_launchd_label_loaded,
     launchd_target,
 )
-from .paths import get_db_path, resolve_t3_health_path
+from .paths import get_db_path, mkdir_runtime_directory, resolve_t3_health_path
 from .pause import (
     DEFAULT_PAUSE_SENTINEL_PATH,
     pause_applies_to_label,
@@ -809,7 +809,7 @@ def _load_state(path: Path) -> dict[str, Any]:
 
 def _write_state(path: Path, payload: dict[str, Any]) -> None:
     resolved = path.expanduser()
-    resolved.parent.mkdir(parents=True, exist_ok=True)
+    mkdir_runtime_directory(resolved.parent)
     tmp = resolved.with_name(f".{resolved.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(tmp, resolved)
@@ -823,6 +823,8 @@ def send_brainbar_search_canary(socket_path: Path, query: str, timeout_seconds: 
         "params": {
             "name": "brain_search",
             "arguments": {"query": query, "num_results": 1},
+            # Not an agent's question, also with a --canary-query of its own.
+            "_meta": {"brainlayer/unrecorded": True},
         },
     }
     return _brainbar_request(socket_path, request, timeout_seconds)
@@ -1156,6 +1158,15 @@ def _apply_heals_with_custody(
                     unavailable = f"heal_pressure_unavailable:{label}:{issue_code}:{unreadable}"
                     if unavailable not in result.actions:
                         result.actions.append(unavailable)
+            if canary_failed and not recycle_helper and not config.db_path.expanduser().is_file():
+                # A writable BrainBar open would create a new store and drain queued notes into it.
+                _record_heal_hold(
+                    result,
+                    f"heal_backoff:{label}:{issue_code}:store_missing",
+                    {"_type": "heal_backoff", **hold, **details, "reason": "store_missing"},
+                )
+                heal_failures[key] = previous_failures.get(key, 0)
+                continue
         if consecutive_failures >= breaker_limit:
             if issue_code in bootstrap_issue_codes:
                 action = _bootstrap_if_absent(label, plist_path, command_runner)
@@ -1627,7 +1638,7 @@ def run_health_check(
 ) -> HealthCheckResult:
     lock_path = Path(f"{config.state_path.expanduser()}.lock")
     try:
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        mkdir_runtime_directory(lock_path.parent)
         lock = lock_path.open("a+")
         try:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1673,6 +1684,12 @@ def _run_health_check_locked(
     heal_issue_details: dict[str, dict[str, Any]] = {}
 
     def add_issue(code: str, severity: str, message: str, *, expected_episode: dict[str, Any] | None = None) -> None:
+        if code == "brain_search_canary_failed" and not config.db_path.expanduser().is_file():
+            message = (
+                f"the store file is missing; BrainBar is not restarted, because it would start an empty one. {message}"
+            )
+            result.canary_status = "store_missing"
+            expected_episode = None
         result.issues.append(HealthIssue(code, severity, message, expected_episode=expected_episode))
         _emit_heal_event(
             {
@@ -2094,6 +2111,11 @@ def _run_health_check_locked(
             except OSError:
                 result.actions.append("resume_failed:stale-pause-sentinel")
 
+    from .held_queue import held_queue_issue
+
+    if issue := held_queue_issue(config.queue_dir, config.db_path, now):
+        code, message = issue
+        add_issue(code, "critical" if code == "held_queue_overdue" else "warning", message)
     queue_count, queue_bytes, queue_oldest_age = _queue_stats(config.queue_dir, now)
     queue_should_page = queue_count > 0 and (
         queue_count >= config.queue_page_count

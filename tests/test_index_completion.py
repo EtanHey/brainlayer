@@ -7,10 +7,13 @@ from typer.testing import CliRunner
 
 import brainlayer.cli as cli
 import brainlayer.index_new as adapter
+import brainlayer.vector_store as storage
+from brainlayer import index_admission
 from brainlayer.embeddings import EmbeddedChunk, EmbeddingModel
 from brainlayer.pipeline.chunk import Chunk
 from brainlayer.pipeline.classify import ContentType, ContentValue
 from brainlayer.vector_store import VectorStore
+from tests._clock import patch_clock
 
 
 @pytest.fixture
@@ -35,8 +38,9 @@ def calendar_fixture(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "get_db_path", lambda: db)
     monkeypatch.setattr(cli, "_calendar_index_budget_s", lambda: 20)
     clock = [100.0]
-    monkeypatch.setattr(cli.time, "monotonic", lambda: clock[0])
     monkeypatch.setenv("BRAINLAYER_HOTLANE_BACKLOG_MAX_LOAD", "100000")
+    for module in (cli, adapter, index_admission, storage):
+        patch_clock(monkeypatch, module, monotonic=lambda: clock[0])
     monkeypatch.setenv("BRAINLAYER_LAUNCHD_SERVICE", "index")
     monkeypatch.setattr("brainlayer.pipeline.extract.parse_jsonl", lambda p: [{}])
     monkeypatch.setattr("brainlayer.pipeline.classify.classify_content", lambda x: x)

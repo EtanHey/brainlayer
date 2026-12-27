@@ -162,6 +162,7 @@ def test_paused_enrichment_only_is_not_mistaken_for_stalled_watcher_queue(
     assert payload["reason"]
     compat = json.loads((Path(__file__).parent / "fixtures/service-json-retirement-v1.json").read_text())
     assert set(payload) == set(compat["drain_health_keys"])
+    assert payload["fallback_replay"] in {"running", "finished"}
     assert payload["state"] not in compat["removed_codes"]
     assert payload["state"] not in compat["renamed_codes"]
     if queue_kinds == ["enrichment_update"]:
@@ -265,3 +266,100 @@ def test_run_daemon_does_not_swallow_process_control(signal, tmp_path):
             sleep_fn=lambda _seconds: None,
             max_cycles=1,
         )
+
+
+@pytest.fixture
+def drain_clock(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    queue = tmp_path / "queue"
+    queue.mkdir()
+    clock = SimpleNamespace(seconds=0.0, queue=queue, health=tmp_path / "health.json")
+    start = datetime.now(UTC)
+
+    class ClockDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return (start + timedelta(seconds=clock.seconds)).astimezone(tz)
+
+    monkeypatch.setattr(drain, "datetime", ClockDateTime)
+    monkeypatch.setattr(
+        drain, "time", SimpleNamespace(monotonic=lambda: clock.seconds, time=lambda: start.timestamp() + clock.seconds)
+    )
+    monkeypatch.setattr(drain, "_default_queue_dir", lambda: queue)
+    monkeypatch.setattr(drain, "_default_db_path", lambda: tmp_path / "test.db")
+    monkeypatch.setattr(drain, "_default_log_path", lambda: tmp_path / "log")
+    monkeypatch.setattr(drain, "DEFAULT_PAUSE_SENTINEL_PATH", tmp_path / "pause")
+    return clock
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_hour_of_drain_snapshots(drain_clock, monkeypatch, held):
+    clock = drain_clock
+    if held:
+        drain.DEFAULT_PAUSE_SENTINEL_PATH.write_text(json.dumps({"labels": ["com.brainlayer.enrichment"]}))
+        (clock.queue / "enrichment-held.jsonl").write_text('{"kind":"enrichment_update"}\n')
+    writes = []
+    polls = 0
+    select = drain._select_priority_queue_files
+
+    def count_poll(files, batch_size):
+        nonlocal polls
+        polls += 1
+        assert bool(files) == held
+        return select(files, batch_size)
+
+    def tick(seconds):
+        clock.seconds += seconds
+
+    monkeypatch.setattr(drain, "_select_priority_queue_files", count_poll)
+    monkeypatch.setattr(drain, "_write_drain_health", lambda path, **payload: writes.append(payload["drain_cycles"]))
+    run_daemon(0.5, 50, health_path=clock.health, sleep_fn=tick, max_cycles=7200, replay_fallbacks_fn=lambda: None)
+    assert polls == 7200
+    assert writes == list(range(1, 7201, 1 if held else 10))
+
+
+def test_empty_snapshot_retry_and_arrival(drain_clock, monkeypatch):
+    clock = drain_clock
+    write = drain._write_drain_health
+    attempts = []
+    queued = clock.queue / "new.jsonl"
+
+    def flaky_write(path, **payload):
+        cycle = payload["drain_cycles"]
+        attempts.append(cycle)
+        if cycle == 11:
+            raise OSError("snapshot failed")
+        write(path, **payload)
+
+    def tick(seconds):
+        clock.seconds += seconds
+        if clock.seconds == 6.5:
+            queued.touch()
+        if clock.seconds == 7:
+            assert not queued.exists()
+            assert json.loads(clock.health.read_text())["drain_cycles"] == 14
+
+    monkeypatch.setattr(drain, "_write_drain_health", flaky_write)
+    run_daemon(0.5, 50, health_path=clock.health, sleep_fn=tick, max_cycles=16, replay_fallbacks_fn=lambda: None)
+    assert attempts == [1, 11, 12, 14, 15]
+
+
+def test_empty_scan_failure_and_recovery_publish_immediately(drain_clock, monkeypatch):
+    clock = drain_clock
+    listing = os.listdir
+    states = []
+
+    def fail_scan(path):
+        if path == clock.queue and clock.seconds == 1:
+            raise PermissionError("cannot list queue")
+        return listing(path)
+
+    def tick(seconds):
+        snapshot = json.loads(clock.health.read_text())
+        states.append((snapshot["drain_cycles"], snapshot["state"]))
+        clock.seconds += seconds
+
+    monkeypatch.setattr(drain.os, "listdir", fail_scan)
+    run_daemon(0.5, 50, health_path=clock.health, sleep_fn=tick, max_cycles=5, replay_fallbacks_fn=lambda: None)
+    assert states == [(1, "ok"), (1, "ok"), (3, "drain_error"), (4, "ok"), (4, "ok")]

@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from brainlayer import backup_sources, jsonl_backup, session_coverage
+from tests._clock import patch_clock
 from tests.test_session_sources import (
     ADDED_SESSIONS,
     DAY,
@@ -51,7 +52,8 @@ def night(job, monkeypatch):
     """Run the job as on night ``number`` and return its exit code and the words of the check."""
     clock = {"offset": 0.0}
     real_time = time.time
-    monkeypatch.setattr(time, "time", lambda: real_time() + clock["offset"])
+    for module in (jsonl_backup, session_coverage):
+        patch_clock(monkeypatch, module, time=lambda: real_time() + clock["offset"])
 
     def run(number: int, write=None) -> tuple[int, list[str]]:
         clock["offset"] = (number - 1) * float(DAY)
@@ -125,7 +127,7 @@ def test_six_nights_with_a_busy_store_a_failed_upload_and_a_wrong_checksum_resto
         def write(statement: str) -> None:
             """The tool writes just before the run, in the night's own time."""
             execute(statement)
-            os.utime(f"{busy}-wal", (time.time(),) * 2)
+            os.utime(f"{busy}-wal", (jsonl_backup.time.time(),) * 2)
 
         # Night 1: every source goes, the first part of old files is refused by Drive.
         job.fail_on = jsonl_backup.BACKLOG_PREFIX

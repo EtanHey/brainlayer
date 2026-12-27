@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Optional
 if TYPE_CHECKING:
     import chromadb
 
+from ..paths import mkdir_runtime_directory
 from .unified_timeline import UnifiedMessage
 
 DEFAULT_DB_PATH = Path.home() / ".local" / "share" / "brainlayer" / "chromadb"
@@ -46,7 +47,7 @@ def _timestamp_epoch(msg: UnifiedMessage) -> float:
 def get_style_client(db_path: Path = DEFAULT_DB_PATH) -> chromadb.Client:
     """Get ChromaDB client for style index."""
     chromadb, settings = _style_dependencies()
-    db_path.mkdir(parents=True, exist_ok=True)
+    mkdir_runtime_directory(db_path)
     return chromadb.PersistentClient(
         path=str(db_path),
         settings=settings(anonymized_telemetry=False, allow_reset=True),

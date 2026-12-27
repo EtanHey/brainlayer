@@ -13,6 +13,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from tests._clock import patch_clock
+
 # Add scripts to path
 SCRIPTS_DIR = Path(__file__).parent.parent / "scripts"
 HOOKS_DIR = Path(__file__).parent.parent / "hooks"
@@ -265,7 +267,7 @@ class TestVectorMaintenanceScripts:
     def test_purge_orphaned_vectors_raises_when_delete_errors_occur(self, monkeypatch):
         import purge_orphaned_vectors
 
-        monkeypatch.setattr(purge_orphaned_vectors.time, "time", lambda: 1_000_000.0)
+        patch_clock(monkeypatch, purge_orphaned_vectors, time=lambda: 1_000_000.0)
 
         class _CountResult:
             def fetchone(self):

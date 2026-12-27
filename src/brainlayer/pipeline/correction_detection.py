@@ -40,10 +40,7 @@ _MACHINE_HEADER = re.compile(
 _SYSTEM_NOTICE = "[SYSTEM NOTIFICATION - NOT USER INPUT]"
 _WRAPPED_NOTICE = re.compile(r"<system-reminder>\s*" + re.escape(_SYSTEM_NOTICE))
 _REMINDER_END = "</system-reminder>"
-_SPACE = re.compile(r"\s*")
 _BARE_NOTICE = re.compile(re.escape(_SYSTEM_NOTICE) + r"\r?$", re.MULTILINE)
-_JOINED_SENDER = re.compile(rf"^(?:(?P<user>User message:)|{_AGENT_HEADER})\r?$", re.MULTILINE)
-_JOINED_AGENT = re.compile(rf"\r?\n\r?\n(?:{_AGENT_HEADER})\r?$", re.MULTILINE)
 
 _HARNESS_MARKERS = (
     "<system-reminder>",
@@ -101,7 +98,7 @@ _STANDING_RULE_TERMS = (
 )
 
 _LIVE_CORRECTION_CUES = re.compile(
-    r"^\s*(no\b|stop\b|wait\b|why\b|what\b|are you\b)|"
+    r"^[^\S\n]*(no\b|stop\b|wait\b|why\b|what\b|are you\b)|"
     r"\b(i told you|as i said|we spoke about|this is live)\b",
     re.IGNORECASE | re.MULTILINE,
 )
@@ -186,68 +183,59 @@ def is_wrapped_task_notification(prompt: str) -> bool:
     )
 
 
-def starts_machine_message(prompt: str) -> bool:
-    """Check the original opening before stripping reminders or splitting text."""
-    if os.environ.get("BRAINLAYER_CORRECTION_STAGE_A_DISABLED") == "1":
-        return False
-    opening = prompt.strip()
-    start = 0
-    # What follows a closed notice has its own sender, often the owner.
-    while match := _WRAPPED_NOTICE.match(opening, start):
-        end = opening.find(_REMINDER_END, match.end())
-        if end < 0:
-            return True
-        start = _SPACE.match(opening, end + len(_REMINDER_END)).end()
-        if start == len(opening):
-            return True
-    return bool(_MACHINE_HEADER.match(opening, start) or _BARE_NOTICE.match(opening, start))
-
-
-def user_correction_text(text: str, *, in_machine: bool) -> tuple[str, bool]:
-    """Return user text and the sender state to carry into the next chunk."""
-    # restartSteerPrompt.ts marks only agent -> user transitions. An agent
-    # quoting this exact line may fire too. Prefer that to losing a correction.
+def _blank_reminders(prompt: str) -> str:
+    """Keep source offsets and hide sender markers inside closed reminders."""
     parts = []
     start = 0
-    for sender in _JOINED_SENDER.finditer(text):
-        if not in_machine:
-            parts.append(text[start : sender.start()])
-        in_machine = sender["user"] is None
-        start = sender.end()
-    if not in_machine:
-        parts.append(text[start:])
-    return "\n\n".join(parts), in_machine
-
-
-def _correction_input(prompt: str) -> str:
-    if os.environ.get("BRAINLAYER_CORRECTION_STAGE_A_DISABLED") == "1":
-        return prompt
-    if starts_machine_message(prompt):
-        prompt, _ = user_correction_text(prompt, in_machine=True)
-    elif _JOINED_AGENT.search(prompt):
-        # Owner first: prefer their category over a later agent's words.
-        # Keep the existing quote behavior if only the example has a cue.
-        owner, _ = user_correction_text(prompt, in_machine=False)
-        if has_correction_signal(owner):
-            prompt = owner
-    if _SYSTEM_NOTICE not in prompt:
-        return prompt
-    # Skip the body too. Leave unclosed reminders to the generic gate.
-    parts = []
-    start = 0
-    while match := _WRAPPED_NOTICE.search(prompt, start):
-        end = prompt.find(_REMINDER_END, match.end())
+    while (opening := prompt.find("<system-reminder>", start)) >= 0:
+        end = prompt.find(_REMINDER_END, opening)
         if end < 0:
+            # An unclosed system notice is a sender boundary. Leave it visible
+            # to the sender pass so a later marked user reply still works.
             break
-        parts.append(prompt[start : match.start()])
+        parts.append(prompt[start:opening])
         start = end + len(_REMINDER_END)
+        parts.append(" " * (start - opening))
+    if not parts:
+        return prompt
     parts.append(prompt[start:])
+    return "".join(parts)
+
+
+def owner_projection(prompt: str) -> str:
+    """Blank machine ranges while preserving source offsets for chunk slicing."""
+    if os.environ.get("BRAINLAYER_CORRECTION_STAGE_A_DISABLED") == "1":
+        return prompt
+    prompt = _blank_reminders(prompt)
+    notice = _WRAPPED_NOTICE.search(prompt)
+    parts = []
+    offset = 0
+    in_machine = False
+    paragraph_start = True
+    for line in prompt.split("\n"):
+        stripped = line.strip()
+        if in_machine and line.rstrip("\r") == "User message:":
+            in_machine = False
+            parts.append(" " * len(line))
+        else:
+            if paragraph_start and (_MACHINE_HEADER.match(stripped) or _BARE_NOTICE.match(stripped)):
+                in_machine = True
+            if in_machine:
+                parts.append(" " * len(line))
+            elif notice and offset <= notice.start() < offset + len(line):
+                parts.append(line[: notice.start() - offset] + " " * (offset + len(line) - notice.start()))
+                in_machine = True
+            else:
+                parts.append(line)
+        # T3 can join a scheduled prompt straight under its own marker.
+        paragraph_start = not stripped or line.rstrip("\r") == "User message:"
+        offset += len(line) + 1
     return "\n".join(parts)
 
 
 def should_suppress_correction_detection(prompt: str) -> tuple[bool, str]:
-    prepared = _correction_input(prompt)
-    if prompt and not prepared.strip() and starts_machine_message(prompt):
+    prepared = owner_projection(prompt)
+    if prepared != prompt and not prepared.strip():
         return (True, "machine notification")
     return _suppress_user_text(prepared)
 
@@ -306,7 +294,11 @@ def _suppress_user_text(prompt: str) -> tuple[bool, str]:
 
 def detect_correction(prompt: str) -> str | None:
     """Detect whether text looks like a user correction and return its category."""
-    stripped = _correction_input(prompt).strip()
+    return _detect_owner_correction(owner_projection(prompt))
+
+
+def _detect_owner_correction(text: str) -> str | None:
+    stripped = text.strip()
     if len(stripped) < 5:
         return None
     suppress, _reason = _suppress_user_text(stripped)
@@ -318,9 +310,9 @@ def detect_correction(prompt: str) -> str | None:
     return None
 
 
-def build_correction_tags(content: str) -> list[str]:
+def build_correction_tags(content: str, *, owner_only: bool = False) -> list[str]:
     """Return canonical correction tags for auto-tagging persisted chunks."""
-    category = detect_correction(content)
+    category = _detect_owner_correction(content) if owner_only else detect_correction(content)
     if not category:
         return []
     return ["correction", f"correction:{category}", "auto-detected"]

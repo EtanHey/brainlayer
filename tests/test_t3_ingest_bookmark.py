@@ -642,3 +642,97 @@ def test_pending_ids_are_discarded_when_source_is_restored_or_replaced(run, monk
     assert run().chunks_deferred == 1
     assert run().chunks_indexed == 1
     assert len(run.indexed) == 3
+
+
+@pytest.fixture
+def real_run(run, tmp_path, monkeypatch):
+    from brainlayer.vector_store import VectorStore
+
+    VectorStore(tmp_path / "dest.db").close()
+    monkeypatch.setattr(t3, "_index_chunks", run.real_index)
+    return run
+
+
+def test_refused_message_does_not_block_either_thread(real_run, tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(t3, "DEFAULT_T3_MAX_CHANGED_CHUNKS", 3)
+    with sqlite3.connect(real_run.source) as conn:
+        conn.execute(
+            "UPDATE orchestration_v2_projection_messages SET created_at='2026-10-09T01:02:00Z' "
+            "WHERE message_id='v2-streaming'"
+        )
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES (?,?,?,?,?,?,?)",
+            (
+                "middle",
+                "v2-a",
+                "user",
+                "2026-10-09T01:01:00Z",
+                json.dumps({"text": 'private-example "jsonrpc": "2.0"'}),
+                0,
+                "2026-10-09T01:01:00Z",
+            ),
+        )
+    event(real_run, text="ordinary follow-up")
+    with caplog.at_level("INFO", logger=t3.__name__):
+        result = real_run()
+    with sqlite3.connect(tmp_path / "dest.db") as conn:
+        assert set(conn.execute("SELECT id FROM chunks")) == {
+            ("t3:v2-a:v2-user:0",),
+            ("t3:v2-a:v2-streaming:0",),
+            ("t3:v2-b:v2-assistant:0",),
+        }
+    assert result.chunks_indexed == 3 and result.chunks_refused == 1
+    assert result.bookmark_to == 2 and result.bookmark_held is None
+    health = json.loads((tmp_path / "health.json").read_text())
+    assert health["chunks_refused"] == 1 and not health["alerting"]
+    assert caplog.text.count("jsonrpc_message") == 1 and "private-example" not in caplog.text
+    assert real_run().messages_seen == 0
+
+
+def test_refused_pending_chunk_clears_on_replay(real_run, monkeypatch):
+    monkeypatch.setattr(t3, "DEFAULT_T3_MAX_CHANGED_CHUNKS", 1)
+    event(real_run, text="initially eligible")
+    assert real_run().chunks_deferred == 2
+    assert "t3:v2-a:v2-streaming:0" in json.loads(real_run.bookmark.read_text())["pending_chunks"]
+    event(real_run, text='now refused "jsonrpc": "2.0"')
+    result = real_run()
+    assert result.chunks_refused == 1 and result.chunks_indexed == 1
+    assert result.bookmark_held is None
+    state = json.loads(real_run.bookmark.read_text())
+    assert not state.get("pending_chunks")
+    assert not state["sources"][str(real_run.source.resolve())]["held_threads"]
+
+
+def test_short_write_holds_then_refused_message_replays(real_run, monkeypatch):
+    from brainlayer import index_new
+
+    real_run()
+    before = real_run.bookmark.read_bytes()
+    event(real_run, text='sample "jsonrpc": "2.0"')
+    event(real_run, message="v2-user", text="edited regular message")
+    with monkeypatch.context() as patch:
+        patch.setattr(index_new, "index_chunks_to_sqlite", lambda chunks, **kwargs: len(chunks) - 1)
+        with pytest.raises(RuntimeError, match="indexed 0 of 1 eligible"):
+            real_run()
+    assert real_run.bookmark.read_bytes() == before
+    recovered = real_run()
+    assert recovered.chunks_indexed == 1 and recovered.chunks_refused == 1
+    assert recovered.bookmark_to == 3 and recovered.bookmark_held is None
+    assert real_run().messages_seen == 0
+
+
+def test_text_that_scrubbing_turns_into_a_prompt_does_not_block_the_reader(real_run):
+    from brainlayer.pipeline.secret_scrub import scrub_secrets
+    from brainlayer.system_prompt_guard import looks_like_system_prompt
+
+    # The shortest token this pattern takes is shorter than its placeholder.
+    text = "# base context\n" + "1//" + "a1B2c3D4e5" * 2 + "\n"
+    text += "x " * ((2000 - len(text)) // 2 - 1) + "y"
+    assert not looks_like_system_prompt(text)
+    assert looks_like_system_prompt(scrub_secrets(text).text)
+    real_run()
+    event(real_run, text=text)
+    event(real_run, message="v2-user", text="edited regular message")
+    result = real_run()
+    assert result.chunks_indexed == 1
+    assert result.bookmark_to == 3 and result.bookmark_held is None

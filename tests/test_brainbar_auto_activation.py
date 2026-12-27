@@ -9,6 +9,7 @@ import pytest
 
 from brainlayer import brainbar_auto_activation as auto
 from brainlayer.brainbar_identity import JOBS
+from tests._clock import patch_clock
 
 REAL_BREW_PROCESSES = auto.brew_processes
 
@@ -247,7 +248,7 @@ def test_loaded_stale_bundle_does_not_consume_identity(monitor, monkeypatch):
 def test_brew_deferral_alert_is_durable_names_all_matches_and_recovers(monitor, monkeypatch):
     worker, _, calls, alerts = monitor
     now = [1000.0]
-    monkeypatch.setattr(auto.time, "time", lambda: now[0])
+    patch_clock(monkeypatch, auto, time=lambda: now[0])
     processes = ["42 brew", "43 ruby"]
     monkeypatch.setattr(auto, "brew_processes", lambda: processes)
     # Brew can already have removed the cask plists; monitoring must still work.
@@ -272,7 +273,7 @@ def test_brew_deferral_alert_is_durable_names_all_matches_and_recovers(monitor, 
 def test_brew_deferral_requires_continuous_absence(monitor, monkeypatch, interruption):
     worker, _, calls, alerts = monitor
     now = [1000.0]
-    monkeypatch.setattr(auto.time, "time", lambda: now[0])
+    patch_clock(monkeypatch, auto, time=lambda: now[0])
     monkeypatch.setattr(auto, "brew_processes", lambda: ["42 1 brew brew upgrade"])
     worker.tick()
     now[0] += 599
@@ -308,7 +309,7 @@ def test_brew_deferral_discards_argv_before_every_alert_sink(tmp_path, monkeypat
     monkeypatch.setattr(auto, "process_table", lambda: "\n".join(rows))
     monkeypatch.setattr(auto, "loaded", lambda *a: SimpleNamespace(returncode=113))
     now = [1000.0]
-    monkeypatch.setattr(auto.time, "time", lambda: now[0])
+    patch_clock(monkeypatch, auto, time=lambda: now[0])
     reasons, notifications = [], []
     alert_file = tmp_path / "job-alerts.json"
 
@@ -1012,7 +1013,7 @@ def test_activation_replacement_during_look(ready_check, monitor, monkeypatch):
 
 @pytest.mark.parametrize("delta", [-1, 3600])
 def test_activation_wall_jump_forces_full_check(ready_check, monkeypatch, delta):
-    monkeypatch.setattr(auto.time, "time", lambda: ready_check.wall + delta)
+    patch_clock(monkeypatch, auto, time=lambda: ready_check.wall + delta)
     assert not ready_check.skip()
 
 

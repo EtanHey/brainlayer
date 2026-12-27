@@ -26,7 +26,8 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable
 
-from . import search_profile
+from . import date_range, search_profile
+from .question_record import QuestionRecord, failed_lookup, lookups_of_one_answer
 
 # A profile id is only ever the shape search_profile.new_query_id() (and BrainBar's
 # SearchProfileLogger.newQueryID()) generates; anything else is client-chosen text.
@@ -532,6 +533,7 @@ class HybridSearchHelper:
     ):
         self.socket_path = socket_path
         self.db_path = db_path
+        self._question_record = QuestionRecord(db_path)
         self.idle_unload_seconds = _positive_env_seconds(
             "BRAINLAYER_HYBRID_IDLE_UNLOAD_S", _DEFAULT_IDLE_UNLOAD_SECONDS
         )
@@ -875,20 +877,24 @@ class HybridSearchHelper:
             return exc
 
     def _answer(self, conn: socket.socket, request: Any) -> None:
+        arrived = time.time()
         try:
             if isinstance(request, Exception):
                 raise request
-            response = self._dispatch_with_deadline(request, conn)
+            with lookups_of_one_answer() as lookups:
+                response = self._dispatch_with_deadline(request, conn)
         except Exception as exc:
             # The class name only: BrainBar logs this field, and an exception message
             # can carry the query or file contents (PR #993 review, B3).
             response = {"ok": False, "error": type(exc).__name__}
+            lookups = [failed_lookup(exc)]
 
         payload = json.dumps(_json_safe(response), separators=(",", ":")).encode("utf-8") + b"\n"
         try:
             conn.sendall(payload)
         except OSError:
-            return
+            pass  # Nobody is left to answer; the question was still asked.
+        self._question_record.offer(request, response, arrived, lookups)
         if not self._weights_checked and isinstance(request, dict) and request.get("method") != "status":
             from brainlayer.bge_folder import check_weights
 
@@ -956,8 +962,16 @@ class HybridSearchHelper:
         if structured is not None:
             metadata["structuredContent"] = structured
         response: dict[str, Any] = {"ok": True, "text": text, "metadata": metadata}
+        tag, *dates = (arguments.get(name) for name in ("tag", "date_from", "date_to"))
+        source = arguments.get("source") or "all"
+        importance = arguments.get("importance_min")
         if is_error:
             response["isError"] = True
+        elif tag or dates != [None, None] or source != "all" or importance is not None:
+            # Keep the three original positions for clients asking only for tag and dates.
+            metadata["limits"] = [tag or None, *date_range.resolve(*dates)]
+            if source != "all" or importance is not None:
+                metadata["limits"].extend([None if source == "all" else source, importance])
         return response
 
     def _handle_embed(self, request: dict[str, Any]) -> dict[str, Any]:
@@ -1026,6 +1040,9 @@ class HybridSearchHelper:
             "allow_helper_route": False,
             "brainbar_helper_fast_profile": True,
         }
+        for end in ("date_from", "date_to"):
+            if arguments.get(end) is not None:  # An empty text is a wrong date, not a missing one.
+                search_kwargs[end] = arguments[end]
         if arguments.get("consumer"):
             search_kwargs["consumer"] = arguments.get("consumer")
         if arguments.get("include_operational"):

@@ -22,7 +22,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from brainlayer.paths import get_db_path
-from brainlayer.pipeline.entity_resolution import merge_entities_preserving_links
+from brainlayer.pipeline.entity_resolution import merge_entities_preserving_links, orphan_counts
 from brainlayer.vector_store import VectorStore
 
 BRAINLAYER_PROJECT = "62c5d7d77039273c"
@@ -483,36 +483,6 @@ def apply_plan(store: VectorStore) -> Counter[str]:
         )
     )
     return stats
-
-
-def orphan_counts(store: VectorStore) -> dict[str, int]:
-    cursor = store._read_cursor()
-    return {
-        "entity_chunk_orphans": cursor.execute(
-            """
-            SELECT count(*)
-            FROM kg_entity_chunks ec
-            LEFT JOIN kg_entities e ON e.id = ec.entity_id
-            WHERE e.id IS NULL
-            """
-        ).fetchone()[0],
-        "relation_source_orphans": cursor.execute(
-            """
-            SELECT count(*)
-            FROM kg_relations r
-            LEFT JOIN kg_entities e ON e.id = r.source_id
-            WHERE e.id IS NULL
-            """
-        ).fetchone()[0],
-        "relation_target_orphans": cursor.execute(
-            """
-            SELECT count(*)
-            FROM kg_relations r
-            LEFT JOIN kg_entities e ON e.id = r.target_id
-            WHERE e.id IS NULL
-            """
-        ).fetchone()[0],
-    }
 
 
 def print_plan(store: VectorStore) -> None:

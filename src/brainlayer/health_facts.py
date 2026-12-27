@@ -73,6 +73,8 @@ CHECK_FOR_CODE = {
     ),
     **dict.fromkeys(
         (
+            "held_queue",
+            "held_queue_overdue",
             "queue_backed_up",
             "drain_no_progress",
             "drain_liveness_stalled",
@@ -754,6 +756,9 @@ def collect_facts(
         unindexed_agents=tuple(result.unindexed_agents) if result.unindexed_agents is not None else UNOBSERVED,
         census_incomplete=tuple(result.agent_census_incomplete),
         stores_paused=drain_paused,
+        held_queue_severity=next(
+            (issue.severity for issue in result.issues if issue.code in ("held_queue", "held_queue_overdue")), None
+        ),
         pause_ends_at=_aware(pause_payload.get("expires_at")) if pause_active else None,
         oldest_pending_store_at=pending,
         store_canary_ok=canary,
@@ -769,6 +774,7 @@ def collect_facts(
         notes=notes,
         check_notes=context,
         check_codes=codes_by_check(result),
+        search_store_missing=result.canary_status == "store_missing",
     )
     state = {"store_canary_seen": canary_seen, "embedding": embedding_state, "drain_paused_seen_at": _iso(pause_seen)}
     state["disk_measurement"] = disk_state

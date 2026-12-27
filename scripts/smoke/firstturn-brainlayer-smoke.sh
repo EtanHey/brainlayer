@@ -41,7 +41,7 @@ init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":
 inited='{"jsonrpc":"2.0","method":"notifications/initialized"}'
 listtools='{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
 json_query="$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$QUERY")"
-callsearch='{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"brain_search","arguments":{"query":'"$json_query"',"num_results":'"$NUM_RESULTS"'}}}'
+callsearch='{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"brain_search","arguments":{"query":'"$json_query"',"num_results":'"$NUM_RESULTS"'},"_meta":{"brainlayer/unrecorded":true}}}'
 
 echo "== first-turn BrainLayer smoke =="
 echo "socket: $SOCK   deadline: ${DEADLINE_SECS}s   query: $QUERY"

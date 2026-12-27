@@ -14,6 +14,7 @@ from typer.testing import CliRunner
 
 from brainlayer.cli import app
 from brainlayer.vector_store import VectorStore
+from tests._clock import patch_clock
 
 TOKENS = {
     "google_oauth_access": "ya29." + "0" * 24,
@@ -971,9 +972,9 @@ def test_async_brainbar_exit_settles_before_gate_without_weakening_gate(monkeypa
             raise module.ScrubAtRestError("still exiting", reason="quiesce-failed", detail="process:BrainBar")
 
     monkeypatch.setattr(module, "_check_no_brainbar_processes", check)
-    monkeypatch.setattr(module.time, "monotonic", lambda: 0)
+    patch_clock(monkeypatch, module, monotonic=lambda: 0)
     waits = []
-    monkeypatch.setattr(module.time, "sleep", waits.append)
+    patch_clock(monkeypatch, module, sleep=waits.append)
     module._wait_for_brainbar_exit()
     assert len(checks) == 3
     assert len(waits) == 2
@@ -987,8 +988,12 @@ def test_brainbar_exit_timeout_refuses_and_retains_process_detail(monkeypatch):
 
     monkeypatch.setattr(module, "_check_no_brainbar_processes", check)
     ticks = iter([0, 31])
-    monkeypatch.setattr(module.time, "monotonic", lambda: _fixture_next(ticks))
-    monkeypatch.setattr(module.time, "sleep", lambda _: pytest.fail("slept beyond deadline"))
+    patch_clock(
+        monkeypatch,
+        module,
+        monotonic=lambda: _fixture_next(ticks),
+        sleep=lambda _: pytest.fail("slept beyond deadline"),
+    )
     with pytest.raises(module.ScrubAtRestError) as error:
         module._wait_for_brainbar_exit()
     assert error.value.detail == "process:BrainBarDaemon"
@@ -1085,7 +1090,7 @@ def test_process_probe_failure_refuses_without_waiting_or_values(monkeypatch):
         raise OSError("private-probe-value")
 
     monkeypatch.setattr(maintenance, "run_command", fail)
-    monkeypatch.setattr(module.time, "sleep", lambda _: pytest.fail("probe failure retried"))
+    patch_clock(monkeypatch, module, sleep=lambda _: pytest.fail("probe failure retried"))
     with pytest.raises(module.ScrubAtRestError) as error:
         module._wait_for_brainbar_exit()
     assert error.value.detail == "brainbar-process-probe"

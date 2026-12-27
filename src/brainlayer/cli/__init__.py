@@ -33,7 +33,7 @@ from rich.table import Table
 
 from .. import __version__
 from ..config import DEFAULT_REALTIME_ENRICH_SINCE_HOURS
-from ..paths import get_db_path
+from ..paths import get_db_path, mkdir_runtime_directory
 from ..retired_services import RETIRED_ENRICHMENT_LABELS
 
 app = typer.Typer(
@@ -66,8 +66,10 @@ register_jobs_commands(app, jobs_app)
 register_schedule(schedule_app)
 
 from ..cli_drive_archive import register as register_drive_archive_commands
+from ..cli_question_record import register as register_question_record_commands
 
 register_drive_archive_commands(app)
+register_question_record_commands(app)
 
 
 @app.command("disk")
@@ -868,7 +870,7 @@ def pause_command(
     _reject_retired_labels(selected_labels)
     now = datetime.now(UTC)
     resolved = pause_sentinel_path.expanduser()
-    resolved.parent.mkdir(parents=True, exist_ok=True)
+    mkdir_runtime_directory(resolved.parent)
     resolved.write_text(
         json.dumps(
             {
@@ -5447,75 +5449,69 @@ def flush(
     ] = False,
 ) -> None:
     """Flush pending store queues and the unified arbitration queue."""
+    from contextlib import ExitStack
+
+    import apsw
+
     from ..drain import drain_once
-    from ..mcp.store_handler import _atomic_rewrite_pending_store, _pending_store_file_lock, _pending_store_lines
+    from ..mcp.store_handler import _consume_pending_stores, _replay_pending_item
     from ..paths import get_db_path
+    from ..pending_store import delivered, reservation_id
     from ..queue_io import enqueue_store, get_queue_dir
+    from ..runtime_store import open_writer_store
 
     db_path = get_db_path()
     queue_path = db_path.parent / "pending-stores.jsonl"
-    migrated = 0
-    skipped = 0
     try:
-        with _pending_store_file_lock(queue_path):
-            if queue_path.exists():
-                lines = _pending_store_lines(queue_path)
-                remaining = []
-                for line in lines:
-                    if not line.strip():
-                        continue
-                    try:
-                        item = json.loads(line)
-                    except json.JSONDecodeError:
-                        skipped += 1
-                        remaining.append(line)
-                        continue
-                    content = item.get("content") if isinstance(item, dict) else None
-                    if not content:
-                        skipped += 1
-                        remaining.append(line)
-                        continue
-                    stable_payload = {
-                        "content": content,
-                        "memory_type": item.get("memory_type", "note"),
-                        "project": item.get("project"),
-                        "tags": item.get("tags"),
-                        "importance": item.get("importance"),
-                    }
-                    chunk_id = (
-                        item.get("chunk_id")
-                        or "pending-"
-                        + hashlib.sha256(
-                            json.dumps(stable_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-                        ).hexdigest()[:16]
-                    )
-                    enqueue_store(
-                        content=content,
-                        memory_type=item.get("memory_type", "note"),
-                        project=item.get("project"),
-                        tags=item.get("tags"),
-                        importance=item.get("importance"),
-                        created_at=item.get("created_at") or item.get("queued_at"),
-                        source="pending",
-                        secret_scrub_redactions=item.get("secret_scrub_redactions"),
-                        confidence_score=item.get("confidence_score"),
-                        outcome=item.get("outcome"),
-                        reversibility=item.get("reversibility"),
-                        files_changed=item.get("files_changed"),
-                        entity_id=item.get("entity_id"),
-                        status=item.get("status"),
-                        severity=item.get("severity"),
-                        file_path=item.get("file_path"),
-                        function_name=item.get("function_name"),
-                        line_number=item.get("line_number"),
-                        supersedes=item.get("supersedes"),
-                        chunk_id=chunk_id,
-                    )
-                    migrated += 1
-                if remaining:
-                    _atomic_rewrite_pending_store(queue_path, remaining)
-                else:
-                    queue_path.unlink(missing_ok=True)
+        with ExitStack() as stack:
+            reader = writer = None
+
+            def migrate(item, key):
+                nonlocal reader, writer
+                if item.get("supersedes") is not None:
+                    # The unified drain retires without the personal-note check.
+                    if pending_only:
+                        return False
+                    if writer is None:
+                        writer = open_writer_store(db_path)
+                        stack.callback(writer.close)
+                    return _replay_pending_item(writer, None, item, key)
+                if db_path.exists():
+                    if reader is None:
+                        reader = apsw.Connection(str(db_path), flags=apsw.SQLITE_OPEN_READONLY)
+                        stack.callback(reader.close)
+                    if delivered(reader.cursor(), key):
+                        return True
+                content = item["content"]
+                if not content:
+                    return False
+                enqueue_store(
+                    content=content,
+                    memory_type=item.get("memory_type", "note"),
+                    project=item.get("project"),
+                    tags=item.get("tags"),
+                    importance=item.get("importance"),
+                    created_at=item.get("created_at") or item.get("queued_at"),
+                    source="pending",
+                    secret_scrub_redactions=item.get("secret_scrub_redactions"),
+                    confidence_score=item.get("confidence_score"),
+                    outcome=item.get("outcome"),
+                    reversibility=item.get("reversibility"),
+                    files_changed=item.get("files_changed"),
+                    entity_id=item.get("entity_id"),
+                    status=item.get("status"),
+                    severity=item.get("severity"),
+                    file_path=item.get("file_path"),
+                    function_name=item.get("function_name"),
+                    line_number=item.get("line_number"),
+                    supersedes=item.get("supersedes"),
+                    chunk_id=reservation_id(item, key),
+                    brainbar_queue_id=key,
+                )
+                return True
+
+            failures: list[Exception] = []
+            migrated, skipped = _consume_pending_stores(queue_path, migrate, failures=failures)
 
         drained = 0
         if not pending_only:
@@ -5525,13 +5521,15 @@ def flush(
                 if count == 0:
                     break
                 drained += count
+        if failures:
+            raise RuntimeError(f"{len(failures)} pending store(s) retained. First failure: {failures[0]}")
     except Exception as exc:
         rprint(f"[bold red]Error flushing queues:[/] {exc}")
         raise typer.Exit(1)
 
     rprint(
-        f"[green]Migrated {migrated} pending store(s); drained {drained} unified queue item(s); "
-        f"skipped {skipped} malformed item(s).[/]"
+        f"[green]Processed {migrated} pending store(s); drained {drained} unified queue item(s); "
+        f"skipped {skipped} retained item(s).[/]"
     )
 
 

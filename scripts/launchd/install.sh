@@ -409,6 +409,9 @@ except RuntimeError as exc:
         f"ERROR: {exc}; run docs/operations/spotlight-exclusion-migration.md before installing launchd jobs"
     ) from None
 '
+        else
+            # Darwin's Spotlight preflight creates these roots before the children.
+            mkdir -p -m 700 "$HOME/.local/share/brainlayer" "$HOME/.brainlayer"
         fi
         mkdir -p "$LAUNCH_DIR" "$LOG_DIR" "$LOG_DIR/brainlayer" "$BRAINLAYER_LOG_DIR" "$BRAINLAYER_LIB_DIR"
         mkdir -p "$HOME/.brainlayer/logs" "$HOME/.brainlayer/queue"

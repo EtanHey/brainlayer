@@ -143,7 +143,8 @@ def test_helper_routes_brain_search_to_python_mcp_with_source_all_default(monkey
             "structuredContent": {
                 "query": "techgym speakers workshop",
                 "results": [{"chunk_id": "manual-a0b8a"}],
-            }
+            },
+            "limits": ["speakers-workshop", None, None, None, 8],
         },
     }
     assert calls == [

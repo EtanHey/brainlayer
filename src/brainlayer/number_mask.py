@@ -59,26 +59,30 @@ def env_file_path() -> str:
     return os.path.expanduser(os.environ.get("BRAINLAYER_ENV_FILE") or DEFAULT_ENV_FILE)
 
 
-def _env_file_setting(path: str) -> str | None:
-    # Hooks do not run under brainlayer-env-run.sh, so read the file it would read, in the
-    # same grammar. Importing config instead would resolve every op reference in the file.
-    try:
-        lines = Path(path).read_bytes().decode("utf-8", "replace").split("\n")
-    except FileNotFoundError:
-        return None
-    except OSError as error:
-        logger.warning("Could not read the env file for %s: %s", SETTING, type(error).__name__)
-        return None
+def setting_in(env_file: bytes, name: str) -> str | None:
+    """The value an env file gives ``name``, read as brainlayer-env-run.sh reads it."""
     found = None
-    for line in lines:
+    for line in env_file.decode("utf-8", "replace").split("\n"):
         key, separator, value = line.strip(_SPACE).removeprefix("export ").partition("=")
         value = value.strip(_SPACE)
-        if not separator or key.rstrip(_SPACE) != SETTING or "$(" in value or "`" in value:
+        if not separator or key.rstrip(_SPACE) != name or "$(" in value or "`" in value:
             continue
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
         found = value
     return found
+
+
+def _env_file_setting(path: str) -> str | None:
+    # Hooks do not run under brainlayer-env-run.sh, so read the file it would read, in the
+    # same grammar. Importing config instead would resolve every op reference in the file.
+    try:
+        return setting_in(Path(path).read_bytes(), SETTING)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        logger.warning("Could not read the env file for %s: %s", SETTING, type(error).__name__)
+        return None
 
 
 _cached_env_file_setting = functools.lru_cache(maxsize=8)(_env_file_setting)

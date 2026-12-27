@@ -1208,6 +1208,14 @@ def _check_queue_drain(
     now: datetime,
     now_fn: Callable[[], datetime],
 ) -> None:
+    from .held_queue import held_queue_issue
+
+    # Strict mode must also forbid SQLite creating missing WAL sidecars.
+    options = {"snapshot": _doctor_db_snapshot} if config.read_only else {}
+    if issue := held_queue_issue(config.queue_dir, config.db_path, now, **options):
+        code, message = issue
+        report = result.fatal if code == "held_queue_overdue" else result.warning
+        report(code, message)
     queue_count, queue_bytes, _queue_oldest_age = _queue_stats(config.queue_dir, now)
     result.queue_count = queue_count
     result.queue_bytes = queue_bytes
@@ -1233,6 +1241,24 @@ def _check_queue_drain(
         )
         drain_health = next_drain_health
         sample_now = now_fn()
+
+    replay = drain_health.get("fallback_replay")
+    if replay == "failed":
+        result.issues.append(DoctorIssue("fallback_replay_failed", "info", "The drain failed to check fallback notes."))
+    elif replay == "pending":
+        try:
+            age = sample_now - datetime.fromisoformat(drain_health.get("drain_started_at", ""))
+        except (TypeError, ValueError, OverflowError):
+            pass
+        else:
+            if age >= timedelta(hours=1):
+                result.issues.append(
+                    DoctorIssue(
+                        "fallback_replay_pending",
+                        "info",
+                        "The drain has waited at least an hour to check fallback notes.",
+                    )
+                )
 
     # The drain heartbeat and the drain's own progress verdict govern fatal
     # severity. The short sample can see a drain cycle without a finished batch.

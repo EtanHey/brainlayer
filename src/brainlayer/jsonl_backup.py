@@ -69,6 +69,7 @@ from typing import Any
 
 from . import backup_daily, backup_sources, session_coverage, session_stores
 from .backup_sources import BackupSourceRoot
+from .paths import mkdir_runtime_directory
 from .queue_io import enqueue_store
 
 DEFAULT_FOLDER_PARTS = ["Brain Drive", "06_ARCHIVE", "backups", "claude-jsonl"]
@@ -220,7 +221,7 @@ def _load_state(path: Path) -> dict[str, Any]:
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path = Path(path).expanduser()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    mkdir_runtime_directory(path.parent)
     temp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
         with temp_path.open("w", encoding="utf-8") as handle:
@@ -239,7 +240,7 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 
 def _append_json_log(path: Path, payload: dict[str, Any]) -> None:
     path = Path(path).expanduser()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    mkdir_runtime_directory(path.parent)
     with path.open("a", encoding="utf-8") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         handle.write(json.dumps(payload, sort_keys=True) + "\n")
@@ -1698,7 +1699,7 @@ def _upload_forever_files(
     machine_id: str,
 ) -> list[dict[str, Any]]:
     staging_dir = Path(staging_dir).expanduser()
-    staging_dir.mkdir(parents=True, exist_ok=True)
+    mkdir_runtime_directory(staging_dir)
     uploaded: list[dict[str, Any]] = []
     folder_ids_by_root_index: dict[int, str] = {}
     for candidate in candidates:
@@ -1845,7 +1846,7 @@ def create_jsonl_bundle_with_digests(
     if not candidates:
         raise ValueError("create_jsonl_bundle requires at least one candidate")
     staging_dir = Path(staging_dir).expanduser()
-    staging_dir.mkdir(parents=True, exist_ok=True)
+    mkdir_runtime_directory(staging_dir)
     archive_path = staging_dir / f"claude-jsonl-{date_stamp}.tar.gz"
     if not queue_nightly and not backlog and archive_path in _pending_nights(staging_dir, {}):
         raise FileExistsError(f"local bundle would replace a pending upload: {archive_path.name}")
@@ -2453,7 +2454,7 @@ def _serialized_by_staging_dir(function):
     @functools.wraps(function)
     def wrapper(*args, **kwargs):
         staging_dir = Path(kwargs.get("staging_dir", DEFAULT_STAGING_DIR)).expanduser()
-        staging_dir.mkdir(parents=True, exist_ok=True)
+        mkdir_runtime_directory(staging_dir)
         _cleanup_stale_staging_temps(staging_dir)
         lock_path = staging_dir / ".jsonl-backup.lock"
         with lock_path.open("a") as lock_file:

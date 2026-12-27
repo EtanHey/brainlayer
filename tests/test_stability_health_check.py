@@ -2963,3 +2963,76 @@ def test_an_old_shape_watcher_payload_turns_ingest_amber_on_the_third_check(tmp_
         active = json.loads(config.badge_state_path.read_text())["alerts"]["active"]
         seen.append({issue["code"]: issue["severity"] for issue in active}.get("outcome_ingest"))
     assert seen == [None, None, "warning", "warning"]
+
+
+@pytest.mark.parametrize("age,color", [(86400, "amber"), (86401, "red")])
+def test_held_notes_report(tmp_path, monkeypatch, age, color):
+    from brainlayer import doctor
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    config, state, queue, _ = _queue_backlog_config(tmp_path, heal=False)
+    now = datetime(2026, 9, 8, 11, 30, tzinfo=UTC)
+    side = queue / "a.jsonl.held"
+    first = '{"content":"private fixture","fallback_source_path":"missing"}\n'
+    side.write_text(first * 2 + first.replace("missing", "another"))
+    (queue / "cut.jsonl.held").write_text('{"content":"private fixture')
+    os.utime(side, (now.timestamp() - age,) * 2)
+    (queue / "b.jsonl.held").touch()
+    result = _run_queue_backlog_health(config, _loaded_launchd_runner([]), now=now)
+    report = doctor.DoctorResult(now.isoformat(), True, 0)
+    doctor._check_queue_drain(
+        doctor.DoctorConfig(db_path=config.db_path, queue_dir=queue, drain_health_path=config.drain_health_path),
+        report,
+        True,
+        now,
+        lambda: now,
+    )
+    (issue,) = [i for i in result.issues if i.code.startswith("held_queue")]
+    (check,) = [i for i in report.issues if i.code == issue.code]
+    assert issue.message == check.message
+    assert "2 held" in issue.message and "2026-09-07" in issue.message and "restore" in issue.message
+    assert "1 unreadable" in issue.message and "move" in issue.message and "scopes.yaml" in issue.message
+    assert "private fixture" not in issue.message
+    assert issue.severity == ("critical" if age > 86400 else "warning")
+    assert check.severity == ("fatal" if age > 86400 else "warning")
+    assert json.loads(state.read_text())["verdict"]["checks"]["stores"]["state"] == color
+
+
+def test_held_storage_evidence_and_strict_doctor(tmp_path, monkeypatch):
+    import apsw
+
+    from brainlayer import doctor
+    from brainlayer.held_queue import held_queue_issue
+
+    now = datetime.now(UTC) + timedelta(days=2)
+    side = tmp_path / "a.jsonl.held"
+    db = tmp_path / "copy.db"
+    event = {"fallback_source_path": "missing", "chunk_id": "fallback-1234567890abcdef"}
+    side.write_text(json.dumps(event) + "\n")
+    code, message = held_queue_issue(tmp_path, db, now)
+    assert code == "held_queue" and "unverified" in message and not db.exists()
+    _make_db(db, total=1, vector_rows=1)
+    side.write_text(json.dumps({**event, "chunk_id": "chunk-0"}) + "\n")
+    assert held_queue_issue(tmp_path, db, now)[0] == "held_queue_overdue"
+    side.write_text(json.dumps(event) + "\n")
+    assert held_queue_issue(tmp_path, db, now)[0] == "held_queue_overdue"
+
+    def unavailable(_db):
+        raise apsw.CantOpenError("strict snapshot unavailable")
+
+    monkeypatch.setattr(doctor, "_doctor_db_snapshot", unavailable)
+    config = doctor.DoctorConfig(db_path=db, queue_dir=tmp_path, drain_health_path=tmp_path / "health", read_only=True)
+    report = doctor.DoctorResult(now.isoformat(), True, 0)
+    doctor._check_queue_drain(config, report, True, now, lambda: now)
+    (issue,) = [item for item in report.issues if item.code.startswith("held_queue")]
+    assert issue.severity == "warning" and "unverified" in issue.message
+
+
+def test_damaged_hold_alone_is_visible(tmp_path):
+    from brainlayer.held_queue import held_queue_issue
+
+    side = tmp_path / "damaged.jsonl.held"
+    side.write_text('{"fallback_source_path":"missing"}\n{"content":"private fixture')
+    code, message = held_queue_issue(tmp_path, tmp_path / "absent.db", datetime.now(UTC))
+    assert code == "held_queue" and "1 unreadable" in message and "move" in message
+    assert "private fixture" not in message and "1 held" not in message

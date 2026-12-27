@@ -22,6 +22,7 @@ import pytest
 from brainlayer import disk_space
 from brainlayer.backup_daily import _request_macos_purge as _real_macos_purge
 from brainlayer.disk_space import _important_usage_capacity_bytes as _real_important_usage
+from tests._clock import patch_clock
 from tests.drive_listing_assertions import (
     assert_non_trashed_drive_files_only_grow_or_are_trashed,
     snapshot_non_trashed_drive_ids,
@@ -1318,7 +1319,7 @@ def test_create_snapshot_waits_for_delayed_raw_gain(tmp_path, monkeypatch):
     monkeypatch.setattr(backup_daily.shutil, "disk_usage", lambda _path: SimpleNamespace(free=next(readings, required)))
     _mock_macos_available(monkeypatch, required + 1)
     monkeypatch.setattr(backup_daily, "_request_macos_purge", lambda *_args: None)
-    monkeypatch.setattr(backup_daily.time, "sleep", lambda _seconds: None)
+    patch_clock(monkeypatch, backup_daily, sleep=lambda _seconds: None)
     monkeypatch.setattr(
         backup_daily,
         "request_brainbar_vacuum_into",
@@ -1342,7 +1343,7 @@ def test_create_snapshot_waits_beyond_one_second_for_raw_gain(tmp_path, monkeypa
     _mock_macos_available(monkeypatch, required + 1)
     monkeypatch.setattr(backup_daily, "_request_macos_purge", lambda *_args: None)
     monkeypatch.setattr(backup_daily, "POST_PURGE_POLL_SECONDS", 0.5, raising=False)
-    monkeypatch.setattr(backup_daily.time, "sleep", lambda seconds: waited.append(seconds))
+    patch_clock(monkeypatch, backup_daily, sleep=lambda seconds: waited.append(seconds))
     monkeypatch.setattr(
         backup_daily,
         "request_brainbar_vacuum_into",

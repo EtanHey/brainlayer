@@ -8,6 +8,7 @@ import brainlayer.cli as cli
 from brainlayer.alarm import BrainLayerAlarm
 from brainlayer.cli import app
 from brainlayer.vector_store import IndexDeadlineExceeded
+from tests._clock import patch_clock
 
 
 def _prepare_index_source(tmp_path, monkeypatch):
@@ -19,7 +20,7 @@ def _prepare_index_source(tmp_path, monkeypatch):
     monkeypatch.setattr("brainlayer.pipeline.extract.parse_jsonl", lambda _path: [{}])
     monkeypatch.setattr("brainlayer.pipeline.classify.classify_content", lambda entry: entry)
     monkeypatch.setattr("brainlayer.pipeline.chunk.chunk_content", lambda _entry: [object()])
-    monkeypatch.setattr(cli.time, "monotonic", lambda: 100.0)
+    patch_clock(monkeypatch, cli, monotonic=lambda: 100.0)
     return source
 
 
@@ -126,7 +127,7 @@ def test_index_deadline_trips_after_file_that_produces_no_writes(tmp_path, monke
     source = _prepare_index_source(tmp_path, monkeypatch)
     monkeypatch.setenv("BRAINLAYER_INDEX_MAX_RUNTIME_S", "7")
     monotonic_values = iter([100.0, 100.0, 108.0])
-    monkeypatch.setattr(cli.time, "monotonic", lambda: next(monotonic_values, 108.0))
+    patch_clock(monkeypatch, cli, monotonic=lambda: next(monotonic_values, 108.0))
     alarms: list[BrainLayerAlarm] = []
     runtime_store = _FakeRuntimeStore()
 
@@ -149,7 +150,7 @@ def test_index_deadline_stops_before_parsing_next_entry(tmp_path, monkeypatch):
     source = _prepare_index_source(tmp_path, monkeypatch)
     monkeypatch.setenv("BRAINLAYER_INDEX_MAX_RUNTIME_S", "7")
     monotonic_values = iter([100.0, 100.0, 108.0])
-    monkeypatch.setattr(cli.time, "monotonic", lambda: next(monotonic_values, 108.0))
+    patch_clock(monkeypatch, cli, monotonic=lambda: next(monotonic_values, 108.0))
     index_called = False
     runtime_store = _FakeRuntimeStore()
 
@@ -187,10 +188,10 @@ def test_index_adapter_stops_after_embedding_batch_deadline(tmp_path, monkeypatc
     def fake_embed(chunks, on_progress=None):
         assert on_progress is not None
         on_progress(len(chunks), len(chunks))
-        return [SimpleNamespace(chunk=chunk, embedding=[0.1])]
+        pytest.fail("embedding progress accepted an expired deadline")
 
     monkeypatch.setattr(index_new, "embed_chunks", fake_embed)
-    monkeypatch.setattr(cli.time, "monotonic", lambda: 43.0)
+    patch_clock(monkeypatch, index_new, monotonic=lambda: 43.0)
 
     with pytest.raises(IndexDeadlineExceeded):
         index_new.index_chunks_to_sqlite(

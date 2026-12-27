@@ -7,9 +7,11 @@ from pathlib import Path
 
 import pytest
 
+from brainlayer import watcher
 from brainlayer.queue_io import WatcherQueuePublishError
 from brainlayer.watcher import BatchIndexer, JSONLWatcher, WatchRoot
 from brainlayer.watcher_bridge import FlushWatermarks
+from tests._clock import patch_clock
 
 
 def append(path: Path, text: str):
@@ -206,7 +208,7 @@ def test_isolation_cannot_confirm_past_a_waiting_entry(second_raises):
 
 def test_busy_neighbour_does_not_postpone_retry(monkeypatch):
     now = 0
-    monkeypatch.setattr(time, "monotonic", lambda: now)
+    patch_clock(monkeypatch, watcher, monotonic=lambda: now)
     calls = []
 
     def flush(items):

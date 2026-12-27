@@ -44,7 +44,7 @@ from .launchd_primitive import is_launchd_label_disabled, is_launchd_label_loade
 from .launchd_primitive import launchd_label as _launchd_label
 from .maintenance_abort import EXIT_FAILED, MaintenanceAbort
 from .maintenance_control import MAINTENANCE_RUN_ID_ENV
-from .paths import get_db_path
+from .paths import get_db_path, mkdir_runtime_directory
 from .pause import DEFAULT_PAUSE_SENTINEL_PATH, pause_applies_to_label, pause_sentinel_state
 from .pipeline.code_intelligence import _pid_is_alive, _pid_start_time
 from .queue_io import RECENT_WRITE_GRACE_SECONDS, get_queue_dir, recent_queue_writes
@@ -204,7 +204,7 @@ def run_command(args: Sequence[str], *, check: bool = True, timeout=None) -> sub
 
 
 def _write_log(path: Path, event: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    mkdir_runtime_directory(path.parent)
     payload = {"ts": dt.datetime.now(dt.UTC).isoformat(), **event}
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(payload, sort_keys=True) + "\n")
@@ -432,7 +432,7 @@ def quarantine_stale_queue_files(
             result.candidate_files += 1
             if dry_run:
                 continue
-            quarantine_dir.mkdir(parents=True, exist_ok=True)
+            mkdir_runtime_directory(quarantine_dir)
             target = quarantine_dir / path.name
             counter = 1
             while target.exists():
@@ -1259,9 +1259,12 @@ def _run_burn_until_empty(config: MaintenanceConfig, *, max_batches: int = 1000)
         total.applied_events += batch.applied_events
         total.skipped_verified_stale += batch.skipped_verified_stale
         total.files_deleted += batch.files_deleted
-        total.failed_files += batch.failed_files
+        # The same damaged pairs can lead every batch. Keep the failure visible once.
+        total.unreadable_holds = max(total.unreadable_holds, batch.unreadable_holds)
+        other_failures = batch.failed_files - batch.unreadable_holds
+        total.failed_files = total.unreadable_holds + max(0, other_failures)
         total.checkpoints += batch.checkpoints
-        if batch.failed_files or batch.files_deleted == 0:
+        if other_failures or batch.files_deleted == 0:
             break
     return total
 
@@ -1276,7 +1279,7 @@ def _run_gates(config: MaintenanceConfig) -> None:
 def _maintenance_lock(db_path: Path):
     """Serialize scheduled maintenance and FTS repair on the same database."""
     lock_path = db_path.parent / ".maintenance.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    mkdir_runtime_directory(lock_path.parent)
     deadline = time.monotonic() + MAINTENANCE_LOCK_TIMEOUT_SECONDS
     with lock_path.open("a+b") as lock:
         while True:
@@ -1446,7 +1449,7 @@ def _pin_weekly_backup(config: MaintenanceConfig, backup: dict[str, Any] | None)
     if backup is None:
         yield
         return
-    config.backup_staging_dir.mkdir(parents=True, exist_ok=True)
+    mkdir_runtime_directory(config.backup_staging_dir)
     fd = os.open(config.backup_staging_dir / ".backup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         try:

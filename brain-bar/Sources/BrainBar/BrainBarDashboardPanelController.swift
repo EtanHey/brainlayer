@@ -317,10 +317,7 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
             }
             // L57: inputs can change Jobs and Backups without changing the headline or model.
             // Coalesce willSet publications; measure only after the complete store update.
-            pageFitObserver = NDPageFitObserver(store: newDesignStore) { [weak self] in
-                guard let self else { return }
-                self.fitPage(self.newDesignStore.page)
-            }
+            pageFitObserver = NDPageFitObserver(store: newDesignStore) { [weak self] in self?.refitPage() }
         }
         if window.isVisible { newDesignStore.setWindowActive(true) }
     }
@@ -402,6 +399,27 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
     /// never advances AppKit's animation, so a test steps the frames itself through this seam.
     var pageFrameAnimatorForTesting: ((NSRect, Double, CAMediaTimingFunction, @escaping () -> Void) -> Void)?
 
+    /// The pages' heights, measured again only when a fact that decides them changed.
+    private let pageHeights = NDPageHeights()
+    /// The refit waiting for its turn in a stream of changes. (Read by tests.)
+    private(set) var streamedPageFit: Task<Void, Never>?
+
+    /// Something was published (or the window changed screens). Only a changed fact is measured, and a stream of them only
+    /// every `NDPageHeights.interval`. Seen or not, the window is fitted: a hidden one while hidden, at the latest a
+    /// quarter of a second after the last change. Uncovered before that, it can show its old height until then.
+    private func refitPage() { fitPage(newDesignStore.page, streamed: true) }
+
+    /// The last change always counts: this runs after the interval and measures what the store holds then.
+    private func refitPage(after wait: TimeInterval) {
+        guard streamedPageFit == nil else { return }
+        streamedPageFit = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(wait))
+            guard let self else { return }
+            self.streamedPageFit = nil
+            self.refitPage()
+        }
+    }
+
     /// A refit asked for while the tabs moved.
     private var pageFitHeld = false
     /// The running resize: its target, and its completion (run once, by AppKit or by `finishPageResizeNow`).
@@ -411,7 +429,7 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
     private func runHeldPageFit() {
         guard pageFitHeld else { return }
         pageFitHeld = false
-        fitPage(newDesignStore.page)
+        refitPage()
     }
 
     /// The tabs started to move during a resize: land the window on the resize's target now, so its height never
@@ -430,7 +448,9 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
         running.finish()
     }
 
-    func fitPage(_ page: NDPage) {
+    /// `streamed`: a publication asked, so a changed fact may wait its turn. A direct fit (a page switch, an opening
+    /// window) skips that timer, but still respects moving tabs and a running resize.
+    func fitPage(_ page: NDPage, streamed: Bool = false) {
         // Tab-swipe spec 4: the height never moves while the pill and pages are between tabs; it waits for the rest.
         guard newDesignStore.tabs.phase == .resting else {
             pageFitHeld = true
@@ -445,9 +465,11 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
             }
             return
         }
+        let facts = NDPageHeights.facts(newDesignStore, pages: NDPageHeight.pages(for: page))
+        if streamed, let wait = pageHeights.wait(for: facts) { return refitPage(after: wait) }
         let size = NSSize(width: NDGrid.windowWidth,
-                          height: NDPageHeight.fitted(newDesignStore, page: page, screen: fitScreenHeight,
-                                                      titleBarHeight: fitTitleBarHeight))
+                          height: NDPageHeight.fitted(pageHeights.contents(newDesignStore, facts: facts),
+                                                      screen: fitScreenHeight, titleBarHeight: fitTitleBarHeight))
         let frameSize = window.frameRect(forContentRect: NSRect(origin: .zero, size: size)).size
         let target = NDPageHeight.frame(size: frameSize, keeping: window.frame, visibleFrame: fitVisibleFrame)
         // A publication that changes only words or wave samples needs no window resize.
@@ -491,7 +513,7 @@ final class BrainBarDashboardPanelController: NSObject, NSWindowDelegate {
                 self.window.contentMaxSize = size
                 if self.pageFitPending {
                     self.pageFitPending = false
-                    self.fitPage(self.newDesignStore.page)
+                    self.refitPage()
                 }
             }
         }

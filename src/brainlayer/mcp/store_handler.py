@@ -14,7 +14,10 @@ from datetime import datetime, timezone
 import apsw
 from mcp.types import CallToolResult, TextContent
 
+from .. import pending_store
 from ..number_mask import mask_tags_for_storage, mask_value_for_storage
+from ..paths import mkdir_runtime_directory
+from ..pending_store import is_personal_content as _is_personal_content
 from ..queue_io import PublishedQueueSyncError, StoreIdentifierError, StorePreparationError
 from ._format import STORE_OUTCOMES, format_digest_result, format_store_result
 from ._shared import (
@@ -299,19 +302,6 @@ async def _brain_update(
     return _error_result(f"brain_update failed after {_RETRY_MAX_ATTEMPTS} retries: {last_err}")
 
 
-_PERSONAL_TYPES = frozenset({"journal", "note", "bookmark"})
-_PERSONAL_KEYWORDS = ("health", "family", "relationship", "finance", "personal", "therapy", "medical")
-
-
-def _is_personal_content(chunk: dict) -> bool:
-    """Heuristic: return True if chunk likely contains personal data."""
-    content_type = chunk.get("content_type", "")
-    if content_type in _PERSONAL_TYPES:
-        return True
-    content_lower = (chunk.get("content") or "").lower()
-    return any(kw in content_lower for kw in _PERSONAL_KEYWORDS)
-
-
 async def _brain_supersede(
     old_chunk_id: str,
     new_chunk_id: str,
@@ -451,18 +441,16 @@ def _get_pending_store_path():
     return get_db_path().parent / "pending-stores.jsonl"
 
 
-def _pending_store_lines(path) -> list[str]:
-    # BrainBar writes raw U+2028 and U+2029 inside JSON strings. Only LF frames records.
-    text = path.read_bytes().decode("utf-8").strip(" \t\r\n")
-    return text.split("\n") if text else []
-
-
-def _atomic_rewrite_pending_store(path, lines: list[str]) -> None:
+def _atomic_rewrite_pending_store(path, lines: list[bytes], snapshot: bytes) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
-    with open(tmp, "w") as f:
-        f.write("\n".join(lines) + "\n")
+    with open(tmp, "wb") as f:
+        f.writelines(lines)
         f.flush()
         _fsync(f.fileno())
+    if path.read_bytes() != snapshot:
+        tmp.unlink()
+        logger.warning("Pending stores changed outside the lock, keeping the whole file")
+        return
     tmp.replace(path)
     _fsync_directory(path.parent)
 
@@ -480,7 +468,7 @@ def _fsync_directory(path) -> None:
 
 @contextmanager
 def _pending_store_file_lock(path):
-    path.parent.mkdir(parents=True, exist_ok=True)
+    mkdir_runtime_directory(path.parent)
     lock_path = _pending_store_lock_path(path)
     with open(lock_path, "a") as lock_file:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
@@ -510,12 +498,18 @@ def _queue_store(item: dict):
     item = fallback or prepare_store_item(item)
     # BrainBar expects a boolean for a fully masked note, not a list of fields.
     item.pop("numbers_masked", None)
+    item["queue_id"] = str(uuid.uuid4())
+    item["chunk_id"] = item.get("chunk_id") or _new_manual_chunk_id()
     item["queued_at"] = datetime.now(timezone.utc).isoformat()
     path = _get_pending_store_path()
     with _pending_store_file_lock(path):
-        # Legacy fallback file shares this lock with the flusher to avoid append/rewrite loss.
-        with open(path, "a") as f:
-            f.write(json.dumps(item) + "\n")
+        # Frame a torn tail separately, as the Swift appender does.
+        with open(path, "a+b") as f:
+            if f.tell():
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    f.write(b"\n")
+            f.write(json.dumps(item).encode() + b"\n")
             f.flush()
             _fsync(f.fileno())
 
@@ -794,26 +788,53 @@ def _schedule_pending_store_replay() -> None:
     threading.Thread(target=_replay, daemon=True).start()
 
 
-def _flush_pending_stores(store, embed_fn) -> int:
-    """Flush pending-stores.jsonl (FIFO). Returns count flushed."""
+def _replay_pending_item(store, embed_fn, item, key):
     from ..store import store_memory
 
-    path = _get_pending_store_path()
+    item_metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+    store_memory(
+        store=store,
+        embed_fn=embed_fn,
+        content=item["content"],
+        memory_type=item.get("memory_type", "note"),
+        project=item.get("project"),
+        tags=item.get("tags"),
+        importance=item.get("importance"),
+        confidence_score=item.get("confidence_score"),
+        outcome=item.get("outcome"),
+        reversibility=item.get("reversibility"),
+        files_changed=item.get("files_changed"),
+        entity_id=item.get("entity_id"),
+        status=item.get("status"),
+        severity=item.get("severity"),
+        file_path=item.get("file_path"),
+        function_name=item.get("function_name"),
+        line_number=item.get("line_number"),
+        chunk_id=pending_store.reservation_id(item, key),
+        pending_queue_id=key,
+        pending_supersedes=item.get("supersedes"),
+        pending_distinct=not item.get("conversation_id") and not item.get("chunk_id"),
+        created_at=_reservation_created_at(item),
+        chunk_origin=item.get("chunk_origin") or item_metadata.get("chunk_origin"),
+        secret_scrub_redactions=item.get("secret_scrub_redactions") or item_metadata.get("secret_scrub_redactions"),
+        conversation_id=item.get("conversation_id"),
+    )
+    return True
+
+
+def _consume_pending_stores(path, consume, *, failures: list[Exception] | None = None) -> tuple[int, int]:
+    """Both Python readers use BrainBar's LF framing, ordinals and delivery IDs."""
     with _pending_store_file_lock(path):
-        if not path.exists():
-            return 0
-
         try:
-            lines = _pending_store_lines(path)
-        except Exception:
-            logger.warning("Failed to read pending stores file: %s", path)
-            return 0
+            snapshot = path.read_bytes()
+        except FileNotFoundError:
+            return 0, 0
 
-        if not lines:
-            return 0
-
-        # Replay already needs every line. Counting on append instead would
-        # reread the entire backlog for each save during an outage.
+        # Keep CRs, malformed bytes, and the final line terminator exactly as read.
+        parts = snapshot.split(b"\n")
+        lines = [part + b"\n" for part in parts[:-1]]
+        if parts[-1]:
+            lines.append(parts[-1])
         if len(lines) > _QUEUE_MAX_SIZE:
             logger.warning(
                 "Pending store queue depth %d exceeds soft limit %d; retaining all acknowledged entries",
@@ -821,56 +842,68 @@ def _flush_pending_stores(store, embed_fn) -> int:
                 _QUEUE_MAX_SIZE,
             )
 
-        flushed = 0
         remaining = []
+        flushed = index = skipped = 0
+        keep_snapshot = False
         for line in lines:
-            try:
-                item = json.loads(line)
-                item_metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
-                result = store_memory(
-                    store=store,
-                    embed_fn=embed_fn,
-                    content=item["content"],
-                    memory_type=item.get("memory_type", "note"),
-                    project=item.get("project"),
-                    tags=item.get("tags"),
-                    importance=item.get("importance"),
-                    confidence_score=item.get("confidence_score"),
-                    outcome=item.get("outcome"),
-                    reversibility=item.get("reversibility"),
-                    files_changed=item.get("files_changed"),
-                    entity_id=item.get("entity_id"),
-                    status=item.get("status"),
-                    severity=item.get("severity"),
-                    file_path=item.get("file_path"),
-                    function_name=item.get("function_name"),
-                    line_number=item.get("line_number"),
-                    chunk_id=item.get("chunk_id"),
-                    created_at=_reservation_created_at(item),
-                    chunk_origin=item.get("chunk_origin") or item_metadata.get("chunk_origin"),
-                    secret_scrub_redactions=item.get("secret_scrub_redactions")
-                    or item_metadata.get("secret_scrub_redactions"),
-                    conversation_id=item.get("conversation_id"),
-                )
-                if item.get("supersedes"):
-                    if not store.supersede_chunk(item["supersedes"], result["id"]):
-                        logger.error(
-                            "Failed to supersede queued chunk %s with durable replacement %s",
-                            item["supersedes"],
-                            result["id"],
-                        )
-                flushed += 1
-            except Exception as e:
-                logger.warning("Failed to flush pending store item: %s", e)
+            if line in (b"\n", b"\r\n", b"\r"):
                 remaining.append(line)
+                continue
+            position = index
+            index += 1
+            try:
+                item = json.loads(line.decode("utf-8-sig"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                remaining.append(line)
+                skipped += 1
+                continue
+            except (ValueError, RecursionError):
+                # A decoder limit (e.g. huge integers) does not prove Swift
+                # cannot read the line and assign it a positional identity.
+                keep_snapshot = True
+                skipped += 1
+                continue
 
-        # Legacy fallback file shares this lock with appends to avoid dropping late arrivals.
-        if remaining:
-            _atomic_rewrite_pending_store(path, remaining)
-        else:
-            path.unlink(missing_ok=True)
+            key = None
+            try:
+                if not isinstance(item, dict) or not isinstance(item.get("content"), str) or "\0" in item["content"]:
+                    remaining.append(line)
+                    skipped += 1
+                    continue
+                key = pending_store.queue_id(item, position)
+                if consume(item, key):
+                    flushed += 1
+                    continue
+            except Exception as exc:
+                if failures is not None and key is not None:
+                    failures.append(exc)
+                logger.warning("Failed to flush pending store item: %s", exc)
 
-        return flushed
+            skipped += 1
+            if flushed:
+                if key is None or ("queue_id" in item and not (item["queue_id"] or "").strip()):
+                    keep_snapshot = True
+                elif "queue_id" not in item:
+                    # Insert only the missing member. Re-encoding can round large
+                    # numbers and discard fields owned by the other reader.
+                    end = line.rindex(b"}")
+                    line = line[:end] + b',"queue_id":"' + key.encode() + b'"' + line[end:]
+            remaining.append(line)
+
+        if flushed and not keep_snapshot:
+            if remaining:
+                _atomic_rewrite_pending_store(path, remaining, snapshot)
+            elif path.read_bytes() == snapshot:
+                path.unlink()
+                _fsync_directory(path.parent)
+        return flushed, skipped
+
+
+def _flush_pending_stores(store, embed_fn) -> int:
+    flushed, _ = _consume_pending_stores(
+        _get_pending_store_path(), lambda item, key: _replay_pending_item(store, embed_fn, item, key)
+    )
+    return flushed
 
 
 async def _store_memory_with_retries(store_memory, *, deadline: float | None = None, **kwargs):

@@ -2,11 +2,13 @@
 
 import hashlib
 import json
+import re
+import unicodedata
 from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from ..dedupe import _legacy_text
+from ..dedupe import _STOPWORDS, _legacy_text
 from ..t3_thread_tables import ELIGIBLE_DRIVERS, plan_t3_thread_rows
 
 GRACE_SECONDS = 30 * 60
@@ -21,9 +23,30 @@ class SessionCoverage:
     extends_previous: bool
 
 
+# Direction controls affect display, including inside a word. Emoji keycaps
+# and the information symbol must not become digits or letters as evidence.
+_DIRECTION = re.compile(r"[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+_EMOJI = re.compile(r"[0-9]\ufe0f?\u20e3|ℹ")
+
+
 def coverage_text(text):
-    """Use the pre-Unicode word list for both whole messages and arbitrary pieces."""
-    return _legacy_text(text)
+    """Compare words across scripts without changing stored dedupe identities."""
+    if text.isascii():
+        return _legacy_text(text)
+
+    text = _EMOJI.sub(" ", _DIRECTION.sub("", text))
+    words = []
+    word = []
+    for char in unicodedata.normalize("NFC", text.casefold()):
+        category = unicodedata.category(char)
+        if category.startswith("L") or category == "Nd" or (word and category.startswith("M")):
+            word.append(char)
+        elif word:
+            words.append("".join(word))
+            word.clear()
+    if word:
+        words.append("".join(word))
+    return " ".join(token for token in words if token not in _STOPWORDS)
 
 
 def normalized_message_text(text):
@@ -41,14 +64,14 @@ def timestamp(value):
         return None
 
 
-def session_admits(message):
+def _session_chunks(message):
     """Run the watcher's pure admission functions, including its thinking path.
 
     Exceptions are uncertainty: the caller must write rather than discard.
     """
     from ..pipeline.chunk import chunk_content
     from ..pipeline.classify import classify_content, classify_thinking
-    from ..watcher_bridge import _strip_system_reminders, should_skip_chunk_content, should_skip_entry
+    from ..watcher_bridge import _strip_system_reminders, should_skip_entry
     from .t3 import _is_thinking_message
 
     block = (
@@ -59,12 +82,41 @@ def session_admits(message):
     entry = {"type": message.role, "message": {"role": message.role, "content": [block]}}
     thinking = classify_thinking(entry)
     classified = None if should_skip_entry(entry) else classify_content(entry)
-    return any(
-        not should_skip_chunk_content(_strip_system_reminders(chunk.content))
-        for item in (classified, thinking)
-        if item is not None
-        for chunk in chunk_content(item)
-    )
+    for item in (classified, thinking):
+        if item is not None:
+            for chunk in chunk_content(item):
+                yield _strip_system_reminders(chunk.content)
+
+
+def session_admits(message):
+    from ..watcher_bridge import should_skip_chunk_content
+
+    return any(not should_skip_chunk_content(text) for text in _session_chunks(message))
+
+
+def message_covered(message, needle, conversations):
+    """Try the original text first, then require every retained piece in one conversation."""
+    from ..chunk_write import sqlite_text
+    from ..pipeline.secret_scrub import scrub_for_storage
+    from ..watcher_bridge import should_skip_chunk_content
+    from .t3_audit import _text_covered
+
+    if any(_text_covered(needle, rows) for rows in conversations):
+        return True
+    if not needle:
+        return False
+
+    # The watcher can drop a short closing paragraph or join prose around code.
+    # Require exact rows here so a fragment cannot stand in for a lost piece.
+    pieces = []
+    for text in _session_chunks(message):
+        clean = sqlite_text(scrub_for_storage(text)[0])
+        if not should_skip_chunk_content(clean):
+            piece = coverage_text(clean)
+            if not piece:
+                return False
+            pieces.append(piece)
+    return bool(pieces) and any(all(piece in rows for piece in pieces) for rows in conversations)
 
 
 def _session_evidence(conn, conversation, checkpoints):
@@ -158,10 +210,8 @@ def message_owner(message, water, *, now=None):
         return "uncertain"
     high_water = water.high_water if isinstance(water, SessionCoverage) else water
     if high_water is not None and created <= high_water + WATERMARK_MARGIN_SECONDS:
-        from .t3_audit import _text_covered
-
         texts = water.texts if isinstance(water, SessionCoverage) else ()
-        if _text_covered(normalized_message_text(message.text), texts):
+        if message_covered(message, normalized_message_text(message.text), (texts,)):
             return "covered"
     now = datetime.now(timezone.utc).timestamp() if now is None else now
     return "held" if now - created < GRACE_SECONDS else "session_late"

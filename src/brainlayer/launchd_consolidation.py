@@ -43,6 +43,7 @@ from .policy_reconcile import apply_templates as apply_policy_templates
 from .policy_reconcile import log_diff
 from .policy_reconcile import plan as policy_plan
 from .policy_reconcile import versions as policy_versions
+from .script_copy_refresh import helper_plan, publish_helpers, restore_helpers
 from .supervisor_adapters import SupervisorCommands
 from .supervisor_guard import Custody, boot_time, group_exists, start_time
 from .supervisor_jobs import load_components
@@ -145,6 +146,9 @@ def migrate(*, home, **options):
                 with schedule_idle(home, control):
                     recover_schedule(home, runtime, receipt, raw, journal)
         result = _migrate(home=home, **options)
+        if result["phase"] == "rolled_back" and result.get("legacy_helpers") and options.get("helpers"):
+            # Interrupted first install restored legacy custody. Replan from the restored bytes.
+            result = _migrate(home=home, **options)
         from .job_schedules import SCHEDULES, dispatch_installed, initial_rows
 
         if result["phase"] == "migrated" and not result.get("restart_fallback") and not dispatch_installed(result):
@@ -225,7 +229,19 @@ def _validate_published_files(previous):
 
 
 def _migrate(
-    *, home, templates, env_file, python, keg, domain, run, alive=pid_alive, verify=None, clock=time, retry=None
+    *,
+    home,
+    templates,
+    env_file,
+    python,
+    keg,
+    domain,
+    run,
+    alive=pid_alive,
+    verify=None,
+    clock=time,
+    retry=None,
+    helpers=None,
 ):
     supervisor_ready_grace()
     agents, control = home / "Library/LaunchAgents", home / ".local/share/brainlayer/supervisor"
@@ -239,6 +255,9 @@ def _migrate(
     if previous is not None:
         _validate_published_files(previous)
     pending = previous is not None and previous.get("phase") == "migrating"
+    missing, changes = helper_plan(home / ".local/lib/brainlayer", helpers or {})
+    if missing:
+        raise RuntimeError("helper disappeared before migration")
     if pending:
         prepared = {label: bytes.fromhex(previous["published_files"][f"{label}.plist"]) for label in NEW}
     else:
@@ -497,6 +516,7 @@ def _migrate(
                     raise RuntimeError(f"replacement changed; refusing rollback unlink: {path}")
                 path.unlink()
                 sync(path.parent)
+        restore_helpers(home, journal.get("legacy_helpers"))
         for name, location in locations.items():
             source, copy = agents / name, archive / name
             if location == "archive":
@@ -585,6 +605,11 @@ def _migrate(
 
         def completed(keg_value, daemon_bytes, fallback=False, reconciled=False):
             result = previous | dict(phase="migrated", keg=keg_value, daemon_pinned=pinned_daemon(daemon_bytes).hex())
+            if reconciled and restarting.get("helper_changes"):
+                legacy = dict(previous.get("legacy_helpers", {}))
+                for name, (old, new) in restarting["helper_changes"].items():
+                    legacy[name] = [legacy[name][0] if name in legacy else old, new]
+                result["legacy_helpers"] = legacy
             if reconciled and (policy := restarting.get("policy_reconcile")):
                 result.update(
                     manifest_bytes=policy["new_bytes"],
@@ -616,10 +641,13 @@ def _migrate(
         try:
             if publication_failure is not None:
                 raise publication_failure
+            if recovering:
+                publish_helpers(home, restarting.get("helper_changes"), check_only=True, helpers=helpers)
             stopping = True
             stop(NEW[0], initial_state)
             stopped_daemon = True
             wait_custody(control / "calendar", clock=clock)
+            publish_helpers(home, restarting.get("helper_changes"), helpers=helpers)
             replace_known(manifest, allowed_manifests, new_manifest, write_file)
             replace_known(daemon_path, allowed_daemons, requested_daemon, write_launch_agent)
             bootstrap(NEW[0], daemon_path)
@@ -671,6 +699,7 @@ def _migrate(
                         raise RuntimeError("unowned replacement prevents restart rollback")
                 if not kept and any(alive(pid) for pid in runtime.observed_pids.get(NEW[0], set())):
                     raise RuntimeError("original supervisor still lives; refusing restart bootstrap")
+                restore_helpers(home, restarting.get("helper_changes"))
                 replace_known(daemon_path, allowed_daemons, fallback_daemon, write_launch_agent)
                 replace_known(manifest, allowed_manifests, old_manifest, write_file)
                 for marker in marker_paths:
@@ -722,6 +751,7 @@ def _migrate(
                 verify=verify,
                 clock=clock,
                 retry=previous_bytes,
+                helpers=helpers,
             )
         if pending:
             try:
@@ -749,6 +779,7 @@ def _migrate(
         except ValueError as failure:
             raise RuntimeError(str(failure)) from failure
         if launcher_policy:
+            publish_helpers(home, changes, check_only=True, helpers=helpers)
             restarting = previous | dict(phase="migrating", launcher_policy_reconcile=launcher_policy)
             changes_maintenance = "com.brainlayer.maintenance" in launcher_policy["diff"]
             locks = _acquire_maintenance_idle(home) if changes_maintenance else []
@@ -784,7 +815,7 @@ def _migrate(
             marker = agents / f"{label}.plist.loaded-keg"
             if label not in disabled and read_owned(marker) != (previous["keg"] + "\n").encode():
                 raise RuntimeError("replacement marker differs from journal")
-        if previous["keg"] == keg:
+        if previous["keg"] == keg and not changes:
             return previous
         _, calendar_pid = observe(NEW[1])
         if calendar_pid is not None and alive(calendar_pid):
@@ -796,6 +827,9 @@ def _migrate(
             restart_state=runtime.observe(NEW[0]),
             requested_daemon=prepared[NEW[0]].hex(),
         )
+        if changes:
+            publish_helpers(home, changes, check_only=True, helpers=helpers)
+            restarting["helper_changes"] = changes
         if policy := policy_plan(previous, templates):
             restarting["policy_reconcile"] = policy
         restarting_bytes = json.dumps(restarting).encode()
@@ -834,6 +868,7 @@ def _migrate(
     ]
     if refused:
         raise RuntimeError(f"loaded preimage is not revertible without changing operator state: {refused}")
+    publish_helpers(home, changes, check_only=True, helpers=helpers)
     archive = agents / (".archive-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + uuid.uuid4().hex[:8])
     archive.mkdir(mode=0o700)
     staged_manifest = archive / "jobs.json"
@@ -856,6 +891,8 @@ def _migrate(
         daemon_pinned=pinned_daemon(prepared[NEW[0]]).hex(),
         manifest_bytes=read_owned(staged_manifest).hex(),
     )
+    if changes:
+        journal["legacy_helpers"] = changes
     if schedule is not None:
         journal[SETTING] = schedule
     for key in (SCHEDULE_CHANGED, SCHEDULE_HISTORY, "job_schedules_v2", "independent_schedules"):
@@ -898,6 +935,7 @@ def _migrate(
             if label not in REVIVERS and state["loaded"]:
                 stop(label, state)
                 stopped.add(label)
+        publish_helpers(home, changes, helpers=helpers)
         manifest_bytes = read_owned(staged_manifest)
         publish(manifest, manifest_bytes, write_file)
         for label, raw in prepared.items():

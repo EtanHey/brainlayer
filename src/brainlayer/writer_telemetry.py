@@ -21,6 +21,8 @@ from typing import Any
 
 import apsw
 
+from .paths import mkdir_runtime_directory
+
 _MONOTONIC = time.monotonic
 _WALL_TIME = time.time
 _INGEST_STAGES = "encode open prepare duplicate_probe begin apply commit checkpoint candidate write provenance classify chunk scrub publish".split()
@@ -240,7 +242,7 @@ def append_event(event: dict[str, Any]) -> bool:
         if not _SINK_LOCK.acquire(blocking=False):
             return False
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
+            mkdir_runtime_directory(path.parent)
             with path.with_name(f".{path.name}.lock").open("ab") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 if len(encoded) > max_bytes:
@@ -451,7 +453,7 @@ def _heartbeat_path(db_path: Path) -> Path:
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> bool:
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        mkdir_runtime_directory(path.parent)
         temporary = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}.tmp")
         temporary.write_text(json.dumps(payload, ensure_ascii=True, sort_keys=True) + "\n", encoding="utf-8")
         temporary.replace(path)

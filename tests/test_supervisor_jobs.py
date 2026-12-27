@@ -118,10 +118,10 @@ def test_intervals_reap_descendants_bound_time_and_keep_sibling_live(short_path)
         output = tmp_path / "ticks"
         code = (
             "import os,subprocess,sys,time; "
-            "open('ticks','a').write(str(os.getpid())+'\\n'); "
-            "subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']);time.sleep(60)"
+            "subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']); "
+            "open('ticks','a').write(str(os.getpid())+'\\n'); time.sleep(60)"
         )
-        tick = Component((sys.executable, "-c", code), cwd=tmp_path, interval=0.25, run_timeout=0.2, exit_timeout=0.02)
+        tick = Component((sys.executable, "-c", code), cwd=tmp_path, interval=0.25, run_timeout=30, exit_timeout=0.02)
         sibling = Component((sys.executable, "-c", "import time;time.sleep(60)"), exit_timeout=0.02)
         s = Supervisor(
             {"tick": tick, "sibling": sibling},
@@ -132,9 +132,15 @@ def test_intervals_reap_descendants_bound_time_and_keep_sibling_live(short_path)
         )
         task = asyncio.create_task(s.run())
         try:
-            deadline = time.monotonic() + 5
-            while (not output.exists() or len(output.read_text().splitlines()) < 2) and time.monotonic() < deadline:
-                await asyncio.sleep(0.02)
+            # Charge the first run its budget only once its descendant exists.
+            # The supervisor still has to detect expiry, reap and restart it.
+            async with asyncio.timeout(30):
+                while not output.exists() or not output.read_text().endswith("\n"):
+                    await asyncio.sleep(0.02)
+                assert tick.process.pid == int(output.read_text())
+                tick.started_at -= tick.run_timeout
+                while output.read_text().count("\n") < 2:
+                    await asyncio.sleep(0.02)
             pids = [int(p) for p in output.read_text().splitlines()]
             assert len(pids) >= 2
             with pytest.raises(ProcessLookupError):

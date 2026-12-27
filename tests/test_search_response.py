@@ -16,6 +16,7 @@ import pytest
 
 from brainlayer.health_check import HealthCheckConfig, run_health_check
 from brainlayer.search_response import search_result_count, search_result_rows
+from tests._clock import patch_clock
 from tests.test_stability_health_check import _make_db
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -102,15 +103,14 @@ def test_structured_content_is_authoritative_over_text():
 
 @pytest.mark.parametrize("text", [COMPACT_TWO, FULL_TWO])
 def test_sprint_gate_sees_a_marker_in_the_served_answer(monkeypatch, text):
-    monkeypatch.setattr(sprint_gate.time, "sleep", lambda _: None)
+    patch_clock(monkeypatch, sprint_gate, sleep=lambda _: None)
     client = SimpleNamespace(call=lambda _name, _args: {"content": [{"type": "text", "text": text}]})
     assert sprint_gate.search_visible(client, "sprint-gate-MARKER", 0.5) is True
 
 
 def test_sprint_gate_does_not_count_a_marker_quoted_only_in_the_header(monkeypatch):
     ticks = iter([0.0, 0.0, 1.0])
-    monkeypatch.setattr(sprint_gate.time, "monotonic", lambda: next(ticks))
-    monkeypatch.setattr(sprint_gate.time, "sleep", lambda _: None)
+    patch_clock(monkeypatch, sprint_gate, monotonic=lambda: next(ticks), sleep=lambda _: None)
     text = '## "sprint-gate-MARKER" 1/1\n' + LEGEND + "\n- ID: z|0.1||2026-11-04|\nP: unrelated"
     client = SimpleNamespace(call=lambda _name, _args: {"content": [{"type": "text", "text": text}]})
     assert sprint_gate.search_visible(client, "sprint-gate-MARKER", 0.5) is False

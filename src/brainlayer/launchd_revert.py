@@ -18,6 +18,7 @@ from .launchd_consolidation import publication_paths, wait_custody
 from .migration_custody import _write_exclusive, migration_archive, migration_lock, write_new_file
 from .migration_journal import archive_replace, recover_staging, sync_directory
 from .migration_runtime import LaunchdRuntime, pid_alive
+from .script_copy_refresh import publish_helpers
 
 
 def revert(home, journal, domain, run, *, alive=pid_alive, clock=time):
@@ -188,6 +189,7 @@ def revert(home, journal, domain, run, *, alive=pid_alive, clock=time):
                 wait_custody(path, clock=clock)
             return document
 
+        publish_helpers(home, document.get("legacy_helpers"), restore=True, check_only=True)
         # Persist the ownership handoff before the first bootout. Every subsequent
         # cut re-enters through the same journal; the old archive is never consumed.
         if phase == "migrated":
@@ -219,6 +221,7 @@ def revert(home, journal, domain, run, *, alive=pid_alive, clock=time):
                     raise RuntimeError("published file changed before unlink")
                 path.unlink()
                 sync_directory(path.parent)
+        publish_helpers(home, document.get("legacy_helpers"), restore=True)
         for path, raw in originals.items():
             if not os.path.lexists(path):
                 try:

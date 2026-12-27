@@ -11,7 +11,14 @@ from ..system_prompt_guard import looks_like_system_prompt
 from ..t3_thread_tables import ELIGIBLE_DRIVERS, _codex_conversations
 from .t3 import T3Reader, _chunk_id, _message_chunks
 from .t3_bookmark import save
-from .t3_ownership import GRACE_SECONDS, coverage_text, normalized_message_text, session_admits, timestamp
+from .t3_ownership import (
+    GRACE_SECONDS,
+    coverage_text,
+    message_covered,
+    normalized_message_text,
+    session_admits,
+    timestamp,
+)
 
 
 class TextCoverageIndex(Collection[str]):
@@ -169,10 +176,16 @@ def audit_t3(state_db, *, db_path, health_path, projection_version=None):
                         continue
                     if texts is None:
                         texts = {}
+                        exact = set()
                         for row in rows:
-                            texts.setdefault(row[4], []).append(coverage_text(row[1]))
+                            text = coverage_text(row[1])
+                            texts.setdefault(row[4], []).append(text)
+                            exact.add(text)
                     needle = normalized_message_text(message.text)
-                    if not any(_text_covered(needle, values) for values in texts.values()):
+                    # Only whole matches can be shared across conversations.
+                    if needle and needle in exact:
+                        continue
+                    if not message_covered(message, needle, texts.values()):
                         candidates = _message_chunks(thread, message)
                         if candidates and all(
                             c.metadata.get("is_system_prompt") or looks_like_system_prompt(c.content)

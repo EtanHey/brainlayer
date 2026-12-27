@@ -64,7 +64,9 @@ from .dedupe import (
 from .embeddings import embedding_input
 from .ingest_guard import reject_recursive_mcp_output
 from .kg_repo import KGMixin
+from .kg_schema import KG_CURRENT_FACTS_SQL
 from .number_mask import mask_for_storage
+from .paths import mkdir_runtime_directory
 from .schema_ddl_ledger import RuntimeDDLAudit, atomic_ddl_step
 from .search_repo import SearchMixin
 from .session_repo import SessionMixin
@@ -398,6 +400,10 @@ def _open_cleanup_step():
         logger.warning("Failed store-open cleanup step", exc_info=True)
 
 
+class _NeedsWriter(Exception):
+    """A read-only schema pass found work. Recheck from scratch under BEGIN IMMEDIATE."""
+
+
 class VectorStore(SearchMixin, KGMixin, SessionMixin):
     """SQLite-vec based vector store.
 
@@ -416,7 +422,8 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
     _INIT_DB_LOCKS: dict[Path, threading.Lock] = {}
     _INIT_DB_LOCKS_LOCK = threading.Lock()
 
-    def __init__(self, db_path: Path, readonly: bool = False):
+    def __init__(self, db_path: Path, readonly: bool = False, *, create: bool = True):
+        self._create = create
         self._initialize_instance_state(db_path, readonly=readonly, create_parent=not readonly)
         with self._guard_open():
             if self._readonly:
@@ -466,7 +473,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         self.db_path = db_path
         self._writer_pidfile_acquired = False
         if create_parent:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            mkdir_runtime_directory(self.db_path.parent)
         self._fts5_health_cache: dict[str, Any] = {}
         self._retrieval_strengthening_pending: dict[str, dict[str, float]] = {}
         self._retrieval_strengthening_query_count = 0
@@ -845,6 +852,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                 self._record_runtime_ddl_success()
                 self._finish_init_writer_telemetry("completed")
                 self._restore_default_write_busy_timeout()
+                self._optimize_after_open()
                 return
             except BaseException as exc:
                 retryable = _is_retryable_init_error(exc)
@@ -898,6 +906,23 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             return
         conn.setbusytimeout(_default_write_busy_timeout_ms())
 
+    def _optimize_after_open(self) -> None:
+        """Defer APSW's planner sampling until commit, without waiting for a writer."""
+        if getattr(_CONNECTION_HOOK_STATE, "skip_maintenance", False):
+            return
+        if "connection_optimize" in getattr(_CONNECTION_HOOK_STATE, "skip_hook_names", ()):
+            return
+        # The init deadline trace has been removed so it cannot reset this timeout.
+        try:
+            self.conn.setbusytimeout(0)
+            apsw.bestpractice.connection_optimize(self.conn)
+        except (apsw.BusyError, apsw.ReadOnlyError):
+            pass
+        except Exception:
+            logger.warning("Could not refresh SQLite planner statistics after open", exc_info=True)
+        finally:
+            self.conn.setbusytimeout(_default_write_busy_timeout_ms())
+
     def _record_runtime_ddl_success(self) -> None:
         audit = getattr(self, "_ddl_audit", None)
         if audit is not None:
@@ -919,7 +944,12 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         """Initialize database with vector extension."""
         self._ddl_audit = None
         self._init_needs_checkpoint = False
-        self.conn = apsw.Connection(str(self.db_path))
+        # optimize can acquire the writer inside Connection(), before our first check.
+        with skip_connection_hooks("connection_optimize"):
+            if self._create:
+                self.conn = apsw.Connection(str(self.db_path))
+            else:
+                self.conn = apsw.Connection(str(self.db_path), flags=apsw.SQLITE_OPEN_READWRITE)
 
         # Set busy timeout IMMEDIATELY via APSW native method — before any DDL.
         self.conn.setbusytimeout(_write_busy_timeout_ms())
@@ -940,16 +970,46 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         )
 
         cursor = self.conn.cursor()
-        # Snapshot the schema before any DDL so the ensure pass can be recorded (#618).
-        self._ddl_audit = RuntimeDDLAudit.begin(
-            self.conn, path=f"{type(self).__module__}.{type(self).__qualname__}._init_db"
-        )
-
-        # WAL mode is persistent on the DB file — set it every time
         cursor.execute("PRAGMA journal_mode = WAL")
         _configure_writer_pragmas(self.conn)
 
+        # Use the very same schema pass for both snapshots. SQLite permits no-op
+        # CREATE IF NOT EXISTS in query_only mode, but refuses real DDL or DML.
+        # Never promote a stale WAL snapshot or carry a repair decision forward.
+        if cursor.execute("SELECT 1 FROM sqlite_schema WHERE name='chunks'").fetchall():
+            self.conn.execute("PRAGMA query_only = ON")
+            try:
+                self.conn.execute("BEGIN")
+                self._ensure_schema(check_only=True)
+            except (_NeedsWriter, apsw.ReadOnlyError):
+                if self.conn.in_transaction:
+                    self.conn.execute("ROLLBACK")
+            else:
+                self.conn.execute("COMMIT")
+                return
+            finally:
+                self.conn.execute("PRAGMA query_only = OFF")
+
         self.conn.execute("BEGIN IMMEDIATE")
+        self._ddl_audit = RuntimeDDLAudit.begin(
+            self.conn, path=f"{type(self).__module__}.{type(self).__qualname__}._init_db"
+        )
+        self._ensure_schema(check_only=False)
+
+    def _ensure_schema(self, *, check_only: bool) -> None:
+        cursor = self.conn.cursor()
+        definitions = dict(cursor.execute("SELECT name, sql FROM sqlite_schema WHERE type IN ('trigger', 'view')"))
+
+        def replace_definition(sql: str) -> None:
+            # SQLite omits IF NOT EXISTS and surrounding whitespace in sqlite_schema.
+            expected = sql.strip().replace(" IF NOT EXISTS", "", 1)
+            _, kind, name, _ = expected.split(None, 3)
+            if check_only:
+                if definitions.get(name) != expected:
+                    raise _NeedsWriter
+                return
+            cursor.execute(f"DROP {kind} IF EXISTS {name}")
+            cursor.execute(sql)
 
         # Create tables
         cursor.execute("""
@@ -1094,6 +1154,8 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             (migration_name,),
         ).fetchone()
         if migration_done is None:
+            if check_only:
+                raise _NeedsWriter
             self._init_needs_checkpoint = True
             cursor.execute(
                 """
@@ -1142,6 +1204,8 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             (enrich_status_migration_name,),
         ).fetchone()
         if enrich_status_migration_done is None:
+            if check_only:
+                raise _NeedsWriter
             cursor.execute(
                 """
                 UPDATE chunks
@@ -1185,6 +1249,8 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             )
 
         if needs_atomic_brick_backfill:
+            if check_only:
+                raise _NeedsWriter
             self._backfill_atomic_brick_columns(cursor)
             cursor.execute("""
                 INSERT OR REPLACE INTO schema_migrations(name, applied_at)
@@ -1237,6 +1303,8 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         }
         self._binary_index_available = "chunk_vectors_binary" in existing_tables
         if not self._binary_index_available:
+            if check_only:
+                raise _NeedsWriter
             try:
                 cursor.execute("""
                     CREATE VIRTUAL TABLE IF NOT EXISTS chunk_vectors_binary USING vec0(
@@ -1269,6 +1337,8 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             pass  # Table doesn't exist yet, will be created below
 
         if _needs_fts_rebuild:
+            if check_only:
+                raise _NeedsWriter
             # Drop + recreate is all-or-nothing (#618): a failure part-way must not
             # leave chunks_fts missing or half-replaced with no record of it.
             _fts_targets = [
@@ -1333,8 +1403,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             cursor.execute("ALTER TABLE chunk_fts_rowids ADD COLUMN operational_rowid INTEGER")
 
         # FTS5 sync triggers — keep summary/tags/resolved_query in sync
-        cursor.execute("DROP TRIGGER IF EXISTS chunks_fts_insert")
-        cursor.execute("""
+        replace_definition("""
             CREATE TRIGGER IF NOT EXISTS chunks_fts_insert AFTER INSERT ON chunks BEGIN
                 INSERT INTO chunks_fts(content, summary, tags, resolved_query, key_facts, resolved_queries, chunk_id)
                 SELECT
@@ -1352,8 +1421,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                 ON CONFLICT(chunk_id) DO UPDATE SET fts_rowid = excluded.fts_rowid;
             END
         """)
-        cursor.execute("DROP TRIGGER IF EXISTS chunks_fts_operational_insert")
-        cursor.execute("""
+        replace_definition("""
             CREATE TRIGGER IF NOT EXISTS chunks_fts_operational_insert AFTER INSERT ON chunks BEGIN
                 INSERT INTO chunks_fts_operational(
                     content, summary, tags, resolved_query, key_facts, resolved_queries, chunk_id
@@ -1373,8 +1441,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                 ON CONFLICT(chunk_id) DO UPDATE SET operational_rowid = excluded.operational_rowid;
             END
         """)
-        cursor.execute("DROP TRIGGER IF EXISTS chunks_fts_trigram_insert")
-        cursor.execute("""
+        replace_definition("""
             CREATE TRIGGER IF NOT EXISTS chunks_fts_trigram_insert AFTER INSERT ON chunks BEGIN
                 INSERT INTO chunks_fts_trigram(content, summary, tags, resolved_query, key_facts, resolved_queries, chunk_id)
                 SELECT
@@ -1392,8 +1459,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                 ON CONFLICT(chunk_id) DO UPDATE SET trigram_rowid = excluded.trigram_rowid;
             END
         """)
-        cursor.execute("DROP TRIGGER IF EXISTS chunks_fts_delete")
-        cursor.execute("""
+        replace_definition("""
             CREATE TRIGGER IF NOT EXISTS chunks_fts_delete AFTER DELETE ON chunks BEGIN
                 DELETE FROM chunks_fts
                 WHERE rowid = (SELECT fts_rowid FROM chunk_fts_rowids WHERE chunk_id = old.id);
@@ -1404,8 +1470,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                 DELETE FROM chunk_fts_rowids WHERE chunk_id = old.id;
             END
         """)
-        cursor.execute("DROP TRIGGER IF EXISTS chunks_fts_trigram_delete")
-        cursor.execute("""
+        replace_definition("""
             CREATE TRIGGER IF NOT EXISTS chunks_fts_trigram_delete AFTER DELETE ON chunks BEGIN
                 DELETE FROM chunks_fts
                 WHERE rowid = (SELECT fts_rowid FROM chunk_fts_rowids WHERE chunk_id = old.id);
@@ -1416,9 +1481,12 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                 DELETE FROM chunk_fts_rowids WHERE chunk_id = old.id;
             END
         """)
-        cursor.execute("DROP TRIGGER IF EXISTS chunks_fts_operational_delete")
-        cursor.execute("DROP TRIGGER IF EXISTS chunks_fts_update")
-        cursor.execute("""
+        for obsolete in ("chunks_fts_operational_delete", "chunks_fts_operational_update", "chunks_fts_trigram_update"):
+            if obsolete in definitions:
+                if check_only:
+                    raise _NeedsWriter
+                cursor.execute(f"DROP TRIGGER IF EXISTS {obsolete}")
+        replace_definition("""
             CREATE TRIGGER IF NOT EXISTS chunks_fts_update
             AFTER UPDATE OF content, summary, tags, resolved_query, key_facts, resolved_queries, content_class ON chunks BEGIN
                 DELETE FROM chunks_fts
@@ -1476,8 +1544,6 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                 ON CONFLICT(chunk_id) DO UPDATE SET trigram_rowid = excluded.trigram_rowid;
             END
         """)
-        cursor.execute("DROP TRIGGER IF EXISTS chunks_fts_operational_update")
-        cursor.execute("DROP TRIGGER IF EXISTS chunks_fts_trigram_update")
 
         self._schema_user_version = cursor.execute("PRAGMA user_version").fetchone()[0]
 
@@ -1493,16 +1559,14 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         ensure_tag_tombstone_schema(self.conn)
 
         # Sync triggers: keep chunk_tags in sync with chunks.tags JSON
-        cursor.execute("DROP TRIGGER IF EXISTS chunk_tags_insert")
-        cursor.execute("""
+        replace_definition("""
             CREATE TRIGGER IF NOT EXISTS chunk_tags_insert AFTER INSERT ON chunks
             WHEN new.tags IS NOT NULL AND json_valid(new.tags) = 1 BEGIN
                 INSERT OR IGNORE INTO chunk_tags(chunk_id, tag)
                 SELECT new.id, value FROM json_each(new.tags);
             END
         """)
-        cursor.execute("DROP TRIGGER IF EXISTS chunk_tags_update")
-        cursor.execute("""
+        replace_definition("""
             CREATE TRIGGER IF NOT EXISTS chunk_tags_update
             AFTER UPDATE OF tags ON chunks
             WHEN new.tags IS NOT NULL AND json_valid(new.tags) = 1 BEGIN
@@ -1511,16 +1575,14 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                 SELECT new.id, value FROM json_each(new.tags);
             END
         """)
-        cursor.execute("DROP TRIGGER IF EXISTS chunk_tags_update_clear")
-        cursor.execute("""
+        replace_definition("""
             CREATE TRIGGER IF NOT EXISTS chunk_tags_update_clear
             AFTER UPDATE OF tags ON chunks
             WHEN new.tags IS NULL OR json_valid(new.tags) = 0 BEGIN
                 DELETE FROM chunk_tags WHERE chunk_id = new.id;
             END
         """)
-        cursor.execute("DROP TRIGGER IF EXISTS chunk_tags_delete")
-        cursor.execute("""
+        replace_definition("""
             CREATE TRIGGER IF NOT EXISTS chunk_tags_delete AFTER DELETE ON chunks BEGIN
                 DELETE FROM chunk_tags WHERE chunk_id = old.id;
             END
@@ -1535,6 +1597,8 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             ) LIMIT 1
         """).fetchone()
         if missing_tag:
+            if check_only:
+                raise _NeedsWriter
             cursor.execute("""
                 INSERT OR IGNORE INTO chunk_tags(chunk_id, tag)
                 SELECT c.id, j.value FROM chunks c, json_each(c.tags) j
@@ -1735,21 +1799,18 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                 content, commit_message, tags, git_memory_id UNINDEXED
             )
         """)
-        cursor.execute("DROP TRIGGER IF EXISTS git_memories_fts_insert")
-        cursor.execute("""
+        replace_definition("""
             CREATE TRIGGER IF NOT EXISTS git_memories_fts_insert AFTER INSERT ON git_memories BEGIN
                 INSERT INTO git_memories_fts(content, commit_message, tags, git_memory_id)
                 VALUES (new.content, new.commit_message, new.tags, new.id);
             END
         """)
-        cursor.execute("DROP TRIGGER IF EXISTS git_memories_fts_delete")
-        cursor.execute("""
+        replace_definition("""
             CREATE TRIGGER IF NOT EXISTS git_memories_fts_delete AFTER DELETE ON git_memories BEGIN
                 DELETE FROM git_memories_fts WHERE git_memory_id = old.id;
             END
         """)
-        cursor.execute("DROP TRIGGER IF EXISTS git_memories_fts_update")
-        cursor.execute("""
+        replace_definition("""
             CREATE TRIGGER IF NOT EXISTS git_memories_fts_update
             AFTER UPDATE OF content, commit_message, tags ON git_memories BEGIN
                 DELETE FROM git_memories_fts WHERE git_memory_id = old.id;
@@ -2020,7 +2081,12 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             ("skill", "concept", "Reusable AI skill or capability"),
             ("decision", "concept", "Architectural or design decision"),
         ]
+        seeded = {row[0] for row in cursor.execute("SELECT child_type FROM entity_type_hierarchy")}
         for child, parent, desc in _type_hierarchy_seed:
+            if child in seeded:
+                continue
+            if check_only:
+                raise _NeedsWriter
             cursor.execute(
                 "INSERT OR IGNORE INTO entity_type_hierarchy (child_type, parent_type, description) VALUES (?, ?, ?)",
                 (child, parent, desc),
@@ -2050,14 +2116,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             cursor.execute("ALTER TABLE kg_entity_aliases ADD COLUMN valid_from TEXT")
 
         # kg_current_facts view
-        cursor.execute("DROP VIEW IF EXISTS kg_current_facts")
-        cursor.execute("""
-            CREATE VIEW IF NOT EXISTS kg_current_facts AS
-            SELECT * FROM kg_relations
-            WHERE (valid_from IS NULL OR julianday(valid_from) <= julianday('now'))
-              AND (valid_until IS NULL OR julianday(valid_until) >= julianday('now'))
-              AND expired_at IS NULL
-        """)
+        replace_definition(KG_CURRENT_FACTS_SQL)
 
         # FTS5 backfill check — populate routed indexes if empty (fresh rebuild or first run).
         # One docsize row per indexed document, without loading FTS content.
@@ -2068,6 +2127,8 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             not fts_count
             and cursor.execute(f"SELECT 1 FROM chunks WHERE {_KNOWLEDGE_FTS_CLASS_SQL} LIMIT 1").fetchone()
         ):
+            if check_only:
+                raise _NeedsWriter
             cursor.execute("""
                 INSERT INTO chunks_fts(content, summary, tags, resolved_query, key_facts, resolved_queries, chunk_id)
                 SELECT content, summary, tags, resolved_query, key_facts, resolved_queries, id FROM chunks
@@ -2078,6 +2139,8 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             not operational_count
             and cursor.execute(f"SELECT 1 FROM chunks WHERE {_OPERATIONAL_FTS_CLASS_SQL} LIMIT 1").fetchone()
         ):
+            if check_only:
+                raise _NeedsWriter
             cursor.execute("""
                 INSERT INTO chunks_fts_operational(
                     content, summary, tags, resolved_query, key_facts, resolved_queries, chunk_id
@@ -2103,6 +2166,8 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         ):
             if not triggers_changed and indexed == mapped:
                 continue
+            if check_only:
+                raise _NeedsWriter
             cursor.execute(f"""
                 INSERT INTO chunk_fts_rowids(chunk_id, {column})
                 SELECT chunk_id, rowid FROM {table} WHERE chunk_id IS NOT NULL
@@ -3126,7 +3191,10 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         """
         read_conn = self._get_read_conn()
         cursor = read_conn.cursor()
-        chunk_id = resolve_chunk_id(read_conn, chunk_id)
+        from .pending_store import receipt_target
+
+        target = receipt_target(cursor, chunk_id)
+        chunk_id = target if target != chunk_id else resolve_chunk_id(read_conn, chunk_id)
         cols = {row[1] for row in cursor.execute("PRAGMA table_info(chunks)")}
 
         def col_or_null(name: str, alias: str | None = None) -> str:

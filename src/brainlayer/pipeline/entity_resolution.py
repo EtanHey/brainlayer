@@ -177,6 +177,36 @@ def _merge_mention_type(left: str | None, right: str | None) -> str | None:
     return left or right
 
 
+def orphan_counts(store: VectorStore) -> dict[str, int]:
+    cursor = store._read_cursor()
+    return {
+        "entity_chunk_orphans": cursor.execute(
+            """
+            SELECT count(*)
+            FROM kg_entity_chunks ec
+            LEFT JOIN kg_entities e ON e.id = ec.entity_id
+            WHERE e.id IS NULL
+            """
+        ).fetchone()[0],
+        "relation_source_orphans": cursor.execute(
+            """
+            SELECT count(*)
+            FROM kg_relations r
+            LEFT JOIN kg_entities e ON e.id = r.source_id
+            WHERE e.id IS NULL
+            """
+        ).fetchone()[0],
+        "relation_target_orphans": cursor.execute(
+            """
+            SELECT count(*)
+            FROM kg_relations r
+            LEFT JOIN kg_entities e ON e.id = r.target_id
+            WHERE e.id IS NULL
+            """
+        ).fetchone()[0],
+    }
+
+
 def merge_entities_preserving_links(store: VectorStore, keep_id: str, merge_id: str) -> dict[str, int]:
     """Merge merge_id into keep_id while preserving stronger duplicate evidence.
 

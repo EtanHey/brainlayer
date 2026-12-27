@@ -545,3 +545,17 @@ def test_entity_card_follows_visible_duplicate_only_while_kept_note_is_current(n
     note_store.conn.execute("ALTER TABLE chunk_id_alias RENAME TO unused_aliases")
     note_store.add_relation("direct", "e1", "e2", "owns", {"description": "direct"}, source_chunk_id="public-note")
     assert descriptions() == {"direct"}
+
+
+def test_native_fact_visibility_matches_default_card(note_store):
+    from pathlib import Path
+
+    from brainlayer.mcp.search_handler import _kg_facts_sql
+
+    fixture = Path(__file__).resolve().parents[1] / "brain-bar/Tests/BrainBarTests/Fixtures/native-facts.sql"
+    note_store.conn.execute(fixture.read_text())
+    for count in (0, 25):
+        for i in range(count):
+            note_store.add_relation(f"crowd{i}", "p", "q", f"omit_{i}", confidence=1.0, source_chunk_id="private")
+        facts = _kg_facts_sql(note_store, "Zephyrine", entity_id="p")
+        assert {fact["relation"] for fact in facts} == {"show_direct", "show_kept", "show_none"}

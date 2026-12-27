@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 
+from brainlayer import watcher as watcher_module
 from brainlayer.alarm import BrainLayerAlarm
 from brainlayer.watcher import (
     BatchIndexer,
@@ -30,6 +31,7 @@ from brainlayer.watcher import (
     default_watch_roots,
 )
 from brainlayer.watcher_bridge import FlushWatermarks
+from tests._clock import patch_clock
 
 # ── OffsetRegistry Tests ─────────────────────────────────────────────────────
 
@@ -361,7 +363,7 @@ class TestOffsetRegistry:
         from brainlayer import watcher as watcher_module
 
         now = [1_000.0]
-        monkeypatch.setattr(watcher_module.time, "time", lambda: now[0])
+        patch_clock(monkeypatch, watcher_module, time=lambda: now[0])
         registry_path = tmp_path / "offsets.json"
         existing = tmp_path / "existing.jsonl"
         deleted = tmp_path / "deleted.jsonl"
@@ -2304,7 +2306,7 @@ class TestJSONLWatcher:
 
     def test_health_snapshot_resets_partial_durable_window_before_later_zero_write_alarm(self, tmp_path, monkeypatch):
         now = [0.0]
-        monkeypatch.setattr("brainlayer.watcher.time.time", lambda: now[0])
+        patch_clock(monkeypatch, watcher_module, time=lambda: now[0])
         sessions = tmp_path / "codex" / "sessions"
         sessions.mkdir(parents=True)
         transcript = sessions / "session.jsonl"

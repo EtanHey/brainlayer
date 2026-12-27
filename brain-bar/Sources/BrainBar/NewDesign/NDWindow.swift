@@ -999,6 +999,7 @@ struct NDButtonStyle: ButtonStyle {
 
     /// The page's content height at the page width (852 pt), as SwiftUI lays it out.
     static func content(_ store: NDStore, page: NDPage) -> CGFloat {
+        NDPageHeightProbe.measured?(page)
         let width = NDGrid.windowWidth - 2 * NDGrid.pageSide
         let view: AnyView = switch page {
         case .overview: AnyView(NDOverviewPage(store: store))
@@ -1009,10 +1010,17 @@ struct NDButtonStyle: ButtonStyle {
         return ceil(hosting.sizeThatFits(in: CGSize(width: width, height: CGFloat.greatestFiniteMagnitude)).height)
     }
 
+    /// The pages the window's height for `page` comes from under `NDWindowSizing`: its own (L17), or all of them (fixed).
+    static func pages(for page: NDPage) -> [NDPage] { NDWindowSizing.perPageHeights ? [page] : NDPage.allCases }
+
     /// The window's height for `page` under `NDWindowSizing`: the page's own (L17), or the tallest page's (fixed).
     static func fitted(_ store: NDStore, page: NDPage, screen: CGFloat?, titleBarHeight: CGFloat = 0) -> CGFloat {
-        guard !NDWindowSizing.perPageHeights else { return window(store, page: page, screen: screen, titleBarHeight: titleBarHeight) }
-        return NDPage.allCases.map { window(store, page: $0, screen: screen, titleBarHeight: titleBarHeight) }.max() ?? 0
+        fitted(pages(for: page).map { content(store, page: $0) }, screen: screen, titleBarHeight: titleBarHeight)
+    }
+
+    /// The same rule for heights already measured.
+    static func fitted(_ contents: [CGFloat], screen: CGFloat?, titleBarHeight: CGFloat) -> CGFloat {
+        contents.map { fittedHeight(needed: ceil($0 + chrome), visibleHeight: screen, titleBarHeight: titleBarHeight) }.max() ?? 0
     }
 
     /// L57 replaces the fixed 40 pt allowance with the actual AppKit title-bar height.
@@ -1036,12 +1044,8 @@ struct NDButtonStyle: ButtonStyle {
         return target
     }
 
-    /// What decides the page's height: the page and the headline's lines.
-    static func key(_ store: NDStore) -> String {
-        let r1 = store.r1
-        let parts: [String] = [store.page.rawValue, r1.headline, r1.unconfirmedDetail ?? ""] + r1.items.map(\.id)
-        return parts.joined(separator: "|")
-    }
+    /// What decides the current page's height (`NDPageFacts`).
+    static func key(_ store: NDStore) -> NDPageFacts { NDPageFacts(store, page: store.page, r1: store.r1) }
 }
 
 private struct NDPreviewHoverKey: EnvironmentKey { static let defaultValue: Int? = nil }
@@ -1056,6 +1060,11 @@ extension EnvironmentValues {
 /// Tests only: each page body the page strip builds (its `onAppear`); after the first layout there must be none.
 @MainActor enum NDPageStripProbe {
     static var built: ((NDPage) -> Void)?
+}
+
+/// Tests only: each page measured for the window's height, one call per layout.
+@MainActor enum NDPageHeightProbe {
+    static var measured: ((NDPage) -> Void)?
 }
 
 /// Tests only: each page the window's root takes, and whether it arrived animated (R1.10.1, R1.10.3).

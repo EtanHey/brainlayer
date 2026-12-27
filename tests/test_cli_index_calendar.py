@@ -8,7 +8,9 @@ from typer.testing import CliRunner
 
 import brainlayer.cli as cli
 import brainlayer.index_budget as index_budget
+from brainlayer import index_admission, index_new, vector_store
 from brainlayer.vector_store import IndexDeadlineExceeded
+from tests._clock import patch_clock
 
 
 def prepare(tmp_path, monkeypatch, *, chunks=1, calendar_now=datetime(2026, 10, 18, 12)):
@@ -29,7 +31,8 @@ def prepare(tmp_path, monkeypatch, *, chunks=1, calendar_now=datetime(2026, 10, 
     monkeypatch.setenv("BRAINLAYER_LAUNCHD_SERVICE", "index")
     monkeypatch.setenv("BRAINLAYER_INDEX_MAX_RUNTIME_S", "7")
     clock = [100.0]
-    monkeypatch.setattr(cli.time, "monotonic", lambda: clock[0])
+    for module in (cli, index_new, index_admission, vector_store):
+        patch_clock(monkeypatch, module, monotonic=lambda: clock[0])
     monkeypatch.setattr("brainlayer.pipeline.extract.parse_jsonl", lambda path: [{}])
     monkeypatch.setattr("brainlayer.pipeline.classify.classify_content", lambda entry: entry)
     monkeypatch.setattr(

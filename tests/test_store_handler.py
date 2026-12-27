@@ -12,6 +12,8 @@ from unittest.mock import MagicMock, patch
 import apsw
 import pytest
 
+from tests._clock import patch_clock
+
 
 def _locked_writer_pidfile_process(pidfile, db_path, *, lock_seconds: float = 0.45, live_seconds: float = 1.0):
     script = """
@@ -768,10 +770,11 @@ def test_store_busy_budget_refreshes_cold_init_timeout_between_statements(tmp_pa
 
     monkeypatch.setattr(vector_store_module.apsw, "Connection", FakeConnection)
     monkeypatch.setattr(vector_store_module.sqlite_vec, "loadable_path", lambda: "sqlite-vec")
-    monkeypatch.setattr(vector_store_module.time, "monotonic", lambda: fake_clock["now"])
+    patch_clock(monkeypatch, vector_store_module, monotonic=lambda: fake_clock["now"])
 
     store = object.__new__(VectorStore)
     store.db_path = tmp_path / "cold-init-deadline.db"
+    store._create = True  # the constructor's default; this test starts below it
 
     with temporary_write_busy_timeout_ms(200, deadline=0.2), pytest.raises(StopInit):
         store._init_db_with_retry()
@@ -781,11 +784,12 @@ def test_store_busy_budget_refreshes_cold_init_timeout_between_statements(tmp_pa
     with writer_telemetry._ACTIVE_LOCK:
         assert heartbeat_path not in writer_telemetry._ACTIVE_SPANS
     assert not heartbeat_path.exists()
-    # executed[1] is the #618 runtime-DDL audit's prior sqlite_schema snapshot.
-    assert executed[1].startswith("SELECT name, type, tbl_name, sql FROM sqlite_schema")
-    assert executed[3:5] == [
+    # The log's mode and limits come first; the schema is looked at and changed only after them.
+    assert executed[1:] == [
+        "PRAGMA journal_mode = WAL",
         "PRAGMA journal_size_limit = 256000000",
         "PRAGMA wal_autocheckpoint = 10000",
+        "PRAGMA journal_mode",
     ]
     assert len(seen_timeouts) == 5
     assert seen_timeouts[1] < seen_timeouts[0]
@@ -830,7 +834,7 @@ def test_vector_store_init_trace_allows_expired_rollback_cleanup(monkeypatch):
             return FakeCursor(self)
 
     conn = FakeConn()
-    monkeypatch.setattr(vector_store_module.time, "monotonic", lambda: fake_clock["now"])
+    patch_clock(monkeypatch, vector_store_module, monotonic=lambda: fake_clock["now"])
 
     with temporary_write_busy_timeout_ms(100, deadline=0.1):
         vector_store_module._install_write_busy_deadline_trace(conn)
@@ -1062,7 +1066,7 @@ def test_store_busy_budget_refreshes_supersede_timeout_between_statements(monkey
             self.exec_trace = trace
 
     conn = FakeConn()
-    monkeypatch.setattr(store_handler.time, "monotonic", lambda: fake_clock["now"])
+    patch_clock(monkeypatch, store_handler, monotonic=lambda: fake_clock["now"])
 
     with store_handler._temporary_store_busy_timeout(conn, 0.2):
         cursor = conn.cursor()
@@ -1123,7 +1127,7 @@ def test_store_busy_budget_allows_expired_rollback_cleanup(monkeypatch):
             self.exec_trace = trace
 
     conn = FakeConn()
-    monkeypatch.setattr(store_handler.time, "monotonic", lambda: fake_clock["now"])
+    patch_clock(monkeypatch, store_handler, monotonic=lambda: fake_clock["now"])
 
     with store_handler._temporary_store_busy_timeout(conn, 0.1):
         cursor = conn.cursor()

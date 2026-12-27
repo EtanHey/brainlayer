@@ -1,3 +1,4 @@
+import BrainBarLifecycle
 import Foundation
 
 /// The shared status verdict as the surfaces compiled into both BrainBar targets see it (S5).
@@ -180,7 +181,7 @@ struct BrainBarUIStatusReceipt: Codable, Equatable, Sendable {
             .appendingPathComponent("brainbar-ui-status.json")
     }
 
-    func write(to url: URL) throws {
+    func write(to url: URL, home: URL = FileManager.default.homeDirectoryForCurrentUser) throws {
         let iso = ISO8601DateFormatter()
         let document: [String: Any] = [
             "rendered_at": iso.string(from: renderedAt), "dot": dot.rawValue, "source": source,
@@ -189,7 +190,7 @@ struct BrainBarUIStatusReceipt: Codable, Equatable, Sendable {
             "items": items.map { ["text": $0.text, "kind": $0.kind.rawValue] },
             "attention_count": items.filter { $0.kind == .attention }.count,
         ]
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try BrainBarPrivateFolders.createDirectory(at: url.deletingLastPathComponent(), home: home)
         try JSONSerialization.data(withJSONObject: document, options: [.sortedKeys]).write(to: url, options: .atomic)
     }
 }

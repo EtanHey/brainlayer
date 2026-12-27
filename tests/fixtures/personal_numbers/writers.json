@@ -404,6 +404,10 @@
       "statements": 1,
       "decision": "no text: vectors only"
     },
+    "src/brainlayer/pending_store.py brainbar_deferred_receipts": {
+      "statements": 1,
+      "decision": "no text: receipt, queue and chunk ids only"
+    },
     "src/brainlayer/pipeline/agent_enrichment.py kg_entities": {
       "statements": 2,
       "decision": "masked: description, metadata, properties, fact and context; entity names and aliases are identities"
@@ -469,7 +473,7 @@
       "decision": "derived: copies or quotes text already in the store, so mask the stored rows first"
     },
     "src/brainlayer/provenance_integration.py provenance_resolve_queue": {
-      "statements": 3,
+      "statements": 2,
       "decision": "identity: names, aliases, paths, ids and plan names must stay equal to what they point at"
     },
     "src/brainlayer/schema_ddl_ledger.py migration_events": {

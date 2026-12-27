@@ -14,6 +14,7 @@ import pytest
 import brainlayer.health_facts as hf
 from brainlayer.health_check import HealthCheckConfig, HealthCheckResult, HealthIssue
 from brainlayer.health_verdict import UNOBSERVED, evaluate
+from tests._clock import patch_clock
 from tests.verdict_evidence import backup_receipt, write_evidence
 
 NOW = datetime(2026, 11, 2, 6, tzinfo=UTC)
@@ -673,7 +674,7 @@ def test_r2_collector_pairs_tick_with_boot_and_awake_clock(tmp_path, monkeypatch
     calls = []
     monkeypatch.setattr(hf, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(hf, "datetime", Clock)
-    monkeypatch.setattr(hf.time, "monotonic", lambda: 1000.0)
+    patch_clock(monkeypatch, hf, monotonic=lambda: 1000.0)
     monkeypatch.setattr(
         hc,
         "_default_command_runner",

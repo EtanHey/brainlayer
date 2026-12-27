@@ -9,6 +9,7 @@ Repair (c): embed_pending_chunks excludes archived_at/lineage, not archived/stat
 
 import threading
 import time
+from unittest.mock import Mock
 
 import pytest
 
@@ -22,18 +23,6 @@ def store(tmp_path):
     s = VectorStore(db_path)
     yield s
     s.close()
-
-
-@pytest.fixture
-def slow_embed():
-    """Embedding function that takes 2 seconds — simulates real model."""
-
-    def _embed(text: str) -> list[float]:
-        time.sleep(2)
-        seed = sum(ord(c) for c in text[:50]) % 100
-        return [float(seed + i) / 1000.0 for i in range(1024)]
-
-    return _embed
 
 
 @pytest.fixture
@@ -159,20 +148,27 @@ class TestDeferredStore:
         rows = list(cursor.execute("SELECT COUNT(*) FROM chunk_vectors WHERE chunk_id = ?", (result["id"],)))
         assert rows[0][0] == 0
 
-    def test_store_without_embed_fn_is_fast(self, store, slow_embed):
-        """Storing without embed_fn is much faster than with embed_fn."""
+    def test_store_without_embed_fn_is_fast(self, store, monkeypatch):
+        """Bound foreground CPU independently of scheduling and verify the work is pending."""
         from brainlayer.store import store_memory
 
-        start = time.monotonic()
-        store_memory(
+        def unexpected_sleep(seconds):
+            pytest.fail(f"uncontended store slept for {seconds}s")
+
+        monkeypatch.setattr("brainlayer.store._sleep", unexpected_sleep)
+        monkeypatch.setattr("brainlayer.store.time", Mock(wraps=time, sleep=unexpected_sleep))
+        start = time.thread_time()
+        result = store_memory(
             store=store,
             embed_fn=None,
             content="This should be instant",
             memory_type="note",
             project="test",
         )
-        elapsed = time.monotonic() - start
-        assert elapsed < 0.1, f"store_memory without embed_fn took {elapsed:.3f}s, expected <0.1s"
+        elapsed = time.thread_time() - start
+        assert elapsed < 0.1
+        assert _pending_active_count(store) == 1
+        assert not _has_vector(store, result["id"])
 
     def test_store_with_embed_fn_still_works(self, store, fast_embed):
         """Backward compat: passing embed_fn still embeds synchronously."""
@@ -740,49 +736,49 @@ class TestDrainWatcherEmbedding:
 class TestMCPStoreDeferred:
     """MCP _store handler uses deferred embedding."""
 
-    def test_mcp_store_returns_fast(self):
-        """_store_new returns in <200ms even though embedding model is slow."""
-        import asyncio
-        import tempfile
-        from pathlib import Path
-        from unittest.mock import patch
+    @pytest.mark.asyncio
+    async def test_mcp_store_returns_fast(self, store, tmp_path, monkeypatch):
+        """The response must precede embedding completion, even on a stalled runner."""
+        from brainlayer.mcp import store_handler
 
-        from brainlayer.mcp.store_handler import _store_new
+        entered = threading.Event()
+        release = threading.Event()
+        timed_out = threading.Event()
+        workers = []
 
         class SlowModel:
             def embed_query(self, text):
-                time.sleep(2)
+                workers.append(threading.current_thread())
+                entered.set()
+                if not release.wait(10):
+                    timed_out.set()
                 return [0.1] * 1024
 
-        tmp_dir = tempfile.mkdtemp()
-        tmp_store = VectorStore(Path(tmp_dir) / "test.db")
+        # MCP disables synchronous store retries and owns the async backoff.
+        async def unexpected_backoff(seconds):
+            pytest.fail(f"uncontended MCP store slept for {seconds}s")
 
+        monkeypatch.setattr(store_handler, "asyncio", Mock(wraps=store_handler.asyncio, sleep=unexpected_backoff))
+        monkeypatch.setattr(store_handler, "_interactive_queue_reason", lambda: None)
+        monkeypatch.setattr(store_handler, "_get_vector_store", lambda **kw: store)
+        monkeypatch.setattr(store_handler, "_get_embedding_model", SlowModel)
+        monkeypatch.setattr(store_handler, "_get_pending_store_path", lambda: tmp_path / "pending.jsonl")
+        monkeypatch.setattr(store_handler, "_normalize_project_name", lambda name: "test")
         try:
-            # Patch at the store_handler module level (where the names are bound)
-            with (
-                patch("brainlayer.mcp.store_handler._get_vector_store", return_value=tmp_store),
-                patch("brainlayer.mcp.store_handler._get_embedding_model", return_value=SlowModel()),
-                patch(
-                    "brainlayer.mcp.store_handler._get_pending_store_path", return_value=Path(tmp_dir) / "pending.jsonl"
-                ),
-                patch("brainlayer.mcp.store_handler._normalize_project_name", return_value="test"),
-            ):
-                loop = asyncio.new_event_loop()
-                try:
-                    start = time.monotonic()
-                    loop.run_until_complete(_store_new(content="Fast store test", memory_type="note", project="test"))
-                    elapsed = time.monotonic() - start
-
-                    assert elapsed < 0.5, f"_store_new took {elapsed:.3f}s, expected <0.5s (deferred embedding)"
-                finally:
-                    loop.close()
+            start = time.thread_time()
+            _, receipt = await store_handler._store_new(content="Fast store test", memory_type="note", project="test")
+            assert time.thread_time() - start < 0.5
+            assert receipt["status"] == "STORED"
+            assert entered.wait(10)
+            assert not timed_out.is_set()
+            assert not _has_vector(store, receipt["chunk_id"])
         finally:
-            # Daemon thread may still be using the connection; give it a moment
-            time.sleep(0.1)
-            try:
-                tmp_store.close()
-            except Exception:
-                pass  # Daemon thread may still hold the connection
+            release.set()
+            for worker in workers:
+                if worker is not threading.current_thread():
+                    worker.join(timeout=10)
+                    assert not worker.is_alive()
+        assert _has_vector(store, receipt["chunk_id"])
 
     @pytest.mark.asyncio
     async def test_mcp_background_hot_embeds_new_chunk_and_drains_oldest_backlog(self, tmp_path, monkeypatch):

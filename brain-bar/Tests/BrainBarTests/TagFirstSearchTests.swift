@@ -90,6 +90,25 @@ final class TagFirstSearchTests: XCTestCase {
         XCTAssertLessThan(now.visits, 300)
     }
 
+    func testWholeNumberTagUsesIndexForCommonWord() throws {
+        insert((0..<600).map { ("n\($0)", "timeout note", #"["other"]"#, "p", 5) })
+        insert([
+            ("plain", "timeout note", "[2026]", "p", 5),
+            ("string", "timeout note", #"["2026"]"#, "p", 5),
+            ("escaped", "timeout note", #"["20\u00326"]"#, "p", 5),
+            ("longer", "timeout note", "[12026]", "p", 5),
+        ])
+        _ = try answer("timeout", tag: "other")
+        for query in ["timeout", "imeo"] {
+            let fast = try pageVisits { try answer(query, tag: "2026") }
+            let slow = try pageVisits { try ranked { try answer(query, tag: "2026") } }
+            XCTAssertEqual(Set(fast.answer.ids), ["plain", "string", "escaped"])
+            XCTAssertEqual(fast.answer, slow.answer)
+            XCTAssertGreaterThan(slow.visits, 600)
+            XCTAssertLessThan(fast.visits, slow.visits / 2)
+        }
+    }
+
     func testRareSlashTagUsesTheIndexForBothSpellings() throws {
         insert((0..<600).map { ("n\($0)", "timeout note", #"["other"]"#, "p", 5) })
         insert([
@@ -284,6 +303,32 @@ final class TagFirstSearchTests: XCTestCase {
         XCTAssertEqual(found["a\\b"], ["s12"])
         XCTAssertEqual(found["q\"x"], ["s13"])
         XCTAssertEqual(Set(try answer("imeo", tag: "abc", limit: 40).ids), found["abc"])
+    }
+
+    func testLegacyValuesMatchTheTextStoredByChunkTags() throws {
+        insert([
+            ("number-note", "timeout note", "[42]", "p", 5),
+            ("string", "timeout note", #"["42"]"#, "p", 5),
+            ("real", "timeout note", "[15e-1]", "p", 5),
+            ("yes", "timeout note", "[true]", "p", 5),
+            ("no", "timeout note", "[false]", "p", 5),
+            ("null", "timeout note", "[null]", "p", 5),
+            ("broken", "timeout note", "[42", "p", 5),
+            ("scalar", "timeout note", "42", "p", 5),
+            ("nested", "timeout note", "[[ 42 ]]", "p", 5),
+        ])
+        let expected: [String: Set<String>] = [
+            "42": ["number-note", "string"], "1.5": ["real"], "1": ["yes"], "0": ["no"],
+            "null": [], "true": [], "false": [], "[42]": ["nested"],
+        ]
+        for (tag, ids) in expected {
+            for query in ["timeout", "imeo"] {
+                let result = try answer(query, tag: tag)
+                XCTAssertEqual(Set(result.ids), ids, tag)
+                XCTAssertEqual(result, try ranked { try answer(query, tag: tag) }, tag)
+            }
+        }
+        XCTAssertEqual(try answer("number-note", tag: "42").ids, ["number-note"])
     }
 
     func testMoreMatchesThanTheLimitAnswerTheSame() throws {

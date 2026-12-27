@@ -662,6 +662,9 @@ map_changed_files_to_pytests() {
           if [ -f "$TEST_ROOT/$rel" ]; then append_unique "$TEST_ROOT/$rel"; else mapped=0; fi
         done
         ;;
+      src/brainlayer/cli_question_record.py)
+        if [ -f "$TEST_ROOT/test_question_record.py" ]; then append_unique "$TEST_ROOT/test_question_record.py"; mapped=1; fi
+        ;;
       src/brainlayer/personal_numbers.py)
         mapped=1
         for rel in test_scrub_cli.py test_number_mask.py; do
@@ -734,6 +737,20 @@ map_changed_files_to_pytests() {
         # The table and the store copies that the backup job and the coverage check share.
         mapped=1
         for rel in test_session_sources.py test_session_stores.py test_session_coverage.py test_session_gaps.py test_backup_nights.py test_jsonl_backup.py; do
+          if [ -f "$TEST_ROOT/$rel" ]; then append_unique "$TEST_ROOT/$rel"; else mapped=0; fi
+        done
+        ;;
+      src/brainlayer/held_queue.py)
+        # Lines the drain sets aside, read by the drain, the doctor and the health check.
+        mapped=1
+        for rel in test_fallback_replay_origin.py test_stability_health_check.py test_drain_burst.py test_write_queue.py; do
+          if [ -f "$TEST_ROOT/$rel" ]; then append_unique "$TEST_ROOT/$rel"; else mapped=0; fi
+        done
+        ;;
+      src/brainlayer/pending_store.py)
+        # The waiting-note file that the store handler writes and the store opening reads.
+        mapped=1
+        for rel in test_pending_store_append.py test_waiting_readers.py test_store_handler.py; do
           if [ -f "$TEST_ROOT/$rel" ]; then append_unique "$TEST_ROOT/$rel"; else mapped=0; fi
         done
         ;;

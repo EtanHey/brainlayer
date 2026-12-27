@@ -18,11 +18,13 @@ import brainlayer.cli as cli
 import brainlayer.index_new as adapter
 import brainlayer.runtime_store as runtime
 import brainlayer.vector_store as storage
+from brainlayer import index_admission
 from brainlayer.embeddings import EmbeddedChunk
 from brainlayer.index_admission import AdmissionBackoff, IndexAdmissionExhausted
 from brainlayer.pipeline.chunk import Chunk
 from brainlayer.pipeline.classify import ContentType, ContentValue
 from brainlayer.vector_store import VectorStore
+from tests._clock import patch_clock
 
 TXN = 16
 COUNT = 40
@@ -180,8 +182,9 @@ def test_adapter_exhaustion_reports_the_durable_prefix(store_env, monkeypatch):
 def calendar(monkeypatch, root, db, clock, *, budget_s=60):
     monkeypatch.setattr(cli, "get_db_path", lambda: db)
     monkeypatch.setattr(cli, "_calendar_index_budget_s", lambda: budget_s)
-    monkeypatch.setattr(cli.time, "monotonic", lambda: clock[0])
     monkeypatch.setenv("BRAINLAYER_HOTLANE_BACKLOG_MAX_LOAD", "100000")
+    for module in (cli, adapter, index_admission, storage):
+        patch_clock(monkeypatch, module, monotonic=lambda: clock[0])
     monkeypatch.setenv("BRAINLAYER_LAUNCHD_SERVICE", "index")
     monkeypatch.setattr("brainlayer.pipeline.extract.parse_jsonl", lambda p: [{}])
     monkeypatch.setattr("brainlayer.pipeline.classify.classify_content", lambda x: x)

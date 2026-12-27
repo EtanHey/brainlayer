@@ -1,29 +1,11 @@
 import time
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 import apsw
 
 from .writer_policy import configure_writer_wal_policy
 
 ARCHIVE_THRESHOLD = 0.1
-
-
-def _parse_reference_timestamp(value: Any, fallback: float) -> float:
-    if value is None:
-        return fallback
-    if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str):
-        try:
-            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        except ValueError:
-            return fallback
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        return parsed.timestamp()
-    return fallback
 
 
 def run_decay_job(
@@ -33,6 +15,9 @@ def run_decay_job(
     dry_run: bool = False,
     batch_size: int = 10_000,
 ) -> dict[str, float | int | bool]:
+    if batch_size < 1:
+        raise ValueError("batch size must be at least 1")
+
     started_at = time.perf_counter()
     current_time = time.time() if now is None else now
     connection = apsw.Connection(str(db_path))

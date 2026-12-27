@@ -27,7 +27,7 @@ from .mcp_socket_config import (
     socket_server_preserving,
     stable_mcp_bridge_command,
 )
-from .paths import get_canonical_db_path, resolve_db_path
+from .paths import get_canonical_db_path, mkdir_runtime_directory, resolve_db_path
 from .spotlight import ensure_spotlight_excluded_layout as _ensure_spotlight_excluded_layout
 
 DEFAULT_GOOGLE_API_KEY_OP_REF = "op://Private/Google AI/Gemini API key"
@@ -47,7 +47,7 @@ def _config_backup_dir() -> Path:
 
 def _backup_config_file(target_path: Path) -> Path:
     backup_dir = _config_backup_dir()
-    backup_dir.mkdir(parents=True, exist_ok=True)
+    mkdir_runtime_directory(backup_dir)
     stamp = time.strftime("%Y%m%d%H%M%S")
     digest = hashlib.sha256(str(target_path.resolve()).encode("utf-8")).hexdigest()[:12]
     backup = backup_dir / f"{target_path.name}.{digest}.{stamp}.{os.getpid()}.bak"

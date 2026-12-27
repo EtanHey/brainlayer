@@ -58,8 +58,11 @@ Unified semantic search — pass `query`, `file_path`, `chunk_id`, or filters. A
 | `tag` | string | No | Filter by tag, including historical enrichment tags |
 | `intent` | string | No | Filter: `debugging`, `designing`, `implementing`, etc. |
 | `importance_min` | integer | No | Minimum importance (1-10) |
+| `date_from`, `date_to` | string | No | Only notes created from / up to this day (`2026-12-20`) or time (`2026-12-20T14:30`). Both ends are included: `date_to` covers the whole day, minute, second or part of a second it names. Without a zone it is this Mac's clock; `Z` and `+02:00` work too. Anything else is an error, not an empty answer. |
 
 *At least one of `query`, `file_path`, or `chunk_id` typically used; filters apply when relevant.
+
+A bench or a test sets `params._meta["brainlayer/unrecorded"]` to JSON `true`, so the [record of agents' questions](configuration.md#record-the-questions-agents-ask) leaves it out; the answer is the same.
 
 **Returns:** Markdown with matched chunks, context, or timeline depending on input.
 
