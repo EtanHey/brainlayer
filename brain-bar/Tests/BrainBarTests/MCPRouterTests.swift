@@ -2412,17 +2412,27 @@ No results found.
         try (first + "\n").write(to: queue, atomically: true, encoding: .utf8)
         XCTAssertEqual(db.flushPendingStores().count, 1)
 
-        // The first line only has to be dropped, so the lock is met at the second.
-        try (([first] + twins).joined(separator: "\n") + "\n").write(to: queue, atomically: true, encoding: .utf8)
         let writer = try openSQLiteConnection(path: path)
         defer { sqlite3_close(writer) }
-        XCTAssertEqual(sqlite3_exec(writer, "BEGIN IMMEDIATE", nil, nil, nil), SQLITE_OK)
-        XCTAssertEqual(db.flushPendingStores(busyTimeoutMillis: 1, retries: 0).count, 0)
-        XCTAssertEqual(sqlite3_exec(writer, "ROLLBACK", nil, nil, nil), SQLITE_OK)
+        func flushWhileLocked(_ lines: [String]) throws -> Data {
+            try (lines.joined(separator: "\n") + "\n").write(to: queue, atomically: true, encoding: .utf8)
+            XCTAssertEqual(sqlite3_exec(writer, "BEGIN IMMEDIATE", nil, nil, nil), SQLITE_OK)
+            XCTAssertEqual(db.flushPendingStores(busyTimeoutMillis: 1, retries: 0).count, 0)
+            XCTAssertEqual(sqlite3_exec(writer, "ROLLBACK", nil, nil, nil), SQLITE_OK)
+            return try Data(contentsOf: queue)
+        }
+        // The first line only has to be dropped, so the lock is met at the second.
+        // Lines that need no place of their own may move up: the stored one leaves the file.
+        let recovery = #"{"content":"left\u0000right","tags":[],"importance":5,"source":"mcp"}"#
+        let numbered = #"{"content":"numbered","queue_id":"own","tags":[],"importance":5,"source":"mcp"}"#
+        let moved = try flushWhileLocked([first, numbered, recovery, numbered, "damaged"])
+        XCTAssertEqual(moved.split(separator: 0x0A).count, 4)
+        XCTAssertEqual(moved.split(separator: 0x0A).dropFirst().map { String(decoding: $0, as: UTF8.self) },
+                       [recovery, numbered, "damaged"], "what waits keeps its bytes")
 
-        let waiting = try String(contentsOf: queue, encoding: .utf8).split(separator: "\n").map(String.init)
-        XCTAssertEqual(waiting.count, 2, "the stored line is gone, both twins wait")
-        XCTAssertTrue(waiting.last?.contains(#""supersedes":"old-two""#) == true, "a field only Python knows stays")
+        let whole = try flushWhileLocked([first] + twins)
+        XCTAssertEqual(String(decoding: whole, as: UTF8.self), ([first] + twins).joined(separator: "\n") + "\n",
+                       "the second twin is known by its place, so nothing moves")
 
         XCTAssertEqual(db.flushPendingStores().count, 2, "neither is taken for the other")
         XCTAssertEqual(try chunkContents(path: path).filter { $0 == "same words" }.count, 2)

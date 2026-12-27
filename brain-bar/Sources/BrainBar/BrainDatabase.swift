@@ -2398,6 +2398,7 @@ final class BrainDatabase: @unchecked Sendable {
                 let decoder = JSONDecoder()
                 var flushed: [FlushedPendingStore] = []
                 var remaining: [Data] = []
+                var mustKeepPlaces = false
 
                 for (lineIndex, line) in lines.enumerated() {
                     let decodedItem: PendingStoreItem
@@ -2460,15 +2461,16 @@ final class BrainDatabase: @unchecked Sendable {
                                                      origin: item.telemetry, queuedAt: item.queuedAt)
                         NSLog("[BrainBar] Failed to flush pending store item: %@", String(describing: error))
                         remaining.append(replayLine)
-                        // A competing writer blocks the whole pass. Leave the suffix as it is, except
-                        // that a line without a queue ID gets the one of its place now if it moves up:
-                        // in its new place it would take a stored neighbour's ID and be dropped.
+                        // A competing writer blocks the whole pass. Leave the suffix byte-for-byte intact.
+                        // A line without a queue ID gets one from its place in the file. Moved up, it
+                        // would take a stored neighbour's ID and be dropped, so then nothing moves:
+                        // the file stays whole and the next pass skips what is already stored.
                         if let code = (error as? DBError)?.sqliteCode,
                            (code & 0xFF) == SQLITE_BUSY || (code & 0xFF) == SQLITE_LOCKED {
-                            let movesUp = remaining.count <= lineIndex
-                            for index in (lineIndex + 1)..<lines.count {
-                                remaining.append(movesUp ? Self.pendingStoreLineKeepingQueueID(lines[index], lineIndex: index) : lines[index])
-                            }
+                            let rest = lines[(lineIndex + 1)...]
+                            mustKeepPlaces = remaining.count <= lineIndex
+                                && rest.contains(where: Self.pendingStoreLineIsKnownByItsPlace)
+                            remaining.append(contentsOf: rest)
                             break
                         }
                     }
@@ -2479,7 +2481,7 @@ final class BrainDatabase: @unchecked Sendable {
                 // synchronous=NORMAL, so dropping the line before those WAL frames reach
                 // stable storage would trade a durable copy for one a power loss can
                 // roll back. No barrier, no drop: the rows stay and replay is idempotent.
-                if remaining != lines && (remaining.count == lines.count || replayedCommitsAreDurable()) {
+                if !mustKeepPlaces, remaining != lines, remaining.count == lines.count || replayedCommitsAreDurable() {
                     rewritePendingStoreFile(path: path, snapshot: snapshot, remainingLines: remaining)
                 }
                 return flushed
@@ -5663,14 +5665,12 @@ final class BrainDatabase: @unchecked Sendable {
         )
     }
 
-    /// The same line with the queue ID of its place written into it. Every other field stays,
-    /// also those only the Python reader knows. A line that cannot be read is left alone.
-    private static func pendingStoreLineKeepingQueueID(_ line: Data, lineIndex: Int) -> Data {
+    /// Whether replay would name this line by its place. A line replay only keeps
+    /// (unreadable, or with a NUL character) never gets a queue ID.
+    private static func pendingStoreLineIsKnownByItsPlace(_ line: Data) -> Bool {
         guard let item = try? JSONDecoder().decode(PendingStoreItem.self, from: line),
-              normalizedQueueID(item.queueID) == nil,
-              var object = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return line }
-        object["queue_id"] = pendingStoreQueueID(for: item, lineIndex: lineIndex)
-        return (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])) ?? line
+              !item.content.utf8.contains(0) else { return false }
+        return normalizedQueueID(item.queueID) == nil
     }
 
     private static func pendingStoreReplayLine(for item: PendingStoreItem, queueID: String, chunkID: String) -> Data? {
