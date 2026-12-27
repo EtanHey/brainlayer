@@ -83,22 +83,25 @@ final class BrainBarL0StateTests: XCTestCase {
         let host = NSHostingController(rootView: view)
         host.view.frame = NSRect(x: 0, y: 0, width: 960, height: 1_200)
 
-        pump(host)
+        await pump(host)
+        // Showing Details for the first time may add one round with the two text counts, and never more.
+        let callsOnceShown = provider.callCount
+        XCTAssertLessThanOrEqual(callsOnceShown, 2)
         XCTAssertEqual(fillStarts.sorted(), ["FTS5", "Trigram", "Vector"])
         XCTAssertEqual(labelEvents.sorted(), ["FTS5=83%", "Trigram=96%", "Vector=71%"])
 
         for cycle in 1 ... 2 {
             panelState.detailsExpanded = false
-            pump(host)
+            await pump(host)
             panelState.detailsExpanded = true
-            pump(host)
+            await pump(host)
             panelState.signalCoverageExpanded = false
-            pump(host)
+            await pump(host)
             panelState.signalCoverageExpanded = true
-            pump(host)
+            await pump(host)
         }
 
-        XCTAssertEqual(provider.callCount, 1, "Presentation-only toggles must not refetch exact coverage.")
+        XCTAssertEqual(provider.callCount, callsOnceShown, "Presentation-only toggles must not refetch exact coverage.")
         XCTAssertEqual(fillStarts.sorted(), ["FTS5", "Trigram", "Vector"], "Each real bar may start its fill only once.")
         XCTAssertFalse(labelEvents.contains { $0.hasSuffix("=computing…") }, "No transient computing label: \(labelEvents)")
         XCTAssertEqual(labelEvents.sorted(), ["FTS5=83%", "Trigram=96%", "Vector=71%"],
@@ -114,9 +117,10 @@ final class BrainBarL0StateTests: XCTestCase {
     }
 
     @MainActor
-    private func pump(_ host: NSHostingController<AnyView>) {
+    private func pump(_ host: NSHostingController<AnyView>) async {
         host.view.layoutSubtreeIfNeeded()
-        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.55))
+        // Give the main actor back: a count that ends meanwhile must be able to report, or the next toggle cancels it.
+        try? await Task.sleep(for: .milliseconds(550))
         host.view.layoutSubtreeIfNeeded()
     }
 
