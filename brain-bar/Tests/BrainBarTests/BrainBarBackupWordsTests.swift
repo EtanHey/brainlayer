@@ -202,8 +202,14 @@ import XCTest
         let store = NDStore(fixture: i, page: .overview)
         let report = NDStore.reportText(store.model, verdict: i.capture.verdict, extras: [], version: "test", now: i.capture.now)
         let legacy = try Self.read(gap: gap, alert: text, verdict: false)
-        let all = [report, badge.reason, legacy.reason] + badge.activeMessages + legacy.activeMessages + verdict.notes.map(\.message)
-            + NDDiagnosticsPresentation(i).lines + Self.needs(i).flatMap { $0 } + store.r1.items.flatMap { [$0.title, $0.detail ?? ""] }
+        // One step at a time: the compiler on GitHub gives up on one long sum.
+        var all: [String] = [report, badge.reason, legacy.reason]
+        all += badge.activeMessages
+        all += legacy.activeMessages
+        all += verdict.notes.map(\.message)
+        all += NDDiagnosticsPresentation(i).lines
+        for row in Self.needs(i) { all += row }
+        for item in store.r1.items { all += [item.title, item.detail ?? ""] }
         return (all, report)
     }
 
