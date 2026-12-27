@@ -238,6 +238,35 @@ def test_exit_and_a_late_close_give_up_a_claim_once(tmp_path, monkeypatch):
     assert not pidfile.exists()
 
 
+@pytest.mark.parametrize("sibling", [True, False])
+def test_an_interrupted_open_gives_its_claim_back_and_can_be_retried(tmp_path, monkeypatch, sibling):
+    pidfile_dir = tmp_path / "pidfiles"
+    db_path = tmp_path / "writer.db"
+    monkeypatch.setenv("BRAINLAYER_WRITER_PIDFILE_DIR", str(pidfile_dir))
+    pidfile = _expected_pidfile(pidfile_dir, db_path)
+    first = VectorStore(db_path) if sibling else None
+
+    def interrupt(self):
+        raise KeyboardInterrupt
+
+    store = object.__new__(VectorStore)
+    try:
+        for _ in range(2):  # the second time the object already carries a used claim
+            with monkeypatch.context() as patch:
+                patch.setattr(VectorStore, "_release_pidfile_at_exit", interrupt)
+                with pytest.raises(KeyboardInterrupt):
+                    store.__init__(db_path)
+            assert VectorStore._PIDFILE_REFS.get(pidfile.resolve(), 0) == sibling
+            assert pidfile.exists() == sibling
+            store.__init__(db_path)
+            assert VectorStore._PIDFILE_REFS[pidfile.resolve()] == sibling + 1
+            store.close()
+    finally:
+        if first is not None:
+            first.close()
+    assert not pidfile.exists()
+
+
 def test_inherited_pidfile_ref_must_match_current_pid(tmp_path, monkeypatch):
     pidfile_dir = tmp_path / "pidfiles"
     db_path = tmp_path / "writer.db"
@@ -711,7 +740,7 @@ def test_readonly_init_skips_pidfile(tmp_path, monkeypatch):
         pidfile = _expected_pidfile(pidfile_dir, db_path)
         assert not pidfile.exists()
         assert reader._writer_pidfile_acquired is False
-        assert not hasattr(reader, "_writer_pidfile_path_value")
+        assert not hasattr(reader, "_writer_pidfile_claim")
     finally:
         reader.close()
 

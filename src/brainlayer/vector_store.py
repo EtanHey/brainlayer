@@ -519,7 +519,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                         self._PIDFILE_REFS[pidfile] += 1
                         self._PIDFILE_REF_PIDS[pidfile] = pid
                         self._writer_pidfile_acquired = True
-                        self._writer_pidfile_path_value = pidfile
+                        self._writer_pidfile_claim = [pidfile]
                         self._release_pidfile_at_exit()
                         return
 
@@ -536,7 +536,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                         self._PIDFILE_REFS[pidfile] = self._PIDFILE_REFS.get(pidfile, 0) + 1
                         self._PIDFILE_REF_PIDS[pidfile] = pid
                     self._writer_pidfile_acquired = True
-                    self._writer_pidfile_path_value = pidfile
+                    self._writer_pidfile_claim = [pidfile]
                     self._release_pidfile_at_exit()
                     return
                 except FileExistsError:
@@ -606,7 +606,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                     self._PIDFILE_REFS[pidfile] = self._PIDFILE_REFS.get(pidfile, 0) + 1
                     self._PIDFILE_REF_PIDS[pidfile] = pid
                 self._writer_pidfile_acquired = True
-                self._writer_pidfile_path_value = pidfile
+                self._writer_pidfile_claim = [pidfile]
                 self._release_pidfile_at_exit()
                 return True
             if other_pid is not None and self._pidfile_owner_matches(other_pid, other_start_time):
@@ -755,7 +755,6 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         # The exit list must not hold the store: one dropped without close() kept its
         # database files open, and a closed one its memory, until the process ended.
         # Exit and a late close() share one claim, so it is given up once.
-        self._writer_pidfile_claim = [self._writer_pidfile_path_value]
         self._pidfile_exit_release = partial(self._drop_pidfile_claim, self._writer_pidfile_claim)
         atexit.register(self._pidfile_exit_release)
 
