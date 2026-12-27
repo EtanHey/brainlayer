@@ -180,6 +180,10 @@ def _cap_file(path: Path, *, max_bytes: int, keep_bytes: int, line_safe: bool = 
                 current = os.fstat(fd)
                 if len(tail) != keep_bytes:
                     raise OSError(f"short log tail read, leaving log intact: {path}")
+                if saved_end is None and current.st_size > SAVE_BEFORE_CUT_BYTES:
+                    raise OSError(
+                        f"log grew past the size that is saved first, leaving it intact until next pass: {path}"
+                    )
                 if current.st_size == opened_stat.st_size and (
                     saved_end is None or opened_stat.st_size - len(tail) <= saved_end
                 ):

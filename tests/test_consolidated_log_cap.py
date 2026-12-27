@@ -315,6 +315,31 @@ def test_saved_end_covers_retried_tail(tmp_path, monkeypatch, grow_again):
     assert len(list(tmp_path.glob("watch.log.before-limit-*"))) == 2
 
 
+def test_a_log_that_grows_past_the_saved_size_is_saved_before_its_cut(tmp_path, monkeypatch):
+    path = tmp_path / "watch.log"
+    path.write_bytes(b"line\n" * 24)
+    monkeypatch.setattr(log_cap, "SAVE_BEFORE_CUT_BYTES", 120)
+    monkeypatch.setattr(log_cap, "_clone", lambda fd, target: target.write_bytes(path.read_bytes()))
+    pread = log_cap.os.pread
+    pending = iter([b"late\n"])
+
+    def append_after_read(*args):
+        data = pread(*args)
+        if line := next(pending, None):
+            with path.open("ab") as writer:
+                writer.write(line)
+        return data
+
+    monkeypatch.setattr(log_cap.os, "pread", append_after_read)
+    with pytest.raises(OSError, match="next pass"):
+        log_cap._cap_file(path, max_bytes=100, keep_bytes=10)
+    whole = b"line\n" * 24 + b"late\n"
+    assert path.read_bytes() == whole
+    assert log_cap._cap_file(path, max_bytes=100, keep_bytes=10)
+    (saved,) = tmp_path.glob("watch.log.before-limit-*")
+    assert saved.read_bytes() == whole
+
+
 def test_self_link_does_not_block_later_log(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     agents = tmp_path / "agents"
