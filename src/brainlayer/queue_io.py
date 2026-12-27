@@ -183,6 +183,13 @@ def enqueue_jsonl(event: dict[str, Any], *, source: str, queue_dir: Path | None 
     return enqueue_jsonl_batch([event], source=source, queue_dir=queue_dir)
 
 
+def _with_scrubbed_providers(target: dict[str, Any] | None, providers: list[str]) -> dict[str, Any]:
+    """A copy of ``target`` that also names the providers whose credentials were replaced."""
+    merged = dict(target or {})
+    merged["secret_scrub_redactions"] = sorted({*(merged.get("secret_scrub_redactions") or []), *providers})
+    return merged
+
+
 def mask_queue_tags(event: dict[str, Any], *, scrubbed: bool = False) -> dict[str, Any]:
     """The event with the tags its file may hold: scrubbed, masked, and marked as masked.
 
@@ -194,13 +201,13 @@ def mask_queue_tags(event: dict[str, Any], *, scrubbed: bool = False) -> dict[st
     tags = event.get("tags")
     if not tags or "tags" in done or not enabled():
         return event
-    from .pipeline.secret_scrub import merge_scrub_metadata, scrub_tags
+    from .pipeline.secret_scrub import scrub_tags
 
     # A credential goes first: masking digits inside one would hide it from its pattern.
     tags, found = (tags, {}) if scrubbed else scrub_tags(tags, numbers=False)
     event = {**event, "tags": mask_tags_for_storage(tags), MASKED_FIELDS_KEY: [*done, "tags"]}
-    if found:
-        event["metadata"] = merge_scrub_metadata(event.get("metadata"), found)
+    if providers := found.get("secret_scrub_redactions"):
+        event["metadata"] = _with_scrubbed_providers(event.get("metadata"), providers)
     return event
 
 
@@ -214,14 +221,14 @@ class StoreIdentifierError(ValueError):
 
 def prepare_store_item(item: dict[str, Any]) -> dict[str, Any]:
     """Clean the flat store payload before either queue format is encoded."""
-    from .pipeline.secret_scrub import merge_scrub_metadata, scrub_nested
+    from .pipeline.secret_scrub import scrub_nested
 
     clean, findings = scrub_nested(item)
     for key in ("chunk_id", "conversation_id", "supersedes", "entity_id"):
         if clean.get(key) != item.get(key):
             raise StoreIdentifierError(f"store identifier requires redaction ({key})")
     if providers := findings.get("secret_scrub_redactions"):
-        clean = merge_scrub_metadata(clean, {"secret_scrub_redactions": providers})
+        clean = _with_scrubbed_providers(clean, providers)
     clean.pop("numbers_masked", None)  # Only the writer can certify tag masking.
     return mask_queue_tags(clean, scrubbed=True)
 
