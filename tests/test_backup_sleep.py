@@ -1,21 +1,18 @@
 import datetime as dt
-import time
+from types import SimpleNamespace
 
 import pytest
 
+from brainlayer import backup_sleep
 from brainlayer.backup_sleep import SleepTracker
 
 
 @pytest.mark.parametrize("platform", ["darwin", "linux"])
 def test_default_clock_selection_detects_suspend_with_platform_clock_ids(monkeypatch, platform):
-    for name in ("CLOCK_BOOTTIME", "CLOCK_MONOTONIC_RAW", "CLOCK_UPTIME_RAW", "CLOCK_MONOTONIC"):
-        monkeypatch.delattr(time, name, raising=False)
     inclusive, awake = (101, 102)
     names = (
         ("CLOCK_MONOTONIC_RAW", "CLOCK_UPTIME_RAW") if platform == "darwin" else ("CLOCK_BOOTTIME", "CLOCK_MONOTONIC")
     )
-    for name, value in zip(names, (inclusive, awake), strict=True):
-        monkeypatch.setattr(time, name, value, raising=False)
     values = {inclusive: 0, awake: 0}
     calls = []
 
@@ -23,7 +20,8 @@ def test_default_clock_selection_detects_suspend_with_platform_clock_ids(monkeyp
         calls.append(clock)
         return values[clock]
 
-    monkeypatch.setattr(time, "clock_gettime", read)
+    ids = dict(zip(names, (inclusive, awake), strict=True))
+    monkeypatch.setattr(backup_sleep, "time", SimpleNamespace(clock_gettime=read, **ids))
     tracker = SleepTracker()
     values[inclusive] = 21600
     result = tracker.tick(prefix="upload", action="upload resumed after wake")
@@ -32,7 +30,7 @@ def test_default_clock_selection_detects_suspend_with_platform_clock_ids(monkeyp
 
 
 def test_unavailable_platform_clocks_have_a_clear_failure(monkeypatch):
-    monkeypatch.delattr(time, "clock_gettime")
+    monkeypatch.setattr(backup_sleep, "time", SimpleNamespace())
     with pytest.raises(RuntimeError, match="sleep observation requires.*Darwin.*Linux"):
         SleepTracker()
 

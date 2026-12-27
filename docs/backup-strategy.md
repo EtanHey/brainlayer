@@ -523,44 +523,150 @@ same action applies.
    sqlite3 /tmp/brainlayer-restore/brainlayer.db 'PRAGMA integrity_check; SELECT count(*) FROM chunks;'
    ```
 
-4. Stop writers before replacing the live DB. Enrichment is retired; the legacy unload
-   below only quiesces an older installed job and must not be paired with a restart:
+4. Stop everything that restarts jobs or writes to the store. First record what is loaded and
+   what is switched off, so that step 7 brings back only the jobs that were on:
 
    ```bash
-   launchctl unload ~/Library/LaunchAgents/com.brainlayer.brainbar.plist 2>/dev/null || true
-   launchctl unload ~/Library/LaunchAgents/com.brainlayer.enrichment.plist 2>/dev/null || true
-   launchctl unload ~/Library/LaunchAgents/com.brainlayer.watch.plist 2>/dev/null || true
-   launchctl unload ~/Library/LaunchAgents/com.brainlayer.decay.plist 2>/dev/null || true
+   launchctl list | grep brainlayer
+   launchctl print-disabled "gui/$(id -u)" | grep brainlayer
+   ls ~/Library/LaunchAgents | grep brainlayer
    ```
 
-5. Preserve the corrupted DB and install the restored copy:
+   Keep this list and the step 3 count. Stop on any error. During the drill, leave manual
+   writers and job restarts off. Disable jobs across reboots with `disable` or `unload -w`.
+
+   **`com.brainlayer.daemon.plist` is installed (consolidated jobs).** Use the installed
+   Python to hold the maintenance locks while stopping the calendar and daemon. A child
+   can outlive its parent without having opened the store yet, so wait for both sets of
+   process groups. If busy, wait and retry. Continue only after `Supervisors stopped`.
 
    ```bash
+   /opt/homebrew/opt/brainlayer/libexec/venv/bin/python -I - <<'PYTHON'
+   import os, subprocess
+   from pathlib import Path
+   from brainlayer.launchd_consolidation import _acquire_maintenance_idle, wait_custody
+   from brainlayer.migration_runtime import LaunchdRuntime
+
+   home = Path.home()
+   data = home / ".local/share/brainlayer"
+   control = data / "supervisor"
+   # The idle check skips missing locks. Cover the first scheduled run too.
+   for path in (control / "maintenance.lock", data / ".maintenance.lock", data / "backups/.backup.lock"):
+       path.parent.mkdir(mode=0o700, exist_ok=True)
+       os.close(os.open(path, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600))
+   locks = _acquire_maintenance_idle(home)  # held until this interpreter exits
+   domain = f"gui/{os.getuid()}"
+   runtime = LaunchdRuntime(domain, lambda args: subprocess.run(args, capture_output=True, text=True))
+   calendar = "com.brainlayer.maintenance"
+   if runtime.observe(calendar)["pid"] is not None:
+       raise SystemExit("Maintenance active, retry later")
+   for label, directory in ((calendar, control / "calendar"), ("com.brainlayer.daemon", control)):
+       subprocess.run(["launchctl", "disable", f"{domain}/{label}"], check=True)
+       runtime.stop(label)
+       wait_custody(directory)
+   print("Supervisors stopped")
+   PYTHON
+   ```
+
+   Then stop the loaded BrainBar jobs:
+
+   ```bash
+   launchctl unload -w ~/Library/LaunchAgents/com.brainlayer.brainbar.plist
+   launchctl unload -w ~/Library/LaunchAgents/com.brainlayer.brainbar-daemon.plist
+   ```
+
+   **It is not installed (one job each).** Stop the health check first, then BrainBar, then every
+   other job that is installed. The drain matters most: while the store is missing it would create
+   an empty one, write queued notes into it and delete their queue files.
+
+   ```bash
+   launchctl unload -w ~/Library/LaunchAgents/com.brainlayer.health-check.plist
+   launchctl unload -w ~/Library/LaunchAgents/com.brainlayer.brainbar.plist
+   launchctl unload -w ~/Library/LaunchAgents/com.brainlayer.brainbar-daemon.plist
+   launchctl unload -w ~/Library/LaunchAgents/com.brainlayer.drain.plist
+   launchctl unload -w ~/Library/LaunchAgents/com.brainlayer.watch.plist
+   launchctl unload -w ~/Library/LaunchAgents/com.brainlayer.hotlane-brainbar.plist
+   launchctl unload -w ~/Library/LaunchAgents/com.brainlayer.decay.plist
+   ```
+
+   Do the same for each remaining `com.brainlayer.*` job in your list (index, T3 ingest, WAL
+   checkpoint, FTS repair, maintenance and backup jobs), once it is idle. Unload legacy enrichment
+   only if present and leave it retired:
+
+   ```bash
+   launchctl unload ~/Library/LaunchAgents/com.brainlayer.enrichment.plist 2>/dev/null || true
+   ```
+
+   **On both, before step 5:** the first command must show no `com.brainlayer.*` job and the second
+   must show no open store files (skip it if there are none on disk). Resolve any error or
+   remaining job or process before continuing.
+
+   ```bash
+   launchctl list | grep com.brainlayer
+   lsof ~/.local/share/brainlayer/brainlayer.db*
+   ```
+
+5. Preserve the old files. Save the first listing, including inode numbers. Use a fresh
+   directory and stop on a failed move. If no files exist, skip the move.
+
+   ```bash
+   store=~/.local/share/brainlayer
    ts="$(date +%Y%m%d-%H%M%S)"
-   mkdir -p ~/.local/share/brainlayer/corrupt-$ts
-   ls -lh ~/.local/share/brainlayer/brainlayer.db ~/.local/share/brainlayer/brainlayer.db-wal ~/.local/share/brainlayer/brainlayer.db-shm 2>/dev/null || true
-   mv ~/.local/share/brainlayer/brainlayer.db* ~/.local/share/brainlayer/corrupt-$ts/
-   ls -lh ~/.local/share/brainlayer/corrupt-$ts/
+   mkdir "$store/corrupt-$ts" &&
+     ls -li "$store"/brainlayer.db* &&
+     mv "$store"/brainlayer.db* "$store/corrupt-$ts/" &&
+     ls -li "$store/corrupt-$ts/"
+   ```
+
+   Before copying, match every original name and inode (including `-wal` and `-shm`) to
+   the second listing and check that no `brainlayer.db*` remains in the store directory.
+   Only then install the verified snapshot:
+
+   ```bash
    cp /tmp/brainlayer-restore/brainlayer.db ~/.local/share/brainlayer/brainlayer.db
    ```
 
-   The `brainlayer.db*` move preserves the main database plus SQLite auxiliary files: `brainlayer.db`,
-   `brainlayer.db-wal`, and `brainlayer.db-shm`. Verify the `ls` output before and after the move; the
-   wildcard will also move any other similarly named files in that directory.
-
-6. Verify the restored DB before re-enabling services:
+6. Verify the installed file before re-enabling services on either layout:
 
    ```bash
-   sqlite3 ~/.local/share/brainlayer/brainlayer.db 'PRAGMA integrity_check; SELECT count(*) FROM chunks;'
+   sqlite3 -readonly ~/.local/share/brainlayer/brainlayer.db 'PRAGMA integrity_check; SELECT count(*) FROM chunks;'
    ```
 
-7. Re-enable the retained services. Keep retired enrichment jobs down
-   (history: [retirement details](enrichment.md)):
+   **Run step 7 only if the check succeeds, prints `ok` and gives the expected note count**
+   (the step 3 count for the snapshot, a known good count for the old store).
+
+   If step 5 or 6 fails, keep all jobs off. Compare the saved listing with `ls -li` in
+   both directories. Leave originals still in place alone. If the copy started, move the
+   failed copy and its own sidecars to a separate empty directory. Return only the missing
+   originals from `corrupt-$ts`, keeping the main file and its sidecars together. Never
+   overwrite a file or mix generations. Repeat step 6 on the reassembled old store.
+
+   If the original is missing, the files are ambiguous or neither store passes both checks,
+   **leave writers off and skip step 7**. Record the outage now (health checks are off too).
+   Try another verified backup or ask for help before restarting anything.
+
+7. Start BrainBar first and the job that restarts others last. Load only jobs that were on in the
+   list from step 4. Keep retired enrichment jobs down ([retirement details](enrichment.md)).
+
+   With `com.brainlayer.daemon.plist` installed:
 
    ```bash
-   launchctl load ~/Library/LaunchAgents/com.brainlayer.brainbar.plist
-   launchctl load ~/Library/LaunchAgents/com.brainlayer.watch.plist
-   launchctl load ~/Library/LaunchAgents/com.brainlayer.decay.plist
+   launchctl load -w ~/Library/LaunchAgents/com.brainlayer.brainbar-daemon.plist
+   launchctl load -w ~/Library/LaunchAgents/com.brainlayer.brainbar.plist
+   launchctl load -w ~/Library/LaunchAgents/com.brainlayer.maintenance.plist
+   launchctl load -w ~/Library/LaunchAgents/com.brainlayer.daemon.plist
+   ```
+
+   Without it, load the remaining jobs of your list between the decay job and the health check:
+
+   ```bash
+   launchctl load -w ~/Library/LaunchAgents/com.brainlayer.brainbar-daemon.plist
+   launchctl load -w ~/Library/LaunchAgents/com.brainlayer.brainbar.plist
+   launchctl load -w ~/Library/LaunchAgents/com.brainlayer.drain.plist
+   launchctl load -w ~/Library/LaunchAgents/com.brainlayer.watch.plist
+   launchctl load -w ~/Library/LaunchAgents/com.brainlayer.hotlane-brainbar.plist
+   launchctl load -w ~/Library/LaunchAgents/com.brainlayer.decay.plist
+   launchctl load -w ~/Library/LaunchAgents/com.brainlayer.health-check.plist
    ```
 
 8. Run a post-restore WAL checkpoint:

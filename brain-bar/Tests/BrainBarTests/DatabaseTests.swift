@@ -473,7 +473,7 @@ final class DatabaseTests: XCTestCase {
             busyTimeoutMillis: 1
         )
 
-        guard case .queued(let queueID, let queuedAt, let chunkID) = outcome else {
+        guard case .queued(let queueID, let queuedAt, let chunkID, _) = outcome else {
             XCTFail("Expected queued outcome, got \(outcome)")
             return
         }
@@ -522,7 +522,7 @@ final class DatabaseTests: XCTestCase {
             busyTimeoutMillis: 1
         )
 
-        guard case .queued(let queueID, let queuedAt, let chunkID) = outcome else {
+        guard case .queued(let queueID, let queuedAt, let chunkID, _) = outcome else {
             XCTFail("Expected queued outcome, got \(outcome)")
             return
         }

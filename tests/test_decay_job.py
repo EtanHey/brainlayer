@@ -60,3 +60,46 @@ def test_decay_skips_notes_archived_between_selection_and_scoring(tmp_path, monk
         assert score == (1.0 if dry_run else stats["average_decay"])
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("batch_size", [0, -1])
+@pytest.mark.parametrize("entry", ["direct", "script", "cli"])
+def test_invalid_batch_size_fails_before_opening_database(tmp_path, monkeypatch, capsys, batch_size, entry):
+    import runpy
+    import sys
+    from pathlib import Path
+
+    from typer.testing import CliRunner
+
+    from brainlayer.cli import app
+
+    path = tmp_path / "unopened.db"
+    monkeypatch.setenv("BRAINLAYER_DB", str(path))
+    message = "batch size must be at least 1"
+    if entry == "direct":
+        with pytest.raises(ValueError, match=message):
+            decay_job.run_decay_job(path, batch_size=batch_size)
+    elif entry == "script":
+        script = Path(__file__).resolve().parents[1] / "scripts" / "run_decay_job.py"
+        monkeypatch.setattr(sys, "argv", [str(script), "--batch-size", str(batch_size)])
+        with pytest.raises(SystemExit) as error:
+            runpy.run_path(str(script), run_name="__main__")
+        assert error.value.code == 1
+        assert message in capsys.readouterr().err
+    else:
+        result = CliRunner().invoke(app, ["decay", "--batch-size", str(batch_size)])
+        assert result.exit_code == 1
+        assert message in result.output
+    assert not path.exists()
+
+
+def test_single_row_batches_process_every_note(tmp_path):
+    store = VectorStore(tmp_path / "decay.db")
+    try:
+        store.conn.executemany(
+            "INSERT INTO chunks(id, content, metadata, source_file) VALUES (?, 'Garden notes', '{}', 'fixture')",
+            [("one",), ("two",)],
+        )
+        assert decay_job.run_decay_job(store.db_path, batch_size=1)["rows_processed"] == 2
+    finally:
+        store.close()

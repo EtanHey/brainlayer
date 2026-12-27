@@ -631,3 +631,227 @@ def test_manual_queue_budget(checkout, tmp_path, monkeypatch):
     results, _ = manual._replay_via_queue(args, entries, [])
     assert [item.outcome for item in results] == ["deferred", "held"]
     assert len(list(args.queue_dir.glob("*.jsonl"))) == 1
+
+
+@pytest.mark.parametrize("burn", [True, False])
+@pytest.mark.parametrize("damage", ["cut", "link", "hardlink", "directory", "scalar", "fifo", "unreadable"])
+def test_bad_held_neighbor(tmp_path, monkeypatch, burn, damage):
+    from brainlayer.queue_io import enqueue_store
+
+    monkeypatch.setenv("BRAINLAYER_DRAIN_EMBED", "0")
+    queue = tmp_path / "queue"
+    for name in "abc":
+        enqueue_store(content=f"Independent note {name}", memory_type="note", queue_dir=queue, chunk_id=name).rename(
+            queue / f"{name}.jsonl"
+        )
+    live = queue / "b.jsonl"
+    original = live.read_bytes()
+    side = queue / "b.jsonl.held"
+    if damage == "link":
+        side.symlink_to(live)
+    elif damage == "hardlink":
+        target = tmp_path / "other"
+        target.write_text('{"fallback_source_path":"missing"}\n')
+        side.hardlink_to(target)
+    elif damage == "directory":
+        side.mkdir()
+    elif damage == "fifo":
+        os.mkfifo(side)
+    else:
+        side.write_bytes(b'{"content":"private fixture' if damage == "cut" else b"42\n")
+        if damage == "unreadable":
+            side.chmod(0)
+
+    def identity():
+        info = side.lstat()
+        return info.st_ino, info.st_size, info.st_mode, info.st_mtime_ns
+
+    before = identity()
+    log = tmp_path / "log"
+    db = tmp_path / "copy.db"
+    run = drain.burn_drain_once if burn else drain.drain_once
+    run(db_path=db, queue_dir=queue, log_path=log, batch_size=2, pause_sentinel_path=tmp_path / "pause")
+    assert list(queue.glob("*.jsonl")) == [live]
+    assert live.read_bytes() == original and identity() == before
+    assert log.read_text().count(side.name) == 1
+    assert "private fixture" not in log.read_text()
+    with VectorStore(db) as store:
+        assert list(store.conn.execute("SELECT id FROM chunks ORDER BY id")) == [("a",), ("c",)]
+
+
+def test_restored_source_clears_hold_only_after_checked_sweep(checkout, tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+    from functools import partial
+
+    from brainlayer.held_queue import held_queue_issue
+    from brainlayer.queue_io import enqueue_store
+
+    monkeypatch.setenv("BRAINLAYER_DRAIN_EMBED", "0")
+    path = note(checkout, "restorable.md")
+    queue = tmp_path / "queue"
+    db = tmp_path / "copy.db"
+    args = dict(queue_dir=queue, db_path=db, log_path=tmp_path / "log", pause_sentinel_path=tmp_path / "pause")
+
+    def sweep():
+        replay.enqueue_pending_fallbacks(
+            gits_root=checkout.parent,
+            scope_map={},
+            enqueue_func=partial(enqueue_store, queue_dir=queue),
+            replayed_by="test",
+            limit=5,
+        )
+        (queued,) = queue.glob("*.jsonl")
+        return queued
+
+    queued = sweep()
+    old = json.loads(queued.read_text())
+    del old["metadata"]["origin_checked"]
+    queued.write_text(json.dumps(old) + "\n")
+    away = path.rename(tmp_path / "away")
+    assert drain.drain_once(**args) == 0
+    side = queued.with_suffix(".jsonl.held")
+    saved = side.read_bytes()
+    away.rename(path)
+    assert drain.drain_once(**args) == 0
+    assert held_queue_issue(queue, db, datetime.now(UTC))
+    assert json.loads(sweep().read_text())["metadata"]["origin_checked"] is True
+    assert held_queue_issue(queue, db, datetime.now(UTC))
+    assert drain.drain_once(**args) == 1
+    assert held_queue_issue(queue, db, datetime.now(UTC)) is None
+    assert side.read_bytes() == saved
+
+
+@pytest.mark.parametrize("repair", ["remap", "merge"])
+def test_held_repair_after_two_days(checkout, tmp_path, monkeypatch, repair):
+    from datetime import UTC, datetime, timedelta
+    from functools import partial
+
+    from brainlayer.held_queue import held_queue_issue
+    from brainlayer.queue_io import enqueue_store
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("BRAINLAYER_DRAIN_EMBED", "0")
+    path = checkout / "docs.local/decisions/tracked.md"
+    entry = replay.parse_fallback_file(path, scope_map={})
+    old_id = replay._fallback_chunk_id(entry)
+    queue, db, log = tmp_path / "queue", tmp_path / "copy.db", tmp_path / "log"
+    args = dict(queue_dir=queue, db_path=db, log_path=log, pause_sentinel_path=tmp_path / "pause")
+    enqueue = partial(enqueue_store, queue_dir=queue)
+    enqueue(content=entry.body, project="sample", chunk_id=old_id, fallback_source_path=str(path))
+    assert drain.drain_once(**args) == 0
+    (side,) = queue.glob("*.jsonl.held")
+    saved = side.read_bytes()
+    later = datetime.now(UTC) + timedelta(days=2)
+    enqueue(content=entry.body if repair == "merge" else "Unrelated note", project="sample", chunk_id="manual-1")
+    assert drain.drain_once(**args) == 1
+    assert held_queue_issue(queue, db, later)[0] == "held_queue_overdue"
+    project = "mapped" if repair == "remap" else "sample"
+    scopes = tmp_path / ".config/brainlayer/scopes.yaml"
+    scopes.parent.mkdir(parents=True, exist_ok=True)
+    scopes.write_text(f"scopes:\n  {checkout}: {project}\n")
+    replay.enqueue_pending_fallbacks(
+        gits_root=checkout.parent, scope_map=replay.load_scope_map(), enqueue_func=enqueue, replayed_by="test", limit=5
+    )
+    assert held_queue_issue(queue, db, later)[0] == "held_queue_overdue"
+    assert drain.drain_once(**args) == 1
+    with VectorStore(db) as store:
+        assert not store.conn.execute("SELECT 1 FROM chunks WHERE id=?", (old_id,)).fetchone()
+        if repair == "merge":
+            assert store.conn.execute(
+                "SELECT canonical_chunk_id FROM chunk_id_alias WHERE old_chunk_id=?", (old_id,)
+            ).fetchone() == ("manual-1",)
+    assert held_queue_issue(queue, db, later) is None
+    assert side.read_bytes() == saved
+    if repair == "remap":
+        path.write_text(path.read_text() + "Edited after storage.\n")
+        assert held_queue_issue(queue, db, later)[0] == "held_queue_overdue"
+    assert "reason=scope" in log.read_text() and str(path) not in log.read_text()
+
+
+@pytest.mark.parametrize("burn", [False, True])
+def test_damaged_hold_logged_once_until_changed(tmp_path, burn):
+    queue = tmp_path / "queue"
+    queue.mkdir()
+    log = tmp_path / "log"
+    (queue / "a.jsonl").write_text('{"content":"fixture"}\n')
+    side = queue / "a.jsonl.held"
+    side.write_text("{")
+    run = drain.burn_drain_once if burn else drain.drain_once
+    args = dict(queue_dir=queue, db_path=tmp_path / "copy.db", log_path=log, pause_sentinel_path=tmp_path / "pause")
+    for _ in range(5):
+        run(**args)
+    assert log.read_text().count(side.name) == 1
+    side.write_text("{{")
+    run(**args)
+    assert log.read_text().count(side.name) == 2
+
+
+def test_held_retry_requires_directory_sync_before_unlink(tmp_path, monkeypatch):
+    from brainlayer import queue_io
+
+    path = tmp_path / "a.jsonl"
+    path.write_text(json.dumps({"fallback_source_path": str(tmp_path / "missing.md")}) + "\n")
+    side = path.with_suffix(".jsonl.held")
+
+    def partition():
+        return drain._partition_fallbacks(path, drain._read_events(path), tmp_path / "log", replay.DrainGitCache())
+
+    def crash(_directory):
+        raise OSError("interrupted directory sync")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue_io, "_sync_directory", crash)
+        with pytest.raises(OSError, match="interrupted"):
+            partition()
+        assert side.read_bytes() == path.read_bytes()
+        with pytest.raises(OSError, match="interrupted"):
+            partition()
+        assert side.read_bytes() == path.read_bytes()
+    assert partition() == ([], 1)
+    assert not path.exists() and len(drain._read_events(side)) == 1
+
+
+def test_maintenance_burn_finishes_good_batches(tmp_path, monkeypatch):
+    from brainlayer import maintenance
+    from brainlayer.queue_io import enqueue_store
+
+    monkeypatch.setenv("BRAINLAYER_DRAIN_EMBED", "0")
+    queue = tmp_path / "queue"
+    config = maintenance.MaintenanceConfig(db_path=tmp_path / "copy.db", queue_dir=queue, log_path=tmp_path / "log")
+    for i in range(7):
+        enqueue_store(content=f"Invented note {i}", queue_dir=queue).rename(queue / f"{i}.jsonl")
+    (queue / "0.jsonl.held").write_text("{")
+    calls = []
+
+    def small_batch(**kwargs):
+        calls.append(1)
+        kwargs.update(batch_size=2, pause_sentinel_path=tmp_path / "pause")
+        return drain.burn_drain_once(**kwargs)
+
+    monkeypatch.setattr(maintenance, "burn_drain_once", small_batch)
+    result = maintenance._run_burn_until_empty(config, max_batches=8)
+    assert result.files_deleted == 6 and result.failed_files == 1
+    assert len(calls) == 4 and list(queue.glob("*.jsonl")) == [queue / "0.jsonl"]
+
+
+def test_nested_source_does_not_damage_hold(tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+
+    from brainlayer.held_queue import held_queue_issue
+
+    source = tmp_path / "docs.local" / "note.md"
+    source.parent.mkdir()
+    source.write_text("---\nproject: " + "[" * 2000 + "0" + "]" * 2000 + "\n---\nNote")
+    event = dict(fallback_source_path=str(source), project="sample", chunk_id="fallback-0123456789abcdef")
+    (tmp_path / "a.jsonl.held").write_text(json.dumps(event))
+    db = tmp_path / "test.db"
+    VectorStore(db).close()
+    remap = replay.remapped_fallback_id
+    assert remap(source, "sample", event["chunk_id"]) is None
+
+    def exhausted(*args):
+        raise RecursionError
+
+    monkeypatch.setattr(replay, "remapped_fallback_id", exhausted)
+    issue = held_queue_issue(tmp_path, db, datetime.now(UTC))
+    assert issue and "1 held note" in issue[1] and "unreadable" not in issue[1]

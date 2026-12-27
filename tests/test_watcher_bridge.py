@@ -1233,3 +1233,125 @@ def test_words_after_a_closed_notice_keep_their_tag(tmp_path):
     rows = []
     create_flush_callback(tmp_path / "unused.db", arbitrated=True, preview_chunks=rows)([entry])
     assert [r["tags"] for r in rows] == [["correction", "correction:preference", "auto-detected"]]
+
+
+@pytest.mark.parametrize("kind", ["agent", "notice"])
+@pytest.mark.parametrize(
+    "owner,category",
+    [
+        ("Fix the tone of this description so the sentence is shorter.", "style"),
+        ("לא נכון, רוחב המדף בספרייה הוא ארבעים סנטימטרים.", "factual"),
+    ],
+)
+def test_only_owner_pieces_get_corrections(tmp_path, kind, owner, category):
+    header = '[T3 Code: the agent in T3 thread "test" sent this message, not the user.]'
+    body = "Wrong size. " * 165
+    if kind == "agent":
+        text = "\n\n".join([owner, header, body])
+    else:
+        text = f"<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]\n\n{body}\n\n</system-reminder>\n{owner}"
+    entry = _make_jsonl_entry(role="user", text=text, _source_file=str(tmp_path / "test.jsonl"))
+    rows = []
+    create_flush_callback(tmp_path / "unused.db", arbitrated=True, preview_chunks=rows)([entry])
+    assert [r["tags"] for r in rows if owner in r["content"]] == [
+        ["correction", f"correction:{category}", "auto-detected"]
+    ]
+    assert [r["tags"] for r in rows if "Wrong size." in r["content"]] == [None]
+
+
+def test_long_owner_correction_keeps_both_tags(tmp_path):
+    text = "Fix the tone of this description.   " * 95
+    entry = _make_jsonl_entry(role="user", text=text, _source_file=str(tmp_path / "test.jsonl"))
+    rows = []
+    create_flush_callback(tmp_path / "unused.db", arbitrated=True, preview_chunks=rows)([entry])
+    assert [r["tags"] for r in rows] == [["correction", "correction:style", "auto-detected"]] * 2
+
+
+def test_sender_before_normalized_sentence_split(tmp_path):
+    header = '[T3 Code: the agent in T3 thread "test" sent this message, not the user.]'
+    body = "Wrong size.   " * 205
+    text = header + "\n" + body + "\nUser message:\nFix the tone of this description."
+    entry = _make_jsonl_entry(role="user", text=text, _source_file=str(tmp_path / "test.jsonl"))
+    rows = []
+    create_flush_callback(tmp_path / "unused.db", arbitrated=True, preview_chunks=rows)([entry])
+    assert [r["tags"] for r in rows] == [None, ["correction", "correction:style", "auto-detected"]]
+
+
+def test_notice_sender_lines_are_inert_across_overlapping_lines(tmp_path):
+    header = '[T3 Code: the agent in T3 thread "test" sent this message, not the user.]'
+    body = ("Wrong size " * 48 + "\n") * 9
+    text = f"<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]\n{header}\n{body}</system-reminder>\nFix the tone of this description."
+    entry = _make_jsonl_entry(role="user", text=text, _source_file=str(tmp_path / "test.jsonl"))
+    rows = []
+    create_flush_callback(tmp_path / "unused.db", arbitrated=True, preview_chunks=rows)([entry])
+    assert len(rows) > 2
+    assert all(r["tags"] is None for r in rows[:-1])
+    assert rows[-1]["tags"] == ["correction", "correction:style", "auto-detected"]
+
+
+@pytest.mark.parametrize("repeats", [1, 165])
+def test_blank_line_starts_agent_paragraph_even_in_short_example(tmp_path, repeats):
+    header = '[T3 Code: the agent in T3 thread "test" sent this message, not the user.]'
+    text = "\n\n".join(["I saw this example in the log.", header, "Wrong size. " * repeats])
+    entry = _make_jsonl_entry(role="user", text=text, _source_file=str(tmp_path / "test.jsonl"))
+    rows = []
+    create_flush_callback(tmp_path / "unused.db", arbitrated=True, preview_chunks=rows)([entry])
+    assert [r["tags"] for r in rows] == ([None] if repeats == 1 else [None, None])
+
+
+_HEADERS = [
+    '[T3 Code: the agent in T3 thread "test" sent this message, not the user.]',
+    'Delegated task "Check output" [completed] in child thread child-1',
+    '[T3 Code: scheduled task "timer-1" sent this prompt, not the user typing in this chat.]',
+    "Update on pull request #42 (https://example.org/demo/pull/42), which T3 Code is watching for you:",
+    "[SYSTEM NOTIFICATION - NOT USER INPUT]",
+]
+_REMINDER = "<system-reminder>\nToday the library is open.\n</system-reminder>"
+
+
+def _preview_user_tags(tmp_path, text):
+    entry = _make_jsonl_entry(role="user", text=text, _source_file=str(tmp_path / "test.jsonl"))
+    rows = []
+    create_flush_callback(tmp_path / "unused.db", arbitrated=True, preview_chunks=rows)([entry])
+    assert rows
+    return [r["tags"] for r in rows]
+
+
+@pytest.mark.parametrize("header", _HEADERS)
+@pytest.mark.parametrize(
+    "prefix,repeats",
+    [
+        (_REMINDER + "\n", 1),
+        (_REMINDER + "\n\n", 1),
+        (_REMINDER + " ", 1),
+        ("x" * 1985 + "\n\n", 8),
+        ("The library is open today.\n\n", 250),
+        (_REMINDER + "\n", 250),
+        ("", 250),
+    ],
+)
+def test_machine_header_after_reminder_or_owner(tmp_path, header, prefix, repeats):
+    tags = _preview_user_tags(tmp_path, prefix + header + "\n" + "Wrong size of shelf. " * repeats)
+    assert len(tags) >= (2 if repeats > 1 else 1)
+    assert not any(tags)
+
+
+@pytest.mark.parametrize(
+    "opening,closing",
+    [
+        ("<system-reminder>", "</system-reminder>"),
+        ("<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]", ""),
+    ],
+)
+def test_long_reminder_after_owner(tmp_path, opening, closing):
+    text = "Fix the tone. " * 140 + "\n\n" + opening + "\n\n" + "Wrong size. " * 370 + closing
+    tags = _preview_user_tags(tmp_path, text)
+    assert len(tags) > 2
+    assert tags[0] == ["correction", "correction:style", "auto-detected"]
+    assert not any(tags[1:])
+
+
+@pytest.mark.parametrize("reply", ["Wrong size of shelf, use the larger one.", "לא נכון, צריך להשתמש במדף הגדול יותר."])
+def test_hand_pasted_agent_message_corrected_underneath_without_a_marker_is_not_tagged(tmp_path, reply):
+    text = _HEADERS[0] + "\n\n" + "Library shelves. " * 150 + "\n\n" + reply
+    assert not any(_preview_user_tags(tmp_path, text))

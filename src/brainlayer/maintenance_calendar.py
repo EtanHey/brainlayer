@@ -35,6 +35,7 @@ from .index_budget import CALENDAR_INDEX_UNWIND_S, calendar_index_budget_s
 from .job_alerts import active_alerts, report
 from .launchd_calendar import local_now
 from .maintenance_control import MAINTENANCE_RUN_ID_ENV, MaintenanceHold
+from .paths import mkdir_runtime_directory
 from .queue_io import get_queue_dir, recent_queue_writes
 from .supervisor_guard import (
     MAX_STALL_GRACE_S,
@@ -1100,7 +1101,7 @@ async def _admit_calendar(steps, directory, date, transcript_recovery, guard_tim
     full = isinstance(steps, CalendarPlan) and not transcript_recovery
     try:
         if full or transcript_recovery:
-            await _blocking(directory.mkdir, mode=0o700, parents=True, exist_ok=True)
+            await _blocking(mkdir_runtime_directory, directory, mode=0o700)
         if full:
             # Only full invocations touch this singleton: a recovery's short admission
             # probe must never make a scheduled full invocation look like a duplicate.

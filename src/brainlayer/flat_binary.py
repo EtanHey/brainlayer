@@ -16,9 +16,11 @@ import apsw
 import numpy as np
 
 from . import search_profile
+from .date_range import created_between
 from .readonly_snapshot import _source_matches
 
 _logger = logging.getLogger(__name__)
+_POPCOUNT = np.array([i.bit_count() for i in range(256)], dtype=np.uint8)
 _WIDTH = 128  # BIT[1024]
 # 136 bytes a row, only for rows that exist: 952 MiB when full. Two stores merged
 # (2.5M rows, 12,000 more a day) fit for over a year.
@@ -34,7 +36,8 @@ _THREADS = 3
 _PARALLEL_ROWS = 6 * _BLOCK
 _SUPPORTED = {"v0.1.6", "v0.1.9"}
 _SCHEMA = "CREATE VIRTUAL TABLE chunk_vectors_binary USING vec0(chunk_id TEXT PRIMARY KEY, embedding BIT[1024])"
-_Lookup = Callable[[Callable[[int], str] | None], tuple[list[tuple], bool]]
+# Called with a function that names the k nearest, or with one that names every selected note and True.
+_Lookup = Callable[..., tuple[list[tuple], bool]]
 
 
 class _Unavailable(Exception):
@@ -119,6 +122,44 @@ class _Matrix:
         if not positions:
             return np.empty(0, np.intp), np.empty(0, np.uint16)
         return _first_k(np.concatenate(positions), np.concatenate(distances), k)
+
+    def _positions(self, rows: list[tuple[int, int, int]]) -> np.ndarray:
+        """Map shadow rows into vec0 tie order, including holes at load and later deletions."""
+        rowids, chunks, slots = np.asarray(rows, dtype=np.int64).reshape(-1, 3).T
+        indices = np.searchsorted(self.chunks, chunks)
+        if np.any(indices == len(self.chunks)) or np.any(self.chunks[indices] != chunks):
+            raise _Unavailable("mapping")
+        if np.any((slots < 0) | (slots >= 1024)):
+            raise _Unavailable("mapping")
+        byte, bit = np.divmod(slots, 8)
+        if not np.all((self.valid[indices, byte] >> bit) & 1):
+            raise _Unavailable("mapping")
+
+        # Slots run backwards. Rank in stored because later deletions leave
+        # their positions in place. Full chunks need no bitmap rank.
+        ends = self.starts[indices + 1]
+        positions = ends - 1 - slots
+        sparse = ends - self.starts[indices] != 1024
+        if sparse.any():
+            chunks_used, inverse = np.unique(indices[sparse], return_inverse=True)
+            stored = self.stored[chunks_used]
+            through_byte = np.cumsum(_POPCOUNT[stored], axis=1, dtype=np.int16)
+            j = byte[sparse]
+            above = stored[inverse, j] >> (bit[sparse] + 1)
+            positions[sparse] = ends[sparse] - through_byte[inverse, j] + _POPCOUNT[above]
+        if np.any(self.rowids[positions] != rowids):
+            raise _Unavailable("mapping")
+        positions.sort()
+        return positions
+
+    def nearest_in(self, query: bytes, rows: list[tuple[int, int, int]]) -> tuple[np.ndarray, np.ndarray]:
+        """Rank selected (rowid, chunk, slot) triples, all of them."""
+        take = self._positions(rows)
+        block = self.vectors[:, take]
+        q = np.frombuffer(query, np.uint64)[:, None]
+        distances = _hamming(block, q, np.empty_like(block), np.empty(block.shape, np.uint8))
+        order = np.argsort(distances, kind="stable")
+        return self.rowids[take[order]], distances[order]
 
     def nearest(self, query: bytes, k: int) -> str:
         if len(query) != _WIDTH or not 0 < k <= 4096:
@@ -370,7 +411,41 @@ _scan_lock = threading.Lock()
 _pool: ThreadPoolExecutor | None = None  # guarded by _scan_lock
 
 
-def _search(conn: apsw.Connection, raw_query: bytes, lookup: _Lookup) -> tuple[list[tuple], bool]:
+# Bound the count before doing any random lookups on the vec0 shadow table.
+_SELECTED_LIMIT = 20_000
+
+
+def _selected_rows(
+    conn: apsw.Connection, table: str, chunk_id: str, where: str, params: list
+) -> list[tuple[int, int, int]] | None:
+    """Where the fingerprints of these notes are, or None if there are too many notes to look up."""
+    probe = f"SELECT 1 FROM {table} WHERE {where} LIMIT 1 OFFSET ?"
+    if conn.execute(probe, (*params, _SELECTED_LIMIT)).fetchone() is not None:
+        return None
+    sql = f"""
+        SELECT m.rowid, m.chunk_id, m.chunk_offset FROM {table}
+        CROSS JOIN main.chunk_vectors_binary_rowids m ON m.id = {chunk_id}
+        WHERE {where}
+    """
+    return list(conn.execute(sql, params))
+
+
+def _tag_rows(conn: apsw.Connection, tag: str) -> list[tuple[int, int, int]] | None:
+    return _selected_rows(conn, "chunk_tags t", "t.chunk_id", "t.tag = ?", [tag])
+
+
+def _date_rows(conn: apsw.Connection, created: tuple[str | None, str | None]) -> list[tuple[int, int, int]] | None:
+    clauses, params = created_between("c.created_at", *created, indexed=True)
+    return _selected_rows(conn, "chunks c", "c.id", " AND ".join(clauses), params)
+
+
+def _search(
+    conn: apsw.Connection,
+    raw_query: bytes,
+    lookup: _Lookup,
+    tag: str | None,
+    created: tuple[str | None, str | None],
+) -> tuple[list[tuple], bool]:
     global _snapshot
     if (
         conn is None
@@ -406,6 +481,18 @@ def _search(conn: apsw.Connection, raw_query: bytes, lookup: _Lookup) -> tuple[l
                 changed = matrix.live
             rows_read = changed
 
+        # One of the two is enough: the caller's SQL still applies every filter.
+        rows = _tag_rows(conn, tag) if tag else None
+        if rows is None and any(created):
+            rows = _date_rows(conn, created)
+        if rows is not None:
+            try:
+                ids, distances = matrix.nearest_in(query, rows)
+            except _Unavailable:
+                _snapshot = None  # Read all again next time, as below.
+                raise
+            ranked = json.dumps(list(zip(ids.tolist(), distances.tolist())))
+
         def candidates(k: int) -> str:
             global _snapshot
             winners = matrix.nearest(query, k)
@@ -423,7 +510,7 @@ def _search(conn: apsw.Connection, raw_query: bytes, lookup: _Lookup) -> tuple[l
                 raise _Unavailable("mapping")
             return winners
 
-        result = lookup(candidates)
+        result = lookup(candidates) if rows is None else lookup(lambda _k: ranked, True)
         if conn.txn_state("main") != apsw.SQLITE_TXN_READ or _identity(conn) != identity:
             raise _Unavailable("snapshot")
         _snapshot = _Snapshot(matrix, identity, threading.current_thread(), weakref.ref(conn), version)
@@ -448,15 +535,25 @@ _FAILURES = (
 )
 
 
-def search(cursor: apsw.Cursor, raw_query: bytes, lookup: _Lookup) -> tuple[list[tuple], bool]:
-    """Use one process-wide scan slot. Contending readers run native MATCH immediately."""
+def search(
+    cursor: apsw.Cursor,
+    raw_query: bytes,
+    lookup: _Lookup,
+    *,
+    tag: str | None = None,
+    created: tuple[str | None, str | None] = (None, None),
+) -> tuple[list[tuple], bool, bool]:
+    """The rows, whether they took a retry, and whether they came from this scan.
+
+    Use one process-wide scan slot. Contending readers run native MATCH immediately.
+    """
     if len(raw_query) != _WIDTH * 8 * 4:
         # Only float32[1024] is eligible. Preserve vec0's own input errors.
-        return lookup(None)
+        return *lookup(None), False
     reason = "busy"
     if _scan_lock.acquire(blocking=False):
         try:
-            return _search(cursor.get_connection(), raw_query, lookup)
+            return *_search(cursor.get_connection(), raw_query, lookup, tag, created), True
         except _Unavailable as exc:
             reason = str(exc)
         except _FAILURES as exc:
@@ -465,4 +562,4 @@ def search(cursor: apsw.Cursor, raw_query: bytes, lookup: _Lookup) -> tuple[list
             _scan_lock.release()
     search_profile.observation("flatFallback", reason)
     _logger.warning("Flat binary scan unavailable (%s), using sqlite-vec MATCH", reason)
-    return lookup(None)
+    return *lookup(None), False

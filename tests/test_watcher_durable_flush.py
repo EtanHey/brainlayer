@@ -19,6 +19,7 @@ from brainlayer.health_verdict import GREEN, Facts, Thresholds, evaluate
 from brainlayer.vector_store import VectorStore
 from brainlayer.watcher import JSONLWatcher
 from brainlayer.watcher_bridge import create_flush_callback
+from tests._clock import patch_clock
 
 MESSAGES = (
     "A garden maintenance log records which vegetable beds needed irrigation this morning.",
@@ -240,7 +241,7 @@ def test_fresh_activity_cannot_hide_repeated_failed_polls(paths, tmp_path, monke
     thresholds = Thresholds(ingest_amber_s=45, ingest_red_s=90)
     snapshots = []
     with monkeypatch.context() as failures:
-        failures.setattr(time, "monotonic", lambda: monotonic() + seconds)
+        patch_clock(failures, watcher_module, monotonic=lambda: monotonic() + seconds)
         failures.setattr(watcher, "_discover_jsonl_files", slow_discovery)
         failures.setattr(watcher, "_retry_discarded_progress", fail_retry)
         for _ in range(5):
@@ -355,7 +356,7 @@ def test_long_poll_activity_keeps_the_last_completed_measurements(paths, tmp_pat
             elapsed += between_batches_s
             now += timedelta(seconds=between_batches_s)
 
-    monkeypatch.setattr(time, "monotonic", lambda: clock() + elapsed)
+    patch_clock(monkeypatch, watcher_module, monotonic=lambda: clock() + elapsed)
     monkeypatch.setattr(queue_io, "_sync_directory", between_flushes)
     now += timedelta(seconds=1)
     watcher.poll_once()

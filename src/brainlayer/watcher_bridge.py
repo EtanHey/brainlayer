@@ -50,7 +50,7 @@ from .dedupe import (
 from .ingest_guard import recursive_mcp_output_reason
 from .number_mask import mask_for_storage, masked_fields
 from .paths import get_db_path
-from .pipeline.chunk import Chunk, _line_based_chunk, chunk_content
+from .pipeline.chunk import Chunk, chunk_content, line_spans
 from .pipeline.classify import (
     ClassifiedContent,
     ContentType,
@@ -61,7 +61,7 @@ from .pipeline.classify import (
     classify_content,
     classify_thinking,
 )
-from .pipeline.correction_detection import build_correction_tags, starts_machine_message, user_correction_text
+from .pipeline.correction_detection import build_correction_tags, owner_projection
 from .pipeline.secret_scrub import scrub_secrets
 from .queue_io import (
     ArchiveCheckpointHeldError,
@@ -254,7 +254,10 @@ def _plain_chunks(item: ClassifiedContent | None, stage: str, error: Exception) 
         return []
     reason = {"stage": stage, "error_type": type(error).__name__}
     metadata = {**item.metadata, "plain_text_fallback": reason}
-    return [Chunk(text, item.content_type, item.value, metadata, len(text)) for text in _line_based_chunk(item.content)]
+    return [
+        Chunk(item.content[left:right], item.content_type, item.value, metadata, right - left, (left, right))
+        for left, right in line_spans(item.content)
+    ]
 
 
 def should_skip_entry(entry: dict, *, source_file: str | None = None) -> str | None:
@@ -738,26 +741,23 @@ def create_flush_callback(
                     pieces = list(metrics.run("chunk", chunk_content, item))
                 except Exception as exc:
                     plain = item if item is thinking else _plain_turn(entry)
+                    if item is classified:
+                        classified = plain
                     pieces = _plain_chunks(plain, "chunk", exc)
                 chunks.extend(pieces)
 
             entry_confirmed = True
 
-            machine_message = (
-                classified is not None
-                and classified.content_type.value == "user_message"
-                and starts_machine_message(classified.content)
-            )
-            in_machine = machine_message
+            owner = None
+            if classified is not None and classified.content_type == ContentType.USER_MESSAGE:
+                projected = owner_projection(classified.content)
+                if projected != classified.content:
+                    owner = projected
             for chunk in chunks:
                 clean_content = _strip_system_reminders(chunk.content)
                 secret_scrub_result = metrics.run("scrub", scrub_secrets, clean_content)
                 # Before the hash that names the row, so a masked re-read is the same row.
                 clean_content = sqlite_text(mask_for_storage(secret_scrub_result.text))
-                # Carry the sender even across pieces skipped by the storage filter.
-                correction_text = clean_content
-                if machine_message:
-                    correction_text, in_machine = user_correction_text(clean_content, in_machine=in_machine)
                 content_hash = normalized_exact_hash(clean_content)[:16]
                 file_stem = _session_file_stem(source_file)
                 chunk_id = _realtime_chunk_id(file_stem, project, content_hash)
@@ -802,7 +802,13 @@ def create_flush_callback(
                     metadata["claude_conversation_id"] = claude_conversation_id
                 tags = None
                 if chunk.content_type.value == "user_message":
-                    correction_tags = build_correction_tags(correction_text)
+                    correction_text = clean_content
+                    if owner is not None:
+                        # Slice before cleaning. Redactions and sentence joins change length.
+                        left, right = chunk.source_span or (0, len(owner))
+                        visible = _strip_system_reminders(owner[left:right])
+                        correction_text = sqlite_text(mask_for_storage(scrub_secrets(visible).text)) if visible else ""
+                    correction_tags = build_correction_tags(correction_text, owner_only=owner is not None)
                     if correction_tags:
                         tags = json.dumps(correction_tags)
                 chunk_origin = detect_chunk_origin(clean_content)

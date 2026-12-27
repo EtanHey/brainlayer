@@ -93,17 +93,17 @@ def test_crash_partial_is_reported_and_preserved_without_coverage_proof(tmp_path
 
 def test_cleanup_removes_only_old_owned_temp_files_when_lock_is_free(tmp_path, capsys):
     import os
-    import time
 
     from brainlayer import jsonl_backup
 
+    now = jsonl_backup.time.time()
     old = tmp_path / ".claude-jsonl-2026-09-14.tar.gz.sxftirr4.tmp"
     fresh = tmp_path / ".claude-jsonl-2026-09-30.tar.gz.fresh.tmp"
     other = tmp_path / "unrelated.tmp"
     for path in (old, fresh, other):
         path.write_bytes(b"fixture")
-        os.utime(path, (time.time(), time.time()))
-    os.utime(old, (time.time() - 9 * 86400, time.time() - 9 * 86400))
+        os.utime(path, (now, now))
+    os.utime(old, (now - 9 * 86400,) * 2)
     jsonl_backup._cleanup_stale_staging_temps(tmp_path, older_than_days=7)
     assert not old.exists()
     assert fresh.exists() and other.exists()
@@ -113,13 +113,13 @@ def test_cleanup_removes_only_old_owned_temp_files_when_lock_is_free(tmp_path, c
 def test_cleanup_preserves_old_temp_when_backup_lock_is_held(tmp_path):
     import fcntl
     import os
-    import time
 
     from brainlayer import jsonl_backup
 
+    now = jsonl_backup.time.time()
     old = tmp_path / ".claude-jsonl-2026-09-14.tar.gz.sxftirr4.tmp"
     old.write_bytes(b"fixture")
-    os.utime(old, (time.time() - 9 * 86400, time.time() - 9 * 86400))
+    os.utime(old, (now - 9 * 86400,) * 2)
     with (tmp_path / ".jsonl-backup.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         jsonl_backup._cleanup_stale_staging_temps(tmp_path, older_than_days=7)

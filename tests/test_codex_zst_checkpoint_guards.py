@@ -6,6 +6,7 @@ import os
 import pytest
 
 from brainlayer import codex_zst
+from tests._clock import patch_clock
 from tests.test_codex_zst_watcher import compress as _compress
 from tests.test_codex_zst_watcher import rollout, watcher
 
@@ -16,7 +17,9 @@ compress = _compress
 def test_stale_confirmation_keeps_proven_checkpoint(compress, tmp_path, monkeypatch, budget, confirm_first):
     # Only explicit flushes may confirm batches in this interleaving: a slow poll
     # must not trigger the indexer's default 100 ms timed flush.
-    monkeypatch.setattr("brainlayer.watcher.time.monotonic", lambda: 0.0)
+    from brainlayer import watcher as watcher_module
+
+    patch_clock(monkeypatch, watcher_module, monotonic=lambda: 0.0)
     head = rollout().splitlines(keepends=True)[0]
     data = head + b"".join(rollout(f"record {n} long enough " * 10).splitlines(keepends=True)[1] for n in range(8))
     arch = compress("strand.jsonl.zst", data)

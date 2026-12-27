@@ -31,7 +31,7 @@ enum DeferredStoreTelemetry {
         let epoch = origin?.epoch ?? queuedAt.flatMap { ISO8601DateFormatter().date(from: $0)?.timeIntervalSince1970 }
         let reason = origin?.reason ?? "UNKNOWN"
         let item = Event(event: event, queue_id: queueID, chunk_id: chunkID,
-                         reason: ["DB_BUSY", "DB_NOT_OPEN", "BACKUP_SNAPSHOT"].contains(reason) ? reason : "UNKNOWN",
+                         reason: ["DB_BUSY", "DB_NOT_OPEN", "BACKUP_SNAPSHOT", "STORE_CHANGED"].contains(reason) ? reason : "UNKNOWN",
                          recorded_at: ISO8601DateFormatter().string(from: now), queued_at_epoch: epoch,
                          queue_to_commit_ms: event == "committed" ? epoch.map { (now.timeIntervalSince1970 - $0) * 1000 } : nil)
         let path = env["BRAINLAYER_DEFERRED_TELEMETRY_PATH"].map { URL(fileURLWithPath: $0) }

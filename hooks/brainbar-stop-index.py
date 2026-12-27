@@ -159,7 +159,8 @@ def main():
             }
         else:
             logger.warning("Stop hook could not store the turn (%s). Queued for drain", type(exc).__name__)
-        QUEUE_DIR.mkdir(parents=True, exist_ok=True)
+        QUEUE_DIR.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        QUEUE_DIR.mkdir(exist_ok=True)
         queue_file = QUEUE_DIR / f"{session_id}.jsonl"
         with open(queue_file, "a") as f:
             f.write(json.dumps(entry) + "\n")

@@ -502,18 +502,6 @@ def _should_retry_provenance_queue_entity(report: ProvenanceConflictReport) -> b
     return any(note.startswith("No kg_entities row matched") for note in report.notes)
 
 
-def _bump_provenance_queue_retry(conn, entity: str) -> None:
-    conn.execute(
-        """
-        UPDATE provenance_resolve_queue
-        SET attempts = attempts + 1,
-            updated_at = ?
-        WHERE entity = ?
-        """,
-        (datetime.now(timezone.utc).isoformat(), entity),
-    )
-
-
 def _claim_provenance_queue_rows(conn, limit: int) -> list[Any]:
     if limit <= 0:
         return []

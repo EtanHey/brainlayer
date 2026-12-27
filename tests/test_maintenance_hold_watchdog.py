@@ -22,6 +22,7 @@ from brainlayer import maintenance, maintenance_calendar, maintenance_control
 from brainlayer.maintenance_calendar import Step, run_calendar
 from brainlayer.maintenance_control import MaintenanceHold, boot_id, enforce_hold_expiry, hold_budget, hold_clock
 from brainlayer.supervisor_guard import component_gate, start_time
+from tests._clock import patch_clock
 from tests.test_maintenance_control import control, native  # noqa: F401
 
 HOLDER = """
@@ -32,6 +33,7 @@ from brainlayer.supervisor_adapters import SupervisorCommands
 p=Path(sys.argv[1])
 if sys.argv[2]=='stubborn': signal.signal(signal.SIGTERM,signal.SIG_IGN)
 maintenance_control.control_client=lambda: SupervisorCommands(p/'control.sock',lambda a:subprocess.CompletedProcess(a,0,'',''),pause_path=p/'pause')
+maintenance_control.hold_clock=lambda: 1000.0
 h=maintenance_control.MaintenanceHold().__enter__()
 (p/'held').write_text(str(h.deadline)); time.sleep(60)
 """
@@ -43,6 +45,17 @@ def _supervised(request, *, fast=False):
     """With ``fast``, the fixture supervisor inherits short bounds: it must start after these are set."""
     if fast:
         monkeypatch = request.getfixturevalue("monkeypatch")
+        # Both supervisor instances read the same test clock. Only the test
+        # advances it, after observing the pause or the persisted TERM.
+        clock = """
+from brainlayer import maintenance_control
+def test_clock():
+    if (p/'kill-due').exists(): return 1006.0
+    if (p/'term-due').exists(): return 1002.0
+    return 1000.0
+maintenance_control.hold_clock=test_clock
+"""
+        monkeypatch.setattr(native_tests, "BOOT", native_tests.BOOT.replace("s=Supervisor(", clock + "s=Supervisor("))
         monkeypatch.setenv("BRAINLAYER_MAINTENANCE_HOLD_MAX_S", "1")
         monkeypatch.setenv("BRAINLAYER_MAINTENANCE_HOLD_GRACE_S", "0.2")
         monkeypatch.setenv("BRAINLAYER_MAINTENANCE_HOLD_KILL_AFTER_S", "0.5")
@@ -59,7 +72,18 @@ def _watch_running(query):
 
 def _hold_in_subprocess(path, mode):
     holder = subprocess.Popen((sys.executable, "-c", HOLDER, str(path), mode))
-    native_tests.eventually(lambda: (path / "held").exists(), timeout=10)
+
+    def ready():
+        code = holder.poll()
+        assert code is None, f"holder exited before readiness, returncode={code}"
+        return (path / "held").exists() and (path / "held").read_text()
+
+    try:
+        native_tests.eventually(ready, timeout=30)
+        assert float((path / "held").read_text()) == 1001.0
+    except BaseException:
+        _reap(holder)
+        raise
     return holder
 
 
@@ -123,7 +147,7 @@ def test_invalid_hold_cap_falls_back_to_default(monkeypatch, value):
 
 def test_hold_clock_ignores_wall_clock_steps(monkeypatch):
     before = hold_clock()
-    monkeypatch.setattr(maintenance_control.time, "time", lambda: 0.0)
+    patch_clock(monkeypatch, maintenance_control, time=lambda: 0.0)
     assert 0 <= hold_clock() - before < 5
 
 
@@ -199,7 +223,13 @@ def test_hang_beyond_cap_is_ended_by_supervisor_tick(request, mode):
     holder = _hold_in_subprocess(path, mode)
     try:
         assert _paused(query)
-        # Cap 1 s + grace 0.2 s, then TERM; a TERM-immune owner is KILLed 0.5 s after a delivered TERM.
+        (path / "term-due").touch()
+        if mode == "stubborn":
+            escalation = path / "maintenance-escalation.json"
+            native_tests.eventually(escalation.exists, timeout=6)
+            assert json.loads(escalation.read_text())["term_at"] == 1002.0
+            assert holder.poll() is None
+            (path / "kill-due").touch()
         assert holder.wait(timeout=6) == (-signal.SIGKILL if mode == "stubborn" else -signal.SIGTERM)
         native_tests.eventually(lambda: _watch_running(query))
     finally:
@@ -217,6 +247,7 @@ def test_hung_hold_still_expires_after_supervisor_restart(request):
         parent.kill()
         parent.wait(timeout=2)
         replacement = subprocess.Popen((sys.executable, "-c", native_tests.BOOT, str(path)))
+        (path / "term-due").touch()
         assert holder.wait(timeout=8) == -signal.SIGTERM
         native_tests.eventually(lambda: _watch_running(query), timeout=5)
     finally:
@@ -230,13 +261,18 @@ def test_delivered_term_survives_supervisor_restart(request, monkeypatch):
     holder = _hold_in_subprocess(path, "stubborn")
     replacement = None
     try:
+        (path / "term-due").touch()
         native_tests.eventually(lambda: (path / "maintenance-escalation.json").exists(), timeout=6)
         term_at = json.loads((path / "maintenance-escalation.json").read_text())["term_at"]
         parent.kill()
         parent.wait(timeout=2)
         replacement = subprocess.Popen((sys.executable, "-c", native_tests.BOOT, str(path)))
+        assert term_at == 1002.0
+        assert holder.poll() is None
+        # Freeze four seconds after TERM. A replacement starting a fresh
+        # three-second cycle here would never reach KILL.
+        (path / "kill-due").touch()
         assert holder.wait(timeout=10) == -signal.SIGKILL
-        assert hold_clock() - term_at < 8  # KILL followed the persisted TERM, not a new 3 s cycle.
         native_tests.eventually(lambda: _watch_running(query), timeout=5)
     finally:
         _reap(holder, replacement)
@@ -339,12 +375,13 @@ def test_supervisor_expiry_ignores_wall_clock_steps(leased, monkeypatch, step):
     monkeypatch.setenv("BRAINLAYER_MAINTENANCE_HOLD_GRACE_S", "0.2")
     owner = _stubborn_owner()
     try:
-        entry = _journal(leased, owner, deadline=hold_clock() + 1.0)
+        now = hold_clock()
+        monkeypatch.setattr(maintenance_control, "hold_clock", lambda: now)
+        entry = _journal(leased, owner, deadline=now + 1.0)
         real_time = time.time
-        monkeypatch.setattr(maintenance_control.time, "time", lambda: real_time() + step)
+        patch_clock(monkeypatch, maintenance_control, time=lambda: real_time() + step)
         assert enforce_hold_expiry(leased / "control.sock") is None  # Not due on the hold clock.
-        while hold_clock() < entry["deadline"] + 0.3:
-            time.sleep(0.05)
+        now = entry["deadline"] + 0.3
         assert enforce_hold_expiry(leased / "control.sock") == signal.SIGTERM
     finally:
         _reap(owner)
@@ -365,7 +402,8 @@ def test_calendar_held_step_is_cut_at_hold_expiry_not_step_timeout(request, monk
             offset[0] = wall_step  # The wall clock steps after the hold is granted and the child spawned.
         record(directory, **event)
 
-    monkeypatch.setattr(time, "time", lambda: real_time() + offset[0])
+    for module in (maintenance_calendar, maintenance_control):
+        patch_clock(monkeypatch, module, time=lambda: real_time() + offset[0])
     monkeypatch.setattr(maintenance_calendar, "record", stepping_record)
     hang = "from brainlayer.maintenance_control import MaintenanceHold\nimport time\nwith MaintenanceHold(): time.sleep(60)"
     started = time.monotonic()
@@ -451,7 +489,7 @@ def test_calendar_weekly_never_waits_for_a_running_backup_under_hold(tmp_path, m
     )
     config.backup_staging_dir.mkdir()
     monkeypatch.setenv("BRAINLAYER_CALENDAR_STEP", "1")
-    monkeypatch.setattr(maintenance.time, "sleep", lambda _s: pytest.fail("held calendar step waited for backup"))
+    patch_clock(monkeypatch, maintenance, sleep=lambda _s: pytest.fail("held calendar step waited for backup"))
     with (config.backup_staging_dir / ".backup.lock").open("a+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with pytest.raises(maintenance.MaintenanceAbort, match="backup running") as exc:

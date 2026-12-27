@@ -103,6 +103,8 @@ def test_failed_open_preserves_sibling_transaction(tmp_path, monkeypatch):
     monkeypatch.setattr(VectorStore, "_INIT_MAX_RETRIES", 1)
     monkeypatch.setattr(vs, "_sleep", lambda delay: None)
     with VectorStore(db) as sibling, temporary_write_busy_timeout_ms(1):
+        # A healthy reopen can share the snapshot. Force a real schema repair.
+        sibling.conn.execute("DROP INDEX idx_chunk_tags_tag")
         sibling.conn.execute("BEGIN IMMEDIATE; CREATE TABLE pending(value); INSERT INTO pending VALUES(42)")
         with pytest.raises(apsw.BusyError):
             VectorStore(db)

@@ -1,6 +1,8 @@
 """Statement-level startup checks on real, isolated SQLite stores."""
 
 import json
+import sqlite3
+from contextlib import closing
 
 import apsw
 import pytest
@@ -8,7 +10,12 @@ import pytest
 from brainlayer.doctor import _roundtrip_probe
 from brainlayer.maintenance import MaintenanceConfig, _doctor_roundtrip, _store_roundtrip
 from brainlayer.runtime_store import open_writer_store
-from brainlayer.vector_store import VectorStore, temporary_write_busy_timeout_ms
+from brainlayer.vector_store import (
+    VectorStore,
+    _default_write_busy_timeout_ms,
+    skip_connection_hooks,
+    temporary_write_busy_timeout_ms,
+)
 
 
 @pytest.fixture
@@ -278,3 +285,163 @@ def test_explicit_repair_corrects_wrong_pointers(populated, monkeypatch):
                 store.conn.execute(f"SELECT chunk_id, {column} FROM chunk_fts_rowids WHERE {column} IS NOT NULL")
             )
             assert indexed and mapped == indexed
+
+
+def test_healthy_checks_allow_another_writer(populated, statements, monkeypatch):
+    monkeypatch.setattr(VectorStore, "_INIT_MAX_RETRIES", 1)
+    other = apsw.Connection(str(populated))
+    other.execute("INSERT INTO agent_profiles VALUES ('seed', '{}', 0, NULL)")
+    other.execute("ANALYZE")
+    other.set_busy_timeout(0)
+    schema = other.pragma("schema_version")
+    writes = []
+    statements.clear()
+
+    def write_during_check(cursor, sql, bindings):
+        if "json_each(CASE WHEN json_valid(c.tags)" in sql or "COUNT(fts_rowid)" in sql:
+            # The opener cannot advance until this independent write commits.
+            try:
+                other.execute("INSERT INTO agent_profiles VALUES (?, '{}', 0, NULL)", (str(len(writes)),))
+            except apsw.BusyError as exc:
+                raise apsw.BusyError("competitor INSERT INTO agent_profiles blocked") from exc
+            writes.append(cursor.connection.txn_state("main"))
+        return True
+
+    def attach(conn):
+        conn.set_exec_trace(write_during_check)
+
+    apsw.connection_hooks.append(attach)
+    try:
+        with VectorStore(populated) as store:
+            assert not store.conn.in_transaction
+            assert not store.conn.pragma("query_only")
+            assert store.conn.pragma("schema_version") == schema
+            assert store.conn.total_changes() == 0
+    finally:
+        apsw.connection_hooks.remove(attach)
+        other.close()
+    assert writes == [apsw.SQLITE_TXN_READ, apsw.SQLITE_TXN_READ]
+    assert "begin immediate" not in statements
+
+
+def test_recheck_after_another_writer_repaired_tags(populated, statements):
+    other = apsw.Connection(str(populated))
+    other.execute("DELETE FROM chunk_tags WHERE chunk_id='a' AND tag='y'")
+    repaired = []
+
+    def repair_before_lock(cursor, sql, bindings):
+        if sql == "BEGIN IMMEDIATE":
+            other.execute("INSERT INTO chunk_tags VALUES ('a', 'y')")
+            other.execute("UPDATE chunk_fts_rowids SET operational_rowid=NULL WHERE chunk_id='b'")
+            repaired.append(True)
+        return True
+
+    def attach(conn):
+        conn.set_exec_trace(repair_before_lock)
+
+    apsw.connection_hooks.append(attach)
+    try:
+        with VectorStore(populated) as store:
+            assert store.conn.execute("SELECT operational_rowid FROM chunk_fts_rowids WHERE chunk_id='b'").get
+    finally:
+        apsw.connection_hooks.remove(attach)
+        other.close()
+    assert repaired == [True]
+    assert len(refills(statements)) == 1
+    assert "operational_rowid" in refills(statements)[0]
+
+
+def test_interrupted_open_rolls_back_partial_repair(populated):
+    other = apsw.Connection(str(populated))
+    other.execute("DELETE FROM chunk_tags WHERE chunk_id='a' AND tag='y'")
+    other.execute("DELETE FROM chunk_fts_rowids WHERE chunk_id='a'")
+
+    def interrupt(cursor, sql, bindings):
+        if sql.strip().startswith("INSERT INTO chunk_fts_rowids"):
+            raise KeyboardInterrupt
+        return True
+
+    def attach(conn):
+        conn.set_exec_trace(interrupt)
+
+    apsw.connection_hooks.append(attach)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            VectorStore(populated)
+    finally:
+        apsw.connection_hooks.remove(attach)
+        other.close()
+
+    tag = "SELECT tag FROM chunk_tags WHERE chunk_id='a' AND tag='y'"
+    with VectorStore(populated, readonly=True) as reader:
+        assert reader.conn.execute(tag).fetchone() is None
+    with VectorStore(populated) as store:
+        assert store.conn.execute(tag).fetchone() == ("y",)
+        pointer = (
+            "SELECT f.chunk_id FROM chunk_fts_rowids p JOIN chunks_fts_trigram f "
+            "ON f.rowid=p.trigram_rowid WHERE p.chunk_id='a'"
+        )
+        assert store.conn.execute(pointer).fetchone() == ("a",)
+
+
+@pytest.mark.parametrize("repair", [False, True])
+def test_full_open_collects_missing_statistics(tmp_path, repair):
+    path = tmp_path / "statistics.db"
+    with skip_connection_hooks("connection_optimize"), VectorStore(path) as seed:
+        seed.conn.execute("""
+            WITH RECURSIVE notes(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM notes WHERE i<5000)
+            INSERT INTO chunks(id, content, metadata, source_file)
+            SELECT CAST(i AS TEXT), 'sample', '{}', 'invented' FROM notes
+        """)
+        if repair:
+            seed.conn.execute("DROP INDEX idx_chunk_tags_tag")
+        assert not seed.conn.execute("SELECT 1 FROM sqlite_schema WHERE name='sqlite_stat1'").get
+    with VectorStore(path) as reopened:
+        assert reopened.conn.execute("SELECT count(*) FROM sqlite_stat1 WHERE tbl='chunks'").get > 0
+        assert reopened.conn.pragma("busy_timeout") == _default_write_busy_timeout_ms()
+
+
+def test_open_does_not_wait_for_statistics_writer(tmp_path, monkeypatch):
+    original = apsw.bestpractice.connection_optimize
+    attempts = []
+
+    def observe(conn):
+        attempts.append((conn.in_transaction, conn.pragma("busy_timeout")))
+        original(conn)
+
+    path = tmp_path / "busy.db"
+    with skip_connection_hooks("connection_optimize"), VectorStore(path) as seed:
+        seed.conn.execute("INSERT INTO chunks(id, content, metadata, source_file) VALUES ('a', 'text', '{}', 'f')")
+    with skip_connection_hooks("connection_optimize"):
+        other = apsw.Connection(str(path))
+    with closing(other):
+        other.execute("BEGIN IMMEDIATE")
+        monkeypatch.setattr(apsw.bestpractice, "connection_optimize", observe)
+        with VectorStore(path) as store:
+            assert attempts == [(False, 0)]
+            assert store.conn.pragma("busy_timeout") == _default_write_busy_timeout_ms()
+            assert other.txn_state("main") == apsw.SQLITE_TXN_WRITE
+
+
+def test_statistics_error_is_reported_without_failing_open(populated, monkeypatch, caplog):
+    def fail(conn):
+        raise apsw.SQLError("unexpected optimize failure")
+
+    monkeypatch.setattr(apsw.bestpractice, "connection_optimize", fail)
+    with VectorStore(populated) as store:
+        assert store.conn.pragma("busy_timeout") == _default_write_busy_timeout_ms()
+        assert "Could not refresh SQLite planner statistics" in caplog.text
+
+
+def test_code_intelligence_view_survives_two_full_opens(populated, statements):
+    from brainlayer.pipeline.code_intelligence import _ensure_reconciliation_schema
+
+    with closing(sqlite3.connect(populated)) as conn:
+        _ensure_reconciliation_schema(conn)
+        conn.commit()
+        version = conn.execute("PRAGMA schema_version").fetchone()[0]
+    statements.clear()
+    for _ in range(2):
+        with skip_connection_hooks("connection_optimize"), VectorStore(populated) as store:
+            assert store.conn.pragma("schema_version") == version
+    assert "begin immediate" not in statements

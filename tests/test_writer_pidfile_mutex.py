@@ -805,6 +805,7 @@ def test_init_retry_zero_budget_reraises_original_busy(monkeypatch):
 def test_drain_busy_timeout_30s(tmp_path, monkeypatch):
     monkeypatch.setenv("BRAINLAYER_DRAIN_BUSY_TIMEOUT_MS", "30000")
 
+    (tmp_path / "drain.db").touch()
     conn = drain._open_connection(tmp_path / "drain.db")
     try:
         busy_timeout_ms = conn.cursor().execute("PRAGMA busy_timeout").fetchone()[0]
@@ -855,14 +856,16 @@ def test_drain_open_configures_one_connection_without_retry_loop(tmp_path, monke
         def loadextension(self, path: str) -> None:
             self.loaded_extensions.append(path)
 
-    def open_connection(path: str):
+    def open_connection(path: str, *, flags: int):
         nonlocal attempts
+        assert flags == apsw.SQLITE_OPEN_READWRITE
         attempts += 1
         return FakeConnection(path)
 
     monkeypatch.setattr(drain.apsw, "Connection", open_connection)
     monkeypatch.setattr(drain.sqlite_vec, "loadable_path", lambda: "sqlite_vec")
 
+    (tmp_path / "drain.db").touch()
     conn = drain._open_connection(tmp_path / "drain.db")
 
     assert attempts == 1
@@ -880,6 +883,7 @@ def test_drain_open_configures_one_connection_without_retry_loop(tmp_path, monke
 def test_drain_busy_timeout_invalid_env_falls_back_to_30s(tmp_path, monkeypatch):
     monkeypatch.setenv("BRAINLAYER_DRAIN_BUSY_TIMEOUT_MS", "not-an-int")
 
+    (tmp_path / "drain.db").touch()
     conn = drain._open_connection(tmp_path / "drain.db")
     try:
         busy_timeout_ms = conn.cursor().execute("PRAGMA busy_timeout").fetchone()[0]
@@ -891,6 +895,7 @@ def test_drain_busy_timeout_invalid_env_falls_back_to_30s(tmp_path, monkeypatch)
 def test_drain_busy_timeout_non_positive_env_falls_back_to_30s(tmp_path, monkeypatch):
     monkeypatch.setenv("BRAINLAYER_DRAIN_BUSY_TIMEOUT_MS", "0")
 
+    (tmp_path / "drain.db").touch()
     conn = drain._open_connection(tmp_path / "drain.db")
     try:
         busy_timeout_ms = conn.cursor().execute("PRAGMA busy_timeout").fetchone()[0]
@@ -902,6 +907,7 @@ def test_drain_busy_timeout_non_positive_env_falls_back_to_30s(tmp_path, monkeyp
 def test_drain_busy_timeout_overflow_env_falls_back_to_30s(tmp_path, monkeypatch):
     monkeypatch.setenv("BRAINLAYER_DRAIN_BUSY_TIMEOUT_MS", "3000000000")
 
+    (tmp_path / "drain.db").touch()
     conn = drain._open_connection(tmp_path / "drain.db")
     try:
         busy_timeout_ms = conn.cursor().execute("PRAGMA busy_timeout").fetchone()[0]

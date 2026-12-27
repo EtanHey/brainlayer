@@ -15,6 +15,7 @@ import pytest
 from typer.testing import CliRunner
 
 from brainlayer.vector_store import VectorStore
+from tests._clock import patch_clock
 
 # Repair (c): doctor backlog counts use archived_at, not archived/status twins.
 
@@ -796,7 +797,7 @@ def test_roundtrip_probe_attempts_search_after_slow_setup(tmp_path, monkeypatch)
 
     ticks = iter([0.0, 3.0, 3.1])
     monkeypatch.setattr(doctor, "open_writer_store", SlowSetupStore)
-    monkeypatch.setattr(doctor.time, "monotonic", lambda: next(ticks, 3.1))
+    patch_clock(monkeypatch, doctor, monotonic=lambda: next(ticks, 3.1))
 
     ok, _latency, reason = doctor._roundtrip_probe(tmp_path / "slow-setup.db", timeout_seconds=2.0)
 
@@ -2441,3 +2442,29 @@ def test_doctor_command_repairs_trigger_drift(doctor_cli_fixture):
     assert not any(issue["code"] == "roundtrip_vector_probe_failed" for issue in payload["issues"])
     with open_writer_store(config.db_path) as writer:
         assert not writer.conn.in_transaction
+
+
+@pytest.mark.parametrize(
+    ("state", "minutes", "expected"),
+    [("failed", 1, True), ("pending", 60, True), ("pending", 59, False), ("finished", 61, False)],
+)
+def test_fallback_replay_information(tmp_path, state, minutes, expected):
+    from brainlayer.doctor import run_doctor
+
+    db = tmp_path / "replay.db"
+    _build_db(db)
+    config = _doctor_config(tmp_path, db)
+    config.drain_health_path.write_text(
+        json.dumps(
+            {
+                "updated_at": NOW.isoformat(),
+                "fallback_replay": state,
+                "drain_started_at": (NOW - timedelta(minutes=minutes)).isoformat(),
+            }
+        )
+    )
+    result = run_doctor(config, ps_output_fn=_hotlane_ps, command_runner=_loaded_launchctl, now_fn=lambda: NOW)
+    assert result.exit_code == 0
+    assert [(issue.code, issue.severity) for issue in result.issues if issue.code.startswith("fallback_replay_")] == (
+        [(f"fallback_replay_{state}", "info")] if expected else []
+    )

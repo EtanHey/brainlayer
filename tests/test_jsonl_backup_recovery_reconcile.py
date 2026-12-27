@@ -5,6 +5,7 @@ import os
 import pytest
 
 from brainlayer import jsonl_backup as b
+from tests._clock import patch_clock
 
 NOW = 2_000_000_000
 DAY = 86400
@@ -33,7 +34,7 @@ def test_recovery_receipt_then_retention(tmp_path, monkeypatch):
     newest = staging / "claude-jsonl-2026-11-17.tar.gz"
     newest.write_bytes(b"new")
     state = {}
-    monkeypatch.setattr(b.time, "time", lambda: NOW)
+    patch_clock(monkeypatch, b, time=lambda: NOW)
     assert b.reconcile_drive_receipts(
         staging, state=state, now=NOW, drive_objects={archive.name: [remote("exact")]}
     ) == [archive.name]
@@ -80,7 +81,7 @@ def test_unique_identical_object_only(tmp_path, monkeypatch, objects, expected):
     os.utime(archive, (0, 0))
     (tmp_path / "claude-jsonl-2026-11-17.tar.gz").write_bytes(b"new")
     state = {"files": {"unchanged": True}}
-    monkeypatch.setattr(b.time, "time", lambda: NOW + 1)
+    patch_clock(monkeypatch, b, time=lambda: NOW + 1)
     result = b.reconcile_drive_receipts(tmp_path, state=state, now=NOW, drive_objects={archive.name: objects})
     assert result == ([archive.name] if expected else [])
     assert state["files"] == {"unchanged": True}

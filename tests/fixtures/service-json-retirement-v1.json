@@ -62,6 +62,8 @@
     "agent_census_incomplete"
   ],
   "drain_health_keys": [
+    "fallback_replay",
+    "drain_started_at",
     "updated_at",
     "drain_cycles",
     "drained_total",

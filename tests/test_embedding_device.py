@@ -1,6 +1,7 @@
 from types import ModuleType, SimpleNamespace
 
 from brainlayer import embeddings
+from tests._clock import patch_clock
 
 
 def test_requested_batch_size_reaches_encoder_without_reordering():
@@ -49,7 +50,7 @@ def test_embedding_timings_separate_model_load_from_each_encode(monkeypatch):
         timings[name] = timings.get(name, 0) + milliseconds
 
     monkeypatch.setattr(model, "_load_model", load)
-    monkeypatch.setattr("brainlayer.embeddings.time.perf_counter", lambda: clock[0], raising=False)
+    patch_clock(monkeypatch, embeddings, perf_counter=lambda: clock[0])
     model.embed_chunks(
         [SimpleNamespace(content=str(i)) for i in range(3)],
         batch_size=2,

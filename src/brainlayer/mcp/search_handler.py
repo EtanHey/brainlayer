@@ -26,7 +26,10 @@ from .._helpers import _escape_fts5_query, _is_sqlite_busy_error
 from ..archive_lifecycle import lifecycle_active_clauses
 from ..chunk_origin import CHUNK_ORIGIN_PRECOMPACT_CHECKPOINT, is_precompact_checkpoint_content
 from ..content_class import content_class_is_default_hidden, normalize_content_class
+from ..date_range import created_between
+from ..date_range import resolve as resolve_dates
 from ..lexical_defense import _normalize_surface, load_effective_lexical_defense_dictionary
+from ..question_record import note_failed, note_returned
 from ..search_fanout import run_fan_out
 from ..search_repo import (
     _is_audit_recursion_metadata,
@@ -446,7 +449,7 @@ def _known_surfaces(tokens: list[str], store: Any) -> set[str]:
         )
         return {row[0] for row in rows}
     except apsw.Error as exc:
-        logger.debug("KG names not read in one pass, asking word by word: %s", exc)
+        logger.debug("KG names not read in one pass, asking word by word: %s", type(exc).__name__)
         return words
 
 
@@ -501,10 +504,10 @@ def _kg_alias_variants(query: str, store: Any) -> list[str]:
 
         return variants
     except apsw.BusyError as exc:
-        logger.debug("KG alias expansion skipped on BusyError: %s", exc)
+        logger.debug("KG alias expansion skipped on BusyError: %s", type(exc).__name__)
         return []
     except apsw.Error as exc:
-        logger.debug("KG alias expansion skipped on APSW error: %s", exc)
+        logger.debug("KG alias expansion skipped on APSW error: %s", type(exc).__name__)
         return []
 
 
@@ -607,11 +610,12 @@ def _exact_chunk_lookup_result(
         chunk_importance = chunk.get("importance")
         if not isinstance(chunk_importance, (int, float)) or float(chunk_importance) < float(importance_min):
             return _empty_exact_chunk_lookup_result(query)
-    chunk_date = chunk.get("created_at", "")[:10] if chunk.get("created_at") else None
-    if date_from is not None and (chunk_date is None or chunk_date < date_from):
-        return _empty_exact_chunk_lookup_result(query)
-    if date_to is not None and (chunk_date is None or chunk_date > date_to):
-        return _empty_exact_chunk_lookup_result(query)
+    created_clauses, created_params = created_between("created_at", date_from, date_to)
+    if created_clauses:
+        # SQLite decides here too, so this route and the search agree on every stored format.
+        inside = f"SELECT 1 FROM (SELECT ? AS created_at) WHERE {' AND '.join(created_clauses)}"
+        if not list(store._read_cursor().execute(inside, [chunk.get("created_at"), *created_params])):
+            return _empty_exact_chunk_lookup_result(query)
 
     item = {
         "score": 1.0,
@@ -719,7 +723,7 @@ def _detect_entities(query: str, store: Any) -> list[dict]:
 
         return matched
     except Exception as e:
-        logger.debug("Entity detection failed: %s", e)
+        logger.debug("Entity detection failed: %s", type(e).__name__)
         return []
 
 
@@ -939,7 +943,7 @@ async def _brain_search(
                     latency_ms = (time.perf_counter() - helper_started) * 1000
                     return _helper_response_to_search_result(response, latency_ms)
                 except Exception as exc:
-                    logger.debug("Warm helper route failed for %s: %s", sock_path, exc)
+                    logger.debug("Warm helper route failed for %s: %s", sock_path, type(exc).__name__)
         return await _brain_search_dispatch(
             query=query,
             project=project,
@@ -1018,6 +1022,10 @@ async def _brain_search_dispatch(
         return _error_result(
             f"num_results={num_results} must be between {_MIN_PUBLIC_NUM_RESULTS} and {_MAX_PUBLIC_NUM_RESULTS}"
         )
+    try:
+        date_from, date_to = resolve_dates(date_from, date_to)
+    except ValueError as exc:
+        return _error_result(str(exc))
     if fan_out and order != "relevance":
         return _error_result("fan_out requires order='relevance'")
     if fan_out and any(value is not None for value in (file_path, chunk_id, entity_id)):
@@ -1142,8 +1150,15 @@ async def _brain_search_dispatch(
             consumer_scope=consumer_scope,
         )
 
-    allow_file_route = order == "relevance" and not fan_out
-    origin_file_path = file_path if order == "origin" else None
+    # The routes below answer from session records or in groups, and know none of these filters. Rather
+    # than leave a filter out, a search that has one is an ordinary search. Only a file asked for by path
+    # keeps its timeline, which holds edits that no note names, unless there is a date.
+    has_note_filter = any(value is not None for value in (date_from, date_to, tag, importance_min)) or (
+        source not in (None, "all")
+    )
+    allow_special_routes = order == "relevance" and not fan_out and not has_note_filter
+    allow_file_route = order == "relevance" and not fan_out and date_from is None and date_to is None
+    origin_file_path = file_path if order == "origin" or has_note_filter else None
 
     if allow_file_route and file_path is not None and _query_has_regression_signal(query):
         regression_result = await _regression(file_path=file_path, project=project, consumer_scope=consumer_scope)
@@ -1173,7 +1188,7 @@ async def _brain_search_dispatch(
 
     extracted_file = None if fan_out else _extract_file_path(query)
     if extracted_file:
-        if allow_file_route:
+        if allow_special_routes:
             return await _brain_search(
                 query=query,
                 project=project,
@@ -1202,11 +1217,10 @@ async def _brain_search_dispatch(
                 profile_scope=profile_scope,
                 brainbar_helper_fast_profile=brainbar_helper_fast_profile,
             )
-        origin_file_path = origin_file_path or extracted_file
+        if order == "origin":
+            origin_file_path = origin_file_path or extracted_file
 
-    allow_smart_route = order == "relevance" and not fan_out
-
-    if allow_smart_route and _query_signals_current_context(query):
+    if allow_special_routes and _query_signals_current_context(query):
         ctx = await _current_context(hours=24, project=project, consumer_scope=consumer_scope)
         think_result = await _think(
             context=query,
@@ -1219,7 +1233,7 @@ async def _brain_search_dispatch(
         )
         return [*_answer_part(ctx), *_answer_part(think_result)]
 
-    if allow_smart_route and _query_signals_think(query):
+    if allow_special_routes and _query_signals_think(query):
         return await _think(
             context=query,
             project=project,
@@ -1230,7 +1244,7 @@ async def _brain_search_dispatch(
             flat_scan=brainbar_helper_fast_profile,
         )
 
-    if allow_smart_route and _query_signals_recall(query):
+    if allow_special_routes and _query_signals_recall(query):
         return await _recall(
             topic=query,
             project=project,
@@ -1400,7 +1414,7 @@ class _EntityCard:
 
         query = structured["query"]
         if reason:
-            _report_kg_degrade(reason, self.name, query)
+            _report_kg_degrade(reason)
             if error is not None and not self.facts and reason != "sqlite_vec_knn":
                 return _error_result(f"Search error (query='{query[:50]}...'): {error}")
             structured.update(kg_degraded=True, kg_degrade_reason=reason)
@@ -1427,15 +1441,13 @@ def _ranked_response(text: str, structured: dict):
     return ([_text_content(text)], structured)
 
 
-def _report_kg_degrade(reason: str, entity_name: str, query: str) -> None:
-    logger.warning("KG hybrid search degraded: reason=%s entity=%s query=%r", reason, entity_name, query)
+def _report_kg_degrade(reason: str) -> None:
+    logger.warning("KG hybrid search degraded: reason=%s", reason)
     if not os.environ.get("AXIOM_TOKEN"):
         return
     event = {
         "_type": "kg_degraded",
         "reason": reason,
-        "entity": entity_name,
-        "query_preview": query[:200],
         "timestamp": _utcnow_iso(),
         "mcp_host": platform.node(),
     }
@@ -1890,6 +1902,7 @@ async def _search(
     session_enrichment_degraded = False
 
     def finish(text: str, structured: dict):
+        note_returned(structured["results"], fallback=bool(fallback_reason), cut=fallback_reason == "embed_timeout")
         if session_enrichment_degraded:
             structured.update(degraded=True, session_enrichment_degraded=True)
         if card:
@@ -1903,7 +1916,7 @@ async def _search(
             if reason:
                 structured.update(kg_degraded=True, kg_degrade_reason=reason)
                 if not card.facts and not linked:
-                    _report_kg_degrade(reason, card.name, query)
+                    _report_kg_degrade(reason)
                     text += f"\n⚠ KG search degraded — reason={reason}"
             if detail == "full":
                 for item in structured["results"]:
@@ -2274,6 +2287,7 @@ async def _search(
         return finish("\n".join(output_parts), structured)
 
     except Exception as e:
+        note_failed(e, cut=fallback_reason == "embed_timeout")
         if card:
             empty = {"query": query, "total": 0, "results": []}
             if fallback_reason:
@@ -2386,6 +2400,7 @@ async def _file_timeline(
             output_parts.append(f"{i + 1}. **{action}** `{fp}` at {ts} (session: {session}, project: {proj})")
         return [_text_content("\n".join(output_parts))]
     except Exception as e:
+        note_failed(e)
         return _error_result(f"File timeline error: {str(e)}")
 
 
@@ -2437,6 +2452,7 @@ async def _regression(
                 parts.append(f"{i + 1}. {c['action']} at {ts} (branch: {branch})")
         return [_text_content("\n".join(parts))]
     except Exception as e:
+        note_failed(e)
         return _error_result(f"Regression error: {str(e)}")
 
 
@@ -2543,6 +2559,7 @@ async def _think(
                 flat_scan,
             )
         result = _filter_think_result_for_consumer_scope(result, normalized_project, consumer_scope)
+        note_returned([*result.decisions, *result.patterns, *result.bugs, *result.context])
         structured = {
             "query": result.query,
             "total": result.total,
@@ -2553,6 +2570,7 @@ async def _think(
         }
         return ([_text_content(result.format())], structured)
     except Exception as e:
+        note_failed(e)
         return _error_result(f"Think error: {str(e)}")
 
 
@@ -2596,6 +2614,7 @@ async def _recall(
                 flat_scan,
             )
         result = _filter_recall_result_for_consumer_scope(result, normalized_project, consumer_scope)
+        note_returned(result.related_chunks)
         structured = {
             "target": result.target,
             "file_history": [
@@ -2620,6 +2639,7 @@ async def _recall(
         }
         return ([_text_content(result.format())], structured)
     except Exception as e:
+        note_failed(e)
         return _error_result(f"Recall error: {str(e)}")
 
 
@@ -2730,4 +2750,5 @@ async def _current_context(hours: int = 24, project: str | None = None, consumer
         }
         return ([_text_content(result.format())], structured)
     except Exception as e:
+        note_failed(e)
         return _error_result(f"Current context error: {str(e)}")

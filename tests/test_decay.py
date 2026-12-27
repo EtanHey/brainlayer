@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from brainlayer.vector_store import VectorStore
+from tests._clock import patch_clock
 
 # Repair (c): decay archives via archived_at only.
 
@@ -33,7 +34,7 @@ def test_decay_columns_exist_on_init(store):
 def test_compute_decay_score_fresh_chunk(monkeypatch):
     import brainlayer.decay as decay
 
-    monkeypatch.setattr(decay.time, "time", lambda: 1_000_000.0)
+    patch_clock(monkeypatch, decay, time=lambda: 1_000_000.0)
 
     score = decay.compute_decay_score(
         half_life_days=30.0,
@@ -50,7 +51,7 @@ def test_compute_decay_score_matches_fsrs_manual_math(monkeypatch):
     import brainlayer.decay as decay
 
     now = 1_000_000.0 + (30.0 * 86400.0)
-    monkeypatch.setattr(decay.time, "time", lambda: now)
+    patch_clock(monkeypatch, decay, time=lambda: now)
 
     score = decay.compute_decay_score(
         half_life_days=30.0,
@@ -68,7 +69,7 @@ def test_compute_decay_score_retrieval_count_slows_decay(monkeypatch):
     import brainlayer.decay as decay
 
     now = 1_000_000.0 + (90.0 * 86400.0)
-    monkeypatch.setattr(decay.time, "time", lambda: now)
+    patch_clock(monkeypatch, decay, time=lambda: now)
 
     baseline = decay.compute_decay_score(
         half_life_days=30.0,
@@ -92,7 +93,7 @@ def test_compute_decay_score_pinned_chunks_are_immortal(monkeypatch):
     import brainlayer.decay as decay
 
     now = 1_000_000.0 + (3650.0 * 86400.0)
-    monkeypatch.setattr(decay.time, "time", lambda: now)
+    patch_clock(monkeypatch, decay, time=lambda: now)
 
     score = decay.compute_decay_score(
         half_life_days=7.0,
@@ -109,7 +110,7 @@ def test_compute_decay_score_has_floor(monkeypatch):
     import brainlayer.decay as decay
 
     now = 1_000_000.0 + (100_000.0 * 86400.0)
-    monkeypatch.setattr(decay.time, "time", lambda: now)
+    patch_clock(monkeypatch, decay, time=lambda: now)
 
     score = decay.compute_decay_score(
         half_life_days=7.0,

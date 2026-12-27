@@ -265,7 +265,7 @@ async def test_fact_read_failure_is_not_a_clean_miss(store, monkeypatch, linked,
     assert data["kg_degraded"] and data["kg_degrade_reason"] == "facts_unavailable"
     assert content[0].text.count("KG search degraded") == 1 and "blue glass prism" in content[0].text
     assert "fixture-error-detail" not in content[0].text + str(data)
-    report.assert_called_once_with("facts_unavailable", "Zinnia Quill", QUERY)
+    report.assert_called_once_with("facts_unavailable")
     if linked:
         assert data["facts"] == [] and data["results"][0]["entity"] == "Zinnia Quill"
     if fallback:

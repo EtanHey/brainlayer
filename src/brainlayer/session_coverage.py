@@ -53,6 +53,7 @@ from .backup_sources import (
     source_roots,
     sqlite_main,
 )
+from .paths import mkdir_runtime_directory
 from .session_stores import DAMAGED, LOGIN, TOO_LARGE, UNREADABLE, LeftOut, has_row, live_digest, reading, table_names
 
 SCHEMA_VERSION = 1
@@ -807,7 +808,7 @@ def publishing(log_path: Path, run_id: str) -> Iterator[None]:
     path = _marker(log_path, run_id)
     with ExitStack() as stack:
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
+            mkdir_runtime_directory(path.parent)
             lock = stack.enter_context(path.open("xb"))
             stack.callback(_remove_marker, path)
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1041,7 +1042,7 @@ def coverage_lines(document: Mapping[str, Any] | None) -> list[str]:
 
 
 def write(path: Path, document: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    mkdir_runtime_directory(path.parent)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
         temporary.touch(mode=0o600)

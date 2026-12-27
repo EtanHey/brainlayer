@@ -44,7 +44,7 @@ from xml.parsers.expat import ExpatError
 import requests
 
 from . import backup_budget, backup_clone, backup_sleep, backup_vacuum, disk_space, drive_credentials
-from .paths import get_db_path, resolve_db_path
+from .paths import get_db_path, mkdir_runtime_directory, resolve_db_path
 from .socket_hygiene import refuse_production_brainbar_socket
 
 _sleep = time.sleep
@@ -395,7 +395,7 @@ def _append_json_log(path: Path, payload: dict[str, Any]) -> None:
     if run_id := os.environ.get(BACKUP_RUN_ID_ENV):
         payload["run_id"] = run_id  # Runs overlap in this log; the overdue alarm names only its own run's error.
     path = Path(path).expanduser()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    mkdir_runtime_directory(path.parent)
     with os.fdopen(os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600), "a", encoding="utf-8") as handle:
         if payload.get("resumable_upload"):
             os.fchmod(handle.fileno(), 0o600)  # The session URL is a private upload capability.
@@ -1306,20 +1306,6 @@ def _estimated_gzip_bytes(output_dir: Path, db_size: int) -> int:
     return max(1, newest.stat().st_size)
 
 
-def _raw_bytes_pruned_before_verify(output_dir: Path, date_stamp: str, keep_latest: int) -> int:
-    if keep_latest < 1:
-        raise ValueError("keep_latest must be at least 1")
-    current = output_dir / f"{date_stamp}.db"
-    dated = [
-        (_parse_uncompressed_snapshot_date(path.name), path)
-        for path in output_dir.iterdir()
-        if path.is_file() and not path.is_symlink() and _parse_uncompressed_snapshot_date(path.name) is not None
-    ]
-    future = [(dt.date.fromisoformat(date_stamp), current)] + [(date, path) for date, path in dated if path != current]
-    kept = {path for _, path in sorted(future, key=lambda item: item[0], reverse=True)[:keep_latest]}
-    return sum(path.stat().st_size for _, path in dated if path not in kept or path == current)
-
-
 def _backup_phase_peaks(
     db_size: int,
     gzip_size: int,
@@ -2091,7 +2077,7 @@ def create_sqlite_backup_artifact(
         raise FileNotFoundError(f"BrainLayer database not found: {db_path}")
     _refuse_foreign_db_on_production_socket(db_path, socket_path)
 
-    output_dir.mkdir(parents=True, exist_ok=True)
+    mkdir_runtime_directory(output_dir)
     if _parse_uncompressed_snapshot_date(f"{date_stamp}.db") is None or output_dir.is_symlink():
         raise ValueError("Backup requires a dated snapshot in a non-symlink backup directory")
     _cleanup_consumed_raw_remnants(output_dir)
@@ -2585,7 +2571,7 @@ def request_brainbar_vacuum_into(
     if resolved_timeout_seconds is not None and resolved_timeout_seconds < 1:
         raise ValueError("timeout_seconds must be at least 1 or None")
     resolved_attempt_dir = Path(attempt_dir).expanduser() if attempt_dir is not None else target_path.parent
-    resolved_attempt_dir.mkdir(parents=True, exist_ok=True)
+    mkdir_runtime_directory(resolved_attempt_dir)
     last_error: Exception | None = None
     unconfirmed_attempt_paths: list[Path] = []
     completed_attempts: dict[Path, tuple[tuple[int, int], tuple[int, int]]] = {}
@@ -2890,30 +2876,6 @@ def list_machine_drive_backups(service: Any, *, machine_id: str) -> list[dict[st
             files = _list_drive_backup_files(service, folder_id)
             _assert_backup_owners(files, folder_id=folder_id, machine_id=machine_id)
             inventory.update((item["id"], item) for item in files if _parse_snapshot_date(item.get("name", "")))
-    return list(inventory.values())
-
-
-def _list_machine_retention_backups(service: Any, *, folder_id: str, machine_id: str) -> list[dict[str, Any]]:
-    """Bind mutation to the uploaded folder and known prior-ID siblings only."""
-    folder_ids = [folder_id]
-    prior_ids = _machine_ids(machine_id) - {_validate_machine_id(machine_id)}
-    if prior_ids:
-        metadata = _execute_drive_read(
-            service.files().get(fileId=folder_id, fields="parents", supportsAllDrives=True),
-            what="Drive retention parent lookup",
-        )
-        parents = metadata.get("parents", [])
-        if not isinstance(parents, list) or len(parents) != 1 or not isinstance(parents[0], str) or not parents[0]:
-            raise ValueError("Cannot establish an unambiguous Drive retention parent")
-        for prior_id in sorted(prior_ids):
-            folder_ids.extend(
-                _find_drive_folder_ids(service, [default_drive_folder_parts(prior_id)[-1]], parent_id=parents[0])
-            )
-    inventory: dict[str, dict[str, Any]] = {}
-    for candidate in dict.fromkeys(folder_ids):
-        files = _list_drive_backup_files(service, candidate)
-        _assert_backup_owners(files, folder_id=candidate, machine_id=machine_id)
-        inventory.update((item["id"], item) for item in files if _parse_snapshot_date(item.get("name", "")))
     return list(inventory.values())
 
 
@@ -4343,7 +4305,7 @@ def _serialized_backup_run(func: Callable[..., dict[str, Any]]) -> Callable[...,
         _backup_interrupt = None
         bound = inspect.signature(func).bind_partial(*args, **kwargs)
         staging_dir = Path(bound.arguments.get("staging_dir", DEFAULT_STAGING_DIR)).expanduser()
-        staging_dir.mkdir(parents=True, exist_ok=True)
+        mkdir_runtime_directory(staging_dir)
         with (staging_dir / ".backup.lock").open("a+b") as lock:
             try:
                 admission_deadline = time.monotonic() + BACKUP_LOCK_ADMISSION_TIMEOUT_SECONDS

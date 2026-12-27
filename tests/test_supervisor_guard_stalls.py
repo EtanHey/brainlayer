@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from brainlayer import supervisor_guard as guard
+from tests._clock import patch_clock
 
 
 @pytest.fixture
@@ -28,7 +29,7 @@ def simulate_guard(monkeypatch):
             if diagnostics_fail:
                 raise OSError("diagnostic sink unavailable")
 
-        monkeypatch.setattr(guard.time, "monotonic", lambda: clock[0])
+        patch_clock(monkeypatch, guard, monotonic=lambda: clock[0])
         monkeypatch.setattr(guard.select, "select", select)
         monkeypatch.setattr(guard.os, "getppid", lambda: 1234)
         monkeypatch.setattr(guard.os, "write", lambda *_: 1)

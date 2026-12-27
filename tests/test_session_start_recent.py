@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from tests._clock import patch_clock
+
 
 @pytest.fixture
 def card(tmp_path, monkeypatch, capsys):
@@ -173,7 +175,7 @@ def test_the_clock_stops_a_long_walk(card, monkeypatch):
         add(f"Progress {i}")
     assert "A ruling read last" in render()
     ticks = iter([0.0] * 8)  # Then time is up, while the first source is still being read.
-    monkeypatch.setattr(render.hook.time, "monotonic", lambda: next(ticks, 60.0))
+    patch_clock(monkeypatch, render.hook, monotonic=lambda: next(ticks, 60.0))
     out = render()
     assert "Progress" in out and "A ruling read last" not in out
 

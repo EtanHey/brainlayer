@@ -259,6 +259,41 @@ final class HybridSearchHelperClientTests: XCTestCase {
         XCTAssertTrue(waitUntil(timeout: 1.0) { client.isRunning && client.isReady })
     }
 
+    /// The fake helper is as old as the ones before the dates: it says it is ready and ignores what it does not know.
+    func testASearchWithADateOrTagDoesNotTrustAnOlderHelper() throws {
+        let fixture = try makeFakeHybridHelperFixture(searchDelay: 0, warmDelay: 0)
+        defer { fixture.cleanup() }
+        let db = BrainDatabase(path: fixture.dbPath)
+        defer { db.close() }
+        for (id, created) in [("inside", "2026-12-20T09:00:00Z"), ("outside", "2026-11-01T09:00:00Z")] {
+            try db.insertChunk(
+                id: id, content: "synthetic \(id) note", sessionId: "s1", project: "p", contentType: "note",
+                importance: 5, tags: "[\"\(id)\"]", createdAt: created
+            )
+        }
+        let client = HybridSearchHelperClient(
+            socketPath: fixture.socketPath, dbPath: fixture.dbPath, pythonExecutable: fixture.executablePath,
+            environment: [:], socketIOTimeout: 5, readinessTimeout: 10, readinessProbeInterval: 0.02
+        )
+        defer { client.stop() }
+        client.startWarming()
+        XCTAssertTrue(waitUntil(timeout: 10) { client.isReady })
+        let router = MCPRouter(hybridSearchClient: client)
+        router.setDatabase(db)
+        func ask(_ arguments: [String: Any]) throws -> String {
+            try toolText(router.handle([
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": ["name": "brain_search", "arguments": arguments] as [String: Any],
+            ]))
+        }
+        XCTAssertTrue(try ask(["query": "synthetic"]).contains("fake hybrid result"))
+        for limit in [["date_from": "2026-12-20"], ["tag": "inside"]] {
+            let answer = try ask(limit.merging(["query": "synthetic"]) { $1 })
+            XCTAssertTrue(answer.contains("inside") && !answer.contains("outside"), answer)
+            XCTAssertFalse(answer.contains("fake hybrid result"), answer)
+        }
+    }
+
     func testStopDoesNotWaitForeverWhenHelperIgnoresTerminate() throws {
         let fixture = try makeFakeHybridHelperFixture(
             searchDelay: 0.01,

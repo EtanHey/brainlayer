@@ -227,3 +227,42 @@ def test_words_after_a_closed_notice_are_the_owners(notices):
 @pytest.mark.parametrize("header", [_SYSTEM_NOTICE, *_MACHINE_HEADERS[:2]])
 def test_header_discussion_on_same_line_is_user_text(header):
     assert detect_correction(f"{header} is wrong here.") == "factual"
+
+
+def test_entity_notice_does_not_multiply_line_start_work():
+    from brainlayer.pipeline.correction_detection import owner_projection
+
+    def scan_work(size):
+        notice = f"<system-reminder>\n{_SYSTEM_NOTICE}\n{'x' * size}\n</system-reminder>"
+        text = owner_projection(f"[entity: shelf] Please look. {notice} Thanks a lot.")
+        # Count candidate whitespace characters reachable from all line starts
+        # without running a quadratic regex on the old implementation.
+        starts = work = 0
+        for char in text:
+            if not char.isspace():
+                starts = 0
+            work += 1 + starts
+            starts += char == "\n"
+        return work
+
+    assert scan_work(20000) < 8 * scan_work(5000)
+    assert looks_like_live_correction("\n" * 20000 + "Stop now.")
+
+
+@pytest.mark.parametrize("header", [h for h in _MACHINE_HEADERS if not h.startswith("<system-reminder>")])
+def test_sender_boundaries_after_ordinary_reminders(header):
+    reminder = "<system-reminder>Wrong exit.\nUser message:\nStop.</system-reminder>"
+    machine = f"{header}\nWrong size."
+    assert detect_correction(f"{reminder} {machine}") is None
+    assert detect_correction(f"Fix the tone.\n\n{reminder}\n{machine}") == "style"
+    assert detect_correction(f"{machine}\n{reminder}\nWrong value.") is None
+    assert detect_correction(f"{machine}\n\nUser message:\nלא נכון, צריך מדף אחר.") == "factual"
+
+
+@pytest.mark.parametrize("filler", ["", "The garden has seven beds and a pond. " * 40])
+@pytest.mark.parametrize("header", [h for h in _MACHINE_HEADERS if not h.startswith("<system-reminder>")])
+def test_machine_header_straight_under_the_marker_is_not_the_owner(header, filler):
+    joined = f"{_MACHINE_HEADERS[0]}\n\nThe garden has a pond.\n\nUser message:\n"
+    assert detect_correction(f"{joined}{header}\n\n{filler}Wrong valve number.") is None
+    assert detect_correction(f"{joined}{header}\n\n{filler}Fine.\n\nUser message:\nWrong valve number.") == "factual"
+    assert detect_correction(f"{joined}Wrong valve number.") == "factual"

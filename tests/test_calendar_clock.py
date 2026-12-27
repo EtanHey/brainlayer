@@ -24,3 +24,23 @@ def test_clock_restores_aliases_imported_after_setup(name):
         assert late.datetime is original_datetime
         assert late.date is original_date
         assert late.time is original_time
+
+
+def test_wall_clock_only_replaces_consumer_bindings(monkeypatch):
+    consumer = ModuleType("brainlayer._calendar_probe")
+    consumer.time = time
+    consumer.now = time.time
+    monkeypatch.setitem(sys.modules, consumer.__name__, consumer)
+    original = time.time
+    instant = dt.datetime(2026, 10, 18, 12, tzinfo=dt.UTC)
+    with pytest.MonkeyPatch.context() as patch:
+        restore = pin_wall_clock(patch, instant)
+        try:
+            assert sys.modules["time"].time is original
+            assert consumer.now is consumer.time.time
+            assert 0 <= consumer.now() - instant.timestamp() < 5
+            assert consumer.time.monotonic is time.monotonic
+        finally:
+            restore()
+    assert consumer.time is time
+    assert consumer.now is original

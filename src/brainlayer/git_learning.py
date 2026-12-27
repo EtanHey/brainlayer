@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .number_mask import mask_for_storage
+from .paths import mkdir_runtime_directory
 from .vector_store import VectorStore
 
 CONVENTIONAL_RE = re.compile(
@@ -50,7 +51,7 @@ def get_repos_config_path() -> Path:
 def ensure_repos_config(path: Path | None = None, default_repos: list[str] | None = None) -> Path:
     """Ensure the repos config exists and is valid JSON."""
     target = path or get_repos_config_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
+    mkdir_runtime_directory(target.parent)
     if not target.exists():
         payload = {"repos": default_repos or []}
         target.write_text(json.dumps(payload, indent=2) + "\n")

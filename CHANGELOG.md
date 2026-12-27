@@ -40,6 +40,39 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.40] - 2026-12-27
+
+### Added
+- `brain_search` takes `date_from` and `date_to`: a day or a time on this Mac's clock, both ends included. A wrong date is an error, never an empty answer.
+- An optional record of agents' search questions on one Mac, to test search changes on. It is off by default, ends on a day you set and leaves out private questions; see `docs/configuration.md`.
+- New default folders are private to your account when BrainLayer or its hooks create them. Existing ones become private when BrainBar or the drain next starts.
+
+### Changed
+- A search by meaning with a tag or a date range ranks every note that fits, up to 20,000 notes, so matches for a rare tag are no longer cut off.
+- On startup, the drain stores waiting notes first and checks fallback files in the background. Busy markers retry on the next sweep.
+- BrainBar retries if the store changes while opening, explains replacements even when SQLite reports a disk I/O error, and queues affected saves.
+- When an entity search falls back, its logs and telemetry leave out the question and the entity name.
+- The drain waits when a store it has seen goes missing and keeps queued notes if it detects a replacement before cleanup.
+- Other writers can keep saving notes while a healthy store checks tags and search indexes on open.
+- Consolidation updates unchanged helpers from earlier releases and preserves local edits for manual review.
+- Health and doctor flag held notes after a failed origin check. A damaged hold file no longer blocks unrelated notes.
+- BrainBar search and person cards hide ended relationships and facts from hidden or retired notes.
+- Waiting notes keep their identity across retries, replacements save even when the old note is missing or personal, and exact searches follow repeated notes’ receipts.
+- New watcher notes in a batch reach the store sooner when the queue is draining cleanly.
+- The daily T3 audit checks exact text matches once per message before looking for split chunks in each conversation.
+- The drain still checks for work every half second by default and refreshes an unchanged empty queue heartbeat every five seconds.
+- BrainBar refreshes menu activity counts from a shorter read and reuses recent timestamps between writes.
+- BrainBar's window measures its pages again only when something that decides their height changed. A hidden window is fitted while hidden, at the latest a quarter of a second after the last change.
+
+### Fixed
+- The T3 reader skips refused messages and keeps saving later messages and threads.
+- A scheduled prompt that T3 joins under its own marker is no longer read as the owner's words.
+- T3 import and audit now recognize words across scripts. In Hebrew, English and other languages, they also recognize complete sets of session rows when the watcher drops a short closing line or joins prose around code. Existing copies stay in place.
+- Decay now rejects batch sizes below 1 before opening the database.
+- BrainBar keeps answering pings while a backup or another writer delays recording a subscriber notification.
+- The watcher skips closed system reminders and recognized machine paragraphs when tagging corrections, including across long message splits.
+- BrainBar refuses reads and changes against a replaced store, queues new notes, and holds automatic health-check restarts while the file is missing. Restart BrainBar after restoring a different file.
+
 ## [1.6.39] - 2026-12-26
 
 ### Changed

@@ -22,6 +22,7 @@ from .agent_profiles import boost_weight, source_weight, validate_agent_profile
 from .archive_lifecycle import lifecycle_active_clauses
 from .chunk_origin import CHUNK_ORIGIN_PRECOMPACT_CHECKPOINT, is_precompact_checkpoint_content
 from .content_class import DEFAULT_CONTENT_CLASS, normalize_content_class
+from .date_range import created_between
 from .dedupe import resolve_chunk_id
 from .ingest_guard import recursive_mcp_output_reason
 from .number_mask import mask_for_storage
@@ -63,6 +64,9 @@ _BRAINBAR_HELPER_OPERATIONAL_FTS_BUDGET_MS = 50.0
 # Up to this many rows with the words and the tag, a tagged search scores only those.
 _TAGGED_FTS_MAX_ROWS = 200_000
 _EXACT_TAG_ROWS = 1_000
+# Up to this many notes in the range, a search with a date scores only those. On 180,000 to 250,000 invented notes
+# common words were much faster below this number and slower with 18,000; rare words lose about 15 ms near it.
+_DATED_FTS_MAX_ROWS = 10_000
 # The same condition twice. The list costs a read per note with the tag, then almost nothing per row: right for a
 # rare tag and many rows. The check costs one index seek per row, whatever the tag: right for few rows.
 _TAG_LISTED_SQL = "c.id IN (SELECT chunk_id FROM chunk_tags WHERE tag = ?)"
@@ -1266,12 +1270,9 @@ class SearchMixin:
             if importance_min is not None:
                 where_clauses.append("c.importance >= ?")
                 filter_params.append(importance_min)
-            if date_from:
-                where_clauses.append("c.created_at >= ?")
-                filter_params.append(date_from)
-            if date_to:
-                where_clauses.append("c.created_at <= ?")
-                filter_params.append(date_to)
+            created_clauses, created_params = created_between("c.created_at", date_from, date_to)
+            where_clauses.extend(created_clauses)
+            filter_params.extend(created_params)
             if sentiment_filter:
                 where_clauses.append("c.sentiment_label = ?")
                 filter_params.append(sentiment_filter)
@@ -1400,12 +1401,9 @@ class SearchMixin:
             if importance_min is not None:
                 where_clauses.append("importance >= ?")
                 params.append(importance_min)
-            if date_from:
-                where_clauses.append("created_at >= ?")
-                params.append(date_from)
-            if date_to:
-                where_clauses.append("created_at <= ?")
-                params.append(date_to)
+            created_clauses, created_params = created_between("created_at", date_from, date_to)
+            where_clauses.extend(created_clauses)
+            params.extend(created_params)
             if source_filter_like:
                 where_clauses.append("source LIKE ?")
                 params.append(source_filter_like)
@@ -1711,12 +1709,9 @@ class SearchMixin:
         if importance_min is not None:
             where_clauses.append("c.importance >= ?")
             filter_params.append(importance_min)
-        if date_from:
-            where_clauses.append("c.created_at >= ?")
-            filter_params.append(date_from)
-        if date_to:
-            where_clauses.append("c.created_at <= ?")
-            filter_params.append(date_to)
+        created_clauses, created_params = created_between("c.created_at", date_from, date_to)
+        where_clauses.extend(created_clauses)
+        filter_params.extend(created_params)
         if sentiment_filter:
             where_clauses.append("c.sentiment_label = ?")
             filter_params.append(sentiment_filter)
@@ -1799,7 +1794,7 @@ class SearchMixin:
                 ORDER BY v.distance
                 """
 
-        def lookup(nearest=None):
+        def lookup(nearest=None, everything=False):
             def fetch(k):
                 if nearest is None:
                     return list(cursor.execute(native, [query_bytes, k, *filter_params]))
@@ -1820,6 +1815,8 @@ class SearchMixin:
                 return list(cursor.execute(flat, [nearest(k), *filter_params, n_results]))
 
             rows = fetch(effective_k)
+            if everything:
+                return rows, False  # Every note with the tag or date was offered, so no filter lost one.
             source_class_filter_active = bool(getattr(self, "_has_source_class", False))
             if len(rows) < n_results and (not brainbar_helper_fast_profile or source_class_filter_active):
                 retry_k = self._effective_knn_k(
@@ -1837,9 +1834,14 @@ class SearchMixin:
         if brainbar_helper_fast_profile or flat_scan:
             from . import flat_binary
 
-            results, retried = flat_binary.search(cursor, query_bytes, lookup)
+            results, retried, scanned = flat_binary.search(
+                cursor, query_bytes, lookup, tag=tag_filter, created=(date_from, date_to)
+            )
+            # MATCH looks at the nearest notes of every tag and day, so it can miss some that the scan finds.
+            degraded = not scanned and bool(tag_filter or date_from or date_to)
         else:
             results, retried = lookup()
+            degraded = False
         search_profile.observation("retry", int(retried))
         results = results[:n_results]
 
@@ -1892,12 +1894,13 @@ class SearchMixin:
             metadatas.append(metadata)
             distances.append(row[8])
 
-        return {
+        found = {
             "ids": [ids],
             "documents": [documents],
             "metadatas": [metadatas],
             "distances": [distances],
         }
+        return {**found, "degraded": True} if degraded else found
 
     def _rerank_binary_results_with_float(
         self, query_embedding: List[float], semantic_results: Dict[str, List]
@@ -1994,9 +1997,10 @@ class SearchMixin:
         Args:
             entity_id: If provided, only return chunks linked to this entity
                        via kg_entity_chunks. Used for per-person memory scoping.
-            flat_scan: Take the same semantic candidates from the helper's in-memory
-                       copy with the primary word clock, without other fast options. Only
-                       the helper may ask, on the one thread it searches on.
+            flat_scan: Take the semantic candidates from the helper's in-memory copy
+                       with the primary word clock, without other fast options. They are
+                       the same, but with a tag or a date the copy may also find notes
+                       further away. Only the helper may ask, on the one thread it searches on.
 
         Result cache: identical (store + query_text + filters) calls within 60s
         return cached results, avoiding repeated brute-force 303K-vector scans.
@@ -2053,6 +2057,7 @@ class SearchMixin:
             brainbar_helper_fast_profile,
             consumer_scope.cache_key() if consumer_scope is not None else None,
             include_hidden_source_classes,
+            flat_scan,
         )
         now = time.monotonic()
         reader_state_before_search = self._reader_cache_state()
@@ -2078,6 +2083,7 @@ class SearchMixin:
         # A None embedding is an intentional FTS-only fallback: query embedding
         # must never block lexical reads.
         candidate_fetch_count = max(n_results * 3, _MMR_CANDIDATE_LIMIT)
+        semantic_degraded = False
         if query_embedding is None:
             semantic = {"ids": [[]], "documents": [[]], "metadatas": [[]], "distances": [[]]}
             search_profile.emit(
@@ -2127,6 +2133,7 @@ class SearchMixin:
                 candidate_count=len(semantic.get("ids", [[]])[0]),
                 brainbar_helper_fast_profile=brainbar_helper_fast_profile,
             )
+            semantic_degraded = semantic.get("degraded", False)
             rerank_started = search_profile.now()
             semantic = self._rerank_binary_results_with_float(query_embedding, semantic)
             search_profile.emit(
@@ -2222,12 +2229,9 @@ class SearchMixin:
             if importance_min is not None:
                 fts_extra.append("AND c.importance >= ?")
                 fts_filter_params.append(importance_min)
-            if date_from:
-                fts_extra.append("AND c.created_at >= ?")
-                fts_filter_params.append(date_from)
-            if date_to:
-                fts_extra.append("AND c.created_at <= ?")
-                fts_filter_params.append(date_to)
+            created_clauses, created_params = created_between("c.created_at", date_from, date_to)
+            fts_extra.extend(f"AND {clause}" for clause in created_clauses)
+            fts_filter_params.extend(created_params)
             if sentiment_filter:
                 fts_extra.append("AND c.sentiment_label = ?")
                 fts_filter_params.append(sentiment_filter)
@@ -2371,7 +2375,7 @@ class SearchMixin:
             @contextmanager
             def _one_snapshot():
                 """Keep the primary ranking and its optional opening on the same WAL snapshot."""
-                multi_statement = autocommit is not None and (primary_deadline is not None or tagged is not None)
+                multi_statement = autocommit is not None and (primary_deadline is not None or tagged or in_dates)
                 if not (multi_statement or opening_enabled):
                     yield
                 elif autocommit is None:
@@ -2411,11 +2415,15 @@ class SearchMixin:
             def _fetch_tagged(
                 match: str, limit: int, deadline: float | None, *, only_type: str | None = None
             ) -> tuple[list[tuple], bool] | None:
-                """The ranking inside the tag and whether it is complete. None: rank as if there were no tag."""
-                if not tagged or autocommit is None:
+                """The ranking inside the tag or the dates, and whether it is complete. None: rank as if without them."""
+                if autocommit is None:
                     return None
-                index_sql = list(cursor.execute("SELECT sql FROM sqlite_master WHERE name = 'chunks_fts'"))
-                if not index_sql or not fts_tagged.index_supports_tags(index_sql[0][0]):
+                tag_words = tagged
+                if tag_words:
+                    index_sql = list(cursor.execute("SELECT sql FROM sqlite_master WHERE name = 'chunks_fts'"))
+                    if not index_sql or not fts_tagged.index_supports_tags(index_sql[0][0]):
+                        tag_words = None
+                if not (tag_words or in_dates):
                     return None
 
                 def _in_time(sql: str, params: list) -> list[tuple]:
@@ -2426,29 +2434,38 @@ class SearchMixin:
                         raise fts_parts.ClockStopped
                     return rows
 
-                def _matches(n: int) -> list[int]:
-                    if getattr(self, "_chunk_tags_available", False):
-                        # Bound the probe before looking up any pointers for a common tag.
+                def _listed(table: str, chunk_id: str, where: str, params: list, cap: int) -> list[int] | None:
+                    """The text index rows of these notes. None if there are more than cap or one is not found."""
+                    # Bound the probe before looking up any pointers for a common tag or a long range.
+                    probe = f"SELECT count(*) FROM (SELECT 1 FROM {table} WHERE {where} LIMIT ?)"
+                    if _in_time(probe, [*params, cap + 1])[0][0] > cap or not _in_time(
+                        "SELECT 1 FROM sqlite_master WHERE name = 'chunk_fts_rowids'", []
+                    ):
+                        return None
+                    # Excluded classes have no primary pointer by design. Any unexplained
+                    # missing pointer sends the entire query back through the word index.
+                    sql = f"""
+                        SELECT p.fts_rowid FROM {table}
+                        LEFT JOIN chunk_fts_rowids p ON p.chunk_id = {chunk_id}
+                        WHERE {where} AND (p.fts_rowid IS NOT NULL OR NOT EXISTS (
+                            SELECT 1 FROM chunks c WHERE c.id = {chunk_id}
+                            AND {content_class_expr} IN ('operational', 'test', 'benchmark', 'cold')
+                        ))
+                    """
+                    pointers = [row[0] for row in _in_time(sql, params)]
+                    return None if None in pointers else pointers
+
+                def _matches(n: int) -> list[int] | None:
+                    listed = None
+                    if tag_words and getattr(self, "_chunk_tags_available", False):
                         cap = min(n - 1, _EXACT_TAG_ROWS)
-                        probe = "SELECT count(*) FROM (SELECT 1 FROM chunk_tags WHERE tag = ? LIMIT ?)"
-                        if _in_time(probe, [tag_filter, cap + 1])[0][0] <= cap and _in_time(
-                            "SELECT 1 FROM sqlite_master WHERE name = 'chunk_fts_rowids'", []
-                        ):
-                            # Excluded classes have no primary pointer by design. Any unexplained
-                            # missing pointer sends the entire query back through the word index.
-                            sql = f"""
-                                SELECT p.fts_rowid FROM chunk_tags t
-                                LEFT JOIN chunk_fts_rowids p ON p.chunk_id = t.chunk_id
-                                WHERE t.tag = ? AND (p.fts_rowid IS NOT NULL OR NOT EXISTS (
-                                    SELECT 1 FROM chunks c WHERE c.id = t.chunk_id
-                                    AND {content_class_expr} IN ('operational', 'test', 'benchmark', 'cold')
-                                ))
-                            """
-                            pointers = _in_time(sql, [tag_filter])
-                            if all(row[0] is not None for row in pointers):
-                                return [row[0] for row in pointers]
+                        listed = _listed("chunk_tags t", "t.chunk_id", "t.tag = ?", [tag_filter], cap)
+                    if listed is None and in_dates:
+                        listed = _listed("chunks d", "d.id", " AND ".join(in_dates), date_params, _DATED_FTS_MAX_ROWS)
+                    if listed is not None or not tag_words:
+                        return listed
                     sql = "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? LIMIT ?"
-                    return [row[0] for row in _in_time(sql, [f"({match}) AND {tagged}", n])]
+                    return [row[0] for row in _in_time(sql, [f"({match}) AND {tag_words}", n])]
 
                 def _scores(rowids: list[int]) -> list[tuple[float, int]]:
                     # The + keeps the word index in charge: one walk of its matches, scoring only these rows.
@@ -2592,6 +2609,7 @@ class SearchMixin:
             primary_deadline = _fts_deadline(fts_timeout_ms)
             autocommit = getattr(_reader_connection(), "getautocommit", None)
             tagged = fts_tagged.tag_match(tag_filter) if tag_filter else None
+            in_dates, date_params = created_between("d.created_at", date_from, date_to, indexed=True)
             opening_enabled = (brainbar_helper_fast_profile or warm_rrf) and fts_query_override is None
             opening = None
             with _one_snapshot():
@@ -2611,6 +2629,8 @@ class SearchMixin:
                 )
                 operational = _fetch_fts_rows("chunks_fts_operational", operational_deadline)
                 fts_incomplete = fts_incomplete or operational is None
+                if operational is None and (tag_filter or date_from or date_to):
+                    primary_incomplete = True  # Nothing else stands in for the notes it lost.
                 fts_results.extend(operational or [])
             if getattr(self, "_trigram_fts_available", False) and not brainbar_helper_fast_profile and not warm_rrf:
                 trigram_fts_results = _fetch_fts_rows("chunks_fts_trigram") or []
@@ -2696,9 +2716,9 @@ class SearchMixin:
             if sentiment_filter:
                 recent_extra.append("AND sentiment_label = ?")
                 recent_params.append(sentiment_filter)
-            if date_to:
-                recent_extra.append("AND datetime(created_at) <= datetime(?)")
-                recent_params.append(date_to)
+            created_clauses, created_params = created_between("created_at", None, date_to)
+            recent_extra.extend(f"AND {clause}" for clause in created_clauses)
+            recent_params.extend(created_params)
             if importance_min is not None:
                 recent_extra.append("AND importance >= ?")
                 recent_params.append(importance_min)
@@ -3009,11 +3029,12 @@ class SearchMixin:
         self._queue_retrieval_strengthening(ids)
 
         # ── Cache store ──────────────────────────────────────────────────────
-        # Serve what an interrupted text lookup left, but never cache it: a cached
-        # reply would hide the interruption. A later request may rank it in full.
+        # Serve what an interrupted text lookup or a stand-in for the scan left, but never cache it:
+        # a cached reply would hide that. A later request may rank it in full.
         reader_state_after_search = self._reader_cache_state()
         if (
             not fts_incomplete
+            and not semantic_degraded
             and reader_state_before_search is not None
             and reader_state_after_search == reader_state_before_search
         ):
@@ -3026,8 +3047,9 @@ class SearchMixin:
             if len(_hybrid_cache) > _HYBRID_CACHE_MAX:
                 _hybrid_cache.popitem(last=False)  # evict oldest
 
-        # Only a cut primary ranking limits the answer. Optional probes can
-        # prevent caching too, but must never trigger the user-facing notice.
+        # Only a cut primary ranking limits the answer, or with a tag or a date a cut among the
+        # operational notes that were asked for. Optional probes can prevent caching too, but must
+        # never trigger the user-facing notice.
         if primary_incomplete:
             search_profile.observation("primaryFtsIncomplete", 1)
         return result

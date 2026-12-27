@@ -8,6 +8,7 @@
 
 import BrainBarLifecycle
 import Foundation
+import SQLite3
 
 #if DEBUG
 enum FixtureShutdownResult: Equatable, Sendable {
@@ -115,6 +116,10 @@ final class BrainBarServer: @unchecked Sendable {
     private let instanceLockPath: String
     private static let queueKey = DispatchSpecificKey<UUID>()
     private let queue = DispatchQueue(label: BrainBarServer.requestQueueLabel, qos: .userInitiated)
+    private let pushDeliveryQueue = DispatchQueue(label: "com.brainlayer.brainbar.push-delivery", qos: .utility)
+    // Pending marks belong to one server run, even when tests reuse the same database object.
+    private final class DeliveryLifetime: Sendable {}
+    private var deliveryLifetime: DeliveryLifetime?
     private let backupToolQueue = DispatchQueue(
         label: "com.brainlayer.brainbar.backup-tool",
         qos: .utility
@@ -161,6 +166,8 @@ final class BrainBarServer: @unchecked Sendable {
 #if DEBUG
     private let fixtureWork = DispatchGroup()
     private var fixtureStopping = false
+    var beforeBackgroundPushForTesting: (@Sendable () -> Void)?
+    var onPushBusyForTesting: (@Sendable () -> Void)?
     var beforeDatabaseOpenForTesting: (@Sendable () -> Void)?
     var onFixtureDrainStartedForTesting: (@Sendable () -> Void)?
     /// The connection that answers brain_search, before any search can use it.
@@ -179,6 +186,7 @@ final class BrainBarServer: @unchecked Sendable {
         }) == .finished else { return .timedOut }
         guard drainFixtureQueueForTesting(backupToolQueue, deadline: deadline) == .finished,
               drainFixtureQueueForTesting(searchQueue, deadline: deadline) == .finished,
+              drainFixtureQueueForTesting(pushDeliveryQueue, deadline: deadline) == .finished,
               (router?.finishOwnedWorkForTesting(deadline: deadline) ?? .finished) == .finished,
               fixtureWork.wait(timeout: deadline) == .success else { return .timedOut }
         // Only drained owners can reach handle closure. A timed-out caller still
@@ -277,6 +285,7 @@ final class BrainBarServer: @unchecked Sendable {
         /// false = newline-delimited JSON-RPC (Claude Code v2.1+).
         var usesContentLengthFraming: Bool = true
         var agentID: String?
+        var subscriptionGeneration: Int?
         var subscribedTags: Set<String> = []
         var brainBusSubscriptionID: BrainBusEventHub.SubscriptionID?
     }
@@ -392,7 +401,12 @@ final class BrainBarServer: @unchecked Sendable {
                     // as the router returns, before a later request can change who is subscribed.
                     self.replayedByCurrentStore += flushedStores
                 } else {
-                    self.queue.async { [weak self] in self?.publishReplayedStores(flushedStores) }
+                    self.queue.async { [weak self] in
+#if DEBUG
+                        self?.beforeBackgroundPushForTesting?()
+#endif
+                        self?.publishReplayedStores(flushedStores)
+                    }
                 }
             },
             receiptStore: BrainBarOperationReceipts(url: BrainBarOperationReceipts.fileURL(dbPath: dbPath))
@@ -573,6 +587,7 @@ final class BrainBarServer: @unchecked Sendable {
             databaseRetryWorkItem = nil
             lastDatabaseRetryDelayMillis = nil
             database = db
+            deliveryLifetime = DeliveryLifetime()
             readDatabase = readDB
             searchDatabase = searchDB
             router.setDatabases(write: db, read: readDB, search: searchDB)
@@ -1316,6 +1331,7 @@ final class BrainBarServer: @unchecked Sendable {
     }
 
     private func stopSources() {
+        deliveryLifetime = nil
         let persistent = persistentConnectionCount
         transportHealthTimer?.cancel()
         transportHealthTimer = nil
@@ -1402,6 +1418,9 @@ final class BrainBarServer: @unchecked Sendable {
               let database else {
             return toolErrorResponse(id: id, message: "Database not available")
         }
+        guard database.currentFileIdentity != nil else {
+            return toolErrorResponse(id: id, message: BrainDatabase.storeChangedMessage)
+        }
 
         do {
             let existing = try database.subscription(agentID: agentID)
@@ -1409,6 +1428,7 @@ final class BrainBarServer: @unchecked Sendable {
             let record = try database.upsertSubscription(agentID: agentID, tags: tags, incrementGeneration: incrementGeneration)
             if var client = clients[fd] {
                 client.agentID = agentID
+                client.subscriptionGeneration = record.generation
                 client.subscribedTags = Set(record.tags)
                 clients[fd] = client
             }
@@ -1432,6 +1452,9 @@ final class BrainBarServer: @unchecked Sendable {
         guard let agentID = (arguments["agent_id"] as? String) ?? (arguments["subscriber_id"] as? String),
               let database else {
             return toolErrorResponse(id: id, message: "Database not available")
+        }
+        guard database.currentFileIdentity != nil else {
+            return toolErrorResponse(id: id, message: BrainDatabase.storeChangedMessage)
         }
 
         do {
@@ -1461,6 +1484,9 @@ final class BrainBarServer: @unchecked Sendable {
         guard let agentID = (arguments["agent_id"] as? String) ?? (arguments["subscriber_id"] as? String),
               let database else {
             return toolErrorResponse(id: id, message: "Database not available")
+        }
+        guard database.currentFileIdentity != nil else {
+            return toolErrorResponse(id: id, message: BrainDatabase.storeChangedMessage)
         }
 
         let seq: Int64
@@ -1598,8 +1624,7 @@ final class BrainBarServer: @unchecked Sendable {
         guard !tags.isEmpty else { return }
         let row: BrainDatabase.StoredChunkDetails
         do {
-            // The read connection, so this read does not wait for a backup. `markDelivered` below
-            // still takes the write one.
+            // The independent reader stays available while the writer copies a backup.
             guard let found = try (readDatabase ?? database)?.storedChunkDetails(
                 chunkID: stored.chunkID, rowID: stored.rowID
             ) else {
@@ -1637,8 +1662,36 @@ final class BrainBarServer: @unchecked Sendable {
                     response: notificationObject,
                     useContentLength: client.usesContentLengthFraming
                 )
-                if delivered {
-                    try? database?.markDelivered(agentID: agentID, seq: stored.rowID)
+                if delivered, let generation = client.subscriptionGeneration {
+                    recordPushDelivery(agentID: agentID, generation: generation, seq: stored.rowID)
+                }
+            }
+        }
+    }
+
+    /// Sends stay on the request queue. Retry marks in send order off that queue, using the
+    /// generation at send time. Only an explicit ack advances the unread floor across restarts.
+    private func recordPushDelivery(agentID: String, generation: Int, seq: Int64) {
+        guard let database, let deliveryLifetime else { return }
+#if DEBUG
+        let onBusy = onPushBusyForTesting
+#endif
+        pushDeliveryQueue.async { [weak deliveryLifetime] in
+            while deliveryLifetime != nil {
+                do {
+                    try database.recordDelivery(agentID: agentID, generation: generation, seq: seq)
+                    return
+                } catch {
+                    guard let code = (error as? BrainDatabase.DBError)?.sqliteCode,
+                          (code & 0xFF) == SQLITE_BUSY || (code & 0xFF) == SQLITE_LOCKED else {
+                        NSLog("[BrainBar] Push delivery mark not recorded: %@", error.localizedDescription)
+                        return
+                    }
+#if DEBUG
+                    onBusy?()
+#endif
+                    // SQLITE_LOCKED can return immediately without running SQLite's busy handler.
+                    Thread.sleep(forTimeInterval: 0.1)
                 }
             }
         }

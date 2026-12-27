@@ -142,6 +142,8 @@ class Facts:
     notes: tuple[Note, ...] = ()
     check_notes: Mapping[str, str] = field(default_factory=dict)
     check_codes: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    search_store_missing: bool = False
+    held_queue_severity: str | None = None
 
 
 @dataclass(frozen=True)
@@ -692,7 +694,16 @@ def _raw_checks(
         graced=pending.graced,
         typed={"cause": cause},
     )
-    raw["search"] = _counter(facts.search_canary_ok, p("search"), t.canary_red_failures)
+    # Held copies are outside the live queue. A successful canary cannot clear them.
+    if facts.held_queue_severity:
+        stores = raw["stores"]
+        floor = RED if facts.held_queue_severity == "critical" else AMBER
+        if _RANK[stores.state] < _RANK[floor]:
+            stores.state = floor
+            stores.typed = {"cause": "queue"}
+            stores.amber_s = None
+    search_limit = 1 if facts.search_store_missing else t.canary_red_failures
+    raw["search"] = _counter(facts.search_canary_ok, p("search"), search_limit)
 
     disk = (facts.disk_free_bytes, facts.disk_peak_bytes, facts.disk_floor_bytes)
     if any(value is UNOBSERVED or value is None for value in disk):

@@ -9,6 +9,8 @@ from pathlib import Path
 import apsw
 import pytest
 
+from tests._clock import patch_clock
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -278,8 +280,12 @@ def test_weekly_backup_timeout_aborts_before_destructive_work(tmp_path, monkeypa
     config.backup_wait_poll_seconds = 1
     clock = [0.0]
     monkeypatch.setattr(maintenance, "_backup_lock_is_held", lambda _path: True)
-    monkeypatch.setattr(maintenance.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(maintenance.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    patch_clock(
+        monkeypatch,
+        maintenance,
+        monotonic=lambda: clock[0],
+        sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+    )
     monkeypatch.setattr(maintenance, "_run_bounded_weekly_backup", lambda *_args: pytest.fail("backup started"))
 
     with pytest.raises(maintenance.MaintenanceAbort, match="backup wait timed out") as exc:
@@ -561,8 +567,12 @@ def test_scheduled_fts_repair_waits_for_weekly_maintenance_lock(tmp_path, monkey
     maintenance.fcntl.flock(held, maintenance.fcntl.LOCK_EX)
     clock = [0.0]
     monkeypatch.setattr(maintenance, "MAINTENANCE_LOCK_TIMEOUT_SECONDS", 2)
-    monkeypatch.setattr(maintenance.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(maintenance.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    patch_clock(
+        monkeypatch,
+        maintenance,
+        monotonic=lambda: clock[0],
+        sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+    )
     monkeypatch.setattr(maintenance, "_service_is_loaded", lambda _service: pytest.fail("repair started"))
     try:
         with pytest.raises(maintenance.MaintenanceAbort, match="maintenance lock timed out") as exc:
@@ -1012,7 +1022,7 @@ def test_search_latency_uses_five_warm_samples_and_ignores_outlier(tmp_path, mon
 
     monkeypatch.setattr(maintenance.sqlite3, "connect", TracedConnection)
     ticks = iter([0, 0.04, 1, 1.041, 2, 2.9, 3, 3.039, 4, 4.042])
-    monkeypatch.setattr(maintenance.time, "perf_counter", _latency_clock(ticks))
+    patch_clock(monkeypatch, maintenance, perf_counter=_latency_clock(ticks))
     assert maintenance._verify_search_latency(path) == pytest.approx(41)
     search_queries = [q for q in queries if "sqlite_master" not in q]
     assert len(search_queries) == 6  # one warm-up, then five timed samples
@@ -1024,7 +1034,7 @@ def test_pathological_warm_search_latency_is_failure_not_deferral(tmp_path, monk
     from brainlayer import maintenance
 
     ticks = iter([0, 0.6, 1, 1.6, 2, 2.6, 3, 3.6, 4, 4.6])
-    monkeypatch.setattr(maintenance.time, "perf_counter", _latency_clock(ticks))
+    patch_clock(monkeypatch, maintenance, perf_counter=_latency_clock(ticks))
     with pytest.raises(maintenance.MaintenanceAbort, match="search latency") as caught:
         maintenance._verify_search_latency(tmp_path / "latency.db")
     assert caught.value.code == maintenance.EXIT_FAILED
@@ -1058,7 +1068,7 @@ def test_nonpathological_warm_latency_does_not_abort(tmp_path, monkeypatch, late
     path = tmp_path / "latency.db"
     _create_enrichment_db(path)
     ticks = iter(t for i in range(5) for t in (i, i + latency_ms / 1000))
-    monkeypatch.setattr(maintenance.time, "perf_counter", _latency_clock(ticks))
+    patch_clock(monkeypatch, maintenance, perf_counter=_latency_clock(ticks))
     assert maintenance._verify_search_latency(path) == pytest.approx(latency_ms)
 
 

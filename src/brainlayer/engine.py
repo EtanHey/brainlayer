@@ -172,6 +172,15 @@ def categorize_by_intent(items: list[dict[str, Any]]) -> ThinkResult:
     return result
 
 
+def _found(results: dict[str, Any]) -> list[tuple[str | None, str, dict[str, Any]]]:
+    """(id, text, metadata) of each note a search found."""
+    documents, metadatas = results["documents"][0], results["metadatas"][0]
+    ids = (results.get("ids") or [[]])[0]
+    if len(ids) != len(documents):  # An id may never cost the answer a note.
+        ids = [None] * len(documents)
+    return list(zip(ids, documents, metadatas))
+
+
 def think(
     context: str,
     store: VectorStore,
@@ -223,9 +232,10 @@ def think(
 
     # Build items with metadata
     items = []
-    for doc, meta in zip(results["documents"][0], results["metadatas"][0]):
+    for chunk_id, doc, meta in _found(results):
         items.append(
             {
+                "chunk_id": chunk_id,
                 "content": doc,
                 "summary": meta.get("summary"),
                 "intent": meta.get("intent", ""),
@@ -299,9 +309,10 @@ def recall(
                 warm_rrf=warm_rrf,
                 flat_scan=flat_scan,
             )
-            for doc, meta in zip(search_results["documents"][0], search_results["metadatas"][0]):
+            for chunk_id, doc, meta in _found(search_results):
                 result.related_chunks.append(
                     {
+                        "chunk_id": chunk_id,
                         "content": doc,
                         "summary": meta.get("summary"),
                         "intent": meta.get("intent", ""),
@@ -325,9 +336,10 @@ def recall(
             warm_rrf=warm_rrf,
             flat_scan=flat_scan,
         )
-        for doc, meta in zip(search_results["documents"][0], search_results["metadatas"][0]):
+        for chunk_id, doc, meta in _found(search_results):
             result.related_chunks.append(
                 {
+                    "chunk_id": chunk_id,
                     "content": doc,
                     "summary": meta.get("summary"),
                     "intent": meta.get("intent", ""),

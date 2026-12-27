@@ -5,6 +5,7 @@ import subprocess
 import pytest
 
 from scripts import ratchet_quiesce as replay
+from tests._clock import patch_clock
 
 
 def test_local_execution_refuses_before_launchctl(monkeypatch):
@@ -102,8 +103,7 @@ def test_loaded_subject_without_new_watchdog_log_is_not_held(tmp_path, monkeypat
     monkeypatch.setattr(launchd_primitive, "is_launchd_label_disabled", lambda _: phase["value"] == "held")
     monkeypatch.setattr(replay, "launchctl", fake_launchctl)
     monkeypatch.setattr(replay.sys, "path", list(replay.sys.path))
-    monkeypatch.setattr(replay.time, "monotonic", count().__next__)
-    monkeypatch.setattr(replay.time, "sleep", lambda _: None)
+    patch_clock(monkeypatch, replay, monotonic=count().__next__, sleep=lambda _: None)
     report = replay.replay(source, home, replay.labels("com.brainlayer.ratchettest.fake"))
     assert report["positive_control"] and report["resumed"]
     assert not report["revived"]  # no new watchdog log beyond the control

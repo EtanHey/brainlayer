@@ -104,7 +104,9 @@ def _mkdir_durable(directory: Path) -> None:
         return
     _mkdir_durable(directory.parent)
     if not directory.is_dir():
-        directory.mkdir(exist_ok=True)
+        from .paths import mkdir_runtime_directory
+
+        mkdir_runtime_directory(directory, parents=False)
     _sync_directory(directory.parent)
 
 

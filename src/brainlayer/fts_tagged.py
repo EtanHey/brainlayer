@@ -5,6 +5,7 @@ word, best first, to find the few with the tag. For a short exact tag list the c
 index rowids and scoring drops rows without the query. Otherwise the text index itself can name
 the rows that hold the query and the tag's words. Only those are scored, and notes are read in
 rank order until the list is full. The caller's own tag condition still decides which notes count.
+A search with a date starts the same way, from the notes of a range that is not too long.
 
 Scores come from the caller's query alone, so ids, order and ties equal those of one ranked statement.
 """
@@ -77,13 +78,14 @@ def rank_tagged(
     limit: int,
     max_rows: int,
     *,
-    matches: Callable[[int], list[int]],
+    matches: Callable[[int], list[int] | None],
     scores: Callable[[list[int]], list[tuple[float, int]]],
     notes: Callable[[list[int]], dict[int, Row]],
 ) -> tuple[list[Row], bool] | None:
     """The best rows and whether that is the whole list, or None if more than ``max_rows`` rows match.
 
-    ``matches(n)`` gives up to n candidates from the exact tag or the query and the tag's words.
+    ``matches(n)`` gives up to n candidates from the exact tag, the dates, or the query and the tag's words.
+    It gives None if it cannot name them, and then so does this function.
     ``scores(rowids)`` gives (rank, rowid) for each query match, lower is better.
     ``notes(rowids)`` reads the rows that pass every filter, by rowid.
     Each callable raises ClockStopped when time runs out. Rows found before that are the top of the ranking.
@@ -91,7 +93,7 @@ def rank_tagged(
     best: list[Row] = []
     try:
         rowids = matches(max_rows + 1)
-        if len(rowids) > max_rows:
+        if rowids is None or len(rowids) > max_rows:
             return None
         ranked = scores(rowids) if rowids else []
         heapq.heapify(ranked)  # Equal scores go to the older row, as in FTS5.

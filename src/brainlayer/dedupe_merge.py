@@ -56,7 +56,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .chunk_origin_wipe import AUX_COUNT_TABLES, assert_not_live_db
+from .chunk_origin_wipe import _aux_counts, assert_not_live_db
 from .chunk_origin_wipe import live_canonical_db_path as live_canonical_db_path
 
 PREIMAGE_TABLE = "dedupe_merge_preimage"
@@ -195,19 +195,6 @@ def group_is_eligible(members: list[dict]) -> tuple[bool, str]:
     if len(conversations) > 1:
         return False, "cross_conversation"
     return True, ""
-
-
-def _aux_counts(conn: sqlite3.Connection) -> dict[str, int]:
-    existing = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    counts: dict[str, int] = {}
-    for table in AUX_COUNT_TABLES:
-        if table not in existing:
-            continue
-        try:
-            counts[table] = int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
-        except sqlite3.OperationalError:
-            continue
-    return counts
 
 
 def _checkpoint(conn: sqlite3.Connection) -> None:

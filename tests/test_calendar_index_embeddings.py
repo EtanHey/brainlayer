@@ -9,11 +9,13 @@ from typer.testing import CliRunner
 
 import brainlayer.cli as cli
 import brainlayer.index_new as adapter
+from brainlayer import index_admission, vector_store
 from brainlayer.dedupe import normalized_exact_hash
 from brainlayer.embeddings import EmbeddedChunk
 from brainlayer.index_budget import calendar_index_work_budget_s
 from brainlayer.vector_store import VectorStore
 from brainlayer.watcher_bridge import _realtime_chunk_id
+from tests._clock import patch_clock
 
 STAMP = "2026-01-01T00:00:00Z"
 
@@ -162,7 +164,8 @@ def elapsed(monkeypatch):
         assert 0 < delay <= 30
         seconds[0] += delay
 
-    monkeypatch.setattr(cli.time, "monotonic", lambda: seconds[0])
+    for module in (cli, adapter, index_admission, vector_store):
+        patch_clock(monkeypatch, module, monotonic=lambda: seconds[0])
     monkeypatch.setattr(adapter, "_sleep", sleep)
     return seconds
 
@@ -375,7 +378,8 @@ def test_last_lookup_uses_remaining_budget(calendar, monkeypatch):
     path.write_text(line(0))
     seed(path, db, 0)
     clock = [100.0]
-    monkeypatch.setattr(adapter.time, "monotonic", lambda: clock[0])
+    for module in (adapter, index_admission, vector_store):
+        patch_clock(monkeypatch, module, monotonic=lambda: clock[0])
 
     def expired(*args):
         clock[0] += 5

@@ -542,3 +542,40 @@ def test_hold_after_real_heal_preserves_remaining_breaker_budget(heal_episode, h
     assert not any(event["_type"] == "heal_escalation" and event["label"] == DAEMON for event in events)
     assert f"heal_escalation:{DAEMON}:brain_search_canary_failed" in tick().actions
     assert len(_daemon_kickstarts(commands)) == 1
+
+
+def test_missing_store_holds_restart_until_restored(tmp_path, monkeypatch):
+    db = tmp_path / "brain.db"
+    commands = []
+    monkeypatch.setattr(health, "_brainbar_answers_ping", lambda *_: True)
+    monkeypatch.setattr(health, "_emit_heal_event", lambda *_: None)
+    config = health.HealthCheckConfig(
+        db_path=db, state_path=tmp_path / "state", heal=True, heal_min_consecutive_failures=2
+    )
+
+    def check():
+        return health.run_health_check(
+            config,
+            ps_output_fn=_ps_output_stub(""),
+            socket_request_fn=_retrieval_error,
+            command_runner=_gate_runner(commands, pressure=1),
+            now_fn=_clock_at(25),
+        )
+
+    first = check()
+    assert json.loads(config.state_path.read_text())["verdict"]["checks"]["search"]["state"] == "red"
+    second = check()
+    assert json.loads(config.state_path.read_text())["verdict"]["checks"]["search"]["state"] == "red"
+    assert not _daemon_kickstarts(commands)
+    assert not db.exists()
+    for result in (first, second):
+        assert result.canary_ok is False
+        issue = next(i for i in result.issues if i.code == "brain_search_canary_failed")
+        assert issue.severity == "critical"
+        assert (
+            "the store file is missing; BrainBar is not restarted, because it would start an empty one" in issue.message
+        )
+    assert any("store_missing" in action for action in second.actions)
+    _make_db(db, total=3, vector_rows=3)
+    check()
+    assert len(_daemon_kickstarts(commands)) == 1

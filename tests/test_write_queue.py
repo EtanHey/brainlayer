@@ -22,12 +22,14 @@ from unittest.mock import MagicMock, patch
 import apsw
 import pytest
 
+from brainlayer import drain as drain_module
 from brainlayer.drain import _open_connection, burn_drain_once, drain_once
 from brainlayer.mcp.store_handler import (
     _flush_pending_stores,
     _queue_store,
 )
 from brainlayer.queue_io import enqueue_enrichment_updates, enqueue_hook_chunk, enqueue_store, enqueue_watcher_chunk
+from tests._clock import patch_clock
 
 
 def _clean_git_env() -> dict[str, str]:
@@ -699,7 +701,7 @@ class TestQueueStore:
         queue_dir.mkdir()
         (queue_dir / "watcher-duplicate.jsonl").write_text(json.dumps(event) + "\n")
 
-        monkeypatch.setattr("brainlayer.drain.time.time", lambda: 2000)
+        patch_clock(monkeypatch, drain_module, time=lambda: 2000)
         drained = drain_once(db_path=db_path, queue_dir=queue_dir, batch_size=1, log_path=tmp_path / "drain.log")
 
         with sqlite3.connect(db_path) as conn:
@@ -752,7 +754,7 @@ class TestQueueStore:
         queue_dir.mkdir()
         (queue_dir / "watcher-manual-canonical.jsonl").write_text(json.dumps(event) + "\n")
 
-        monkeypatch.setattr("brainlayer.drain.time.time", lambda: 2000)
+        patch_clock(monkeypatch, drain_module, time=lambda: 2000)
         drained = drain_once(db_path=db_path, queue_dir=queue_dir, batch_size=1, log_path=tmp_path / "drain.log")
 
         with sqlite3.connect(db_path) as conn:
@@ -857,6 +859,7 @@ class TestQueueStore:
 
         queue_dir = tmp_path / "queue"
         queue_dir.mkdir()
+        (tmp_path / "db.sqlite").touch()  # the drain waits for a missing store
         (queue_dir / "noop.jsonl").write_text(json.dumps({"kind": "noop"}) + "\n", encoding="utf-8")
         checkpoint_sql: list[str] = []
 
@@ -905,7 +908,7 @@ class TestQueueStore:
         monkeypatch.setenv("BRAINLAYER_WAL_RESTART_HIGH_WATER_BYTES", "1")
         monkeypatch.setenv("BRAINLAYER_WAL_RESTART_MIN_INTERVAL_SECONDS", "60")
         monkeypatch.setattr(drain, "_wal_size_bytes", lambda _path: 100)
-        monkeypatch.setattr(drain.time, "monotonic", lambda: 1_000.0)
+        patch_clock(monkeypatch, drain, monotonic=lambda: 1_000.0)
         drain._LAST_RESTART_ATTEMPT.clear()
 
         first = drain._post_commit_checkpoint(FakeConnection(), tmp_path / "brainlayer.db")
@@ -940,6 +943,7 @@ class TestQueueStore:
 
         queue_dir = tmp_path / "queue"
         queue_dir.mkdir()
+        (tmp_path / "db.sqlite").touch()  # the drain waits for a missing store
         (queue_dir / "noop.jsonl").write_text(json.dumps({"kind": "noop"}) + "\n", encoding="utf-8")
         events: list[str] = []
 
@@ -1646,36 +1650,8 @@ class TestFlushPendingStores:
                 flushed = _flush_pending_stores(mock_store, MagicMock())
 
         assert flushed == 1
-        mock_store.supersede_chunk.assert_called_once_with("manual-old1234", "manual-new1234")
-
-    def test_flush_does_not_requeue_after_durable_store_when_legacy_supersedes_fails(self, tmp_path):
-        """A failed supersede must not replay an already stored replacement."""
-        pending_path = tmp_path / "pending-stores.jsonl"
-        pending_path.write_text(
-            json.dumps(
-                {
-                    "chunk_id": "manual-new1234",
-                    "content": "replacement item",
-                    "memory_type": "note",
-                    "supersedes": "manual-old1234",
-                }
-            )
-            + "\n"
-        )
-
-        mock_store = MagicMock()
-        mock_store.supersede_chunk.return_value = False
-        with patch(
-            "brainlayer.mcp.store_handler._get_pending_store_path",
-            return_value=pending_path,
-        ):
-            with patch("brainlayer.store.store_memory") as mock_store_memory:
-                mock_store_memory.return_value = {"id": "manual-new1234", "related": []}
-                flushed = _flush_pending_stores(mock_store, MagicMock())
-
-        assert flushed == 1
-        assert not pending_path.exists()
-        mock_store.supersede_chunk.assert_called_once_with("manual-old1234", "manual-new1234")
+        assert mock_store_memory.call_args.kwargs["pending_supersedes"] == "manual-old1234"
+        mock_store.supersede_chunk.assert_not_called()  # retirement belongs inside store_memory's transaction
 
     def test_flush_keeps_failed_items(self, tmp_path):
         """Items that fail to flush are kept in the queue."""

@@ -198,13 +198,17 @@ enum Formatters {
             let idSuffix = chunkId.isEmpty ? "" : " \u{2192} \(id)"
             let reasonLabel: String
             switch queuedReason {
+            case "STORE_CHANGED": reasonLabel = BrainDatabase.storeChangedMessage
             case "DB_BUSY": reasonLabel = "DB busy"
             case "BACKUP_SNAPSHOT": reasonLabel = "backup snapshot in progress"
             default: reasonLabel = queuedReason
             }
-            let timing = queuedReason == "BACKUP_SNAPSHOT"
-                ? "it will be saved when the backup finishes"
-                : "the drain persists it automatically"
+            let timing: String
+            switch queuedReason {
+            case "BACKUP_SNAPSHOT": timing = "it will be saved when the backup finishes"
+            case "STORE_CHANGED": timing = "it will be saved after BrainBar restarts"
+            default: timing = "the drain persists it automatically"
+            }
             return "\u{2502} \u{2714} STORED (deferred): \(reasonLabel)\(idSuffix) \u{2500} durably queued; "
                 + "\(timing) \u{2500} it WILL be stored under exactly this "
                 + "chunk_id. Do NOT re-store, do NOT retry, and do NOT save a fallback copy."

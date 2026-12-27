@@ -768,6 +768,62 @@ final class SocketIntegrationTests: XCTestCase {
         XCTAssertEqual(try pendingBytes(fd: fd), 0)
     }
 
+    func testWritersRefuseReplacedStoreWithoutChangingOldRows() throws {
+        let fd = try connectClient()
+        defer { close(fd) }
+        try initializeClient(fd: fd, name: "restore-test")
+        for id in ["old-note", "new-note"] {
+            try db.insertChunk(id: id, content: "private cobalt text for \(id)", sessionId: "session",
+                               project: "test", contentType: "assistant_text", importance: 6)
+        }
+        _ = try db.upsertSubscription(agentID: "reader", tags: ["cobalt"])
+        try db.markDelivered(agentID: "reader", seq: 1)
+        XCTAssertEqual(try queryString("""
+            SELECT count(*) FROM chunks WHERE id IN ('old-note', 'new-note')
+            AND importance = 6 AND archived_at IS NULL AND superseded_by IS NULL
+            """, on: db.dbHandle), "2")
+        let reader = try XCTUnwrap(db.subscriber(agentID: "reader"))
+        XCTAssertEqual(reader.tags, ["cobalt"])
+        XCTAssertEqual(reader.lastAckedSeq, 0)
+        XCTAssertEqual(reader.lastDeliveredSeq, 1)
+        // Move the open database and its WAL together, keeping both generations in the fixture.
+        let old = storeDirectory.appendingPathComponent("old")
+        try FileManager.default.createDirectory(at: old, withIntermediateDirectories: false)
+        for suffix in ["", "-wal", "-shm"] {
+            let file = URL(fileURLWithPath: tempDBPath + suffix)
+            if FileManager.default.fileExists(atPath: file.path) {
+                try FileManager.default.moveItem(at: file, to: old.appendingPathComponent(file.lastPathComponent))
+            }
+        }
+        BrainDatabase(path: tempDBPath).close()
+        // Compare the bytes: a new connection to the moved store fails with an I/O error while the server still has it open.
+        let oldFiles = ["", "-wal"].map { old.appendingPathComponent(URL(fileURLWithPath: tempDBPath + $0).lastPathComponent) }
+        let before = try oldFiles.map { try Data(contentsOf: $0) }
+        XCTAssertTrue(before.allSatisfy { !$0.isEmpty })
+        let calls: [(String, [String: Any])] = [
+            ("brain_update", ["chunk_id": "old-note", "importance": 9]),
+            ("brain_supersede", ["old_chunk_id": "old-note", "new_chunk_id": "new-note", "confirm": true]),
+            ("brain_archive", ["chunk_id": "old-note"]),
+            ("brain_maintenance_rebuild_trigram", ["batch_size": 10]),
+            ("brain_subscribe", ["agent_id": "other", "tags": ["cobalt"]]),
+            ("brain_unsubscribe", ["agent_id": "reader", "tags": ["cobalt"]]),
+            ("brain_ack", ["agent_id": "reader", "seq": 1]),
+        ]
+        for (offset, call) in calls.enumerated() {
+            try sendMCPRequest(on: fd, request: [
+                "jsonrpc": "2.0", "id": 2 + offset, "method": "tools/call",
+                "params": ["name": call.0, "arguments": call.1] as [String: Any],
+            ])
+            let reply = try readMCPMessage(fd: fd)
+            let result = try XCTUnwrap(reply["result"] as? [String: Any], call.0)
+            XCTAssertEqual(result["isError"] as? Bool, true, call.0)
+            let content = try XCTUnwrap(result["content"] as? [[String: Any]])
+            XCTAssertTrue((content.first?["text"] as? String)?.contains("Restart BrainBar") == true, call.0)
+            XCTAssertFalse(String(describing: reply).contains("private cobalt"), call.0)
+            XCTAssertTrue(try oldFiles.map { try Data(contentsOf: $0) } == before, call.0)
+        }
+    }
+
     func testCoreProfileRejectsServerHandledToolsUntilExpansion() throws {
         restartServer(profile: "core")
         let fd = try connectClient()
@@ -2409,6 +2465,71 @@ final class SocketIntegrationTests: XCTestCase {
                 content: "queued [REDACTED:github] here", tags: ["agent-message", "[REDACTED:github]"], importance: 4
             )
             try assertNextNotification(on: clients.subscriber, content: "append before replay", tags: ["agent-message"])
+        }
+    }
+
+    func testReplayedPushLeavesPingResponsiveWhileAnotherWriterHoldsTheStore() throws {
+        try withContendedReplayPush { _ in
+            XCTAssertTrue(BrainBarLifecycleWatchdog.socketAnswersPing(path: testSocketPath, timeout: 1))
+        }
+    }
+
+    func testReplayedPushRecordsDeliveryAfterAnotherWriterReleasesTheStore() throws {
+        let retry = DispatchSemaphore(value: 0)
+        try withContendedReplayPush(onBusy: { retry.signal() }) { rowID in
+            // Hold through a failed bounded attempt. Dropping that mark would lose this update.
+            XCTAssertEqual(retry.wait(timeout: .now() + 3), .success)
+            XCTAssertGreaterThan(rowID, 0)
+        }
+    }
+
+    private func withContendedReplayPush(
+        onBusy: (@Sendable () -> Void)? = nil,
+        whileLocked: (Int64) throws -> Void
+    ) throws {
+        try withServerOpeningItsOwnStore { _ in
+            let clients = try subscriberAndPublisher(tags: ["waiting"])
+            defer { close(clients.subscriber); close(clients.publisher) }
+            let writer = BrainDatabase(path: tempDBPath)
+            defer { writer.close() }
+            let ready = DispatchSemaphore(value: 0)
+            let release = DispatchSemaphore(value: 0)
+            defer { release.signal() }
+            server.beforeBackgroundPushForTesting = {
+                ready.signal()
+                _ = release.wait(timeout: .now() + 5)
+            }
+            server.onPushBusyForTesting = onBusy
+            db.failNextStoreWithBusyForTesting = true
+            let receipt = try store(on: clients.publisher, id: 3, content: "queued delivery", tags: ["waiting"])
+            XCTAssertEqual(receipt["status"] as? String, "DEFERRED")
+            guard ready.wait(timeout: .now() + 5) == .success else { return XCTFail("No replay") }
+
+            // Replay has committed. Let its queued push run only after the second writer wins.
+            guard sqlite3_exec(writer.dbHandle, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
+                return XCTFail("Could not acquire the fixture writer")
+            }
+            let rowID: Int64
+            do {
+                defer { XCTAssertEqual(sqlite3_exec(writer.dbHandle, "ROLLBACK", nil, nil, nil), SQLITE_OK) }
+                release.signal()
+                let push = try readMCPMessage(fd: clients.subscriber)
+                XCTAssertEqual(push["method"] as? String, "notifications/claude/channel")
+                let params = try XCTUnwrap(push["params"] as? [String: Any])
+                XCTAssertEqual(params["content"] as? String, "queued delivery")
+                let meta = try XCTUnwrap(params["meta"] as? [String: Any])
+                rowID = try XCTUnwrap((meta["rowid"] as? String).flatMap(Int64.init))
+                XCTAssertEqual(try writer.subscriber(agentID: "agent-outgoing")?.lastDeliveredSeq, 0)
+                try whileLocked(rowID)
+            }
+            let deadline = DispatchTime.now() + 3
+            while try writer.subscriber(agentID: "agent-outgoing")?.lastDeliveredSeq != rowID,
+                  DispatchTime.now() < deadline {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            let record = try XCTUnwrap(writer.subscriber(agentID: "agent-outgoing"))
+            XCTAssertEqual(record.lastDeliveredSeq, rowID)
+            XCTAssertEqual(record.lastAckedSeq, 0)
         }
     }
 

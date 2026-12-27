@@ -12,6 +12,7 @@ import pytest
 
 from scripts import ci_ratchet_table
 from scripts import hotlane_cpu_ratchet as ratchet
+from tests._clock import patch_clock
 
 
 @pytest.fixture
@@ -159,8 +160,7 @@ def test_ratchet_ps_audit_cannot_certify_an_active_backlog_budget(tmp_path, monk
     monkeypatch.setattr(ratchet.sys, "platform", "darwin")
     ticks = iter([0, 600])
     samples = iter(range(61))
-    monkeypatch.setattr(ratchet.time, "monotonic", lambda: next(ticks))
-    monkeypatch.setattr(ratchet.time, "sleep", lambda _: None)
+    patch_clock(monkeypatch, ratchet, monotonic=lambda: next(ticks), sleep=lambda _: None)
     monkeypatch.setattr(
         ratchet,
         "ps_sample",

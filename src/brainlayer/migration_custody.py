@@ -8,6 +8,8 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+from .paths import mkdir_runtime_directory
+
 
 def write_new_file(path, content, mode=0o600):
     """Publish complete bytes without replacing any existing file or symlink."""
@@ -91,7 +93,7 @@ def migration_lock(home, *, blocking=False):
     agents, control = home / "Library/LaunchAgents", home / ".local/share/brainlayer/supervisor"
     if agents.resolve() != agents.absolute() or control.resolve() != control.absolute():
         raise ValueError("migration directories must not traverse symlinks")
-    control.mkdir(mode=0o700, parents=True, exist_ok=True)
+    mkdir_runtime_directory(control, mode=0o700)
     info = control.stat()
     if info.st_uid != os.getuid() or info.st_mode & 0o077 or not stat.S_ISDIR(info.st_mode):
         raise ValueError("migration custody must be owner-only")

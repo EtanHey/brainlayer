@@ -48,6 +48,7 @@ from .alarm import BrainLayerAlarm, raise_alarm
 from .claude_paths import UUID_RE
 from .ingest_denylist import _match_parts as match_glob_parts
 from .ingest_denylist import is_denylisted, is_directory_denylisted
+from .paths import mkdir_runtime_directory
 from .queue_io import ArchiveCheckpointHeldError, WatcherQueuePublishError
 from .queued_messages import queued_user_text
 from .zstd_stream import logical_jsonl_path
@@ -1058,7 +1059,7 @@ class OffsetRegistry:
             return True
         tmp_path = None
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
+            mkdir_runtime_directory(self.path.parent)
             lock_path = self.path.with_name(f"{self.path.name}.lock")
             with lock_path.open("a+b") as lock_file:
                 _lock_offset_registry_file(lock_file)
@@ -3015,7 +3016,7 @@ class JSONLWatcher:
         )
         temp_path: Path | None = None
         try:
-            quarantine_dir.mkdir(parents=True, exist_ok=True)
+            mkdir_runtime_directory(quarantine_dir)
             if not quarantine_path.exists():
                 with tempfile.NamedTemporaryFile(
                     mode="wb",
@@ -3299,7 +3300,7 @@ class JSONLWatcher:
     def _write_health_file(self, snapshot: str) -> None:
         assert self.health_path is not None
         try:
-            self.health_path.parent.mkdir(parents=True, exist_ok=True)
+            mkdir_runtime_directory(self.health_path.parent)
             tmp_path = self.health_path.with_suffix(".tmp")
             tmp_path.write_text(snapshot, encoding="utf-8")
             tmp_path.replace(self.health_path)

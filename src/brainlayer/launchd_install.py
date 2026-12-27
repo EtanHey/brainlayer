@@ -3,16 +3,15 @@
 import argparse
 import fcntl
 import os
-import stat
 import subprocess
 import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
-from .consolidation_plan import read_owned, rendered_launchers
+from .consolidation_plan import rendered_launchers
 from .migration_custody import migration_lock
-from .script_copy_refresh import refresh_script_copies, script_payload
+from .script_copy_refresh import clean_helper_staging, helper_plan, refresh_script_copies, script_payload
 
 WRAPPER = b'#!/bin/sh\nset -eu\nrunner_dir=$(CDPATH= cd "$(dirname "$0")" && pwd)\nexec "$runner_dir/brainlayer-env-run.sh" "$@"\n'
 
@@ -82,17 +81,8 @@ def _install(*, home, templates, env_file, python, keg, domain, run=command):
 
     with migration_lock(home):
         validate_lib()
-        # Calendar helpers and the shared runner keep their pre-existing strict
-        # byte identity and executable-mode contract, including on replay.
-        missing = []
-        for name, raw in helpers.items():
-            path = lib / name
-            if os.path.lexists(path):
-                existing = read_owned(path)
-                if existing != raw or stat.S_IMODE(path.stat().st_mode) != 0o755:
-                    raise RuntimeError(f"helper differs; explicit operator reconciliation required: {path}")
-            else:
-                missing.append((path, raw))
+        missing, _ = helper_plan(lib, helpers)
+        clean_helper_staging(lib)
         for path, raw in missing:
             fd, staging = tempfile.mkstemp(prefix=".install-", dir=lib)
             try:
@@ -106,7 +96,16 @@ def _install(*, home, templates, env_file, python, keg, domain, run=command):
                 os.unlink(staging)
         (home / "Library/LaunchAgents").mkdir(parents=True, exist_ok=True)
         (home / "Library/Logs/brainlayer").mkdir(parents=True, exist_ok=True)
-    outcome = migrate(home=home, templates=templates, env_file=env_file, python=python, keg=keg, domain=domain, run=run)
+    outcome = migrate(
+        home=home,
+        templates=templates,
+        env_file=env_file,
+        python=python,
+        keg=keg,
+        domain=domain,
+        run=run,
+        helpers=helpers,
+    )
     script_copies = {}
     if outcome["phase"] == "migrated" and not outcome.get("restart_fallback"):
         # The migration owns its complete restart window. Refresh exactly once

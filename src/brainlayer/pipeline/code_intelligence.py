@@ -22,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from ..kg_schema import KG_CURRENT_FACTS_SQL
 from ..number_mask import mask_metadata_for_storage, mask_value_for_storage
 
 try:
@@ -268,13 +269,7 @@ def _ensure_reconciliation_schema(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_kg_relations_expired ON kg_relations(expired_at)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_kg_relations_validity ON kg_relations(valid_from, valid_until)")
     conn.execute("DROP VIEW IF EXISTS kg_current_facts")
-    conn.execute("""
-        CREATE VIEW IF NOT EXISTS kg_current_facts AS
-        SELECT * FROM kg_relations
-        WHERE (valid_from IS NULL OR julianday(valid_from) <= julianday('now'))
-          AND (valid_until IS NULL OR julianday(valid_until) >= julianday('now'))
-          AND expired_at IS NULL
-    """)
+    conn.execute(KG_CURRENT_FACTS_SQL)
 
 
 def scan_projects(base_dir: Path) -> list[dict[str, Any]]:

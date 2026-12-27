@@ -75,7 +75,7 @@ class Store:
             return (None if nearest is None else [tuple(row) for row in json.loads(nearest(k))]), False
 
         with search_profile.collect() as stages:
-            answer, _ = flat_binary.search(reader.cursor(), raw, lookup)
+            answer, _, _ = flat_binary.search(reader.cursor(), raw, lookup)
         return answer, stages.get("flatRows"), stages.get("flatFallback")
 
     def native(self, k, question, reader=None):

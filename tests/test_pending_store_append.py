@@ -85,10 +85,10 @@ def test_two_appenders_wait_for_replay_rewrite(tmp_path, monkeypatch):
 
     rewrite = store_handler._atomic_rewrite_pending_store
 
-    def before_replace(path, lines):
+    def before_replace(path, lines, snapshot):
         for gate in gates:
             assert gate.wait(30)
-        rewrite(path, lines)
+        rewrite(path, lines, snapshot)
 
     monkeypatch.setattr(store_handler, "_atomic_rewrite_pending_store", before_replace)
     monkeypatch.setattr("brainlayer.store.store_memory", replay)

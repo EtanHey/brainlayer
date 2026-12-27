@@ -551,7 +551,8 @@ final class MCPRouterTests: XCTestCase {
                 metadata: [
                     "content": "helper must not overwrite MCP content",
                     "isError": true,
-                    "structuredContent": ["query": "techgym speakers workshop"]
+                    "structuredContent": ["query": "techgym speakers workshop"],
+                    "limits": ["speakers-workshop", NSNull(), NSNull(), NSNull(), 8.0] as [Any]
                 ]
             )
         )
@@ -908,7 +909,98 @@ No results found.
         XCTAssertTrue(optedIn.contains("works_on: BrainLayer"), optedIn)
     }
 
-    func testBrainSearchFallbackMarksExpiredKGFactsInEntityHeader() throws {
+    func testNativeFactSameName() throws {
+        let path = brainBarTestTemporaryPath() + "same-name-\(UUID().uuidString).db"
+        defer { removeBrainBarTestDatabase(path) }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        try db.insertEntity(id: "first", type: "company", name: "Quillon")
+        try db.insertEntity(id: "second", type: "project", name: "Quillon")
+        try db.insertEntity(id: "third", type: "tool", name: "Widget")
+        for i in 1...5 {
+            try db.insertRelation(sourceId: "second", targetId: "third", relationType: "uses_\(i)")
+        }
+        try db.insertChunk(id: "hit", content: "Quillon search result", sessionId: "s",
+                           project: "test", contentType: "assistant_text", importance: 5)
+        let router = MCPRouter(profile: "full", hybridSearchClient: RecordingHybridSearchClient())
+        func check(_ hasFirstFact: Bool) throws {
+            router.setDatabase(db)
+            let text = try toolText(router.handle(toolCall(id: 176, name: "brain_search", arguments: [
+                "query": "Quillon", "include_kg": true
+            ])))
+            for i in 1...5 {
+                XCTAssertTrue(text.contains("uses_\(i): Widget"), "missing same-name fact \(i) in \(text)")
+            }
+            XCTAssertEqual(text.contains("owned_by: Widget"), hasFirstFact, "wrong same-name facts \(text)")
+        }
+        try check(false)
+        try db.insertRelation(sourceId: "third", targetId: "first", relationType: "owned_by")
+        try check(true)
+        XCTAssertEqual(sqlite3_exec(db.dbHandle, "UPDATE kg_entities SET expired_at='2000' WHERE id='first'",
+                                    nil, nil, nil), SQLITE_OK)
+        try check(false)
+        let cache = EntityCache()
+        cache.load(from: db)
+        XCTAssertEqual(cache.detectEntities(in: "Quillon").map(\.id), ["second"], "expired namesake cached")
+    }
+
+    func testNativeFactVisibilityBeforeLimit() throws {
+        let path = brainBarTestTemporaryPath() + "native-facts-\(UUID().uuidString).db"
+        defer { removeBrainBarTestDatabase(path) }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let handle = try XCTUnwrap(db.dbHandle)
+        func execute(_ sql: String) throws {
+            guard sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK else {
+                throw NSError(domain: String(cString: sqlite3_errmsg(handle)), code: 1)
+            }
+        }
+        try execute("""
+            ALTER TABLE chunks ADD COLUMN source_class TEXT;
+            ALTER TABLE chunks ADD COLUMN invalid_at TEXT;
+            ALTER TABLE kg_relations ADD COLUMN source_chunk_id TEXT;
+            ALTER TABLE kg_relations ADD COLUMN confidence REAL DEFAULT 1;
+            CREATE INDEX IF NOT EXISTS idx_kg_relations_target ON kg_relations(target_id);
+            """)
+        let fixture = try XCTUnwrap(Bundle.module.url(forResource: "native-facts", withExtension: "sql", subdirectory: "Fixtures"))
+        try execute(String(contentsOf: fixture, encoding: .utf8))
+        try db.insertChunk(id: "hit", content: "Zephyrine search result", sessionId: "s",
+                           project: "test", contentType: "assistant_text", importance: 5)
+        let router = MCPRouter(profile: "full", hybridSearchClient: RecordingHybridSearchClient())
+        router.setDatabase(db)
+        let structured: [String: Any] = [
+            "total": 1, "results": [["chunk_id": "helper-hit", "snippet": "Hybrid fixture preview", "score": 0.9]]
+        ]
+        let helper = RecordingHybridSearchClient(response: HybridSearchResponse(
+            text: "helper answer", metadata: ["structuredContent": structured]
+        ))
+        let hybrid = MCPRouter(profile: "full", hybridSearchClient: helper)
+        hybrid.setDatabase(db)
+        let calls: [(MCPRouter, String, [String: Any])] = [
+            (router, "brain_search", ["query": "Zephyrine", "include_kg": true]),
+            (hybrid, "brain_search", ["query": "Zephyrine", "include_kg": true]),
+            (router, "brain_entity", ["query": "Zephyrine"]),
+            (router, "brain_get_person", ["name": "Zephyrine"])
+        ]
+        for count in [0, 25] {
+            for i in 0..<count {
+                try execute("""
+                    INSERT INTO kg_relations(id, source_id, target_id, relation_type, source_chunk_id)
+                    VALUES ('crowd\(i)', 'p', 'q', 'omit_\(i)', 'private')
+                    """)
+            }
+            for (client, name, args) in calls {
+                let text = try toolText(client.handle(toolCall(id: 175, name: name, arguments: args)))
+                if client === hybrid { XCTAssertTrue(text.contains("helper-hit"), text) }
+                XCTAssertFalse(text.contains("omit_"), "hidden fact leaked via \(name) \(count) \(text)")
+                for expected in ["show_kept", "show_direct", "show_none"] {
+                    XCTAssertTrue(text.contains(expected), "\(name) \(count) \(text)")
+                }
+            }
+        }
+    }
+
+    func testBrainSearchFallbackOmitsExpiredKGFactsInEntityHeader() throws {
         let tempDB = brainBarTestTemporaryPath() + "brainbar-hybrid-fallback-expired-kg-\(UUID().uuidString).db"
         defer { removeBrainBarTestDatabase(tempDB) }
         let db = BrainDatabase(path: tempDB)
@@ -949,11 +1041,12 @@ No results found.
             "num_results": 3
         ])))
 
-        XCTAssertTrue(text.contains("## Entity: Noa"), text)
-        XCTAssertTrue(text.contains("- cto_of: Domica (expired 2026-05-24)"), text)
+        XCTAssertFalse(text.contains("## Entity: Noa"), text)
+        XCTAssertFalse(text.contains("cto_of"), text)
+        XCTAssertTrue(text.contains("fallback result"), text)
     }
 
-    func testBrainSearchFallbackMarksLapsedValidUntilWithoutExpiredStamp() throws {
+    func testBrainSearchFallbackOmitsLapsedValidUntilWithoutExpiredStamp() throws {
         let tempDB = brainBarTestTemporaryPath() + "brainbar-hybrid-fallback-lapsed-kg-\(UUID().uuidString).db"
         defer { removeBrainBarTestDatabase(tempDB) }
         let db = BrainDatabase(path: tempDB)
@@ -994,7 +1087,8 @@ No results found.
             "num_results": 3
         ])))
 
-        XCTAssertTrue(text.contains("- cto_of: Domica (expired 2025-05-24)"), text)
+        XCTAssertFalse(text.contains("cto_of"), text)
+        XCTAssertTrue(text.contains("fallback result"), text)
     }
 
     func testReadToolsUseReadonlyReadDatabaseWhenWriteHandleIsUnavailable() throws {
@@ -3291,6 +3385,132 @@ No results found.
         XCTAssertThrowsError(try db.getChunk(id: "missing"))
     }
 
+    func testWaitingReplacementInSecondPositionIsAtomic() throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let queue = dir.appendingPathComponent("pending-stores.jsonl")
+        let restore = setPendingStoreQueuePath(queue)
+        defer { restore() }
+        let path = dir.appendingPathComponent("test.db").path
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let old = try db.store(content: "old", tags: [], importance: 5, source: "mcp", conversationID: "session")
+        _ = try db.store(content: "old", tags: [], importance: 5, source: "mcp", chunkID: "manual-link",
+                         queueID: "link", conversationID: "session")
+        let first = #"{"content":"first"}"#
+        let second = #"{"content":"new","supersedes":"manual-link","chunk_id":"manual-new"}"#
+        try Data((first + "\n" + second + "\n").utf8).write(to: queue)
+        try sqliteExec(path: path, sql: """
+            CREATE TRIGGER fail_retirement BEFORE UPDATE OF superseded_by ON chunks
+            BEGIN SELECT RAISE(ABORT, 'retry'); END;
+            """)
+        XCTAssertEqual(db.flushPendingStores().count, 1)
+        XCTAssertNil(try db.getChunk(id: "manual-new"))
+        XCTAssertTrue(try String(contentsOf: queue, encoding: .utf8).contains("supersedes"))
+        try sqliteExec(path: path, sql: "DROP TRIGGER fail_retirement")
+        XCTAssertEqual(db.flushPendingStores().count, 1)
+        XCTAssertEqual(try db.getChunk(id: old.chunkID)?["superseded_by"] as? String, "manual-new")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: queue.path))
+    }
+
+    func testWaitingPersonalAndMissingTargetsStillDeliver() throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let queue = dir.appendingPathComponent("pending-stores.jsonl")
+        let restore = setPendingStoreQueuePath(queue)
+        defer { restore() }
+        let db = BrainDatabase(path: dir.appendingPathComponent("test.db").path)
+        defer { db.close() }
+        _ = try db.store(content: "family", tags: [], importance: 5, source: "mcp", chunkID: "manual-old")
+        _ = try db.store(content: "saved", tags: [], importance: 5, source: "mcp", chunkID: "manual-direct")
+        let lines = [
+            #"{"content":"saved","chunk_id":"manual-direct"}"#,
+            #"{"content":"new","supersedes":"manual-old"}"#,
+            #"{"content":"other","supersedes":"missing"}"#,
+            #"{"content":"last","supersedes":""}"#,
+        ]
+        try Data(lines.joined(separator: "\n").utf8).write(to: queue)
+        XCTAssertEqual(db.flushPendingStores().count, 4)
+        XCTAssertNil(try db.getChunk(id: "manual-old")?["superseded_by"] as? String)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: queue.path))
+    }
+
+    func testWaitingSharedIDsAndOutsideAppend() throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let queue = dir.appendingPathComponent("pending-stores.jsonl")
+        let restore = setPendingStoreQueuePath(queue)
+        defer { restore() }
+        let db = BrainDatabase(path: dir.appendingPathComponent("test.db").path)
+        defer { db.close() }
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("tests/fixtures/pending-store-ids.json")
+        let cases = try JSONDecoder().decode([[String: String]].self, from: Data(contentsOf: fixture))
+        let lines = cases.map { Data(($0["line"]! + "\n").utf8) }
+        try lines[0].write(to: queue)
+        db.pendingStoreReplayDurabilityBarrierForTesting = {
+            let handle = try FileHandle(forWritingTo: queue)
+            defer { try? handle.close() }
+            try handle.seekToEnd()
+            for line in lines.dropFirst() { try handle.write(contentsOf: line) }
+        }
+        XCTAssertEqual(db.flushPendingStores().count, 1)
+        XCTAssertEqual(try Data(contentsOf: queue), lines.reduce(Data(), +))
+        db.pendingStoreReplayDurabilityBarrierForTesting = nil
+        XCTAssertEqual(db.flushPendingStores().count, cases.count - 1)
+        for row in cases {
+            XCTAssertTrue(try db.hasStoredQueuedItemForTesting(queueID: row["expected"]!))
+        }
+    }
+
+    func testWaitingCrashAcrossReaders() throws {
+        guard let python = ProcessInfo.processInfo.environment["WAITREADERS_PYTHON"] else {
+            throw XCTSkip("Cross-reader crash case skipped because WAITREADERS_PYTHON is unset. Set it to the BrainLayer test interpreter.")
+        }
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let queue = dir.appendingPathComponent("pending-stores.jsonl")
+        let restore = setPendingStoreQueuePath(queue)
+        defer { restore() }
+        let path = dir.appendingPathComponent("waitreaders.db").path
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        func runPython(_ mode: String, expected: Int32 = 0) throws {
+            let child = Process()
+            child.executableURL = URL(fileURLWithPath: python)
+            child.arguments = [root.appendingPathComponent("tests/fixtures/pending_replay.py").path, path, mode]
+            var env = ProcessInfo.processInfo.environment
+            env["BRAINLAYER_DB"] = path
+            env["PYTHONPATH"] = root.appendingPathComponent("src").path
+            env["BRAINLAYER_QUEUE_DIR"] = dir.appendingPathComponent("queue").path
+            env["BRAINLAYER_FORBID_EMBEDDING_MODEL"] = "1"
+            env["BRAINLAYER_FORBID_BRAINBAR_SOCKET"] = "1"
+            child.environment = env
+            try child.run()
+            child.waitUntilExit()
+            XCTAssertEqual(child.terminationStatus, expected)
+        }
+        try runPython("initialize")
+        let first = BrainDatabase(path: path)
+        try Data(#"{"content":"orchid"}"#.utf8).write(to: queue)
+        first.pendingStoreReplayDurabilityBarrierForTesting = {
+            throw BrainDatabase.DBError.exec(SQLITE_IOERR, "stop before rewrite")
+        }
+        XCTAssertEqual(first.flushPendingStores().count, 1)
+        first.close()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: queue.path))
+        try runPython("replay")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: queue.path))
+        try Data(#"{"content":"lilac"}"#.utf8).write(to: queue)
+        try runPython("crash", expected: 73)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: queue.path))
+        let restarted = BrainDatabase(path: path)
+        defer { restarted.close() }
+        XCTAssertTrue(restarted.flushPendingStores().isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: queue.path))
+        XCTAssertEqual(try chunkContents(path: path).sorted(), ["lilac", "orchid"])
+    }
+
     func testDeferredRepeatUnderSQLiteLockStillResolvesAfterBarrierFailureAndRestart() throws {
         let dir = makeTempTestDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -3332,12 +3552,15 @@ No results found.
         XCTAssertFalse(FileManager.default.fileExists(atPath: queue.path))
         XCTAssertEqual(try chunkContents(path: path), ["twice"])
         XCTAssertEqual(try restarted.getChunk(id: promised)?["id"] as? String, original)
+        XCTAssertEqual(try restarted.search(query: promised, limit: 1).first?["chunk_id"] as? String, original)
+        XCTAssertTrue(try restarted.search(query: promised, limit: 1, project: "different").isEmpty)
         let reader = MCPRouter(profile: "full")
         reader.setDatabase(restarted)
         let expand = toolCall(id: 2, name: "brain_expand", arguments: ["chunk_id": promised])
         XCTAssertTrue(try toolText(reader.handle(expand)).contains("twice"))
         XCTAssertEqual(try restarted.updateChunk(id: promised, tags: ["found"]), ["found"])
         XCTAssertTrue(try restarted.archiveChunk(id: promised))
+        XCTAssertTrue(try restarted.search(query: promised, limit: 1).isEmpty)
         XCTAssertNotNil(try restarted.getChunk(id: original)?["archived_at"] as? String)
     }
 

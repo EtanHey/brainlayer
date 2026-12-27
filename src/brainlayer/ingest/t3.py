@@ -14,6 +14,7 @@ import json
 import logging
 import re
 import sqlite3
+from collections import Counter
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -22,6 +23,7 @@ from time import perf_counter
 from typing import Any
 
 from ..alarm import BrainLayerAlarm, raise_alarm
+from ..paths import mkdir_runtime_directory
 from ..t3_sources import DEFAULT_T3_STATE_DB as DEFAULT_T3_STATE_DB
 from ..t3_sources import resolve_t3_sources
 from . import t3_bookmark
@@ -243,6 +245,7 @@ class T3IngestionResult:
     chunks_planned: int = 0
     chunks_indexed: int = 0
     chunks_deferred: int = 0
+    chunks_refused: int = 0
     duplicates_accepted: int = 0
     messages_skipped: dict[str, int] = field(default_factory=dict)
     side_tables: dict[str, Any] = field(default_factory=dict)
@@ -693,7 +696,7 @@ class T3Reader:
             **self._last_counts,
         }
         try:
-            self.health_path.parent.mkdir(parents=True, exist_ok=True)
+            mkdir_runtime_directory(self.health_path.parent)
             temp_path = self.health_path.with_suffix(".tmp")
             temp_path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
             temp_path.replace(self.health_path)
@@ -718,6 +721,7 @@ def _provider_session_id(resume_cursor_json: str | None) -> str | None:
 class _IndexBudget:
     remaining: int = DEFAULT_T3_MAX_CHANGED_CHUNKS
     deferred: int = 0
+    refused: int = 0
     oldest_first: bool = False
     pending_ids: set[str] | None = None
     deferred_ids: set[str] = field(default_factory=set)
@@ -742,6 +746,7 @@ def _index_chunks(
     chunks, *, source_file: str, project: str | None, db_path: Path, budget: _IndexBudget | None = None
 ) -> int:
     from ..index_new import _scrubbed_chunk, index_chunks_to_sqlite
+    from ..ingest_guard import recursive_mcp_output_reason, reject_recursive_mcp_output
     from ..runtime_store import open_writer_store
     from ..system_prompt_guard import looks_like_system_prompt
 
@@ -754,11 +759,28 @@ def _index_chunks(
         ]
         # Match index admission before budgeting and change detection.
         # Empty inputs are handled skips, not pending writes to replay.
+        # A redaction can lengthen the text past the prompt check's limit, so ask again.
+        eligible = [chunk for chunk in eligible if not looks_like_system_prompt(chunk.content)]
         admitted = [chunk for chunk in eligible if chunk.content.strip()]
         skipped_empty = len(eligible) - len(admitted)
         if skipped_empty:
             logger.info("T3 index admission skipped_empty_chunks=%s source_file=%s", skipped_empty, source_file)
-        eligible = admitted
+        eligible = []
+        refusals = Counter()
+        for chunk in admitted:
+            chunk_id = chunk.metadata.get("chunk_id")
+            try:
+                reject_recursive_mcp_output(chunk.content, chunk_id=chunk_id, source_file=source_file)
+            except ValueError:
+                reason = recursive_mcp_output_reason(chunk.content, chunk_id=chunk_id, source_file=source_file)
+                if reason is None:
+                    raise
+                refusals[reason] += 1
+                continue
+            eligible.append(chunk)
+        if refusals:
+            budget.refused += refusals.total()
+            logger.info("T3 index admission chunks_refused=%s reasons=%s", refusals.total(), dict(refusals))
         if budget.pending_ids is not None:
             eligible = [chunk for chunk in eligible if chunk.metadata["chunk_id"] in budget.pending_ids]
     with ExitStack() as writers:
@@ -1219,12 +1241,14 @@ def ingest_t3(
                     batch, source_file=str(path), project=None, db_path=destination, budget=budget
                 )
             result.chunks_deferred = budget.deferred
+            result.chunks_refused = budget.refused
             if result.chunks_indexed:
                 result.embed_deferred_to = T3_EMBED_DEFERRED_TO
         except BaseException as exc:
             # Preserve failure/cancellation semantics and any committed rows for stable-ID replay.
             # A successful projection read must not remain the final health result of a failed import.
             reader._last_counts["chunks_planned"] = result.chunks_planned
+            reader._last_counts["chunks_refused"] = budget.refused
             reader._last_counts.update(getattr(reader, "_bookmark_info", {}))
             reader._last_counts["bookmark_held"] = "indexing_failure"
             reader._failures.append(
@@ -1336,6 +1360,7 @@ def ingest_t3(
                 "chunks_planned": result.chunks_planned,
                 "chunks_indexed": result.chunks_indexed,
                 "chunks_deferred": result.chunks_deferred,
+                "chunks_refused": result.chunks_refused,
                 "embed_deferred_to": result.embed_deferred_to,
                 "duplicates_accepted": result.duplicates_accepted,
                 "messages_skipped": sum(result.messages_skipped.values()),

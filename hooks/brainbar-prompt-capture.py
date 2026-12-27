@@ -28,7 +28,8 @@ def main():
         return
 
     # Write to pending dir (fast filesystem write)
-    PENDING_DIR.mkdir(parents=True, exist_ok=True)
+    PENDING_DIR.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    PENDING_DIR.mkdir(exist_ok=True)
     pending_file = PENDING_DIR / f"{session_id}.txt"
     pending_file.write_text(user_input[:10000])  # Cap at 10K chars
 

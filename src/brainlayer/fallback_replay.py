@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -15,7 +16,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from pathlib import Path
-from time import monotonic, time
+from time import monotonic, sleep, time
 from typing import Any, Callable
 
 import yaml
@@ -512,10 +513,11 @@ def queue_entry(
     enqueue_func: Callable[..., Any],
     replayed_by: str,
     source: str = "fallback-replay",
+    wait_for_marker: bool = True,
 ) -> ReplayResult:
     if entry.hold_reason:
         return ReplayResult(entry.path, False, None, error=entry.hold_reason, outcome=OUTCOME_HELD)
-    with _fallback_marker_file_lock(entry.path):
+    with _fallback_marker_file_lock(entry.path, wait=wait_for_marker):
         latest = _latest_entry(entry)
         chunk_id = _fallback_chunk_id(latest)
         pending = is_pending_entry(latest)
@@ -607,14 +609,19 @@ def enqueue_pending_fallbacks(
             awaiting.append(entry)
         elif not is_already_queued(entry):
             awaiting.append(entry)
-    batch = awaiting[:limit]
-
     results = []
-    for entry in batch:
+    for entry in awaiting:
+        if len(results) >= limit:
+            break
         if monotonic() >= deadline:
             inventory.held[str(entry.path)] = _BUDGET_REASON
             continue
-        results.append(queue_entry(entry, enqueue_func=enqueue_func, replayed_by=replayed_by))
+        try:
+            results.append(
+                queue_entry(entry, enqueue_func=enqueue_func, replayed_by=replayed_by, wait_for_marker=False)
+            )
+        except _MarkerBusy:
+            inventory.held[str(entry.path)] = "marker busy, retry next sweep"
 
     counts: dict[str, int] = {}
     for result in results:
@@ -687,6 +694,29 @@ def _fallback_chunk_id(entry: FallbackEntry) -> str:
     return "fallback-" + hashlib.sha256(stable.encode("utf-8")).hexdigest()[:16]
 
 
+def remapped_fallback_id(path: Path, old_project: str, old_id: str) -> str | None:
+    """Prove that only the project changed between a held ID and the source's stored marker."""
+    repo = _heuristic_repo_root(path)
+    if not path.is_absolute() or path.suffix != ".md" or "docs.local" not in path.parts or ".." in path.parts:
+        return None
+    try:
+        if not _safe_note_path(path, repo) or path.stat().st_nlink != 1:
+            return None
+        frontmatter, body = _split_frontmatter(path.read_text(encoding="utf-8"))
+        project = frontmatter.get("project")
+        marker = _stored_chunk_id(frontmatter)
+        if not marker or not isinstance(project, str) or project == old_project:
+            return None
+        entry = FallbackEntry(path, frontmatter, body, repo, project)
+        if _is_legacy_fallback_path(path):
+            entry = _as_legacy(entry)
+        if marker == _fallback_chunk_id(entry) and old_id == _fallback_chunk_id(replace(entry, project=old_project)):
+            return marker
+    except (OSError, ValueError, RuntimeError, TypeError, yaml.YAMLError):
+        pass  # An unreadable or edited source is never proof of storage.
+    return None
+
+
 def _body_sha256(body: str) -> str:
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
@@ -708,7 +738,10 @@ def mark_fallback_stored(
     entry = replace(
         entry, origin_repo_path=origin_repo_path or entry.origin_repo_path, project=project or entry.project
     )
-    _write_replay_attempt(entry, chunk_id=chunk_id)
+    # Publication can race the queued marker. Allow a short handoff after
+    # commit, sharing one deadline across the thread and file locks.
+    with _fallback_marker_file_lock(entry.path, timeout=1.0):
+        _write_replay_attempt_locked(entry, chunk_id=chunk_id)
 
 
 def _latest_entry(entry: FallbackEntry) -> FallbackEntry:
@@ -800,25 +833,41 @@ def _write_replay_attempt_locked(entry: FallbackEntry, *, chunk_id: Any, trust_c
     _write_frontmatter(latest.path, updated, latest.body)
 
 
+class _MarkerBusy(BlockingIOError):
+    pass
+
+
 @contextmanager
-def _fallback_marker_file_lock(path: Path):
+def _fallback_marker_file_lock(path: Path, *, wait: bool = True, timeout: float | None = None):
     lock_path = path.with_name(f".{path.name}.lock")
     resolved_lock_path = lock_path.resolve()
     with _FALLBACK_LOCKS_LOCK:
         thread_lock = _FALLBACK_LOCKS.setdefault(resolved_lock_path, threading.Lock())
-    with thread_lock:
+    deadline = monotonic() + timeout if timeout is not None else None
+    if not thread_lock.acquire(blocking=wait, timeout=timeout if timeout is not None else -1):
+        raise _MarkerBusy(f"Fallback marker busy: {path}")
+    try:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         with lock_path.open("a", encoding="utf-8") as lock_file:
             locked = False
             try:
                 import fcntl
 
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-                locked = True
+                flags = fcntl.LOCK_EX
+                if not wait or deadline is not None:
+                    flags |= fcntl.LOCK_NB
+                while True:
+                    try:
+                        fcntl.flock(lock_file.fileno(), flags)
+                        locked = True
+                        break
+                    except BlockingIOError as exc:
+                        remaining = deadline - monotonic() if deadline is not None else 0
+                        if remaining <= 0:
+                            raise _MarkerBusy(f"Fallback marker busy: {path}") from exc
+                        sleep(min(0.02, remaining))
             except ImportError:
                 pass
-            except OSError:
-                raise
             try:
                 yield
             finally:
@@ -826,6 +875,8 @@ def _fallback_marker_file_lock(path: Path):
                     import fcntl
 
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    finally:
+        thread_lock.release()
 
 
 def _frontmatter_with_resolved_project(entry: FallbackEntry) -> dict[str, Any]:
@@ -872,6 +923,16 @@ def _json_safe_scalar(value: Any) -> str | int | float | bool | None:
     return str(value)
 
 
+def numeric_importance(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 def _split_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     if not re.match(r"\A---\r?\n", text):
         return {}, text
@@ -882,6 +943,8 @@ def _split_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     frontmatter = yaml.safe_load(frontmatter_text) or {}
     if not isinstance(frontmatter, dict):
         frontmatter = {}
+    if "importance" in frontmatter and numeric_importance(frontmatter["importance"]) is None:
+        frontmatter["importance"] = None
     raw_timestamp = _raw_frontmatter_scalar(frontmatter_text, "timestamp")
     if raw_timestamp:
         frontmatter["timestamp"] = raw_timestamp

@@ -4,6 +4,7 @@ import os
 import pytest
 
 from brainlayer import mcp_stdio_bridge as bridge
+from tests._clock import patch_clock
 
 
 @pytest.mark.parametrize("backend", ["absent", "blocked"])
@@ -29,7 +30,7 @@ def test_eof_deadline_includes_unsent_requests(monkeypatch, backend):
         def close(self):
             pass
 
-    monkeypatch.setattr(bridge.time, "monotonic", monotonic)
+    patch_clock(monkeypatch, bridge, monotonic=monotonic)
     monkeypatch.setattr(bridge.select, "select", select)
     if backend == "absent":
         monkeypatch.setattr(bridge.socket, "socket", lambda *_a, **_kw: Unavailable())

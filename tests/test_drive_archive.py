@@ -18,6 +18,7 @@ from typer.testing import CliRunner
 
 from brainlayer import backup_daily, drive_archive
 from brainlayer.drive_archive import DriveArchiveRefused
+from tests._clock import patch_clock
 
 
 @pytest.fixture
@@ -459,7 +460,7 @@ def test_refreshing_credentials_reload_before_expiry(monkeypatch):
     tokens = iter(["one", "two"])
     creds = drive_archive._RefreshingCredentials(lambda: SimpleNamespace(token=next(tokens)), max_age=60)
     now = [1000.0]
-    monkeypatch.setattr(drive_archive.time, "monotonic", lambda: now[0])
+    patch_clock(monkeypatch, drive_archive, monotonic=lambda: now[0])
     assert creds.token == "one"
     now[0] += 30
     assert creds.token == "one"
@@ -1521,7 +1522,12 @@ def test_paths_written_relative_to_gits_or_to_the_owning_repo_count(evidence, st
 
 # ---------------------------------------------------------------- drive-offload hold rules, called (orc 30 Nov 17:35)
 
-needs_real_planner = pytest.mark.skipif(not REAL_PLANNER.is_file(), reason="orchestrator drive-offload not checked out")
+# The real rules protect everything under ~/.t3, a test's own folder in a T3 worktree included.
+_UNDER_T3 = Path(__file__).resolve().is_relative_to(REAL_HOME / ".t3")
+needs_real_planner = pytest.mark.skipif(
+    _UNDER_T3 or not REAL_PLANNER.is_file(),
+    reason="orchestrator drive-offload not checked out, or this checkout is under ~/.t3, which its rules protect",
+)
 
 
 @pytest.fixture

@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 import uuid
 from collections import Counter
@@ -36,7 +37,8 @@ from .dedupe import (
     merge_existing_chunk_seen,
     resolve_watcher_id,
 )
-from .fallback_replay import DrainGitCache
+from .fallback_replay import DrainGitCache, numeric_importance
+from .held_queue import UnreadableHold, read_hold
 from .ingest_guard import recursive_mcp_output_reason
 from .number_mask import (
     MASKED_FIELDS_KEY,
@@ -46,7 +48,7 @@ from .number_mask import (
     mask_value_for_storage,
     masked_fields,
 )
-from .paths import get_db_path
+from .paths import get_db_path, mkdir_runtime_directory, tighten_private_roots
 from .pause import (
     DEFAULT_PAUSE_SENTINEL_PATH,
     pause_applies_to_label,
@@ -68,6 +70,8 @@ _sleep = time.sleep
 _DEFAULT_DRAIN_BUSY_TIMEOUT_MS = 30000
 _MAX_APSW_BUSY_TIMEOUT_MS = 2_147_483_647
 _DEFAULT_MAX_EVENTS_PER_TRANSACTION = 5
+_BURST_MAX_CYCLES = 5
+_BURST_MAX_SECONDS = 0.5
 _DEFAULT_BURN_MAX_EVENTS_PER_TRANSACTION = 100
 _DEFAULT_POST_COMMIT_YIELD_MS = 10.0
 _DEFAULT_MAX_ENRICHMENT_FILES_PER_CYCLE = 16
@@ -224,6 +228,7 @@ class BurnDrainResult:
     failed_files: int = 0
     checkpoints: int = 0
     held_fallback_events: int = 0
+    unreadable_holds: int = 0
 
 
 @dataclass(frozen=True)
@@ -315,7 +320,7 @@ def _configure_daemon_logging(
 
 
 def _log(path: Path, message: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    mkdir_runtime_directory(path.parent)
     stamp = datetime.now(timezone.utc).isoformat()
     with path.open("a", encoding="utf-8") as handle:
         handle.write(f"{stamp} {message}\n")
@@ -457,7 +462,7 @@ def _open_connection(db_path: Path) -> apsw.Connection:
         # Defer constructor-time PRAGMA optimize/WAL writes. The drain should
         # wait once, visibly, at its own BEGIN IMMEDIATE instead.
         with _without_connection_maintenance_hooks():
-            conn = apsw.Connection(str(db_path))
+            conn = apsw.Connection(str(db_path), flags=apsw.SQLITE_OPEN_READWRITE)
         conn.setbusytimeout(_drain_busy_timeout_ms())
         conn.enableloadextension(True)
         conn.loadextension(sqlite_vec.loadable_path())
@@ -470,10 +475,95 @@ def _open_connection(db_path: Path) -> apsw.Connection:
         raise
 
 
-def _ensure_drain_db_schema(db_path: Path) -> None:
+def _store_identity(path: Path) -> os.stat_result | None:
+    try:
+        return path.stat()
+    except OSError:
+        return None
+
+
+def _same_store(path: Path, identity: os.stat_result | None) -> bool:
+    current = _store_identity(path)
+    return identity is not None and current is not None and os.path.samestat(identity, current)
+
+
+_waiting_for_store: set[Path] = set()
+_seen_stores: set[Path] = set()
+
+
+def _wait_for_store(path: Path, log_path: Path) -> bool:
+    if path not in _waiting_for_store:
+        _log(log_path, "drain waiting for store; queue preserved")
+        _waiting_for_store.add(path)
+    return False
+
+
+def _store_ready(path: Path, log_path: Path) -> bool:
+    """Only a first install may bootstrap. Health files can be redirected or rewritten."""
+    from .queue_io import _sync_directory
+
+    marker = path.with_name(path.name + ".drain-seen")
+    try:
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            info = None
+        if info is None or not info.st_size:
+            if path in _seen_stores:
+                return _wait_for_store(path, log_path)
+            for sign in (marker, Path(f"{path}-wal"), Path(f"{path}-shm"), Path(f"{path}-journal")):
+                try:
+                    sign.lstat()
+                except FileNotFoundError:
+                    continue
+                _seen_stores.add(path)
+                return _wait_for_store(path, log_path)
+            if path.is_symlink():
+                return _wait_for_store(path, log_path)
+            return True
+        _seen_stores.add(path)
+        if not marker.exists():
+            marker.touch(mode=0o600, exist_ok=False)
+            _sync_directory(path.parent)
+    except OSError:
+        return _wait_for_store(path, log_path)
+    if path in _waiting_for_store:
+        _waiting_for_store.remove(path)
+        _log(log_path, "drain store returned; resuming queue")
+    return True
+
+
+def _open_identified_store(path: Path, log_path: Path) -> tuple[apsw.Connection, os.stat_result] | None:
+    # A stat only after opening could label the old connection with the replacement's inode.
+    before = _store_identity(path)
+    if before is None:
+        _wait_for_store(path, log_path)
+        return None
+    try:
+        conn = _open_connection(path)
+    except apsw.CantOpenError:
+        if _store_identity(path) is not None:
+            raise
+        _wait_for_store(path, log_path)
+        return None
+    if _same_store(path, before):
+        return conn, before
+    conn.close()
+    _log(log_path, "drain store identity changed or unknown; stopping before write")
+    return None
+
+
+def _can_retire_queue(path: Path, identity: os.stat_result | None, log_path: Path) -> bool:
+    if _same_store(path, identity):
+        return True
+    _log(log_path, "drain store identity changed or unknown; stopping queue cleanup")
+    return False
+
+
+def _ensure_drain_db_schema(db_path: Path, *, create: bool) -> None:
     from .vector_store import VectorStore
 
-    store = VectorStore(db_path)
+    store = VectorStore(db_path, create=create)
     store.close()
 
 
@@ -494,8 +584,10 @@ def _ensure_drain_db_schema_preserving_queue(
     if not force and not _db_needs_initial_schema(db_path):
         return True
     try:
-        _ensure_drain_db_schema(db_path)
-        return True
+        if not _store_ready(db_path, log_path):
+            return False
+        _ensure_drain_db_schema(db_path, create=not force and not db_path.exists())
+        return _store_ready(db_path, log_path)
     except Exception as exc:
         if not _is_busy_error(exc):
             raise
@@ -868,25 +960,44 @@ def _fallback_replay_marker(event: dict[str, Any], chunk_id: str) -> FallbackRep
     )
 
 
+_reported_holds: dict[Path, tuple[int, ...]] = {}
+
+
+def _report_unreadable_hold(path: Path, log_path: Path) -> None:
+    try:
+        info = path.lstat()
+        signature = (os.getpid(), info.st_ino, info.st_size, info.st_mtime_ns)
+    except OSError:
+        signature = (os.getpid(),)
+    if _reported_holds.get(path) != signature:
+        _log(log_path, f"Cannot read {path.name!r}, leaving both files in place")
+        _reported_holds[path] = signature
+
+
 def _partition_fallbacks(
     path: Path, events: list[dict[str, Any]], log_path: Path, git_cache: DrainGitCache
 ) -> tuple[list[dict[str, Any]], int]:
     """Publish held lines before retiring their copies from the live queue."""
     from .fallback_replay import parse_fallback_file
-    from .queue_io import durable_retire_queue_file
+    from .queue_io import _sync_directory, durable_retire_queue_file
 
     destination = path.with_name(path.name + ".held")
-    previous = [json.loads(line) for line in destination.read_text().splitlines()] if destination.exists() else []
+    try:
+        previous = [event for _, event in read_hold(destination)]
+    except UnreadableHold:
+        _report_unreadable_hold(destination, log_path)
+        raise
     # A crash can leave both copies. Match occurrences, including repeated identical lines.
     published = Counter(json.dumps(event, sort_keys=True) for event in previous)
     ready, held = [], []
-    reason = "previously held"
+    reason = "retry"
     for event in events:
         if published:
             key = json.dumps(event, sort_keys=True)
             if published[key]:
                 published[key] -= 1
                 continue
+        failure = "source"
         try:
             metadata = event.get("metadata")
             if isinstance(metadata, dict) and metadata.get("origin_checked") is True:
@@ -896,17 +1007,23 @@ def _partition_fallbacks(
             if marker:
                 entry = parse_fallback_file(marker.path, git_cache=git_cache)
                 if entry.hold_reason:
+                    failure = "scope" if entry.tracked else "origin"
                     raise ValueError(entry.hold_reason)
                 if entry.tracked and marker.project != entry.project:
+                    failure = "project"
                     raise ValueError("queued project differs from the mapped repository")
-        except Exception as exc:
+        except Exception:
+            reason = failure
             held.append(event)
-            reason = str(exc)
         else:
             ready.append(event)
     count = len(events) - len(ready)
     if count:
-        _rewrite_events_file(destination, previous + held)
+        if held:
+            _rewrite_events_file(destination, previous + held)
+        else:
+            # A visible rename may have survived a failed directory sync on the last pass.
+            _sync_directory(destination.parent)
         if ready:
             _rewrite_events_file(path, ready)
         else:
@@ -1176,7 +1293,7 @@ def _apply_store(conn: apsw.Connection, event: dict[str, Any], probe: _Duplicate
                     "id": chunk_id,
                     "content": content,
                     "tags": json.dumps(tags) if tags else None,
-                    "importance": float(event["importance"]) if event.get("importance") is not None else None,
+                    "importance": numeric_importance(event.get("importance")),
                     "created_at": created_at,
                     "last_seen_at": now,
                 },
@@ -1184,7 +1301,10 @@ def _apply_store(conn: apsw.Connection, event: dict[str, Any], probe: _Duplicate
             _apply_store_supersedes(conn, supersedes, chunk_id)
             marker = _fallback_replay_marker(event, chunk_id)
             return ApplyResult(chunk_id=chunk_id, fallback_markers=(marker,) if marker else ())
-        return ApplyResult(collision_chunk_id=chunk_id)
+        # A fallback ID describes the source, even if the stored row has
+        # since been merged or masked. Marker writeback revalidates the ID.
+        marker = _fallback_replay_marker(event, chunk_id) if str(chunk_id).startswith("fallback-") else None
+        return ApplyResult(collision_chunk_id=chunk_id, fallback_markers=(marker,) if marker else ())
     stored_chunk_id = _insert_or_merge_chunk(
         conn,
         {
@@ -1202,7 +1322,7 @@ def _apply_store(conn: apsw.Connection, event: dict[str, Any], probe: _Duplicate
             "enrich_status": "success",
             "summary": content[:200],
             "tags": json.dumps(tags) if tags else None,
-            "importance": float(event["importance"]) if event.get("importance") is not None else None,
+            "importance": numeric_importance(event.get("importance")),
             "content_hash": _content_hash(content),
             "conversation_id": conversation_id,
             "position": position,
@@ -1555,19 +1675,26 @@ def _apply_watcher_batch_event(
 
 
 def _read_events(path: Path) -> list[dict[str, Any]]:
+    return _read_events_checked(path)[0]
+
+
+def _read_events_checked(path: Path) -> tuple[list[dict[str, Any]], bool]:
     events = []
+    clean = True
     for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         if line.strip():
             try:
                 event = json.loads(line)
             except json.JSONDecodeError as exc:
+                clean = False
                 logger.warning("Skipping malformed JSON in %s:%d: %s", path, lineno, exc)
                 continue
             if isinstance(event, dict):
                 events.append(event)
             else:
+                clean = False
                 logger.warning("Skipping non-object JSON in %s:%d", path, lineno)
-    return events
+    return events, clean
 
 
 def _table_names(conn: apsw.Connection) -> set[str]:
@@ -1773,6 +1900,10 @@ def _select_burn_batch(
             result.held_fallback_events += held_count
             if held_count and not events:
                 continue
+        except UnreadableHold:
+            result.unreadable_holds += 1
+            result.failed_files += 1
+            continue
         except (ValueError, OSError) as exc:
             raise RuntimeError(f"failed to read queue file {path.name}: {exc}") from exc
         if not events:
@@ -1898,7 +2029,7 @@ def burn_drain_once(
     queue_dir = queue_dir or _default_queue_dir()
     log_path = log_path or _default_log_path()
     pause_sentinel_path = pause_sentinel_path or DEFAULT_PAUSE_SENTINEL_PATH
-    queue_dir.mkdir(parents=True, exist_ok=True)
+    mkdir_runtime_directory(queue_dir)
     max_events_per_transaction = max(1, max_events_per_transaction)
     pause_payload, pause_active, _pause_stale = pause_sentinel_state(pause_sentinel_path)
     pause_enrichment = pause_active and pause_applies_to_label(pause_payload, LEGACY_ENRICHMENT_HOLD_LABEL)
@@ -1908,6 +2039,9 @@ def burn_drain_once(
     try:
         _clean_stop_temporaries(queue_dir)
         files = _select_priority_queue_files(list(queue_dir.glob("*.jsonl")), batch_size, cap_enrichment=False)
+        if not _store_ready(db_path, log_path):
+            result.failed_files += len(files)
+            return result
         if not files:
             return result
         git_cache = DrainGitCache()
@@ -1917,7 +2051,7 @@ def burn_drain_once(
             )
         except RuntimeError as exc:
             _log(log_path, f"burn drain failed before transaction: {exc}")
-            result.failed_files = 1
+            result.failed_files += 1
             return result
         result.scanned_files = scanned
         if not batch:
@@ -1954,7 +2088,7 @@ def burn_drain_once(
             log_path,
             context="burn drain failed before transaction",
         ):
-            result.failed_files = len(batch)
+            result.failed_files += len(batch)
             return result
         encoding_metrics = IngestMetrics("drain", queue_telemetry["lane"], all_events)
         precomputed_embeddings = encoding_metrics.run("encode", _precompute_event_embeddings, all_events, embed_fn)
@@ -1965,7 +2099,11 @@ def burn_drain_once(
                 encoding_metrics if schema_attempt == 0 else IngestMetrics("drain", queue_telemetry["lane"], all_events)
             )
             committed_events = []
-            conn = metrics.run("open", _open_connection, db_path)
+            opened = metrics.run("open", _open_identified_store, db_path, log_path)
+            if opened is None:
+                result.failed_files += len(batch)
+                return result
+            conn, opened_store = opened
             telemetry_span = start_writer_span(
                 conn,
                 db_path=db_path,
@@ -2050,10 +2188,10 @@ def burn_drain_once(
                         context="burn drain failed before transaction",
                         force=True,
                     ):
-                        result.failed_files = len(batch)
+                        result.failed_files += len(batch)
                         return result
                     continue
-                result.failed_files = len(batch)
+                result.failed_files += len(batch)
                 _log(log_path, f"burn drain failed; batch preserved: {exc}")
                 return result
             finally:
@@ -2062,7 +2200,10 @@ def burn_drain_once(
                     conn.close()
 
         fallback_markers_to_apply: list[FallbackReplayMarker] = []
-        for path, events in batch:
+        for index, (path, events) in enumerate(batch):
+            if not _can_retire_queue(db_path, opened_store, log_path):
+                result.failed_files += len(batch) - index
+                return result
             rejected = rejected_by_path.get(path, [])
             if rejected:
                 result.failed_files += 1
@@ -2088,6 +2229,9 @@ def burn_drain_once(
                 fallback_markers_to_apply.extend(fallback_markers_by_path.get(path, []))
             except OSError as exc:
                 _log(log_path, f"burn drain committed but could not unlink {path}: {exc}")
+        if fallback_markers_to_apply and not _can_retire_queue(db_path, opened_store, log_path):
+            result.failed_files += 1
+            return result
         _mark_fallback_replays_best_effort(fallback_markers_to_apply, log_path, git_cache=git_cache)
         if result.applied_events or result.skipped_verified_stale:
             _log(
@@ -2112,20 +2256,32 @@ def drain_once(
     pause_sentinel_path: Path | None = None,
     blocked_reporter: Callable[[dict[str, Any]], None] | None = None,
     progress_reporter: Callable[[int], None] | None = None,
+    empty_reporter: Callable[[], None] | None = None,
+    startup_reporter: Callable[[list[Path]], None] | None = None,
+    tail_reporter: Callable[[os.stat_result], None] | None = None,
 ) -> int:
     db_path = db_path or _default_db_path()
     queue_dir = queue_dir or _default_queue_dir()
     log_path = log_path or _default_log_path()
     pause_sentinel_path = pause_sentinel_path or DEFAULT_PAUSE_SENTINEL_PATH
-    queue_dir.mkdir(parents=True, exist_ok=True)
+    mkdir_runtime_directory(queue_dir)
     pause_payload, pause_active, _pause_stale = pause_sentinel_state(pause_sentinel_path)
     pause_enrichment = pause_active and pause_applies_to_label(pause_payload, LEGACY_ENRICHMENT_HOLD_LABEL)
 
     lock_fd = _acquire_queue_lock(queue_dir)
     try:
         _clean_stop_temporaries(queue_dir)
-        files = _select_priority_queue_files(list(queue_dir.glob("*.jsonl")), batch_size)
+        # glob can suppress a directory read error. Only a successful listing before
+        # priority/batch filtering can prove that the queue was empty.
+        queued = [queue_dir / name for name in os.listdir(queue_dir) if name.endswith(".jsonl")]
+        if startup_reporter is not None:
+            startup_reporter(queued)
+        files = _select_priority_queue_files(queued, batch_size)
+        if not _store_ready(db_path, log_path):
+            return 0
         if not files:
+            if not queued and empty_reporter is not None:
+                empty_reporter()
             _record_drain_unblocked(db_path, log_path, blocked_reporter)
             return 0
         _log(log_path, f"queue_depth={len(files)}")
@@ -2134,13 +2290,19 @@ def drain_once(
         collisions_dropped = 0
         # Each file commits separately. Share Git observations only for this drain pass.
         git_cache = DrainGitCache()
+        # Only a fully successful pass can request a faster return. Each file
+        # starts ineligible so a break, early continue or exception fails closed.
+        clean_pass = not pause_active
+        tail_store = None
         remaining_files = batch_size
         for path in files:
             if remaining_files <= 0:
                 break
             remaining_files -= 1
+            previous_clean = clean_pass
+            clean_pass = False
             try:
-                events = _read_events(path)
+                events, clean_input = _read_events_checked(path)
             except (UnicodeDecodeError, OSError) as exc:
                 _quarantine_file(path, log_path, exc)
                 continue
@@ -2148,7 +2310,10 @@ def drain_once(
                 _unlink_processed_file(path, log_path)
                 continue
             try:
-                events, _ = _partition_fallbacks(path, events, log_path, git_cache)
+                events, held = _partition_fallbacks(path, events, log_path, git_cache)
+            except UnreadableHold:
+                remaining_files += 1
+                continue
             except (OSError, ValueError) as exc:
                 _log(log_path, f"could not move held lines from {path.name}: {exc}")
                 continue
@@ -2184,6 +2349,11 @@ def drain_once(
             ):
                 break
 
+            if tail_reporter and watcher_batch and remaining_events and tail_store is None:
+                try:
+                    tail_store = db_path.stat()
+                except OSError:
+                    previous_clean = False
             stop_draining = False
             encoding_metrics = IngestMetrics("drain", queue_telemetry["lane"], events_to_apply)
             precomputed_embeddings = encoding_metrics.run(
@@ -2206,7 +2376,11 @@ def drain_once(
                 )
                 committed_events = []
                 try:
-                    conn = metrics.run("open", _open_connection, db_path)
+                    opened = metrics.run("open", _open_identified_store, db_path, log_path)
+                    if opened is None:
+                        stop_draining = True
+                        break
+                    conn, opened_store = opened
                     telemetry_span = start_writer_span(
                         conn,
                         db_path=db_path,
@@ -2240,7 +2414,6 @@ def drain_once(
                         if result.chunk_id:
                             committed_events.append(event)
                             store_chunk_ids.append(result.chunk_id)
-                            fallback_markers.extend(result.fallback_markers)
                             content = str(_event_payload(event).get("content") or "").strip()
                             embedding_bytes = precomputed_embeddings.get(content)
                             if embedding_bytes:
@@ -2252,6 +2425,7 @@ def drain_once(
                                     embedding_bytes,
                                     content=content,
                                 )
+                        fallback_markers.extend(result.fallback_markers)
                         if result.collision_chunk_id:
                             collision_ids.append(result.collision_chunk_id)
                         attempt_drained += 1
@@ -2267,6 +2441,9 @@ def drain_once(
                     # journal_size_limit and the scheduled wal-checkpoint job reclaim
                     # disk later. The except keeps a busy checkpoint non-fatal.
                     metrics.run("checkpoint", _post_commit_checkpoint, conn, db_path, log_path)
+                    if not _can_retire_queue(db_path, opened_store, log_path):
+                        stop_draining = True
+                        break
                     drained += attempt_drained
                     collisions_dropped += len(collision_ids)
                     for chunk_id in collision_ids:
@@ -2289,10 +2466,22 @@ def drain_once(
                     else:
                         queue_cleanup_succeeded = _unlink_processed_file(path, log_path)
                     if queue_cleanup_succeeded:
+                        if fallback_markers and not _can_retire_queue(db_path, opened_store, log_path):
+                            stop_draining = True
+                            break
                         _mark_fallback_replays_best_effort(fallback_markers, log_path, git_cache=git_cache)
                     yield_seconds = _post_commit_yield_seconds()
                     if yield_seconds > 0:
                         _sleep(yield_seconds)
+                    clean_pass = (
+                        previous_clean
+                        and clean_input
+                        and not held
+                        and not attempt
+                        and queue_cleanup_succeeded
+                        and not collision_ids
+                        and len(committed_events) == len(events_to_apply)
+                    )
                     if _is_enrichment_queue_file(path) and _has_high_priority_queue_files(queue_dir):
                         stop_draining = True
                     break
@@ -2335,6 +2524,8 @@ def drain_once(
 
     if drained:
         _log(log_path, f"drained={drained} collisions_dropped={collisions_dropped}")
+    if clean_pass and tail_store is not None and tail_reporter:
+        tail_reporter(tail_store)
     return drained
 
 
@@ -2356,7 +2547,7 @@ def _write_drain_health(
     }
     if state:
         payload.update(state)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    mkdir_runtime_directory(path.parent)
     tmp_path = path.with_suffix(".tmp")
     tmp_path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
     tmp_path.replace(path)
@@ -2438,7 +2629,7 @@ def replay_fallbacks_on_start(*, log_path: Path | None = None) -> dict[str, Any]
     """Sweep the brain_store fallback queue onto the durable queue, once, at startup.
 
     Returns the receipt, or None when the sweep is switched off. Enqueue-only: the
-    drain loop that runs next is what commits these and marks the files stored.
+    drain loop that commits these and marks the files stored.
     """
     if not _fallback_replay_on_start_enabled():
         return None
@@ -2476,7 +2667,28 @@ def run_daemon(
     last_progress_at = _last_progress_at(health_path, datetime.now(timezone.utc))
     drain_cycles = 0
     drained_total = 0
-    swept = False
+    drain_started_at = datetime.now(timezone.utc).isoformat()
+    startup_notes: set[Path] | None = None
+    sweep_state = "pending" if replay_fallbacks_fn or _fallback_replay_on_start_enabled() else "disabled"
+
+    def observe_startup_queue(queued: list[Path]) -> None:
+        # Follow only the original notes across batches. Later arrivals and
+        # paused enrichment must not postpone recovery indefinitely.
+        nonlocal startup_notes
+        if startup_notes is None:
+            startup_notes = {path for path in queued if not _is_enrichment_queue_file(path)}
+        else:
+            startup_notes.intersection_update(queued)
+
+    def sweep() -> None:
+        nonlocal sweep_state
+        try:
+            (replay_fallbacks_fn or replay_fallbacks_on_start)()
+            sweep_state = "finished"
+        except Exception:
+            sweep_state = "failed"
+            logger.warning("Fallback replay sweep failed at drain start; continuing to drain", exc_info=True)
+
     cycle_state: dict[str, Any] = {"state": "ok", "reason": ""}
     last_cycle_error_log_monotonic: float | None = None
     suppressed_cycle_errors = 0
@@ -2484,6 +2696,18 @@ def run_daemon(
     queue_progress_state: dict[str, Any] | None = None
 
     last_commit_report: float | None = None
+    next_idle_snapshot: float | None = None
+
+    burst_cycles = 0
+    burst_started = 0.0
+
+    def report_tail(identity: os.stat_result) -> None:
+        nonlocal tail_store
+        tail_store = identity
+
+    def report_empty() -> None:
+        nonlocal empty
+        empty = True
 
     def report_progress(processed: int) -> None:
         nonlocal last_progress_at, last_commit_report
@@ -2496,6 +2720,7 @@ def run_daemon(
                 health_path,
                 drain_cycles=drain_cycles,
                 drained_total=drained_total + processed,
+                state={"fallback_replay": sweep_state, "drain_started_at": drain_started_at},
                 last_progress_at=last_progress_at,
             )
             last_commit_report = now
@@ -2503,38 +2728,43 @@ def run_daemon(
             logger.debug("Failed to write drain commit progress", exc_info=True)
 
     def report_state(state: dict[str, Any]) -> None:
-        nonlocal cycle_state
+        nonlocal cycle_state, next_idle_snapshot
+        next_idle_snapshot = None
         cycle_state = state
         _write_drain_health(
             health_path,
             drain_cycles=drain_cycles,
             drained_total=drained_total,
             last_progress_at=last_progress_at,
-            state=cycle_state,
+            state={**cycle_state, "fallback_replay": sweep_state, "drain_started_at": drain_started_at},
         )
 
     while True:
         if max_cycles is not None and drain_cycles >= max_cycles:
             return
-        # INSIDE the loop guard, not before it. Run ahead of the bound, `max_cycles=0` stopped being
-        # a no-op: it enqueued up to the replay limit, moved fallback markers and appended durable
-        # queue work, then returned without draining any of it. `max_cycles` gates every side effect.
-        # Still once, and still before the first drain cycle -- that part is the feature.
-        if not swept:
-            swept = True
-            # A sweep that fails must never take the drain down with it.
-            try:
-                (replay_fallbacks_fn or replay_fallbacks_on_start)()
-            except Exception:
-                logger.warning("Fallback replay sweep failed at drain start; continuing to drain", exc_info=True)
+        if not drain_cycles:
+            tighten_private_roots()
+        if not burst_cycles:
+            burst_started = time.monotonic()
+        burst_cycles += 1
+        tail_store = None
+        empty = False
+        previous_progress = last_progress_at
         try:
             cycle_state = {"state": "ok", "reason": ""}
             if drain_once_fn is drain_once:
                 drained = drain_once_fn(
-                    batch_size=batch_size, blocked_reporter=report_state, progress_reporter=report_progress
+                    batch_size=batch_size,
+                    blocked_reporter=report_state,
+                    progress_reporter=report_progress,
+                    empty_reporter=report_empty,
+                    tail_reporter=report_tail,
+                    startup_reporter=observe_startup_queue if sweep_state == "pending" else None,
                 )
             else:
                 drained = drain_once_fn(batch_size=batch_size)
+                if not drained:
+                    observe_startup_queue([])
         except Exception as exc:
             drained = 0
             cycle_state = {"state": "drain_error", "reason": f"{type(exc).__name__}: {exc}"}
@@ -2566,22 +2796,61 @@ def run_daemon(
             ):
                 queue_progress_state, queue_count = _queue_progress_state(_default_queue_dir(), now, last_progress_at)
                 last_queue_scan_monotonic = monotonic_now
-                if queue_count == 0:
+                if queue_count != 0:
+                    empty = False
+                else:
                     last_progress_at = now
                     last_queue_scan_monotonic = None
             if cycle_state["state"] == "ok" and queue_progress_state is not None:
                 cycle_state = queue_progress_state
+        if (
+            sweep_state == "pending"
+            and cycle_state["state"] not in {"drain_blocked", "drain_error"}
+            # A stuck initial file plus steady arrivals can keep every pass
+            # productive forever. Give the initial backlog at most 32 passes.
+            and (startup_notes == set() or not drained or drain_cycles + 1 >= 32)
+        ):
+            sweep_state = "running"
+            try:
+                threading.Thread(target=sweep, name="fallback-replay", daemon=True).start()
+            except RuntimeError:
+                sweep_state = "failed"
+                logger.warning("Could not start fallback replay", exc_info=True)
         drain_cycles += 1
-        try:
-            _write_drain_health(
-                health_path,
-                drain_cycles=drain_cycles,
-                drained_total=drained_total,
-                last_progress_at=last_progress_at,
-                state=cycle_state,
-            )
-        except OSError:
-            logger.debug("Failed to write drain health snapshot", exc_info=True)
+        # Arm the quiet interval only after publishing a healthy empty cycle.
+        # Work, failures and the first empty cycle after either always publish.
+        idle = empty and not drained and cycle_state["state"] == "ok"
+        if (
+            not idle
+            or last_progress_at != previous_progress
+            or next_idle_snapshot is None
+            or time.monotonic() >= next_idle_snapshot
+        ):
+            try:
+                _write_drain_health(
+                    health_path,
+                    drain_cycles=drain_cycles,
+                    drained_total=drained_total,
+                    last_progress_at=last_progress_at,
+                    state={**cycle_state, "fallback_replay": sweep_state, "drain_started_at": drain_started_at},
+                )
+                next_idle_snapshot = time.monotonic() + 5.0 if idle else None
+            except OSError:
+                next_idle_snapshot = None
+                logger.debug("Failed to write drain health snapshot", exc_info=True)
+        if (
+            tail_store is not None
+            and cycle_state["state"] == "ok"
+            and burst_cycles < _BURST_MAX_CYCLES
+            and time.monotonic() - burst_started < _BURST_MAX_SECONDS
+        ):
+            try:
+                _, paused, _ = pause_sentinel_state(DEFAULT_PAUSE_SENTINEL_PATH, strict=True)
+                if not paused and os.path.samestat(tail_store, _default_db_path().stat()):
+                    continue
+            except (OSError, ValueError):
+                logger.debug("Cannot confirm drain burst conditions", exc_info=True)
+        burst_cycles = 0
         sleep_fn(interval)
 
 

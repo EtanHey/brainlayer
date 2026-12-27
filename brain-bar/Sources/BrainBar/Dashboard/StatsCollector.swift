@@ -334,16 +334,11 @@ final class StatsCollector: ObservableObject {
         self.watcherProcessProbe = watcherProcessProbe
         let defaultActivityWindowMinutes = Self.defaultActivityWindowMinutes
         let defaultBucketCount = Self.defaultBucketCount
-        self.dashboardStatsProvider = dashboardStatsProvider ?? {
-            let backgroundDatabase = BrainDatabase(path: dbPath, openConfiguration: databaseOpenConfiguration)
-            defer { backgroundDatabase.close() }
-            backgroundDatabase.reopenIfNeeded()
-            return try backgroundDatabase.dashboardStats(
-                activityWindowMinutes: defaultActivityWindowMinutes,
-                bucketCount: defaultBucketCount,
-                includeSignalCoverage: false
-            )
-        }
+        let menuReader = BrainDatabase.MenuStatsReader(
+            path: dbPath, openConfiguration: databaseOpenConfiguration,
+            activityWindowMinutes: defaultActivityWindowMinutes, bucketCount: defaultBucketCount
+        )
+        self.dashboardStatsProvider = dashboardStatsProvider ?? { try menuReader.refresh() }
         let coverageCounter = SignalCoverageCounter(path: dbPath, openConfiguration: databaseOpenConfiguration)
         self.signalCoverageProvider = { includeTextCounts in
             if let signalCoverageProvider {

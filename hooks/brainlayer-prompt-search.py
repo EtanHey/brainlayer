@@ -1377,7 +1377,14 @@ def record_prompt_event(log_path, session_id, prompt, **fields):
 def append_event(log_path, fields):
     """Best-effort: `fields` is called in here, so a prompt that cannot be encoded only loses its row."""
     try:
-        Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+        parent = Path(log_path).parent
+        if hasattr(paths, "mkdir_runtime_directory"):
+            paths.mkdir_runtime_directory(parent)
+        else:  # A copied hook may run against the preceding keg.
+            root = Path.home() / ".local/share/brainlayer"
+            if parent == root or root in parent.parents:
+                root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            parent.mkdir(parents=True, exist_ok=True)
         with open(log_path, "a", encoding="utf-8") as f:
             f.write(json.dumps({**fields(), "timestamp": datetime.now(timezone.utc).isoformat()}) + "\n")
     except (OSError, ValueError, TypeError):

@@ -1,0 +1,458 @@
+"""A search limited to dates, through the calls the BrainBar helper makes, on invented notes."""
+
+import asyncio
+import json
+import random
+import time
+from pathlib import Path
+
+import pytest
+
+from brainlayer import search_profile, search_repo
+from tests import test_flat_binary_search as flat_tests
+from tests.test_flat_binary_search import QUERY, add, binary
+from tests.test_fts_tagged import _add, _page_visits
+
+store = flat_tests.store
+CASES = json.loads((Path(__file__).parent / "fixtures/date_range/cases.json").read_text())
+DAY = CASES["day"]
+AWAY = [-x for x in QUERY]
+
+
+@pytest.fixture(autouse=True)
+def clock(monkeypatch):
+    monkeypatch.setenv("TZ", CASES["zone"])
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+@pytest.fixture
+def ask(store, monkeypatch):
+    """One brain_search as the helper asks it. Gives the ids, or the text of an error."""
+    from brainlayer.mcp import search_handler
+
+    class Model:
+        def embed_query(self, _text):
+            return QUERY
+
+    monkeypatch.setattr(search_handler, "_get_vector_store", lambda: store)
+    monkeypatch.setattr(search_handler, "_get_embedding_model", Model)
+
+    def ask(query, **arguments):
+        found = asyncio.run(
+            search_handler._brain_search(
+                query=query,
+                consumer="orchestrator",
+                allow_helper_route=False,
+                brainbar_helper_fast_profile=True,
+                **{"source": "all", "num_results": 50, **arguments},
+            )
+        )
+        if isinstance(found, tuple):
+            return {item["chunk_id"] for item in found[1].get("results", [])}
+        return found.content[0].text if hasattr(found, "content") else [item.text for item in found]
+
+    return ask
+
+
+@pytest.fixture
+def midnight(store):
+    """One note for each way a time has been stored, around both ends of one day."""
+    with store.conn:
+        for i, case in enumerate(CASES["stored"]):
+            add(store, f"note-{i}", created_at=case["value"])
+        store.build_binary_index()
+    return {f"note-{i}" for i, case in enumerate(CASES["stored"]) if case["inside"]}
+
+
+def test_words_and_meaning_find_exactly_the_notes_of_the_day(store, midnight, ask):
+    dates = {"date_from": DAY, "date_to": DAY}
+    assert ask("synthetic", **dates) == midnight  # both together
+    assert set(binary(store, 50, **dates)["ids"][0]) == midnight
+    by_words = store.hybrid_search(None, "synthetic", n_results=50, brainbar_helper_fast_profile=True, **dates)
+    assert set(by_words["ids"][0]) == midnight
+    assert set(store.search(QUERY, n_results=50, **dates)["ids"][0]) == midnight
+    assert set(store.search(query_text="synthetic", n_results=50, **dates)["ids"][0]) == midnight
+
+
+def test_a_note_asked_for_by_id_obeys_the_dates(store, midnight, ask):
+    for i, case in enumerate(CASES["stored"]):
+        assert (ask(f"note-{i}", date_from=DAY, date_to=DAY) == {f"note-{i}"}) == case["inside"], case
+
+
+def test_one_end_only_and_no_date(store, midnight, ask):
+    assert ask("synthetic", date_from="2026-12-21") | ask("synthetic", date_to="2026-12-19") | midnight == ask(
+        "synthetic"
+    ) - {f"note-{i}" for i, case in enumerate(CASES["stored"]) if case["value"] in ("", "unknown", "now", None)}
+
+
+@pytest.mark.parametrize("dates", [{"date_from": "last week"}, {"date_to": ""}, {"date_to": "2026-13-01"}])
+def test_a_wrong_date_is_an_error_and_not_an_empty_answer(store, midnight, ask, dates):
+    for query in ("synthetic", "how did i do this", "note-1", "search_repo.py"):
+        assert "must be a day (2026-12-20) or a time (2026-12-20T14:30)" in ask(query, **dates)
+    assert "is after date_to" in ask("synthetic", date_from="2026-12-21", date_to=DAY)
+
+
+ROUTES = ["search_repo.py", "search_repo.py broken", "where was i", "how did i do this", "history of this"]
+
+
+@pytest.mark.parametrize("query", ROUTES)
+@pytest.mark.parametrize(
+    "limit",
+    [{"date_from": DAY}, {"date_to": DAY}, {"tag": "wanted"}, {"importance_min": 7}, {"source": "claude_code"}],
+    ids=lambda limit: next(iter(limit)),
+)
+def test_a_special_route_never_drops_a_filter(store, monkeypatch, ask, query, limit):
+    from brainlayer.mcp import search_handler
+
+    async def special(*args, **kwargs):
+        return ["special route"]
+
+    for route in ("_think", "_recall", "_current_context", "_file_timeline", "_regression"):
+        monkeypatch.setattr(search_handler, route, special)
+    monkeypatch.setattr(search_handler, "_current_context", special)
+    with store.conn:
+        add(store, "inside", created_at="2026-12-20T09:00:00Z", tags=["wanted"], importance=9)
+        add(store, "early", created_at="2026-12-01T09:00:00Z", tags=["other"], importance=1)
+        add(store, "late", created_at="2026-12-24T09:00:00Z", tags=["other"], importance=1)
+        store.conn.execute("UPDATE chunks SET source = 'youtube' WHERE id <> 'inside'")
+        store.build_binary_index()
+    outside = {"date_from": {"early"}, "date_to": {"late"}}.get(next(iter(limit)), {"early", "late"})
+    assert ask(query, **limit) == {"inside", "early", "late"} - outside
+
+
+@pytest.mark.parametrize("query", ROUTES)
+def test_without_a_filter_the_special_routes_answer_as_before(store, monkeypatch, query):
+    from brainlayer.mcp import search_handler
+
+    taken = []
+
+    def route(name):
+        async def special(*args, **kwargs):
+            taken.append(name)
+            return []
+
+        return special
+
+    for name in ("_think", "_recall", "_current_context", "_file_timeline", "_regression", "_search"):
+        monkeypatch.setattr(search_handler, name, route(name))
+    for source in ("all", None):
+        asyncio.run(search_handler._brain_search(query=query, source=source, allow_helper_route=False))
+    assert taken and "_search" not in taken
+
+
+def test_a_narrow_range_is_ranked_whole_behind_thousands_of_nearer_notes(store):
+    from brainlayer._helpers import serialize_f32
+
+    with store.conn:
+        for i in range(5):
+            add(store, f"wanted-{i}", AWAY, created_at="2026-12-20T09:00:00Z")
+        store.build_binary_index()
+        nearer = serialize_f32(QUERY)
+        store.conn.executemany(
+            "INSERT INTO chunk_vectors_binary VALUES (?, vec_quantize_binary(?))",
+            ((f"nearer-{i}", nearer) for i in range(4096)),
+        )
+    with search_profile.collect() as stages:
+        found = binary(store, 5, date_from=DAY, date_to=DAY)
+    assert set(found["ids"][0]) == {f"wanted-{i}" for i in range(5)}
+    assert "flatFallback" not in stages and stages["retry"] == 0
+    assert binary(store, 5, date_from="2026-12-21")["ids"] == [[]]
+
+
+def test_a_wide_range_is_not_looked_up_note_by_note(store, monkeypatch):
+    from brainlayer import flat_binary
+
+    monkeypatch.setattr(flat_binary, "_SELECTED_LIMIT", 2)
+    for i in range(3):
+        add(store, str(i), created_at="2026-12-20T09:00:00Z")
+    store.build_binary_index()
+    reader = store._get_read_conn()
+    assert flat_binary._date_rows(reader, (DAY, DAY)) is None
+    assert binary(store, 2, date_from=DAY, date_to=DAY)["ids"] == [["2", "1"]]
+
+
+def test_a_common_tag_with_a_narrow_range_ranks_the_range(store, monkeypatch):
+    from brainlayer import flat_binary
+
+    monkeypatch.setattr(flat_binary, "_SELECTED_LIMIT", 2)
+    with store.conn:
+        for i in range(500):
+            add(store, f"nearer-{i}", tags=["common"], created_at="2026-12-01T09:00:00Z")
+        add(store, "wanted", AWAY, tags=["common"], created_at="2026-12-20T09:00:00Z")
+        add(store, "untagged", AWAY, created_at="2026-12-20T09:00:00Z")
+        store.build_binary_index()
+    assert binary(store, 5, tag_filter="common", date_from=DAY)["ids"] == [["wanted"]]
+
+
+def test_a_second_filter_loses_nothing_past_the_old_stop(store):
+    """Attempt 18 ranked every note of a tag but read only the first 4,096."""
+    with store.conn:
+        for i in range(5):
+            add(store, f"wanted-{i}", AWAY, tags=["Rare"], project="keep")
+        for i in range(4100):
+            add(store, f"nearer-{i}", tags=["Rare"], project="drop")
+        store.build_binary_index()
+    with search_profile.collect() as stages:
+        found = binary(store, 5, tag_filter="Rare", project_filter="keep")
+    assert set(found["ids"][0]) == {f"wanted-{i}" for i in range(5)}
+    assert "flatFallback" not in stages
+
+
+def test_a_bad_memory_copy_is_dropped_by_the_selected_path_too(store):
+    from brainlayer import flat_binary
+
+    add(store, "needle", tags=["Rare"])
+    store.build_binary_index()
+    assert binary(store, tag_filter="Rare")["ids"] == [["needle"]]
+    flat_binary._snapshot.matrix.rowids[0] += 1
+    with search_profile.collect() as stages:
+        assert binary(store, tag_filter="Rare")["ids"] == [["needle"]]
+    assert stages["flatFallback"] == "mapping"
+    with search_profile.collect() as stages:
+        assert binary(store, tag_filter="Rare")["ids"] == [["needle"]]
+    assert stages["flat"] == "load" and "flatFallback" not in stages
+
+
+def _by_words(store, query, *, whole=False, **filters):
+    """The word search alone. ``whole`` ranks every note with the words and then drops those of other days."""
+    search_repo.clear_hybrid_search_cache()
+    with pytest.MonkeyPatch.context() as patch, search_profile.collect() as stages:
+        patch.setattr(search_repo, "_BRAINBAR_HELPER_FTS_BUDGET_MS", 60_000)
+        if whole:
+            patch.setattr(search_repo, "_DATED_FTS_MAX_ROWS", -1)
+        found = store.hybrid_search(None, query, n_results=5, brainbar_helper_fast_profile=True, **filters)
+    assert "ftsInterrupted" not in stages
+    return found["ids"][0]
+
+
+def test_a_common_word_in_a_short_range_reads_few_pages(store):
+    """Counts work, not time: in a large store the whole ranking runs into the time limit and loses notes."""
+    _add(
+        store,
+        [
+            {
+                "id": f"note-{i:04d}",
+                "content": f"timeout entry{i} " + "padding " * (i % 40),
+                "created_at": "2026-12-20T09:00:00Z" if i in (100, 300, 500) else "2026-12-01T09:00:00Z",
+            }
+            for i in range(600)
+        ],
+    )
+    _by_words(store, "warm", date_from=DAY)
+    found, visits = _page_visits(store, lambda: _by_words(store, "timeout", date_from=DAY))
+    slow, all_visits = _page_visits(store, lambda: _by_words(store, "timeout", date_from=DAY, whole=True))
+    assert found == slow and set(found) == {"note-0100", "note-0300", "note-0500"}
+    assert 3 * visits < all_visits, (visits, all_visits)
+
+
+def test_starting_from_the_dates_gives_the_answer_of_the_whole_ranking(store):
+    rng = random.Random(26)
+    words = ["alpha", "beta", "gamma", "delta", "rare"]
+    formats = [
+        "{day}T{hour:02d}:30:00Z",
+        "{day} {hour:02d}:30:00",
+        "{day}T{hour:02d}:30:00",
+        "{day}T{hour:02d}:30:00.5+02:00",
+    ]
+    _add(
+        store,
+        [
+            {
+                "id": f"note-{i:03d}",
+                "content": " ".join(rng.choices(words, [40, 30, 20, 10, 1], k=rng.randint(1, 30))),
+                "tags": json.dumps(rng.sample(["office", "rare", "home"], 2)),
+                "project": rng.choice(["a", "b"]),
+                "importance": rng.randint(1, 9),
+                "created_at": rng.choice(formats).format(
+                    day=f"2026-12-{rng.randint(1, 28):02d}", hour=rng.randint(0, 23)
+                ),
+            }
+            for i in range(400)
+        ],
+    )
+    answered = 0
+    for _ in range(60):
+        first = rng.randint(1, 28)
+        filters = {"date_from": f"2026-12-{first:02d}", "date_to": f"2026-12-{rng.randint(first, 28):02d}"}
+        filters.pop(rng.choice(["date_from", "date_to", "none"]), None)
+        for name, values in {"tag_filter": ["rare"], "project_filter": ["a"], "importance_min": [6]}.items():
+            if rng.random() < 0.3:
+                filters[name] = rng.choice(values)
+        query = " ".join(rng.sample(words, rng.randint(1, 3)))
+        found = _by_words(store, query, **filters)
+        assert found == _by_words(store, query, whole=True, **filters), (query, filters)
+        answered += bool(found)
+    assert answered > 40
+
+
+def test_a_dated_note_without_its_pointer_is_still_found(store):
+    _add(store, [{"id": i, "content": "timeout", "created_at": "2026-12-20T09:00:00Z"} for i in ("one", "two")])
+    store.conn.execute("DELETE FROM chunk_fts_rowids WHERE chunk_id = 'two'")
+    assert set(_by_words(store, "timeout", date_from=DAY)) == {"one", "two"}
+
+
+def test_without_a_date_no_dated_code_runs(store, monkeypatch, ask):
+    from brainlayer import flat_binary
+
+    def unexpected(*args):
+        pytest.fail("a search without a date looked for dated notes")
+
+    monkeypatch.setattr(flat_binary, "_date_rows", unexpected)
+    add(store, "needle")
+    store.build_binary_index()
+    traced = []
+    reader = store._get_read_conn()
+    reader.set_exec_trace(lambda _cursor, sql, _params: traced.append(sql) or True)
+    try:
+        assert ask("synthetic") == {"needle"}
+    finally:
+        reader.set_exec_trace(None)
+    assert traced and not any("julianday" in sql for sql in traced)
+
+
+@pytest.fixture
+def helper(store, ask):
+    """What the helper sends to BrainBar for one brain_search."""
+    from brainlayer.brainbar_hybrid_helper import HybridSearchHelper
+
+    process = HybridSearchHelper(socket_path=Path("/nonexistent/helper.sock"), db_path=store.db_path)
+
+    def send(query, **arguments):
+        arguments = {"query": query, "consumer": "orchestrator", **arguments}
+        return process._handle_request({"method": "brain_search", "arguments": arguments})
+
+    return send
+
+
+@pytest.mark.parametrize("limit", [{"date_from": DAY}, {"tag": "wanted"}], ids=lambda limit: next(iter(limit)))
+@pytest.mark.parametrize("detail", ["compact", "full"])
+@pytest.mark.parametrize("nearby", [False, True], ids=["nothing by meaning", "one note by meaning"])
+def test_a_limited_search_that_was_cut_says_so(store, helper, monkeypatch, limit, detail, nearby):
+    with store.conn:
+        for i in range(3):
+            add(store, f"word-{i}", created_at="2026-12-20T09:00:00Z", tags=["wanted"])
+        store.build_binary_index()
+        keep = "'word-0'" if nearby else "''"
+        store.conn.execute(f"DELETE FROM chunk_vectors_binary WHERE chunk_id <> {keep}")
+    monkeypatch.setattr(search_repo, "_BRAINBAR_HELPER_FTS_BUDGET_MS", 0)
+    metadata = helper("synthetic", detail=detail, **limit)["metadata"]
+    # BrainBar writes the notice from this, and searches itself if there is no note.
+    assert metadata["fts_incomplete"] is metadata["structuredContent"]["fts_incomplete"] is True
+    assert metadata["structuredContent"]["total"] == nearby
+
+    # The cut answer is not kept, and a whole one carries no notice.
+    monkeypatch.setattr(search_repo, "_BRAINBAR_HELPER_FTS_BUDGET_MS", 60_000)
+    metadata = helper("synthetic", detail=detail, **limit)["metadata"]
+    assert metadata["structuredContent"]["total"] == 3
+    assert "fts_incomplete" not in metadata and "fts_incomplete" not in metadata["structuredContent"]
+
+
+@pytest.mark.parametrize("limit", [{"date_from": DAY}, {"tag_filter": "wanted"}], ids=lambda limit: next(iter(limit)))
+def test_an_answer_of_the_fallback_scan_is_not_remembered(store, limit):
+    """A busy scan slot sends the search to MATCH, which looks at the nearest 4,096 notes of all days."""
+    from brainlayer import flat_binary
+    from brainlayer._helpers import serialize_f32
+
+    with store.conn:
+        add(store, "wanted", AWAY, created_at="2026-12-20T09:00:00Z", tags=["wanted"])
+        for i in range(5):
+            add(store, f"any-{i}", created_at="2026-12-01T09:00:00Z")
+        store.build_binary_index()
+        nearer = serialize_f32(QUERY)
+        store.conn.executemany(
+            "INSERT INTO chunk_vectors_binary VALUES (?, vec_quantize_binary(?))",
+            ((f"nearer-{i}", nearer) for i in range(4096)),
+        )
+
+    def search(**filters):
+        with search_profile.collect() as stages:
+            found = store.hybrid_search(QUERY, "absentword", n_results=5, brainbar_helper_fast_profile=True, **filters)
+        return found["ids"][0], stages
+
+    with flat_binary._scan_lock:
+        ids, stages = search(**limit)
+        assert ids == [] and stages["flatFallback"] == "busy"
+        whole, _ = search()
+    ids, stages = search(**limit)
+    assert ids == ["wanted"] and "c" not in stages
+    ids, stages = search(**limit)
+    assert ids == ["wanted"] and stages["c"] == 1
+    # Without a filter MATCH gives the same notes, so that answer is still remembered.
+    again, stages = search()
+    assert again == whole and "c" in stages
+
+
+@pytest.mark.parametrize("limit", [{}, {"tag": "wanted"}, {"importance_min": 7}], ids=["none", "tag", "importance"])
+def test_a_file_asked_for_by_path_keeps_its_timeline(store, ask, limit):
+    """An edit is known only from file_interactions: no note names the file, so a word search cannot find it."""
+    add(store, "note", tags=["wanted"], importance=9)
+    store.build_binary_index()
+    store.conn.execute(
+        "INSERT INTO file_interactions(file_path, timestamp, session_id, action, project)"
+        " VALUES ('src/lantern.py', '2026-12-20T09:00:00Z', 'session-1', 'edit', 'hybrid-test')"
+    )
+    from brainlayer.mcp import search_handler
+
+    found = asyncio.run(
+        search_handler._brain_search(
+            query="lantern", file_path="src/lantern.py", consumer="orchestrator", allow_helper_route=False, **limit
+        )
+    )
+    parts = found[0] if isinstance(found, tuple) else found
+    assert "**edit** `src/lantern.py`" in "\n".join(part.text for part in parts)
+    # The timeline knows no dates, so with a date the question is an ordinary search.
+    assert ask("synthetic", file_path="src/lantern.py", date_from=DAY, **limit) == set()
+
+
+@pytest.mark.parametrize(
+    "limit, used",
+    [
+        ({}, None),
+        ({"source": "all"}, None),
+        ({"source": "claude_code"}, [None, None, None, "claude_code", None]),
+        ({"importance_min": 0}, [None, None, None, None, 0]),
+        (
+            {"tag": "wanted", "date_from": DAY, "date_to": DAY, "source": "claude_code", "importance_min": 7},
+            ["wanted", "2026-12-19T22:00:00Z", "2026-12-20T21:59:59Z", "claude_code", 7],
+        ),
+        ({"tag": "wanted"}, ["wanted", None, None]),
+        (
+            {"date_from": "2026-12-19T22:00:00Z", "date_to": "2999-12-31T23:59:59-05:00"},
+            [None, "2026-12-19T22:00:00Z", "3000-01-01T04:59:59Z"],
+        ),
+        ({"tag": "wanted", "date_to": "2026-12-20"}, ["wanted", None, "2026-12-20T21:59:59Z"]),
+    ],
+)
+def test_the_helper_says_which_limits_it_used(store, helper, limit, used):
+    add(store, "needle", created_at="2026-12-20T09:00:00Z", tags=["wanted"], importance=8)
+    store.build_binary_index()
+    metadata = helper("synthetic", **limit)["metadata"]
+    assert metadata["structuredContent"]["total"] == 1
+    # BrainBar trusts the answer to such a question only with this. An older helper cannot send it.
+    assert metadata.get("limits") == used
+    wrong = helper("synthetic", **{**limit, "date_from": "monday"})
+    assert wrong["isError"] and "limits" not in wrong["metadata"]
+
+
+@pytest.mark.parametrize("limit", [{"date_from": DAY}, {"tag": "wanted"}, {}], ids=str)
+def test_a_cut_among_the_operational_notes_counts_for_a_limited_search(store, helper, monkeypatch, limit):
+    with store.conn:
+        add(store, "word", created_at="2026-12-20T09:00:00Z", tags=["wanted"])
+        store.conn.executemany(
+            """INSERT INTO chunks (id, content, metadata, source_file, content_type, char_count, source, created_at,
+               tags, content_class) VALUES (?, 'synthetic job', '{}', 'jobs.jsonl', 'assistant_text', 13,
+               'claude_code', '2026-12-20T09:00:00Z', '["wanted"]', 'operational')""",
+            ((f"job-{i}",) for i in range(300)),
+        )
+        store.build_binary_index()
+    monkeypatch.setattr(search_repo, "_BRAINBAR_HELPER_FTS_BUDGET_MS", 60_000)
+    monkeypatch.setattr(search_repo, "_BRAINBAR_HELPER_OPERATIONAL_FTS_BUDGET_MS", 0)
+    metadata = helper("synthetic", include_operational=True, **limit)["metadata"]
+    assert metadata["ms"]["ftsInterrupted"] == 1 and metadata["structuredContent"]["total"]
+    # Without a limit such a cut has never been told.
+    assert metadata.get("fts_incomplete", False) == bool(limit)
+    monkeypatch.setattr(search_repo, "_BRAINBAR_HELPER_OPERATIONAL_FTS_BUDGET_MS", 60_000)
+    assert "fts_incomplete" not in helper("synthetic", include_operational=True, **limit)["metadata"]
