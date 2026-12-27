@@ -53,6 +53,7 @@
 - Nightly maintenance keeps health-check available to restore stopped services after a crash, reports removed jobs once, and preserves an operator’s fleet watchdog pause. Scrub failures name services that could not restart.
 - Scheduled indexing skips model work when matching text already has a vector. On busy Macs it checks later files and computes one batch every five minutes.
 - Failed or interrupted store opens now release their SQLite connections and writer locks before retrying or returning an error.
+- A store that is dropped without being closed now releases its database files, and a closed store its memory, instead of both staying until the program ends.
 - Scheduled M1 snapshots check for a free slot every 15 seconds and recognize an already verified backup from earlier today. Pending copies keep their original machine and Drive folder.
 - Fallback notes from tracked files require the repository folder to be named in `scopes.yaml` and use its mapped project. Replay and status list held notes. The drain saves held lines in separate .held files so other writes can proceed. Status counts those files.
 - BrainBar separates incomplete queue tails, rejects NUL in notes, preserves distinct recipients and deferred lookups, and stores directly during queue contention. If only queueing is possible, a two-second append lock timeout keeps nothing and returns `ERROR`. Replay stops at the first SQLite lock. Python replay preserves Unicode separators, `brainlayer flush` keeps non-object JSON lines and `brainlayer status` counts damaged pending lines.

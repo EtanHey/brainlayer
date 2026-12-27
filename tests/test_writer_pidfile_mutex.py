@@ -175,6 +175,48 @@ def test_same_process_pidfile_reuse_registers_atexit_release(tmp_path, monkeypat
         first.close()
 
 
+def test_a_dropped_store_frees_its_files_but_keeps_its_claim_until_exit(tmp_path):
+    db_path = tmp_path / "writer.db"
+    pidfile = _expected_pidfile(tmp_path / "pidfiles", db_path)
+    script = """
+import gc, os, weakref
+from pathlib import Path
+from brainlayer.vector_store import VectorStore
+
+path = Path(os.environ["DB_PATH"])
+pidfile = Path(os.environ["PIDFILE"])
+store = VectorStore(path)
+store.close()
+closed = weakref.ref(store)
+del store
+gc.collect()
+print("closed store in memory:", closed() is not None)
+before = len(os.listdir("/dev/fd"))
+for _ in range(5):
+    VectorStore(path)
+gc.collect()
+print("left open:", len(os.listdir("/dev/fd")) - before)
+print("claims:", list(VectorStore._PIDFILE_REFS.values()), pidfile.exists())
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env={
+            **os.environ,
+            "BRAINLAYER_WRITER_PIDFILE_DIR": str(tmp_path / "pidfiles"),
+            "DB_PATH": str(db_path),
+            "PIDFILE": str(pidfile),
+            "PYTHONPATH": f"{Path(__file__).resolve().parents[1] / 'src'}:{os.environ.get('PYTHONPATH', '')}",
+        },
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["closed store in memory: False", "left open: 0", "claims: [5] True"]
+    assert not pidfile.exists()
+
+
 def test_inherited_pidfile_ref_must_match_current_pid(tmp_path, monkeypatch):
     pidfile_dir = tmp_path / "pidfiles"
     db_path = tmp_path / "writer.db"

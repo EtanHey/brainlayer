@@ -19,6 +19,7 @@ import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -519,7 +520,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                         self._PIDFILE_REF_PIDS[pidfile] = pid
                         self._writer_pidfile_acquired = True
                         self._writer_pidfile_path_value = pidfile
-                        atexit.register(self._release_writer_pidfile)
+                        self._release_pidfile_at_exit()
                         return
 
             max_create_attempts = 4
@@ -536,7 +537,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                         self._PIDFILE_REF_PIDS[pidfile] = pid
                     self._writer_pidfile_acquired = True
                     self._writer_pidfile_path_value = pidfile
-                    atexit.register(self._release_writer_pidfile)
+                    self._release_pidfile_at_exit()
                     return
                 except FileExistsError:
                     if self._handle_existing_writer_pidfile(pidfile, pid):
@@ -606,7 +607,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                     self._PIDFILE_REF_PIDS[pidfile] = pid
                 self._writer_pidfile_acquired = True
                 self._writer_pidfile_path_value = pidfile
-                atexit.register(self._release_writer_pidfile)
+                self._release_pidfile_at_exit()
                 return True
             if other_pid is not None and self._pidfile_owner_matches(other_pid, other_start_time):
                 raise WriterInUseError(f"another writer is using {self.db_path} (pid {other_pid})")
@@ -750,29 +751,35 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
             return True
         return True
 
+    def _release_pidfile_at_exit(self) -> None:
+        # The exit list must not hold the store: one dropped without close() kept its
+        # database files open, and a closed one its memory, until the process ended.
+        self._pidfile_exit_release = partial(self._drop_pidfile_claim, self._writer_pidfile_path_value)
+        atexit.register(self._pidfile_exit_release)
+
     def _release_writer_pidfile(self) -> None:
         if not self._writer_pidfile_acquired:
             return
-
         pidfile = getattr(self, "_writer_pidfile_path_value", None)
-        if pidfile is None:
-            self._writer_pidfile_acquired = False
-            return
+        if pidfile is not None:
+            self._drop_pidfile_claim(pidfile)
+        self._writer_pidfile_acquired = False
+        atexit.unregister(getattr(self, "_pidfile_exit_release", None))
 
-        with self._PIDFILE_REFS_LOCK:
-            refs = self._PIDFILE_REFS.get(pidfile, 0)
+    @classmethod
+    def _drop_pidfile_claim(cls, pidfile: Path) -> None:
+        with cls._PIDFILE_REFS_LOCK:
+            refs = cls._PIDFILE_REFS.get(pidfile, 0)
             if refs <= 1:
-                if self._read_writer_pidfile(pidfile) == os.getpid():
+                if cls._read_writer_pidfile(pidfile) == os.getpid():
                     try:
                         pidfile.unlink()
                     except FileNotFoundError:
                         pass
-                self._PIDFILE_REFS.pop(pidfile, None)
-                self._PIDFILE_REF_PIDS.pop(pidfile, None)
+                cls._PIDFILE_REFS.pop(pidfile, None)
+                cls._PIDFILE_REF_PIDS.pop(pidfile, None)
             else:
-                self._PIDFILE_REFS[pidfile] = refs - 1
-
-        self._writer_pidfile_acquired = False
+                cls._PIDFILE_REFS[pidfile] = refs - 1
 
     def _init_readonly_db(self) -> None:
         """Open an existing DB in readonly mode without running migrations."""
