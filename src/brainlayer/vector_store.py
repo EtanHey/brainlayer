@@ -770,7 +770,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         with cls._PIDFILE_REFS_LOCK:
             if not claim:
                 return
-            pidfile = claim.pop()
+            pidfile = claim[0]
             refs = cls._PIDFILE_REFS.get(pidfile, 0)
             if refs <= 1:
                 if cls._read_writer_pidfile(pidfile) == os.getpid():
@@ -782,6 +782,7 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                 cls._PIDFILE_REF_PIDS.pop(pidfile, None)
             else:
                 cls._PIDFILE_REFS[pidfile] = refs - 1
+            claim.clear()  # last, so a release that failed can be repeated
 
     def _init_readonly_db(self) -> None:
         """Open an existing DB in readonly mode without running migrations."""

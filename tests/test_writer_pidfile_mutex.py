@@ -238,6 +238,31 @@ def test_exit_and_a_late_close_give_up_a_claim_once(tmp_path, monkeypatch):
     assert not pidfile.exists()
 
 
+def test_a_close_that_could_not_remove_the_pidfile_can_be_repeated(tmp_path, monkeypatch):
+    pidfile_dir = tmp_path / "pidfiles"
+    db_path = tmp_path / "writer.db"
+    monkeypatch.setenv("BRAINLAYER_WRITER_PIDFILE_DIR", str(pidfile_dir))
+    pidfile = _expected_pidfile(pidfile_dir, db_path)
+
+    store = VectorStore(db_path)
+    real_unlink = Path.unlink
+
+    def refuse(self, *args, **kwargs):
+        if self.name == pidfile.name:
+            raise PermissionError(self)
+        return real_unlink(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", refuse)
+        with pytest.raises(PermissionError):
+            store.close()
+    assert pidfile.exists()
+
+    store.close()
+    assert not pidfile.exists()
+    assert pidfile.resolve() not in VectorStore._PIDFILE_REFS
+
+
 @pytest.mark.parametrize("sibling", [True, False])
 def test_an_interrupted_open_gives_its_claim_back_and_can_be_retried(tmp_path, monkeypatch, sibling):
     pidfile_dir = tmp_path / "pidfiles"
