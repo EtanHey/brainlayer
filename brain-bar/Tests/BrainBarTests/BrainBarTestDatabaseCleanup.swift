@@ -27,9 +27,9 @@ func brainBarTestTemporaryDirectory() -> URL {
 
 func brainBarTestTemporaryPath() -> String { brainBarTestTemporaryDirectory().path + "/" }
 
-/// Remove only this fixture's database and its two SQLite sidecars, after closing its connections.
+/// Remove only this fixture's database and its SQLite sidecars and store marker, after closing its connections.
 func removeBrainBarTestDatabase(_ path: String, file: StaticString = #filePath, line: UInt = #line) {
-    for suffix in ["", "-wal", "-shm"] {
+    for suffix in ["", "-wal", "-shm", ".drain-seen"] {
         let ownedPath = path + suffix
         guard FileManager.default.fileExists(atPath: ownedPath) else { continue }
         do { try FileManager.default.removeItem(atPath: ownedPath) }

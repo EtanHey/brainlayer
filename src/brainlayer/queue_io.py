@@ -110,8 +110,11 @@ def _mkdir_durable(directory: Path) -> None:
     _sync_directory(directory.parent)
 
 
-def _write_synced_queue_file(path: Path, text: str) -> None:
-    handle = path.open("x", encoding="utf-8")
+def _write_synced_queue_file(path: Path, text: str, *, private: bool = False) -> None:
+    if private:
+        handle = open(path, "x", encoding="utf-8", opener=lambda name, flags: os.open(name, flags, 0o600))
+    else:
+        handle = path.open("x", encoding="utf-8")
     try:
         with handle:
             handle.write(text)
@@ -125,7 +128,10 @@ def _write_synced_queue_file(path: Path, text: str) -> None:
 def durable_replace_queue_file(path: Path, text: str) -> None:
     """Publish synced replacement bytes before acknowledging the new directory entry."""
     temporary = path.with_name(f".{path.name}-{uuid.uuid4().hex}.tmp")
-    _write_synced_queue_file(temporary, text)
+    if path.name.endswith(".jsonl.held"):
+        _write_synced_queue_file(temporary, text, private=True)
+    else:
+        _write_synced_queue_file(temporary, text)
     try:
         temporary.replace(path)
     except BaseException:

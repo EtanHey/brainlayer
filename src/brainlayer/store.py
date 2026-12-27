@@ -44,11 +44,10 @@ from .chunk_origin import CHUNK_ORIGIN_PRECOMPACT_CHECKPOINT, detect_chunk_origi
 from .chunk_write import canonical_content_hash, insert_canonical_chunk, scrub_chunk_values, sqlite_text
 from .content_class import classify_content_class
 from .dedupe import find_duplicate, merge_duplicate_chunk, merge_existing_chunk_content, merge_existing_chunk_seen
-from .ingest_guard import reject_recursive_mcp_output
+from .ingest_guard import deliberate_refusal
 from .memory_types import VALID_MEMORY_TYPES
 from .number_mask import masked_fields
 from .source_visibility import is_hidden_source_class
-from .system_prompt_guard import looks_like_system_prompt
 from .vector_store import VectorStore
 from .writer_telemetry import start_writer_span
 
@@ -163,9 +162,8 @@ def store_memory(
         raise ValueError(f"type must be one of: {', '.join(VALID_MEMORY_TYPES)}")
 
     content = content.strip()
-    reject_recursive_mcp_output(content)
-    if looks_like_system_prompt(content):
-        raise ValueError("system prompt content is not stored in BrainLayer")
+    if refusal := deliberate_refusal(content, {"chunk_id": chunk_id}):
+        raise ValueError(refusal)
 
     # Before embedding/dedupe/merge: insertion alone cannot guard UPDATE paths.
     scrubbed = scrub_chunk_values({"content": content, "tags": tags})
@@ -265,7 +263,7 @@ def store_memory(
                         "SELECT 1 FROM chunks WHERE id=? AND content=?", (incoming_chunk_id, content)
                     ).fetchone()
                 ):
-                    # A direct store can commit before its retirement hits a busy writer.
+                    # Older writers could commit before retirement hit a busy writer.
                     prior = incoming_chunk_id
                     if pending_supersedes:
                         pending_store.retire(store, pending_supersedes, prior)
@@ -390,8 +388,15 @@ def store_memory(
 
             if pending_queue_id and stored_chunk_id != incoming_chunk_id:
                 pending_store.link_receipt(cursor, pending_queue_id, incoming_chunk_id, stored_chunk_id)
+            retirement = {}
             if pending_supersedes:
-                pending_store.retire(store, pending_supersedes, stored_chunk_id)
+                retired, reason = pending_store.retire(store, pending_supersedes, stored_chunk_id)
+                retirement["superseded"] = retired
+                if reason:
+                    retirement["supersede_reason"] = reason
+                    if reason == "personal":
+                        # Explicit confirmation needs a row id, not the deferred receipt.
+                        retirement["confirmation_target"] = pending_store.receipt_target(cursor, pending_supersedes)
             if entity_id:
                 entity = store.get_entity(entity_id)
                 if entity is None:
@@ -466,6 +471,7 @@ def store_memory(
 
     return {
         "id": stored_chunk_id,
+        **retirement,
         "related": related,
         # Which write actually happened. The MCP layer turns this into the
         # STORED / DUPLICATE / MERGED wording an agent branches on; without it

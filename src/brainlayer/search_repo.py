@@ -24,7 +24,7 @@ from .chunk_origin import CHUNK_ORIGIN_PRECOMPACT_CHECKPOINT, is_precompact_chec
 from .content_class import DEFAULT_CONTENT_CLASS, normalize_content_class
 from .date_range import created_between
 from .dedupe import resolve_chunk_id
-from .ingest_guard import recursive_mcp_output_reason
+from .ingest_guard import is_recursive_search_output
 from .number_mask import mask_for_storage
 from .scoping import ConsumerScope
 from .source_visibility import THINKING_SOURCE_CLASS, hidden_source_class_sql, hidden_source_classes
@@ -666,19 +666,37 @@ def _audit_recursion_exclusion_sql(
         f"REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(LOWER({content_expr}), ' ', ''), char(9), ''), "
         "char(10), ''), char(11), ''), char(12), ''), char(13), '')"
     )
-    recursive_content_filter = (
-        f"{compact_content_expr} NOT GLOB '┌─brain_search:*' "
-        f"AND {compact_content_expr} NOT GLOB '┌─brain_*:*' "
-        f"AND {compact_content_expr} NOT LIKE '┌─entity:%' "
-        f"AND {compact_content_expr} NOT LIKE '┌─entitysearch:%' "
-        f"AND LOWER({content_expr}) NOT LIKE '%mcp brainlayer memory: invalid json-rpc message%' "
-        f'AND {compact_content_expr} NOT LIKE \'%"jsonrpc":"2.0"%\''
-    )
+    # See _whole_protocol_output and BrainDatabase.factTextClause. Only candidate
+    # rows need full JSON validation or the whitespace-insensitive box check.
+    blanks = "char(9,10,11,12,13,32)"
+    recursive_content_filter = f"""
+        CASE
+            WHEN instr({blanks} || '┌AaMm{{`', substr({content_expr}, 1, 1)) = 0 THEN 1
+            WHEN substr(ltrim({content_expr}, {blanks}), 1, 1) = '┌' THEN
+                NOT EXISTS (SELECT 1 FROM (SELECT {compact_content_expr} AS box LIMIT 1)
+                    WHERE box GLOB '┌─brain_*:*' OR box LIKE '┌─entity:%' OR box LIKE '┌─entitysearch:%')
+            WHEN substr(ltrim({content_expr}, {blanks}), 1, 1) IN ('A','a','M','m','{{','`') THEN
+                NOT EXISTS (SELECT 1 FROM (
+                    SELECT CASE
+                        WHEN msg GLOB '```json*```' THEN trim(substr(msg, 8, length(msg)-10), {blanks})
+                        WHEN msg GLOB '```*```' THEN trim(substr(msg, 4, length(msg)-6), {blanks})
+                        ELSE msg END AS body
+                    FROM (
+                        SELECT CASE WHEN raw LIKE 'assistant:%' THEN ltrim(substr(raw, 11), {blanks})
+                                    ELSE raw END AS msg
+                        FROM (SELECT lower(trim({content_expr}, {blanks})) AS raw LIMIT 1) LIMIT 1
+                    ) LIMIT 1
+                ) WHERE body = 'mcp brainlayer memory: invalid json-rpc message'
+                     OR (body LIKE 'mcp brainlayer memory: invalid json-rpc message:%'
+                         AND instr(body, char(10)) = 0 AND instr(body, char(13)) = 0)
+                     OR CASE WHEN json_valid(body) THEN json_extract(body, '$.jsonrpc') = '2.0' END)
+            ELSE 1 END
+    """
     return f"({tag_filter} AND {recursive_content_filter})"
 
 
 def _is_audit_recursion_metadata(meta: dict, content: str | None = None) -> bool:
-    if recursive_mcp_output_reason(content):
+    if is_recursive_search_output(content):
         return True
     tags = meta.get("tags")
     if not isinstance(tags, list):

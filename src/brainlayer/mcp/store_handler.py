@@ -788,10 +788,19 @@ def _schedule_pending_store_replay() -> None:
     threading.Thread(target=_replay, daemon=True).start()
 
 
+_HELD = object()
+
+
 def _replay_pending_item(store, embed_fn, item, key):
+    from ..held_queue import hold_pending_store
+    from ..ingest_guard import deliberate_refusal
     from ..store import store_memory
 
     item_metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+    if refusal := deliberate_refusal(item["content"], item):
+        held = hold_pending_store(item, key)
+        logger.warning("%s held: %s", held.name, refusal)
+        return _HELD
     store_memory(
         store=store,
         embed_fn=embed_fn,
@@ -822,13 +831,13 @@ def _replay_pending_item(store, embed_fn, item, key):
     return True
 
 
-def _consume_pending_stores(path, consume, *, failures: list[Exception] | None = None) -> tuple[int, int]:
+def _consume_pending_stores(path, consume, *, failures: list[Exception] | None = None) -> tuple[int, int, int]:
     """Both Python readers use BrainBar's LF framing, ordinals and delivery IDs."""
     with _pending_store_file_lock(path):
         try:
             snapshot = path.read_bytes()
         except FileNotFoundError:
-            return 0, 0
+            return 0, 0, 0
 
         # Keep CRs, malformed bytes, and the final line terminator exactly as read.
         parts = snapshot.split(b"\n")
@@ -843,7 +852,7 @@ def _consume_pending_stores(path, consume, *, failures: list[Exception] | None =
             )
 
         remaining = []
-        flushed = index = skipped = 0
+        flushed = index = skipped = held = 0
         keep_snapshot = False
         for line in lines:
             if line in (b"\n", b"\r\n", b"\r"):
@@ -871,7 +880,11 @@ def _consume_pending_stores(path, consume, *, failures: list[Exception] | None =
                     skipped += 1
                     continue
                 key = pending_store.queue_id(item, position)
-                if consume(item, key):
+                result = consume(item, key)
+                if result is _HELD:
+                    held += 1
+                    continue
+                if result:
                     flushed += 1
                     continue
             except Exception as exc:
@@ -880,7 +893,7 @@ def _consume_pending_stores(path, consume, *, failures: list[Exception] | None =
                 logger.warning("Failed to flush pending store item: %s", exc)
 
             skipped += 1
-            if flushed:
+            if flushed or held:
                 if key is None or ("queue_id" in item and not (item["queue_id"] or "").strip()):
                     keep_snapshot = True
                 elif "queue_id" not in item:
@@ -890,17 +903,17 @@ def _consume_pending_stores(path, consume, *, failures: list[Exception] | None =
                     line = line[:end] + b',"queue_id":"' + key.encode() + b'"' + line[end:]
             remaining.append(line)
 
-        if flushed and not keep_snapshot:
+        if (flushed or held) and not keep_snapshot:
             if remaining:
                 _atomic_rewrite_pending_store(path, remaining, snapshot)
             elif path.read_bytes() == snapshot:
                 path.unlink()
                 _fsync_directory(path.parent)
-        return flushed, skipped
+        return flushed, skipped, held
 
 
 def _flush_pending_stores(store, embed_fn) -> int:
-    flushed, _ = _consume_pending_stores(
+    flushed, _, _ = _consume_pending_stores(
         _get_pending_store_path(), lambda item, key: _replay_pending_item(store, embed_fn, item, key)
     )
     return flushed
@@ -966,21 +979,16 @@ def _validate_store_request(content: str, memory_type: str) -> str:
     REJECTED's promise ("nothing was stored") true. The dedicated exception type
     is how `_store` catches these and only these -- see StoreRejected.
     """
-    from ..ingest_guard import reject_recursive_mcp_output
+    from ..ingest_guard import deliberate_refusal
     from ..memory_types import VALID_MEMORY_TYPES
-    from ..system_prompt_guard import looks_like_system_prompt
 
     if not content or not content.strip():
         raise StoreRejected("content must be non-empty")
     content = content.strip()
     if memory_type not in VALID_MEMORY_TYPES:
         raise StoreRejected(f"type must be one of: {', '.join(VALID_MEMORY_TYPES)}")
-    try:
-        reject_recursive_mcp_output(content)
-    except ValueError as exc:
-        raise StoreRejected(str(exc)) from exc
-    if looks_like_system_prompt(content):
-        raise StoreRejected("system prompt content is not stored in BrainLayer")
+    if refusal := deliberate_refusal(content):
+        raise StoreRejected(refusal)
     return content
 
 
@@ -1092,6 +1100,7 @@ async def _store(
             function_name=function_name,
             line_number=line_number,
             chunk_id=promised_chunk_id,
+            pending_supersedes=supersedes,
             created_at=reservation_created_at,
             conversation_id=conversation_id,
         )
@@ -1105,12 +1114,6 @@ async def _store(
         # the write never happened is what sent agents back to re-store.
 
         chunk_id = result["id"]
-
-        # If supersedes is set, mark the old chunk as superseded by the new one
-        superseded_ok = None
-        if supersedes:
-            with _temporary_store_busy_timeout(getattr(store, "conn", None), deadline):
-                superseded_ok = store.supersede_chunk(supersedes, chunk_id)
 
         # Schedule background embedding + flush in a single daemon thread.
         # CRITICAL: must use a separate VectorStore connection — APSW enforces
@@ -1153,15 +1156,33 @@ async def _store(
         t = threading.Thread(target=_background_embed_and_flush, daemon=True)
         t.start()
 
-        superseded_id = supersedes if supersedes and superseded_ok else None
+        superseded_id = result.get("superseded")
         outcome = result.get("outcome", "stored")
         formatted, structured = _store_receipt(chunk_id, outcome=outcome, related=result["related"])
         if superseded_id:
-            formatted = format_store_result(chunk_id, outcome=outcome, superseded=superseded_id)
-        if supersedes and not superseded_ok:
-            formatted += f"\n  warn: could not supersede {supersedes} (not found)"
+            if outcome == "stored":
+                formatted = format_store_result(chunk_id, outcome=outcome, superseded=superseded_id)
+            else:
+                formatted += f" Superseded {superseded_id}."
+        elif supersedes:
+            reason = result.get("supersede_reason")
+            target = result.get("confirmation_target", supersedes)
+            explanations = {
+                "personal": (
+                    f"{target} is personal, so both notes stay visible. To replace it, "
+                    f"call brain_supersede with old_chunk_id='{target}', new_chunk_id='{chunk_id}', "
+                    "safety_check='confirm' and confirm=true."
+                ),
+                "not_found": f"Could not replace {supersedes} because it was not found.",
+                "not_active": f"Could not replace {supersedes} because one of the notes is no longer active.",
+                "same_note": f"No replacement was needed because {supersedes} and this save refer to the same note.",
+            }
+            formatted = formatted.removesuffix(" Nothing further to do.")
+            formatted += " " + explanations.get(reason, f"Could not replace {supersedes}.")
+            if reason:
+                structured["supersede_reason"] = reason
         if supersedes:
-            structured["superseded"] = supersedes if superseded_ok else None
+            structured["superseded"] = superseded_id
         return ([TextContent(type="text", text=formatted)], structured)
 
     except PublishedQueueSyncError:

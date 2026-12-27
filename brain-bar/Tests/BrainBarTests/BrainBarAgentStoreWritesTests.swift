@@ -24,7 +24,7 @@ final class BrainBarAgentStoreWritesTests: XCTestCase {
     override func tearDown() {
         db.close()
         restoreWatcherHealthEnvironment?()
-        for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: tempDBPath + suffix) }
+        removeBrainBarTestDatabase(tempDBPath)
         try? FileManager.default.removeItem(at: root)
         super.tearDown()
     }

@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import apsw
 import pytest
@@ -6,7 +7,12 @@ import pytest
 from brainlayer._helpers import serialize_f32
 from brainlayer.engine import recall, think
 from brainlayer.mcp.search_handler import _brain_search, _kg_facts_sql
-from brainlayer.search_repo import _audit_recursion_exclusion_sql
+from brainlayer.search_repo import (
+    _audit_recursion_exclusion_sql,
+    _contains_precompact_or_quarantined_meta,
+    _is_audit_recursion_metadata,
+    _precompact_content_exclusion_sql,
+)
 from brainlayer.vector_store import VectorStore
 
 
@@ -421,13 +427,35 @@ def test_recursive_mcp_output_content_is_filtered_even_without_audit_tags(tmp_pa
         store.close()
 
 
-def test_formatted_jsonrpc_content_is_filtered_by_sql_paths(tmp_path):
+@pytest.mark.parametrize("path", ["sql", "metadata"])
+def test_quoted_jsonrpc_visibility(path):
+    cases = json.loads((Path(__file__).parent / "fixtures/quoted_jsonrpc.json").read_text())
+    db = apsw.Connection(":memory:")
+    visible = _audit_recursion_exclusion_sql("id", "tags", use_chunk_tags=False)
+    sql = f"SELECT {visible} AND {_precompact_content_exclusion_sql('content')} FROM (SELECT ? AS content, ? AS tags)"
+    mismatches = []
+    for case in cases:
+        content = case["text"].replace("@padding@", "x" * 100_000)
+        tags = [case["tag"]] if "tag" in case else []
+        if path == "sql":
+            hidden = not db.execute(sql, (content, json.dumps(tags))).fetchone()[0]
+        else:
+            meta = {"tags": tags}
+            hidden = _is_audit_recursion_metadata(meta, content) or _contains_precompact_or_quarantined_meta(
+                meta, content
+            )
+        if hidden != case["hidden"]:
+            mismatches.append(case)
+    assert not mismatches
+
+
+def test_formatted_jsonrpc_quote_survives_search(tmp_path):
     store = VectorStore(tmp_path / "recursive-formatted-jsonrpc-filter.db")
     try:
         query_embedding = [0.09] * 1024
         _insert_chunk(
             store,
-            "recursive-formatted-jsonrpc-output",
+            "quoted-formatted-jsonrpc",
             'MCP output payload: {"jsonrpc" :\n\t"2.0", "id": 24}',
             ["auto-detected"],
             query_embedding,
@@ -439,6 +467,7 @@ def test_formatted_jsonrpc_content_is_filtered_by_sql_paths(tmp_path):
             ["brainlayer", "mcp"],
             [0.091] * 1024,
         )
+        _insert_chunk(store, "bare-jsonrpc", '{"jsonrpc" :\n\t"2.0", "id": 24}', ["auto-detected"], query_embedding)
         store.build_binary_index()
 
         vector_results = store.search(query_embedding=query_embedding, n_results=5)
@@ -448,9 +477,11 @@ def test_formatted_jsonrpc_content_is_filtered_by_sql_paths(tmp_path):
             n_results=5,
         )
 
-        assert "recursive-formatted-jsonrpc-output" not in vector_results["ids"][0]
+        assert "quoted-formatted-jsonrpc" in vector_results["ids"][0]
+        assert "bare-jsonrpc" not in vector_results["ids"][0]
         assert "ordinary-formatted-jsonrpc-control" in vector_results["ids"][0]
-        assert "recursive-formatted-jsonrpc-output" not in hybrid_results["ids"][0]
+        assert "quoted-formatted-jsonrpc" in hybrid_results["ids"][0]
+        assert "bare-jsonrpc" not in hybrid_results["ids"][0]
         assert "ordinary-formatted-jsonrpc-control" in hybrid_results["ids"][0]
     finally:
         store.close()

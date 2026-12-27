@@ -421,6 +421,8 @@ _STORE_OUTPUT_SCHEMA = {
     "type": "object",
     "properties": {
         "chunk_id": {"type": "string"},
+        "superseded": {"type": ["string", "null"]},
+        "supersede_reason": {"type": "string", "enum": ["personal", "not_found", "not_active", "same_note"]},
         # Which write actually happened, so a client can branch without parsing
         # the response prose. All four are SUCCESS and all resolve to chunk_id;
         # REJECTED and ERROR never reach this schema because they are error
@@ -759,7 +761,7 @@ def _full_tool_definitions() -> list[Tool]:
                         },
                         "supersedes": {
                             "type": "string",
-                            "description": "Optional chunk_id to supersede. The old chunk is marked as superseded by this new one and removed from default search.",
+                            "description": "Optional chunk_id to replace. A successful replacement hides the old note from default search. Personal notes stay visible until you confirm with brain_supersede.",
                         },
                         "agent_id": {
                             "type": "string",

@@ -11,9 +11,7 @@ final class BrainBarRuntimeWiringTests: XCTestCase {
     }
 
     override func tearDown() async throws {
-        for suffix in ["", "-wal", "-shm"] {
-            try? FileManager.default.removeItem(atPath: tempDBPath + suffix)
-        }
+        removeBrainBarTestDatabase(tempDBPath)
         tempDBPath = nil
         try await super.tearDown()
     }

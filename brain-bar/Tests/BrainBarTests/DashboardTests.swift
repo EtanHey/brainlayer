@@ -85,9 +85,7 @@ final class DashboardTests: XCTestCase {
         restoreFallbackReplayRoot?()
         restoreDurableQueueRoot?()
         restoreWatcherHealthEnvironment?()
-        try? FileManager.default.removeItem(atPath: tempDBPath)
-        try? FileManager.default.removeItem(atPath: tempDBPath + "-wal")
-        try? FileManager.default.removeItem(atPath: tempDBPath + "-shm")
+        removeBrainBarTestDatabase(tempDBPath)
         if let fallbackReplayRoot {
             try? FileManager.default.removeItem(at: fallbackReplayRoot)
         }

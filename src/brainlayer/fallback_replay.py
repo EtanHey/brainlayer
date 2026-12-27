@@ -531,6 +531,17 @@ def queue_entry(
         if not pending:
             return ReplayResult(path=entry.path, attempted=False, chunk_id=None, outcome=OUTCOME_SKIPPED)
 
+        from .ingest_guard import deliberate_refusal
+        from .pipeline.secret_scrub import scrub_for_storage
+
+        try:
+            cleaned, _ = scrub_for_storage(latest.body.strip())
+            refusal = deliberate_refusal(cleaned, {"chunk_id": chunk_id})
+        except Exception:
+            return ReplayResult(entry.path, False, None, error="could not clean fallback note", outcome=OUTCOME_ERROR)
+        if refusal:
+            return ReplayResult(entry.path, False, None, error=refusal, outcome=OUTCOME_HELD)
+
         try:
             queue_path = enqueue_func(
                 content=latest.body,
@@ -634,6 +645,8 @@ def enqueue_pending_fallbacks(
 
     return {
         **inventory.held_summary(),
+        "refused": {str(r.path): r.error for r in results if r.outcome == OUTCOME_HELD},
+        "cleaning_failures": sum(r.error == "could not clean fallback note" for r in results),
         "pending_before": len(pending),
         # Pending, but the drain already owes the commit: not this sweep's work.
         "already_queued": len(pending) - len(awaiting),
@@ -646,7 +659,7 @@ def enqueue_pending_fallbacks(
         # reach AND the ones that errored -- an errored file is still owed and will be back next
         # start, so reporting it as progress would be the same lie this lane exists to remove.
         "remaining": max(0, len(awaiting) - queued - skipped),
-        "errors": sum(1 for result in results if result.error),
+        "errors": sum(1 for result in results if result.error and result.outcome != OUTCOME_HELD),
         "outcome_counts": dict(sorted(counts.items())),
     }
 

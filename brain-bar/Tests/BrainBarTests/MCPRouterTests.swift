@@ -620,7 +620,7 @@ final class MCPRouterTests: XCTestCase {
     func testBrainSearchFullHybridGatesOnlyKGPreamble() throws {
         let path = NSTemporaryDirectory() + "diet-full-\(UUID().uuidString).db"
         let db = BrainDatabase(path: path)
-        defer { db.close(); try? FileManager.default.removeItem(atPath: path) }
+        defer { db.close(); removeBrainBarTestDatabase(path) }
         let preamble = "## Search results for fixture\n\n### KG Facts for Fixture\n- fixture depends_on target\n"
         let body = "\n### 1. Fixture preview\n- ID: full-id\n- Preview: Body mentions KG Facts and must survive"
         let helper = RecordingHybridSearchClient(response: HybridSearchResponse(
@@ -644,7 +644,7 @@ final class MCPRouterTests: XCTestCase {
     func testBrainSearchHybridCompactUsesCanonicalPointersAndPreservesMetadata() throws {
         let path = NSTemporaryDirectory() + "diet-hybrid-\(UUID().uuidString).db"
         let db = BrainDatabase(path: path)
-        defer { db.close(); try? FileManager.default.removeItem(atPath: path) }
+        defer { db.close(); removeBrainBarTestDatabase(path) }
         let structured: [String: Any] = [
             "total": 1, "results": [["chunk_id": "hybrid-canonical-id", "score": 0.9876,
                                      "project": "fixture", "date": "2026-10-01", "snippet": "Hybrid fixture preview",
@@ -942,6 +942,42 @@ No results found.
         let cache = EntityCache()
         cache.load(from: db)
         XCTAssertEqual(cache.detectEntities(in: "Quillon").map(\.id), ["second"], "expired namesake cached")
+    }
+
+    func testQuotedJSONRPCFactVisibility() throws {
+        struct Example: Decodable {
+            let text: String
+            let tag: String?
+            let hidden: Bool
+        }
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../tests/fixtures/quoted_jsonrpc.json").standardizedFileURL
+        let examples = try JSONDecoder().decode([Example].self, from: Data(contentsOf: url))
+        let path = brainBarTestTemporaryPath() + "quoted-json-\(UUID().uuidString).db"
+        defer { removeBrainBarTestDatabase(path) }
+        let db = BrainDatabase(path: path)
+        defer { db.close() }
+        let handle = try XCTUnwrap(db.dbHandle)
+        func execute(_ sql: String) throws {
+            guard sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK else {
+                throw NSError(domain: String(cString: sqlite3_errmsg(handle)), code: 1)
+            }
+        }
+        try execute("""
+            ALTER TABLE kg_relations ADD COLUMN source_chunk_id TEXT;
+            INSERT INTO kg_entities(id, entity_type, name) VALUES ('p','person','Zephyrine'), ('q','company','Quillon');
+            INSERT INTO chunks(id, content, source_file, metadata) VALUES ('note','initial','fixture','{}');
+            INSERT INTO kg_relations(id, source_id, target_id, relation_type, source_chunk_id)
+                VALUES ('r','p','q','works_at','note');
+            """)
+        for example in examples {
+            let text = example.text.replacingOccurrences(of: "@padding@", with: String(repeating: "x", count: 100_000))
+            let tags = example.tag.map { "[\"\($0)\"]" } ?? "[]"
+            try execute("""
+                UPDATE chunks SET content='\(text.replacingOccurrences(of: "'", with: "''"))', tags='\(tags)' WHERE id='note'
+                """)
+            XCTAssertEqual(try db.lookupEntityFacts(entityIDs: ["p"]).isEmpty, example.hidden, example.text)
+        }
     }
 
     func testNativeFactVisibilityBeforeLimit() throws {

@@ -149,6 +149,7 @@ final class BrainBarServer: @unchecked Sendable {
     private var databaseRetryWorkItem: DispatchWorkItem?
     private var lastDatabaseRetryDelayMillis: UInt64?
     private var databaseOpenInProgress = false
+    private var waitingForStore = false
     private var instanceLock: BrainBarInstanceLock?
     private var daemonHeartbeatTimer: DispatchSourceTimer?
     private var transportHealth: MCPTransportHealth?
@@ -330,9 +331,11 @@ final class BrainBarServer: @unchecked Sendable {
     }
 
     static func defaultDBPath() -> String {
-        if let override = ProcessInfo.processInfo.environment["BRAINBAR_DB_PATH"],
-           !override.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return override
+        for key in ["BRAINBAR_DB_PATH", "BRAINLAYER_DB"] {
+            if let override = ProcessInfo.processInfo.environment[key],
+               !override.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return (override as NSString).expandingTildeInPath
+            }
         }
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         return "\(home)/.local/share/brainlayer/brainlayer.db"
@@ -586,6 +589,7 @@ final class BrainBarServer: @unchecked Sendable {
             databaseRetryWorkItem?.cancel()
             databaseRetryWorkItem = nil
             lastDatabaseRetryDelayMillis = nil
+            waitingForStore = false
             database = db
             deliveryLifetime = DeliveryLifetime()
             readDatabase = readDB
@@ -601,6 +605,7 @@ final class BrainBarServer: @unchecked Sendable {
         }
 
         let lastOpenError = db.lastOpenError ?? readDB?.lastOpenError ?? searchDB?.lastOpenError
+        waitingForStore = lastOpenError is BrainDatabase.MissingStore
         closeOwned()
         NSLog("[BrainBar] ⚠️ DATABASE FAILED TO OPEN — tools/call will return errors (%@)", dbPath)
         brainBus.publish(.dbBusy(true))
@@ -719,6 +724,39 @@ final class BrainBarServer: @unchecked Sendable {
         for msg in messages {
             let method = Self.loggableMethod(msg)
             trace("  MSG fd=\(fd): method=\(method)")
+            // Include calls racing the first open, before the separate search,
+            // backup and subscription routes. Keep initialize and tools/list live.
+            if database == nil, let call = parseToolCall(msg), call.name != "expand_palette",
+               waitingForStore || BrainDatabase.hasStoreMarker(dbPath) && BrainDatabase.storeFileMissing(dbPath) {
+                guard let id = msg["id"], !(id is NSNull) else {
+                    if call.name == "brain_store" {
+                        // The router skips notifications. Dispatch the save internally
+                        // with a local ID and never send its receipt on the wire.
+                        var save = msg
+                        save["id"] = 0
+                        let receipt = router.handle(save, session: clients[fd]?.paletteSession)
+                        if isToolError(receipt) { NSLog("[BrainBar] Could not queue store notification") }
+                    }
+                    continue
+                }
+                let message = BrainDatabase.MissingStore(path: dbPath).localizedDescription
+                var response: [String: Any]
+                if call.name == "brain_store" {
+                    // Keep validation, masking, durable queue and the DEFERRED receipt.
+                    response = router.handle(msg, session: clients[fd]?.paletteSession)
+                    if var result = response["result"] as? [String: Any], result["status"] as? String == "DEFERRED",
+                       var content = result["content"] as? [[String: String]], let receipt = content.first?["text"] {
+                        content[0]["text"] = receipt + " " + message
+                        result["content"] = content
+                        response["result"] = result
+                    }
+                } else {
+                    response = toolErrorResponse(id: id, message: message)
+                }
+                sendResponse(fd: fd, response: response, useContentLength: state.usesContentLengthFraming)
+                if clients[fd] == nil { return }
+                continue
+            }
             if parseToolCall(msg)?.name == "brain_backup_vacuum_into" {
                 handleBackupToolCallAsync(
                     fd: fd,

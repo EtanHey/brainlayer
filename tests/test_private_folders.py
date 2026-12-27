@@ -233,7 +233,7 @@ def test_first_writer_calls_stay_guarded():
     """Guard individual call sites even when another writer normally runs first."""
     writers = {
         "backup_daily": ["path.parent", "output_dir", "resolved_attempt_dir", "staging_dir"],
-        "cli/__init__": ["resolved.parent"],
+        "cli/__init__": ["path.parent"],
         "drain": ["path.parent", "queue_dir", "queue_dir", "path.parent"],
         "drive_archive": ["directory, mode=0o700"],
         "git_learning": ["target.parent"],

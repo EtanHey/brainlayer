@@ -27,9 +27,7 @@ final class BrainDatabaseWindowedBucketsTests: XCTestCase {
 
     override func tearDown() {
         db.close()
-        try? FileManager.default.removeItem(atPath: tempDBPath)
-        try? FileManager.default.removeItem(atPath: tempDBPath + "-wal")
-        try? FileManager.default.removeItem(atPath: tempDBPath + "-shm")
+        removeBrainBarTestDatabase(tempDBPath)
         super.tearDown()
     }
 

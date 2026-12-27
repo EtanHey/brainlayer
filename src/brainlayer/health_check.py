@@ -43,6 +43,7 @@ from .paths import get_db_path, mkdir_runtime_directory, resolve_t3_health_path
 from .pause import (
     DEFAULT_PAUSE_SENTINEL_PATH,
     pause_applies_to_label,
+    pause_lock,
     pause_sentinel_state,
     queue_contains_only_enrichment,
 )
@@ -68,6 +69,8 @@ DEFAULT_HEAL_CIRCUIT_BREAKER_LIMIT = 3
 # macOS memory pressure: 1 normal, 2 warning, 4 critical (the signal the fleet's heavy-job gate reads).
 MEMORY_PRESSURE_SYSCTL = "kern.memorystatus_vm_pressure_level"
 HEAL_BACKOFF_MEMORY_PRESSURE_LEVEL = 2
+# Faults that a missing store causes by itself.
+STORE_DEPENDENT_HEALS = frozenset({"brain_search_canary_failed", "drain_no_progress", "queue_backed_up"})
 DEFAULT_MAX_DURATION_SECONDS = 45.0
 # Kept in sync with MCPRouter.defaultHybridSearchBudget by a cross-language test.
 HYBRID_SEARCH_BUDGET_SECONDS = 6.0
@@ -1031,23 +1034,16 @@ def _apply_heals(
         if label in brainbar_labels and any(issue.code == code for issue in result.issues)
     }
     with _brainbar_heal_custody(config.heal and bool(held_keys)) as acquired:
-        failures, tripped = _apply_heals_with_custody(
+        return _apply_heals_with_custody(
             result=result,
-            issue_labels={
-                code: value
-                for code, value in issue_labels.items()
-                if acquired or _heal_key(value[0], code) not in held_keys
-            },
+            issue_labels=issue_labels,
+            update_holds=held_keys if not acquired else set(),
             issue_details=issue_details,
             previous_failures=previous_failures,
             previous_tripped=previous_tripped,
             config=config,
             command_runner=command_runner,
         )
-        if not acquired:
-            # A deliberate update hold is not a failed heal and never consumes the breaker.
-            failures.update({key: previous_failures[key] for key in held_keys if key in previous_failures})
-        return failures, tripped
 
 
 @contextmanager
@@ -1082,6 +1078,7 @@ def _apply_heals_with_custody(
     *,
     result: HealthCheckResult,
     issue_labels: dict[str, tuple[str, Path]],
+    update_holds: set[str] | None = None,
     issue_details: dict[str, dict[str, Any]] | None = None,
     previous_failures: dict[str, int],
     previous_tripped: set[str],
@@ -1117,6 +1114,26 @@ def _apply_heals_with_custody(
         details = issue_details.get(issue_code, {})
         heal_context: dict[str, Any] = {}
         recycle_helper = False
+        if consecutive_failures and issue_code in STORE_DEPENDENT_HEALS and not config.db_path.expanduser().is_file():
+            # No restart brings the store back, and restarting BrainBar could create an empty one. An earlier
+            # trip or count must not outlive the absence: the first failing round after the return repairs.
+            if consecutive_failures >= threshold:
+                hold = {"label": label, "issue_code": issue_code, "consecutive_failures": consecutive_failures}
+                _record_heal_hold(
+                    result,
+                    f"heal_backoff:{label}:{issue_code}:store_missing",
+                    {"_type": "heal_backoff", **hold, **details, "reason": "store_missing"},
+                )
+            tripped.discard(key)
+            heal_failures[key] = min(consecutive_failures, threshold - 1)
+            continue
+        if update_holds and key in update_holds:
+            # An update alone preserves the pre-tick budget, but cannot undo a missing-store reset.
+            if key in previous_failures:
+                heal_failures[key] = previous_failures[key]
+            else:
+                heal_failures.pop(key, None)
+            continue
         if consecutive_failures >= threshold and key not in tripped:
             hold = {"label": label, "issue_code": issue_code, "consecutive_failures": consecutive_failures}
             canary_failed = issue_code == "brain_search_canary_failed"
@@ -1158,15 +1175,6 @@ def _apply_heals_with_custody(
                     unavailable = f"heal_pressure_unavailable:{label}:{issue_code}:{unreadable}"
                     if unavailable not in result.actions:
                         result.actions.append(unavailable)
-            if canary_failed and not recycle_helper and not config.db_path.expanduser().is_file():
-                # A writable BrainBar open would create a new store and drain queued notes into it.
-                _record_heal_hold(
-                    result,
-                    f"heal_backoff:{label}:{issue_code}:store_missing",
-                    {"_type": "heal_backoff", **hold, **details, "reason": "store_missing"},
-                )
-                heal_failures[key] = previous_failures.get(key, 0)
-                continue
         if consecutive_failures >= breaker_limit:
             if issue_code in bootstrap_issue_codes:
                 action = _bootstrap_if_absent(label, plist_path, command_runner)
@@ -1521,6 +1529,8 @@ def _queue_heal_summary(
         return f"heal=failing action={failed} heal_failures={failure_count} outcome=command failed"
 
     backoff_prefix = f"heal_backoff:{config.drain_label}:queue_backed_up:"
+    if f"{backoff_prefix}store_missing" in result.actions:
+        return f"heal=skipped heal_failures={failure_count} outcome=store missing; no repair until it is back"
     if any(action.startswith(backoff_prefix) for action in result.actions):
         return f"heal=skipped heal_failures={failure_count} outcome=process uninterruptible; backoff active"
 
@@ -2106,9 +2116,12 @@ def _run_health_check_locked(
         _log_health_event("pause_expired", "pause.sentinel is stale", timestamp=now.isoformat())
         if config.heal:
             try:
-                config.pause_sentinel_path.expanduser().unlink()
-                result.actions.append("resume:stale-pause-sentinel")
-            except OSError:
+                path = config.pause_sentinel_path.expanduser()
+                with pause_lock(path, blocking=False):
+                    if pause_sentinel_state(path, now, strict=True)[2]:
+                        path.unlink()
+                        result.actions.append("resume:stale-pause-sentinel")
+            except (OSError, ValueError):
                 result.actions.append("resume_failed:stale-pause-sentinel")
 
     from .held_queue import held_queue_issue

@@ -39,7 +39,7 @@ from .dedupe import (
 )
 from .fallback_replay import DrainGitCache, numeric_importance
 from .held_queue import UnreadableHold, read_hold
-from .ingest_guard import recursive_mcp_output_reason
+from .ingest_guard import deliberate_refusal, deliberate_store_event, recursive_mcp_output_reason
 from .number_mask import (
     MASKED_FIELDS_KEY,
     mask_enrichment_for_storage,
@@ -974,6 +974,10 @@ def _report_unreadable_hold(path: Path, log_path: Path) -> None:
         _reported_holds[path] = signature
 
 
+class _StoreCleaningError(Exception):
+    """Leave the entire queue file for retry without exposing its contents."""
+
+
 def _partition_fallbacks(
     path: Path, events: list[dict[str, Any]], log_path: Path, git_cache: DrainGitCache
 ) -> tuple[list[dict[str, Any]], int]:
@@ -990,12 +994,25 @@ def _partition_fallbacks(
     # A crash can leave both copies. Match occurrences, including repeated identical lines.
     published = Counter(json.dumps(event, sort_keys=True) for event in previous)
     ready, held = [], []
-    reason = "retry"
+    reasons = set()
     for event in events:
         if published:
             key = json.dumps(event, sort_keys=True)
             if published[key]:
                 published[key] -= 1
+                continue
+        if deliberate_store_event(event):
+            # Both drains pass here before opening the write transaction. Use
+            # the same cleaned text as _apply_store, and publish before removal.
+            try:
+                body = sqlite_text(scrub_for_storage(str(event.get("content") or "").strip())[0].strip())
+                refusal = deliberate_refusal(body, event)
+            except Exception:
+                _log(log_path, f"{path.name} could not clean queued save, retained for retry")
+                raise _StoreCleaningError from None
+            if refusal:
+                reasons.add(refusal)
+                held.append(event)
                 continue
         failure = "source"
         try:
@@ -1013,7 +1030,7 @@ def _partition_fallbacks(
                     failure = "project"
                     raise ValueError("queued project differs from the mapped repository")
         except Exception:
-            reason = failure
+            reasons.add(failure)
             held.append(event)
         else:
             ready.append(event)
@@ -1028,6 +1045,7 @@ def _partition_fallbacks(
             _rewrite_events_file(path, ready)
         else:
             durable_retire_queue_file(path)
+        reason = ", ".join(sorted(reasons)) or "retry"
         _log(log_path, f"{destination.name} held_fallback_events={count} reason={reason}")
     return ready, count
 
@@ -1219,6 +1237,11 @@ def _apply_store_supersedes(conn: apsw.Connection, old_chunk_id: str | None, new
     cols = _columns(conn, "chunks")
     if "superseded_by" not in cols:
         return
+    from .pending_store import retirement_target
+
+    old_chunk_id, _ = retirement_target(conn, old_chunk_id, new_chunk_id)
+    if old_chunk_id is None:
+        return
     if "status" in cols:
         conn.execute(
             "UPDATE chunks SET superseded_by = ?, status = 'superseded' WHERE id = ?",
@@ -1245,15 +1268,21 @@ def _apply_store(conn: apsw.Connection, event: dict[str, Any], probe: _Duplicate
     content, scrub_metadata = scrub_for_storage(content)
     content = sqlite_text(content.strip())
     chunk_id = event.get("chunk_id") or f"manual-{uuid.uuid4().hex[:16]}"
-    recursive_reason = recursive_mcp_output_reason(
-        content,
-        chunk_id=chunk_id,
-        source_file=event.get("source_file"),
-        reject_precompact=True,
-    )
-    if recursive_reason:
-        logger.warning("Skipping recursive MCP store event: %s", recursive_reason)
-        return ApplyResult()
+    if deliberate_store_event(event):
+        # A changed scrub result after partitioning must fail the write and
+        # keep the live event for the next pass, never count it as delivered.
+        if refusal := deliberate_refusal(content, event):
+            raise ValueError(refusal)
+    else:
+        recursive_reason = recursive_mcp_output_reason(
+            content,
+            chunk_id=chunk_id,
+            source_file=event.get("source_file"),
+            reject_precompact=True,
+        )
+        if recursive_reason:
+            logger.warning("Skipping recursive MCP store event: %s", recursive_reason)
+            return ApplyResult()
     now = datetime.now(timezone.utc).isoformat()
     created_at = _event_created_at(event)
     metadata = {"memory_type": event.get("memory_type", "note")}
@@ -1900,6 +1929,9 @@ def _select_burn_batch(
             result.held_fallback_events += held_count
             if held_count and not events:
                 continue
+        except _StoreCleaningError:
+            result.failed_files += 1
+            continue
         except UnreadableHold:
             result.unreadable_holds += 1
             result.failed_files += 1
@@ -2259,6 +2291,7 @@ def drain_once(
     empty_reporter: Callable[[], None] | None = None,
     startup_reporter: Callable[[list[Path]], None] | None = None,
     tail_reporter: Callable[[os.stat_result], None] | None = None,
+    hold_reporter: Callable[[int], None] | None = None,
 ) -> int:
     db_path = db_path or _default_db_path()
     queue_dir = queue_dir or _default_queue_dir()
@@ -2311,12 +2344,14 @@ def drain_once(
                 continue
             try:
                 events, held = _partition_fallbacks(path, events, log_path, git_cache)
-            except UnreadableHold:
+            except (UnreadableHold, _StoreCleaningError):
                 remaining_files += 1
                 continue
             except (OSError, ValueError) as exc:
                 _log(log_path, f"could not move held lines from {path.name}: {exc}")
                 continue
+            if held and hold_reporter:
+                hold_reporter(held)
             if not events:
                 remaining_files += 1
                 continue
