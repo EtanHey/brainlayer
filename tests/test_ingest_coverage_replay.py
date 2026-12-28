@@ -139,12 +139,22 @@ def test_a_lossy_rewrite_lands_the_newest_record_and_loses_the_edited_one(tmp_pa
 
 def test_a_replay_run_leaves_no_file_descriptor_open(tmp_path):
     """95 runs in one process exhausted select()'s 1024 fds in CI when each run left its stores open."""
+    import fcntl
     import gc
     import os
 
+    def path_of(fd):
+        try:
+            if hasattr(fcntl, "F_GETPATH"):
+                return os.fsdecode(fcntl.fcntl(int(fd), fcntl.F_GETPATH, bytes(1024)).rstrip(b"\0"))
+            return os.readlink(f"/dev/fd/{fd}")
+        except OSError:
+            return ""
+
     def open_fds():
+        # Only this test's files: threads that earlier tests left behind open files of their own.
         gc.collect()
-        return len(os.listdir("/dev/fd"))
+        return sum(path_of(fd).startswith(str(tmp_path.resolve())) for fd in os.listdir("/dev/fd"))
 
     replay.run_real("gemini", replay.load_trace("coverage"), tmp_path / "warm")  # imports, caches, logging
     before = open_fds()
