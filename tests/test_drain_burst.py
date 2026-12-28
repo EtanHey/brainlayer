@@ -9,6 +9,7 @@ import apsw
 import pytest
 
 from brainlayer import drain
+from brainlayer.queue_io import enqueue_store
 from brainlayer.vector_store import VectorStore
 
 
@@ -180,6 +181,52 @@ def test_backoff(lane, monkeypatch, fault):
             assert new.execute("SELECT count(*) FROM chunks").fetchone() == (0,)
     else:
         assert left == events[5 * cycles :]
+
+
+@pytest.mark.parametrize("count", [1, 3])
+def test_progress_failure_preserves_commits(lane, caplog, count):
+    paths = [enqueue_store(content=f"Invented orchard plot {i}", queue_dir=lane.queue) for i in range(count)]
+    reports = []
+
+    def report(total):
+        reports.append(total)
+        raise RuntimeError("private reporter details")
+
+    drained = drain.drain_once(progress_reporter=report)
+    assert lane.writer.execute("SELECT count(*) FROM chunks").fetchone() == (count,)
+    assert reports == list(range(1, count + 1))
+    assert drained == count
+    assert all(not path.exists() for path in paths)
+    assert drain.drain_once(progress_reporter=report) == 0
+    assert len(lane.turns) == count
+    assert caplog.text.count("Drain progress reporter failed") == 1
+    assert "private reporter details" not in caplog.text + drain._default_log_path().read_text()
+
+
+def test_rollback_keeps_save_until_committed_progress(lane, monkeypatch):
+    path = enqueue_store(content="Invented pear harvest", queue_dir=lane.queue)
+    reports = []
+    apply = drain._apply_event
+    rollbacks = []
+
+    def fail_after_insert(conn, *args):
+        apply(conn, *args)
+        assert conn.execute("SELECT count(*) FROM chunks").fetchone() == (1,)
+        # Closing a connection also undoes its writes. Require rollback before close.
+        conn.set_exec_trace(lambda cursor, sql, bindings: rollbacks.append(sql) or True)
+        raise RuntimeError("interrupted save")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(drain, "_apply_event", fail_after_insert)
+        assert drain.drain_once(progress_reporter=reports.append) == 0
+    assert "interrupted save" in drain._default_log_path().read_text()
+    assert "ROLLBACK" in rollbacks
+    assert lane.writer.execute("SELECT count(*) FROM chunks").fetchone() == (0,)
+    assert path.exists()
+    assert reports == []
+    assert drain.drain_once(progress_reporter=reports.append) == 1
+    assert reports == [1]
+    assert not path.exists()
 
 
 def test_failed_cleanup_in_an_earlier_file_waits(lane, monkeypatch):

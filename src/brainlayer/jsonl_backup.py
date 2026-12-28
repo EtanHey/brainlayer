@@ -942,7 +942,7 @@ def _prune_drive_backups_to_trash(
     *,
     folder_parts: list[str],
     retention_policy: backup_daily.DriveRetentionPolicy,
-) -> list[str]:
+) -> list[tuple[str, str]]:
     """Move old JSONL Drive archives to trash without hard-deleting them."""
     folder_id = backup_daily.ensure_drive_folder_chain(service, folder_parts)
     files: list[dict[str, Any]] = []
@@ -977,7 +977,7 @@ def _prune_drive_backups_to_trash(
 
     dated.sort(key=lambda pair: pair[0], reverse=True)
     keep_ids = {item["id"] for _, item in dated[: retention_policy.keep_latest]}
-    trashed: list[str] = []
+    trashed: list[tuple[str, str]] = []
     for _, item in dated:
         if item["id"] in keep_ids:
             continue
@@ -986,7 +986,7 @@ def _prune_drive_backups_to_trash(
             body={"trashed": True},
             supportsAllDrives=True,
         ).execute()
-        trashed.append(item["name"])
+        trashed.append((item["id"], item["name"]))
     return trashed
 
 
@@ -2924,7 +2924,7 @@ def run_backup(
                 retained_state["drive_archives"] = {}
                 retained_state["local_retention_revoke_pending"] = True
                 _atomic_write_json(state_path, retained_state)
-            deleted = (
+            trashed = (
                 _prune_drive_backups_to_trash(
                     service,
                     folder_parts=folder_parts,
@@ -2934,15 +2934,19 @@ def run_backup(
                 else []
             )
             if retention_enabled:
+                # Drive allows multiple uploads with the same name. The receipt may belong
+                # to a survivor even when another upload of that night was trashed.
+                trashed_ids = {archive_id for archive_id, _ in trashed}
                 retained_state["drive_archives"] = {
-                    name: receipt for name, receipt in authorized.items() if name not in deleted
+                    name: receipt
+                    for name, receipt in authorized.items()
+                    if receipt.get("archive_id") not in trashed_ids
                 }
-                for name in deleted:
-                    trashed_id = (authorized.get(name) or {}).get("archive_id")
+                for trashed_id in trashed_ids:
                     retained_state.get("drive_listing", {}).pop(trashed_id, None)
                 retained_state["local_retention_revoke_pending"] = False
                 _atomic_write_json(state_path, retained_state)
-            result["retention_deleted"] = deleted
+            result["retention_deleted"] = [name for _, name in trashed]
             if _forever_enabled():
                 forever_files = _upload_forever_files(
                     changed,

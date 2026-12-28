@@ -47,7 +47,13 @@ from .maintenance_control import MAINTENANCE_RUN_ID_ENV
 from .paths import get_db_path, mkdir_runtime_directory
 from .pause import DEFAULT_PAUSE_SENTINEL_PATH, pause_applies_to_label, pause_sentinel_state
 from .pipeline.code_intelligence import _pid_is_alive, _pid_start_time
-from .queue_io import RECENT_WRITE_GRACE_SECONDS, get_queue_dir, recent_queue_writes
+from .queue_io import (
+    RECENT_WRITE_GRACE_SECONDS,
+    QueueUnreadable,
+    get_queue_dir,
+    maintenance_queue_files,
+    recent_queue_writes,
+)
 from .wal_checkpoint import CheckpointGuardTimeout, checkpoint, get_wal_size
 from .writer_policy import configure_writer_wal_policy
 
@@ -241,16 +247,20 @@ def _check_quiet_window(config: MaintenanceConfig) -> None:
 
 
 def _queue_files(queue_dir: Path) -> list[Path]:
-    if not queue_dir.exists():
-        return []
-    return sorted(queue_dir.glob("*.jsonl"))
+    try:
+        return sorted(maintenance_queue_files(queue_dir))
+    except QueueUnreadable as exc:
+        raise MaintenanceAbort(str(exc)) from None
 
 
 def _check_idle(config: MaintenanceConfig) -> None:
     files_before = _queue_files(config.queue_dir)
     if config.recent_write_grace_seconds > 0:
         now_ts = config.now_fn().timestamp()
-        recent = list(recent_queue_writes(files_before, now_ts, config.recent_write_grace_seconds))
+        try:
+            recent = list(recent_queue_writes(files_before, now_ts, config.recent_write_grace_seconds))
+        except QueueUnreadable as exc:
+            raise MaintenanceAbort(str(exc)) from None
         if recent:
             raise MaintenanceAbort(
                 f"recent queue write activity: {len(recent)} file(s) modified recently", code=EXIT_DEFERRED
@@ -1792,6 +1802,8 @@ def _result_to_dict(result: MaintenanceResult) -> dict[str, Any]:
 
 
 def _failure_alert(mode: str, reason: str, log_path: Path) -> str:
+    if reason.startswith("queue-unreadable:"):
+        return f"BrainLayer {mode} maintenance failed: {reason}"
     return f"BrainLayer {mode} maintenance failed: {reason}. Retry after resolving the failure; inspect {log_path}"
 
 

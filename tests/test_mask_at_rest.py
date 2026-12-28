@@ -2,6 +2,7 @@
 
 import base64
 import fcntl
+import hashlib
 import json
 import os
 import random
@@ -556,6 +557,79 @@ def test_dropped_vectors_leave_a_gap_the_pending_job_fills(db):
     assert dump(db)["chunk_vectors_binary"] == before["chunk_vectors_binary"]
 
 
+@pytest.mark.parametrize("count, table", [(1, "chunk_vectors"), (2, "chunk_vectors_binary")])
+def test_undo_checks_all_saved_vectors_before_writing(db, monkeypatch, count, table):
+    for i in range(count):
+        add(db, str(i), f"api_key={VALUE} row {i}", vector=True)
+    at, summary, _ = run(db)
+    masked = dump(db)
+    data = json.loads(at.undo.read_text())
+    rows = [row for row in data["rows"] if row.get("vectors")]
+    assert len(rows) == count
+    saved = rows[-1]["vectors"]
+    raw = bytearray(base64.b64decode(saved[table], validate=True))
+    raw[0] ^= 1
+    saved[table] = base64.b64encode(raw).decode("ascii")
+    size = at.undo.stat().st_size
+    at.undo.write_text(json.dumps(data))
+    assert at.undo.stat().st_size == size and at.undo.stat().st_mode & 0o777 == 0o600
+    writes = []
+    write_row = mask._write_row
+
+    def record_write(*args):
+        writes.append(True)
+        return write_row(*args)
+
+    monkeypatch.setattr(mask, "_write_row", record_write)
+    with pytest.raises(ScrubAtRestError) as refused:
+        undo(db, at, summary["rows"])
+    assert refused.value.reason == "invalid-undo-vectors"
+    assert not writes and dump(db) == masked
+
+
+@pytest.mark.parametrize("missing", ["manifest", "digest", "vectors"])
+def test_undo_refuses_incomplete_vector_records(db, missing):
+    add(db, "c", f"api_key={VALUE}", vector=True)
+    at, _, _ = run(db)
+    data = json.loads(at.undo.read_text())
+    if missing == "manifest":
+        del data["vector_sha256"]
+    elif missing == "digest":
+        del next(iter(data["vector_sha256"].values()))["chunk_vectors"]
+    else:
+        del next(row for row in data["rows"] if "vectors" in row)["vectors"]
+    at.undo.write_text(json.dumps(data))
+    assert refusal(mask.undo, db.db_path, at.undo) == "invalid-undo-vectors"
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_undo_vector_round_trip(db, capsys, legacy):
+    for i in range(2):
+        add(db, str(i), f"api_key={VALUE} row {i}", vector=True)
+    before = dump(db)
+    at, summary, _ = run(db)
+    data = json.loads(at.undo.read_text())
+    assert data["format"] == "brainlayer-mask-undo-3"
+    assert len(data["vector_sha256"]) == 2
+    for index, digests in data["vector_sha256"].items():
+        vectors = data["rows"][int(index)]["vectors"]
+        assert set(digests) == {"chunk_vectors", "chunk_vectors_binary"}
+        assert digests == {t: hashlib.sha256(base64.b64decode(raw)).hexdigest() for t, raw in vectors.items()}
+    if legacy:
+        data["format"] = "brainlayer-mask-undo-2"
+        del data["vector_sha256"]
+        at.undo.write_text(json.dumps(data))
+    assert mask.verify(db.db_path, at.undo)["clean"]
+    assert mask.forget_undo(at.undo)["dry_run"]
+    preview = mask.undo(db.db_path, at.undo)
+    assert preview["would_change_rows"]["chunks"] == 2 and preview["vectors_checked"] is not legacy
+    assert capsys.readouterr().err.count("Saved vectors cannot be checked") == int(legacy)
+    done = undo(db, at, summary["rows"])
+    assert done["vectors_restored"] == 2 and done["vectors_checked"] is not legacy
+    assert capsys.readouterr().err.count("Saved vectors cannot be checked") == int(legacy)
+    assert dump(db) == before
+
+
 def test_failed_embedding_refuses_before_anything_is_written(db, monkeypatch):
     def fail(texts):
         raise RuntimeError(texts[0])
@@ -937,6 +1011,92 @@ def test_a_running_backup_refuses_before_any_service_stops(db, live_guard, tmp_p
         with pytest.raises(ScrubAtRestError) as refused:
             apply(db, at, summary["rows"], live_approval=APPROVAL)
     assert refused.value.reason == "backup-running" and live_guard.events == []
+
+
+@pytest.mark.parametrize("command", ["scrub-at-rest", "mask-at-rest"])
+@pytest.mark.parametrize("fault", ["listing", "stat", "missing"])
+def test_writer_queue_admission(db, live_guard, tmp_path, monkeypatch, command, fault):  # noqa: F811
+    from pathlib import Path
+
+    from brainlayer import maintenance, scrub_at_rest
+
+    queue = tmp_path / "private-queue"
+    entry = queue / "private-entry.jsonl"
+    monkeypatch.setenv("BRAINLAYER_QUEUE_DIR", str(queue))
+    monkeypatch.delenv("BRAINLAYER_SUPERVISOR_SOCKET", raising=False)
+    monkeypatch.setattr(scrub_at_rest, "supervisor_owns_jobs", lambda: False)
+    monkeypatch.setattr(maintenance, "_run_gates", live_guard.real_run_gates)
+    quiet_window = maintenance._check_quiet_window
+    scans, stats, services = [], [], []
+    scan, stat = os.scandir, Path.stat
+
+    def check_window(config):
+        quiet_window(config)
+        config.idle_sample_seconds = 0
+        # A publication can arrive after masking's initial empty-queue check.
+        if fault != "missing":
+            queue.mkdir()
+            entry.write_text("private contents")
+
+    def scan_queue(path):
+        if path == queue or path == str(queue):
+            scans.append(path)
+            if fault == "listing":
+                raise PermissionError("private detail", str(queue))
+        return scan(path)
+
+    def stat_entry(path, *args, **kwargs):
+        if path == entry and fault == "stat":
+            stats.append(path)
+            raise PermissionError("private detail", str(entry))
+        return stat(path, *args, **kwargs)
+
+    def stop(names, booted_out):
+        services.append("stop")
+        live_guard.loaded.update(dict.fromkeys(names, False))
+
+    def resume(*args):
+        services.append("resume")
+        return []
+
+    monkeypatch.setattr(maintenance, "_check_quiet_window", check_window)
+    monkeypatch.setattr(maintenance, "_quiesce_services", stop)
+    monkeypatch.setattr(maintenance, "_resume_services", resume)
+    args = ["--db", str(db.db_path)]
+    if command == "mask-at-rest":
+        add(db, "k", f"api_key={VALUE}")
+        at, summary = prepare(db)
+        args = ["apply", *args, "--plan", str(at.plan), "--undo-file", str(at.undo), "--apply"]
+        args += ["--live-approval", APPROVAL, "--expect-rows", str(summary["rows"])]
+    else:
+        args += ["--allow-live-db", "--expect-rows", str(live_guard.total)]
+
+    original = content(db, "c")
+    before, version = dump(db), one(db, "PRAGMA data_version")
+    monkeypatch.setattr(os, "scandir", scan_queue)
+    monkeypatch.setattr(Path, "stat", stat_entry)
+    result = CliRunner().invoke(app, [command, *args])
+    assert scans and bool(stats) == (fault == "stat")
+    payload = json.loads(result.stdout)
+    if fault == "missing":
+        assert result.exit_code == 0
+        assert services == ["stop", "resume"]
+        if command == "mask-at-rest":
+            assert payload["whole_plan_applied"] and payload["committed"]
+            assert VALUE not in content(db, "k")
+        else:
+            assert payload["tables"]["chunks"]["rows"] == 1
+            assert original != content(db, "c")
+        return
+
+    assert result.exit_code == 1
+    assert payload["cause"] == "maintenance-abort" and payload["gate"] == "queue-idle"
+    assert services == []
+    assert one(db, "PRAGMA data_version") == version and dump(db) == before
+    if command == "mask-at-rest":
+        assert not payload["committed"] and not payload["undo_file_written"] and not at.undo.exists()
+    for private in (str(tmp_path), queue.name, entry.name, "private detail", "private contents", original, VALUE):
+        assert private not in result.output
 
 
 def test_command_line_round_trip_prints_no_value(db):

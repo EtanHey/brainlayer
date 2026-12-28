@@ -569,6 +569,8 @@ def test_compressor_child_stays_in_the_callers_process_group(tmp_path, monkeypat
 def test_stop_signal_during_compression_kills_and_reaps_the_child(tmp_path, monkeypatch):
     pidfile = _fake_zstd(tmp_path, monkeypatch)
     monkeypatch.setattr(backup.shutil, "disk_usage", lambda *a: SimpleNamespace(free=10**12))
+    # The handler keeps the stop for the whole process: give it back after this test.
+    monkeypatch.setattr(backup, "_backup_interrupt", None)
     previous = signal.signal(signal.SIGTERM, backup._raise_backup_stopped)
     pid = {}
 

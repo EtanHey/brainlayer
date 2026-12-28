@@ -40,6 +40,28 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.45] - 2026-12-28
+
+### Changed
+- `mask-at-rest undo` checks every saved vector against its SHA-256 before it restores any row. An undo file from 1.6.44 or older has no such checksums: undo still works, warns, and answers `vectors_checked: false`. 1.6.44 and older cannot read an undo file made by 1.6.45, so undo a masking before you go back a version.
+- `brainlayer-scrub` gives each masked JSON key in an object its own numbered marker, so every value is still there when the output is parsed.
+- `scrub-at-rest` and `mask-at-rest` refuse to start on the live store when they cannot read the queue folder or a file in it. No service is stopped and nothing is written.
+
+### Fixed
+- One unreadable queue file or queue folder no longer stops the whole nightly calendar. The maintenance step is put off, the backups still run in order, and the alert after several nights names the reason. The older separate maintenance job fails and alerts at once.
+- An error in the progress report no longer makes the drain treat a saved file as failed. The save is counted first, and the error is logged once in each drain pass. If the store is replaced right after a save, that file is counted again when it is replayed.
+- Resuming one chosen backup needs the file's id on Google Drive. Without it, the local copy is uploaded again. If there is no local copy, the run reports an error.
+- Search keeps its ranked results when a session summary cannot be decoded as text. The answer says that the summaries are incomplete.
+- In `kg_dedup.py`, a preview changes nothing. With `--execute`, deleting a listed entity and its case variants requires `--delete type:name` for each choice. Facts block deletion, and conflicting facts roll back the cleanup.
+- The vec0 rebuild script now restores binary embeddings as bit vectors and stops before changing either index if a recovery table remains from an earlier run. The message says how many vectors from it the index still misses.
+- `brainlayer migrate` and `python -m brainlayer.migrate` now require an unused offline path. They refuse to overwrite a database or its `-shm` or `-wal` files.
+- KG cleanup preserves link relevance, context, mention type, relation tier, and weight through merges and rollback, respects zero approved prunes, and rejects missing or inactive merge targets.
+- When Drive keeps one of two same-named JSONL backups, coverage now counts the surviving copy and excludes the trashed one.
+- Repeating a completed dedupe rollback now leaves later chunk and alias edits intact. A fresh apply keeps the previous audit and captures new snapshots. Legacy snapshots with neither a run record nor a migration receipt block both operations. Only after verifying an interrupted apply, use `--rollback --confirm-interrupted-apply` to recover.
+- SQLite integrity checks now open paths containing `#`, `?` or `%` correctly. Doctor flags leftover search rows when their content class is empty.
+- ChromaDB migration refuses leftover SQLite journals and identifies partial destinations. KG cleanup now previews scope counts without opening SQLite unless you request execution or rollback.
+- Entity merges preserve active and superseded facts and their sources. When two entities share fact text, cleanup stops and reports their IDs. Case-insensitive lookups skip that pair and continue with other spellings.
+
 ## [1.6.44] - 2026-12-28
 
 ### Added

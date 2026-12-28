@@ -25,6 +25,7 @@ import re
 import secrets
 import stat
 import subprocess
+import sys
 import time
 from array import array
 from bisect import bisect_left, bisect_right
@@ -65,7 +66,9 @@ from .scrub_at_rest import (
 from .vector_store import serialize_f32, value_free_sqlite_logging
 
 PLAN_FORMAT = "brainlayer-mask-plan-6"  # 5 could mask a personal number, or leave the end of a value
-UNDO_FORMAT = "brainlayer-mask-undo-2"
+LEGACY_UNDO_FORMAT = "brainlayer-mask-undo-2"
+UNDO_FORMAT = "brainlayer-mask-undo-3"
+UNDO_FORMATS = (LEGACY_UNDO_FORMAT, UNDO_FORMAT)
 KEY_FORMAT = "brainlayer-mask-key-1"
 UNDO_WARNING = (
     "THIS FILE HOLDS THE OLD VALUES IN READABLE FORM. Keep it private. "
@@ -1189,7 +1192,7 @@ def _read_key(undo_path: Path, plan: dict) -> bytes:
     return key
 
 
-def _read_private(path: Path, expected_format: str) -> tuple[dict, str]:
+def _read_private(path: Path, expected_format: str | tuple[str, ...]) -> tuple[dict, str]:
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     with os.fdopen(fd, encoding="ascii") as handle:
         if stat.S_IMODE(os.fstat(handle.fileno()).st_mode) & 0o077:
@@ -1199,7 +1202,8 @@ def _read_private(path: Path, expected_format: str) -> tuple[dict, str]:
         data = json.loads(text)
     except ValueError:
         data = None
-    if not isinstance(data, dict) or data.get("format") != expected_format:
+    formats = (expected_format,) if isinstance(expected_format, str) else expected_format
+    if not isinstance(data, dict) or data.get("format") not in formats:
         raise ScrubAtRestError("unknown file format", reason="invalid-file")
     return data, hashlib.sha256(text.encode("ascii")).hexdigest()
 
@@ -1634,7 +1638,45 @@ def _mask_vectors(store, watch, chunk_id, vector, report) -> dict:
         binary = store.conn.execute("SELECT vec_quantize_binary(?)", (raw,)).fetchone()[0]
         _put_vectors(store, watch, chunk_id, dict(zip(_vector_tables(store), (raw, bytes(binary)))))
         report["vectors_replaced"] += 1
-    return {table: base64.b64encode(raw).decode("ascii") for table, raw in old.items()}
+    return old
+
+
+def _vector_digests(vectors: dict[str, bytes]) -> dict[str, str]:
+    return {table: hashlib.sha256(raw).hexdigest() for table, raw in vectors.items()}
+
+
+def _encode_undo_vectors(entries: list[dict]) -> dict:
+    """Index digests by undo row and table, including empty vector sets."""
+    digests = {}
+    for index, row in enumerate(entries):
+        if "vectors" in row:
+            vectors = row["vectors"]
+            digests[str(index)] = _vector_digests(vectors)
+            row["vectors"] = {t: base64.b64encode(raw).decode("ascii") for t, raw in vectors.items()}
+    return digests
+
+
+def _decode_undo_vectors(data: dict) -> None:
+    """Validate the whole file before the write window. Restore only these decoded bytes."""
+    legacy = data["format"] == LEGACY_UNDO_FORMAT
+    digests = {}
+    invalid = ScrubAtRestError("cannot verify saved undo vectors", reason="invalid-undo-vectors")
+    for index, row in enumerate(data["rows"]):
+        if "vectors" not in row:
+            continue
+        saved = row["vectors"]
+        if not isinstance(saved, dict) or not saved.keys() <= set(_VECTOR_TABLES):
+            raise invalid
+        try:
+            vectors = {t: base64.b64decode(raw, validate=True) for t, raw in saved.items()}
+        except (TypeError, ValueError):
+            raise invalid from None
+        digests[str(index)] = _vector_digests(vectors)
+        row["vectors"] = vectors
+    if legacy and "vector_sha256" not in data:
+        print("Warning: legacy undo file has no digests. Saved vectors cannot be checked.", file=sys.stderr)
+    elif legacy or data.get("vector_sha256") != digests:
+        raise invalid
 
 
 def _mask_row(store, watch, at: _Located, vectors, report) -> dict:
@@ -1706,6 +1748,7 @@ def _apply_plan(path, plan, leave_out, key, undo_path, vectors, expect_rows, out
         watch.check()
         undo_data = {
             "format": UNDO_FORMAT,
+            "vector_sha256": _encode_undo_vectors(entries),
             "warning": UNDO_WARNING,
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "db": plan["db"],
@@ -1744,7 +1787,7 @@ def _undo_rows(path, data, key, expect_rows, outcome):
         for at in ready:
             _write_row(store.conn, watch, at, at.row["texts"], at.row["fields"])
             if "vectors" in at.row:
-                vectors = {t: base64.b64decode(raw) for t, raw in at.row["vectors"].items()}
+                vectors = at.row["vectors"]
                 _put_vectors(store, watch, _chunk_of(at.row), vectors)
                 report["vectors_restored"] += bool(vectors)
             report["rows"][at.row["table"]] += 1
@@ -1948,7 +1991,7 @@ def undo(
     outcome = {"committed": False}
     with _value_free(outcome):
         path = _runtime_path(Path(db_path).expanduser().resolve(strict=True))
-        data, _ = _read_private(Path(undo_path).expanduser(), UNDO_FORMAT)
+        data, _ = _read_private(Path(undo_path).expanduser(), UNDO_FORMATS)
 
         def same_store():
             if not restored_store:
@@ -1959,10 +2002,12 @@ def undo(
         if apply:
             live = _require_approval(path, live_approval)
             _require_expected_rows(expect_rows)
+        _decode_undo_vectors(data)
+        checked = {"vectors_checked": "vector_sha256" in data}
         with ReadonlyStore(path) as store:
             ready, skipped, original = _sort_undo(store, data, key)
         if not apply:
-            return _dry_report(ready, skipped, already_original_rows=original)
+            return {**_dry_report(ready, skipped, already_original_rows=original), **checked}
         _require_count(ready, expect_rows)  # before any service stops
         started = time.monotonic()
         report = _write(path, same_store, live, lambda: _undo_rows(path, data, key, expect_rows, outcome))
@@ -1970,6 +2015,7 @@ def undo(
             "dry_run": False,
             **outcome,
             **report,
+            **checked,
             "complete": not report["skipped_rows"],
             "window_seconds": round(time.monotonic() - started, 3),
             "undo_file": str(Path(undo_path).expanduser().absolute()),
@@ -1985,7 +2031,7 @@ def forget_undo(undo_path: Path, *, apply: bool = False, owner_approval: str | N
     outcome = {"removed": []}
     with _value_free(outcome):
         path = Path(undo_path).expanduser().absolute()
-        data, _ = _read_private(path, UNDO_FORMAT)
+        data, _ = _read_private(path, UNDO_FORMATS)
         files, key_path = [path], _key_path(path)
         if os.path.lexists(key_path) and _read_private(key_path, KEY_FORMAT)[0]["key"] == data["key"]:
             files.append(key_path)
@@ -2107,7 +2153,7 @@ def verify(db_path: Path, undo_path: Path, *, progress=None) -> dict:
     """Read-only. Count places where a value, or the cut-off start of one, still stands."""
     with _value_free():
         path = _runtime_path(Path(db_path).expanduser().resolve(strict=True))
-        data, _ = _read_private(Path(undo_path).expanduser(), UNDO_FORMAT)
+        data, _ = _read_private(Path(undo_path).expanduser(), UNDO_FORMATS)
         search, timing, rows = _Search(data["values"]), {}, 0
         started = time.monotonic()
         with ReadonlyStore(path) as store:

@@ -4,13 +4,15 @@ import asyncio
 import datetime as dt
 import json
 import os
-from unittest.mock import MagicMock
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
 from zoneinfo import ZoneInfo
 
 import pytest
 
 from brainlayer import job_schedules as jobs
 from brainlayer import maintenance_calendar as calendar
+from tests._clock import patch_clock
 from tests.test_job_schedules import job_app_host, setup, upgrade_shared  # noqa: F401
 from tests.test_maintenance_control import control, native  # noqa: F401
 from tests.test_service_supervisor import eventually
@@ -163,6 +165,157 @@ def test_late_tick_leaves_one_chance_before_hold_cutoff():
     assert calendar.maintenance_control.hold_budget(last) > 0
     assert calendar.maintenance_control.hold_budget(jobs.hold_retry_at(row, last)) <= 0
     assert jobs.hold_retry_at({"legacy_quiet_window": False}, now) == now + dt.timedelta(minutes=9)
+
+
+@pytest.mark.parametrize("fail_on", [1, 2])
+def test_unreadable_queue_defers_only_maintenance(tmp_path, monkeypatch, caplog, fail_on):
+    now = dt.datetime(2026, 12, 20, 4, tzinfo=dt.UTC)
+    directory = tmp_path / "calendar"
+    directory.mkdir(mode=0o700)
+    queue = tmp_path / "private-entry.jsonl"
+    write(queue, now - dt.timedelta(hours=1))
+    monkeypatch.setenv("BRAINLAYER_ENV_FILE", str(tmp_path / "fixture.env"))
+    monkeypatch.setenv("BRAINLAYER_QUEUE_DIR", str(tmp_path))
+    monkeypatch.delenv("BRAINLAYER_MAINTENANCE_FD", raising=False)
+    stat = Path.stat
+    calls = 0
+
+    def denied(path, *args, **kwargs):
+        nonlocal calls
+        if path == queue:
+            calls += 1
+            if calls == fail_on:
+                raise PermissionError("private detail", str(queue))
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", denied)
+    monkeypatch.setattr(calendar, "_admit_calendar", AsyncMock(return_value=(MagicMock(), MagicMock())))
+    guard = MagicMock(pid=123)
+    monkeypatch.setattr(calendar, "launch_guard", MagicMock(return_value=guard))
+    monkeypatch.setattr(calendar, "start_time", lambda pid: "fixture")
+    monkeypatch.setattr(calendar, "pulse", AsyncMock())
+    client = MagicMock(path=tmp_path / "unused.sock")
+    client._disabled.return_value = set()
+    monkeypatch.setattr(calendar.maintenance_control, "control_client", lambda: client)
+    hold = MagicMock()
+    monkeypatch.setattr(calendar, "MaintenanceHold", hold)
+    monkeypatch.setattr(calendar, "guard_lease", MagicMock())
+    monkeypatch.setattr(calendar, "report", MagicMock())
+    execute = AsyncMock(return_value=0)
+    monkeypatch.setattr(calendar, "_execute_step", execute)
+    names = ["maintenance-nightly", "backup-daily", "jsonl-backup"]
+    steps = [calendar.Step(name, ("unused",), 10) for name in names]
+    asyncio.run(calendar.run_calendar(steps, directory, tmp_path / "logs", now_fn=lambda: now))
+    assert [call.args[0].name for call in execute.await_args_list] == names[1:]
+    assert calls == fail_on
+    assert hold.return_value.__exit__.call_count == fail_on - 1
+    rows = finished(directory)
+    assert [(row["step"], row["status"]) for row in rows] == list(zip(names, ["deferred", "ok", "ok"]))
+    assert rows[0]["returncode"] == 75
+    assert rows[0]["reason"] == "queue-unreadable:PermissionError"
+    output = (directory / "runs.jsonl").read_text() + caplog.text
+    assert queue.name not in output and "private detail" not in output
+
+
+@pytest.mark.parametrize("failure", ["stat", "listing", "second-sample"])
+def test_unreadable_queue_alerts_standalone(tmp_path, monkeypatch, capsys, failure):
+    from brainlayer import job_alerts, maintenance
+
+    entry = tmp_path / "private-entry.jsonl"
+    entry.touch()
+    stat = Path.stat
+
+    def denied(path, *args, **kwargs):
+        if path == entry:
+            raise PermissionError("private detail", str(entry))
+        return stat(path, *args, **kwargs)
+
+    if failure == "stat":
+        monkeypatch.setattr(Path, "stat", denied)
+    elif failure == "listing":
+        deny_listing(monkeypatch, tmp_path)
+    else:
+        patch_clock(monkeypatch, maintenance, sleep=lambda _: deny_listing(monkeypatch, tmp_path))
+    config = maintenance.MaintenanceConfig(
+        queue_dir=tmp_path, db_path=tmp_path / "unused.db", idle_sample_seconds=1, log_path=tmp_path / "job.log"
+    )
+    config.now_fn = lambda: dt.datetime.now(dt.UTC) + dt.timedelta(hours=1)
+    monkeypatch.setattr(maintenance, "MaintenanceConfig", lambda: config)
+
+    def run(mode, *, dry_run):
+        maintenance._check_idle(config)
+        return maintenance.MaintenanceResult(mode, dry_run)
+
+    monkeypatch.setattr(maintenance, "run_maintenance", run)
+    monkeypatch.setenv("BRAINLAYER_JOB_ALERT_PATH", str(tmp_path / "alerts.json"))
+    code = maintenance._main(["--light"])
+    result = json.loads(capsys.readouterr().out)
+    assert code == maintenance.EXIT_FAILED and result["outcome"] == "failed"
+    assert result["reason"] == "queue-unreadable:PermissionError"
+    assert not maintenance._is_deliberate_deferral(result["reason"])
+    assert job_alerts.active_alerts() == {
+        "maintenance-light": "BrainLayer light maintenance failed: queue-unreadable:PermissionError"
+    }
+    assert json.loads(config.log_path.read_text())["reason"] == result["reason"]
+
+
+def deny_listing(monkeypatch, directory):
+    scan = os.scandir
+
+    def denied(path):
+        if path == directory or path == str(directory):
+            raise PermissionError("private detail", str(directory))
+        return scan(path)
+
+    monkeypatch.setattr(os, "scandir", denied)
+
+
+def test_unreadable_queue_listing_and_missing_directory(tmp_path, monkeypatch):
+    from brainlayer import maintenance
+
+    queue = tmp_path / "private-queue"
+    env = {"BRAINLAYER_ENV_FILE": str(tmp_path / "fixture.env"), "BRAINLAYER_QUEUE_DIR": str(queue)}
+    assert calendar._check_queue(env, calendar.local_now) is False
+    assert maintenance._queue_files(queue) == []
+    queue.mkdir()
+    deny_listing(monkeypatch, queue)
+    with pytest.raises(calendar.QueueUnreadable, match="^queue-unreadable:PermissionError$"):
+        calendar._check_queue(env, calendar.local_now)
+    with pytest.raises(maintenance.MaintenanceAbort, match="^queue-unreadable:PermissionError$"):
+        maintenance._queue_files(queue)
+
+
+@pytest.mark.parametrize(
+    "reason, expected",
+    [
+        ("recent-queue-write", "Deferred 3 nights"),
+        ("queue-unreadable:PermissionError", "Deferred 3 nights: queue-unreadable"),
+    ],
+)
+def test_queue_threshold_alert(tmp_path, monkeypatch, reason, expected):
+    from brainlayer import job_alerts
+
+    monkeypatch.setenv("BRAINLAYER_JOB_ALERT_PATH", str(tmp_path / "alerts.json"))
+    state = {"deferrals": {}}
+    step = calendar.Step("maintenance-nightly", ("unused",), 10)
+    for day in (1, 2, 3):
+        calendar.finish(tmp_path, state, step, 75, dt.date(2026, 12, day), 3, reason=reason)
+        assert job_alerts.active_alerts() == ({} if day < 3 else {"maintenance-light": expected})
+
+
+def test_drained_queue_entry_does_not_defer(tmp_path, monkeypatch):
+    entry = tmp_path / "drained.jsonl"
+    entry.touch()
+    stat = Path.stat
+
+    def drained(path, *args, **kwargs):
+        if path == entry:
+            raise FileNotFoundError
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", drained)
+    env = {"BRAINLAYER_ENV_FILE": str(tmp_path / "fixture.env"), "BRAINLAYER_QUEUE_DIR": str(tmp_path)}
+    assert calendar._check_queue(env, calendar.local_now) is False
 
 
 def test_launchd_queue_override_and_grace_boundary(tmp_path):

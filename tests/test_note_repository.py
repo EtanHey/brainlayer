@@ -2,7 +2,6 @@
 
 import json
 import re
-from pathlib import Path
 
 import pytest
 
@@ -16,7 +15,7 @@ from tests.test_stop_hook_queue import run_hook
 
 TEXT = "The gardener measured the water levels in all six beds before planning the next irrigation cycle."
 SLUG = "new-lane-0123456789abcdef"
-GUEST = encode_folder(str(Path.home().parent / "guest"))
+GUEST = encode_folder("/home/guest")
 
 
 @pytest.fixture

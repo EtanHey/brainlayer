@@ -3332,7 +3332,7 @@ def analyze_evolution(
 
 @app.command("migrate")
 def migrate(
-    db_path: Path = typer.Argument(..., help="Explicit offline database copy to receive ChromaDB data."),
+    db_path: Path = typer.Argument(..., help="Unused offline database path for ChromaDB data."),
 ) -> None:
     """Migrate ChromaDB into an explicit offline sqlite-vec copy."""
     from ..cli_new import migrate_command

@@ -155,6 +155,71 @@ def _scalar(conn, sql, params=()):
     return conn.execute(sql, params).fetchone()[0]
 
 
+@pytest.mark.parametrize("connect", [_connect_fixture, _connect_apsw_fixture])
+@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize("nested", [False, True])
+def test_adapter_savepoint(tmp_path, connect, late, nested):
+    dedup = _load_script()
+    conn = connect(tmp_path)
+    conn.execute("CREATE TABLE entity_facts(entity_id TEXT, fact_text TEXT, PRIMARY KEY(entity_id, fact_text))")
+    _entity(conn, "k", "topic", "Stone")
+    _entity(conn, "m", "topic", "stone")
+    conn.execute("INSERT INTO entity_facts VALUES ('m','claim')")
+    conn.execute("INSERT INTO kg_entity_chunks(entity_id, chunk_id) VALUES ('m','c')")
+    if late:
+        conn.execute("CREATE TRIGGER fail BEFORE DELETE ON kg_entities BEGIN SELECT RAISE(ABORT,'late'); END")
+    if conn.in_transaction:
+        conn.execute("COMMIT")
+
+    def snapshot():
+        return [
+            list(conn.execute(f"SELECT * FROM {table} ORDER BY 1"))
+            for table in ("kg_entities", "kg_entity_chunks", "kg_entity_aliases", "entity_facts")
+        ]
+
+    original = snapshot()
+    if nested:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("SAVEPOINT caller")
+    adapter = dedup.MergeStoreAdapter(conn)
+    if late:
+        with pytest.raises((sqlite3.IntegrityError, apsw.ConstraintError), match="late"):
+            dedup.merge_entities_preserving_links(adapter, "k", "m")
+        assert snapshot() == original
+    else:
+        dedup.merge_entities_preserving_links(adapter, "k", "m")
+        assert _scalar(conn, "SELECT entity_id FROM entity_facts") == "k"
+    assert conn.in_transaction == nested
+    if nested:
+        conn.execute("ROLLBACK TO caller")
+        conn.execute("RELEASE caller")
+        assert snapshot() == original
+        conn.execute("ROLLBACK")
+    conn.close()
+
+
+def test_collision_rolls_back_only_current_group(tmp_path):
+    dedup = _load_script()
+    conn = _connect_fixture(tmp_path)
+    conn.execute("CREATE TABLE entity_facts(entity_id TEXT, fact_text TEXT, PRIMARY KEY(entity_id, fact_text))")
+    for key in ("a", "b", "k", "m", "n"):
+        _entity(conn, key, "topic", key)
+    conn.execute("INSERT INTO entity_facts VALUES ('b','prior'), ('m','private'), ('n','private')")
+    conn.commit()
+    groups = [{"canonical": {"id": "a"}, "sources": ["b"]}, {"canonical": {"id": "k"}, "sources": ["m", "n"]}]
+    with pytest.raises(dedup.EntityFactCollision):
+        dedup.apply_with_safety(conn, groups, batch_size=10, checkpoint_every=0, skip_path_purge=True)
+    assert not conn.in_transaction
+    assert list(conn.execute("SELECT id FROM kg_entities ORDER BY id")) == [("a",), ("k",), ("m",), ("n",)]
+    assert list(conn.execute("SELECT * FROM entity_facts ORDER BY 1")) == [
+        ("a", "prior"),
+        ("m", "private"),
+        ("n", "private"),
+    ]
+    assert not list(conn.execute("SELECT 1 FROM kg_entity_aliases WHERE entity_id='k'"))
+    conn.close()
+
+
 def test_approved_merge_repoints_relations_and_chunks(tmp_path):
     dedup = _load_script()
     conn = _connect_fixture(tmp_path)

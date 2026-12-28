@@ -37,6 +37,7 @@ import re
 import sqlite3
 import sys
 from collections import Counter, defaultdict
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -46,7 +47,7 @@ sys.path.insert(0, str(ROOT_DIR / "src"))
 sys.path.insert(0, str(SCRIPT_DIR))
 
 from brainlayer.paths import get_db_path
-from brainlayer.pipeline.entity_resolution import merge_entities_preserving_links
+from brainlayer.pipeline.entity_resolution import EntityFactCollision, merge_entities_preserving_links
 from brainlayer.vector_store import VectorStore
 
 try:
@@ -699,7 +700,10 @@ def _create_clone_schema(conn: sqlite3.Connection) -> None:
 def clone_kg_subset(conn: Any) -> sqlite3.Connection:
     clone = sqlite3.connect(":memory:")
     _create_clone_schema(clone)
-    for table in KG_TABLES:
+    # Only the judgment keys are needed to reproduce collision checks.
+    if table_exists(conn, "entity_facts"):
+        clone.execute("CREATE TABLE entity_facts(entity_id TEXT, fact_text TEXT, PRIMARY KEY(entity_id, fact_text))")
+    for table in (*KG_TABLES, "entity_facts"):
         if not table_exists(conn, table):
             continue
         source_columns = table_columns(conn, table)
@@ -766,13 +770,12 @@ def build_dry_run_diff(
     before = table_counts(conn)
     purge_candidates = [] if skip_path_purge else find_path_pseudo_entities(conn)
     command_reclassifications = find_slash_command_entities(conn) if reclassify_commands else []
-    clone = clone_kg_subset(conn)
-    merge_stats = apply_approved_mapping(clone, mapping)
-    name_merge_stats = apply_reviewed_name_mapping(clone, name_mapping)
-    command_stats = reclassify_slash_commands(clone) if reclassify_commands else Counter()
-    purge_stats = Counter() if skip_path_purge else purge_entities(clone, find_path_pseudo_entities(clone))
-    after = table_counts(clone)
-    clone.close()
+    with closing(clone_kg_subset(conn)) as clone:
+        merge_stats = apply_approved_mapping(clone, mapping)
+        name_merge_stats = apply_reviewed_name_mapping(clone, name_mapping)
+        command_stats = reclassify_slash_commands(clone) if reclassify_commands else Counter()
+        purge_stats = Counter() if skip_path_purge else purge_entities(clone, find_path_pseudo_entities(clone))
+        after = table_counts(clone)
     return {
         "before": before,
         "after": after,
@@ -1002,6 +1005,9 @@ def main() -> int:
         for key, value in sorted(stats.items()):
             print(f"  {key}: {value}")
         return 0
+    except EntityFactCollision as exc:
+        print(exc, file=sys.stderr)
+        return 1
     finally:
         store.close()
 

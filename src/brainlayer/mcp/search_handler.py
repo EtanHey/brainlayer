@@ -2149,7 +2149,7 @@ async def _search(
             with search_profile.measure("session"), _vector_store_checkout() as store:
                 enriched = dict(results, metadatas=[[meta.copy() for meta in results["metadatas"][0]]])
                 enriched = store.enrich_results_with_session_context(enriched)
-        except apsw.Error:
+        except (apsw.Error, UnicodeDecodeError):
             session_enrichment_degraded = True
         else:
             results = enriched

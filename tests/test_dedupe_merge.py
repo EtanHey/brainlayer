@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -635,6 +636,186 @@ def _snapshot(db_path: Path) -> tuple[dict, dict]:
     alias = dict(conn.execute("SELECT old_chunk_id, canonical_chunk_id FROM chunk_id_alias").fetchall())
     conn.close()
     return chunks, alias
+
+
+@pytest.fixture
+def isolated_merge(tmp_path, monkeypatch):
+    from brainlayer import chunk_origin_wipe, paths
+
+    monkeypatch.setattr(chunk_origin_wipe, "account_home", lambda: tmp_path / "synthetic-account")
+    monkeypatch.setattr(chunk_origin_wipe, "live_canonical_db_path", lambda: tmp_path / "canonical.db")
+    monkeypatch.setattr(paths, "resolve_db_path", lambda: tmp_path / "configured.db")
+    return _db(tmp_path, _pair())
+
+
+@pytest.mark.parametrize("operation", ["--rollback", "--apply"])
+@pytest.mark.parametrize("empty_ledger", [False, True])
+def test_legacy_ambiguous_refusal(isolated_merge, capsys, operation, empty_ledger):
+    from brainlayer import dedupe_merge as dm
+
+    db = isolated_merge
+    merge_duplicates(db, git_sha=GIT_SHA, actor="fixture", apply=True)
+    dm.rollback_migration(db)
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("DELETE FROM dedupe_merge_runs" if empty_ledger else "DROP TABLE dedupe_merge_runs")
+        conn.execute("UPDATE chunks SET summary='later' WHERE id='old-one'")
+        conn.execute("INSERT INTO chunk_id_alias VALUES ('old-one', 'other', 'later')")
+        conn.execute("INSERT INTO schema_migrations VALUES ('unrelated', 'today', NULL)")
+    edited = _snapshot(db)
+    original = db.read_bytes()
+    code = dm.main(["--db", str(db), operation, "--git-sha", GIT_SHA, "--actor", "fixture"])
+    assert db.read_bytes() == original
+    assert _snapshot(db) == edited
+    assert code != 0
+    error = capsys.readouterr().err
+    assert "rollback completed" in error and "apply was interrupted" in error
+    assert "--rollback --confirm-interrupted-apply" in error
+
+
+def test_legacy_receipt_allows_rollback(isolated_merge):
+    from brainlayer.dedupe_merge import rollback_migration
+
+    db = isolated_merge
+    before = _snapshot(db)
+    merge_duplicates(db, git_sha=GIT_SHA, actor="fixture", apply=True)
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("DROP TABLE dedupe_merge_runs")
+    assert rollback_migration(db)["chunks_restored"] == 2
+    assert _snapshot(db) == before
+
+
+def test_legacy_interrupted_recovery_once(isolated_merge, monkeypatch, capsys):
+    from brainlayer import dedupe_merge as dm
+
+    db = isolated_merge
+    before = _snapshot(db)
+
+    def interrupt(*args):
+        raise RuntimeError("before receipt")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dm, "_assert_no_alias_cycles", interrupt)
+        with pytest.raises(RuntimeError, match="before receipt"):
+            merge_duplicates(db, git_sha=GIT_SHA, actor="fixture", apply=True)
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("DROP TABLE dedupe_merge_runs")
+        assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='schema_migrations'").fetchone()
+    assert _rows(db)["old-one"]["aggregated_into"] == "new-two"
+    args = ["--db", str(db), "--git-sha", GIT_SHA, "--actor", "fixture"]
+    flag = "--confirm-interrupted-apply"
+    original = db.read_bytes()
+    assert dm.main([*args, "--rollback"]) != 0
+    assert dm.main([*args, "--apply"]) != 0
+    with pytest.raises(SystemExit) as refused:
+        dm.main([*args, "--apply", flag])
+    assert refused.value.code != 0
+    assert db.read_bytes() == original
+    assert dm.main([*args, "--rollback", flag]) == 0
+    assert _snapshot(db) == before
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE chunks SET summary='later' WHERE id='old-one'")
+    capsys.readouterr()
+    edited = db.read_bytes()
+    assert dm.main([*args, "--rollback", flag]) == 0
+    assert "already_rolled_back" in capsys.readouterr().out
+    assert db.read_bytes() == edited
+
+
+def test_completed_rollback_preserves_later_edits(isolated_merge, capsys):
+    from brainlayer.dedupe_merge import main
+
+    db = isolated_merge
+    args = ["--db", str(db)]
+    before = _snapshot(db)
+    assert main([*args, "--apply", "--git-sha", GIT_SHA, "--actor", "fixture"]) == 0
+    assert _rows(db)["old-one"]["aggregated_into"] == "new-two"
+    assert main([*args, "--rollback"]) == 0
+    assert _snapshot(db) == before
+    capsys.readouterr()
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE chunks SET summary='later' WHERE id='old-one'")
+        conn.execute("INSERT INTO chunk_id_alias VALUES ('old-one', 'other', 'later')")
+    edited = _snapshot(db)
+    assert main([*args, "--rollback"]) == 0
+    assert _snapshot(db) == edited
+    assert _alias_full(db) == {"old-one": ("other", "later")}
+    assert '"already_rolled_back"' in capsys.readouterr().out
+
+
+def test_failed_rollback_audit_can_retry(isolated_merge):
+    from brainlayer.dedupe_merge import rollback_migration
+
+    db = isolated_merge
+    before = _snapshot(db)
+    merge_duplicates(db, git_sha=GIT_SHA, actor="fixture", apply=True)
+    applied = _snapshot(db)
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "CREATE TRIGGER spoil AFTER UPDATE OF archived_at ON chunks "
+            "BEGIN UPDATE chunks SET summary='wrong' WHERE id=NEW.id; END"
+        )
+    with pytest.raises(RuntimeError, match="did not restore"):
+        rollback_migration(db)
+    assert _snapshot(db) == applied
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT 1 FROM schema_migrations WHERE name=?", (MIGRATION_NAME,)).fetchone()
+        conn.execute("DROP TRIGGER spoil")
+    assert rollback_migration(db)["chunks_restored"] == 2
+    assert _snapshot(db) == before
+
+
+def test_interrupted_apply_allows_first_rollback(isolated_merge, monkeypatch):
+    from brainlayer import dedupe_merge as dm
+
+    db = isolated_merge
+    before = _snapshot(db)
+
+    def interrupt(*args):
+        raise RuntimeError("before receipt")
+
+    monkeypatch.setattr(dm, "_assert_no_alias_cycles", interrupt)
+    with pytest.raises(RuntimeError, match="before receipt"):
+        merge_duplicates(db, git_sha=GIT_SHA, actor="fixture", apply=True)
+    assert _rows(db)["old-one"]["aggregated_into"] == "new-two"
+    assert dm.rollback_migration(db)["chunks_restored"] == 2
+    assert _snapshot(db) == before
+    assert dm.rollback_migration(db)["status"] == "already_rolled_back"
+
+
+def test_rollback_between_batch_and_receipt_stops_old_apply(isolated_merge, monkeypatch):
+    from brainlayer import dedupe_merge as dm
+
+    db = isolated_merge
+    before = _snapshot(db)
+
+    def undo_batch(*args):
+        assert dm.rollback_migration(db)["chunks_restored"] == 2
+
+    monkeypatch.setattr(dm, "_assert_no_alias_cycles", undo_batch)
+    with pytest.raises(RuntimeError, match="rolled back during apply"):
+        merge_duplicates(db, git_sha=GIT_SHA, actor="fixture", apply=True)
+    assert _snapshot(db) == before
+    assert dm.rollback_migration(db)["status"] == "already_rolled_back"
+
+
+def test_reapply_rollback_uses_fresh_snapshots(isolated_merge):
+    from brainlayer.dedupe_merge import rollback_migration
+
+    db = isolated_merge
+    merge_duplicates(db, git_sha=GIT_SHA, actor="fixture", apply=True)
+    rollback_migration(db)
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE chunks SET summary='later' WHERE id='old-one'")
+        conn.execute("INSERT INTO chunk_id_alias VALUES ('old-one', 'other', 'later')")
+    edited = _snapshot(db)
+    merge_duplicates(db, git_sha=GIT_SHA, actor="fixture", apply=True)
+    assert _rows(db)["old-one"]["aggregated_into"] == "new-two"
+    rollback_migration(db)
+    assert _snapshot(db) == edited
+    assert _alias_full(db) == {"old-one": ("other", "later")}
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT summary FROM dedupe_merge_preimage_run_1 WHERE id='old-one'").fetchone() == (None,)
+        assert conn.execute("SELECT action FROM dedupe_merge_alias_preimage_run_1").fetchone() == ("insert",)
 
 
 def test_rollback_restores_chunks_and_aliases_exactly(tmp_path):

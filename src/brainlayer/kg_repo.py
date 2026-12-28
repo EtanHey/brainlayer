@@ -188,12 +188,19 @@ class KGMixin:
             return self.get_entity(keep["id"])
 
         if len(matches) > 1:
-            from .pipeline.entity_resolution import merge_entities
+            from .pipeline.entity_resolution import EntityFactCollision, merge_entities
 
+            skipped = False
             for match in matches:
                 if match["id"] == keep["id"]:
                     continue
-                merge_entities(self, keep["id"], match["id"])
+                try:
+                    merge_entities(self, keep["id"], match["id"])
+                except EntityFactCollision:
+                    logger.warning("Skipping entity merge %r <- %r", keep["id"], match["id"])
+                    skipped = True
+            if skipped:
+                return keep
 
         self.conn.cursor().execute(
             "UPDATE kg_entities SET canonical_name = ?, updated_at = ? WHERE id = ?",

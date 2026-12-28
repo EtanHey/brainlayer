@@ -67,7 +67,27 @@ def ensure_restore_succeeded(errors: int, backup_table: str, label: str) -> None
         raise RuntimeError(f"Failed to restore {label} ({errors} errors); backup preserved in {backup_table}")
 
 
+def check_recovery_tables(conn) -> None:
+    for table, index in (("_tmp_vec_backup", "chunk_vectors"), ("_tmp_binvec_backup", "chunk_vectors_binary")):
+        if not conn.table_exists("main", table):
+            continue
+        saved = missing = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        if conn.table_exists("main", f"{index}_rowids"):
+            missing = conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE chunk_id NOT IN (SELECT id FROM {index}_rowids)"
+            ).fetchone()[0]
+        step = (
+            f"Restore them from {table} first."
+            if missing
+            else f"The vectors can still differ, because {index} may have changed since. Compare them before you drop {table}."
+        )
+        raise RuntimeError(
+            f"Refusing to rebuild: {table} already exists with {saved} vectors, {missing} of them not in {index}. {step}"
+        )
+
+
 def rebuild_float32(conn):
+    check_recovery_tables(conn)
     print("\n" + "=" * 60)
     print("Rebuilding chunk_vectors (float32)")
     print("=" * 60, flush=True)
@@ -79,7 +99,6 @@ def rebuild_float32(conn):
     # Step 1: Extract valid vectors to a temp table
     print("Step 1: Extracting valid vectors to temp table...", flush=True)
     t0 = time.time()
-    conn.execute("DROP TABLE IF EXISTS _tmp_vec_backup")
     conn.execute("""
         CREATE TABLE _tmp_vec_backup (
             chunk_id TEXT PRIMARY KEY,
@@ -157,6 +176,7 @@ def rebuild_float32(conn):
 
 
 def rebuild_binary(conn):
+    check_recovery_tables(conn)
     print("\n" + "=" * 60)
     print("Rebuilding chunk_vectors_binary (bit)")
     print("=" * 60, flush=True)
@@ -169,7 +189,6 @@ def rebuild_binary(conn):
     # Step 1: Extract
     print("Step 1: Extracting valid vectors to temp table...", flush=True)
     t0 = time.time()
-    conn.execute("DROP TABLE IF EXISTS _tmp_binvec_backup")
     conn.execute("""
         CREATE TABLE _tmp_binvec_backup (
             chunk_id TEXT PRIMARY KEY,
@@ -220,7 +239,7 @@ def rebuild_binary(conn):
     for cid, emb in conn.execute("SELECT chunk_id, embedding FROM _tmp_binvec_backup"):
         try:
             conn.execute(
-                "INSERT INTO chunk_vectors_binary (chunk_id, embedding) VALUES (?, ?)",
+                "INSERT INTO chunk_vectors_binary (chunk_id, embedding) VALUES (?, vec_bit(?))",
                 (cid, emb),
             )
             reinserted += 1

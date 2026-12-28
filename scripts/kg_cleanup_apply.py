@@ -9,7 +9,8 @@ Applies the APPROVED dry-run scope:
 
 Usage:
     python3 scripts/kg_cleanup_apply.py --scope <approval-scope.json> \
-        --run-id <run-id> [--rollback]
+        --run-id <run-id> [--execute]
+    python3 scripts/kg_cleanup_apply.py --rollback --run-id <run-id>
 """
 
 import argparse
@@ -27,6 +28,7 @@ from brainlayer.kg_cleanup import (  # noqa: E402
     ensure_log_table,
     rollback,
     select_prune,
+    validate_merge_targets,
 )
 from brainlayer.paths import get_db_path  # noqa: E402
 
@@ -163,8 +165,7 @@ def run_decisions(
     return report
 
 
-def run_scope(con: sqlite3.Connection, scope_path: str | Path, run_id: str) -> None:
-    ensure_log_table(con)
+def load_scope(scope_path: str | Path) -> tuple[int, list[dict]]:
     scope = json.loads(Path(scope_path).read_text(encoding="utf-8"))
     approved_prune = scope["auto_prune"]["total"]
     clusters = (
@@ -172,11 +173,18 @@ def run_scope(con: sqlite3.Connection, scope_path: str | Path, run_id: str) -> N
         + scope["auto_merge"]["tier2_evidence_not_named"]["all_clusters"]
     )
 
+    return approved_prune, clusters
+
+
+def run_scope(con: sqlite3.Connection, scope_path: str | Path, run_id: str) -> None:
+    approved_prune, clusters = load_scope(scope_path)
+    ensure_log_table(con)
     checkpoint(con)
 
     # ---- prune (1% deviation guard inside apply_prune) ----
     selection = select_prune(con)
     try:
+        validate_merge_targets(con, clusters, selection)
         n = apply_prune(con, selection, run_id=run_id, expected=approved_prune)
     except DeviationError as e:
         print(f"🛑 STOP: {e}")
@@ -195,7 +203,14 @@ def run_scope(con: sqlite3.Connection, scope_path: str | Path, run_id: str) -> N
                 skipped_members.append((c["stem"], m["name"], m["id"]))
         if ok_members:
             live_clusters.append({**c, "members": ok_members})
-    stats = apply_merges(con, live_clusters, run_id=run_id)
+    try:
+        stats = apply_merges(con, live_clusters, run_id=run_id)
+    except DeviationError as e:
+        print(
+            f"🛑 STOP: {e}. The prune and every merge before this one are saved. "
+            f"--rollback --run-id {run_id} undoes all of them"
+        )
+        sys.exit(2)
     print(f"MERGED: {stats}  skipped_changed_members={len(skipped_members)}")
     for s in skipped_members:
         print(f"  skipped: {s}")
@@ -240,9 +255,18 @@ def main():
     if not args.rollback and not args.scope and not args.decisions:
         ap.error("one of --scope or --decisions is required unless --rollback is set")
 
-    if args.decisions and not args.execute and not args.rollback:
+    if not args.execute and not args.rollback:
         try:
-            run_decisions(None, args.decisions, run_id=args.run_id, execute=False)
+            if args.decisions:
+                run_decisions(None, args.decisions, run_id=args.run_id, execute=False)
+            else:
+                approved_prune, clusters = load_scope(args.scope)
+                counts = {
+                    "prune": approved_prune,
+                    "merge_clusters": len(clusters),
+                    "rows_merged_away": sum(len(cluster["members"]) for cluster in clusters),
+                }
+                print(json.dumps({"mode": "scope", "dry_run": True, "counts": counts}, indent=2))
         except ValueError as e:
             print(f"🛑 STOP: {e}", file=sys.stderr)
             sys.exit(2)
