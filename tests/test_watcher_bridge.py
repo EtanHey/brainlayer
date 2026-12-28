@@ -243,7 +243,7 @@ class TestFlushCallback:
         source_file.parent.mkdir(parents=True)
         source_file.write_text("", encoding="utf-8")
         flush = create_flush_callback(db_path, arbitrated=True)
-        original_extract = bridge._extract_project_from_session_file
+        original_extract = bridge._session_projects
         extraction_calls = 0
 
         def count_extractions(path):
@@ -251,7 +251,7 @@ class TestFlushCallback:
             extraction_calls += 1
             return original_extract(path)
 
-        monkeypatch.setattr(bridge, "_extract_project_from_session_file", count_extractions)
+        monkeypatch.setattr(bridge, "_session_projects", count_extractions)
 
         first = _make_jsonl_entry(text=_LONG_TEXT, entry_type="assistant")
         first["_source_file"] = str(source_file)

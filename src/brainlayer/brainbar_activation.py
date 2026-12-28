@@ -12,7 +12,7 @@ from pathlib import Path
 from xml.parsers.expat import ExpatError
 
 from .brainbar_identity import JOBS, running_bundle_matches
-from .brainbar_stray_copy import IdentityUnknown, end_stray_copies
+from .brainbar_stray_copy import CleanupTimeout, IdentityUnknown, end_stray_copies
 from .setup import get_current_mcp_bridge_bin, verify_mcp_transport
 
 
@@ -112,8 +112,18 @@ def _activate(agents: Path, *, timeout_seconds: float = 90.0, verify: bool = Tru
                 if ended:
                     report["stray_copies_ended"] = ended
             except IdentityUnknown as exc:
-                # In doubt nothing is stopped, and activation goes on as it would without this step.
+                # Earlier quit requests have all completed, so activation can continue.
                 report["stray_copies_unknown"] = str(exc)
+                if exc.ended:
+                    report["stray_copies_ended"] = exc.ended
+            except CleanupTimeout as exc:
+                if exc.ended:
+                    report["stray_copies_ended"] = exc.ended
+                if exc.pending:
+                    report["stray_copies_pending"] = exc.pending
+                if exc.unknown:
+                    report["stray_copies_unknown"] = str(exc.unknown)
+                raise
         for label, _ in JOBS:
             brew_guard()
             stage = f"launch:{label}"

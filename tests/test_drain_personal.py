@@ -58,7 +58,7 @@ import os, sys
 from pathlib import Path
 from brainlayer import drain
 root = Path(sys.argv[1])
-drain._unlink_processed_file = lambda *_: os._exit(43)
+drain._finish_queue_file = lambda *_: os._exit(43)
 drain.drain_once(db_path=root/'test.db', queue_dir=root/'queue', log_path=root/'log', pause_sentinel_path=root/'pause')
 """
     assert subprocess.run([sys.executable, "-c", child, str(tmp_path)]).returncode == 43

@@ -134,6 +134,24 @@ def test_a_reused_pid_never_gets_the_signal(host, monkeypatch):
     assert host.signals == [] and 10 in host.table
 
 
+def test_second_copy_revalidated_after_first_signal(host, monkeypatch):
+    host.add(10)
+    host.add(11)
+    kill = stray_copy.os.kill
+    replacement = host.executable.with_name("Other")
+
+    def reuse_second_pid(pid, number):
+        kill(pid, number)
+        if pid == 10:
+            host.add(11, path=replacement, started=(200, 1))
+
+    monkeypatch.setattr(stray_copy.os, "kill", reuse_second_pid)
+    ended = host.end()
+    assert host.signals == [(10, signal.SIGTERM)]
+    assert ended == [10]
+    assert host.table[11] == (stray_copy.Process(11, UID, (200, 1), "BrainBar"), os.path.realpath(replacement))
+
+
 def _moved_away(host):
     host.add(10, path=host.executable.parents[3] / "Old.app/Contents/MacOS/BrainBar")
 
@@ -146,6 +164,36 @@ def _replaced(host):
 
 def _second_copy_unclear(host):
     host.unclear.add(11)
+
+
+def test_two_stable_copies_both_quit(host):
+    host.add(10)
+    host.add(11)
+    assert host.end() == [10, 11]
+    assert host.signals == [(10, signal.SIGTERM), (11, signal.SIGTERM)]
+
+
+def _second_copy_changed_path(host):
+    host.add(11, path=host.executable.with_name("Other"))
+
+
+@pytest.mark.parametrize("change", [_second_copy_unclear, _second_copy_changed_path, _replaced])
+def test_uncertainty_after_first_signal_stops_further_signals(host, monkeypatch, change):
+    host.add(10)
+    host.add(11)
+    host.add(12)
+    kill = stray_copy.os.kill
+
+    def change_after_first(pid, number):
+        kill(pid, number)
+        if pid == 10:
+            change(host)
+
+    monkeypatch.setattr(stray_copy.os, "kill", change_after_first)
+    with pytest.raises(stray_copy.IdentityUnknown):
+        host.end()
+    assert host.signals == [(10, signal.SIGTERM)]
+    assert set(host.table) == {11, 12}
 
 
 @pytest.mark.parametrize("change", [_moved_away, _replaced, _second_copy_unclear])
@@ -252,6 +300,26 @@ def test_the_time_is_checked_before_each_signal(host, clock, monkeypatch):
     with pytest.raises(TimeoutError):
         host.end(timeout=1)
     assert host.signals == [(10, signal.SIGTERM)]
+
+
+@pytest.mark.parametrize("stubborn", [True, False])
+def test_signal_deadline_names_partial_progress(host, clock, monkeypatch, stubborn):
+    host.add(10)
+    host.add(11)
+    if stubborn:
+        host.stubborn.add(10)
+    kill = stray_copy.os.kill
+
+    def slow_kill(pid, number):
+        kill(pid, number)
+        clock.seconds += 1
+
+    monkeypatch.setattr(stray_copy.os, "kill", slow_kill)
+    with pytest.raises(TimeoutError, match="PID 10") as error:
+        host.end(timeout=1)
+    assert error.value.ended == ([] if stubborn else [10])
+    assert error.value.pending == ([10] if stubborn else [])
+    assert host.signals == [(10, signal.SIGTERM)] and not clock.sleeps
 
 
 def test_the_last_sleep_ends_at_the_deadline(host, clock):

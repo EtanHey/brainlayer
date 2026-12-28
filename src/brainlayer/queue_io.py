@@ -318,6 +318,7 @@ def _watcher_chunk_event(
     provenance_class: str | None = None,
     source_class: str | None = None,
     numbers_masked: list[str] | None = None,
+    alias_project: str | None = None,
 ) -> dict[str, Any]:
     event = {
         "kind": "watcher_chunk",
@@ -334,6 +335,8 @@ def _watcher_chunk_event(
         "tags": tags,
         "chunk_origin": chunk_origin,
     }
+    if alias_project is not None:
+        event["alias_project"] = alias_project
     if source_end_offset is not None:
         event["source_end_offset"] = int(source_end_offset)
     if content_class is not None:
@@ -366,6 +369,7 @@ def enqueue_watcher_chunk(
     provenance_class: str | None = None,
     source_class: str | None = None,
     numbers_masked: list[str] | None = None,
+    alias_project: str | None = None,
     queue_dir: Path | None = None,
 ) -> Path:
     event = _watcher_chunk_event(
@@ -386,6 +390,7 @@ def enqueue_watcher_chunk(
         provenance_class=provenance_class,
         source_class=source_class,
         numbers_masked=numbers_masked,
+        alias_project=alias_project,
     )
     return enqueue_jsonl(event, source="watcher", queue_dir=queue_dir)
 

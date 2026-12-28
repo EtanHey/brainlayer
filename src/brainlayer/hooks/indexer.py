@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ..chunk_write import insert_canonical_chunk
+from ..note_project import repository_project
 from ..queue_io import enqueue_hook_chunk, get_queue_dir
 
 logger = logging.getLogger(__name__)
@@ -214,7 +215,7 @@ class RealtimeIndexer:
     @staticmethod
     def _extract_project(cwd: str) -> str:
         """Extract project name from working directory path."""
-        return Path(cwd.rstrip("/")).name
+        return repository_project(cwd) or Path(cwd.rstrip("/")).name
 
     def _chunk_columns(self) -> set[str]:
         if not self._db:

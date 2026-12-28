@@ -7,6 +7,7 @@ import logging
 import os
 import re
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any
 
 from .chunk_write import canonical_content_hash
@@ -89,14 +90,21 @@ def _maybe_auto_supersede_ingested_chunk(
             )
 
 
+@dataclass
+class _ReplayState:
+    rolled_back: bool = False
+
+
 @contextmanager
-def _savepoint(conn, name: str):
+def _savepoint(conn, name: str, state: _ReplayState | None = None):
     cursor = conn.cursor()
     cursor.execute(f"SAVEPOINT {name}")
     try:
         yield
-    except Exception:
+    except BaseException:
         cursor.execute(f"ROLLBACK TO SAVEPOINT {name}")
+        if state is not None:
+            state.rolled_back = True
         cursor.execute(f"RELEASE SAVEPOINT {name}")
         raise
     else:
@@ -159,10 +167,11 @@ def _apply_enrichment_impl(
     chunk_origin: str | None = None,
     enrichment_model: str | None = None,
     enrichment_backend: str | None = None,
+    state: _ReplayState | None = None,
 ) -> None:
     should_promote_raw_entities = False
     enrichment = scrub_llm_output(enrichment)
-    with _savepoint(store.conn, "enrichment_apply_provenance"):
+    with _savepoint(store.conn, "enrichment_apply_provenance", state):
         resolved_queries = enrichment.get("resolved_queries")
         legacy_resolved_query = enrichment.get("resolved_query")
         if not legacy_resolved_query and isinstance(resolved_queries, list) and resolved_queries:
@@ -246,6 +255,7 @@ def _apply_enrichment(
         owns_transaction = bool(store.conn.getautocommit())
     except Exception:
         owns_transaction = True
+    state = _ReplayState()
     telemetry_span = start_writer_span(
         store.conn,
         db_path=getattr(store, "db_path", None),
@@ -263,9 +273,14 @@ def _apply_enrichment(
             chunk_origin=chunk_origin,
             enrichment_model=enrichment_model,
             enrichment_backend=enrichment_backend,
+            state=state,
         )
     except Exception as exc:
         telemetry_span.finish("rollback", error=f"{type(exc).__name__}: {exc}")
+        raise
+    except BaseException:
+        # Scrubbing precedes the savepoint and promotion follows its release.
+        telemetry_span.finish("rollback" if state.rolled_back else "error")
         raise
     telemetry_span.finish("commit" if owns_transaction else "completed")
 

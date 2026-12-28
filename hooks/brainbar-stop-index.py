@@ -16,6 +16,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from brainlayer import number_mask
+from brainlayer.note_project import claude_project, repository_project
 from brainlayer.pipeline import secret_scrub
 from brainlayer.queue_io import PublishedQueueSyncError, enqueue_jsonl
 
@@ -57,7 +58,7 @@ def main():
 
     # JSON permits unpaired surrogates. Replace those alone before hashing or binding.
     response_text = re.sub(r"[\ud800-\udfff]", "\ufffd", response_text)
-    if not isinstance(session_id, str) or "/" in session_id or "\x00" in session_id:
+    if not isinstance(session_id, str) or re.search(r"[/\x00\ud800-\udfff]", session_id):
         logger.error("Stop hook refused invalid session identifier")
         return 1
     pending_file = PENDING_DIR / f"{session_id}.txt"
@@ -93,8 +94,13 @@ def publish_turn(payload, session_id, response_text, prompt_text):
         clean, findings = secret_scrub.scrub_for_storage(content)
         if secret_scrub.scrub_for_storage(session_id, numbers=False)[0] != session_id:
             raise ValueError("session identifier requires redaction")
-        project = Path(cwd.rstrip("/")).name if cwd else "unknown"
         source_file = payload.get("transcript_path") or "realtime-hook"
+        parts = Path(source_file).parts
+        if "projects" in parts and parts.index("projects") + 2 < len(parts):
+            project = claude_project(parts[parts.index("projects") + 1], cwd, source_file)
+        else:
+            project = repository_project(cwd)
+        project = project or (Path(cwd.rstrip("/")).name if cwd else "unknown")
         entry = {
             "kind": "hook_chunk",
             "stop_turn": True,

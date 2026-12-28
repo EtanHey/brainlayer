@@ -1231,7 +1231,7 @@ final class SocketIntegrationTests: XCTestCase {
 
     private func withWaitingAppend(
         ping: Bool = false, seed: Bool = false, takeover: ClientLifecycleCapture? = nil,
-        beforeSync: (() throws -> Void)? = nil,
+        closeAfterAdmission: Bool = false, beforeSync: (() throws -> Void)? = nil,
         check: (Int32, URL, Int32, DispatchSemaphore) throws -> Void
     ) throws {
         try withServerOpeningItsOwnStore { queue in
@@ -1241,7 +1241,8 @@ final class SocketIntegrationTests: XCTestCase {
                 server.onClientAccepted = { takeover.recordAccepted($0) }
             }
             let fd = try (takeover == nil ? connectClient() : subscribe(agent: "waiting-writer", tags: ["waiting"]))
-            defer { close(fd) }
+            var closed = false
+            defer { if !closed { close(fd) } }
             // Only now is the probe's own close over; earlier it could count as this client's.
             if let takeover { server.onClientDescriptorClosed = { takeover.recordClosed($0) } }
             if takeover == nil { try initializeClient(fd: fd, name: "waiting-writer") }
@@ -1279,6 +1280,10 @@ final class SocketIntegrationTests: XCTestCase {
             if ping { batch.append(try MCPFraming.encode(["jsonrpc": "2.0", "id": 82, "method": "ping"])) }
             XCTAssertEqual(batch.withUnsafeBytes { write(fd, $0.baseAddress, batch.count) }, batch.count)
             guard admitted.wait(timeout: .now() + 2) == .success else { return XCTFail("No store attempt") }
+            if closeAfterAdmission {
+                closed = true
+                XCTAssertEqual(close(fd), 0)
+            }
             try check(fd, queue, lock, release)
         }
     }
@@ -1443,6 +1448,80 @@ final class SocketIntegrationTests: XCTestCase {
         }
     }
 
+    /// Observe only the held append, after any other client's store has returned.
+    /// record posts synchronously once per call, even when disk writes coalesce.
+    private func assertOneLateStore(failed: Bool, complete: () throws -> Void) throws {
+        let recorded = DispatchSemaphore(value: 0)
+        let logged = DispatchSemaphore(value: 0)
+        server.onDisconnectedStoreLogForTesting = { message in
+            XCTAssertEqual(message, "brain_store append failed after client disconnected")
+            logged.signal()
+        }
+        let observer = NotificationCenter.default.addObserver(
+            forName: BrainBarOperationReceipts.changed, object: nil, queue: nil
+        ) { _ in recorded.signal() }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        try complete() // Joins the server after releasing the append.
+        guard recorded.wait(timeout: .now()) == .success else { return XCTFail("Missing late store receipt") }
+        XCTAssertEqual(recorded.wait(timeout: .now()), .timedOut, "Duplicate late store receipt")
+        if failed { XCTAssertEqual(logged.wait(timeout: .now()), .success) }
+        XCTAssertEqual(logged.wait(timeout: .now()), .timedOut, "Unexpected late store log")
+
+        // Read the same sidecar as the panel. A queued save has no new-row count.
+        let ui = BrainBarOperationReceipts(url: BrainBarOperationReceipts.fileURL(dbPath: tempDBPath))
+        let updated = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            ui.reload()
+            return ui.ingest?.failed == failed && ui.ingest?.count == nil
+        }, object: nil)
+        wait(for: [updated], timeout: 3)
+    }
+
+    func testWaitingAppendRecordsAfterFailedPushDisconnect() throws {
+        let lifecycle = ClientLifecycleCapture()
+        try withWaitingAppend(ping: true, takeover: lifecycle, closeAfterAdmission: true) { _, _, lock, release in
+            let original = try XCTUnwrap(lifecycle.waitForAccepted(at: 0))
+            // EOF alone cannot wake a suspended reader. A push discovers the lost peer.
+            let publisher = try connectClient()
+            defer { close(publisher) }
+            try initializeClient(fd: publisher, name: "publisher")
+            let result = try store(on: publisher, id: 83, content: "push while saving", tags: ["waiting"])
+            XCTAssertEqual(result["status"] as? String, "STORED")
+            XCTAssertTrue(lifecycle.waitForClosed(original, timeout: 1))
+            let replayed = DispatchSemaphore(value: 0)
+            server.beforeBackgroundPushForTesting = { replayed.signal() }
+            try assertOneLateStore(failed: false) {
+                XCTAssertEqual(flock(lock, LOCK_UN), 0)
+                release.signal()
+                XCTAssertEqual(replayed.wait(timeout: .now() + 3), .success)
+                server.stop()
+            }
+            try assertEndOfStream(publisher)
+        }
+    }
+
+    func testWaitingAppendRecordsFailureAfterTakeoverDuringStop() throws {
+        let lifecycle = ClientLifecycleCapture()
+        try withWaitingAppend(ping: true, takeover: lifecycle, beforeSync: {
+            throw NSError(domain: "waiting for disk", code: 1)
+        }) { fd, _, lock, release in
+            let original = try XCTUnwrap(lifecycle.waitForAccepted(at: 0))
+            let owner = try subscribe(agent: "waiting-writer", tags: ["waiting"])
+            defer { close(owner) }
+            XCTAssertTrue(lifecycle.waitForClosed(original, timeout: 1))
+            try assertEndOfStream(fd)
+            // Release from inside stop so only its synchronous join can take the result.
+            server.onFixtureDrainStartedForTesting = {
+                XCTAssertEqual(flock(lock, LOCK_UN), 0)
+                release.signal()
+            }
+            try assertOneLateStore(failed: true) {
+                XCTAssertEqual(server.stopAndDrainForTesting(), .finished)
+                server.onFixtureDrainStartedForTesting = nil
+            }
+            try assertEndOfStream(owner)
+        }
+    }
+
     func testWaitingAppendClosedClientCannotAnswerOnReusedDescriptor() throws {
         var attempts = [String]()
         for _ in 1...3 {
@@ -1492,9 +1571,11 @@ final class SocketIntegrationTests: XCTestCase {
                 reused = accepted == original
                 try sendMCPRequest(on: replacement, request: ["jsonrpc": "2.0", "id": 91, "method": "ping"])
                 XCTAssertEqual(try readMCPMessage(fd: replacement)["id"] as? Int, 91)
-                resume.signal()
-                release.signal()
-                server.stop()
+                try assertOneLateStore(failed: false) {
+                    resume.signal()
+                    release.signal()
+                    server.stop()
+                }
                 try assertEndOfStream(replacement)
                 XCTAssertEqual(try queuedNotes(queue), ["waiting for disk"])
             }

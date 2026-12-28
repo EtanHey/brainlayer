@@ -4678,6 +4678,7 @@ def index_fast(
         from ..index_budget import CALENDAR_INDEX_UNWIND_S, calendar_index_work_budget_s
         from ..index_new import CalendarEmbeddings, IndexLoadDeferred, index_chunks_to_sqlite
         from ..index_watchdog import IndexWatchdog
+        from ..note_project import encoded_project, repository_project, session_folder
         from ..pipeline.chunk import chunk_content
         from ..pipeline.classify import classify_content
         from ..pipeline.extract import parse_jsonl
@@ -4873,18 +4874,26 @@ def index_fast(
                         # interrupt publication of an already proven complete input batch.
                         checkpoint.fingerprint(jsonl_file, signature[1])
                     raw_proj = jsonl_file.parent.name if jsonl_file.parent != source else None
-                    proj_name = _normalize_project_name(raw_proj) if raw_proj else None
+                    folder = jsonl_file.relative_to(source).parts[0] if raw_proj else None
+                    old_project = _normalize_project_name(raw_proj) if raw_proj else None
+                    proj_name = None
 
                     # Parse, classify, and chunk each entry
                     all_chunks = []
                     for entry in parse_jsonl(jsonl_file):
                         watchdog.raise_if_expired()
+                        if folder and proj_name is None:
+                            if start := session_folder(folder, entry.get("cwd")):
+                                proj_name = repository_project(start) or old_project
                         classified = classify_content(entry)
                         if classified is not None:  # Skip noise entries
                             chunks = chunk_content(classified)
                             all_chunks.extend(chunks)
 
                     if all_chunks:
+                        if folder and proj_name is None:
+                            proj_name = encoded_project(folder) or old_project
+
                         # Index with progress callback
                         def progress_callback(embedded_count, total_embed):
                             pass  # Could update sub-progress here
@@ -4909,6 +4918,7 @@ def index_fast(
                                         batch,
                                         source_file=str(jsonl_file),
                                         project=proj_name,
+                                        alias_project=old_project if old_project != proj_name else None,
                                         on_progress=progress_callback,
                                         deadline_monotonic=deadline_monotonic,
                                         store=runtime_store,
@@ -4952,6 +4962,7 @@ def index_fast(
                                 all_chunks,
                                 source_file=str(jsonl_file),
                                 project=proj_name,
+                                alias_project=old_project if old_project != proj_name else None,
                                 on_progress=progress_callback,
                                 deadline_monotonic=deadline_monotonic,
                                 store=runtime_store,

@@ -2881,7 +2881,7 @@ def test_drain_once_does_not_mark_fallback_when_queue_file_remains(tmp_path, mon
     monkeypatch.setenv("BRAINLAYER_DRAIN_EMBED", "0")
 
     def leave_queue_file(path, log_path):
-        assert path == queued
+        assert path == queued.with_suffix(".retiring.jsonl")
         log_path.write_text("synthetic unlink failure\n", encoding="utf-8")
 
     monkeypatch.setattr(drain, "_unlink_processed_file", leave_queue_file)
@@ -2957,7 +2957,7 @@ def test_burn_drain_marks_fallbacks_for_queue_files_deleted_before_cleanup_failu
     real_unlink = Path.unlink
 
     def fail_second_unlink(self, *args, **kwargs):
-        if self == second:
+        if self == second.with_suffix(".retiring.jsonl"):
             raise OSError("synthetic second unlink failure")
         return real_unlink(self, *args, **kwargs)
 

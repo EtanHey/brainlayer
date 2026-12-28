@@ -175,6 +175,7 @@ final class BrainBarServer: @unchecked Sendable {
     var onPushBusyForTesting: (@Sendable () -> Void)?
     var beforeDatabaseOpenForTesting: (@Sendable () -> Void)?
     var onFixtureDrainStartedForTesting: (@Sendable () -> Void)?
+    var onDisconnectedStoreLogForTesting: (@Sendable (String) -> Void)?
     /// The connection that answers brain_search, before any search can use it.
     var onSearchDatabaseOpenedForTesting: (@Sendable (BrainDatabase) -> Void)?
 
@@ -831,15 +832,22 @@ final class BrainBarServer: @unchecked Sendable {
             state.source.suspend()
             pendingAppends += 1
             let completion = SendableBox { [self] (result: Result<BrainDatabase.QueueReceipt, Error>, stopping: Bool) in
+                // The router records the outcome and schedules replay independently
+                // of the socket. Only the original session can receive the reply.
+                let receipt = finish(result)
                 guard clients[fd]?.paletteSession === session else {
-                    // A failed push can disconnect a suspended reader. Still arrange
-                    // replay, unless shutdown has handed the file to the next run.
-                    if listenFD >= 0, case .success = result { router.scheduleDrainAfterBackup() }
+                    if case .failure = result {
+                        let message = "brain_store append failed after client disconnected"
+                        Self.logger.error("\(message, privacy: .public)")
+#if DEBUG
+                        onDisconnectedStoreLogForTesting?(message)
+#endif
+                    }
                     return
                 }
                 clients[fd]?.appending = false
                 state.source.resume()
-                deliver(finish(result))
+                deliver(receipt)
                 if !stopping, clients[fd]?.paletteSession === session { processMessages(tail, fd: fd) }
             }
             appendQueue.async { [self] in
