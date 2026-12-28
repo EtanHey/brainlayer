@@ -15,7 +15,7 @@ from tests.test_index_completion import calendar_fixture as calendar_fixture
 
 def test_index_consecutive_deferrals_report_at_existing_threshold(tmp_path, monkeypatch):
     reports = []
-    monkeypatch.setattr(calendar, "report", lambda *args: reports.append(args))
+    monkeypatch.setattr(calendar, "report", lambda *args, **kw: reports.append(args))
     state = dict(deferrals={})
     step = calendar.Step("index", ("fixture",), 60)
     for day in (18, 19, 20):
@@ -28,7 +28,7 @@ def test_index_consecutive_deferrals_report_at_existing_threshold(tmp_path, monk
 def test_real_success_or_checkpointed_index_resets_deferral_streak(calendar_fixture, monkeypatch, checkpointed):
     source, db, chunks, clock = calendar_fixture
     reports = []
-    monkeypatch.setattr(calendar, "report", lambda *args: reports.append(args))
+    monkeypatch.setattr(calendar, "report", lambda *args, **kw: reports.append(args))
     monkeypatch.setattr(adapter, "embed_chunks", synthetic_vectors)
     if checkpointed:
         cap_after_commit(monkeypatch, clock)
@@ -50,7 +50,7 @@ def test_busy_deferrals_do_not_also_raise_backlog_stall(calendar_fixture, monkey
         cap_after_commit(cap, clock)
         assert CliRunner().invoke(cli.app, ["index", str(source)]).exit_code == 0
     reports = []
-    monkeypatch.setattr(calendar, "report", lambda *args: reports.append(args))
+    monkeypatch.setattr(calendar, "report", lambda *args, **kw: reports.append(args))
 
     def busy(*args, **kwargs):
         raise apsw.BusyError("synthetic resident writer busy")

@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from ranx import Qrels, Run
 
 from brainlayer._helpers import _escape_fts5_query
+from brainlayer.sqlite_uri import readonly_uri
 
 DEFAULT_RUN_METRICS = ["ndcg@3", "precision@3", "ndcg@10", "recall@20", "map@10", "mrr"]
 DEFAULT_COMPARE_METRICS = ["ndcg@3", "precision@3", "ndcg@10", "recall@20"]
@@ -112,7 +113,7 @@ class ReadOnlyBenchmarkStore:
     def __init__(self, db_path: str | Path):
         path = Path(db_path).expanduser()
         self.db_path = path
-        self.conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        self.conn = sqlite3.connect(readonly_uri(path), uri=True)
 
     def _read_cursor(self):
         return self.conn.cursor()

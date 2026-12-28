@@ -3473,6 +3473,27 @@ No results found.
         XCTAssertFalse(FileManager.default.fileExists(atPath: queue.path))
     }
 
+    func testWaitingRefusedReplacementStillDelivers() throws {
+        let dir = makeTempTestDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let queue = dir.appendingPathComponent("pending-stores.jsonl")
+        let restore = setPendingStoreQueuePath(queue)
+        defer { restore() }
+        let db = BrainDatabase(path: dir.appendingPathComponent("test.db").path)
+        defer { db.close() }
+        _ = try db.store(content: "old", tags: [], importance: 5, source: "mcp", chunkID: "manual-old")
+        _ = try db.store(content: "kept", tags: [], importance: 5, source: "mcp", chunkID: "manual-kept")
+        XCTAssertTrue(try db.archiveChunk(id: "manual-kept"))
+        let lines = [
+            #"{"content":"kept","chunk_id":"manual-kept","supersedes":"manual-old"}"#,
+            #"{"content":"after"}"#,
+        ]
+        try Data(lines.joined(separator: "\n").utf8).write(to: queue)
+        XCTAssertEqual(db.flushPendingStores().count, 2)
+        XCTAssertNil(try db.getChunk(id: "manual-old")?["superseded_by"] as? String)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: queue.path))
+    }
+
     func testWaitingSharedIDsAndOutsideAppend() throws {
         let dir = makeTempTestDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }

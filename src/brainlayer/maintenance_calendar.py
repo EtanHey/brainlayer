@@ -955,7 +955,8 @@ def finish(
     _atomic_write(directory / "state.json", state)
     if notice is not None and not (preserve_abandonment_alerts and protected and key in _abandonment_alerts(protected)):
         try:
-            report(*notice)
+            # The count and reason of an open deferral follow each night; an open failure keeps its own.
+            report(*notice, replace_reason="Deferred " if (notice[1] or "").startswith("Deferred ") else False)
         except OSError as exc:
             # An alert-file failure does not undo a completed step or imply lost custody.
             record(directory, event="alert-error", step=step.name, error=type(exc).__name__)

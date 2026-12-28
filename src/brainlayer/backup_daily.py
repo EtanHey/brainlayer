@@ -3989,8 +3989,8 @@ def _sweep_verified_local_archives(
         _local_retention_deferred(context, ValueError("Cannot read weekly pin; retaining all local archives"))
         return []
     try:
-        verified_names = {
-            Path(r["snapshot"]).name
+        remote_receipts = {
+            Path(r["snapshot"]).name: r
             for r in latest.values()
             if r.get("db") == context.get("db")
             and Path(r["snapshot"]).parent.resolve() == staging_dir.resolve()
@@ -4003,17 +4003,14 @@ def _sweep_verified_local_archives(
             and r["drive_file"].get("name") == Path(r["snapshot"]).name
             and str(r["drive_file"].get("size")) == str(Path(r["snapshot"]).stat().st_size)
         }
-        cohort = set(verified_names)
+        cohort = dict(remote_receipts)
         if before_upload:
-            # Only intact, integrity-checked local bytes can replace a retained slot.
-            # They never authorize deletion of an archive without its own live Drive proof.
+            # Provisional slots only. Prove their bytes once a deletion is feasible.
             for receipt in latest.values():
                 path = Path(receipt["snapshot"])
-                if _early_rotation_local_candidate(receipt, context, staging_dir) and _local_snapshot_intact(
-                    receipt, cache_identity=True
-                ):
-                    cohort.add(path.name)
-        keep = local_keep_names(cohort, cohort, keep_latest=_local_retention_keep())
+                if path.name not in cohort and _early_rotation_local_candidate(receipt, context, staging_dir):
+                    cohort[path.name] = receipt
+        keep = local_keep_names(cohort, set(cohort), keep_latest=_local_retention_keep())
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         _local_retention_deferred(context, exc)
         return []
@@ -4086,11 +4083,44 @@ def _sweep_verified_local_archives(
                 if reason is None and info is not None
             )
         return []
+    # A live listing proves the remote bytes only. Fail the whole rotation if a
+    # replacement cannot be proved, leaving the older intact copies in place.
+    retained = {}
+    if any(reason is None for _, reason, _ in planned):
+        for name in keep:
+            receipt = cohort[name]
+            path = Path(receipt["snapshot"])
+            try:
+                info = path.lstat()
+                identity = _file_proof_identity(info)
+                proof_key = ("archive_rotation", str(path), *identity)
+                if failed_proofs is not None and proof_key in failed_proofs:
+                    return []
+                intact = (
+                    stat.S_ISREG(info.st_mode)
+                    and info.st_nlink == 1
+                    and (
+                        _md5_file(path) == receipt["local_md5"]
+                        if name in remote_receipts
+                        else _local_snapshot_intact(receipt, cache_identity=True)
+                    )
+                )
+                if not intact or _file_proof_identity(path.lstat()) != identity:
+                    if failed_proofs is not None:
+                        failed_proofs.add(proof_key)
+                    _local_retention_deferred(context, ValueError(f"Cannot verify retained archive {path}"))
+                    return []
+                retained[path] = identity
+            except OSError as exc:
+                _local_retention_deferred(context, OSError(f"Cannot verify retained archive {path}: {exc}"))
+                return []
     removed = []
     for path, reason, info in planned:
         if reason is None:
             try:
-                if info is None or _file_proof_identity(path.lstat()) != _file_proof_identity(info):
+                if any(_file_proof_identity(p.lstat()) != identity for p, identity in retained.items()):
+                    reason = "local_identity_changed"
+                elif info is None or _file_proof_identity(path.lstat()) != _file_proof_identity(info):
                     reason = "local_identity_changed"
                 else:
                     path.unlink()
@@ -4303,6 +4333,11 @@ def _local_upload_receipt(
                 "backup-upload-abandoned", invalid, path=job_alerts.alert_path(db_path=Path(context["db"]))
             )
             continue
+        if receipt.get("drive_md5_match") is False:
+            # Re-upload the proven local bytes. The completed remote object is known bad.
+            retry = dict(receipt, uploaded=False, verified=False, drive_file=None)
+            retry.pop("resumable_upload", None)
+            return retry
         return receipt
     return None
 
@@ -5033,6 +5068,14 @@ def run_backup(
                     if key in resume:
                         result[key] = resume[key]
                 if resume.get("uploaded"):
+                    # Both pending receipts can become the next retry's only evidence.
+                    # A weekday local check cannot clear a failed remote proof.
+                    if (
+                        resume.get("full_verification_required") is True
+                        or resume.get("drive_md5_match") is False
+                        or (resume.get("verification_mode") == "full" and not resume.get("verified"))
+                    ):
+                        result["full_verification_required"] = True
                     for key in (
                         "upload_elapsed_seconds",
                         "upload_wall_seconds",
@@ -5188,11 +5231,14 @@ def run_backup(
             result.update(
                 verify_sqlite_backup_artifact(
                     artifact,
-                    full=_should_run_full_verify(resolved_date_stamp),
+                    full=result.get("full_verification_required") is True
+                    or _should_run_full_verify(resolved_date_stamp),
                     service=service,
                     file_id=file_id,
                 )
             )
+            if result["verified"]:
+                result.pop("full_verification_required", None)
             if not result["verified"] and not result.get("verification_error"):
                 result["verification_error"] = "local backup verification failed without a diagnostic"
             weekly_age = os.environ.get(BACKUP_REUSE_VERIFIED_MAX_AGE_HOURS_ENV)

@@ -201,7 +201,7 @@ def test_calendar_run_start_receipt_id_reaches_child_and_terminal_record(tmp_pat
     (tmp_path / "fixture.env").write_text("")
     monkeypatch.setenv("BRAINLAYER_ENV_FILE", str(tmp_path / "fixture.env"))
     monkeypatch.setenv(RUN_ID_ENV, "f" * 32)  # Stale inherited id.
-    monkeypatch.setattr(calendar, "report", lambda *_args: None)
+    monkeypatch.setattr(calendar, "report", lambda *_args, **kw: None)
     monkeypatch.setattr(maintenance_control, "hold_budget", lambda _now: 600.0)
     monkeypatch.setattr(
         calendar.maintenance_control,

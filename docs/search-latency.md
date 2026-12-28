@@ -296,6 +296,14 @@ MCP serialization). Omitted stages were unavailable or skipped.
 | l | Local database search on fallback |
 | u | Unattributed router time |
 
+Stage `v` reads the exact vector of each candidate. sqlite-vec reaches one by walking about
+470 pages. In its idle moments the search helper notes the page numbers of every block
+(`vector_pages.py`, about 9 MB of memory, kept until the helper ends), and then reads two
+pages. It also lists the pages in the write-ahead log. That list grows with the log (about
+62 MiB for a million pages) and starts again when the log does. After a start `v` is
+therefore slow until the helper has had some idle minutes, and it stays slow for a vector
+whose page is still in the write-ahead log.
+
 With timing enabled, five optional fields sit beside `ms` in `result._meta`.
 They never contribute to duration sums.
 

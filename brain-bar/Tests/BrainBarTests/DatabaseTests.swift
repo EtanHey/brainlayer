@@ -2315,6 +2315,139 @@ final class DatabaseTests: XCTestCase {
                       "Title should be prepended to the digested chunk content")
     }
 
+    func testAuditPairedUpdateRollsBackOnTagFailure() throws {
+        try seedTrigramMaintenanceRows(count: 1)
+        let id = "trigram-maintenance-0"
+        try sqliteExecWrite(path: tempDBPath, sql: """
+            CREATE TRIGGER reject_tags BEFORE UPDATE OF tags ON chunks BEGIN
+                SELECT RAISE(ABORT, 'invented tag failure');
+            END;
+            """)
+        let fields = "SELECT importance || ':' || tags FROM chunks"
+        let before = try sqliteScalarString(path: tempDBPath, sql: fields)
+        XCTAssertThrowsError(try db.updateChunk(id: id, importance: 9, tags: ["violet"]))
+        XCTAssertEqual(try sqliteScalarString(path: tempDBPath, sql: fields), before)
+        try sqliteExecWrite(path: tempDBPath, sql: "DROP TRIGGER reject_tags")
+        XCTAssertEqual(try db.updateChunk(id: id, importance: 9, tags: ["violet"]), ["violet"])
+        XCTAssertEqual(try sqliteCount(path: tempDBPath, sql:
+            "SELECT COUNT(*) FROM chunks WHERE importance=9 AND json_extract(tags,'$[0]')='violet'"), 1)
+    }
+
+    func testAuditReplacementMustBeActiveAndAcyclic() throws {
+        try seedTrigramMaintenanceRows(count: 7)
+        func id(_ n: Int) -> String { "trigram-maintenance-\(n)" }
+        func refuse(_ n: Int, _ reason: String) throws {
+            XCTAssertThrowsError(try db.supersedeChunk(oldChunkID: id(0), newChunkID: id(n))) { error in
+                XCTAssertTrue(error.localizedDescription.lowercased().contains(reason), "\(error)")
+            }
+            XCTAssertEqual(try sqliteCount(path: tempDBPath, sql:
+                "SELECT COUNT(*) FROM chunks WHERE id='\(id(0))' AND status='active' AND superseded_by IS NULL"), 1)
+        }
+        XCTAssertTrue(try db.supersedeChunk(oldChunkID: id(1), newChunkID: id(0)))
+        XCTAssertEqual(try db.getChunk(id: id(1))?["superseded_by"] as? String, id(0))
+        try refuse(1, "cycle")
+        XCTAssertTrue(try db.supersedeChunk(oldChunkID: id(2), newChunkID: id(3)))
+        try refuse(2, "superseded")
+        XCTAssertTrue(try db.supersedeChunk(oldChunkID: id(3), newChunkID: id(0)))
+        try refuse(2, "cycle")
+        try sqliteExecWrite(path: tempDBPath, sql: """
+            UPDATE chunks SET archived_at='2025-01-01' WHERE id='\(id(4))';
+            UPDATE chunks SET aggregated_into='\(id(0))' WHERE id='\(id(5))';
+            UPDATE chunks SET status='superseded' WHERE id='\(id(6))';
+            """)
+        try refuse(4, "archived")
+        try refuse(5, "aggregated")
+        try refuse(6, "superseded")
+        XCTAssertFalse(try db.supersedeChunk(oldChunkID: id(0), newChunkID: id(0)))
+        XCTAssertTrue(try db.search(query: "fixture", limit: 10).contains { $0["chunk_id"] as? String == id(0) })
+    }
+
+    func testAuditDeliveredStopsAtReturnedAliasPage() throws {
+        try sqliteExecWrite(path: tempDBPath, sql: """
+            INSERT INTO kg_entities(id, entity_type, name) VALUES ('color', 'concept', 'Azure');
+            INSERT INTO kg_entity_aliases(alias, entity_id) VALUES ('sky', 'color');
+            """)
+        _ = try db.upsertSubscription(agentID: "reader", tags: ["color"])
+        for (n, word) in ["sky", "Azure", "Azure"].enumerated() {
+            try db.insertChunk(id: "note-\(n)", content: "\(word) example \(n)", sessionId: "colors",
+                               project: "colors", contentType: "assistant_text", importance: 5, tags: #"["color"]"#)
+        }
+        let rows = try db.search(query: "sky", limit: 2, subscriberID: "reader", unreadOnly: true)
+        XCTAssertEqual(rows.compactMap { $0["chunk_id"] as? String }, ["note-0", "note-1"])
+        let subscriber = try XCTUnwrap(db.subscription(agentID: "reader"))
+        XCTAssertEqual(subscriber.lastDeliveredSeq, 2)
+        XCTAssertEqual(subscriber.lastAckedSeq, 0)
+    }
+
+    func testAuditEntityNameLiteralSubstrings() throws {
+        try sqliteExecWrite(path: tempDBPath, sql: """
+            INSERT INTO kg_entities(id, entity_type, name) VALUES ('other', 'person', 'dataXlab');
+            """)
+        for (n, symbol) in ["_", "%", "\\"].enumerated() {
+            let query = "data\(symbol)lab"
+            XCTAssertNil(try db.lookupEntity(query: query, entityType: "person"))
+            try sqliteExecWrite(path: tempDBPath, sql:
+                "INSERT INTO kg_entities(id, entity_type, name) VALUES ('literal\(n)', 'project', 'The \(query) group')")
+            XCTAssertEqual(try db.lookupEntity(query: query, entityType: "project")?["entity_id"] as? String,
+                           "literal\(n)")
+        }
+    }
+
+    func testAuditRoutedTrigramRebuildPreservesWriterAndRowIDs() throws {
+        try seedTrigramMaintenanceRows(count: 6)
+        try sqliteExecWrite(path: tempDBPath, sql: """
+            DROP TRIGGER chunks_fts_trigram_insert;
+            DROP TRIGGER chunks_fts_trigram_update;
+            DROP TRIGGER chunks_fts_update;
+            CREATE TABLE chunk_fts_rowids(chunk_id TEXT PRIMARY KEY, trigram_rowid INTEGER, fts_rowid INTEGER);
+            INSERT INTO chunk_fts_rowids SELECT id, -1, 42 FROM chunks;
+            UPDATE chunks SET content_class=CASE rowid WHEN 1 THEN 'test' WHEN 2 THEN 'operational'
+                WHEN 3 THEN 'benchmark' WHEN 4 THEN 'cold' WHEN 5 THEN NULL ELSE 'knowledge' END;
+            CREATE TRIGGER chunks_fts_trigram_insert AFTER INSERT ON chunks BEGIN
+                INSERT INTO chunks_fts_trigram(content,chunk_id) SELECT new.content,new.id
+                WHERE COALESCE(new.content_class,'knowledge') NOT IN ('operational','test','benchmark','cold');
+                INSERT INTO chunk_fts_rowids(chunk_id,trigram_rowid) SELECT new.id,last_insert_rowid()
+                WHERE COALESCE(new.content_class,'knowledge') NOT IN ('operational','test','benchmark','cold')
+                ON CONFLICT(chunk_id) DO UPDATE SET trigram_rowid=excluded.trigram_rowid;
+            END;
+            CREATE TRIGGER chunks_fts_update AFTER UPDATE OF content_class ON chunks BEGIN
+                DELETE FROM chunks_fts_trigram WHERE rowid=(
+                    SELECT trigram_rowid FROM chunk_fts_rowids WHERE chunk_id=old.id);
+                UPDATE chunk_fts_rowids SET trigram_rowid=NULL WHERE chunk_id=old.id;
+            END;
+            """)
+        let trigger = try sqliteMasterSQL(name: "chunks_fts_trigram_insert", path: tempDBPath)
+        _ = try db.triggerTrigramRebuild(batchSize: 2)
+        XCTAssertEqual(try sqliteMasterSQL(name: "chunks_fts_trigram_insert", path: tempDBPath), trigger)
+        XCTAssertEqual(try sqliteCount(path: tempDBPath, table: "chunks_fts_trigram"), 2)
+        XCTAssertEqual(try sqliteCount(path: tempDBPath, sql: """
+            SELECT COUNT(*) FROM chunks_fts_trigram t JOIN chunk_fts_rowids r ON r.chunk_id=t.chunk_id
+            WHERE t.rowid=r.trigram_rowid AND r.fts_rowid=42 AND t.chunk_id IN ('trigram-maintenance-4','trigram-maintenance-5')
+            """), 2)
+        XCTAssertEqual(try sqliteCount(path: tempDBPath, sql:
+            "SELECT COUNT(*) FROM chunk_fts_rowids WHERE trigram_rowid IS NULL AND fts_rowid=42"), 4)
+        try sqliteExecWrite(path: tempDBPath, sql: """
+            UPDATE chunks SET content_class='cold' WHERE id='trigram-maintenance-5';
+            INSERT INTO chunks(id,content,content_class) VALUES ('after','violet','knowledge'),('hidden','amber','test');
+            UPDATE chunks SET content='other amber' WHERE id='hidden';
+            """)
+        XCTAssertEqual(try sqliteCount(path: tempDBPath, table: "chunks_fts_trigram"), 2)
+        XCTAssertEqual(try sqliteCount(path: tempDBPath, sql:
+            "SELECT COUNT(*) FROM chunks_fts_trigram WHERE chunk_id IN ('trigram-maintenance-4','after')"), 2)
+    }
+
+    func testAuditNativeTrigramWritesFollowClassChanges() throws {
+        try seedTrigramMaintenanceRows(count: 1)
+        _ = try db.triggerTrigramRebuild()
+        try sqliteExecWrite(path: tempDBPath, sql: """
+            UPDATE chunks SET content_class='benchmark';
+            INSERT INTO chunks(id,content,content_class) VALUES ('hidden','sapphire','cold');
+            """)
+        XCTAssertEqual(try sqliteCount(path: tempDBPath, table: "chunks_fts_trigram"), 0)
+        try sqliteExecWrite(path: tempDBPath, sql: "UPDATE chunks SET content_class='knowledge' WHERE id='hidden'")
+        XCTAssertEqual(try sqliteCount(path: tempDBPath, table: "chunks_fts_trigram"), 1)
+    }
+
     private func seedTrigramMaintenanceRows(count: Int) throws {
         for index in 0..<count {
             try db.insertChunk(

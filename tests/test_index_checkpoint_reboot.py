@@ -58,7 +58,10 @@ class Platform:
     def __init__(self, monkeypatch, birth):
         self.birth, self.shift = birth, 0
         real_stat = os.stat
+        real_fstat = os.fstat
         monkeypatch.setattr(os, "stat", lambda *a, **kw: _PlatformStat(real_stat(*a, **kw), self.shift, self.birth))
+        # An open file reports the same device as its path, so the claim of the writer still matches.
+        monkeypatch.setattr(os, "fstat", lambda fd: _PlatformStat(real_fstat(fd), self.shift, self.birth))
 
     @property
     def has_birth_time(self):

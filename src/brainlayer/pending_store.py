@@ -117,9 +117,12 @@ def retirement_target(conn, old: str, kept: str) -> tuple[str | None, str | None
 
 
 def retire(store, old: str, kept: str) -> tuple[str | None, str | None]:
-    old, reason = retirement_target(store.conn, old, kept)
-    if old is None:
-        return None, reason
-    if not store.supersede_chunk(old, kept):
-        raise ValueError("queued replacement could not retire the old note")
-    return old, None
+    target, reason = retirement_target(store.conn, old, kept)
+    if target is not None:
+        if store.supersede_chunk(target, kept):
+            return target, None
+        # Refused before any write. The queued note must still land, so keep both notes.
+        reason = "not_active"
+    if reason == "not_active":
+        logging.getLogger(__name__).warning("Queued replacement skipped old_id=%s new_id=%s: not active", old, kept)
+    return None, reason

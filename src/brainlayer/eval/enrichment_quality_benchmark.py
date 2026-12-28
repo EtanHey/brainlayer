@@ -21,6 +21,7 @@ from typing import Any, Iterable, Mapping, Sequence
 from brainlayer.eval.enrichment_graders import validate_schema_gate
 from brainlayer.paths import get_db_path
 from brainlayer.pipeline.enrichment_results import parse_enrichment
+from brainlayer.sqlite_uri import readonly_uri
 
 ENRICHMENT_COLUMNS = (
     "summary",
@@ -556,7 +557,7 @@ def _normalize_enrichment_for_benchmark(enrichment: Mapping[str, Any]) -> dict[s
 def _connect_readonly(db_path: str | Path) -> sqlite3.Connection:
     path = Path(db_path).expanduser()
     if path.exists():
-        return sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        return sqlite3.connect(readonly_uri(path), uri=True)
     return sqlite3.connect(path)
 
 

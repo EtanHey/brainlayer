@@ -51,6 +51,7 @@ from .ingest_denylist import is_denylisted, is_directory_denylisted
 from .paths import mkdir_runtime_directory
 from .queue_io import ArchiveCheckpointHeldError, WatcherQueuePublishError
 from .queued_messages import queued_user_text
+from .sqlite_uri import readonly_uri
 from .zstd_stream import logical_jsonl_path
 
 logger = logging.getLogger(__name__)
@@ -2693,7 +2694,7 @@ class JSONLWatcher:
         held = False
         if self.db_path is not None:
             try:
-                conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=1)
+                conn = sqlite3.connect(readonly_uri(self.db_path), uri=True, timeout=1)
                 try:
                     held = (
                         conn.execute(
@@ -3088,15 +3089,54 @@ class JSONLWatcher:
     def _max_offset_lag_bytes(self, files: list[str]) -> int:
         return max(self._offset_lags(files).values(), default=0)
 
+    def _sample_archive_progress(self) -> None:
+        """Sample once per completed poll. A replacement gets a fresh tailer and baseline."""
+        for path, tailer in self._tailers.items():
+            if not hasattr(tailer, "decoded_eof"):
+                continue
+            token = self._archive_stats.get(path)
+            if tailer.decoded_eof or token is None or tailer.archive_token != token:
+                tailer._last_archive_position = None
+                tailer._archive_stationary = False
+                continue
+            if getattr(tailer, "_archive_missed_turn", False):
+                continue  # Keep the last finding until its next turn.
+            # Prefix verification advances the decoder before it can advance a resumed offset.
+            frontier = tailer.offset + len(tailer._buffer)
+            decoded = tailer.decoder.position if tailer.decoder is not None else 0
+            # Draining complete buffered records advances only the parsed offset.
+            position = (frontier, decoded, tailer.offset)
+            tailer._archive_stationary = decoded > 0 and position == getattr(tailer, "_last_archive_position", None)
+            tailer._last_archive_position = position
+
     def _offset_lags(self, files: list[str]) -> dict[str, int]:
-        """Bytes each file is behind its discovered size; files with no lag are left out.
+        """Backlog for each outstanding file, estimated for stationary archives.
 
         A plain file is measured from its CONFIRMED offset (the registry checkpoint), not the read
         offset: bytes read into memory whose writes fail are not progress, so a failing write path
-        can never read as catching up (#1827 round 1). Archives keep the tailer's decoded offset.
+        can never read as catching up (#1827 round 1). Moving archives count only parsed bytes:
+        a large record can fill the decoder buffer for many polls without a write being due.
         """
         lags: dict[str, int] = {}
         for filepath in files:
+            if self._physical_files.get(filepath, filepath).endswith(".zst"):
+                if self._archive_complete(filepath):
+                    continue
+                confirmed = self.registry.get(filepath)[0]
+                tailer = self._tailers.get(filepath)
+                if tailer is None and confirmed and self.registry.archive(filepath) is None:
+                    continue  # represented cold, reported separately as held_archives
+                if not hasattr(tailer, "decoded_eof") or tailer.archive_token != self._archive_stats.get(filepath):
+                    lags[filepath] = 0  # unadmitted or replaced since the last decode
+                    continue
+                pending = max(0, tailer.offset - confirmed)
+                if not tailer.decoded_eof and getattr(tailer, "_archive_stationary", False):
+                    # The decoder exposes no compressed cursor. Use the cached physical size
+                    # as a stall estimate without adding it to or masking parsed write lag.
+                    pending = max(pending, tailer.archive_token[0])
+                if pending or tailer._buffer or not tailer.decoded_eof:
+                    lags[filepath] = pending
+                continue
             # Discovery stat'd every one of these moments ago; re-statting the whole corpus
             # here would double the syscall cost of every poll for no new information.
             cached = self._current_file_stats.get(filepath)
@@ -3107,9 +3147,7 @@ class JSONLWatcher:
                     size = os.path.getsize(filepath)
                 except OSError:
                     continue
-            tailer = self._tailers.get(filepath)
-            compressed = self._physical_files.get(filepath, filepath).endswith(".zst")
-            offset = tailer.offset if tailer and compressed else self.registry.get(filepath)[0]
+            offset = self.registry.get(filepath)[0]
             if size > offset:
                 lags[filepath] = size - offset
         return lags
@@ -3176,7 +3214,7 @@ class JSONLWatcher:
         if not self.db_path:
             return None
         try:
-            conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=1)
+            conn = sqlite3.connect(readonly_uri(self.db_path), uri=True, timeout=1)
             try:
                 window_started = int(self._health_window_started_epoch)
                 # Liveness first. The drain writes one row per watcher chunk it persists,
@@ -3408,7 +3446,8 @@ class JSONLWatcher:
         max_lag = max(lags.values(), default=0)
         # Measured progress: a plain file's confirmed offset and its registry generation. An
         # archive has no confirmed decoded checkpoint comparable to its physical size, so it gets
-        # no entry and can never read as catching up; its lag still raises offset_lag (#1827).
+        # no entry and can never read as catching up. Parsed lag or a stopped decoder can
+        # still raise offset_lag (#1827).
         # A partly read file held for linkage confirms nothing until its hold ends, so its
         # progress is its read offset: the unread bytes are what is still draining.
         progress = {
@@ -3431,7 +3470,9 @@ class JSONLWatcher:
         watchdog["catch_up"] = {
             **watchdog.get("catch_up", {}),
             "bytes_behind": sum(lags.values()),
+            # files_behind includes unfinished archives even with zero known lag bytes.
             "files_behind": len(lags),
+            **({"bytes_behind_is_lower_bound": True} if len(progress) < len(lags) else {}),
             "last_poll_rounds": self._catch_up_rounds,
             "last_poll_s": round(self._catch_up_s, 3),
             "budget_s": self.catch_up_budget_s,
@@ -3762,6 +3803,8 @@ class JSONLWatcher:
         tailer = self._tailers.get(filepath)
         if tailer is not None:
             tailer.bytes_read = 0
+            # The shared budget went to files ahead of this one: no turn, so no sign of a stop.
+            tailer._archive_missed_turn = remaining_files <= 0 or remaining_bytes <= 0
         if self._archive_complete(filepath):
             return False
         # An old decoded offset is representation evidence, not completeness proof.
@@ -4065,6 +4108,8 @@ class JSONLWatcher:
                 self._publish_poll_activity(force=True)
             if completed:
                 self.poll_count += 1
+                if self._zst_enabled:
+                    self._sample_archive_progress()
                 self._write_health_snapshot(files)
 
     def start(self):

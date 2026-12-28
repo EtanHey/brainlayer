@@ -774,13 +774,15 @@ map_changed_files_to_pytests() {
           done
         fi
         ;;
-      src/brainlayer/engine.py|src/brainlayer/phonetic.py|src/brainlayer/mcp/_shared.py|src/brainlayer/pipeline/correction_detection.py|src/brainlayer/enrichment_replay.py|src/brainlayer/hooks/indexer.py|src/brainlayer/note_project.py|src/brainlayer/kg_repo.py|src/brainlayer/pipeline/agent_enrichment.py|src/brainlayer/pipeline/digest.py)
+      src/brainlayer/engine.py|src/brainlayer/phonetic.py|src/brainlayer/mcp/_shared.py|src/brainlayer/pipeline/correction_detection.py|src/brainlayer/enrichment_replay.py|src/brainlayer/hooks/indexer.py|src/brainlayer/note_project.py|src/brainlayer/sqlite_uri.py|src/brainlayer/vector_pages.py|src/brainlayer/kg_repo.py|src/brainlayer/pipeline/agent_enrichment.py|src/brainlayer/pipeline/digest.py)
         # No safe same-name unit suite (test_engine.py uses the real store).
         # Require every owner even when the import scan finds other callers.
         case "$changed" in
           src/brainlayer/engine.py) owner_tests=(test_engine_routes_flat_scan.py test_search_profile.py test_consumer_scoping.py test_think_recall_integration.py test_audit_recursion_filter.py test_phase2.py) ;;
           src/brainlayer/mcp/_shared.py) owner_tests=(test_vector_store_readonly.py test_mcp_format.py test_search_routing.py test_normalize_project.py test_phase5.py) ;;
           src/brainlayer/pipeline/correction_detection.py) owner_tests=(test_correction_detection_gate.py test_watcher_bridge.py) ;;
+          src/brainlayer/vector_pages.py) owner_tests=(test_vector_pages.py test_brainbar_hybrid_helper.py test_brainbar_helper_fast_profile.py) ;;
+          src/brainlayer/sqlite_uri.py) owner_tests=(test_readonly_uri_and_fts.py test_store_writer_priority.py test_health_check.py test_doctor.py) ;;
           src/brainlayer/note_project.py) owner_tests=(test_note_repository.py test_watcher_bridge.py test_stop_hook_queue.py test_ingest_codex.py) ;;
           src/brainlayer/phonetic.py) owner_tests=(test_hebrew_alias.py test_prompt_hook_work.py) ;;
           src/brainlayer/enrichment_replay.py) owner_tests=(test_provenance_integration.py test_enrichment_controller.py test_enrichment_preserves_chunk_origin.py test_writer_telemetry_misc_paths.py test_deferred_mcp_provenance_guard.py test_enrichment_v2.py test_number_mask.py test_chunk_origin_provenance.py test_transport_replay_attribution.py test_enrichment_replay_local.py test_chunk_write_contract.py test_retirement_controller_import_guard.py) ;;

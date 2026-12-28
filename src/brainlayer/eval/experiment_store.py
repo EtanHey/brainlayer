@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from brainlayer import paths
+from brainlayer.sqlite_uri import readonly_uri
 
 EXPERIMENT_DIR = Path("~/.local/share/brainlayer/experiments").expanduser()
 DEFAULT_EXPERIMENT_DB_PATH = EXPERIMENT_DIR / "abcde-experiment.db"
@@ -83,7 +84,7 @@ class ExperimentStore:
                 f"Experiment snapshot DB does not exist: {snapshot_db_path}. "
                 "Run materialize-snapshot outside CI before a real experiment run."
             )
-        conn = sqlite3.connect(f"file:{snapshot_db_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(readonly_uri(snapshot_db_path), uri=True)
         conn.execute("PRAGMA query_only=ON")
         return conn
 

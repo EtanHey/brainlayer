@@ -252,24 +252,34 @@ def main():
     ap.add_argument("--rollback", action="store_true")
     args = ap.parse_args()
 
+    if args.rollback and args.scope is not None:
+        ap.error("--scope cannot be used with --rollback")
     if not args.rollback and not args.scope and not args.decisions:
         ap.error("one of --scope or --decisions is required unless --rollback is set")
 
     if not args.execute and not args.rollback:
-        try:
-            if args.decisions:
+        if args.decisions:
+            try:
                 run_decisions(None, args.decisions, run_id=args.run_id, execute=False)
-            else:
-                approved_prune, clusters = load_scope(args.scope)
-                counts = {
-                    "prune": approved_prune,
-                    "merge_clusters": len(clusters),
-                    "rows_merged_away": sum(len(cluster["members"]) for cluster in clusters),
-                }
-                print(json.dumps({"mode": "scope", "dry_run": True, "counts": counts}, indent=2))
-        except ValueError as e:
-            print(f"🛑 STOP: {e}", file=sys.stderr)
-            sys.exit(2)
+            except ValueError as e:
+                print(f"🛑 STOP: {e}", file=sys.stderr)
+                sys.exit(2)
+            return
+
+        try:
+            approved_prune, clusters = load_scope(args.scope)
+            counts = {
+                "approved_prune": approved_prune,
+                "merge_clusters": len(clusters),
+                "rows_merged_away": sum(len(cluster["members"]) for cluster in clusters),
+            }
+        except KeyError as e:
+            ap.exit(2, f"Cannot preview scope: missing field {e}\n")
+        except TypeError:
+            ap.exit(2, "Cannot preview scope: expected a JSON object with auto_prune, auto_merge and member lists\n")
+        except (OSError, ValueError) as e:
+            ap.exit(2, f"Cannot preview scope: {e}\n")
+        print(json.dumps({"mode": "scope", "dry_run": True, "counts": counts}, indent=2))
         return
 
     con = sqlite3.connect(DB, timeout=60)

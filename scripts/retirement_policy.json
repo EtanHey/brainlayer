@@ -696,6 +696,16 @@
         "target": "subprocess.Popen"
       }
     },
+    "178ecc7cc7a1a7e9b7bfe8a907bbe679dcfdc0370da74426eaaa724147c63235": {
+      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/eval/experiment_store.py <module>.ExperimentStore._open_snapshot_readonly",
+      "site": {
+        "call_sha256": "4dda1dec2857ca65865e1c74bce865db157024b55a34523e620c52c76dc88a08",
+        "kind": "generic_send",
+        "owner": "<module>.ExperimentStore._open_snapshot_readonly",
+        "path": "src/brainlayer/eval/experiment_store.py",
+        "target": "sqlite3.connect"
+      }
+    },
     "1790dedd59dfee6d619651ee9b864b16bba1abcf6c1d4321c9617ebbd2d35904": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/pipeline/write_queue.py <module>.WriteQueue.stop",
       "site": {
@@ -733,16 +743,6 @@
         "kind": "generic_send",
         "owner": "<module>._status_count_unembedded",
         "path": "src/brainlayer/cli/__init__.py",
-        "target": "sqlite3.connect"
-      }
-    },
-    "1956f1954247ebafc792aa2c5ca3d98deb30a106e91a7d18474716eec0c7cf0b": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/pipeline/extract_whatsapp.py <module>.get_contact_info",
-      "site": {
-        "call_sha256": "8bdc6030ab6cff720f9cb3c926326d39e6f412756a755ee0800d73cbd1928205",
-        "kind": "generic_send",
-        "owner": "<module>.get_contact_info",
-        "path": "src/brainlayer/pipeline/extract_whatsapp.py",
         "target": "sqlite3.connect"
       }
     },
@@ -1116,6 +1116,16 @@
         "target": "socket.socket().settimeout"
       }
     },
+    "22dfdcf6c491114131f1ce31fb25ee559fc134a6adecb5d26bc6d64e7e623ba9": {
+      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/pipeline/extract_whatsapp.py <module>.get_contact_info",
+      "site": {
+        "call_sha256": "d297636077f2d8f366c84095032e95a07f58fd6ddc86321ba06771b7e6a88a1c",
+        "kind": "generic_send",
+        "owner": "<module>.get_contact_info",
+        "path": "src/brainlayer/pipeline/extract_whatsapp.py",
+        "target": "sqlite3.connect"
+      }
+    },
     "234a5dd806d9af5dc395a5dba902d19ddaca3b9997a9055c373ef9cda02a913a": {
       "non_cloud_purpose": "Existing local Python import/resource metadata or on-disk session-harvest application; no model SDK factory. Site: src/brainlayer/setup.py <module>.get_launchd_dir importlib.resources.files.",
       "site": {
@@ -1154,6 +1164,16 @@
         "owner": "<module>.controls",
         "path": "scripts/retirement_probe.py",
         "target": "socket.getaddrinfo"
+      }
+    },
+    "23c6879c9ada5e9772639df38a5c6136f537de8c16e88b924721f4122b19532a": {
+      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/p0_longitudinal_count.py <module>._run_count_with_error",
+      "site": {
+        "call_sha256": "539d6ee6b23c70f6ed0d2d43cd022901aaffc405878217c5fb47d82983bfbba1",
+        "kind": "generic_send",
+        "owner": "<module>._run_count_with_error",
+        "path": "src/brainlayer/p0_longitudinal_count.py",
+        "target": "sqlite3.connect"
       }
     },
     "242578679bcc6377018b09e13d751d98beac13a068903633ae3007d24d8ac549": {
@@ -1504,26 +1524,6 @@
         "target": "ctypes.c_uint32"
       }
     },
-    "2f44f13ed652b1ac628d9246ef833606efa30dafbf1acf45fe5e1461925614fe": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/eval/experiment_store.py <module>.ExperimentStore._open_snapshot_readonly",
-      "site": {
-        "call_sha256": "c089f79112c0ef94c71dad15970fa70344300b8700bcd91d16e83dae5c7ec7c9",
-        "kind": "generic_send",
-        "owner": "<module>.ExperimentStore._open_snapshot_readonly",
-        "path": "src/brainlayer/eval/experiment_store.py",
-        "target": "sqlite3.connect"
-      }
-    },
-    "2f749863335e484729b492758f147047bcc29be4021564303508c6d24f750246": {
-      "non_cloud_purpose": "Local read-only SQLite open that counts how full the fast vector scan is; no network. Site: src/brainlayer/health_check.py <module>._fast_search_note sqlite3.connect.",
-      "site": {
-        "call_sha256": "3fbb77487a9ccb9a26c61a4670ecf0f9095e05c17a0b25d32ba49dd1fde20208",
-        "kind": "generic_send",
-        "owner": "<module>._fast_search_note",
-        "path": "src/brainlayer/health_check.py",
-        "target": "sqlite3.connect"
-      }
-    },
     "2f75f7aed7dd55d8c04533361f35720c856b007755a64ccc4578d5f58b6ad11d": {
       "non_cloud_purpose": "Release-prep module binding: scripts/release_changelog_sync.py imports subprocess only for its run() helper; maintainer-run, never imported by the package or any service.",
       "site": {
@@ -1802,6 +1802,16 @@
         "target": "import subprocess"
       }
     },
+    "351a5ab1fddf4d4315b75f4c484a8e04c3f15e8ec5080b67e4f425980f95a325": {
+      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/eval/enrichment_quality_benchmark.py <module>._connect_readonly",
+      "site": {
+        "call_sha256": "e214bb96c1d19ada14642fac4a7b23ffde6e88d80736c972b386d9b36fff5198",
+        "kind": "generic_send",
+        "owner": "<module>._connect_readonly",
+        "path": "src/brainlayer/eval/enrichment_quality_benchmark.py",
+        "target": "sqlite3.connect"
+      }
+    },
     "3575c7a4f7898a2f8d57c3d03896a4423c633fd0ed0b64df42d0717b3e86515f": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/dedupe_merge.py <module>.rollback_migration",
       "site": {
@@ -1830,16 +1840,6 @@
         "owner": "<module>._default_command_runner",
         "path": "src/brainlayer/health_check.py",
         "target": "subprocess.CompletedProcess"
-      }
-    },
-    "3680f7f7a50ae9afc104b77047cdbb5486b9bd11e85ef8c7961f7e48f082c647": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/doctor.py <module>._index_completeness",
-      "site": {
-        "call_sha256": "bc0f9808f21bbea12a4f7b92d604165c358200c0f51db4ca2125ffda8efa42ce",
-        "kind": "generic_send",
-        "owner": "<module>._index_completeness",
-        "path": "src/brainlayer/doctor.py",
-        "target": "sqlite3.connect"
       }
     },
     "368f5920ada34c850c0dfd86e864870078a88085a46b41f5c4985d5a0efb1690": {
@@ -1950,6 +1950,16 @@
         "owner": "<module>.Component",
         "path": "src/brainlayer/service_supervisor.py",
         "target": "subprocess.Popen"
+      }
+    },
+    "3a09361018efc2a03507d88c5194b8f7de6dea149a3962f2611bf62752e7d330": {
+      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/watcher.py <module>.JSONLWatcher._parent_session_held (read-only mode=ro lookup of a fork's parent session in the local BrainLayer DB; no network or cloud provider invocation).",
+      "site": {
+        "call_sha256": "cd87ba702be53e0ca431aa6cca12d744e7f18996b4907d69dc50d5bba52490e9",
+        "kind": "generic_send",
+        "owner": "<module>.JSONLWatcher._parent_session_held",
+        "path": "src/brainlayer/watcher.py",
+        "target": "sqlite3.connect"
       }
     },
     "3a5ca0010da60c36d12b1d4d9d9cda3aa49cfa09b8259098ae0392461dbfc589": {
@@ -2330,16 +2340,6 @@
         "path": "brain-bar/Sources/BrainBarDaemon/HybridSearchHelperClient.swift"
       }
     },
-    "46512a1d5ab12c3a36709692837a591eadc6bd545bdce4857bfd981a7022767e": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/p0_longitudinal_count.py <module>._run_count_with_error",
-      "site": {
-        "call_sha256": "85ff2de83c69d7caaa8b4ccbd4fc3da905db2d78fc85aed1cce5d016c9edaab9",
-        "kind": "generic_send",
-        "owner": "<module>._run_count_with_error",
-        "path": "src/brainlayer/p0_longitudinal_count.py",
-        "target": "sqlite3.connect"
-      }
-    },
     "467be13b80bc6a7268fcf15825d12eed132b21f11f3425713fff6041f32942da": {
       "non_cloud_purpose": "Local zstd CLI compress/decompress of the DB backup snapshot, in the caller's process group (calendar killpg reaches it), killed and reaped on any exception, raw free-space floor polled while it runs. No cloud/model sender.",
       "site": {
@@ -2488,16 +2488,6 @@
         "owner": "<module>.periodic_checkpoint",
         "path": "src/brainlayer/wal_checkpoint.py",
         "target": "subprocess.SubprocessError"
-      }
-    },
-    "4997b6e8a1b1593dc22be1f360b927424ada7ba43c6f66fd207261c94f76a626": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/watcher.py <module>.JSONLWatcher._db_realtime_inserts_since_window_start",
-      "site": {
-        "call_sha256": "c8b8ac10fefc7b2a20e393ea74f41a66627e2acafed27f76e74c0b023564b9a2",
-        "kind": "generic_send",
-        "owner": "<module>.JSONLWatcher._db_realtime_inserts_since_window_start",
-        "path": "src/brainlayer/watcher.py",
-        "target": "sqlite3.connect"
       }
     },
     "49a0e76fab4229b050d2f862e64d6a7a6ef3c23da3f3c2feb7d14a25c0eebd95": {
@@ -2970,6 +2960,16 @@
         "target": "ctypes.c_int"
       }
     },
+    "59a5eda1cd4ff35a30b26570ca8898b1114d6d3c85dd8c376b9db8f6e49ed369": {
+      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/index_completeness.py <module>.main",
+      "site": {
+        "call_sha256": "79910503c03bcacbadc652a28fa3cb2dbbf345fe301d5f8a09bca6e00e6ae71a",
+        "kind": "generic_send",
+        "owner": "<module>.main",
+        "path": "src/brainlayer/index_completeness.py",
+        "target": "sqlite3.connect"
+      }
+    },
     "59e1f0d35eb41868da718ffa8d4500a91f74643b7e6b17bb51d1c5dc811ff9bd": {
       "non_cloud_purpose": "Existing local hostname metadata or AF_UNIX BrainBar/MCP helper transport; not an Internet model endpoint. Site: src/brainlayer/brainbar_hybrid_helper.py <module>.HybridSearchHelper.serve_forever socket.socket().accept.",
       "site": {
@@ -2988,6 +2988,16 @@
         "owner": "<module>.service_loaded",
         "path": "src/brainlayer/maintenance_control.py",
         "target": "client.request"
+      }
+    },
+    "5b07e22199cb96cf365963bbd257a374d9638c6530e6d13fc191ebea49f4cc29": {
+      "non_cloud_purpose": "Local read-only SQLite open that counts how full the fast vector scan is; no network. Site: src/brainlayer/health_check.py <module>._fast_search_note sqlite3.connect.",
+      "site": {
+        "call_sha256": "cf9bcfc79d56ea5f87f7246c40a9d0e953d1952309d3070b415ae787b64fe419",
+        "kind": "generic_send",
+        "owner": "<module>._fast_search_note",
+        "path": "src/brainlayer/health_check.py",
+        "target": "sqlite3.connect"
       }
     },
     "5b43bf95dc38a741756b8749e40e5695450581771b488b596a85fd8fa60d1a76": {
@@ -3670,16 +3680,6 @@
         "target": "import subprocess"
       }
     },
-    "6d1093eb2620d6a2fb131ceb7d9cf0a05bb9a6ceb248fafdfe55ef2d0f9a38b9": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/watcher.py <module>.JSONLWatcher._parent_session_held (read-only mode=ro lookup of a fork's parent session in the local BrainLayer DB; no network or cloud provider invocation).",
-      "site": {
-        "call_sha256": "c8b8ac10fefc7b2a20e393ea74f41a66627e2acafed27f76e74c0b023564b9a2",
-        "kind": "generic_send",
-        "owner": "<module>.JSONLWatcher._parent_session_held",
-        "path": "src/brainlayer/watcher.py",
-        "target": "sqlite3.connect"
-      }
-    },
     "6d59c1ba939a8c2949a0a4bef600091b2b9bbfa57d9b9cafc6a1b362f4194e3e": {
       "non_cloud_purpose": "Retained module dependency binding: src/brainlayer/timestamp_iso.py <module>",
       "site": {
@@ -4220,6 +4220,16 @@
         "target": "import subprocess"
       }
     },
+    "7d93c0404973635284c5b10069b660eccd8155a099849e5bbc80e6eedce2a7d9": {
+      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/health_facts.py reads the local SQLite database in read-only mode to collect recent unvectored chunk facts.",
+      "site": {
+        "call_sha256": "f22b5f7ea06802886bcaa54117c1a507517e5d7ce7b2c186b7fadc250958cd7f",
+        "kind": "generic_send",
+        "owner": "<module>.recent_unvectored",
+        "path": "src/brainlayer/health_facts.py",
+        "target": "sqlite3.connect"
+      }
+    },
     "7e120d0ad02dfbb6d1395091ead9af4e2998868f27cd829956c5612c96ddfe38": {
       "non_cloud_purpose": "Existing local hostname metadata or AF_UNIX BrainBar/MCP helper transport; not an Internet model endpoint. Site: src/brainlayer/mcp_stdio_bridge.py <module>.run_bridge.start_connect socket.socket().",
       "site": {
@@ -4237,16 +4247,6 @@
         "kind": "generic_send",
         "owner": "<module>.record_injection_event",
         "path": "hooks/brainlayer-prompt-search.py",
-        "target": "sqlite3.connect"
-      }
-    },
-    "7e58ce817a1799a81c60eaea3c80e6dc62ab4de220dfa6468345916831f1f7c5": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/pipeline/unified_timeline.py <module>.load_whatsapp_messages",
-      "site": {
-        "call_sha256": "d7c8f92185c7d7a3310c38077dbc7809651d8bb5b60722dad01ef0ccdf26de8f",
-        "kind": "generic_send",
-        "owner": "<module>.load_whatsapp_messages",
-        "path": "src/brainlayer/pipeline/unified_timeline.py",
         "target": "sqlite3.connect"
       }
     },
@@ -4390,6 +4390,16 @@
         "target": "subprocess.run"
       }
     },
+    "836b4498324447060f2c5d5d869137c19906d109ed8b59b7e5c8855611321994": {
+      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/agy_attribution.py <module>.read_conversation_agent reads agy's local conversation_summaries.db read-only (mode=ro) for agent attribution",
+      "site": {
+        "call_sha256": "56ffad925bbbf2928e2a546e4cd9944379cc3ff6ed2b9339317cea7a354c536d",
+        "kind": "generic_send",
+        "owner": "<module>.read_conversation_agent",
+        "path": "src/brainlayer/agy_attribution.py",
+        "target": "sqlite3.connect"
+      }
+    },
     "837ee23c48881860478e8eba3c32f0d355e453611a742f9b559903f3d3eefa58": {
       "non_cloud_purpose": "Stdlib-only best-effort Darwin current-process thread scheduling observation: resolve symbols from the current process with ctypes.CDLL(None), read QoS, thread ID and curpri via libSystem APIs, and build ctypes structs and pointers; no library path, model, cloud or network sender.",
       "site": {
@@ -4478,16 +4488,6 @@
         "target": "from urllib.parse import unquote, urlsplit"
       }
     },
-    "8678196531fa7daa0235a0d092f4acb055b5a01d9002ef1dda343d24c7a40d37": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/eval/enrichment_quality_benchmark.py <module>._connect_readonly",
-      "site": {
-        "call_sha256": "2313070629b5acb42d14fed99b6cf70780437308c0d313e8c297240e0a990c98",
-        "kind": "generic_send",
-        "owner": "<module>._connect_readonly",
-        "path": "src/brainlayer/eval/enrichment_quality_benchmark.py",
-        "target": "sqlite3.connect"
-      }
-    },
     "86b13036cc704cafd0f931ef35785bce17d2d4c56d1a2e36e190ff2b6d7d17d7": {
       "non_cloud_purpose": "Operator-only live Codex App MCP probe over the existing daemon AF_UNIX WebSocket control socket. Uses local thread/start, turn/start, thread/read and own-turn interrupt; does not create a listener or connect an Internet model endpoint. The installed agent retains its own provider configuration and may invoke its model provider; no BrainLayer production model backend is restored. Site: <module>.AppSocket.recv self.send.",
       "site": {
@@ -4526,6 +4526,16 @@
         "owner": "<module>._ssh_output",
         "path": "scripts/health_relay/health_relay.py",
         "target": "subprocess.TimeoutExpired"
+      }
+    },
+    "873dbde13e7cb1e2800af3d993e8a737ac3b44fc9886085c160031004bcbb5a5": {
+      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/kg_judge.py <module>._connect_readonly",
+      "site": {
+        "call_sha256": "df8214da70550067f0b44cf86fa706bc5383d84abe283afd9ec58e64c1960cc3",
+        "kind": "generic_send",
+        "owner": "<module>._connect_readonly",
+        "path": "src/brainlayer/kg_judge.py",
+        "target": "sqlite3.connect"
       }
     },
     "876f46a1eba9dfd18ef23cf1316fc523378b450a158ea8d1ca723686a96ba593": {
@@ -4838,6 +4848,16 @@
         "target": "import subprocess"
       }
     },
+    "90a9fcfa37ea3510bc6479704251a67956eff0f35939ac78bafbda3989183a86": {
+      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/pipeline/unified_timeline.py <module>.load_whatsapp_messages",
+      "site": {
+        "call_sha256": "df8214da70550067f0b44cf86fa706bc5383d84abe283afd9ec58e64c1960cc3",
+        "kind": "generic_send",
+        "owner": "<module>.load_whatsapp_messages",
+        "path": "src/brainlayer/pipeline/unified_timeline.py",
+        "target": "sqlite3.connect"
+      }
+    },
     "914d9965f99d76c3b11d36041f8b2a2db2585ed21ba1f53a9342c6922c562a4a": {
       "non_cloud_purpose": "Existing local command/type metadata: Git, process inspection, launchctl, backup supervision or installed helper; no cloud model subprocess. Site: src/brainlayer/setup.py <module>.install_launchd subprocess.TimeoutExpired.",
       "site": {
@@ -5138,13 +5158,13 @@
         "target": "subprocess.run"
       }
     },
-    "999a0a5c6d4d3a42eb85c8fcad01356d992f81338f313d248706fdf0c66732cc": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/eval/benchmark.py <module>.ReadOnlyBenchmarkStore.__init__",
+    "9a3d0314db5411405eb644606a49a9a022eea38b2e75cf17cef5444a069ee207": {
+      "non_cloud_purpose": "Local bounded read-only missing-embedding sampler: SQLite mode=ro and query_only, one snapshot per tick with page/instruction/time budgets; no model or network operation.",
       "site": {
-        "call_sha256": "2313070629b5acb42d14fed99b6cf70780437308c0d313e8c297240e0a990c98",
+        "call_sha256": "cf9bcfc79d56ea5f87f7246c40a9d0e953d1952309d3070b415ae787b64fe419",
         "kind": "generic_send",
-        "owner": "<module>.ReadOnlyBenchmarkStore.__init__",
-        "path": "src/brainlayer/eval/benchmark.py",
+        "owner": "<module>.sample_missing_embeddings",
+        "path": "src/brainlayer/health_check.py",
         "target": "sqlite3.connect"
       }
     },
@@ -5478,6 +5498,16 @@
         "target": "sqlite3.connect"
       }
     },
+    "a4da9ec9e983fa03c68acd80e34ee8429f9415ec1fa0bb8724a70bdf83b704bb": {
+      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/pipeline/extract_whatsapp.py <module>.extract_whatsapp_messages",
+      "site": {
+        "call_sha256": "df8214da70550067f0b44cf86fa706bc5383d84abe283afd9ec58e64c1960cc3",
+        "kind": "generic_send",
+        "owner": "<module>.extract_whatsapp_messages",
+        "path": "src/brainlayer/pipeline/extract_whatsapp.py",
+        "target": "sqlite3.connect"
+      }
+    },
     "a5071046c464e0617a34b0c3cb5dc4d8a715363e6f57e8fd8b7e58c08bf82ed8": {
       "non_cloud_purpose": "Exact native/shell/dashboard source binding from R7 baseline; changed bytes require classification and review",
       "site": {
@@ -5624,16 +5654,6 @@
         "owner": "<module>._trash_icloud_item",
         "path": "src/brainlayer/jsonl_backup.py",
         "target": "subprocess.CalledProcessError"
-      }
-    },
-    "a97548889728cc55a200d9ee298d04394c1c761b6ab9d7acef288afab8ac99cf": {
-      "non_cloud_purpose": "Local bounded read-only missing-embedding sampler: SQLite mode=ro and query_only, one snapshot per tick with page/instruction/time budgets; no model or network operation.",
-      "site": {
-        "call_sha256": "3fbb77487a9ccb9a26c61a4670ecf0f9095e05c17a0b25d32ba49dd1fde20208",
-        "kind": "generic_send",
-        "owner": "<module>.sample_missing_embeddings",
-        "path": "src/brainlayer/health_check.py",
-        "target": "sqlite3.connect"
       }
     },
     "aa4569f7fe67c0e0f0f88b5da5f10b7e2f5c9f50587be99fd90918ea8cbecd67": {
@@ -5934,6 +5954,16 @@
         "owner": "<module>",
         "path": "scripts/memory_scoreboard.py",
         "target": "import socket"
+      }
+    },
+    "b0bba22771de45a467a1b5d6b00af5ef8caf1ac6d317a5f7f27a666b13cc811a": {
+      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/cloud_backfill.py <module>.ReadOnlyBackfillStore.__init__",
+      "site": {
+        "call_sha256": "9ffedba12c13c7d71d95d9c570fd916c0aef5f5a10784e6ae7f334cf65e0d475",
+        "kind": "generic_send",
+        "owner": "<module>.ReadOnlyBackfillStore.__init__",
+        "path": "src/brainlayer/cloud_backfill.py",
+        "target": "sqlite3.connect"
       }
     },
     "b0bd0e2ebb2b2621680b1d45f7608ff406a04bec455a62414031854c7307b615": {
@@ -6254,16 +6284,6 @@
         "owner": "<module>.run_bridge.start_connect",
         "path": "src/brainlayer/mcp_stdio_bridge.py",
         "target": "socket.socket()"
-      }
-    },
-    "b8776f9dd67b2bd7925b2dc3158939941eea4c9697c21663c9df02ddf6c1a71f": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/cli_new.py <module>._has_readonly_schema",
-      "site": {
-        "call_sha256": "d7c8f92185c7d7a3310c38077dbc7809651d8bb5b60722dad01ef0ccdf26de8f",
-        "kind": "generic_send",
-        "owner": "<module>._has_readonly_schema",
-        "path": "src/brainlayer/cli_new.py",
-        "target": "sqlite3.connect"
       }
     },
     "b9c231e78b63b749ccadcfa6a2bbf992eb4dadf5dc3070a06ce7751004136d36": {
@@ -6756,16 +6776,6 @@
         "target": "ctypes.c_long * 2"
       }
     },
-    "c565669c44ecfd5ff27d100737fa63cf71e374db4cd0a1baf5b2892eaac0f77b": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/cloud_backfill.py <module>.ReadOnlyBackfillStore.__init__",
-      "site": {
-        "call_sha256": "a10c90848d53645f45f81c7a319490422ea26e67c8004642fb6404fb8294010f",
-        "kind": "generic_send",
-        "owner": "<module>.ReadOnlyBackfillStore.__init__",
-        "path": "src/brainlayer/cloud_backfill.py",
-        "target": "sqlite3.connect"
-      }
-    },
     "c5b8188b739dc5ceb513b4d3171bc2cdd8df3e8f702f222bcb2e62ae35232b09": {
       "non_cloud_purpose": "Local BrainBar identity check before activation: reads this Mac's process table through libproc (path, owner, start time), so that only a copy outside our LaunchAgent is asked to quit; size of the process ID list.",
       "site": {
@@ -6976,16 +6986,6 @@
         "target": "socket.gethostname"
       }
     },
-    "cc8148484d0ed72743624b0b1851c4eb1ba3285b8efe7d45c8215f99e06e5e94": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/kg_judge.py <module>._connect_readonly",
-      "site": {
-        "call_sha256": "d7c8f92185c7d7a3310c38077dbc7809651d8bb5b60722dad01ef0ccdf26de8f",
-        "kind": "generic_send",
-        "owner": "<module>._connect_readonly",
-        "path": "src/brainlayer/kg_judge.py",
-        "target": "sqlite3.connect"
-      }
-    },
     "ccf853038cea4cb534da6182e5863bddb97fe6ca28802d9e99c679a78f2da44e": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: scripts/kg_cleanup_dryrun.py <module>.main",
       "site": {
@@ -6993,6 +6993,16 @@
         "kind": "generic_send",
         "owner": "<module>.main",
         "path": "scripts/kg_cleanup_dryrun.py",
+        "target": "sqlite3.connect"
+      }
+    },
+    "cd2edf1841c3b27ea0e46d7199891c2c30a584450d8d6213369b95bee884455c": {
+      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/doctor.py <module>._index_completeness",
+      "site": {
+        "call_sha256": "1473bc8d257671442853eb4f6737897052f649d1cb962337825a6830d7665273",
+        "kind": "generic_send",
+        "owner": "<module>._index_completeness",
+        "path": "src/brainlayer/doctor.py",
         "target": "sqlite3.connect"
       }
     },
@@ -7014,6 +7024,16 @@
         "owner": "<module>.run_bridge",
         "path": "src/brainlayer/mcp_stdio_bridge.py",
         "target": "socket.socket()"
+      }
+    },
+    "cdd805f286febb6c81cd75a8d8ad20e86c04a5f56466feea9dc58862d918f58e": {
+      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/maintenance.py <module>._verify_search_latency",
+      "site": {
+        "call_sha256": "643bd8469ab3231e6e4da9b2e6aebd8a1bb9bac6878c331e77385b0891b73af0",
+        "kind": "generic_send",
+        "owner": "<module>._verify_search_latency",
+        "path": "src/brainlayer/maintenance.py",
+        "target": "sqlite3.connect"
       }
     },
     "cdebdc90c64f10bbf7bea7b27a7735d29b09c85459c7fd98054385fe78dfa64e": {
@@ -7116,6 +7136,16 @@
         "target": "from importlib import import_module"
       }
     },
+    "d13e939e60cea0b26fa0c63160901ffa9457f5e3a28a672764c0683d2c3dba04": {
+      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/cli_new.py <module>._has_readonly_schema",
+      "site": {
+        "call_sha256": "df8214da70550067f0b44cf86fa706bc5383d84abe283afd9ec58e64c1960cc3",
+        "kind": "generic_send",
+        "owner": "<module>._has_readonly_schema",
+        "path": "src/brainlayer/cli_new.py",
+        "target": "sqlite3.connect"
+      }
+    },
     "d15252b9d7aa433c1a2937863887aaabad41d7a86bbe38eacffb0460f243f035": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/mcp/_shared.py <module>._search_store_checkout",
       "site": {
@@ -7184,6 +7214,16 @@
         "owner": "<module>._git",
         "path": "scripts/ci_ratchet_table.py",
         "target": "subprocess.run"
+      }
+    },
+    "d443bf5c019f753bbe8cc0e6a7e5dfcd9fc340bb23abb567e28685d6ff54621b": {
+      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/eval/benchmark.py <module>.ReadOnlyBenchmarkStore.__init__",
+      "site": {
+        "call_sha256": "e214bb96c1d19ada14642fac4a7b23ffde6e88d80736c972b386d9b36fff5198",
+        "kind": "generic_send",
+        "owner": "<module>.ReadOnlyBenchmarkStore.__init__",
+        "path": "src/brainlayer/eval/benchmark.py",
+        "target": "sqlite3.connect"
       }
     },
     "d4de14cf71d304c604f13e2dfb94f500d3be6cf153c4a336d3da0e7990123c6d": {
@@ -7326,16 +7366,6 @@
         "target": "subprocess.SubprocessError"
       }
     },
-    "d99ab4075277f7907b099ff2cc26b403018c2d89f1b9135265da3b99c18b5091": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/health_facts.py reads the local SQLite database in read-only mode to collect recent unvectored chunk facts.",
-      "site": {
-        "call_sha256": "ca41c20847678100b93c03aac5cc234e1ed7c223c918a2e57de92eb984e79b0b",
-        "kind": "generic_send",
-        "owner": "<module>.recent_unvectored",
-        "path": "src/brainlayer/health_facts.py",
-        "target": "sqlite3.connect"
-      }
-    },
     "d9b55af618c33228420b271c253ad481da96c4baeaee04d48e5a56cce546bd4a": {
       "non_cloud_purpose": "Existing local Python import/resource metadata or on-disk session-harvest application; no model SDK factory. Site: src/brainlayer/pipeline/style_embed.py <module> importlib.util.find_spec.",
       "site": {
@@ -7364,16 +7394,6 @@
         "owner": "<module>.verify",
         "path": "scripts/golems_approve_release.py",
         "target": "subprocess.run"
-      }
-    },
-    "da827ec5cb9c7128bae6450222cfd74f92e970da4c1bb7f1365087b519c3675a": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/agy_attribution.py <module>.read_conversation_agent reads agy's local conversation_summaries.db read-only (mode=ro) for agent attribution",
-      "site": {
-        "call_sha256": "a0a60388e01c42a6e54856ee6ae985a8826abc8d7debbe6a7700b065cb201071",
-        "kind": "generic_send",
-        "owner": "<module>.read_conversation_agent",
-        "path": "src/brainlayer/agy_attribution.py",
-        "target": "sqlite3.connect"
       }
     },
     "da8a2b3ed55829c503b889ae4f07d6d57af82eb08d29f8fe620fc8b940bd49b3": {
@@ -7422,16 +7442,6 @@
         "owner": "<module>.verify_mcp_transport",
         "path": "src/brainlayer/setup.py",
         "target": "subprocess.Popen"
-      }
-    },
-    "dc39cf809d91550920bc9cf822621f7a2520f875e533a4c1cb41e94b50b581c8": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/maintenance.py <module>._verify_search_latency",
-      "site": {
-        "call_sha256": "8b40476a34e79505bbc35e6f1fc6e29aaa3cf8e2659a44028b6d0f090cab35c0",
-        "kind": "generic_send",
-        "owner": "<module>._verify_search_latency",
-        "path": "src/brainlayer/maintenance.py",
-        "target": "sqlite3.connect"
       }
     },
     "dccc1f26c2c087955ff1165fe8b3852ad9abc565b2fd71d6c3e1a9f89f4e5eef": {
@@ -7862,16 +7872,6 @@
         "target": "sqlite3.connect"
       }
     },
-    "eb50dea252a1dc356716996f2e129288df1b8879e176b2c5d38ad4182dd9d7ce": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/index_completeness.py <module>.main",
-      "site": {
-        "call_sha256": "ec6f8343c555a2775d4f32014005c3061a686cca2f14669f842093902054d4d4",
-        "kind": "generic_send",
-        "owner": "<module>.main",
-        "path": "src/brainlayer/index_completeness.py",
-        "target": "sqlite3.connect"
-      }
-    },
     "eb6bc7a3648951c28e776f8b80e361008cf418215733a5c2e5d737db7be8882d": {
       "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/doctor.py synthetic CompletedProcess result for a live supervised child; no process launch or cloud model transport.",
       "site": {
@@ -8168,6 +8168,16 @@
         "target": "import urllib.error"
       }
     },
+    "f2365b678d2dc7436c577e77187c2a5897bea9e27c9fd41b1b3391b9ecb67242": {
+      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/watcher.py <module>.JSONLWatcher._db_realtime_inserts_since_window_start",
+      "site": {
+        "call_sha256": "cd87ba702be53e0ca431aa6cca12d744e7f18996b4907d69dc50d5bba52490e9",
+        "kind": "generic_send",
+        "owner": "<module>.JSONLWatcher._db_realtime_inserts_since_window_start",
+        "path": "src/brainlayer/watcher.py",
+        "target": "sqlite3.connect"
+      }
+    },
     "f27520b233f29240809021a5353dbf8eb3c46192cb16082ccbc32e3d9d88f6bb": {
       "non_cloud_purpose": "Exception class only: a local launchctl query, start or stop of BrainBar's own jobs gave no clear answer during a maintenance hold. No network and no model sender.",
       "site": {
@@ -8246,16 +8256,6 @@
         "owner": "<module>.finalize",
         "path": "scripts/ci/full_suite_receipt.py",
         "target": "subprocess.SubprocessError"
-      }
-    },
-    "f386188d7f0fc6b517c7011f286de7c0da3b2c26c107b332ed970e7f6209cdf8": {
-      "non_cloud_purpose": "Retained local data/OS/MCP operation: src/brainlayer/pipeline/extract_whatsapp.py <module>.extract_whatsapp_messages",
-      "site": {
-        "call_sha256": "d7c8f92185c7d7a3310c38077dbc7809651d8bb5b60722dad01ef0ccdf26de8f",
-        "kind": "generic_send",
-        "owner": "<module>.extract_whatsapp_messages",
-        "path": "src/brainlayer/pipeline/extract_whatsapp.py",
-        "target": "sqlite3.connect"
       }
     },
     "f3c7f65319e486e70a9d79e34dac2289bdf525a1834b61b3c8c73a000dcc0179": {

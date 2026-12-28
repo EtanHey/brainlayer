@@ -111,6 +111,50 @@ def test_no_retarget(store, tmp_path, target):
     ]
 
 
+@pytest.mark.parametrize("delivered", [True, False])
+def test_refused_replacement_still_saves_the_queued_note(store, tmp_path, monkeypatch, caplog, delivered):
+    import json
+
+    store_memory(store, lambda _: [0.125] * 1024, "old decision", "decision", chunk_id="manual-old")
+    if delivered:
+        store_memory(store, None, "new decision", "decision", chunk_id="manual-new")
+        # Lifecycle fields that disagree: no archive time, but a status that is not active.
+        store.conn.execute("UPDATE chunks SET status='archived' WHERE id='manual-new'")
+    else:
+        monkeypatch.setattr(store, "supersede_chunk", lambda *_: False)
+    before = snapshot(store)
+    pending = tmp_path / "pending-stores.jsonl"
+    lines = [
+        {"content": "new decision", "memory_type": "decision", "chunk_id": "manual-new", "supersedes": "manual-old"},
+        {"content": "later note", "chunk_id": "manual-later"},
+    ]
+    pending.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    assert store_handler._flush_pending_stores(store, None) == 2
+    assert not pending.exists()
+    assert list(store.conn.execute("SELECT id FROM chunks ORDER BY id")) == [
+        ("manual-later",),
+        ("manual-new",),
+        ("manual-old",),
+    ]
+    assert snapshot(store) == before
+    assert caplog.text.count("Queued replacement skipped old_id=manual-old new_id=manual-new") == 1
+
+
+def test_failed_replacement_write_keeps_the_queued_note_waiting(store, tmp_path):
+    import json
+
+    store_memory(store, None, "old decision", "decision", chunk_id="manual-old")
+    store.conn.execute(
+        "CREATE TRIGGER fail_retirement BEFORE UPDATE OF superseded_by ON chunks BEGIN SELECT RAISE(ABORT, 'x'); END"
+    )
+    pending = tmp_path / "pending-stores.jsonl"
+    line = {"content": "new decision", "memory_type": "decision", "chunk_id": "manual-new", "supersedes": "manual-old"}
+    pending.write_text(json.dumps(line) + "\n")
+    assert store_handler._flush_pending_stores(store, None) == 0
+    assert json.loads(pending.read_text())["supersedes"] == "manual-old"
+    assert list(store.conn.execute("SELECT id,superseded_by FROM chunks")) == [("manual-old", None)]
+
+
 @pytest.mark.asyncio
 async def test_immediate_personal_store(store, monkeypatch):
     store_memory(store, lambda _: [0.125] * 1024, "therapy appointment", "learning", chunk_id="manual-old")

@@ -107,6 +107,36 @@ def test_atomic_failure(graph, failure):
     assert snapshot(conn) == before
 
 
+def test_merge_keeps_the_cause_when_sqlite_ended_the_transaction(graph):
+    before = snapshot(graph.conn)
+    graph.conn.execute(
+        "CREATE TEMP TRIGGER stop BEFORE DELETE ON main.kg_entities BEGIN SELECT RAISE(ROLLBACK, 'stopped here'); END"
+    )
+    with pytest.raises(apsw.ConstraintError, match="stopped here"):
+        merge_entities(graph, "k", "m")
+    assert snapshot(graph.conn) == before
+    assert graph.conn.getautocommit()
+
+
+def test_failed_rollback_is_raised_while_the_half_merge_is_open(graph):
+    conn = graph.conn
+    before = snapshot(conn)
+    conn.execute(
+        "CREATE TEMP TRIGGER stop BEFORE DELETE ON main.kg_entities BEGIN SELECT RAISE(ABORT, 'stopped here'); END"
+    )
+    conn.execute("BEGIN")
+    conn.authorizer = lambda action, first, *_: (
+        apsw.SQLITE_DENY if action == apsw.SQLITE_SAVEPOINT and first == "ROLLBACK" else apsw.SQLITE_OK
+    )
+    with pytest.raises(apsw.AuthError) as caught:
+        merge_entities(graph, "k", "m")
+    conn.authorizer = None
+    assert "stopped here" in str(caught.value.__context__)
+    assert conn.in_transaction and snapshot(conn) != before
+    conn.execute("ROLLBACK")
+    assert snapshot(conn) == before
+
+
 def test_nested_merge_leaves_caller_in_control(graph):
     conn = graph.conn
     original = snapshot(conn)

@@ -80,7 +80,9 @@ def test_abandoned_run_sets_every_step_alert_but_posts_one_notification(tmp_path
     alerts = tmp_path / "alerts.json"
     notices = []
     monkeypatch.setenv("BRAINLAYER_JOB_ALERT_PATH", str(alerts))
-    monkeypatch.setattr(calendar, "report", lambda k, r: job_alerts.report(k, r, path=alerts, notify=notices.append))
+    monkeypatch.setattr(
+        calendar, "report", lambda k, r, **kw: job_alerts.report(k, r, path=alerts, notify=notices.append, **kw)
+    )
     monkeypatch.setattr(calendar, "start_time", lambda _pid: None)
     monkeypatch.setattr(calendar, "_transcripts_fresh", lambda _now: True)
     now = dt.datetime(2026, 10, 27, 7)
@@ -188,7 +190,7 @@ def test_abandonment_identity_and_interrupted_receipt(tmp_path, monkeypatch, sha
     with calendar.Custody(directory):
         if shape == "append-interrupted":
             with monkeypatch.context() as patch:
-                patch.setattr(calendar, "report", lambda *_args: (_ for _ in ()).throw(OSError("fixture")))
+                patch.setattr(calendar, "report", lambda *_args, **kw: (_ for _ in ()).throw(OSError("fixture")))
                 calendar._recover_abandoned(directory, state, plan, today=plan.scheduled_date)
         for _ in range(2):
             calendar._recover_abandoned(directory, state, plan, today=plan.scheduled_date)
@@ -306,7 +308,7 @@ def test_fix1_scan_damage_does_not_block_reap_or_ticks(custody_fix1, monkeypatch
 def test_fix1_alert_failure_is_logged_and_scheduled_work_runs(custody_fix1, monkeypatch, caplog):
     f = custody_fix1
 
-    def denied(*args):
+    def denied(*args, **kw):
         raise PermissionError("fixture")
 
     monkeypatch.setattr(f.calendar, "report", denied)
@@ -394,7 +396,7 @@ def test_calendar_invocation_is_fresh_and_reaches_actual_child_and_terminal(tmp_
     (tmp_path / "fixture.env").write_text("")
     monkeypatch.setenv("BRAINLAYER_ENV_FILE", str(tmp_path / "fixture.env"))
     monkeypatch.setenv(calendar.BACKUP_INVOCATION_ENV, "f" * 32)
-    monkeypatch.setattr(calendar, "report", lambda *_args: None)
+    monkeypatch.setattr(calendar, "report", lambda *_args, **kw: None)
     monkeypatch.setattr(
         calendar.maintenance_control,
         "control_client",
@@ -440,11 +442,11 @@ def test_slow_failure_notification_keeps_heartbeat_and_finishes_calendar(
         notifications.append(message)
         raise notification_error
 
-    def report(key, reason):
+    def report(key, reason, **kw):
         entered.set()
         if not release.wait(5):
             blocked.append(key)
-        return job_alerts.report(key, reason, path=alerts, notify=notify)
+        return job_alerts.report(key, reason, path=alerts, notify=notify, **kw)
 
     async def execute(step, env, **kwargs):
         executed.append(step.name)
@@ -505,7 +507,7 @@ def test_cancelled_calendar_retains_custody_until_finish_worker_exits(tmp_path, 
     env_file.write_text("")
     monkeypatch.setenv("BRAINLAYER_ENV_FILE", str(env_file))
 
-    def report(*args):
+    def report(*args, **kw):
         entered.set()
         assert release.wait(5), "test did not release the finish worker"
 
@@ -580,7 +582,7 @@ def test_calendar_always_summarizes_unexpected_failures(tmp_path, monkeypatch, f
             return 0 if failure_at == "post-execute" else 124
         return 0
 
-    def fail_report(*args):
+    def fail_report(*args, **kw):
         raise KeyError("private-value")
 
     monkeypatch.setattr(calendar, "_execute_step", execute)
@@ -1643,7 +1645,9 @@ def test_backup_not_run_always_alerts_through_calendar(tmp_path, monkeypatch, mo
     monkeypatch.setenv("BRAINLAYER_JOB_ALERT_PATH", str(alerts))
     monkeypatch.setenv("BRAINLAYER_ENV_FILE", str(tmp_path / "fixture.env"))
     monkeypatch.setattr(
-        calendar, "report", lambda key, reason: job_alerts.report(key, reason, path=alerts, notify=lambda _: None)
+        calendar,
+        "report",
+        lambda key, reason, **kw: job_alerts.report(key, reason, path=alerts, notify=lambda _: None, **kw),
     )
     calls = []
 
@@ -1692,7 +1696,9 @@ def test_good_backup_clears_prior_alert_through_calendar(tmp_path, monkeypatch):
     alerts = tmp_path / "alerts.json"
     monkeypatch.setenv("BRAINLAYER_JOB_ALERT_PATH", str(alerts))
     monkeypatch.setattr(
-        calendar, "report", lambda key, reason: job_alerts.report(key, reason, path=alerts, notify=lambda _: None)
+        calendar,
+        "report",
+        lambda key, reason, **kw: job_alerts.report(key, reason, path=alerts, notify=lambda _: None, **kw),
     )
     monkeypatch.setattr(
         calendar.maintenance_control,
@@ -1718,7 +1724,9 @@ def test_backup_exit_alert_policy_through_calendar(tmp_path, monkeypatch, code):
     alerts = tmp_path / "alerts.json"
     monkeypatch.setenv("BRAINLAYER_JOB_ALERT_PATH", str(alerts))
     monkeypatch.setattr(
-        calendar, "report", lambda key, reason: job_alerts.report(key, reason, path=alerts, notify=lambda _: None)
+        calendar,
+        "report",
+        lambda key, reason, **kw: job_alerts.report(key, reason, path=alerts, notify=lambda _: None, **kw),
     )
     monkeypatch.setattr(
         calendar.maintenance_control,

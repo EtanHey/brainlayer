@@ -82,6 +82,49 @@ class TestSchemaLifecycleColumns:
 
 
 class TestSupersedeChunk:
+    @pytest.mark.parametrize("case", ["self", "reverse", "chain", "superseded", "archived", "aggregated", "status"])
+    def test_refuse_inactive_replacement(self, store, mock_embed, case):
+        old = _store_chunk(store, mock_embed, "A violet observatory")["id"]
+        target = _store_chunk(store, mock_embed, "An amber telescope")["id"]
+        third = _store_chunk(store, mock_embed, "The silver comet")["id"]
+        if case == "self":
+            target = old
+        elif case == "reverse":
+            assert store.supersede_chunk(target, old)
+        elif case in ("chain", "superseded"):
+            assert store.supersede_chunk(target, third)
+            if case == "chain":
+                assert store.supersede_chunk(third, old)
+        elif case == "archived":
+            store.archive_chunk(target)
+        elif case == "aggregated":
+            store.conn.execute("UPDATE chunks SET aggregated_into=? WHERE id=?", (third, target))
+        else:
+            store.conn.execute("UPDATE chunks SET status='superseded' WHERE id=?", (target,))
+
+        def snapshot():
+            return (
+                list(store.conn.execute("SELECT id, status, superseded_by, archived_at FROM chunks ORDER BY id")),
+                list(store.conn.execute("SELECT chunk_id FROM chunk_vectors ORDER BY chunk_id")),
+            )
+
+        before = snapshot()
+        assert store.supersede_chunk(old, target) is False
+        assert snapshot() == before
+        assert store.get_chunk(old) is not None
+
+    def test_supersede_respects_outer_rollback(self, store, mock_embed):
+        old = _store_chunk(store, mock_embed, "A violet observatory")["id"]
+        target = _store_chunk(store, mock_embed, "An amber telescope")["id"]
+        store.conn.execute("BEGIN IMMEDIATE")
+        try:
+            assert store.supersede_chunk(old, target)
+            assert store.supersede_chunk(target, old) is False
+        finally:
+            store.conn.execute("ROLLBACK")
+        assert store.get_chunk(old) is not None
+        assert store.conn.execute("SELECT 1 FROM chunk_vectors WHERE chunk_id=?", (old,)).fetchone()
+
     def test_supersede_marks_old_chunk(self, store, mock_embed):
         old = _store_chunk(store, mock_embed, "Old fact: X=1")
         new = _store_chunk(store, mock_embed, "Updated fact: X=2")

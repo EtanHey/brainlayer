@@ -661,7 +661,7 @@ def test_an_old_trip_does_not_restart_brainbar_once_the_store_is_missing(tmp_pat
     for _ in range(3):
         _, state = tick(request_fn)
     assert key in state["heal_tripped"]
-    _, state = tick(_ok_canary)  # Another fault is open, so the trip outlives a working search.
+    _, state = tick(request_fn)  # Keep the same failure episode open until the store disappears.
     assert key in state["heal_tripped"]
     db.unlink()
     commands.clear()

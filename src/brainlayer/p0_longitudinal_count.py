@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from brainlayer.paths import get_db_path
+from brainlayer.sqlite_uri import readonly_uri
 
 SINCE = "2026-05-16T16:56:00+03:00"
 DEFAULT_LOG_DIR = Path.home() / ".brainlayer-p0-counter"
@@ -51,7 +52,7 @@ def _sqlite_error_message(exc: sqlite3.Error) -> str:
 
 def _run_count_with_error(db_path: Path, since: str = SINCE) -> tuple[list[dict[str, object]], str | None]:
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+        conn = sqlite3.connect(readonly_uri(db_path), uri=True, timeout=5)
     except sqlite3.Error as exc:
         return [], _sqlite_error_message(exc)
     try:
