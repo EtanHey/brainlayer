@@ -52,6 +52,7 @@ def test_index_deadline_exits_nonzero_with_loud_alarm(tmp_path, monkeypatch):
         store=None,
         on_skipped_empty=None,
         on_rejected=None,
+        alias_project=None,
     ):
         captured["deadline"] = deadline_monotonic
         captured["store"] = store
@@ -100,6 +101,7 @@ def test_fast_index_under_deadline_completes_without_alarm(tmp_path, monkeypatch
         store=None,
         on_skipped_empty=None,
         on_rejected=None,
+        alias_project=None,
     ):
         captured["deadline"] = deadline_monotonic
         captured["store"] = store
