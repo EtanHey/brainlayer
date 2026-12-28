@@ -39,41 +39,27 @@ def test_stop_fallback(tmp_path, monkeypatch, failure, caplog):
     body = "Assistant: " + message
     payload = {"session_id": "synthetic", "last_assistant_message": message}
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
-    connect = sqlite3.connect
-    with monkeypatch.context() as patch:
-        if failure == "locked":
-            lock = connect(db)
-            lock.execute("BEGIN EXCLUSIVE")
-            patch.setattr(sqlite3, "connect", lambda path, timeout: connect(path, timeout=0))
-        else:
-            patch.setattr(secret_scrub, "scrub_for_storage", fail_scrub)
-        try:
-            hook.main()
-        finally:
-            if failure == "locked":
-                lock.close()
+    queue = tmp_path / "queue"
+    monkeypatch.setenv("BRAINLAYER_QUEUE_DIR", str(queue))
+    if failure == "scrub":
+        monkeypatch.setattr(secret_scrub, "scrub_for_storage", fail_scrub)
+        assert hook.main() == 1
+        assert "refused turn" in caplog.text and SECRET not in caplog.text
+        assert not list(queue.glob("*"))
+        return
+    with sqlite3.connect(db) as lock:
+        lock.execute("BEGIN EXCLUSIVE")
+        assert hook.main() is None
     assert all(SECRET.encode() not in p.read_bytes() for p in tmp_path.rglob("*") if p.is_file())
     assert SECRET not in caplog.text
-    event = json.loads((hook.QUEUE_DIR / "synthetic.jsonl").read_text())
-    # Replaying a marked event must not run the number mask over its body again.
-    if failure == "locked":
-        monkeypatch.setattr(secret_scrub, "mask_for_storage", fail_scrub)
+    (note,) = queue.glob("*.jsonl")
+    event = json.loads(note.read_text())
+    monkeypatch.setattr(secret_scrub, "mask_for_storage", fail_scrub)
     store = VectorStore(tmp_path / "replay.db")
     try:
         _apply_event(store.conn, event)
         _apply_event(store.conn, event)
         rows = store.conn.execute("SELECT id, content, metadata FROM chunks").fetchall()
-        if failure == "scrub":
-            assert event == {
-                "kind": "hook_refused",
-                "session_id": "synthetic",
-                "length": len(body),
-                "error": "RuntimeError",
-            }
-            assert not rows
-            assert "Turn of session synthetic not stored" in caplog.text
-            assert SECRET not in caplog.text
-            return
         digest = hashlib.sha256(body.encode()).hexdigest()[:16]
         assert event["numbers_masked"] == ["content"]
         assert "12345678" not in event["content"]

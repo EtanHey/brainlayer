@@ -925,7 +925,7 @@ If the mask itself fails, the raw text is not stored:
 - a compaction chapter is stored with `[summary withheld: the number mask failed]` in place of its
   summary. Claude Code keeps the summary in the session's own transcript, for as long as that file is
   kept;
-- the stop hook puts the turn in the local write queue;
+- the Stop hook refuses the turn before publication and reports the failure on stderr. The drain still reads legacy `hook_refused` lines, but new refusals never reach its log;
 - a prompt telemetry row is dropped;
 - every other writer passes the error to its caller, which still has the text.
 
@@ -1008,6 +1008,12 @@ check send it. The search the harness probe has an agent ask is known by its tex
 `brainlayer questions-record status` (or `--json`) prints on or off, the last day and how many were written,
 private, dropped, failed, left out or over the size limit. Only whole lines count as written. It never
 prints a question. To delete the record, turn it off and remove the `question-record` folder.
+
+### Stop hook and the write queue
+
+- Install and restart the drain with the Hebrew deduplication fix and Stop fields on both Macs before merging the hook. The root checkout activates it immediately. Only marked Stop turns may quote JSON-RPC or report BrainLayer outages without triggering those two filters.
+- For a scratch store, set `BRAINLAYER_QUEUE_DIR` as well as `BRAINLAYER_DB`. Stop uses only the queue setting.
+- Before masking stored data, close sessions or set `BRAINLAYER_HOOKS_DISABLED=1` in them and drain the queue. A new turn can otherwise cause `queue-not-empty` even with services stopped.
 
 ### Filter command output before sharing
 

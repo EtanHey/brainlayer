@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- End-of-turn indexing now queues a scrubbed turn for the drain, so a busy database no longer stalls the hook.
+
 ### Added
 - `brain_expand` MCP tool — expand a chunk_id with N surrounding chunks for full context retrieval
 - Groq enrichment backend support (`GROQ_API_KEY`, `BRAINLAYER_GROQ_URL`, `BRAINLAYER_GROQ_MODEL`)

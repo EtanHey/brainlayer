@@ -52,7 +52,7 @@ def test_install_layout(roots):
 
 
 @pytest.mark.parametrize(
-    ("hook", "output"), [("prompt-capture", "pending/example.txt"), ("stop-index", "queue/example.jsonl")]
+    ("hook", "output"), [("prompt-capture", "pending/example.txt"), ("stop-index", "queue/stop-hook-*.jsonl")]
 )
 def test_first_hook(roots, hook, output, monkeypatch):
     data, runtime = roots
@@ -66,7 +66,7 @@ def test_first_hook(roots, hook, output, monkeypatch):
         "last_assistant_message": "An invented answer long enough to queue.",
     }
     subprocess.run([sys.executable, str(script)], input=json.dumps(payload), text=True, check=True, timeout=10)
-    assert (runtime / output).is_file()
+    assert [path.is_file() for path in runtime.glob(output)] == [True]
     assert mode(runtime) == "0o700"
 
 
