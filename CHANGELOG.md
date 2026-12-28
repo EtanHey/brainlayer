@@ -43,13 +43,13 @@
 ## [1.6.43] - 2026-12-28
 
 ### Changed
-- The Stop hook puts each finished turn in the queue instead of writing to the database, so a busy database no longer slows the end of a turn.
+- The Stop hook puts a finished turn in the queue instead of writing to the database, so a busy database no longer slows the end of a turn. Answers under 30 characters are still left out.
 - New notes from a subfolder or a worktree are filed under their repository when the session names its folder or the folder's name leaves no doubt. This also works after the worktree is gone. Otherwise the old name stays. Folders that differ only in punctuation, such as `site.com` and `site-com`, cannot be told apart. Older notes keep their old project name.
 - BrainLayer now needs apsw 3.49.0 or later.
 
 ### Fixed
-- A search limited by a common tag and a common day ranks the few notes that have both instead of missing them. If the match takes too long or finds too many, the answer is marked as weaker.
-- Queued notes stay in the queue until the database that took them is proven to be the current one, so they survive a database swap during cleanup. A replay that never finishes can hold back that session's queue. The only sign is a "drain failed" log line on each pass. Replaying a retired enrichment update can restore an older summary.
+- A search limited by a common tag and a common day ranks the few notes that have both instead of missing them. If the match takes too long or finds too many, the search works as before and can still miss some. The answer does not say so, but it is not reused for a repeated search.
+- Queued notes stay in the queue until the database that took them is proven to be the current one, so they survive a database swap during cleanup. This needs a disk that allows hard links. Without them a half-finished queue file keeps the old risk. A replay that never finishes can hold back that session's queue. The only sign is a "drain failed" log line on each pass. Replaying a retired enrichment update can restore an older summary.
 - A finished turn whose answer quotes a checkpoint marker is saved. A prompt that asks for a checkpoint is still left out.
 - An enrichment replay that is interrupted during a write rolls that write back.
 - BrainBar's Last store shows whether a queued save succeeded, also when its client left before the write finished.
@@ -72,7 +72,7 @@
 - Searches that combine two lookups now say which one failed and return the first error if both fail.
 - BrainBar keeps recognizing the last complete list of names when a database refresh is interrupted.
 - Repeating a search after a failed ranking lookup now retries immediately instead of reusing a weaker result for a minute.
-- `reembed-backfill` tries each failed note once, finishes the other notes and exits with code 1 so you can retry. It stops after 200 failures in a row.
+- `reembed-backfill` tries each failed note once, finishes the other notes and exits with code 1 so you can retry. It stops after the batch in which 200 failures in a row are reached.
 - Health checks now report a folder or an access error at the store path and hold repairs until the store returns.
 - BrainBar keeps answering other clients’ pings and searches while a queued save waits for the file lock.
 
