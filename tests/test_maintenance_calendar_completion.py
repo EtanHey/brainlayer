@@ -125,7 +125,9 @@ def test_stop_keeps_real_heartbeats_and_custody_until_finish_exits(runner, monke
         return 124
 
     monkeypatch.setattr(calendar, "_execute_step", execute)
-    monkeypatch.setattr(calendar, "report", lambda k, r: job_alerts.report(k, r, path=runner.alerts, notify=notify))
+    monkeypatch.setattr(
+        calendar, "report", lambda k, r, **kw: job_alerts.report(k, r, path=runner.alerts, notify=notify, **kw)
+    )
     monkeypatch.setattr(signal, "signal", lambda *_a: None)
 
     async def exercise():
@@ -186,9 +188,9 @@ def test_alert_file_error_preserves_one_finish_and_independent_backups(runner, m
         with locked(path):
             yield
 
-    def report(key, reason):
+    def report(key, reason, **kw):
         reported.append(key)
-        return job_alerts.report(key, reason, path=runner.alerts, notify=lambda _message: None)
+        return job_alerts.report(key, reason, path=runner.alerts, notify=lambda _message: None, **kw)
 
     async def execute(step, env, **kwargs):
         executed.append(step.name)
@@ -233,7 +235,7 @@ def test_early_finish_state_error_is_fatal_without_duplicate_receipt(runner, mon
         raise OSError("private-state-path")
 
     monkeypatch.setattr(calendar, "_atomic_write", fail_state)
-    monkeypatch.setattr(calendar, "report", lambda *_a: None)
+    monkeypatch.setattr(calendar, "report", lambda *_a, **kw: None)
     with pytest.raises(OSError):
         asyncio.run(
             calendar.run_calendar(
@@ -272,7 +274,9 @@ def test_index_timeout_slow_report_then_window_wait_and_backup(runner, monkeypat
         await wait_for(lambda: runner.writes.count(b"H\n") >= before + 2)
         clock[0] = clock[0].replace(hour=4, minute=0)
 
-    monkeypatch.setattr(calendar, "report", lambda k, r: job_alerts.report(k, r, path=runner.alerts, notify=notify))
+    monkeypatch.setattr(
+        calendar, "report", lambda k, r, **kw: job_alerts.report(k, r, path=runner.alerts, notify=notify, **kw)
+    )
     monkeypatch.setattr(calendar, "_execute_step", execute)
     monkeypatch.setattr(calendar, "step_hold", hold)
 

@@ -1726,8 +1726,10 @@ final class BrainDatabase: @unchecked Sendable {
         }
 
         var rows: [[String: Any]] = []
-        /// Highest rowid seen: the delivery watermark of an unread search.
-        var maxRowID: Int64 = 0
+        /// Only rows surviving alias deduplication and the page limit count as delivered.
+        var maxRowID: Int64 {
+            Int64(rows.lazy.compactMap { $0["rowid"] as? Int }.max() ?? 0)
+        }
         /// Nil when every statement ran to its end. Otherwise `rows` is only what was found before.
         var incomplete: Incomplete?
     }
@@ -1909,8 +1911,7 @@ final class BrainDatabase: @unchecked Sendable {
         if let code = expansion.failure { try stopped(code) }
         let expandedQueries = expansion.variants
 
-        func add(_ found: (rows: [[String: Any]], maxRowID: Int64, endCode: Int32)) throws {
-            outcome.maxRowID = max(outcome.maxRowID, found.maxRowID)
+        func add(_ found: (rows: [[String: Any]], endCode: Int32)) throws {
             if found.endCode != SQLITE_DONE { try stopped(found.endCode) }
             appendDeduped(found.rows, to: &outcome.rows, seenChunkIDs: &seenChunkIDs, limit: limit)
         }
@@ -2095,7 +2096,7 @@ final class BrainDatabase: @unchecked Sendable {
         unreadOnly: Bool,
         includeHiddenSourceClasses: Bool = false,
         deadline: StatementDeadline? = nil
-    ) throws -> (rows: [[String: Any]], maxRowID: Int64, endCode: Int32) {
+    ) throws -> (rows: [[String: Any]], endCode: Int32) {
         transactionLock.lock()
         defer { transactionLock.unlock() }
         guard let db else { throw DBError.notOpen }
@@ -2179,11 +2180,8 @@ final class BrainDatabase: @unchecked Sendable {
         sqlite3_bind_int(stmt, bindFilters(to: stmt, from: 2), Int32(limit))
 
         var results: [[String: Any]] = []
-        var maxRowID: Int64 = 0
         var endCode = sqlite3_step(stmt)
         while endCode == SQLITE_ROW {
-            let rowID = sqlite3_column_int64(stmt, 0)
-            maxRowID = max(maxRowID, rowID)
             // FTS5 rank is negative (lower = better match). Negate for a positive score.
             let rawRank = sqlite3_column_double(stmt, 12)
             let score = max(0, -rawRank)
@@ -2191,7 +2189,7 @@ final class BrainDatabase: @unchecked Sendable {
             endCode = sqlite3_step(stmt)
         }
 
-        return (results, maxRowID, endCode)
+        return (results, endCode)
     }
 
     /// Above this many rows with the words and the tag, one ranked statement finds enough of them soon.
@@ -2268,7 +2266,7 @@ final class BrainDatabase: @unchecked Sendable {
         conditions: [String],
         bindFilters: (OpaquePointer?) -> Void,
         deadline: StatementDeadline?
-    ) throws -> (rows: [[String: Any]], maxRowID: Int64, endCode: Int32)? {
+    ) throws -> (rows: [[String: Any]], endCode: Int32)? {
         func prepare(_ sql: String) throws -> OpaquePointer? {
             var stmt: OpaquePointer?
             let rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
@@ -2280,7 +2278,7 @@ final class BrainDatabase: @unchecked Sendable {
         let snapshot = try prepare("SELECT 1 FROM sqlite_master LIMIT 1")
         defer { sqlite3_finalize(snapshot) }
         let snapshotCode = sqlite3_step(snapshot)
-        guard snapshotCode == SQLITE_ROW else { return ([], 0, snapshotCode) }
+        guard snapshotCode == SQLITE_ROW else { return ([], snapshotCode) }
 
         let matching = try prepare("SELECT rowid FROM \(tableName) WHERE \(tableName) MATCH ? LIMIT ?")
         defer { sqlite3_finalize(matching) }
@@ -2294,7 +2292,7 @@ final class BrainDatabase: @unchecked Sendable {
         }
         // An index without a tags column refuses the expression.
         if endCode == SQLITE_ERROR || rowIDs.count > tagFirstRowLimit { return nil }
-        guard endCode == SQLITE_DONE, !rowIDs.isEmpty else { return ([], 0, endCode) }
+        guard endCode == SQLITE_DONE, !rowIDs.isEmpty else { return ([], endCode) }
 
         // The caller's own words decide the score. The `+` keeps this one pass over the matches.
         let scoring = try prepare("""
@@ -2310,7 +2308,7 @@ final class BrainDatabase: @unchecked Sendable {
             ranked.append((sqlite3_column_double(scoring, 1), sqlite3_column_int64(scoring, 0)))
             endCode = sqlite3_step(scoring)
         }
-        guard endCode == SQLITE_DONE else { return ([], 0, endCode) }
+        guard endCode == SQLITE_DONE else { return ([], endCode) }
         ranked.sort { $0 < $1 } // Equal scores go to the older row, as in FTS5.
 
         let reading = try prepare("""
@@ -2321,21 +2319,19 @@ final class BrainDatabase: @unchecked Sendable {
         defer { sqlite3_finalize(reading) }
         bindFilters(reading)
         var results: [[String: Any]] = []
-        var maxRowID: Int64 = 0
         for row in ranked where results.count < limit {
             // One note is too little work for SQLite to ask the deadline by itself.
-            if deadline?.stops() == true { return (results, maxRowID, SQLITE_INTERRUPT) }
+            if deadline?.stops() == true { return (results, SQLITE_INTERRUPT) }
             sqlite3_reset(reading)
             sqlite3_bind_int64(reading, 1, row.rowID)
             endCode = sqlite3_step(reading)
             if endCode == SQLITE_ROW {
-                maxRowID = max(maxRowID, sqlite3_column_int64(reading, 0))
                 results.append(searchRow(from: reading, score: max(0, -row.rank), sourceClassColumn: 13))
             } else if endCode != SQLITE_DONE {
-                return (results, maxRowID, endCode)
+                return (results, endCode)
             }
         }
-        return (results, maxRowID, SQLITE_DONE)
+        return (results, SQLITE_DONE)
     }
 
     private static func makeChunkID() -> String {
@@ -2652,7 +2648,7 @@ final class BrainDatabase: @unchecked Sendable {
             return Self.isRetryableQueueErrorCode(rc)
         case .exec(let rc, _):
             return Self.isRetryableQueueErrorCode(rc)
-        case .notOpen, .open, .noResult, .invalidPragma, .invalidMetadata,
+        case .notOpen, .open, .noResult, .invalidPragma, .invalidMetadata, .invalidReplacement,
              .contentIntegrityCheckFailed, .contentIntegrityMismatch:
             return false
         }
@@ -3489,10 +3485,10 @@ final class BrainDatabase: @unchecked Sendable {
     }
 
 
-    /// Same routing as the knowledge FTS triggers in vector_store.py, for chunks aliased as c.
-    func knowledgeClassPredicate() throws -> String {
+    /// Same routing as the knowledge FTS triggers in vector_store.py.
+    func knowledgeClassPredicate(alias: String = "c") throws -> String {
         try columnNames(of: "chunks").contains("content_class")
-            ? "COALESCE(c.content_class, 'knowledge') NOT IN ('operational', 'test', 'benchmark', 'cold')"
+            ? "COALESCE(\(alias).content_class, 'knowledge') NOT IN ('operational', 'test', 'benchmark', 'cold')"
             : "1"
     }
 
@@ -4811,6 +4807,11 @@ final class BrainDatabase: @unchecked Sendable {
     }
 
     private func rebuildFTSTableIfNeeded() throws {
+        // VectorStore's shared update trigger also maintains trigram and operational row IDs.
+        // Replacing it on open would break the routed writer before maintenance even starts.
+        let routed = try routedFTSTriggerCount()
+        if routed == 1 { NSLog("[BrainBar] Search index triggers are incomplete. The next Python writer restores them.") }
+        if routed > 0 { return }
         let needsRebuild = try ftsTableNeedsRebuild()
         if needsRebuild {
             try execute("DROP TRIGGER IF EXISTS chunks_fts_insert")
@@ -4862,16 +4863,23 @@ final class BrainDatabase: @unchecked Sendable {
         """)
     }
 
+    private func routedFTSTriggerCount() throws -> Int {
+        try scalarInt("""
+            SELECT count(*) FROM sqlite_master WHERE type='trigger'
+                AND name IN ('chunks_fts_trigram_insert', 'chunks_fts_update')
+                AND instr(lower(sql), 'chunk_fts_rowids') > 0
+            """)
+    }
+
     private func rebuildTrigramFTSTable() throws {
-        if try trigramFTSTableNeedsRebuild() {
-            try execute("DROP TRIGGER IF EXISTS chunks_fts_trigram_insert")
-            try execute("DROP TRIGGER IF EXISTS chunks_fts_trigram_delete")
-            try execute("DROP TRIGGER IF EXISTS chunks_fts_trigram_update")
-            try execute("DROP TABLE IF EXISTS chunks_fts_trigram")
+        try withImmediateTransaction {
+            if try trigramFTSTableNeedsRebuild() {
+                // These triggers belong to chunks, so replacing the virtual table leaves them intact.
+                try execute("DROP TABLE IF EXISTS chunks_fts_trigram")
+            }
+            try ensureTrigramFTSSchemaAndTriggers()
+            try refillTrigrams()
         }
-        try ensureTrigramFTSSchemaAndTriggers()
-        try execute("DELETE FROM chunks_fts_trigram")
-        try backfillTrigramFTSTable()
     }
 
     private func ensureTrigramFTSSchemaAndTriggers() throws {
@@ -4882,11 +4890,16 @@ final class BrainDatabase: @unchecked Sendable {
             )
         """)
 
+        // Python owns the routed insert/delete pair and a shared update trigger. Installing a
+        // second update trigger duplicates entries and invalidates its chunk_fts_rowids mapping.
+        if try routedFTSTriggerCount() > 0 { return }
+        let eligible = try knowledgeClassPredicate(alias: "new")
         try execute("DROP TRIGGER IF EXISTS chunks_fts_trigram_insert")
         try execute("""
             CREATE TRIGGER IF NOT EXISTS chunks_fts_trigram_insert AFTER INSERT ON chunks BEGIN
                 INSERT INTO chunks_fts_trigram(content, summary, tags, resolved_query, key_facts, resolved_queries, chunk_id)
-                VALUES (new.content, new.summary, new.tags, new.resolved_query, new.key_facts, new.resolved_queries, new.id);
+                SELECT new.content, new.summary, new.tags, new.resolved_query, new.key_facts, new.resolved_queries, new.id
+                WHERE \(eligible);
             END
         """)
 
@@ -4900,19 +4913,42 @@ final class BrainDatabase: @unchecked Sendable {
         try execute("DROP TRIGGER IF EXISTS chunks_fts_trigram_update")
         try execute("""
             CREATE TRIGGER IF NOT EXISTS chunks_fts_trigram_update
-            AFTER UPDATE OF content, summary, tags, resolved_query, key_facts, resolved_queries ON chunks BEGIN
+            AFTER UPDATE OF content, summary, tags, resolved_query, key_facts, resolved_queries, content_class ON chunks BEGIN
                 DELETE FROM chunks_fts_trigram WHERE chunk_id = old.id;
                 INSERT INTO chunks_fts_trigram(content, summary, tags, resolved_query, key_facts, resolved_queries, chunk_id)
-                VALUES (new.content, new.summary, new.tags, new.resolved_query, new.key_facts, new.resolved_queries, new.id);
+                SELECT new.content, new.summary, new.tags, new.resolved_query, new.key_facts, new.resolved_queries, new.id
+                WHERE \(eligible);
             END
         """)
     }
 
-    private func backfillTrigramFTSTable() throws {
+    /// Called under BEGIN IMMEDIATE. Remove stale entries even for newly excluded classes.
+    private func refillTrigrams(batch: ClosedRange<Int64>? = nil) throws {
+        let bounds = batch.map { "c.rowid BETWEEN \($0.lowerBound) AND \($0.upperBound)" } ?? "1"
+        let scope = batch == nil ? "" : " WHERE chunk_id IN (SELECT c.id FROM chunks c WHERE \(bounds))"
+        try execute("DELETE FROM chunks_fts_trigram" + scope)
+        let routed = try routedFTSTriggerCount() > 0
+        var previousMax: Int64 = 0
+        if routed {
+            try execute("UPDATE chunk_fts_rowids SET trigram_rowid = NULL" + scope)
+            // Only rows appended by this batch can be above the remaining maximum.
+            try forEachRow("SELECT COALESCE(MAX(rowid), 0) FROM chunks_fts_trigram") {
+                previousMax = sqlite3_column_int64($0, 0)
+            }
+        }
+        let eligible = try knowledgeClassPredicate()
         try execute("""
             INSERT INTO chunks_fts_trigram(content, summary, tags, resolved_query, key_facts, resolved_queries, chunk_id)
-            SELECT content, summary, tags, resolved_query, key_facts, resolved_queries, id FROM chunks
+            SELECT content, summary, tags, resolved_query, key_facts, resolved_queries, id FROM chunks c
+            WHERE \(bounds) AND \(eligible) ORDER BY c.rowid
         """)
+        if routed {
+            try execute("""
+                INSERT INTO chunk_fts_rowids(chunk_id, trigram_rowid)
+                SELECT chunk_id, rowid FROM chunks_fts_trigram WHERE rowid > \(previousMax)
+                ON CONFLICT(chunk_id) DO UPDATE SET trigram_rowid = excluded.trigram_rowid
+            """)
+        }
     }
 
     func triggerTrigramRebuild(
@@ -4920,7 +4956,14 @@ final class BrainDatabase: @unchecked Sendable {
         shouldCancel: () -> Bool = { false },
         progress: (TrigramMaintenanceProgress) -> Void = { _ in }
     ) throws -> TrigramMaintenanceProgress {
-        try ensureTrigramFTSSchemaAndTriggers()
+        try withImmediateTransaction {
+            // An older rebuild may have replaced only the insert trigger. A partial writer
+            // cannot keep the repaired index correct on the next write.
+            guard try routedFTSTriggerCount() != 1 else {
+                throw DBError.exec(SQLITE_ERROR, "Incomplete FTS routing. Restore the VectorStore triggers before rebuilding.")
+            }
+            try ensureTrigramFTSSchemaAndTriggers()
+        }
         let batchSize = Self.normalizedTrigramMaintenanceBatchSize(requestedBatchSize)
         let total = try countRows(in: "chunks")
         let maxChunkRowID = try maxChunkRowID()
@@ -4946,31 +4989,7 @@ final class BrainDatabase: @unchecked Sendable {
             }
 
             try withImmediateTransaction {
-                try executeUpdate(
-                    """
-                    DELETE FROM chunks_fts_trigram
-                    WHERE chunk_id IN (
-                        SELECT id FROM chunks WHERE rowid > ? AND rowid <= ?
-                    )
-                    """,
-                    binds: { stmt in
-                        sqlite3_bind_int64(stmt, 1, lastProcessedRowID)
-                        sqlite3_bind_int64(stmt, 2, batch.upperRowID)
-                    }
-                )
-                try executeUpdate(
-                    """
-                    INSERT INTO chunks_fts_trigram(content, summary, tags, resolved_query, key_facts, resolved_queries, chunk_id)
-                    SELECT content, summary, tags, resolved_query, key_facts, resolved_queries, id
-                    FROM chunks
-                    WHERE rowid > ? AND rowid <= ?
-                    ORDER BY rowid ASC
-                    """,
-                    binds: { stmt in
-                        sqlite3_bind_int64(stmt, 1, lastProcessedRowID)
-                        sqlite3_bind_int64(stmt, 2, batch.upperRowID)
-                    }
-                )
+                try refillTrigrams(batch: (lastProcessedRowID + 1)...batch.upperRowID)
             }
 
             lastProcessedRowID = batch.upperRowID
@@ -5112,7 +5131,13 @@ final class BrainDatabase: @unchecked Sendable {
             normalizedSQL.contains("key_facts") &&
             normalizedSQL.contains("resolved_queries")
 
-        let chunkCount = try countRows(in: "chunks")
+        var chunkCount = try countRows(in: "chunks")
+        // Avoid repairing a correctly filtered small index on every open. Never add a full
+        // class scan to startup for stores above the synchronous repair threshold.
+        if chunkCount <= Self.synchronousTrigramBackfillChunkLimit {
+            let eligible = try knowledgeClassPredicate()
+            chunkCount = try scalarInt("SELECT count(*) FROM chunks c WHERE \(eligible)")
+        }
         let trigramCount = try countRows(in: "chunks_fts_trigram")
         return (true, schemaIsValid, chunkCount, trigramCount)
     }
@@ -6588,7 +6613,7 @@ final class BrainDatabase: @unchecked Sendable {
         var rowsChanged = 0
         var storedTags: [String]?
 
-        if let importance {
+        if let importance, tags == nil {
             let sql = "UPDATE chunks SET importance = ? WHERE id = ?"
             try runWriteStatement(on: db, sql: sql, retries: 3) { stmt in
                 sqlite3_bind_int(stmt, 1, Int32(importance))
@@ -6611,10 +6636,12 @@ final class BrainDatabase: @unchecked Sendable {
             storedTags = maskedTags
             let tagsJSON = try encodeJSON(maskedTags)
             let providersJSON = try encodeJSON(providers.sorted())
+            // One statement so a failing tag trigger cannot leave importance committed.
+            let paired = importance == nil ? "" : "importance = ?, "
             let sql = providers.isEmpty
-                ? "UPDATE chunks SET tags = ? WHERE id = ?"
+                ? "UPDATE chunks SET \(paired)tags = ? WHERE id = ?"
                 : """
-                    UPDATE chunks SET tags = ?, metadata = json_set(
+                    UPDATE chunks SET \(paired)tags = ?, metadata = json_set(
                         COALESCE(metadata, '{}'),
                         '$.secret_scrub_redactions',
                         (SELECT json_group_array(value) FROM (
@@ -6626,13 +6653,17 @@ final class BrainDatabase: @unchecked Sendable {
                     ) WHERE id = ?
                     """
             try runWriteStatement(on: db, sql: sql, retries: 3) { stmt in
-                bindText(tagsJSON, to: stmt, index: 1)
-                if providers.isEmpty {
-                    bindText(id, to: stmt, index: 2)
-                } else {
-                    bindText(providersJSON, to: stmt, index: 2)
-                    bindText(id, to: stmt, index: 3)
+                var index: Int32 = 1
+                if let importance {
+                    sqlite3_bind_int(stmt, index, Int32(importance))
+                    index += 1
                 }
+                bindText(tagsJSON, to: stmt, index: index)
+                if !providers.isEmpty {
+                    index += 1
+                    bindText(providersJSON, to: stmt, index: index)
+                }
+                bindText(id, to: stmt, index: index + 1)
             }
             rowsChanged += Int(sqlite3_changes(db))
         }
@@ -6863,15 +6894,18 @@ final class BrainDatabase: @unchecked Sendable {
         //      of falling through to the substring tier and landing on whichever entity
         //      merely *contains* the query. Ambiguous case variants are ordered
         //      deterministically (importance, then binary name, then id);
-        //   3. substring LIKE fallback (unchanged).
+        //   3. literal substring, including LIKE metacharacters.
         // The returned `name` is always the stored canonical spelling, never the query.
         let selectColumns = "SELECT id, entity_type, name, metadata, description, importance FROM kg_entities"
         let typeFilter = "AND (? IS NULL OR entity_type = ?)"
+        let literal = query.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "%", with: "\\%")
+            .replacingOccurrences(of: "_", with: "\\_")
         let tiers: [(sql: String, pattern: String)] = [
             ("\(selectColumns) WHERE name = ? \(typeFilter) LIMIT 1", query),
             ("\(selectColumns) WHERE name = ? COLLATE NOCASE \(typeFilter) "
                 + "ORDER BY importance DESC, name COLLATE BINARY ASC, id ASC LIMIT 1", query),
-            ("\(selectColumns) WHERE name LIKE ? \(typeFilter) LIMIT 1", "%\(query)%"),
+            ("\(selectColumns) WHERE name LIKE ? ESCAPE '\\' \(typeFilter) LIMIT 1", "%\(literal)%"),
         ]
 
         var entityId: String?
@@ -7246,14 +7280,48 @@ final class BrainDatabase: @unchecked Sendable {
             NSLog("[BrainBar] Personal note retained old_id=%@ new_id=%@", id, kept)
             return
         }
-        guard try supersedeChunk(oldChunkID: id, newChunkID: kept) else { throw DBError.noResult }
+        do {
+            guard try supersedeInTransaction(oldChunkID: id, newChunkID: kept) else { throw DBError.noResult }
+        } catch DBError.invalidReplacement(let reason) {
+            // Refused before any write. The queued note must still land, so keep both notes.
+            NSLog("[BrainBar] Queued replacement skipped old_id=%@ new_id=%@: replacement %@", id, kept, reason)
+        }
     }
 
     func supersedeChunk(oldChunkID: String, newChunkID: String) throws -> Bool {
+        try withImmediateTransaction {
+            try supersedeInTransaction(oldChunkID: oldChunkID, newChunkID: newChunkID)
+        }
+    }
+
+    // Pending stores already own the writer transaction. Validate under the same lock as the write.
+    private func supersedeInTransaction(oldChunkID: String, newChunkID: String) throws -> Bool {
         guard let oldChunkID = try getChunk(id: oldChunkID)?["id"] as? String,
               let newChunkID = try getChunk(id: newChunkID)?["id"] as? String,
               oldChunkID != newChunkID else {
             return false
+        }
+        let invalid = try columnNames(of: "chunks").contains("invalid_at") ? "invalid_at IS NOT NULL" : "0"
+        // UNION terminates even if the store already contains a cycle.
+        try withStatement("""
+            WITH RECURSIVE chain(id) AS (
+                SELECT superseded_by FROM chunks WHERE id = ?1
+                UNION
+                SELECT c.superseded_by FROM chunks c JOIN chain ON c.id = chain.id
+            )
+            SELECT CASE
+                WHEN EXISTS (SELECT 1 FROM chain WHERE id = ?2) THEN 'would create a cycle'
+                WHEN archived_at IS NOT NULL OR status = 'archived' THEN 'is archived'
+                WHEN aggregated_into IS NOT NULL THEN 'is aggregated'
+                WHEN superseded_by IS NOT NULL OR status = 'superseded' THEN 'is superseded'
+                WHEN \(invalid) OR COALESCE(status, 'active') <> 'active' THEN 'is inactive'
+            END FROM chunks WHERE id = ?1
+            """) { stmt in
+            bindText(newChunkID, to: stmt, index: 1)
+            bindText(oldChunkID, to: stmt, index: 2)
+            let rc = sqlite3_step(stmt)
+            guard rc == SQLITE_ROW else { throw DBError.step(rc) }
+            if let reason = columnText(stmt, 0) { throw DBError.invalidReplacement(reason) }
         }
         try executeUpdate(
             "UPDATE chunks SET superseded_by = ?, status = 'superseded' WHERE id = ?"
@@ -8133,6 +8201,7 @@ final class BrainDatabase: @unchecked Sendable {
         case noResult
         case invalidPragma(String)
         case invalidMetadata(String)
+        case invalidReplacement(String)
         case contentIntegrityCheckFailed(String)
         case contentIntegrityMismatch(StoredContentIntegrity)
 
@@ -8155,6 +8224,7 @@ final class BrainDatabase: @unchecked Sendable {
             case .noResult: return "No result"
             case .invalidPragma(let name): return "PRAGMA '\(name)' not in allowlist"
             case .invalidMetadata(let reason): return "Invalid chunk metadata: \(reason)"
+            case .invalidReplacement(let reason): return "Replacement \(reason)"
             case .contentIntegrityCheckFailed(let reason):
                 return "Stored content integrity check failed: \(reason)"
             case .contentIntegrityMismatch(let integrity):

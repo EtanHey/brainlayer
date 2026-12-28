@@ -1,19 +1,31 @@
 import sqlite3
+import sys
 from contextlib import closing
 from unittest.mock import Mock
 
 import pytest
 from typer.testing import CliRunner
 
-from brainlayer import migrate
-
 
 @pytest.fixture
-def target(tmp_path, monkeypatch):
-    path = tmp_path / "offline.db"
+def synthetic_account(isolate_brainlayer_runtime_paths, tmp_path, monkeypatch):
     monkeypatch.setattr("brainlayer.chunk_origin_wipe.account_home", lambda: tmp_path / "account")
     monkeypatch.setattr("brainlayer.chunk_origin_wipe.live_canonical_db_path", lambda: tmp_path / "protected.db")
     monkeypatch.setattr("brainlayer.runtime_store._canonical_db_path", lambda: tmp_path / "protected.db")
+    monkeypatch.setattr("brainlayer.paths.get_canonical_db_path", lambda: tmp_path / "protected.db")
+
+
+@pytest.fixture
+def migrate(synthetic_account, monkeypatch):
+    monkeypatch.setitem(sys.modules, "chromadb", None)
+    from brainlayer import migrate
+
+    return migrate
+
+
+@pytest.fixture
+def target(migrate, tmp_path, monkeypatch):
+    path = tmp_path / "offline.db"
     monkeypatch.setattr("sys.argv", ["brainlayer.migrate", str(path)])
     monkeypatch.setattr("builtins.input", lambda _: "y")
     monkeypatch.setattr(migrate, "CHROMADB_PATH", tmp_path / "absent")
@@ -24,7 +36,7 @@ def target(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("entry", ["module", "command"])
 @pytest.mark.parametrize("missing", ["package", "source"])
-def test_failed_migration_preserves_database_and_sidecars(target, monkeypatch, capsys, missing, entry):
+def test_failed_migration_preserves_database_and_sidecars(migrate, target, monkeypatch, capsys, missing, entry):
     if missing == "source":
         monkeypatch.setattr(migrate, "CHROMADB_AVAILABLE", True)
     else:
@@ -54,7 +66,7 @@ def test_failed_migration_preserves_database_and_sidecars(target, monkeypatch, c
 
 @pytest.mark.parametrize("entry", ["module", "command"])
 @pytest.mark.parametrize("suffix", ["-shm", "-wal", "-journal"])
-def test_lone_sidecar_blocks_import(target, monkeypatch, suffix, entry):
+def test_lone_sidecar_blocks_import(migrate, target, monkeypatch, suffix, entry):
     sidecar = target.with_name(target.name + suffix)
     sidecar.write_bytes(b"keep")
     importer = Mock(return_value=True)
@@ -72,7 +84,7 @@ def test_lone_sidecar_blocks_import(target, monkeypatch, suffix, entry):
     assert not target.exists()
 
 
-def test_fresh_target_reaches_importer(target, monkeypatch, capsys):
+def test_fresh_target_reaches_importer(migrate, target, monkeypatch, capsys):
     importer = Mock(return_value=True)
     monkeypatch.setattr(migrate, "migrate_from_chromadb", importer)
     migrate.main()
@@ -80,7 +92,7 @@ def test_fresh_target_reaches_importer(target, monkeypatch, capsys):
     assert "completed successfully" in capsys.readouterr().out
 
 
-def test_registered_command_accepts_fresh_target(target, monkeypatch):
+def test_registered_command_accepts_fresh_target(migrate, target, monkeypatch):
     from brainlayer.cli import app
 
     importer = Mock(return_value=True)
@@ -91,7 +103,7 @@ def test_registered_command_accepts_fresh_target(target, monkeypatch):
 
 
 @pytest.mark.parametrize("suffix", ["", "-wal"])
-def test_dangling_link_is_not_unused(target, suffix):
+def test_dangling_link_is_not_unused(migrate, target, suffix):
     link = target.with_name(target.name + suffix)
     link.symlink_to(target.parent / "absent.db")
     with pytest.raises(FileExistsError, match="unused"):
@@ -100,7 +112,7 @@ def test_dangling_link_is_not_unused(target, suffix):
 
 
 @pytest.mark.parametrize("entry", ["module", "command"])
-def test_protected_target_rejected_before_import(target, monkeypatch, capsys, entry):
+def test_protected_target_rejected_before_import(migrate, target, monkeypatch, capsys, entry):
     monkeypatch.setattr("brainlayer.runtime_store._canonical_db_path", lambda: target)
     importer = Mock()
     monkeypatch.setattr(migrate, "migrate_from_chromadb", importer)
@@ -122,7 +134,7 @@ def test_protected_target_rejected_before_import(target, monkeypatch, capsys, en
 
 
 @pytest.mark.parametrize("entry", ["module", "command"])
-def test_partial_import_reports_destination(target, monkeypatch, capsys, entry):
+def test_partial_import_reports_destination(migrate, target, monkeypatch, capsys, entry):
     def fail(path):
         path.write_bytes(b"partial")
         return False
@@ -145,7 +157,38 @@ def test_partial_import_reports_destination(target, monkeypatch, capsys, entry):
     assert "another unused" in output
 
 
-def test_command_failure_has_no_duplicate_exit_error(target, monkeypatch):
+@pytest.mark.parametrize("entry", ["module", "command"])
+def test_mid_import_failure_reported_once(migrate, target, monkeypatch, capsys, caplog, entry):
+    migrate.CHROMADB_PATH.mkdir()
+    collection = Mock()
+    collection.name = "example"
+    collection.count.return_value = 1
+    collection.get.side_effect = RuntimeError("batch read failed")
+    client = Mock()
+    client.list_collections.return_value = [collection]
+    monkeypatch.setattr(migrate, "CHROMADB_AVAILABLE", True)
+    monkeypatch.setattr(migrate, "chromadb", Mock(PersistentClient=Mock(return_value=client)))
+    monkeypatch.setattr(migrate, "Settings", Mock(), raising=False)
+    monkeypatch.setattr(migrate, "OfflineMigrator", lambda path: path.touch())
+    if entry == "module":
+        with pytest.raises(SystemExit) as error:
+            migrate.main()
+        assert error.value.code == 1
+        captured = capsys.readouterr()
+        output = captured.out + captured.err
+    else:
+        from brainlayer.cli import app
+
+        result = CliRunner().invoke(app, ["migrate", str(target)])
+        assert result.exit_code == 1
+        output = result.output
+    collection.get.assert_called_once()
+    assert target.exists()
+    assert "partial database" in output.lower()
+    assert (output + caplog.text).count("batch read failed") == 1
+
+
+def test_command_failure_has_no_duplicate_exit_error(migrate, target, monkeypatch):
     from brainlayer.cli import app
 
     monkeypatch.setattr(migrate, "migrate_from_chromadb", Mock(return_value=False))

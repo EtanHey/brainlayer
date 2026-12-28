@@ -40,6 +40,24 @@
 - Search: hybrid RRF reranking now incorporates importance and recency signals
 - Embeddings: deferred from synchronous to async pipeline
 
+## [1.6.46] - 2026-12-28
+
+### Changed
+- Search reads the exact vectors of its best candidates faster. While it is idle, the search helper notes where each vector lies in the store file, and a search then usually reads two pages for a vector it has located, instead of about 470. The rest it reads through SQLite as before, and results stay the same. After each start the helper learns the places in idle moments; with SQLite or APSW older than 3.53 it learns none.
+
+### Fixed
+- Searches stop repeating a long write-ahead log scan. The helper catches up during idle gaps and uses SQLite for exact vectors in the meantime.
+- KG cleanup previews report invalid scopes in one line and label the approved prune count `approved_prune`. Cleanup rejects `--scope` with `--rollback`, and migration reports each import error once.
+- Repeating `brainlayer hooks install` preserves the original hook backup. `brainlayer code-intel` now matches packages only to libraries, so a scan leaves same-named companies unchanged.
+- Local backup rotation now checks retained files before deleting older copies, so same-size corruption cannot displace the last intact local archive. When a kept file cannot be verified, nothing is deleted and the backup alert names it.
+- Restoring a conversation now archives reverted watcher chunks even when a queued batch takes several drain cycles to finish.
+- Watcher health keeps unfinished Codex Zstandard archives in `catch_up.files_behind` and flags `bytes_behind_is_lower_bound` when only decoded backlog is known.
+- When a full check finds that the Drive copy of a backup has other bytes than the local one, the next run uploads the local copy again under a new ID. When a full check ends without an answer, for example after a time limit, the next run repeats the full check. Before, a weekday run could mark such a copy as verified after a quick check.
+- Read-only SQLite checks respect filenames containing `#`, `?` and `%`. Doctor shows both FTS index counts, and rebuilds report 100% drift for orphan rows in an otherwise empty index.
+- Prevent two processes that open the memory store for writing from claiming the same database when one replaces the other's empty startup file.
+- When a fault comes back after a break, the health check counts it as a new one: it again holds a restart back while a backup runs, and reports the fault again if restarts do not help. Before, an earlier fault could switch those checks off for good.
+- BrainBar saves importance and tags together, refuses inactive replacements (a queued note is still saved and both notes stay), preserves trigram class routing during rebuilds, tracks only returned unread notes as delivered, and treats wildcard characters in entity names literally.
+
 ## [1.6.45] - 2026-12-28
 
 ### Changed
@@ -57,7 +75,7 @@
 - `brainlayer migrate` and `python -m brainlayer.migrate` now require an unused offline path. They refuse to overwrite a database or its `-shm` or `-wal` files.
 - KG cleanup preserves link relevance, context, mention type, relation tier, and weight through merges and rollback, respects zero approved prunes, and rejects missing or inactive merge targets.
 - When Drive keeps one of two same-named JSONL backups, coverage now counts the surviving copy and excludes the trashed one.
-- Repeating a completed dedupe rollback now leaves later chunk and alias edits intact. A fresh apply keeps the previous audit and captures new snapshots. Legacy snapshots with neither a run record nor a migration receipt block both operations. Only after verifying an interrupted apply, use `--rollback --confirm-interrupted-apply` to recover.
+- Repeating a completed dedupe rollback now leaves later chunk and alias edits intact. A fresh apply keeps the previous audit and captures new snapshots. Legacy snapshots with neither a run record nor a migration receipt block both operations. Only after verifying an interrupted apply, use `--rollback --confirm-interrupted-apply` to recover. Roll back a dedupe or a KG cleanup with the BrainLayer version that ran it: 1.6.44 and older do not know the run record or the saved link details.
 - SQLite integrity checks now open paths containing `#`, `?` or `%` correctly. Doctor flags leftover search rows when their content class is empty.
 - ChromaDB migration refuses leftover SQLite journals and identifies partial destinations. KG cleanup now previews scope counts without opening SQLite unless you request execution or rollback.
 - Entity merges preserve active and superseded facts and their sources. When two entities share fact text, cleanup stops and reports their IDs. Case-insensitive lookups skip that pair and continue with other spellings.

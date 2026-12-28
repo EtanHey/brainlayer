@@ -18,6 +18,7 @@ from typing import Any, Callable, Iterable
 
 from ._helpers import _escape_fts5_query
 from .paths import get_db_path
+from .sqlite_uri import readonly_uri
 
 JUDGE_TYPES = (
     "Person",
@@ -103,7 +104,7 @@ class EvidencePacket:
 
 
 def _connect_readonly(db_path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn = sqlite3.connect(readonly_uri(db_path), uri=True)
     conn.row_factory = sqlite3.Row
     return conn
 

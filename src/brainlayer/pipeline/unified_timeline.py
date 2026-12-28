@@ -12,6 +12,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator, Optional
 
+from brainlayer.sqlite_uri import readonly_uri
+
 
 def normalize_timestamp(dt: datetime) -> datetime:
     """Convert any datetime to timezone-aware UTC."""
@@ -96,7 +98,7 @@ def load_whatsapp_messages(
     if not db_path.exists():
         raise FileNotFoundError(f"WhatsApp database not found: {db_path}")
 
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn = sqlite3.connect(readonly_uri(db_path), uri=True)
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
 

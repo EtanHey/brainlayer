@@ -12,6 +12,7 @@ import re
 import threading
 import time
 import uuid
+from bisect import bisect_right
 from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -1898,6 +1899,46 @@ def _queue_file_priority(path: Path) -> tuple[int, str]:
     return (2 if _is_enrichment_queue_file(path) else 0, path.name)
 
 
+class _PendingWatcherChunks:
+    """Index only unretired watcher offsets from files already visited this pass."""
+
+    def __init__(self) -> None:
+        self.offsets: dict[tuple[str, str], list[tuple[float, list[int]]]] = {}
+
+    def remember(self, events: list[dict[str, Any]]) -> None:
+        # A watcher publication shares one queued_at. Search each publication
+        # by offset instead of rescanning a long tail for every rewind intent.
+        groups: dict[tuple[str, str, float], list[int]] = {}
+        for event in events:
+            if event.get("kind") != "watcher_chunk" or event.get("source_end_offset") is None:
+                continue
+            try:
+                offset = int(event["source_end_offset"])
+                queued = float(event["queued_at"]) if event.get("queued_at") is not None else float("-inf")
+            except (ValueError, TypeError, OverflowError):
+                continue  # Cannot be stored as an offset-bearing watcher row.
+            key = (str(event.get("source_file")), str(event.get("conversation_id")), queued)
+            groups.setdefault(key, []).append(offset)
+        for (source, conversation, queued), offsets in groups.items():
+            offsets.sort()
+            self.offsets.setdefault((source, conversation), []).append((queued, offsets))
+
+    def blocks(self, event: dict[str, Any]) -> bool:
+        key = (str(event.get("source_file")).strip(), str(event.get("conversation_id")).strip())
+        publications = self.offsets.get(key)
+        if not publications:
+            return False
+        try:
+            low, high = int(event.get("new_offset")), int(event.get("old_offset"))
+            detected = float(event.get("rewind_detected_at"))
+        except (ValueError, TypeError, OverflowError):
+            return False  # Leave malformed intents to the normal apply path.
+        return any(
+            queued <= detected and bisect_right(offsets, low) < bisect_right(offsets, high)
+            for queued, offsets in publications
+        )
+
+
 def _defer_overlapping_tails(files: list[Path]) -> list[Path]:
     # A normal drain may consume only a prefix of each file. Sorting alone
     # would let a newer append overtake the rest of a recovered original.
@@ -2453,6 +2494,9 @@ def drain_once(
         clean_pass = not pause_active
         tail_store = None
         remaining_files = batch_size
+        # watcher-<ms> sorts before watcher-rewind-<ms>. Rebuild from durable
+        # tails each cycle, without opening any files outside the batch.
+        pending = _PendingWatcherChunks() if any(p.name.startswith("watcher-rewind-") for p in files) else None
         for path in files:
             if remaining_files <= 0:
                 break
@@ -2470,9 +2514,13 @@ def drain_once(
             try:
                 events, held = _partition_fallbacks(path, events, log_path, git_cache)
             except (UnreadableHold, _StoreCleaningError):
+                if pending:
+                    pending.remember(events)
                 remaining_files += 1
                 continue
             except (OSError, ValueError) as exc:
+                if pending:
+                    pending.remember(events)
                 _log(log_path, f"could not move held lines from {path.name}: {exc}")
                 continue
             if held and hold_reporter:
@@ -2486,15 +2534,30 @@ def drain_once(
             )
             apply_event = _apply_watcher_batch_event if watcher_batch else _apply_event
             events_to_apply: list[dict[str, Any]] = []
+            waiting: list[dict[str, Any]] = []
+            limit = _max_events_per_transaction()
             for event in events:
                 if pause_enrichment and _event_payload(event).get("kind") == "enrichment_update":
                     remaining_events.append(event)
-                elif len(events_to_apply) < _max_events_per_transaction():
-                    events_to_apply.append(event)
-                else:
+                elif len(events_to_apply) >= limit:
                     remaining_events.append(event)
+                elif pending and event.get("kind") == "rewind_archive" and pending.blocks(event):
+                    waiting.append(event)
+                else:
+                    events_to_apply.append(event)
+            # Give ready intents first choice. Rotate applied waits behind
+            # untouched ones so a persistent failure cannot monopolize the cap.
+            retained = waiting[: limit - len(events_to_apply)]
+            remaining_events.extend(waiting[len(retained) :])
+            retiring_count = len(events_to_apply)
+            events_to_apply.extend(retained)
+            # Reapply the original bounds on every retry. Already archived
+            # rows and publications after detection are excluded by the UPDATE.
+            remaining_events.extend({**event, "_rewind_wait_logged": True} for event in retained)
             if not events_to_apply:
-                if not _is_enrichment_queue_file(path):
+                if not _is_enrichment_queue_file(path) and all(
+                    event.get("kind") == "enrichment_update" for event in remaining_events
+                ):
                     try:
                         _preserve_remaining_events(path, remaining_events)
                     except OSError as exc:
@@ -2515,6 +2578,7 @@ def drain_once(
                 except OSError:
                     previous_clean = False
             stop_draining = False
+            unretired = events
             encoding_metrics = IngestMetrics("drain", queue_telemetry["lane"], events_to_apply)
             precomputed_embeddings = encoding_metrics.run(
                 "encode", _precompute_event_embeddings, events_to_apply, embed_fn
@@ -2588,7 +2652,8 @@ def drain_once(
                         fallback_markers.extend(result.fallback_markers)
                         if result.collision_chunk_id:
                             collision_ids.append(result.collision_chunk_id)
-                        attempt_drained += 1
+                        if index < retiring_count:
+                            attempt_drained += 1
                     metrics.run("commit", conn.execute, "COMMIT")
                     drained += attempt_drained
                     metrics.committed(committed_events)
@@ -2617,6 +2682,9 @@ def drain_once(
                     if failed_events and not (attempt_drained or remaining_events):
                         # All events still need retry and none are waiting behind them.
                         queue_cleanup_succeeded = False
+                    elif retained and not failed_events and remaining_events == events:
+                        # The same waits are already durable in this order.
+                        pass
                     else:
                         try:
                             cleaned = _finish_queue_file(
@@ -2630,6 +2698,13 @@ def drain_once(
                             break
                         queue_cleanup_succeeded = cleaned
                     if queue_cleanup_succeeded:
+                        for event in retained:
+                            if not event.get("_rewind_wait_logged"):
+                                _log(log_path, "rewind waiting for an earlier watcher chunk")
+                        # A recovered original may still have a deferred copy
+                        # of its tail under the ordinary filename.
+                        if pending and ".0-replay-" not in path.name:
+                            unretired = remaining_events + failed_events
                         if fallback_markers and not _can_retire_queue(db_path, opened_store, log_path):
                             stop_draining = True
                             break
@@ -2639,6 +2714,7 @@ def drain_once(
                         _sleep(yield_seconds)
                     clean_pass = (
                         previous_clean
+                        and not waiting
                         and clean_input
                         and not held
                         and not attempt
@@ -2682,6 +2758,8 @@ def drain_once(
                         conn.close()
             if stop_draining:
                 break
+            if pending:
+                pending.remember(unretired)
     finally:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         os.close(lock_fd)

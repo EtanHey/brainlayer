@@ -72,6 +72,7 @@ from .pause import pause_applies_to_label, pause_sentinel_state, queue_contains_
 from .retired_services import LEGACY_ENRICHMENT_HOLD_LABEL
 from .runtime_store import RepairableSchemaMismatch, open_writer_store
 from .search_repo import clear_hybrid_search_cache
+from .sqlite_uri import readonly_uri
 from .vector_store import VectorStore
 
 # Pipes rebuild plan (2026-11-02), S1a health_verdict embedding_red_s = 6 * HOURS (PR #1583).
@@ -482,7 +483,7 @@ def _probe_cli_path_shadow(result: DoctorResult) -> None:
 
 
 def _ro_conn(db_path: Path) -> sqlite3.Connection:
-    uri = f"file:{db_path.expanduser()}?mode=ro"
+    uri = readonly_uri(db_path.expanduser())
     conn = sqlite3.connect(uri, uri=True, timeout=5)
     conn.execute("PRAGMA query_only = ON")
     return conn
@@ -624,7 +625,7 @@ def _index_completeness(
     # Not `_ro_conn`: the census stages its working set in TEMP tables, and
     # `PRAGMA query_only` refuses writes to the temp database too. `mode=ro` is
     # the guarantee that matters -- the main DB stays physically read-only.
-    conn = sqlite3.connect(f"file:{db_path.expanduser()}?mode=ro", uri=True, timeout=30)
+    conn = sqlite3.connect(readonly_uri(db_path.expanduser()), uri=True, timeout=30)
     conn.isolation_level = None
     try:
         return index_census(conn, verify_vector_payload=verify_payload, collect_ids=False).summary()
@@ -1080,9 +1081,14 @@ def _check_database(
         if not bool(fts_health.get("synced")):
             result.fatal(
                 "fts5_desync",
-                "FTS5 index is out of sync; doctor will not rebuild it",
+                f"FTS5 index is out of sync ({fts_health.get('desync_pct')}% drift, indexed/expected: "
+                f"knowledge {fts_health.get('fts_count')}/{fts_health.get('chunk_count')}, "
+                f"operational {fts_health.get('operational_fts_count')}/{fts_health.get('operational_chunk_count')}). "
+                "Doctor will not rebuild it.",
                 chunk_count=fts_health.get("chunk_count"),
                 fts_count=fts_health.get("fts_count"),
+                operational_chunk_count=fts_health.get("operational_chunk_count"),
+                operational_fts_count=fts_health.get("operational_fts_count"),
                 desync_pct=fts_health.get("desync_pct"),
             )
     except Exception as exc:

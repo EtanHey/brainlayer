@@ -24,8 +24,6 @@ from .embeddings import embedding_input, get_embedding_model
 from .runtime_store import OfflineMigrator, ReadonlyStore, resolve_offline_database_path
 from .vector_repair import embed_each, matches_model
 
-logger = logging.getLogger(__name__)
-
 # Paths
 CHROMADB_PATH = Path.home() / ".local" / "share" / "brainlayer" / "chromadb.backup"
 
@@ -173,8 +171,7 @@ def migrate_from_chromadb(sqlite_path: Path) -> bool:
         return True
 
     except Exception as e:
-        logger.error(f"Migration failed: {e}")
-        print(f"Migration failed: {e}")
+        print(f"Migration failed: {e}", file=sys.stderr)
         return False
 
 

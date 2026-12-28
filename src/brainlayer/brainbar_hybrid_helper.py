@@ -33,6 +33,9 @@ from .question_record import QuestionRecord, failed_lookup, lookups_of_one_answe
 # SearchProfileLogger.newQueryID()) generates; anything else is client-chosen text.
 _PROFILE_QUERY_ID_RE = re.compile(r"q-[0-9A-Fa-f]{12}")
 _ACCEPT_TIMEOUT_SECONDS = 0.25
+# Work per idle gap on the list of vector pages: 2,100 blocks of 4 MB take minutes, once per
+# process, and a search that arrives meanwhile waits for one block at most.
+_LEARNING_SECONDS = 0.01
 _CONNECTION_TIMEOUT_SECONDS = 5.0
 _LISTEN_BACKLOG = 16
 # Searches answered between the steps of one passage batch may hold it for this long in total;
@@ -571,6 +574,7 @@ class HybridSearchHelper:
         except (OSError, ValueError, TypeError, KeyError):
             pass
         self._next_keep_warm = self._keep_warm_at()
+        self._next_learning = math.inf  # not before warm()
 
     @staticmethod
     def _default_embedder_factory(idle_s: float, **models: Any) -> TieredEmbedder:
@@ -718,6 +722,7 @@ class HybridSearchHelper:
         self._embedder.warm()
         self._ready = True
         self._next_keep_warm = self._keep_warm_at()
+        self._next_learning = 0.0
 
     def _idle_tick(self) -> None:
         """Accept-loop gap work, never concurrent with a request on this thread."""
@@ -728,6 +733,24 @@ class HybridSearchHelper:
             except Exception as exc:
                 LOGGER.warning("hybrid helper embedder tier change failed: %s", type(exc).__name__)
         self._keep_warm_if_due()
+        self._learn_vector_pages()
+
+    def _learn_vector_pages(self) -> None:
+        """Note where a few more exact vectors lie, so later searches need not walk to them."""
+        if time.monotonic() < self._next_learning:
+            return
+        if self._server is not None and select.select([self._server], [], [], 0)[0]:
+            return  # somebody came during the work before this
+        from brainlayer import vector_pages
+        from brainlayer.mcp._shared import _get_search_vector_store
+
+        try:
+            _, more = vector_pages.learn_idle(_get_search_vector_store()._read_cursor(), _LEARNING_SECONDS)
+        except Exception as exc:
+            more = False
+            LOGGER.warning("hybrid helper could not note vector pages: %s", type(exc).__name__)
+        if not more:  # all known, or what is left was written to a moment ago
+            self._next_learning = time.monotonic() + self.keep_warm_interval_seconds
 
     def _between_requests(self) -> None:
         """After a completed connection, on the serial accept loop: release MPS if the user left."""

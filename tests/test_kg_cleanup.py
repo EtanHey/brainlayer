@@ -8,7 +8,6 @@ import sqlite3
 
 import pytest
 
-import scripts.kg_cleanup_apply as kg_apply
 import scripts.kg_flag_batch as kg_flag_batch
 from brainlayer.kg_cleanup import (
     DeviationError,
@@ -147,29 +146,68 @@ def _scope_path(tmp_path, total, clusters):
 
 
 @pytest.fixture
-def scope_cli(tmp_path, monkeypatch):
+def synthetic_account(isolate_brainlayer_runtime_paths, tmp_path, monkeypatch):
     monkeypatch.setattr("brainlayer.chunk_origin_wipe.account_home", lambda: tmp_path / "account")
     monkeypatch.setattr("brainlayer.chunk_origin_wipe.live_canonical_db_path", lambda: tmp_path / "protected.db")
     monkeypatch.setattr("brainlayer.runtime_store._canonical_db_path", lambda: tmp_path / "protected.db")
+    monkeypatch.setattr("brainlayer.paths.get_canonical_db_path", lambda: tmp_path / "protected.db")
+
+
+@pytest.fixture
+def kg_apply(synthetic_account, tmp_path, monkeypatch):
+    import scripts.kg_cleanup_apply as kg_apply
+
     monkeypatch.setattr(kg_apply, "DB", tmp_path / "kg_fixture.db")
+    return kg_apply
+
+
+@pytest.fixture
+def scope_cli(kg_apply, tmp_path, monkeypatch):
     scope = _scope_path(tmp_path, 4, [CLUSTER])
 
-    def invoke(*flags):
-        monkeypatch.setattr("sys.argv", ["kg_cleanup_apply", "--scope", str(scope), "--run-id", "demo", *flags])
+    def invoke(*flags, with_scope=True):
+        options = ["--scope", str(scope)] if with_scope else []
+        monkeypatch.setattr("sys.argv", ["kg_cleanup_apply", *options, "--run-id", "demo", *flags])
         kg_apply.main()
 
     return invoke
 
 
-def test_scope_preview_never_opens_database(scope_cli, monkeypatch, capsys):
+def test_scope_preview_never_opens_database(kg_apply, scope_cli, monkeypatch, capsys):
     monkeypatch.setattr(kg_apply.sqlite3, "connect", lambda *a, **kw: pytest.fail("preview opened SQLite"))
     scope_cli()
     assert not kg_apply.DB.exists()
     assert json.loads(capsys.readouterr().out) == {
         "mode": "scope",
         "dry_run": True,
-        "counts": {"prune": 4, "merge_clusters": 1, "rows_merged_away": 2},
+        "counts": {"approved_prune": 4, "merge_clusters": 1, "rows_merged_away": 2},
     }
+
+
+@pytest.mark.parametrize("content", [None, "{}", "{", "[]"], ids=["missing", "incomplete", "malformed", "list"])
+def test_scope_preview_invalid_file(scope_cli, tmp_path, monkeypatch, capsys, content):
+    path = tmp_path / "scope.json"
+    if content is None:
+        path.unlink()
+    else:
+        path.write_text(content)
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: pytest.fail("preview opened SQLite"))
+    with pytest.raises(SystemExit) as error:
+        scope_cli()
+    assert error.value.code == 2
+    output = capsys.readouterr()
+    assert not output.out
+    assert len(output.err.splitlines()) == 1
+    assert "scope" in output.err and "Traceback" not in output.err
+
+
+def test_scope_rejects_rollback_before_connect(scope_cli, monkeypatch, capsys):
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: pytest.fail("rollback opened SQLite"))
+    with pytest.raises(SystemExit) as error:
+        scope_cli("--rollback")
+    assert error.value.code == 2
+    message = capsys.readouterr().err
+    assert "--scope" in message and "--rollback" in message
 
 
 def test_scope_preview_leaves_graph_and_log_untouched(scope_cli, con):
@@ -182,12 +220,12 @@ def test_scope_execute_and_explicit_rollback(scope_cli, con):
     before = _links(con)
     scope_cli("--execute")
     assert dict(con.execute("SELECT action, COUNT(*) FROM kg_cleanup_log GROUP BY action")) == {"prune": 4, "merge": 2}
-    scope_cli("--rollback")
+    scope_cli("--rollback", with_scope=False)
     assert _links(con) == before
     assert con.execute("SELECT COUNT(*) FROM kg_entities WHERE status='active'").fetchone()[0] == 10
 
 
-def test_scope_stop_between_merges_names_what_the_rollback_undoes(con, tmp_path, capsys):
+def test_scope_stop_between_merges_names_what_the_rollback_undoes(kg_apply, con, tmp_path, capsys):
     first = {"stem": "etan", "canonical": {"id": "e7"}, "members": [{"id": "c3", "name": "@codex"}]}
     second = {**CLUSTER, "members": CLUSTER["members"][:1]}
     ensure_log_table(con)
@@ -212,7 +250,7 @@ def _links(con):
     return [tuple(row) for row in con.execute("SELECT * FROM kg_entity_chunks ORDER BY entity_id, chunk_id")]
 
 
-def test_cleanup_guard_links(con, tmp_path):
+def test_cleanup_guard_links(kg_apply, con, tmp_path):
     con.execute("ALTER TABLE kg_entity_chunks ADD COLUMN context TEXT")
     con.executemany(
         "UPDATE kg_entity_chunks SET relevance=?, context=? WHERE entity_id=?",
@@ -227,7 +265,7 @@ def test_cleanup_guard_links(con, tmp_path):
 
 
 @pytest.mark.parametrize("phase", ["merged", "rolled_back"])
-def test_cleanup_guard_full_links(con, tmp_path, phase):
+def test_cleanup_guard_full_links(kg_apply, con, tmp_path, phase):
     con.executescript(
         """
         ALTER TABLE kg_entity_chunks ADD COLUMN context TEXT;
@@ -264,7 +302,7 @@ def test_cleanup_guard_legacy_log(con):
     assert ("c1", "ch2", 1.0) not in _links(con)
 
 
-def test_cleanup_guard_zero(con, tmp_path):
+def test_cleanup_guard_zero(kg_apply, con, tmp_path):
     kg_apply.run_scope(con, _scope_path(tmp_path, 4, []), "earlier")
     approved = _scope_path(tmp_path, 0, [])
     kg_apply.run_scope(con, approved, "empty")
@@ -276,7 +314,7 @@ def test_cleanup_guard_zero(con, tmp_path):
     assert not con.execute("SELECT 1 FROM kg_cleanup_log").fetchone()
 
 
-def test_cleanup_guard_tolerance(con, tmp_path):
+def test_cleanup_guard_tolerance(kg_apply, con, tmp_path):
     con.executemany(
         "INSERT INTO kg_entities (id,entity_type,name) VALUES (?, 'tool', ?)",
         [(str(i), f"notes{i}.md") for i in range(97)],
@@ -290,7 +328,7 @@ def test_cleanup_guard_tolerance(con, tmp_path):
 
 @pytest.mark.parametrize("caller", ["scope", "decisions"])
 @pytest.mark.parametrize("state", ["missing", "archived"])
-def test_cleanup_guard_canonical(con, tmp_path, caller, state):
+def test_cleanup_guard_canonical(kg_apply, con, tmp_path, caller, state):
     cluster = _cluster()
     if state == "missing":
         cluster["canonical"]["id"] = "absent"
@@ -313,7 +351,7 @@ def test_cleanup_guard_canonical(con, tmp_path, caller, state):
     )
 
 
-def test_cleanup_guard_pruned_target(con, tmp_path):
+def test_cleanup_guard_pruned_target(kg_apply, con, tmp_path):
     cluster = _cluster()
     cluster["canonical"]["id"] = "e1"
     before = _links(con)
@@ -417,14 +455,14 @@ def test_rollback_restores_exact_state(con):
     assert con.execute("SELECT COUNT(*) FROM kg_entity_aliases").fetchone()[0] == 0
 
 
-def test_decisions_schema_validation_fails_loud(tmp_path):
+def test_decisions_schema_validation_fails_loud(kg_apply, tmp_path):
     path = _decisions_path(tmp_path, schema="wrong-schema")
 
     with pytest.raises(ValueError, match="kg-flag-decisions-v1"):
         kg_apply.load_decisions(path)
 
 
-def test_decisions_dry_run_prints_counts_and_writes_nothing(con, tmp_path, capsys):
+def test_decisions_dry_run_prints_counts_and_writes_nothing(kg_apply, con, tmp_path, capsys):
     path = _decisions_path(tmp_path, merge=[_cluster()], keep=[KEEP_DECISION])
     before_changes = con.total_changes
 
@@ -440,7 +478,7 @@ def test_decisions_dry_run_prints_counts_and_writes_nothing(con, tmp_path, capsy
     assert con.execute("SELECT COUNT(*) FROM kg_entities WHERE status='active'").fetchone()[0] == 10
 
 
-def test_decisions_execute_reuses_merge_path(con, tmp_path):
+def test_decisions_execute_reuses_merge_path(kg_apply, con, tmp_path):
     path = _decisions_path(tmp_path, merge=[_cluster()])
 
     report = kg_apply.run_decisions(con, path, run_id="test-run", execute=True)
@@ -458,7 +496,7 @@ def test_decisions_execute_reuses_merge_path(con, tmp_path):
     assert con.execute("SELECT COUNT(*) FROM kg_cleanup_log WHERE action='merge'").fetchone()[0] == 2
 
 
-def test_decisions_execute_logs_keep_separate_only(con, tmp_path):
+def test_decisions_execute_logs_keep_separate_only(kg_apply, con, tmp_path):
     path = _decisions_path(tmp_path, keep=[KEEP_DECISION])
 
     report = kg_apply.run_decisions(con, path, run_id="test-run", execute=True)
@@ -476,7 +514,7 @@ def test_decisions_execute_logs_keep_separate_only(con, tmp_path):
     assert json.loads(row["payload_json"])["decision"] == KEEP_DECISION
 
 
-def test_decisions_deviation_aborts_before_writes(con, tmp_path):
+def test_decisions_deviation_aborts_before_writes(kg_apply, con, tmp_path):
     path = _decisions_path(
         tmp_path,
         merge=[_cluster()],
@@ -490,7 +528,7 @@ def test_decisions_deviation_aborts_before_writes(con, tmp_path):
     assert con.execute("SELECT name FROM sqlite_master WHERE name='kg_cleanup_log'").fetchone() is None
 
 
-def test_decisions_execute_skips_changed_members_and_reports(con, tmp_path):
+def test_decisions_execute_skips_changed_members_and_reports(kg_apply, con, tmp_path):
     con.execute("UPDATE kg_entities SET status='archived' WHERE id='c3'")
     con.commit()
     path = _decisions_path(
@@ -511,7 +549,7 @@ def test_decisions_execute_skips_changed_members_and_reports(con, tmp_path):
     assert con.execute("SELECT COUNT(*) FROM kg_cleanup_log WHERE action='merge'").fetchone()[0] == 1
 
 
-def test_rollback_removes_keep_separate_log_rows(con, tmp_path):
+def test_rollback_removes_keep_separate_log_rows(kg_apply, con, tmp_path):
     path = _decisions_path(tmp_path, merge=[_cluster()], keep=[KEEP_DECISION])
 
     kg_apply.run_decisions(con, path, run_id="test-run", execute=True)
@@ -524,7 +562,7 @@ def test_rollback_removes_keep_separate_log_rows(con, tmp_path):
     assert tuple(con.execute("SELECT status, parent_id FROM kg_entities WHERE id='c3'").fetchone()) == ("active", None)
 
 
-def test_flag_batch_skips_logged_keep_separate_clusters(con, tmp_path):
+def test_flag_batch_skips_logged_keep_separate_clusters(kg_apply, con, tmp_path):
     path = _decisions_path(tmp_path, keep=[{"stem": "codex", "category": "prefix-variants", "source": "explicit"}])
     kg_apply.run_decisions(con, path, run_id="test-run", execute=True)
 

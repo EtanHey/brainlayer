@@ -534,12 +534,18 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                 except FileExistsError:
                     if self._handle_existing_writer_pidfile(pidfile, pid):
                         return
-                    if attempt == max_create_attempts - 1:
-                        raise
-                    _sleep(0.01 * (attempt + 1))
+                    if attempt < max_create_attempts - 1:
+                        _sleep(0.01 * (attempt + 1))
                     continue
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX)
+                    # A reaper can replace the empty file between exclusive create and flock.
+                    try:
+                        current = pidfile.lstat()
+                    except FileNotFoundError:
+                        continue
+                    if not os.path.samestat(os.fstat(fd), current):
+                        continue
                     os.write(fd, self._writer_pidfile_payload(pid))
                 finally:
                     os.close(fd)
@@ -547,6 +553,9 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
                     self._claim_writer_pidfile_locked(pidfile, pid)
                 self._release_pidfile_at_exit()
                 return
+            raise WriterInUseError(
+                f"could not acquire writer pidfile for {self.db_path} after {max_create_attempts} attempts"
+            )
 
     def _claim_writer_pidfile_locked(self, pidfile: Path, pid: int, *, previous_pid: int | None = None) -> None:
         """Publish one claim while holding _PIDFILE_REFS_LOCK."""
@@ -2555,19 +2564,13 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         self._fts5_health_cache = {}
         chunk_count, fts_count, operational_chunk_count, operational_fts_count = self._get_fts5_health_counts()
         trigram_count = None
-        fts_desync_pct = 0.0 if chunk_count == 0 else round(abs(chunk_count - fts_count) * 100.0 / chunk_count, 2)
-        operational_desync_pct = (
-            0.0
-            if operational_chunk_count == 0
-            else round(abs(operational_chunk_count - operational_fts_count) * 100.0 / operational_chunk_count, 2)
-        )
+        fts_desync_pct = VectorStore._fts5_drift_pct(chunk_count, fts_count)
+        operational_desync_pct = VectorStore._fts5_drift_pct(operational_chunk_count, operational_fts_count)
         trigram_desync_pct = 0.0
         if getattr(self, "_trigram_fts_available", False):
             trigram_count = cursor.execute("SELECT COUNT(*) FROM chunks_fts_trigram").fetchone()[0]
-            trigram_desync_pct = (
-                0.0 if chunk_count == 0 else round(abs(chunk_count - trigram_count) * 100.0 / chunk_count, 2)
-            )
-        desync_pct = max(fts_desync_pct, operational_desync_pct, trigram_desync_pct)
+            trigram_desync_pct = VectorStore._fts5_drift_pct(chunk_count, trigram_count)
+        desync_pct = round(max(fts_desync_pct, operational_desync_pct, trigram_desync_pct), 2)
         return {
             "success": (
                 chunk_count == fts_count
@@ -3170,19 +3173,29 @@ class VectorStore(SearchMixin, KGMixin, SessionMixin):
         return True
 
     def supersede_chunk(self, old_chunk_id: str, new_chunk_id: str) -> bool:
-        """Mark old chunk as superseded by new chunk. Removes old from vector index."""
-        cursor = self.conn.cursor()
-        old_rows = list(cursor.execute("SELECT id FROM chunks WHERE id = ?", (old_chunk_id,)))
-        if not old_rows:
+        """Retire a note only for a distinct active replacement, preserving any outer transaction."""
+        from .archive_lifecycle import lifecycle_active_sql
+
+        if old_chunk_id == new_chunk_id:
             return False
-        new_rows = list(cursor.execute("SELECT id FROM chunks WHERE id = ?", (new_chunk_id,)))
-        if not new_rows:
-            return False
-        cursor.execute(
-            "UPDATE chunks SET superseded_by = ?, status = 'superseded' WHERE id = ?",
-            (new_chunk_id, old_chunk_id),
-        )
-        self._delete_chunk_vector(cursor, old_chunk_id)
+        current = "AND invalid_at IS NULL" if self._has_invalid_at else ""
+        # A replacement with any outgoing supersession edge is ineligible, including a path back.
+        # APSW nests a savepoint when pending_store already owns the transaction.
+        with self.conn:
+            cursor = self.conn.cursor()
+            changed = list(
+                cursor.execute(
+                    f"""UPDATE chunks SET superseded_by = ?1, status = 'superseded'
+                        WHERE id = ?2 AND EXISTS (
+                            SELECT 1 FROM chunks WHERE id = ?1 AND {lifecycle_active_sql()}
+                            AND COALESCE(status, 'active') = 'active' {current}
+                        ) RETURNING id""",
+                    (new_chunk_id, old_chunk_id),
+                )
+            )
+            if not changed:
+                return False
+            self._delete_chunk_vector(cursor, old_chunk_id)
         from .search_repo import clear_hybrid_search_cache
 
         clear_hybrid_search_cache(getattr(self, "db_path", None))

@@ -51,6 +51,7 @@ from .pause import (
 from .retired_services import LEGACY_ENRICHMENT_HOLD_LABEL, RETIRED_ENRICHMENT_LABELS
 from .search_response import search_result_count
 from .socket_hygiene import refuse_production_brainbar_socket, require_same_user
+from .sqlite_uri import readonly_uri
 from .watcher import default_watch_roots
 
 DEFAULT_SOCKET_PATH = Path("/tmp/brainbar.sock")
@@ -640,7 +641,7 @@ def _read_only_count(
     deadline_at: float | None = None,
     monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> int:
-    uri = f"file:{db_path.expanduser()}?mode=ro"
+    uri = readonly_uri(db_path.expanduser())
     conn = sqlite3.connect(uri, uri=True, timeout=5)
     try:
         conn.execute("PRAGMA query_only = ON")
@@ -705,7 +706,7 @@ def sample_missing_embeddings(
     complete = False
     if monotonic_fn() >= deadline_at:
         return MissingEmbeddingScan(cursor=cursor, reason="time_limit")
-    conn = sqlite3.connect(f"file:{db_path.expanduser()}?mode=ro", uri=True, timeout=0.05)
+    conn = sqlite3.connect(readonly_uri(db_path.expanduser()), uri=True, timeout=0.05)
     try:
         conn.execute("PRAGMA query_only = ON")
         conn.set_progress_handler(stop, 100)
@@ -756,7 +757,7 @@ def _fast_search_note(
     if monotonic_fn() >= deadline_at:
         return unknown + "no time left in this check."
     try:
-        conn = sqlite3.connect(f"file:{db_path.expanduser()}?mode=ro", uri=True, timeout=0.05)
+        conn = sqlite3.connect(readonly_uri(db_path.expanduser()), uri=True, timeout=0.05)
         try:
             conn.execute("PRAGMA query_only = ON")
             conn.set_progress_handler(lambda: int(monotonic_fn() >= deadline_at), 100)
@@ -1136,16 +1137,6 @@ def _apply_heals_with_custody(
     current_issue_codes = {issue.code for issue in result.issues}
     heal_failures: dict[str, int] = {}
     tripped = set(previous_tripped)
-    for issue_code, (label, _plist_path) in issue_labels.items():
-        if issue_code in current_issue_codes:
-            key = _heal_key(label, issue_code)
-            heal_failures[key] = previous_failures.get(key, 0) + 1
-        else:
-            tripped.discard(_heal_key(label, issue_code))
-    if not config.heal:
-        return heal_failures, tripped
-    threshold = max(1, config.heal_min_consecutive_failures)
-    breaker_limit = max(threshold, config.heal_circuit_breaker_limit)
     bootstrap_issue_codes = {
         "watch_unloaded",
         "drain_unloaded",
@@ -1153,6 +1144,24 @@ def _apply_heals_with_custody(
         "hotlane_unloaded",
         "observability_unloaded",
     }
+    for issue_code, (label, _plist_path) in issue_labels.items():
+        if issue_code in current_issue_codes:
+            key = _heal_key(label, issue_code)
+            heal_failures[key] = previous_failures.get(key, 0) + 1
+            # A missing label can end the count without clearing its trip. A new restart
+            # episode must pass the safety checks again. Custody holds freeze the budget.
+            if (
+                key not in previous_failures
+                and issue_code not in bootstrap_issue_codes
+                and not (update_holds and key in update_holds)
+            ):
+                tripped.discard(key)
+        else:
+            tripped.discard(_heal_key(label, issue_code))
+    if not config.heal:
+        return heal_failures, tripped
+    threshold = max(1, config.heal_min_consecutive_failures)
+    breaker_limit = max(threshold, config.heal_circuit_breaker_limit)
     for issue_code, (label, plist_path) in issue_labels.items():
         if label in RETIRED_ENRICHMENT_LABELS:
             continue

@@ -1046,9 +1046,17 @@ class SearchMixin:
 
     def _load_chunk_embedding_rows(self, chunk_ids: List[str]) -> list[tuple]:
         """Use vec0's primary-key plan; IN currently scans every stored vector."""
+        from . import vector_pages
+
         cursor = self._read_cursor()
+        wanted = dict.fromkeys(chunk_ids)
+        # vec0 walks about 470 pages to each vector. Skip that where the place is known.
+        known = vector_pages.read(cursor, wanted)
         rows = []
-        for chunk_id in dict.fromkeys(chunk_ids):
+        for chunk_id in wanted:
+            if chunk_id in known:
+                rows.append((chunk_id, known[chunk_id]))
+                continue
             rows.extend(cursor.execute("SELECT chunk_id, embedding FROM chunk_vectors WHERE chunk_id = ?", (chunk_id,)))
         return rows
 

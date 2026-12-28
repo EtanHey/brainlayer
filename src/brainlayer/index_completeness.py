@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 from .chunk_origin_wipe import assert_not_live_db
+from .sqlite_uri import readonly_uri
 
 MIGRATION_NAME = "repair_f_index_completeness"
 PREIMAGE_TABLE = "index_completeness_preimage"
@@ -1277,7 +1278,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.fingerprint:
-        conn = sqlite3.connect(f"file:{args.db.expanduser()}?mode=ro", uri=True)
+        conn = sqlite3.connect(readonly_uri(args.db.expanduser()), uri=True)
         try:
             print(json.dumps(fingerprint(conn), indent=2, sort_keys=True))
         finally:
@@ -1285,7 +1286,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.census_only:
-        conn = sqlite3.connect(f"file:{args.db.expanduser()}?mode=ro", uri=True)
+        conn = sqlite3.connect(readonly_uri(args.db.expanduser()), uri=True)
         try:
             print(json.dumps(census(conn, verify_vector_payload=True).summary(), indent=2, sort_keys=True))
         finally:

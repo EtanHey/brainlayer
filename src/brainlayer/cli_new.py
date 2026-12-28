@@ -13,6 +13,7 @@ from rich.table import Table
 
 from .paths import get_db_path
 from .runtime_store import ReadonlyStore
+from .sqlite_uri import readonly_uri
 
 console = Console()
 
@@ -42,7 +43,7 @@ def _has_readonly_schema(db_path: Path) -> bool:
 
     required_tables = {"chunks", "schema_migrations", "chunk_vectors", "chunks_fts"}
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(readonly_uri(db_path), uri=True)
         try:
             rows = conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')").fetchall()
             existing_tables = {row[0] for row in rows}

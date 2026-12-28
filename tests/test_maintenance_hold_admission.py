@@ -303,6 +303,26 @@ def test_queue_threshold_alert(tmp_path, monkeypatch, reason, expected):
         assert job_alerts.active_alerts() == ({} if day < 3 else {"maintenance-light": expected})
 
 
+@pytest.mark.parametrize(
+    "first, fourth, fifth",
+    [
+        ("Deferred 3 nights", "Deferred 4 nights: queue-unreadable", "Deferred 5 nights"),
+        ("BrainLayer maintenance-nightly exited 1; see its log",) * 3,
+    ],
+)
+def test_an_open_deferral_alert_follows_each_night(tmp_path, monkeypatch, first, fourth, fifth):
+    from brainlayer import job_alerts
+
+    monkeypatch.setenv("BRAINLAYER_JOB_ALERT_PATH", str(tmp_path / "alerts.json"))
+    job_alerts.report("maintenance-light", first)
+    state = {"deferrals": {"maintenance-light": {"date": "2026-12-03", "count": 3}}}
+    step = calendar.Step("maintenance-nightly", ("unused",), 10)
+    calendar.finish(tmp_path, state, step, 75, dt.date(2026, 12, 4), 3, reason="queue-unreadable:PermissionError")
+    assert job_alerts.active_alerts() == {"maintenance-light": fourth}
+    calendar.finish(tmp_path, state, step, 75, dt.date(2026, 12, 5), 3, reason="recent-queue-write")
+    assert job_alerts.active_alerts() == {"maintenance-light": fifth}
+
+
 def test_drained_queue_entry_does_not_defer(tmp_path, monkeypatch):
     entry = tmp_path / "drained.jsonl"
     entry.touch()

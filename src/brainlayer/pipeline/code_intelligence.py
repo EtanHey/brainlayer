@@ -545,7 +545,7 @@ def _add_dependency_relation(
 
     # Find or create the dependency entity
     target_row = conn.execute(
-        "SELECT id FROM kg_entities WHERE LOWER(name) = LOWER(?)",
+        "SELECT id FROM kg_entities WHERE entity_type = 'library' AND LOWER(name) = LOWER(?)",
         (dep_name,),
     ).fetchone()
 

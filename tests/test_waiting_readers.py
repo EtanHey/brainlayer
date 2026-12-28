@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
+import apsw
 import pytest
 
 from brainlayer.mcp import store_handler
@@ -107,7 +108,7 @@ def test_replacement_rolls_back_and_retries_once(waiting):
     store_memory(store=store, embed_fn=None, chunk_id="manual-old", content="older value", memory_type="learning")
     line = b'{"content":"new value","chunk_id":"manual-new","supersedes":"manual-old"}\n'
     path.write_bytes(line)
-    with patch.object(store, "supersede_chunk", return_value=False):
+    with patch.object(store, "supersede_chunk", side_effect=apsw.BusyError("invented: store is locked")):
         assert store_handler._flush_pending_stores(store, None) == 0
     assert path.read_bytes() == line
     assert store.conn.execute("SELECT id FROM chunks").fetchall() == [("manual-old",)]

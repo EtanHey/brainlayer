@@ -36,6 +36,7 @@ from .. import __version__
 from ..config import DEFAULT_REALTIME_ENRICH_SINCE_HOURS
 from ..paths import get_db_path, mkdir_runtime_directory
 from ..retired_services import RETIRED_ENRICHMENT_LABELS
+from ..sqlite_uri import readonly_uri
 
 app = typer.Typer(
     name="brainlayer",
@@ -2001,7 +2002,7 @@ def p0_counter_command() -> None:
 def _status_count_unembedded(db_path: Path) -> int | None:
     if not db_path.exists():
         return None
-    uri = f"file:{db_path}?mode=ro"
+    uri = readonly_uri(db_path)
     with sqlite3.connect(uri, uri=True, timeout=1.0) as conn:
         conn.execute("PRAGMA query_only = ON")
         conn.execute("PRAGMA busy_timeout = 1000")
@@ -5480,12 +5481,38 @@ def hooks(
         raise typer.Exit(1)
 
     target = hooks_dir / "post-commit"
-    if target.exists() or target.is_symlink():
-        rprint(f"[yellow]Existing post-commit hook found at {target}[/]")
-        rprint("[yellow]Backing up to post-commit.bak[/]")
-        target.rename(hooks_dir / "post-commit.bak")
+    if target.is_symlink() and target.exists() and target.resolve() == hook_source.resolve():
+        if not os.access(hook_source, os.X_OK):
+            hook_source.chmod(0o755)  # Git skips a hook without the execute bit.
+        rprint("[green]BrainLayer post-commit hook already installed.[/]")
+        return
 
-    target.symlink_to(hook_source.resolve())
+    backed_up = False
+    if target.exists() or target.is_symlink():
+        backup = hooks_dir / "post-commit.bak"
+        try:
+            # Reserve the backup without replacing even a dangling symlink.
+            os.link(target, backup, follow_symlinks=False)
+        except FileExistsError:
+            found = f"a link to {target.readlink()}" if target.is_symlink() else "a hook of its own"
+            rprint("[red]Both post-commit and post-commit.bak exist. Nothing was changed.[/]")
+            rprint(f"post-commit is {found}. post-commit.bak is most likely the hook an earlier install saved.")
+            rprint("Keep the one you wrote: move post-commit.bak to another name, then install again.")
+            raise typer.Exit(1) from None
+        except OSError as exc:
+            rprint(f"[red]Could not back up post-commit. Original hook left in place: {exc.strerror}[/]")
+            raise typer.Exit(1) from exc
+        target.unlink()
+        backed_up = True
+        rprint("[yellow]Backed up existing hook to post-commit.bak[/]")
+
+    try:
+        target.symlink_to(hook_source.resolve())
+    except OSError as exc:
+        rprint(f"[red]Could not install the post-commit hook: {exc.strerror}[/]")
+        if backed_up:
+            rprint("Your hook is saved as post-commit.bak. Rename it to post-commit to use it again.")
+        raise typer.Exit(1) from exc
     hook_source.chmod(0o755)
     rprint(f"[green]Installed post-commit hook: {target} → {hook_source.resolve()}[/]")
 

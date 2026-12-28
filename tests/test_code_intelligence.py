@@ -208,6 +208,42 @@ class TestScanProjects:
 
 
 class TestEnrichProjects:
+    @pytest.mark.parametrize("existing_library", [False, True])
+    def test_package_only_refreshes_library(self, tmp_path, tmp_db, monkeypatch, existing_library):
+        from brainlayer.pipeline import code_intelligence as intel
+
+        monkeypatch.setattr(intel, "_pid_start_time", lambda pid: "fixture")
+        project = tmp_path / "sample"
+        project.mkdir()
+        (project / "package.json").write_text('{"name":"sample","dependencies":{"openai":"1.0"}}')
+        with sqlite3.connect(tmp_db) as conn:
+            intel._ensure_reconciliation_schema(conn)
+            conn.execute(
+                """INSERT INTO kg_entities (id, entity_type, name, valid_until, expired_at)
+                   VALUES ('company', 'company', 'OpenAI', '2000-01-01', '2000-01-02')"""
+            )
+            if existing_library:
+                conn.execute("INSERT INTO kg_entities (id, entity_type, name) VALUES ('sdk', 'library', 'OpenAI')")
+            conn.commit()
+            before = conn.execute("SELECT * FROM kg_entities ORDER BY id").fetchall()
+            preview = intel.enrich_projects(tmp_db, tmp_path, dry_run=True)
+            assert conn.execute("SELECT * FROM kg_entities ORDER BY id").fetchall() == before
+            assert conn.execute("SELECT count(*) FROM kg_relations").fetchone() == (0,)
+
+            first = intel.enrich_projects(tmp_db, tmp_path)
+            again = intel.enrich_projects(tmp_db, tmp_path)
+            assert conn.execute("SELECT * FROM kg_entities WHERE id = 'company'").fetchall() == before[:1]
+            assert preview["dep_entities_created"] == first["dep_entities_created"] == int(not existing_library)
+            assert first["relations_added"] == 1
+            assert again["relations_added"] == again["dep_entities_created"] == 0
+            (library_id,) = conn.execute("SELECT id FROM kg_entities WHERE entity_type = 'library'").fetchone()
+            if existing_library:
+                assert library_id == "sdk"
+            assert conn.execute(
+                """SELECT p.name, r.relation_type, r.target_id, r.expired_at
+                   FROM kg_relations r JOIN kg_entities p ON p.id = r.source_id"""
+            ).fetchall() == [("sample", "depends_on", library_id, None)]
+
     def test_empty_scan_returns_all_keys(self, tmp_path: Path, tmp_db: str) -> None:
         """Early return when no projects found must include all stat keys."""
         from brainlayer.pipeline.code_intelligence import enrich_projects

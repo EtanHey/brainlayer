@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 from .health_verdict import UNOBSERVED, Facts, Note, backup_facts, transcript_facts
 from .public_coverage import judge_in_public, missing_sessions
 from .session_coverage import GAP_CODE, is_measurement
+from .sqlite_uri import readonly_uri
 
 if TYPE_CHECKING:
     from .health_check import HealthCheckConfig, HealthCheckResult
@@ -384,7 +385,7 @@ def embedding_window_start(prior: Mapping[str, Any], now: datetime) -> datetime:
 
 def recent_unvectored(db_path: Path, window_start: datetime, deadline: float) -> int:
     """Eligible chunks created since ``window_start`` still waiting for a vector (``created_at`` is indexed)."""
-    conn = sqlite3.connect(f"file:{db_path.expanduser()}?mode=ro", uri=True, timeout=0.5)
+    conn = sqlite3.connect(readonly_uri(db_path.expanduser()), uri=True, timeout=0.5)
     try:
         conn.execute("PRAGMA query_only = ON")
         conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)

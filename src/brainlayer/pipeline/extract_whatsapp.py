@@ -11,6 +11,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterator, Optional
 
+from brainlayer.sqlite_uri import readonly_uri
+
 
 def get_whatsapp_db_path() -> Path:
     """Get path to WhatsApp's ChatStorage database."""
@@ -49,7 +51,7 @@ def extract_whatsapp_messages(
         raise FileNotFoundError(f"WhatsApp database not found at: {db_path}")
 
     # Open database in read-only mode
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn = sqlite3.connect(readonly_uri(db_path), uri=True)
     conn.row_factory = sqlite3.Row
 
     try:
@@ -135,7 +137,7 @@ def get_contact_info(jid: str, contacts_db_path: Optional[Path] = None) -> Optio
     if not contacts_db_path.exists():
         return None
 
-    conn = sqlite3.connect(f"file:{contacts_db_path}?mode=ro", uri=True)
+    conn = sqlite3.connect(readonly_uri(contacts_db_path), uri=True)
     conn.row_factory = sqlite3.Row
 
     try:

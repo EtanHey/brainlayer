@@ -54,6 +54,7 @@ from .queue_io import (
     maintenance_queue_files,
     recent_queue_writes,
 )
+from .sqlite_uri import readonly_uri
 from .wal_checkpoint import CheckpointGuardTimeout, checkpoint, get_wal_size
 from .writer_policy import configure_writer_wal_policy
 
@@ -1165,7 +1166,7 @@ def _verify_search_latency(db_path: Path, *, threshold_ms: float = SEARCH_LATENC
     """Measure warm query latency; connection setup and one cold query are excluded."""
     if not db_path.exists():
         return None
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1)
+    conn = sqlite3.connect(readonly_uri(db_path), uri=True, timeout=1)
     try:
         has_fts = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chunks_fts' LIMIT 1"

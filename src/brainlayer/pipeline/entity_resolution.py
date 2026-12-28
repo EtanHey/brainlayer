@@ -221,9 +221,15 @@ def _merge_savepoint(conn):
     try:
         yield
         conn.execute(f"RELEASE {name}")
-    except BaseException:
-        conn.execute(f"ROLLBACK TO {name}")
-        conn.execute(f"RELEASE {name}")
+    except BaseException as error:
+        try:
+            conn.execute(f"ROLLBACK TO {name}")
+            conn.execute(f"RELEASE {name}")
+        except Exception as cleanup_error:
+            if conn.in_transaction:
+                raise  # The half merge may still be there: the caller must not commit it.
+            # SQLite ended the transaction itself; keep the first error.
+            error.add_note(f"{name} cleanup failed: {cleanup_error}")
         raise
 
 
